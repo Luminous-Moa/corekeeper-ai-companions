@@ -1,0 +1,7 @@
+{
+  "version": "0.1.0-demo",
+  "displayName": "Core Keeper AI Companions",
+  "modId": "AIPlayerSpike",
+  "packagePrefix": "CoreKeeperAICompanions",
+  "repoUrl": "https://github.com/Luminous-Moa/corekeeper-ai-companions"
+}

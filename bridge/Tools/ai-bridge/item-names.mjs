@@ -1,0 +1,295 @@
+import biomes from './biome-ko.json' with { type: 'json' };
+
+const DISAMBIGUATE = new Map([
+  ['WallTurfBlock', '이끼 블록(토양)'],
+  ['WallMossBlock', '이끼 블록(이끼)'],
+  ['InvisibleTrailerWallThin', 'Invisible Trailer Wall(얇음)'],
+  ['InvisibleTrailerWallFull', 'Invisible Trailer Wall(두꺼움)'],
+]);
+
+export const displayKo = n => DISAMBIGUATE.get(n?.name) || n?.ko;
+export const normKey = s => s.toLowerCase().replace(/[\s\p{Cc}"“”]/gu, '');
+export const itemQueryFields = {
+  about: { target: ['key', 'id', 'name', 'item', 'text', 'place'] },
+  goal: { key: ['target', 'id', 'goal', 'name'] },
+  follow: { id: ['target', 'key', 'event', 'run', 'e', 'item'] },
+  game: { target: ['name', 'item', 'key', 'text', 'id'] },
+};
+const trim = s => s.replace(/^[\s\u0085]+|[\s\u0085]+$/g, '');
+const ITEM_NAME = /^[A-Za-z][A-Za-z0-9_]{0,63}$/;
+const itemVerbs = new Set('gather craft smelt cook store take drop give place equip unequip hold use farm hunt maintain'.split(' '));
+
+function queryFields(q) {
+  if (!Object.hasOwn(itemQueryFields, q.q) || (q.q === 'game' && ['rule', 'find'].includes(q.op))) return [];
+  const [[primary, aliases]] = Object.entries(itemQueryFields[q.q]);
+  return [primary, ...aliases];
+}
+
+function itemPosition(left, right) {
+  if (/\b(?:(?:station|chest|pot|ore|boss|n|g:[a-z_]+):|second=)$/.test(left)) return true;
+  const verb = /\b([a-z_]+)(?::|\s+)$/.exec(left);
+  if (verb && itemVerbs.has(verb[1])) return true;
+  return !right.startsWith('에서') && !/지대\)·\s*$/.test(left)
+    && (/^(?:\s+x?\d+|\s*[+→]|:|\[슬롯)/.test(right) || /→\s*$/.test(left));
+}
+
+function protectedNames(report) {
+  const w = report?.state?.world;
+  return [w?.host?.name, ...[w?.team?.members, w?.visible_players]
+    .flatMap(xs => Array.isArray(xs) ? xs.map(x => x?.name) : [])].filter(Boolean);
+}
+
+const protectedFields = new Set([
+  'state.world.host.name', 'state.world.visible_players[].name', 'state.world.team.members[].name',
+  'recent.chat[].who', 'recent.chat[].text', 'recent.chat[].to',
+  'state.work.host_orders[].text', 'state.work.host_orders[].note', 'state.body.open_requests[].reply',
+  'state.work.avoid[].why', 'state.work.extra[].why',
+]);
+const itemMaps = new Set(['state.body.me.bag', 'state.body.lost_on_down[].items', 'state.world.can_do.craft', 'state.world.can_do.smelt']);
+const itemFields = new Set([
+  'state.work.extra[].item',
+  'state.body.inventory_actions.bag_slots[].item', 'state.body.inventory_actions.chest_ids[].desc',
+  'state.body.me.bag_slots[].item', 'state.world.can_do.gather[]', 'recent.ended[].item',
+  'timeline[].ended_counts.item', 'state.world.farm.hoe', 'state.body.chest_ids[].desc',
+]);
+
+export function createItemNames(game) {
+  const knownIdsLc = new Map(), idToDisplay = new Map(), idToRawKo = new Map();
+  const displayToId = new Map(), ambiguous = new Map();
+  for (const [key, n] of Object.entries(game?.nodes || {})) {
+    if (!key.startsWith('o:') || !n.name) continue;
+    knownIdsLc.set(n.name.toLowerCase(), n.name);
+    if (!n.ko) continue;
+    const display = displayKo(n);
+    idToDisplay.set(n.name, display);
+    idToRawKo.set(n.name, n.ko);
+    if (display !== n.ko) {
+      const k = normKey(n.ko);
+      if (!ambiguous.has(k)) ambiguous.set(k, []);
+      ambiguous.get(k).push(display);
+    }
+    for (const form of [display, ...(n.koForms || []), ...(n.alias || [])]) displayToId.set(normKey(form), n.name);
+  }
+  const biomeClash = new Set(Object.keys(biomes).filter(k => idToDisplay.has(k)));
+  const displayOf = id => idToDisplay.get(id) || id;
+
+  function translateText(text, { protectedNames = [], protectQuotes = true } = {}) {
+    if (!game || !text || typeof text !== 'string') return text;
+    const names = protectedNames instanceof Set ? protectedNames : new Set(protectedNames);
+    const reserved = (id, left) => names.has(id) || /\b(?:area|p):$/.test(left);
+
+    function translate(s) {
+      // Collapse a labelled ID before scanning individual tokens.
+      let start = 0, result = '';
+      for (const m of s.matchAll(/\(([A-Za-z][A-Za-z0-9_]{1,63})\)/g)) {
+        const id = m[1], display = idToDisplay.get(id);
+        if (!display || names.has(id)) continue;
+        const before = s.slice(start, m.index);
+        const candidates = [display, idToRawKo.get(id), id].sort((a, b) => b.length - a.length);
+        for (const label of candidates) {
+          if (!before.endsWith(label)) continue;
+          const left = before.slice(0, -label.length);
+          if (/[가-힣A-Za-z0-9_]$/.test(left) || reserved(id, left)) continue;
+          result += left + display;
+          start = m.index + m[0].length;
+          break;
+        }
+      }
+      return (result + s.slice(start)).replace(/\b[A-Za-z][A-Za-z0-9_]{0,63}\b/g, (id, at, all) => {
+        if (!idToDisplay.has(id)) return id;
+        const left = all.slice(0, at);
+        if (reserved(id, left) || (biomeClash.has(id) && !itemPosition(left, all.slice(at + id.length)))) return id;
+        return displayOf(id);
+      });
+    }
+    if (!protectQuotes) return translate(text);
+    return text.split('\n').map(line => {
+      // Query headings contain JSON. Escape the translated value exactly once.
+      const heading = /^(\(\d+\) )(\{.*\})$/.exec(line);
+      if (heading) {
+        try {
+          const q = JSON.parse(heading[2]);
+          for (const k of queryFields(q)) {
+            if (typeof q[k] === 'string') q[k] = translate(q[k]);
+          }
+          return heading[1] + JSON.stringify(q);
+        } catch { return line; }
+      }
+      // Speech is stored verbatim, including any quotes typed by the speaker.
+      const speech = /(?:한 말(?:\(아무도 부르지 않음\))?|채팅창 알림(?:\([^)]*\))?|문제 보고): "/.exec(line);
+      if (speech) {
+        const from = speech.index + speech[0].length, end = line.lastIndexOf('"');
+        if (end >= from) return translate(line.slice(0, from)) + line.slice(from, end) + translate(line.slice(end));
+      }
+      let start = 0, out = '';
+      for (const m of line.matchAll(/".*?"(?= — (?:따름\(보고|그때 )|\([^(]*가 실제로 한 말\)| (?:\([^)]*에게\) )?\((?:실제로 한 말|내가 한 말|관찰 아님))|"(?:\\.|[^"\\])*"|“[^”]*”/g)) {
+        const left = line.slice(0, m.index);
+        if (/(?:세운 목표|그 답의 계획|앞선 답의 단계|건 목표|모드가 본 까닭) $/.test(left) || !/[A-Za-z]/.test(m[0])) continue;
+        out += translate(line.slice(start, m.index)) + m[0];
+        start = m.index + m[0].length;
+      }
+      return out + translate(line.slice(start));
+    }).join('\n');
+  }
+
+  function translateReport(report, opts = {}) {
+    if (!game) return report;
+    const names = new Set(opts.protectedNames ?? protectedNames(report));
+    const show = v => translateText(v, { protectedNames: names });
+    const item = v => idToDisplay.get(v) || translateText(v, { protectQuotes: false });
+    function visit(v, path) {
+      if (typeof v === 'string') {
+        if (itemFields.has(path)) return item(v);
+        if (path === 'timeline[].effects[].detail') return translateText(v, { protectedNames: names, protectQuotes: false });
+        return show(v);
+      }
+      if (Array.isArray(v)) return v.map(x => visit(x, path + '[]'));
+      if (!v || typeof v !== 'object') return v;
+      return Object.fromEntries(Object.entries(v).map(([k, value]) => {
+        const field = path ? path + '.' + k : k;
+        const keep = protectedFields.has(field) || (path === 'timeline[]' &&
+          ((v.kind === 'chat' && ['who', 'text', 'to'].includes(k)) || (v.kind === 'my_decision' && k === 'why')));
+        return [itemMaps.has(path) ? item(k) : k, keep ? structuredClone(value) : visit(value, field)];
+      }));
+    }
+    return visit(report, '');
+  }
+
+  function resolveOne(raw) {
+    const pass = { ok: true, id: raw };
+    if (!game || typeof raw !== 'string') return pass;
+    const s = trim(raw);
+    if (!s || s === 'null') return pass;
+    const [, base, variant] = /^(.+?)(#v\d+)$/.exec(s) || [null, s, ''];
+    const known = knownIdsLc.get(base.toLowerCase());
+    if (known) return { ok: true, id: known + variant };
+    const key = normKey(base);
+    if (ambiguous.has(key)) return { ok: false, reason: 'ambiguous', choices: [...ambiguous.get(key)] };
+    const id = displayToId.get(key) || (ITEM_NAME.test(base) && base);
+    return id ? { ok: true, id: id + variant } : { ok: false, reason: 'unknown' };
+  }
+
+  function resolvePlaceToken(raw) {
+    if (!game || typeof raw !== 'string') return { ok: true, id: raw };
+    const s = raw.trim();
+    const prefix = /^(station|chest|pot|ore|boss):/i.exec(s);
+    if (!prefix) return { ok: true, id: s };
+    const kind = prefix[1].toLowerCase(), rest = s.slice(prefix[0].length);
+    if (kind === 'chest' && /^[+-]?\d+,\s*[+-]?\d+$/.test(rest)) return { ok: true, id: 'chest:' + rest };
+    const m = /^([^@]+)@\s*([+-]?\d+)\s*,\s*([+-]?\d+)$/.exec(rest) || (kind === 'station' && /^([^@]+)$/.exec(rest));
+    if (!m) return { ok: false, reason: 'place', rawName: s };
+    const rawName = m[1].trim(), r = resolveOne(rawName);
+    if (!r.ok) return { ...r, rawName };
+    if (!ITEM_NAME.test(r.id)) return { ok: false, reason: 'place', rawName };
+    return { ok: true, id: kind + ':' + r.id + (m[2] ? '@' + m[2] + ',' + m[3] : '') };
+  }
+
+  function explain(value, r) {
+    const name = String(r.rawName ?? value).slice(0, 100);
+    if (r.choices) return '‘' + name + '’은 여러 품목에 해당함. 다음 중 하나를 씀: ' + r.choices.join(', ');
+    if (r.reason === 'place') return '장소 ‘' + name + '’의 이름과 좌표를 보고에 나온 형태로 씀';
+    return '알 수 없는 품목 ‘' + name + '’. 보고·기억에 나온 이름을 그대로 씀';
+  }
+
+  function normalizeRecall(qs) {
+    if (!game || !Array.isArray(qs)) return qs;
+    return qs.map(input => {
+      if (!input || typeof input !== 'object' || Array.isArray(input)) return input;
+      const q = { ...input };
+      delete q._nameError;
+      const field = queryFields(q).find(k => q[k] != null && q[k] !== '');
+      if (!field || typeof q[field] !== 'string') return q;
+      function target(raw) {
+        const s = trim(raw);
+        if (/^(?:o|p|player|area|tile|cell|b|e|r|h):|^\d+$/.test(s)) return s;
+        let prefix = '', name = s;
+        if (s.startsWith('n:')) {
+          prefix = 'n:';
+          name = s.slice(2);
+        } else if (q.q === 'goal' || q.q === 'about' || q.q === 'follow') {
+          const m = /^(g:)?([a-z_]+):(?:n:\s*)?(.+)$/.exec(s);
+          if (m) {
+            if (!itemVerbs.has(m[2])) return s;
+            prefix = (q.q === 'about' ? 'g:' : m[1] || '') + m[2] + ':';
+            name = m[3];
+          } else if (q.q === 'goal') return s;
+        }
+        const r = resolveOne(trim(name));
+        if (!r.ok) {
+          if (prefix || r.reason === 'ambiguous') q._nameError ||= explain(name, r);
+          return raw;
+        }
+        return prefix + r.id.replace(/#v\d+$/, '');
+      }
+      q[field] = q.q === 'game' ? q[field].split(/[,，、]/).map(target).join(', ') : target(q[field]);
+      return q;
+    });
+  }
+
+  function decodeAnswer(a, maxQ = 3) {
+    const raw = a && typeof a === 'object' ? { ...a } : a;
+    if (raw && typeof raw === 'object') { delete raw.recall; delete raw.prefetch; }
+    const answer = structuredClone(raw);
+    const prefetch = Array.isArray(a?.prefetch) ? normalizeRecall(a.prefetch.slice(0, maxQ)) : null;
+    const drops = [];
+    let error = null;
+    if (!game || !answer) return { answer, raw, drops, error, prefetch };
+
+    function convert(obj, field, path, required = false) {
+      if (typeof obj?.[field] !== 'string') return true;
+      const value = obj[field];
+      const r = field === 'where' || field === 'at' ? resolvePlaceToken(value) : resolveOne(value);
+      if (r.ok) { obj[field] = r.id; return true; }
+      const message = path + '.' + field + ' ' + explain(value, r);
+      if (required) error ||= message;
+      else drops.push(message);
+      return false;
+    }
+    if (answer.decision === 'set') {
+      const steps = answer.plan ?? [answer.goal];
+      if (Array.isArray(steps)) steps.forEach((step, i) => {
+        for (const field of ['item', 'second', 'where']) convert(step, field, answer.plan == null ? 'goal' : 'plan[' + i + ']', true);
+      });
+    }
+    for (const key of ['extra', 'avoid', 'base']) {
+      const value = answer[key];
+      if (key === 'base' && value && !Array.isArray(value)) {
+        if (!convert(value, 'at', key)) delete answer[key];
+      } else if (Array.isArray(value) && value.length) {
+        answer[key] = value.filter((e, i) => convert(e, key === 'extra' ? 'item' : 'at', key + '[' + i + ']'));
+        if (!answer[key].length) delete answer[key];
+      }
+    }
+    for (const key of ['valuable', 'stash']) {
+      const value = answer[key];
+      if (!value || typeof value !== 'object' || Array.isArray(value)) continue;
+      const items = new Map();
+      const valid = v => typeof v === 'boolean' || (key === 'stash' && Number.isInteger(v) && v >= 0 && v <= 9999);
+      for (const [name, v] of Object.entries(value)) {
+        const r = resolveOne(name);
+        if (!r.ok) drops.push(key + ' ' + explain(name, r));
+        else if (items.has(r.id)) {
+          if (!valid(items.get(r.id)) && valid(v)) items.set(r.id, v);
+          drops.push(key + ' ‘' + r.id + '’ 중복 품목 뺌');
+        } else items.set(r.id, v);
+      }
+      if (items.size) answer[key] = Object.fromEntries(items);
+      else delete answer[key];
+    }
+    if (Array.isArray(answer.about)) {
+      const keys = new Set();
+      for (const value of answer.about) {
+        const s = typeof value === 'string' ? trim(value) : '';
+        if (!s.startsWith('n:')) { keys.add(value); continue; }
+        const name = trim(s.slice(2)), r = resolveOne(name);
+        if (r.ok) keys.add('n:' + r.id.replace(/#v\d+$/, ''));
+        else drops.push('about ' + explain(name, r));
+      }
+      if (keys.size) answer.about = [...keys];
+      else delete answer.about;
+    }
+    return { answer, raw, drops, error, prefetch };
+  }
+
+  return { enabled: !!game, displayOf, protectedNames, translateText, translateReport, resolveOne, resolvePlaceToken, normalizeRecall, decodeAnswer };
+}

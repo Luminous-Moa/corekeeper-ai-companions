@@ -1,0 +1,106 @@
+// AICombatGround — 전투 스크립트 1b-1: the walk map (design 2.2 "걷는 칸 지도", carry-1b 7). Unity-free (core-tests CSM).
+// The 1a walk asked AIEdge.DirectStepOk for every direction on every frame, which makes a tile reader (an entity query) and a
+// door query each time. This is one read of the cells around me — open = a walkable tile AND no object on it AND no shut
+// door — kept until 0.25 s are over or my tile changes; a step is then checked against it, and a step that is refused says
+// which cell and why (the 1a measure could not tell why half of its straight walks were turned aside).
+// Cells are the game's tiles: the tile of a position is its rounded coordinates (AIBody.TileOf).
+using System;
+
+public sealed class CombatGround
+{
+    public const byte Open = 0, Tile = 1, Object = 2, Door = 3, Outside = 4;   // why a cell is not open (Outside: beyond the map)
+    public readonly int Half;
+    public int Cx, Cy; public float At = -999f; public bool Built; public int Builds;
+    public int Fails; public bool LastFailed;   // reads that failed (the map before them stays); the last read was one of them
+    readonly byte[] _c, _tmp; readonly int _n;
+    // P2 (전투 전종 설계 3.8): the slow cells — walkable, but the walk is slower there (slime floor, shallow water). A layer of its
+    // own: the open / closed answer of a cell (StepOk, FreeRun) is the same as before, the jump body weighs a slow cell
+    readonly bool[] _slow, _slowTmp;
+    public int SlowCount { get; private set; }
+
+    public CombatGround(int half = 7) { Half = Math.Max(1, half); _n = 2 * Half + 1; _c = new byte[_n * _n]; _tmp = new byte[_n * _n]; _slow = new bool[_n * _n]; _slowTmp = new bool[_n * _n]; }
+
+    public static int TileOf(float v) => (int)Math.Round(v);
+    public static string WhyWord(byte w) => w == Open ? "open" : w == Tile ? "tile" : w == Object ? "object" : w == Door ? "door" : "outside";
+
+    // read again when nothing was read, my tile changed or `seconds` are over
+    public bool Stale(float x, float y, float now, float seconds) => !Built || TileOf(x) != Cx || TileOf(y) != Cy || now - At >= seconds;
+
+    // cell(x, y) gives Open / Tile / Object / Door for one tile. A read that throws leaves the map as it was (no half-filled
+    // map) and the exception goes on to the caller, who calls Failed.
+    public void Build(float x, float y, float now, Func<int, int, byte> cell, Func<int, int, bool> slow = null)
+    {
+        int cx = TileOf(x), cy = TileOf(y), ns = 0;
+        for (int j = 0; j < _n; j++)
+            for (int i = 0; i < _n; i++)
+            {
+                _tmp[j * _n + i] = cell(cx - Half + i, cy - Half + j);
+                bool s = slow != null && _tmp[j * _n + i] == Open && slow(cx - Half + i, cy - Half + j);
+                _slowTmp[j * _n + i] = s; if (s) ns++;
+            }
+        Array.Copy(_tmp, _c, _c.Length); Array.Copy(_slowTmp, _slow, _slow.Length); SlowCount = ns;
+        Cx = cx; Cy = cy; At = now; Built = true; Builds++; LastFailed = false;
+    }
+    // a read failed: not tried again before the next period (not on every frame); what was read before stays in use
+    public void Failed(float now) { Fails++; LastFailed = true; At = now; }
+    // read now? Stale, and after a failed read not before the period is over (also when my tile changed meanwhile)
+    public bool ReadDue(float x, float y, float now, float seconds) => LastFailed ? now - At >= seconds : Stale(x, y, now, seconds);
+
+    public byte Cell(int tx, int ty)
+    {
+        int i = tx - Cx + Half, j = ty - Cy + Half;
+        if (!Built || i < 0 || j < 0 || i >= _n || j >= _n) return Outside;
+        return _c[j * _n + i];
+    }
+    public bool IsOpen(int tx, int ty) => Cell(tx, ty) == Open;
+    // P2: an open cell where the walk is slower (false outside the map)
+    public bool IsSlow(int tx, int ty)
+    {
+        int i = tx - Cx + Half, j = ty - Cy + Half;
+        if (!Built || i < 0 || j < 0 || i >= _n || j >= _n) return false;
+        return _slow[j * _n + i];
+    }
+    public bool IsSlowAt(float x, float y) => IsSlow(TileOf(x), TileOf(y));
+    public int OpenCount { get { int n = 0; if (Built) foreach (byte b in _c) if (b == Open) n++; return n; } }
+
+    // A step from (x, y) along (dx, dy): the tile `look` ahead must be open; staying on my own tile is always fine (the same
+    // test as AIEdge.DirectStepOk, plus the objects). Refused: which tile and why.
+    public bool StepOk(float x, float y, float dx, float dy, float look, out int bx, out int by, out byte why)
+    {
+        bx = 0; by = 0; why = Open;
+        float l = (float)Math.Sqrt(dx * dx + dy * dy);
+        if (l < 1e-6f) return false;
+        int ax = TileOf(x + dx / l * look), ay = TileOf(y + dy / l * look);
+        if (ax == TileOf(x) && ay == TileOf(y)) return true;
+        byte c = Cell(ax, ay);
+        if (c == Open) return true;
+        bx = ax; by = ay; why = c;
+        return false;
+    }
+
+    // How far a straight walk from (x, y) along (dx, dy) stays on open cells (0.25-tile steps, at most max; the map's edge ends it).
+    public float FreeRun(float x, float y, float dx, float dy, float max)
+    {
+        float l = (float)Math.Sqrt(dx * dx + dy * dy);
+        if (l < 1e-6f || !Built) return 0f;
+        int mx = TileOf(x), my = TileOf(y);
+        float run = 0f;
+        for (float s = 0.25f; s <= max + 1e-4f; s += 0.25f)
+        {
+            int tx = TileOf(x + dx / l * s), ty = TileOf(y + dy / l * s);
+            if (!(tx == mx && ty == my) && Cell(tx, ty) != Open) break;
+            run = s;
+        }
+        return run;
+    }
+
+    // "E 6.5 NE 2.0 N 7.0 …": the free run in the eight directions (for the log: is this place open enough to measure in)
+    public string RunsText(float x, float y, float max)
+    {
+        string[] names = { "E", "NE", "N", "NW", "W", "SW", "S", "SE" };
+        float[] dx = { 1, 1, 0, -1, -1, -1, 0, 1 }, dy = { 0, 1, 1, 1, 0, -1, -1, -1 };
+        var sb = new System.Text.StringBuilder();
+        for (int k = 0; k < 8; k++) { if (k > 0) sb.Append(' '); sb.Append(names[k]).Append(' ').Append(FreeRun(x, y, dx[k], dy[k], max).ToString("0.0", System.Globalization.CultureInfo.InvariantCulture)); }
+        return sb.ToString();
+    }
+}

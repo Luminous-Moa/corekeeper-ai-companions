@@ -1,0 +1,2413 @@
+{
+    "guid": "c942eeb285fc433b9e6644352121b8c7",
+    "name": "AIPlayerSpike",
+    "displayName": "Core Keeper AI Companions",
+    "skipSafetyChecks": true,
+    "disableScripts": false,
+    "accessesExtraAssemblies": true,
+    "disableHarmonyPatching": false,
+    "requiredOn": 0,
+    "files": [
+        {
+            "path": "Scripts/Scripts/Core/WalkFailWords.cs",
+            "guid": "610d03d043cabdd0f5ec1e658ddc5806"
+        },
+        {
+            "path": "Scripts/Scripts/Core/ShareDepositState.cs",
+            "guid": "38daa24b316b423d841906444cd80c7c"
+        },
+        {
+            "path": "Scripts/Scripts/Core/IExpSink.cs",
+            "guid": "a4fa758f249b4da583ba422e21919e56"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIYesNoNotice.cs",
+            "guid": "1fbaf6ae68954b5ebf13578fd9035df8"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIYesNoCore.cs",
+            "guid": "a6fac8a90ddf3f649389bae2aa18132c"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIWTextCache.cs",
+            "guid": "e2495b968a365b8742465760ab10db9f"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIWStateParts.cs",
+            "guid": "2f0f8d1fb7c9d2319bc78150240aa6f3"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIWorldBook.cs",
+            "guid": "7b4e1a29c3f840d59e2b6c1f8a4d30e1"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIWorldBases.cs",
+            "guid": "c00f2354ee7d4a9d919ae4f163af991f"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIWorldBaseCache.cs",
+            "guid": "d152bef2916c4ee3975bbb6e67a42c3c"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIWorld.cs",
+            "guid": "89caf25d7da56bb4581482e1b0b94e63"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIWorld.Common.cs",
+            "guid": "e9c68a1900856ad45875d4059faf7f9d"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIWindowLeg.cs",
+            "guid": "13a2ddb799c7478e773fe46edeb5e066"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIWFields.cs",
+            "guid": "8f7d5b8b3b0045cb9b94078ea27d12be"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIWayRules.Trapped.cs",
+            "guid": "f460eccc65264e80a00302be430dcff7"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIWayRules.Reach.cs",
+            "guid": "179a6f35c74c45c5a4be66d037490b13"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIWayRules.cs",
+            "guid": "c577d41cb21d4451b6389b242c3c5b56"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIWayRules.Cell.cs",
+            "guid": "abb3a9c4a882406d91b8a336b220a4a5"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIWayNotes.cs",
+            "guid": "597761705c54447cbbf1aef2449445e3"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIWayMemory.Targets.cs",
+            "guid": "7313e2c5b62a30faba6d2cf7fae6ddf0"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIWayMemory.Rows.cs",
+            "guid": "2dfcdeb4fc324080ba9e5db26a27388f"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIWayMemory.Fled.cs",
+            "guid": "c72d4750a2ea47d88be6adbbee44f0d7"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIWayMemory.Farm.cs",
+            "guid": "fcfae3bd7a734312bfc2e84fc92e69dd"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIWayMemory.cs",
+            "guid": "5cf27b2638564bb19a4f2b55b1efd226"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIWayMemory.Choices.cs",
+            "guid": "5303d6e861def0bd8509b1dfba329851"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIWayMemory.Basis.cs",
+            "guid": "1d70dfbcd5534517896841e32b2891e7"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIWallRisk.cs",
+            "guid": "576f427987ae4f6e9e6a4a8b899a4788"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIWalkStepRules.cs",
+            "guid": "55838a92f7234fafb9e00a1c66231ac4"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIWalkEnd.cs",
+            "guid": "ba5e7e08fe594b52a7fcc7be123994f9"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIViewRect.cs",
+            "guid": "5c5e6bdb626d4667b552666f0b1694b2"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIUnusedMove.cs",
+            "guid": "0ccbdcb46c6f419ba1cf9d7dbf67dbea"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIUnusedGear.cs",
+            "guid": "1d9fd0078362adbf956e4cc2044954b8"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIUnusedAsk.cs",
+            "guid": "1fa1cef6b72b54cee1699f2e2d275c6a"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIUiPointerCapture.cs",
+            "guid": "e77e9132080745df81e3e9bd68df20a8"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIUiLayout.cs",
+            "guid": "f52f5a748485449c97e5bd5eec0f7792"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AITunnelSearch.cs",
+            "guid": "e1c8c2272fe2428ebb5769baadb3a48a"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AITunnelMerge.cs",
+            "guid": "283893cbd871c98c614b1f6bd0a04296"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AITrip.cs",
+            "guid": "37ba644f2e770a8c326d9bd5b6bf2033"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AITravelRules.cs",
+            "guid": "8c7c6d8918db4b9c93c2d052b510e93c"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIToolSize.cs",
+            "guid": "3ab7dfa3dd9c42f684b57614fc19a2a8"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIToolPick.cs",
+            "guid": "5c046baf9bffa5b7e4478b1277e4e5de"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AITimelineSeq.cs",
+            "guid": "4f9a2c8e1b6d4703a5e8c2d9f1b4e73a"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AITidyWait.cs",
+            "guid": "1f48d859c7a32028c93818b8816fded5"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AITidyGoalKept.cs",
+            "guid": "ab8d506b9f3f4a7ab14448d935c87334"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIThreatHistory.cs",
+            "guid": "627dfc468deb4a5b8947ecfb5c654585"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AITestScriptRules.cs",
+            "guid": "ff8a3c7101f38c594b7b217fce02417e"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AITestRules.cs",
+            "guid": "c7f78edb4677f1845a63faf5fa2602fd"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AITakenFacts.cs",
+            "guid": "08791a9818504179b9f2f8e5214efee9"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIStoreRoute.cs",
+            "guid": "cbc2d62a936f48309db3de259c64635f"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIStockWords.cs",
+            "guid": "0dd3ace31817401a28d5e4bd126dab31"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIStockScope.cs",
+            "guid": "f48ae1ec8bc3cb1934359c0eee000196"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIStepShort.cs",
+            "guid": "497fafc37891ed5cb3b711cf4ee64655"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIStepScript.cs",
+            "guid": "6ecc3f32d9c41f30eaa315fcfb6f2ba5"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIStepResult.cs",
+            "guid": "cf600bc45e41f225dc22d9d8ab627745"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIStepDefer.cs",
+            "guid": "c6cb85a299f148ccae00f99f3d5091dc"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIStationIntent.cs",
+            "guid": "c9f4a57d5d761754198dbaeb2b634173"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIStallText.cs",
+            "guid": "9ff36d6b9a226e34e897117835d6f6dc"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AISqlite.cs",
+            "guid": "ea7a6ae6abe3465da7881671aad95bf4"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AISmeltRules.cs",
+            "guid": "b5d43e8a8f1a0ed4da285dd695d901de"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AISmeltPlanBoard.cs",
+            "guid": "b46227ab06497e43bb06d6b81a5bd3d8"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AISmeltOverlap.cs",
+            "guid": "32bb48a79b97201dd68a15edce8749a5"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AISmeltOrder.cs",
+            "guid": "3395a73cc2984c3da53d82e1fd3289fd"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AISmeltDefer.cs",
+            "guid": "541c52f7991ef6fe442a1451ad601e31"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIShareRules.cs",
+            "guid": "993c03c323f547309445aca195797981"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIShareClaims.cs",
+            "guid": "4453ad45358f45d0bac4ccaa0327503f"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIShareBoard.cs",
+            "guid": "8b672ed17cb4461383a0cd02a2478447"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AISettle.cs",
+            "guid": "25eb6ccfaaf24f1fabc070dafd402eb0"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIScenePlay.cs",
+            "guid": "a357d341a6a7492f8f51033c4e0b1c36"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AISceneJson.cs",
+            "guid": "869ecc4145de0cee1bb90e443523da90"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AISceneFile.cs",
+            "guid": "1c458c32c6ec7f735bca14f9d8907fb9"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIScene.cs",
+            "guid": "5289f16921781ab1974e5b3f3aa26057"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIRunGate.cs",
+            "guid": "253276a7cb0c186cbb725418fed6f9a5"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIRootFast.cs",
+            "guid": "58c7ca12deb7459083ae41bd8a2eb516"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIRetreatWaypoint.cs",
+            "guid": "dfec09928b144a768e6e4b5bad71a012"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIRetreatLoop.cs",
+            "guid": "109a4af4982d854060998d33e16153e9"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIReportWorld.cs",
+            "guid": "4f8a2c91b7e34d029a5e18f3c6b27d41"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIReportVitals.cs",
+            "guid": "4a9e2b71c6f84d3ea5108c2f9b3e7412"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIReportStock.cs",
+            "guid": "4f8a21d9c3e647b59a0e1d7f5c8b2a14"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIReportSlim.cs",
+            "guid": "06877f9a3211d6da9de3bc27265925c8"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIReportObs.cs",
+            "guid": "134d75f9085340bd8662d97a1a1218e6"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIReportGoal.cs",
+            "guid": "47359bd4fc64d48921533d5feabac567"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIReportGear.cs",
+            "guid": "27f9010f95c4499cb76e942043b56e52"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIReportFourZone.cs",
+            "guid": "7c3e91b4a2f846d0b5e183c94a0f62d7"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIReportEvents.World.cs",
+            "guid": "5894e13dd5724655926754dfd756c5bc"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIReportEvents.Storage.cs",
+            "guid": "eaa7b5895b274ddfb72d6be52755d789"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIReportEvents.Replan.cs",
+            "guid": "7ffade0d2069ab342bddbd65f6b39fe7"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIReportEvents.cs",
+            "guid": "c8e4a19b7f3d4206a951c3e2b0d8741f"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIReportEvents.Craft.cs",
+            "guid": "c3fa943642a24e8896cefc34659b12be"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIReplanLetGo.cs",
+            "guid": "9d6cacd675ac4b6b91d4f956816ad323"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIRepairFacts.cs",
+            "guid": "72f643b8f3494bc4b293041e7bcc7a34"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIRecordWriter.cs",
+            "guid": "20e690649e7e38de01e47634b98af313"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIReadAhead.cs",
+            "guid": "ac24bd11c59b411a8463da10b873ced5"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIRareFinds.cs",
+            "guid": "c45d1bdee744461989f3697d6c319bfd"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIRail.cs",
+            "guid": "95d91622943347ee9722e3938f93344c"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIQuickStackRules.cs",
+            "guid": "4c7e19a5d2f64b0e8a31c96f5b7d2e48"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIPreStrike.cs",
+            "guid": "76074d8860cd42bc9f769730de1f3d29"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIPressQueue.cs",
+            "guid": "8840e01f6ac84775b718fd58d9a984ca"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIPrepRestart.cs",
+            "guid": "7755da4ed59c410ab274ed314d200538"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIPrepBudget.cs",
+            "guid": "5d1ec50e54a53882f3d22d75ebe0e261"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIPotUse.cs",
+            "guid": "94ef7483eda44551a8c5e46a2abcaaab"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIPlanSmeltWait.cs",
+            "guid": "f942d676a2fc1f157df96b074325af2a"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIPlanShare.cs",
+            "guid": "28c9b0052cd954d3a6bb9ce2534c3303"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIPlanRules.cs",
+            "guid": "53e7052ce29bcf49d90dec41798ac031"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIPlanReceive.cs",
+            "guid": "bf62e7ef70d99b25f9f326817b4f76bc"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIPlanProtocol.cs",
+            "guid": "df13366c22902b44c8012f8e611ab6a8"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIPlanMaterials.cs",
+            "guid": "263110f35b87fcce5a61e4a45b3cf520"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIPlanLockGate.cs",
+            "guid": "26d18829b2d159dd605c907ffd0c42a9"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIPlanInterleave.cs",
+            "guid": "73f0e615b519b63f3902a17dca2a5d96"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIPlanInbox.cs",
+            "guid": "2f430cbc7f6f73818bf2d42d391917fe"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIPlanHold.cs",
+            "guid": "50b88147dc130e2610db9eff453cf232"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIPlanDropped.cs",
+            "guid": "d06041ac1c57256d179e345966513757"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIPlaces.cs",
+            "guid": "c9ff352ac8f54c64890984269453febf"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIPlaceGrid.cs",
+            "guid": "2e3487836b1aecad6a8d5a881f2f5bfb"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIPlacedWalls.cs",
+            "guid": "21a000964d9b4961bf1d53ce56636e75"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIPlacedObjects.cs",
+            "guid": "aac161a8b3134326ad11684b652e5bd2"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIPickupOptions.cs",
+            "guid": "dd49ca07819b456ca779b82ded38eff8"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIPerfWindow.cs",
+            "guid": "a3a2c12e75294c8737e928cb2bfffec6"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIPerfWatch.cs",
+            "guid": "b52e63fbf57ce79babba28e7ce2042d1"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIPathLanes.cs",
+            "guid": "ae04c289e0d0486d89f1a70842519358"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIPathBreak.cs",
+            "guid": "96d8f4e8910c8f402af4c7a00e95f959"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIPassBy.cs",
+            "guid": "90946c694ca44b6a86f4e3648f53ce97"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIOwedStore.cs",
+            "guid": "584286d3857d4798acb6a525522af600"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIOutcomes.cs",
+            "guid": "712f7779b04c3c8ec755034d9ef3c8e2"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AINoWay.cs",
+            "guid": "20c5766a5ef9582967123418cae409b0"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AINoProgress.cs",
+            "guid": "36d939bf09cdaec31e15b35f6551ff22"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AINoneScript.cs",
+            "guid": "7fb4896c0e98424a87fe3dbab51fca2a"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIMoveScript.cs",
+            "guid": "1e7d40ce85f047a666356596f23acd3a"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIMoveRun.cs",
+            "guid": "68d17db37eb0728f89db4515c858e2af"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIMoveEstimate.cs",
+            "guid": "aa0e2c22df044006bfd9a01f171a9357"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIMoveBlind.cs",
+            "guid": "2e152c105b5b4855a1b7451ec3893a31"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIMineAim.cs",
+            "guid": "1eaa9c4a094707170e46cea12f49e374"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIMention.cs",
+            "guid": "a5b3eadb24e04bc47a1a98da6cfc1b79"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIMemWriter.cs",
+            "guid": "48f145e0c46e4480b24a8ff88d4009ba"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIMemSchema.cs",
+            "guid": "df9467e209b3487f9b7c3a439694f37d"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIMemRules.Exit.cs",
+            "guid": "dec5bf742670bbd1c88e7e59087eb54b"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIMemRules.cs",
+            "guid": "5ca8b87e62a6601c9cdba3a19796cda5"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIMemLife.cs",
+            "guid": "0923d05439aef6fc11a3a1dfcd5baa6e"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIMemFeed.cs",
+            "guid": "ac0bee085af5452ca0454250d4f3aff2"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIMemDb.cs",
+            "guid": "8ada01c5e23c47fe9d71edc6ca20fbfe"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIMemBatch.cs",
+            "guid": "f25cb33cb240459484d7c2bec9dc8533"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIMemApply.cs",
+            "guid": "93d91abeccf7498a847d4625b5b2aa87"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIMeleeFix.cs",
+            "guid": "e0b9c743821d1c646984c1f4d360fe23"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIMealLog.cs",
+            "guid": "38bdcd816ba2bd6e9882bfc29f50628c"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIMapWhy.cs",
+            "guid": "11e40a5ba7d58ca4bd32ea36d6a099b5"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIMaintenanceScript.cs",
+            "guid": "9f4c2a8b7e1d4c39a6e5b1f82c4d70a3"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIMaintenanceRules.cs",
+            "guid": "17c7f6d00019483428d01263e0d5ee79"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIMaintenanceFacts.cs",
+            "guid": "25a64d244ab4447ea92216104dbf9976"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AILowHpTell.cs",
+            "guid": "eb5b0863652b445d814f40b8e823704c"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AILogQueue.cs",
+            "guid": "d09f152d738b45b41046b9ab852cce8a"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AILoadArea.cs",
+            "guid": "6a8be2a58adb44da87297d4da4669d0c"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIListBrowse.cs",
+            "guid": "2036d332f3a1ddb5e5269c110d0e62a5"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AILifeWords.cs",
+            "guid": "7d289fff3f5e7b3581b52815dac06f98"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AILifeTree.cs",
+            "guid": "bfdf1fb968461f34d9f28031c94b7376"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AILatestWriter.cs",
+            "guid": "370432ba5ef0dd67221602032ba749bd"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIJournal.cs",
+            "guid": "a33b14ed350b4a0383f72f1f6570fec6"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIJoinStart.cs",
+            "guid": "03caa4fc8dff26d3d6ba9d924a7703e1"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIJoinEnd.cs",
+            "guid": "81d50b45a1a041a491f77bb055e85450"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIInventoryRules.cs",
+            "guid": "1a461f9678b4470d9137a9b378cd4373"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIInventoryGoalForm.cs",
+            "guid": "c29be43852b943a2a32ad4297550367b"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIInstallMark.cs",
+            "guid": "d3ffd987786466e42a99890c9d8f2336"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIInputTrim.cs",
+            "guid": "a222fb557a2da9b80d3454b695695491"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIIds.cs",
+            "guid": "7bdd1753878f1a35b44a635728a9773b"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIIdleWork.cs",
+            "guid": "11d39b94adcb2644ed2ceb2e4f144267"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIHostUse.cs",
+            "guid": "7b3e9c41d25a4f8e9a6c0d2e1f4b5a37"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIHostOrders.cs",
+            "guid": "b7dddbe09c8853152f82e959c4acf414"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIHostItemNames.cs",
+            "guid": "9c4e7b18a2f64d3e8b51c7d2f9e0a341"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIHostDoors.cs",
+            "guid": "1841fe0280344fe9815e3c7145d57600"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIHomeSlots.cs",
+            "guid": "c7c6f1f00143f76110310fb1865292b8"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIHomeMap.cs",
+            "guid": "26b7d844526b4b4083823ea65a30b126"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIHeldChoice.cs",
+            "guid": "9184d0b579a34025ae4b95c0ea4b65af"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIHazardStep.cs",
+            "guid": "7b9e4d12c5a846f390e2b1d7c4a98f31"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIHandCapabilities.cs",
+            "guid": "39be744725c3421ebb7b899e0e97c88f"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIGuardBreach.cs",
+            "guid": "5c7e2a91b4f04182a9d36e8c1b704f2a"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIGraveRules.cs",
+            "guid": "7bc6dfada6de40d18635ae9cbbb1841b"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIGraveAsk.cs",
+            "guid": "966b8bef38d149ee9d92113b92d662b4"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIGoalText.cs",
+            "guid": "ae0609ac00e4471f8b200f385f6c3cc2"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIGoalKinds.cs",
+            "guid": "2e3883fa516345488a03d90a662ca58c"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIGoalCount.cs",
+            "guid": "00c6d5186c1ff075412588b0cd68c9d2"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIGiveSpot.cs",
+            "guid": "aba1efe61b3c4292b239ee7db7872f31"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIGiveFacts.cs",
+            "guid": "76cc1be1bf5846bcbab028e64068de0f"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIGearWords.cs",
+            "guid": "e59fcdf2574f4ed299cacf508cde4c75"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIGearWear.cs",
+            "guid": "b9d0c57a50a1b994197e6e5bcef0cba1"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIGearSlotHistory.cs",
+            "guid": "680b1879c1124cfaaa554a50a877f46b"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIGearKgData.cs",
+            "guid": "c84581c1ad534e60b57b38630b1e022d"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIGearJudged.cs",
+            "guid": "5cb6e31a8109141e487ed2c65e177b77"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIGearCompare.cs",
+            "guid": "6b433e7ab5ba94e4075913fbc61b9909"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIGatherScript.cs",
+            "guid": "2f8d4b6a91c34e07b5a2e6d13c7f9084"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIGatherMore.Script.cs",
+            "guid": "865083990d839170273bff127baec675"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIGatherMore.cs",
+            "guid": "62d2af25c85da9523397e92c50cfae1d"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIGatheringRules.cs",
+            "guid": "69fae792ab1c41d6a5999af59e8980ca"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIGatherHead.cs",
+            "guid": "53bc7907709db7765fdd52a72ded1db5"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIGatherHand.cs",
+            "guid": "9b4be2d06f248513bee845c1088987aa"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIGameFactsData.cs",
+            "guid": "443dc034ef1d17440832590bcc520bb4"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIGameFacts.cs",
+            "guid": "7be75df467123e84f9d83bcbbf725e66"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIFollowFar.cs",
+            "guid": "f21592f3ab03411387a2a5de70df1145"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIFmtProbe.cs",
+            "guid": "89762ad3a625dc88ef87f6eac95c1776"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIFmt.cs",
+            "guid": "cdf945a857d1ca4078f04970a822bb96"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIFirstStrike.cs",
+            "guid": "3bd60d2992124aa78dcceddcca0fbdc1"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIFirstRepairRules.cs",
+            "guid": "6322809230074453b231dd67d7ec0472"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIFillCross.cs",
+            "guid": "34638d15574545cdbb08e90d78abdd10"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIFileWatch.cs",
+            "guid": "be9bd8a820821bd96550da65692cbed4"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIFightLog.cs",
+            "guid": "d5e952ad3c9c75044ac5535270f912af"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIFightFoes.cs",
+            "guid": "faa0892fc5f74f6896bfc44e98d9974c"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIFieldChoices.cs",
+            "guid": "a640392976e262474fcbf3f24efb2e24"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIFarmScript.cs",
+            "guid": "6b0d53d228e444f69522b888328020f5"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIFarmRoot.cs",
+            "guid": "d72d9fad471e0a10c615faa179114724"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIFarmRange.cs",
+            "guid": "71fcc8f0a9a89bfed4ca6157ab0d6da6"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIFarmPlots.cs",
+            "guid": "36233b173720bb64d1ac1380d42edfcb"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIFarmPlotOrder.cs",
+            "guid": "1ca1a9513189883946416608fce9fd2f"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIFarmPlanView.cs",
+            "guid": "7c1e5a9f3b2d4e6a8f01b2c3d4e5f6a7"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIFarmPlanRules.cs",
+            "guid": "715e6ae3f0e6cfbe118b144d318d6da3"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIFarmPlanFacts.cs",
+            "guid": "504b5cd24eb34cc3a7425826f058b2f3"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIFarmHoeRule.cs",
+            "guid": "89ed2536eb54db472ed65e2b00d53b58"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIFarmGroundWords.cs",
+            "guid": "6e0a3b8fe7caac2da8a13c4e1f74be02"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIFarmGroundFix.cs",
+            "guid": "e63a6d70ea464ff69676b3abd21fcbd8"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIFarmFlow.cs",
+            "guid": "ebdea8581dab856704d20ada39da945e"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIFarmField.cs",
+            "guid": "b65db6e832221db2f999a7af4d58a8b1"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIFarmBeds.cs",
+            "guid": "ee9e7050c35a42c5876e7a465b91c7c4"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIFarmApproach.cs",
+            "guid": "27ae6d53af02e26af97b278a914efcef"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIFarDest.cs",
+            "guid": "ed17e3048c2d4fc0964fd63a5ee82c59"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIFailureReport.cs",
+            "guid": "edfbc8622ccf76a4d887b4d68a06dc4c"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIFacilityAct.cs",
+            "guid": "e65485c72144428ab7b0c1bff8a5a59c"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIExtraGoals.cs",
+            "guid": "4f7e220584ee863c238a36697eed617b"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIExploreJudge.cs",
+            "guid": "e969465701805ed746c69166dfdc7358"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIExpeditionRules.cs",
+            "guid": "46c3577502224af7a940eea8004a30dc"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIEntRef.cs",
+            "guid": "6408c8ba1914cef90c74b4263a5457dd"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIDownLoss.cs",
+            "guid": "b3ddfdf591a81d4e171444fa317aaf58"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIDownLog.cs",
+            "guid": "70661f3815341228fbb5982f0a7543b0"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIDoorPass.cs",
+            "guid": "4b33d2335e6eb1eda8265e5b8a15c8f4"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIDigFillBookData.cs",
+            "guid": "4a9c2f51d8e047b38a1c5e7d2f9031b4"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIDigFill.cs",
+            "guid": "a5056632af319e859d6c2ba4fd493a84"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIDetonateRules.cs",
+            "guid": "f75d9abe6e50429ab2df7f3324d9f773"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIDestApproach.cs",
+            "guid": "4f2a9c8e1b6d47a093e5c21f80d7a641"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AICritterWalk.cs",
+            "guid": "bedca1a891094ec4990dde8670caeba8"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AICraftScript.cs",
+            "guid": "986d405128a0e1b61799d892d6653d87"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AICraftK3.cs",
+            "guid": "67b40f6f149830e2351b3456d3fd8db4"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AICraftChain.cs",
+            "guid": "8d719fcf19c24a1eb8a02d524d2138ba"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AICraftAsk.cs",
+            "guid": "da8a7594c26da90cc2c48374d68cd1e6"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AICombatScript.cs",
+            "guid": "3fb15186905cce02fd0f8d7ad6405bd7"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AICombatRange.cs",
+            "guid": "5975bf758993916efd4b50463f479031"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AICombatMode.cs",
+            "guid": "bc3995b77caa0de2404f8009bcafd58a"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AICombatMeasure.cs",
+            "guid": "806c365753b65a5cf30b7a045575feb8"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AICombatMany.cs",
+            "guid": "88cc390c4ca840008b279a4023ab3265"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AICombatKind.cs",
+            "guid": "bc31993e03f0fe85c4aa8563d2dec03f"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AICombatJump.cs",
+            "guid": "34ff170a300e77d502efba8139c52fcd"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AICombatHandoff.cs",
+            "guid": "2e01b89de69e34075cf3eac715fbc6e4"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AICombatGround.cs",
+            "guid": "f942f4d9e7bc82b7641c19069f1df56b"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AICombatFlee.cs",
+            "guid": "81a3fd202d174f56b5576db707aadd2f"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AICombatFire.cs",
+            "guid": "cc0fd67f118f2d86e558e9e0b3fd624f"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AICombatFacts.cs",
+            "guid": "23caa6aa50c8dafc613ccc7586cf37e0"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AICombatEvents.cs",
+            "guid": "d052455d559a4ad49d273222810e1692"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AICombatDecide.cs",
+            "guid": "d46bd30bd77e00c8d715cf72662ef392"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AICombatCommit.cs",
+            "guid": "150d791533e5bb66377cadff55f2003d"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AICombatBoss.cs",
+            "guid": "cde3428dc1e7c8747a6d6de0d36b9b49"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AICombatBody.cs",
+            "guid": "62770ac69d3d5cb9ebff874f2423ca46"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIClockWords.cs",
+            "guid": "99e25ef62e9b345e9efd1d9e931224b9"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIChoiceTails.cs",
+            "guid": "f910df2a789223bbbc8bd8285f2329b3"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIChoiceHead.cs",
+            "guid": "fe93dff7d07944c4b4b51f09691697d7"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIChoiceFacts.cs",
+            "guid": "deabac450ce5cc8a52a644df306ceaea"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIChestSortPlan.cs",
+            "guid": "6680d80f516c685c735b335bf1cf734a"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIChestSortIdle.cs",
+            "guid": "28addde839e04b5aa557e169780baabd"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIChestSortDefer.cs",
+            "guid": "d9cc80b6a2c24f78b65064e017c57789"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIChestSort.cs",
+            "guid": "eebf791fff902f753f4ec9b8dacc6232"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIChestRoles.cs",
+            "guid": "258a1328bbaa589de24786d0652621b6"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIChestReport.cs",
+            "guid": "bf8b96231b2347eb9b07bc999da19fa5"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIChestPoint.cs",
+            "guid": "7c3e51a8d2f94b06a1e7c9340b5d28f6"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIChestPairCore.cs",
+            "guid": "f50cd49967df37f4487680721161306e"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIChatScreenMath.cs",
+            "guid": "d719f7e8a85e491989d04bed54107355"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIChatReplay.cs",
+            "guid": "2feed38ce97ac93448e1ae8fb9188fcc"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIChatLog.cs",
+            "guid": "a66c3b6746d47c44fb6f602050b17520"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIChatFade.cs",
+            "guid": "0f2e607977b643a89c93ff147be35f4e"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIChatColor.cs",
+            "guid": "f31e70b786a246e39695464e4ac35f09"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AICharSave.cs",
+            "guid": "b2d07a19d6378cffd2c91192bfa3ff65"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AICharLoad.cs",
+            "guid": "ff6e8ea647a60c1aa8e97ffc5b94c273"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIChargeMath.cs",
+            "guid": "c2bdb2be9d15356e362328e04f0fe0fc"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AICandidateAssembler.cs",
+            "guid": "81491ff88ddaeb052d425ad4023fe77f"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIBuildProbe.cs",
+            "guid": "208371502fe6230a8e5d1eba429dd154"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIBuildFallback.cs",
+            "guid": "914c7301d74942fab2869eeda5916afc"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIBridgeConfig.cs",
+            "guid": "3a6c9fae11bb4a0ca3a7155910d66da4"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIBreakStand.cs",
+            "guid": "e47a960dea4d45f59fb701dac915bf8f"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIBlockCarry.cs",
+            "guid": "375c06e5a89242afbdc29e9859462e4a"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIBedChoice.cs",
+            "guid": "188f3abba4c74f4fb1ed5bd29ac13eb5"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIBaseWidenWords.cs",
+            "guid": "99ce40a2129429268cf8c6ff62c4619d"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIBaseWidenStore.cs",
+            "guid": "4112753c4823c6ac0e1343d476cea88e"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIBaseWidenSeal.cs",
+            "guid": "ef919e575702927e6b52ee5ac300ad9b"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIBaseWidenDoor.cs",
+            "guid": "4867239ded74a2ef4179be5119cb8243"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIBaseWidenData.cs",
+            "guid": "42f33ed4593440c7ba776b146b8c8c5b"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIBaseWiden.cs",
+            "guid": "0d7d956c9a434d309ab28b0e9294543b"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIBaseWalls.cs",
+            "guid": "c2785025925c40ffa3b7c1e432500f06"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIBaseStock.cs",
+            "guid": "14bdb8544ba346fab613e1471d12f3d4"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIBaseStationSync.cs",
+            "guid": "c4a9e71b2f8d4e63a5c190d8f274be15"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIBaseRetreat.cs",
+            "guid": "ee2449d59e304d68b7c7a4dc21f694dd"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIBasePlanWrites.cs",
+            "guid": "ab62cf539c824620b283fa74fd8fc622"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIBasePlanSpace.cs",
+            "guid": "8ae486d38248d8641b5afed5baa03165"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIBasePlanSlots.cs",
+            "guid": "470a9aae3a0948d884ab0cf304b24c36"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIBasePlanRules.cs",
+            "guid": "ee4133a6ec9f42b3a43ab8404eeb1187"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIBasePlanNear.cs",
+            "guid": "73644dddbdb945bf862b882a5a2ad0da"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIBasePlanMoveWatch.cs",
+            "guid": "5e2282a081da4dd7b6abc87245f153cc"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIBasePlanMoveFlow.cs",
+            "guid": "ece20b19318d44dda4ff72343de155a1"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIBasePlanMoveData.cs",
+            "guid": "568c9cd481ba48b195d2005e89e89623"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIBasePlanMove.cs",
+            "guid": "cd29446acd2a4cc7bc8222ad98a9bc40"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIBasePlanMap.cs",
+            "guid": "e23112308c5347319a7776bfbc37761b"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIBasePlanFlow.cs",
+            "guid": "08d855212d1e4f3995f84347f9019fa9"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIBasePlanFarmWords.cs",
+            "guid": "c504294134af01ce69cfe63210734e1a"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIBasePlanFacts.cs",
+            "guid": "d49deb590147407399cd4ecaf98b274e"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIBasePlanData.cs",
+            "guid": "80009c1be08d43968b10cd485759c3b9"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIBasePlanAsk.cs",
+            "guid": "3bb54cac06974c738a8226f237675044"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIBaseMap.cs",
+            "guid": "c2a07b0e16c0bbea1633a726f910c416"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIBaseGuard.cs",
+            "guid": "c57e3668942e880438be343b8d2e76c6"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIBaseEdge.cs",
+            "guid": "f2296cf1c471414b3beae2e72345c7b2"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIBaseDigRules.cs",
+            "guid": "41a7930e5e7940db9a8a38d01dd23201"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIBaseAreaWatch.cs",
+            "guid": "a38f09bd9e7642b8be6a08f95cb670b2"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIBaseAreaStop.cs",
+            "guid": "01724130761527e4646b6596ff56ad56"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIBaseAreaScan.cs",
+            "guid": "887a6d4974b8b750288bf0fa1f589065"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIBaseAreaRules.cs",
+            "guid": "ab3e47e31f265ca27f3ec8c9a2078d0e"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIBaseAreaRecheck.cs",
+            "guid": "d655c5ccc7a43ec27eab15b9e5172ea7"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIBaseAreaMap.cs",
+            "guid": "d0049b7e4041010a3f47a32abe12f641"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIBaseAreaGrowMarks.cs",
+            "guid": "d4608ba874464f8c8053171d37980dc5"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIBaseAreaGrow.cs",
+            "guid": "37dc396c22b846be82125d630782c235"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIBaseAreaFlow.cs",
+            "guid": "340777ce429042c8a34fd9ceea07ca77"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIBaseAreaEnclose.cs",
+            "guid": "b17b001c44847fa5a7210402e15a6098"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIBaseAreaAsk.cs",
+            "guid": "2b0dfef3ad034931b6b387e7154adef7"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIBagTidy.cs",
+            "guid": "1ea807dcde9d8a088429f1e13ead351f"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIBagText.cs",
+            "guid": "5a21cc6e0f224eeca39904027f60a789"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIBagStash.cs",
+            "guid": "ea23e3cf75506e75d4217586b62042f5"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIAvoidZones.cs",
+            "guid": "849bc261a3834242a3d608795156ec9a"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIApproachSearch.cs",
+            "guid": "43a5ef5e6af149e7878c9a7e25366104"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIApproachEnd.cs",
+            "guid": "07f08c5841f34bd0a75032122e72bdc7"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIActFact.cs",
+            "guid": "adcf75b11c689b7ace35f7075f4601ca"
+        },
+        {
+            "path": "Scripts/Scripts/AIYesNo.cs",
+            "guid": "a981efc535f70fa2507387e053615f40"
+        },
+        {
+            "path": "Scripts/Scripts/AIWText.cs",
+            "guid": "2bd4592d708d49d09c4344a8bde5dc5a"
+        },
+        {
+            "path": "Scripts/Scripts/AIWState.cs",
+            "guid": "996effb4e43e4fd7b34d1d2829fd929f"
+        },
+        {
+            "path": "Scripts/Scripts/AIWorldSettings.cs",
+            "guid": "13a614805a67483e9d962bd3f67c6405"
+        },
+        {
+            "path": "Scripts/Scripts/AIWorldFacts.cs",
+            "guid": "bce4e3c10a5b43c189ff54cf4355af1a"
+        },
+        {
+            "path": "Scripts/Scripts/AIWCapture.cs",
+            "guid": "5005ade2dc404afdaf5f77c003a9f7f4"
+        },
+        {
+            "path": "Scripts/Scripts/AIWayLayer.Targets.cs",
+            "guid": "298d591689b20e5682dd6cefac55c316"
+        },
+        {
+            "path": "Scripts/Scripts/AIWayLayer.Policy.cs",
+            "guid": "9a13f9fe2f2b447d87b3c4826c7d7ce8"
+        },
+        {
+            "path": "Scripts/Scripts/AIWayLayer.Memory.cs",
+            "guid": "e405b9145a374f56ac1dee585f2a41a9"
+        },
+        {
+            "path": "Scripts/Scripts/AIWayLayer.Facts.cs",
+            "guid": "5d84a03808cb4906a3f1c527c97f10eb"
+        },
+        {
+            "path": "Scripts/Scripts/AIWayLayer.cs",
+            "guid": "08947cf00230424d955c5736fb18ecf9"
+        },
+        {
+            "path": "Scripts/Scripts/AIWayLayer.Choices.cs",
+            "guid": "4b3c055cae0365dd689eb118e4292f03"
+        },
+        {
+            "path": "Scripts/Scripts/AIWayLayer.Cell.cs",
+            "guid": "33584ce575804c668806fb50b6590141"
+        },
+        {
+            "path": "Scripts/Scripts/AIWalkStep.cs",
+            "guid": "d3aab36e368d45d3ba28eedcb287bc47"
+        },
+        {
+            "path": "Scripts/Scripts/AIVitals.Report.cs",
+            "guid": "746241aa485409b90119756c227e1ca5"
+        },
+        {
+            "path": "Scripts/Scripts/AIVitals.Facts.cs",
+            "guid": "7d3c81e5a9244f6fb813e0d62a5c9301"
+        },
+        {
+            "path": "Scripts/Scripts/AIVision.cs",
+            "guid": "2ff30ba23d274c6eac12325d187d9291"
+        },
+        {
+            "path": "Scripts/Scripts/AIUnusedGearFacts.cs",
+            "guid": "1e3e52a4de28d165bb349da3c266fc51"
+        },
+        {
+            "path": "Scripts/Scripts/AITunnelSkill.cs",
+            "guid": "d92b6d763c054732bdb77ace0fbf2343"
+        },
+        {
+            "path": "Scripts/Scripts/AITunnel.Job.cs",
+            "guid": "0de26e722b29428bbf4f3a4e489b30e1"
+        },
+        {
+            "path": "Scripts/Scripts/AITunnel.cs",
+            "guid": "c0e8c3006d904fa487b8083bd2619c32"
+        },
+        {
+            "path": "Scripts/Scripts/AITunnel.Batch.cs",
+            "guid": "209be1a87bde48a8aea15ee4154a93bd"
+        },
+        {
+            "path": "Scripts/Scripts/AITravel.cs",
+            "guid": "e7c61b7d58af42c4ab1e8d9130cbaf70"
+        },
+        {
+            "path": "Scripts/Scripts/AIToolFacts.cs",
+            "guid": "5c33c499e410237b7dd56b598c8c7a59"
+        },
+        {
+            "path": "Scripts/Scripts/AITileReader.cs",
+            "guid": "80d18e4644b6483f87989d3fbd700310"
+        },
+        {
+            "path": "Scripts/Scripts/AITestWorldEdit.cs",
+            "guid": "9d0f9c0892a39dc4697aedfc9bb6cc25"
+        },
+        {
+            "path": "Scripts/Scripts/AITestScript.cs",
+            "guid": "f8e6f20dde34d06e9f7d497b487b445d"
+        },
+        {
+            "path": "Scripts/Scripts/AITestGear.cs",
+            "guid": "49b29ec51f070d63efcccca0b619f0df"
+        },
+        {
+            "path": "Scripts/Scripts/AITestControl.cs",
+            "guid": "ba1b16d4f08f2ce41952244f195f008d"
+        },
+        {
+            "path": "Scripts/Scripts/AISmelt.Read.cs",
+            "guid": "308528f2d3a448c6826e9dfcee0d710e"
+        },
+        {
+            "path": "Scripts/Scripts/AISmelt.Facts.cs",
+            "guid": "8b3d7e42a1c54916b80e6f2d5c4a91e3"
+        },
+        {
+            "path": "Scripts/Scripts/AISmelt.cs",
+            "guid": "2155abc096301ac4f92fa3e1c7763a33"
+        },
+        {
+            "path": "Scripts/Scripts/AISmelt.Approach.cs",
+            "guid": "7b4e2f91c8a04d639e1f5a2b8c3d4e51"
+        },
+        {
+            "path": "Scripts/Scripts/AISkill.cs",
+            "guid": "a117d63abf1d4fb39a3771af08c2e3bb"
+        },
+        {
+            "path": "Scripts/Scripts/AIShare.WorldBoard.cs",
+            "guid": "5b0d48417cf145e18b93c2af7b36b9e9"
+        },
+        {
+            "path": "Scripts/Scripts/AIShare.Unused.cs",
+            "guid": "e4e03b95e325ab0c67b6c5f4dc9b3002"
+        },
+        {
+            "path": "Scripts/Scripts/AIShare.Tidy.cs",
+            "guid": "816239254ad3446189cb94c233e5bb9b"
+        },
+        {
+            "path": "Scripts/Scripts/AIShare.StoreRoute.cs",
+            "guid": "a6b4db05aaff47e998cb8ec718b8239d"
+        },
+        {
+            "path": "Scripts/Scripts/AIShare.SmeltOrder.cs",
+            "guid": "2ce2dc9c77bd40d2b062638a63566845"
+        },
+        {
+            "path": "Scripts/Scripts/AIShare.Shares.cs",
+            "guid": "3cdd03453b1f471e97be4a3aa414aa2d"
+        },
+        {
+            "path": "Scripts/Scripts/AIShare.QuickStack.cs",
+            "guid": "7f3b2d8e41a6490c9d5e0b7a6c8f2e13"
+        },
+        {
+            "path": "Scripts/Scripts/AIShare.OwedStore.cs",
+            "guid": "b5b2e63828454fd19d96f03e6fdaba26"
+        },
+        {
+            "path": "Scripts/Scripts/AIShare.Deposits.cs",
+            "guid": "b92168fd89974c17b129856582ab0c19"
+        },
+        {
+            "path": "Scripts/Scripts/AIShare.cs",
+            "guid": "07e48a145c77d0c40a428f8fda6ba85a"
+        },
+        {
+            "path": "Scripts/Scripts/AIShare.ChestSortIdle.cs",
+            "guid": "65d5f11d4e6d4ebd917055277345b0ab"
+        },
+        {
+            "path": "Scripts/Scripts/AIShare.ChestSortDefer.cs",
+            "guid": "6bbc2c019daf45819204901baaf3fe96"
+        },
+        {
+            "path": "Scripts/Scripts/AIShare.ChestSort.cs",
+            "guid": "5e234a57e868600b1031c429243a9438"
+        },
+        {
+            "path": "Scripts/Scripts/AIShare.ChestReport.cs",
+            "guid": "0e01dc6f3a0f4040bc34d9d08033ffca"
+        },
+        {
+            "path": "Scripts/Scripts/AIShare.BagTidy.cs",
+            "guid": "c542538f0ba65ffbd8c7daf4e4223629"
+        },
+        {
+            "path": "Scripts/Scripts/AISceneLog.cs",
+            "guid": "699bea3886bbfe2e1ef582f9ae532841"
+        },
+        {
+            "path": "Scripts/Scripts/AIReportWorld.Facts.cs",
+            "guid": "c61b4d89e3a247f58c09a1e4b7d26358"
+        },
+        {
+            "path": "Scripts/Scripts/AIReportObsGather.cs",
+            "guid": "bb4deba7cf9a417190bee458e6403c96"
+        },
+        {
+            "path": "Scripts/Scripts/AIReportGather.cs",
+            "guid": "cfa5c640b1a0013010d94f6cabe6a140"
+        },
+        {
+            "path": "Scripts/Scripts/AIRecords.cs",
+            "guid": "7dcf43b069d8d05de83bb6a54a351ecc"
+        },
+        {
+            "path": "Scripts/Scripts/AIRangeRead.cs",
+            "guid": "6e4d5b22c5bfb09d7501c3d9381c5aaa"
+        },
+        {
+            "path": "Scripts/Scripts/AIRangeProbe.cs",
+            "guid": "7a3c1e9b2d4f4a6e8b0c5d7e9f1a2b3c"
+        },
+        {
+            "path": "Scripts/Scripts/AIRailRead.cs",
+            "guid": "0d14f3ad91ab49bc97b440faee312ac2"
+        },
+        {
+            "path": "Scripts/Scripts/AIQuickStack.Swap.cs",
+            "guid": "3d6a0f7c9b214e58a47c1e5d8f2b6a09"
+        },
+        {
+            "path": "Scripts/Scripts/AIQuickStack.Probe.cs",
+            "guid": "9a4f61c2e8b347d5910b72f4c83e1a90"
+        },
+        {
+            "path": "Scripts/Scripts/AIQuickStack.Physics.cs",
+            "guid": "e2a94c6b5d7f4381b0c5a9e7d3f12b60"
+        },
+        {
+            "path": "Scripts/Scripts/AIQuickStack.Locks.cs",
+            "guid": "7b3e1d94c6a84f02b5d19e7a3c68f1d2"
+        },
+        {
+            "path": "Scripts/Scripts/AIQuickStack.cs",
+            "guid": "b83d5f0a17c94e62a5f08d3c6e1b9a74"
+        },
+        {
+            "path": "Scripts/Scripts/AIPlayerSpikePatches.cs",
+            "guid": "8979c2c400a14a24bb81450de2cbdc4f"
+        },
+        {
+            "path": "Scripts/Scripts/AIPlayerSpikeMod.cs",
+            "guid": "f0416efb1ea9b894fbe6d6d67e077140"
+        },
+        {
+            "path": "Scripts/Scripts/AIPlayerSpikeMod.Chat.cs",
+            "guid": "7c8ae7152a974ea5a6d5aec0debaa9ce"
+        },
+        {
+            "path": "Scripts/Scripts/AIPlanReport.cs",
+            "guid": "629d91ae9c4a1ab4995fd1a3346f1bec"
+        },
+        {
+            "path": "Scripts/Scripts/AIPlanner.UnusedMove.cs",
+            "guid": "b0cab430d04f4d0f83b09e52c0e686f0"
+        },
+        {
+            "path": "Scripts/Scripts/AIPlanner.UnusedCarry.cs",
+            "guid": "095a4ff09e63432c8e5dfb0fc3d88b43"
+        },
+        {
+            "path": "Scripts/Scripts/AIPlanner.Unused.cs",
+            "guid": "b7bc6fbe4a4efc9b091626d2a3b099c7"
+        },
+        {
+            "path": "Scripts/Scripts/AIPlanner.StoreRoute.cs",
+            "guid": "39e1472363604654954a3afe5c389549"
+        },
+        {
+            "path": "Scripts/Scripts/AIPlanner.StepResult.cs",
+            "guid": "a4efea9ddaa05b90d6057d210488bdf9"
+        },
+        {
+            "path": "Scripts/Scripts/AIPlanner.StationIntent.cs",
+            "guid": "7d5253bb7aadf3e4a9ef92e2c1e0748b"
+        },
+        {
+            "path": "Scripts/Scripts/AIPlanner.SmeltOverlap.cs",
+            "guid": "3989f41289f1f9215ceee86fa34f08fd"
+        },
+        {
+            "path": "Scripts/Scripts/AIPlanner.SmeltOrder.cs",
+            "guid": "aeff59883b4a43cf982489d32d70f781"
+        },
+        {
+            "path": "Scripts/Scripts/AIPlanner.Share.cs",
+            "guid": "e28cada659f8df968f9992d5d261a537"
+        },
+        {
+            "path": "Scripts/Scripts/AIPlanner.ReplanAfterAnswer.cs",
+            "guid": "99d65f22873520bf3cc2ded2c50a03ab"
+        },
+        {
+            "path": "Scripts/Scripts/AIPlanner.PlanShort.cs",
+            "guid": "3b7f92c1e6a448d2a51b8f0c3e9d6a42"
+        },
+        {
+            "path": "Scripts/Scripts/AIPlanner.OwedStore.cs",
+            "guid": "f5ff4be0ad164200ad206ce209e73fc6"
+        },
+        {
+            "path": "Scripts/Scripts/AIPlanner.Materials.cs",
+            "guid": "f2a940006a2b453e8da113fb477136ef"
+        },
+        {
+            "path": "Scripts/Scripts/AIPlanner.LowHp.cs",
+            "guid": "5cbdd311c0554eb199a53c39bc1ad6ad"
+        },
+        {
+            "path": "Scripts/Scripts/AIPlanner.JoinStart.cs",
+            "guid": "f5e9f8413d1466733c1b29063200ba08"
+        },
+        {
+            "path": "Scripts/Scripts/AIPlanner.GoalFacts.cs",
+            "guid": "8659ad8de6904b014ece88df05ad64e8"
+        },
+        {
+            "path": "Scripts/Scripts/AIPlanner.FarmPlanAsk.cs",
+            "guid": "60945ca257e4f8f22c1aea390c825e88"
+        },
+        {
+            "path": "Scripts/Scripts/AIPlanner.Failures.cs",
+            "guid": "eacbdfb4e0c30384fafdf18ce87ceeb3"
+        },
+        {
+            "path": "Scripts/Scripts/AIPlanner.Events.cs",
+            "guid": "7b4f91c2a83e4d509e126f3c8a5b401d"
+        },
+        {
+            "path": "Scripts/Scripts/AIPlanner.Delivery.cs",
+            "guid": "4e92d0a1f73b48c6b51e8c2d9a0f634b"
+        },
+        {
+            "path": "Scripts/Scripts/AIPlanner.cs",
+            "guid": "d21e0a3fb0fa0b6448d3e4b044497063"
+        },
+        {
+            "path": "Scripts/Scripts/AIPlanner.CraftK3.cs",
+            "guid": "18b7cbced55c5c9f97a010507827a738"
+        },
+        {
+            "path": "Scripts/Scripts/AIPlanner.CraftAsk.cs",
+            "guid": "c433c381f74705fd0cc90bae9369cbb1"
+        },
+        {
+            "path": "Scripts/Scripts/AIPlanner.ChestSort.cs",
+            "guid": "fdf6df511d2d32ed1a2e99518cfc3624"
+        },
+        {
+            "path": "Scripts/Scripts/AIPlanner.BagTidy.cs",
+            "guid": "3c82ad4253f609797fecfc37f78b95d6"
+        },
+        {
+            "path": "Scripts/Scripts/AIPlaces.cs",
+            "guid": "ed5ea9796eed44c99944ae3279dcb0bf"
+        },
+        {
+            "path": "Scripts/Scripts/AIPlacedWallBook.cs",
+            "guid": "d4780bbadaf24a2ab47082d0fac3a3ce"
+        },
+        {
+            "path": "Scripts/Scripts/AIPlacedObjectBook.cs",
+            "guid": "da218fbc7e3842129acf8103afe0d76d"
+        },
+        {
+            "path": "Scripts/Scripts/AIPlace.cs",
+            "guid": "3b10d7dccbd04e1b970c569441a6d7c0"
+        },
+        {
+            "path": "Scripts/Scripts/AIPickupSkill.cs",
+            "guid": "0537e580bc7148f6be8e98b1741f216d"
+        },
+        {
+            "path": "Scripts/Scripts/AIObservation.cs",
+            "guid": "a846c83ddbaf4d1fb50ba1a08d0cca28"
+        },
+        {
+            "path": "Scripts/Scripts/AIObjects.cs",
+            "guid": "d87b90ce266943c1bc434e016900d7a3"
+        },
+        {
+            "path": "Scripts/Scripts/AIMoveTrace.cs",
+            "guid": "a48e90b1e1914e9a9984627065c4a6eb"
+        },
+        {
+            "path": "Scripts/Scripts/AIMiningData.cs",
+            "guid": "8d70f61799b83f247abfe6532f673444"
+        },
+        {
+            "path": "Scripts/Scripts/AIMineSkill.cs",
+            "guid": "95cbd846655a4253b225f58d8ae94d1d"
+        },
+        {
+            "path": "Scripts/Scripts/AIMemSql.Hooks.cs",
+            "guid": "e41c2e266680441f91c57a2cd5f052c4"
+        },
+        {
+            "path": "Scripts/Scripts/AIMemSql.cs",
+            "guid": "f668a5d2d67f4ee8951cccdfbaa30780"
+        },
+        {
+            "path": "Scripts/Scripts/AIMemoryChanges.cs",
+            "guid": "47c122d53edc44ec821ac81ddca40025"
+        },
+        {
+            "path": "Scripts/Scripts/AIMemory.cs",
+            "guid": "529af9d7954e3fa43b4ea51d91600503"
+        },
+        {
+            "path": "Scripts/Scripts/AIMaintenance.TestPut.cs",
+            "guid": "0f9656f0d1a54b8c95fcd6d6257049aa"
+        },
+        {
+            "path": "Scripts/Scripts/AIMaintenance.Skills.cs",
+            "guid": "7a3d9f12c8e44b5a91d6e2f8034c5b71"
+        },
+        {
+            "path": "Scripts/Scripts/AIMaintenance.Salvage.cs",
+            "guid": "5b91915370994e64b2e738be93121fd3"
+        },
+        {
+            "path": "Scripts/Scripts/AIMaintenance.Results.cs",
+            "guid": "8025ca1906734aa9ba780ad5c6718017"
+        },
+        {
+            "path": "Scripts/Scripts/AIMaintenance.Report.cs",
+            "guid": "b0a423b25079c00159fe82139bea469a"
+        },
+        {
+            "path": "Scripts/Scripts/AIMaintenance.Pending.cs",
+            "guid": "5c2218af3f7044d5b3664b171f393138"
+        },
+        {
+            "path": "Scripts/Scripts/AIMaintenance.Facts.cs",
+            "guid": "57fc436ed81142ffb483452015cbbafc"
+        },
+        {
+            "path": "Scripts/Scripts/AIMaintenance.cs",
+            "guid": "d793e7a7741b5d5409f191029784e582"
+        },
+        {
+            "path": "Scripts/Scripts/AILiveWorld.cs",
+            "guid": "bf2e0ff291fee0145b34f944ed4d013b"
+        },
+        {
+            "path": "Scripts/Scripts/AILife.cs",
+            "guid": "e19da82ddf6142f4c91bec2c428c0726"
+        },
+        {
+            "path": "Scripts/Scripts/AIKoreanItems.cs",
+            "guid": "2d19465f058ef4845b5d23be729fe7ed"
+        },
+        {
+            "path": "Scripts/Scripts/AIKnowledge.cs",
+            "guid": "8acee913497e5e7c853a2830d706a2cb"
+        },
+        {
+            "path": "Scripts/Scripts/AIJumpRead.cs",
+            "guid": "55872b5ccf6bdfb39b7fd2f7bfc26eb4"
+        },
+        {
+            "path": "Scripts/Scripts/AIInventoryMove.cs",
+            "guid": "b00ac09e52db4c3ba273c59328dbf84e"
+        },
+        {
+            "path": "Scripts/Scripts/AIInventoryMenu.cs",
+            "guid": "5b24c98997264bd5a5c9b40d3cbbf611"
+        },
+        {
+            "path": "Scripts/Scripts/AIInventoryMenu.Approach.cs",
+            "guid": "9e3f5b12d7c44a89b1e6c2d8f0a47c39"
+        },
+        {
+            "path": "Scripts/Scripts/AIInventory.Unequip.cs",
+            "guid": "a7c4e19b3f284d609b51c82e4a73f109"
+        },
+        {
+            "path": "Scripts/Scripts/AIInventory.GiveSpot.cs",
+            "guid": "cfb521d401ab4b479d1d87ab4a22e527"
+        },
+        {
+            "path": "Scripts/Scripts/AIInventory.cs",
+            "guid": "5da14c8e54614c9b973c00b8b9e135c3"
+        },
+        {
+            "path": "Scripts/Scripts/AIInventory.ChestPoint.cs",
+            "guid": "2b9d4f6a8c1e4703b5a2d8e6f1c93a57"
+        },
+        {
+            "path": "Scripts/Scripts/AIInspectSkills.cs",
+            "guid": "d4ecad52c8da4255ad24197c1a8dbdd1"
+        },
+        {
+            "path": "Scripts/Scripts/AIInfoSnapshot.cs",
+            "guid": "7f7c15d6e3524eefa91f26aac69b339b"
+        },
+        {
+            "path": "Scripts/Scripts/AIInfoPanel.cs",
+            "guid": "4d3a592a276545ab9a13c8c867376342"
+        },
+        {
+            "path": "Scripts/Scripts/AIHomePath.cs",
+            "guid": "b759906bc7f64f35b3477fcd81a9d6cd"
+        },
+        {
+            "path": "Scripts/Scripts/AIHomeCost.cs",
+            "guid": "e82632fc2a254753b193b7b7b7df6e61"
+        },
+        {
+            "path": "Scripts/Scripts/AIHazardStepSkill.cs",
+            "guid": "c73c581ca41543d2b1255e0cce927dcb"
+        },
+        {
+            "path": "Scripts/Scripts/AIHandLease.cs",
+            "guid": "3ed9e59e261d4c289e437362e69686cf"
+        },
+        {
+            "path": "Scripts/Scripts/AIGrave.cs",
+            "guid": "8411283c6233449298d972f60a4e1c5c"
+        },
+        {
+            "path": "Scripts/Scripts/AIGoals.cs",
+            "guid": "91b75b707272ce13957fd7abc5f23a80"
+        },
+        {
+            "path": "Scripts/Scripts/AIGoalFeatures.cs",
+            "guid": "3c98d33d5cff4f0d81a7055f60788833"
+        },
+        {
+            "path": "Scripts/Scripts/AIGoalCountSources.cs",
+            "guid": "1fa8ef7503e340d657c8034b310ef6e7"
+        },
+        {
+            "path": "Scripts/Scripts/AIGearState.cs",
+            "guid": "240ccb48a9e246e42b4d9d20c3689930"
+        },
+        {
+            "path": "Scripts/Scripts/AIGathering.cs",
+            "guid": "c76aac89ec754bf894b08917b7bfeaf2"
+        },
+        {
+            "path": "Scripts/Scripts/AIFrameProf.cs",
+            "guid": "315a801d14354203919a4e644701bcc4"
+        },
+        {
+            "path": "Scripts/Scripts/AIFirstRepair.cs",
+            "guid": "5792785c83724b8e98ff961af5316fa9"
+        },
+        {
+            "path": "Scripts/Scripts/AIFillCrossGame.cs",
+            "guid": "e306d2ec2c9841228f1373ca6e346b85"
+        },
+        {
+            "path": "Scripts/Scripts/AIFastWalk.cs",
+            "guid": "7b4e2f91c8a34d6ea15f8c30b62d9e41"
+        },
+        {
+            "path": "Scripts/Scripts/AIFarmSeedGround.cs",
+            "guid": "ab950fa4c1f5f203f6145f60cb7571d3"
+        },
+        {
+            "path": "Scripts/Scripts/AIFarmSeedFetch.cs",
+            "guid": "105acee1279e3f7929168068cfb72d84"
+        },
+        {
+            "path": "Scripts/Scripts/AIFarmRoots.cs",
+            "guid": "7ea0f5d39fe67d76a886349e066d39e9"
+        },
+        {
+            "path": "Scripts/Scripts/AIFarmPlotBook.cs",
+            "guid": "e66c8ef982ea8145a4484df66f4f5edf"
+        },
+        {
+            "path": "Scripts/Scripts/AIFarmGroundFixRun.cs",
+            "guid": "79f0ba0102914fccb3dbca2963f52555"
+        },
+        {
+            "path": "Scripts/Scripts/AIFarmFetch.cs",
+            "guid": "a7f3c91d48e24b069f5c2d1e83a47b61"
+        },
+        {
+            "path": "Scripts/Scripts/AIFarm.StepResult.cs",
+            "guid": "39d5e61bd638abbb0d18ce4652a5ade6"
+        },
+        {
+            "path": "Scripts/Scripts/AIFarm.Skills.cs",
+            "guid": "64b0be25aced4ede8f0ba0d49a00cad6"
+        },
+        {
+            "path": "Scripts/Scripts/AIFarm.Memory.cs",
+            "guid": "c7529023e6fb4d3cbfaffe50b9fcf1bf"
+        },
+        {
+            "path": "Scripts/Scripts/AIFarm.cs",
+            "guid": "b8aebf18884b428c95503c2b0cd107c4"
+        },
+        {
+            "path": "Scripts/Scripts/AIFarm.Acts.cs",
+            "guid": "d00511aa1b5b32ec6837825b3c43734a"
+        },
+        {
+            "path": "Scripts/Scripts/AIExperience.cs",
+            "guid": "a5eb9c5ef525a9403c6fbe85c71df044"
+        },
+        {
+            "path": "Scripts/Scripts/AIExpedition.cs",
+            "guid": "82beda49996b420ab81731e800605da2"
+        },
+        {
+            "path": "Scripts/Scripts/AIExpCore.cs",
+            "guid": "fb851a81432f94530b78017c3ed22e5c"
+        },
+        {
+            "path": "Scripts/Scripts/AIEdgeSkills.cs",
+            "guid": "ec7db2a79be449718f9089c4300c0f1f"
+        },
+        {
+            "path": "Scripts/Scripts/AIEdge.Shared.cs",
+            "guid": "ad472f4484244bedb20e5bcf071c3611"
+        },
+        {
+            "path": "Scripts/Scripts/AIEdge.Reach.cs",
+            "guid": "129a99ae01e348739c8bf6f84be4afdf"
+        },
+        {
+            "path": "Scripts/Scripts/AIEdge.Place.cs",
+            "guid": "bdca460a496548b5ac63a1c93dd7e455"
+        },
+        {
+            "path": "Scripts/Scripts/AIEdge.Guard.cs",
+            "guid": "f6d37d0e5b8197242acbfab5d37eb91a"
+        },
+        {
+            "path": "Scripts/Scripts/AIEdge.cs",
+            "guid": "2d00f49c39ea7d55aa021d0c3f6aac88"
+        },
+        {
+            "path": "Scripts/Scripts/AIDrops.cs",
+            "guid": "88aff75149e3493f8a4d994262a0fe6f"
+        },
+        {
+            "path": "Scripts/Scripts/AIDoorFacts.cs",
+            "guid": "45391e97633a41d185b43f79f03e502b"
+        },
+        {
+            "path": "Scripts/Scripts/AIDigFillDebtBook.cs",
+            "guid": "8f1d6b3c5e2a49c0b7d31e8f2a6c4059"
+        },
+        {
+            "path": "Scripts/Scripts/AIDetonate.cs",
+            "guid": "1626f6c477d3465e944130938aca203b"
+        },
+        {
+            "path": "Scripts/Scripts/AIDecisionsApi.cs",
+            "guid": "8d7412fabd24d3b7513e7c41d36dd395"
+        },
+        {
+            "path": "Scripts/Scripts/AIDecisions.cs",
+            "guid": "2080a6f4762272741afc0bd78eefe1b7"
+        },
+        {
+            "path": "Scripts/Scripts/AICraft.cs",
+            "guid": "f2be94f7d319bb94c888fd8f3a96e5c1"
+        },
+        {
+            "path": "Scripts/Scripts/AICook.Share.cs",
+            "guid": "ec1438777d3844aca0d94b1267b1ae51"
+        },
+        {
+            "path": "Scripts/Scripts/AICook.Facts.cs",
+            "guid": "2e7c9a54d61f48039b4e17a8c3d52f69"
+        },
+        {
+            "path": "Scripts/Scripts/AICook.cs",
+            "guid": "6775563e0edf47ab2275cd9bded9a230"
+        },
+        {
+            "path": "Scripts/Scripts/AICompactFontData.cs",
+            "guid": "e1548e82489a41be82df5cbe046f8c93"
+        },
+        {
+            "path": "Scripts/Scripts/AICompactFont.cs",
+            "guid": "a02e8f1bf2be40feba0dd37210f05c14"
+        },
+        {
+            "path": "Scripts/Scripts/AICombatSwitch.cs",
+            "guid": "e29c7d34f2f5c34a6002302785d09c3f"
+        },
+        {
+            "path": "Scripts/Scripts/AICombatSense.cs",
+            "guid": "861576a7aac9ce3366dbeb056c181106"
+        },
+        {
+            "path": "Scripts/Scripts/AICombatScriptSkill.Shoot.cs",
+            "guid": "b7eb71d8ff1daa729cd1f36097cd25dd"
+        },
+        {
+            "path": "Scripts/Scripts/AICombatScriptSkill.Range.cs",
+            "guid": "8d362a7143c1c035e61142136c2707ea"
+        },
+        {
+            "path": "Scripts/Scripts/AICombatScriptSkill.Many.cs",
+            "guid": "0c1ad4d3697f4286a583a4e7890cd7f3"
+        },
+        {
+            "path": "Scripts/Scripts/AICombatScriptSkill.Kit.cs",
+            "guid": "d9007946ed39c68b9fda05386a5e3112"
+        },
+        {
+            "path": "Scripts/Scripts/AICombatScriptSkill.Jump.cs",
+            "guid": "0bcf982bd4e5a584329a92ff4478a6ce"
+        },
+        {
+            "path": "Scripts/Scripts/AICombatScriptSkill.GuardApproach.cs",
+            "guid": "b4e71a9c3d284f6091e2c5a8f03b7d42"
+        },
+        {
+            "path": "Scripts/Scripts/AICombatScriptSkill.Flee.cs",
+            "guid": "40f68f899ab14a56bafcad2d86c84a2a"
+        },
+        {
+            "path": "Scripts/Scripts/AICombatScriptSkill.cs",
+            "guid": "38756ac74a41476367de1279bdd6a063"
+        },
+        {
+            "path": "Scripts/Scripts/AICombatScriptSkill.Commit.cs",
+            "guid": "79b114a540b39d1e69e1641695c802a3"
+        },
+        {
+            "path": "Scripts/Scripts/AICombatScriptSkill.Boss.cs",
+            "guid": "6ba8fafdbe1bae540b0c241fcde7a3b7"
+        },
+        {
+            "path": "Scripts/Scripts/AICombatRules.cs",
+            "guid": "9aa5b15272e5694ef34da587faf1434f"
+        },
+        {
+            "path": "Scripts/Scripts/AICombatBossRead.cs",
+            "guid": "2597bc48582f31a40b3ddb5257b4633d"
+        },
+        {
+            "path": "Scripts/Scripts/AICombatArms.cs",
+            "guid": "9b83061423fdd8d884a3dd64d1048ffb"
+        },
+        {
+            "path": "Scripts/Scripts/AICombat.cs",
+            "guid": "2985dbe44161eed44bf2e5a9429c46c4"
+        },
+        {
+            "path": "Scripts/Scripts/AIChoiceFactory.cs",
+            "guid": "13f7f88c8d6dd59c97eb45a1a0e7e87c"
+        },
+        {
+            "path": "Scripts/Scripts/AIChestWay.cs",
+            "guid": "cf13f9ef56582caa8c42909bef661dbc"
+        },
+        {
+            "path": "Scripts/Scripts/AIChestStock.cs",
+            "guid": "77d5e05620d51b48e6c576322286debc"
+        },
+        {
+            "path": "Scripts/Scripts/AIChestSortFacts.cs",
+            "guid": "491e0c28b043d5369a0f796b39711a1d"
+        },
+        {
+            "path": "Scripts/Scripts/AIChestSortBase.cs",
+            "guid": "00985e07a135532e4bd35326a6818900"
+        },
+        {
+            "path": "Scripts/Scripts/AIChestPair.cs",
+            "guid": "089379beffd1f8244bd41029b97e5fa4"
+        },
+        {
+            "path": "Scripts/Scripts/AIChestAreas.cs",
+            "guid": "07d8b9a21f0842ea977b449da539422b"
+        },
+        {
+            "path": "Scripts/Scripts/AIChatWindow.cs",
+            "guid": "adcaf8d81e4e48188ac258da11eabd38"
+        },
+        {
+            "path": "Scripts/Scripts/AIChatScreenLayer.cs",
+            "guid": "c5e6e06fca1349faa2ccf78a13d1c70e"
+        },
+        {
+            "path": "Scripts/Scripts/AIChatHint.cs",
+            "guid": "66894a1848991d54ba1e21f714f0e75a"
+        },
+        {
+            "path": "Scripts/Scripts/AIChargeWatch.cs",
+            "guid": "7e34db393bbde5a2dfe5e57e2fac20ff"
+        },
+        {
+            "path": "Scripts/Scripts/AICharacterStore.cs",
+            "guid": "806d37bb50614c3e8e3f5c65ea65b95b"
+        },
+        {
+            "path": "Scripts/Scripts/AIBreakSkills.cs",
+            "guid": "c4927e9c2030422595cd21a756fa311c"
+        },
+        {
+            "path": "Scripts/Scripts/AIBrain.Window.cs",
+            "guid": "1da1c0f9d84756b4983d84c4bc72ba5c"
+        },
+        {
+            "path": "Scripts/Scripts/AIBrain.WayRecheck.cs",
+            "guid": "e2b27a51160003a4c9899466c026aa7e"
+        },
+        {
+            "path": "Scripts/Scripts/AIBrain.StepScript.cs",
+            "guid": "9487f255de907586a499135e294a2458"
+        },
+        {
+            "path": "Scripts/Scripts/AIBrain.StepPick.cs",
+            "guid": "76cb4aba98144381b7de518594849df4"
+        },
+        {
+            "path": "Scripts/Scripts/AIBrain.SalvTake.cs",
+            "guid": "14e310d5d59f45f38b91a9469e8e32fd"
+        },
+        {
+            "path": "Scripts/Scripts/AIBrain.Preparation.cs",
+            "guid": "6a76f64ee35c42a3b810ccb0417a2901"
+        },
+        {
+            "path": "Scripts/Scripts/AIBrain.Prep.cs",
+            "guid": "f42c6f36f3dca7c505a1200b1af9b8f0"
+        },
+        {
+            "path": "Scripts/Scripts/AIBrain.NoProgress.cs",
+            "guid": "8deb2f43f997c1d003de3009c88fd93b"
+        },
+        {
+            "path": "Scripts/Scripts/AIBrain.NoneScript.cs",
+            "guid": "763e5e417e9e4bd7afb998e9716d3793"
+        },
+        {
+            "path": "Scripts/Scripts/AIBrain.MoveScript.cs",
+            "guid": "5e9b281ab407a75cfca7fbd9b4398f27"
+        },
+        {
+            "path": "Scripts/Scripts/AIBrain.MaintenanceScript.cs",
+            "guid": "38ea55f7b0d64adbbb910554266abfd2"
+        },
+        {
+            "path": "Scripts/Scripts/AIBrain.Loop.Motion.cs",
+            "guid": "077f46a67a35449f8dcbdadf454c6ede"
+        },
+        {
+            "path": "Scripts/Scripts/AIBrain.Loop.Cycle.cs",
+            "guid": "593a483428b34c01be064041d43d18bb"
+        },
+        {
+            "path": "Scripts/Scripts/AIBrain.Loop.cs",
+            "guid": "eb923a7da0dec3362a36ca5b8e065cee"
+        },
+        {
+            "path": "Scripts/Scripts/AIBrain.Loop.Build.cs",
+            "guid": "b7cd5dc5949e49fab182294a92eb1d52"
+        },
+        {
+            "path": "Scripts/Scripts/AIBrain.GatherWays.cs",
+            "guid": "76fa30dea707ae1044a66344709983c6"
+        },
+        {
+            "path": "Scripts/Scripts/AIBrain.GatherScript.cs",
+            "guid": "7c1e5a90b3d24f6e8a41d2c9f05b7e13"
+        },
+        {
+            "path": "Scripts/Scripts/AIBrain.GatherMore.cs",
+            "guid": "3e695babcc2fc99765613ec23683232e"
+        },
+        {
+            "path": "Scripts/Scripts/AIBrain.GatherHand.cs",
+            "guid": "0c71ba88c861d3295368af423bae18e4"
+        },
+        {
+            "path": "Scripts/Scripts/AIBrain.FarmScript.cs",
+            "guid": "b4e8d29c71f04a539c6e1b2d5f08a349"
+        },
+        {
+            "path": "Scripts/Scripts/AIBrain.DestApproach.cs",
+            "guid": "7b93e2c48f1a46b2a9d03c5e21f48b73"
+        },
+        {
+            "path": "Scripts/Scripts/AIBrain.cs",
+            "guid": "04dcb232f6c7830776274145c93fef55"
+        },
+        {
+            "path": "Scripts/Scripts/AIBrain.CraftScript.cs",
+            "guid": "8699019294c53c64eb4bc8412df145f1"
+        },
+        {
+            "path": "Scripts/Scripts/AIBrain.CombatScript.cs",
+            "guid": "4c9bec595b52bab9626677d7f285b870"
+        },
+        {
+            "path": "Scripts/Scripts/AIBrain.CombatChoices.cs",
+            "guid": "2e659df5a56e3dc7738a36af6a69e3a4"
+        },
+        {
+            "path": "Scripts/Scripts/AIBrain.Candidates.Gather.cs",
+            "guid": "2832dd4d2cf7adf6f859e5a575648952"
+        },
+        {
+            "path": "Scripts/Scripts/AIBrain.Candidates.Food.cs",
+            "guid": "d60bcf0b5e4845536205ca04a28e6f1e"
+        },
+        {
+            "path": "Scripts/Scripts/AIBrain.Candidates.Follow.cs",
+            "guid": "50cefd227627293725f79aab88b605c4"
+        },
+        {
+            "path": "Scripts/Scripts/AIBrain.Candidates.Explore.cs",
+            "guid": "d34d12ad996abf290ee22ca0de6e0536"
+        },
+        {
+            "path": "Scripts/Scripts/AIBrain.Candidates.cs",
+            "guid": "876d7a6b7e5328012c8c23d5b5f4e50f"
+        },
+        {
+            "path": "Scripts/Scripts/AIBrain.Candidates.Combat.cs",
+            "guid": "fefbedc4dc3ee958e7ba868120c83fd1"
+        },
+        {
+            "path": "Scripts/Scripts/AIBrain.BlindDig.cs",
+            "guid": "40182f95cfd44821bc2e47e989b7923a"
+        },
+        {
+            "path": "Scripts/Scripts/AIBrain.BaseWalls.cs",
+            "guid": "0d598baab4c3400eb86cafc2a977b712"
+        },
+        {
+            "path": "Scripts/Scripts/AIBossHunt.cs",
+            "guid": "35af658ed7d2b4b4bb5b0e6eb12cb1ee"
+        },
+        {
+            "path": "Scripts/Scripts/AIBodyPlans.cs",
+            "guid": "eb5dc9fe2c7a3b7f568aa3fa49c90213"
+        },
+        {
+            "path": "Scripts/Scripts/AIBody.cs",
+            "guid": "4895d03a542f2be47b5c2a240ac23fc9"
+        },
+        {
+            "path": "Scripts/Scripts/AIBody.Commands.cs",
+            "guid": "e1884a72b65b46d9a5c69c806a205311"
+        },
+        {
+            "path": "Scripts/Scripts/AIBed.cs",
+            "guid": "afd2ccb6a308a5b7872fa14173d294f3"
+        },
+        {
+            "path": "Scripts/Scripts/AIBaseWidenStoreRun.cs",
+            "guid": "c1c9afe10227cadc5b28b53d4624501a"
+        },
+        {
+            "path": "Scripts/Scripts/AIBaseWidenSteps.cs",
+            "guid": "021129364af08b7b885e29d85c383936"
+        },
+        {
+            "path": "Scripts/Scripts/AIBaseWidenRun.cs",
+            "guid": "78dc9a9980884c45bee24bcfd02016a7"
+        },
+        {
+            "path": "Scripts/Scripts/AIBaseWidenDoorRun.cs",
+            "guid": "5d0f1dfca5fa3b5c1e5b8565bfda0956"
+        },
+        {
+            "path": "Scripts/Scripts/AIBaseTidyWatch.cs",
+            "guid": "74597a28584a48ffa70b88233cfaf7c3"
+        },
+        {
+            "path": "Scripts/Scripts/AIBaseTidyRun.cs",
+            "guid": "d6e3d38847f34dd089711cf7754bc173"
+        },
+        {
+            "path": "Scripts/Scripts/AIBaseStock.cs",
+            "guid": "7607ff1497454599ac1b50f9f6623645"
+        },
+        {
+            "path": "Scripts/Scripts/AIBaseProbe.cs",
+            "guid": "be099370f42e225d9ec4eaa60589b64a"
+        },
+        {
+            "path": "Scripts/Scripts/AIBasePlanPlace.Probe.cs",
+            "guid": "4c9a1d72f5e34b80a2c6e91d3f4a8b62"
+        },
+        {
+            "path": "Scripts/Scripts/AIBasePlanPlace.cs",
+            "guid": "408a68eb98054d39b2e4dfcb8ad4d1df"
+        },
+        {
+            "path": "Scripts/Scripts/AIBasePlan.Widen.cs",
+            "guid": "ca3ec688ebcb4e1793155d3bae8a594d"
+        },
+        {
+            "path": "Scripts/Scripts/AIBasePlan.Placement.cs",
+            "guid": "0c8c3349ee9743cdb96d49743c25027b"
+        },
+        {
+            "path": "Scripts/Scripts/AIBasePlan.Moves.cs",
+            "guid": "d73b3c731fc44b4d83c5129fc402440d"
+        },
+        {
+            "path": "Scripts/Scripts/AIBasePlan.Judge.cs",
+            "guid": "19a93058acf34efd9cc268ec4df75a25"
+        },
+        {
+            "path": "Scripts/Scripts/AIBasePlan.Farm.cs",
+            "guid": "7ef7c1bcc74e4ed484ea77be1672a1ad"
+        },
+        {
+            "path": "Scripts/Scripts/AIBasePlan.cs",
+            "guid": "b674b6606cc7b0fe17cf8ef58c3df432"
+        },
+        {
+            "path": "Scripts/Scripts/AIBasePlan.Commands.cs",
+            "guid": "dc8e9e5aa2494ef3bcc79dcd71a27f90"
+        },
+        {
+            "path": "Scripts/Scripts/AIBaseInside.cs",
+            "guid": "12798aefebb545c88f8d7f6bab8549b2"
+        },
+        {
+            "path": "Scripts/Scripts/AIBaseAreaStopApply.cs",
+            "guid": "06fed9bb2671f81d20360b5636ffba6e"
+        },
+        {
+            "path": "Scripts/Scripts/AIBaseAreaRead.cs",
+            "guid": "5158de7f42c699d3c52d77dc5cec08e3"
+        },
+        {
+            "path": "Scripts/Scripts/AIBaseAreaGrowWatch.cs",
+            "guid": "a2aaa7a79fca44bdb7dc210cab535453"
+        },
+        {
+            "path": "Scripts/Scripts/AIBaseArea.cs",
+            "guid": "38d35c807f124a2ab34b8899b31f6ffe"
+        },
+        {
+            "path": "Scripts/Scripts/AIBase.Facts.cs",
+            "guid": "8c1e34b7a2d549f1b60c9e4a7d2f3e81"
+        },
+        {
+            "path": "Scripts/Scripts/AIBase.cs",
+            "guid": "822883f0d32eb80cd10be1bb709c3907"
+        },
+        {
+            "path": "Scripts/Scripts/AIApproachRules.cs",
+            "guid": "f83a904e30c243b4a9ab1c2f7705584f"
+        },
+        {
+            "path": "Scripts/Scripts/AIApproach.cs",
+            "guid": "8f7fb7946a474e7ea0f0e77f00fcaf18"
+        },
+        {
+            "path": "Scripts/Scripts/AIAgents.cs",
+            "guid": "3cccc0454c548af45ab9d5a715e47ff8"
+        },
+        {
+            "path": "Scripts/Scripts/AIActLog.cs",
+            "guid": "b364adda11a8dd0d83224eeadf3a29ca"
+        },
+        {
+            "path": "Scripts/Scripts/AIActions.cs",
+            "guid": "5134bd3261dfb21ecbba03036576386b"
+        },
+        {
+            "path": "Scripts/Generated/AIBaseAreaGrowWatch__System_2801757700.g.cs",
+            "guid": ""
+        }
+    ],
+    "dependencies": []
+}

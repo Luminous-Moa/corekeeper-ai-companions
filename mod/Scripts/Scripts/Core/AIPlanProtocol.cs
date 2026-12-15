@@ -1,0 +1,443 @@
+// AIPlanProtocol — reads the ai-bridge's reply to POST /v1/plan (refactor plan 2-계획.md S1). Unity-free on purpose:
+// Tools/core-tests links Scripts/Core and checks it against the fixtures in Tools/ai-bridge/test/fixtures/plan.
+// (If the game turns out not to compile Scripts/Core, this file moves flat to Scripts/AICorePlanProtocol.cs: a rename
+// only, plus the core-tests link path.)
+//
+// Replaces AIPlanner's hand reader (Field/ObjectAt), which looked for the first "key": anywhere in the text (nested
+// objects included) and cut strings at the next quote without undoing JSON escapes. This one parses the JSON
+// (ExpJson.Parse) and reads top-level keys only. Accepted change (user, 2026-11-04): escaped and nested input now
+// reads correctly. Everything else keeps the old values on purpose:
+//   - *Raw strings are what the old Field() gave: a JSON string -> its (now decoded) text, JSON null -> "null" (so the
+//     log still says error=null and a store item null is still the string "null"), a number -> its JSON text, true /
+//     false -> "true" / "false", a missing key -> null. An object or array -> null (the old reader returned a cut
+//     fragment there; the bridge never sends one in these keys).
+//   - Integers (for.report, for.goal_rev, goal.count): an integral number in int range, or a string int.TryParse
+//     accepts, else -1 (the old ToInt(Field(...))). A JSON 3.0 now reads 3 (old: -1); unreachable, the bridge
+//     re-serialises with JSON.stringify.
+//   - A body that is not a JSON object (cut, empty, HTML): every field null, Answer null. The old reader could still
+//     pick keys out of a cut body; the bridge always sends a whole JSON body (UnityWebRequest gives the whole body).
+using System.Collections.Generic;
+using System.Globalization;
+
+public sealed class PlanReply
+{
+    public bool Parsed;              // the body is a JSON object
+    public string ErrorRaw;          // top-level "error"
+    public string DetailRaw;         // top-level "detail"
+    public string RetryAfterRaw;     // top-level "retry_after_s"
+    public string RecallSummaryRaw;  // top-level "recall_summary"
+    public string MemDbNoteRaw;      // top-level "memdb_note" (기억 SQLite B10): the bridge's note on its memory database read, only when it changed; null otherwise
+    public string ShapeDroppedRaw;   // top-level "shape_dropped" (문구 BC L20): what the bridge's shape check took out of the answer (protocol.mjs shape: one line a part); null when nothing
+    public PlanAnswer Answer;        // top-level "answer" when it is an object
+}
+
+public sealed class PlanAnswer
+{
+    public string Decision, Say, Why;            // *Raw rule (see above)
+    public string Problem;                       // "problem": a problem the upper LLM reports (자연어 명령 decision 6)
+    public string Order;                         // "order": what the answer does with the host's instruction (follow / defer / drop / done / answered), 자연어 명령
+    // "orders": {"<id>": value} for earlier open host instructions (재검수 R3); null when missing or not an object. Keys
+    // that are not integers and values that are not strings are left out.
+    public Dictionary<int, string> Orders;
+    // "valuable": {"<ObjectID>": true|false} — kinds the upper LLM adds to / removes from the valuable set (2026-11-08).
+    // Entries that are not booleans are left out; null when missing or not an object.
+    public Dictionary<string, bool> Valuable;
+    // 안 쓰는 물건 정리 X2b (design.md 4-3): "stash": {"<ObjectID>": true | false | 0 … 9999} — what of each named item stays in the bag at
+    // this plan's tidies (AIBagStash.ValueOf: true 0, false all stay, n kept). Entries of a bad name or value go to StashBad (the planner
+    // names them in an event); null when missing or not an object
+    public Dictionary<string, int> Stash; public List<string> StashBad;
+    // 안 쓰는 물건 정리 X6 (design.md 4-3, 결정 N3): "gear": {"u1": "keep" | "share" | "unused"} — the LLM's judgment of the gear pieces its report
+    // numbered (lower case, spaces at the ends off). Entries of a bad key or value go to GearBad (named in an event); null when missing
+    public Dictionary<string, string> Gear; public List<string> GearBad;
+    // "step" (2026-11-08 목표계층): {"count": N} changes the current gather/craft step's quantity (StepCount, -2 when not a
+    // positive integer), {"stop": true} ends the current step now. HasStep false when missing or not an object.
+    public bool HasStep; public int StepCount = -1; public bool StepStop;
+    // "extra": the whole secondary-goal list [{item, count, why}]; null when missing or not an array (an empty array
+    // clears). An entry that is not an object or has a bad count is kept with Count -2 (the planner drops it by name).
+    public List<ExtraGoal> Extra;
+    // "avoid" (실기 D7, 2026-11-09): the whole avoid-zone list [{at, r, why}]; null when missing or not an array (an empty
+    // array clears). An entry that is not an object keeps At null; a missing / bad r is -1 / -2 (the planner drops it by name).
+    public List<AvoidInput> Avoid;
+    // "base" (제작쪽 실기결함 2, 2026-11-13): the world's base actions the host asked for, [{do, at}] (an object alone is one
+    // action); null when missing or neither. An entry that is not an object keeps Do null (the planner names it). Applied
+    // only while the answer follows or ends a host instruction (AIWorldBaseRules.OrderFor).
+    public List<BaseInput> Base;
+    // "farm_plan": "again" — the member asks the base design for the farm plan made again for the seeds now (any member; a JSON true
+    // reads the same). Anything else, or missing: false (AIPlanner.ApplyFarmPlanAsk).
+    public bool FarmPlanAgain;
+    public bool HasFor; public int ForReport = -1, ForGoalRev = -1;     // "for" when it is an object
+    public bool HasGoal; public string GoalDo, GoalItem, GoalWhere, GoalMode, GoalSecond; public int GoalCount = -1;   // "goal" when it is an object (where: goto / place, 제작대-놓기)
+    public int GoalKeep = -1, GoalSlot = -1;
+    public int[] GoalSlots;
+    public bool GoalAll, GoalSlotsInvalid, GoalAllInvalid, GoalAllGiven, GoalCountGiven;
+    public bool GoalOtherField;   // look / sort_chest: the goal carried a field these verbs do not take (ChestPointOtherField)
+    public int GoalMaxCount = -1;
+    public int GoalMaxOrder = -1;
+    public string GoalCountIs;   // 목표 수 규칙: gather / craft "total" / "more"; null = left out or not one of the two (AIGoalCount)
+    // "plan": goal steps in order (합의 3e), each read like "goal"; null when the key is missing or not an array. A step
+    // that is not an object is kept as an empty step (the planner rejects it with its number).
+    public List<PlanStep> Plan;
+    // "about" (2026-11-11 기억 연결): the memory keys the answer says it is about (o:<number> / n:<name> / area:<name> /
+    // p:<name>), as AIPlanProtocol.AboutKeys read them; null when missing, not an array or nothing valid in it. They go
+    // into the d.about of the chat / order / plan_result events this answer makes, never into their ents.
+    public List<string> About;
+    // "help" (무덤 채팅 요청, 2026-11-17): the upper LLM marks its say as a help request to the host about a grave — "grave"
+    // (case and white space aside; a JSON true reads the same). Anything else, or missing: false. Since 무덤도움판정
+    // (2026-11-23) it is only logged: whether the say is a help request is the yes/no model's (AIVitals.GraveHelpSaid).
+    public bool HelpGrave;
+}
+
+// One entry of an answer's "avoid" as read (실기 D7; validated by AIAvoidList.Valid in Core/AIAvoidZones): R -1 missing,
+// -2 not a positive integer. Kept here so the test projects that link this reader alone still build.
+public sealed class AvoidInput
+{
+    public string At;
+    public int R = -1;
+    public string Why = "";
+}
+
+// One entry of an answer's "base" as read (제작쪽 실기결함 2; checked by AIWorldBaseRules): Do null when the entry is not an
+// object, At null when missing (the host's tile), Note null when missing (area_redo's gist of the host's words). Kept here like AvoidInput.
+public sealed class BaseInput
+{
+    public string Do;
+    public string At;
+    public string Note;
+}
+
+public static class AIPlanProtocol
+{
+    public static PlanReply Read(string body)
+    {
+        var r = new PlanReply();
+        var d = string.IsNullOrEmpty(body) ? null : ExpJson.Parse(body) as Dictionary<string, object>;
+        if (d == null) return r;
+        r.Parsed = true;
+        r.ErrorRaw = Raw(d, "error");
+        r.DetailRaw = Raw(d, "detail");
+        r.RetryAfterRaw = Raw(d, "retry_after_s");
+        r.RecallSummaryRaw = Raw(d, "recall_summary");
+        r.MemDbNoteRaw = Raw(d, "memdb_note");
+        r.ShapeDroppedRaw = Raw(d, "shape_dropped");
+        if (d.TryGetValue("answer", out var av) && av is Dictionary<string, object> a)
+        {
+            var p = new PlanAnswer { Decision = Raw(a, "decision"), Say = Raw(a, "say"), Why = Raw(a, "why"), Order = Raw(a, "order"), Problem = Raw(a, "problem") };
+            if (a.TryGetValue("for", out var fv) && fv is Dictionary<string, object> f)
+            {
+                p.HasFor = true;
+                p.ForReport = Int(f, "report");
+                p.ForGoalRev = Int(f, "goal_rev");
+            }
+            if (a.TryGetValue("goal", out var gv) && gv is Dictionary<string, object> g)
+            {
+                p.HasGoal = true;
+                p.GoalDo = Raw(g, "do");
+                p.GoalMode = Selector(g, "mode");
+                p.GoalSecond = Selector(g, "second");
+                p.GoalItem = GoalText(g, "item");
+                p.GoalCount = GoalCount(g);
+                p.GoalWhere = GoalText(g, "where");
+                p.GoalKeep = GoalOptionalInt(g, "keep");
+                p.GoalSlot = GoalOptionalInt(g, "slot");
+                p.GoalSlots = GoalOptionalIntArray(g, "slots", out p.GoalSlotsInvalid);
+                p.GoalAll = GoalOptionalBool(g, "all", out p.GoalAllGiven, out p.GoalAllInvalid);
+                p.GoalCountGiven = g.ContainsKey("count");
+                p.GoalOtherField = ChestPointOtherField(g);
+                p.GoalMaxCount = ExplicitMaxCount(g);
+                p.GoalMaxOrder = ExplicitPositive(g, "max_order");
+                p.GoalCountIs = AIGoalCount.Counted(p.GoalDo) ? AIGoalCount.Normalize(Raw(g, "count_is")) : null;   // 목표 수 규칙
+            }
+            if (a.TryGetValue("orders", out var ov) && ov is Dictionary<string, object> om)
+            {
+                p.Orders = new Dictionary<int, string>();
+                foreach (var kv in om) if (int.TryParse(kv.Key, out int id) && kv.Value is string sv) p.Orders[id] = sv;
+            }
+            if (a.TryGetValue("valuable", out var vv) && vv is Dictionary<string, object> vm)
+            {
+                p.Valuable = new Dictionary<string, bool>();
+                foreach (var kv in vm) if (kv.Value is bool b) p.Valuable[kv.Key] = b;
+            }
+            if (a.TryGetValue("stash", out var stv) && stv is Dictionary<string, object> stm)   // 안 쓰는 물건 정리 X2b
+            {
+                p.Stash = new Dictionary<string, int>(System.StringComparer.Ordinal); p.StashBad = new List<string>();
+                foreach (var kv in stm)
+                {
+                    if (StashNameOk(kv.Key) && StashValueOf(kv.Value, out int keep)) p.Stash[kv.Key] = keep;
+                    else p.StashBad.Add(kv.Key);
+                }
+            }
+            if (a.TryGetValue("gear", out var gearv) && gearv is Dictionary<string, object> gearm)   // 안 쓰는 물건 정리 X6
+            {
+                p.Gear = new Dictionary<string, string>(System.StringComparer.Ordinal); p.GearBad = new List<string>();
+                foreach (var kv in gearm)
+                {
+                    if (GearKeyOk(kv.Key) && GearValueOf(kv.Value, out string w)) p.Gear[kv.Key] = w;
+                    else p.GearBad.Add(kv.Key);
+                }
+            }
+            if (a.TryGetValue("step", out var sv2) && sv2 is Dictionary<string, object> sm)
+            {
+                p.HasStep = true;
+                if (sm.ContainsKey("count")) p.StepCount = ExplicitPositive(sm, "count");
+                p.StepStop = sm.TryGetValue("stop", out var stopv) && stopv is bool sb && sb;
+            }
+            if (a.TryGetValue("extra", out var ev) && ev is List<object> el)
+            {
+                p.Extra = new List<ExtraGoal>();
+                foreach (var x in el)
+                {
+                    var e = x as Dictionary<string, object>;
+                    if (e == null) { p.Extra.Add(new ExtraGoal { Item = null, Count = -2 }); continue; }
+                    string why = Raw(e, "why");
+                    p.Extra.Add(new ExtraGoal { Item = e.TryGetValue("item", out var iv) ? iv as string : null, Count = ExplicitPositive(e, "count"), Why = why == null || why == "null" ? "" : why });
+                }
+            }
+            if (a.TryGetValue("avoid", out var avv) && avv is List<object> avl)
+            {
+                p.Avoid = new List<AvoidInput>();
+                foreach (var x in avl)
+                {
+                    var e = x as Dictionary<string, object>;
+                    if (e == null) { p.Avoid.Add(new AvoidInput { At = null, R = -2 }); continue; }
+                    string why = Raw(e, "why");
+                    p.Avoid.Add(new AvoidInput { At = e.TryGetValue("at", out var atv) ? atv as string : null, R = ExplicitPositive(e, "r"), Why = why == null || why == "null" ? "" : why });
+                }
+            }
+            if (a.TryGetValue("base", out var bv) && (bv is List<object> || bv is Dictionary<string, object>))
+            {
+                p.Base = new List<BaseInput>();
+                foreach (var x in bv is List<object> bl ? bl : new List<object> { bv })
+                {
+                    var e = x as Dictionary<string, object>;
+                    p.Base.Add(e == null ? new BaseInput() : new BaseInput { Do = e.TryGetValue("do", out var dv) ? dv as string : null, At = e.TryGetValue("at", out var atv2) ? atv2 as string : null,
+                                                             Note = e.TryGetValue("note", out var nv2) ? nv2 as string : null });
+                }
+            }
+            if (a.TryGetValue("plan", out var pv) && pv is List<object> pl)
+            {
+                p.Plan = new List<PlanStep>();
+                foreach (var x in pl)
+                {
+                    var st = x as Dictionary<string, object>;
+                    var step = st == null ? new PlanStep(null, null, -1) : new PlanStep(Raw(st, "do"), GoalText(st, "item"), GoalCount(st), GoalText(st, "where"), GoalOptionalInt(st, "keep"), GoalOptionalInt(st, "slot"), Selector(st, "mode"), Selector(st, "second"), ExplicitMaxCount(st), ExplicitPositive(st, "max_order"));
+                    if (st != null)
+                    {
+                        step.Slots = GoalOptionalIntArray(st, "slots", out step.SlotsInvalid);
+                        step.All = GoalOptionalBool(st, "all", out step.AllGiven, out step.AllInvalid);
+                        step.CountGiven = st.ContainsKey("count");
+                        step.OtherField = ChestPointOtherField(st);
+                        if (AIGoalCount.Counted(step.Do)) step.CountIs = AIGoalCount.Normalize(Raw(st, "count_is"));
+                    }
+                    p.Plan.Add(step);
+                }
+            }
+            if (a.TryGetValue("about", out var abv)) p.About = AboutKeys(abv);
+            if (a.TryGetValue("farm_plan", out var fpv)) p.FarmPlanAgain = fpv is bool fb ? fb : fpv is string fs && fs.Trim().ToLowerInvariant() == "again";
+            if (a.TryGetValue("help", out var hv)) p.HelpGrave = hv is bool hb ? hb : hv is string hs && hs.Trim().ToLowerInvariant() == "grave";
+            r.Answer = p;
+        }
+        return r;
+    }
+
+    // 안 쓰는 물건 정리 X2b (design 4-3): a stash name is of the ObjectID form (as valuable: ^[A-Za-z][A-Za-z0-9_]{0,63}$); a value is true (0: all in),
+    // false (-1: none put in this plan) or a whole 0 … 9999 (kept). The bridge reads it alike (protocol.mjs stash); AIBagStash uses these
+    public const int StashAllStay = -1, StashMaxKeep = 9999, StashMax = 30;
+    public static bool StashNameOk(string n)
+    {
+        if (string.IsNullOrEmpty(n) || n.Length > 64 || !(n[0] >= 'A' && n[0] <= 'Z' || n[0] >= 'a' && n[0] <= 'z')) return false;
+        foreach (char c in n) if (!(c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '_')) return false;
+        return true;
+    }
+    // 안 쓰는 물건 정리 X6 (design 4-3): a gear key is ^u[0-9]{1,3}$; a value keep / share / unused (case and spaces at the ends ignored).
+    // The bridge reads it alike (protocol.mjs gear); AIUnusedAsk uses these
+    public static bool GearKeyOk(string k)
+    {
+        if (k == null || k.Length < 2 || k.Length > 4 || k[0] != 'u') return false;
+        for (int i = 1; i < k.Length; i++) if (k[i] < '0' || k[i] > '9') return false;
+        return true;
+    }
+    public static bool GearValueOf(object v, out string w)
+    {
+        w = (v as string)?.Trim().ToLowerInvariant();
+        if (w == "keep" || w == "share" || w == "unused") return true;
+        w = null; return false;
+    }
+    public static bool StashValueOf(object v, out int keep)
+    {
+        keep = -2;
+        if (v is bool b) { keep = b ? 0 : StashAllStay; return true; }
+        if (v is double d && d >= 0 && d <= StashMaxKeep && d == System.Math.Floor(d)) { keep = (int)d; return true; }
+        return false;
+    }
+
+    // An answer's "about" as memory keys: strings only, each made one form by AboutKey, no key twice (compared after
+    // that), the first AboutMax kept. Null when the value is not an array or nothing valid is left. The bridge cleans it
+    // by the same rule (Tools/ai-bridge/protocol.mjs aboutKey / aboutKeys).
+    public const int AboutMax = 6, AboutMaxLen = 60;
+    public static List<string> AboutKeys(object value)
+    {
+        var list = value as List<object>;
+        if (list == null) return null;
+        var keys = new List<string>();
+        foreach (var x in list)
+        {
+            if (keys.Count >= AboutMax) break;
+            string k = AboutKey(x as string);
+            if (k == null || keys.Contains(k)) continue;
+            keys.Add(k);
+        }
+        return keys.Count > 0 ? keys : null;
+    }
+
+    // One about key in its one form, or null: white space around the whole and around what follows the prefix goes
+    // ("p: Luminous" -> "p:Luminous"); the prefix is o: / n: / area: / p: (as written, lower case) with something after
+    // it; o: is digits only and loses leading zeros ("o:007" -> "o:7"); over AboutMaxLen characters after that: dropped,
+    // not cut.
+    public static string AboutKey(string raw)
+    {
+        if (raw == null) return null;
+        string k = AboutTrim(raw);
+        foreach (string pre in new[] { "o:", "n:", "area:", "p:" })
+        {
+            if (!k.StartsWith(pre, System.StringComparison.Ordinal)) continue;
+            string rest = AboutTrim(k.Substring(pre.Length));
+            if (rest.Length == 0) return null;
+            if (pre == "o:")
+            {
+                for (int i = 0; i < rest.Length; i++) if (rest[i] < '0' || rest[i] > '9') return null;
+                rest = rest.TrimStart('0');
+                if (rest.Length == 0) rest = "0";
+            }
+            k = pre + rest;
+            return k.Length <= AboutMaxLen ? k : null;
+        }
+        return null;
+    }
+
+    // The white space of an about key, the same fixed set as the bridge's (protocol.mjs ABOUT_WS): string.Trim and
+    // JavaScript's trim differ (U+0085), so neither is used.
+    private static bool AboutWs(char c) =>
+        (c >= '\u0009' && c <= '\u000D') || c == '\u0020' || c == '\u0085' || c == '\u00A0' || c == '\u1680' || (c >= '\u2000' && c <= '\u200A')
+        || c == '\u2028' || c == '\u2029' || c == '\u202F' || c == '\u205F' || c == '\u3000' || c == '\uFEFF';
+    private static string AboutTrim(string s)
+    {
+        int a = 0, b = s.Length;
+        while (a < b && AboutWs(s[a])) a++;
+        while (b > a && AboutWs(s[b - 1])) b--;
+        return s.Substring(a, b - a);
+    }
+
+    // New life fields have a strict string contract. Keep invalid input distinguishable from omission.
+    private static int ExplicitMaxCount(Dictionary<string, object> goal) => ExplicitPositive(goal, "max_count");
+    private static int ExplicitPositive(Dictionary<string, object> goal, string key)
+    {
+        if (!goal.TryGetValue(key, out var value) || value == null) return -1;
+        return value is double n && n >= 1 && n <= int.MaxValue && n == System.Math.Floor(n) ? (int)n : -2;
+    }
+
+    private static string Selector(Dictionary<string, object> d, string key)
+    {
+        if (!d.TryGetValue(key, out var value) || value == null) return null;
+        return value is string text ? AILifeGoalForm.Text(text) : AILifeGoalForm.InvalidSelector;
+    }
+
+    private static int GoalCount(Dictionary<string, object> d)
+    {
+        string action = Raw(d, "do");
+        if (action == "maintain")
+        {
+            if (!d.TryGetValue("count", out var maintenanceCount)) return -1;
+            return maintenanceCount is double single && single == 1 ? 1 : -2;
+        }
+        if (action != "farm" && action != "cook" && action != "smelt" && !Direct(action)) return Int(d, "count");
+        if (!d.TryGetValue("count", out var value) || value == null) return -1;
+        return value is double n && n >= 1 && n <= int.MaxValue && n == System.Math.Floor(n) ? (int)n : -2;
+    }
+
+    private static string DirectText(Dictionary<string, object> d, string key)
+    {
+        if (!d.TryGetValue(key, out var value) || value == null) return null;
+        if (!(value is string text)) return AILifeGoalForm.InvalidSelector;
+        string norm = AILifeGoalForm.Text(text);
+        return norm ?? AILifeGoalForm.InvalidSelector;
+    }
+
+    private static string GoalText(Dictionary<string, object> d, string key)
+    {
+        string action = Raw(d, "do");
+        if (Direct(action)) return DirectText(d, key);
+        return action == "maintain" ? Selector(d, key) : Raw(d, key);
+    }
+    // sleep / use / look / sort_chest read their fields strictly: a field of the wrong type stays distinguishable from one left out
+    private static bool Direct(string action) => action == "sleep" || action == "use" || action == "look" || action == "sort_chest";
+
+    // look / sort_chest take a where and nothing else. A goal or plan step of theirs carries another field when any key but do,
+    // where and count_is has a value that is not a JSON null — a wrong type, "", the text "null" and a key this reader does not
+    // know alike. count_is stands apart: it is dropped from every verb but gather / craft and is never a refusal. The bridge
+    // reads the same table (protocol.mjs CHEST_POINT_KEYS; the shared cases: Tools/ai-bridge/test/fixtures/chest-point-shape.json).
+    public static bool ChestPointOtherField(Dictionary<string, object> d)
+    {
+        if (d == null) return false;
+        string action = Raw(d, "do");
+        if (action != "look" && action != "sort_chest") return false;
+        foreach (var kv in d) if (kv.Value != null && kv.Key != "do" && kv.Key != "where" && kv.Key != "count_is") return true;
+        return false;
+    }
+
+    private static int GoalOptionalInt(Dictionary<string, object> d, string key)
+    {
+        if (Raw(d, "do") != "maintain" && !Direct(Raw(d, "do"))) return Int(d, key);
+        if (!d.TryGetValue(key, out var value) || value == null) return -1;
+        return value is double n && n >= 0 && n <= int.MaxValue && n == System.Math.Floor(n) ? (int)n : -2;
+    }
+
+    // Parses an optional nonnegative unique int array (1..64); omitted or null is valid omission.
+    private static int[] GoalOptionalIntArray(Dictionary<string, object> d, string key, out bool invalid)
+    {
+        invalid = false;
+        if (d == null || !d.TryGetValue(key, out var value) || value == null) return null;
+        var list = value as List<object>;
+        if (list == null || list.Count == 0 || list.Count > 64) { invalid = true; return null; }
+        var result = new int[list.Count];
+        var seen = new HashSet<int>();
+        for (int i = 0; i < list.Count; i++)
+        {
+            if (!(list[i] is double n) || n < 0 || n > int.MaxValue || n != System.Math.Floor(n)) { invalid = true; return null; }
+            int v = (int)n;
+            if (!seen.Add(v)) { invalid = true; return null; }
+            result[i] = v;
+        }
+        return result;
+    }
+
+    // Parses an optional boolean field; omitted or null is valid omission, non-boolean sets invalid.
+    private static bool GoalOptionalBool(Dictionary<string, object> d, string key, out bool given, out bool invalid)
+    {
+        given = false;
+        invalid = false;
+        if (d == null || !d.TryGetValue(key, out var value) || value == null) return false;
+        if (value is bool b) { given = true; return b; }
+        invalid = true;
+        return false;
+    }
+
+    // What the old Field(text, key) gave for this key (see the header).
+    public static string Raw(Dictionary<string, object> d, string key)
+    {
+        if (d == null || !d.TryGetValue(key, out var v)) return null;
+        if (v == null) return "null";
+        if (v is string s) return s;
+        if (v is bool b) return b ? "true" : "false";
+        if (v is double x) return x.ToString("R", CultureInfo.InvariantCulture);
+        return null;
+    }
+
+    // The old ToInt(Field(...)): -1 unless an int.
+    public static int Int(Dictionary<string, object> d, string key)
+    {
+        if (d == null || !d.TryGetValue(key, out var v) || v == null) return -1;
+        if (v is double x) return x >= int.MinValue && x <= int.MaxValue && x == System.Math.Floor(x) ? (int)x : -1;
+        if (v is string s) return int.TryParse(s, out int i) ? i : -1;
+        return -1;
+    }
+}

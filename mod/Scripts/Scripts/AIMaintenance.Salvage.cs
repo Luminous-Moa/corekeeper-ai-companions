@@ -1,0 +1,749 @@
+// Salvage and station take-back paths for AIMaintenance.
+using System;
+using System.Collections.Generic;
+using Inventory;
+using Unity.Entities;
+using Unity.Mathematics;
+
+public static partial class AIMaintenance
+{
+    // ================================================================== salvage (분해, 2026-11-11)
+    // The game's salvage (decompiled game code): the station is an inventory of its own
+    // (SalvageAndRepairUI: 2×3 slots; SalvageAndRepairStation.Use opens it as the active crafting handler). The player puts
+    // items into it and the button posts ONE inventory change, the SalvageAll of Create.cs:510-521 with (station, player,
+    // playerPos, start, size) (SalvageAndRepairUI.Salvage → InventoryHandler.SalvageAll :453-460), which the server runs as
+    // InventoryUtility.SalvageAll (:1205-1247; InventoryUpdateSystem.cs:964): every salvageable item in that slot range is
+    // destroyed, the player gets ScrapPart (sum) and a part of each item's recipe materials (TrySalvageObject :1267-1345).
+    // Not the CraftAction family of repair: a normal MoveAmount into the station, then that inventory change.
+    // The AI's request is narrower than the button on purpose: the range is the ONE station slot it put its item into
+    // (start = that slot, size = 1), so nothing another player left in the station is ever salvaged with it. The station must
+    // carry a RandomCD: without it the server destroys the item first and then gives nothing (:1280-1292).
+    //
+    // 검수 뒤 보강 (2026-11-11): what one run does next is AIMaintenanceRules.SalvageNext (the skill and the observer both);
+    // a goal gets ONE salvage request (SalvageEnd: after it is posted the goal never puts or posts again, and it ends as
+    // completed only by the seen change, else closed as it is); the exact item is fixed when the goal is set (SalvagePin);
+    // the results must fit the bag before anything is posted; the last usable pick / weapon is refused; an item left in
+    // the station is offered back to the bag when the current goal is not its salvage.
+    internal sealed class SalvageEnd
+    {
+        public AIGoal Goal;
+        public int Stage;      // 0 = the request is posted, result not seen yet; 1 = done (item gone + ScrapPart up); 2 = processed, result not fully confirmed
+        public string Fact = "";
+        public string FactShape = "";
+        public string Where = "";   // the station of the request (L2: the same goal set again takes the request over)
+    }
+    internal sealed class SalvagePin
+    {
+        public AIGoal Goal;
+        public bool Known;     // the goal's item was read in the goal's slot when the goal was set
+        public ContainedObjectsBuffer Item;
+    }
+    private static AIGoal SalvageGoal()
+    {
+        var g = AIGoals.Goal;
+        return g != null && g.kind == GoalKind.Maintenance && g.mode == "salvage" && g.item != ObjectID.None && g.slot >= 0 ? g : null;
+    }
+    private static SalvageEnd EndedFor(State s, AIGoal g) => g != null && s.SalvageEnded != null && ReferenceEquals(s.SalvageEnded.Goal, g) ? s.SalvageEnded : null;
+    // AIGoals.SetGoal: the exact item in the goal's slot now is the one this goal salvages (AIMaintenanceRules.SalvagePinned).
+    public static void PinSalvage(World world, Entity player, AIGoal g)
+    {
+        if (g == null || g.mode != "salvage") return;
+        var s = Sync(world, player);
+        var pin = new SalvagePin { Goal = g };
+        pin.Known = g.slot >= 0 && AIInventory.Read(world, player, g.slot, out pin.Item) && pin.Item.objectID != ObjectID.None && pin.Item.objectID == g.item;
+        s.SalvagePinned = pin;
+        // 검수(2026-11-15) L2: the same goal set again while this character's request for the old one is out and not settled
+        // takes that request over — its result completes or closes this goal, and this goal never posts again
+        var e = s.SalvageEnded;
+        if (e != null && e.Goal != null && !ReferenceEquals(e.Goal, g)
+            && AIMaintenanceRules.SalvageTakesOver(e.Stage == 0, e.Goal.item == g.item && e.Goal.slot == g.slot, AIMaintenanceRules.WhereMatches(g.where, e.Where), pin.Known))
+            e.Goal = g;
+    }
+    private static string PinWhy(State s, AIGoal g, ContainedObjectsBuffer item)
+    {
+        var pin = s.SalvagePinned; bool known = pin != null && g != null && ReferenceEquals(pin.Goal, g) && pin.Known;
+        return AIMaintenanceRules.SalvagePinned(known, known && item.EqualsExact(pin.Item));
+    }
+    // AIGoals.CheckDone: this goal's one salvage request was processed and the result was not fully seen — the goal is
+    // closed as it is (not completed), with the fact for the report.
+    public static bool SalvageUnconfirmed(World world, Entity player, AIGoal g, out string fact)
+    {
+        fact = "";
+        var s = Sync(world, player); ObservePending(world, player, s);
+        var ended = EndedFor(s, g);
+        if (ended == null || ended.Stage != 2) return false;
+        fact = ended.Fact; return true;
+    }
+    // 분해대 되찾기 자동 (2026-11-25): the put item is taken back by the code (AutoTake below) unless a salvage goal of that
+    // item and slot takes it up; the record's last verdict words (AutoNote) say why it still sits there
+    private static string SalvageText(Pending p) => AIReportGear.RenderSalvage(SnapshotOf(p, "salvage"));
+    // A posted salvage step (the put, the salvage or the take back) the server has not shown as processed yet: nothing else is posted meanwhile.
+    private static string SalvageInFlight(World world, Entity player, State s)
+    {
+        var p = s.Salvage;
+        if (p == null || !p.Posted || QueueReady(world, player, p, false) == null) return null;
+        return SalvageText(p) + "; 게시한 분해 요청 처리 확인 전 새 정비 없음";
+    }
+    private static string SalvageBarrier(World world, Entity player, Pending p, AIInventoryMove move)
+    {
+        if (p == null || !p.Posted || QueueReady(world, player, p, false) == null) return null;
+        return Touches(move, player, p.Request.SourceSlot) || Touches(move, p.Request.Station, p.Request.InputSlot) || p.TakeMove != null && Touches(move, player, p.TakeMove.to)
+            ? "자기 분해 요청 처리 미확인; 해당 정확 슬롯 교환/이동 대기" : null;
+    }
+
+    // The goal's item in the goal's slot, in a bag / pouch slot that is neither worn, nor the hand, nor the pick / weapon this
+    // character works with (AIInventory.TryChosenHand), not its last usable pick / weapon, of a kind the game salvages.
+    private static string SalvageSlot(World world, Entity player, int slot, string goalItem, int goalSlot, out ContainedObjectsBuffer item)
+    {
+        item = default; LastFailShape = null;
+        bool chosen = AIInventory.TryChosenHand(world, player, true, out int pick, out _, out _) && pick == slot || AIInventory.TryChosenHand(world, player, false, out int weapon, out _, out _) && weapon == slot;
+        string place = AIMaintenanceRules.SalvagePlace(AIInventory.IsCarried(world, player, slot), AIInventory.IsGear(world, player, slot), slot == AIInventory.HeldSlot(world, player), chosen);
+        if (place != null) return place;
+        if (!AIInventory.Read(world, player, slot, out item)) return "분해할 가방 칸을 읽을 수 없음";
+        if (AIShare.SortCarried(world, player, item.objectID)) return "정리 운반 중인 기지 공용 물건이라 분해하지 않음(곧 용도 상자에 넣음)";   // 상자분류정리 K7 review-k7 F2 (버리기 없음; off: never)
+        string target = AIMaintenanceRules.SalvageTarget(goalItem, goalSlot, item.objectID.ToString(), slot, out string targetShape); if (target != null) { LastFailShape = targetShape; return target; }
+        string last = LastTool(world, player, slot, item); if (last != null) return last;
+        return SalvageKind(world, item);
+    }
+    // 검수 3절: with or without a hold record, the last not-broken pick (mining tool) or weapon the character carries stays.
+    private static string LastTool(World world, Entity player, int slot, ContainedObjectsBuffer item)
+    {
+        var info = AIInventory.Info(item); if (info == null) return null;
+        bool mines = AIHandCapabilities.Mines(info.objectType.ToString(), item.objectID.ToString()), weapon = AIHandCapabilities.IsWeapon(info.objectType.ToString());
+        if (!mines && !weapon) return null;
+        // 검수(2026-11-15) M6: the count is AIMaintenanceRules.SalvageLastToolSeen; here only what each carried slot holds.
+        // slot -1: the item is not in the bag (it sits in the station: the resume and the request, review M2)
+        var carried = AIInventory.CarriedSlots(world, player);
+        return AIMaintenanceRules.SalvageLastToolSeen(mines, weapon, PlayerController.ItemIsBroken(item.objectData), carried.Count, k =>
+        {
+            int i = carried[k];
+            if (i == slot || !AIInventory.Read(world, player, i, out var other) || other.objectID == ObjectID.None) return (false, false, false, false);
+            var o = AIInventory.Info(other); if (o == null) return (false, false, false, false);
+            return (true, PlayerController.ItemIsBroken(other.objectData), AIHandCapabilities.Mines(o.objectType.ToString(), other.objectID.ToString()), AIHandCapabilities.IsWeapon(o.objectType.ToString()));
+        });
+    }
+#pragma warning disable CS0618 // The approved runtime entry is the game's public PugQuerySystem singleton API.
+    private static bool Bank(World world, out PugDatabase.DatabaseBankCD bank)
+    {
+        bank = default;
+        var q = world.GetExistingSystemManaged<PugQuerySystem>();
+        return q != null && q.TryGetSingleton<PugDatabase.DatabaseBankCD>(out bank);
+    }
+#pragma warning restore CS0618
+    private static string SalvageKind(World world, ContainedObjectsBuffer item)
+    {
+        try
+        {
+            var info = AIInventory.Info(item); var baseInfo = PugDatabase.GetObjectInfo(item.objectID) ?? info;
+            if (info == null || !Bank(world, out var bank)) return "분해 대상의 게임 물품 정보 미확인";
+            var em = world.EntityManager;
+            // the server judges the prefab without the variation (TrySalvageObject :1273)
+            Entity primary = PugDatabase.GetPrimaryPrefabEntity(item.objectID, bank.databaseBankBlob);
+            if (primary == Entity.Null || !em.Exists(primary)) return "분해 대상의 게임 prefab 미확인";
+            bool levelled = em.HasBuffer<LevelEntitiesBuffer>(primary);
+            bool tagged = em.HasComponent<ObjectCategoryTagsCD>(primary) && ObjectCategoryTagsCD.HasTag(em.GetComponentData<ObjectCategoryTagsCD>(primary).tagsBitMask, ObjectCategoryTag.CanBeSalvaged);
+            return AIMaintenanceRules.SalvageKind(info.isStackable || baseInfo.isStackable, levelled, tagged, info.rarity == Rarity.Legendary || baseInfo.rarity == Rarity.Legendary);
+        }
+        catch (Exception e) { return "분해 대상 규칙 미확인: " + e.GetType().Name; }
+    }
+    // What the game's formulas give for this exact item (GetScrapPartsValue :1249-1263 with the item's variation prefab;
+    // the materials from the base ObjectInfo and the base prefab's max durability, TrySalvageObject :1281-1300).
+    private static bool SalvageExpect(World world, ContainedObjectsBuffer item, MaintenanceRequest request, out string why)
+    {
+        why = "분해 예상 결과 미확인"; request.Parts.Clear();
+        try
+        {
+            if (!Bank(world, out var bank)) return false;
+            var em = world.EntityManager;
+            Entity varied = PugDatabase.GetPrimaryPrefabEntity(item.objectID, bank.databaseBankBlob, item.variation), primary = PugDatabase.GetPrimaryPrefabEntity(item.objectID, bank.databaseBankBlob);
+            bool both = varied != Entity.Null && em.Exists(varied) && em.HasComponent<DurabilityCD>(varied) && em.HasComponent<LevelCD>(varied);
+            request.ExpectedScrap = AIMaintenanceRules.SalvageScrap(both, both ? em.GetComponentData<LevelCD>(varied).level : 0, both ? em.GetComponentData<DurabilityCD>(varied).repairCostMultiplier : 0f);
+            int max = primary != Entity.Null && em.Exists(primary) && em.HasComponent<DurabilityCD>(primary) ? em.GetComponentData<DurabilityCD>(primary).maxDurability : 0;
+            var info = PugDatabase.GetObjectInfo(item.objectID) ?? AIInventory.Info(item);
+            if (info?.requiredObjectsToCraft != null)
+                foreach (var part in info.requiredObjectsToCraft)
+                {
+                    if (part == null || part.objectID == ObjectID.None) continue;
+                    AIMaintenanceRules.SalvageMaterial(part.amount, item.amount, max, info.salvageMultiplier, out int lo, out int hi);
+                    if (hi > 0) request.Parts.Add((part.objectID, lo, hi));
+                }
+            why = null; return true;
+        }
+        catch (Exception e) { why = "분해 예상 결과 미확인: " + e.GetType().Name; return false; }
+    }
+    private static string ExpectText(MaintenanceRequest request)
+    {
+        string parts = request.Parts.Count == 0 ? "" : ", 재료 일부 " + string.Join(", ", request.Parts.ConvertAll(x => $"{x.item} {(x.min == x.max ? x.min.ToString() : x.min + "~" + x.max)}"));
+        return $"ScrapPart {request.ExpectedScrap}{parts}(게임 식으로 계산한 예상)";
+    }
+    // 검수 고칠 것 1: do the results fit the main bag? Seen before the put and again before the salvage request
+    // (AIMaintenanceRules.SalvageRoom). itemInBag: the item still sits in its bag slot, which the put will empty.
+    // A stack "has room" when the most that can come still fits under the game's 9999 (CreateObject :411-412).
+    // 검수(2026-11-15) M5: the count is AIMaintenanceRules.SalvageRoomSeen; here only what each main slot holds (a slot that
+    // cannot be read counts as nothing: neither empty nor a stack).
+    private static string SalvageRoomWhy(World world, Entity player, MaintenanceRequest request, bool itemInBag)
+    {
+        int start = AIInventory.MainStart(world, player), end = AIInventory.MainEnd(world, player);
+        var parts = request.Parts;
+        return AIMaintenanceRules.SalvageRoomSeen(Math.Max(0, end - start), k =>
+        {
+            if (!AIInventory.Read(world, player, start + k, out var x)) return (-1, 0, false);
+            return x.objectID == ObjectID.None ? (0, 0, false) : ((int)x.objectID, x.amount, AIInventory.Info(x)?.isStackable == true);
+        }, itemInBag && AIInventory.IsMain(world, player, request.SourceSlot), (int)ObjectID.ScrapPart, request.ExpectedScrap, parts.Count, j => ((int)parts[j].item, parts[j].max));
+    }
+    // The station's own slots (inventory 0, the range the game's button sends) and the RandomCD the server needs.
+    private static bool SalvageInventory(World world, Entity station, out int start, out int size, out string why)
+    {
+        start = 0; size = 0; var em = world.EntityManager;
+        if (!em.Exists(station) || !em.HasBuffer<InventoryBuffer>(station) || !em.HasBuffer<ContainedObjectsBuffer>(station)) { why = "분해대의 보관 칸(InventoryBuffer)을 읽을 수 없음"; return false; }
+        var inventories = em.GetBuffer<InventoryBuffer>(station, true);
+        if (inventories.Length == 0 || inventories[0].size <= 0) { why = "분해대 보관 칸 설정 없음"; return false; }
+        start = inventories[0].startIndex; size = inventories[0].size;
+        if (start < 0 || start + size > em.GetBuffer<ContainedObjectsBuffer>(station, true).Length) { why = "분해대 보관 칸 범위가 실제 칸 수와 다름"; return false; }
+        if (inventories[0].cantAddObjectsToInventory) { why = "분해대 보관 칸 넣기 제한"; return false; }
+        if (!em.HasComponent<RandomCD>(station)) { why = "분해대에 RandomCD 없음(게임이 물건만 없애고 결과를 주지 않는 경우라 요청하지 않음)"; return false; }
+        why = null; return true;
+    }
+    // 검수(2026-11-15) M2·L3: whether the current goal salvages the item already put into the station, by one rule
+    // (AIMaintenanceRules.SalvageResumeWhy) for the choice, the life list, the revalidation and the take-back offer; the
+    // last usable pick / weapon is looked at again now (the bag without the put item).
+    private static string ResumeWhy(World world, Entity player, State s, Pending p, AIGoal g)
+    {
+        if (g == null || p == null) return "분해 목표 또는 분해대 투입 기록 없음";
+        var pin = s.SalvagePinned; bool pinned = pin != null && ReferenceEquals(pin.Goal, g) && pin.Known;
+        return AIMaintenanceRules.SalvageResumeWhy(new AIMaintenanceRules.SalvageResumeFacts
+        {
+            Closed = EndedFor(s, g) != null,
+            PutSeenIdle = p.PutConfirmed && p.PostedKind == "put",
+            NamesPutItemAndSlot = g.slot == p.Request.SourceSlot && g.item == p.Request.BeforeItem.objectID,
+            PinKnown = pinned, PinIsThePutItem = pinned && pin.Item.EqualsExact(p.Request.BeforeItem),
+            LastTool = LastTool(world, player, -1, p.Current),
+        });
+    }
+    private static bool ResumesIt(World world, Entity player, State s, Pending p, AIGoal g)
+        => g != null && p != null && AIMaintenanceRules.WhereMatches(g.where, p.Request.Where) && ResumeWhy(world, player, s, p, g) == null;
+    private static AICandidate SalvageCandidate(World world, Entity player, AIObservation observation, LifeSelection selection, State s)
+    {
+        var g = SalvageGoal();
+        if (g == null) { s.LastResult = "분해는 되돌릴 수 없어 현재 목표가 item·slot을 둘 다 정한 물건만 실행"; return null; }
+        // one salvage request per goal: after it was posted this goal never puts or posts again
+        var ended = EndedFor(s, g);
+        if (ended != null) { s.LastResult = ended.Fact + " 이 목표로는 다시 넣거나 분해하지 않음"; return null; }
+        if (s.Repair != null) { s.LastResult = PendingText(s.Repair) + "; 게시한 수리 요청 처리 확인 전 분해 없음"; return null; }
+        if (s.Pending != null && s.Pending.Posted && QueueReady(world, player, s.Pending, false) != null) { s.LastResult = PendingText(s.Pending) + "; 자기 업그레이드/회수 요청 처리 확인 뒤 분해 가능"; return null; }
+        var p = s.Salvage;
+        if (p != null && (!p.PutConfirmed || p.PostedKind != "put")) { s.LastResult = SalvageText(p) + "; 게시한 분해대 요청의 처리·결과 확인 대기"; return null; }
+        bool resume = p != null;
+        if (selection.Slot < 0) { s.LastResult = "분해할 가방 칸이 정해지지 않음"; return null; }
+        ContainedObjectsBuffer item; string where;
+        if (resume)
+        {
+            string resumeWhy = selection.Slot != p.Request.SourceSlot || !AIMaintenanceRules.WhereMatches(selection.Where, p.Request.Where) ? AIMaintenanceRules.ResumeNotThisGoal : ResumeWhy(world, player, s, p, g);
+            if (resumeWhy != null) { s.LastResult = SalvageText(p) + "; " + resumeWhy; return null; }
+            item = p.Current; where = p.Request.Where;
+        }
+        else
+        {
+            where = AIMaintenanceRules.ResolveWhere(selection.Where, Facility("salvage").ToString(), KnownWheres(world, player, "salvage"), out string whereWhy);
+            if (where == null) { s.LastResult = whereWhy; return null; }
+            string target = SalvageSlot(world, player, selection.Slot, g.item.ToString(), g.slot, out item) ?? PinWhy(s, g, item);
+            if (target != null) { s.LastResult = target; return null; }
+        }
+        var chosen = selection.Copy(); chosen.Item = item.objectID.ToString(); chosen.Where = where; chosen = AILife.Resolve(chosen);
+        if (!chosen.MatchesGoal) { s.LastResult = "고른 분해 선택이 현재 목표의 item·slot·where와 다름; 분해하지 않음"; return null; }
+        if (AILife.RequestSatisfied(chosen)) { s.LastResult = "현재 분해 요청1의 실제 결과가 이미 확인됨"; return null; }
+        if (observation == null) observation = AIObservation.Take(world, player, false);
+        var hit = KnownStationsFor(world, player, "salvage").Find(x => AIMaintenanceRules.WhereMatches(chosen.Where, x.where));
+        if (hit.where == null) { s.LastResult = "선택 시설의 현재 모습 또는 기존 기억 없음"; return null; }
+        if (chosen.Where != hit.where) { chosen.Where = hit.where; chosen = AILife.Resolve(chosen); }
+        if (!hit.inView)
+        {
+            if (AIVision.CanSee(observation.pos, hit.tile)) { s.LastResult = "선택 시설의 현재 모습 또는 기존 기억 없음"; return null; }
+            var memory = new AIMemory.Station { id = hit.id, tile = hit.tile, seenUnix = hit.seenUnix };
+            var route = AIApproach.FirstCached(world, player, AICraft.StandTilesFor(world, player, memory), out int2 stand, out string routeWhy);
+            if (route == null) { s.LastResult = $"{chosen.Where}로 가는 길 없음({routeWhy})"; return null; }
+            var move = AIApproach.WalkCandidate(stand, "기억한 정비 시설", false, WalkTargetKind.Maintenance); move.life = chosen; return move;
+        }
+        Entity atEntity = hit.visibleEntity;
+        if (!Station(world, player, atEntity, ObjectID.SalvageAndRepairStation, out var tile, out _, out string why)) { s.LastResult = why; return null; }
+        if (!SalvageInventory(world, atEntity, out int start, out int size, out why)) { s.LastResult = why; return null; }
+        int input; ContainedObjectsBuffer beforeInput = default;
+        if (resume)
+        {
+            input = p.Request.InputSlot;
+            if (p.Request.Station != atEntity || !AIInventory.Read(world, atEntity, input, out var inside) || !inside.EqualsExact(p.Current)) { s.LastResult = SalvageText(p) + "; 분해대 그 칸의 물건을 넣은 그대로 확인하지 못함"; return null; }
+        }
+        else
+        {
+            Entity stationEntity = atEntity;
+            input = AIMaintenanceRules.SalvageInputSlot(start, size, i => AIInventory.Read(world, stationEntity, i, out var x) && x.objectID == ObjectID.None);
+            if (input < 0) { s.LastResult = $"{chosen.Where} 분해대 보관 칸 {size}개가 모두 차 있음; 넣을 빈칸 없음"; return null; }
+            if (!AIInventory.Read(world, atEntity, input, out beforeInput)) { s.LastResult = "분해대 빈칸을 읽을 수 없음"; return null; }
+            if (!AIInventory.CanRemove(world, player, chosen.Slot)) { s.LastResult = "분해 대상 출발 슬롯 꺼내기 제한"; return null; }
+            why = AIInventory.SlotAllows(world, atEntity, input, item); if (why != null) { s.LastResult = "분해대 칸: " + why; return null; }
+        }
+        var request = new MaintenanceRequest { Mode = "salvage", Selection = chosen.Copy(), World = world, Owner = AIAgent.Cur.Id, Player = player, SourceSlot = chosen.Slot, SourceGear = false, BeforeItem = resume ? p.Request.BeforeItem : item, BeforeInput = beforeInput, Station = atEntity, Tile = tile, Where = chosen.Where, InputSlot = input, Resume = resume, PendingRun = resume ? p.Run : 0 };
+        if (!SalvageExpect(world, item, request, out why)) { s.LastResult = why; return null; }
+        // the results must fit the bag before anything is posted (they are dropped at the feet otherwise)
+        why = SalvageRoomWhy(world, player, request, !resume); if (why != null) { s.LastResult = $"{chosen.Where} {AIInventory.Text(item)}: {why}"; return null; }
+        request.Key = $"maintain:salvage:{player.Index}.{player.Version}:s{chosen.Slot}:{Identity(item)}:{atEntity.Index}.{atEntity.Version}:i{input}:{(resume ? "resume" + p.Run : "new")}:one";
+        request.NormalizedKey = $"maintain:salvage:#:s#:{IdentityShape(item)}:#:i#:{(resume ? "resume#" : "new")}:one";
+        chosen.OfferedCount = 1;
+        return new AICandidate { kind = "maintain", key = request.Key, entity = atEntity, tile = tile, itemId = item.objectID, itemVariation = item.variation, itemCount = 1, life = chosen, maintenance = request, progress = chosen.MatchesGoal };
+    }
+    // The goal still names this item and slot, and it is the goal this request was chosen for.
+    private static bool GoalNames(MaintenanceRequest request)
+    {
+        var g = SalvageGoal();
+        return g != null && g.item == request.BeforeItem.objectID && g.slot == request.SourceSlot && ReferenceEquals(request.Selection?.Goal, g);
+    }
+    // The checks of a new (not yet put) salvage: the goal still names this item and slot, the slot still holds the exact
+    // item fixed when the goal was set, the results fit the bag, the chosen station slot is still empty and takes it.
+    private static string SalvagePutReady(World world, Entity player, MaintenanceRequest request, State s)
+    {
+        LastFailShape = null;
+        if (!GoalNames(request)) return "분해 목표(item·slot)가 바뀜; 분해하지 않음";
+        var g = SalvageGoal();
+        string target = SalvageSlot(world, player, request.SourceSlot, g.item.ToString(), g.slot, out var item) ?? PinWhy(s, g, item); if (target != null) return target;
+        if (!item.EqualsExact(request.BeforeItem)) return "선택 뒤 분해 대상의 variation/aux/상태가 바뀜";
+        AIMaintenanceRules.LastRoomShape = null;
+        string room = SalvageRoomWhy(world, player, request, true); if (room != null) return room;
+        if (!AIInventory.Read(world, request.Station, request.InputSlot, out var input) || !input.EqualsExact(request.BeforeInput) || input.objectID != ObjectID.None) return "고른 분해대 빈칸이 더는 비어 있지 않음";
+        if (!AIInventory.CanRemove(world, player, request.SourceSlot)) return "분해 대상 출발 슬롯 꺼내기 제한";
+        return AIInventory.SlotAllows(world, request.Station, request.InputSlot, item);
+    }
+    private static string SalvageStale(World world, Entity player, MaintenanceRequest request, State s)
+    {
+        LastFailShape = null;
+        AIMaintenanceRules.LastRoomShape = null;
+        if (!GoalNames(request)) return "분해 목표(item·slot)가 바뀜; 분해하지 않음";
+        var endedCheck = EndedFor(s, SalvageGoal());
+        if (endedCheck != null) LastFailShape = (string.IsNullOrEmpty(endedCheck.FactShape) ? endedCheck.Fact : endedCheck.FactShape) + " 이 목표로는 다시 넣거나 분해하지 않음";
+        var ended = EndedFor(s, SalvageGoal()); if (ended != null) return ended.Fact + " 이 목표로는 다시 넣거나 분해하지 않음";
+        if (s.Repair != null) return "기존 자기 수리 요청의 처리가 남아 있음";
+        if (s.Pending != null && s.Pending.Posted && QueueReady(world, player, s.Pending, false) != null) return "기존 자기 업그레이드/회수 요청의 처리가 남아 있음";
+        if (!Station(world, player, request.Station, ObjectID.SalvageAndRepairStation, out var t, out _, out string reason) || math.any(t != request.Tile)) return reason ?? "선택 분해대 위치 변경";
+        if (!SalvageInventory(world, request.Station, out _, out _, out reason)) return reason;
+        string gate = AIInventory.Gate(world, player); if (gate != null) return gate;
+        var p = s.Salvage;
+        if (request.Resume)
+        {
+            if (p == null || p.Run != request.PendingRun || !p.PutConfirmed || p.PostedKind != "put") return "이어서 분해할 자기 투입 기록이 바뀜";
+            if (QueueReady(world, player, p, false) != null) return "직전 자기 분해 요청 처리 미확인";
+            if (!AIInventory.Read(world, request.Station, request.InputSlot, out var inside) || !inside.EqualsExact(p.Current)) return "분해대에 넣어 둔 물건이 그 칸에서 바뀜; 분해하지 않음";
+            return ResumeWhy(world, player, s, p, SalvageGoal()) ?? SalvageRoomWhy(world, player, request, false);
+        }
+        if (p != null) return "기존 자기 분해 요청/투입물의 처리가 남아 있음";
+        return SalvagePutReady(world, player, request, s);
+    }
+    internal static PendingHandle BeginSalvage(World world, Entity player, MaintenanceRequest request)
+    {
+        var s = Sync(world, player);
+        if (EndedFor(s, request.Selection?.Goal as AIGoal) != null) return null;
+        if (request.Resume) return s.Salvage != null && s.Salvage.Run == request.PendingRun && s.Salvage.PutConfirmed && s.Salvage.PostedKind == "put" ? new PendingHandle(s.Salvage) : null;
+        if (s.Salvage != null || s.Repair != null || s.Pending != null && s.Pending.Posted && QueueReady(world, player, s.Pending, false) != null) return null;
+        var p = new Pending { Run = ++s.NextRun, Request = request, Current = request.BeforeItem };
+        request.PendingRun = p.Run; s.Salvage = p;
+        return new PendingHandle(p);
+    }
+    internal static string SalvageLive(World world, Entity player, MaintenanceRequest request)
+    {
+        if (!ReferenceEquals(request.World, world) || request.Player != player || request.Owner != AIAgent.Cur.Id) return "분해 실행 중 월드/캐릭터/플레이어 신원 변경";
+        if (!Station(world, player, request.Station, ObjectID.SalvageAndRepairStation, out var tile, out _, out string why) || math.any(tile != request.Tile)) return why ?? "분해대 위치 변경";
+        return math.distance(AIBody.Pos(world, player).xz, (float2)tile) > AICraft.StationRange ? "분해 중 시설 거리 이탈" : null;
+    }
+    // What this run does next (AIMaintenanceRules.SalvageNext) from what is seen now; why = the words of a wait or a refusal.
+    internal static string SalvageStep(World world, Entity player, MaintenanceRequest request, PendingHandle handle, out string why)
+    {
+        var p = handle.Value; var s = Sync(world, player); why = null; LastFailShape = null;
+        ObserveSalvagePut(world, player, p);
+        string waiting = p.Posted ? QueueReady(world, player, p, false) : null;
+        var f = new AIMaintenanceRules.SalvageFacts
+        {
+            Closed = EndedFor(s, request.Selection?.Goal as AIGoal) != null,
+            GoalNames = GoalNames(request),
+            PutPosted = p.Posted || p.PutConfirmed,
+            PutProcessed = p.PostedKind != "put" || waiting == null,
+            PutSeen = p.PutConfirmed,
+            ExactInStation = AIInventory.Read(world, request.Station, request.InputSlot, out var inside) && inside.EqualsExact(p.Current),
+            SalvagePosted = p.PostedKind == "salvage",
+            SalvageProcessed = p.PostedKind == "salvage" && waiting == null,
+        };
+        string room = f.SalvagePosted ? null : SalvageRoomWhy(world, player, request, !f.PutPosted);
+        string roomShape = room != null ? (AIMaintenanceRules.LastRoomShape ?? room) : null;
+        f.Room = room == null;
+        if (f.SalvagePosted && f.SalvageProcessed) SalvageSeen(world, player, p, out f.ItemGone, out f.ScrapUp);
+        string step = AIMaintenanceRules.SalvageNext(f);
+        switch (step)
+        {
+            case AIMaintenanceRules.StepWaitPut: case AIMaintenanceRules.StepWaitSalvage: why = waiting ?? "요청 처리 미확인"; LastFailShape = why; break;
+            case AIMaintenanceRules.StepRefuseClosed:
+            {
+                var ended = EndedFor(s, request.Selection?.Goal as AIGoal);
+                why = ended?.Fact + " 이 목표로는 다시 넣거나 분해하지 않음";
+                LastFailShape = (string.IsNullOrEmpty(ended?.FactShape) ? ended?.Fact : ended.FactShape) + " 이 목표로는 다시 넣거나 분해하지 않음";
+                break;
+            }
+            case AIMaintenanceRules.StepRefuseGoal: why = f.PutSeen ? "분해 목표(item·slot)가 바뀜; 분해하지 않음(물건은 분해대 칸에 남음; 분해대 가까이에서 프로그램이 자동으로 가방에 되찾음)" : "분해 목표(item·slot)가 바뀜; 분해하지 않음"; LastFailShape = why; break;
+            case AIMaintenanceRules.StepRefuseRoom:
+            {
+                string tail = f.PutSeen ? "(물건은 분해대 칸에 남음; 다른 목표로 가방을 비우는 동안 프로그램이 물건을 가방 빈칸으로 되찾음 — 비운 뒤 같은 item·slot으로 다시 분해)" : "";
+                why = room + tail;
+                LastFailShape = (roomShape ?? room) + tail;
+                break;
+            }
+            case AIMaintenanceRules.StepRefuseChanged: why = "분해대 칸의 물건이 넣은 것과 다름; 분해하지 않음"; LastFailShape = why; break;
+        }
+        return step;
+    }
+    // Step 1: the normal MoveAmount of the exact item from the bag slot into the chosen empty station slot (what dragging
+    // it into the station's window sends). Posted once; ObserveSalvagePut tells when both sides show it.
+    internal static bool SalvagePut(World world, Entity player, MaintenanceRequest request, PendingHandle handle, out string why)
+    {
+        var p = handle.Value; var s = Sync(world, player); LastFailShape = null;
+        if (!ReferenceEquals(s.Salvage, p)) { why = "자기 분해 기록이 바뀜; 넣지 않음"; return false; }
+        if (p.Posted) { why = "이미 게시한 분해 요청이 있음; 다시 넣지 않음"; return false; }
+        if (EndedFor(s, request.Selection?.Goal as AIGoal) != null) { why = "이 목표의 분해 요청은 이미 나갔음; 다시 넣지 않음"; return false; }
+        why = SalvagePutReady(world, player, request, s); if (why != null) { if (LastFailShape == null) LastFailShape = AIMaintenanceRules.LastRoomShape; return false; }
+        if (!SalvageInventory(world, request.Station, out int start, out int size, out why)) { LastFailShape = why; return false; }
+        why = AIInventory.Gate(world, player); if (why != null) { LastFailShape = why; return false; }
+        var move = new AIInventoryMove { mode = "salvage_put", key = request.Key + ":put", normalizedKey = (request.NormalizedKey ?? request.Key) + ":put", label = "정확 물건 분해대 빈칸 투입1", fromEntity = player, toEntity = request.Station, from = request.SourceSlot, to = request.InputSlot, count = 1, beforeFrom = request.BeforeItem, beforeTo = request.BeforeInput, chest = request.Station, goal = null, maintenance = request };
+        why = Barrier(world, player, s.Pending, move); if (why != null) { LastFailShape = why; return false; }
+        var change = Create.MoveAmount(player, request.SourceSlot, request.Station, request.InputSlot, start + size, 1, false);
+        if (!AICraft.QueueInventoryChange(world, player, change, out var tick, out why)) { LastFailShape = why; return false; }
+        p.PutMove = move;
+        p.RecordPost(tick, change, "put");
+        SetSlotObservation(p, "분해대 투입 요청 게시; 처리/양쪽 이동 미확인");
+        return true;
+    }
+    // The put as seen: the request was processed and the chosen station slot holds exactly the item — the bag slot lost it (both
+    // sides counted) or, 실기 결함 후보 1 (2026-11-26, PL:2478), the bag slot no longer holds it because something else filled it right
+    // after the put (AIMaintenanceRules.SalvagePutSeen). Then the record stays "put" (the item is in the station): the same goal
+    // salvages it on, any other goal has it taken back by the code (AutoTake), and the report says so.
+    private static void ObserveSalvagePut(World world, Entity player, Pending p)
+    {
+        if (p.PutConfirmed || !p.Posted || p.PostedKind != "put" || p.PutMove == null || QueueReady(world, player, p, false) != null) return;
+        bool both = p.PutMove.ObservedAmount(world, pendingMaintenance: true) == 1;
+        bool inStation = AIInventory.Read(world, p.Request.Station, p.Request.InputSlot, out var put) && p.PutMove.MatchesEquipmentReceipt(put);
+        bool stillInBag = AIInventory.Read(world, player, p.Request.SourceSlot, out var from) && from.EqualsExact(p.Request.BeforeItem);
+        if (AIMaintenanceRules.SalvagePutSeen(both, inStation, stillInBag))
+            p.ConfirmSalvagePut(put, both ? null : $"투입 확인: 분해대 칸 {p.Request.InputSlot}에 넣은 물건 그대로 있음(가방 칸 {p.Request.SourceSlot}은 그새 {AIInventory.Text(from)}(으)로 바뀜)");
+    }
+    // The put request was processed and the move is not seen: the record ends with what is seen (no retry, no salvage).
+    internal static string SalvagePutFailed(World world, Entity player, PendingHandle handle, int runId = 0) => SalvagePutFailed(world, player, Sync(world, player), handle.Value, runId);
+    private static string SalvagePutFailed(World world, Entity player, State s, Pending p, int runId = 0)
+    {
+        bool untouched = AIInventory.Read(world, player, p.Request.SourceSlot, out var from) && from.EqualsExact(p.Request.BeforeItem);
+        string fact = untouched ? "분해대 투입 요청은 처리됐지만 물건이 가방 칸에 그대로 있음(이동 없음); 분해하지 않음"
+            : $"분해대 투입 요청은 처리됐지만 고른 분해대 칸 {p.Request.InputSlot}에서 물건을 확인하지 못함(가방 칸 {p.Request.SourceSlot}은 바뀜; {p.Request.Where}의 보관 칸을 직접 확인); 분해 요청 없음";
+        LastFailShape = untouched ? fact
+            : $"분해대 투입 요청은 처리됐지만 고른 분해대 칸 #에서 물건을 확인하지 못함(가방 칸 #은 바뀜; {AIFailureText.WhereShape(p.Request.Where)}의 보관 칸을 직접 확인); 분해 요청 없음";
+        if (ReferenceEquals(s.Salvage, p)) s.Salvage = null;
+        SettledResult(s, p, MaintenanceResultFact.TextOutcome(fact), false, runId);
+        return fact;
+    }
+    // Step 2: the game's salvage inventory change on the one station slot that holds the confirmed item. Never repeated:
+    // from here on the goal it was posted for is closed for any further put or request (SalvageEnd).
+    internal static bool PostSalvage(World world, Entity player, MaintenanceRequest request, PendingHandle handle, out string why)
+    {
+        var p = handle.Value; var s = Sync(world, player);
+        if (!ReferenceEquals(s.Salvage, p)) { why = "자기 분해 기록이 바뀜; 분해 요청 없음"; return false; }
+        if (p.PostedKind != "put") { why = "이미 게시한 분해대 요청이 있음; 다시 요청하지 않음"; return false; }
+        var g = SalvageGoal();
+        // 검수(2026-11-15): whether the request goes out is AIMaintenanceRules.SalvagePostWhy; M2: the last usable pick /
+        // weapon is looked at again here (the item sits in the station, so the bag is counted without it), resume or not
+        bool names = GoalNames(request);
+        bool exact = g != null && AIInventory.Read(world, request.Station, request.InputSlot, out var inside) && inside.EqualsExact(p.Current) && inside.objectID == g.item;
+        why = AIMaintenanceRules.SalvagePostWhy(new AIMaintenanceRules.SalvagePostFacts
+        {
+            GoalNames = names, Closed = EndedFor(s, g) != null,
+            Station = SalvageLive(world, player, request) ?? (SalvageInventory(world, request.Station, out _, out _, out string inventoryWhy) ? null : inventoryWhy) ?? AIInventory.Gate(world, player),
+            PutSeen = p.PutConfirmed, PrevProcessed = QueueReady(world, player, p, false) == null, ExactInStation = exact,
+            Kind = exact ? SalvageKind(world, p.Current) : null,
+            Room = SalvageRoomWhy(world, player, request, false),
+            LastTool = exact ? LastTool(world, player, -1, p.Current) : null,
+        });
+        if (why != null) return false;
+        p.MaterialsBefore.Clear(); var held = Main(world, player);
+        held.TryGetValue(ObjectID.ScrapPart, out int scrap); p.MaterialsBefore[ObjectID.ScrapPart] = scrap;
+        foreach (var part in request.Parts) { held.TryGetValue(part.item, out int n); p.MaterialsBefore[part.item] = n; }
+        var data = Create.SalvageAll(request.Station, player, AIBody.Pos(world, player), request.InputSlot, 1);
+        if (!AICraft.QueueInventoryChange(world, player, data, out var tick, out why)) return false;
+        p.Request.ExpectedScrap = request.ExpectedScrap;
+        if (!ReferenceEquals(p.Request, request)) { p.Request.Parts.Clear(); p.Request.Parts.AddRange(request.Parts); }
+        p.RecordPost(tick, data, "salvage");
+        SetSlotObservation(p, "분해 요청 게시; 소비/물건·가방 변화 미확인");
+        s.SalvageEnded = new SalvageEnd { Goal = g, Stage = 0, Where = request.Where, Fact = $"이 목표의 분해 요청은 이미 게시됨({AIInventory.Text(p.Current)}, {request.Where} 칸 {request.InputSlot}); 처리·결과 확인 대기.", FactShape = $"이 목표의 분해 요청은 이미 게시됨({p.Current.objectID}(변형 #, 개수 #), {AIFailureText.WhereShape(request.Where)} 칸 #); 처리·결과 확인 대기." };
+        return true;
+    }
+    // What is seen after the salvage request: the item left the station slot / the bag's ScrapPart went up.
+    private static void SalvageSeen(World world, Entity player, Pending p, out bool gone, out bool scrapUp)
+    {
+        gone = AIInventory.Read(world, p.Request.Station, p.Request.InputSlot, out var inside) && !SameObject(inside, p.Current);
+        var now = Main(world, player); now.TryGetValue(ObjectID.ScrapPart, out int after); p.MaterialsBefore.TryGetValue(ObjectID.ScrapPart, out int before);
+        scrapUp = after > before;
+    }
+    private static bool ConfirmSalvage(World world, Entity player, Pending p, out MaintenanceResultFact outcome, out bool read, out bool gone, out bool exact)
+    {
+        var request = p.Request;
+        read = AIInventory.Read(world, request.Station, request.InputSlot, out var inside);
+        gone = read && !SameObject(inside, p.Current);
+        exact = read && inside.EqualsExact(p.Current);
+        var now = Main(world, player); now.TryGetValue(ObjectID.ScrapPart, out int after); p.MaterialsBefore.TryGetValue(ObjectID.ScrapPart, out int before);
+        int confirmed = AIMaintenanceRules.SalvageConfirmed(gone, before, after);
+        var parts = new List<MaintenanceSalvagePartDelta>();
+        foreach (var part in request.Parts)
+        {
+            if (part.item == ObjectID.ScrapPart) continue;
+            p.MaterialsBefore.TryGetValue(part.item, out int b); now.TryGetValue(part.item, out int a);
+            parts.Add(new MaintenanceSalvagePartDelta(part.item.ToString(), b, a, part.min, part.max));
+        }
+        string noScrap = "";
+        if (gone && after <= before)
+        {
+            bool roomNow = SalvageRoomWhy(world, player, new MaintenanceRequest { ExpectedScrap = request.ExpectedScrap, SourceSlot = -1 }, false) == null;
+            noScrap = AIMaintenanceRules.SalvageNoScrapWhy(roomNow, inside.objectID == ObjectID.None, AIInventory.Text(inside));
+        }
+        bool done = confirmed == 1;
+        string settle = AIMaintenanceRules.SalvageSettle(done, read, gone, exact);
+        bool keep = settle == AIMaintenanceRules.SettleKeepPut;
+        outcome = MaintenanceResultFact.SalvageOutcome(
+            done, keep, request.InputSlot, read, gone, exact,
+            ItemFactOf(p.Current), before, after, request.ExpectedScrap,
+            parts.ToArray(), noScrap);
+        return done;
+    }
+    // The processed salvage request is settled once, by the running skill or by the observer: the record ends, and the
+    // goal it was posted for is marked done (seen change) or unconfirmed (closed as it is by AIGoals.CheckDone) — in
+    // both cases that goal never puts or posts again.
+    internal static bool SettleSalvage(World world, Entity player, PendingHandle handle, out string fact, int runId = 0) => SettleSalvage(world, player, Sync(world, player), handle.Value, out fact, runId);
+    private static bool SettleSalvage(World world, Entity player, State s, Pending p, out string fact, int runId = 0)
+    {
+        bool done = ConfirmSalvage(world, player, p, out var outcome, out bool read, out bool gone, out bool exact);
+        string settle = AIMaintenanceRules.SalvageSettle(done, read, gone, exact);
+        bool keep = settle == AIMaintenanceRules.SettleKeepPut;
+        string result = AIMaintenanceFacts.RenderResult(outcome);
+        if (s.SalvageEnded != null && s.SalvageEnded.Stage == 0) { s.SalvageEnded.Stage = done ? 1 : 2; s.SalvageEnded.Fact = result; }
+        if (ReferenceEquals(s.Salvage, p))
+        {
+            if (keep) p.RetainSalvageInput();
+            else s.Salvage = null;
+        }
+        if (done && ReferenceEquals(s.SalvageEnded?.Goal, AIGoals.Goal) && p.Request != null && !string.IsNullOrEmpty(p.Request.Where))
+        {
+            string itemId = p.Request.BeforeItem.objectID != ObjectID.None ? p.Request.BeforeItem.objectID.ToString() : "";
+            AIExperience.FacilityOk(AIGoals.Goal, "salvage", itemId, p.Request.Where);
+        }
+        SettledResult(s, p, outcome, ReferenceEquals(s.SalvageEnded?.Goal, AIGoals.Goal), runId); fact = result;
+        return done;
+    }
+
+    // ---- 검수 고칠 것 4: an item put into the station and left there is taken back to the bag (not salvaged)
+    private static bool ReturnOffered(World world, Entity player, State s)
+    {
+        var p = s.Salvage; if (p == null) return false;
+        return AIMaintenanceRules.SalvageOfferReturn(p.PutConfirmed && p.PostedKind == "put", p.PostedKind == "salvage", p.Posted && QueueReady(world, player, p, false) != null, ResumesIt(world, player, s, p, SalvageGoal()));
+    }
+    // Offered under any goal (AIGoalFeatures) while the current goal is not this item's salvage: the action model takes the
+    // item back; then another salvage goal is free to run.
+    public static AICandidate ReturnCandidate(World world, Entity player, AIObservation observation)
+    {
+        if (!States.TryGetValue(AIAgent.Cur, out var known) || known.Salvage == null) return null;
+        var s = Sync(world, player); ObservePending(world, player, s);
+        var p = s.Salvage;
+        if (p == null || !ReturnOffered(world, player, s)) return null;
+        if (!Station(world, player, p.Request.Station, ObjectID.SalvageAndRepairStation, out var tile, out _, out _) || math.any(tile != p.Request.Tile)) return null;
+        if (!AIInventory.Read(world, p.Request.Station, p.Request.InputSlot, out var inside) || !inside.EqualsExact(p.Current)) return null;
+        if (AIInventory.Destination(world, player, p.Current, true, out int room) < 0 || room < 1) return null;
+        var request = new MaintenanceRequest { Mode = "salvage_return", World = world, Owner = AIAgent.Cur.Id, Player = player, PendingRun = p.Run, SourceSlot = p.Request.SourceSlot, BeforeItem = p.Current, Station = p.Request.Station, Tile = tile, Where = p.Request.Where, InputSlot = p.Request.InputSlot };
+        request.Key = $"maintain:salvage_return:{player.Index}.{player.Version}:p{p.Run}";
+        request.NormalizedKey = "maintain:salvage_return:#:p#";
+        return new AICandidate { kind = "maintain", key = request.Key, entity = request.Station, tile = tile, itemId = p.Current.objectID, itemVariation = p.Current.variation, itemCount = 1, maintenance = request, progress = false };
+    }
+    // 분해대 되찾기 자동 (2026-11-25, 사용자 결정 "코드가 할 수 있는 간단한 일은 코드가 한다"; AIBrain.SalvTake.cs): the brain's
+    // step-boundary look. The facts of the put record, the goal now (ResumesIt), the station and the bag are read here,
+    // AIMaintenanceRules.AutoTake judges them, and the verdict's words go on the record (the report's salvage line). On "go"
+    // the take is ReturnCandidate's — the same request, skill and guards as the decision model's '되찾기' choice.
+    // on / busy / hostStopped: the brain's (the switch; a skill runs, a fight, a menu …; the host's /ai stop with no goal since);
+    // danger: AIBaseTidyRun.Danger, read only when everything else says go (an observation; 재검수 하-R3: its own verdict and words).
+    // null when nothing is started now.
+    public static AICandidate AutoTake(World world, Entity player, float now, bool on, bool busy, bool hostStopped, Func<bool> danger, out string verdict, out long run)
+    {
+        verdict = AIMaintenanceRules.AutoTakeNone; run = 0;
+        if (!States.TryGetValue(AIAgent.Cur, out var known) || known.Salvage == null) return null;   // one dictionary lookup without a record
+        var s = Sync(world, player); ObservePending(world, player, s);
+        var p = s.Salvage; if (p == null) return null;
+        run = p.Run;
+        bool seen = Station(world, player, p.Request.Station, ObjectID.SalvageAndRepairStation, out var tile, out _, out _) && !math.any(tile != p.Request.Tile);
+        bool there = seen && AIInventory.Read(world, p.Request.Station, p.Request.InputSlot, out var inside) && inside.EqualsExact(p.Current);
+        bool bagRoom = AIInventory.Destination(world, player, p.Current, true, out int room) >= 0 && room >= 1;
+        int rev = AIGoals.GoalRevision;
+        var f = new AIMaintenanceRules.AutoTakeFacts
+        {
+            On = on, Busy = busy, HostStopped = hostStopped,
+            PutSeen = p.PutConfirmed && p.PostedKind == "put", SalvagePosted = p.PostedKind == "salvage", InFlight = p.Posted && QueueReady(world, player, p, false) != null,
+            GoalResumes = ResumesIt(world, player, s, p, SalvageGoal()),   // the one rule of the choice, the revalidation and the model's take-back offer
+            StationSeen = seen, ItemThere = there, BagRoom = bagRoom,
+            Dist = math.distance(AIBody.Pos(world, player).xz, (float2)p.Request.Tile),
+            Fails = AIMaintenanceRules.AutoTakeFailsNow(p.AutoFails, p.AutoFailRev, rev),   // 검수 하-4: a new goal counts again
+            FailsAll = p.AutoFailsAll, SinceFail = p.AutoFailsAll > 0 ? now - p.AutoFailAt : 0f,   // 재검수 하-R2: the wait and the cap over every goal
+            LetGos = AIMaintenanceRules.AutoTakeFailsNow(p.AutoLetGos, p.AutoLetGoRev, rev), SinceLetGo = p.AutoLetGos > 0 ? now - p.AutoLetGoAt : 0f,   // 재검수 하-R1
+        };
+        verdict = AIMaintenanceRules.AutoTake(f);
+        if (verdict == AIMaintenanceRules.AutoTakeGo && danger != null && danger()) { f.Danger = true; verdict = AIMaintenanceRules.AutoTake(f); }
+        p.AutoNote = AIMaintenanceRules.AutoTakeNote(verdict, f.Dist, seen, p.AutoLastFail);
+        if (verdict != AIMaintenanceRules.AutoTakeGo) return null;
+        var c = ReturnCandidate(world, player, null);
+        if (c == null) { verdict = AIMaintenanceRules.AutoTakeNone; p.AutoNote = ""; }
+        return c;
+    }
+    // The brain's take skill for that put failed (AIMaintenanceRules.AutoTakeEndCounts: a cancel — a goal change, /ai stop, a
+    // reconnect, a fight — is no failure; the time limit is one): counted under the goal of now and over every goal, so the next
+    // try waits (AutoTakeRetrySeconds from this failure, any goal) and the code stops after AutoTakeMaxFails for this goal or
+    // AutoTakeMaxFailsAll for this put. A settled record (taken back, or gone from the slot) is no longer there: nothing to count.
+    public static void AutoTakeFailed(World world, Entity player, long run, string why, float now)
+    {
+        if (!States.TryGetValue(AIAgent.Cur, out var s) || s.Salvage == null || s.Salvage.Run != run) return;
+        var p = s.Salvage;
+        p.AutoFails = AIMaintenanceRules.AutoTakeFailsNow(p.AutoFails, p.AutoFailRev, AIGoals.GoalRevision) + 1; p.AutoFailRev = AIGoals.GoalRevision; p.AutoFailsAll++; p.AutoFailAt = now; p.AutoLastFail = string.IsNullOrEmpty(why) ? "이유 없음" : why.Length > 60 ? why.Substring(0, 60) : why;
+        p.AutoNote = AIMaintenanceRules.AutoTakeNote(p.AutoFailsAll >= AIMaintenanceRules.AutoTakeMaxFailsAll ? AIMaintenanceRules.AutoTakeGaveUpAll : p.AutoFails >= AIMaintenanceRules.AutoTakeMaxFails ? AIMaintenanceRules.AutoTakeGaveUp : AIMaintenanceRules.AutoTakeWait, 0f, true, p.AutoLastFail);
+    }
+    // 재검수 하-R1: the brain let the code's take go for danger / a fight (no failure): no start for AutoTakeLetGoWaitSeconds, and the
+    // code stops for this goal after AutoTakeMaxLetGos (an enemy that never comes near the station's way cannot make it walk back and forth)
+    public static void AutoTakeLetGo(long run, float now)
+    {
+        if (!States.TryGetValue(AIAgent.Cur, out var s) || s.Salvage == null || s.Salvage.Run != run) return;
+        var p = s.Salvage;
+        p.AutoLetGos = AIMaintenanceRules.AutoTakeFailsNow(p.AutoLetGos, p.AutoLetGoRev, AIGoals.GoalRevision) + 1; p.AutoLetGoRev = AIGoals.GoalRevision; p.AutoLetGoAt = now;
+        p.AutoNote = AIMaintenanceRules.AutoTakeNote(p.AutoLetGos >= AIMaintenanceRules.AutoTakeMaxLetGos ? AIMaintenanceRules.AutoTakeLetGoOut : AIMaintenanceRules.AutoTakeLetGoWait, 0f, true, p.AutoLastFail);
+    }
+    private static string ReturnStale(World world, Entity player, MaintenanceRequest request, State s)
+    {
+        var p = s.Salvage;
+        if (p == null || p.Run != request.PendingRun || !p.PutConfirmed || p.PostedKind == "salvage") return "되찾을 분해대 투입 기록이 바뀜(이미 정리됐거나 분해 요청이 나감)";
+        if (p.PostedKind == "take") return null;   // posted by the running skill: it waits for the result
+        if (ResumesIt(world, player, s, p, SalvageGoal())) return "현재 목표가 이 물건의 분해를 이어 감; 되찾지 않음";
+        if (QueueReady(world, player, p, false) != null) return "직전 자기 분해대 요청 처리 미확인";
+        if (!Station(world, player, request.Station, ObjectID.SalvageAndRepairStation, out var t, out _, out string reason) || math.any(t != request.Tile)) return reason ?? "분해대 위치 변경";
+        string gate = AIInventory.Gate(world, player); if (gate != null) return gate;
+        return AIInventory.Read(world, request.Station, request.InputSlot, out var inside) && inside.EqualsExact(p.Current) ? null : "분해대에 넣어 둔 물건이 그 칸에서 바뀜";
+    }
+    internal static bool ReturnTake(World world, Entity player, MaintenanceRequest request, out string why)
+    {
+        var s = Sync(world, player); var p = s.Salvage;
+        why = ReturnStale(world, player, request, s); if (why != null) return false;
+        if (p.PostedKind != "put") { why = "이미 되찾기 요청을 게시함"; return false; }
+        if (math.distance(AIBody.Pos(world, player).xz, (float2)request.Tile) > AICraft.StationRange) { why = "되찾기 직전 시설 거리 이탈"; return false; }
+        int slot = RecoveryDestination(world, player, request.SourceSlot, p.Current, out int room);
+        if (slot < 0 || room < 1 || !AIInventory.Read(world, player, slot, out var before) || before.objectID != ObjectID.None) { why = "가방에 되찾을 빈칸 없음; 분해대 칸에 그대로 둠"; return false; }
+        var move = new AIInventoryMove { mode = "salvage_take", key = request.Key + ":take", normalizedKey = (request.NormalizedKey ?? request.Key) + ":take", label = "분해대 칸에서 가방으로 되찾기1", fromEntity = request.Station, toEntity = player, from = request.InputSlot, to = slot, count = 1, beforeFrom = p.Current, beforeTo = before, chest = request.Station, goal = null, maintenance = request };
+        why = Barrier(world, player, s.Pending, move); if (why != null) return false;
+        var change = Create.MoveAmount(request.Station, request.InputSlot, player, slot, AIInventory.InventoryEnd(world, player, slot), 1, false);
+        if (!AICraft.QueueInventoryChange(world, player, change, out var tick, out why)) return false;
+        p.TakeMove = move;
+        p.RecordPost(tick, change, "take");
+        SetSlotObservation(p, "되찾기 요청 게시; 처리/양쪽 이동 미확인");
+        return true;
+    }
+    // null while the take request is not processed yet (wait = the words); then the record is settled: got = received.
+    internal static string ReturnSeen(World world, Entity player, MaintenanceRequest request, out bool settled, out bool got, int runId = 0)
+    {
+        var s = Sync(world, player); var p = s.Salvage; settled = false; got = false; LastFailShape = null;
+        if (p == null || p.Run != request.PendingRun || p.PostedKind != "take") { settled = true; LastFailShape = s.LastResult; return s.LastResult; }
+        string waiting = QueueReady(world, player, p, false); if (waiting != null) { LastFailShape = waiting; return waiting; }
+        settled = true; return SettleReturn(world, player, s, p, out got, runId);
+    }
+    private static string SettleReturn(World world, Entity player, State s, Pending p, out bool got, int runId = 0)
+    {
+        got = p.TakeMove != null && p.TakeMove.ObservedAmount(world, pendingMaintenance: true) == 1 && AIInventory.Read(world, player, p.TakeMove.to, out var received) && p.TakeMove.MatchesEquipmentReceipt(received);
+        if (got && AIInventory.Read(world, player, p.TakeMove.to, out var taken)) NoteGearMove(p.TakeMove.to, taken, GearSlotChangeKind.TakenFromStation);
+        string fact = got ? $"분해대 {p.Request.Where} 칸 {p.Request.InputSlot}에 넣어 둔 {AIInventory.Text(p.Current)}을(를) 가방 칸 {p.TakeMove.to}(으)로 되찾음(분해하지 않음; 양쪽 변화 확인)"
+            : $"분해대 되찾기 요청은 처리됐지만 양쪽 이동을 확인하지 못함({p.Request.Where}의 보관 칸과 가방을 직접 확인); 이 분해 기록을 마침";
+        LastFailShape = got ? fact
+            : $"분해대 되찾기 요청은 처리됐지만 양쪽 이동을 확인하지 못함({AIFailureText.WhereShape(p.Request.Where)}의 보관 칸과 가방을 직접 확인); 이 분해 기록을 마침";
+        if (ReferenceEquals(s.Salvage, p)) s.Salvage = null;
+        SettledResult(s, p, MaintenanceResultFact.TextOutcome(fact), false, runId);
+        return fact;
+    }
+    // Rebinds a SalvageAndRepairStation entity after chunk reload across Station, PutMove, and TakeMove.
+    private static void RebindSalvage(World world, Pending p, Entity found = default(Entity))
+    {
+        var em = world.EntityManager;
+        if (found == Entity.Null)
+        {
+            if (AtTile(em, p.Request.Station, ObjectID.SalvageAndRepairStation, p.Request.Tile)) return;
+            found = FindAt(world, ObjectID.SalvageAndRepairStation, p.Request.Tile);
+            if (found == Entity.Null) return;
+        }
+        p.Request.Station = found;
+        if (p.PutMove != null) { p.PutMove.toEntity = found; p.PutMove.chest = found; }
+        if (p.TakeMove != null) { p.TakeMove.fromEntity = found; p.TakeMove.chest = found; }
+    }
+    // Settles a parked salvage record when its station disappears from a continuously visible and loaded tile.
+    internal static bool CheckSalvageStationGone(World world, Entity player, out string fact, out bool blocksCurrentGoal)
+    {
+        fact = ""; blocksCurrentGoal = false;
+        if (!States.TryGetValue(AIAgent.Cur, out var known) || known.Salvage == null) return false;
+        if (AIBody.Current is SalvageSkill ss && ss.Status == SkillStatus.Running
+            || AIBody.Current is SalvageReturnSkill sr && sr.Status == SkillStatus.Running) return false;
+        var s = Sync(world, player); ObservePending(world, player, s);
+        var p = s.Salvage;
+        if (p == null || !p.PutConfirmed || p.PostedKind != "put") return false;
+        if (p.Posted && QueueReady(world, player, p, false) != null) return false;
+        string holdKey = $"salvgone:{AIAgent.Cur?.Id}:{p.Run}@{p.Request.Tile.x},{p.Request.Tile.y}";
+        long nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        var em = world.EntityManager;
+        if (AtTile(em, p.Request.Station, ObjectID.SalvageAndRepairStation, p.Request.Tile))
+        {
+            AIBaseStockReader.MoveHeld(holdKey, false, nowMs);
+            return false;
+        }
+        bool canSee = AIVision.CanSee(AIBody.Pos(world, player), p.Request.Tile);
+        bool sure = canSee && AIBaseStockReader.SureTiles(world)(p.Request.Tile.x, p.Request.Tile.y);
+        bool held = AIBaseStockReader.MoveHeld(holdKey, canSee && sure, nowMs);
+        if (!held) return false;
+        Entity found = FindAt(world, ObjectID.SalvageAndRepairStation, p.Request.Tile, includeDisabled: true);
+        if (found != Entity.Null)
+        {
+            RebindSalvage(world, p, found);
+            AIBaseStockReader.MoveHeld(holdKey, false, nowMs);
+            return false;
+        }
+        string stationWhere = p.Request?.Where ?? "";
+        var itemSnap = ItemFactOf(p.Current);
+        AIBaseStockReader.MoveHeld(holdKey, false, nowMs);
+        blocksCurrentGoal = ResumesIt(world, player, s, p, SalvageGoal());
+        var goneOutcome = MaintenanceResultFact.SalvageStationGone(stationWhere, itemSnap, AIMaintenanceRules.RecordResultRev(p.PostedRev, AIGoals.GoalRevision, blocksCurrentGoal), NowUnix(), 0);
+        fact = AIMaintenanceFacts.RenderResult(goneOutcome);
+        SettledResult(s, p, goneOutcome, blocksCurrentGoal);
+        s.Salvage = null;
+        if (!blocksCurrentGoal)
+            AIPlanner.RequestReplan(world, player, EventRecord.ReplanSalvageStationGone(stationWhere, itemSnap), false);
+        return true;
+    }
+    private static void ObserveSalvage(World world, Entity player, State s)
+    {
+        var p = s.Salvage; if (p == null) return;
+        RebindSalvage(world, p);
+        bool running = AIBody.Current is SalvageSkill skill && skill.Status == SkillStatus.Running && skill.PendingRun == p.Run
+            || AIBody.Current is SalvageReturnSkill back && back.Status == SkillStatus.Running && back.PendingRun == p.Run;
+        if (running || !p.Posted) return;   // the running skill settles its own steps; an unposted intent is cleared by its Cleanup
+        if (QueueReady(world, player, p, false) != null) return;
+        // 검수 2절 (a): the salvage request was posted and its skill is gone — settled here by the same rule; the goal
+        // it was posted for is done or closed, never taken up again
+        if (p.PostedKind == "salvage") { SettleSalvage(world, player, s, p, out _); return; }
+        if (p.PostedKind == "take") { SettleReturn(world, player, s, p, out _); return; }
+        if (!p.PutConfirmed)
+        {
+            ObserveSalvagePut(world, player, p);
+            if (!p.PutConfirmed) SalvagePutFailed(world, player, s, p);
+            return;
+        }
+        // put and left there (the skill was stopped before the salvage request): still there?
+        if (AIInventory.Read(world, p.Request.Station, p.Request.InputSlot, out var inside) && !inside.EqualsExact(p.Current))
+        {
+            SettledResult(s, p, MaintenanceResultFact.TextOutcome($"분해대 {p.Request.Where} 칸 {p.Request.InputSlot}에 넣어 둔 {AIInventory.Text(p.Current)}이(가) 그 칸에 없음(지금 {AIInventory.Text(inside)}; 누가 꺼냈거나 분해했을 수 있음, 직접 확인). 이 분해 기록을 마침"));
+            s.Salvage = null;
+        }
+    }
+}

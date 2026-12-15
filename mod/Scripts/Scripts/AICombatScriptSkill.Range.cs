@@ -1,0 +1,189 @@
+// CombatScriptSkill — 전투 전종 R 몸 앞당김 (2026-11-23): the straight shot's side step and the oblique approach (전투 전종 설계 개정 2,
+// 3.3 'R 곧은 탄'). The step is Core/AICombatRange.cs (a pure step); here the reads into it — the shooter's range state (S/AIRangeRead.cs
+// through the sense), the walk map, my walk — the shooter picked, the walk and the lines.
+//   - Fight (S/AICombatScriptSkill.cs): over the fighting body's output (a ⑦r fight, the hold, the flight tried again) — the dodge
+//     replaces its move and lets go of the primary; while no shot is on, an approach toward the shooter is turned ObliqueDeg off the line
+//   - the flight (AICombatScriptSkill.Flee.cs): the dodge comes before the walk and before the ranged walk away (a shot from behind)
+// Lines (설계 6.3 'dodge kind='; Tools/combat-script-tally.mjs counts them):
+//   COMBAT-SCRIPT dodge kind=range go …    the first frame a dodge walks for a shot (start=early|shot|locked, pick, forced, the gap)
+//   COMBAT-SCRIPT dodge kind=range end …   once per shot that was aimed at me or flew within reach of me, after it passed and the hit
+//                                         watch (RangeHitWatch) is over: moved, the gap at the shot and at the pass, hit (drop ≥ RangeHitDrop)
+using System;
+using Unity.Entities;
+using Unity.Mathematics;
+
+public sealed partial class CombatScriptSkill
+{
+    private const float RangeHitWatch = 0.45f;   // the hit shows on my health within ~0.2 s of the shot reaching me (the hit delay) + a tick or two
+    private const int RangeHitDrop = 20;         // a drop this large in the watch is the shot's (a burn tick is 13 [측정])
+    private readonly RangeDodgeMemory _rm = new RangeDodgeMemory();
+    private Entity _rShooter = Entity.Null; private int _rShotSeen = -1;
+    private readonly System.Collections.Generic.Dictionary<Entity, int> _rSeenBy = new System.Collections.Generic.Dictionary<Entity, int>();   // 검수 8 S23: the last shot taken of each shooter
+    private RangeDodgeOut _rLast;   // 검수 8 I3: this frame's dodge (Hold, the move) for the arbitration
+    // 실기 8e42de5a 결함 2 · 3: my health between calls (a drop is seen even when this frame's hurt flag was taken by another branch), the
+    // tracked shot's line and my gap to it over the last frames (the gap at the moment of the hit = the sample one hit delay before the drop)
+    private int _rLastHp = -1; private V2 _rFrom, _rDir; private float _rHitGap = -1f, _rHitAt = -1f, _rLastCallAt = -99f, _rEarliest; private string _rSkip = "";
+    private readonly float[] _rGapT = new float[32], _rGapV = new float[32]; private int _rGapN;
+    private float GapAt(float t)
+    {
+        float best = -1f, bd = float.MaxValue;
+        for (int k = 0; k < Math.Min(_rGapN, _rGapT.Length); k++) { float d = Math.Abs(_rGapT[k] - t); if (d < bd) { bd = d; best = _rGapV[k]; } }
+        return best;
+    }
+    private bool _rTrack, _rMoved, _rForced, _rHit; private string _rPick = "", _rBody = "", _rStart = ""; private float _rGap0, _rShotAt; private int _rShotN, _rE, _rDrop;
+    private bool _rOwed; private float _rOwedUntil, _rPassGap;
+    private bool _rPre, _rPreForced; private float _rPreAt; private string _rPreStart = "", _rPrePick = "";   // a walk started in a wind-up, for the shot that follows
+    private bool _rSaid;
+
+    // a straight shooter the dodge watches: the record's range shot is straight and the entity's state too (not read yet: the record's word)
+    internal static bool Shooter(AICombatSense.Foe f)
+        => f != null && f.Kind != null && f.Kind.Known && f.Kind.RangeP != null && f.Kind.RangeP.Straight && (f.RangeStraight || !f.RangeRead);
+
+    // The dodge of this frame (one call a frame). true: the body is the dodge's — `move` (zero: stand, clear of the line until it passed)
+    private bool RangeDodge(World server, Entity player, float now, AICombatSense.Reads sense, string body, out float2 move)
+    {
+        move = float2.zero;
+        var P = CombatScriptParams.Default;
+        // 결함 2 · 3: the gap sample of this frame, and a drop since the last call (≥ RangeHitDrop: the shot's) while a shot is tracked
+        int hpNow = sense.Hp, dropSeen = _rLastHp > 0 && hpNow >= 0 && hpNow < _rLastHp ? _rLastHp - hpNow : 0; _rLastHp = hpNow;
+        if (_rTrack || _rOwed)
+        {
+            var meV = new V2(sense.Me.x, sense.Me.z);
+            int k = _rGapN++ % _rGapT.Length; _rGapT[k] = now; _rGapV[k] = Math.Abs(AICombatRange.LineGap(_rFrom, _rDir, meV, out _));
+            if (dropSeen > 0 && now >= _rShotAt - 0.05f && !_rHit)
+            {
+                bool realHurt = sense.LastHurtAt >= _rLastCallAt - 1e-4f;
+                bool otherMelee = false;
+                foreach (var of in sense.Foes) if (of.E.Index != _rE && of.Dist <= of.Zone + 0.5f && (of.Phase == 2 || of.Phase == 1 && of.PhaseLeft >= 0f && of.PhaseLeft < 0.3f)) otherMelee = true;
+                if (AICombatRange.ShotHit(dropSeen, realHurt, now - _rShotAt, _rEarliest, otherMelee, sense.DotSeen > 0, P.RangedDotTick, RangeHitDrop, out string skip)) { _rHit = true; _rDrop = dropSeen; _rHitAt = now - _rShotAt; _rHitGap = GapAt(now - P.VictimHitDelay); }
+                else if (dropSeen >= RangeHitDrop && _rSkip == "") _rSkip = skip + dropSeen;   // a large drop left out: why (on the end line)
+            }
+        }
+        _rLastCallAt = now;
+        RangeEndLine(now, sense);
+        // the shooter: the one whose shot / early walk is under way, else the most urgent — a shot that comes at me, a wind-up aimed at me
+        AICombatSense.Foe f = null;
+        if (_rShooter != Entity.Null && (_rm.Active || _rm.HasLine && !_rm.Passed)) sense.By.TryGetValue(_rShooter, out f);
+        if (f == null)
+        {
+            float bestT = float.MaxValue;
+            foreach (var c in sense.Foes)
+            {
+                if (!Shooter(c) || c.Dist > c.Kind.RangeP.RangeMax + 3f) continue;
+                float t = float.MaxValue;
+                if (c.RangePhase == RangePhase.Shot && c.ShotN > 0 && c.ShotN != (_rSeenBy.TryGetValue(c.E, out int seen) ? seen : -1) && c.ShotHasLine)
+                {
+                    float gap = Math.Abs(AICombatRange.LineGap(new V2(c.ShotFrom.x, c.ShotFrom.y), new V2(c.ShotDir.x, c.ShotDir.y), new V2(sense.Me.x, sense.Me.z), out float along));
+                    if (gap < c.Kind.RangeP.Need + c.Kind.RangeP.ReactPad && along > -0.5f) t = 0f;   // 검수 8 I3: only a line that passes within reach of me
+                }
+                else if (c.RangePhase == RangePhase.Windup && c.RangeAimMe) t = Math.Max(0f, c.RangeLeft);
+                if (t < bestT) { bestT = t; f = c; }
+            }
+            if (f != null && f.E != _rShooter) { _rShooter = f.E; int keep = _rm.ObliqueSide; _rm.Reset(); _rm.ObliqueSide = keep; _rm.ShotN = _rSeenBy.TryGetValue(f.E, out int s0) ? s0 : -1; _rShotSeen = _rm.ShotN; }
+        }
+        _rLast = default;
+        if (f == null) return false;
+        var R = f.Kind.RangeP;
+        bool windup = f.RangePhase == RangePhase.Windup;
+        var i = new RangeShotIn
+        {
+            Now = now, Me = new V2(sense.Me.x, sense.Me.z), Shooter = new V2(f.Pos.x, f.Pos.z),
+            Phase = f.RangePhase, WindupLeft = f.RangeLeft, AimMe = f.RangeAimMe, Locked = f.RangeLocked, Final = f.RangeFinal,
+            LineFrom = windup ? new V2(f.RangeFrom.x, f.RangeFrom.y) : new V2(f.ShotFrom.x, f.ShotFrom.y),
+            LineDir = windup ? new V2(f.RangeDir.x, f.RangeDir.y) : new V2(f.ShotDir.x, f.ShotDir.y),
+            HasLine = windup ? f.RangeHasLine : f.ShotHasLine,
+            ShotN = f.ShotN, ShotAge = Math.Max(0f, now - f.ShotAt),
+            Walk = P.Walk * sense.MySlow, Body = sense.BodyRadius, Ground = GroundNow(server, player, sense, now), SwingLeft = SwingRest(server, player),
+        };
+        int shotBefore = _rm.ShotN;
+        var o = AICombatRange.Step(i, _rm, R);
+        if (_rm.ShotN != shotBefore)
+        {
+            // a new shot: tracked for its end line; a walk started in its wind-up (early, locked) counts as its dodge
+            _rShotSeen = _rm.ShotN; _rSeenBy[f.E] = _rm.ShotN;
+            if (_rTrack && !_rOwed) RangeOwe(now, -1f);   // the shot before never passed in view: its line now
+            if (_rOwed) { _rOwedUntil = now; RangeEndLine(now, sense); }   // … and one still in its hit watch is written before this one is tracked
+            bool pre = _rPre && now - _rPreAt <= R.Tell + 0.5f; _rPre = false;
+            _rTrack = true; _rMoved = pre; _rStart = pre ? _rPreStart : ""; _rPick = pre ? _rPrePick : ""; _rForced = pre && _rPreForced;
+            _rBody = body; _rGap0 = Math.Abs(_rm.Gap0); _rShotAt = _rm.ShotAt; _rShotN = f.ShotN; _rE = f.E.Index; _rHit = false; _rDrop = 0;
+            _rFrom = _rm.From; _rDir = _rm.Dir; _rHitGap = -1f; _rHitAt = -1f; _rGapN = 0; _rSkip = "";
+            AICombatRange.LineGap(_rFrom, _rDir, new V2(sense.Me.x, sense.Me.z), out float al0);   // 재실기 결함 2: how far along the line I am (its spawn point is _rFrom)
+            _rEarliest = AICombatRange.EarliestHit(Math.Max(0f, al0) + R.SpawnAhead, R, sense.BodyRadius);
+        }
+        if (o.Go)
+        {
+            string start = o.Early ? "early" : o.Back ? "back" : windup && f.RangeLocked && !f.RangeFinal ? "locked" : "shot";
+            if (_rTrack && !_rOwed && !windup) { if (!_rMoved) { _rMoved = true; _rStart = start; _rPick = o.Pick; _rForced = o.Forced; } }
+            else { _rPre = true; _rPreAt = now; _rPreStart = start; _rPrePick = o.Pick; _rPreForced = o.Forced; }
+            AIPlayerSpikeMod.Log($"COMBAT-SCRIPT dodge kind=range go fight=#{_st.FightN} e={f.E.Index} {f.Name} #{(windup ? f.ShotN + 1 : f.ShotN)} body={body} start={start} pick={o.Pick} forced={(o.Forced ? 1 : 0)} dist={f.Dist:F2} gap={o.Gap:F2} need={o.Need:F2} impactIn={o.ImpactIn:F2} windupLeft={f.RangeLeft:F2} locked={(f.RangeLocked ? 1 : 0)} walk={i.Walk:F2} hp={sense.Hp}");
+            _st.RangeDodges++; if (o.Forced) _st.RangeForced++;
+        }
+        if (o.Passed && _rTrack && !_rOwed) RangeOwe(now, o.PassGap);
+        if (!_rSaid && (o.Go || o.Dodging))
+        {
+            _rSaid = true;
+            AIPlayerSpikeMod.Log($"COMBAT-SCRIPT program fight=#{_st.FightN} body=range-dodge kind={f.Id} e={f.E.Index} {R.Text()} early={(AICombatRange.Close(f.Dist, R, i.Walk, i.Body) ? 1 : 0)}@{f.Dist:F1} straightState={(f.RangeStraight ? 1 : 0)} locked={(f.RangeLocked ? 1 : 0)} (설계 3.3 R 앞당김)");
+        }
+        _rLast = o;
+        if (!o.Dodging) return false;
+        if (!o.Waits) _st.Dodging = true;   // P2 (I9a): a safety refusal waits for the dodge's end (검수 8 I3: not while only holding clear / keeping off)
+        move = new float2(o.MoveX, o.MoveY);
+        return true;
+    }
+
+    // 검수 8 I3: holding clear of a line — does a walk along the move keep me out of it (true with no line held)
+    private bool RangeKeepsClear(AICombatSense.Reads sense, float2 move)
+        => !_rLast.Dodging || !_rLast.Waits
+           || (_rLast.Back ? math.lengthsq(move) < 1e-8f || math.distance(sense.Me.xz + math.normalize(move) * (CombatScriptParams.Default.Walk * sense.MySlow * AICombatRange.HoldLook), new float2(_rm.ShooterAt.x, _rm.ShooterAt.y)) >= _rLast.BackDist   // 결함 1: keeping off a wind-up
+           : AICombatRange.KeepsClear(new V2(sense.Me.x, sense.Me.z), new V2(move.x, move.y), CombatScriptParams.Default.Walk * sense.MySlow, _rm.From, _rm.Dir, _rLast.Need, AICombatRange.HoldLook));
+
+    // 검수 9 S29: my swing's rest (0 none / not read)
+    private static float SwingRest(World server, Entity player) { try { AIMotion.Swing(server, player, out float left, out _, out _); return Math.Max(0f, left); } catch { return 0f; } }
+    // 검수 9 I4: the melee target's hit — seconds to it while its wind-up runs (-1 none / not read), and its reach
+    private static float MeleeIn(AICombatSense.Foe t) => t != null && t.Phase == 1 && t.PhaseLeft >= 0f ? t.PhaseLeft + CombatScriptParams.Default.VictimHitDelay : -1f;
+
+    private void RangeOwe(float now, float passGap) { _rOwed = true; _rOwedUntil = now + RangeHitWatch; _rPassGap = passGap; }
+    // the skill ends: a shot still tracked (or its hit watch) writes its end line now
+    private void RangeFlush(float now)
+    {
+        if (!_rTrack && !_rOwed) return;
+        if (!_rOwed) { _rOwed = true; _rPassGap = -1f; }
+        _rOwedUntil = now;
+        RangeEndLine(now, AICombatSense.Cur);
+    }
+
+    // the end line once the hit watch after the pass is over (a hit in the watch is counted on the way)
+    private void RangeEndLine(float now, AICombatSense.Reads sense)
+    {
+        if (!_rOwed) return;
+        if (now < _rOwedUntil) return;
+        _rOwed = false; _rTrack = false;
+        if (_rHit) _st.RangeHits++;
+        _st.RangeShots++;
+        AIPlayerSpikeMod.Log($"COMBAT-SCRIPT dodge kind=range end fight=#{_st.FightN} e={_rE} #{_rShotN} body={_rBody} moved={(_rMoved ? 1 : 0)} start={(_rStart == "" ? "-" : _rStart)} pick={(_rPick == "" ? "-" : _rPick)} forced={(_rForced ? 1 : 0)} gap0={_rGap0:F2} gap={(_rPassGap >= 0f ? _rPassGap.ToString("F2") : "-")} hit={(_rHit ? 1 : 0)} drop={_rDrop} hitGap={(_rHitGap >= 0f ? _rHitGap.ToString("F2") : "-")} hitAt={(_rHitAt >= 0f ? _rHitAt.ToString("F2") : "-")} earliest={_rEarliest:F2}{(_rSkip != "" ? " dropLeftOut=" + _rSkip : "")} hp={sense.Hp} (shots {_st.RangeShots}, hits {_st.RangeHits})");
+    }
+
+    // over the fighting body's output (a ⑦r fight, the hold, the flight tried again): the dodge, else the oblique approach toward a shooter
+    private void RangeOver(World server, Entity player, float now, AICombatSense.Reads sense, AICombatSense.Foe target, ref CombatBodyOut o, string body)
+    {
+        if (RangeDodge(server, player, now, sense, body, out _))
+        {
+            // 검수 8 I3: one input of the body and the shot's dodge (Core AICombatRange.Arbitrate) — the melee body's own dodge first, the body's
+            // walk and swing on while they keep me clear of the line
+            var pick = AICombatRange.Arbitrate(_rLast, _rm, new V2(sense.Me.x, sense.Me.z), CombatScriptParams.Default.Walk * sense.MySlow, o.State == CombatBodyState.Dodge, new V2(o.MoveX, o.MoveY), o.Primary,
+                target != null, target != null ? new V2(target.Pos.x, target.Pos.z) : new V2(0f, 0f), out V2 mv, out bool prim, MeleeIn(target), target != null ? target.Zone : 0f, GroundNow(server, player, sense, now));
+            if (_rLast.Go && pick == AICombatRange.OverPick.Range) { _turn = 0; StopWalk(); }   // 검수 8 S25: a turn left from an earlier walk does not bend the side step
+            o.MoveX = mv.x; o.MoveY = mv.y; o.Primary = prim;
+            if ((pick == AICombatRange.OverPick.Range || pick == AICombatRange.OverPick.Slide) && mv.Len > 1e-4f) { o.FaceX = mv.x; o.FaceY = mv.y; }
+            return;
+        }
+        if (target == null || !Shooter(target) || body != "fight") return;
+        float mx = o.MoveX, my = o.MoveY;
+        if (mx * mx + my * my < 1e-6f) return;
+        float tx = target.Pos.x - sense.Me.x, tz = target.Pos.z - sense.Me.z, tl = math.sqrt(tx * tx + tz * tz);
+        if (tl < 1e-4f || (mx * tx + my * tz) / (tl * math.sqrt(mx * mx + my * my)) < 0.7f) return;   // only a walk toward it
+        var w = AICombatRange.Oblique(new V2(sense.Me.x, sense.Me.z), new V2(target.Pos.x, target.Pos.z), _rm.ObliqueSide, GroundNow(server, player, sense, now), target.Kind.RangeP, CombatScriptParams.Default.StepLook, out int side);
+        _rm.ObliqueSide = side;
+        o.MoveX = w.x; o.MoveY = w.y;
+    }
+}

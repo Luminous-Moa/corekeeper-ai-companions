@@ -1,0 +1,921 @@
+// AIBrain — the move / exploration rules' wiring (이동·탐험 스크립트 설계 2026-11-13, 4장; 커밋 4: the exploration step; the
+// rules and their numbers are Core/AIMoveRun.cs and Core/AIMoveScript.cs). The third area of the step scripts' table
+// (AIBrain.StepScript.cs _stepAreas: gather, craft, move).
+// Exploration, movement, following and destination approaches share the same pick and recheck path.
+// What the rules change while they are in charge (MoveScriptInCharge):
+//  - the goal's choices all stay direct and an open gather/move list is closed (설계 4-4; KeepGoalDirect in the table);
+//  - a run that enters a room stands for its exit answer instead of walking in and around (AITravel.cs BeginWander);
+//  - the walking exits get their verdict here from the same look (AITravel.Judge), with the values the build filled
+//    (AITravel.FillExitValues: the way in, the exit's own record, the rooms it leads into).
+// Lines: "DECISION #n SCRIPT rule=M-… … area=move", "SCRIPT-REPLAN … area=move", "SCRIPT-STATS … area=move" (area= last).
+// 커밋 5 (설계 2-5): goto · home · the grave too (MoveStepRules.Owns). For those steps the rows of the destination walks carry
+// their plan (the cached PlanC of the build: tiles, walls, the base edge walls it opens, for the edge way what it saves and
+// whose walls they are), the base keeping's repair / pickup rows their tiles, and the facts the destination, the body's side of
+// the base plan, the wall blocks in the bag and which opened edge walls are open now. The map verdict's digs are built for
+// these steps when no walk to the destination is offered (MoveScriptDestDigs → AIBrain.Candidates.Explore.cs). After a
+// grave's recovery the step waits for one bag sort (MoveScriptGraveTidyHolds ← AIGrave.GoalDone; BagTidySkill below).
+// Lines added: "SCRIPT move edge #n: … area=move", "SCRIPT move grave tidy: … area=move".
+using System;
+using System.Collections.Generic;
+using PugTilemap;
+using Unity.Entities;
+using Unity.Mathematics;
+using UnityEngine;
+
+public static partial class AIBrain
+{
+    public const float MoveScriptHeartbeatSeconds = 5f;   // a running action is looked at again at least this often (as the gather script's)
+    private sealed class MoveScriptRun : WalkingPickRun<MoveRunState>
+    {
+        public MoveScriptRun() : base(MovePickWords) { }
+        public int GoalRev = -1;
+        public AICandidate Pick; public MoveRunPick Decision; public MoveRow Row; public bool Pending;
+        public float Standing, LastFrame = -1f, LastStats = -1f; public int UpperCalls;
+        public int CombatN = -1;   // the combat mode count (AICombatChoices.N) at the last pick: a fight since then is time away
+        public WalkEnd Handover;   // a SideNone halt no move state took (no move goal then, or the goal changed): the next state takes it over while its run stands
+        // 커밋 5 바꿈 2: the goal revision a bag sort after the grave is owed for (from when) / was done for; 바꿈 1: the frame's look at the opened edge walls
+        public int TidyRev = -1, TidyDoneRev = -1; public float TidyAt;
+        public bool DigTrackInit; public int2 DigStartTile; public int DigWallsMined;
+        public int ConsecutiveErrors; public bool ErrorReported;
+        public bool ApproachNoCloser; public float ApproachElapsed, ApproachBestDist, ApproachDistNow; public string ApproachTargetKey = "";
+        // (the host doors seen are no longer kept here: HostDoorBook _hostDoors below, per character apart from this run — 호스트 문 채집)
+    }
+    // per character (member id); not part of the recorded brain state (like the gather script's runs)
+    private static readonly Dictionary<string, MoveScriptRun> _msRuns = new Dictionary<string, MoveScriptRun>(StringComparer.Ordinal);
+    // the combat script's Released, whatever the goal: a flight and an 'all killed' end go into the member's failure memory (its Fled records: AIWayLayer.Memory.NoteFled)
+    private static readonly bool _msFightSpots = MoveScriptListen();
+    private static bool MoveScriptListen() { AICombatEvents.Released += MoveScriptFightReleased; return true; }
+    // the combat script's Taken / Released: the frame hook does not run while it holds the fight (AIBrain.Loop.cs) — the way layer
+    // listens (AIWayLayer: one hold per member) and tells the rules they are away by its events (MoveScriptAway)
+    private static readonly bool _msWayLayer = AIWayLayer.Listen();
+    internal static void MoveScriptAway(string member, float now)
+    {
+        DestApproachAway(member);
+        if (_msRuns.TryGetValue(member ?? "", out var m) && m.St != null) m.St.AwayAt(now);
+    }
+    // A TravelSkill halt, the moment it halts (AIWayLayer.Ended): held by the rules of the member's move goal now (in charge or
+    // away). Not now a move goal, or the goal's state not made yet: a SideNone is kept as the member's hand-over (the latest one),
+    // which the next move state takes over while that run still stands (MsState)
+    internal static void MoveScriptTake(WalkEnd e)
+    {
+        if (e == null || string.IsNullOrEmpty(e.Member)) return;
+        if (!_msRuns.TryGetValue(e.Member, out var run)) _msRuns[e.Member] = run = new MoveScriptRun();
+        if (MoveScriptGoal && run.St != null && run.GoalRev == AIGoals.GoalRevision)
+            foreach (var over in run.St.Take(e, e.Time, MoveRunParams.For(e.Member))) AIPlayerSpikeMod.Log($"SCRIPT move end dropped (over {MoveRunParams.For(e.Member).HeldEndMax} held) {over.Halt} {over.HaltId} area=move");
+        else if (e.Halt == MoveHalt.SideNone) run.Handover = e;
+    }
+    // Returns the active destination coordinates and commit key when the move script owns this destination run.
+    internal static (int x, int y, string key)? MoveScriptDestInfo(string runKey)
+    {
+        if (MoveScriptGoal && !string.IsNullOrEmpty(runKey)
+            && _msRuns.TryGetValue(AIAgent.Cur.Id ?? "", out var r) && r.St != null
+            && r.GoalRev == AIGoals.GoalRevision
+            && r.St.TryGetDestInfo(runKey, out int x, out int y, out string key))
+            return (x, y, key);
+        return null;
+    }
+    private static void MoveScriptFightReleased(CombatReleased r)
+    {
+        try { AIWayLayer.Memory.NoteFled(r); } catch (Exception e) { AIPlayerSpikeMod.LogError("move rules: fled place note failed", e); }
+    }
+    private static MoveScriptRun MsRun
+    {
+        get
+        {
+            string id = AIAgent.Cur.Id ?? "";
+            if (!_msRuns.TryGetValue(id, out var r)) _msRuns[id] = r = new MoveScriptRun();
+            return r;
+        }
+    }
+    // the step is one the move rules own (커밋 4: the exploration step; 커밋 5: goto · home · the grave)
+    internal static bool MoveScriptGoal => Goal.IsReal && (MoveStepRules.It.Owns(Goal.kind) || DestApproachOn);
+    internal static bool MoveScriptInCharge => MoveScriptGoal && !AICombatChoices.On && !S._inCombat && !AITestControl.Held;
+    // 커밋 5 (설계 2-0): the rules want a way out (their PreferDig — the gather script's GatherScriptWayOut form)
+    internal static bool MoveScriptWayOut => MoveScriptInCharge && _msRuns.TryGetValue(AIAgent.Cur.Id ?? "", out var r) && r.St != null && r.GoalRev == AIGoals.GoalRevision && r.St.PreferDig;
+    // 커밋 5 (설계 2-0): the build makes the map verdict's digs for a goto / home / grave step with no walk to the destination
+    // (a goal dig in the craft list) — MoveStepRules.DestDigs
+    internal static bool MoveScriptDestDigs(List<AICandidate> lCraft) =>
+        !DestApproachWalkOnly && MoveStepRules.DestDigs(MoveScriptInCharge, DestApproachOn ? GoalKind.Goto : Goal.kind, lCraft != null && lCraft.Exists(c => c.kind == "dig" && c.progress && c.exploreDig == 0 && !c.digOut), MoveScriptWayOut);
+
+    // Evaluates whether off-screen follow should open map-verdict dig choices using direct blocker tile matching.
+    internal static bool MoveScriptFollowDigs(World server, Entity player, float now, FollowHostState host,
+        List<AICandidate> lFollow, List<AICandidate> lMine, List<AICandidate> lDig, List<AICandidate> lCraft, List<AICandidate> lOther,
+        string curKey, Func<AICandidate, bool> doable)
+    {
+        bool runningFollow = AIBody.Current is FollowSkill fs && fs.Status == SkillStatus.Running && !string.IsNullOrEmpty(host.Key) && fs.Key == host.Key;
+        _msRuns.TryGetValue(AIAgent.Cur?.Id ?? "", out var mr);
+        MoveRunState activeSt = mr != null && mr.St != null && mr.GoalRev == AIGoals.GoalRevision ? mr.St : null;
+        bool hasUsableFollow = lFollow != null && lFollow.Exists(c =>
+            c.kind == "follow" && c.progress && c.key == host.Key
+            && (!AIWayLayer.Choices.WayLost(c.key) || (activeSt != null && activeSt.IsFollowWayLostReleased(c.key)))
+            && (activeSt == null || !activeSt.Excluded(c.key, now)));
+        bool hasUsableBlocker = false;
+        var blockers = S._pathBlockers;
+        if (blockers != null && blockers.Count > 0)
+        {
+            foreach (var pool in new[] { lMine, lDig, lCraft, lOther })
+            {
+                if (pool == null) continue;
+                foreach (var c in pool)
+                {
+                    if (c == null || !AIFieldChoices.BlockerKind(c.kind)) continue;
+                    if (AIFieldChoices.BlockerIndex(blockers, c.tile.x, c.tile.y) <= 0) continue;
+                    if (c.key == curKey) continue;
+                    if (doable != null && !doable(c)) continue;
+                    string exKey = MoveRunState.ExKeyOf(c.kind ?? "", c.key ?? "", c.tile.x, c.tile.y);
+                    if (activeSt != null && activeSt.Excluded(exKey, now)) continue;
+                    hasUsableBlocker = true;
+                    break;
+                }
+                if (hasUsableBlocker) break;
+            }
+        }
+        return MoveStepRules.FollowDigs(MoveScriptInCharge, Goal.kind, host.Known, host.Visible, host.Near,
+            host.Dist, MoveRunParams.For(AIAgent.Cur?.Id).FollowFarNoDigTiles, runningFollow, hasUsableFollow, hasUsableBlocker, MoveScriptWayOut);
+    }
+
+    // 커밋 5 (바꿈 2, 사용자 결정 2026-11-14): AIGrave.GoalDone asks this when the grave is gone and the bag grew — true holds the
+    // step's end for one bag sort (the rules pick M-무덤뒤정리, BagTidySkill). Not held: the rules not in charge of this step,
+    // nothing to sort (the existing condition: AIInventoryBulk's sort_bag offered — fewer than 2 items outside the
+    // hotbar is not), the sort done (or failed), or GraveTidyHoldSeconds passed.
+    internal static bool MoveScriptGraveTidyHolds(World server, Entity player, out string wait)
+    {
+        wait = "";
+        if (!MoveScriptInCharge || Goal.kind != GoalKind.Grave) return false;   // 검수 1 고치면 좋음 2: only while the rules decide (not in a fight, a list …)
+        var run = MsRun; int rev = AIGoals.GoalRevision; float now = Time.realtimeSinceStartup;
+        if (run.TidyDoneRev == rev) return false;
+        if (run.TidyRev != rev)
+        {
+            bool want = false; string why = "";
+            try { want = AIInventoryBulk.Moves(server, player, "bag", Entity.Null, sortOnly: true).Exists(m => m.mode == "sort_bag"); if (!want) why = AIInventoryBulk.Stale(server, player, new AIInventoryMove { mode = "sort_bag", fromEntity = player, toEntity = player }) ?? "정렬 선택지 없음"; }
+            catch (Exception e) { AIPlayerSpikeMod.LogError("move rules: grave tidy check failed", e); why = e.GetType().Name; }
+            if (!want) { run.TidyDoneRev = rev; AIPlayerSpikeMod.Log($"SCRIPT move grave tidy: not sorted ({why}) — the step ends as before area=move"); return false; }
+            run.TidyRev = rev; run.TidyAt = now; _needCall = true; _needReason = "이동탐험 스크립트: 무덤 회수 뒤 가방 정렬";
+            AIPlayerSpikeMod.Log($"SCRIPT move grave tidy: the grave is recovered — one bag sort before the step ends (goal rev {rev}) area=move");
+        }
+        if (now - run.TidyAt > MoveRunParams.For(AIAgent.Cur.Id).GraveTidyHoldSeconds)
+        {
+            run.TidyDoneRev = rev;
+            AIPlayerSpikeMod.Log($"SCRIPT move grave tidy: not done within {MoveRunParams.For(AIAgent.Cur.Id).GraveTidyHoldSeconds:F0}s — the step ends without it area=move");
+            return false;
+        }
+        wait = "내 무덤 회수 끝 — 가방 정렬 한 번을 마치면 끝냄";
+        return true;
+    }
+    private static bool MoveTidyOwed(MoveScriptRun run) => Goal.kind == GoalKind.Grave && run.TidyRev == AIGoals.GoalRevision && run.TidyDoneRev != AIGoals.GoalRevision;
+
+    // 커밋 5: the destination of a goto / home / grave step (goto: the place's centre, home: the main base, the grave: the step's tile)
+    private static bool MoveDest(World server, Entity player, out int2 dest, out string label)
+    {
+        dest = default; label = "";
+        try
+        {
+            if (DestApproachOn) return DestApproachDest(out dest, out label);
+            if (Goal.kind == GoalKind.Home) { dest = AIBase.BaseTile; label = "기지"; return true; }
+            if (Goal.kind == GoalKind.Goto)
+            {
+                if (!AIPlaces.Parse(Goal.where, out var r, out _) || AIPlaceGoal.Resolve(server, player, r, out var t) != null || t == null) return false;
+                dest = t.Center; label = t.Label; return true;
+            }
+            if (Goal.kind == GoalKind.Grave)
+            {
+                string w = AILifeGoalForm.Text(Goal.where);
+                if (w == null || !AIPlaces.Parse(w, out var r, out _) || !r.HasTile) return false;
+                dest = new int2(r.X, r.Y); label = $"내 무덤 ({r.X},{r.Y})"; return true;
+            }
+            if (Goal.kind == GoalKind.Hunt)
+            {
+                return AIBossHunt.TryTarget(out dest, out label);
+            }
+        }
+        catch (Exception e) { AIPlayerSpikeMod.LogError("move rules: destination failed", e); }
+        return false;
+    }
+    private static void MoveDestRow(World server, Entity player, MoveRunRow r, AICandidate c, Func<int2, ObjectID, bool> placed)
+    {
+        r.Dest = true;
+        bool walkOnly = c.digWalkOnly || DestApproachWalkOnly;
+        var plan = PlanC(server, player, c.tile, out _, walkOnly: walkOnly);
+        if (plan == null) return;
+        var way = !walkOnly && c.digAvoidExplosive ? PlanC(server, player, c.tile, out _, walkOnly: false, noExplosive: true) ?? plan : plan;
+        r.Way = AIWayLayer.Facts.FromPlan(way, Time.realtimeSinceStartup, placed);
+        r.DestSteps = r.Way.HasValue ? r.Way.Value.KnownTiles : way.path.Count;
+        r.DestWalls = r.Way.HasValue ? r.Way.Value.KnownWalls.Total : way.walls.Count;
+        r.ViaDoor = MoveViaDoor(way);
+        MoveOthersOn(way, r, placed);
+        if (r.OthersWalls > 0) MoveOthersRound(server, player, r, c, way);
+    }
+    private static void MoveOthersOn(TunnelPlan way, MoveRunRow r, Func<int2, ObjectID, bool> placed)
+    {
+        if (way == null || placed == null) return;
+        foreach (var w in way.walls)
+            if (!way.breaks.ContainsKey(w.p) && placed(w.p, w.obj)) { if (r.OthersWalls++ == 0) r.OthersAt = $"({w.p.x},{w.p.y})"; }
+    }
+
+    private sealed class MoveRound { public float At; public int2 From; public TunnelPlan Plan; public string Why; }
+    private static readonly Dictionary<string, MoveRound> _msRounds = new Dictionary<string, MoveRound>(StringComparer.Ordinal);
+    private static void MoveOthersRound(World server, Entity player, MoveRunRow r, AICandidate c, TunnelPlan way)
+    {
+        var rd = MoveOthersRoundOf(server, player, c.tile, true);
+        if (DigFillRules.KeepPlain(rd.Plan != null ? rd.Plan.TotalEst : -1, way.TotalEst, rd.Plan != null && rd.Plan.partial, way.partial)) return;
+        if (rd.Plan == null) return;
+        r.OthersRound = true; r.OthersWalls = 0; r.OthersAt = "";
+        r.Way = AIWayLayer.Facts.FromPlan(rd.Plan, Time.realtimeSinceStartup);
+        r.DestSteps = r.Way.HasValue ? r.Way.Value.KnownTiles : rd.Plan.path.Count;
+        r.DestWalls = r.Way.HasValue ? r.Way.Value.KnownWalls.Total : rd.Plan.walls.Count;
+        r.ViaDoor = MoveViaDoor(rd.Plan);
+        try { if (rd.Plan.RiskText(server) != "") r.Explosive = true; } catch { }
+    }
+    // the way to a tile with every wall someone else made closed, kept per character and tile (Why: the planner's reason)
+    // planCKeep — a way past a base wall is kept while the body is within max(2, its tiles / 10), PlanC's rule (MoveStepRules.RoundKept)
+    private static string MoveRoundKey(int2 tile) => (AIAgent.Cur.Id ?? "") + "|" + tile.x + "," + tile.y;
+    private static bool MoveRoundKept(MoveRound rd, float now, int2 me, int2 tile, bool planCKeep)
+        => rd != null && MoveStepRules.RoundKept(rd.Plan != null, now - rd.At, math.cmax(math.abs(rd.From - me)), rd.Plan != null ? rd.Plan.path.Count : 0, math.distance((float2)me, (float2)tile), planCKeep);
+    private static MoveRound MoveOthersRoundOf(World server, Entity player, int2 tile, bool planCKeep = false)
+    {
+        float now = Time.realtimeSinceStartup; int2 me = AIEdge.StandTile(server, AIBody.Pos(server, player));
+        string key = MoveRoundKey(tile);
+        // 재검수 3 고치면 좋음 (the cost): a found way is kept 5 s / 2 tiles as before; no way (a closed base: the search spreads to
+        // its cap) is kept 10 s and within max(6, an eighth of the distance) — PlanC's own rule for a no-way plan (AIBrain.Preparation.cs)
+        bool keep = _msRounds.TryGetValue(key, out var rd) && MoveRoundKept(rd, now, me, tile, planCKeep);
+        if (!keep)
+        {
+            var close = AIWayLayer.PlacedWallCloser(server, player);
+            TunnelPlan rp; string rwhy;
+            // 모드성능 S5 (설계 5-1 "결과가 올 때까지 앞 판정을 유지"): with a verdict already kept for this tile, the new one is searched on the
+            // path worker and the kept one answers until it is there (a job begun more than 2 tiles away or 60 frames ago is dropped);
+            // the first verdict for a tile is searched here as before (in the decision window)
+            // 검수 3 M3: a verdict no longer kept answers while its new job runs for MoveRoundWaitSeconds more than its keep time (5 s found, 10 s
+            // none: MoveStepRules.RoundKept) — older (a walking member whose new job is cancelled at each ask as it moves on), this tile's verdict is
+            // searched here, now, as before S5 (PLAN-SYNC move.round)
+            bool old = rd != null && now - rd.At > (rd.Plan != null ? 5f : 10f) + MoveRoundWaitSeconds;
+            var tk = AIBodyPlans.Named("round:" + key);
+            if (tk != null && (math.cmax(math.abs(tk.Start - me)) > 2 || tk.Changed || tk.WaitFrames > 60 || old && !tk.Done)) { AIBodyPlans.Cancel(tk); AIBodyPlans.SetNamed("round:" + key, null); tk = null; }
+            if (rd != null && !old && tk == null)
+            {
+                var bp = AIBody.Pos(server, player);
+                tk = AIBodyPlans.Begin("move.round", AITunnel.BeginBodyPlan(server, player, bp, tile, closeWall: close), me, tile);
+                AIBodyPlans.SetNamed("round:" + key, tk);
+            }
+            if (rd != null && !old && !tk.Done) return rd;
+            if (tk != null && tk.Done) { AIBodyPlans.SetNamed("round:" + key, null); rp = tk.Result; rwhy = tk.Reason; }
+            else using (AIFrameProf.S("move.round")) rp = AITunnel.Plan(server, player, tile, out rwhy, closeWall: close);
+            _msRounds[key] = rd = new MoveRound { At = now, From = me, Plan = rp, Why = rwhy };
+            if (_msRounds.Count > 64) MoveRoundsClear();
+        }
+        return rd;
+    }
+    private const float MoveRoundWaitSeconds = 5f;
+    private static void MoveRoundsClear() { _msRounds.Clear(); AIBodyPlans.DropNamedAll("round:"); }
+    // Registers host door callbacks on AIEdge at static initialization.
+    private static readonly bool _msCloseHook = MoveCloseHook();
+    private static bool MoveCloseHook() { AIEdge.ExtraWalkDoor = MoveScriptHostDoor; AIEdge.ExtraWalkDoorTiles = MoveScriptHostDoorTiles; return true; }
+    // 이동탐험 커밋 5 호스트 문 (사용자 결정 2026-11-15): a door someone else placed is a door the walk opens, passes and closes.
+    // 호스트 문 모든 걸음 (사용자 결정 2026-11-16 "B로. 있는 문을 못 지나가는게 말이 안 돼. 언제든 상호작용 가능하도록"): in every
+    // walk — follow, farm, craft, place, store, no goal, a fight — as the move / gather walks before (the gate 'the move or the
+    // gather rules in charge', HostDoorRulesInCharge, is gone). Kept: only a door this character saw (HostDoorBook) — the
+    // planners plan on what the character observed (the travel map, AIVision); a door never seen would be a fact about ground
+    // it has no look at (AITunnel reads an unseen tile as a door when PassDoorTile says so). The look runs in every body frame
+    // (HostDoorFrame from AIBody.Tick, any skill, any goal) and once more when a walk takes the doors near (HostDoorLookNow from
+    // AIWalkStep.TakeDoorsNow), so a door is known as soon as it is in view in any walk. Not read by the enemy reach
+    // (AIEdge.Reach reads IsWalkDoorTile: a host door still stops enemies) nor by the own-door close (AIEdge.TrackDoor:
+    // IsWalkDoorTile); a host door a walk opened is owed a close by the walk's door step itself (AIWalkStep.RunDoorStep →
+    // AIEdge.OweHostDoor), whatever walk it is. The doors seen are kept per character (Core/AIHostDoors.cs HostDoorBook, by
+    // member id and world — 호스트문채집 검수 1 M1). Team doors (AIEdge.TeamDoorTile) are every walk's and are not this
+    private static readonly HostDoorBook _hostDoors = new HostDoorBook();
+    private static bool MoveScriptHostDoor(int2 t) => _hostDoors.Pass(AIAgent.Cur?.Id, AIPlayerSpikeMod.WorldId, true, t);   // 호스트문채집 검수 1 M1: this world's only
+    private static IEnumerable<int2> MoveScriptHostDoorTiles() => _hostDoors.Tiles(AIAgent.Cur?.Id, AIPlayerSpikeMod.WorldId, true);
+    // Every body frame (AIBody.Tick, beside AIEdge.TrackDoor — any skill, any goal, a fight too): the walk's hook is kept on and the
+    // doors in view are looked at every HostDoorBook.LookSeconds (the clock is the character's, so a second caller would not look twice)
+    internal static void HostDoorFrame(World server, Entity player, float now)
+    {
+        if (AIAgent.Cur == null) return;
+        // 재검수 3 고치면 좋음: the walk's hook is put on here too (the static init puts it on first; this keeps it on)
+        if (AIEdge.ExtraWalkDoor == null) { AIEdge.ExtraWalkDoor = MoveScriptHostDoor; AIEdge.ExtraWalkDoorTiles = MoveScriptHostDoorTiles; }
+        if (!_hostDoors.LookDue(AIAgent.Cur.Id, now)) return;
+        try { MoveLookHostDoors(server, player, HostDoorArea()); } catch (Exception e) { AIPlayerSpikeMod.LogError("host door look failed", e); }
+    }
+    // 호스트 문 모든 걸음: a walk that takes the doors near now (AIWalkStep.TakeDoorsNow) looks first, with no clock — a door that just
+    // came into view is passable in this very search
+    internal static void HostDoorLookNow(World server, Entity player)
+    {
+        if (AIAgent.Cur == null) return;
+        try { MoveLookHostDoors(server, player, HostDoorArea()); } catch (Exception e) { AIPlayerSpikeMod.LogError("host door look failed", e); }
+    }
+    // for the seen line: the goal and the skill the look happened in
+    private static string HostDoorArea() => $"{Goal.kind}/{AIBody.Current?.Name ?? "none"}";
+    // seen in view: a door that is not this character's own (AIEdge.IsWalkDoorTile) is remembered; a remembered tile seen with no door is forgotten
+    // (area: the goal / skill of the look, for the line). 호스트문채집 검수 1 M1: in this world's book. L1: a team door
+    // (AIEdge.TeamDoorTile: every walk passes it anyway) is not a host door — not noted, and forgotten if it was
+    private static void MoveLookHostDoors(World server, Entity player, string area)
+    {
+        var pos = AIBody.Pos(server, player); var me = AIBody.TileOf(pos); string id = AIAgent.Cur.Id, world = AIPlayerSpikeMod.WorldId;
+        var doors = AIDoorFacts.InWindowLastByTile(server, me, 24);
+        foreach (var kv in doors) if (!AIEdge.IsWalkDoorTile(kv.Key) && !AIEdge.TeamDoorTile(kv.Key) && AIVision.CanSee(pos, (float2)kv.Key) && _hostDoors.Note(id, world, kv.Key)) AIPlayerSpikeMod.Log($"EDGE host door: someone else's door {kv.Value.id} at ({kv.Key.x},{kv.Key.y}) seen — every walk may open, pass and close it area={area}");
+        _hostDoors.Forget(id, world, t => !doors.ContainsKey(t) && AIVision.CanSee(pos, (float2)t) || AIEdge.IsWalkDoorTile(t) || AIEdge.TeamDoorTile(t));
+    }
+    // the first host door a planned way goes through ("" none; 호스트문채집 검수 1 L1: a team door is not one — no host door words for it)
+    private static string MoveViaDoor(TunnelPlan way)
+    {
+        if (way == null) return "";
+        foreach (var p in way.path) if (!AIEdge.IsWalkDoorTile(p) && !AIEdge.TeamDoorTile(p) && AIEdge.PassDoorTile(p)) return $"({p.x},{p.y})";
+        return "";
+    }
+    // Records whether this build's exploration verdict found no way out on foot.
+    // no way out on foot (AIBrain.Candidates.Explore.cs JudgeDigs, MoveStepRules.JudgeOthersNoWay) — its digs past the base perimeter are
+    // offered there. Set by
+    // every JudgeDigs that judges (false when not trapped); a build without one keeps false (BuildContext.Trapped's default)
+    // 이동 갇힘 파나감 2: judged (JudgeDigs past its early returns): the character's trapped dig keys start afresh
+    internal static void MoveCommonJudgeTrapped(bool trapped, bool judged = false) { if (_building != null) _building.Trapped = trapped; if (judged) _mcTrapped.Judged(AIAgent.Cur?.Id, Time.realtimeSinceStartup); }
+    // Tracks dig keys offered during a trapped exploration verdict so WalkPolicy can open them.
+    private static readonly TrappedDigs _mcTrapped = new TrappedDigs();
+    internal static void MoveCommonTrappedMark(AICandidate c) { if (c != null && _building != null && _building.Trapped) _mcTrapped.Mark(AIAgent.Cur?.Id, c.key, Time.realtimeSinceStartup); }
+    private static MoveRunState MsState(MoveScriptRun run, float now)
+    {
+        int rev = AIGoals.GoalRevision;
+        if (run.St != null && run.GoalRev == rev) return run.St;
+        if (run.St != null) MoveScriptStats(run, now, "goal changed");
+        uint seed = run.St != null ? run.St.Seed * 1664525u + 1013904223u : (uint)Environment.TickCount ^ (uint)(AIAgent.Cur.Id ?? "").GetHashCode() ^ 0x9E3779B9u;
+        // the SideNone of the run that stands halted now — the old state's latest or the member's hand-over (MoveRunState.HandoverPick:
+        // the same run, not old) — taken over as another's halt
+        var ts = AIBody.Current != null && AIBody.Current.Status == SkillStatus.Running ? AIBody.Current as TravelSkill : null;
+        var hand = MoveRunState.HandoverPick(run.St?.LastSideNone(), run.Handover, ts?.Key, ts?.Run ?? -1, ts != null && ts.HaltWhy == MoveHalt.SideNone, now, MoveRunParams.For(AIAgent.Cur.Id));
+        run.Handover = null;
+        run.St = new MoveRunState(seed); run.GoalRev = rev; run.Standing = 0f; run.UpperCalls = 0; run.LastStats = now; run.Pending = false; run.Pick = null; run.IdleSince = -1f;
+        run.DigTrackInit = false; run.DigStartTile = default; run.DigWallsMined = 0;
+        run.ConsecutiveErrors = 0; run.ErrorReported = false;
+        run.St.Way = AIWayLayer.Memory.Of();   // the member's failure memory: the same whatever the goal
+        AIPlayerSpikeMod.Log($"SCRIPT move rules in charge of goal '{Goal.Text}' (rev {rev}); seed={run.St.Seed} area=move");
+        if (hand != null)
+        {
+            run.St.Take(hand, now, MoveRunParams.For(AIAgent.Cur.Id));
+            AIPlayerSpikeMod.Log($"SCRIPT move end taken over {hand.Halt} {hand.HaltId} (run {hand.RunKey} still stands) area=move");
+        }
+        return run.St;
+    }
+    private static void MoveScriptStats(MoveScriptRun run, float now, string why)
+    {
+        if (run.St == null || run.St.Decisions == 0) return;
+        run.LastStats = now;
+        var hs = new List<string>(); foreach (var kv in run.St.ByHalt) hs.Add(kv.Key + " " + kv.Value);
+        AIPlayerSpikeMod.Log($"SCRIPT-STATS ({why}) goal rev {run.GoalRev}: {run.St.StatsText(run.Standing, run.UpperCalls)}; excluded now {run.St.ExcludedCount(now)}; halts {run.St.Halts} [{string.Join(", ", hs)}] area=move");
+    }
+
+    // Every frame of the brain tick: the seconds the body stood with nothing running while the rules were in charge; time
+    // outside them (a fight, a list) is not theirs.
+    private static void MoveScriptFrame(World server, Entity player, float now, bool running)
+    {
+        var run = MsRun;
+        float dt = run.LastFrame < 0f ? 0f : math.min(0.5f, now - run.LastFrame);
+        run.LastFrame = now;
+        DestApproachFrame(server, player, now);
+        if (!MoveScriptInCharge) { if (run.St != null) run.St.AwayAt(now); return; }
+        if (run.St == null) return;
+        if (!running) run.Standing += dt;
+        if (run.GoalRev == AIGoals.GoalRevision && now - run.LastStats >= 60f) MoveScriptStats(run, now, "60s");
+    }
+
+    // From OnSkillEnded: the rules learn how what they started ended.
+    private static void MoveScriptEnded(AISkill s, float now)
+    {
+        if (!MoveScriptGoal || string.IsNullOrEmpty(s.Key)) return;
+        if (!_msRuns.TryGetValue(AIAgent.Cur.Id ?? "", out var run) || run.St == null || run.GoalRev != AIGoals.GoalRevision) return;
+        if (!_applying) run.IdleSince = now;
+        if (IsDigExploreMode && s is TunnelSkill dug) run.DigWallsMined += dug.WallsMined;
+        // 커밋 5 바꿈 2: the bag sort after the grave ended (done or failed): the step may end now (a cut one stays owed until the hold's limit)
+        if (s.Key.StartsWith(MoveRunState.TidyKeyHead, StringComparison.Ordinal) && s.Status != SkillStatus.Cancelled)
+        {
+            run.TidyDoneRev = AIGoals.GoalRevision; AIGoals.CheckSoon();
+            AIPlayerSpikeMod.Log($"SCRIPT move grave tidy: {s.Status} — {Trim(s.Reason, 200)} area=move");
+        }
+        int endStatus = s.Status == SkillStatus.Done ? 0 : s.Status == SkillStatus.Failed ? 1 : 2;
+        if (AIDetonateRules.HeldByBlast(endStatus, s.Key, AIDetonate.BlastBlockAt, now)) endStatus = 2;   // a failure the blast move filter just held is no failure of the rules (as the gather script's)
+        try { run.St.NoteEnd(AIWayLayer.EndOf(s, now), endStatus, now, MoveRunParams.For(AIAgent.Cur.Id)); }
+        catch (Exception e) { AIPlayerSpikeMod.LogError("move rules: end note failed", e); }
+    }
+
+    // an exit's mouth cells and way out from the build's x · y · dir threes (null: not known)
+    private static (int x, int y, int dir)[] MoveMouth(int[] m)
+    {
+        if (m == null || m.Length < 3) return null;
+        var a = new (int x, int y, int dir)[m.Length / 3];
+        for (int i = 0; i < a.Length; i++) a[i] = (m[i * 3], m[i * 3 + 1], m[i * 3 + 2]);
+        return a;
+    }
+    // The move build adds the travel observation's entrance, the map's dead-end corridor, visits, rooms and the exit's mouth to the shared exit row.
+    private static void MoveScriptExitRow(MoveRow r, AICandidate c, AIObservation o, MoveScriptState st, ref AIExploreJudge.Look look, ref AITravelRules.Cell at, ref AIAreaRules.Map areas, ref int headWalk)
+    {
+        if (look == null) { at = AITravel.Cell(AIBody.TileOf(o.pos)); look = AITravel.Judge(at); }
+        var judge = look; var gate = AITravel.Cell(c.tile); var here = at;
+        AIAreaRules.Area space = null;
+        if (c.exploreArea != 0) { if (areas == null) areas = AITravel.Areas(at); space = AITravel.AreaById(areas, c.exploreArea); }
+        var v = space != null ? judge.Exit(gate, cell => space.Contains(cell), space.Index + 1) : judge.Exit(gate, cell => cell.Equals(here));
+        r.ReadExit(judge, v, gate, here, space, st, ref headWalk);
+        r.Entrance = c.exploreEntrance; r.DeadEnd = c.exploreDeadEndShape; r.Visits = c.exploreVisits; r.ToRooms = c.exploreTo; r.Mouth = MoveMouth(c.exploreMouth);
+    }
+
+    // Restore the running action's commit before retrying a failed pick.
+    private static bool MoveScriptPickSafe(World server, Entity player, float now, Preparation prepared, AIObservation o, List<AICandidate> cands)
+    {
+        var run = MsRun;
+        string liveRunKey = AIBody.Current != null && AIBody.Current.Status == SkillStatus.Running ? AIBody.Current.Key : "";
+        bool hadSnap = run.St != null && run.GoalRev == AIGoals.GoalRevision
+            && !string.IsNullOrEmpty(liveRunKey) && run.St.CommitRunKey == liveRunKey;
+        MoveRunState.CommitSnapshot snap = hadSnap ? run.St.SaveCommit() : default;
+        try
+        {
+            MoveScriptPick(server, player, now, prepared, o, cands);
+            run.ConsecutiveErrors = 0;
+            run.ErrorReported = false;
+            return true;
+        }
+        catch (Exception e)
+        {
+            AIPlayerSpikeMod.LogError("SCRIPT move pick failed", e);
+            run.Pending = false;
+            run.Pick = null;
+            run.Row = null;
+            run.Decision = null;
+            if (hadSnap && run.St != null && run.GoalRev == AIGoals.GoalRevision)
+            {
+                run.St.RestoreCommit(in snap);
+                run.St.CancelPendingReplan();
+            }
+            else if (run.St != null)
+            {
+                run.St.ClearCommit();
+                run.St.CancelPendingReplan();
+            }
+            run.ConsecutiveErrors++;
+            if (run.ConsecutiveErrors <= 2)
+            {
+                _retryAt = now + Math.Max(0.5f, Settings().waitSeconds);
+                _needCall = true;
+                _needReason = "이동탐험 스크립트 예외 뒤 재시도";
+            }
+            else
+            {
+                if (!run.ErrorReported && !AIPlanner.ReplanPending)
+                {
+                    var ev = EventRecord.ReplanMoveScriptStall(
+                        $"{MoveRunState.StepWord(Goal.kind)}: 스크립트 내부 예외 {run.ConsecutiveErrors}회 반복 — {e.Message}",
+                        AIStallText.SplitTargets(_blockNote));
+                    try
+                    {
+                        AIPlanner.RequestReplan(server, player, ev);
+                        run.ErrorReported = true;
+                    }
+                    catch (Exception re) { AIPlayerSpikeMod.LogError("move rules: exception replan request failed", re); }
+                }
+                _retryAt = now + 5f;
+                _needCall = false;
+            }
+            return true;
+        }
+    }
+    // Read-only cumulative walls mined and distance from start during dig-explore mode.
+    internal static DigExploreFact DigExploreSummary(World server, Entity player)
+    {
+        if (!IsDigExploreMode) return DigExploreFact.Inactive;
+        int finishedWalls = 0;
+        bool trackInit = false;
+        int2 startTile = default;
+        if (_msRuns.TryGetValue(AIAgent.Cur?.Id ?? "", out var run) && run.GoalRev == AIGoals.GoalRevision)
+        {
+            finishedWalls = run.DigWallsMined;
+            trackInit = run.DigTrackInit;
+            startTile = run.DigStartTile;
+        }
+        var cts = AIBody.Current as TunnelSkill;
+        bool curSameGoal = cts != null && cts.Status == SkillStatus.Running && cts.ObservationGoalRevision == AIGoals.GoalRevision;
+        int walls = MoveBlindRules.DigExploreTotalWalls(finishedWalls, curSameGoal ? cts.WallsMined : 0, curSameGoal);
+        int dist = trackInit && server != null && server.IsCreated && server.EntityManager.Exists(player)
+            ? (int)math.round(math.distance((float2)startTile, AIBody.Pos(server, player).xz))
+            : 0;
+        return new DigExploreFact(true, walls, dist);
+    }
+
+    private static void MoveScriptPick(World server, Entity player, float now, Preparation prepared, AIObservation o, List<AICandidate> cands)
+    {
+        var run = MsRun; var st = MsState(run, now); var P = MoveRunParams.For(AIAgent.Cur.Id);
+        if (IsDigExploreMode && !run.DigTrackInit)
+        {
+            run.DigStartTile = AIBody.TileOf(o.pos);
+            run.DigTrackInit = true;
+        }
+        if (run.CombatN != AICombatChoices.N) { if (run.CombatN >= 0) st.AwayAt(now); run.CombatN = AICombatChoices.N; }   // a combat mode since the last pick: the rules were away (the frame hook may not run in a fight)
+        var cur = AIBody.Current != null && AIBody.Current.Status == SkillStatus.Running ? AIBody.Current : null;
+        var rows = new List<MoveRow>(cands.Count);
+        AIExploreJudge.Look look = null; AITravelRules.Cell at = AITravel.Cell(AIBody.TileOf(o.pos)); AIAreaRules.Map areas = null; int headWalk = -2;
+        GoalKind moveStep = DestApproachOn ? GoalKind.Goto : Goal.kind;
+        bool destStep = MoveRunState.IsDest(moveStep);
+        bool followStep = moveStep == GoalKind.Follow;
+        FollowHostState host = followStep && prepared != null ? prepared.FollowHost : default;
+        int2 approachDest = default;
+        bool hasApproachDest = DestApproachOn && DestApproachDest(out approachDest, out _);
+        Func<int2, ObjectID, bool> placed = null;
+        try { placed = AIWayLayer.PlacedWallCloser(server, player); } catch { }
+        foreach (var c in cands)
+        {
+            var r = new MoveRunRow
+            {
+                Kind = c.kind ?? "", Key = c.key ?? "", Progress = c.progress, DigOut = c.digOut, DigMark = c.exploreDig, ExitMark = c.exploreExit,
+                Heal = c.kind == "eat" && (c.combatHeal || c.healOverTime),
+                Dist = math.distance(o.pos.xz, (float2)c.tile),
+                ExKey = MoveRunState.ExKeyOf(c.kind ?? "", c.key ?? "", c.tile.x, c.tile.y),
+            };
+            if (followStep)
+            {
+                r.FollowHost = c.kind == "follow" && c.progress;
+                r.WayLost = c.kind == "follow" && AIWayLayer.Choices.WayLost(c.key);
+                r.PathBlocker = c.pathBlocker;
+                r.HostWatchWait = c.kind == "wait" && c.entity != Entity.Null;
+                r.OwnGrave = c.kind == "grave";
+            }
+            if (c.kind == "explore" || c.kind == "travel_turn")
+            {
+                try { MoveScriptExitRow(r, c, o, st, ref look, ref at, ref areas, ref headWalk); }
+                catch (Exception e) { AIPlayerSpikeMod.LogError("move rules: exit verdict failed", e); r.ExitMark = AIExploreJudge.ExitKnown; }
+            }
+            // A non-map-verdict dig whose planned way breaks an explosive wall with no avoid route offered is marked from candidate build facts.
+            if (c.kind == "dig" && c.exploreDig == 0 && c.digExplosive) r.Explosive = true;
+            // A dig offered by the watch uses the unified in-base placed-wall rule.
+            // 헤맴 상한 (DriftTiles) · 못 본 곳 파기: a dig's place (the target tile) — the fence reads it (MoveRunState.DriftAway); the
+            // build's dig into ground not seen yet is marked (its way was checked for walls someone else made when it was offered)
+            if (c.kind == "dig") { r.X = c.tile.x; r.Y = c.tile.y; r.Blind = c.digBlind; r.DigWall = c.digWall; r.EstSeconds = c.exploreEstSeconds; r.HasFill = c.exploreHasFill; r.WalkOnly = c.digWalkOnly; }
+            if (c.kind == "continue") { r.WalkOnly = cur != null && cur.IsWalkOnly; }
+            // 커밋 5: a goto / home / grave step's destination walks (a goal dig: progress, not the map verdict's, not a way out),
+            // the base keeping's repair rows and the wall blocks lying about (바꿈 1)
+            if (destStep)
+            {
+                try
+                {
+                    if (c.kind == "dig" && c.progress && c.exploreDig == 0 && !c.digOut && MoveRunState.DestWalkKey(c.key) && (!hasApproachDest || math.cmax(math.abs(c.tile - approachDest)) <= 1)) MoveDestRow(server, player, r, c, placed);
+                }
+                catch (Exception e) { AIPlayerSpikeMod.LogError("move rules: destination row failed", e); }
+            }
+            // how near the choice's place is to an enemy in view (the danger state leaves such places out)
+            if (c.kind != "eat" && c.kind != "continue" && c.kind != "wait" && c.kind != "retreat" && c.kind != "away" && c.kind != "stop_action")
+                AIApproachRules.RowEnemies(c.hasTile, c.tile, o, P.DangerTiles, out r.EnemyDist, out r.OneHitEnemy);
+            if (moveStep == GoalKind.Hunt && r.Dest) { r.EnemyDist = -1f; r.OneHitEnemy = false; }
+            rows.Add(r);
+        }
+        var f = new MoveRunFacts { Step = moveStep, Now = now, X = o.pos.x, Y = o.pos.z, Hp = o.health, MaxHp = o.maxHealth, Hunger = o.hunger, ReplanPending = AIPlanner.ReplanPending, HeadWalk = Math.Max(-1, headWalk), DigMode = IsDigExploreMode };
+        f.WorkApproach = DestApproachOn;
+        f.DestWalkOnly = DestApproachWalkOnly;
+        StepFoodFill(server, player, o, cands, rows, f);   // 체력 먹기 · 배고픔 먹기 순서: R3's heal numbers, R4's order facts
+        AIApproachRules.FillStepEnemies(o, f, P);   // EnemyDist / OneHitNear as before, EnemyDistWay (R1 while careful), EnemyDistAware (R3)
+        try { f.SeenCells = AITravel.ProgressBucketCount; } catch { }
+        f.BlindPending = S._blindPending; f.BlindNote = S._blindNote ?? "";   // 못 본 곳 파기 (this build's search for the digs into ground not seen yet)
+        f.BlindRoundFor = S._blindOpen && S._blindOpenSince >= 0f ? Time.realtimeSinceStartup - S._blindOpenSince : -1f;   // 호스트문채집 검수 2 N2: the round of the blind ends offering nothing yet, for how long
+        f.RunningKey = cur?.Key ?? "";
+        // 설계 2-1 (PrevRoom) · 2-3 (나): the room the body stands in, and why the running exploration stands — as values
+        try
+        {
+            if (areas == null) areas = AITravel.Areas(at);
+            f.Room = AITravel.AreaId(areas?.AreaAt(at));
+            if (cur is TravelSkill ts)
+            {
+                f.Standing = ts.Halted || ts.WaitingForExit;
+                if (ts.HaltWhy == MoveHalt.Lost) AITravel.Areas(at, true);   // 2-3 7: the next look is made on an analysis from the cell stood on
+            }
+        }
+        catch (Exception e) { AIPlayerSpikeMod.LogError("move rules: room / halt facts failed", e); }
+        if (followStep)
+        {
+            f.HostKnown = host.Known;
+            f.HostVisible = host.Visible;
+            f.HostAlive = host.Alive;
+            f.HostNear = host.Near;
+            f.HostKey = host.Key ?? "";
+            f.HostLabel = host.Label ?? "";
+            f.HostX = host.X;
+            f.HostY = host.Y;
+            f.RunningHostWatch = cur is HostWatchSkill hw && host.Known && hw.Target == host.Entity;
+            f.RunningIsDig = cur != null && cur.IsDigTunnel;
+        }
+        // 커밋 5: a goto / home / grave step's facts — the destination (and why no walk goes there), the body's side of the base
+        // plan, the wall blocks in the bag, the opened edge walls open now (바꿈 1), the bag sort owed after the grave (바꿈 2)
+        if (destStep)
+        {
+            try
+            {
+                if (MoveDest(server, player, out int2 dt, out string dl)) { f.HasDest = true; f.DestX = dt.x; f.DestY = dt.y; f.DestLabel = dl; }
+                if (!rows.Exists(x => x is MoveRunRow d && d.Dest))
+                {
+                    f.DestWhy = AIGoalFeatures.StallNote(server, player, Goal.kind) ?? "";
+                    if (DestApproachOn) f.DestWhy = DestApproachDestWhy();
+                }
+                f.TidyOwed = MoveTidyOwed(run);
+                if (cur is TunnelSkill tw && MoveRunState.DestWalkKey(tw.Key) && tw.PlanNow is TunnelPlan wp)
+                {
+                    int2 me = AIEdge.StandTile(server, o.pos); int near = -1, nd = int.MaxValue;
+                    for (int i = 0; i < wp.path.Count; i++) { int dd = math.abs(wp.path[i].x - me.x) + math.abs(wp.path[i].y - me.y); if (dd < nd) { nd = dd; near = i; } }
+                    f.WalkLeft = near >= 0 && nd <= 2 ? wp.path.Count - 1 - near : wp.path.Count; f.WalkWallsLeft = wp.walls.Count; f.WallsMined = tw.WallsMined;
+                }
+            }
+            catch (Exception e) { AIPlayerSpikeMod.LogError("move rules: destination facts failed", e); }
+        }
+        var np = NoProgressNow; f.WatchStalled = np.Stalled; f.WatchTravelLike = np.TravelLike;
+        // the member's failure memory and what it knows now (its map, the body, the window); the space of a cell; the destination's
+        // 'no known way' judged in the decision window (no walk offered there)
+        f.Way = AIWayLayer.Memory.Of(); f.WayNow = AIWayLayer.Memory.NowFor((at.X, at.Y), f.Room, now);
+        f.RoomAt = (x, y) => { try { return areas != null ? AITravel.AreaId(areas.AreaAt(new AITravelRules.Cell(x, y))) : 0; } catch { return 0; } };
+        f.DestJudged = destStep && f.HasDest && !rows.Exists(x => x is MoveRunRow dr && dr.Dest) && Math.Max(Math.Abs(f.DestX - at.X), Math.Abs(f.DestY - at.Y)) <= AIWindowLeg.Radius;
+
+        var d = st.Decide(rows, f, P);
+        foreach (var ed in d.EndsDone) if (ed.Dropped) AIPlayerSpikeMod.Log($"SCRIPT move end dropped (old {ed.Age:F0}s) {ed.Kind} {ed.HaltId}{(ed.Mine ? " own" : "")} area=move");
+
+        SnapshotDestApproachForRun(run, o, false, f.ReplanPending);
+
+        float prepMs = RecordScriptDecision(now, prepared, o, cands);
+
+        run.Pick = d.Index >= 0 ? cands[d.Index] : null; run.Row = d.Index >= 0 ? rows[d.Index] : null; run.Decision = d; run.Pending = true; run.Id = _reqId; run.Rev = Revision;
+        string stood = cur == null && run.IdleSince >= 0f ? $" stood={now - run.IdleSince:F2}s" : "";
+        AIPlayerSpikeMod.Log($"DECISION #{_reqId} SCRIPT rule={d.Rule} pick={(run.Pick != null ? $"[{run.Pick.kind} {run.Pick.key}]" : d.Tidy ? "[bagtidy]" : "[none]")} tier={(d.Tier == "" ? "-" : d.Tier)} why='{d.Why}' trigger='{Trim(prepared.Trigger, 80)}' choices={cands.Count}"
+            + $" similar={d.Similar} seed={d.Seed} draw={d.Draw} steps={st.StallSteps} excluded={st.ExcludedCount(now)} mem={d.MemSkips.Count} hp={o.health}/{o.maxHealth} hunger={o.hunger} room={f.Room} prev={st.PrevRoom} halt={(d.Halt == "" ? "-" : d.Halt)}{stood} running={(cur != null ? cur.Key : "-")} prep={prepMs:F1}ms area=move");
+    }
+
+    private static void SnapshotDestApproachForRun(MoveScriptRun run, AIObservation o, bool partial, bool replanPending)
+    {
+        if (TryGetActiveDestApproach(out var approachState))
+        {
+            run.ApproachNoCloser = !partial && !replanPending && AIDestApproachRules.IsNoCloserExhausted(approachState);
+            run.ApproachElapsed = approachState.NoCloserElapsed;
+            run.ApproachBestDist = approachState.BestDist;
+            run.ApproachDistNow = math.distance(o.pos.xz, new float2(approachState.X, approachState.Y));
+            run.ApproachTargetKey = approachState.TargetKey ?? "";
+        }
+        else
+        {
+            run.ApproachNoCloser = false;
+            run.ApproachElapsed = 0f;
+            run.ApproachBestDist = -1f;
+            run.ApproachDistNow = -1f;
+            run.ApproachTargetKey = "";
+        }
+    }
+
+    private static void MoveScriptApply(World server, Entity player, float now)
+    {
+        if (!_msRuns.TryGetValue(AIAgent.Cur.Id ?? "", out var run) || !run.Pending) return;
+        run.Pending = false;
+        var c = run.Pick; var d = run.Decision; var row = run.Row; run.Pick = null;
+        if (run.Rev != Revision || !MoveScriptGoal) { if (d != null && d.Replan) run.St?.CancelPendingReplan(); ClearUnappliedCommit(run.St, c); AIPlayerSpikeMod.Log($"DECISION #{run.Id} SCRIPT dropped (the goal changed before it was applied) area=move"); _needCall = true; _needReason = "이동탐험 스크립트 선택 버림(목표가 바뀜)"; return; }
+        if (!MoveScriptInCharge || StepScriptBlockedByCombat)
+        {
+            if (d != null && d.Replan) run.St?.CancelPendingReplan();
+            ClearUnappliedCommit(run.St, c);
+            AIPlayerSpikeMod.Log($"DECISION #{run.Id} SCRIPT dropped (no longer in charge before apply) area=move");
+            if (!StepScriptBlockedByCombat && !S._inCombat) { _needCall = true; _needReason = "이동탐험 스크립트 선택 버림(상태가 바뀜)"; }
+            return;
+        }
+        if (IsHostUserCommandRunning())
+        {
+            ClearUnappliedCommit(run.St, c);
+            AIPlayerSpikeMod.Log($"DECISION #{run.Id} SCRIPT dropped (host command running before apply) area=move");
+            return;
+        }
+        if (TryGetActiveDestApproach(out var approachState))
+        {
+            if (!string.Equals(run.ApproachTargetKey, approachState.TargetKey ?? "", StringComparison.Ordinal))
+            {
+                ClearUnappliedCommit(run.St, c);
+                AIPlayerSpikeMod.Log($"DECISION #{run.Id} SCRIPT dropped (dest approach target changed '{run.ApproachTargetKey}' -> '{approachState.TargetKey}') area=move");
+                _needCall = true;
+                _needReason = "목적지 접근 대상 변경";
+                return;
+            }
+            if (d.Replan || run.ApproachNoCloser)
+            {
+                if (IsDestApproachReplanPending())
+                {
+                    ClearUnappliedCommit(run.St, c);
+                    AIPlayerSpikeMod.Log($"DECISION #{run.Id} SCRIPT deferred (dest approach replan pending for '{approachState.TargetKey}') area=move");
+                    _needCall = true;
+                    _needReason = "목적지 접근 재계획 대기 중 소진 보류";
+                    return;
+                }
+                var blockedList = AIStallText.SplitTargets(_blockNote);
+                string blocked = AIStallText.Targets(blockedList);
+                DestApproachCause cause = d.Replan ? d.WorkCause : DestApproachCause.NoCloser;
+                string areaId = approachState.AreaId ?? "";
+                string prefix = approachState.Prefix ?? "";
+                string targetLabel = approachState.TargetLabel ?? "";
+                string targetKey = approachState.TargetKey ?? "";
+                string stationId = approachState.StationId ?? "";
+                int ax = approachState.X;
+                int ay = approachState.Y;
+                string blockWhy = cause == DestApproachCause.NoCloser
+                    ? AIDestApproachRules.FormatNoCloserReason(prefix, targetLabel, ax, ay, AIDestApproachRules.DefaultNoCloserSeconds, run.ApproachBestDist, run.ApproachDistNow, blocked)
+                    : AIDestApproachRules.FormatBlockReason(prefix, d.ReplanReason, targetLabel, ax, ay, blocked);
+                string causeLower = cause.ToString().ToLowerInvariant();
+                AIPlayerSpikeMod.Log($"DEST-APPROACH-BLOCKED (decision #{run.Id}): area={areaId} cause={causeLower} elapsed={run.ApproachElapsed:F1}s best={run.ApproachBestDist:F1} target={targetKey}: {blockWhy} area=move");
+                var block = new DestApproachBlock
+                {
+                    AreaId = areaId,
+                    Cause = cause,
+                    Why = blockWhy,
+                    WorkWay = d.Replan ? d.WorkWay : default,
+                    NoPathJudged = d.Replan && d.NoPathJudged,
+                    X = ax,
+                    Y = ay,
+                    TargetKey = targetKey,
+                    TargetLabel = targetLabel,
+                    StationId = stationId,
+                    ElapsedSeconds = run.ApproachElapsed,
+                    BestDist = run.ApproachBestDist,
+                };
+                AIDestApproachRules.MarkExhausted(approachState);
+                DispatchDestApproachBlocked(server, player, now, block);
+                return;
+            }
+        }
+        if (d.Replan)
+        {
+            var blockedList = AIStallText.SplitTargets(_blockNote);
+            run.UpperCalls++;
+            var ev = EventRecord.ReplanMoveScriptStall(d.ReplanReason, blockedList);
+            AIPlayerSpikeMod.Log($"SCRIPT-REPLAN #{run.UpperCalls} (decision #{run.Id}): {AIReportEvents.RenderEvent(ev, 0, 0)} area=move");
+            try
+            {
+                AIPlanner.RequestReplan(server, player, ev);
+                if (run.St != null) run.St.MarkFollowReported(d.FollowReportKey);
+            }
+            catch (Exception e) { AIPlayerSpikeMod.LogError("move rules: re-plan request failed", e); }
+        }
+        // 커밋 5 바꿈 2: the one bag sort after the grave (no choice of the build: the rules start it here)
+        if (d.Tidy)
+        {
+            run.IdleSince = -1f;
+            AIPlayerSpikeMod.Log($"DECISION #{run.Id} SCRIPT RESULT rule={d.Rule} (bag sort after the grave) area=move");
+            try { AIBody.StartSkill(server, player, new BagTidySkill(AIGoals.GoalRevision), now); }
+            catch (Exception e) { AIPlayerSpikeMod.LogError("move rules: bag sort start failed", e); run.TidyDoneRev = AIGoals.GoalRevision; AIGoals.CheckSoon(); }
+            return;
+        }
+        if (c == null)
+        {
+            // nothing to pick and nothing running: stand until the next look (the wait setting), then look again
+            _retryAt = now + Settings().waitSeconds; _needCall = true; _needReason = "이동탐험 스크립트: 고를 것이 없어 다시 살핌";
+            if (run.IdleSince < 0f) run.IdleSince = now;
+            return;
+        }
+        if (d.Rule == "M-채굴후보대기" && c != null && c.kind == "wait")
+        {
+            // Short re-check while waiting for frontier search; FrontierJobDone wakes earlier when ready.
+            _retryAt = now + 0.25f; _needCall = true; _needReason = "채굴 모드: 벽 덩어리 탐색 결과 대기 재살핌";
+            if (run.IdleSince < 0f) run.IdleSince = now;
+            return;
+        }
+        run.ApplyPick(server, player, now, c, row, d.Rule);
+    }
+
+    internal static bool TryCachedPlan(World server, Entity player, int2 target, out TunnelPlan plan)
+    {
+        plan = null;
+        if (server == null || !server.IsCreated) return false;
+        long k = ((long)target.x << 32) ^ (uint)target.y;
+        var plans = _building != null ? _building.Plans : S._plans;
+        if (!plans.TryGetValue(k, out var c)) return false;
+        if (_building != null) { plan = c.plan; return true; }
+        float now = Time.realtimeSinceStartup;
+        int2 me = AIEdge.StandTile(server, AIBody.Pos(server, player));
+        if (c.plan == null && now - c.at < 10f && math.cmax(math.abs(c.from - me)) <= math.max(6, (int)(math.distance((float2)me, (float2)target) / 8f))) return true;
+        if (c.plan != null && now - c.at < (_inCombat ? 2f : 5f) && math.cmax(math.abs(c.from - me)) <= math.max(2, c.plan.path.Count / 10)) { plan = c.plan; return true; }
+        return false;
+    }
+}
+
+// 이동탐험 커밋 5 (사용자 결정 2026-11-14 바꿈 2): after a grave's recovery the bag is sorted once (the game's sort, the bag tree's
+// own sort_bag move: AIInventoryBulk) and what the sort took out of the hotbar is put back. The hotbar's items (weapon, pick,
+// food … held and used) are read first; the sort skips the hotbar 0~9 in its order, but merging may move a hotbar stack into a
+// bag stack — those go back by the bag menu's own carried moves (AIInventory.MenuMoves "move": into an empty slot / onto the
+// same stack, or the whole slots exchanged). The plan is MoveTidyRules.Restore (Core). Nothing to sort (fewer than 2 items
+// outside the hotbar: the existing condition): done at once without a request.
+public sealed class BagTidySkill : AISkill
+{
+    private readonly List<BagSlot> _before = new List<BagSlot>();
+    private int _hotFrom, _hotTo, _i, _back; private bool _sorted, _runningMarked;
+    private List<TidyMove> _plan; private InventorySkill _sub; private string _nothing = "", _sortEnd = "";
+    private readonly List<string> _skipped = new List<string>();
+    private readonly bool? _knownFull;
+    public bool IsAuto { get; }
+    public bool EnteredStart { get; private set; }
+    public override bool SuppressFailureReport => IsAuto;
+    public BagTidySkill(int goalRev) { Name = "무덤 뒤 가방 정렬"; string rawKey = MoveRunState.TidyKeyHead + goalRev; SetWorkKey(rawKey, FailureWorkKeyFact.Named(rawKey, MoveRunState.TidyKeyHead + "#")); }
+    private BagTidySkill(string name, string key, bool isAuto, bool? knownFull = null) { Name = name; SetWorkKey(key, FailureWorkKeyFact.Plain(key)); IsAuto = isAuto; _knownFull = knownFull; }
+    public static BagTidySkill Auto(bool? knownFull = null) => new BagTidySkill("자동 가방 정렬", "auto_bag_tidy", true, knownFull);
+
+    private static List<BagSlot> ReadSlots(World w, Entity p, IEnumerable<int> slots)
+    {
+        var l = new List<BagSlot>();
+        foreach (int i in slots) if (AIInventory.Read(w, p, i, out var x)) l.Add(new BagSlot(i, (int)x.objectID, x.variation, AIInventory.Quantity(x)));
+        return l;
+    }
+
+    private void RecordFailure(string normKey, string shape, string reason, IReadOnlyList<string> targets, float now)
+    {
+        if (!IsAuto) AIPlanner.RecordFailure(Name, normKey, shape, reason, targets, AIBrain.Goal != null && AIBrain.Goal.IsReal ? AIBrain.Goal.Text : "", now);
+    }
+
+    public override bool Start(World server, Entity player, float now)
+    {
+        EnteredStart = true;
+        _runningMarked = true;
+        AIBrain.NoteBagTidyStart(server, player, _knownFull);
+        try
+        {
+            _hotFrom = AIInventory.MainStart(server, player); _hotTo = Math.Min(10, AIInventory.MainEnd(server, player));
+            var hot = new List<int>(); for (int i = _hotFrom; i < _hotTo; i++) hot.Add(i);
+            _before.AddRange(ReadSlots(server, player, hot));
+            Facts.Add("hotbar before: " + string.Join(" ", _before.FindAll(b => b.Id != 0).ConvertAll(b => $"{b.Slot}:{(ObjectID)b.Id}x{b.Amount}")));
+            var sort = AIInventoryBulk.Moves(server, player, "bag", Entity.Null, sortOnly: true).Find(m => m.mode == "sort_bag");
+            if (sort == null) { _nothing = AIInventoryBulk.Stale(server, player, new AIInventoryMove { mode = "sort_bag", fromEntity = player, toEntity = player }) ?? "정렬 선택지 없음"; return true; }
+            sort.goal = null;
+            _sub = new InventorySkill(sort);
+            if (!_sub.Start(server, player, now))
+            {
+                var wk = _sub.ResolveWorkKey(); var rf = _sub.ResolveFailure();
+                RecordFailure(wk.NormalizedKey, rf.Shape, rf.Text, _sub.ResolveTargets(), now);
+                _nothing = _sub.Reason; _sub = null;
+            }
+            return true;
+        }
+        catch
+        {
+            _runningMarked = false;
+            AIBrain.NoteBagTidyEnd();
+            throw;
+        }
+    }
+
+    public override BodyInput Tick(World server, Entity player, float now)
+    {
+        if (!_sorted)
+        {
+            if (_sub == null) return Finish(SkillStatus.Done, "가방 정렬 안 함: " + _nothing);
+            var input = _sub.Tick(server, player, now);
+            if (_sub.Status == SkillStatus.Running) return input;
+            if (_sub.Status == SkillStatus.Failed)
+            {
+                var wk = _sub.ResolveWorkKey(); var rf = _sub.ResolveFailure();
+                RecordFailure(wk.NormalizedKey, rf.Shape, rf.Text, _sub.ResolveTargets(), now);
+            }
+            _sortEnd = $"{_sub.Status}: {_sub.Reason}"; Facts.AddRange(_sub.Facts); _sub.Cleanup(server); _sub = null; _sorted = true;
+            _plan = MoveTidyRules.Restore(_before, ReadSlots(server, player, AIInventory.CarriedSlots(server, player)), _hotFrom, _hotTo);
+            AIPlayerSpikeMod.Log($"SKILL {Name}: sort {_sortEnd}; hotbar back {_plan.Count} [{string.Join(", ", _plan.ConvertAll(m => m.ToString()))}]");
+        }
+        if (_sub != null)
+        {
+            var input = _sub.Tick(server, player, now);
+            if (_sub.Status == SkillStatus.Running) return input;
+            var s = _sub; _sub = null; s.Cleanup(server);
+            if (s.Status == SkillStatus.Failed)
+            {
+                var m0 = _plan[_i - 1]; var wk = s.ResolveWorkKey(); var rf = s.ResolveFailure();
+                RecordFailure(wk.NormalizedKey, $"{m0.Shape()} {rf.Shape}", $"{m0} {rf.Text}", s.ResolveTargets(), now);
+            }
+            if (s.Status == SkillStatus.Done) _back++; else _skipped.Add($"{_plan[_i - 1]} {s.Reason}");
+            return BodyInput.Idle;
+        }
+        while (_i < _plan.Count)
+        {
+            var m = _plan[_i++];
+            if (IsAuto && (AIBrain.GoalPinsSlot(AIBrain.Goal, m.From) || AIBrain.GoalPinsSlot(AIBrain.Goal, m.To)))
+            {
+                _skipped.Add($"{m} 지목 칸 보호로 건너뜀");
+                continue;
+            }
+            var move = AIInventory.MenuMoves(server, player, player, m.From, "move", Entity.Null, Entity.Null, "", m.Swap ? 1 : m.Count).Find(x => x.to == m.To && x.swap == m.Swap);
+            if (move == null)
+            {
+                string rawKey = $"bagtidy:{m}"; string mShape = m.Shape();
+                RecordFailure($"bagtidy:{mShape}", $"{mShape} 옮기기 선택지 없음", $"{m} 옮기기 선택지 없음", new[] { AIFailureText.TrimKeyTarget(rawKey) }, now);
+                _skipped.Add($"{m} 옮기기 선택지 없음"); continue;
+            }
+            move.goal = null;
+            _sub = new InventorySkill(move, tidyRestore: true);
+            if (!_sub.Start(server, player, now))
+            {
+                string rawKey = $"bagtidy:{m}"; string mShape = m.Shape(); var rf = _sub.ResolveFailure();
+                string tgt = !string.IsNullOrEmpty(rf.ReasonTarget) ? rf.ReasonTarget : AIFailureText.TrimKeyTarget(rawKey);
+                RecordFailure($"bagtidy:{mShape}", $"{mShape} {rf.Shape}", $"{m} {rf.Text}", new[] { tgt }, now);
+                _skipped.Add($"{m} {_sub.Reason}"); _sub = null; continue;
+            }
+            return BodyInput.Idle;
+        }
+        return Finish(SkillStatus.Done, $"가방 정렬 {_sortEnd}; 핫바에서 빠진 {_plan.Count}칸 가운데 {_back}칸 되돌림{(_skipped.Count > 0 ? " (못 한 것: " + string.Join("; ", _skipped) + ")" : "")}");
+    }
+
+    public override void Cleanup(World server)
+    {
+        try
+        {
+            if (_sub != null) { var sub = _sub; _sub = null; sub.Cleanup(server); }
+        }
+        finally
+        {
+            if (_runningMarked) { _runningMarked = false; AIBrain.NoteBagTidyEnd(); }
+        }
+    }
+}

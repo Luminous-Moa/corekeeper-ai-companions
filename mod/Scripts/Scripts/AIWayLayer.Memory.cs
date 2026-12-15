@@ -1,0 +1,344 @@
+// AIWayLayer.Memory — the members' failure memories (Core/AIWayMemory.cs) on the game side: one per member and world, read from
+// its way-memory.json beside travel-memory.json (AIPlayers/<world>/<member>/) at its first use — or, with no file yet, seeded (a few
+// map analyses a round, the file written once the seed is done)
+// from that member's exit records (their dead ends and loops, the corridor found again in its map) — and saved when a
+// saved record changed: at most every SaveSeconds at a note or an ask, at a halt, at Reset (AIBrain), on another world.
+// What it notes here (the entrance): a dead end or a loop halt of any walk (TravelSkill.Halt → Ended), every failure of a key
+// (every skill end → Ended: a walk's at its place, any other act's at the key's Choice place; a key done lets them go), each record
+// with the member's map around it (MapCell / MapWhy: AITravel's map and reasons) and the body. The asker's knowledge is NowFor (the member's map, the decision window, the base plans' signature, the dig power the
+// plans use, whether the body's cell was read); NowHere is it at the body now, made once a frame per member (AIWayLayer.Targets.cs).
+// Lines: WAY-FAIL / WAY-FAIL-REL (each note and let-go), WAY-SEED (the seed), WAY-STATS (every StatsSeconds: records, the asks that
+// searched the records, the choice asks answered before any search (quick),
+// evidence checks and the asks' time), "way memory: … failed" (an error).
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Text;
+using Unity.Mathematics;
+using UnityEngine;
+
+internal static partial class AIWayLayer
+{
+    internal static partial class Memory
+    {
+        public const string FileName = "way-memory.json";
+        public const float SaveSeconds = 30f;
+        public const int SeedLooks = 8;   // the seed's map analyses a round (one per far gate); the rest the next round, SeedGapSeconds on
+        public const float SeedGapSeconds = 1f;
+        sealed class Held
+        {
+            public AIWayMemory Mem; public string Member = "", World = "", Path; public float NextSave, StatsAt; public int Asks0, Quick0, Checks0; public double AskMs0;
+            // the seed under way: the exit records not looked at yet (null: none — done, or a file was read), what it put in so far
+            public List<(string key, ExitOutcome kind, string words)> SeedLeft; public int SeedN, SeedThing; public float NextSeed;
+            // what the member knows at the body now, and the frame it was made in (NowHere)
+            public IWayNow Here; public int HereFrame = -1;
+            // the take's walk failure noted at a chest this frame (NoteTakeWalk): the cell, the record, the frame
+            public (int x, int y) TakeAt; public int TakeId = -1, TakeFrame = -1;
+        }
+        static readonly Dictionary<string, Held> _held = new Dictionary<string, Held>(StringComparer.Ordinal);
+
+        // the member's memory in this world (member scope: its folder and its map)
+        internal static AIWayMemory Of() => HeldOf(AIAgent.InScope?.Id)?.Mem;
+        static Held HeldOf(string member)
+        {
+            if (string.IsNullOrEmpty(member) || AIAgent.InScope == null || AIAgent.InScope.Id != member) return null;
+            string world = AIPlayerSpikeMod.WorldId ?? "";
+            if (_held.TryGetValue(member, out var h) && h.World == world) { Tick(h); return h; }
+            if (h != null) Save(h, "another world");
+            h = new Held { Mem = Fresh(member), Member = member, World = world, Path = world == "" ? null : System.IO.Path.Combine(AIMemory.CharDir(world), FileName) };
+            _held[member] = h;
+            float now = Time.realtimeSinceStartup; h.StatsAt = now; h.NextSave = now + SaveSeconds;
+            Load(h, now);
+            return h;
+        }
+        // an empty memory whose notes and let-goes are logged
+        static AIWayMemory Fresh(string member)
+        {
+            var mem = new AIWayMemory();
+            mem.Noted = (r, fresh) => AIPlayerSpikeMod.Log(WayNotes.Line(member, r, fresh));
+            mem.Released = r => AIPlayerSpikeMod.Log(WayNotes.ReleaseLine(member, r));
+            return mem;
+        }
+        static void Load(Held h, float now)
+        {
+            if (h.Path == null) return;
+            try
+            {
+                AIRecords.WaitPath(h.Path, "way-memory.json load");
+                if (File.Exists(h.Path))
+                {
+                    // a file not read (cut, not JSON, another version) is put aside as .bad and the memory seeded again
+                    string bad = null;
+                    try
+                    {
+                        var rows = JsonUtility.FromJson<WayMemoryRows>(File.ReadAllText(h.Path, Encoding.UTF8));
+                        if (rows == null || rows.version != 1 || rows.id == null) bad = $"version {(rows == null ? "-" : rows.version.ToString())}";
+                        else
+                        {
+                            int n = h.Mem.FromRows(rows, now);
+                            AIPlayerSpikeMod.Log($"WAY-LOAD {h.Member} world={h.World} records={n} live={h.Mem.Live.Count} ({h.Path})");
+                            return;
+                        }
+                    }
+                    catch (Exception x) { bad = x.GetType().Name + ": " + x.Message; }
+                    h.Mem = Fresh(h.Member);
+                    try { File.Copy(h.Path, h.Path + ".bad", true); File.Delete(h.Path); } catch (Exception x) { AIPlayerSpikeMod.LogError("way memory: the unread file not put aside", x); }
+                    AIPlayerSpikeMod.Log($"WAY-LOAD {h.Member} world={h.World} not read ({bad}) — put aside as .bad, seeded again ({h.Path})");
+                }
+                // no file yet: the exit records' dead ends and loops, judged as a halt is, a round at a time (the file is written once
+                // the seed is done: it is the mark)
+                h.SeedLeft = AITravel.ExitKinds();
+                SeedRound(h, now);
+            }
+            catch (Exception x) { AIPlayerSpikeMod.LogError("way memory: load failed", x); }
+        }
+        // one round of the seed: SeedLooks analyses at most; the records past them wait for the next round
+        static void SeedRound(Held h, float now, bool saveOnDone = true)
+        {
+            var b = BodyCell(); var me = NowFor(b.cell, 0, now, b.known);
+            (int n, int thing, List<(string key, ExitOutcome kind, string words)> left) r;
+            using (AIFrameProf.S("way.seed")) r = WayNotes.Seed(h.Mem, h.SeedLeft, AITravel.CorridorFinder(SeedLooks), me);
+            h.SeedN += r.n; h.SeedThing += r.thing;
+            bool done = r.left.Count == 0;
+            h.SeedLeft = done ? null : r.left; h.NextSeed = now + SeedGapSeconds;
+            AIPlayerSpikeMod.Log($"WAY-SEED {h.Member} n={h.SeedN} thing={h.SeedThing} capped={r.left.Count}{(done ? " done" : "")} world={h.World}");
+            if (done) { h.Mem.Dirty = true; if (saveOnDone) Save(h, "seed"); }
+        }
+        static readonly Encoding Utf8NoBom = new UTF8Encoding(false);
+        static void Save(Held h, string why)
+        {
+            if (h == null || h.Path == null || !h.Mem.Dirty || h.SeedLeft != null) return;   // not while the seed is under way (the file marks it done)
+            try
+            {
+                string json = JsonUtility.ToJson(h.Mem.ToRows()); h.Mem.Dirty = false; var mem = h.Mem; string path = h.Path;
+                AIRecords.Writer.Replace(path, json, Utf8NoBom, null, p => { if (p == path) mem.Dirty = true; });   // failed for good: dirty again
+            }
+            catch (Exception x) { AIPlayerSpikeMod.LogError($"way memory: save failed ({why})", x); }
+        }
+        static bool SaveSync(Held h, string why)
+        {
+            if (h == null || h.Path == null) return true;
+            try
+            {
+                if (!AIRecords.WaitPath(h.Path, "way-memory.json " + why)) return false;
+                string json = JsonUtility.ToJson(h.Mem.ToRows());
+                string dir = System.IO.Path.GetDirectoryName(h.Path);
+                if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+                string tmp = h.Path + ".tmp";
+                File.WriteAllText(tmp, json, Utf8NoBom);
+                if (File.Exists(h.Path)) File.Replace(tmp, h.Path, null);
+                else File.Move(tmp, h.Path);
+                h.Mem.Dirty = false;
+                return true;
+            }
+            catch (Exception x)
+            {
+                AIPlayerSpikeMod.LogError($"way memory: sync save failed ({why})", x);
+                h.Mem.Dirty = true;
+                return false;
+            }
+        }
+        // the periodic save and the stats line, at a use
+        static void Tick(Held h)
+        {
+            float now = Time.realtimeSinceStartup;
+            if (h.SeedLeft != null && now >= h.NextSeed) { try { SeedRound(h, now); } catch (Exception x) { AIPlayerSpikeMod.LogError("way memory: seed failed", x); h.SeedLeft = null; } }
+            if (h.Mem.Dirty && now >= h.NextSave) { h.NextSave = now + SaveSeconds; Save(h, "period"); }
+            if (now - h.StatsAt >= h.Mem.P.StatsSeconds)
+            {
+                AIPlayerSpikeMod.Log($"WAY-STATS {h.Member} live={h.Mem.Live.Count} tombs={h.Mem.Tombs.Count} asks={h.Mem.Asks - h.Asks0} quick={h.Mem.QuickUse - h.Quick0} checks={h.Mem.Checks - h.Checks0} ms={h.Mem.AskMs - h.AskMs0:F1} over {now - h.StatsAt:F0}s");
+                h.StatsAt = now; h.Asks0 = h.Mem.Asks; h.Quick0 = h.Mem.QuickUse; h.Checks0 = h.Mem.Checks; h.AskMs0 = h.Mem.AskMs;
+            }
+        }
+        // the current member's memory saved now when dirty
+        internal static void SaveNow() { if (AIAgent.InScope != null && _held.TryGetValue(AIAgent.InScope.Id ?? "", out var h)) Save(h, "reset"); }
+
+        // Flushes persistent records synchronously and drops the member's cached session memory so time-capped failures do not leak across reconnects.
+        internal static void ResetMember() => ResetMember(AIAgent.InScope?.Id);
+        internal static void ResetMember(string member)
+        {
+            if (string.IsNullOrEmpty(member) || !_held.TryGetValue(member, out var h)) return;
+            if (h.Path == null) { _held.Remove(member); return; }
+            float now = Time.realtimeSinceStartup;
+            if (h.SeedLeft != null)
+            {
+                if (!h.Mem.Dirty) { _held.Remove(member); return; }
+                try
+                {
+                    int guard = 0;
+                    while (h.SeedLeft != null && guard++ < 256) SeedRound(h, now, saveOnDone: false);
+                    h.SeedLeft = null;
+                }
+                catch (Exception x)
+                {
+                    AIPlayerSpikeMod.LogError("way memory: seed finish on reset failed", x);
+                    h.SeedLeft = null;
+                }
+                if (SaveSync(h, "reset")) { _held.Remove(member); return; }
+                h.Mem.DropTimeCapped();
+                return;
+            }
+            if (h.Mem.Dirty)
+            {
+                if (SaveSync(h, "reset")) { _held.Remove(member); return; }
+                h.Mem.DropTimeCapped();
+                return;
+            }
+            _held.Remove(member);
+        }
+
+        // what the member knows now: its map and reasons, the body (and whether it was read) and its space, the decision window,
+        // the base plans, the dig power the plans use now (as read: the memory keeps the session's best)
+        sealed class GameNow : IWayNow, IWayBodyKnown
+        {
+            public float T; public (int x, int y) B; public int R; public bool K = true;
+            public bool BodyKnown => K;
+            public float Now => T; public long Unix => DateTimeOffset.UtcNow.ToUnixTimeSeconds(); public (int x, int y) Body => B; public int Room => R;
+            public bool InRange(int x, int y) => Math.Max(Math.Abs(x - B.x), Math.Abs(y - B.y)) <= AIWindowLeg.Radius;
+            public byte MapCell(int x, int y) => AITravel.MapStateSaved(new int2(x, y));   // the saved map only: the same after a reload
+            public byte MapWhy(int x, int y) => AITravel.MapWhy(new int2(x, y));
+            public int Tool => AIBrain.PlanDamageNow;
+            public long Layer(int x, int y) => LayerSig(K, x, y); public int GroundAt(int x, int y) => AIFarm.GroundAtNow(B, K, x, y); public byte TileState(int x, int y) => AIFarm.TileStateNow(B, K, x, y);
+        }
+        // Returns an FNV signature of a tile's layers when currently in view; returns 0 when out of view, body is unknown, or unreadable.
+        static long LayerSig(bool bodyKnown, int x, int y)
+        {
+            if (!bodyKnown) return 0;
+            try
+            {
+                var m = AIAgent.InScope;
+                var server = Manager.ecs != null ? Manager.ecs.ServerWorld : null;
+                var player = m != null ? AIPlayerSpikeMod.ServerPlayerOf(m) : Unity.Entities.Entity.Null;
+                if (server == null || !server.IsCreated || player == Unity.Entities.Entity.Null || !server.EntityManager.Exists(player)) return 0;
+                float3 me = AIBody.Pos(server, player);
+                var p = new int2(x, y);
+                if (!AIVision.CanSee(me, p)) return 0;
+                var l = new List<TileCD>(8); new AITileReader(server).Read(p, out _, l);
+                if (l.Count == 0) return 0;
+                unchecked
+                {
+                    ulong h = 14695981039346656037UL;
+                    foreach (var t in l) { h ^= (ulong)Convert.ToInt64(t.tileType); h *= 1099511628211UL; h ^= (ulong)Convert.ToInt64(t.tileset); h *= 1099511628211UL; }
+                    return (long)h == 0 ? 1 : (long)h;
+                }
+            }
+            catch { return 0; }
+        }
+        internal static IWayNow NowFor((int x, int y) body, int room, float now, bool bodyKnown = true) => new GameNow { T = now, B = body, R = room, K = bodyKnown };
+        // the body's cell of the member in scope (known false: not read — the cell is (0,0) then)
+        static (bool known, (int x, int y) cell) BodyCell()
+        {
+            try
+            {
+                var m = AIAgent.InScope; var server = Manager.ecs != null ? Manager.ecs.ServerWorld : null; var player = m != null ? AIPlayerSpikeMod.ServerPlayerOf(m) : Unity.Entities.Entity.Null;
+                if (server != null && server.IsCreated && player != Unity.Entities.Entity.Null && server.EntityManager.Exists(player)) { var t = AIBody.TileOf(AIBody.Pos(server, player)); return (true, (t.x, t.y)); }
+            }
+            catch { }
+            return (false, (0, 0));
+        }
+        static int ActOf(GoalKind k) => k == GoalKind.Explore ? WayNotes.ActExplore : (MoveRunState.IsDest(k) || AIBrain.DestApproachOn) ? WayNotes.ActDest : WayNotes.ActOther;
+
+        // a dead end or a loop halt (any walk): its exit's mouth, the way out at each; a dead end held by something that may move is time-capped
+        internal static void FromHalt(WalkEnd e)
+        {
+            if (e == null || e.Halt != MoveHalt.DeadEnd && e.Halt != MoveHalt.Loop) return;
+            var h = HeldOf(e.Member); if (h == null) return;
+            WayNotes.NoteHalt(h.Mem, e, NowFor(e.At, e.Room, e.Time), ActOf(e.Goal));
+            Save(h, "halt");
+        }
+        // Single entrance for skill-end failure recording and completion release via WayNotes.PlanEndRecord.
+        internal static void FromEnd(WalkEnd e, AISkill s, bool notWalk, float now, (int x, int y, string key)? dest = null)
+        {
+            if (e == null || s == null) return;
+            if (e.Status == WalkEndStatus.Done) { Done(e, notWalk, now, dest); return; }
+            if (e.Status != WalkEndStatus.Failed) return;
+            int preId = s is TakeSkill ts ? ts.PreRecordedWayId : -1;
+            if (AIWayMemory.TakePreRecorded(s is TakeSkill, preId)) { e.WayId = preId; return; }
+            bool walk = s.Walk != null && s.Walk.Owns(s.Reason) || s.IsWalkSkill;
+            bool blastHeld = AIDetonateRules.HeldByBlast(1, s.Key, AIDetonate.BlastBlockAt, now);
+            if (!WayNotes.PlanEndRecord(e, walk, notWalk, blastHeld, dest, out var why, out var place, out var ev)) return;
+            var h = HeldOf(e.Member); if (h == null) return;
+            if (AIWayMemory.TakeEndNoted(s is TakeSkill, h.TakeFrame, Time.frameCount, h.TakeAt, place)) { e.WayId = h.TakeId; return; }
+            var me = NowFor(e.At, 0, now, e.AtKnown);
+            int act = ActOf(e.Goal);
+            var r = h.Mem.Note(place, why, WayNotes.Shape(Cut(e.FailKey, 80)), ev, act, "실패: " + (e.Reason ?? ""), now, me.Unix);
+            e.WayId = r?.Id ?? -1;
+            if (r != null) AIPlayerSpikeMod.Log($"WAY-END-MEM id={r.Id} run={e.Run} key={e.RunKey} place={r.Place.Text} why={why} noWayEnd={(ev.NoWayEnd ? 1 : 0)} blocks={ev.Blocks}");
+        }
+        static void Done(WalkEnd e, bool notWalk, float now, (int x, int y, string key)? dest = null)
+        {
+            string key = !string.IsNullOrEmpty(e.ChoiceKey) ? e.ChoiceKey : e.RunKey;
+            if (notWalk || string.IsNullOrEmpty(key) || WayNotes.IsWaitKey(key)) return;
+            var h = HeldOf(e.Member); if (h == null) return;
+            var tileFromEnd = e.Place.Kind == WalkPlaceKind.Tile ? (e.Place.X, e.Place.Y) : ((int x, int y)?)null;
+            var destTile = dest.HasValue ? (dest.Value.x, dest.Value.y) : ((int x, int y)?)null;
+            h.Mem.ReleaseDone(key, tileFromEnd, now, DateTimeOffset.UtcNow.ToUnixTimeSeconds(), destTile);
+        }
+        // a run went out by this exit into another space (TravelSkill: the branch passed): the exit's failures for that way out are
+        // let go (a dead end, a loop, gone, lost again, arrived at nothing, the walk failed, no progress)
+        internal static void Passed(int gx, int gy, int dir)
+        {
+            var mem = Of(); if (mem == null) return;
+            float now = Time.realtimeSinceStartup;
+            mem.Release(WayPlace.Gate(gx, gy, dir), r => r.Reason == WayReason.DeadEnd || r.Reason == WayReason.Loop || r.Reason == WayReason.DeadEndByThing || r.Reason == WayReason.ExitGone
+                || r.Reason == WayReason.Relost || r.Reason == WayReason.ArrivedNothing || r.Reason == WayReason.NavFailed || r.Reason == WayReason.Failed || r.Reason == WayReason.Stall, "arrived", now, DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+        }
+        // the combat script's Released (any goal): a flight's start is a place fled, an 'all killed' end after its gate opened forgets
+        // one; the member's memory of this world (read now in the member's scope, else the one already held)
+        internal static void NoteFled(in CombatReleased r)
+        {
+            var h = HeldOf(r.Member) ?? Loaded(r.Member);
+            if (h == null) { AIPlayerSpikeMod.Log($"way memory: Released of {r.Member} outside its scope and not loaded — not noted"); return; }
+            int before = h.Mem.FledSpots.Count;
+            h.Mem.NoteFled(r, FightSpotParams.Default, DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+            if (r.Fled) AIPlayerSpikeMod.Log($"SCRIPT move fight spot {r.Member} ({r.FlightX:F1},{r.FlightY:F1}) kind={r.FlightKind} why={r.Why} spots={before}->{h.Mem.FledSpots.Count}{(h.Mem.HasSay ? " say" : "")} area=move");
+        }
+        internal static void ClearBossFledNear(float x, float y, float radius)
+        {
+            var mem = Of() ?? Loaded(AIAgent.Cur?.Id)?.Mem;
+            if (mem == null) return;
+            int cleared = mem.ClearBossFledNear(x, y, radius, Time.realtimeSinceStartup, DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+            if (cleared > 0)
+                AIPlayerSpikeMod.Log($"SCRIPT move clear boss fled spot ({x:F1},{y:F1}) r={radius:F1} cleared={cleared} area=move");
+        }
+        static Held Loaded(string member) => !string.IsNullOrEmpty(member) && _held.TryGetValue(member, out var h) && h.World == (AIPlayerSpikeMod.WorldId ?? "") ? h : null;
+        internal static AIWayMemory LoadedMem(string member) => Loaded(member)?.Mem;
+        // ---- a start that halts where it began (TravelSkill: a dead end, a fork, a loop, the dark, lost — after 0 cells): its way out
+        // is not offered again from that cell (ZeroStep) until the body stands on another cell, a later run through it moves or ends
+        // another way, or ZeroStepSeconds
+        internal static void ZeroStep(int gx, int gy, int dir, (int x, int y) from, bool zero, string outcome)
+        {
+            var mem = Of(); if (mem == null) return;
+            float now = Time.realtimeSinceStartup; long unix = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            if (zero) mem.Note(WayPlace.Gate(gx, gy, dir), WayReason.ZeroStep, "", new WayEvidence { From = from, FromKnown = true }, ActOf(AIGoals.Goal.kind), "출발 자리에서 멈춤: " + outcome, now, unix);
+            else mem.Release(WayPlace.Gate(gx, gy, dir), r => r.Reason == WayReason.ZeroStep, "other", now, unix);
+        }
+        // the start through the gate's way out is barred now (its ZeroStep record lives)
+        internal static bool ZeroStepAt(int gx, int gy, int dir)
+        {
+            var mem = Of(); if (mem == null) return false;
+            float now = Time.realtimeSinceStartup;
+            return mem.Ask(WayChooser.Code, WayPlace.Gate(gx, gy, dir), NowFor((gx, gy), 0, now), new WayAskFor { Reasons = w => w == WayReason.ZeroStep }).Skip;
+        }
+        // the body stands on this cell: the zero-step records made on another cell let go
+        internal static void BodyAt(int x, int y) { var mem = Of(); if (mem != null) mem.BodyAt((x, y), Time.realtimeSinceStartup, DateTimeOffset.UtcNow.ToUnixTimeSeconds()); }
+
+        // ---- the move rules' sources of exploration ends (AIBrain.Candidates.Explore.cs): a dig the code would offer that the memory
+        // leaves out (a blind dig's end: its failures near it)
+        internal static bool SkipTile(int x, int y, bool blind)
+        {
+            var mem = Of(); if (mem == null) return false;
+            return mem.Ask(WayChooser.Code, WayPlace.Tile(x, y, 0f, blind), NowHere(), new WayAskFor { Reasons = AIWayMemory.NonFarmDigReasons }).Skip;
+        }
+        // the ends of blind digs failed again (BlindDigFail: until their ground changes) — the blind ends near them are not planned
+        internal static List<(int x, int y)> BlindFails()
+        {
+            var l = new List<(int x, int y)>(); var mem = Of(); if (mem == null) return l;
+            foreach (var r in mem.LiveWhere(w => w.Reason == WayReason.BlindDigFail, NowFor((0, 0), 0, Time.realtimeSinceStartup, bodyKnown: false))) l.Add((r.Place.X, r.Place.Y));
+            return l;
+        }
+        static string Cut(string s, int n) => string.IsNullOrEmpty(s) ? "" : s.Length <= n ? s : s.Substring(0, n);
+    }
+    internal static void SaveNow() { Memory.SaveNow(); Facts.ClearResume(); }
+    internal static void ResetMember() { Memory.ResetMember(); Facts.ClearResume(); }
+}

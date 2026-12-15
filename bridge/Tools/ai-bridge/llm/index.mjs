@@ -1,0 +1,139 @@
+// index.mjs — the one place the bridge calls an LLM through. createLlm() gets the table, the secrets (decrypted once
+// at start), the bridge home and the setup folder; call() picks the way the caller names, runs it in a folder of its
+// own (<home>\work\<tag made safe>\<random id>, removed when the call ends, so calls with the same tag never share a
+// brief or an answer file), keeps the call under its tag until it ends so cancel(tag) ends exactly the calls with
+// that tag, and masks every secret in the detail texts. call() never throws.
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import * as C from './claude-cli.mjs';
+import * as X from './codex-cli.mjs';
+import * as A from './anthropic-api.mjs';
+import * as O from './openai-api.mjs';
+import { redactorOf, secretValue } from './secrets.mjs';
+import { bridgeHome, SETUP_DIR } from './home.mjs';
+import { validMs, DETAIL_MAX, RAW_MAX } from './result.mjs';
+import { entryOf, entryProblem, waysOf } from './table.mjs';
+
+export const safeTag = (tag) => String(tag).replace(/[^A-Za-z0-9_-]/g, '-');
+const clip = (s, n) => (s.length > n ? s.slice(0, n - 1) + '…' : s);
+
+// table: from table.mjs makeTable(). secrets: the readSecrets() object. proxy: {claude, codex} local recording proxy
+// addresses, given only by setup's verify for its own run. bins / apiFetch: tests only (a stand-in binary,
+// as a path or [binary, ...arguments]; a fetch for the SDKs). log(obj): what check() found worth a line.
+export function createLlm({ table, secrets = {}, home = bridgeHome(), cliDir = SETUP_DIR, log = () => {}, proxy = {}, bins = {}, apiFetch } = {}) {
+  const bin = { claude: bins.claude ?? C.claudeBin(cliDir), codex: bins.codex ?? X.codexBin(cliDir) };
+  const token = () => secretValue(secrets, 'claude_token');
+  const hide = redactorOf(secrets);
+  const running = new Map();   // tag -> Set of AbortController
+  const checked = new Map();   // way -> {ok, error, detail}
+  const active = new Set();    // the call folders in use
+
+  const ways = {
+    'claude-cli': (o, cwd) => C.call({ ...o, bin: bin.claude, cwd, home, token: token(), proxy: proxy.claude }),
+    'codex-cli': (o, cwd) => X.call({ ...o, bin: bin.codex, cwd, home, proxy: proxy.codex }),
+    'anthropic-api': (o) => A.call({ ...o, key: secretValue(secrets, 'anthropic_key'), cliDir, fetch: apiFetch }),
+    'openai-api': (o) => O.call({ ...o, key: secretValue(secrets, 'openai_key'), cliDir, fetch: apiFetch }),
+  };
+
+  // {tag, way, model, effort, system, turn, timeoutMs, signal} -> {ok, text, ms, model, effort, way, usage, error, detail, detail_raw}
+  async function call({ tag, way, model, effort, system, turn, timeoutMs, signal } = {}) {
+    const t0 = Date.now();
+    const out = (r) => ({
+      ok: !r.error, text: r.error ? '' : r.text, ms: Date.now() - t0, model, effort, way, usage: r.usage ?? null, error: r.error || null,
+      detail: clip(String(hide(r.detail || '')), DETAIL_MAX), detail_raw: clip(String(hide(r.detail_raw || '')), RAW_MAX),
+    });
+    const bad = (detail) => out({ error: 'spawn', detail: `spawn: ${detail}` });
+    if (typeof tag !== 'string' || !tag) return bad('꼬리표 없음');
+    const wrong = entryProblem({ way, model, effort });
+    if (wrong) return bad(`표 밖 값 — ${wrong}`);
+    if (!validMs(timeoutMs)) return bad('시간 한도 없음');
+    if (typeof system !== 'string' || typeof turn !== 'string') return bad('system·turn이 글이 아님');
+    const ac = new AbortController();
+    const onAbort = () => ac.abort();
+    if (signal?.aborted) ac.abort(); else signal?.addEventListener('abort', onAbort, { once: true });
+    if (!running.has(tag)) running.set(tag, new Set());
+    running.get(tag).add(ac);
+    const dir = way.endsWith('-cli') ? path.join(home, 'work', safeTag(tag), crypto.randomUUID()) : null;
+    try {
+      if (dir) { fs.mkdirSync(dir, { recursive: true }); active.add(dir); }
+      return out(await ways[way]({ model, effort, system, turn, timeoutMs, signal: ac.signal }, dir));
+    } catch (e) {
+      return out({ error: 'spawn', detail: 'spawn: 브리지 안 오류', detail_raw: String(e?.stack || e) });
+    } finally {
+      signal?.removeEventListener('abort', onAbort);
+      const set = running.get(tag); set?.delete(ac); if (set && !set.size) running.delete(tag);
+      if (dir) { active.delete(dir); try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch { /* a file still held: check() counts what is left */ } }
+    }
+  }
+
+  // Ends the calls whose tag is exactly this one; how many.
+  function cancel(tag) {
+    const set = running.get(tag);
+    if (!set) return 0;
+    for (const ac of set) ac.abort();
+    return set.size;
+  }
+
+  // Whether the connection of a character, role or call tag could be used now (no child, no request): what check()
+  // found for its way, else whether its binary / token / key is there. error: null, 'spawn', 'login' or 'auth'.
+  function status(key) {
+    const e = entryOf(table, key);
+    if (!e) return { way: null, model: null, effort: null, ready: false, error: 'spawn', detail: `표에 없음: ${key}` };
+    const fail = (error, detail) => ({ error, detail });
+    let s = null;
+    if (checked.has(e.way)) s = checked.get(e.way).ok ? null : checked.get(e.way);
+    else if (e.way === 'claude-cli') {
+      const p = C.binProblem(bin.claude);
+      s = p ? fail('spawn', p) : token() ? null : fail('login', 'not logged in: claude 토큰 없음 — setup.cmd login claude');
+    } else if (e.way === 'codex-cli') {
+      const p = X.binProblem(bin.codex);
+      s = p ? fail('spawn', p) : null;
+    } else if (e.way === 'anthropic-api') s = secretValue(secrets, 'anthropic_key') ? null : fail('login', 'not logged in: Anthropic API 키 없음 — setup.cmd key anthropic');
+    else s = secretValue(secrets, 'openai_key') ? null : fail('login', 'not logged in: OpenAI API 키 없음 — setup.cmd key openai');
+    return { way: e.way, model: e.model, effort: e.effort, ready: !s, error: s ? s.error : null, detail: s ? hide(s.detail) : '' };
+  }
+
+  // Call folders under <home>\work that no running call uses (left when a folder could not be removed); counted only.
+  function leftover() {
+    const w = path.join(home, 'work');
+    let n = 0;
+    try { for (const t of fs.readdirSync(w)) for (const d of fs.readdirSync(path.join(w, t))) if (!active.has(path.join(w, t, d))) n++; } catch { /* no work folder yet */ }
+    return n;
+  }
+
+  // Each way the table uses (or only the given ways), checked once (login status for CLIs, SDK and key for APIs): {way: {ok, error, detail}}.
+  async function check(onlyWays = null) {
+    fs.mkdirSync(home, { recursive: true });
+    if (!onlyWays) {
+      const left = leftover();
+      if (left) log({ event: 'work_left', calls: left });
+    }
+    const targetWays = Array.isArray(onlyWays) ? onlyWays : waysOf(table);
+    const res = {};
+    for (const way of targetWays) {
+      let r;
+      if (way === 'claude-cli') r = await C.authStatus({ bin: bin.claude, home, token: token() });
+      else if (way === 'codex-cli') {
+        r = await X.loginStatus({ bin: bin.codex, home });
+        if (!onlyWays) {
+          const h = X.helperDirs(home);
+          log({ event: 'codex_helpers', ...h });
+        }
+      } else r = await (way === 'anthropic-api' ? A : O).ready({ key: secretValue(secrets, way === 'anthropic-api' ? 'anthropic_key' : 'openai_key'), cliDir });
+      r = { ok: !!r.ok, error: r.ok ? null : (r.error || 'login'), detail: hide(r.detail || '') };
+      checked.set(way, r);
+      res[way] = r;
+    }
+    return res;
+  }
+
+  // The installed versions: the two CLIs (--version) and the two SDKs (their package.json); null when not there.
+  async function versions() {
+    const sdk = (p) => { try { return JSON.parse(fs.readFileSync(path.join(cliDir, 'node_modules', p, 'package.json'), 'utf8')).version || null; } catch { return null; } };
+    fs.mkdirSync(home, { recursive: true });
+    return { 'claude-cli': await C.version({ bin: bin.claude, home }), 'codex-cli': await X.version({ bin: bin.codex, home }), '@anthropic-ai/sdk': sdk('@anthropic-ai/sdk'), openai: sdk('openai') };
+  }
+
+  return { call, cancel, status, check, versions };
+}

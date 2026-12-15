@@ -1,0 +1,252 @@
+// worldfacts.mjs — reads the mod's body.world_facts v5 side value (Core/AIReportWorld.BridgeJson) under sidefacts.mjs.
+// Missing, mismatched version, or malformed required fields return known: false with a warning and never fall back to report text.
+import { readSide, markSide } from './sidefacts.mjs';
+
+export const WORLD_FACTS_V = 5;
+
+const isObj = (v) => v != null && typeof v === 'object' && !Array.isArray(v);
+const isIntMin = (v, min) => Number.isInteger(v) && v >= min;
+const isInt32 = (v) => isIntMin(v, -0x80000000) && v <= 0x7fffffff;
+const MEMBER_ID_RE = /^[a-z0-9_-]+$/;
+
+function livePaths(rows) {
+  if (!Array.isArray(rows)) return null;
+  const live = new Set(), ids = new Set();
+  for (const row of rows) {
+    if (!Array.isArray(row) || row.length !== 3 || !row.every(isInt32)
+        || row[0] <= 0 || ids.has(row[0])) return null;
+    ids.add(row[0]);
+    live.add(row.join(','));
+  }
+  return live;
+}
+
+function parsePeerBaseLive(raw) {
+  if (!isObj(raw) || !isIntMin(raw.active_base, 0) || !isObj(raw.peers)) return null;
+  const peers = new Map();
+  for (const [memberId, entry] of Object.entries(raw.peers)) {
+    if (!MEMBER_ID_RE.test(memberId) || !isObj(entry)) return null;
+    let noPath;
+    if (entry.no_path === undefined) {
+      noPath = new Set();
+    } else {
+      noPath = livePaths(entry.no_path);
+      if (!noPath) return null;
+    }
+    const farmGm = [];
+    if (entry.farm_gm !== undefined) {
+      if (!Array.isArray(entry.farm_gm)) return null;
+      for (const row of entry.farm_gm) {
+        if (!Array.isArray(row) || row.length !== 4
+          || !isInt32(row[0]) || !isInt32(row[1])
+          || typeof row[2] !== 'string'
+          || !isIntMin(row[3], 0)) return null;
+        farmGm.push([row[0], row[1], row[2], row[3]]);
+      }
+    }
+    const farmNs = [];
+    if (entry.farm_ns !== undefined) {
+      if (!Array.isArray(entry.farm_ns)) return null;
+      for (const row of entry.farm_ns) {
+        if (!Array.isArray(row) || row.length !== 3
+          || !isInt32(row[0]) || !isInt32(row[1])
+          || !isIntMin(row[2], 0)) return null;
+        farmNs.push([row[0], row[1], row[2]]);
+      }
+    }
+    if (noPath.size || farmGm.length || farmNs.length) {
+      peers.set(memberId, { noPath, farmGm, farmNs });
+    }
+  }
+  return { activeBase: raw.active_base, peers };
+}
+
+function parseWorldV5(raw) {
+  if (!isObj(raw.smelt)) return { why: 'invalid smelt' };
+  const sm = raw.smelt;
+  if (typeof sm.has_alert !== 'boolean' || typeof sm.has_overlap !== 'boolean' || typeof sm.has_deferred !== 'boolean') {
+    return { why: 'invalid smelt flags' };
+  }
+  if (!Array.isArray(sm.stations)) return { why: 'invalid smelt.stations' };
+  const stations = [];
+  const seenKeys = new Set();
+  const totals = new Map();
+  const addTot = (item, outN, pendN) => {
+    if (!item || (outN <= 0 && pendN <= 0)) return;
+    const t = totals.get(item) || { out: 0, pending: 0 };
+    t.out += outN;
+    t.pending += pendN;
+    totals.set(item, t);
+  };
+  let unknownCount = 0;
+  for (const s of sm.stations) {
+    if (!isObj(s) || typeof s.key !== 'string' || !s.key) {
+      return { why: 'invalid smelt.stations entry' };
+    }
+    if (seenKeys.has(s.key)) {
+      return { why: 'duplicate smelt.stations key' };
+    }
+    seenKeys.add(s.key);
+    if ('unknown' in s) {
+      if (s.unknown !== true || Object.keys(s).length !== 2) {
+        return { why: 'invalid smelt.stations entry' };
+      }
+      unknownCount++;
+      stations.push({
+        key: s.key,
+        unknown: true,
+        pendingItem: '',
+        pending: 0,
+        outItem: '',
+        outNow: 0,
+        leftS: -1,
+        doneEst: false,
+        stalled: false,
+      });
+      continue;
+    }
+    if (typeof s.pending_item !== 'string' || !isIntMin(s.pending, 0)
+      || typeof s.out_item !== 'string' || !isIntMin(s.out_now, 0)
+      || !isIntMin(s.left_s, -1)
+      || typeof s.done_est !== 'boolean' || typeof s.stalled !== 'boolean'
+      || (s.out_now > 0 && !s.out_item.trim())
+      || (s.pending > 0 && !s.pending_item.trim())) {
+      return { why: 'invalid smelt.stations entry' };
+    }
+    if (s.out_item && s.out_now > 0) addTot(s.out_item, s.out_now, 0);
+    if (s.pending_item && s.pending > 0) addTot(s.pending_item, 0, s.pending);
+    stations.push({
+      key: s.key,
+      unknown: false,
+      pendingItem: s.pending_item,
+      pending: s.pending,
+      outItem: s.out_item,
+      outNow: s.out_now,
+      leftS: s.left_s,
+      doneEst: s.done_est,
+      stalled: s.stalled,
+    });
+  }
+  if (!isObj(sm.usable)) return { why: 'invalid smelt.usable' };
+  const usable = Object.create(null);
+  const invalidUsable = new Set();
+  const usableWarnings = [];
+  for (const [k, pair] of Object.entries(sm.usable)) {
+    if (!k || !Array.isArray(pair) || pair.length !== 2 || !isIntMin(pair[0], 0) || !isIntMin(pair[1], 0)) {
+      return { why: 'invalid smelt.usable entry' };
+    }
+    const tot = totals.get(k) || { out: 0, pending: 0 };
+    if (pair[0] > tot.out || pair[1] > tot.pending) {
+      invalidUsable.add(k);
+      usableWarnings.push(`smelt.usable exceeds total (${k}: [${pair[0]},${pair[1]}] > [${tot.out},${tot.pending}])`);
+      continue;
+    }
+    usable[k] = [pair[0], pair[1]];
+  }
+  for (const [k] of totals) {
+    if (!Object.prototype.hasOwnProperty.call(sm.usable, k)) {
+      invalidUsable.add(k);
+      usableWarnings.push(`smelt.usable missing item (${k})`);
+    }
+  }
+  if (!isObj(raw.cook) || typeof raw.cook.has_output !== 'boolean') return { why: 'invalid cook' };
+  if (!isObj(raw.food) || !isIntMin(raw.food.hunger, -1)) return { why: 'invalid food' };
+  if (!isObj(raw.farm) || typeof raw.farm.has_work !== 'boolean') return { why: 'invalid farm' };
+  if (!isObj(raw.experience) || !Array.isArray(raw.experience.recent)) return { why: 'invalid experience.recent' };
+  const recent = [];
+  for (const e of raw.experience.recent) {
+    if (!isObj(e) || !isIntMin(e.i, 0)
+      || typeof e.kind !== 'string' || !e.kind
+      || typeof e.item !== 'string' || !e.item
+      || !isIntMin(e.count, 0)
+      || !isIntMin(e.ago_s, -1)
+      || typeof e.done !== 'boolean') {
+      return { why: 'invalid experience.recent entry' };
+    }
+    recent.push({
+      i: e.i,
+      kind: e.kind,
+      item: e.item,
+      count: e.count,
+      agoS: e.ago_s,
+      done: e.done,
+    });
+  }
+  const warning = usableWarnings.length > 0
+    ? `body.world_facts ${usableWarnings.join('; ')}: 제련 사용 가능량을 확정할 수 없음`
+    : '';
+  return {
+    value: {
+      warning,
+      smelt: { hasAlert: sm.has_alert, hasOverlap: sm.has_overlap, hasDeferred: sm.has_deferred, stations, usable, invalidUsable, unknownCount },
+      cook: { hasOutput: raw.cook.has_output },
+      food: { hunger: raw.food.hunger },
+      farm: { hasWork: raw.farm.has_work },
+      experience: { recent },
+      ...(raw.no_path_live === undefined ? {} : { noPathLive: livePaths(raw.no_path_live) }),
+      ...(raw.peer_base_live === undefined ? {} : { peerBaseLive: parsePeerBaseLive(raw.peer_base_live) }),
+    },
+  };
+}
+
+export function readWorldFacts(raw) {
+  const r = readSide({ world_facts: raw }, 'world_facts', {
+    v: WORLD_FACTS_V,
+    parse: parseWorldV5,
+    unknown: '제련·요리·음식·밭·경험 값을 알 수 없음',
+  });
+  if (!r.known) {
+    return markSide('world_facts', {
+      known: false,
+      warning: r.warning,
+      smelt: { hasAlert: false, hasOverlap: false, hasDeferred: false, stations: [], usable: Object.create(null), invalidUsable: new Set(), unknownCount: 0 },
+      cook: { hasOutput: false },
+      food: { hunger: -1 },
+      farm: { hasWork: false },
+      experience: { recent: [] },
+    }, { provided: raw != null });
+  }
+  return markSide('world_facts', { known: true, ...r.value }, { provided: raw != null });
+}
+
+export function smeltOf(wf, nm) {
+  const unknownCount = wf?.known ? (wf.smelt.unknownCount ?? wf.smelt.stations.filter((s) => s.unknown).length) : 0;
+  const res = {
+    known: Boolean(wf?.known),
+    pending: 0,
+    out: 0,
+    outNow: 0,
+    usableNow: 0,
+    usablePending: 0,
+    usableKnown: false,
+    secs: null,
+    doneEst: false,
+    stalled: false,
+    unknownCount,
+  };
+  if (!wf?.known || !nm) return res;
+  for (const s of wf.smelt.stations) {
+    if (s.unknown) continue;
+    if (s.outItem === nm && s.outNow > 0) res.out += s.outNow;
+    if (s.pendingItem !== nm || s.pending <= 0) continue;
+    res.pending += s.pending;
+    if (s.stalled || s.leftS < 0) res.stalled = true;
+    else if (s.doneEst) res.doneEst = true;
+    else res.secs = Math.max(res.secs ?? 0, s.leftS);
+  }
+  res.outNow = res.out;
+  if (wf.smelt.invalidUsable && wf.smelt.invalidUsable.has(nm)) {
+    res.usableKnown = false;
+    return res;
+  }
+  const usableMap = wf.smelt.usable;
+  if (usableMap && Object.prototype.hasOwnProperty.call(usableMap, nm)) {
+    const pair = usableMap[nm];
+    res.usableNow = pair[0];
+    res.usablePending = pair[1];
+    res.usableKnown = true;
+  } else if (res.outNow === 0 && res.pending === 0) {
+    res.usableKnown = true;
+  }
+  return res;
+}

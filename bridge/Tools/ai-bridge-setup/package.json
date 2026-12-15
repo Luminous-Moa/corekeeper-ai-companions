@@ -1,0 +1,14 @@
+{
+  "name": "corekeeper-ai-bridge-setup",
+  "private": true,
+  "description": "Pinned packages the Core Keeper AI bridge loads from this folder (Tools/ai-bridge/llm).",
+  "engines": {
+    "node": ">=24"
+  },
+  "dependencies": {
+    "@anthropic-ai/claude-code": "2.1.335",
+    "@anthropic-ai/sdk": "1.17.0",
+    "@openai/codex": "0.167.0-alpha.4.1",
+    "openai": "7.69.0"
+  }
+}

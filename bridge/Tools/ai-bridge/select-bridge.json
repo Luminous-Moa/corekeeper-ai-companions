@@ -1,0 +1,48 @@
+{
+  "_about": "Hand-written bridge table: what the game knowledge graph does not hold. goals = the mod's goal kinds / answer fields -> the brief sections (brief-sections.json ids) that explain them. situations = a trigger or a state of the report -> goal kinds (state names are predicates in select-retrieve.mjs STATES). templates = fixed words the mod and the answers use for a goal kind (regex, goal kind); read on the goal, the plan, the last decision and the reject reason. Edit together with brief.md when a goal kind is added.",
+  "goals": {
+    "gather": { "ko": "모으기", "brief": ["b.do.count"] },
+    "craft": { "ko": "제작", "brief": ["b.do.craft", "b.do.count"] },
+    "smelt": { "ko": "자동 가공(제련) 넣기·꺼내기", "brief": ["b.do.smelt"] },
+    "take": { "ko": "상자에서 꺼내기", "brief": ["b.r.inventory", "b.do.store"] },
+    "store": { "ko": "상자에 보관", "brief": ["b.do.store", "b.r.inventory"] },
+    "equip": { "ko": "가방·장비(장착·해제·들기·버리기·건네기)", "brief": ["b.r.inventory"] },
+    "maintain": { "ko": "장비 수리·업그레이드", "brief": ["b.do.maintain"] },
+    "recover_grave": { "ko": "내 무덤 열기", "brief": ["b.do.grave"] },
+    "avoid": { "ko": "피할 곳 지정·문제 보고(답의 avoid·problem 칸)", "brief": ["b.avoid", "b.problem", "b.r.problem"] },
+    "place": { "ko": "놓기", "brief": ["b.do.place"] },
+    "farm": { "ko": "농사", "brief": ["b.do.farm"] },
+    "cook": { "ko": "요리", "brief": ["b.do.cook"] },
+    "eat": { "ko": "먹어서 회복", "brief": ["b.r.lowhp"] },
+    "goto": { "ko": "그 장소로 가기", "brief": ["b.do.goto"] },
+    "base": { "ko": "기지 정하기(본 기지 옮기기·전초기지 더하기·빼기, 호스트 지시일 때만)", "brief": ["b.base"] }
+  },
+  "situations": {
+    "back_up": { "ko": "쓰러졌다가 다시 일어남", "when": { "trigger": ["back_up"] }, "to": ["avoid"] },
+    "downs_repeat": { "ko": "같은 곳 둘레에서 거듭 쓰러짐", "when": { "state": "downs_repeat" }, "to": ["avoid"] },
+    "lost_items": { "ko": "쓰러질 때 빠진 물건이 무덤에 있음", "when": { "state": "lost_items" }, "to": ["recover_grave"] },
+    "gear_worn": { "ko": "장비가 닳음", "when": { "trigger": ["gear_worn"] }, "to": ["maintain", "craft", "equip"] },
+    "gear_broken": { "ko": "장비가 부서짐", "when": { "trigger": ["gear_broken"] }, "to": ["maintain", "craft", "equip"] },
+    "gear_alert": { "ko": "받아들여진 답이 없는 장비 계기", "when": { "state": "gear_alert" }, "to": ["maintain", "craft", "equip"] },
+    "tools_scarce": { "ko": "쓸 수 있는 곡괭이가 한 자루 이하", "when": { "state": "tools_scarce" }, "to": ["craft"] },
+    "smelt_ready": { "ko": "자동 가공 결과물이 다 됨", "when": { "trigger": ["smelt_ready"] }, "to": ["smelt"] },
+    "smelt_alert": { "ko": "받아들여진 답이 없는 가공 계기", "when": { "state": "smelt_alert" }, "to": ["smelt"] },
+    "smelt_overlap": { "ko": "같은 시설 줄 때문에 꺼내기에서 오래 서 있을 것으로 어림됨", "when": { "state": "smelt_overlap" }, "to": ["smelt"] },
+    "smelt_deferred": { "ko": "게임 쪽이 결과물을 쓰지 않을 꺼내기를 미뤄 둠", "when": { "state": "smelt_deferred" }, "to": ["smelt"] },
+    "low_hp": { "ko": "체력이 낮음", "when": { "state": "low_hp" }, "to": ["eat"] }
+  },
+  "templates": [
+    ["\\bcraft\\b|개 만들기", "craft"],
+    ["\\bsmelt\\b|자동 가공", "smelt"],
+    ["\\btake\\b", "take"],
+    ["\\bstore\\b|보관", "store"],
+    ["\\b(equip|unequip|hold|drop|give)\\b|장착·교체|건네기", "equip"],
+    ["\\bmaintain\\b", "maintain"],
+    ["recover_grave|내 무덤 열기", "recover_grave"],
+    ["\\bplace\\b|에 놓기", "place"],
+    ["\\bfarm\\b", "farm"],
+    ["\\bcook\\b", "cook"],
+    ["\\bgather\\b|개 모으기", "gather"],
+    ["\\bgoto\\b|\\(으\\)로 가기", "goto"]
+  ]
+}

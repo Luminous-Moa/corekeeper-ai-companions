@@ -1,0 +1,420 @@
+// AICombatRange — 전투 전종 R 몸 앞당김 (2026-11-23; 전투 전종 설계 개정 2, 3.3 'R 곧은 탄', 3.4 '원거리', 6.3 'dodge kind='). Unity-free
+// (core-tests CRT). A pure step, as the jump body (Core/AICombatJump.cs) and the charge side step (Core/AICombatCommit.cs PickSide): the
+// skill reads the shooter (S/AIRangeRead.cs through the sense) and the walk map, and walks what this says.
+//
+//   the line   a straight single shot flies from where it was spawned (the shooter + its spawn offset) along the shot's direction at
+//              Speed (the record's projectile speed × the attack's multiplier); it hits within its Radius (the record's hit sphere)
+//   the dodge  at the shot (the game's Shooting state, the direction read then) — or, when the flight to me is shorter than the walk out
+//              (Close), from EarlyStart (0.1 s) before the wind-up's end — walk at a right angle to the line until my centre is more
+//              than Radius + ClearPad (0.6) from it; then stand there until the shot has passed me. Candidates (PickSide, as the charge
+//              side step's): the side I already am on, its diagonal away from the shooter, the other side, its diagonal — each walked on
+//              the walk map (FreeRun) for the length it needs; one that has it and gets there before the shot (StartDelay + need / walk)
+//              is taken, none → the one that gets farthest from the line (forced)
+//   locked     a kind whose aim does not follow during the wind-up (RangeAttackStateCD.dontAllowReAimingDuringAntipation) has its line
+//              known at the wind-up's start: the dodge starts then (설계와 다른 작은 판단: the design starts at the shot)
+//   oblique    while no shot is on: the walk toward the shooter is turned 30~45° (ObliqueDeg 35) off the line, on the side of the last
+//              dodge — the next shot then finds me already walking across it; within ObliqueMinTiles the walk is straight (inside its
+//              min range 2 it does not shoot)
+//   the kinds  (검수 8 I2, HEAD 결정 '곧은 단발 탄') melee + one range attack, its shot a projectile not homing at a fixed speed, and the entity's
+//              state one shot an attack (no spread, timeBetweenShots 0 or ≥ attackDuration, no re-aim while shooting). By the extraction's
+//              values: CavelingShaman 3051, CavelingHunter 3053, CavelingScholar 3056, GhostScholar 3401, VoidCavelingShaman 3551. Not CavelingAssassin 3059 (a random 20° spread every 0.35 s for 1 s, re-aiming: ⑦c).
+//   the tick   (검수 8 B1) the wind-up's end tick is Shooting with shotsDone 0, the shot leaves on the next: read as the wind-up's end with
+//              its line final (Final); a walk started early goes on through it
+//   arbitration (검수 8 I3) only a line passing within Need + ReactPad is reacted to; a far shot starts the walk only when needed
+//              (LateMargin); Arbitrate puts the body's own melee dodge first and lets the body walk / swing on while it keeps me clear
+// Not here (설계 3.3 R의 나머지, P4): three-way shots, fans, the lead aim; mortars (O), explosions (X).
+using System;
+
+public enum RangePhase { Ready, Windup, Shot, After }
+
+public sealed class RangeProfile
+{
+    public float Tell = 0.6f;              // the wind-up [자료: CavelingShaman 3051 range tell 0.6]
+    public float Speed = 13f;              // the shot's tiles/s [자료: projectile 9201 13 (× the attack's speedMultiplier)]
+    public float Radius = 0.5f;            // the shot's hit sphere [자료: 9201 0.5]
+    public float Lifetime = 10f;           // [자료: 9201 10 s]
+    public float RangeMin = 2f, RangeMax = 15f;   // [자료: 3051]
+    public float CooldownMin = 2f, CooldownMax = 3f;   // [자료: 3051]
+    public bool Straight = true;           // the record: a projectile, not homing, its speed fixed
+    public float ClearPad = 0.6f;          // 3.3 R: clear of the line by Radius + this (my body 0.3 + 0.3 spare)
+    public float SpawnAhead = 0.5f;        // 검수 11 S35: the shot is spawned this far in front of the shooter [원시 값 spawnAtDistanceInfront: 3051·3053·3056·3401·3551 모두 0.5]
+    public float EarlyStart = 0.1f;        // 3.3 R: close → the walk starts this long before the wind-up's end
+    public float StartDelay = 0.05f;       // move input → first move [측정 1b-1]
+    public float HoldPad = 0.15f;          // a dodge walks on to need + this (the step's own wobble), then stands
+    public float PassPad = 0.3f;           // the shot has passed me when its front is this far beyond my body
+    public float ObliqueDeg = 35f;         // 3.3 R: the approach 30~45° off the line
+    public float ObliqueMinTiles = 3.0f;   // nearer: straight at it (its min range 2 + my radius: no shot there)
+    public float ReactPad = 1.0f;          // 검수 8 I3: a shot whose line passes farther than Need + this from me is not reacted to at all
+    public float LateMargin = 0.2f;        // 검수 8 I3: a shot far off starts the walk only when its time to me is the walk out + this (not at once)
+    public string Source = "default";
+    public static readonly RangeProfile Shaman = new RangeProfile { Source = "data:3051" };
+
+    public float Need => Radius + ClearPad;
+    // the record's first range attack (normal difficulty) over the defaults; null record / no range attack → null
+    public static RangeProfile FromFacts(GameFactsMonster gm)
+    {
+        if (gm == null) return null;
+        foreach (var a in gm.attacks)
+        {
+            if (a.kind != "range" || a.disabled == true) continue;
+            var r = new RangeProfile { Source = "facts:" + gm.objectId };
+            if (a.tell.HasValue && a.tell.Value > 0f) r.Tell = a.tell.Value;
+            if (a.rangeMin.HasValue) r.RangeMin = a.rangeMin.Value;
+            if (a.rangeMax.HasValue && a.rangeMax.Value > 0f) r.RangeMax = a.rangeMax.Value; else if (a.rangeUnlimited == true) r.RangeMax = 30f;
+            if (a.cooldownMin.HasValue) r.CooldownMin = a.cooldownMin.Value;
+            if (a.cooldownMax.HasValue) r.CooldownMax = a.cooldownMax.Value;
+            r.Straight = a.hasProjectile && a.projectileHoming != true && !a.projectileSpeedVaries && a.projectileTilesPerSec.HasValue && a.projectileTilesPerSec.Value > 0f;
+            if (a.projectileTilesPerSec.HasValue && a.projectileTilesPerSec.Value > 0f) r.Speed = a.projectileTilesPerSec.Value;
+            if (a.projectileHitRadius.HasValue && a.projectileHitRadius.Value > 0f) r.Radius = a.projectileHitRadius.Value;
+            if (a.projectileLifetimeSec.HasValue && a.projectileLifetimeSec.Value > 0f) r.Lifetime = a.projectileLifetimeSec.Value;
+            return r;
+        }
+        return null;
+    }
+    public string Text() => $"tell={Tell:0.00} speed={Speed:0.#} radius={Radius:0.00} need={Need:0.00} range={RangeMin:0.#}~{RangeMax:0.#} cd={CooldownMin:0.#}~{CooldownMax:0.#} straight={(Straight ? 1 : 0)} src={Source}";
+}
+
+public struct RangeShotIn
+{
+    public float Now;
+    public V2 Me, Shooter;
+    public RangePhase Phase; public float WindupLeft;   // the wind-up's rest (< 0 not read: the whole tell)
+    public bool AimMe;                                  // its aim is this character
+    public bool Locked;                                 // its aim does not follow during the wind-up (the line below is final from the start)
+    public bool Final;                                  // 검수 8 B1: the tick between the wind-up's end and the shot (Shooting, shotsDone 0): the line below is the shot's
+    public V2 LineFrom, LineDir;                        // the line: the spawn point and the direction (the shot's; in the wind-up the aim's)
+    public bool HasLine;
+    public int ShotN; public float ShotAge;             // the shot's number (one more per shot) and how long ago it left
+    public float Walk;                                  // my walk now
+    public float SwingLeft;                             // 검수 9 S29: my swing's rest (its walk is 40 %: the walk out starts later by 0.6 × this)
+    public float Body;                                  // my combat radius
+    public CombatGround Ground;                         // null: every way open
+}
+
+public struct RangeDodgeOut
+{
+    public bool Dodging;                 // the body is the dodge's this frame (moving, or standing clear until the shot passes)
+    public float MoveX, MoveY;
+    public bool Go;                      // a dodge started this frame (the line: dodge kind=range go)
+    public bool Back; public float BackDist;   // 실기 8e42de5a 결함 1: a wind-up aimed at me while I am nearer than BackDist (where the walk out still fits the
+                                         // flight): back off (the move) / keep at least BackDist (no move: the body may walk while it keeps it)
+    public bool Waits => Hold || Back && MoveX * MoveX + MoveY * MoveY < 1e-8f;   // the body may go on while Arbitrate's check passes
+    public bool Hold;                    // 검수 8 I3: clear of the line, the shot not passed yet — the body may go on unless its walk goes back into the line (Arbitrate)
+    public bool Early, Forced; public string Pick;
+    public float Gap, Need, ImpactIn;    // my distance from the line now, the distance to be clear, seconds until the shot reaches me (< 0 none)
+    public bool Passed;                  // the shot passed me this frame (the line: dodge kind=range end)
+    public float PassGap;                // … my distance from its line then
+}
+
+public sealed class RangeDodgeMemory
+{
+    public int ShotN = -1; public bool Active, HasLine, Passed, Early, Backing; public float ShotAt = -99f; public V2 ShooterAt; public int BackN;
+    public V2 From, Dir, Move; public int Side;          // Side: +1 left of the line, -1 right (0 none yet)
+    public string Pick = ""; public bool Forced; public float Gap0;
+    public int ObliqueSide = 1;
+    public int Shots, Dodges, ForcedN, EarlyN;
+    public void Reset() { ShotN = -1; Active = false; HasLine = false; Passed = false; Early = false; Backing = false; ShotAt = -99f; Side = 0; Pick = ""; Forced = false; }
+}
+
+public static class AICombatRange
+{
+    static float Len(V2 v) => (float)Math.Sqrt(v.x * v.x + v.y * v.y);
+    static V2 Norm(V2 v, V2 fb) { float l = Len(v); return l > 1e-5f ? new V2(v.x / l, v.y / l) : fb; }
+    static V2 Rot(V2 v, float deg) { double r = deg * Math.PI / 180.0; float c = (float)Math.Cos(r), s = (float)Math.Sin(r); return new V2(v.x * c - v.y * s, v.x * s + v.y * c); }
+
+    // the R body takes a kind: the record (Found) says its attacks are melee and one range (OtherAttacks "range"), the range shot is
+    // straight (RangeKnown: the record's projectile and the entity's own range state — one shot, no spread, not following), its melee
+    // on, no jump / charge / touch, no boss
+    public static bool Ok(in CombatThreatInfo t)
+        => t.RangeKnown && t.Facts == GameFactsHit.Found && (t.OtherAttacks ?? "") == "range" && t.Range && t.Melee && !t.MeleeDisabled && !t.Jump && !t.Charge && !t.Touch && !t.Boss;
+
+    // the entity's range state: one projectile a shot, no spread, not following its target, no speed by distance, no fixed turret aim;
+    // 검수 8 I2 (HEAD 결정 '곧은 단발 탄'): one shot an attack (timeBetweenShots 0, or not shorter than attackDuration — the game shoots
+    // every timeBetweenShots while the attack lasts) and no re-aim while shooting (allowReAimingWhileShooting)
+    public static bool StraightState(int projectilesPerShot, float spreadAngle, bool spreadNone, bool follows, bool speedByDistance, float aimDegreesMax, bool targetsSelf, bool newTargets, float timeBetweenShots = 0f, float attackDuration = 0f, bool reAimWhileShooting = false)
+        => projectilesPerShot <= 1 && (spreadAngle <= 0f || spreadNone) && !follows && !speedByDistance && aimDegreesMax == 0f && !targetsSelf && !newTargets
+           && SingleShot(timeBetweenShots, attackDuration) && !reAimWhileShooting;
+    public static bool SingleShot(float timeBetweenShots, float attackDuration) => timeBetweenShots <= 0f || timeBetweenShots >= attackDuration;
+
+    // 검수 8 I3: walking along `move` for `seconds` keeps me clear of the line (a zero move does)
+    public static bool KeepsClear(V2 me, V2 move, float walk, V2 from, V2 dir, float need, float seconds)
+    {
+        if (Len(move) < 1e-4f) return true;
+        V2 p = me + Norm(move, move) * (walk * seconds);
+        return Math.Abs(LineGap(from, dir, p, out _)) >= need && Math.Abs(LineGap(from, dir, me + Norm(move, move) * (walk * seconds * 0.5f), out _)) >= need;
+    }
+
+    public enum OverPick { Body, Range, MeleeFirst, BodyClear, StandClear, Slide, WaitShot }
+    // 검수 8 I3: the fighting body's output and the shot's dodge of one frame into one input.
+    //   - no dodge: the body
+    //   - clear of the line (Hold): the body goes on (its walk and its swing) while its walk keeps me clear for HoldLook s; else stand —
+    //     the swing kept (a standing swing walks nowhere)
+    //   - the melee body's own dodge (a wind-up seen) comes first; the shot's step is taken instead only when it does not walk toward
+    //     that melee enemy (it then gets away from both; 작은 판단)
+    //   - else the shot's step, the swing let go (a swing walks at 40 %)
+    // 검수 9 I4: holding clear while the melee body dodges a wind-up (meleeIn: seconds to its hit, < 0 unknown; meleeZone: its reach):
+    //   a. the dodge walk does not reach the line before the shot is there (ImpactIn) → the melee dodge (MeleeFirst)
+    //   b. the melee hit comes late enough to wait for the shot and still walk out (meleeIn − ImpactIn − PassWait ≥ MeleeOutSeconds) → stand
+    //      for the shot, then the melee dodge (WaitShot)
+    //   c. the dodge's share along the line (the gap kept) gets me out of the melee reach within meleeIn → that walk (Slide)
+    //   d. else the melee dodge: staying in the zone the melee hit is certain, the shot hits only if it is at the line when I cross it
+    //      (both ~80~100 a hit for the Caveling / the Shaman — the damage does not tell them apart; 작은 판단)
+    public const float HoldLook = 0.3f, PassWait = 0.15f, MeleeOutSeconds = 0.35f, MeleeInDefault = 0.5f;
+    public static OverPick Arbitrate(in RangeDodgeOut r, RangeDodgeMemory m, V2 me, float walk, bool bodyDodging, V2 bodyMove, bool bodyPrimary, bool hasMeleeFoe, V2 meleeFoe, out V2 move, out bool primary, float meleeIn = -1f, float meleeZone = 0f, CombatGround g = null)
+    {
+        move = bodyMove; primary = bodyPrimary;
+        if (!r.Dodging) return OverPick.Body;
+        var rm = new V2(r.MoveX, r.MoveY);
+        if (r.Back)
+        {
+            // 실기 8e42de5a 결함 1: a wind-up aimed at me — the melee dodge first; else back off / the body only while it keeps BackDist
+            if (bodyDodging && Len(bodyMove) > 1e-4f) { primary = false; return OverPick.MeleeFirst; }
+            if (Len(rm) > 1e-4f) { move = rm; primary = false; return OverPick.Range; }
+            if (Len(bodyMove) < 1e-4f || Len(me + Norm(bodyMove, bodyMove) * (walk * HoldLook) - m.ShooterAt) >= r.BackDist) return OverPick.BodyClear;
+            move = new V2(0f, 0f); return OverPick.StandClear;
+        }
+        if (r.Hold || Len(rm) < 1e-4f)
+        {
+            if (KeepsClear(me, bodyMove, walk, m.From, m.Dir, r.Need, HoldLook)) return OverPick.BodyClear;
+            if (bodyDodging && Len(bodyMove) > 1e-4f)
+            {
+                primary = false;
+                V2 bm = Norm(bodyMove, bodyMove);
+                float gap = Math.Abs(LineGap(m.From, m.Dir, me, out _));
+                float toward = -V2.Dot(bm, m.Dir.Left) * Math.Sign(LineGap(m.From, m.Dir, me, out _));   // the share of the walk toward the line
+                float tEnter = toward > 1e-3f ? (gap - r.Need) / (walk * toward) : float.MaxValue;
+                if (tEnter > r.ImpactIn + PassWait) return OverPick.MeleeFirst;   // 검수 10 S34: a negative ImpactIn (the shot passing me now) counts as it is
+                float mi = meleeIn >= 0f ? meleeIn : MeleeInDefault;
+                // 검수 10 S33: what the melee dodge needs after the wait, as the melee body reckons it (start + the way out of its zone + margin)
+                float meleeOut = meleeZone > 0f ? 0.05f + Math.Max(0f, meleeZone - Len(me - meleeFoe)) / Math.Max(0.1f, walk) + 0.1f : MeleeOutSeconds;
+                if (meleeIn >= 0f && meleeIn - Math.Max(0f, r.ImpactIn) - PassWait >= Math.Max(MeleeOutSeconds, meleeOut)) { move = new V2(0f, 0f); return OverPick.WaitShot; }
+                V2 d = Norm(m.Dir, new V2(1f, 0f)); float along = V2.Dot(bm, d);
+                if (hasMeleeFoe && meleeZone > 0f && Math.Abs(along) > 0.2f)
+                {
+                    V2 slide = d * Math.Sign(along);
+                    V2 at = me + slide * (walk * Math.Max(0f, mi - 0.05f));
+                    bool open = g == null || !g.Built || g.FreeRun(me.x, me.y, slide.x, slide.y, walk * Math.Max(0f, mi - 0.05f)) + 1e-4f >= walk * Math.Max(0f, mi - 0.05f) - 0.25f;   // 검수 10 S32: its way on the walk map
+                    if (open && Len(at - meleeFoe) > meleeZone) { move = slide; return OverPick.Slide; }
+                }
+                return OverPick.MeleeFirst;
+            }
+            move = new V2(0f, 0f); return OverPick.StandClear;
+        }
+        if (bodyDodging && Len(bodyMove) > 1e-4f)
+        {
+            if (hasMeleeFoe && V2.Dot(rm, me - meleeFoe) >= 0f) { move = rm; primary = false; return OverPick.Range; }
+            return OverPick.MeleeFirst;
+        }
+        move = rm; primary = false; return OverPick.Range;
+    }
+
+    // my signed distance from the line (+ left of its direction) and how far along it I am from its start
+    public static float LineGap(V2 from, V2 dir, V2 p, out float along)
+    {
+        V2 d = Norm(dir, new V2(1f, 0f)); V2 rel = p - from;
+        along = V2.Dot(rel, d);
+        return V2.Cross(d, rel);
+    }
+
+    // seconds the walk out of the line takes from standing: the start delay + what is left to clear / walk
+    public static float OutSeconds(float gapAbs, float need, float walk, float startDelay)
+        => startDelay + Math.Max(0f, need - gapAbs) / Math.Max(0.1f, walk);
+    // 실기 8e42de5a 결함 1: the distance from which the walk out (from the line's middle, standing) still fits the flight — nearer than it at
+    // the shot the shot cannot be stepped out of (CavelingShaman: 0.8 + 13 × (0.05 + 1.25 / 5.7) ≈ 4.3 tiles)
+    // 재실기 결함 2 · 검수 11 S38: a drop of my health in a tracked shot's watch is the shot's only when it is large (≥ hitDrop), a real hurt
+    // (the sense's hurt — not the test tool's health set), not before the shot could have reached me (sinceShot ≥ its flight), no other
+    // enemy's melee hit is due then, and it is not a burn's tick or two (a multiple of dotTick while burning). why: the first that failed.
+    public static bool ShotHit(int drop, bool realHurt, float sinceShot, float earliest, bool otherMelee, bool burning, int dotTick, int hitDrop, out string why)
+    {
+        why = drop < hitDrop ? "small" : !realHurt ? "nothurt" : sinceShot < earliest - 0.02f ? "early" : otherMelee ? "melee" : burning && dotTick > 0 && drop <= 2 * dotTick + 1 && Math.Min(drop % dotTick, dotTick - drop % dotTick) <= 1 ? "burn" : "";
+        return why == "";
+    }
+    // 재실기 결함 2: the earliest the shot can reach me after it left (its flight from the spawn point to my body)
+    public static float EarliestHit(float dist, RangeProfile R, float body) => Math.Max(0f, dist - body - R.Radius - R.SpawnAhead) / Math.Max(0.1f, R.Speed);
+    public static float SafeDist(RangeProfile R, float walk, float body)
+        => body + R.Radius + R.SpawnAhead + R.Speed * (OutSeconds(0f, R.Need + R.HoldPad, walk, R.StartDelay) + 0.02f);
+    // … the way back from the shooter: straight away, else ±30°, ±60° — the first with BackRun of free run on the walk map (the freest otherwise)
+    public const float BackRun = 1.0f;
+    public static V2 BackDir(V2 me, V2 shooter, CombatGround g, out string pick, out bool forced)
+    {
+        V2 away = Norm(me - shooter, new V2(1f, 0f));
+        float[] turns = { 0f, 30f, -30f, 60f, -60f };
+        string[] names = { "back", "back+30", "back-30", "back+60", "back-60" };
+        int best = 0; float bestRun = -1f;
+        for (int k = 0; k < turns.Length; k++)
+        {
+            V2 d = Rot(away, turns[k]);
+            float run = g != null && g.Built ? g.FreeRun(me.x, me.y, d.x, d.y, BackRun) : BackRun;
+            if (run >= BackRun - 1e-4f) { pick = names[k]; forced = false; return d; }
+            if (run > bestRun + 1e-4f) { bestRun = run; best = k; }
+        }
+        pick = names[best]; forced = true; return Rot(away, turns[best]);
+    }
+    // 3.3 R '가까우면': the flight from its spawn to my body is shorter than the walk out from the line's middle
+    public static bool Close(float dist, RangeProfile R, float walk, float body)
+        => Math.Max(0f, dist - body - R.Radius - R.SpawnAhead) / Math.Max(0.1f, R.Speed) < OutSeconds(0f, R.Need, walk, R.StartDelay);
+
+    // The side to walk to (the charge side step's form): candidates at a right angle to the line — my side first (side: +1 left of the
+    // line, -1 right; 0 = whichever I am on), then its diagonal away from the shooter, the other side and its diagonal. Each must have
+    // its free run on the walk map for the length it needs; `seconds` (≥ 0) also asks that it gets there before the shot (forced
+    // otherwise: the candidate whose clearance after `seconds` is the largest, or the farthest run with no time given).
+    public static V2 PickSide(V2 me, V2 from, V2 dir, float need, int side, CombatGround g, float walk, float seconds, float startDelay, out string pick, out bool forced, out int usedSide)
+    {
+        V2 d = Norm(dir, new V2(1f, 0f));
+        float gap = LineGap(from, d, me, out _);
+        int s0 = side != 0 ? side : gap >= 0f ? 1 : -1;
+        V2 left = d.Left;
+        var dirs = new V2[4]; var sides = new int[4]; var names = new string[4];
+        float c30 = (float)Math.Cos(Math.PI / 6.0), s30 = 0.5f;
+        for (int k = 0; k < 2; k++)
+        {
+            int s = k == 0 ? s0 : -s0;
+            V2 perp = left * s;
+            dirs[2 * k] = perp; sides[2 * k] = s; names[2 * k] = s > 0 ? "side+" : "side-";
+            dirs[2 * k + 1] = Norm(perp * c30 + d * s30, perp); sides[2 * k + 1] = s; names[2 * k + 1] = s > 0 ? "diag+" : "diag-";
+        }
+        int best = -1, far = 0; float farGain = float.MinValue;
+        for (int k = 0; k < 4; k++)
+        {
+            float across = V2.Dot(dirs[k], left) * sides[k];                 // the share of a step that goes across the line (1 · 0.87)
+            float clearNow = sides[k] * gap;                                  // + : on that side already
+            float walkNeed = Math.Max(0f, need - clearNow) / Math.Max(0.1f, across);
+            float run = g != null && g.Built ? g.FreeRun(me.x, me.y, dirs[k].x, dirs[k].y, walkNeed + 0.5f) : walkNeed + 0.5f;
+            float t = startDelay + walkNeed / Math.Max(0.1f, walk);
+            bool inTime = seconds < 0f || t <= seconds + 1e-4f;
+            float reachable = Math.Min(run, seconds < 0f ? run : Math.Max(0f, seconds - startDelay) * walk);
+            float gain = clearNow + reachable * across;
+            if (gain > farGain + 1e-4f) { farGain = gain; far = k; }
+            if (best < 0 && run + 1e-4f >= walkNeed && inTime) best = k;
+        }
+        forced = best < 0;
+        int pickK = forced ? far : best;
+        pick = names[pickK]; usedSide = sides[pickK];
+        return dirs[pickK];
+    }
+
+    // The approach while no shot is on (3.3 R): toward the shooter, turned ObliqueDeg off the line on `side`; the step blocked → the
+    // other side, then straight. Within ObliqueMinTiles: straight.
+    public static V2 Oblique(V2 me, V2 shooter, int side, CombatGround g, RangeProfile R, float stepLook, out int usedSide)
+    {
+        usedSide = side == 0 ? 1 : side;
+        V2 to = Norm(shooter - me, new V2(1f, 0f));
+        if (Len(shooter - me) <= R.ObliqueMinTiles) return to;
+        for (int k = 0; k < 2; k++)
+        {
+            int s = k == 0 ? usedSide : -usedSide;
+            V2 w = Rot(to, -s * R.ObliqueDeg);   // side +1 (left of the line shooter → me) is a turn to the right when facing it
+            if (g == null || !g.Built || g.StepOk(me.x, me.y, w.x, w.y, stepLook, out _, out _, out _)) { usedSide = s; return w; }
+        }
+        return to;
+    }
+
+    // One frame of the shooter that is most urgent for me (the caller picks it).
+    public static RangeDodgeOut Step(in RangeShotIn i, RangeDodgeMemory m, RangeProfile R)
+    {
+        var o = new RangeDodgeOut { Need = R.Need, ImpactIn = -1f, Pick = "" };
+        float need = R.Need;
+        // ---- a new shot: its line is the one to clear (a dodge started in the wind-up keeps its side when it is still the way out)
+        bool lineKnown = i.HasLine && (i.Phase == RangePhase.Shot || i.Phase == RangePhase.Windup && (i.Locked || i.Final));
+        // 검수 8 B1: a shot is new only with a number seen (> 0) and its line (no '#0' of a Shooting tick before its shot)
+        if (i.Phase == RangePhase.Shot && i.ShotN > 0 && i.HasLine && i.ShotN != m.ShotN)
+        {
+            m.ShotN = i.ShotN; m.ShotAt = i.Now - Math.Max(0f, i.ShotAge); m.Passed = false; m.HasLine = i.HasLine; m.Shots++; m.Backing = false;
+            if (i.HasLine) { m.From = i.LineFrom; m.Dir = Norm(i.LineDir, new V2(1f, 0f)); }
+            if (!m.Active) { m.Early = false; m.Forced = false; m.Pick = ""; m.Side = 0; }
+            m.Gap0 = i.HasLine ? LineGap(m.From, m.Dir, i.Me, out _) : 0f;
+        }
+        else if (lineKnown && i.Phase == RangePhase.Windup && !m.HasLine)
+        {
+            // locked aim: the line is final at the wind-up's start (the shot follows it): dodged from now (the shot's time ahead);
+            // 검수 8 B1: the tick before the shot likewise (its line is the shot's). 검수 8 I1: every shot's line — the last one's pass is undone
+            m.From = i.LineFrom; m.Dir = Norm(i.LineDir, new V2(1f, 0f)); m.HasLine = true; m.Passed = false; m.ShotAt = i.Now + Math.Max(0f, i.WindupLeft); m.Gap0 = LineGap(m.From, m.Dir, i.Me, out _);
+        }
+        // ---- the wind-up, close: the walk starts EarlyStart before its end on the aim's line (the aim follows me: the side counts, not the line)
+        if (i.Phase == RangePhase.Windup && !m.HasLine && i.AimMe && !m.Active)
+        {
+            float left = i.WindupLeft >= 0f ? i.WindupLeft : R.Tell;
+            float dist = Len(i.Shooter - i.Me);
+            if (left <= R.EarlyStart + 1e-4f && Close(dist, R, i.Walk, i.Body))
+            {
+                V2 from = i.Shooter, dir = Norm(i.Me - i.Shooter, new V2(1f, 0f));
+                m.Move = PickSide(i.Me, from, dir, need, m.ObliqueSide, i.Ground, i.Walk, -1f, R.StartDelay, out string pick, out bool forced, out int side);
+                m.Active = true; m.Early = true; m.Side = side; m.Pick = pick; m.Forced = forced; m.Dodges++; m.EarlyN++; if (forced) m.ForcedN++;
+                o.Go = true; o.Early = true; o.Pick = pick; o.Forced = forced;
+            }
+            else if (!m.Active)   // 검수 11 S36: also through the wind-up's last EarlyStart when not close (no early walk)
+            {
+                // 실기 8e42de5a 결함 1: the game checks its min range (2 + my radius) only when the wind-up starts; through the wind-up the
+                // aim follows me, so a body that walks in is shot from 1.0~1.3 tiles (4 of 7 hit) and no side step fits. While a wind-up
+                // aimed at me runs: back off to SafeDist (then the side step at the shot fits), and never walk nearer than it
+                float safe = SafeDist(R, i.Walk, i.Body);
+                m.ShooterAt = i.Shooter; o.Back = true; o.BackDist = safe; o.Dodging = true;
+                if (dist < safe)
+                {
+                    var b = BackDir(i.Me, i.Shooter, i.Ground, out string pick, out bool forced);
+                    o.MoveX = b.x; o.MoveY = b.y;
+                    if (!m.Backing) { m.Backing = true; m.BackN++; o.Go = true; o.Pick = pick; o.Forced = forced; }
+                }
+                return o;
+            }
+            if (m.Active) { o.Dodging = true; o.MoveX = m.Move.x; o.MoveY = m.Move.y; }
+            return o;
+        }
+        if (!m.HasLine || m.Passed)
+        {
+            // an early walk whose shot never came (the attack broke off); 검수 8 B1: not on a Shooting tick before its shot is seen
+            if (m.Active && i.Phase != RangePhase.Windup && !(i.Phase == RangePhase.Shot && m.Early)) m.Active = false;
+            if (m.Active) { o.Dodging = true; o.MoveX = m.Move.x; o.MoveY = m.Move.y; }
+            return o;
+        }
+        // ---- the line is known (a shot in flight, or a locked aim): out of it, then stand until it has passed me
+        float gap = LineGap(m.From, m.Dir, i.Me, out float along);
+        float flown = Math.Max(0f, (i.Now - m.ShotAt) * R.Speed);
+        o.Gap = Math.Abs(gap);
+        bool before = i.Now < m.ShotAt;   // a locked aim's shot still to come
+        if (!before && (along < -0.5f || flown > along + i.Body + R.Radius + R.PassPad || i.Now - m.ShotAt > R.Lifetime))
+        {
+            m.Passed = true; m.Active = false; m.HasLine = false;
+            o.Passed = true; o.PassGap = Math.Abs(gap);
+            return o;
+        }
+        float impactIn = (Math.Max(0f, along - i.Body - R.Radius) - flown) / Math.Max(0.1f, R.Speed) + (before ? m.ShotAt - i.Now : 0f);
+        o.ImpactIn = impactIn;
+        // 검수 8 I3: a line that passes farther than Need + ReactPad is not reacted to (tracked only, for its end line)
+        if (Math.Abs(gap) >= need + R.ReactPad && !m.Active) return o;
+        if (Math.Abs(gap) >= need + R.HoldPad)
+        {
+            // clear: hold — the body goes on only while its walk does not go back into the line (toward its shooter is along it): Arbitrate
+            if (m.Side == 0) m.Side = gap >= 0f ? 1 : -1;
+            o.Dodging = true; o.Hold = true;
+            return o;
+        }
+        // 검수 8 I3: not walking yet and the shot still far (its time to me more than the walk out + LateMargin): not yet
+        if (!m.Active && impactIn > OutSeconds(Math.Abs(gap), need + R.HoldPad, i.Walk, R.StartDelay) + 0.6f * Math.Max(0f, i.SwingLeft) + R.LateMargin) return o;   // 검수 9 S29: a swing under way
+        // repick: not walking yet, the side behind me now (the aim led me), or the step ahead is shut
+        bool repick = !m.Active || m.Side != 0 && Math.Abs(gap) > 0.05f && Math.Sign(gap) != m.Side && !m.Early
+                      || i.Ground != null && i.Ground.Built && !i.Ground.StepOk(i.Me.x, i.Me.y, m.Move.x, m.Move.y, 0.7f, out _, out _, out _);
+        if (m.Active && m.Early && Math.Abs(gap) > 0.05f && Math.Sign(gap) != m.Side) repick = true;   // the shot's line is not where the wind-up's was
+        if (repick)
+        {
+            bool first = !m.Active;
+            int prefer = Math.Abs(gap) > 0.05f ? (gap >= 0f ? 1 : -1) : (m.Side != 0 ? m.Side : m.ObliqueSide);
+            m.Move = PickSide(i.Me, m.From, m.Dir, need + R.HoldPad, prefer, i.Ground, i.Walk, Math.Max(0f, impactIn), m.Active ? 0f : R.StartDelay, out string pick, out bool forced, out int side);
+            if (first) { m.Dodges++; if (forced) m.ForcedN++; o.Go = true; }
+            m.Active = true; m.Side = side; m.Pick = pick; m.Forced = forced; m.ObliqueSide = side;
+            o.Pick = pick; o.Forced = forced;
+        }
+        o.Dodging = true; o.MoveX = m.Move.x; o.MoveY = m.Move.y;
+        return o;
+    }
+
+    // the shot's phase from RangeAttackStateCD.internalState while the state is RangeAttack (decompiled RangeAttackStateSystem: Anticipating
+    // lasts one tick and starts the wind-up timer, PreparingToShoot is the wind-up, Shooting shoots on its first tick, CeasingToShoot the end)
+    public static RangePhase PhaseOf(bool inRangeState, int internalState)
+    {
+        if (!inRangeState) return RangePhase.Ready;
+        switch (internalState) { case 0: case 1: return RangePhase.Windup; case 2: return RangePhase.Shot; default: return RangePhase.After; }
+    }
+
+    public static string F2(float f) => f.ToString("F2", System.Globalization.CultureInfo.InvariantCulture);
+}

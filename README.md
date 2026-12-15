@@ -1,0 +1,86 @@
+# Core Keeper AI Companions
+
+Core Keeper 게임 속에서 **Claude, ChatGPT 같은 AI가 실제 플레이어 캐릭터(몸)를 갖고**, 채팅으로 자연스럽게 대화하고 기억하며 함께 탐험·전투·생활하는 동료 모드입니다.
+
+> 현재 **한국어 · Windows 64-bit(x64) · Node.js 24 이상**을 지원하는 초기 데모 버전(`0.1.0-demo`)입니다.
+
+---
+
+## 빠른 설치 (Claude Code · Codex 자동 설치 권장)
+
+이 모드는 게임 모드 본체(`mod`)와 내 PC에서 도는 로컬 브리지(`bridge`)로 구성됩니다.  
+설치를 직접 진행하기 번거로우시다면 **Claude Code**나 **Codex**를 열고 아래 문장을 그대로 붙여 넣으세요.
+
+> `https://github.com/Luminous-Moa/corekeeper-ai-companions` 링크를 보고 `INSTALL.md` 순서대로 설치해 줘.
+
+- 에이전트가 전제 확인·릴리스 다운로드·모드 설치(창작마당 또는 GitHub Releases 수동 설치)·브리지 초기화·포트 설정·게임 지식 구축까지 차례대로 대신 진행합니다.
+- **Node.js 24 설치(미설치 시)·AI 계정 로그인·API 키 입력·브리지 창 실행 및 유지·게임 UI 조작**만 보안 및 환경상 사용자에게 안내합니다.
+- 상세 설치 절차서: [INSTALL.md](INSTALL.md)
+- 릴리스 다운로드 (모드 ZIP · 브리지 ZIP): [GitHub Releases](https://github.com/Luminous-Moa/corekeeper-ai-companions/releases)
+
+---
+
+## 시작 전 준비물
+
+- **Core Keeper** (Steam, Windows 64-bit)
+- **Node.js 24 이상** (x64)
+- **본인의 AI 계정 또는 API 키**
+  - **Claude 구독 / ChatGPT 구독 (CLI 로그인)** 또는 **Anthropic / OpenAI API 키**
+  - 구독 한도 또는 API 사용 요금은 본인 계정에 부과됩니다.
+
+---
+
+## 설치 후 바로 대화하기
+
+1. 브리지 창(`start-bridge.cmd`)이 켜진 상태에서 **호스트로 게임 월드에 입장**합니다.
+2. 게임 채팅에 `/ai claude on` *(또는 `/ai on`으로 기본 Claude 입장)*을 입력해 AI 동료를 들입니다. 3초 카운트다운 뒤 입장합니다(상태 확인: `/ai claude status`).
+3. 채팅에 **`@클로드 안녕!`**처럼 **`@이름`** 또는 **`@모두`** 멘션을 붙여 말을 겁니다.
+   - 멘션이 없는 일반 채팅은 AI를 바로 호출하지 않지만, AI가 월드에 있는 동안 들은 내용은 로컬 기록에 저장되어 이후 기억 검색 시 선택한 AI 서비스로 전달될 수 있습니다.
+   - 예: `@클로드 구리 좀 캐서 용광로에 구워 줘`, `@모두 같이 탐험 가자`
+4. 동료를 내보내려면 `/ai off` *(전원 퇴장)* 또는 `/ai claude off` *(특정 캐릭터만 퇴장)*를 입력합니다.
+5. *(권장)* 게임 월드 채팅에서 `/ai kgdump`를 한 번 실행한 뒤 `setup.cmd kg-build`를 실행하면, 내 PC에 설치된 Core Keeper에서 게임 지식과 카탈로그를 직접 구축해 아이템·조합·보스 인식이 더 정확해집니다.
+
+---
+
+## 주요 특징
+
+- **판단·계획과 실행의 분리**
+  - AI는 매 프레임 조작하지 않고 채팅 멘션·계획 완료/막힘·장비 마모/파손·제련 완료·희귀 발견·전투 종료 및 약 2분 정기 점검 시에만 깨어나 다단계 계획을 세웁니다.
+  - 게임 안의 실시간 실행 엔진(C#)이 이동·벽 뚫기·물/구덩이 메우기·전투·회복·채집·제작·제련·요리·농사·장비 수리·기지 정리를 매 프레임 처리합니다. AI가 다음 판단을 고민하는 동안에도 캐릭터는 멈추지 않습니다.
+- **게임을 껐다 켜도 이어지는 장기 기억**
+  - 월드마다 전용 기억 저장소(`memory.sqlite`)가 만들어져 캐릭터별 탐험 지도·상자·시설·대화·전투·실패 경험이 유지됩니다.
+  - 평소엔 가벼운 기억 목차만 보고 필요할 때 AI가 직접 검색(`recall`)하며, 월드의 큰 방향·역할·약속은 재접속 후에도 유지됩니다.
+- **공정한 시야와 공용 기지 협업**
+  - 게임 내부 데이터를 훔쳐보지 않고 직접 눈으로 본 타일·적·시설과 동료가 공유한 기지 정보만 바탕으로 길찾기와 계획을 세웁니다.
+  - 여러 AI 동료가 공용 상자·작업대·용광로·밭을 함께 쓰며 재료와 작업이 겹치지 않게 조율합니다.
+
+---
+
+## 보안 · `Skip Safety Checks` · 데이터 안내
+
+- **`Skip Safety Checks`가 필요한 이유**: Core Keeper ModSDK에서 로컬 HTTP 통신을 허용해 내 PC 안의 로컬 브리지(`127.0.0.1`, 기본 포트 `8331`, `setup.cmd port <번호>`로 변경 가능)와 연결하기 위해 필요합니다.
+- **데이터 전송 범위**: **제작자 중계 서버는 사용하지 않습니다.** AI 판단을 위해 게임 상황·대화·기억 일부가 **사용자가 선택한 AI 서비스(Anthropic / OpenAI, 및 선택적 보조 판정 설정 시 Celeris / OpenAI)로 직접 전송**됩니다.
+- **자격증명 로컬 보관**: CLI 로그인 정보와 API 키는 사용자 PC의 `%LOCALAPPDATA%\CoreKeeperAIBridge\`에만 저장되며, 외부로 유출하거나 로그·프롬프트에 출력하지 않습니다.
+- **게임 데이터 정책**: 브리지 배포본에는 완성된 게임 지식 그래프나 추가 이름 추출 파일이 포함되지 않으며(사용자 PC에서 `/ai kgdump` + `setup.cmd kg-build`로 직접 구축), 모드에는 실시간 규칙 실행에 필요한 일부 정적 게임 정보(`AIGameFactsData.cs`)가 포함됩니다.
+
+---
+
+## 이 저장소의 구성
+
+이 저장소는 **사용자 배포에 필요한 파일과 순수 실행 소스만** 담고 있습니다(개발·테스트 전용 도구는 제외되며, 모드 안의 테스트 명령 모듈은 기본 비활성 상태입니다).
+
+- [README.md](README.md) — 소개 및 빠른 시작
+- [INSTALL.md](INSTALL.md) — AI 에이전트(Claude Code · Codex) 및 수동 설치 절차서
+- [LICENSE](LICENSE) — 라이선스 및 제3자 폰트 고지
+- `mod/` — GitHub Releases의 `CoreKeeperAICompanions-mod-<버전>.zip`과 동일한 모드 실행 소스(C#)
+- `bridge/` — GitHub Releases의 `CoreKeeperAICompanions-bridge-<버전>-win-x64.zip`과 동일한 로컬 브리지 및 설치 도구 소스(Node.js)
+
+설치 전에 소스코드를 직접 확인하거나 AI 에이전트로 분석해 보실 수 있습니다.
+
+---
+
+## 라이선스 및 제3자 고지
+
+- 본 프로젝트의 자체 코드 및 문서는 [LICENSE](LICENSE) 조건을 따릅니다.
+- 인게임 소형 한글 채팅 폰트 데이터(`mod/Scripts/Scripts/AICompactFontData.cs`)는 **Galmuri9** 폰트를 기반으로 하며 **SIL Open Font License 1.1 (OFL-1.1)**을 따릅니다. 요약 고지는 [LICENSE](LICENSE)에, OFL-1.1 전문은 [mod/Scripts/Scripts/AICompactFontData.cs](mod/Scripts/Scripts/AICompactFontData.cs) 상단에 포함되어 있습니다.
+- 이 모드는 Pugstorm의 공식 Core Keeper ModSDK를 사용하여 제작된 비공식 커뮤니티 모드입니다.

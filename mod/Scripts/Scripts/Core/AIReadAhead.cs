@@ -1,0 +1,189 @@
+// AIReadAhead — one record file read and parsed off the main thread before its first use (travelload 2026-11-16,
+// work/2026-11/2026-11-15-플레이끊김/prep368.md A1, travelload-impl.md). The base14g frame 23:04:47.616 (380.3 ms, CPU
+// 19.5 ms) was AITravel.Ensure's first read of Claude's travel-memory.json (285 KB) inside a decision preparation step:
+// File.ReadAllText waited on the file open / read. Now the join starts the read here (AITravel.ReadAhead) and the first
+// Ensure takes what it read; the main thread touches no file then.
+// - Start (main thread): notes the record writer's last post for the file (AIRecordWriter.LastSeq) and queues the work on
+//   a pool thread: wait for the writer up to that post (AIRecordWriter.WaitOffMain: not one of the main thread's waits), the
+//   file's presence, its text (Read: the text File.ReadAllText(path, UTF-8) gives, and the file's length), then Parse (the
+//   mod's JsonUtility.FromJson: [ThreadSafe] in the game's UnityEngine.JSONSerializeModule, checked 2026-11-16).
+// - TryTake (main thread): true = what the old read would read now (no post for the file since Start: the same last post,
+//   and the writer had done it before the read). Waits for the work while it runs (the old read waited as long). False
+//   (with the reason) = read the file the old way: a post for the file since Start, the writer's wait ran out, the file was
+//   there only as <file>.old (the old way's WaitPath puts it back), the read failed (an IO error at the join tells nothing of
+//   the later read), or the work did not end within the given time. A parse error is the content's: kept (Error).
+// - Nothing here logs or touches Unity: the caller says what happened from the fields (times, bytes, the reason).
+// Unity-free (Tools/core-tests ReadAheadTests).
+using System;
+using System.Diagnostics;
+using System.IO;
+using System.Text;
+using System.Threading;
+
+public static class AIReadAheadFiles
+{
+    public delegate string ReadText(string path, out long bytes);
+    // the text File.ReadAllText(path, Encoding.UTF8) gives (its reader: UTF-8, a byte order mark read and dropped) and the
+    // length of the file it was read from
+    public static string Disk(string path, out long bytes)
+    {
+        using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 4096, FileOptions.SequentialScan))
+        using (var r = new StreamReader(fs, Encoding.UTF8, true))
+        {
+            string text = r.ReadToEnd();
+            bytes = fs.Length;
+            return text;
+        }
+    }
+}
+
+public sealed class AIReadAhead<T> where T : class
+{
+    public readonly string Key, Path;
+    /// <summary>The writer's last post for the file when the read was started (0: none).</summary>
+    public readonly long Seq;
+    private readonly object _gate = new object();
+    private bool _done;
+
+    // the work's results (read only after Done / a TryTake that returned true)
+    public bool Present;           // the file was there
+    public T Value;                // Parse's result (null: absent, or Parse gave null)
+    public Exception Error;        // Parse threw (the content's; the old read caught it the same way)
+    public string Back;            // not null: the main thread reads the file the old way (why)
+    public long Bytes;
+    public double WriterMs, ReadMs, ParseMs;
+    public int ThreadId;           // the thread the work ran on
+
+    public bool Done { get { lock (_gate) return _done; } }
+
+    private AIReadAhead(string key, string path, long seq) { Key = key; Path = path; Seq = seq; }
+
+    /// <summary>Main thread: the read starts on a pool thread (run: tests may hand another way to start it).</summary>
+    public static AIReadAhead<T> Start(AIRecordWriter writer, string key, string path, Func<string, T> parse,
+        int writerWaitMs = 5000, Func<string, bool> exists = null, AIReadAheadFiles.ReadText read = null, Action<Action> run = null)
+    {
+        var a = new AIReadAhead<T>(key, path, writer != null ? writer.LastSeq(path) : 0);
+        exists = exists ?? File.Exists; read = read ?? AIReadAheadFiles.Disk;
+        Action work = () => a.Work(writer, parse, writerWaitMs, exists, read);
+        try
+        {
+            if (run != null) run(work);
+            else ThreadPool.QueueUserWorkItem(_ => work());
+        }
+        catch (Exception e) { a.Finish("the read could not be started (" + e.GetType().Name + ")"); }
+        return a;
+    }
+
+    /// <summary>mainfile (2026-11-16, 주스레드-파일작업): Start with the caller's own work after the writer's wait for path — a
+    /// load of several files (AIBase: bases.json and, the first time, the members' memory files; AIExperience: the fight
+    /// tally over events*.jsonl). Its result is Value (Present true); an exception it throws is Error and Back ("the read
+    /// failed (…)": TryTake false). The work runs on the pool thread: nothing of Unity, no log.</summary>
+    public static AIReadAhead<T> StartWork(AIRecordWriter writer, string key, string path, Func<T> work, int writerWaitMs = 5000, Action<Action> run = null)
+    {
+        var a = new AIReadAhead<T>(key, path, writer != null ? writer.LastSeq(path) : 0);
+        Action w = () => a.OwnWork(writer, work, writerWaitMs);
+        try
+        {
+            if (run != null) run(w);
+            else ThreadPool.QueueUserWorkItem(_ => w());
+        }
+        catch (Exception e) { a.Finish("the read could not be started (" + e.GetType().Name + ")"); }
+        return a;
+    }
+
+    private void OwnWork(AIRecordWriter writer, Func<T> work, int writerWaitMs)
+    {
+        string back = null;
+        try
+        {
+            ThreadId = Thread.CurrentThread.ManagedThreadId;
+            long t0 = Stopwatch.GetTimestamp();
+            bool ok = writer == null || writer.WaitOffMain(Seq, writerWaitMs);
+            WriterMs = Ms(t0);
+            if (!ok) back = "the writer's wait ran out";
+            else
+            {
+                long t1 = Stopwatch.GetTimestamp();
+                try { Value = work(); Present = true; }
+                catch (Exception e) { Error = e; back = "the read failed (" + e.GetType().Name + ")"; }
+                ReadMs = Ms(t1);
+            }
+        }
+        catch (Exception e) { back = "the read stopped (" + e.GetType().Name + ")"; }
+        Finish(back);
+    }
+
+    private static double Ms(long t0) => (Stopwatch.GetTimestamp() - t0) * 1000.0 / Stopwatch.Frequency;
+
+    private void Work(AIRecordWriter writer, Func<string, T> parse, int writerWaitMs, Func<string, bool> exists, AIReadAheadFiles.ReadText read)
+    {
+        string back = null;
+        try
+        {
+            ThreadId = Thread.CurrentThread.ManagedThreadId;
+            long t0 = Stopwatch.GetTimestamp();
+            bool ok = writer == null || writer.WaitOffMain(Seq, writerWaitMs);
+            WriterMs = Ms(t0);
+            if (!ok) back = "the writer's wait ran out";
+            else
+            {
+                long t1 = Stopwatch.GetTimestamp();
+                string text = null;
+                try
+                {
+                    Present = exists(Path);
+                    if (!Present && exists(Path + ".old")) back = "only " + System.IO.Path.GetFileName(Path) + ".old";   // the old way puts it back
+                    else if (Present) { text = read(Path, out long bytes); Bytes = bytes; }
+                }
+                catch (Exception e) { back = "the read failed (" + e.GetType().Name + ")"; }
+                ReadMs = Ms(t1);
+                if (back == null && Present)
+                {
+                    long t2 = Stopwatch.GetTimestamp();
+                    try { Value = parse(text); }
+                    catch (Exception e) { Error = e; }
+                    ParseMs = Ms(t2);
+                }
+            }
+        }
+        catch (Exception e) { back = "the read stopped (" + e.GetType().Name + ")"; }
+        Finish(back);
+    }
+
+    private void Finish(string back)
+    {
+        lock (_gate) { if (back != null) Back = back; _done = true; Monitor.PulseAll(_gate); }
+    }
+
+    /// <summary>Waits until the work ended, at most timeoutMs (-1: no limit); true when it ended.</summary>
+    public bool WaitDone(int timeoutMs)
+    {
+        long t0 = Stopwatch.GetTimestamp();
+        lock (_gate)
+            while (!_done)
+            {
+                double left = timeoutMs < 0 ? 1000 : timeoutMs - Ms(t0);
+                if (left <= 0) return false;
+                Monitor.Wait(_gate, (int)Math.Max(1, Math.Min(1000, left)));
+            }
+        return true;
+    }
+
+    /// <summary>Main thread, at the first use: true = Present / Value / Error are the file's content now (the work waited for
+    /// when it was still running: waitedMs); false = read the file the old way (why).</summary>
+    public bool TryTake(AIRecordWriter writer, int waitMs, out double waitedMs, out string why)
+    {
+        waitedMs = 0; why = null;
+        if (writer != null && writer.LastSeq(Path) != Seq) { why = "written since the read ahead"; return false; }
+        if (!Done)
+        {
+            long t0 = Stopwatch.GetTimestamp();
+            bool ended = WaitDone(waitMs);
+            waitedMs = Ms(t0);
+            if (!ended) { why = $"the read ahead did not end in {waitMs} ms"; return false; }
+        }
+        lock (_gate) { if (Back != null) { why = Back; return false; } }
+        if (writer != null && writer.LastSeq(Path) != Seq) { why = "written since the read ahead"; return false; }
+        return true;
+    }
+}

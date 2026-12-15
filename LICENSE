@@ -1,0 +1,37 @@
+MIT License
+
+Copyright (c) 2026 Luminous-Moa
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+===============================================================================
+THIRD-PARTY NOTICES
+===============================================================================
+
+1. Galmuri9 (embedded subset/format conversion in Scripts/Scripts/AICompactFontData.cs)
+   Source: https://github.com/quiple/galmuri
+   Copyright (c) 2019-2025 Lee Minseo (quiple@quiple.dev)
+   Licensed under the SIL Open Font License, Version 1.1 (OFL-1.1).
+   Full license text is embedded at the top of Scripts/Scripts/AICompactFontData.cs
+   (mod/Scripts/Scripts/AICompactFontData.cs in the distribution repository)
+   and available at https://openfontlicense.org
+
+2. Core Keeper & Core Keeper ModSDK
+   This is an unofficial community mod built with Pugstorm's Core Keeper ModSDK.
+   Core Keeper is a trademark of Pugstorm / Fireshine Games.

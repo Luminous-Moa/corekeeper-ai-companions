@@ -1,0 +1,295 @@
+// AIHazardStep — shared hazard-floor detection, safe step selection, and no-threat-hurt stage machine. Unity-free.
+using System;
+using System.Collections.Generic;
+
+public enum NoThreatStage
+{
+    Idle = 0,
+    StepOff = 1,
+    EatOnce = 2,
+    Done = 3,
+}
+
+public struct NoThreatStepState
+{
+    public NoThreatStage Stage;
+    public float StartedAt;
+    public float StageAt;
+    public float OriginX;
+    public float OriginY;
+    public float TargetX;
+    public float TargetY;
+    public bool HasTarget;
+    public float Moved;
+    public bool Ate;
+
+    public bool Active => Stage == NoThreatStage.StepOff || Stage == NoThreatStage.EatOnce;
+
+    public void Start(float now, float meX, float meY, bool hasTarget, float targetX, float targetY)
+    {
+        StartedAt = now;
+        StageAt = now;
+        OriginX = meX;
+        OriginY = meY;
+        HasTarget = hasTarget;
+        TargetX = targetX;
+        TargetY = targetY;
+        Moved = 0f;
+        Ate = false;
+        Stage = hasTarget ? NoThreatStage.StepOff : NoThreatStage.EatOnce;
+    }
+
+    public NoThreatStage TickStepOff(float now, float meX, float meY, float maxSeconds = AIHazardStep.StepOffMaxSeconds, float movedTiles = AIHazardStep.StepOffMovedTiles)
+    {
+        if (Stage != NoThreatStage.StepOff) return Stage;
+        float dx = meX - OriginX, dy = meY - OriginY;
+        Moved = (float)Math.Sqrt(dx * dx + dy * dy);
+        float tx = TargetX - meX, ty = TargetY - meY;
+        bool reached = HasTarget && tx * tx + ty * ty <= 0.16f;
+        if (Moved >= movedTiles || reached || now - StageAt >= maxSeconds)
+        {
+            Stage = NoThreatStage.EatOnce;
+            StageAt = now;
+        }
+        return Stage;
+    }
+
+    public NoThreatStage TickEat(float now, bool eatActive, bool ateNow, float eatGiveUpSeconds = 3f)
+    {
+        if (Stage != NoThreatStage.EatOnce) return Stage;
+        if (ateNow)
+        {
+            Ate = true;
+            Stage = NoThreatStage.Done;
+            StageAt = now;
+            return Stage;
+        }
+        if (!eatActive || now - StageAt >= eatGiveUpSeconds)
+        {
+            Stage = NoThreatStage.Done;
+            StageAt = now;
+            return Stage;
+        }
+        return Stage;
+    }
+
+    public void Cancel() => Reset();
+
+    public void Reset() => this = default;
+}
+
+public struct NonCombatHazardTracker
+{
+    public float Start0;
+    public float Start1;
+    public float Start2;
+    public int WindowCount;
+    public int Streak;
+    public bool HasLastHurt;
+    public float LastHurtAt;
+    public bool Reported;
+
+    public void Reset() => this = default;
+
+    // Resets repeat tracking only after an uninterrupted no-damage interval longer than the repeat window.
+    public void CheckQuietReset(float now)
+    {
+        if (HasLastHurt && now - LastHurtAt > AIHazardStep.NonCombatRepeatWindowSeconds)
+            Reset();
+    }
+
+    // Updates the latest damage timestamp so continuous damage keeps Reported latched across cooldowns.
+    public void NoteHurt(float now)
+    {
+        CheckQuietReset(now);
+        if (!HasLastHurt || now > LastHurtAt) LastHurtAt = now;
+        HasLastHurt = true;
+    }
+
+    // Records a successful HazardStepSkill start and returns the cooldown duration to apply.
+    public float NoteSuccessStart(float now, float baseCooldownSeconds, out bool shouldReport)
+    {
+        CheckQuietReset(now);
+        if (!HasLastHurt || now > LastHurtAt) LastHurtAt = now;
+        HasLastHurt = true;
+
+        PruneWindow(now);
+        PushStart(now);
+        Streak++;
+
+        shouldReport = false;
+        if (WindowCount >= AIHazardStep.NonCombatRepeatMaxStreak)
+        {
+            if (!Reported)
+            {
+                Reported = true;
+                shouldReport = true;
+            }
+            return AIHazardStep.NonCombatRepeatLongCooldownSeconds;
+        }
+        return baseCooldownSeconds;
+    }
+
+    private void PruneWindow(float now)
+    {
+        float a0 = Start0, a1 = Start1, a2 = Start2;
+        int n = WindowCount;
+        WindowCount = 0;
+        Start0 = Start1 = Start2 = 0f;
+        if (n >= 1 && now - a0 <= AIHazardStep.NonCombatRepeatWindowSeconds + 1e-4f) PushStart(a0);
+        if (n >= 2 && now - a1 <= AIHazardStep.NonCombatRepeatWindowSeconds + 1e-4f) PushStart(a1);
+        if (n >= 3 && now - a2 <= AIHazardStep.NonCombatRepeatWindowSeconds + 1e-4f) PushStart(a2);
+    }
+
+    private void PushStart(float t)
+    {
+        if (WindowCount == 0) { Start0 = t; WindowCount = 1; }
+        else if (WindowCount == 1) { Start1 = t; WindowCount = 2; }
+        else if (WindowCount == 2) { Start2 = t; WindowCount = 3; }
+        else { Start0 = Start1; Start1 = Start2; Start2 = t; }
+    }
+}
+
+public static class AIHazardStep
+{
+    public const int AcidDamageConditionId = 17;
+    public const int BurningConditionId = 29;
+    public const float StepOffMaxSeconds = 0.6f;
+    public const float StepOffMovedTiles = 1.2f;
+    public const float MinStepDist = 1.2f;
+    public const float MaxStepDist = 2.2f;
+    public const float NonCombatRepeatWindowSeconds = 30f;
+    public const int NonCombatRepeatMaxStreak = 3;
+    public const float NonCombatRepeatLongCooldownSeconds = 30f;
+
+    static readonly KeepAwayFoe[] NoFoes = new KeepAwayFoe[0];
+    static readonly (int dx, int dy)[] Dirs4 = { (1, 0), (-1, 0), (0, 1), (0, -1) };
+
+    public static bool HasDamageFloorNear((int x, int y) tile, Func<int, int, bool> isDamageFloor)
+    {
+        if (isDamageFloor == null) return false;
+        for (int dy = -1; dy <= 1; dy++)
+            for (int dx = -1; dx <= 1; dx++)
+                if (isDamageFloor(tile.x + dx, tile.y + dy)) return true;
+        return false;
+    }
+
+    public static bool ShouldStartNonCombat(
+        bool combatModeOn, bool inCombat, bool down, bool goalEligible, bool menuOrBlastWait,
+        bool hurtRecent, bool onDamageFloor, bool hurtSuppressed, bool cooling, bool hasThreat)
+        => !combatModeOn && !inCombat && !down && goalEligible && !menuOrBlastWait
+           && hurtRecent && onDamageFloor && !hurtSuppressed && !cooling && !hasThreat;
+
+    public static bool IsDamageFloor(int tileType, int tileset)
+    {
+        if (!AIGameFacts.StepEffects(tileType, tileset, out var eff) || eff == null) return false;
+        for (int i = 0; i < eff.Count; i++)
+        {
+            int id = eff[i].conditionId;
+            if (id == AcidDamageConditionId || id == BurningConditionId) return true;
+        }
+        return false;
+    }
+
+    public static bool PickSafeStep((int x, int y) start, Func<int, int, bool> open, Func<int, int, bool> isDamageFloor, out (int x, int y) dest)
+    {
+        dest = start;
+        if (open == null) return false;
+        var reach = AIKeepAwayPick.Reachable(start, open, NoFoes, maxSteps: AIKeepAwayPick.MaxSteps);
+        if (reach.Count <= 1) return false;
+
+        bool hasSafeBand = false, hasOpenBand = false, hasAnySafe = false, hasAny = false;
+        (int x, int y) bestSafeBand = start, bestOpenBand = start, bestAnySafe = start, bestAny = start;
+        int safeBandSteps = int.MaxValue, safeBandDistSq = int.MaxValue;
+        int openBandScore = -1, openBandSteps = int.MaxValue;
+        int anySafeSteps = int.MaxValue, anySafeDistSq = int.MaxValue;
+        int anyOpenScore = -1, anySteps = int.MaxValue;
+
+        foreach (var kv in reach)
+        {
+            var p = kv.Key;
+            int steps = kv.Value;
+            if (steps <= 0) continue;
+            int dx = p.x - start.x, dy = p.y - start.y;
+            int distSq = dx * dx + dy * dy;
+            float d = (float)Math.Sqrt(distSq);
+            bool inBand = d >= MinStepDist - 1e-4f && d <= MaxStepDist + 1e-4f;
+            bool dmg = isDamageFloor != null && isDamageFloor(p.x, p.y);
+            int openScore = OpenScore(p.x, p.y, open, isDamageFloor);
+
+            if (inBand)
+            {
+                if (!dmg)
+                {
+                    if (!hasSafeBand || BetterSafe(steps, distSq, p, safeBandSteps, safeBandDistSq, bestSafeBand))
+                    {
+                        hasSafeBand = true;
+                        bestSafeBand = p;
+                        safeBandSteps = steps;
+                        safeBandDistSq = distSq;
+                    }
+                }
+                if (!hasOpenBand || BetterOpen(openScore, steps, p, openBandScore, openBandSteps, bestOpenBand))
+                {
+                    hasOpenBand = true;
+                    bestOpenBand = p;
+                    openBandScore = openScore;
+                    openBandSteps = steps;
+                }
+            }
+
+            if (!dmg)
+            {
+                if (!hasAnySafe || BetterSafe(steps, distSq, p, anySafeSteps, anySafeDistSq, bestAnySafe))
+                {
+                    hasAnySafe = true;
+                    bestAnySafe = p;
+                    anySafeSteps = steps;
+                    anySafeDistSq = distSq;
+                }
+            }
+            if (!hasAny || BetterOpen(openScore, steps, p, anyOpenScore, anySteps, bestAny))
+            {
+                hasAny = true;
+                bestAny = p;
+                anyOpenScore = openScore;
+                anySteps = steps;
+            }
+        }
+
+        if (hasSafeBand) { dest = bestSafeBand; return true; }
+        if (hasOpenBand) { dest = bestOpenBand; return true; }
+        if (hasAnySafe) { dest = bestAnySafe; return true; }
+        if (hasAny) { dest = bestAny; return true; }
+        return false;
+    }
+
+    static int OpenScore(int x, int y, Func<int, int, bool> open, Func<int, int, bool> isDamageFloor)
+    {
+        int openN = 0, safeN = 0;
+        for (int i = 0; i < Dirs4.Length; i++)
+        {
+            int nx = x + Dirs4[i].dx, ny = y + Dirs4[i].dy;
+            if (!open(nx, ny)) continue;
+            openN++;
+            if (isDamageFloor == null || !isDamageFloor(nx, ny)) safeN++;
+        }
+        return openN * 8 + safeN;
+    }
+
+    static bool BetterSafe(int steps, int distSq, (int x, int y) p, int curSteps, int curDistSq, (int x, int y) cur)
+    {
+        if (steps != curSteps) return steps < curSteps;
+        if (distSq != curDistSq) return distSq < curDistSq;
+        if (p.x != cur.x) return p.x < cur.x;
+        return p.y < cur.y;
+    }
+
+    static bool BetterOpen(int score, int steps, (int x, int y) p, int curScore, int curSteps, (int x, int y) cur)
+    {
+        if (score != curScore) return score > curScore;
+        if (steps != curSteps) return steps < curSteps;
+        if (p.x != cur.x) return p.x < cur.x;
+        return p.y < cur.y;
+    }
+}

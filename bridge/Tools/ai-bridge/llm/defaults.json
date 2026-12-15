@@ -1,0 +1,18 @@
+{
+  "characters": {
+    "claude": { "way": "claude-cli", "model": "claude-sonnet-5-5", "effort": "low" },
+    "gpt":    { "way": "codex-cli",  "model": "gpt-6.1-terra",     "effort": "low" },
+    "gemini": { "way": "codex-cli",  "model": "gpt-6.1-terra",     "effort": "low" },
+    "grok":   { "way": "codex-cli",  "model": "gpt-6.1-terra",     "effort": "low" }
+  },
+  "roles": {
+    "front":     { "way": "claude-cli", "model": "claude-sonnet-5-5", "effort": "low" },
+    "roleCheck": { "way": "claude-cli", "model": "claude-sonnet-5-5", "effort": "low" }
+  },
+  "ways": {
+    "claude-cli":    { "model": "claude-sonnet-5-5", "effort": "low" },
+    "anthropic-api": { "model": "claude-sonnet-5-5", "effort": "low" },
+    "codex-cli":     { "model": "gpt-6.1-terra",     "effort": "low" },
+    "openai-api":    { "model": "gpt-6.1-terra",     "effort": "low" }
+  }
+}

@@ -1,0 +1,490 @@
+// CombatScriptSkill — the many body: ⑥r with a straight-shot ranged weapon, ⑥m in melee (designs: session 코어키퍼-AI-캐릭터
+// work/2026-11/2026-11-26-여러마리-원거리/design.md, work/2026-11/2026-11-28-근접여러마리-설계.md).
+// The fight's category is ManyRanged (two or more target me and no boss, or one enemy left of a many fight): Fight comes here right
+// after HoldRetryGo (재검수 R2: before the 1:1 flight-retry block). The decisions are Core/AICombatMany.Frame's; here the reads into it — each
+// threat's own body in DodgeOnly (the jump body, the charge body, the straight shot's dodge; a melee wind-up by T(e)) for its hazard, its
+// dodge way and its area — the doors (progress over every threat, 8 s no damage, hold / rest), the weapon (KeepRanged; no ranged weapon
+// left → the melee one, ⑥m; none at all → the weapon leave), the escape rows with the other threats (AICombatRules.Escape others: the worst
+// one hit, the swings left summed — 재검수 R1), the eat, the hand, the walk and the lines.
+// The shift between 1:1 and ⑥r (the hook's CategoryShift, B1) is seen here by the category changing: into ⑥r the ranged weapon is taken in
+// the hand; out of it the remaining enemy is the held one and the 1:1 weapon mode is picked once (N1).
+// Lines: COMBAT-SCRIPT many shift / many fight … mode= (a change, else every 0.5 s at most) / many dodge / many switch / many end.
+using System;
+using System.Collections.Generic;
+using Unity.Entities;
+using Unity.Mathematics;
+
+public sealed partial class CombatScriptSkill
+{
+    private readonly ManyMemory _mm = new ManyMemory();
+    private readonly Dictionary<Entity, CombatJumpMemory> _mJump = new Dictionary<Entity, CombatJumpMemory>();
+    private readonly Dictionary<Entity, CommitBodyMemory> _mCommit = new Dictionary<Entity, CommitBodyMemory>();
+    // 검수 1 사소 7: the melee (cornered) body's own memories — not the DodgeOnly ones (one Step per memory a frame)
+    private readonly Dictionary<Entity, CombatJumpMemory> _mJumpF = new Dictionary<Entity, CombatJumpMemory>();
+    private readonly Dictionary<Entity, CommitBodyMemory> _mCommitF = new Dictionary<Entity, CommitBodyMemory>();
+    private readonly Dictionary<Entity, ManyKind> _mKind = new Dictionary<Entity, ManyKind>();
+    private readonly Dictionary<Entity, float> _mNotOnMe = new Dictionary<Entity, float>();
+    private readonly Dictionary<Entity, (float at, bool open)> _mLine = new Dictionary<Entity, (float, bool)>();
+    private readonly List<ManyThreat> _mT = new List<ManyThreat>();
+    private readonly List<AICombatSense.Foe> _mF = new List<AICombatSense.Foe>();
+    private CombatFightCategory _lastCat = CombatFightCategory.None; private bool _mStarted, _mEndSaid; private float _mSaidAt = -99f, _mStartAt = -1f; private string _mSaid = ""; private int _mWalk;
+    private readonly HashSet<Entity> _mGuessBlind = new HashSet<Entity>(); private float _mGuessBackUntil = -1f; private int _mGuessSwingSeq; private float _mGuessPressAt = -99f;
+    private readonly HashSet<Entity> _mGuessJump = new HashSet<Entity>();   // guessed kinds whose jump the jump body reads (AICombatMany.GuessJump)
+    private readonly HashSet<Entity> _mGuessShot = new HashSet<Entity>();   // guessed kinds whose straight shot the shot's dodge reads (AICombatMany.GuessShot)
+    private readonly HashSet<Entity> _mGuessCharge = new HashSet<Entity>(); // guessed non-boss kinds that also have a charge attack (AICombatMany.GuessCharge)
+    private bool _mMeleeWalked;   // 검수 3: the melee body asked for a walk last frame (Frame's MeleeWalking)
+    private bool _mGuessGateOpen;   // the strike gate at a guessed straight shooter / GuessJump kind was open last frame (its line on a change)
+    private int _mShots0, _mHits0, _mSwitches; private int _mDodgeSaidBy = -1; private float _mFrameAt = -1f;
+
+    // the category moved (the hook's shift): the hand and the held enemy follow; true when this fight is ⑥r now
+    private bool ManyShiftSeen(World server, Entity player, AICombatSense.Reads sense, AICombatSense.Foe target, float now)
+    {
+        var cat = _st.Category;
+        if (_lastCat == CombatFightCategory.None) _lastCat = cat;
+        if (cat != _lastCat)
+        {
+            var from = _lastCat; _lastCat = cat;
+            if (cat == CombatFightCategory.ManyRanged)
+            {
+                // 1:1 → ⑥r: the ranged weapon in the hand (ManySlot of the observation, else a pick now)
+                if (!_st.Ranged) { int k = AICombatArms.PickRanged(server, player, _st, "many", out var arm); if (k >= 0) { _st.RangedSlot = k; _st.RangedRecoil = arm.Recoil; _st.Ranged = true; _st.Wields++; _shSwapAt = now; _st.SwapAt = now; } }
+                if (_st.Ranged) _st.RangedWhy = "many";
+                if (target != null) AIBrain.CombatScriptSetHeld(target.E);   // 재검수 2 차단 1: the held one's own record from the shift on
+                _shSeeking = false; _st.RangedFirst = false;
+                _mStarted = false;
+            }
+            else if (from == CombatFightCategory.ManyRanged)
+            {
+                ManyEnd(now, "shift:" + AICombatHandoff.Word(cat));
+                _body.Reset(); _jm.Reset(); _st.CommitBody.ClearTransient(); _bodySaid = CombatBodyState.Idle;   // 검수 1 사소 6: the 1:1 bodies start over (no stale dodge from before ⑥r)
+                // ⑥r → 1:1 (N1): the remaining enemy is the held one; the 1:1 weapon mode once — a melee weapon at a near melee kind: melee
+                var one = sense.Nearest(f => f.TargetsMe);
+                if (one != null) AIBrain.CombatScriptSetHeld(one.E);   // 재검수 2 차단 1: st.OneHitSeen = its own record (the 1:1 escape reads it)
+                if (_st.Ranged && _st.MeleeSlot >= 0 && one != null && OneMelee(cat, one)) ToMelee(server, player, one, now, "many-one");
+                else if (_st.Ranged) _st.RangedWhy = "many-one";
+            }
+            AIPlayerSpikeMod.Log($"COMBAT-SCRIPT many shift fight=#{_st.FightN} from={AICombatHandoff.Word(from)} to={AICombatHandoff.Word(cat)} mine={sense.Foes.FindAll(f => f.TargetsMe).Count} shifts={_st.CategoryShifts} weapon={(_st.Ranged ? "ranged:" + _st.RangedWhy : "melee")} (⑥r design 2.3)");
+        }
+        return cat == CombatFightCategory.ManyRanged;
+    }
+    // 1:1 policy after ⑥r (N1, AICombatFire.TakeMode's melee rows in short): a melee kind I can strike and no careful state → melee
+    private bool OneMelee(CombatFightCategory cat, AICombatSense.Foe one)
+        => (cat == CombatFightCategory.Melee1 || cat == CombatFightCategory.Jump) && !AICombatFire.Careful(_st.HitsICanTakeNow, CombatScriptParams.Default);
+
+    // ---- the many body (design 3)
+    private BodyInput ManyFight(World server, Entity player, float now, AICombatSense.Reads sense, AICombatSense.Foe target)
+    {
+        bool orbitOn = AICombatSwitch.Orbit; var P = CombatScriptParams.ManyOf(orbitOn);   // 결함 1 실기 비교: combatorbit.on — the B1 orbit walk (only Frame reads ManyWay)
+        var em = server.EntityManager;
+        if (!_mStarted)
+        {
+            _mStarted = true; _mEndSaid = false; _mm.Reset(); _mJump.Clear(); _mCommit.Clear(); _mJumpF.Clear(); _mCommitF.Clear(); _mNotOnMe.Clear(); _mLine.Clear(); _mStartAt = now; _mShots0 = _st.Shots; _mHits0 = sense.Measure.HitsCounted; _mGuessGateOpen = false; _mGuessBackUntil = -1f; _mGuessSwingSeq = AIMotion.SwingSeq; _mGuessPressAt = -99f; _mSwitches = 0; _mWalk = orbitOn ? 1 : 0;
+            _st.Stance = "싸움: 여럿 원거리";
+            AIPlayerSpikeMod.Log($"COMBAT-SCRIPT program fight=#{_st.FightN} body=many weapon=slot{_st.RangedSlot} melee={(_st.MeleeSlot >= 0 ? "slot" + _st.MeleeSlot : "-")} kiteSafe={P.KiteSafe:F1} kiteShotPad={P.KiteShotPad:F1} bandExit={P.BandExit:F1} modeHold={P.ModeHold:F1} reopen={P.ReopenRun:F1}/{P.ManyReopenSeconds:F1}s corner={P.ManyCornerSeconds:F1}s walk={P.Walk:F1} (⑥r)");
+        }
+        else if (_mWalk != 2 && _mWalk != (orbitOn ? 1 : 0)) _mWalk = 2;   // 검수 4 사소 2: the switch file changed in the fight — its end line says walk=mixed
+        bool hurt = sense.HurtNow || sense.LastHurtAt == now;
+        // the flight tried again (재검수 R2): first; meanwhile no shot, walk away and dodge (the frame's NoStrike)
+        if (_st.FleeRetry && FleeRetryGo(server, player, sense, target, now)) { ManyEnd(now, "flee"); return Flee(server, player, now); }
+        ManyThreats(server, player, now, sense, hurt);
+        if (_st.GuardOnly && GuardOnlyStep(server, player, sense, ref target, now, out var guardOut)) { ManyEnd(now, "guard"); return guardOut; }
+        // OffTarget of a hold / a flight tried again: nobody of the threats has targeted me for HoldOffTargetSeconds
+        if ((_st.FleeRetry || _st.HoldNoStrike) && ManyAllOff(now, P))
+        {
+            _st.EscapeEnd(now); ManyEnd(now, "offTarget");
+            AIPlayerSpikeMod.Log($"COMBAT-SCRIPT many end-stretch fight=#{_st.FightN} why=offTarget — none of the threats targeted me for {P.HoldOffTargetSeconds:F0}s (not a release)");
+            return EndSelf(CombatSelfEnd.Released, "여럿: 아무도 나를 노리지 않음");
+        }
+        // the progress (3.8, N3): any threat's health drop and any threat killed — the target may change, the clock does not start over
+        foreach (var ge in sense.Gone)
+            if (_mm.Foes.ContainsKey(ge.Index)) { try { if (AITargetEnd.How(em, ge, 0, out _) == SkillEnd.Killed) _mm.Killed(ge.Index, now); } catch { } }
+        _st.Progress(-2, (int)Math.Min(int.MaxValue, _mm.DamageSum), hurt, now);
+        if (!GuardApproachActive && _st.Stuck(now, P))
+        {
+            string sw = $"진척 없음 {AIFmt.F(_st.StuckFor(now), 0)}초(여럿: 어느 위협 체력도 그대로이고 처치도 없고 나도 안 맞음)";
+            ManyEnd(now, "stuck");
+            return HandleStuck(server, player, sense, target, sw, now);
+        }
+        // 3.8 / 검수 1 중요 4: RangedStuckSeconds from the first shot after the last damage on any threat, with a shot in it and none still flying
+        _mm.NoteShots(_st.Shots, now);
+        if (_st.Ranged && _mm.RangedStuck(now, _shots.Count > 0, P))
+        {
+            ManyEnd(now, "noProgress");
+            if (_st.GuardOnly) return EndGuardHelp($"동료 돕기 중단 — 원거리 진척 없음(여럿) {AIFmt.F(P.RangedStuckSeconds, 0)}초");
+            return Leave(server, player, sense, target, $"원거리 진척 없음(여럿) {P.RangedStuckSeconds:F0}초", now, false, true);
+        }
+        if (_st.HoldNoStrike && _st.HasArm && (hurt || now - _st.HoldStartAt >= P.HoldMaxSeconds)) { _st.EndHold(now); AIPlayerSpikeMod.Log($"COMBAT-SCRIPT hold end fight=#{_st.FightN} why={(hurt ? "hit" : "cap")} (⑥r)"); }
+        if (!_st.GuardOnly)
+        {
+            string noArm = _st.Ranged ? KeepRanged(server, player, sense, target, now) : KeepWeapon(server, player, target, now);
+            if (noArm != null) { ManyEnd(now, "weapon"); return Leave(server, player, sense, target, "무기 — " + noArm, now); }
+        }
+        // the target (3.7) — PickTarget is the frame's; the held enemy follows it
+        // the escape rows with the other threats (3.10)
+        EnsureEngageClock(now);
+        if (!_st.GuardOnly && target != null && now - _interimAt >= P.RuleSeconds)
+        {
+            _interimAt = now;
+            var others = new List<AICombatSense.Foe>();
+            foreach (var f in _mF) if (f.E != target.E && f.TargetsMe && ManyKindOf(server, f) != ManyKind.Unknown) others.Add(f);   // a guessed kind too (its hit estimated when not read)
+            var call = AICombatRules.Escape(server, player, target, sense, _st, now, others, AIBrain.CombatScriptSeen);   // 검수 1 차단 1: each enemy's own seen hit
+            if (call.Health && (_st.FleeRetry || _st.HoldNoStrike && !_st.HasArm && _st.CannotFlee(now))) call = CombatCall.None;
+            if (AICombatDecide.Acts(call, P)) { ManyEnd(now, "leave"); return Leave(server, player, sense, target, "이탈 규칙(여럿) — " + call.Why + " (규칙 " + call.Rule + ")", now, call.Health); }
+        }
+        var eat = EatStep(server, player, sense, target, now);
+        if (GuardApproachTick(server, player, now, sense, target, eat, out var gaIn)) return gaIn;
+
+        // ---- the frame
+        uint st0 = 0; float cdLeft = _st.Ranged ? RangedLeft(server, player, out st0) : 0f;
+        float swingLeft = 0f, swingLen = 0f; try { AIMotion.Swing(server, player, out swingLeft, out swingLen, out _); } catch { }
+        if (swingLen > 0f) _swingLen = swingLen;
+        _slot = _st.Ranged ? _st.RangedSlot : _st.MeleeSlot;
+        bool handReady = !eat.Active && _slot >= 0 && _slot < 10 && AIBody.HeldHotbarSlot(em, player) == _slot;
+        var g = GroundNow(server, player, sense, now);
+        bool recoilOk = true;
+        if (target != null && _st.Ranged) { var aim0 = target.Pos.xz - sense.Me.xz; recoilOk = AICombatFire.RecoilClear(g, sense.Me.x, sense.Me.z, aim0.x, aim0.y, _st.RangedRecoil, P); }
+        bool noArmHold = _st.HoldNoStrike && !_st.Ranged && _st.MeleeSlot < 0;   // no weapon and no way to run: dodge and walk away only
+        var fin = new ManyFrameIn
+        {
+            Now = now, MeX = sense.Me.x, MeY = sense.Me.z, WalkEff = P.Walk * sense.MySlow, T = _mT, G = g,
+            CanShoot = _st.Ranged && handReady && cdLeft <= 0.02f && recoilOk && !eat.Active, ShootMax = _st.Fire.Max(P),
+            InMelee = !_st.Ranged && !noArmHold, MeleeWalking = !_st.Ranged && _mMeleeWalked, HasMelee = _st.MeleeSlot >= 0, ArmOk = ManyArmOk(server, player), SwitchBacks = _st.SwitchBacks, SinceSwap = now - _st.SwapAt,
+            NoStrike = _st.FleeRetry || noArmHold, NoCornerMelee = _st.HoldNoStrike,   // 검수 1 중요 5: the rest's hold shoots (design 3.8), no melee switch
+        };
+        var o = AICombatMany.Frame(fin, _mm, P);
+        _st.Dodging = o.Dodging;
+        AICombatSense.Foe tf = null;
+        if (o.TargetId >= 0) foreach (var f in _mF) if (f.E.Index == o.TargetId) { tf = f; break; }
+        if (tf != null && (target == null || tf.E != target.E)) AIBrain.CombatScriptSetHeld(tf.E);
+        // the switches (3.6)
+        if (o.ToMelee && ToMelee(server, player, tf, now, "many-corner")) { _mSwitches++; AIPlayerSpikeMod.Log($"COMBAT-SCRIPT many switch fight=#{_st.FightN} to=melee why=many-corner corner={o.CornerWhy} run={o.Run:F1} backs={_st.SwitchBacks} near={o.NearN} {AICombatMany.WhereText(sense.Me.x, sense.Me.z, _mT, o)} (⑥r 3.6)"); return BodyInput.Idle; }
+        if (o.ToRanged && ManyReopen(server, player, now)) { _mSwitches++; AIPlayerSpikeMod.Log($"COMBAT-SCRIPT many switch fight=#{_st.FightN} to=ranged why={(o.NoReach ? "noReach" : "reopen")} run={o.Run:F1} backs={_st.SwitchBacks} {AICombatMany.WhereText(sense.Me.x, sense.Me.z, _mT, o)} (⑥r 3.6)"); return BodyInput.Idle; }
+
+        var bi = BodyInput.Idle;
+        if (eat.Active) bi.slot = eat.Slot; else if (_slot >= 0 && _slot < 10) bi.slot = _slot;
+        if (tf != null) bi.face = AIBody.DirTo(sense.Me, tf.Pos.xz);
+        var want = new float2(o.MoveX, o.MoveY);
+        if (o.Mode == ManyMode.Melee && tf != null)
+        {
+            // the melee weapon (cornered): the 1:1 body of the target's kind; another threat's hazard is the frame's dodge (o.Dodging) above it
+            bool canSwing = handReady && o.MeleeStrikeOk && !eat.Active && !_st.HoldNoStrike && !_st.FleeRetry;
+            var mo = ManyMeleeStep(server, player, now, sense, tf, canSwing, swingLeft, hurt);
+            bi.primary = mo.primary && canSwing;
+            want = mo.move; if (math.lengthsq(mo.face) > 1e-6f) bi.face = mo.face;
+            _mMeleeWalked = math.lengthsq(mo.move) > 1e-6f;
+        }
+        else
+        {
+            _mMeleeWalked = false;
+            _mGuessSwingSeq = AIMotion.SwingSeq; _mGuessPressAt = -99f;
+            bi.primary = o.Shoot && !eat.Active;
+            if (now == _shSwapAt) bi.primary = false;
+            if (o.Dodging && tf != null && _mT[o.DodgeBy].Kind == ManyKind.Shooter && math.lengthsq(want) < 1e-6f) bi.primary = false;
+            Aim(ref bi, sense, tf);
+        }
+        if (o.Dodging && o.Mode != ManyMode.Melee) bi.primary = false;
+        bi.secondary = eat.Active && eat.Secondary;
+        EatLock(server, player, new CombatBodyOut { Primary = bi.primary }, handReady, swingLeft, swingLen, now);
+        if (_st.Ranged && tf != null)
+        {
+            var line = FireNow(server, player, sense, tf, now);
+            ShotWatch(server, player, now, sense, tf, st0, handReady, line, new CombatBodyOut { State = o.Shoot ? CombatBodyState.Strike : CombatBodyState.Bait, ShotWhy = o.ShotWhy, Primary = o.Shoot });
+        }
+        if (math.lengthsq(want) > 1e-6f) { bi.move = Walk(server, player, sense, want, now, o.Dodging ? 3 : 5); if (o.Dodging && math.lengthsq(bi.move) > 1e-6f && !bi.primary) bi.face = bi.move; }
+        else StopWalk();
+        ManyLines(o, now, sense, tf);
+        return bi;
+    }
+
+    // the threats of this frame (design 3.1): those that target me, and those of the last heavy observation fighting within ManyThreatTiles;
+    // farther than ManyDropTiles left out. Each one's own body read for its hazard (DodgeOnly), its dodge way and its area.
+    private void ManyThreats(World server, Entity player, float now, AICombatSense.Reads sense, bool hurt)
+    {
+        var P = CombatScriptParams.Default;
+        _mT.Clear(); _mF.Clear();
+        var g = GroundNow(server, player, sense, now);
+        // the straight shot's dodge (the most urgent shooter, AICombatScriptSkill.Range.cs) — once a frame
+        bool rd = false; float2 rdm = float2.zero;
+        try { rd = RangeDodge(server, player, now, sense, "many", out rdm); } catch { rd = false; }
+        int shotPer = _st.PerSwingSeen > 0 ? _st.PerSwingSeen : _st.MyHitN > 0 ? Math.Max(1, _st.MyHitSum / _st.MyHitN) : 0;
+        float swingRest = 0f; try { AIMotion.Swing(server, player, out swingRest, out _, out _); } catch { swingRest = 0f; }
+        foreach (var f in sense.Foes)
+        {
+            if (f.Hp <= 0 || f.Dist > P.ManyDropTiles) continue;
+            bool on = f.TargetsMe || AICombatScript.HitTargetsMe(false, f.HitMeAt > -900f ? now - f.HitMeAt : -1f, P);
+            bool lately = now - f.TargetsMeAt < P.HoldOffTargetSeconds;
+            bool guardT = _st.GuardOnly && AIBrain.EntityKey(f.E) == _st.GuardTarget;
+            if (!on && !lately && !guardT && !(f.Dist <= P.ManyThreatTiles && AIBrain.CombatScriptIsThreat(f.E))) continue;
+            var k = ManyKindOf(server, f);
+            var t = new ManyThreat { Id = f.E.Index, Name = f.Name, Kind = k, X = f.Pos.x, Y = f.Pos.z, Dist = f.Dist, Hp = f.Hp, TargetsMe = on, HitIn = 99f };
+            t.Chase = f.Kind != null && f.Kind.Chase > 0f ? f.Kind.Chase : P.FoeChaseFallback;
+            t.HitsLeft = shotPer > 0 ? (f.Hp + shotPer - 1) / shotPer : f.Hp;
+            if (on) _mNotOnMe.Remove(f.E); else if (!_mNotOnMe.ContainsKey(f.E)) _mNotOnMe[f.E] = now;
+            bool notOnMe = _mNotOnMe.TryGetValue(f.E, out float since) && now - since >= P.NotTargetingOpenSeconds;
+            t.LineOpen = ManyLineOpen(server, player, sense, f, now);
+            float reach = f.Kind != null && f.Kind.Reach > 0f ? f.Kind.Reach : P.FoeReachFallback;
+            // a guessed kind whose jump the jump body reads: its hazard, dodge and area are the jump kind's (t.Kind stays Guess: struck between its jumps, ManyMeleeStep)
+            switch (k == ManyKind.Guess && _mGuessJump.Contains(f.E) ? ManyKind.Jump : k)
+            {
+                case ManyKind.Jump:
+                {
+                    var J = JumpOf(f);
+                    if (!_mJump.TryGetValue(f.E, out var jm)) { jm = new CombatJumpMemory(); _mJump[f.E] = jm; }
+                    var jo = AICombatJump.Step(JumpIn(server, player, now, sense, f, false, 0f, true, true), jm, J);
+                    t.Zone = J.Range; t.Danger = J.Range; t.Band = AICombatMany.ManyBand(ManyKind.Jump, f.Zone, J.Range, P);
+                    bool moves = jo.Dodging && (jo.MoveX * jo.MoveX + jo.MoveY * jo.MoveY) > 1e-6f;
+                    t.Hazard = moves; t.PreferX = jo.MoveX; t.PreferY = jo.MoveY; t.Need = J.ClearTiles + J.ClearPad; t.HitIn = f.JumpLeft >= 0f ? f.JumpLeft : 0.2f;
+                    bool air = f.JumpHasLand && now - f.JumpAirAt < 2f;
+                    t.AreaX = air ? f.JumpLand.x : f.Pos.x; t.AreaY = air ? f.JumpLand.y : f.Pos.z; t.AreaR = air ? J.ClearTiles : J.Range;
+                    t.ShotGateOk = AICombatFire.JumpShotOk(f.JumpPhase, f.JumpLeft, J); t.MeleeQuiet = t.ShotGateOk;
+                    if (jo.Dodging) _st.Jumps += jo.AirStart ? 1 : 0;
+                    break;
+                }
+                case ManyKind.Charge:
+                {
+                    var cp = CommitProfileOf(f);
+                    var v = CommitView(f, player, out int n);
+                    bool live = ApplyChargeDodge(now, sense, f, g, hurt, cp, v, n, ref t, out var co);
+                    t.Zone = P.KeepChargeMin; t.Danger = P.KeepShotMinTiles; t.Band = AICombatMany.ManyBand(k, f.Zone, 0f, P);
+                    t.AreaX = f.Pos.x; t.AreaY = f.Pos.z; t.AreaR = 1.2f;
+                    t.Window = AICombatMany.ChargeWindow(v, cp);
+                    t.ShotGateOk = AICombatMany.ChargeShotGateOk(co.State, v, cp, f.Dist, t.LineOpen, _st.Fire.Max(P), P);
+                    t.MeleeQuiet = !live;
+                    break;
+                }
+                case ManyKind.Unknown:   // unsupported threat kind (such as a boss): kept out of only
+                    t.Zone = P.UnknownAvoid; t.Danger = P.UnknownAvoid; t.Band = P.UnknownAvoid; t.ShotGateOk = true; t.MeleeQuiet = true;
+                    break;
+                case ManyKind.Guess:   // a kind no body reads (a GuessJump kind is read above): a melee one with guessed values (GuessZone, FoeChaseFallback); a GuessShot kind's shot below
+                default:   // melee (and a straight shooter's melee)
+                {
+                    var r = AICombatSense.ReadOf(f, sense, now);
+                    float zone = k == ManyKind.Guess ? GuessZone(f, sense, P) : f.Zone;
+                    if (k == ManyKind.Guess) t.Chase = P.FoeChaseFallback;
+                    var h = AICombatScript.TimeToHit(r, P);
+                    bool attacking = h.Case == CombatHitCase.Tell || h.Case == CombatHitCase.Striking;
+                    bool wasMine = _mm.LastDodgeBy == t.Id;
+                    t.Zone = zone; t.Danger = zone; t.Band = AICombatMany.ManyBand(k, zone, 0f, P);
+                    t.Hazard = attacking && f.Dist <= zone + P.DodgeReachPad + (wasMine ? P.DodgeEdgeHold : 0f);
+                    t.HitIn = h.T >= 0f && !float.IsInfinity(h.T) ? h.T : 99f;
+                    float ax = sense.Me.x - f.Pos.x, ay = sense.Me.z - f.Pos.z; t.PreferX = ax; t.PreferY = ay;
+                    t.Need = Math.Min(P.DodgeMaxTiles, Math.Max(1f, zone - f.Dist + 0.3f));
+                    t.AreaX = f.Pos.x; t.AreaY = f.Pos.z; t.AreaR = zone + (attacking ? 0.3f : 0f);
+                    t.ShotGateOk = AICombatMany.MeleeGateOk(r, f.Dist, zone, reach, t.Chase, 0f, notOnMe, P);
+                    t.MeleeQuiet = k == ManyKind.Guess && _mGuessBlind.Contains(f.E) || AICombatMany.MeleeGateOk(r, f.Dist, zone, reach, t.Chase, swingRest, notOnMe, P, (_swingLen > 0f ? _swingLen : P.SwingSeconds) + P.Margin);
+                    // a straight shooter, and a guessed kind whose only attack is a straight shot: the shot's lane and its dodge
+                    if (k == ManyKind.Shooter || k == ManyKind.Guess && _mGuessShot.Contains(f.E))
+                    {
+                        if (f.ShotHasLine && now - f.ShotAt < 1.5f) { t.HasLane = true; t.LaneX = f.ShotFrom.x; t.LaneY = f.ShotFrom.y; t.LaneDX = f.ShotDir.x; t.LaneDY = f.ShotDir.y; t.LaneW = 0.6f; }
+                        else if (f.RangeAimMe && f.RangeHasLine && f.RangePhase != RangePhase.Ready) { t.HasLane = true; t.LaneX = f.RangeFrom.x; t.LaneY = f.RangeFrom.y; t.LaneDX = f.RangeDir.x; t.LaneDY = f.RangeDir.y; t.LaneW = 0.6f; }
+                        if (rd && f.E == _rShooter && !t.Hazard) { t.Hazard = true; t.PreferX = rdm.x; t.PreferY = rdm.y; t.Need = 1f; t.HitIn = 0.2f; }
+                        if (rd && f.E == _rShooter) t.ShotGateOk = false;
+                    }
+                    // Mixed non-boss charger: apply the shared sideways charge dodge when a charge is watched.
+                    if (k == ManyKind.Guess && _mGuessCharge.Contains(f.E))
+                    {
+                        var cp = CommitProfileOf(f);
+                        var v = CommitView(f, player, out int n);
+                        if (v != null && ApplyChargeDodge(now, sense, f, g, hurt, cp, v, n, ref t, out _))
+                        {
+                            t.ShotGateOk = false; t.MeleeQuiet = false;
+                        }
+                    }
+                    break;
+                }
+            }
+            _mT.Add(t); _mF.Add(f);
+        }
+    }
+
+    // Runs Commit(DodgeOnly) for a pure or mixed charger threat and fills its lane, hazard, and stand-clear fields.
+    private bool ApplyChargeDodge(float now, AICombatSense.Reads sense, AICombatSense.Foe f, CombatGround g, bool hurt, CommitProfile cp, ChargeView v, int n, ref ManyThreat t, out CommitBodyOut co)
+    {
+        if (!_mCommit.TryGetValue(f.E, out var cm)) { cm = new CommitBodyMemory(); _mCommit[f.E] = cm; }
+        co = AICombatCommit.Step(new CommitBodyIn { Now = now, Me = new V2(sense.Me.x, sense.Me.z), HasTarget = true, Foe = new V2(f.Pos.x, f.Pos.z), View = v, ChargeN = n, CapOff = v != null && v.capOff, Ground = g, HandReady = false, HurtNow = hurt, Mode = CommitMode.DodgeOnly, FoeId = f.E.Index }, cm, cp);
+        bool live = v != null && (v.phase == ChargePhase.Anticipation || v.phase == ChargePhase.Charging);
+        if (live && v.dir.x * v.dir.x + v.dir.y * v.dir.y > 1e-6f) { t.HasLane = true; t.LaneX = v.pos.x; t.LaneY = v.pos.y; t.LaneDX = v.dir.x; t.LaneDY = v.dir.y; t.LaneW = cp.HitReach + 0.3f; }
+        if (co.Dodge)
+        {
+            t.Hazard = true;
+            t.StandClear = co.State == CommitBodyState.Side && co.MoveX == 0f && co.MoveY == 0f;
+            t.PreferX = co.MoveX; t.PreferY = co.MoveY; t.Need = cp.SideFreeNeed;
+            t.HitIn = Math.Min(t.HitIn, v != null && v.phase == ChargePhase.Charging ? 0f : 0.3f);
+        }
+        return live;
+    }
+
+    // the body kind of one enemy (AICombatMany.KindOf over the safety valve's reading), once per entity
+    private ManyKind ManyKindOf(World server, AICombatSense.Foe f)
+    {
+        if (_mKind.TryGetValue(f.E, out var k)) return k;
+        try { var th = AICombatSense.ThreatOf(server.EntityManager, f.E, f.Id); k = AICombatMany.KindOf(th); if (k == ManyKind.Guess && (!th.Known || !th.Melee)) _mGuessBlind.Add(f.E); if (AICombatMany.GuessJump(th)) GuessJumpSeen(f); if (AICombatMany.GuessShot(th)) GuessShotSeen(f); if (AICombatMany.GuessCharge(th)) GuessChargeSeen(f); } catch { k = ManyKind.Guess; _mGuessBlind.Add(f.E); }
+        _mKind[f.E] = k; return k;
+    }
+    // the line to one threat: the target's every FireLineSeconds (FireNow), the others' every 0.3 s
+    private bool ManyLineOpen(World server, Entity player, AICombatSense.Reads sense, AICombatSense.Foe f, float now)
+    {
+        bool known = _mLine.TryGetValue(f.E, out var l);
+        if (known && now - l.at < 0.3f) return l.open;
+        bool open = true;
+        try { GroundNow(server, player, sense, now); open = FireLineOf(server, player, sense, f, _st.Fire, now).Open; } catch { open = false; }
+        // 검수 1 사소 3: the first read of each threat is stamped a little apart (its next read falls on another frame than the others')
+        _mLine[f.E] = (known ? now : now - 0.05f * (_mLine.Count % 6), open); return open;
+    }
+    private bool ManyAllOff(float now, CombatScriptParams P)
+    {
+        foreach (var f in _mF) if (!AICombatScript.OffTarget(f.TargetsMe, f.TargetsMeAt, StartTime, now, P)) return false;
+        return true;
+    }
+    private bool ManyArmOk(World server, Entity player)
+    {
+        if (_st.RangedSlot < 0) return false;
+        try { var a = AICombatArms.RangedAt(server, player, _st.RangedSlot); return AICombatFire.RangedOk(a, out _) && !AICombatFire.Worn(a, CombatScriptParams.Default); } catch { return false; }
+    }
+    // 3.6 (I2): back to the ranged weapon (ToRangedMaybe is not used: its reason test is 1:1's)
+    private bool ManyReopen(World server, Entity player, float now)
+    {
+        if (_st.RangedSlot < 0 || _st.RangedSlot >= 10) return false;
+        _st.Ranged = true; _st.RangedWhy = "many"; _st.SwitchBacks++; _st.Wields++; _shSwapAt = now; _st.SwapAt = now; _armAt = -99f;
+        return true;
+    }
+    // the melee weapon in ⑥r (cornered): the target's 1:1 body — the jump body / the charge body in Fight mode, else the fighting body
+    private (float2 move, float2 face, bool primary) ManyMeleeStep(World server, Entity player, float now, AICombatSense.Reads sense, AICombatSense.Foe tf, bool handReady, float swingLeft, bool hurt)
+    {
+        var P = CombatScriptParams.Default;
+        var k = ManyKindOf(server, tf);
+        if (k == ManyKind.Jump)
+        {
+            _mGuessSwingSeq = AIMotion.SwingSeq; _mGuessPressAt = -99f;
+            if (!_mJumpF.TryGetValue(tf.E, out var jm)) { jm = new CombatJumpMemory(); _mJumpF[tf.E] = jm; }
+            var jo = AICombatJump.Step(JumpIn(server, player, now, sense, tf, handReady, swingLeft, false, false), jm, JumpOf(tf));
+            return (new float2(jo.MoveX, jo.MoveY), new float2(jo.FaceX, jo.FaceY), jo.Primary);
+        }
+        if (k == ManyKind.Charge)
+        {
+            _mGuessSwingSeq = AIMotion.SwingSeq; _mGuessPressAt = -99f;
+            if (!_mCommitF.TryGetValue(tf.E, out var cm)) { cm = new CommitBodyMemory(); _mCommitF[tf.E] = cm; }
+            var v = CommitView(tf, player, out int n);
+            var co = AICombatCommit.Step(new CommitBodyIn { Now = now, Me = new V2(sense.Me.x, sense.Me.z), HasTarget = true, Foe = new V2(tf.Pos.x, tf.Pos.z), View = v, ChargeN = n, CapOff = v != null && v.capOff, Ground = GroundNow(server, player, sense, now), HandReady = handReady, HurtNow = hurt, Mode = CommitMode.Fight, FoeId = tf.E.Index }, cm, CommitProfileOf(tf));
+            return (new float2(co.MoveX, co.MoveY), new float2(co.FaceX, co.FaceY), co.Primary);
+        }
+        if (k == ManyKind.Guess && _mGuessCharge.Contains(tf.E))
+        {
+            var cv = CommitView(tf, player, out _);
+            if (cv != null && (cv.phase == ChargePhase.Anticipation || cv.phase == ChargePhase.Charging))
+            {
+                _mGuessSwingSeq = AIMotion.SwingSeq; _mGuessPressAt = -99f;
+                return (float2.zero, AIBody.DirTo(sense.Me, tf.Pos.xz), false);
+            }
+        }
+        float zone = k == ManyKind.Guess ? GuessZone(tf, sense, P) : tf.Zone;
+        bool shot = k == ManyKind.Guess && _mGuessShot.Contains(tf.E), jump = k == ManyKind.Guess && !shot && _mGuessJump.Contains(tf.E);
+        // a guessed kind with no attack to read: one swing, then out of its zone for GuessBackSeconds (PickDodge avoids wall traps)
+        if (k == ManyKind.Guess && _mGuessBlind.Contains(tf.E) && !shot && !jump && now < _mGuessBackUntil)
+        {
+            _mGuessSwingSeq = AIMotion.SwingSeq; _mGuessPressAt = -99f;
+            var away = new float2(sense.Me.x - tf.Pos.x, sense.Me.z - tf.Pos.z); float dl = math.length(away);
+            float back = AICombatMany.GuessBackTiles(zone, P);
+            float2 mv = float2.zero;
+            if (dl < back && dl > 1e-4f)
+            {
+                AICombatBody.PickDodge(GroundNow(server, player, sense, now), sense.Me.x, sense.Me.z, away.x, away.y, Math.Max(1f, back - dl + 0.3f), out float dx, out float dy, out _);
+                mv = new float2(dx, dy);
+            }
+            return (mv, dl > 1e-4f ? -away / dl : float2.zero, false);
+        }
+        var foe = AICombatSense.ReadOf(tf, sense, now);
+        string nextSrc = "";
+        // a guessed straight shooter / a GuessJump kind: its next wind-up (shot or jump) is the cooldown the strike gate reads (no melee
+        // wind-up: the gate counts none before the hit, so it shuts in the wind-up and a swing's length before the cooldown's end); its
+        // dodge is the frame's (the shot's lane, the jump body's DodgeOnly)
+        if (shot)
+        {
+            var R = tf.Kind != null ? tf.Kind.RangeP : null;
+            foe.CooldownLeft = AICombatMany.GuessShotNext(tf.RangePhase, tf.RangeCdRead, tf.RangeCdRunning, tf.RangeCdLeft, tf.ShotN > 0 ? now - tf.ShotAt : -1f, R != null ? R.CooldownMin : 0f, out nextSrc);
+        }
+        else if (jump)
+        {
+            var J = JumpOf(tf);
+            foe.CooldownLeft = AICombatMany.GuessJumpNext(tf.JumpPhase, tf.JumpStateLeft, tf.JumpCdRead, tf.JumpCdRunning, tf.JumpCdLeft, tf.JumpN > 0 && tf.JumpLandAt >= tf.JumpAirAt ? now - tf.JumpLandAt : -1f, J.CooldownMin, out nextSrc);
+        }
+        bool blind = AICombatMany.BlindGuessAllowed(k, _mGuessBlind.Contains(tf.E), shot, jump, tf.Kind != null ? tf.Kind.OtherAttacks : "");
+        var bin = new CombatBodyIn
+        {
+            Now = now, MeX = sense.Me.x, MeY = sense.Me.z, HasTarget = true, FoeX = tf.Pos.x, FoeY = tf.Pos.z, Foe = foe, Zone = zone, TargetsMe = tf.TargetsMe,
+            SwingLeft = swingLeft, SwingLen = _swingLen > 0f ? _swingLen : P.SwingSeconds, HandReady = handReady, Ground = GroundNow(server, player, sense, now), NoStrike = _st.HoldNoStrike || _st.FleeRetry,
+            BlindGuess = blind,
+        };
+        var o = AICombatBody.Step(bin, _body, P);
+        bool primary = o.Primary;
+        if (blind)
+        {
+            bool countsSwing = AICombatDecide.CountsAsSwing(AIBody.HeldHotbarSlot(server.EntityManager, player), _st.MeleeSlot, _ceStage == 1);
+            primary = AICombatMany.GuessBlindStep(now, AIMotion.SwingSeq, ref _mGuessSwingSeq, ref _mGuessPressAt, ref _mGuessBackUntil, o.Primary, handReady, countsSwing, P);
+        }
+        else { _mGuessSwingSeq = AIMotion.SwingSeq; _mGuessPressAt = -99f; }
+        if ((shot || jump) && o.GateOpen != _mGuessGateOpen)
+        {
+            _mGuessGateOpen = o.GateOpen;
+            AIPlayerSpikeMod.Log($"COMBAT-SCRIPT many guess-{(shot ? "shot" : "jump")} gate fight=#{_st.FightN} e={tf.E.Index} {tf.Name} {(o.GateOpen ? "open" : "shut")} next={o.NextTell:F2}({nextSrc}) lead={o.Lead:F2} gate={o.Gate:F2} swingLeft={Math.Max(0f, swingLeft):F2} phase={(shot ? tf.RangePhase.ToString() : tf.JumpPhase.ToString())} dist={tf.Dist:F2} hp={sense.Hp}");
+        }
+        return (new float2(o.MoveX, o.MoveY), new float2(o.FaceX, o.FaceY), primary);
+    }
+    // a guessed straight shooter seen for the first time in this stretch: its shot as the dodge reads it
+    private void GuessShotSeen(AICombatSense.Foe f)
+    {
+        if (!_mGuessShot.Add(f.E)) return;
+        var R = f.Kind != null ? f.Kind.RangeP : null;
+        AIPlayerSpikeMod.Log($"COMBAT-SCRIPT many guess-shot fight=#{_st.FightN} e={f.E.Index} {f.Name} — no melee, a straight shot: its shot dodged as a shooter's, struck between its shots (cooldown {(R != null ? R.CooldownMin.ToString("0.#") + "~" + R.CooldownMax.ToString("0.#") : "?")} s, wind-up {(R != null ? R.Tell.ToString("0.00") : "?")} s)");
+    }
+    // a GuessJump kind seen for the first time in this stretch: its jump as the jump body reads it
+    private void GuessJumpSeen(AICombatSense.Foe f)
+    {
+        if (!_mGuessJump.Add(f.E)) return;
+        var J = JumpOf(f);
+        AIPlayerSpikeMod.Log($"COMBAT-SCRIPT many guess-jump fight=#{_st.FightN} e={f.E.Index} {f.Name} — a jump only: its jump dodged as a jump kind's, struck between its jumps (wind-up {J.Tell:0.00} s, air {J.Air:0.00} s, landing {J.LandPause:0.0} s, cooldown from {(J.CooldownMin >= 0f ? J.CooldownMin.ToString("0.#") : "?")} s, src {J.Source})");
+    }
+    // a GuessCharge kind seen for the first time in this stretch: its charge dodged sideways via Commit(DodgeOnly)
+    private void GuessChargeSeen(AICombatSense.Foe f)
+    {
+        if (!_mGuessCharge.Add(f.E)) return;
+        var CP = CommitProfileOf(f);
+        AIPlayerSpikeMod.Log($"COMBAT-SCRIPT many guess-charge fight=#{_st.FightN} e={f.E.Index} {f.Name} — mixed charger: its charge dodged sideways ({CP.Text()})");
+    }
+    // a guessed kind's zone: its read zone, at least FoeReachFallback + my radius + GuessReachPad (the lunge not read)
+    private static float GuessZone(AICombatSense.Foe f, AICombatSense.Reads sense, CombatScriptParams P) => Math.Max(f.Zone, P.FoeReachFallback + sense.BodyRadius + P.GuessReachPad);
+
+    // the lines (3.11): the state on a change (else every 0.5 s at most), each dodge's start
+    private void ManyLines(in ManyFrameOut o, float now, AICombatSense.Reads sense, AICombatSense.Foe tf)
+    {
+        string said = $"{AICombatMany.ModeWord(o.Mode)}|{o.TargetId}|{o.ShotWhy}";
+        if (said != _mSaid || now - _mSaidAt >= 5f && o.Mode != ManyMode.Dodge)
+        {
+            bool modeChanged = _mSaid == "" || !_mSaid.StartsWith(AICombatMany.ModeWord(o.Mode) + "|", StringComparison.Ordinal);
+            if (modeChanged || now - _mSaidAt >= 0.5f)
+            {
+                _mSaid = said; _mSaidAt = now; _st.Stance = "싸움(여럿): " + AICombatMany.ModeWord(o.Mode);
+                AIPlayerSpikeMod.Log($"COMBAT-SCRIPT many fight=#{_st.FightN} mode={AICombatMany.ModeWord(o.Mode)} target={(tf != null ? "e" + tf.E.Index + ":" + tf.Name : "-")} near={o.NearN} fast={o.FastN} shot={(o.ShotWhy == "" ? "go" : o.ShotWhy)} relaxed={(o.MeleeRelaxed ? 1 : 0)} stuck={(o.Stuck ? 1 : 0)} dist={(tf != null ? tf.Dist.ToString("F2") : "-")} band={(o.BandMin < 1e6f ? o.BandMin.ToString("F2") : "-")} run={o.Run:F1} foes={_mT.Count} hp={sense.Hp} {AICombatMany.WhereText(sense.Me.x, sense.Me.z, _mT, o)}");
+            }
+        }
+        if (o.Dodging && o.DodgeBy >= 0 && o.DodgeBy < _mT.Count)
+        {
+            var t = _mT[o.DodgeBy];
+            if (_mDodgeSaidBy != t.Id) { _mDodgeSaidBy = t.Id; int others = 0; foreach (var x in _mT) if (x.Id != t.Id && x.Kind != ManyKind.Unknown) others++; AIPlayerSpikeMod.Log($"COMBAT-SCRIPT many dodge fight=#{_st.FightN} by=e{t.Id}:{AICombatMany.KindWord(t.Kind)} pick={o.Pick} forced={(o.Forced ? 1 : 0)} others={others}"); }
+        }
+        else _mDodgeSaidBy = -1;
+    }
+
+    // the end line of a ⑥r stretch (a shift out, a leave, the fight's end — Cleanup)
+    private void ManyEnd(float now, string why)
+    {
+        if (!_mStarted || _mEndSaid) return;
+        _mEndSaid = true;
+        var foes = new List<(int, int)>(_mF.Count); foreach (var x in _mF) foes.Add((x.E.Index, x.E.Version));
+        AIFightFoes.For(AIAgent.Cur.Id, AIPlayerSpikeMod.WorldId).NoteFoes(foes, now);
+        _mKind.Clear(); _mGuessBlind.Clear(); _mGuessJump.Clear(); _mGuessShot.Clear(); _mGuessCharge.Clear();
+        var m = _mm;
+        int hitsTaken = AICombatSense.Cur.Measure.HitsCounted - _mHits0;
+        AIPlayerSpikeMod.Log($"COMBAT-SCRIPT many end fight=#{_st.FightN} why={why} foesMax={m.FoesMax} shots={_st.Shots - _mShots0} hitsTaken={hitsTaken} cornered={m.Cornered} switches={_mSwitches} shifts={_st.CategoryShifts} forcedDodges={m.ForcedDodges} dodges={m.Dodges} dodgeShare={m.DodgeShare:F2} modeFlips={m.ModeFlips} damage={m.DamageSum} kills={m.Kills} secs={(now - _mStartAt):F1} walk={(_mWalk == 2 ? "mixed" : _mWalk == 1 ? "orbit" : "C")}");
+    }
+}

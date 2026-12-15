@@ -1,0 +1,99 @@
+# Core Keeper AI 캐릭터 — 설치 (에이전트용)
+
+사용자가 [GitHub 저장소](https://github.com/Luminous-Moa/corekeeper-ai-companions) 링크를 Claude Code 또는 Codex에 붙여 넣어 설치를 요청하면 이 문서를 순서대로 따른다. [GitHub Releases](https://github.com/Luminous-Moa/corekeeper-ai-companions/releases)에서 모드와 브리지의 버전을 맞춘다.
+직접 수동으로 설치하는 사용자는 아래 `[에이전트]`와 `[사용자에게 넘김]` 단계를 모두 일반 PowerShell 창에서 직접 실행하면 된다(기본 Steam 게임 경로: `C:\Program Files (x86)\Steam\steamapps\common\Core Keeper`, PowerShell 편의 변수: `$setup = "$env:LOCALAPPDATA\CoreKeeperAIBridge\app\Tools\ai-bridge-setup\setup.cmd"`).
+
+## 규칙
+- 단계마다 **[에이전트]**(에이전트가 실행) 또는 **[사용자에게 넘김]**(사용자가 게임 또는 일반 PowerShell 창에서 직접 실행)이다.
+- [사용자에게 넘김] 단계의 명령은 에이전트가 실행하지 않는다. 전할 말(명령 포함)을 사용자에게 그대로 전하고, 사용자가 '끝'이라고 하면 그 단계의 확인을 실행한다.
+- 확인이 기대와 다르면 다음 단계로 가지 않고 결과 줄을 사용자에게 보인다.
+- 에이전트는 `%LOCALAPPDATA%\CoreKeeperAIBridge\secrets.dat`, `%LOCALAPPDATA%\CoreKeeperAIBridge\codex-home\auth.json`, `%LOCALAPPDATA%\CoreKeeperAIBridge\claude-config\`를 열거나 읽지 않는다. 토큰·키 값을 묻거나 받지 않는다.
+- **Windows x64만 지원한다**(ARM Windows, macOS, Linux 안 됨).
+- 아래 [에이전트] 단계의 `SETUP`은 설치 스크립트다.
+  - PowerShell: `& "$env:LOCALAPPDATA\CoreKeeperAIBridge\app\Tools\ai-bridge-setup\setup.cmd"`
+  - cmd(또는 셸이 cmd를 부를 때): `"%LOCALAPPDATA%\CoreKeeperAIBridge\app\Tools\ai-bridge-setup\setup.cmd"`
+
+## 1. 전제 [에이전트]
+- 할 일: `node -v`, `node -p process.arch`
+- 확인: `v24.` 이상, `x64`
+- 안 되면: Node가 없거나 24 미만이면 사용자에게 Node 24 설치를 부탁한다(예: `winget install OpenJS.NodeJS.LTS`). `x64`가 아니면 여기서 멈춘다.
+
+## 2. 모드 넣기 (둘 중 한 가지)
+
+### 스팀 창작마당 구독 (공개 후 권장) [사용자에게 넘김]
+- 전할 말: "Core Keeper 창작마당에서 Core Keeper AI Companions를 구독하고 다운로드가 끝나면 알려 주세요. 창작마당에 아직 공개 전이면 수동 설치로 진행하겠습니다."
+- 확인: 다운로드 완료 후 3단계에서 표시 이름을 확인한다. 수동 설치는 건너뛴다.
+
+### GitHub Releases 수동 설치 [에이전트]
+- 게임을 종료하고 `CoreKeeperAICompanions-mod-<버전>.zip`을 `…\Core Keeper\CoreKeeper_Data\StreamingAssets\Mods\AIPlayerSpike`에 푼다. 기존 수동 설치본은 먼저 Mods 밖에 백업한다.
+- 확인: 그 폴더 바로 아래 `ModManifest.json`에서 `"displayName": "Core Keeper AI Companions"`와 `"skipSafetyChecks": true`를 확인한다.
+
+## 3. 게임의 Skip Safety Checks [사용자에게 넘김]
+- 전할 말: "게임을 켜서 모드 화면(Mods)에서 Core Keeper AI Companions를 켜고, 외부 통신 허용(Skip Safety Checks) 안내가 나오면 허용해 주세요."
+- 확인: 사용자가 '끝'.
+
+## 4. 브리지 받기 [에이전트]
+- 할 일: 릴리스의 `CoreKeeperAICompanions-bridge-<버전>-win-x64.zip`을 `%LOCALAPPDATA%\CoreKeeperAIBridge\app\`에 푼다. 안에 `Tools\ai-bridge`, `Tools\ai-bridge-setup`, `Tools\knowledge`가 있다.
+- 확인: `SETUP help` → 명령 목록이 나옴.
+- 참고: 게임 지식 그래프 자료(`Tools\knowledge\data`)는 이 배포에 없다. 없으면 브리지는 물건 이름만으로 돈다.
+
+### 포트 확인 [에이전트]
+- `SETUP port`로 현재 포트를 확인한다. 기본값은 8331이다. 다른 프로그램이 8331을 사용 중이면 `SETUP init` 전에 `SETUP port <번호>` 한 줄로 모드와 브리지가 함께 쓸 빈 포트(1~65535)를 설정한다. 예를 들어 `SETUP port 9000`을 실행한다.
+- 기본값 복원은 `SETUP port reset`이다. 포트를 바꿨다면 게임을 다시 시작하고 브리지는 12단계에서 켠다.
+- 참고: 브리지의 `AI_BRIDGE_PORT` 환경변수나 모드의 `AIPlayers\bridge-port.txt`가 따로 설정돼 있으면 `SETUP port` 값보다 우선한다.
+
+## 5. 설치 [에이전트]
+- 할 일: `SETUP init` (설정한 포트에서 브리지가 켜져 있으면 먼저 사용자에게 브리지 창을 끄게 한다)
+- 확인: 종료 코드 `0`이고 마지막 줄이 `init 끝.`으로 시작함
+- 안 되면: 출력 꼬리를 사용자에게 보인다. npm 설정은 바꾸지 않는다.
+
+## 6. 캐릭터별 AI 정하기 [에이전트]
+- 할 일: 사용자에게 어느 구독(Claude·ChatGPT)을 쓸지, API 방식을 쓸지 묻는다(키가 있는지만 묻고 값은 묻지 않는다; 키는 9단계에서 사용자가 직접 넣는다). 바꿀 칸만 `SETUP set <claude|gpt|gemini|grok|role:front|role:roleCheck> <claude-cli|codex-cli|anthropic-api|openai-api> [모델] [강도]`. 모델을 안 주면 그 방식의 기본 모델이 들어간다.
+  - 예(Claude 구독만 있을 때): `SETUP set gpt claude-cli`, `SETUP set gemini claude-cli`, `SETUP set grok claude-cli`.
+  - 예(ChatGPT 구독만 있을 때): `SETUP set claude codex-cli`, `SETUP set role:front codex-cli`, `SETUP set role:roleCheck codex-cli`.
+  - 예(Anthropic API 키만 쓸 때 — 6칸 모두 전환): `SETUP set claude anthropic-api`, `SETUP set gpt anthropic-api`, `SETUP set gemini anthropic-api`, `SETUP set grok anthropic-api`, `SETUP set role:front anthropic-api`, `SETUP set role:roleCheck anthropic-api` (OpenAI API 키만 쓰면 `openai-api`).
+- 확인: `SETUP status`의 `표:` 아래 줄을 확인한다(`경고:` 줄이 있으면 모델을 사용자와 다시 정한다). 로그인·키 입력 전에는 `준비 안 됨: ...`과 함께 종료 코드 `1`이 나오는 것이 정상이므로 여기서 멈추지 않고 7~9단계로 진행한다.
+
+## 7. claude 로그인 [사용자에게 넘김] (표에 claude-cli가 있을 때)
+- 전할 말: "새 일반 PowerShell 창에서 아래를 실행해 주세요. 브라우저에서 승인하면 창에 토큰이 한 번 나옵니다. 토큰 전체를 먼저 복사한 뒤 Enter를 누르고, 다음 입력 칸(화면에 안 보임)에 붙여 넣고 Enter를 누르면 창이 지워집니다. 끝나면 창을 닫고 '끝'이라고 말해 주세요.
+  `& "$env:LOCALAPPDATA\CoreKeeperAIBridge\app\Tools\ai-bridge-setup\setup.cmd" login claude`"
+- 확인: `SETUP status` → `claude-cli: … 토큰 있음(…), 로그인 확인됨`
+- 안 되면: `토큰 없음` → 7을 다시 부탁. `실행 파일 없음` 문구 → 5로.
+
+## 8. codex 로그인 [사용자에게 넘김] (표에 codex-cli가 있을 때)
+- 전할 말: "새 PowerShell 창에서 아래를 실행하고 브라우저에서 승인해 주세요.
+  `& "$env:LOCALAPPDATA\CoreKeeperAIBridge\app\Tools\ai-bridge-setup\setup.cmd" login codex`"
+  (브라우저를 못 쓰면 끝에 ` --device-auth`)
+- 확인: `SETUP status` → `codex-cli: … ChatGPT 로그인`
+
+## 9. API 키 [사용자에게 넘김] (선택, 표에 API 방식이 있을 때)
+- 전할 말: "새 PowerShell 창에서 아래를 실행하고 키를 붙여 넣어 주세요.
+  `& "$env:LOCALAPPDATA\CoreKeeperAIBridge\app\Tools\ai-bridge-setup\setup.cmd" key anthropic`" (OpenAI 키면 끝을 `key openai`로)
+- 확인: `SETUP status` → `키 있음`
+
+## 10. Celeris 키 [사용자에게 넘김] (선택)
+- 전할 말: "새 PowerShell 창에서 `& "$env:LOCALAPPDATA\CoreKeeperAIBridge\app\Tools\ai-bridge-setup\setup.cmd" key celeris`를 실행해 주세요." 키가 없으면 이 단계는 건너뛴다. 키가 없어도 오류나 채팅 경고 없이 기억 검색을 진행한다.
+
+## 11. 순정 확인 [에이전트] (선택, 표에 CLI 방식이 있을 때 사용자 동의 뒤)
+- 할 일: `SETUP verify --yes` (표가 쓰는 CLI 방식을 한 번씩 실제로 부른다)
+- 확인: `순정 확인 통과` (표에 CLI 방식이 전혀 없으면 `"표에 CLI 방식이 없어 확인할 것이 없습니다"`도 정상이다)
+
+## 12. 브리지 켜기 [사용자에게 넘김]
+- 전할 말: "새 PowerShell 창에서 `& "$env:LOCALAPPDATA\CoreKeeperAIBridge\app\Tools\ai-bridge-setup\start-bridge.cmd"`를 실행하고 게임을 하는 동안 그 창을 켜 두세요."
+- 확인: `curl.exe -s http://127.0.0.1:<포트>/v1/health` → `"ok":true` 및 사용할 캐릭터(`members.<이름>.ok`)가 `true`인지 확인한다. `<포트>`에는 `start-bridge.cmd` 창에 표시된 실제 포트 번호(기본 `SETUP port` 값, 보통 8331)를 넣는다.
+
+## 13. 게임 지식 추출 (권장)
+
+건너뛰어도 물건 이름만으로 동작한다. 지식 자료는 사용자 PC에서 만든다.
+
+### 덤프 만들기 [사용자에게 넘김]
+- 전할 말: "호스트로 게임 월드에 들어가 채팅에 `/ai kgdump`를 한 번 입력하고 추출이 끝나면 알려 주세요."
+- 확인: `%USERPROFILE%\AppData\LocalLow\Pugstorm\Core Keeper\AIPlayers\knowledge-dump.json`이 생긴다.
+
+### 지식 구축 [에이전트]
+- `SETUP kg-build`를 실행한다. 게임을 찾지 못하면 `SETUP kg-build --game "<설치 폴더>"`로 지정한다.
+- 확인: `게임 지식 구축 완료`와 카탈로그 경로가 출력되면 사용자에게 게임과 브리지를 다시 켜도록 안내하고 12단계 연결을 다시 확인한다.
+
+## 14. 끝 — 첫 접속·대화 확인 [사용자에게 넘김]
+- 전할 말: "호스트로 게임 월드에 들어간 뒤 채팅에 `/ai claude on` (또는 `/ai on`으로 기본 Claude 입장)을 입력해 AI를 들이고, 3초 카운트다운 뒤 입장 완료(`/ai claude status`로 확인 가능)되면 `@클로드 안녕!`처럼 `@이름`(또는 `@모두`) 멘션을 붙여 말을 걸어 첫 응답을 확인해 주세요. 멘션 없는 일반 채팅은 AI를 바로 호출하지 않지만, AI가 월드에 있는 동안 들은 내용은 로컬 기록에 저장되어 이후 기억 검색 시 선택한 AI 서비스로 전달될 수 있습니다. 전원 내보내기는 `/ai off`, 특정 캐릭터만 내보내기는 `/ai claude off`입니다."
+- 확인: 사용자가 첫 응답 확인을 알리면 설치 완료.
