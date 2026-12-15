@@ -71,6 +71,7 @@ Core Keeper 게임 속에서 **Claude, ChatGPT 같은 AI가 실제 플레이어 
 
 - [README.md](README.md) — 소개 및 빠른 시작
 - [INSTALL.md](INSTALL.md) — AI 에이전트(Claude Code · Codex) 및 수동 설치 절차서
+- [ARCHITECTURE.md](ARCHITECTURE.md) — 기술 아키텍처 심층 해설 (구현 원리 · 코드 근거 포함)
 - [LICENSE](LICENSE) — 라이선스 및 제3자 폰트 고지
 - `mod/` — GitHub Releases의 `CoreKeeperAICompanions-mod-<버전>.zip`과 동일한 모드 실행 소스(C#)
 - `bridge/` — GitHub Releases의 `CoreKeeperAICompanions-bridge-<버전>-win-x64.zip`과 동일한 로컬 브리지 및 설치 도구 소스(Node.js)
