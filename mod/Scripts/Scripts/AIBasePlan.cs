@@ -35,7 +35,20 @@ using UnityEngine;
 
 public static partial class AIBasePlan
 {
-    static string SwitchDir => Path.Combine(Application.persistentDataPath, "AIPlayers");
+    static string _switchRoot, _switchDir;
+    static string SwitchDir
+    {
+        get
+        {
+            string root = Application.persistentDataPath;
+            if (!string.Equals(_switchRoot, root, StringComparison.Ordinal) || _switchDir == null)
+            {
+                _switchRoot = root;
+                _switchDir = Path.Combine(root, "AIPlayers");
+            }
+            return _switchDir;
+        }
+    }
     /// <summary>The base design's switch (기본 켬, 고침 4 결정 5): on unless AIPlayers\baseplan.off is there. The one reader.</summary>
     public static bool On { get { try { return AIBasePlanFlow.SwitchOn(SwitchDir, AIFileFlags.Exists); } catch { return false; } } }
     /// <summary>Digging to widen (B14's DigAreaSkill; B8a: the judge told it cannot dig): On and no baseplan-dig.off.</summary>

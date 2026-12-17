@@ -112,33 +112,78 @@ public static class AIUnusedGear
         foreach (var p in pieces) if (p != null && p.Kind == kind && p.Usable && p.Value > b) b = p.Value;
         return b;
     }
-    // 2-7 (검수 M4): what of a plan uses this gear — a step left of the running / stopped plan naming it (give · equip · hold · place · store),
-    // or this plan's take steps took it out (PlanTaken); "" none. Such a piece is asked with (남은 단계가 씀) and takes keep only
-    static readonly string[] UseDos = { "give", "equip", "hold", "place", "store" };
+    // Steps that use a bag gear piece directly (give, equip, hold, place, store, drop, use); maintain is checked separately for slot/slots/all/mode.
+    static readonly string[] UseDos = { "give", "equip", "hold", "place", "store", "drop", "use" };
+    static bool SameItem(string a, string b) => string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
+    // Removes code-inserted tidy steps so an automatic gear move does not treat itself as plan use.
+    public static List<PlanStep> FilterPlanStepsForUse(IEnumerable<PlanStep> steps, Func<PlanStep, string> kindOf)
+    {
+        var res = new List<PlanStep>();
+        if (steps == null) return res;
+        foreach (var st in steps)
+        {
+            if (st == null) continue;
+            if (kindOf != null && kindOf(st) == AIPlanCode.Tidy) continue;
+            res.Add(st);
+        }
+        return res;
+    }
+    // Signature of the plan state that affects PlanUse so cached idle tidy rows invalidate immediately on plan changes.
+    public static string PlanUseSig(AIPlanQueue plan)
+    {
+        if (plan == null) return "";
+        int hIdx = plan.Held?.Index ?? -1, hCnt = plan.Held?.Steps?.Count ?? 0;
+        int sCnt = plan.StoppedRest?.Count ?? 0;
+        return $"{plan.Active}|{plan.Source}|{plan.Index}|{plan.Count}|{plan.IsHeld}|{hIdx}|{hCnt}|{plan.StoppedSource}|{plan.StoppedAt?.Text}|{sCnt}";
+    }
+    static bool HasNamedItem(PlanStep st) => st != null && !string.IsNullOrEmpty(st.Item) && !SameItem(st.Item, "null");
+    static bool IsMaintainBagUse(PlanStep st) => st != null && st.Do == "maintain" && !string.Equals(st.Mode ?? "", "recover", StringComparison.OrdinalIgnoreCase);
+    static bool MaintainUsesPiece(PlanStep st, GearPiece p)
+    {
+        if (!IsMaintainBagUse(st) || p == null) return false;
+        bool hasItem = HasNamedItem(st);
+        if (st.Slots != null && st.Slots.Length > 0) return Array.IndexOf(st.Slots, p.Slot) >= 0;
+        if (st.Slot >= 0) return st.Slot == p.Slot && (!hasItem || SameItem(st.Item, p.Item));
+        if (string.Equals(st.Mode ?? "", "repair", StringComparison.OrdinalIgnoreCase))
+        {
+            if (st.All || !hasItem) return (!hasItem || SameItem(st.Item, p.Item)) && AIMaintenanceScript.NeedsAutoRepair(p.Amount, p.Max);
+            return SameItem(st.Item, p.Item) && AIMaintenanceScript.NeedsExplicitRepair(p.Amount, p.Max);
+        }
+        return hasItem && SameItem(st.Item, p.Item);
+    }
     public static GearPlanUse PlanUseOf(string item, IEnumerable<PlanStep> left, IDictionary<string, int> taken)
     {
         if (string.IsNullOrEmpty(item)) return GearPlanUse.None;
-        if (left != null) foreach (var st in left) if (st != null && st.Item == item && Array.IndexOf(UseDos, st.Do) >= 0) return GearPlanUse.Step(st.Do, item);
-        if (taken != null && taken.TryGetValue(item, out int n) && n > 0) return GearPlanUse.Taken(item);
+        if (left != null)
+            foreach (var st in left)
+            {
+                if (st == null) continue;
+                if (SameItem(st.Item, item) && (Array.IndexOf(UseDos, st.Do) >= 0 || IsMaintainBagUse(st))) return GearPlanUse.Step(st.Do, item);
+            }
+        if (taken != null)
+            foreach (var kv in taken)
+                if (kv.Value > 0 && SameItem(kv.Key, item)) return GearPlanUse.Taken(item);
         return GearPlanUse.None;
     }
-    // unusedfix-8c (broken-recraft.md 덤, 실기 c983bb13 mn9 ChatGPT u10: a broken WoodPantsArmor refused unused for "equip WoodPantsArmor",
-    // a step meant for the pair the same plan crafted): the piece itself. A step naming a slot (Slot ≥ 0) binds that slot's piece only. An equip /
-    // hold step by name binds a broken piece only when no other usable piece of the item is mine (otherUsable) and the plan makes or brings none (no
-    // craft or take step of the item left); this plan's take record binds usable pieces only; every other case by name, as before. otherUsable: the caller's (bag or worn, this member).
+    // Matches a specific bag gear piece against remaining plan steps and this plan's takes.
     public static GearPlanUse PlanUseOf(GearPiece p, IEnumerable<PlanStep> left, IDictionary<string, int> taken, bool otherUsable)
     {
         if (p == null || string.IsNullOrEmpty(p.Item)) return GearPlanUse.None;
         var steps = left == null ? new List<PlanStep>() : new List<PlanStep>(left);
-        bool crafted = steps.Exists(s => s != null && (s.Do == "craft" || s.Do == "take") && s.Item == p.Item);   // code-review-8c 하-1: a take of it brings a usable one too
+        bool crafted = steps.Exists(s => s != null && (s.Do == "craft" || s.Do == "take") && SameItem(s.Item, p.Item));
         foreach (var st in steps)
         {
-            if (st == null || st.Item != p.Item || Array.IndexOf(UseDos, st.Do) < 0) continue;
+            if (st == null) continue;
+            if (st.Do == "maintain")
+            {
+                if (MaintainUsesPiece(st, p)) return GearPlanUse.Step(st.Do, p.Item);
+                continue;
+            }
+            if (!SameItem(st.Item, p.Item) || Array.IndexOf(UseDos, st.Do) < 0) continue;
             if (st.Slot >= 0) { if (st.Slot == p.Slot) return GearPlanUse.Step(st.Do, p.Item); continue; }
             if (!p.Usable && (st.Do == "equip" || st.Do == "hold") && (otherUsable || crafted)) continue;
             return GearPlanUse.Step(st.Do, p.Item);
         }
-        // code-review-8c 하-1: this plan's take record is by name — it binds a usable piece (what a take brings), never a broken one
         return p.Usable ? PlanUseOf(p.Item, null, taken) : GearPlanUse.None;
     }
     // the main value of a kind (6장): weapons their damage, mining tools their mining bonus, armor its armor bonus; the rest none (effects)

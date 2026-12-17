@@ -44,8 +44,9 @@ public static partial class AITunnel
                 LastToolShortRed = red;
                 LastBlockKind = block;
                 LastUnseenBlocked = unseen;
-                job = BeginPlan(server, player, target);
-                job.RunUntilDone();
+                job = new PlanJob(new PlanBatch(server, player, null, true, pooled: true), target, -1, false, true, false, ownsBatch: true);
+                try { job.RunUntilDone(); }
+                finally { job.Abandon(); }
                 return job;
             }
             catch
@@ -69,7 +70,7 @@ public static partial class AITunnel
         private AITileReader tr;
         private int capturePhase, pendingJobs, searchPhase;
         private bool validationStarted;
-        private readonly Dictionary<int, SharedTrees> sharedTrees = new Dictionary<int, SharedTrees>();
+        private readonly Dictionary<(int damage, bool allowEdge), SharedTrees> sharedTrees = new Dictionary<(int, bool), SharedTrees>();
         public bool SearchesReady => searchPhase == 2;
         public int SearchCount { get; private set; }
         public long ExpandedTotal { get; private set; }
@@ -85,14 +86,13 @@ public static partial class AITunnel
         private Dictionary<int2, AIObjects.Breakable> breakables;   // 2026-11-08 (AIPathBreak): natural objects the route may break
         private readonly Dictionary<int, (bool ok, int hp, int red, ObjectID obj)> wallInfo = new Dictionary<int, (bool, int, int, ObjectID)>();
         private readonly Dictionary<int, (bool ok, int hp, int red, ObjectID obj)> rootInfo = new Dictionary<int, (bool, int, int, ObjectID)>();
-        private readonly Dictionary<ObjectID, string> risks = new Dictionary<ObjectID, string>();
+        private readonly Dictionary<ObjectID, bool> explosiveRisk = new Dictionary<ObjectID, bool>();
         internal struct TileFact : IEquatable<TileFact>
         {
-            public bool Known, Seen, Wall, Walkable, WalkDoor, Blocked, DoorThere, WallOk;
+            public bool Known, Seen, Wall, Walkable, WalkDoor, Blocked, DoorThere, WallOk, Explosive;
             public byte Mapped, MapWhy;
             public int Tileset, Hp, Red, Cost;
             public ObjectID Object;
-            public string Risk;
             public PathBreak Break; public int BreakIndex, BreakVersion, BreakSpan;
             public FillKind Fill;
             public bool WaterOverGround;
@@ -100,15 +100,16 @@ public static partial class AITunnel
             public bool Equals(TileFact other) => Break == other.Break && BreakIndex == other.BreakIndex && BreakVersion == other.BreakVersion && BreakSpan == other.BreakSpan && Fill == other.Fill && WaterOverGround == other.WaterOverGround &&
                 Known == other.Known && Seen == other.Seen && Wall == other.Wall && Mapped == other.Mapped && MapWhy == other.MapWhy &&
                 Walkable == other.Walkable && WalkDoor == other.WalkDoor && Blocked == other.Blocked &&
-                DoorThere == other.DoorThere && WallOk == other.WallOk && Tileset == other.Tileset &&
+                DoorThere == other.DoorThere && WallOk == other.WallOk && Explosive == other.Explosive && Tileset == other.Tileset &&
                 Hp == other.Hp && Red == other.Red && Cost == other.Cost &&
-                Object == other.Object && Risk == other.Risk;
+                Object == other.Object;
         }
         // alloc1 A1: the tile tables of a pooled batch come from TileScratch and go back at Release (cleared, capacity kept).
         // Read by key only (tileFacts, edgeFacts) or in insertion order from an empty list (readTiles): the same as new ones.
         private Dictionary<int2, TileFact> tileFacts;
         private List<int2> readTiles;
         private Dictionary<int2, bool> edgeFacts;
+        private Dictionary<int2, bool> rootEdgeFacts;
         private TileScratch scratch;
         private int capturedAtRelease;
         public bool Released { get; private set; }
@@ -117,10 +118,11 @@ public static partial class AITunnel
             internal readonly Dictionary<int2, TileFact> Facts = new Dictionary<int2, TileFact>();
             internal readonly List<int2> Read = new List<int2>();
             internal readonly Dictionary<int2, bool> Edge = new Dictionary<int2, bool>();
+            internal readonly Dictionary<int2, bool> RootEdge = new Dictionary<int2, bool>();
             internal readonly Dictionary<int2, int> Costs = new Dictionary<int2, int>();   // A7: the first shared trees' cost table
             internal bool CostsTaken;
             /// <summary>At most this many idle tables (4 members' live preparations); one grown past KeepMaxTiles is dropped.</summary>
-            internal const int PoolMax = 4, KeepMaxTiles = 1 << 16;
+            internal const int PoolMax = 4, KeepMaxTiles = 1 << 17;
             static readonly Stack<TileScratch> _pool = new Stack<TileScratch>();
             internal static int Pooled => _pool.Count;
             internal static long Taken, Reused;   // diagnostics (tests)
@@ -128,7 +130,7 @@ public static partial class AITunnel
             internal static void Give(TileScratch s)
             {
                 int n = s.Read.Count;
-                s.Facts.Clear(); s.Read.Clear(); s.Edge.Clear(); s.Costs.Clear(); s.CostsTaken = false;
+                s.Facts.Clear(); s.Read.Clear(); s.Edge.Clear(); s.RootEdge.Clear(); s.Costs.Clear(); s.CostsTaken = false;
                 if (n > KeepMaxTiles || _pool.Count >= PoolMax || _pool.Contains(s)) return;
                 _pool.Push(s);
             }
@@ -146,7 +148,7 @@ public static partial class AITunnel
             if (scratch == null) return;
             capturedAtRelease = tileFacts.Count;
             var s = scratch; scratch = null;
-            tileFacts = null; readTiles = null; edgeFacts = null;
+            tileFacts = null; readTiles = null; edgeFacts = null; rootEdgeFacts = null;
             TileScratch.Give(s);
         }
         private int validationPhase, validationIndex;
@@ -181,7 +183,7 @@ public static partial class AITunnel
             Pooled = pooled;
             var s = pooled ? TileScratch.Take() : new TileScratch();
             if (pooled) scratch = s;
-            tileFacts = s.Facts; readTiles = s.Read; edgeFacts = s.Edge;
+            tileFacts = s.Facts; readTiles = s.Read; edgeFacts = s.Edge; rootEdgeFacts = s.RootEdge;
         }
 
         // Captures a single-step pooled snapshot for frontier search sharing ReadFact and CostOf, optionally reusing or capturing FillCaps.
@@ -301,6 +303,15 @@ public static partial class AITunnel
             return new PlanJob(this, target, damageOverride, allowEdge, false, false, walkOnly, noExplosive, closeWall, null, false, banFill, strictEdge, maxFills);
         }
 
+        // Validated merged single plan for synchronous multi-stand callers sharing one batch across sequential stands.
+        internal PlanJob BeginValidatedSyncPlan(int2 target, bool walkOnly = false)
+        {
+            if (Changed || Released || pendingJobs != 0) throw new InvalidOperationException("Sync batch cannot start a new plan.");
+            validationStarted = false;
+            ValidationCompleted = false;
+            return new PlanJob(this, target, -1, false, validateOnCompletion: true, useShared: false, walkOnly: walkOnly, material: true);
+        }
+
         internal bool TryBeginMaterial(PlanBatch capture, int2 target, out PlanJob job)
         {
             job = null;
@@ -337,12 +348,13 @@ public static partial class AITunnel
                 a.Can(FillKind.Lava) == b.Can(FillKind.Lava);
         }
 
-        internal SharedTrees Trees(int damage)
+        internal SharedTrees Trees(int damage, bool allowEdge = false)
         {
-            if (!sharedTrees.TryGetValue(damage, out var trees))
+            var key = (damage, allowEdge);
+            if (!sharedTrees.TryGetValue(key, out var trees))
             {
-                trees = new SharedTrees(this, damage);
-                sharedTrees.Add(damage, trees);
+                trees = new SharedTrees(this, damage, allowEdge);
+                sharedTrees.Add(key, trees);
             }
             return trees;
         }
@@ -352,13 +364,13 @@ public static partial class AITunnel
         // explosive walls closed) continue one expansion per graph (AITunnelMerge) instead of each searching from the
         // start again. Same results as the separate searches (Tools/merge-search-tests). MergeOff: TEST ONLY, the old way.
         public static bool MergeOff;
-        private readonly Dictionary<(int damage, bool walkOnly, bool noExplosive, bool noFill), MergeGroup> mergeGroups = new Dictionary<(int, bool, bool, bool), MergeGroup>();   // crossfill X2 (M3): noFill its own group
+        private readonly Dictionary<(int damage, bool walkOnly, bool noExplosive, bool noFill, bool allowEdge), MergeGroup> mergeGroups = new Dictionary<(int, bool, bool, bool, bool), MergeGroup>();   // crossfill X2 (M3): noFill its own group
         internal int MergeRequests, MergeExpansions, MergeFromExisting, MergeFallbacks;
         internal long MergeSingleExpanded;
-        internal MergeGroup MergeGroupFor(int damage, bool walkOnly, bool noExplosive, bool noFill = false)
+        internal MergeGroup MergeGroupFor(int damage, bool walkOnly, bool noExplosive, bool noFill = false, bool allowEdge = false)
         {
-            var key = (damage, walkOnly, noExplosive, noFill);
-            if (!mergeGroups.TryGetValue(key, out var g)) mergeGroups.Add(key, g = new MergeGroup(this, damage, walkOnly, noExplosive) { noFill = noFill });
+            var key = (damage, walkOnly, noExplosive, noFill, allowEdge);
+            if (!mergeGroups.TryGetValue(key, out var g)) mergeGroups.Add(key, g = new MergeGroup(this, damage, walkOnly, noExplosive, allowEdge) { noFill = noFill });
             return g;
         }
         // PREP: merge=requests/expansions/answered from an existing expansion/tiles expanded saved (the separate searches'
@@ -414,6 +426,16 @@ public static partial class AITunnel
             return opens;
         }
 
+        // Memoized check for protected base perimeter or door-side big roots, blocked across both search passes unless allowEdge is explicitly enabled.
+        internal bool IsProtectedRoot(int2 t, in TileFact f)
+        {
+            if (!edgeActive || f.Break != PathBreak.RootTile) return false;
+            if (rootEdgeFacts.TryGetValue(t, out bool prot)) return prot;
+            prot = AIEdge.IsProtectedRoot(t);
+            rootEdgeFacts.Add(t, prot);
+            return prot;
+        }
+
         private void PopulateWallFact(ref TileFact f, int tileset)
         {
             f.Wall = true;
@@ -428,12 +450,12 @@ public static partial class AITunnel
             f.WallOk = wi.ok; f.Hp = wi.hp; f.Red = wi.red; f.Object = wi.obj;
             if (wi.ok)
             {
-                if (!risks.TryGetValue(wi.obj, out string risk))
+                if (!explosiveRisk.TryGetValue(wi.obj, out bool isRisk))
                 {
-                    risk = AIWallData.RiskText(server, wi.obj);
-                    risks[wi.obj] = risk;
+                    isRisk = !string.IsNullOrEmpty(AIWallData.RiskText(server, wi.obj));
+                    explosiveRisk[wi.obj] = isRisk;
                 }
-                f.Risk = risk;
+                f.Explosive = isRisk;
             }
         }
 
@@ -455,7 +477,7 @@ public static partial class AITunnel
         // During validation, out-of-view tiles reuse the original observed memory fields so concurrent map growth does not cause false invalidation.
         private TileFact ReadFact(int2 t, HashSet<int2> blocked, TileFact? validated = null)
         {
-            var f = new TileFact { Cost = -1, Risk = "" };
+            var f = new TileFact { Cost = -1 };
             f.Seen = AIVision.CanSee(Position, t);
             if (f.Seen)
             {
@@ -637,6 +659,9 @@ public static partial class AITunnel
                         if (edgeFacts.TryGetValue(t, out bool edge) &&
                             edge != (edgeActive && current.Wall && AIEdge.OpensEdge(t)))
                             MarkChanged("경계 타일 (" + t.x + "," + t.y + ")");
+                        else if (rootEdgeFacts.TryGetValue(t, out bool protRoot) &&
+                            protRoot != (edgeActive && current.Break == PathBreak.RootTile && AIEdge.IsProtectedRoot(t)))
+                            MarkChanged("경계 뿌리 (" + t.x + "," + t.y + ")");
                         break;
                     case 4:
                         // Recheck moving/tool inputs at the end as validation itself may span several frames.
@@ -663,6 +688,7 @@ public static partial class AITunnel
     {
         private readonly PlanBatch batch;
         private readonly int damage;
+        private readonly bool allowEdge;
         private readonly Dictionary<int2, int> costs;   // alloc1 A7: the batch's pooled table for its first damage (read by key)
         private AITunnelSearch.SharedSearchJob closed, open;
         public int Unknown { get; private set; }
@@ -671,7 +697,7 @@ public static partial class AITunnel
         public int ToolShortRed { get; private set; }
         public ObjectID ToolShortExample { get; private set; }
 
-        internal SharedTrees(PlanBatch batch, int damage) { this.batch = batch; this.damage = damage; costs = batch.TakeCosts(); }
+        internal SharedTrees(PlanBatch batch, int damage, bool allowEdge = false) { this.batch = batch; this.damage = damage; this.allowEdge = allowEdge; costs = batch.TakeCosts(); }
         // alloc1 A7: the batch is released — the trees' parts back to their pool
         internal void Release() { closed?.Release(); open?.Release(); }
 
@@ -700,6 +726,11 @@ public static partial class AITunnel
             var t = new int2(x, y);
             if (costs.TryGetValue(t, out int value)) return value;
             var f = batch.Fact(t);
+            if (!allowEdge && batch.IsProtectedRoot(t, f))
+            {
+                costs.Add(t, -1);
+                return -1;
+            }
             value = batch.CostOf(f, damage);   // AIPathBreak: walls and breakable obstacles (검수 작은 것 6·7: objects by the weapon, shared by their tiles)
             costs.Add(t, value);
             if (!f.Known) Unknown++;
@@ -720,7 +751,7 @@ public static partial class AITunnel
     {
         private readonly PlanBatch batch;
         private readonly int damage;
-        private readonly bool walkOnly, noExplosive;
+        private readonly bool walkOnly, noExplosive, allowEdge;
         internal bool noFill;   // crossfill X2 (M3): the fill tiles closed (3-3)
         private readonly Dictionary<ObjectID, bool> explosiveObj = new Dictionary<ObjectID, bool>();
         private AITunnelMerge.Expansion closed, open;
@@ -728,8 +759,8 @@ public static partial class AITunnel
         public long Expanded => retired + (closed?.Expanded ?? 0) + (open?.Expanded ?? 0);
         public long AskedCells => (closed?.Asks ?? 0) + (open?.Asks ?? 0);   // the cells the live expansions hold (memory)
 
-        internal MergeGroup(PlanBatch batch, int damage, bool walkOnly, bool noExplosive)
-        { this.batch = batch; this.damage = damage; this.walkOnly = walkOnly; this.noExplosive = noExplosive; }
+        internal MergeGroup(PlanBatch batch, int damage, bool walkOnly, bool noExplosive, bool allowEdge = false)
+        { this.batch = batch; this.damage = damage; this.walkOnly = walkOnly; this.noExplosive = noExplosive; this.allowEdge = allowEdge; }
 
         public AITunnelMerge.Expansion Get(bool closedMode)
         {
@@ -758,6 +789,7 @@ public static partial class AITunnel
             var t = new int2(x, y);
             var f = batch.Fact(t);
             if (walkOnly) { fact.Unknown = !f.Known; return f.Solid ? -1 : f.Cost; }
+            if (!allowEdge && batch.IsProtectedRoot(t, f)) return -1;
             int cost = batch.CostOf(f, damage);
             if (noExplosive && f.Wall && cost >= 0 && ExplosiveObj(f.Object)) return -1;   // 폭발 벽 2차 C4: visited, no fact
             if (noFill && f.Break == PathBreak.Fill) return -1;   // crossfill X2 (3-3): the fill tiles closed — visited, no fact

@@ -91,6 +91,7 @@ public static partial class AIBasePlan
                 Send(d);
                 return false;
             default:
+                if (server != null) _readServer = server;
                 if (mine) Apply(d);
                 return false;
         }
@@ -549,7 +550,8 @@ public static partial class AIBasePlan
         if (accept && d.Verdict is BasePlanVerdict nv && nv.Moves.Count > 0)   // ②단계 N5 (5.2): the moves read
             foreach (var m in nv.Moves) Log($"move plan {m.Id} {m.Item} ent({m.EntX},{m.EntY}) → {m.To} owner={m.Owner} origin={m.Origin} state={m.State}");
         if (rec == null) return;
-        if (accept) _waitTicks++;   // B9 (H1): a design came — the base items waiting for it make progress
+        _mrFrame = -1;
+        if (accept) { _waitTicks++; AIBasePlanPlace.OnDesignAccepted(_readServer, rec.Slots, rec.JudgeId); }   // B9 (H1): a design came — the base items waiting for it make progress and get notified
         // 기지 넓히기 W2: the dig job this answer made is dug on the map and facts it was checked on (a restart reads them again: DigInput)
         if (ended) RememberJudgedDig(rec, read);
         Save(accept || d.Act == JudgeAct.Close ? read : null);

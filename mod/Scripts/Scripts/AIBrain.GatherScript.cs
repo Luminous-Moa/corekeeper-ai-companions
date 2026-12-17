@@ -143,12 +143,12 @@ public static partial class AIBrain
             {
                 if (t.digBlind)
                 {
-                    if (TryBlindCachedPlan(prepared.Context.Plans, t.tile, prepared.Context.Trapped, out var blindPlan, t.digMaxFills)) { r.Walk = blindPlan.path.Count; r.Walls = blindPlan.walls.Count; }
+                    if (TryBlindCachedPlan(prepared.Context.Plans, t.tile, prepared.Context.Trapped, out var blindPlan, t.digMaxFills)) { r.Walk = blindPlan.path.Count; r.Walls = blindPlan.walls.Count; r.Route = blindPlan.path; }
                 }
                 else
                 {
-                    if (prepared.Context.Plans.TryGetValue(((long)t.tile.x << 32) ^ (uint)t.tile.y, out var planned) && planned.plan != null) { r.Walk = planned.plan.path.Count; r.Walls = planned.plan.walls.Count; }
-                    if (t.kind == "dig" && t.digAvoidExplosive && prepared.Context.Plans.TryGetValue(NoExplosiveKey(((long)t.tile.x << 32) ^ (uint)t.tile.y), out var round) && round.plan != null) { r.Walk = round.plan.path.Count; r.Walls = round.plan.walls.Count; }
+                    if (prepared.Context.Plans.TryGetValue(((long)t.tile.x << 32) ^ (uint)t.tile.y, out var planned) && planned.plan != null) { r.Walk = planned.plan.path.Count; r.Walls = planned.plan.walls.Count; r.Route = planned.plan.path; }
+                    if (t.kind == "dig" && t.digAvoidExplosive && prepared.Context.Plans.TryGetValue(NoExplosiveKey(((long)t.tile.x << 32) ^ (uint)t.tile.y), out var round) && round.plan != null) { r.Walk = round.plan.path.Count; r.Walls = round.plan.walls.Count; r.Route = round.plan.path; }
                 }
             }
             // a walking exit: what a walk through its gate reaches without coming back through the space it was offered for

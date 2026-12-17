@@ -152,7 +152,11 @@ public static partial class AIPlaceGoal
     // 실게임 D1: the walls of a dig route that open the base edge, with the edge sentences (shared with the enemy dig
     // option and the home walk)
     public static List<((int x, int y) t, string note)> DigEdge(TunnelPlan plan) =>
-        !AIEdge.AnyPlanActive || plan == null ? new List<((int x, int y) t, string note)>() : AIBaseGuard.EdgeWallsOn(plan.walls.ConvertAll(w => (w.p.x, w.p.y)), q => AIEdge.WallFact(new int2(q.x, q.y)));
+        !AIEdge.AnyPlanActive || plan == null
+            ? new List<((int x, int y) t, string note)>()
+            : AIBaseGuard.DigEdgeWalls(
+                plan.walls.ConvertAll(w => (w.p.x, w.p.y, plan.breaks != null && plan.breaks.TryGetValue(w.p, out var bk) && bk.kind == PathBreak.RootTile)),
+                q => AIEdge.WallFact(new int2(q.x, q.y)));
     // the option's edge sentence of a plan (검수 E1: said to be the only way when the plan needed the second pass)
     public static string EdgeText(TunnelPlan plan, List<((int x, int y) t, string note)> edge = null) =>
         plan == null ? "" : AIBaseGuard.DigEdgeText(edge ?? DigEdge(plan), 3, plan.edgeRoute, plan.firstCapped);
@@ -772,35 +776,64 @@ public static partial class AIPlaceGoal
                 farGaps.Add(tile);
                 if (stands.Count < 3) SideStands(tr, me, tile, stands);
             }
-            if (farGaps.Count == 0) return probe;
-            var route = AIApproachSearch.FirstOfThree<int2, TunnelPlan>(stands,
-                (int2 tile, out string note) => AIBrain.PlanC(server, player, tile, out note, walkOnly: true), out int2 stand, out string bwhy,
-                AIBrain.CanUseApproachPlan, AIBrain.ApproachRouteRejectWhy);
-            if (AIBrain.CanUseApproachPlan(route) && route.walls.Count == 0)
+            if (farGaps.Count > 0)
             {
-                probe.Eligible = true; probe.DirectNamed = directNamed; probe.HasAlternative = !directNamed;
-                probe.CanActNow = false; probe.RouteSteps = route.path.Count; probe.WalkOnly = true;
-                probe.X = stand.x; probe.Y = stand.y;
-                probe.Prefix = "놓기 자리 접근"; probe.TargetLabel = $"본 기지 경계 틈 ({stand.x},{stand.y})";
-                probe.TargetKey = $"place:boundary:{stand.x},{stand.y}";
+                var route = AIApproachSearch.FirstOfThree<int2, TunnelPlan>(stands,
+                    (int2 tile, out string note) => AIBrain.PlanC(server, player, tile, out note, walkOnly: true), out int2 stand, out string bwhy,
+                    AIBrain.CanUseApproachPlan, AIBrain.ApproachRouteRejectWhy);
+                if (AIBrain.CanUseApproachPlan(route) && route.walls.Count == 0)
+                {
+                    probe.Eligible = true; probe.DirectNamed = directNamed; probe.HasAlternative = !directNamed;
+                    probe.CanActNow = false; probe.RouteSteps = route.path.Count; probe.WalkOnly = true;
+                    probe.X = stand.x; probe.Y = stand.y;
+                    probe.Prefix = "놓기 자리 접근"; probe.TargetLabel = $"본 기지 경계 틈 ({stand.x},{stand.y})";
+                    probe.TargetKey = $"place:boundary:{stand.x},{stand.y}";
+                    return probe;
+                }
+                for (int gi = 0; gi < gaps.Count && gi < 3; gi++)
+                {
+                    var fg = gaps[gi];
+                    if (AIBasePlanPlace.TryBasePlaceRootCut(server, player, g.item, fg, out _, out int rootSteps))
+                    {
+                        probe.Eligible = true; probe.DirectNamed = directNamed; probe.HasAlternative = !directNamed;
+                        probe.CanActNow = false; probe.RouteSteps = Math.Max(1, rootSteps); probe.WalkOnly = true;
+                        probe.X = fg.x; probe.Y = fg.y;
+                        probe.Prefix = "놓기 자리 접근"; probe.TargetLabel = $"본 기지 경계 틈 ({fg.x},{fg.y})";
+                        probe.TargetKey = $"place:boundary:{fg.x},{fg.y}";
+                        return probe;
+                    }
+                }
+                int2 chosenGap = stands.Count > 0 ? stands[0] : farGaps[0];
+                if (!string.IsNullOrEmpty(stickyTargetKey))
+                {
+                    foreach (var fg in farGaps)
+                        if (string.Equals(stickyTargetKey, $"place:boundary:{fg.x},{fg.y}", StringComparison.Ordinal)) { chosenGap = fg; break; }
+                    foreach (var st in stands)
+                        if (string.Equals(stickyTargetKey, $"place:boundary:{st.x},{st.y}", StringComparison.Ordinal)) { chosenGap = st; break; }
+                }
+                probe.Eligible = true; probe.DirectNamed = directNamed; probe.HasAlternative = false;
+                probe.CanActNow = false; probe.RouteSteps = -1; probe.WalkOnly = true;
+                probe.X = chosenGap.x; probe.Y = chosenGap.y;
+                probe.Prefix = "놓기 자리 접근"; probe.TargetLabel = $"본 기지 경계 틈 ({chosenGap.x},{chosenGap.y})";
+                probe.TargetKey = $"place:boundary:{chosenGap.x},{chosenGap.y}";
+                probe.RouteWhy = route != null && route.walls.Count > 0
+                    ? $"벽을 부숴야 갈 수 있음({route.walls.Count}개) — 기지 안은 벽 뚫기 0"
+                    : AIBrain.ApproachRouteRejectWhy(route, bwhy);
                 return probe;
             }
-            int2 chosenGap = stands.Count > 0 ? stands[0] : farGaps[0];
-            if (!string.IsNullOrEmpty(stickyTargetKey))
+            for (int gi = 0; gi < gaps.Count && gi < 3; gi++)
             {
-                foreach (var fg in farGaps)
-                    if (string.Equals(stickyTargetKey, $"place:boundary:{fg.x},{fg.y}", StringComparison.Ordinal)) { chosenGap = fg; break; }
-                foreach (var st in stands)
-                    if (string.Equals(stickyTargetKey, $"place:boundary:{st.x},{st.y}", StringComparison.Ordinal)) { chosenGap = st; break; }
+                var fg = gaps[gi];
+                if (AIBasePlanPlace.TryBasePlaceRootCut(server, player, g.item, fg, out _, out int rootSteps))
+                {
+                    probe.Eligible = true; probe.DirectNamed = directNamed; probe.HasAlternative = !directNamed;
+                    probe.CanActNow = false; probe.RouteSteps = Math.Max(1, rootSteps); probe.WalkOnly = true;
+                    probe.X = fg.x; probe.Y = fg.y;
+                    probe.Prefix = "놓기 자리 접근"; probe.TargetLabel = $"본 기지 경계 틈 ({fg.x},{fg.y})";
+                    probe.TargetKey = $"place:boundary:{fg.x},{fg.y}";
+                    return probe;
+                }
             }
-            probe.Eligible = true; probe.DirectNamed = directNamed; probe.HasAlternative = false;
-            probe.CanActNow = false; probe.RouteSteps = -1; probe.WalkOnly = true;
-            probe.X = chosenGap.x; probe.Y = chosenGap.y;
-            probe.Prefix = "놓기 자리 접근"; probe.TargetLabel = $"본 기지 경계 틈 ({chosenGap.x},{chosenGap.y})";
-            probe.TargetKey = $"place:boundary:{chosenGap.x},{chosenGap.y}";
-            probe.RouteWhy = route != null && route.walls.Count > 0
-                ? $"벽을 부숴야 갈 수 있음({route.walls.Count}개) — 기지 안은 벽 뚫기 0"
-                : AIBrain.ApproachRouteRejectWhy(route, bwhy);
             return probe;
         }
 
@@ -971,7 +1004,7 @@ public static partial class AIPlaceGoal
         var s = S; var g = AIBrain.Goal;
         s.LastWhyNoWay = false;
         var res = CandidatesNow(server, player, o, curKey);
-        bool running = !string.IsNullOrEmpty(curKey) && (curKey.StartsWith("place", StringComparison.Ordinal) || curKey.StartsWith("dig", StringComparison.Ordinal));
+        bool running = !string.IsNullOrEmpty(curKey) && (curKey.StartsWith("place", StringComparison.Ordinal) || curKey.StartsWith("dig", StringComparison.Ordinal) || curKey.StartsWith("root:", StringComparison.Ordinal));
         bool has = running || res.Exists(c => c.progress);
         bool isGoto = g.kind == GoalKind.Goto;
         if (has || (g.kind != GoalKind.Place && !isGoto))
@@ -1226,6 +1259,18 @@ public static partial class AIPlaceGoal
                 res.Add(walk);
                 s.LastWhy = PlaceNoChoiceFact.Empty;
                 return res;
+            }
+            for (int gi = 0; gi < gaps.Count && gi < 3; gi++)
+            {
+                var tile = gaps[gi];
+                if (AIBasePlanPlace.TryBasePlaceRootCut(server, player, g.item, tile, out int2 rootTile, out _))
+                {
+                    string rk = $"root:{rootTile.x},{rootTile.y}";
+                    if (curKey == rk) return res;
+                    res.Add(new AICandidate { kind = "root", key = rk, tile = rootTile, itemId = g.item, targetLabel = "본 기지 경계", progress = true });
+                    s.LastWhy = PlaceNoChoiceFact.Empty;
+                    return res;
+                }
             }
         }
         string desc = boundary.Describe();

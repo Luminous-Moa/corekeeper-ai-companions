@@ -214,6 +214,127 @@ public static partial class AIGearWear
         string missing = missingFromBag ? " (지금 가방에 없음)" : "";
         return $"{RoleName(g.Role)} {Named(g)} {what}{missing}; " + (spare.Count == 0 ? "가방에 쓸 만한 같은 종류 없음" : $"가방에 쓸 수 있는 같은 종류 {spare.Count}개 더({string.Join(", ", spare)})");
     }
+
+    // Returns true when another item of the same non-armor role has >=30% durability.
+    // Worn armor slots (head/chest/legs) all share GearRole.Armor and are not interchangeable spares.
+    public static bool HasHealthySpare(int slot, string itemId, int variation, GearRole role, IList<GearItem> items)
+    {
+        if (items == null || role == GearRole.None || role == GearRole.Armor) return false;
+        string selfKey = $"{slot}|{itemId ?? ""}|{variation}";
+        for (int i = 0; i < items.Count; i++)
+        {
+            var x = items[i];
+            if (x.Role == role && x.Key != selfKey && Good(x)) return true;
+        }
+        return false;
+    }
+
+    // Returns true when a maintain repair selector unambiguously covers the given gear slot/item.
+    // Matches AIMaintenanceScript: slots/all/slot selectors cover matching targets; single-target (!all, slot<0)
+    // repairs only one ranked item, so it covers slot only when slot is the unique matching repairable item in currentItems.
+    public static bool RepairSelectorCovers(int slot, string itemId, bool all, int targetSlot, int[] targetSlots, string targetItem, IList<GearItem> currentItems = null)
+    {
+        if (targetSlots != null && targetSlots.Length > 0)
+        {
+            for (int i = 0; i < targetSlots.Length; i++) if (targetSlots[i] == slot) return true;
+            return false;
+        }
+        string normItem = AILifeGoalForm.Text(targetItem);
+        if (normItem != null)
+        {
+            int hash = normItem.IndexOf('#');
+            if (hash >= 0) normItem = normItem.Substring(0, hash);
+            if (normItem.Length == 0) normItem = null;
+        }
+        if (all) return normItem == null || string.Equals(normItem, itemId ?? "", StringComparison.OrdinalIgnoreCase);
+        if (targetSlot >= 0) return targetSlot == slot && (normItem == null || string.Equals(normItem, itemId ?? "", StringComparison.OrdinalIgnoreCase));
+        if (normItem != null)
+        {
+            if (!string.Equals(normItem, itemId ?? "", StringComparison.OrdinalIgnoreCase)) return false;
+            if (currentItems == null) return false;
+            int matching = 0; bool selfFound = false;
+            for (int i = 0; i < currentItems.Count; i++)
+            {
+                var x = currentItems[i];
+                if (x.Max <= 0 || !AIMaintenanceScript.NeedsExplicitRepair(x.Amount, x.Max)) continue;
+                if (!string.Equals(normItem, x.Id ?? "", StringComparison.OrdinalIgnoreCase)) continue;
+                matching++;
+                if (x.Slot == slot) selfFound = true;
+            }
+            return selfFound && matching == 1;
+        }
+        if (currentItems == null) return false;
+        int autoMatching = 0; bool autoSelf = false;
+        for (int i = 0; i < currentItems.Count; i++)
+        {
+            var x = currentItems[i];
+            if (x.Max <= 0 || !AIMaintenanceScript.NeedsAutoRepair(x.Amount, x.Max)) continue;
+            autoMatching++;
+            if (x.Slot == slot) autoSelf = true;
+        }
+        return autoSelf && autoMatching == 1;
+    }
+
+    // Returns true when the active goal or any remaining active plan step schedules a repair covering slot/itemId.
+    // When activeRepairSlots is non-null, it is the live executor queue for the running repair goal and is authoritative for that goal.
+    public static bool RepairPlanCovers(
+        int slot,
+        string itemId,
+        bool goalIsRepair,
+        bool goalAll,
+        int goalSlot,
+        int[] goalSlots,
+        string goalItem,
+        IList<PlanStep> planSteps,
+        int fromIndex,
+        int[] activeRepairSlots = null,
+        IList<GearItem> currentItems = null)
+    {
+        if (goalIsRepair)
+        {
+            if (activeRepairSlots != null)
+            {
+                for (int i = 0; i < activeRepairSlots.Length; i++) if (activeRepairSlots[i] == slot) return true;
+            }
+            else if (RepairSelectorCovers(slot, itemId, goalAll, goalSlot, goalSlots, goalItem, currentItems))
+            {
+                return true;
+            }
+        }
+        if (planSteps == null) return false;
+        for (int i = Math.Max(0, fromIndex); i < planSteps.Count; i++)
+        {
+            var step = planSteps[i];
+            if (step == null || step.Do != "maintain" || step.Mode != "repair") continue;
+            if (RepairSelectorCovers(slot, itemId, step.All, step.Slot, step.Slots, step.Item, currentItems))
+                return true;
+        }
+        return false;
+    }
+
+    // Filters pending gear alerts before waking the upper LLM:
+    // suppresses items already covered by a repair plan (worn or broken) and worn items with a healthy spare.
+    public static List<GearAlertItemFact> FilterWakeAlerts(
+        IList<GearAlertItemFact> pending,
+        IList<GearItem> currentItems,
+        Func<GearAlertItemFact, bool> inRepairPlan,
+        out string trigger)
+    {
+        trigger = null;
+        var kept = new List<GearAlertItemFact>();
+        if (pending == null || pending.Count == 0) return kept;
+        bool anyBroken = false;
+        for (int i = 0; i < pending.Count; i++)
+        {
+            var ev = pending[i];
+            if (inRepairPlan != null && inRepairPlan(ev)) continue;
+            if (!ev.Broken && HasHealthySpare(ev.Slot, ev.ItemId, ev.Variation, ev.Role, currentItems)) continue;
+            if (ev.Broken) anyBroken = true;
+            kept.Add(ev);
+        }
+        if (kept.Count > 0) trigger = anyBroken ? "gear_broken" : "gear_worn";
+        return kept;
+    }
 }
 
 public sealed class GearWatch
@@ -223,18 +344,21 @@ public sealed class GearWatch
     private readonly Dictionary<string, Mark> _marks = new Dictionary<string, Mark>();
     private Dictionary<string, GearItem> _last = new Dictionary<string, GearItem>();
     private readonly List<(GearItem item, bool broken, long detectedSeq, long episode, long detectedUnix)> _pending = new List<(GearItem, bool, long, long, long)>();
+    private readonly List<(GearItem item, bool broken, long detectedSeq, long episode, long detectedUnix)> _suppressed = new List<(GearItem, bool, long, long, long)>();
     private long _nextEpisode;
     public int PendingCount => _pending.Count;
+    public int SuppressedCount => _suppressed.Count;
+    public bool HasPendingOrSuppressed => _pending.Count > 0 || _suppressed.Count > 0;
     public bool Deferred;   // the last TryTake found pending calls during a fight
 
     public GearWatch(GearSlotHistoryRing history = null) { _history = history; }
 
-    public void Clear() { _marks.Clear(); _last.Clear(); _pending.Clear(); Deferred = false; _nextEpisode = 0; }
+    public void Clear() { _marks.Clear(); _last.Clear(); _pending.Clear(); _suppressed.Clear(); Deferred = false; _nextEpisode = 0; }
     // the most durability use takes from one item between two looks (1 s; one hit is 1) — a bigger drop in the same slot is
     // another item or a swap, matched by amount first
     public const int WearPerLook = 5;
 
-    // Looks at the inventory now; new calls go to the pending list.
+    // Looks at the inventory now; new calls go to the pending list and held suppressed items follow slot moves or clear on repair/removal.
     public void Observe(IList<GearItem> items, long nowUnix = 0)
     {
         long curSeq = _history != null ? _history.CurrentSeq : 0;
@@ -268,6 +392,23 @@ public sealed class GearWatch
             if (level != WearLevel.Worn && level != WearLevel.Broken) { m.Worn = false; m.Broken = false; m.Episode = 0; continue; }   // 30% or more: re-armed
             if (level == WearLevel.Broken && !m.Broken) { if (m.Episode == 0) m.Episode = ++_nextEpisode; m.Broken = true; m.Worn = true; Put(g, true, curSeq, m.Episode, nowUnix); }
             else if (level == WearLevel.Worn && !m.Worn) { if (m.Episode == 0) m.Episode = ++_nextEpisode; m.Worn = true; Put(g, false, curSeq, m.Episode, nowUnix); }
+        }
+        if (_suppressed.Count > 0)
+        {
+            var movedTo = new Dictionary<string, string>();
+            foreach (var kv in from) movedTo[kv.Value] = kv.Key;
+            var kept = new List<(GearItem item, bool broken, long detectedSeq, long episode, long detectedUnix)>(_suppressed.Count);
+            for (int i = 0; i < _suppressed.Count; i++)
+            {
+                var sp = _suppressed[i];
+                if (!movedTo.TryGetValue(sp.item.Key, out string nk) || !now.TryGetValue(nk, out var cur)) continue;
+                var curLevel = AIGearWear.Level(cur);
+                if (curLevel != WearLevel.Worn && curLevel != WearLevel.Broken) continue;
+                long seq = cur.Slot == sp.item.Slot ? sp.detectedSeq : curSeq;
+                kept.Add((cur, sp.broken, seq, sp.episode, sp.detectedUnix));
+            }
+            _suppressed.Clear();
+            _suppressed.AddRange(kept);
         }
         _marks.Clear(); foreach (var kv in marks) _marks[kv.Key] = kv.Value;
         _last = now;
@@ -303,6 +444,41 @@ public sealed class GearWatch
         return true;
     }
 
+    private GearAlertItemFact BuildEventFact((GearItem item, bool broken, long detectedSeq, long episode, long detectedUnix) p, IList<GearItem> items)
+    {
+        var g = p.item;
+        bool changedAfter = _history != null && _history.HasChangeAfter(g.Slot, p.detectedSeq);
+        if (!changedAfter && items != null)
+        {
+            for (int j = 0; j < items.Count; j++)
+            {
+                var cur = items[j];
+                if (cur.Key == g.Key)
+                {
+                    var curLevel = AIGearWear.Level(cur.Amount, cur.Max);
+                    if (cur.Amount < g.Amount && (curLevel == WearLevel.Worn || curLevel == WearLevel.Broken))
+                        g = cur;
+                    break;
+                }
+            }
+        }
+        bool itemBroken = p.broken || g.Amount <= 0;
+        return new GearAlertItemFact
+        {
+            Slot = g.Slot,
+            ItemId = g.Id ?? "",
+            Variation = g.Variation,
+            Role = g.Role,
+            Broken = itemBroken,
+            AmountAtEvent = g.Amount,
+            MaxAtEvent = g.Max,
+            HeldAtEvent = g.Held,
+            DetectedSeq = p.detectedSeq,
+            Episode = p.episode,
+            DetectedUnix = p.detectedUnix,
+        };
+    }
+
     public bool TryTakeEvents(bool inCombat, IList<GearItem> items, out string trigger, out List<GearAlertItemFact> evItems)
     {
         trigger = null; evItems = null;
@@ -312,45 +488,87 @@ public sealed class GearWatch
         bool anyBroken = false;
         for (int i = 0; i < _pending.Count; i++)
         {
-            var p = _pending[i];
-            var g = p.item;
-            bool changedAfter = _history != null && _history.HasChangeAfter(g.Slot, p.detectedSeq);
-            if (!changedAfter && items != null)
-            {
-                for (int j = 0; j < items.Count; j++)
-                {
-                    var cur = items[j];
-                    if (cur.Key == g.Key)
-                    {
-                        var curLevel = AIGearWear.Level(cur.Amount, cur.Max);
-                        if (cur.Amount < g.Amount && (curLevel == WearLevel.Worn || curLevel == WearLevel.Broken))
-                            g = cur;
-                        break;
-                    }
-                }
-            }
-            bool itemBroken = p.broken || g.Amount <= 0;
-            if (itemBroken) anyBroken = true;
-            evItems.Add(new GearAlertItemFact
-            {
-                Slot = g.Slot,
-                ItemId = g.Id ?? "",
-                Variation = g.Variation,
-                Role = g.Role,
-                Broken = itemBroken,
-                AmountAtEvent = g.Amount,
-                MaxAtEvent = g.Max,
-                HeldAtEvent = g.Held,
-                DetectedSeq = p.detectedSeq,
-                Episode = p.episode,
-                DetectedUnix = p.detectedUnix,
-            });
+            var ev = BuildEventFact(_pending[i], items);
+            if (ev.Broken) anyBroken = true;
+            evItems.Add(ev);
         }
         trigger = anyBroken ? "gear_broken" : "gear_worn";
         _pending.Clear(); Deferred = false;
         return true;
     }
-    public void DropPending() { _pending.Clear(); Deferred = false; }
+
+    // Evaluates pending and previously suppressed gear alerts against current repair plan and healthy spares.
+    // Suppressed items remain held across ticks and wake once if their suppression condition clears before repair/removal.
+    public bool TakeWakeEvents(
+        bool inCombat,
+        IList<GearItem> items,
+        Func<GearAlertItemFact, bool> inRepairPlan,
+        out string trigger,
+        out List<GearAlertItemFact> evItems,
+        out List<GearAlertItemFact> newlySuppressed)
+    {
+        trigger = null; evItems = null; newlySuppressed = null;
+        if (_pending.Count == 0 && _suppressed.Count == 0) { Deferred = false; return false; }
+        if (inCombat)
+        {
+            if (_pending.Count > 0) Deferred = true;
+            return false;
+        }
+        var combined = new List<(GearItem item, bool broken, long detectedSeq, long episode, long detectedUnix, bool wasSuppressed)>(_suppressed.Count + _pending.Count);
+        for (int i = 0; i < _suppressed.Count; i++)
+        {
+            var sp = _suppressed[i];
+            combined.Add((sp.item, sp.broken, sp.detectedSeq, sp.episode, sp.detectedUnix, true));
+        }
+        for (int i = 0; i < _pending.Count; i++)
+        {
+            var p = _pending[i];
+            int idx = combined.FindIndex(x => x.item.Key == p.item.Key);
+            if (idx >= 0)
+            {
+                var prev = combined[idx];
+                bool nextBroken = prev.broken || p.broken;
+                bool keepLogged = prev.wasSuppressed && prev.episode == p.episode && prev.broken == nextBroken;
+                combined[idx] = prev.episode == p.episode
+                    ? (p.item, nextBroken, p.detectedSeq, p.episode, prev.detectedUnix > 0 ? prev.detectedUnix : p.detectedUnix, keepLogged)
+                    : (p.item, p.broken, p.detectedSeq, p.episode, p.detectedUnix, false);
+            }
+            else
+            {
+                combined.Add((p.item, p.broken, p.detectedSeq, p.episode, p.detectedUnix, false));
+            }
+        }
+        _pending.Clear();
+        _suppressed.Clear();
+        Deferred = false;
+
+        var wake = new List<GearAlertItemFact>();
+        var newly = new List<GearAlertItemFact>();
+        bool anyBroken = false;
+        for (int i = 0; i < combined.Count; i++)
+        {
+            var c = combined[i];
+            var ev = BuildEventFact((c.item, c.broken, c.detectedSeq, c.episode, c.detectedUnix), items);
+            bool suppressed = (inRepairPlan != null && inRepairPlan(ev))
+                || (!ev.Broken && AIGearWear.HasHealthySpare(ev.Slot, ev.ItemId, ev.Variation, ev.Role, items));
+            if (suppressed)
+            {
+                _suppressed.Add((c.item, ev.Broken, c.detectedSeq, c.episode, c.detectedUnix));
+                if (!c.wasSuppressed) newly.Add(ev);
+            }
+            else
+            {
+                if (ev.Broken) anyBroken = true;
+                wake.Add(ev);
+            }
+        }
+        if (newly.Count > 0) newlySuppressed = newly;
+        if (wake.Count == 0) return false;
+        evItems = wake;
+        trigger = anyBroken ? "gear_broken" : "gear_worn";
+        return true;
+    }
+    public void DropPending() { _pending.Clear(); _suppressed.Clear(); Deferred = false; }
     // Keeps the repair text attached to the matching item key from the current read when present.
     static GearItem Fresh(GearItem seen, IList<GearItem> items) { if (items != null) foreach (var x in items) if (x.Key == seen.Key && !string.IsNullOrEmpty(x.Repair)) { seen.Repair = x.Repair; return seen; } return seen; }
 }

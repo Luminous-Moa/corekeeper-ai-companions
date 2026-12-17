@@ -101,6 +101,7 @@ internal sealed class ReportFacts
     public PlacesFacts PlacesSnap;
     public ExpReportFacts ExperienceSnap;
     public List<SeenPlayer> Mates;
+    public AIReportGoalGroundGather.Prepared GroundInput;
     public GoalFacts Goal;
     public List<GearItem> GearItems;
     public GearSlotHistorySnapshot GearSlotHistory;
@@ -162,9 +163,9 @@ internal static class AIReportGather
     {
         DateTimeOffset nowUtc = DateTimeOffset.UtcNow;
         var F = new ReportFacts { Server = server, Player = player, Trigger = trigger, NowT = Time.realtimeSinceStartup, Unix = nowUtc.ToUnixTimeSeconds(), NowUtc = nowUtc, Now = nowUtc.ToLocalTime().DateTime, Slim = AITestSwitches.ReportSlim };
-        F.ReportId = ++S._reportId;   // E1a
+        F.ReportId = ++S._reportId;
         reportId = F.ReportId;
-        AIExpedition.Sent(F.ReportId);   // E1b
+        AIExpedition.Sent(F.ReportId);
         // the view read once with its tiles (KnownItems reads it again with them); O is that read without them
         F.OTiles = AIObservation.Take(server, player, true);
         F.O = F.OTiles.WithoutTiles();
@@ -173,28 +174,28 @@ internal static class AIReportGather
         foreach (var kv in AIBody.MainCounts(server, player)) bagItems.Add((kv.Key.ToString(), kv.Value));
         string bagOutside = AIBagText.OutsideLine(AIBody.OutsideMain(server, player), AIInventory.MainStart(server, player), AIInventory.MainEnd(server, player));
         Lap.Mark("rg.obs");
-        F.Gather = AIKnowledge.KnownItems(server, player, F.OTiles, F.InvAll).ConvertAll(id => id.ToString());   // E26a
+        F.Gather = AIKnowledge.KnownItems(server, player, F.OTiles, F.InvAll).ConvertAll(id => id.ToString());
         AIReportWorldGather.CaptureFoodSources(server, player, F.O, F.Gather, out F.VisibleFoodSources, out F.DroppedFoods, out F.LearnedFoods, out F.VisibleFoodFailed, out F.LearnedFoodFailed);
         F.HostInWorld = AIBody.TryHostPosition(server, out F.Host);
         F.HostName = AIBody.HostName();
         Lap.Mark("rg.gather");
         F.GearAlertEvents = AIPlanner.TakeGearAlertEvents();
-        F.SmeltAlertEvents = AIPlanner.TakeSmeltAlertEvents();   // E3b
-        F.FindAlertFacts = AIPlanner.TakeFindAlertEvents();   // E3c
-        F.OverlapAlertEvents = AIPlanner.TakeOverlapAlertEvents();   // E3d
-        F.SmeltDeferredRows = AIPlanner.CaptureSmeltDeferred(server, player);   // E4
+        F.SmeltAlertEvents = AIPlanner.TakeSmeltAlertEvents();
+        F.FindAlertFacts = AIPlanner.TakeFindAlertEvents();
+        F.OverlapAlertEvents = AIPlanner.TakeOverlapAlertEvents();
+        F.SmeltDeferredRows = AIPlanner.CaptureSmeltDeferred(server, player);
         F.StepOk = AIGoals.StepProgress(server, player, out F.StepHave, out F.StepGot, out F.StepBag, out _);
-        if (F.StepOk) F.GatherMoreWord = AIBrain.GatherMoreWord(server, player);   // E7b
-        AIPlanner.ExtraFill(server, player);   // E5
+        if (F.StepOk) F.GatherMoreWord = AIBrain.GatherMoreWord(server, player);
+        AIPlanner.ExtraFill(server, player);
         Lap.Mark("rg.goal");
         try
         {
-            var boundary = AIBasePlan.WallBoundary(server, player);   // E32 (E26j, the first E26c / E26h with the base plan on)
+            var boundary = AIBasePlan.WallBoundary(server, player);
             F.BoundaryFacts = CaptureBaseBoundary(boundary);
         }
         catch (Exception e) { AIPlayerSpikeMod.LogError("planner: base boundary could not be read", e); }
-        AILife.OnGoalChanged();   // E6
-        AIExpedition.PrepareReport();   // E7a
+        AILife.OnGoalChanged();
+        AIExpedition.PrepareReport();
         AIMiningData.EnsureOreToolTierCatalog(server);
         F.OwnedMiningToolLevel = AIMiningData.BestOwnedMiningToolLevel(server, player);
         F.PreparedExpeditionLimits = AIExpedition.CopyActiveLimits();
@@ -207,31 +208,31 @@ internal static class AIReportGather
             try { F.MaintChanged = AIMaintenance.PeekOptionsSigChanged(server, player, F.GearItems, out F.MaintOptSigNext); }
             catch (Exception e) { AIPlayerSpikeMod.LogError("planner: maintenance options sig failed", e); }
         Lap.Mark("rg.text");
-        AIPlanner.DroppedMark(F.ReportId);   // E10
+        AIPlanner.DroppedMark(F.ReportId);
         Lap.Mark("rg.plan");
         AIExperience.RecentFightsSnapshot(out F.FightRecords, out F.FightTally, out F.FightsNowT);
         Lap.Mark("rg.fights");
-        F.TakenEvents = AIPlanner.TakeEventsForReport();   // before E11 / E14 add theirs (state move outside EventsFactsGather)
-        F.TakenFailures = AIPlanner.TakeRecentFailuresFacts(F.Unix, F.NowT);   // E3e
+        F.TakenEvents = AIPlanner.TakeEventsForReport();   // take the current batch before gathering new events
+        F.TakenFailures = AIPlanner.TakeRecentFailuresFacts(F.Unix, F.NowT);
         var storedSpecial = AIShare.StoredSpecialGather();
         F.Me = CaptureMeBody(F.O, bagItems, bagOutside, storedSpecial);
         F.DownEntries = AIVitals.RecentDownEntries(int.MaxValue);
         AIVitals.PruneLosses(F.NowT);
         F.BagTidyDraft = AIPlanner.BagTidyGather(server, player, trigger, F.ReportId);
-        AIVitals.SettleAsks(F.Unix);   // E15
-        F.AvoidZones = AIPlanner.AvoidZonesNow();   // E26g
-        F.MemoryCounts = AIMemory.CaptureReportCounts();   // E26c
+        AIVitals.SettleAsks(F.Unix);
+        F.AvoidZones = AIPlanner.AvoidZonesNow();
+        F.MemoryCounts = AIMemory.CaptureReportCounts();
         Lap.Mark("rg.me");
         Craft(F);
         F.NearStationKeys = AIReportWorldGather.CaptureNearStationKeys(F.Near);
         Lap.Mark("rg.craft");
-        F.PlaceEntries = AIPlaces.CapChars(AIPlaceGoal.BagPlaceableEntries(server, player), e => $"{e.id}:{e.count}", AIPlanReport.PlaceChars, out F.PlaceMore);   // E16
-        AIBaseStockReader.ReadDue(server, "report");   // E17: the base chests read before can_do and team.base (2 s)
-        F.Farm = AIFarm.Take(server, player, AIBody.Pos(server, player));   // E19a (E19c·d·e, E27a): farm reads it
-        F.CanFarmWhy = AIFarm.CanFarm(F.Farm);   // E33 can_do.farm: CanFarm notes the farm worker waiting on the widening (AIBasePlan.FarmWidenLine)
+        F.PlaceEntries = AIPlaces.CapChars(AIPlaceGoal.BagPlaceableEntries(server, player), e => $"{e.id}:{e.count}", AIPlanReport.PlaceChars, out F.PlaceMore);
+        AIBaseStockReader.ReadDue(server, "report");   // the base chests read before can_do and team.base (2 s)
+        F.Farm = AIFarm.Take(server, player, AIBody.Pos(server, player));
+        F.CanFarmWhy = AIFarm.CanFarm(F.Farm);   // can_do.farm: CanFarm notes the farm worker waiting on the widening (AIBasePlan.FarmWidenLine)
         F.BagFood = AIFood.InBag(server, player);
         F.CookSnap = AICook.CaptureReport(server, player, F.InvAll, F.BagFood.Count, F.O.hunger, F.Unix);
-        try { F.Stations = AISmelt.KnownStations(server, player, record: true, reuseBaseFresh: true); }   // E18a: can_do.smelt and smelt_stations read it
+        try { F.Stations = AISmelt.KnownStations(server, player, record: true, reuseBaseFresh: true); }   // can_do.smelt and smelt_stations read it
         catch (Exception e) { AIPlayerSpikeMod.LogError("planner: smelt can_do failed", e); }
         if (F.Stations != null)
         {
@@ -255,8 +256,8 @@ internal static class AIReportGather
         catch (Exception e) { AIPlayerSpikeMod.LogError("planner: sleep can_do failed", e); }
         Lap.Mark("rg.cando");
         F.SentChestHostGen = S._chestHostGen;
-        AIShare.ChestSortTeamPrep(server, S.ChestHostEvent);   // E20
-        try { F.Team = AIShare.TeamGather(F.ReportId, out F.TeamShown, out F.TeamNames, F.BaseFurnaces, reportNowMs, F.ReportShareEvals); }   // E21 (E27b)
+        AIShare.ChestSortTeamPrep(server, S.ChestHostEvent);
+        try { F.Team = AIShare.TeamGather(F.ReportId, out F.TeamShown, out F.TeamNames, F.BaseFurnaces, reportNowMs, F.ReportShareEvals); }
         catch (Exception e) { AIPlayerSpikeMod.LogError("planner: team failed", e); F.Team = null; F.TeamShown = null; F.TeamNames = null; }
         Lap.Mark("rg.team");
         F.StockSnap = AIChestStock.SnapForReport();
@@ -301,7 +302,7 @@ internal static class AIReportGather
         F.FirstRepair = AIFirstRepair.ReportGather(server, player, trigger, F.ReportId, AIBrain.Goal.IsReal, S.Plan.Active, S.Orders, F.RepairStation);
         Lap.Mark("rg.base");
         string meId = AIAgent.Cur?.Id ?? "";
-        F.FarmFixNotes = AIBasePlan.FarmFixNotesTake(meId);   // E24
+        F.FarmFixNotes = AIBasePlan.FarmFixNotesTake(meId);
         F.FarmFixNotesTaken = F.FarmFixNotes != null && F.FarmFixNotes.Count > 0;
         F.FarmPlanText = AIBasePlan.FarmReportText();
         F.FarmWaterKnown = AIFarm.KnownWaterCount;
@@ -314,7 +315,7 @@ internal static class AIReportGather
         F.PlacesSnap = AIReportWorldGather.CapturePlaces(server, F);
         F.ExperienceSnap = Experience(F);
         Lap.Mark("rg.exp");
-        F.Mates = AITeammates.Visible(server, player, F.O.enemies);   // E25
+        F.Mates = AITeammates.Visible(server, player, F.O.enemies);
         Lap.Mark("rg.mates");
         F.DownGoalGenSnapshot = S.DownGoalGen;
         F.LastAnsweredTimelineSeq = S.LastAnsweredTimelineSeq;
@@ -325,6 +326,7 @@ internal static class AIReportGather
         F.BuiltPauseSource = S.Plan.Paused != null ? S.Plan.Source : null;
         F.BuiltPauseIndex = S.Plan.Paused != null ? S.Plan.Index : -1;
         F.BuiltPausedAt = S.Plan.Paused != null ? S._pausedAt : 0f;
+        F.GroundInput = AIReportGoalGroundGather.Prepare(server, player, F);
         F.Goal = AIPlanner.GoalFactsGather(server, player, F);   // reads only: the goal, the last result, the plan and the orders as Render draws them (Core/AIReportGoal)
         F.Gear = AIMaintenance.GearFactsGather(server, player, F);   // reads only: gear, repair station and maintenance snapshots for Render (Core/AIReportGear)
         F.Stock = AIBase.StockFactsGather(server, player, F);   // reads only: chest, base, station, inventory and seed facts for Render and body.stock v2 (Core/AIReportStock)

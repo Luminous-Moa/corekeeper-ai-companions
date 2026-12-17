@@ -21,6 +21,10 @@ public static class AITravel
         public bool Dirty;
         public int ExitSeq;
         public readonly Dictionary<AITravelRules.Cell, bool> Map = new Dictionary<AITravelRules.Cell, bool>();
+        // Runtime observation sequence per newly seen cell; cells loaded via Fill are omitted and treated as seq 0.
+        public readonly Dictionary<AITravelRules.Cell, int> FirstSeenSeq = new Dictionary<AITravelRules.Cell, int>();
+        public int SeenSeq;
+        public int ResetGen = 1;
         // Observed tiles with unbridged water over walkable ground; saved in why as '~' while Map keeps true.
         public readonly HashSet<AITravelRules.Cell> OverGround = new HashSet<AITravelRules.Cell>();
         // Remembered block reason (AIMapWhy codes) for blocked tiles in Map; saved as "why".
@@ -68,7 +72,7 @@ public static class AITravel
         var s = S; string world = AIPlayerSpikeMod.WorldId ?? "";
         if (s.World == world) return s;
         Save(s); // retain the last observation before switching worlds, even inside the periodic-save window
-        s.World = world; s.Map.Clear(); s.OverGround.Clear(); s.Why.Clear(); s.Tileset.Clear(); s.Grid.Clear(); s.Exits.Clear(); s.ExitSeq = 0; s.NextObserve = s.NextSave = 0; s.HasObsTile = false; s.Dirty = false;
+        s.World = world; s.Map.Clear(); s.OverGround.Clear(); s.Why.Clear(); s.Tileset.Clear(); s.FirstSeenSeq.Clear(); s.SeenSeq = 0; s.ResetGen++; s.Grid.Clear(); s.Exits.Clear(); s.ExitSeq = 0; s.NextObserve = s.NextSave = 0; s.HasObsTile = false; s.Dirty = false;
         s.Areas.Reset(); s.Analysis = null; s.Ids.Clear(); s.AnalysisDirty = true; s.NextAnalyze = s.NextOutside = 0; s.MapRev++; s.HomeGen++; s.HomeChanges.Clear(); s.HomeOverflow = false; foreach (var j in s.Judges) j.Look = null;
         s.Path = string.IsNullOrEmpty(world) ? null : System.IO.Path.Combine(AIMemory.CharDir(world), FileName);
         _ahead.TryGetValue(AIAgent.Cur.Id, out var ahead); _ahead.Remove(AIAgent.Cur.Id);   // travelload: used once (or not at all)
@@ -251,8 +255,14 @@ public static class AITravel
                         : AIMapWhy.UnknownTileset;
                     bool whyChanged = AIMapWhy.Note(s.Why, key, walk, why);
                     bool tsChanged = AIMapWhy.NoteTileset(s.Tileset, key, walk, why, ts);
-                    bool mapChanged = !s.Map.TryGetValue(key, out bool old) || old != walk;
-                    if (mapChanged) { s.Map[key] = walk; if (AISceneLog.On) AIWState.Note("AITravel.State.Map", key, walk); }
+                    bool hadKey = s.Map.TryGetValue(key, out bool old);
+                    bool mapChanged = !hadKey || old != walk;
+                    if (mapChanged)
+                    {
+                        s.Map[key] = walk;
+                        if (!hadKey) s.FirstSeenSeq[key] = ++s.SeenSeq;
+                        if (AISceneLog.On) AIWState.Note("AITravel.State.Map", key, walk);
+                    }
                     if (mapChanged || ogChanged) { s.Grid.Set(key, walk && !og); s.AnalysisDirty = true; if (s.HomeChanges.Count < HomeChangesMax) s.HomeChanges.Add(key); else s.HomeOverflow = true; }
                     if (mapChanged || ogChanged || whyChanged || tsChanged) { s.Dirty = true; s.MapRev++; }
                     if (memSql) AIMemSql.Cell(key.X, key.Y);
@@ -304,11 +314,12 @@ public static class AITravel
         i = 0; foreach (var kv in s.Exits) { d.exitKeys[i] = kv.Key; d.exitVisits[i] = kv.Value.Visits; d.exitSteps[i] = kv.Value.Steps; d.exitSeq[i] = kv.Value.Seq; d.exitOutcomes[i] = kv.Value.Outcome; d.exitKinds[i++] = (int)kv.Value.Kind; }
         int a = s.Areas.Areas.Count; d.areaIds = new int[a]; d.areaAnchors = new int[a * 2]; d.areaVisits = new int[a]; d.areaSeq = new int[a];
         i = 0; foreach (var k in s.Areas.Areas.Values) { d.areaIds[i] = k.Id; d.areaAnchors[i * 2] = k.Anchor.X; d.areaAnchors[i * 2 + 1] = k.Anchor.Y; d.areaVisits[i] = k.Visits; d.areaSeq[i++] = k.Seq; }
-        // 기록쓰기분리 (2026-11-13): JSON here (main thread), the file by the record writer — tmp -> File.Replace (it was an
-        // in-place overwrite: a crash mid-write left a cut file); the dirty flag goes down with the snapshot
-        try { string json = JsonUtility.ToJson(d); s.Dirty = false; AIRecords.Writer.Replace(s.Path, json, Encoding.UTF8, null, p => { if (s.Path == p) s.Dirty = true; }); }   // failed for good: dirty again
-        catch (Exception e) { AIPlayerSpikeMod.LogError("travel: could not save observed geometry", e); }
+        // MemoryData arrays are snapshotted on the main thread; JsonUtility.ToJson runs lazily on the writer thread.
+        try { s.Dirty = false; AIRecords.Writer.Replace(s.Path, SerializeTravel(d), Encoding.UTF8, null, MarkTravelDirty(s)); }
+        catch (Exception e) { s.Dirty = true; AIPlayerSpikeMod.LogError("travel: could not save observed geometry", e); }
     }
+    private static Func<string> SerializeTravel(MemoryData d) => () => JsonUtility.ToJson(d);
+    private static Action<string> MarkTravelDirty(State s) => p => { if (s.Path == p) s.Dirty = true; };
     internal static bool KnownWalkable(int2 p) { var s = Ensure(); return s.Map.TryGetValue(Cell(p), out bool w) && w && !(s.OverGround.Count > 0 && s.OverGround.Contains(Cell(p))); }   // (crossfill2 재검수 S-c: water over ground, read time)
     // 2026-11-09 실기 D4: this character's own per-tile observation of a tile, the one answer to "may it walk there out of
     // view". AIFastWalkRunner and AIWalkStep walk on it (KnownWalkable), and the dig planner (AITunnel PlanBatch) reads the same
@@ -376,9 +387,16 @@ public static class AITravel
         return !whole;
     }
     internal static bool HomeChangesWaiting => Ensure().HomeChanges.Count > 0 || Ensure().HomeOverflow;
-    internal static HashSet<int2> SnapshotKnown()
+    internal static void CaptureSeenMark(out int resetGen, out int seenSeq)
     {
-        var result = new HashSet<int2>(); foreach (var p in Ensure().Map.Keys) result.Add(Tile(p)); return result;
+        var s = Ensure();
+        resetGen = s.ResetGen;
+        seenSeq = s.SeenSeq;
+    }
+    internal static bool WasKnownAt(int resetGen, int seenSeq, int2 t)
+    {
+        var s = Ensure();
+        return AITravelRules.WasKnownAt(resetGen, s.ResetGen, seenSeq, s.Map, s.FirstSeenSeq, Cell(t));
     }
     // 이동 문 고침 M1: openToo — a door the walk may pass that the stored map holds blocked (K6: not written walkable), null: as before
     internal static List<int2> KnownPath(int2 start, int2 goal, Func<int2, bool> allowed = null, float tolerance = 0f, Func<int2, bool> openToo = null)

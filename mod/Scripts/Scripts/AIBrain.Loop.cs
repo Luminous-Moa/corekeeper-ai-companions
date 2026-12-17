@@ -343,7 +343,7 @@ public static partial class AIBrain
                 {
                     S._fJobFrames++;
                     _frontierFrameBudgetUsed += budget;
-                    bool fDone; using (AIFrameProf.S("frontier.job")) fDone = S._fJob.Step(budget);
+                    bool fDone; using (AIFrameProf.S("frontier.job")) fDone = S._fJob.Step(budget, maxMs: 2.0);
                     if (fDone)
                     {
                         FrontierJobDone(S, now, $"in the background over {S._fJobFrames} frames");

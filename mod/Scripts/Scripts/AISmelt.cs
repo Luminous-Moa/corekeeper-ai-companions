@@ -1775,15 +1775,24 @@ public static partial class AISmelt
         : new SmeltSkill(c.smelt, c.key);
 
     // ------------------------------------------------------------------ reports
-    // Returns structured smelt_ready events for loads whose expected end has passed, marking each alerted once.
-    public static List<SmeltAlertEvent> TakeReadyEvents() => TakeReadyEvents(null, null, null);
-    internal static List<SmeltAlertEvent> TakeReadyEvents(Func<SmeltLoad, long> readyAt, Func<SmeltLoad, (bool known, float waitSec)> backWait, Func<SmeltLoad, bool> skip)
+    // Returns structured smelt_ready events for loads whose expected end has passed, marking each completed batch alerted once.
+    public static List<SmeltAlertEvent> TakeReadyEvents() => TakeReadyEvents(null, null, null, null);
+    internal static List<SmeltAlertEvent> TakeReadyEvents(Func<SmeltLoad, long> readyAt, Func<SmeltLoad, (bool known, float waitSec)> backWait, Func<SmeltLoad, bool> isOwned, Func<SmeltLoad, bool> skip)
     {
         var g = AIGoals.Goal; long now = Now;
         string busy = g.kind == GoalKind.Smelt ? ActiveStationKeyOrGoal(g) : AIPlanner.FirstTakeStation();
-        var ready = readyAt == null && skip == null ? AISmeltRules.ReadyNow(S.loads.Values, now, busy) : AISmeltRules.ReadyNow(S.loads.Values, now, busy, readyAt, skip);
+        List<SmeltLoad> ready, markAlerted;
+        if (isOwned != null)
+        {
+            ready = AISmeltRules.ReadyNowOwned(S.loads.Values, now, busy, readyAt, isOwned, skip, out markAlerted);
+        }
+        else
+        {
+            ready = readyAt == null && skip == null ? AISmeltRules.ReadyNow(S.loads.Values, now, busy) : AISmeltRules.ReadyNow(S.loads.Values, now, busy, readyAt, skip);
+            markAlerted = ready;
+        }
         if (ready.Count == 0) return new List<SmeltAlertEvent>();
-        foreach (var l in ready) l.Alerted = true;
+        foreach (var l in markAlerted) l.Alerted = true;
         AIMemory.MarkDirty();
         var events = new List<SmeltAlertEvent>(ready.Count);
         foreach (var l in ready)

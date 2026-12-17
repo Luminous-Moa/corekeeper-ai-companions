@@ -8,6 +8,7 @@ using System.Text;
 // One report's values of the goal, the last result, the plan and the orders (a local of one report, never kept)
 public sealed class GoalFacts
 {
+    public GoalGroundFacts GoalGround;
     public float NowT; public long Unix;
     // the goal running now, its values when the report was gathered
     public bool Real; public string Source = "", Text = "", Mode = "", Second = "", Where = "", Note, CountIs = "", By = "none";
@@ -92,6 +93,7 @@ public sealed class GoalFacts
         var sideOrders = AIReportGoal.OrdersOf(ordersClone, raw.NowT);
         return new GoalFacts
         {
+            GoalGround = GoalGroundFacts.CloneOf(raw.GoalGround),
             NowT = raw.NowT, Unix = raw.Unix,
             Real = raw.Real, Source = raw.Source, Text = raw.Text, Mode = raw.Mode, Second = raw.Second, Where = raw.Where, Note = raw.Note, CountIs = raw.CountIs,
             Count = raw.Count, MaxCount = raw.MaxCount, MaxOrder = raw.MaxOrder, Slot = raw.Slot, StartTime = raw.StartTime, By = raw.By,

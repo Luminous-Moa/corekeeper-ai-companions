@@ -553,7 +553,7 @@ public static partial class AIBrain
                 return "";
             case GoalKind.Place:
                 if ((k == "place" || k == "placetiles") && c.progress) return CraftRole.PlaceTile;
-                if (k == "dig" && c.progress) return CraftRole.StationWalk;   // the walk to the place (AIPlaceGoal)
+                if ((k == "dig" || k == "root") && c.progress) return CraftRole.StationWalk;   // the walk or root clear to the place (AIPlaceGoal)
                 return "";
             case GoalKind.Store: case GoalKind.Take:
                 if (AIInventoryMenu.IsGoalChestDirect(c) || _csLoaded.Contains(c.key ?? "") && c.inventory != null && AIInventory.Errand(c.inventory.mode)) return CraftRole.Chest;

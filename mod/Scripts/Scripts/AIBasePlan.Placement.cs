@@ -15,6 +15,7 @@ public static partial class AIBasePlan
     {
         _slotNow.Clear();
         _signalAt = 0;
+        AIBasePlanPlace.ResetSession();
     }
 
     // 3판 2.5 (J7 · S8): a base item's row kind — a chest → chest; a cooking pot (AICook.IsPotItem) → cook; a process station
@@ -231,6 +232,12 @@ public static partial class AIBasePlan
         return h.Stop;
     }
 
+    public static PlanNoSlotState NoSlotStatus(out int waitMin)
+    {
+        if (!On || _brain == null || _set == null) { waitMin = 0; return PlanNoSlotState.NotRequested; }
+        return _brain.NoSlotStatus(LookNow().BaseId, NowMs, out waitMin);
+    }
+
     /// <summary>
     /// review-b9 꼭 1 (HEAD, H6): the S-slot of key — stands (no free slot of that size in the design now) or not (one again) — written in
     /// the record so brain.Stopped sees it; the record saved when it changed. 기지 넓히기 W3 (B13, 4.3): the key as the hook saw it is kept
@@ -278,6 +285,12 @@ public static partial class AIBasePlan
         if (only == null) foreach (var k in AIBaseWiden.Unwaited(_slotNow, key => SlotWaited(key) || deferKeys.Contains(key))) Log($"signal {k}: no member waits on it now — out of the count");
         var now = new List<SignalNow>();
         foreach (var kv in _slotNow) if (only == null || kv.Key == only) now.Add(new SignalNow { Key = kv.Key, Stands = kv.Value, Worker = true });
+        if (only == null && rec.Signals.Count > 0)
+        {
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var n in now) seen.Add(n.Key);
+            now.AddRange(AIBasePlanFlow.ResolvedSlotSignals(rec, seen));
+        }
         if (only == null && server != null) { var f = FarmSignal(server, rec); if (f != null) now.Add(f); }
         if (now.Count == 0) return;
         var called = _brain.Signals(rec, l, now, NowMs, UnixSec);

@@ -3,6 +3,7 @@
 // (RootSkill) and goes on with the plot. A plot with a crop on it stays a crop plot (no cut there; the end words name the root). A cut
 // that fails, a body that cannot hold what cuts a root, or a plot covered again after MaxCuts cuts in one goal step, is left out of the
 // counts for that step and named in the end words.
+using System;
 using System.Collections.Generic;
 using Unity.Mathematics;
 
@@ -41,14 +42,18 @@ public sealed class FarmRootBook
     public void Fail(int revision, int2 t, string why) { Rev(revision); _failed[t] = string.IsNullOrEmpty(why) ? "까닭 기록 없음" : why; }
     public int Cuts(int revision, int2 t) => revision == _rev && _cuts.TryGetValue(t, out int n) ? n : 0;
 
-    /// <summary>The covered plots in view by this step: to cut, or left out with why — a cut that failed, covered again after MaxCuts
-    /// cuts, or noHand (why the body cannot hold what cuts a root now; null: it can). The one count the end and the cut options read.</summary>
-    public void Sort(int revision, IEnumerable<int2> covered, string noHand, List<int2> cut, List<(int2 t, string why)> left)
+    public const string ProtectedRootWhy = "기지 둘레·문 옆 큰 뿌리 보호";
+
+    /// <summary>The covered plots in view by this step: to cut, or left out with why — protected perimeter/door-side roots, a cut that failed,
+    /// covered again after MaxCuts cuts, or noHand (why the body cannot hold what cuts a root now; null: it can). The one count the end and the cut options read.</summary>
+    public void Sort(int revision, IEnumerable<int2> covered, string noHand, List<int2> cut, List<(int2 t, string why)> left, Func<int2, bool> isProtected = null)
     {
         if (covered == null) return;
         foreach (var t in covered)
         {
-            string why = LeftOut(revision, t) ?? (noHand != null ? $"캐기 못 함({noHand})" : null);
+            string why = (isProtected != null && isProtected(t))
+                ? ProtectedRootWhy
+                : (LeftOut(revision, t) ?? (noHand != null ? $"캐기 못 함({noHand})" : null));
             if (why == null) cut?.Add(t); else left?.Add((t, why));
         }
     }

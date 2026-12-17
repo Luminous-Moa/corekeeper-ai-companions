@@ -23,6 +23,7 @@
 // place an exit pick is recorded (NoteExitPick: the gather script's Take calls it too).
 using System;
 using System.Collections.Generic;
+using Unity.Mathematics;
 
 // The numbers of looking for new ground (as they were in GatherScriptParams, the same values).
 public class MoveScriptParams : StepScriptParams
@@ -96,6 +97,7 @@ public class MoveRow : StepRow
     // the exit's mouth cells and the way out at each (AICandidate.exploreMouth; null: its gate, the way not known) — the failure
     // memory is asked with them (the move rules)
     public (int x, int y, int dir)[] Mouth;
+    public IReadOnlyList<int2> Route;
 
     public void ReadExit(AIExploreJudge.Look look, AIExploreJudge.ExitVerdict verdict, AITravelRules.Cell gate,
         AITravelRules.Cell here, AIAreaRules.Area space, MoveScriptState state, ref int headWalk)

@@ -119,21 +119,30 @@ public class RootSkill : AISkill
 
     public override void Cleanup(World server) { _walk.Stop(); RootPull.Cut(_rec); }   // rootfast
 
+    // Finds the nearest walkable cardinal tile adjacent to rootTile with no blocking object or shut door.
+    public static bool TryStandFor(AITileReader tr, HashSet<int2> blocked, HashSet<int2> shut, float3 me, int2 rootTile, out int2 stand)
+    {
+        stand = rootTile;
+        float bd = float.MaxValue;
+        bool found = false;
+        foreach (var d in new[] { new int2(1, 0), new int2(-1, 0), new int2(0, 1), new int2(0, -1) })
+        {
+            int2 n = rootTile + d;
+            if (!AIEdge.StandOk(tr, n, blocked, shut)) continue;
+            float dd = math.distance(me.xz, (float2)n);
+            if (dd < bd) { bd = dd; stand = n; found = true; }
+        }
+        return found;
+    }
+
     // The nearest walkable side tile of the root with no object on it (the root tile itself when there is none).
     private int2 StandFor(World server, Entity player, float3 me)
     {
         var tr = new AITileReader(server);
         HashSet<int2> ob;
         try { ob = AIObjects.BlockedInView(server, player, out _); } catch { ob = new HashSet<int2>(); }
-        int2 best = _t; float bd = float.MaxValue;
-        var shut = AIEdge.ShutDoorsNear(server, _t, 1);   // 검수 S2: the one stand rule (no shut door either)
-        foreach (var d in new[] { new int2(1, 0), new int2(-1, 0), new int2(0, 1), new int2(0, -1) })
-        {
-            int2 n = _t + d;
-            if (!AIEdge.StandOk(tr, n, ob, shut)) continue;
-            float dd = math.distance(me.xz, (float2)n);
-            if (dd < bd) { bd = dd; best = n; }
-        }
+        var shut = AIEdge.ShutDoorsNear(server, _t, 1);
+        TryStandFor(tr, ob, shut, me, _t, out int2 best);
         if (!math.all(best == _t)) Facts.Add($"stand=({best.x},{best.y})");
         return best;
     }

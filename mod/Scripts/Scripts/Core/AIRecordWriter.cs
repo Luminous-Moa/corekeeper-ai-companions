@@ -49,7 +49,7 @@ public sealed class AIRecordWriter
     private const int KAppend = 0, KReplace = 1;
     private sealed class Op
     {
-        public long Seq; public int Kind; public string Path, Text, Bak, RotateTo; public long RotateBytes; public Encoding Enc;
+        public long Seq; public int Kind; public string Path, Text, Bak, RotateTo; public Func<string> TextFn; public long RotateBytes; public Encoding Enc;
         public bool Skip; public Action<string> OnRotated, OnFailed;
     }
 
@@ -154,6 +154,10 @@ public sealed class AIRecordWriter
     public long Replace(string path, string text, Encoding enc = null, string bak = null, Action<string> onFailed = null)
         => Post(new Op { Kind = KReplace, Path = path, Text = text ?? "", Enc = enc ?? Utf8, Bak = bak, OnFailed = onFailed });
 
+    // Whole-file replace whose payload is serialized lazily on the writer thread (skipped if superseded in queue).
+    public long Replace(string path, Func<string> textFn, Encoding enc = null, string bak = null, Action<string> onFailed = null)
+        => Post(new Op { Kind = KReplace, Path = path, Text = "", TextFn = textFn ?? (() => ""), Enc = enc ?? Utf8, Bak = bak, OnFailed = onFailed });
+
     private long Post(Op op)
     {
         long tLock0 = Stopwatch.GetTimestamp(), tLock1;   // waitdiag: the time to enter the lock (OnPostLock, rec.post)
@@ -179,7 +183,7 @@ public sealed class AIRecordWriter
             if (op.Kind == KReplace)
             {
                 // overtaken while both wait — only when the older one is after the last report's barrier (review 3)
-                if (_latestReplace.TryGetValue(op.Path, out var old) && old.Seq > _barrier) old.Skip = true;
+                if (_latestReplace.TryGetValue(op.Path, out var old) && old.Seq > _barrier) { old.Skip = true; old.TextFn = null; old.OnFailed = null; }
                 _latestReplace[op.Path] = op;
             }
             else _latestReplace.Remove(op.Path);   // an append between two replaces of one file: neither is skipped
@@ -373,18 +377,27 @@ public sealed class AIRecordWriter
         long t0 = Stopwatch.GetTimestamp(), t1 = 0;
         Exception err = null;
         string rotated = null, rotateErr = null;
-        bool state = false, goals = false, retry = true;
+        bool state = false, goals = false, retry = true, serialized = true;
+        string text = op.Text ?? "";
         try
         {
+            if (op.TextFn != null)
+            {
+                serialized = false;
+                var fn = op.TextFn;
+                op.TextFn = null;
+                text = fn() ?? "";
+                serialized = true;
+            }
             string name = Path.GetFileName(op.Path) ?? "";
             state = string.Equals(name, "exp_state.json", StringComparison.OrdinalIgnoreCase);
             goals = string.Equals(name, "goals.jsonl", StringComparison.OrdinalIgnoreCase);
-            BeforeWrite?.Invoke(op.Path, op.Text);
+            BeforeWrite?.Invoke(op.Path, text);
             lock (_gate) { if (_breaker.TryGetValue(op.Path, out var b) && b.until > Stopwatch.GetTimestamp()) { retry = false; BreakerSkips++; } }
             if (op.Kind == KAppend)
             {
                 // the append alone is retried (a retry of append + rotation would write the line twice)
-                err = Retry(() => WithDir(op.Path, () => File.AppendAllText(op.Path, op.Text, op.Enc)), retry);
+                err = Retry(() => WithDir(op.Path, () => File.AppendAllText(op.Path, text, op.Enc)), retry);
                 if (err == null && op.RotateBytes > 0 && op.RotateTo != null)
                 {
                     var fi = new FileInfo(op.Path);
@@ -399,7 +412,7 @@ public sealed class AIRecordWriter
             else
             {
                 string tmp = op.Path + ".tmp";
-                err = Retry(() => WithDir(tmp, () => File.WriteAllText(tmp, op.Text, op.Enc)), retry);
+                err = Retry(() => WithDir(tmp, () => File.WriteAllText(tmp, text, op.Enc)), retry);
                 t1 = Stopwatch.GetTimestamp();
                 if (err == null) err = Retry(() => Swap(op, tmp), retry);
             }
@@ -430,14 +443,21 @@ public sealed class AIRecordWriter
                 }
                 _breaker[op.Path] = (fails, until);
             }
-            if (err == null) { Writes++; _wWrites++; _wBytes += op.Text.Length; }
+            if (err == null) { Writes++; _wWrites++; _wBytes += text.Length; }
             else
             {
                 Failures++; _wFailed++;
                 _failed.Add((op.Seq, Short(op.Path))); if (_failed.Count > 64) _failed.RemoveAt(0);
             }
             _wMs += ms; if (ms > _wMaxMs) { _wMaxMs = ms; _wMaxFile = Path.GetFileName(op.Path); }
-            if (err != null && _failNotes < MaxFailureNotes) { _failNotes++; NoteLocked($"RECWRITE: writing {Short(op.Path)} failed after {(retry ? RetryDelaysMs?.Length ?? 0 : 0)} retries ({err.GetType().Name}: {err.Message}){(op.Kind == KReplace ? "; the file on disk is as it was" : "")}{(_failNotes == MaxFailureNotes ? "; later failures are only counted" : "")}", null); }
+            if (err != null && _failNotes < MaxFailureNotes)
+            {
+                _failNotes++;
+                string what = serialized
+                    ? $"writing {Short(op.Path)} failed after {(retry ? RetryDelaysMs?.Length ?? 0 : 0)} retries"
+                    : $"serializing {Short(op.Path)} failed";
+                NoteLocked($"RECWRITE: {what} ({err.GetType().Name}: {err.Message}){(op.Kind == KReplace ? "; the file on disk is as it was" : "")}{(_failNotes == MaxFailureNotes ? "; later failures are only counted" : "")}", null);
+            }
             if (rotateErr != null) NoteLocked(rotateErr, null);
             if (ms > SlowMs)
             {
@@ -542,6 +562,7 @@ public sealed class AIRecordWriter
                     if (end != long.MaxValue && left <= 0) { if (!offMain) _lastTimeout = Stopwatch.GetTimestamp(); return false; }
                     Monitor.Wait(_gate, left < 0 ? 1000 : (int)Math.Max(1, Math.Min(1000, Secs(left) * 1000.0)));
                 }
+                if (!_degraded) return true;
             }
             finally
             {

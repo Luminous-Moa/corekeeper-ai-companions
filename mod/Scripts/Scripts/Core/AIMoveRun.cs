@@ -530,14 +530,14 @@ public sealed class MoveRunState : MoveScriptState
         if (CommitKey != "" && CommitCat == CatExplore) Defer(CommitKey, now + Math.Max(0f, spot.Ev.Fled.DeferUntil - now), DeferKind.FledDefer, "싸운 자리 미룸");
         ClearCommit();
     }
-    // why a row is left out for a fled place ("" not): only explore / travel_turn rows the code chooses (AIWayMemory.AskFled: a
-    // goto / home / grave step keeps its rows through a spot whose deferral is over — the gate is the exploring's)
+    // Checks whether an explore/travel_turn/non-dest dig row crosses a fled spot using its actual route when available.
     string SpotOut(MoveRow r, MoveRunFacts f, bool gate, bool dest, float now, bool readOnly = false)
     {
-        if (Way.FledSpots.Count == 0 || !(r.Kind == "explore" || r.Kind == "travel_turn")) return "";
+        bool isExploreDig = r.Kind == "dig" && !(r is MoveRunRow mr && mr.Dest);
+        if (Way.FledSpots.Count == 0 || !(r.Kind == "explore" || r.Kind == "travel_turn" || isExploreDig)) return "";
         var v = readOnly
-            ? Way.PeekFled(WayChooser.Code, dest, f.X, f.Y, r.X, r.Y, gate, now, FightSpotParams.Default, out string why)
-            : Way.AskFled(WayChooser.Code, dest, f.X, f.Y, r.X, r.Y, gate, now, FightSpotParams.Default, out why);
+            ? Way.PeekFled(WayChooser.Code, dest, f.X, f.Y, r.X, r.Y, gate, now, FightSpotParams.Default, out string why, r.Route)
+            : Way.AskFled(WayChooser.Code, dest, f.X, f.Y, r.X, r.Y, gate, now, FightSpotParams.Default, out why, r.Route);
         return v.Skip ? why : "";
     }
     bool DestCloser(MoveRunFacts f, IList<MoveRow> rows, MoveRunParams P)
@@ -1328,7 +1328,7 @@ public sealed class MoveRunState : MoveScriptState
             // going back through a fight spot under the gate's top: one usable healing food first (least waste, R3's waste rule not used)
             if (cat == CatExplore && Way.FledSpots.Count > 0 && f.MaxHp > 0 && f.Hp < FightSpotParams.Default.GateHp * f.MaxHp)
             {
-                var spot = Way.CrossedFled(f.X, f.Y, rows[i].X, rows[i].Y, now, FightSpotParams.Default)?.Ev.Fled;
+                var spot = Way.CrossedFled(f.X, f.Y, rows[i].X, rows[i].Y, now, FightSpotParams.Default, rows[i].Route)?.Ev.Fled;
                 if (spot != null && !spot.AteOnReturn && now >= spot.DeferUntil)
                 {
                     var heals = HealFoods(rows, Usable);

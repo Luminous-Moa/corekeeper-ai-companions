@@ -150,7 +150,8 @@ public static class AIChargeWatch
             if (b.targetHpLast >= 0 && AICombatCommit.WatchHit(b.targetHpLast - th)) { b.hitSeen = true; b.hitDrop += b.targetHpLast - th; }
             b.targetHpLast = th;
         }
-        b.curTarget = c.targetEntity; b.curTargetPlayer = c.targetEntity != Entity.Null && em.Exists(c.targetEntity) && em.HasComponent<PlayerGhost>(c.targetEntity);
+        var curTgt = AIJumpRead.Resolve(em, c.targetEntity);
+        b.curTarget = curTgt; b.curTargetPlayer = curTgt != Entity.Null && em.Exists(curTgt) && em.HasComponent<PlayerGhost>(curTgt);
         ChargePhase ph;
         if (!inCharge) ph = ChargePhase.Ready;
         else switch (c.internalState)
@@ -192,7 +193,7 @@ public static class AIChargeWatch
 
     private static void BeginCharge(EntityManager em, Brute b, ChargeAttackStateCD c, float now)
     {
-        b.chargeN++; b.antStart = now; b.antPos = b.pos; b.target = c.targetEntity; b.picks.Clear(); b.firstMove = -1f; b.connectRun = -1f;
+        b.chargeN++; b.antStart = now; b.antPos = b.pos; b.target = AIJumpRead.Resolve(em, c.targetEntity); b.picks.Clear(); b.firstMove = -1f; b.connectRun = -1f;
         b.targetHp0 = b.target != Entity.Null && em.Exists(b.target) && em.HasComponent<HealthCD>(b.target) ? em.GetComponentData<HealthCD>(b.target).health : -1;
         b.targetHpLast = b.targetHp0; b.hitDrop = 0; b.hitSeen = false;
     }
@@ -207,8 +208,9 @@ public static class AIChargeWatch
     private static void Log(EntityManager em, Brute b, ChargePhase old, ChargePhase ph, ChargeAttackStateCD c, int hp, float now, string clock, float lag)
     {
         if (!AITestSwitches.Test) return;   // measurement only (review F1)
-        string tgt = Name(em, c.targetEntity);
-        float tdist = c.targetEntity != Entity.Null && em.Exists(c.targetEntity) && em.HasComponent<LocalTransform>(c.targetEntity) ? math.distance(em.GetComponentData<LocalTransform>(c.targetEntity).Position.xz, b.pos.xz) : -1f;
+        var logTgt = AIJumpRead.Resolve(em, c.targetEntity);
+        string tgt = Name(em, logTgt);
+        float tdist = logTgt != Entity.Null && em.Exists(logTgt) && em.HasComponent<LocalTransform>(logTgt) ? math.distance(em.GetComponentData<LocalTransform>(logTgt).Position.xz, b.pos.xz) : -1f;
         MLog($"CHARGE e={b.idx} #{b.chargeN} {old}->{ph} pos=({b.pos.x:F2},{b.pos.z:F2}) dir=({b.dir.x:F2},{b.dir.z:F2}) target={tgt} dist={tdist:F2} hp={hp}{(b.antStart >= 0f && ph != ChargePhase.Ready ? $" since-anticipation={now - b.antStart:F2}" : "")}"
             + $"{(c.cooldownTimer.isRunning ? " cd=" + AIFmt.F(b.cdLeft, 2) : "")} clock={clock} lag={AIFmt.F(lag, 2)}");   // clockfix 검수 S2: the timer's clock (net | tick | world)
     }

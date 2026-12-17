@@ -13,6 +13,8 @@ public static partial class AIFarm
         public int TriedRev = int.MinValue;
         public int AttemptSeq;
         public readonly HashSet<(string act, int2 tile)> TriedFailed = new HashSet<(string act, int2 tile)>();
+        public readonly Dictionary<(string act, int2 tile), HashSet<int2>> TriedAccessBlocks = new Dictionary<(string act, int2 tile), HashSet<int2>>();
+        public readonly Dictionary<(string act, int2 tile), HashSet<int2>> FailBlockMap = new Dictionary<(string act, int2 tile), HashSet<int2>>();
         public readonly FarmGroundGate GroundGate = new FarmGroundGate();
         public readonly HashSet<int2> HoeWalked = new HashSet<int2>();
         public readonly HashSet<int2> HoeNoRoute = new HashSet<int2>();
@@ -27,6 +29,8 @@ public static partial class AIFarm
                 TriedRev = rev;
                 AttemptSeq = 0;
                 TriedFailed.Clear();
+                TriedAccessBlocks.Clear();
+                FailBlockMap.Clear();
                 GroundGate.Clear();
                 HoeWalked.Clear();
                 HoeNoRoute.Clear();
@@ -57,6 +61,8 @@ public static partial class AIFarm
             box.TriedRev = int.MinValue;
             box.AttemptSeq = 0;
             box.TriedFailed.Clear();
+            box.TriedAccessBlocks.Clear();
+            box.FailBlockMap.Clear();
             box.GroundGate.Clear();
             box.HoeWalked.Clear();
             box.HoeNoRoute.Clear();
@@ -126,10 +132,31 @@ public static partial class AIFarm
         catch { return 255; }
     }
 
-    public static void NoteFarmFail(string act, int2 t, WayReason reason, string words, string cause = null)
+    public static void NoteFarmFail(string act, int2 t, WayReason reason, string words, string cause = null, bool accessFail = false, IEnumerable<(int x, int y)> blocking = null)
     {
         var box = MemBoxOf();
-        if (box != null) { box.Sync(AIGoals.GoalRevision); box.TriedFailed.Add((act ?? "", t)); }
+        if (box != null)
+        {
+            box.Sync(AIGoals.GoalRevision);
+            var key = (act ?? "", t);
+            box.TriedFailed.Add(key);
+            if (accessFail || reason == WayReason.NoStand)
+            {
+                if (!box.TriedAccessBlocks.TryGetValue(key, out var accessSet))
+                    box.TriedAccessBlocks[key] = accessSet = new HashSet<int2>();
+                if (blocking != null)
+                    foreach (var b in blocking) accessSet.Add(new int2(b.x, b.y));
+            }
+            if (blocking != null)
+            {
+                if (!box.FailBlockMap.TryGetValue(key, out var bset))
+                {
+                    if (box.FailBlockMap.Count >= 32) box.FailBlockMap.Clear();
+                    box.FailBlockMap[key] = bset = new HashSet<int2>();
+                }
+                foreach (var b in blocking) bset.Add(new int2(b.x, b.y));
+            }
+        }
         var mem = AIWayLayer.Memory.Of();
         if (mem == null) return;
         var me = AIWayLayer.Memory.NowHere();
@@ -138,16 +165,200 @@ public static partial class AIFarm
         if (reason == WayReason.NoStand)
         {
             var ev = WayRing.Of(me, new[] { (t.x, t.y) }, 1, false);
-            r = mem.NoteFarmTile(me, t.x, t.y, WayReason.NoStand, act, 255, blocks, words, ev);
+            r = mem.NoteFarmTile(me, t.x, t.y, WayReason.NoStand, act, 255, blocks, words, ev, accessFail: true, blocking: blocking);
             AIWayLayer.Memory.SaveNow();
         }
         else
         {
             byte ts = me.TileState(t.x, t.y);
-            r = mem.NoteFarmTile(me, t.x, t.y, reason, act, ts, blocks, words);
+            r = mem.NoteFarmTile(me, t.x, t.y, reason, act, ts, blocks, words, accessFail: accessFail, blocking: blocking);
         }
         float secs = r != null ? mem.Cap(r) : 0f;
         AIPlayerSpikeMod.Log($"FARM: {act} ({t.x},{t.y}) noted {reason} ({(float.IsPositiveInfinity(secs) ? "evidence" : secs.ToString("F0") + "s")}, #{r?.Count ?? 1}): {words}");
+    }
+
+    // Selectively releases stand/navigation access holds and designated retry blocks linked to the cut root tile (keeps harm/no_hand/ground-mismatch and unrelated holds intact).
+    internal static void ReleaseAccessHoldsAfterRootCut(int2 rootTile)
+    {
+        var box = MemBoxOf();
+        if (box != null)
+        {
+            box.Sync(AIGoals.GoalRevision);
+            if (box.FailBlockMap.Count > 0)
+            {
+                var emptyKeys = new List<(string act, int2 tile)>();
+                foreach (var kv in box.FailBlockMap)
+                {
+                    kv.Value.Remove(rootTile);
+                    if (kv.Value.Count == 0) emptyKeys.Add(kv.Key);
+                }
+                foreach (var k in emptyKeys) box.FailBlockMap.Remove(k);
+            }
+        }
+        var mem = AIWayLayer.Memory.Of();
+        int released = 0;
+        if (mem != null)
+        {
+            var me = AIWayLayer.Memory.NowHere();
+            released = mem.ReleaseFarmAccessHoldsForRoot(me, rootTile.x, rootTile.y, "root_cut");
+            if (released > 0 && mem.Dirty) AIWayLayer.Memory.SaveNow();
+        }
+        int triedCleared = 0;
+        if (box != null && box.TriedAccessBlocks.Count > 0)
+        {
+            var drop = new List<(string act, int2 tile)>();
+            foreach (var kv in box.TriedAccessBlocks)
+            {
+                int dist = Math.Max(Math.Abs(kv.Key.tile.x - rootTile.x), Math.Abs(kv.Key.tile.y - rootTile.y));
+                if (dist <= 1 || kv.Value.Contains(rootTile)) drop.Add(kv.Key);
+            }
+            foreach (var entry in drop)
+            {
+                box.TriedAccessBlocks.Remove(entry);
+                if (box.TriedFailed.Remove(entry)) triedCleared++;
+            }
+        }
+        if (released > 0 || triedCleared > 0)
+            AIPlayerSpikeMod.Log($"FARM: root ({rootTile.x},{rootTile.y}) cut — released {released} access hold(s), cleared {triedCleared} designated retry block(s)");
+    }
+
+    // Collects visible, non-protected, non-crop big roots blocking stand tiles of in-view farm targets or recorded in FarmSkill WalkFail blocking tiles (zero path searches).
+    internal static void CollectObstacleRoots(World server, Entity player, float3 me, string mode, string item, string where, string upper, Snap snap, HashSet<int2> outRoots, out string noHand)
+    {
+        noHand = null;
+        if (outRoots == null) return;
+        var tr = new AITileReader(server);
+        if (!tr.Ok) return;
+        HashSet<int2> blocked;
+        try { blocked = AIObjects.BlockedInView(server, player, out _); } catch { blocked = new HashSet<int2>(); }
+        var shut = AIEdge.ShutDoorsNear(server, AIBody.TileOf(me), 30);
+        var crops = snap?.crops;
+        bool HasCrop(int2 p) => crops != null && crops.ContainsKey(p);
+        bool HasDirectStand(int2 target, bool hit)
+        {
+            for (int dx = -1; dx <= 1; dx++)
+                for (int dy = -1; dy <= 1; dy++)
+                {
+                    if (!AIFarmApproach.StandOk(dx, dy, hit)) continue;
+                    var n = target + new int2(dx, dy);
+                    if (!AIEdge.StandOk(tr, n, blocked, shut) || !(AIVision.CanSee(me, n) || AITravel.Known(n))) continue;
+                    if (IsPlot(n) && (dx != 0 && dy != 0)) continue;
+                    return true;
+                }
+            return false;
+        }
+        void TryAddRoot(int2 rt)
+        {
+            if (!AIVision.CanSee(me, rt)) return;
+            if (!RootSkill.IsRoot(tr, rt) || AIEdge.IsProtectedRoot(rt) || HasCrop(rt)) return;
+            outRoots.Add(rt);
+        }
+        void CheckStandBlocked(int2 target, bool hit)
+        {
+            if (!AIVision.CanSee(me, target)) return;
+            if (HasDirectStand(target, hit)) return;
+            for (int dx = -1; dx <= 1; dx++)
+                for (int dy = -1; dy <= 1; dy++)
+                    if (AIFarmApproach.StandOk(dx, dy, hit)) TryAddRoot(target + new int2(dx, dy));
+        }
+        bool MatchWhere(int2 p) => InWhere(p, where) && InWhere(p, upper);
+        bool WaterAllowsGround = string.IsNullOrEmpty(item) || item == "all" || item == "ground";
+        bool MatchHarvest(int2 p, out bool isRootCrop)
+        {
+            isRootCrop = false;
+            if (!MatchWhere(p) || crops == null || !crops.TryGetValue(p, out var c) || !c.ripe) return false;
+            if (!string.IsNullOrEmpty(mode) && !CropItem(server, item, c)) return false;
+            isRootCrop = c.root;
+            return true;
+        }
+        bool MatchWater(int2 p)
+        {
+            if (!MatchWhere(p)) return false;
+            if (string.IsNullOrEmpty(mode)) return true;
+            if (crops != null && crops.TryGetValue(p, out var wc))
+                return item != "ground" && CropItem(server, item, wc);
+            return WaterAllowsGround;
+        }
+
+        if (string.IsNullOrEmpty(mode) || mode == "harvest")
+        {
+            if (snap != null)
+            {
+                foreach (var t in snap.ripe)
+                    if (MatchHarvest(t, out bool isRootCrop)) CheckStandBlocked(t, isRootCrop);
+                if (snap.held.TryGetValue("harvest", out var hh))
+                    foreach (var t in hh)
+                        if (MatchHarvest(t, out bool isRootCrop)) CheckStandBlocked(t, isRootCrop);
+            }
+            if (mode == "harvest" && AIWayMemory.HasFarmCoordWhere(where))
+                foreach (var t in AreaTiles(where))
+                    if (MatchHarvest(t, out bool isRootCrop)) CheckStandBlocked(t, isRootCrop);
+        }
+        if (string.IsNullOrEmpty(mode) || mode == "plant")
+        {
+            if (snap != null)
+            {
+                var emptyList = mode == "plant" && !string.IsNullOrEmpty(item) && item != "all" && snap.emptyAll != null ? snap.emptyAll : snap.empty;
+                foreach (var t in emptyList) if (MatchWhere(t)) CheckStandBlocked(t, false);
+                if (snap.held.TryGetValue("plant", out var hp))
+                    foreach (var t in hp) if (MatchWhere(t)) CheckStandBlocked(t, false);
+            }
+        }
+        if (string.IsNullOrEmpty(mode) || mode == "water")
+        {
+            if (snap != null)
+            {
+                foreach (var t in snap.dry) if (MatchWater(t)) CheckStandBlocked(t, false);
+                if (snap.held.TryGetValue("water", out var hw))
+                    foreach (var t in hw) if (MatchWater(t)) CheckStandBlocked(t, false);
+                if (WaterAllowsGround)
+                    foreach (var t in snap.bare)
+                        if (MatchWhere(t) && !IsWatered(tr, t)) CheckStandBlocked(t, false);
+            }
+        }
+        if (mode == "hoe")
+        {
+            if (snap != null && snap.held.TryGetValue("hoe", out var hhoe))
+                foreach (var t in hhoe) if (MatchWhere(t)) CheckStandBlocked(t, false);
+            if (AIWayMemory.HasFarmCoordWhere(where))
+                foreach (var t in AreaTiles(where)) if (MatchWhere(t) && !IsPlot(t)) CheckStandBlocked(t, false);
+        }
+
+        var box = MemBoxOf();
+        if (box != null && box.FailBlockMap.Count > 0)
+        {
+            box.Sync(AIGoals.GoalRevision);
+            var deadKeys = new List<(string act, int2 tile)>();
+            foreach (var kv in box.FailBlockMap)
+            {
+                var gone = new List<int2>();
+                foreach (var rt in kv.Value)
+                {
+                    if (!AIVision.CanSee(me, rt)) continue;
+                    if (!RootSkill.IsRoot(tr, rt)) { gone.Add(rt); continue; }
+                    bool actMatch = string.IsNullOrEmpty(mode) || kv.Key.act == mode;
+                    if (!actMatch || !MatchWhere(kv.Key.tile)) continue;
+                    if (mode == "harvest" && !MatchHarvest(kv.Key.tile, out _)) continue;
+                    if (mode == "water" && !MatchWater(kv.Key.tile)) continue;
+                    if (!AIEdge.IsProtectedRoot(rt) && !HasCrop(rt)) outRoots.Add(rt);
+                }
+                foreach (var g in gone) kv.Value.Remove(g);
+                if (kv.Value.Count == 0) deadKeys.Add(kv.Key);
+            }
+            foreach (var dk in deadKeys) box.FailBlockMap.Remove(dk);
+        }
+
+        if (outRoots.Count > 0) noHand = snap != null && snap.roots.Count > 0 ? snap.rootNoHand : AIFarmRoots.NoHand(server, player);
+    }
+
+    internal static bool HasCuttableObstacleRoots(World server, Entity player, float3 me, string mode, string item, string where, string upper, Snap snap)
+    {
+        var roots = new HashSet<int2>();
+        CollectObstacleRoots(server, player, me, mode, item, where, upper, snap, roots, out string noHand);
+        if (roots.Count == 0) return false;
+        var cut = new List<int2>();
+        AIFarmRoots.Sort(roots, noHand, cut, null);
+        return cut.Count > 0;
     }
 
     public static float FarmFailSeconds(string act, int2 t)

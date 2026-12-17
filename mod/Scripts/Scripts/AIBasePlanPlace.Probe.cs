@@ -86,6 +86,12 @@ public static partial class AIBasePlanPlace
                         r.X = s.X; r.Y = s.Y; r.TargetKey = key;
                         return r;
                     }
+                    if (noStand && TryBasePlaceRootCut(server, player, item, anchor, out _, out int nearRootSteps))
+                    {
+                        r.Handled = true; r.CanActNow = false; r.RouteSteps = Math.Max(1, nearRootSteps); r.HasTarget = true;
+                        r.X = s.X; r.Y = s.Y; r.TargetKey = key;
+                        return r;
+                    }
                     if (noStand && AIBasePlan.DiggingAccess(s)) { accessBlocked = true; continue; }
                     triedCount++;
                     if (!noStand) continue;
@@ -98,6 +104,12 @@ public static partial class AIBasePlanPlace
                 if (AIBrain.CanUseApproachPlan(plan) && plan.walls.Count == 0)
                 {
                     r.Handled = true; r.RouteSteps = plan.path.Count; r.HasTarget = true;
+                    r.X = s.X; r.Y = s.Y; r.TargetKey = key;
+                    return r;
+                }
+                if (TryBasePlaceRootCut(server, player, item, anchor, out _, out int farRootSteps))
+                {
+                    r.Handled = true; r.CanActNow = false; r.RouteSteps = Math.Max(1, farRootSteps); r.HasTarget = true;
                     r.X = s.X; r.Y = s.Y; r.TargetKey = key;
                     return r;
                 }

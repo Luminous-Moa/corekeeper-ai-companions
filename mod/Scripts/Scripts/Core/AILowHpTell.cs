@@ -58,3 +58,51 @@ public static class LowHpFoods
         return n;
     }
 }
+
+// Hunger at or below HungerLine with no hunger food the step rules eat calls the upper LLM once, out of a fight;
+// re-arms only after hunger rises above ReArmLine. In combat or during ModeOffSeconds after combat ends, it waits for
+// fight_end; a reported fight_end or another covering report disarms it. While already seeking food or going home,
+// it waits without disarming.
+public sealed class AILowHungerTell
+{
+    public int HungerLine = 25, ReArmLine = 35;
+    public float ModeOffSeconds = 6f;
+    public bool Armed = true;
+    public bool FightOwed;
+    public bool FightEndDone;
+    public float ModeOffAt = -999f;
+    bool _modeWas;
+    public bool ReArmed;
+    public bool LeftToFight;
+
+    public LowHpStep Step(float now, int hunger, int foods, bool modeOn, bool down, bool canTell = true, bool seekingFood = false)
+    {
+        ReArmed = false; LeftToFight = false;
+        if (_modeWas && !modeOn) { ModeOffAt = now; FightEndDone = false; }
+        if (modeOn && !_modeWas) FightOwed = false;
+        _modeWas = modeOn;
+        if (hunger < 0) return LowHpStep.None;
+        if (!Armed && hunger > ReArmLine) { Armed = true; ReArmed = true; }
+        if (!Armed || down || hunger > HungerLine || foods > 0) return LowHpStep.None;
+        if (modeOn || (now - ModeOffAt < ModeOffSeconds && !FightEndDone))
+        {
+            if (!FightOwed) { FightOwed = true; LeftToFight = true; }
+            return LowHpStep.Wait;
+        }
+        FightOwed = false;
+        if (seekingFood || !canTell) return LowHpStep.Wait;
+        Armed = false;
+        return LowHpStep.Tell;
+    }
+
+    public void FightEnded(bool reported, bool lowNow)
+    {
+        FightEndDone = true;
+        if (reported && lowNow && Armed) { Armed = false; FightOwed = false; }
+    }
+
+    public void CoverByOther(bool lowNow)
+    {
+        if (lowNow && Armed) { Armed = false; FightOwed = false; }
+    }
+}

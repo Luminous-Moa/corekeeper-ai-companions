@@ -148,7 +148,7 @@ public static partial class AIEdge
         var em = server.EntityManager;
         if (e != Entity.Null && em.Exists(e))
         {
-            if (em.HasComponent<RangeAttackStateCD>(e)) m |= EnemyMove.Ranged;
+            if (em.HasComponent<RangeAttackStateCD>(e) || em.HasComponent<BeamAttackStateCD>(e) || em.HasComponent<ShootMortarProjectileStateCD>(e)) m |= EnemyMove.Ranged;
             if (em.HasComponent<JumpAttackStateCD>(e)) m |= EnemyMove.Jump;
         }
         return m;
@@ -300,43 +300,208 @@ public static partial class AIEdge
     private static readonly HashSet<(int, string)> _guardAvoidLogged = new HashSet<(int, string)>();
     private static float _targetErrorAt; private static int _targetErrors;   // 검수 작은 것 4: the target read failure line's rate
 
-    // Combat entry 2026-11-08 (b): the enemy has this AI as its current attack target, read from the enemy's own state
-    // machine — StateInfoCD.currentState is a combat state (Chase, MeleeAttack(Continuous), RangeAttack, JumpAttack, Charge,
-    // BeamAttack, RayAttack, IdleInCombat) and its target is this AI: ChaseStateCD.targetEntity (the chase target every
-    // chasing enemy keeps, also through its attack states), MeleeAttackStateCD.aimingAtEntity,
-    // ChargeAttackStateCD.targetEntity (the same component the brute charge watch reads, AIChargeWatch) or
-    // JumpAttackStateCD.target.
-    public static bool TargetsMe(World server, Entity e, Entity player) => Targets(server, e, t => t == player);
-
-    // The same reading for any target (D2 addition 2026-11-09, user: "호스트나 동료 노리는 적이 시야 범위 내에 있으면 공격 선택지
-    // 띄워"): true when the enemy is in a combat state and one of the four target fields passes `isTarget`.
-    public static bool Targets(World server, Entity e, Predicate<Entity> isTarget)
+    private static bool IsCombatState(StateID state)
     {
-        var em = server.EntityManager;
-        if (e == Entity.Null || !em.Exists(e) || !em.HasComponent<StateInfoCD>(e)) return false;
-        // e96808fd 실기 결함 2 (설계 1.1: SlimeBoss 'notMe' while it jumped at and hit this character): a boss slime's jump target
-        // (SlimeBossJumpStateCD.target, the per-player PlayerGhostExtrapolated — Resolve) while it is in its jump states
-        if (em.HasComponent<SlimeBossJumpStateCD>(e))
+        switch (state)
         {
-            var bs = em.GetComponentData<StateInfoCD>(e).currentState;
-            if ((bs == StateID.SlimeBossJump || bs == StateID.SlimeBossTauntJump) && isTarget(AIJumpRead.Resolve(em, em.GetComponentData<SlimeBossJumpStateCD>(e).target))) return true;
+            case StateID.Chase:
+            case StateID.MeleeAttack:
+            case StateID.MeleeAttackContinuous:
+            case StateID.RangeAttack:
+            case StateID.JumpAttack:
+            case StateID.Charge:
+            case StateID.BeamAttack:
+            case StateID.RayAttack:
+            case StateID.IdleInCombat:
+            case StateID.TookDamage:
+            case StateID.ShootMortarProjectile:
+            case StateID.Enrage:
+            case StateID.SlimeBossJump:
+            case StateID.SlimeBossTauntJump:
+            case StateID.ScarabBossCharge:
+            case StateID.ScarabBossSpawnBombScarabs:
+            case StateID.SnakeBossMove:
+            case StateID.HydraBossBuriedCombat:
+            case StateID.GiantCicadaBossSlamArms:
+            case StateID.BirdBossSpawnBeams:
+            case StateID.BirdBossSpawnStones:
+            case StateID.OctopusBossSpawnTentacles:
+            case StateID.CoreBossSpawnBeams:
+            case StateID.CoreBossSpawnVoid:
+                return true;
+            default:
+                return false;
         }
-        if (!AIBaseGuard.CombatStateName(em.GetComponentData<StateInfoCD>(e).currentState.ToString())) return false;
-        if (em.HasComponent<ChaseStateCD>(e) && isTarget(em.GetComponentData<ChaseStateCD>(e).targetEntity)) return true;
-        if (em.HasComponent<MeleeAttackStateCD>(e) && isTarget(em.GetComponentData<MeleeAttackStateCD>(e).aimingAtEntity)) return true;
-        if (em.HasComponent<ChargeAttackStateCD>(e) && isTarget(em.GetComponentData<ChargeAttackStateCD>(e).targetEntity)) return true;
-        // P2 (전투 전종 설계 3.4, design-2d 5.1): the jump target is the per-player PlayerGhostExtrapolated — read through Resolve
-        if (em.HasComponent<JumpAttackStateCD>(e) && isTarget(AIJumpRead.Resolve(em, em.GetComponentData<JumpAttackStateCD>(e).target))) return true;
+    }
+
+    private static bool TryResolveTarget(EntityManager em, Entity raw, out Entity resolved)
+    {
+        resolved = Entity.Null;
+        if (raw == Entity.Null) return false;
+        var r = AIJumpRead.Resolve(em, raw);
+        if (r == Entity.Null || !em.Exists(r)) return false;
+        resolved = r;
+        return true;
+    }
+
+    // Reads the dedicated attack component's target for the active attack state, resolving proxy entities.
+    private static bool TryReadAttackStateTarget(EntityManager em, Entity e, StateID state, out Entity target, out bool hadDedicated)
+    {
+        target = Entity.Null;
+        hadDedicated = false;
+        switch (state)
+        {
+            case StateID.SlimeBossJump:
+            case StateID.SlimeBossTauntJump:
+                if (em.HasComponent<SlimeBossJumpStateCD>(e))
+                {
+                    hadDedicated = true;
+                    return TryResolveTarget(em, em.GetComponentData<SlimeBossJumpStateCD>(e).target, out target);
+                }
+                return false;
+            case StateID.MeleeAttack:
+                if (em.HasComponent<MeleeAttackStateCD>(e))
+                {
+                    hadDedicated = true;
+                    return TryResolveTarget(em, em.GetComponentData<MeleeAttackStateCD>(e).aimingAtEntity, out target);
+                }
+                return false;
+            case StateID.MeleeAttackContinuous:
+                if (em.HasComponent<MeleeAttackStateCD>(e))
+                    return TryResolveTarget(em, em.GetComponentData<MeleeAttackStateCD>(e).aimingAtEntity, out target);
+                return false;
+            case StateID.RangeAttack:
+                {
+                    bool hasRange = em.HasComponent<RangeAttackStateCD>(e);
+                    bool hasBeam = em.HasComponent<BeamAttackStateCD>(e);
+                    if (hasRange || hasBeam) hadDedicated = true;
+                    if (hasRange)
+                    {
+                        var ra = em.GetComponentData<RangeAttackStateCD>(e);
+                        if (!ra.isDisabled && TryResolveTarget(em, ra.aimingAtEntity, out target))
+                            return true;
+                    }
+                    if (hasBeam && TryResolveTarget(em, em.GetComponentData<BeamAttackStateCD>(e).targetEntity, out target))
+                        return true;
+                    return false;
+                }
+            case StateID.ShootMortarProjectile:
+                if (em.HasComponent<ShootMortarProjectileStateCD>(e))
+                {
+                    hadDedicated = true;
+                    return TryResolveTarget(em, em.GetComponentData<ShootMortarProjectileStateCD>(e).aimingAtEntity, out target);
+                }
+                return false;
+            case StateID.JumpAttack:
+                if (em.HasComponent<JumpAttackStateCD>(e))
+                {
+                    hadDedicated = true;
+                    return TryResolveTarget(em, em.GetComponentData<JumpAttackStateCD>(e).target, out target);
+                }
+                return false;
+            case StateID.Charge:
+                if (em.HasComponent<ChargeAttackStateCD>(e))
+                {
+                    hadDedicated = true;
+                    return TryResolveTarget(em, em.GetComponentData<ChargeAttackStateCD>(e).targetEntity, out target);
+                }
+                return false;
+            default:
+                return false;
+        }
+    }
+
+    // Reads the enemy's current target gated by active StateID (attack state first, then snake movement / chase fallback).
+    public static bool TryReadTarget(EntityManager em, Entity e, out Entity target, out StateID state, bool? bossInCombat = null)
+    {
+        target = Entity.Null;
+        state = StateID.Idle;
+        if (e == Entity.Null || !em.Exists(e)) return false;
+
+        bool hasState = em.HasComponent<StateInfoCD>(e);
+        StateInfoCD si = default;
+        if (hasState)
+        {
+            si = em.GetComponentData<StateInfoCD>(e);
+            state = si.currentState;
+            if (TryReadAttackStateTarget(em, e, state, out target, out bool hadDedicated))
+                return true;
+            if (hadDedicated && !bossInCombat.HasValue)
+                return false;
+        }
+
+        if (em.HasComponent<SnakeMovementStateCD>(e))
+        {
+            var snake = em.GetComponentData<SnakeMovementStateCD>(e);
+            bool snakeAllowed = bossInCombat.HasValue
+                || ((em.HasComponent<BossCD>(e) || snake.headRef == e || snake.headRef == Entity.Null)
+                    && snake.currentPhase == SnakeMovementPhaseType.COMBAT);
+            if (snakeAllowed && TryResolveTarget(em, snake.targetEntity, out target))
+                return true;
+        }
+
+        if (!hasState) return false;
+
+        if (bossInCombat.HasValue)
+        {
+            if (state != StateID.Idle && bossInCombat.Value && em.HasComponent<ChaseStateCD>(e))
+                return TryResolveTarget(em, em.GetComponentData<ChaseStateCD>(e).targetEntity, out target);
+            return false;
+        }
+
+        if (IsCombatState(state) || (state == StateID.Idle && IsCombatState(si.previousState)))
+        {
+            if (em.HasComponent<ChaseStateCD>(e))
+                return TryResolveTarget(em, em.GetComponentData<ChaseStateCD>(e).targetEntity, out target);
+        }
         return false;
     }
 
-    // The enemy targets another player — the host (a person) or another AI character (D2 addition): Host / Ally, else None.
-    // A player is an entity with PlayerGhost (as AITeammates.Visible reads them); an AI character is AIPlayerSpikeMod.IsAiPlayer.
+    // Allocation-free boss targeting check preserving SnakeMovementStateCD and ChaseStateCD fallbacks while in combat.
+    public static bool BossTargetsEntity(EntityManager em, Entity boss, Entity target, bool bossInCombat)
+    {
+        if (boss == Entity.Null || target == Entity.Null || !em.Exists(boss)) return false;
+        if (TryReadTarget(em, boss, out var active, out var curState, bossInCombat) && active == target)
+            return true;
+        if (em.HasComponent<SnakeMovementStateCD>(boss)
+            && TryResolveTarget(em, em.GetComponentData<SnakeMovementStateCD>(boss).targetEntity, out var snakeTarget)
+            && snakeTarget == target)
+            return true;
+        if (curState != StateID.Idle && bossInCombat && em.HasComponent<ChaseStateCD>(boss)
+            && TryResolveTarget(em, em.GetComponentData<ChaseStateCD>(boss).targetEntity, out var chaseTarget)
+            && chaseTarget == target)
+            return true;
+        return false;
+    }
+
+    public static bool IsRangedAttackState(EntityManager em, Entity e, StateID state)
+    {
+        if (state == StateID.ShootMortarProjectile) return true;
+        if (state == StateID.RangeAttack && e != Entity.Null && em.Exists(e))
+            return em.HasComponent<RangeAttackStateCD>(e) || em.HasComponent<BeamAttackStateCD>(e);
+        return false;
+    }
+
+    // Records an open-line ranged threat beyond standard combat range so threat history and ThreatWhyNow stay populated.
+    public static void RecordRangedOpenThreat(Entity e, ObjectID id, float dist)
+    {
+        if (e == Entity.Null) return;
+        float now = Time.realtimeSinceStartup;
+        S.guardOnly.Remove(e);
+        var tw = S.threatWhy;
+        if (tw.Count > 64) tw.Clear();
+        tw[e] = ($"{id} {AIFmt.F(dist, 1)}칸: 원거리 공격 사선 열림", now);
+        S.threatHistory.Record(e, true, true);
+    }
+
+    public static bool TargetsMe(World server, Entity e, Entity player)
+        => TryReadTarget(server.EntityManager, e, out var t, out _) && t == player;
+
     public static MateTarget TargetsMate(World server, Entity e, Entity player)
     {
         var em = server.EntityManager;
-        Entity whom = Entity.Null;
-        if (!Targets(server, e, t => { if (t == Entity.Null || t == player || !em.Exists(t) || !em.HasComponent<PlayerGhost>(t)) return false; whom = t; return true; }))
+        if (!TryReadTarget(em, e, out var whom, out _)) return MateTarget.None;
+        if (whom == Entity.Null || whom == player || !em.Exists(whom) || !em.HasComponent<PlayerGhost>(whom))
             return MateTarget.None;
         return AIPlayerSpikeMod.IsAiPlayer(whom) ? MateTarget.Ally : MateTarget.Host;
     }

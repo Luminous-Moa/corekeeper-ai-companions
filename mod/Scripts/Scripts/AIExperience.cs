@@ -277,6 +277,7 @@ public static class AIExperience
             if ((g.kind == GoalKind.Gather || g.kind == GoalKind.Craft) && Alive(s.server, s.player) && g.item.ToString().EndsWith("Ore"))
                 c.ore = AIMemory.CountOres(g.item);   // ores are measured directly (remembered ore tiles); other items are not
             if (g.kind == GoalKind.Craft && Alive(s.server, s.player)) { var cs = CraftState(s.server, s.player, g.item); r.Open.craftMissing = cs.miss; r.Open.craftStation = cs.st; }
+            if (g.kind == GoalKind.Place && Alive(s.server, s.player)) r.Open.placeSlot = AIBasePlanPlace.GoalMainPlanSlotState(s.server, s.player, g.item, g.where);
             string run = r.Open.run;
             if (r.GoalEnd(g, why, end.Outcome, end.Cls, got, c, WorkArea(s), x))
             {
@@ -783,6 +784,7 @@ public static class AIExperience
             var sw = Stopwatch.StartNew();
             string lastKey = AIBrain.Goal.IsReal ? KeyOf(AIBrain.Goal) : S.lastEndedKey;
             var craftMemo = new Dictionary<string, (int, int)>();
+            var placeSlotMemo = new Dictionary<string, int>(StringComparer.Ordinal);
             var facts = r.CaptureReport(Cond(server, player), lastKey, candidates,
                 name => Enum.TryParse(name, out ObjectID id) && id != ObjectID.None ? AIMemory.CountOres(id) : 0,
                 name =>
@@ -790,11 +792,40 @@ public static class AIExperience
                     if (craftMemo.TryGetValue(name, out var v)) return v;
                     v = Enum.TryParse(name, out ObjectID id) && id != ObjectID.None ? CraftState(server, player, id) : (-1, -1);
                     craftMemo[name] = v; return v;
-                }, slim, unixNow);
+                }, slim, unixNow,
+                name =>
+                {
+                    if (placeSlotMemo.TryGetValue(name, out int st)) return st;
+                    st = Enum.TryParse(name, out ObjectID id) && id != ObjectID.None ? AIBasePlanPlace.PlaceSlotState(server, id) : -1;
+                    placeSlotMemo[name] = st; return st;
+                });
             AIPlayerSpikeMod.Log($"EXP: report facts captured in {sw.Elapsed.TotalMilliseconds:F1} ms (goal runs {r.Book.Rows.Count})");
             return facts;
         }
         catch (Exception e) { AIPlayerSpikeMod.LogError("exp: report capture failed", e); return null; }
+    }
+
+    // Returns item names whose latest unresolved place:<item> block is a main-base base_plan no_spot.
+    internal static List<string> UnresolvedPlaceNoSpotItems()
+    {
+        var list = new List<string>();
+        try
+        {
+            var r = RecHeld();
+            if (r == null) return list;
+            foreach (var kv in r.Book.ByKey)
+            {
+                if (!kv.Key.StartsWith("place:", StringComparison.Ordinal)) continue;
+                var bl = ExpReport.BlocksSinceDone(kv.Value);
+                if (bl.Count == 0) continue;
+                var last = bl[bl.Count - 1];
+                if (ExpResolve.Cls(last) != "no_spot" || last.placeSlot != 0) continue;
+                string item = kv.Key.Substring("place:".Length);
+                if (!string.IsNullOrEmpty(item)) list.Add(item);
+            }
+        }
+        catch { }
+        return list;
     }
 
     // ------------------------------------------------------------------ eating (먹은음식-기억, 2026-11-12)

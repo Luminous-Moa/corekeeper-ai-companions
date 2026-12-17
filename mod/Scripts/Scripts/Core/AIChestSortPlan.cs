@@ -46,7 +46,34 @@ public static class AIChestSortPlan
         var later = Later(steps, first, kindOf);
         var d = judge(st, k, PlacesOf(later, kindOf));
         Apply(st, k, later, kindOf, d);
+        if (d != null && d.Checked && !d.Allow) MarkSkippedChestTakes(steps, kindOf);
         return d;
+    }
+
+    // Marks preceding take steps for chest items whose only subsequent use in the plan is a skipped place step.
+    static void MarkSkippedChestTakes(IList<PlanStep> steps, Func<PlanStep, ChestStepKind> kindOf)
+    {
+        if (steps == null || steps.Count < 2) return;
+        for (int i = steps.Count - 2; i >= 0; i--)
+        {
+            var take = steps[i];
+            if (take == null || take.ChestSkip != null || !string.Equals(take.Do, "take", StringComparison.OrdinalIgnoreCase)) continue;
+            if (string.IsNullOrEmpty(take.Item)) continue;
+            bool hasSkippedPlace = false, usedElsewhere = false;
+            for (int j = i + 1; j < steps.Count; j++)
+            {
+                var next = steps[j];
+                if (next == null) continue;
+                if (next.ChestSkip != null)
+                {
+                    if (kindOf(next) == ChestStepKind.Place && string.Equals(next.Item, take.Item, StringComparison.OrdinalIgnoreCase))
+                        hasSkippedPlace = true;
+                    continue;
+                }
+                if (string.Equals(next.Item, take.Item, StringComparison.OrdinalIgnoreCase)) { usedElsewhere = true; break; }
+            }
+            if (hasSkippedPlace && !usedElsewhere) take.ChestSkip = ChestSkipNote.Silent;
+        }
     }
 
     // the decision onto the judged step and the chest steps after it (검수 B2: every later chest place too — a second place would find no

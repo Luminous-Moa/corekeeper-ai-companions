@@ -20,7 +20,7 @@ public static partial class AIPlanner
         public List<GearMove> Rows = new List<GearMove>();
         public GearMove Picked, Doing;
         public readonly HashSet<string> Said = new HashSet<string>(StringComparer.Ordinal);
-        public float RowsAt = -1e9f; public string RowsFor = "";
+        public float RowsAt = -1e9f; public string RowsFor = "", RowsPlanSig = "";
     }
     private static readonly Dictionary<string, UnusedMoveRun> _unusedMoveRuns = new Dictionary<string, UnusedMoveRun>(StringComparer.Ordinal);
     private static UnusedMoveRun UMove { get { string n = AIAgent.Cur?.Name ?? ""; if (!_unusedMoveRuns.TryGetValue(n, out var r)) _unusedMoveRuns[n] = r = new UnusedMoveRun(); return r; } }
@@ -146,21 +146,25 @@ public static partial class AIPlanner
         var res = new List<(string item, int count, string where)>();
         if (!AITestSwitches.ChestSortActive) return res;
         var run = UMove; string label = wait ? "⑥" : "T3";
-        if (run.RowsFor != label || now - run.RowsAt >= UnusedRowsSeconds) { run.Rows = UnusedBagMoves(server, player, label, failed); run.RowsAt = now; run.RowsFor = label; }
+        string planSig = AIUnusedGear.PlanUseSig(S.Plan);
+        if (run.RowsFor != label || run.RowsPlanSig != planSig || now - run.RowsAt >= UnusedRowsSeconds) { run.Rows = UnusedBagMoves(server, player, label, failed); run.RowsAt = now; run.RowsFor = label; run.RowsPlanSig = planSig; }
         foreach (var mv in run.Rows) if (failed == null || !failed.Contains(mv.Item)) res.Add((mv.Item, 1, mv.To));
         return res;
     }
-    // the slot of a picked idle row: -1 not a gear row (the bag tidy's first slot, as before); a gear row's slot when the four are still the
-    // same; -2 a gear row whose piece is not there now (no row: never another piece of that name)
+    // Returns the verified slot for a picked idle gear row (-1 non-gear, -2 ineligible/stale so never another piece of that name).
     internal static int UnusedRowSlot(World server, Entity player, string item, string where)
     {
         if (!AITestSwitches.ChestSortActive) return -1;
         var run = UMove; run.Picked = null; bool any = false;
+        GearFacts facts = null; bool read = false;
         foreach (var mv in run.Rows)
         {
             if (mv.Item != item || mv.To != where) continue;
             any = true;
-            if (AIInventory.Read(server, player, mv.Slot, out var x) && x.objectID.ToString() == mv.Item && x.variation == mv.Variation && (mv.Max <= 0 || x.amount == mv.Dur)) { run.Picked = mv; return mv.Slot; }
+            if (facts == null) { facts = AIUnusedGearFacts.Read(server, player, false, out _); read = !facts.Unread.Contains(facts.Me); }
+            if (!read) continue;
+            var now = facts.Pieces.Find(p => p.At == GearAt.Bag && p.Owner == facts.Me && p.Slot == mv.Slot);
+            if (AIUnusedMove.StepCheck(mv, now, true) == AIUnusedMove.StepWhy.Go) { run.Picked = mv; return mv.Slot; }
         }
         if (any) run.RowsAt = -1e9f;   // read the moves again at the next look
         return any ? -2 : -1;

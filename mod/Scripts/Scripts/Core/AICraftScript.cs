@@ -841,7 +841,7 @@ public struct StepPickMemo
     {
         if (kind == "continue") return default;
         var m = new StepPickMemo { Key = key ?? "", X = x, Y = y, Walk = kind == "dig" };
-        m.HasTile = kind == "dig" || kind == "place" || kind == "placetiles" || kind == "smelt" || kind == "smeltwait" || kind == "craft" || hasEntity;
+        m.HasTile = kind == "dig" || kind == "place" || kind == "placetiles" || kind == "smelt" || kind == "smeltwait" || kind == "craft" || kind == "root" || hasEntity;
         if (errand) { m.X = errandX; m.Y = errandY; m.HasTile = true; m.Walk = true; }
         return m;
     }

@@ -329,6 +329,10 @@
             "guid": "134d75f9085340bd8662d97a1a1218e6"
         },
         {
+            "path": "Scripts/Scripts/Core/AIReportGoalGround.cs",
+            "guid": "acaada7169104e18a9258ed459871f07"
+        },
+        {
             "path": "Scripts/Scripts/Core/AIReportGoal.cs",
             "guid": "47359bd4fc64d48921533d5feabac567"
         },
@@ -1531,6 +1535,10 @@
         {
             "path": "Scripts/Scripts/AIReportObsGather.cs",
             "guid": "bb4deba7cf9a417190bee458e6403c96"
+        },
+        {
+            "path": "Scripts/Scripts/AIReportGoalGroundGather.cs",
+            "guid": "cb8479f9486143ee863bbbee3afeef57"
         },
         {
             "path": "Scripts/Scripts/AIReportGather.cs",

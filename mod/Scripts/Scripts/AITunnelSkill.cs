@@ -761,6 +761,18 @@ public class TunnelSkill : AISkill
                         return false;
                     }
                 }
+                else if (bk.kind == PathBreak.RootTile)
+                {
+                    bool inEdgeOk = EdgeOk != null && EdgeOk.Contains(w.p);
+                    string edgeStop = AIBaseGuard.TunnelBreakProtectedRootStop(AIEdge.IsProtectedRoot(w.p), _allowEdge, inEdgeOk);
+                    if (edgeStop != null)
+                    {
+                        AIPlayerSpikeMod.Log($"SKILL 파들어가기: protected root stop at ({w.p.x},{w.p.y}): {edgeStop}");
+                        AIBrain.ForgetPlan(_target);
+                        Finish(SkillStatus.Failed, SummaryFact(server, player, edgeStop, edgeStop));
+                        return false;
+                    }
+                }
                 FailureReasonFact? limitFact = !brk ? AIGathering.WallLimitFact(server, player, w.p, "TunnelSkill 다음 파괴 자식 시작 전")
                     : bk.kind == PathBreak.RootTile ? AIGathering.RootLimitFact(server, player, w.p, "TunnelSkill 길의 큰 뿌리") : (FailureReasonFact?)null;
                 if (limitFact.HasValue) { ObserveOnce("explicit-max:" + w.p, limitFact.Value.Text); Finish(SkillStatus.Failed, SummaryFact(server, player, limitFact.Value.Text, limitFact.Value.Shape)); return false; }
@@ -1011,6 +1023,7 @@ public class TunnelSkill : AISkill
         if (c.Status == SkillStatus.Done || BreakSkill.GoneOther(c))   // 검수 1 중2 (c): an object someone else broke is out of the way as well
         {
             if (c is MineSkill || c is RootSkill || c is BreakSkill) { _wallsMined++; if (math.all(_childTarget == _target)) _minedTarget = true; }
+            if (c is RootSkill && c.Status == SkillStatus.Done) AIFarm.ReleaseAccessHoldsAfterRootCut(_childTarget);
             // farleg F0 (D1 실기 확인): a wall mined on a trip — the plan's cost 1 + 2·hits against the time it took, as walking tiles (WalkSpeed)
             if (c is MineSkill && _trip != null) AIPlayerSpikeMod.Log(AIWindowLeg.DigWords(Key, _childTarget.x, _childTarget.y, _childObj.ToString(), _childHits, now - c.StartTime, AIBody.WalkSpeed));
             NoteBrokenMineChild(server, c, true);

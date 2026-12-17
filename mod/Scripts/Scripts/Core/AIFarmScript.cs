@@ -21,6 +21,7 @@ public enum FarmRole
     RootAuto,
     RootHoe,
     RootWaterOrPlant,
+    RootHarvest,
     Harvest,
     Plant,
     SeedFetch,
@@ -954,6 +955,8 @@ public sealed class FarmScriptState : StepScriptState
 
             bool WaitBreakRow(FarmRow r) => Usable(r)
                 && ((r.Role == FarmRole.Harvest && !r.IsFarmWait)
+                    || r.Role == FarmRole.RootHarvest
+                    || r.Role == FarmRole.RootAuto
                     || r.Role == FarmRole.DesignatedTileWalk
                     || r.Role == FarmRole.FieldWalk);
             bool switchFromWait = runningWait && PickFarmAction(rows, f, P, WaitBreakRow, allowFarmWait: false, out _, out _, out _, out _);
@@ -1140,6 +1143,7 @@ public sealed class FarmScriptState : StepScriptState
         else if (mode == "harvest")
         {
             matched = PickRole(FarmRole.DesignatedTileWalk, "F-지정칸이동", "지정 수확 칸이 화면 밖이라 이동")
+                || PickRole(FarmRole.RootHarvest, "F-큰뿌리제거", "수확 접근을 막는 큰 뿌리 제거")
                 || PickRole(FarmRole.Harvest, "F-수확", "다 자란 작물 수확", r => !r.IsFarmWait)
                 || PickRole(FarmRole.FieldWalk, "F-밭으로이동", "화면 밖 밭으로 이동")
                 || PickFarmWait()

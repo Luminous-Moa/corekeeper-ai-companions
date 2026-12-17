@@ -1401,13 +1401,13 @@ public static partial class AIMaintenance
         return list;
     }
 
-    // Returns true when an in-view station is within station range or reachable by a usable walk-only route without digging.
+    // Returns true when an in-view station is within station range or reachable by a usable direct walk-only route without digging.
     internal static bool CanActAtVisibleStation(World world, Entity player, ObjectID stationId, int2 tile)
     {
         float dist = math.distance(AIBody.Pos(world, player).xz, (float2)tile);
         if (dist <= AICraft.StationRange) return true;
-        var stands = AICraft.StandTilesFor(world, player, new AIMemory.Station { id = stationId, tile = tile });
-        bool walkRoute = AIBrain.CanUseApproachPlan(AIApproach.FirstCached(world, player, stands, out _, out _, walkOnly: true));
+        var stands = AICraft.DirectWalkStandsFor(world, player, stationId, tile, AICraft.StationRange);
+        bool walkRoute = stands.Count > 0 && AIBrain.CanUseApproachPlan(AIApproach.FirstCached(world, player, stands, out _, out _, walkOnly: true));
         return AIMaintenanceScript.CanActAtVisible(dist, AICraft.StationRange, walkRoute);
     }
 
@@ -1433,6 +1433,15 @@ public static partial class AIMaintenance
             {
                 var mem = new AIMemory.Station { id = st.id, tile = st.tile, seenUnix = st.seenUnix };
                 route = AIApproach.FirstCached(world, player, AICraft.StandTilesFor(world, player, mem), out stand, out routeWhy);
+                if (!AIBrain.CanUseApproachPlan(route))
+                {
+                    var rootStands = AICraft.RootStandTilesFor(world, player, mem);
+                    if (rootStands.Count > 0)
+                    {
+                        var rootRoute = AIApproach.FirstCached(world, player, rootStands, out int2 rootStand, out string rootWhy);
+                        if (AIBrain.CanUseApproachPlan(rootRoute)) { route = rootRoute; stand = rootStand; routeWhy = rootWhy; }
+                    }
+                }
             }
             bool routeUsable = AIBrain.CanUseApproachPlan(route);
             usableKnown?.Add(st);

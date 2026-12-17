@@ -27,11 +27,24 @@ public static partial class AIPlanner
             if (UnusedNowMs < u.RetryMs) return null;
         }
         // 고침 1 (검수 하-1): the lease clears itself on another world (UnusedAskLease.World, looked at before the lease is taken)
-        u.Reset(w);   // 고침 2 (검수 중-3): the per-world values (J, MemoryOnly, Dirty) start again — a statement of its own, never in a comment
+        u.Reset(w);
         string path = UnusedJudgedPath(w);
         try
         {
-            string text = File.Exists(path) ? File.ReadAllText(path, System.Text.Encoding.UTF8) : File.Exists(path + ".tmp") ? File.ReadAllText(path + ".tmp", System.Text.Encoding.UTF8) : "";
+            bool waited = AIRecords.WaitPath(path, "unused-gear.json load");
+            if (!waited)
+            {
+                u.RetryMs = UnusedNowMs + 5000;
+                AIPlayerSpikeMod.Log($"UNUSED: {path} writer busy (no gear lines, read again in 5 s)");
+                return null;
+            }
+            string text = "";
+            if (File.Exists(path)) text = File.ReadAllText(path, System.Text.Encoding.UTF8);
+            else if (File.Exists(path + ".tmp"))
+            {
+                string tmpText = File.ReadAllText(path + ".tmp", System.Text.Encoding.UTF8);
+                if (AICharLoad.LooksWhole(tmpText)) text = tmpText;
+            }
             var g = GearJudged.Parse(text);
             if (g == null) { u.J = new GearJudged(); u.MemoryOnly = true; AIPlayerSpikeMod.Log($"UNUSED: {path} is not a judged-gear file of this form — left as it is (never saved over); kept in memory only"); return u.J; }
             u.J = g; AIPlayerSpikeMod.Log($"UNUSED: read {path} ({g.Count} pieces)");
@@ -44,14 +57,21 @@ public static partial class AIPlanner
         var u = _unusedWorld;
         if (u.J == null || string.IsNullOrEmpty(u.World)) return;
         if (u.MemoryOnly) { u.Dirty = false; return; }
-        string path = UnusedJudgedPath(u.World);
+        string world = u.World;
+        string path = UnusedJudgedPath(world);
+        var target = u.J;
         try
         {
-            Directory.CreateDirectory(Path.GetDirectoryName(path));
-            string tmp = path + ".tmp";
-            File.WriteAllText(tmp, u.J.Write(), new System.Text.UTF8Encoding(false));
-            if (File.Exists(path)) File.Replace(tmp, path, null); else File.Move(tmp, path);
+            string text = target.Write();
             u.Dirty = false;
+            AIRecords.Writer.Replace(path, text, AIRecordWriter.Utf8, null, failedPath =>
+            {
+                if (ReferenceEquals(u.J, target) && u.World == world && string.Equals(path, failedPath, StringComparison.Ordinal))
+                {
+                    u.Dirty = true;
+                    u.RetryMs = UnusedNowMs + 5000;
+                }
+            });
         }
         catch (Exception e) { u.Dirty = true; u.RetryMs = UnusedNowMs + 5000; AIPlayerSpikeMod.LogError($"UNUSED: {path} not saved (kept in memory, tried again)", e); }
     }

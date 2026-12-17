@@ -2,7 +2,7 @@
 
 Core Keeper 게임 속에서 **Claude, ChatGPT 같은 AI가 실제 플레이어 캐릭터(몸)를 갖고**, 채팅으로 자연스럽게 대화하고 기억하며 함께 탐험·전투·생활하는 동료 모드입니다.
 
-> 현재 **한국어 · Windows 64-bit(x64) · Node.js 24 이상**을 지원하는 초기 데모 버전(`0.1.0-demo`)입니다.
+> 현재 **한국어 · Windows 64-bit(x64) · Node.js 24 이상**을 지원하는 초기 데모 버전(`0.1.1-demo`)입니다.
 
 ---
 
@@ -71,6 +71,7 @@ Core Keeper 게임 속에서 **Claude, ChatGPT 같은 AI가 실제 플레이어 
 
 - [README.md](README.md) — 소개 및 빠른 시작
 - [INSTALL.md](INSTALL.md) — AI 에이전트(Claude Code · Codex) 및 수동 설치 절차서
+- [CHANGELOG.md](CHANGELOG.md) — 버전별 변경 이력 및 업데이트 안내
 - [ARCHITECTURE.md](ARCHITECTURE.md) — 기술 아키텍처 심층 해설 (구현 원리 · 코드 근거 포함)
 - [LICENSE](LICENSE) — 라이선스 및 제3자 폰트 고지
 - `mod/` — GitHub Releases의 `CoreKeeperAICompanions-mod-<버전>.zip`과 동일한 모드 실행 소스(C#)

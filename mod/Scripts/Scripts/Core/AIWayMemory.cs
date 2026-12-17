@@ -107,6 +107,8 @@ public sealed class WayEvidence
     public byte TileState = 255;                          // a farm cell: dug · wet · crop bits (255 not known)
     public string Blocks = "";                            // what blocked, in short words (reports)
     public bool NoWayEnd;                                 // the end's own value said no way (AIOutcomes.NoPath)
+    public bool FarmAccessHold;                           // true when a FarmHold came from stand/nav access failure (not harm/no_hand)
+    public (int x, int y)[] BlockTiles;                   // observed blocking tiles associated with an access/nav failure
     public FledFacts Fled;
 }
 

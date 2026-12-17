@@ -21,6 +21,10 @@ public static partial class AIShare
         public readonly ShareReportHistory Reports = new ShareReportHistory();
         public readonly ShareDepositState Deposits = new ShareDepositState();
         public readonly ShareTakeCut TakeCut = new ShareTakeCut();
+        public string LastSigSource;
+        public int LastSigIndex = -1, LastSigCount = -1, LastSigGoalRev = -1;
+        public bool LastSigHeld;
+        public string LastSig;
     }
     private static readonly Dictionary<string, Mine> _mine = new Dictionary<string, Mine>(StringComparer.Ordinal);
     private static Mine M { get { string n = AIAgent.Cur.Name; if (!_mine.TryGetValue(n, out var m)) _mine[n] = m = new Mine(); return m; } }
@@ -46,7 +50,16 @@ public static partial class AIShare
         SortTick(server, player);   // 상자분류정리 K7: chestsort turned off → the sort carries' marks go; SORT-AUDIT every 5 min (off from the start: nothing)
         DeferTick(server, player);   // 상자분류정리 D-S1: the carried list — the world's file read once, cut to the bag (off: nothing)
         foreach (var gone in Registry.Expire(ms)) { Board.RemoveMember(gone); AIPlayerSpikeMod.Log($"SHARE {gone}: dropped (no publish for {(int)AIShareRules.TtlSeconds} s, not held)"); }
-        string sig = $"{st.Source}|{st.Index}|{st.Count}|{AIGoals.GoalRevision}|{AITestControl.Held}";
+        string stSource = st.Source ?? "";
+        int stIndex = st.Index, stCount = st.Count, goalRev = AIGoals.GoalRevision;
+        bool held = AITestControl.Held;
+        if (m.LastSig == null || !string.Equals(m.LastSigSource, stSource, StringComparison.Ordinal)
+            || m.LastSigIndex != stIndex || m.LastSigCount != stCount || m.LastSigGoalRev != goalRev || m.LastSigHeld != held)
+        {
+            m.LastSigSource = stSource; m.LastSigIndex = stIndex; m.LastSigCount = stCount; m.LastSigGoalRev = goalRev; m.LastSigHeld = held;
+            m.LastSig = $"{stSource}|{stIndex}|{stCount}|{goalRev}|{held}";
+        }
+        string sig = m.LastSig;
         // 공용 게시 틈 (fix.md 제안 1): what I see of my stations (each one's input / output, my put records' put / taken) is part of the
         // gate — a station that changed is published at the next tick (no oftener than LookRepublishSeconds), not up to 2 s later
         long look = 0;

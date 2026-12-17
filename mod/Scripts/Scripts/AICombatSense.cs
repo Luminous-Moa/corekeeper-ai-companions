@@ -41,7 +41,7 @@ public static class AICombatSense
 
     public sealed class KindInfo
     {
-        public ObjectID Id; public bool Known, Melee, Jump, Range, Charge, Touch, Boss;
+        public ObjectID Id; public bool Known, Melee, Jump, Range, Beam, Mortar, Charge, Touch, Boss;
         public float Reach = -1f, Anticipation = -1f, HitAt = -1f, AttackLen = -1f, Centre = -1f, Radius = -1f, BoxA = -1f, BoxB = -1f, LungeSpeed = -1f, Pushback = -1f;
         public float3 Offset; public bool HasOffset;
         public bool NoAimWindup, AimFixed, LungeAlways, AxisAim;
@@ -67,6 +67,7 @@ public static class AICombatSense
         public float3 Pos; public int Hp; public float Dist;
         public int Phase; public float PhaseLeft = -1f, CooldownLeft = -1f; public bool HitDone, State0;
         public bool TargetsMe, Blocked; public float SlowAt = -99f; public bool SlowRead;
+        public bool RangedAttackingMe; public float RangedAttackAt = -999f;
         public float TargetsMeAt = -999f; // realtime it last targeted me (1b-2: it drops and takes up its target many times a fight)
         public float HitMeAt = -999f;     // realtime of its last hit on me (my health dropped on its attack, or the game's damage record named it)
         public double TellEndAt = double.NaN; public float3 TellEndPos; int _lastPhase;   // the game time its last wind-up ended, and where it stood then
@@ -207,7 +208,8 @@ public static class AICombatSense
             bool hasPr = em.HasComponent<ObjectPropertiesCD>(e);
             var pr = hasPr ? em.GetComponentData<ObjectPropertiesCD>(e) : default;
             k.Melee = em.HasComponent<MeleeAttackStateCD>(e); k.Jump = em.HasComponent<JumpAttackStateCD>(e);
-            k.Range = em.HasComponent<RangeAttackStateCD>(e); k.Charge = em.HasComponent<ChargeAttackStateCD>(e);
+            k.Range = em.HasComponent<RangeAttackStateCD>(e); k.Beam = em.HasComponent<BeamAttackStateCD>(e); k.Mortar = em.HasComponent<ShootMortarProjectileStateCD>(e);
+            k.Charge = em.HasComponent<ChargeAttackStateCD>(e);
             k.Touch = em.HasComponent<TouchAttackCD>(e);
             if (k.Melee)
             {
@@ -261,6 +263,30 @@ public static class AICombatSense
                 if (k.Charge || gm.attacks.Exists(x => x.kind == "charge")) { k.CommitP = CommitProfile.FromFacts(gm); facts += $" commitProfile [{k.CommitP.Text()}]"; }
                 facts += $" oneHitData {k.OneHitData}{(k.OneHitKind != "" ? "(" + k.OneHitKind + ")" : "")}";
                 facts += $" chase {N(gm.chaseTilesPerSec)} boss {(gm.isBoss == true ? 1 : 0)} attacks [{string.Join(",", gm.attacks.ConvertAll(x => x.kind))}] otherAttacks [{k.OtherAttacks}]";
+            }
+            if (k.RangeMax <= 0f)
+            {
+                float ecsRange = 0f;
+                if (k.Range)
+                {
+                    var ra = em.GetComponentData<RangeAttackStateCD>(e);
+                    if (ra.maxDistanceFromTargetToAllowAttack > ecsRange) ecsRange = ra.maxDistanceFromTargetToAllowAttack;
+                }
+                if (k.Beam)
+                {
+                    var ba = em.GetComponentData<BeamAttackStateCD>(e);
+                    if (ba.beamReachDistance > ecsRange) ecsRange = ba.beamReachDistance;
+                }
+                if (k.Mortar)
+                {
+                    var ma = em.GetComponentData<ShootMortarProjectileStateCD>(e);
+                    if (ma.minMaxDistanceToTargetToShootSqr.y > 0f)
+                    {
+                        float mr = math.sqrt(ma.minMaxDistanceToTargetToShootSqr.y);
+                        if (mr > ecsRange) ecsRange = mr;
+                    }
+                }
+                if (ecsRange > 0f) { k.RangeMax = ecsRange; facts += $" ecsRangeMax {ecsRange:0.#}"; }
             }
             k.Boss = k.Boss || IsBossEntity(em, e, id);
             try { if (em.HasComponent<LevelCD>(e)) k.Level0 = em.GetComponentData<LevelCD>(e).level; } catch { }   // P1a (7절 측정: is the enemy's level read)
@@ -442,7 +468,6 @@ public static class AICombatSense
                         // inner state 0: the state was entered this tick and its wind-up timer starts on the next one
                         f.PhaseLeft = m.internalTimer.isRunning ? Left(m.internalTimer, st.T) : m.internalState == 0 ? k.Anticipation : -1f;
                         f.HitDone = m.hitDone; f.State0 = f.Phase == 1 && m.internalState == 0 && !m.internalTimer.isRunning;
-                        if (m.aimingAtEntity == player && !f.TargetsMe) { f.TargetsMe = true; st.AddEvent("targetsMe"); }
                     }
                     else if (em.HasComponent<AttackCooldownTimerCD>(e))
                     {
@@ -458,14 +483,24 @@ public static class AICombatSense
                 }
                 if (f.Phase == 2) { float lunge = math.distance(f.Pos.xz, f.TellEndPos.xz); if (lunge > k.LungeMax && lunge < 6f) k.LungeMax = lunge; }
                 f.LastPhase = f.Phase;
-                if (now - f.SlowAt >= 0.2f)
+                bool was = f.TargetsMe, wasRanged = f.RangedAttackingMe;
+                bool hasTarget = false;
+                Entity tgt = Entity.Null;
+                StateID curState = StateID.Idle;
+                try { hasTarget = AIEdge.TryReadTarget(em, e, out tgt, out curState); } catch { }
+                bool readTarget = hasTarget && tgt == player;
+                f.TargetsMe = readTarget;
+                if (AICombatScript.HitTargetsMe(f.TargetsMe, f.HitMeAt > -900f ? now - f.HitMeAt : -1f, P)) f.TargetsMe = true;
+                f.RangedAttackingMe = readTarget && AIEdge.IsRangedAttackState(em, e, curState);
+                if (f.RangedAttackingMe) f.RangedAttackAt = now;
+                else if (hasTarget && tgt != player) f.RangedAttackAt = -999f;
+                if (was != f.TargetsMe) st.AddEvent(f.TargetsMe ? "targetsMe" : "targetsMeOff");
+                bool needBlocked = now - f.SlowAt >= 0.2f || (!was && f.TargetsMe) || (!wasRanged && f.RangedAttackingMe);
+                if (needBlocked)
                 {
                     f.SlowAt = now;
-                    bool was = f.TargetsMe, wasBlocked = f.Blocked;
-                    try { f.TargetsMe = AIEdge.TargetsMe(server, e, player); } catch { }
-                    if (AICombatScript.HitTargetsMe(f.TargetsMe, f.HitMeAt > -900f ? now - f.HitMeAt : -1f, P)) f.TargetsMe = true;   // e96808fd 실기 결함 2: it hit me lately
+                    bool wasBlocked = f.Blocked;
                     try { if (tiles == null) tiles = new AITileReader(server); f.Blocked = Blocked(tiles, st.Me.xz, f.Pos.xz); } catch { }
-                    if (f.SlowRead && was != f.TargetsMe) st.AddEvent(f.TargetsMe ? "targetsMe" : "targetsMeOff");
                     if (f.SlowRead && wasBlocked != f.Blocked) st.AddEvent(f.Blocked ? "blocked" : "unblocked");
                     f.SlowRead = true;
                 }
@@ -546,7 +581,7 @@ public static class AICombatSense
             var id = em.HasComponent<ObjectDataCD>(e) ? em.GetComponentData<ObjectDataCD>(e).objectID : ObjectID.None;
             if (id == ObjectID.None) return false;
             var k = KindOf(em, e, id);
-            return k.Known && (k.Range || k.RangeMax > 0f);
+            return k.Known && (k.Range || k.Beam || k.Mortar || k.RangeMax > 0f);
         }
         catch { return false; }
     }

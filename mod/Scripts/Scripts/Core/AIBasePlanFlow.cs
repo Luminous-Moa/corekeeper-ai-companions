@@ -158,7 +158,8 @@ public static class AIBasePlanFlow
     public const long AutoGapMs = 20 * 60 * 1000L;        // 4.4: an auto base_plan once in 20 min a base
     public const long FarmAutoGapMs = 15 * 60 * 1000L;    // farm_plan's auto (F1 · F2 · F6): 4 an hour at most anyway
     public const long HostGapMs = 60 * 1000L;             // P5 '/ai base 설계 다시' once in 60 s
-    public const int HourJudges = 4;                      // 4.4: base_plan 4, farm_plan 4 an hour a world
+    public const int HourJudges = 50;                     // per-kind hourly limit for base_plan sends and farm_plan starts
+    public static readonly long[] BasePlanRetryMs = { 60 * 1000L, 60 * 1000L, 2 * 60 * 1000L, 5 * 60 * 1000L };
     public const double ZoneOut = 0.2;                    // P4: a zone over 20 % out of the range
     public const int StuckTries = 2;                      // 4.3: tries 2 → stuck
     // B7 검수 꼭 3: the judge down, the runner gave up — the auto calls try again this after the last failure. 3판 2.1 (사용자 결정): 1 min
@@ -172,7 +173,24 @@ public static class AIBasePlanFlow
     // game's one reader is AIBasePlan (On · DigOn · GroundOn).
     public const string OffFile = "baseplan.off", DigOffFile = "baseplan-dig.off", GroundOffFile = "baseplan-ground.off";
     public const string MoveOffFile = "baseplan-move.off";   // ②단계 N5 (5.1): the moves (on unless there). 3판 2.5: baseplan-near.off gone with the near fill
-    public static string OffPath(string aiPlayersDir, string file = OffFile) => System.IO.Path.Combine(aiPlayersDir, file);
+    sealed class PathCache { public readonly string Dir, Path; public PathCache(string d, string p) { Dir = d; Path = p; } }
+    static PathCache _offCache, _digOffCache, _groundOffCache, _moveOffCache;
+    static string CachedOffPath(ref PathCache slot, string aiPlayersDir, string file)
+    {
+        var c = System.Threading.Volatile.Read(ref slot);
+        if (c != null && string.Equals(c.Dir, aiPlayersDir, StringComparison.Ordinal)) return c.Path;
+        string p = System.IO.Path.Combine(aiPlayersDir, file);
+        if (aiPlayersDir != null) System.Threading.Volatile.Write(ref slot, new PathCache(aiPlayersDir, p));
+        return p;
+    }
+    public static string OffPath(string aiPlayersDir, string file = OffFile)
+    {
+        if (file == OffFile) return CachedOffPath(ref _offCache, aiPlayersDir, OffFile);
+        if (file == DigOffFile) return CachedOffPath(ref _digOffCache, aiPlayersDir, DigOffFile);
+        if (file == GroundOffFile) return CachedOffPath(ref _groundOffCache, aiPlayersDir, GroundOffFile);
+        if (file == MoveOffFile) return CachedOffPath(ref _moveOffCache, aiPlayersDir, MoveOffFile);
+        return System.IO.Path.Combine(aiPlayersDir, file);
+    }
     public static bool SwitchOn(string aiPlayersDir, Func<string, bool> exists, string file = OffFile)
     {
         try
@@ -188,7 +206,7 @@ public static class AIBasePlanFlow
         Name = "base_plan", LoadTag = "baseplan", Order = 1, Members = new[] { "claude", "gpt", "gemini", "grok" }, PassOn = true,
         PromptRev = AIBasePlanMap.PromptRev, AutoGapMs = AutoGapMs, HostGapMs = HostGapMs,
         Radius = AIBaseAreaMap.Radius, WideRadius = AIBaseAreaMap.WideRadius, Read = ReadBasePlan,
-        LostMs = BasePlanLostMs, RetryMs = new[] { 60 * 1000L }, RetryForever = true, HourSends = HourJudges,   // 3판 2.1
+        LostMs = BasePlanLostMs, RetryMs = BasePlanRetryMs, RetryForever = true, HourSends = HourJudges,
     };
     public static readonly JudgeKind FarmPlan = new JudgeKind
     {
@@ -392,6 +410,45 @@ public static class AIBasePlanFlow
     /// </summary>
     /// <summary>review-b9-fix 확인 A · C: an S-slot key the B9 hook only recorded (NoteSlot) — no try, no judgement, no dig waited for, not stuck.</summary>
     public static bool RecordedOnly(BasePlanSignal s) => s != null && s.Recorded && s.Key.StartsWith("slot:", StringComparison.Ordinal) && !s.Stuck && s.Tries == 0 && s.Wait == "" && !s.Judged;
+
+    // Returns Stands=false signals for slot:* entries not in skipKeys, not waiting on an open dig job,
+    // and now satisfied by a usable non-digging free slot in r.Slots.
+    public static List<SignalNow> ResolvedSlotSignals(BasePlanRecord r, ICollection<string> skipKeys = null)
+    {
+        var list = new List<SignalNow>();
+        if (r == null || r.Signals.Count == 0) return list;
+        HashSet<(int x, int y)> openDig = null;
+        foreach (var s in r.Signals)
+        {
+            if (s == null || !s.Key.StartsWith("slot:", StringComparison.Ordinal)) continue;
+            if (skipKeys != null && skipKeys.Contains(s.Key)) continue;
+            if (!string.IsNullOrEmpty(s.Wait))
+            {
+                var wd = r.Dig(s.Wait);
+                if (wd != null && wd.Open && DigMatchesSignal(r, wd, s.Key)) continue;
+            }
+            if (openDig == null) openDig = OpenDigTiles(r);
+            if (PlanDefers.Stands(r.Slots, s.Key, openDig) == false)
+                list.Add(new SignalNow { Key = s.Key, Stands = false, Worker = true });
+        }
+        return list;
+    }
+
+    internal static bool DigMatchesSignal(BasePlanRecord rec, BasePlanDig dig, string key)
+    {
+        var slot = AIBasePlanRules.SlotSignal(key);
+        return !slot.ok || dig.For == slot.kind || dig.For == "" || DigSuppliesSlot(rec, dig, slot);
+    }
+
+    internal static bool DigSuppliesSlot(BasePlanRecord rec, BasePlanDig dig, (bool ok, string item, int w, int h, string kind) slot)
+    {
+        var tiles = new HashSet<(int x, int y)>(AIBaseWiden.Tiles(dig.Todo));
+        tiles.UnionWith(AIBaseWiden.Tiles(dig.Dug));
+        foreach (var s in rec.Slots)
+            if (s.State == BasePlanSlot.Free && s.ForMove == "" &&
+                s.W >= slot.w && s.H >= slot.h && AIBasePlanSlots.KindOf(s.Item) == slot.kind && AIBasePlanSlots.Digging(s, tiles)) return true;
+        return false;
+    }
 
     public static BasePlanRecord Apply(BasePlanRecord prev, JudgeJob job, BasePlanVerdict v, BasePlanJudgeMap read, long unix, string inputFile, out string digId)
     {
@@ -864,9 +921,10 @@ public sealed class BasePlanBrain
         Say($"judge back for {baseId} ({why})");
     }
 
-    // host: P5 (the host asked) — not held by the judge being down
+    // host: manual host command — bypasses judge-down cooldown and hourly cap
     JudgeTrig? Start(JudgeKind k, string baseId, int x, int y, JudgeWhy why, long now, string what, string member = null, bool host = false)
     {
+        bool bypassCap = host || why == JudgeWhy.Test;
         if (why != JudgeWhy.Test)
         {
             // quiet while the runner's auto gap holds (the look comes every second: no log line a look)
@@ -881,17 +939,19 @@ public sealed class BasePlanBrain
                     return JudgeTrig.Limited;
                 }
             }
-            // 3판 2.1: base_plan's 4 an hour are its sends (retries, the ask again and turn 2 included); farm_plan's its judgements
-            int used = k == AIBasePlanFlow.BasePlan ? Flow.SendsInHour(k.Name, now) : StartsInHour(k.Name, now);
-            if (used >= AIBasePlanFlow.HourJudges)
+            if (!bypassCap)
             {
-                if (_capSaid.Add(k.Name)) Say($"{what}: {k.Name} {AIBasePlanFlow.HourJudges} {(k == AIBasePlanFlow.BasePlan ? "sends" : "judgements")} this hour — not now");
-                return JudgeTrig.Limited;
+                int used = k == AIBasePlanFlow.BasePlan ? Flow.SendsInHour(k.Name, now) : StartsInHour(k.Name, now);
+                if (used >= AIBasePlanFlow.HourJudges)
+                {
+                    if (_capSaid.Add(k.Name)) Say($"{what}: {k.Name} {AIBasePlanFlow.HourJudges} {(k == AIBasePlanFlow.BasePlan ? "sends" : "judgements")} this hour — not now");
+                    return JudgeTrig.Limited;
+                }
+                _capSaid.Remove(k.Name);
             }
-            _capSaid.Remove(k.Name);
         }
         bool had = Job(k, baseId) != null;
-        var tr = Flow.Trigger(k, baseId, x, y, why, now, 0, member);
+        var tr = Flow.Trigger(k, baseId, x, y, why, now, 0, member, bypassCap: bypassCap);
         if (!had && (tr == JudgeTrig.Queued || tr == JudgeTrig.Later || tr == JudgeTrig.Restarted) && why != JudgeWhy.Test) _starts.Add((k.Name, now));
         if (!had && tr != JudgeTrig.Limited && tr != JudgeTrig.Refused) _downWaitSaid.Remove(baseId);
         Say($"{what}: {k.Name} {baseId} ({x},{y}) {why} → {tr}");
@@ -1075,12 +1135,11 @@ public sealed class BasePlanBrain
         return Start(AIBasePlanFlow.BasePlan, l.BaseId, l.X, l.Y, test ? JudgeWhy.Test : JudgeWhy.HostAgain, now, test ? "P5 test" : "P5 host", member, host: true);
     }
 
-    /// <summary>A farm_plan trigger (B10's F1 · F2 · F5 · F6 call it): auto First / Changed, host HostAgain.</summary>
-    public JudgeTrig? Farm(BasePlanLook l, JudgeWhy why, long now, string what)
+    /// <summary>A farm_plan trigger (F1 · F2 · F5 · F6): auto First / Changed, host HostAgain.</summary>
+    public JudgeTrig? Farm(BasePlanLook l, JudgeWhy why, long now, string what, bool host = false)
     {
         if (l == null || !l.On) return null;
-        var tr = Start(AIBasePlanFlow.FarmPlan, l.BaseId, l.X, l.Y, why, now, what);
-        // 확인 2 · review-b10-fix 좋음 5: the host's ask opens the held seeds only when its judgement started (not when the 4 an hour refused it)
+        var tr = Start(AIBasePlanFlow.FarmPlan, l.BaseId, l.X, l.Y, why, now, what, host: host);
         if (why == JudgeWhy.HostAgain && (tr == JudgeTrig.Queued || tr == JudgeTrig.Later || tr == JudgeTrig.Restarted) && _farmFail.Remove(l.BaseId ?? "base"))
             Say("farm plan: the host asks again — the failed judgement's seeds are open again");
         return tr;
@@ -1141,7 +1200,12 @@ public sealed class BasePlanBrain
         var key = SignalNow.FirstFarmKey;
         if (Pending(AIBasePlanFlow.BasePlan, l.BaseId))
         {
-            if (host && SignalOf(l.BaseId) != key) _firstFarmHost.Add(point);
+            if (host)
+            {
+                if (SignalOf(l.BaseId) != key) _firstFarmHost.Add(point);
+                else if (Job(AIBasePlanFlow.BasePlan, l.BaseId)?.State != JudgeState.Sent)
+                    Flow.Trigger(AIBasePlanFlow.BasePlan, l.BaseId, l.X, l.Y, JudgeWhy.HostAgain, now, bypassCap: true);
+            }
             return host ? JudgeTrig.Merged : (JudgeTrig?)null;
         }
         var s = rec.Signal(key);
@@ -1325,20 +1389,9 @@ public sealed class BasePlanBrain
     }
 
     static bool DigMatchesSignal(BasePlanRecord rec, BasePlanDig dig, string key)
-    {
-        var slot = AIBasePlanRules.SlotSignal(key);
-        return !slot.ok || dig.For == slot.kind || dig.For == "" || DigSuppliesSlot(rec, dig, slot);
-    }
-
+        => AIBasePlanFlow.DigMatchesSignal(rec, dig, key);
     static bool DigSuppliesSlot(BasePlanRecord rec, BasePlanDig dig, (bool ok, string item, int w, int h, string kind) slot)
-    {
-        var tiles = new HashSet<(int x, int y)>(AIBaseWiden.Tiles(dig.Todo));
-        tiles.UnionWith(AIBaseWiden.Tiles(dig.Dug));
-        foreach (var s in rec.Slots)
-            if (s.State == BasePlanSlot.Free && s.ForMove == "" &&
-                s.W >= slot.w && s.H >= slot.h && AIBasePlanSlots.KindOf(s.Item) == slot.kind && AIBasePlanSlots.Digging(s, tiles)) return true;
-        return false;
-    }
+        => AIBasePlanFlow.DigSuppliesSlot(rec, dig, slot);
 
     // review-b8a 확인 2 (HEAD): digOff — the try is of a widening that could not dig (the answer judged with NoDig, or digging off
     // now); stuck by it is a dig_off stuck, released when digging is on again (HEAD 결정 5)
@@ -1579,6 +1632,25 @@ public sealed class BasePlanBrain
         rec.Signals.Remove(s);
         Say($"signal {key} cleared (a slot of that size again)");
         return true;
+    }
+
+    /// <summary>Returns the current base_plan request status when no slot is available.</summary>
+    public PlanNoSlotState NoSlotStatus(string baseId, long now, out int waitMin)
+    {
+        waitMin = 0;
+        baseId = baseId ?? "base";
+        if (Flow.InFlight != null && Flow.InFlight.Kind == AIBasePlanFlow.BasePlan.Name && Flow.InFlight.BaseId == baseId)
+            return PlanNoSlotState.Requested;
+        var j = Job(AIBasePlanFlow.BasePlan, baseId);
+        if (j != null && (j.BypassCap || j.Why == JudgeWhy.Test))
+            return PlanNoSlotState.Requested;
+        long w = Math.Max(Math.Max(0, Flow.SendAllowed(AIBasePlanFlow.BasePlan, now) - now), Flow.HourWaitMs(now));
+        if (w > 0)
+        {
+            waitMin = (int)Math.Max(1, (w + 59_999) / 60_000);
+            return PlanNoSlotState.Capped;
+        }
+        return j != null ? PlanNoSlotState.Requested : PlanNoSlotState.NotRequested;
     }
 
     /// <summary>

@@ -54,7 +54,7 @@ public static class AIActions
         ["smelt"] = new AIAction { Make = c => AISmelt.Make(c), Stale = (w, p, c) => AISmelt.Stale(w, p, c) },   // 2026-11-08 자동 가공
         ["smeltwait"] = new AIAction { Make = c => AISmelt.Make(c), Stale = (w, p, c) => AISmelt.Stale(w, p, c) },
         ["sleep"] = new AIAction { Make = c => AIBed.Make(c), Stale = (w, p, c) => AIBed.Stale(w, p, c) },   // 2026-11-08 gap M2: a bed from the life tree
-        ["root"] = new AIAction { Make = c => new RootSkill(c.tile) },
+        ["root"] = new AIAction { Make = c => new RootSkill(c.tile), Stale = RootStale },
         ["away"] = new AIAction { Make = c => c.key == KeepAwaySkill.FarKey ? new KeepAwaySkill(KeepAwaySkill.FarDist, KeepAwaySkill.FarSeconds, c.tile) { Key = KeepAwaySkill.FarKey, WorkKey = FailureWorkKeyFact.Plain(KeepAwaySkill.FarKey) } : new KeepAwaySkill(5f, 3f, c.tile), Stale = AwayStale },
         ["retreat"] = new AIAction { Make = c => new RetreatSkill(c.tile, string.IsNullOrEmpty(c.targetLabel) ? "코어 스폰 자리" : c.targetLabel, c.retreatInside, c.retreatRoute) },   // 단계 3: retreatInside = the point is inside the base
         ["continue"] = new AIAction { Stale = ContinueStale },
@@ -117,6 +117,12 @@ public static class AIActions
         if (AIWallData.TryGet(server, wall.tileset, out _, out _, out ObjectID obj) && AIWayLayer.PlacedWallCloser(server, player)(c.tile, obj))
             return "기지 안 놓인 벽으로 분류되어 채집 불가";
         if (AIEdge.IsProtectedWall(c.tile)) return "공용 기지 둘레·문 옆 벽이라 채집 불가";
+        return null;
+    }
+
+    private static string RootStale(World server, Entity player, AICandidate c)
+    {
+        if (AIEdge.IsProtectedRoot(c.tile)) return "공용 기지 둘레·문 옆 큰 뿌리라 채집 불가";
         return null;
     }
 

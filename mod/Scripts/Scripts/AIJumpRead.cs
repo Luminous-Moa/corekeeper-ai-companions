@@ -6,7 +6,7 @@
 //   - the landing's centre: the target's place on the frame the air starts [측정: the jump lands there, 1.6~1.9 tiles a jump]
 //   - the air's / the landing pause's rest, and the attack cooldown (AttackCooldownTimerCD: started as the state is left after the
 //     pause, minCooldown~maxCooldown; JumpAttackStateRequest waits for it — decompiled JumpAttackStateSystem:270-276)
-// Read only. AIEdge.Targets reads the jump target through Resolve too (P2: a slime in its jump targets this character).
+// Read only. AIEdge.TryReadTarget resolves targets through AIJumpRead.Resolve too.
 using Pug.UnityExtensions;
 using Unity.Entities;
 using Unity.Mathematics;
@@ -19,8 +19,8 @@ public static class AIJumpRead
         try
         {
             if (e == Entity.Null || !em.Exists(e)) return e;
-            if (em.HasComponent<PlayerGhostExtrapolated>(e)) { var p = em.GetComponentData<PlayerGhostExtrapolated>(e).playerGhost; if (p != Entity.Null) return p; }
-            if (em.HasComponent<EntityPartCD>(e)) { var m = em.GetComponentData<EntityPartCD>(e).mainEntity; if (m != Entity.Null) return m; }
+            if (em.HasComponent<PlayerGhostExtrapolated>(e)) { var p = em.GetComponentData<PlayerGhostExtrapolated>(e).playerGhost; if (p != Entity.Null && em.Exists(p)) return p; }
+            if (em.HasComponent<EntityPartCD>(e)) { var m = em.GetComponentData<EntityPartCD>(e).mainEntity; if (m != Entity.Null && em.Exists(m)) return m; }
         }
         catch { }
         return e;

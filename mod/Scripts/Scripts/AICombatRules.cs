@@ -133,7 +133,7 @@ public static class AICombatRules
     public static CombatLeaveFacts LeaveCheck(World server, Entity player, AICombatSense.Reads sense, IList<AICombatSense.Foe> mine, Func<int, int> seenOf, float now, bool sumAll = false)
     {
         var P = CombatScriptParams.Default;
-        var r = new CombatLeaveFacts { Hp = sense.Hp, HitsICanTake = int.MaxValue, HitsToKill = int.MaxValue, TargetId = -1, WorstId = -1, Call = CombatCall.None, Threats = mine != null ? mine.Count : 0 };
+        var r = new CombatLeaveFacts { Hp = sense.Hp, HitsICanTake = int.MaxValue, HitsToKill = int.MaxValue, TargetId = -1, WorstId = -1, MaxHpHitsICanTake = int.MaxValue, Call = CombatCall.None, Threats = mine != null ? mine.Count : 0 };
         if (mine == null || mine.Count == 0) return r;
         try
         {
@@ -149,6 +149,8 @@ public static class AICombatRules
             int w = AICombatDecide.WorstIndex(hits);
             if (w < 0) return r;
             r.Worst = mine[w].Name; r.WorstId = mine[w].E.Index; r.OneHit = hits[w]; r.Src = AICombatFacts.SrcWord(takens[w]);
+            r.WorstIsBoss = mine[w].Kind != null && mine[w].Kind.Boss;
+            r.MaxHpHitsICanTake = maxHp > 0 && r.OneHit > 0 ? AICombatFacts.HitsICanTake(maxHp, r.OneHit) : int.MaxValue;
             r.HitsICanTake = AICombatFacts.HitsICanTake(sense.Hp, r.OneHit);
             if (r.HitsICanTake > P.OneHitDown) return r;   // the swings left are counted only when they can matter
             AICombatSense.Foe target = null;
@@ -622,9 +624,9 @@ public static class AICombatRules
     // true: the decision leaves it (no melee weapon included). flee (2a-2): the hook takes it to run away (design 5.6) —
     // false with 'cannot flee', and the leave then lets the fight go as before. The measure mode does not ask (its programs
     // measure whatever passed the safety valve).
-    public static bool Engage(World server, Entity player, float now, CombatScriptState st, Entity held, bool noMelee, out string why, out bool flee, out bool fleeHealth)
+    public static bool Engage(World server, Entity player, float now, CombatScriptState st, Entity held, bool noMelee, out string why, out bool flee, out bool fleeHealth, out bool fleeUnwinnable, out string fleeFoeName)
     {
-        why = ""; flee = false; fleeHealth = false;
+        why = ""; flee = false; fleeHealth = false; fleeUnwinnable = false; fleeFoeName = "";
         if (AICombatSwitch.Measure) return false;
         var P = CombatScriptParams.Default;
         var sense = AICombatSense.Cur;
@@ -645,12 +647,16 @@ public static class AICombatRules
             acts = AICombatDecide.Acts(call, P);
         }
         st.EngageRule = Word(call, acts); st.HpAtFight = sense.Hp; st.EngageNoted = true;
-        st.LeaveRule = AICombatDecide.LeaveRuleAfter(st.LeaveRule, call, acts);   // 2b 실기 낮-2: the round line's leaveRule
-        AIYesNo.NoteCode(AIAgent.Cur, Key("engage", st), "combat.engage", AICombatFacts.FactsJson(f, call, acts, st.FightN), AICombatDecide.EngageAnswer(acts, noMelee));
+        st.EngageNoteKey = Key("engage", st);
+        st.LeaveRule = AICombatDecide.LeaveRuleAfter(st.LeaveRule, call, acts);
+        AIYesNo.NoteCode(AIAgent.Cur, st.EngageNoteKey, "combat.engage", AICombatFacts.FactsJson(f, call, acts, st.FightN), AICombatDecide.EngageAnswer(acts, noMelee));
         AIPlayerSpikeMod.Log($"COMBAT-SCRIPT engage fight=#{st.FightN} e={st.HeldId} {f.Foe} rule={(call.Rule == "" ? "-" : call.Rule)} call={(call.Decided ? (call.Fight ? "fight" : "leave") : "none")}{(call.Decided && !call.Fight ? $" acted={(acts ? 1 : 0)}{(acts ? (call.NoFlee ? " (ranged option: " + arms + ")" : ef.CannotFlee ? " (cannot flee: " + st.CannotFleeWhy + " — let go)" : " (taken to run away)") : " (a leave for a health reason waits for InterimReleaseOn: taken)")}" : "")} cannotFlee={(ef.CannotFlee ? 1 : 0)}{(ef.Pursued ? " pursued=1" : "")}{(AICombatFlee.UsePlanned(st.FleePlanned, st.FightN, now) ? $" flight={st.FleePlanned.Kind}:'{st.FleePlanned.Label}' ({st.FleePlanned.Dest.x},{st.FleePlanned.Dest.y}) contact={(st.FleePlanned.Contact ? 1 : 0)}" : "")} why='{call.Why}' {(f.Ok ? AICombatFacts.Text(f) : "facts: not read")} avoidWhy='{f.AvoidWhy}'");
         if (call.Decided && !call.Fight && !acts) st.HeldBackSaid = true;
         why = $"{call.Why} (규칙 {call.Rule})";
         flee = acts && !ef.CannotFlee && !call.NoFlee; fleeHealth = call.Health;
+        bool unw = !f.Boss && AICombatDecide.IsUnwinnableFlee(ef.MaxHpHitsICanTake, !noMelee && f.Dealt.NoDamage, P);
+        fleeUnwinnable = (flee || noMelee) && unw;
+        fleeFoeName = fleeUnwinnable ? (f.Foe ?? "") : "";
         if (flee && call.Rule == "recovery-wait-flee") AIBrain.CombatScriptNoteRecoveryFlee(server, player, held, f.Foe, f.MyHp, f.MyMaxHp, f.HitsICanTake, now);
         return acts;   // with no way to run and no melee weapon the hook's own release says so
     }
@@ -671,32 +677,41 @@ public static class AICombatRules
         float elapsed = hasClock ? Math.Max(0f, now - st.EngageStartedAt) : 0f;
         var xf = new CombatEscapeFacts { Threats = st.Threats, TargetHitsToKill = f.HitsToKill, WorstHitsICanTake = f.HitsICanTake, SumHitsToKill = f.HitsToKill, WeaponBroken = f.WeaponBroken, OtherWeapon = f.OtherWeapon, Pursued = PursuedNow(server, player, sense, st, now, seenOf), CannotFlee = CannotFleeNow(sense, st, now), HasEngageClock = hasClock, EngageElapsed = elapsed, NewFoeOneHitDown = st.NewFoeOneHitDown };
         string worst = ""; bool targetDone = false;
+        int worstOneHit = f.Taken.OneHit;
+        int worstMaxHict = f.MyMaxHp > 0 && worstOneHit > 0 ? AICombatFacts.HitsICanTake(f.MyMaxHp, worstOneHit) : int.MaxValue;
+        string worstName = f.Foe ?? (target != null ? target.Name : "");
+        bool worstBoss = f.Boss;
         if (others != null && others.Count > 0)
         {
-            int ow = int.MaxValue; long os = 0; int n = 0;
+            int ow = int.MaxValue; int owOneHit = 0; int owMaxHict = int.MaxValue; bool owBoss = false; long os = 0; int n = 0;
             foreach (var o in others)
             {
                 if (o == null) continue;
                 var fo = o.Kind != null ? Of(server, player, o, sense, st, now, seenOf != null ? seenOf(o.E.Index) : 0) : default;   // 검수 1 차단 1: its own seen hit (none: the reckoned one) — never the target's
-                int canTake, toKill;
-                if (fo.Ok) { canTake = fo.HitsICanTake; toKill = fo.HitsToKill; }
+                int canTake, toKill, oOneHit; bool oBoss;
+                if (fo.Ok) { canTake = fo.HitsICanTake; toKill = fo.HitsToKill; oOneHit = fo.Taken.OneHit; oBoss = fo.Boss; }
                 else
                 {
                     // a kind with no sense reading (a guessed melee kind of the many body): the one-hit rules' own order (seen, level, the
                     // kinds near, my gear) through AICombatFacts.Taken
                     int seen = seenOf != null ? seenOf(o.E.Index) : 0;
                     var ti = new CombatTakenIn { Level = o.Level, NearData = AICombatSense.NearData(now, P), MyGearLevel = AICombatArms.GearLevel(server, player, st.MeleeSlot), MyMaxHp = sense.Hp, SeenMax = seen };
-                    canTake = AICombatFacts.HitsICanTake(sense.Hp, AICombatFacts.Taken(ti, P).OneHit);
+                    oOneHit = AICombatFacts.Taken(ti, P).OneHit;
+                    canTake = AICombatFacts.HitsICanTake(sense.Hp, oOneHit);
                     toKill = Math.Max(1, f.HitsToKill == int.MaxValue ? 1 : f.HitsToKill);
+                    oBoss = o.Kind != null && o.Kind.Boss;
                 }
-                n++; if (canTake < ow) { ow = canTake; worst = o.Name; }
+                int oMaxHict = f.MyMaxHp > 0 && oOneHit > 0 ? AICombatFacts.HitsICanTake(f.MyMaxHp, oOneHit) : int.MaxValue;
+                n++;
+                if (canTake < ow || (canTake == ow && oOneHit > owOneHit)) { ow = canTake; owOneHit = oOneHit; owMaxHict = oMaxHict; owBoss = oBoss; worst = o.Name; }
                 os += toKill;
             }
             if (n > 0)
             {
                 bool gone = !sense.By.ContainsKey(target.E);   // died (or left the sense) since it was picked
                 targetDone = AICombatDecide.TargetDone(f.HitsToKill, gone);
-                if (!targetDone && ow >= f.HitsICanTake) worst = target.Name;
+                if (!targetDone && (ow > f.HitsICanTake || (ow == f.HitsICanTake && owOneHit <= worstOneHit))) worst = target.Name;
+                else { worstMaxHict = owMaxHict; worstName = worst ?? ""; worstBoss = owBoss; }
                 xf = AICombatDecide.ManyEscape(xf, ow, os >= int.MaxValue ? int.MaxValue : (int)os, n, gone); st.HitsICanTakeNow = xf.WorstHitsICanTake;
             }
         }
@@ -710,6 +725,8 @@ public static class AICombatRules
             }
             return call;
         }
+        call.Unwinnable = !call.Fight && !worstBoss && AICombatDecide.IsUnwinnableFlee(worstMaxHict, false, P);
+        call.UnwinnableFoe = call.Unwinnable ? (worstName ?? "") : "";
         bool acts = AICombatDecide.Acts(call, P);
         st.LeaveRule = AICombatDecide.LeaveRuleAfter(st.LeaveRule, call, acts);   // 2b 실기 낮-2: a leave that acts is kept for the round line (a later stay does not clear it)
         if (AICombatDecide.RetreatRecord(ref st.RetreatSaid, call, acts, out bool answer))
@@ -728,7 +745,9 @@ public static class AICombatRules
     {
         if (!st.EngageNoted) return;
         st.EngageNoted = false;
-        try { AIYesNo.Note(AIAgent.Cur, Key("engage", st), AICombatFacts.OutcomeJson(taken, killed, secondsToKill, st.HpAtFight, hpEnd, hits, downed, st.Released && taken, st.ReleaseWhy, st.EngageRule, st.RetreatRule)); }
+        string key = AICombatDecide.EngageOutcomeKey(st.EngageNoteKey, st.HeldId, st.FightN);
+        st.EngageNoteKey = "";
+        try { AIYesNo.Note(AIAgent.Cur, key, AICombatFacts.OutcomeJson(taken, killed, secondsToKill, st.HpAtFight, hpEnd, hits, downed, st.Released && taken, st.ReleaseWhy, st.EngageRule, st.RetreatRule, st.LeaveRule)); }
         catch (Exception e) { AIPlayerSpikeMod.LogError("combat script: the outcome note failed", e); }
     }
 

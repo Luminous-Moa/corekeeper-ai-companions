@@ -153,6 +153,8 @@ public enum PlanPlaceAct { Old, Place, Walk, Wait, Defer }
 /// first; Defer (3판 2.4-5) — a base item made ready outside the main base while a design is there (or coming): not placed there.</summary>
 public enum PlanScope { Old, Hook, WalkBack, Defer }
 
+public enum PlanNoSlotState { Requested = 0, Capped = 1, NotRequested = 2 }
+
 public sealed class PlanPlaceAnswer
 {
     public PlanPlaceAct Act = PlanPlaceAct.Old;
@@ -161,6 +163,8 @@ public sealed class PlanPlaceAnswer
     public string Key = "";                     // the S-slot key (slot:station1x1 …) when no slot
     // 3판 2.4-4: why it is deferred — NoSlot · Busy · Digging · Hold (stuck, claude down) · NoDesign (none, failed, the wait over) · Outside
     public string Reason = "";
+    public PlanNoSlotState NoSlotState;
+    public int CapWaitMin;
     public const string NoSlot = "noslot", Busy = "busy", NamedFailed = "namedfailed", Digging = "digging", Hold = "hold", NoDesign = "nodesign", Outside = "outside";
     public static readonly PlanPlaceAnswer Old = new PlanPlaceAnswer();
 }
@@ -187,6 +191,8 @@ public sealed class PlanPlaceAsk
     // is on its way: wait on it (no busy count, no bad), its words say the dig's progress (DigDug of DigAll). WaitedMs is then the time
     // since the required dig queue last made progress (PlanSlotHolds.DigWaited).
     public bool Digging; public int DigDug, DigAll;
+    public PlanNoSlotState NoSlotState;
+    public int CapWaitMin;
 }
 
 public static class AIBasePlanSlots
@@ -208,6 +214,8 @@ public static class AIBasePlanSlots
     public static string FirstWaitText(string item) => $"기지 배치를 정하는 중이라 1분쯤 기다릴게요. 정해지면 {AIBasePlanAsk.With(ItemWord(item), "를")} 그 자리에 놓을게요.";
     /// <summary>3판 2.4-4 (N6d): the no-slot deferral's line (once a world · slot key).</summary>
     public static string NoSlotText(string item) => $"{ItemWord(item)} 놓을 설계 자리가 없어서 기지 설계를 다시 요청했어요. 자리가 생기면 놓을게요.";
+    /// <summary>Chat line when no-slot deferral hits the hourly base_plan cap.</summary>
+    public static string NoSlotCapText(string item, int waitMin) => $"{ItemWord(item)} 놓을 설계 자리가 없는데 이번 한 시간 기지 설계 한도를 다 써서 약 {Math.Max(1, waitMin)}분 뒤에 다시 요청할게요.";
     /// <summary>3판 2.4-5 (검수 중요 2, A안): the outside deferral's why — not placed out here; placed on the design's slot once the member is back
     /// in the main base (nothing walks it there: going back is the member's own next plan).</summary>
     public static string OutsideWhy(string item) => $"{ItemWord(item)}({item}): 본 기지 밖이라 여기에는 놓지 않음 — 본 기지에 돌아가면 기지 설계 자리에 놓음 — 여기에 놓으려면 place로 자리를 정함";
@@ -374,14 +382,46 @@ public static class AIBasePlanSlots
             return new PlanPlaceAnswer { Act = PlanPlaceAct.Wait, Key = key, Why = $"{a.Item} 계획 자리 — 기지 넓히기 굴착·봉쇄 대기 {a.DigDug}/{a.DigAll}칸(진척 후 {Sec(a.WaitedMs)}/{JudgeWaitMs / 1000}초)" };
         }
         if (a.HoldStop) return Defer(PlanPlaceAnswer.Hold, a.HoldWhy);
-        // 3판 2.4-4: no slot of the size — deferred at once (no 3 min wait), the S-slot signal asks for a new design
-        return Defer(PlanPlaceAnswer.NoSlot, $"설계 자리 없음({key}, 재설계 요청함)");
+        string noSlotWhy = a.NoSlotState == PlanNoSlotState.Capped
+            ? $"설계 자리 없음({key}, 한 시간 기지 설계 한도 도달 — 약 {Math.Max(1, a.CapWaitMin)}분 뒤 재설계 가능)"
+            : a.NoSlotState == PlanNoSlotState.NotRequested
+                ? $"설계 자리 없음({key}, 재설계 대기 — 아직 요청되지 않음)"
+                : $"설계 자리 없음({key}, 재설계 요청함)";
+        var noSlot = Defer(PlanPlaceAnswer.NoSlot, noSlotWhy);
+        noSlot.NoSlotState = a.NoSlotState;
+        noSlot.CapWaitMin = a.CapWaitMin;
+        return noSlot;
     }
 
     static string Sec(long ms) => (Math.Max(0L, ms) / 1000).ToString(CultureInfo.InvariantCulture);
 
     /// <summary>A slot's words for an option ("계획 자리 s1 craft (−6,4) 2x2").</summary>
     public static string Text(BasePlanSlot s) => s == null ? "" : $"계획 자리 {s.Id} {s.Zone} ({s.X.ToString(CultureInfo.InvariantCulture)},{s.Y.ToString(CultureInfo.InvariantCulture)}) {s.W.ToString(CultureInfo.InvariantCulture)}x{s.H.ToString(CultureInfo.InvariantCulture)}";
+
+    // Checks whether a plain approach route to an in-base placement target is blocked solely by non-protected big roots with 0 fills, and returns the first visible root to cut.
+    public static bool TryRootCutStep(
+        int fillCount,
+        IList<(int x, int y, bool isRootTile, bool isProtectedRoot, bool inView)> breaks,
+        out (int x, int y) firstRoot)
+    {
+        firstRoot = default;
+        if (fillCount != 0 || breaks == null || breaks.Count == 0) return false;
+        for (int i = 0; i < breaks.Count; i++)
+            if (!breaks[i].isRootTile || breaks[i].isProtectedRoot) return false;
+        if (!breaks[0].inView) return false;
+        firstRoot = (breaks[0].x, breaks[0].y);
+        return true;
+    }
+
+    // Enumerates the 4-directional cardinal side tiles around a placement footprint [ax..ax+w-1, ay..ay+h-1].
+    public static List<(int x, int y)> PlaceSideTiles(int ax, int ay, int w, int h)
+    {
+        int sw = Math.Max(1, w), sh = Math.Max(1, h);
+        var res = new List<(int x, int y)>(2 * (sw + sh));
+        for (int dx = 0; dx < sw; dx++) { res.Add((ax + dx, ay - 1)); res.Add((ax + dx, ay + sh)); }
+        for (int dy = 0; dy < sh; dy++) { res.Add((ax - 1, ay + dy)); res.Add((ax + sw, ay + dy)); }
+        return res;
+    }
 }
 
 /// <summary>
@@ -490,6 +530,31 @@ public sealed class PlanDefers
         var s = new HashSet<string>(StringComparer.Ordinal);
         foreach (var e in Live(now, busy)) if (e.Reason == PlanPlaceAnswer.NoSlot && e.Key != "") s.Add(e.Key);
         return s;
+    }
+
+    /// <summary>Main-base deferred items currently held for member (Outside excluded, deduplicated).</summary>
+    public List<string> ItemsFor(string member, long now, Func<string, string, bool> busy)
+    {
+        var items = new List<string>();
+        if (string.IsNullOrEmpty(member)) return items;
+        foreach (var e in Live(now, busy))
+            if (e.Member == member && e.Reason != PlanPlaceAnswer.Outside && !string.IsNullOrEmpty(e.Item) && !items.Contains(e.Item))
+                items.Add(e.Item);
+        return items;
+    }
+
+    /// <summary>Read-only signature of main-base deferred items for member (does not mutate deferrals).</summary>
+    public string SigFor(string member)
+    {
+        if (string.IsNullOrEmpty(member) || _l.Count == 0) return "";
+        List<string> items = null;
+        foreach (var e in _l)
+            if (e.Member == member && e.Reason != PlanPlaceAnswer.Outside && !string.IsNullOrEmpty(e.Item))
+            {
+                if (items == null) items = new List<string>();
+                if (!items.Contains(e.Item)) items.Add(e.Item);
+            }
+        return items == null ? "" : string.Join(",", items);
     }
 
     /// <summary>N5: whether the S-slot key stands by the record now — true: no free slot of its kind and size; false: one free (not on a

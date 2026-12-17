@@ -98,7 +98,7 @@ public static partial class AITunnel
         private readonly int damageOverride;
         private readonly bool allowEdge;
         private readonly PlanBatch batch;
-        private readonly bool validateOnCompletion, useShared, walkOnly, noExplosive, noFill, strictEdge, material;
+        private readonly bool validateOnCompletion, useShared, walkOnly, noExplosive, noFill, strictEdge, material, ownsBatch;
         private readonly int maxFills;
         private readonly Func<int2, ObjectID, bool> closeWall;
         private readonly Func<int2, FillKind, bool> banFill;
@@ -109,8 +109,10 @@ public static partial class AITunnel
         private readonly System.Diagnostics.Stopwatch searchTime = new System.Diagnostics.Stopwatch();
         private int unknown, toolShortN, phase, fillIndex;
         private string reason = "", reasonShape = "", fillRisk = "";
-        public bool Changed => batch.Changed;
-        public bool ValidationCompleted => batch.ValidationCompleted;
+        private bool batchReleased, finishedChanged, finishedValidationCompleted;
+        private string finishedBatchReason = "";
+        public bool Changed => batchReleased ? finishedChanged : batch.Changed;
+        public bool ValidationCompleted => batchReleased ? finishedValidationCompleted : batch.ValidationCompleted;
         public int LastValidationWork { get; private set; }
         private AITunnelSearch.FindAvoidingEdgeJob search;
         private SharedPlanSearch sharedSearch;
@@ -122,12 +124,32 @@ public static partial class AITunnel
         private double ms1, ms2;
         public bool IsCompleted { get; private set; }
         private bool jobReleased;
-        public void Abandon() { if (jobReleased) return; jobReleased = true; batch.FinishJob(); }
+        private void ReleaseOwnedBatch()
+        {
+            if (!ownsBatch || batchReleased) return;
+            batchReleased = true;
+            finishedChanged = batch.Changed;
+            finishedBatchReason = batch.Reason;
+            finishedValidationCompleted = batch.ValidationCompleted;
+            batch.Release();
+        }
+        public void Abandon()
+        {
+            try
+            {
+                if (noFillJob != null) { try { noFillJob.Abandon(); } catch { } }
+                if (!jobReleased) { jobReleased = true; batch.FinishJob(); }
+            }
+            finally
+            {
+                ReleaseOwnedBatch();
+            }
+        }
         public int LastStepWork { get; private set; }
         private TunnelPlan result;
         public TunnelPlan Result { get => Changed ? null : result; private set => result = value; }
-        public string Reason => Changed ? batch.Reason : reason;
-        public string ReasonShape => Changed ? batch.Reason : (string.IsNullOrEmpty(reasonShape) ? reason : reasonShape);
+        public string Reason => Changed ? (batchReleased ? finishedBatchReason : batch.Reason) : reason;
+        public string ReasonShape => Changed ? (batchReleased ? finishedBatchReason : batch.Reason) : (string.IsNullOrEmpty(reasonShape) ? reason : reasonShape);
         public bool AllCapped => !Changed && allCapped;
         public AITunnelSearch.PlanBlockKind BlockKind { get; private set; }
         public bool UnseenBlocked { get; private set; }
@@ -139,10 +161,11 @@ public static partial class AITunnel
         internal long PathCost { get; private set; } = -1;
         public PlanBatch Batch => batch;
 
-        internal PlanJob(PlanBatch batch, int2 target, int damageOverride, bool allowEdge, bool validateOnCompletion, bool useShared, bool walkOnly = false, bool noExplosive = false, Func<int2, ObjectID, bool> closeWall = null, AILegHint legHint = null, bool noFill = false, Func<int2, FillKind, bool> banFill = null, bool strictEdge = false, int maxFills = -1, bool material = false)
+        internal PlanJob(PlanBatch batch, int2 target, int damageOverride, bool allowEdge, bool validateOnCompletion, bool useShared, bool walkOnly = false, bool noExplosive = false, Func<int2, ObjectID, bool> closeWall = null, AILegHint legHint = null, bool noFill = false, Func<int2, FillKind, bool> banFill = null, bool strictEdge = false, int maxFills = -1, bool material = false, bool ownsBatch = false)
         {
             this.legHint = legHint;
             this.material = material;
+            this.ownsBatch = ownsBatch;
             if (noExplosive) useShared = false;
             if (closeWall != null) useShared = false;
             if (banFill != null) useShared = false;
@@ -173,7 +196,7 @@ public static partial class AITunnel
         public bool Step(int workBudget)
         {
             LastStepWork = 0;
-            if (IsCompleted || workBudget <= 0) return IsCompleted;
+            if (IsCompleted || batchReleased || workBudget <= 0) return IsCompleted;
             while (!IsCompleted && LastStepWork < workBudget)
             {
                 if (phase == 4)
@@ -239,7 +262,7 @@ public static partial class AITunnel
                     bool validated = StepValidation(Math.Min(32, workBudget - LastStepWork));
                     LastStepWork += LastValidationWork;
                     if (!validated) return false;
-                    if (Changed) { Result = null; BlockKind = AITunnelSearch.PlanBlockKind.None; UnseenBlocked = false; IsCompleted = true; return true; }
+                    if (Changed) { Result = null; BlockKind = AITunnelSearch.PlanBlockKind.None; UnseenBlocked = false; ReleaseOwnedBatch(); IsCompleted = true; return true; }
                     phase = 10;
                     continue;
                 }
@@ -261,13 +284,13 @@ public static partial class AITunnel
                     case 3:
                         if (!useShared && (!validateOnCompletion || material) && !PlanBatch.MergeOff && closeWall == null && banFill == null && !strictEdge && maxFills < 0)
                         {
-                            var g = batch.MergeGroupFor(plan.damage, walkOnly, noExplosive, noFill);
+                            var g = batch.MergeGroupFor(plan.damage, walkOnly, noExplosive, noFill, allowEdge);
                             bool closedPass = !allowEdge;
                             merged = new AITunnelMerge.Query(first => g.Get(first && closedPass), (target.x, target.y), closedPass);
                             batch.MergeRequests++;
                         }
                         else if (!useShared) search = NewSearch();
-                        else sharedSearch = new SharedPlanSearch(batch.Trees(plan.damage), target, allowEdge);
+                        else sharedSearch = new SharedPlanSearch(batch.Trees(plan.damage, allowEdge), target, allowEdge);
                         phase = 4;
                         break;
                     case 5:
@@ -322,6 +345,7 @@ public static partial class AITunnel
                         LastBlockKind = BlockKind;
                         Result = found == null ? null : plan;
                         if (noFillJob != null) FillShortResult();
+                        ReleaseOwnedBatch();
                         IsCompleted = true;
                         break;
                 }
@@ -584,6 +608,7 @@ public static partial class AITunnel
         {
             var f = batch.Fact(t);
             if (walkOnly) { if (visited.Add(t) && !f.Known) unknown++; return f.Solid ? -1 : f.Cost; }
+            if (!allowEdge && batch.IsProtectedRoot(t, f)) { visited.Add(t); return -1; }
             int cost = batch.CostOf(f, plan.damage);   // AIPathBreak (검수 작은 것 6·7: objects by the weapon, shared by their tiles)
             if (noExplosive && f.Wall && cost >= 0 && ExplosiveObj(f.Object)) { sawExplosive = true; visited.Add(t); return -1; }   // no way through an explosive wall
             if (noFill && f.Break == PathBreak.Fill) { visited.Add(t); return -1; }   // crossfill X2 (3-3): the fill tiles closed
@@ -612,9 +637,10 @@ public static partial class AITunnel
         private bool OpensEdgeAt(int x, int y) => !allowEdge && batch.OpensEdge(new int2(x, y));
         private int HitsAt(int x, int y) => batch.TryFact(new int2(x, y), out var f) ? Hits(f) : 0;
 
-        public void BeginValidation() => batch.BeginValidation();
+        public void BeginValidation() { if (batchReleased) return; batch.BeginValidation(); }
         public bool StepValidation(int workBudget)
         {
+            if (batchReleased) { LastValidationWork = 0; if (Changed) Result = null; return true; }
             bool done = batch.StepValidation(workBudget);
             LastValidationWork = batch.LastStepWork;
             if (Changed) Result = null;
@@ -784,7 +810,7 @@ public static partial class AITunnel
                 to.walls.Add((t, f.Object, hits));
                 if (f.Break != PathBreak.None) to.breaks[t] = (f.Break, new Entity { Index = f.BreakIndex, Version = f.BreakVersion });   // AIPathBreak
                 to.totalHits += hits;
-                if (fillRisk == "") fillRisk = f.Risk;
+                if (fillRisk == "" && f.Explosive) fillRisk = AIWallData.RiskText(server, f.Object);
             }
             return true;
         }

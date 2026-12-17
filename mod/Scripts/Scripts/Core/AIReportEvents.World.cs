@@ -8,7 +8,8 @@ public enum BaseWorldEventKind
     FarmAskDone = 1,
     DigFillNoBlock = 2,
     DigFillDropped = 3,
-    HostDoorLeftOpen = 4
+    HostDoorLeftOpen = 4,
+    BasePlanSlotOpen = 5
 }
 
 public enum HostDoorOpenWhyKind
@@ -23,7 +24,8 @@ public enum CombatEventKind
 {
     BossFled = 1,
     SelfDefence = 2,
-    PlayerDown = 3
+    PlayerDown = 3,
+    UnwinnableFled = 4
 }
 
 public enum ShareClaimEventKind
@@ -93,6 +95,18 @@ public sealed class HostDoorLeftOpenPayload : IEventPayload
     }
 }
 
+public sealed class BasePlanSlotOpenPayload : IEventPayload
+{
+    public string Item { get; }
+    public bool Redesigned { get; }
+
+    public BasePlanSlotOpenPayload(string item, bool redesigned)
+    {
+        Item = item ?? "";
+        Redesigned = redesigned;
+    }
+}
+
 public sealed class BossFledPayload : IEventPayload
 {
     public string BossName { get; }
@@ -100,6 +114,20 @@ public sealed class BossFledPayload : IEventPayload
     public BossFledPayload(string bossName)
     {
         BossName = bossName ?? "";
+    }
+}
+
+public sealed class UnwinnableFledPayload : IEventPayload
+{
+    public string FoeName { get; }
+    public int X { get; }
+    public int Y { get; }
+
+    public UnwinnableFledPayload(string foeName, int x, int y)
+    {
+        FoeName = foeName ?? "";
+        X = x;
+        Y = y;
     }
 }
 
@@ -164,8 +192,14 @@ public sealed partial class EventRecord
     public static EventRecord BaseWorldHostDoorLeftOpen(HostDoorLeftOpenPayload payload, long unix = 0, int goalRev = 0)
         => new EventRecord(EventKind.BaseWorldEvent, unix: unix, goalRev: goalRev, subKind: (int)BaseWorldEventKind.HostDoorLeftOpen, payload: payload);
 
+    public static EventRecord BaseWorldPlanSlotOpen(string item, bool redesigned, long unix = 0, int goalRev = 0)
+        => new EventRecord(EventKind.BaseWorldEvent, unix: unix, goalRev: goalRev, subKind: (int)BaseWorldEventKind.BasePlanSlotOpen, payload: new BasePlanSlotOpenPayload(item, redesigned));
+
     public static EventRecord CombatBossFled(string bossName, long unix = 0, int goalRev = 0)
         => new EventRecord(EventKind.CombatEvent, unix: unix, goalRev: goalRev, subKind: (int)CombatEventKind.BossFled, payload: new BossFledPayload(bossName));
+
+    public static EventRecord CombatUnwinnableFled(string foeName, int x, int y, long unix = 0, int goalRev = 0)
+        => new EventRecord(EventKind.CombatEvent, unix: unix, goalRev: goalRev, subKind: (int)CombatEventKind.UnwinnableFled, payload: new UnwinnableFledPayload(foeName, x, y));
 
     public static EventRecord CombatSelfDefence(SelfDefenceFact fact, long unix = 0, int goalRev = 0)
         => new EventRecord(EventKind.CombatEvent, unix: unix, goalRev: goalRev, subKind: (int)CombatEventKind.SelfDefence, payload: fact ?? new SelfDefenceFact(false, 0, "", 0f));
@@ -229,6 +263,14 @@ public static partial class AIReportEvents
                 var p = ev.Payload as HostDoorLeftOpenPayload;
                 return p == null ? "" : $"남의 문 ({p.X},{p.Y})를 열어 둔 채 남김({FormatHostDoorWhy(p)})";
             }
+            case BaseWorldEventKind.BasePlanSlotOpen:
+            {
+                var p = ev.Payload as BasePlanSlotOpenPayload;
+                if (p == null || string.IsNullOrEmpty(p.Item)) return "";
+                return p.Redesigned
+                    ? $"기지 재설계로 {p.Item} 놓을 자리가 생김"
+                    : $"기지 설계에 {p.Item} 놓을 자리가 비었음";
+            }
             default:
                 return "";
         }
@@ -252,6 +294,11 @@ public static partial class AIReportEvents
             {
                 var p = ev.Payload as PlayerDownPayload;
                 return p == null ? "" : $"쓰러짐({p.Cause.CauseText})";
+            }
+            case CombatEventKind.UnwinnableFled:
+            {
+                var p = ev.Payload as UnwinnableFledPayload;
+                return p == null ? "" : $"({p.X},{p.Y}) 근처에서 감당 못 할 강적{(string.IsNullOrEmpty(p.FoeName) ? "" : $"({p.FoeName})")}을 만나 물러남({FightSpotParams.Default.DeferSeconds:F0}초 회피)";
             }
             default:
                 return "";

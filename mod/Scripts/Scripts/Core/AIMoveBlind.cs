@@ -47,6 +47,20 @@ public static class MoveBlindRules
         if (pts != null) foreach (var q in pts) if (Math.Max(Math.Abs(q.x - x), Math.Abs(q.y - y)) <= q.r) return true;
         return false;
     }
+    // Euclidean circle check for active fled-spot zones.
+    public static bool FledCovered(int x, int y, IList<(float x, float y, float r)> fledZones)
+    {
+        if (fledZones != null)
+        {
+            for (int i = 0; i < fledZones.Count; i++)
+            {
+                var q = fledZones[i];
+                float dx = x - q.x, dy = y - q.y;
+                if (dx * dx + dy * dy <= q.r * q.r) return true;
+            }
+        }
+        return false;
+    }
     public static List<int> Pick(IList<(int x, int y, int novelty, int cost)> ends, int mx, int my, bool hasDest, float dx, float dy, MoveRunParams P, IList<(int x, int y)> avoid, int fillAvail = 0)
         => Pick(ends, mx, my, hasDest, dx, dy, P, avoid == null ? null : new List<(int x, int y)>(avoid).ConvertAll(a => (a.x, a.y, ClusterTiles)), -1f, fillAvail);
     // 호스트문채집 검수 1 M2 (HEAD 결정 (가): a dest step digs behind the body only within the fence): the fence of a dest step — the
@@ -108,12 +122,12 @@ public static class MoveBlindRules
     public const float RoundWaitSeconds = 150f;
     public static bool RoundWait(float openFor) => openFor >= 0f && openFor <= RoundWaitSeconds;
     public static bool RoundOver(float openFor) => openFor > RoundWaitSeconds;
-    public static List<int> Pick(IList<(int x, int y, int novelty, int cost)> ends, int mx, int my, bool hasDest, float dx, float dy, MoveRunParams P, IList<(int x, int y, int r)> avoid, float fence = -1f, int fillAvail = 0)
+    public static List<int> Pick(IList<(int x, int y, int novelty, int cost)> ends, int mx, int my, bool hasDest, float dx, float dy, MoveRunParams P, IList<(int x, int y, int r)> avoid, float fence = -1f, int fillAvail = 0, IList<(float x, float y, float r)> fledZones = null)
     {
         var keep = new List<(int x, int y, int novelty, int cost)>(); var map = new List<int>();
         for (int i = 0; i < ends.Count; i++)
         {
-            if (!Reachable(mx, my, ends[i].x, ends[i].y, P, fillAvail) || Covered(ends[i].x, ends[i].y, avoid) || !InFence(ends[i].x, ends[i].y, hasDest, dx, dy, fence)) continue;
+            if (!Reachable(mx, my, ends[i].x, ends[i].y, P, fillAvail) || Covered(ends[i].x, ends[i].y, avoid) || FledCovered(ends[i].x, ends[i].y, fledZones) || !InFence(ends[i].x, ends[i].y, hasDest, dx, dy, fence)) continue;
             keep.Add(ends[i]); map.Add(i);
         }
         var res = new List<int>(); foreach (int j in Order(keep, hasDest, dx, dy)) res.Add(map[j]);
@@ -126,21 +140,21 @@ public static class MoveBlindRules
     // fits is still planned at every build, whatever the size of a far band refused by the limits (K3). A dest step's near ends are
     // only those whose straight line to the destination is at most the body's own + NearDestSlackTiles (no digging away behind)
     public const float NearDestSlackTiles = 4f;
-    public static List<int> NearOrder(IList<(int x, int y, int novelty, int cost)> ends, int mx, int my, MoveRunParams P, IList<(int x, int y, int r)> avoid, bool hasDest = false, float dx = 0f, float dy = 0f, float fence = -1f, int fillAvail = 0)
+    public static List<int> NearOrder(IList<(int x, int y, int novelty, int cost)> ends, int mx, int my, MoveRunParams P, IList<(int x, int y, int r)> avoid, bool hasDest = false, float dx = 0f, float dy = 0f, float fence = -1f, int fillAvail = 0, IList<(float x, float y, float r)> fledZones = null)
     {
         var idx = new List<int>();
         float bodyLine = (float)Math.Sqrt((mx - dx) * (mx - dx) + (my - dy) * (my - dy));
         bool Toward(int i) => !hasDest || Math.Sqrt((ends[i].x - dx) * (ends[i].x - dx) + (ends[i].y - dy) * (ends[i].y - dy)) <= bodyLine + NearDestSlackTiles;
-        for (int i = 0; i < ends.Count; i++) if (Reachable(mx, my, ends[i].x, ends[i].y, P, fillAvail) && !Covered(ends[i].x, ends[i].y, avoid) && Toward(i) && InFence(ends[i].x, ends[i].y, hasDest, dx, dy, fence)) idx.Add(i);
+        for (int i = 0; i < ends.Count; i++) if (Reachable(mx, my, ends[i].x, ends[i].y, P, fillAvail) && !Covered(ends[i].x, ends[i].y, avoid) && !FledCovered(ends[i].x, ends[i].y, fledZones) && Toward(i) && InFence(ends[i].x, ends[i].y, hasDest, dx, dy, fence)) idx.Add(i);
         int M(int i) => Math.Abs(ends[i].x - mx) + Math.Abs(ends[i].y - my);
         idx.Sort((a, b) => { int c = M(a).CompareTo(M(b)); if (c == 0) c = ends[a].cost.CompareTo(ends[b].cost); return c != 0 ? c : a.CompareTo(b); });
         return idx;
     }
     public static Queue BuildQueue(IList<(int x, int y, int novelty, int cost)> ends, int mx, int my, MoveRunParams p,
-        IList<(int x, int y, int r)> avoid, bool hasDest, float dx, float dy, float fence, int fillAvail = 0)
+        IList<(int x, int y, int r)> avoid, bool hasDest, float dx, float dy, float fence, int fillAvail = 0, IList<(float x, float y, float r)> fledZones = null)
     {
-        var near = NearOrder(ends, mx, my, p, avoid, hasDest, dx, dy, fence, fillAvail);
-        var main = Pick(ends, mx, my, hasDest, dx, dy, p, avoid, fence, fillAvail);
+        var near = NearOrder(ends, mx, my, p, avoid, hasDest, dx, dy, fence, fillAvail, fledZones);
+        var main = Pick(ends, mx, my, hasDest, dx, dy, p, avoid, fence, fillAvail, fledZones);
         return new Queue(near, main) { Fenced = FencedOut(ends, mx, my, p, hasDest, dx, dy, fence, fillAvail) };
     }
 
@@ -290,7 +304,7 @@ public static class MoveBlindRules
         return Math.Min(bgCap, remain);
     }
 
-    public enum BlindRejectKind : byte { None = 0, WallLimit = 1, WalkLimit = 2, Explosive = 3, BaseEdge = 4, PlacedWall = 5, OutOfRange = 6, Fenced = 7, ZeroWalls = 8, NoPath = 9, FillLimit = 10, FillShort = 11 }
+    public enum BlindRejectKind : byte { None = 0, WallLimit = 1, WalkLimit = 2, Explosive = 3, BaseEdge = 4, PlacedWall = 5, OutOfRange = 6, Fenced = 7, ZeroWalls = 8, NoPath = 9, FillLimit = 10, FillShort = 11, FledZone = 12 }
 
     public static BlindRejectKind FromPlanBlock(AITunnelSearch.PlanBlockKind block)
     {
@@ -305,8 +319,8 @@ public static class MoveBlindRules
 
     public struct BlindRejectCounts
     {
-        public int WallLimit, WalkLimit, Explosive, BaseEdge, PlacedWall, OutOfRange, Fenced, ZeroWalls, NoPath, FillLimit, FillShort;
-        public int ReportedTotal => WallLimit + Explosive + BaseEdge + PlacedWall + OutOfRange + WalkLimit + FillLimit + FillShort;
+        public int WallLimit, WalkLimit, Explosive, BaseEdge, PlacedWall, OutOfRange, Fenced, ZeroWalls, NoPath, FillLimit, FillShort, FledZone;
+        public int ReportedTotal => WallLimit + Explosive + BaseEdge + PlacedWall + OutOfRange + WalkLimit + FillLimit + FillShort + FledZone;
         public void Add(BlindRejectKind kind)
         {
             switch (kind)
@@ -322,6 +336,7 @@ public static class MoveBlindRules
                 case BlindRejectKind.NoPath: NoPath++; break;
                 case BlindRejectKind.FillLimit: FillLimit++; break;
                 case BlindRejectKind.FillShort: FillShort++; break;
+                case BlindRejectKind.FledZone: FledZone++; break;
             }
         }
     }
@@ -336,16 +351,18 @@ public static class MoveBlindRules
         int distance = c.OutOfRange + c.WalkLimit;
         int fillLimit = c.FillLimit;
         int fillShort = c.FillShort;
-        int reasonTotal = wallLimit + explosive + baseEdge + distance + fillLimit + fillShort;
+        int fledZone = c.FledZone;
+        int reasonTotal = wallLimit + explosive + baseEdge + distance + fillLimit + fillShort + fledZone;
         if (reasonTotal > 0)
         {
-            var parts = new List<string>(6);
+            var parts = new List<string>(7);
             if (wallLimit > 0) parts.Add($"벽 한도 초과 {wallLimit}곳");
             if (explosive > 0) parts.Add($"폭발 벽 {explosive}곳");
             if (baseEdge > 0) parts.Add($"기지 둘레 {baseEdge}곳");
             if (distance > 0) parts.Add($"거리 초과 {distance}곳");
             if (fillLimit > 0) parts.Add($"메우기 한도 초과 {fillLimit}곳");
             if (fillShort > 0) parts.Add($"메우기 블록 부족 {fillShort}곳");
+            if (fledZone > 0) parts.Add($"도주 구역 차단 {fledZone}곳");
             return $"안 본 땅으로 파 나갈 길 없음(살핀 {reasonTotal}곳: {string.Join(", ", parts)})";
         }
         if (frontierCount <= 0)

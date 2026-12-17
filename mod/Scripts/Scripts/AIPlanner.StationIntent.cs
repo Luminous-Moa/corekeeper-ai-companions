@@ -23,7 +23,7 @@ public static partial class AIPlanner
 {
     internal static readonly StationPlanBoard StationBoard = new StationPlanBoard();
     private static bool StationIntentOn => AITestSwitches.StationIntent;
-    private enum SiAt { Set, Refused, LimitAsk, OverlapKeep }
+    private enum SiAt { Set, Refused, LimitAsk, LimitStop, OverlapKeep }
     private static long SiNowMs => (long)Math.Round(UnixNowF * 1000);
     private static bool SiHeld(string member) { var a = AIAgent.Find(member); return a != null && a.Hold; }
     private static readonly Dictionary<ObjectID, bool> _siStation = new Dictionary<ObjectID, bool>();   // game data: per kind
@@ -94,6 +94,7 @@ public static partial class AIPlanner
             {
                 string tail = at == SiAt.Refused ? "나머지 단계도 이번에는 받지 않음(1단계를 지금 시작할 수 없음 — 까닭은 같은 글의 앞부분)."
                     : at == SiAt.LimitAsk ? "이 답은 명시 상한을 확정하지 못해 받지 않았고 곧 다시 물음."
+                    : at == SiAt.LimitStop ? "이 답은 명시 상한을 확정하지 못해 받지 않음(별도 즉시 재요청 없음)."
                     : at == SiAt.OverlapKeep ? "남은 단계가 이 계획이 이미 한 넣기뿐이라 계획은 그대로 둠." : null;
                 text = StationIntentRules.Note(p, at == SiAt.Set ? S.Plan.Steps() : null, tail, (item, k) => SiMadeAt(server, player, item, k), SiHasNow);
             }
@@ -104,6 +105,7 @@ public static partial class AIPlanner
             double sec = ms / 1000.0;
             string call;
             if (same) call = "again-same";
+            else if (at == SiAt.LimitStop) call = "limit-stop (the words go with the next report)";
             else if (!StationIntentRules.CallAllowed(si.Calls, sec)) call = "limit (the words go with the next report)";
             else if (S._down != null) call = "upper LLM down";
             else if (!PendingFree) call = $"report {_pendingTrigger} waits (the words go with it)";
@@ -117,7 +119,7 @@ public static partial class AIPlanner
     private static string SiSig()
     {
         var g = AIBrain.Goal;
-        return $"{S.Plan.Source}|{S.Plan.Index}|{S.Plan.Count}|{(g != null && g.IsReal ? g.kind.ToString() + ":" + g.source : "-")}|{S.SI.Placed.Count}";
+        return $"{S.Plan.Source}|{S.Plan.Index}|{S.Plan.Count}|{(g != null && g.IsReal ? g.kind.ToString() + ":" + g.source : "-")}|{AIBasePlanPlace.DeferredSigFor(AIAgent.Cur.Name)}|{S.SI.Placed.Count}";
     }
     private static void TickStationIntent(World server, Entity player, float now)
     {
@@ -160,7 +162,15 @@ public static partial class AIPlanner
             index = 0; source = g.source;
         }
         List<SiTarget> targets = steps != null ? SiTargets(server, steps) : null;
-        var row = StationIntentRules.PlanRow(me, source, steps, index, targets, k => BagCount(server, player, k), si.Placed, ms);
+        List<SiDeferred> deferred = null;
+        var defItems = AIBasePlanPlace.DeferredItemsFor(me);
+        if (defItems.Count > 0)
+        {
+            deferred = new List<SiDeferred>(defItems.Count);
+            foreach (var item in defItems)
+                deferred.Add(new SiDeferred { Kind = item, Claim = SiStationKind(server, item) != null });
+        }
+        var row = StationIntentRules.PlanRow(me, source, steps, index, targets, k => BagCount(server, player, k), si.Placed, ms, SiMain(), deferred);
         if (row.Items.Count == 0) { StationBoard.Remove(me); return; }
         StationBoard.Put(row);
     }

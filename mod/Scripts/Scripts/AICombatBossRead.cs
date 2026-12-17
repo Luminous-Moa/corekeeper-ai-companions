@@ -1030,43 +1030,7 @@ public static class AICombatBossRead
 
     // Allocation-free boss-only targeting check gated by active attack state.
     private static bool BossTargetsEntity(EntityManager em, Entity boss, Entity target, bool bossInCombat)
-    {
-        if (em.HasComponent<SnakeMovementStateCD>(boss))
-        {
-            var snake = em.GetComponentData<SnakeMovementStateCD>(boss);
-            if (snake.targetEntity == target)
-                return true;
-        }
-        if (!em.HasComponent<StateInfoCD>(boss)) return false;
-        StateID curState = em.GetComponentData<StateInfoCD>(boss).currentState;
-
-        if ((curState == StateID.SlimeBossJump || curState == StateID.SlimeBossTauntJump) && em.HasComponent<SlimeBossJumpStateCD>(boss))
-        {
-            if (AIJumpRead.Resolve(em, em.GetComponentData<SlimeBossJumpStateCD>(boss).target) == target)
-                return true;
-        }
-        if (curState == StateID.RangeAttack && em.HasComponent<RangeAttackStateCD>(boss))
-        {
-            if (AIJumpRead.Resolve(em, em.GetComponentData<RangeAttackStateCD>(boss).aimingAtEntity) == target)
-                return true;
-        }
-        if (curState == StateID.ShootMortarProjectile && em.HasComponent<ShootMortarProjectileStateCD>(boss))
-        {
-            if (AIJumpRead.Resolve(em, em.GetComponentData<ShootMortarProjectileStateCD>(boss).aimingAtEntity) == target)
-                return true;
-        }
-        if ((curState == StateID.MeleeAttack || curState == StateID.MeleeAttackContinuous) && em.HasComponent<MeleeAttackStateCD>(boss))
-        {
-            if (em.GetComponentData<MeleeAttackStateCD>(boss).aimingAtEntity == target)
-                return true;
-        }
-        if (curState != StateID.Idle && bossInCombat && em.HasComponent<ChaseStateCD>(boss))
-        {
-            if (em.GetComponentData<ChaseStateCD>(boss).targetEntity == target)
-                return true;
-        }
-        return false;
-    }
+        => AIEdge.BossTargetsEntity(em, boss, target, bossInCombat);
 
     // Evaluates whether the human host is actively engaged with a supported boss.
     public static bool EvaluateHostEngaged(World server, Entity boss, ObjectID bossId)

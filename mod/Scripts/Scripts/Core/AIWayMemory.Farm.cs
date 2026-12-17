@@ -11,10 +11,21 @@ public sealed partial class AIWayMemory
     public static bool IsFarmTileReason(WayReason w) => w == WayReason.NoStand || IsFarmShortReason(w);
     public static readonly Func<WayReason, bool> FarmTileReasons = IsFarmTileReason;
 
-    public WayFail NoteFarmTile(IWayNow me, int x, int y, WayReason why, string act, byte tileState, string blocks, string words, WayEvidence ev = null)
+    public WayFail NoteFarmTile(IWayNow me, int x, int y, WayReason why, string act, byte tileState, string blocks, string words, WayEvidence ev = null, bool accessFail = false, IEnumerable<(int x, int y)> blocking = null)
     {
         var e = ev ?? new WayEvidence();
         e.Blocks = blocks ?? "";
+        e.FarmAccessHold = accessFail || why == WayReason.NoStand;
+        if (blocking != null)
+        {
+            var bt = new List<(int x, int y)>();
+            foreach (var p in blocking)
+            {
+                if (!bt.Contains(p)) bt.Add(p);
+                if (bt.Count >= 16) break;
+            }
+            if (bt.Count > 0) e.BlockTiles = bt.ToArray();
+        }
         if (why != WayReason.NoStand) e.TileState = tileState;
         string sub = why == WayReason.NoStand ? "" : (act ?? "");
         var r = Note(WayPlace.Tile(x, y, 0f, false, $"farm:{act ?? ""}:{x},{y}"), why, sub, e, 0, words ?? e.Blocks, me.Now, me.Unix);
@@ -53,6 +64,67 @@ public sealed partial class AIWayMemory
     {
         var r = AskFarmTile(WayChooser.Named, x, y, act, me).Rec;
         return r == null ? 0f : Cap(r);
+    }
+
+    // True when a live farm failure record represents a stand/navigation access hold (excludes harm, no_hand, ground mismatch, size, no-change).
+    public static bool IsFarmAccessHold(WayFail r)
+    {
+        if (r == null || !r.Live) return false;
+        if (r.Reason == WayReason.NoStand) return true;
+        if (r.Reason != WayReason.FarmHold) return false;
+        if (r.Ev.FarmAccessHold) return true;
+        string b = r.Ev.Blocks ?? "";
+        return b.StartsWith("옆에 설 칸 없음", StringComparison.Ordinal)
+            || b.StartsWith("가지 못함", StringComparison.Ordinal)
+            || b.StartsWith("옆에 닿지 못함", StringComparison.Ordinal);
+    }
+
+    // True when a live farm access hold is linked to the cut root tile either by stand adjacency (dist <= 1) or recorded blocking tiles.
+    public static bool MatchesFarmRootCut(WayFail r, int rootX, int rootY)
+    {
+        if (r == null || r.Place.Kind != WayPlaceKind.Tile || !IsFarmAccessHold(r)) return false;
+        if (Math.Max(Math.Abs(r.Place.X - rootX), Math.Abs(r.Place.Y - rootY)) <= 1) return true;
+        var bt = r.Ev.BlockTiles;
+        if (bt != null)
+            for (int i = 0; i < bt.Length; i++)
+                if (bt[i].x == rootX && bt[i].y == rootY) return true;
+        return false;
+    }
+
+    // Releases only live farm access holds linked to the cut root tile (stand adjacency or recorded blocking tiles).
+    public int ReleaseFarmAccessHoldsForRoot(IWayNow me, int rootX, int rootY, string by = "root_cut")
+    {
+        if (me == null) return 0;
+        List<WayFail> rel = null;
+        for (int i = 0; i < _live.Count; i++)
+        {
+            var r = _live[i];
+            if (MatchesFarmRootCut(r, rootX, rootY))
+                (rel ?? (rel = new List<WayFail>())).Add(r);
+        }
+        if (rel == null) return 0;
+        foreach (var r in rel) Let(r, by, me.Now, me.Unix);
+        return rel.Count;
+    }
+
+    // Releases live farm access holds matching shouldRelease(x, y, act, isNavFail) without touching harm/no_hand/ground-mismatch holds.
+    public int ReleaseFarmAccessHolds(IWayNow me, Func<int, int, string, bool, bool> shouldRelease, string by = "root_cut")
+    {
+        if (me == null) return 0;
+        List<WayFail> rel = null;
+        for (int i = 0; i < _live.Count; i++)
+        {
+            var r = _live[i];
+            if (r.Place.Kind != WayPlaceKind.Tile || !IsFarmAccessHold(r)) continue;
+            string act = r.Reason == WayReason.NoStand ? FarmActFromKey(r.Place.Key) : (r.Sub ?? "");
+            string b = r.Ev.Blocks ?? "";
+            bool isNav = r.Reason == WayReason.FarmHold && (b.StartsWith("가지 못함", StringComparison.Ordinal) || b.StartsWith("옆에 닿지 못함", StringComparison.Ordinal));
+            if (shouldRelease == null || shouldRelease(r.Place.X, r.Place.Y, act, isNav))
+                (rel ?? (rel = new List<WayFail>())).Add(r);
+        }
+        if (rel == null) return 0;
+        foreach (var r in rel) Let(r, by, me.Now, me.Unix);
+        return rel.Count;
     }
 
     static float RoundFarmStep(float sec) => (float)Math.Ceiling(Math.Max(1f, sec) / FarmWhenStep) * FarmWhenStep;

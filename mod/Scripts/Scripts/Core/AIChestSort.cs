@@ -273,6 +273,7 @@ public static partial class AIChestSort
 {
     // ---------------------------------------------------------------- constants (design 10-3 H2 · H3 · H4)
     public const int Many = 6;                  // k ≥ 6: one first chest per group, the rest by majority
+    public const int UnclassifiedFillPercent = 70; // unclassified/spare chest fill ratio below this blocks adding another chest
     public const long PlacingMs = 60_000;       // 2-3 '놓는 중 1개'
     public const long LeaseMs = 60_000;         // 5-4 one sorter per base
     public const long PingPongMs = 600_000;     // 5-3 the same (item, chest) not moved again within 10 min
@@ -686,6 +687,22 @@ public static partial class AIChestSort
     // 안씀 pieces wait) the [안 씀] want is asked: every [안 씀] chest full (or none), no chest unseen and no chest [안 씀] could take empty (an
     // empty spare, or another member's chest on its way — an empty chest with a role is not counted: no role is taken away) → one chest, and
     // it becomes [안 씀] (Group PlacedMark). A place the base already allows (another role full) keeps its own role (its intent is not taken)
+    public static int FillPercent(SortChest c)
+    {
+        if (c == null) return 0;
+        int slots = Math.Max(1, c.Slots);
+        int used = Math.Max(0, slots - Math.Max(0, c.Free));
+        return Math.Min(100, (used * 100) / slots);
+    }
+
+    public static bool BelowFillThreshold(SortChest c, int percent = UnclassifiedFillPercent)
+    {
+        if (c == null) return false;
+        int slots = Math.Max(1, c.Slots);
+        int used = Math.Max(0, slots - Math.Max(0, c.Free));
+        return used * 100 < slots * percent;
+    }
+
     // Formats a chest craft/place judgement without internal prefixes so events, replies, and step end reasons share one text source.
     public static string FormatPlace(ChestSkipNote n)
     {
@@ -700,6 +717,8 @@ public static partial class AIChestSort
                 return $"{who}{n.Item} {n.Count}개 {act} — {(n.RoledEmpty > 0 ? $"빈 여분 없고(용도 있는 빈 상자 {n.RoledEmpty}개는 [안 씀]이 받지 않음)" : "빈 상자 없고")} [안 씀] 상자에 자리 없음(안 쓰는 장비 {n.UnusedWaiting}개 기다림). 새 상자는 [안 씀]";
             if (n.AllowKind == ChestAllowKind.GroupFull && n.Group >= 1)
                 return $"{who}{n.Item} {n.Count}개 {act} — 빈 상자 없고 [{ChestGroup.Name(n.Group)}]·여분·[{ChestGroup.Name(Pair(n.Group))}] 상자가 모두 가득. 새 상자는 [{ChestGroup.Name(n.Group)}]";
+            if (n.AllowKind == ChestAllowKind.UnclassifiedNeed)
+                return $"{who}{n.Item} {n.Count}개 {act} — 여유 있는 {(n.RoledBase ? "여분(분류 없는)" : "분류 없는")} 상자 없음(기준 {UnclassifiedFillPercent}%){(n.Group >= 1 ? $". 새 상자는 [{ChestGroup.Name(n.Group)}]" : "")}";
             return $"{who}{n.Item} {n.Count}개 {act} — 빈 상자 없고 기지 상자가 모두 가득({n.FullItem})";
         }
         string verb = n.IsCraft ? "craft" : "place";
@@ -717,6 +736,12 @@ public static partial class AIChestSort
                 reason = $"기지에 빈 상자 {n.EmptyTotal}개({string.Join("·", shown)}{placing}). 정리는 물건 옮기기라 상자를 더 놓지 않음";
                 break;
             }
+            case ChestSkipKind.OtherPlacing:
+                reason = $"다른 멤버가 이 기지에 상자 {n.PlacingCount}개를 놓는 중";
+                break;
+            case ChestSkipKind.UnclassifiedRoom:
+                reason = $"{(n.RoledBase ? "여분(분류 없는)" : "이 기지")} 상자 {n.RoomX},{n.RoomY}에 여유 있음(채움 {Math.Max(0, n.FillPercent)}%, 빈 칸 {n.RoomFree}, 기준 {UnclassifiedFillPercent}% 미만). 그 상자를 먼저 씀";
+                break;
             case ChestSkipKind.Unknown:
                 reason = $"못 본 상자 {n.UnknownCount}개 — 먼저 열어 봄";
                 break;
@@ -736,14 +761,13 @@ public static partial class AIChestSort
     public static ChestPlaceDecision PlaceAllowed(ChestPlaceFacts f)
     {
         var d = PlaceBase(f);
-        if (!d.Checked || d.Allow || f.UnusedWaiting <= 0 || !f.Roled) return d;
+        if (!d.Checked || d.Allow || f.UnusedWaiting <= 0 || !f.Roled || f.Widen) return d;
         var chests = new List<SortChest>(); foreach (var c in f.Chests) if (c != null && !f.Roles.Keep(c.Key)) chests.Add(c);
         var empty = chests.FindAll(c => c.Empty);
         if (chests.Exists(c => !c.Opened) || empty.Exists(c => f.Roles.Spare(c.Key)) || f.Placing > 0 || AIUnusedMove.HasRoom(f.Chests, f.Roles)) return d;
         var who = f.Host ? ChestPlaceWho.Host : f.Test ? ChestPlaceWho.Test : ChestPlaceWho.Llm;
         string logHead = f.Craft ? "CHEST-CRAFT-" : "CHEST-";
-        var want = f.Want ?? new List<ChestWant>();
-        string tail = $"{f.Item} ({(f.Host ? "host" : f.Test ? "test" : "llm")}): empty {d.Empty} unknown {d.Unknown} want {(want.Count == 0 ? "-" : string.Join(" ", want.ConvertAll(w => $"{ChestGroup.Short(w.Group)}:{w.N}")))}";
+        string tail = $"{f.Item} ({(f.Host ? "host" : f.Test ? "test" : "llm")}): empty {d.Empty} unknown {d.Unknown}";
         int roledEmpty = empty.Count;
         var u = new ChestPlaceDecision { Checked = true, Allow = true, Count = f.Count >= 1 ? 1 : 0, Group = AIUnusedMove.PlacedMark, Empty = d.Empty, Unknown = d.Unknown, BaseId = d.BaseId };
         u.Fact = new ChestSkipNote(
@@ -769,12 +793,15 @@ public static partial class AIChestSort
         d.Checked = true;
         var who = f.Host ? ChestPlaceWho.Host : f.Test ? ChestPlaceWho.Test : ChestPlaceWho.Llm;
         var chests = new List<SortChest>(); foreach (var c in f.Chests) if (c != null && !(f.Roles?.Keep(c.Key) ?? false)) chests.Add(c);
-        var empty = chests.FindAll(c => c.Empty); var unknown = chests.FindAll(c => !c.Opened);
-        d.Empty = empty.Count + Math.Max(0, f.Placing); d.Unknown = unknown.Count;
-        var want = f.Want ?? new List<ChestWant>();
-        string wantText = want.Count == 0 ? "-" : string.Join(" ", want.ConvertAll(w => $"{ChestGroup.Short(w.Group)}:{w.N}"));
+        var unknown = chests.FindAll(c => !c.Opened);
+        bool roled = f.Roled;
+        // Roled chests never block adding a chest; only unclassified chests (spares in a roled base, or all non-keep chests in an unroled base) gate by fill ratio.
+        var unclassified = roled ? chests.FindAll(c => f.Roles.Spare(c.Key)) : chests;
+        var emptyUnclassified = unclassified.FindAll(c => c.Empty);
+        d.Empty = emptyUnclassified.Count + Math.Max(0, f.Placing);
+        d.Unknown = unknown.Count;
         string logHead = (f.Craft ? "CHEST-CRAFT-" : "CHEST-");
-        string tail = $"{f.Item} ({(f.Host ? "host" : f.Test ? "test" : "llm")}): empty {d.Empty} unknown {d.Unknown} want {wantText}";
+        string tail = $"{f.Item} ({(f.Host ? "host" : f.Test ? "test" : "llm")}): base {d.BaseId} roled {(roled ? 1 : 0)} unclassified {unclassified.Count} empty {d.Empty} unknown {d.Unknown}";
         ChestPlaceDecision Skip(ChestSkipNote note)
         {
             d.Allow = false; d.Count = 0; d.Group = -1;
@@ -783,62 +810,39 @@ public static partial class AIChestSort
             d.Log = logHead + "SKIP " + tail;
             return d;
         }
-        if (d.Empty > 0)
-        {
-            int take = Math.Min(3, empty.Count);
-            var shown = new (int X, int Y)[take];
-            for (int i = 0; i < take; i++) shown[i] = (empty[i].X, empty[i].Y);
-            bool more = empty.Count > 3;
-            var firstG = want.Find(w => w != null && w.Group >= 1);
-            bool gRoom = f.Roled && firstG != null && chests.Exists(c => f.Roles.Rank(c.Key, firstG.Group) > 0 && Room(c, firstG.Item, StackOrOne(firstG.Stack)) > 0);
-            if (f.Roled && firstG != null && !gRoom)
-            {
-                SortChest spare = null; foreach (var c in empty) if (f.Roles.Spare(c.Key) && (spare == null || string.CompareOrdinal(c.Key, spare.Key) < 0)) spare = c;
-                if (spare != null) { d.Assign = spare.Key; }
-            }
-            var r = Skip(new ChestSkipNote(
-                ChestPlaceEventKind.Skipped, who: who, isCraft: f.Craft, item: f.Item, skipKind: ChestSkipKind.HasEmpty,
-                emptyTotal: d.Empty, emptyCoords: shown, emptyMore: more, placingCount: Math.Max(0, f.Placing)));
-            if (d.Assign != null) { d.AssignGroup = firstG.Group; d.Log += $" assign {d.Assign}→{ChestGroup.Short(d.AssignGroup)}"; }
-            return r;
-        }
         if (d.Unknown > 0)
             return Skip(new ChestSkipNote(ChestPlaceEventKind.Skipped, who: who, isCraft: f.Craft, item: f.Item, skipKind: ChestSkipKind.Unknown, unknownCount: d.Unknown));
-        if (want.Count == 0)
+        if (f.Placing > 0)
+            return Skip(new ChestSkipNote(ChestPlaceEventKind.Skipped, who: who, isCraft: f.Craft, item: f.Item, skipKind: ChestSkipKind.OtherPlacing, emptyTotal: f.Placing, placingCount: f.Placing));
+        if (f.Widen && (f.Want == null || f.Want.Count == 0))
             return Skip(new ChestSkipNote(ChestPlaceEventKind.Skipped, who: who, isCraft: f.Craft, item: f.Item, skipKind: ChestSkipKind.NoWant));
-        bool roled = f.Roled;
-        ChestWant full = null; SortChest roomAt = null; ChestWant roomFor = null;
-        foreach (var w in want)
+        SortChest room = null;
+        foreach (var c in unclassified)
         {
-            SortChest at = null;
-            foreach (var c in chests)
+            if (!BelowFillThreshold(c)) continue;
+            if (room == null || FillPercent(c) < FillPercent(room) || (FillPercent(c) == FillPercent(room) && string.CompareOrdinal(c.Key, room.Key) < 0))
+                room = c;
+        }
+        if (room != null)
+        {
+            if (f.Widen && roled && emptyUnclassified.Count > 0)
             {
-                bool cand = !roled || w.Group < 1 || f.Roles.Rank(c.Key, w.Group) > 0 || f.Roles.Spare(c.Key) || f.Roles.Rank(c.Key, Pair(w.Group)) > 0;
-                if (cand && Room(c, w.Item, StackOrOne(w.Stack)) > 0) { at = c; break; }
+                SortChest spare = null;
+                foreach (var c in emptyUnclassified) if (spare == null || string.CompareOrdinal(c.Key, spare.Key) < 0) spare = c;
+                if (spare != null) { d.Assign = spare.Key; d.AssignGroup = ChestGroup.Block; }
             }
-            if (at == null) { if (full == null) full = w; }
-            else if (roomAt == null) { roomAt = at; roomFor = w; }
+            var r = Skip(new ChestSkipNote(
+                ChestPlaceEventKind.Skipped, who: who, isCraft: f.Craft, item: f.Item, skipKind: ChestSkipKind.UnclassifiedRoom,
+                roomX: room.X, roomY: room.Y, roomFree: room.Free, fillPercent: FillPercent(room), roledBase: roled));
+            if (d.Assign != null) r.Log += $" assign {d.Assign}→{ChestGroup.Short(d.AssignGroup)}";
+            return r;
         }
-        if (full == null)
-        {
-            return Skip(new ChestSkipNote(
-                ChestPlaceEventKind.Skipped, who: who, isCraft: f.Craft, item: f.Item, skipKind: ChestSkipKind.HasRoom,
-                roomRole: roled ? f.Roles.RoleOf(roomAt.Key) : ChestRoleFact.None, roomX: roomAt.X, roomY: roomAt.Y, roomFree: roomAt.Free, roomItem: roomFor.Item));
-        }
-        d.Allow = true; d.Count = f.Count >= 1 ? 1 : 0;
-        if (roled && full.Group >= 1)
-        {
-            d.Group = full.Group;
-            d.Fact = new ChestSkipNote(
-                ChestPlaceEventKind.Allowed, who: who, isCraft: f.Craft, item: f.Item, count: d.Count,
-                allowKind: ChestAllowKind.GroupFull, group: full.Group);
-        }
-        else
-        {
-            d.Fact = new ChestSkipNote(
-                ChestPlaceEventKind.Allowed, who: who, isCraft: f.Craft, item: f.Item, count: d.Count,
-                allowKind: ChestAllowKind.AllFull, fullItem: full.Item);
-        }
+        d.Allow = true;
+        d.Count = f.Count >= 1 ? 1 : 0;
+        d.Group = f.Widen && roled ? ChestGroup.Block : -1;
+        d.Fact = new ChestSkipNote(
+            ChestPlaceEventKind.Allowed, who: who, isCraft: f.Craft, item: f.Item, count: d.Count,
+            allowKind: ChestAllowKind.UnclassifiedNeed, group: d.Group, roledBase: roled);
         d.Why = FormatPlace(d.Fact);
         d.Log = logHead + "GO " + tail + $" count {f.Count}→{d.Count}";
         return d;

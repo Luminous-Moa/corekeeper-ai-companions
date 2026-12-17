@@ -54,6 +54,9 @@ public static partial class AIBasePlanPlace
     static readonly PlanDefers _defers = new PlanDefers();                                        // 3판 2.4-4
     static readonly Dictionary<string, long> _firstSince = new Dictionary<string, long>(StringComparer.Ordinal);   // 3판 N6b: generation key → its first wait's start
     static readonly HashSet<string> _firstSaid = new HashSet<string>(StringComparer.Ordinal);                        // … its line said
+    static readonly HashSet<string> _slotOpenNotified = new HashSet<string>(StringComparer.Ordinal);                 // dedup key per design/slot open event
+    static object _slotOpenDesign;
+    static int _slotOpenJudgeId;
     static long NowMs => (long)(Time.realtimeSinceStartup * 1000.0);
     static string Me => AIAgent.Cur?.Name ?? "";
 
@@ -62,15 +65,23 @@ public static partial class AIBasePlanPlace
     // and S1 · S2 (its named slot) were never reached. firstrepair.off: not a base item, as before
     public static bool BaseItem(World server, ObjectID id) => id != ObjectID.None && (AIBase.IsChestItem(server, id) || AICook.IsPotItem(server, id) || AIPlaceGoal.IsCraftStation(server, id) || AISmelt.IsProcessStation(server, id) || (id == AIFirstRepair.Station && AIFirstRepair.On));
 
-    /// <summary>The walk to a design slot (role PlanSlotWalk; the team station of C4 sees its item too, G1).</summary>
-    public static bool IsWalk(AICandidate c) => c != null && c.kind == "dig" && c.targetLabel == WalkLabel && c.itemId != ObjectID.None;
+    /// <summary>The walk or root-clearing step to a design slot (role PlanSlotWalk).</summary>
+    public static bool IsWalk(AICandidate c) => c != null && (c.kind == "dig" || c.kind == "root") && c.targetLabel == WalkLabel && c.itemId != ObjectID.None;
 
     // a new world: nothing held, waited or noted carries over (slot ids are the world's design's)
     static void Fresh()
     {
         string w = AIPlayerSpikeMod.WorldId ?? "";
         if (w == _world) return;
-        _world = w; _holds.Clear(); _wait.Clear(); _note.Clear(); _refused.Clear(); _logged.Clear(); _waitKey.Clear(); _defers.Clear(); _firstSince.Clear(); _firstSaid.Clear();
+        ResetState(w);
+    }
+
+    // Clears per-session placement holds, deferrals, and slot-open dedup state on world exit, toggle, clear, or reload.
+    public static void ResetSession() => ResetState(null);
+
+    static void ResetState(string world)
+    {
+        _world = world; _holds.Clear(); _wait.Clear(); _note.Clear(); _refused.Clear(); _logged.Clear(); _waitKey.Clear(); _defers.Clear(); _firstSince.Clear(); _firstSaid.Clear(); _slotOpenNotified.Clear(); _slotOpenDesign = null; _slotOpenJudgeId = 0;
     }
 
     /// <summary>
@@ -159,9 +170,15 @@ public static partial class AIBasePlanPlace
                     {
                         if (AIPlaceSpot.ForTile(server, player, item, anchor, false, null, null, out spot, out string note, out bool noStand)) { ask.Slot = s; ask.Near = true; break; }
                         spot = null;
+                        if (noStand && TryBasePlaceRootCut(server, player, item, anchor, out int2 nearRoot, out _))
+                        {
+                            walk = RootCutCandidate(nearRoot, item, progress);
+                            ask.Slot = s;
+                            break;
+                        }
                         if (noStand && AIBasePlan.DiggingAccess(s)) { accessBlocked.Add(s); continue; }
                         Seen(server, player, me, s, item);
-                        if (s.State == BasePlanSlot.Free) _holds.NoWay(s.Id, member, now, slotSide: true, why: note);   // review-b9 확인 6: cannot take it from here now — left out 3 min for this member (review-b9-fix2 확인 3: the slot's own cause, counts toward busy → bad)
+                        if (s.State == BasePlanSlot.Free) _holds.NoWay(s.Id, member, now, slotSide: true, why: note);
                         tried.Add($"{s.Id}: {note}");
                         continue;
                     }
@@ -192,6 +209,11 @@ public static partial class AIBasePlanPlace
             if (slots != null && ask.Slot == null && !ask.SlotsBusy && !ask.Digging) { ask.HoldStop = AIBasePlan.PlaceStops(key, item.ToString(), out string hw); ask.HoldWhy = hw; }
             // review-b9 꼭 1 (H6): the S-slot recorded (brain.Stopped reads it: can_do.place leaves the item out while claude is down); a slot of the size again: dropped
             if (slots != null) AIBasePlan.NoteSlot(key, ask.Slot == null && !ask.SlotsBusy && !ask.Digging, ask.Digging);   // 기지 넓히기 W3: a new S-slot counted at once (P3); digging: no change
+            if (slots != null && ask.Slot == null && !ask.SlotsBusy && !ask.Digging && !ask.HoldStop)
+            {
+                ask.NoSlotState = AIBasePlan.NoSlotStatus(out int waitMin);
+                ask.CapWaitMin = waitMin;
+            }
             var a = AIBasePlanSlots.Decide(ask);
             string triedText = tried.Count > 0 ? " (지금 못 쓰는 자리: " + string.Join("; ", tried) + ")" : "";
             switch (a.Act)
@@ -271,7 +293,13 @@ public static partial class AIBasePlanPlace
         _note[member] = (AIGoals.GoalRevision, Time.realtimeSinceStartup, "", a.Why + tried);
         none = $"{head}: {a.Why}{tried}";
         if (toBlocks) AIPlaceSpot.NoteBlocked(player, none);
-        if (a.Reason == PlanPlaceAnswer.NoSlot && _defers.Say(a.Key)) AIPlanner.SayFor(AIAgent.Cur, AIBasePlanSlots.NoSlotText(item.ToString()));
+        if (a.Reason == PlanPlaceAnswer.NoSlot)
+        {
+            if (a.NoSlotState == PlanNoSlotState.Requested && _defers.Say(a.Key))
+                AIPlanner.SayFor(AIAgent.Cur, AIBasePlanSlots.NoSlotText(item.ToString()));
+            else if (a.NoSlotState == PlanNoSlotState.Capped && _defers.Say(a.Key + "|cap"))
+                AIPlanner.SayFor(AIAgent.Cur, AIBasePlanSlots.NoSlotCapText(item.ToString(), a.CapWaitMin));
+        }
         LogOnce(member + "|" + item, "defer " + a.Reason + a.Key, $"BASEPLAN place {member}: {item} deferred ({a.Reason}): {a.Why}{tried}");
         return new List<AICandidate>();
     }
@@ -296,10 +324,18 @@ public static partial class AIBasePlanPlace
 
     // 3판 2.4-4 · 검수 중요 1: the slots list seen now (the hook, can_do.place, the craft check) other than the one seen last — a design taken:
     // the deferrals whose item has a usable free slot now end (as for a new design: the lines may be said again)
-    static void DesignSeen(List<BasePlanSlot> slots, long now)
+    static void DesignSeen(List<BasePlanSlot> slots, long now, int judgeId = 0)
     {
+        if (slots != null && !ReferenceEquals(slots, _slotOpenDesign))
+        {
+            _slotOpenDesign = slots;
+            if (judgeId <= 0 || judgeId != _slotOpenJudgeId) { _slotOpenJudgeId = judgeId; _slotOpenNotified.Clear(); }
+        }
         foreach (var e in _defers.Design(slots, Usable(slots, now)))
+        {
             AIPlayerSpikeMod.Log($"BASEPLAN place {e.Member}: {e.Item} back (a slot now, new design)");
+            NotifySlotOpen(e.Member, e.Item, redesigned: true);
+        }
     }
 
     // 검수 중요 1 · 2: the member in the main base — its outside deferrals end (the item offered again: the design's slot next)
@@ -318,9 +354,103 @@ public static partial class AIBasePlanPlace
             if (_defers.All.Count == 0) return;
             long now = NowMs;
             foreach (var e in _defers.Recheck(Usable(AIBasePlan.PlanSlots(out _, out _), now), false))
+            {
                 AIPlayerSpikeMod.Log($"BASEPLAN place {e.Member}: {e.Item} back (a slot now)");
+                NotifySlotOpen(e.Member, e.Item, redesigned: false);
+            }
         }
         catch (Exception e) { AIPlayerSpikeMod.LogError("baseplan: defer recheck failed", e); }
+    }
+
+    // Called when a base_plan design is accepted: lifts deferrals immediately and notifies waiting members (bag or chest-stored unresolved main-base no_spot).
+    public static void OnDesignAccepted(World server, List<BasePlanSlot> slots, int judgeId)
+    {
+        if (!AIBasePlan.On || slots == null) return;
+        try
+        {
+            Fresh();
+            long now = NowMs;
+            DesignSeen(slots, now, judgeId);
+            if (server == null || !server.IsCreated) return;
+            var usable = Usable(slots, now);
+            foreach (var m in AIAgent.All)
+            {
+                if (!AIPlayerSpikeMod.IsJoined(m)) continue;
+                using (AIAgent.Enter(m))
+                {
+                    foreach (var itemName in AIExperience.UnresolvedPlaceNoSpotItems())
+                    {
+                        if (!Enum.TryParse(itemName, out ObjectID id) || !BaseItem(server, id)) continue;
+                        int2 sz = AIPlaceSpot.SizeOf(id);
+                        if (usable(itemName, sz.x, sz.y)) NotifySlotOpen(m.Name, itemName, redesigned: true);
+                    }
+                }
+            }
+        }
+        catch (Exception e) { AIPlayerSpikeMod.LogError("baseplan: design accepted notify failed", e); }
+    }
+
+    // Returns main-base plan slot state for a place goal (-1 if not targeting main-base base_plan, 0 if no usable free slot, 1 if usable).
+    public static int GoalMainPlanSlotState(World server, Entity player, ObjectID item, string where)
+    {
+        if (!AIBasePlan.On || server == null || !server.IsCreated || player == Entity.Null || !BaseItem(server, item)) return -1;
+        try
+        {
+            if (!TargetsMainBase(server, player, where)) return -1;
+            return PlaceSlotState(server, item);
+        }
+        catch { return -1; }
+    }
+
+    static bool TargetsMainBase(World server, Entity player, string where)
+    {
+        string w = (where ?? "").Trim();
+        if (w == "" || string.Equals(w, "base", StringComparison.OrdinalIgnoreCase))
+            return AIBase.StandingBase(AIBody.Pos(server, player)).main;
+        if (AIBasePick.Parse(w, out bool pickMain, out _, out _))
+            return pickMain;
+        if (string.Equals(w, "core", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(w, "farm", StringComparison.OrdinalIgnoreCase)
+            || w.StartsWith("plan:", StringComparison.OrdinalIgnoreCase)
+            || w.StartsWith("base:", StringComparison.OrdinalIgnoreCase))
+            return true;
+        if (string.Equals(w, "here", StringComparison.OrdinalIgnoreCase))
+            return InMain(AIBody.TileOf(AIBody.Pos(server, player)));
+        if (AIPlanCode.TileOf(w, out int tx, out int ty))
+            return InMain(new int2(tx, ty));
+        return false;
+    }
+
+    // Returns -1 when base plan does not apply to item (or no design), 1 when a usable non-digging free slot exists, 0 when still none.
+    public static int PlaceSlotState(World server, ObjectID item)
+    {
+        if (!AIBasePlan.On || server == null || !server.IsCreated || !BaseItem(server, item)) return -1;
+        try
+        {
+            Fresh();
+            var slots = AIBasePlan.PlanSlots(out _, out _);
+            if (slots == null) return -1;
+            int2 sz = AIPlaceSpot.SizeOf(item);
+            return Usable(slots, NowMs)(item.ToString(), sz.x, sz.y) ? 1 : 0;
+        }
+        catch { return -1; }
+    }
+
+    static void NotifySlotOpen(string member, string item, bool redesigned)
+    {
+        if (string.IsNullOrEmpty(member) || string.IsNullOrEmpty(item)) return;
+        string key = member + "|" + item + "|" + (redesigned ? "d" : "f");
+        if (!_slotOpenNotified.Add(key)) return;
+        foreach (var m in AIAgent.All)
+        {
+            if (!AIPlayerSpikeMod.IsJoined(m) || !string.Equals(m.Name, member, StringComparison.Ordinal)) continue;
+            try
+            {
+                using (AIAgent.Enter(m)) AIPlanner.AddEventRecord(EventRecord.BaseWorldPlanSlotOpen(item, redesigned), force: true);
+            }
+            catch (Exception e) { AIPlayerSpikeMod.LogError("baseplan: slot open event failed", e); }
+            break;
+        }
     }
 
     /// <summary>
@@ -391,6 +521,23 @@ public static partial class AIBasePlanPlace
         return _defers.Live(now, (id, m) => BusyStill(id, m, slots, now)).Exists(e => e.Member == member && e.Key == key && e.Reason == PlanPlaceAnswer.NoSlot);
     }
 
+    public static string DeferredSigFor(string member)
+    {
+        if (!AIBasePlan.On || _defers.All.Count == 0) return "";
+        return _defers.SigFor(member);
+    }
+
+    public static List<string> DeferredItemsFor(string member)
+    {
+        if (!AIBasePlan.On || string.IsNullOrEmpty(member)) return new List<string>();
+        Fresh();
+        if (_defers.All.Count == 0) return new List<string>();
+        long now = NowMs;
+        var slots = AIBasePlan.PlanSlots(out _, out int judge);
+        DesignSeen(slots, now, judge);
+        return _defers.ItemsFor(member, now, (id, m) => BusyStill(id, m, slots, now));
+    }
+
     // 2.3 InMainBase at a tile (B10 review 확인 4: the farm's chests too). 기지범위-판정-통일 (2026-11-26, 사용자 결정): the shared base
     // judgement itself (AIShareBases.MainAt — the main base's judged range: inside, edge, moat, an outpost nearer or not; no range: within
     // 20 of its point and no outpost nearer). Before it, StandingBase.main and AIBasePlan.Covers (or 20) — a test of its own.
@@ -401,14 +548,84 @@ public static partial class AIBasePlanPlace
     static AICandidate Walk(World server, Entity player, ObjectID item, BasePlanSlot s, float d, string head, string why, bool progress, out string noWay)
     {
         noWay = "";
-        var stands = AICraft.StandTilesFor(server, player, new AIMemory.Station { id = item, tile = new int2(s.X, s.Y) });
+        var anchor = new int2(s.X, s.Y);
+        var stands = AICraft.StandTilesFor(server, player, new AIMemory.Station { id = item, tile = anchor });
         var plan = AIApproachSearch.FirstOfThree<int2, TunnelPlan>(stands, (int2 tile, out string note) => AIBrain.PlanC(server, player, tile, out note, walkOnly: true), out int2 stand, out string w, AIBrain.CanUseApproachPlan, AIBrain.ApproachRouteRejectWhy);
-        if (plan == null) { noWay = "갈 길 없음(" + w + ")"; return null; }
-        if (plan.walls.Count > 0) { noWay = $"벽을 부숴야 갈 수 있음({plan.walls.Count}개) — 기지 안은 벽 뚫기 0"; return null; }
+        if (plan == null)
+        {
+            if (TryBasePlaceRootCut(server, player, item, anchor, out int2 rootTile, out _)) return RootCutCandidate(rootTile, item, progress);
+            noWay = "갈 길 없음(" + w + ")"; return null;
+        }
+        if (plan.walls.Count > 0)
+        {
+            if (TryBasePlaceRootCut(server, player, item, anchor, out int2 rootTile, out _)) return RootCutCandidate(rootTile, item, progress);
+            noWay = $"벽을 부숴야 갈 수 있음({plan.walls.Count}개) — 기지 안은 벽 뚫기 0"; return null;
+        }
         var c = AIApproach.WalkCandidate(stand, WalkLabel, progress);
         c.itemId = item;
-        c.digWalkOnly = true;   // review-b9-fix 꼭 2: the walk itself plans and replans walk-only (TunnelSkill.WalkOnly) — no wall in the base is broken; blocked on the way: it fails, the next build leaves the slot out 3 min
+        c.digWalkOnly = true;
         return c;
+    }
+
+    static AICandidate RootCutCandidate(int2 rootTile, ObjectID item, bool progress)
+        => new AICandidate { kind = "root", key = $"root:{rootTile.x},{rootTile.y}", tile = rootTile, itemId = item, targetLabel = WalkLabel, progress = progress };
+
+    // Finds the first visible, non-protected big root to clear before an in-base walk-only placement along 4-directional placement stands, requiring 0 fills, 0 walls, and 0 objects on the plain route.
+    internal static bool TryBasePlaceRootCut(World server, Entity player, ObjectID item, int2 anchor, out int2 rootTile, out int routeSteps)
+    {
+        rootTile = default;
+        routeSteps = -1;
+        if (AIFarmRoots.NoHand(server, player) != null) return false;
+        float3 me = AIBody.Pos(server, player);
+        var tr = new AITileReader(server);
+        int2 sz = AIPlaceSpot.SizeOf(item);
+        var sideCoords = AIBasePlanSlots.PlaceSideTiles(anchor.x, anchor.y, sz.x, sz.y);
+        sideCoords.Sort((a, b) => math.distancesq(me.xz, new float2(a.x, a.y)).CompareTo(math.distancesq(me.xz, new float2(b.x, b.y))));
+        var walkSides = new List<int2>(sideCoords.Count);
+        var rootSides = new List<int2>(sideCoords.Count);
+        Dictionary<int2, AIFarm.Crop> crops = null;
+        for (int i = 0; i < sideCoords.Count; i++)
+        {
+            var t = new int2(sideCoords[i].x, sideCoords[i].y);
+            if (tr.HasWall(t, out _, out _, out _)) continue;
+            if (AIVision.CanSee(me, t) && RootSkill.IsRoot(tr, t))
+            {
+                if (AIEdge.IsProtectedRoot(t)) continue;
+                if (crops == null) crops = AIFarm.CropsInView(server, me);
+                if (crops != null && crops.ContainsKey(t)) continue;
+                rootSides.Add(t);
+            }
+            else if (tr.Walkable(t))
+            {
+                walkSides.Add(t);
+            }
+        }
+        bool TryPlanRootCut(List<int2> targets, out int2 cutRoot, out int steps)
+        {
+            cutRoot = default;
+            steps = -1;
+            if (targets.Count == 0) return false;
+            var plan = AIApproachSearch.FirstOfThree<int2, TunnelPlan>(
+                targets,
+                (int2 tile, out string note) => AIBrain.PlanC(server, player, tile, out note, walkOnly: false),
+                out _, out _, AIBrain.CanUseApproachPlan, AIBrain.ApproachRouteRejectWhy);
+            if (!AIBrain.CanUseApproachPlan(plan) || plan.walls == null || plan.walls.Count == 0) return false;
+            var breaks = new List<(int x, int y, bool isRootTile, bool isProtectedRoot, bool inView)>(plan.walls.Count);
+            for (int i = 0; i < plan.walls.Count; i++)
+            {
+                var w = plan.walls[i];
+                bool isRoot = plan.breaks != null && plan.breaks.TryGetValue(w.p, out var bk) && bk.kind == PathBreak.RootTile;
+                bool prot = isRoot && AIEdge.IsProtectedRoot(w.p);
+                bool inView = AIVision.CanSee(me, w.p) && RootSkill.IsRoot(tr, w.p);
+                breaks.Add((w.p.x, w.p.y, isRoot, prot, inView));
+            }
+            if (!AIBasePlanSlots.TryRootCutStep(plan.fills?.Count ?? 0, breaks, out var first)) return false;
+            cutRoot = new int2(first.x, first.y);
+            steps = plan.path != null && plan.path.Count > 0 ? plan.path.Count : 1;
+            return true;
+        }
+        if (TryPlanRootCut(walkSides, out rootTile, out routeSteps)) return true;
+        return TryPlanRootCut(rootSides, out rootTile, out routeSteps);
     }
 
     // a slot in reach that cannot take the item now: the item itself there (seen) → placed; anything else stays free (a body, a

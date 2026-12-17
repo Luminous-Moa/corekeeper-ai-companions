@@ -102,6 +102,26 @@ internal static class AIBodyPlans
             CancelIn(s, s.Named[old]); s.Named.Remove(old);
         }
     }
+    internal static void Reset()
+    {
+        var s = S;
+        for (int i = 0; i < s.Jobs.Count; i++)
+        {
+            var t = s.Jobs[i];
+            if (t == null || t.Done) continue;
+            t.Cancelled = true;
+            try { t.Job.Abandon(); } catch (Exception) { }
+        }
+        s.Jobs.Clear();
+        foreach (var kv in s.Named)
+        {
+            var t = kv.Value;
+            if (t == null || t.Done) continue;
+            t.Cancelled = true;
+            try { t.Job.Abandon(); } catch (Exception) { }
+        }
+        s.Named.Clear();
+    }
     internal static void Cancel(Ticket t) => CancelIn(S, t);
     private static void CancelIn(State s, Ticket t)
     {

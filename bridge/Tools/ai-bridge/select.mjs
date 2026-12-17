@@ -86,9 +86,9 @@ export function createSelector({ game = null, briefRaw, cfg = {}, logsDir = null
       const ef = S0.events;
       const R = retrieve(report, { game, view: game && sw.facts ? viewForCall(game, view, report, null, null, null, S0) : null, table, lastKinds, conditions: sw.facts, mem, nowSec, side: S0 });
       const host = hostName || (ef.known ? [...ef.chat].reverse().find((c) => c.host && c.from_real && c.from)?.from : '') || '';
-      // A slim report (wake.slim: true) is not cut here and omits the [[cut]] paragraph.
+      // Secondary list safety cap applies to slim reports as well when selectCut is enabled.
       const slim = isSlim(report);
-      const cut = sw.cut && !slim ? cutReport(report, { forced: R.forced, skipNames: [host, name] }) : { report: { ...report }, cuts: [] };
+      const cut = sw.cut ? cutReport(report, { forced: R.forced, skipNames: [host, name] }) : { report: { ...report }, cuts: [] };
       const cutEvents = cut.cuts.some((c) => c.id === 'chat') ? sliceEventsFacts(ef, cut.report) : ef;
       const sideForBrief = cutEvents === ef ? S0 : makeSideBundle({ ...S0, events: cutEvents });
       const out = cut.report;
@@ -105,7 +105,7 @@ export function createSelector({ game = null, briefRaw, cfg = {}, logsDir = null
         hostAdded = true;
       }
       const ask = [...R.goals.keys()].flatMap((g) => table.goals[g]?.brief || []);
-      const B = composeBrief(S, { report: out, name, ask, prefetched, recall, sw: slim ? { ...sw, cut: false } : sw, side: sideForBrief, hints });
+      const B = composeBrief(S, { report: out, name, ask, prefetched, recall, sw, side: sideForBrief, hints });
       const brief = slim ? slimBrief(B.brief) : B.brief;
       const facts = R.facts.length ? `${FACTS_HEAD}\n${R.facts.map((l) => `- ${l}`).join('\n')}` : '';
       const reportChars = JSON.stringify(report).length, sentChars = JSON.stringify(out).length;
@@ -116,7 +116,7 @@ export function createSelector({ game = null, briefRaw, cfg = {}, logsDir = null
           on: true, switches: sw, slim: slim || undefined, report_chars: reportChars, sent_chars: sentChars, cuts: cut.cuts.map((c) => ({ list: c.id, n: c.n, m: c.m })),
           sections: B.sections, dropped: B.dropped, field_lines: B.fields ? B.fields.length : null, varying_ids: B.varyingIds || undefined,
           // brief_chars: fixed system prompt + varying turn header; fixed_chars / varying_chars record each part.
-          brief_chars: brief.length + B.varying.length, brief_head_chars: B.headChars, fixed_chars: brief.length, varying_chars: B.varying.length, brief_note: S.ok ? undefined : S.why,
+          brief_chars: brief.length + B.varying.length, brief_head_chars: brief.length, fixed_chars: brief.length, varying_chars: B.varying.length, brief_note: S.ok ? undefined : S.why,
           facts: R.facts.length, fact_chars: facts.length, seeds: R.seeds.map((s) => `${s.name}${s.n == null ? '' : `×${s.n}`}`), goals: [...R.goals.keys()], situations: R.situations,
           stops: R.stops, closed: R.closed, last_kinds: lastKinds.length ? lastKinds : undefined, last_left: lastKinds.length ? lastLeft : undefined, stock_scopes: sideMeta(S0.stock)?.scopesCount ?? 0, stock_warning: S0.stock.warning || undefined, goal_facts_warning: S0.goal.warning || undefined, events_facts_warning: ef.warning || undefined, gear_facts_warning: S0.gear.warning || undefined, vitals_facts_warning: S0.vitals.warning || undefined, world_facts_warning: S0.world.warning || undefined, obs_facts_warning: S0.obs.warning || undefined, lack: R.lack?.length ? R.lack : undefined, order_graph: R.orderGraph, host_name: hostAdded, ms: Math.round((performance.now() - t0) * 10) / 10,
         },

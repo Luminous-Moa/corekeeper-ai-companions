@@ -529,6 +529,9 @@ public static partial class AICook
         return count;
     }
     public static AICandidate ExactCandidate(World w, Entity p, AIObservation o, string currentKey, LifeSelection s)
+        => ExactCandidateCore(w, p, o, currentKey, s, checkWalk: true);
+
+    private static AICandidate ExactCandidateCore(World w, Entity p, AIObservation o, string currentKey, LifeSelection s, bool checkWalk)
     {
         if (s == null || AILife.RequestSatisfied(s) || string.IsNullOrEmpty(s.Mode) || string.IsNullOrEmpty(s.Where)) return null;
         var own = FirstKnownPotInView(w, p, s.Where);
@@ -554,7 +557,7 @@ public static partial class AICook
                 if (own.outN <= 0) return null;
                 var take = s.Copy(); take.Mode = "take"; take.Item = IngredientKey(own.outId, own.outVar);
                 take = AILife.Resolve(take);
-                return take.MatchesGoal ? ExactCandidate(w, p, o, currentKey, take) : null;
+                return take.MatchesGoal ? ExactCandidateCore(w, p, o, currentKey, take, checkWalk) : null;
             }
             int sec = math.clamp((int)math.ceil(math.max(0f, own.timeLeft)), 1, 5);
             string key = $"cookwait:{own.entity.Index}:{own.entity.Version}";
@@ -626,6 +629,8 @@ public static partial class AICook
             x.Output = pair.dish; x.OutputVariation = pair.variation;
         }
         if (x.Amount <= 0) return null;
+        if (checkWalk && !CanReachVisiblePotWalkOnly(w, p, own.id, own.tile))
+            return VisiblePotWalk(w, p, own, s);
         string keyMode = clearout ? "clearout" : x.Mode;
         x.Key = $"cook:{keyMode}:{x.Pot.Index}:{x.Pot.Version}:{x.A}:{x.VarA}:{x.SlotA}:{x.B}:{x.VarB}:{x.SlotB}:{x.Output}:{x.OutputVariation}:t{x.TargetSlot}:n{x.Amount}";
         x.NormalizedKey = $"cook:{keyMode}:#:#:{x.A}:#:#:{x.B}:#:#:{x.Output}:#:t#:n#";
@@ -635,19 +640,44 @@ public static partial class AICook
             return new AICandidate { kind = "cook", key = x.Key, entity = own.entity, tile = own.tile, actionMode = "clearout", itemId = x.Output, itemVariation = x.OutputVariation, itemCount = x.Amount, progress = false, life = binding, cook = x };
         return new AICandidate { kind = "cook", key = x.Key, entity = own.entity, tile = own.tile, actionMode = x.Mode, itemId = receive ? x.Output : x.A, itemVariation = receive ? x.OutputVariation : x.VarA, secondItemId = x.B, itemCount = x.Amount, progress = s.MatchesGoal, life = binding, cook = x };
     }
+
+    // Returns true when an in-view cooking pot is within ChestReach or reachable by a usable direct walk-only route.
+    internal static bool CanReachVisiblePotWalkOnly(World w, Entity p, ObjectID potId, int2 tile)
+    {
+        float dist = math.distance(AIBody.Pos(w, p).xz, (float2)tile);
+        if (dist <= AIBase.ChestReach) return true;
+        var stands = AICraft.DirectWalkStandsFor(w, p, potId, tile, AIBase.ChestReach);
+        return stands.Count > 0 && AIBrain.CanUseApproachPlan(AIApproach.FirstCached(w, p, stands, out _, out _, walkOnly: true));
+    }
+
+    private static AICandidate VisiblePotWalk(World w, Entity p, PotView own, LifeSelection s)
+    {
+        if (!AICraft.TryApproachPlan(w, p, new AIMemory.Station { id = own.id, tile = own.tile }, out int2 st, out _, out string rejectWhy))
+        {
+            S.lastWalkNoWay = true;
+            if (string.IsNullOrEmpty(S.lastWalkNoWayWhy))
+            {
+                S.lastWalkNoWayWhy = $"솥 ({own.tile.x},{own.tile.y})로 갈 길 없음({rejectWhy})";
+                S.lastWalkNoWayKey = PotKey(own);
+            }
+            return null;
+        }
+        var move = AIApproach.WalkCandidate(st, PotWalkLabel, false, WalkTargetKind.CookPot);
+        move.life = s.Copy();
+        return move;
+    }
+
     // A known pot remembered out of view: the walk beside it (its state is not known now; chosen again on arrival). null when
     // its tile is in view (then it is gone or not seen yet) or there is no way.
     private static AICandidate MemoryWalk(World w, Entity p, AIObservation o, PotMem memory, LifeSelection s)
     {
         if (memory == null || AIVision.CanSee(o.pos, memory.tile)) return null;
-        var stands = AICraft.StandTilesFor(w, p, new AIMemory.Station { id = memory.id, tile = memory.tile });
-        var plan = AIApproach.FirstCached(w, p, stands, out int2 st, out string planWhy);
-        if (plan == null)
+        if (!AICraft.TryApproachPlan(w, p, new AIMemory.Station { id = memory.id, tile = memory.tile }, out int2 st, out _, out string rejectWhy))
         {
             S.lastWalkNoWay = true;
             if (string.IsNullOrEmpty(S.lastWalkNoWayWhy))
             {
-                S.lastWalkNoWayWhy = $"솥 ({memory.tile.x},{memory.tile.y})로 갈 길 없음({planWhy})";
+                S.lastWalkNoWayWhy = $"솥 ({memory.tile.x},{memory.tile.y})로 갈 길 없음({rejectWhy})";
                 S.lastWalkNoWayKey = PotKey(memory);
             }
             return null;
@@ -723,42 +753,48 @@ public static partial class AICook
         return mems;
     }
 
-    private static bool HasActionableVisiblePot(World w, Entity p, AIObservation o, LifeSelection goal, PotView pot, Pair best, bool hungry)
+    private static bool HasActionableVisiblePot(World w, Entity p, AIObservation o, LifeSelection goal, PotView pot, Pair best, bool hungry, out bool requiresWalk)
     {
+        requiresWalk = false;
         string mode = goal.Mode ?? "";
         var bound = goal.Copy(); bound.Where = PotKey(pot);
+        AICandidate cand = null;
         if (mode == "take")
         {
-            if (ExactCandidate(w, p, o, "", bound) != null) return true;
-            if (pot.Cooking) { var wait = bound.Copy(); wait.Mode = "wait"; wait.Item = ""; if (ExactCandidate(w, p, o, "", wait) != null) return true; }
-            return false;
+            cand = ExactCandidateCore(w, p, o, "", bound, checkWalk: false);
+            if (cand == null && pot.Cooking) { var wait = bound.Copy(); wait.Mode = "wait"; wait.Item = ""; cand = ExactCandidateCore(w, p, o, "", wait, checkWalk: false); }
         }
-        if (mode == "wait") return ExactCandidate(w, p, o, "", bound) != null;
-        if (mode == "put" || mode == "fill" || mode == "clear")
+        else if (mode == "wait") cand = ExactCandidateCore(w, p, o, "", bound, checkWalk: false);
+        else if (mode == "put" || mode == "fill" || mode == "clear")
         {
-            if (InputRow(w, p, o, "", bound, pot) != null) return true;
-            return mode == "put" && ClearoutRow(w, p, o, "", pot, goal) != null;
+            cand = InputRow(w, p, o, "", bound, pot, checkWalk: false);
+            if (cand == null && mode == "put") cand = ClearoutRow(w, p, o, "", pot, goal, checkWalk: false);
         }
-        var use = UseOf(pot);
-        if (pot.outN > 0 && use.Kind != PotUseKind.Avoid && (OutputMine(pot) || hungry))
+        else
         {
-            bound.Mode = "take"; bound.Item = IngredientKey(pot.outId, pot.outVar);
-            if (ExactCandidate(w, p, o, "", bound) != null) return true;
-        }
-        else if (pot.Cooking)
-        {
-            if (use.Kind == PotUseKind.Mine) { bound.Mode = "wait"; if (ExactCandidate(w, p, o, "", bound) != null) return true; }
-        }
-        else if (best != null)
-        {
-            if (pot.Empty)
+            var use = UseOf(pot);
+            if (pot.outN > 0 && use.Kind != PotUseKind.Avoid && (OutputMine(pot) || hungry))
             {
-                bound.Mode = "put"; bound.Item = best.a.ToString(); bound.Second = best.b.ToString();
-                if (ExactCandidate(w, p, o, "", bound) != null) return true;
+                bound.Mode = "take"; bound.Item = IngredientKey(pot.outId, pot.outVar);
+                cand = ExactCandidateCore(w, p, o, "", bound, checkWalk: false);
             }
-            if (ClearoutRow(w, p, o, "", pot, bound) != null) return true;
+            else if (pot.Cooking)
+            {
+                if (use.Kind == PotUseKind.Mine) { bound.Mode = "wait"; cand = ExactCandidateCore(w, p, o, "", bound, checkWalk: false); }
+            }
+            else if (best != null)
+            {
+                if (pot.Empty)
+                {
+                    bound.Mode = "put"; bound.Item = best.a.ToString(); bound.Second = best.b.ToString();
+                    cand = ExactCandidateCore(w, p, o, "", bound, checkWalk: false);
+                }
+                if (cand == null) cand = ClearoutRow(w, p, o, "", pot, bound, checkWalk: false);
+            }
         }
-        return false;
+        if (cand == null) return false;
+        requiresWalk = cand.kind == "cook" && !CanReachVisiblePotWalkOnly(w, p, pot.id, pot.tile);
+        return true;
     }
 
     // Read-only cook approach probe sharing pot visibility, base scope, MemoryRank, and bag-pot placement checks.
@@ -788,17 +824,21 @@ public static partial class AICook
             if (inView.Count > 0)
             {
                 var livePot = inView[0];
-                if (!HasActionableVisiblePot(w, p, obs, goal, livePot, best, hungry)) return probe;
+                if (!HasActionableVisiblePot(w, p, obs, goal, livePot, best, hungry, out bool needWalk)) return probe;
+                int steps = 0; string routeWhy = "";
+                bool usable = !needWalk || AICraft.TryApproachPlan(w, p, new AIMemory.Station { id = livePot.id, tile = livePot.tile }, out _, out steps, out routeWhy);
                 probe.Eligible = true;
                 probe.DirectNamed = true;
-                probe.CanActNow = true;
-                probe.RouteSteps = 0;
+                probe.HasAlternative = false;
+                probe.CanActNow = !needWalk;
+                probe.RouteSteps = !needWalk ? 0 : usable ? steps : -1;
                 probe.X = livePot.tile.x;
                 probe.Y = livePot.tile.y;
                 probe.Prefix = "요리 솥 접근";
                 probe.TargetLabel = $"요리 솥 ({livePot.tile.x},{livePot.tile.y})";
                 probe.TargetKey = PotKey(livePot);
                 probe.StationId = ObjectID.CookingPot.ToString();
+                probe.RouteWhy = usable ? "" : routeWhy;
                 return probe;
             }
             var mem = KnownPots().Find(m => PotKey(m) == where);
@@ -806,28 +846,49 @@ public static partial class AICook
             if (AIVision.CanSee(obs.pos, mem.tile)) return probe;
             bool namedAny = mode == "";
             if (!namedAny && !((mem.avoid == "" || mode == "put" && !mem.cooking) && MemoryRank(mem, mode, better) >= 0)) return probe;
-            var stands = AICraft.StandTilesFor(w, p, new AIMemory.Station { id = mem.id, tile = mem.tile });
-            var plan = AIApproach.FirstCached(w, p, stands, out _, out string routeWhy);
-            bool usable = AIBrain.CanUseApproachPlan(plan);
+            bool memUsable = AICraft.TryApproachPlan(w, p, new AIMemory.Station { id = mem.id, tile = mem.tile }, out _, out int memSteps, out string memRouteWhy);
             probe.Eligible = true;
             probe.DirectNamed = true;
             probe.HasAlternative = false;
             probe.CanActNow = false;
-            probe.RouteSteps = usable ? plan.path.Count : -1;
+            probe.RouteSteps = memUsable ? memSteps : -1;
             probe.X = mem.tile.x;
             probe.Y = mem.tile.y;
             probe.Prefix = "요리 솥 접근";
             probe.TargetLabel = $"요리 솥 ({mem.tile.x},{mem.tile.y})";
             probe.TargetKey = PotKey(mem);
             probe.StationId = ObjectID.CookingPot.ToString();
-            probe.RouteWhy = usable ? "" : AIBrain.ApproachRouteRejectWhy(plan, routeWhy);
+            probe.RouteWhy = memUsable ? "" : memRouteWhy;
             return probe;
         }
 
         bool canActNow = false;
         bool hasAlt = hasPlanWait;
+        PotMem stickyNoRoute = null; string stickyWhy = "";
+        PotMem firstNoRoute = null; string firstWhy = "";
+        PotMem firstRoutable = null; int firstRoutableSteps = -1;
         foreach (var pot in inView)
-            if (HasActionableVisiblePot(w, p, obs, goal, pot, best, hungry)) { canActNow = true; hasAlt = true; break; }
+        {
+            if (!HasActionableVisiblePot(w, p, obs, goal, pot, best, hungry, out bool needWalk)) continue;
+            if (!needWalk) { canActNow = true; hasAlt = true; break; }
+            string key = PotKey(pot);
+            var pm = new PotMem { id = pot.id, tile = pot.tile };
+            if (AICraft.TryApproachPlan(w, p, new AIMemory.Station { id = pot.id, tile = pot.tile }, out _, out int visSteps, out string rejectWhy))
+            {
+                hasAlt = true;
+                if (firstRoutable == null) { firstRoutable = pm; firstRoutableSteps = visSteps; }
+                continue;
+            }
+            if (isExhausted != null && isExhausted(key)) continue;
+            if (!string.IsNullOrEmpty(stickyTargetKey) && string.Equals(stickyTargetKey, key, StringComparison.Ordinal))
+            {
+                stickyNoRoute = pm; stickyWhy = rejectWhy;
+            }
+            if (firstNoRoute == null)
+            {
+                firstNoRoute = pm; firstWhy = rejectWhy;
+            }
+        }
 
         if (!hasAlt && where == "" && mode == "" && !KnowsAnyPot() && better)
         {
@@ -846,22 +907,16 @@ public static partial class AICook
             return ra != rb ? ra.CompareTo(rb) : math.distance(me, (float2)a.tile).CompareTo(math.distance(me, (float2)b.tile));
         });
 
-        PotMem stickyNoRoute = null; string stickyWhy = "";
-        PotMem firstNoRoute = null; string firstWhy = "";
-        PotMem firstRoutable = null; int firstRoutableSteps = -1;
         foreach (var m in mems)
         {
             string key = PotKey(m);
-            var stands = AICraft.StandTilesFor(w, p, new AIMemory.Station { id = m.id, tile = m.tile });
-            var plan = AIApproach.FirstCached(w, p, stands, out _, out string routeWhy);
-            if (AIBrain.CanUseApproachPlan(plan))
+            if (AICraft.TryApproachPlan(w, p, new AIMemory.Station { id = m.id, tile = m.tile }, out _, out int remSteps, out string rejectWhy))
             {
                 hasAlt = true;
-                if (firstRoutable == null) { firstRoutable = m; firstRoutableSteps = plan.path.Count; }
+                if (firstRoutable == null) { firstRoutable = m; firstRoutableSteps = remSteps; }
                 continue;
             }
             if (isExhausted != null && isExhausted(key)) continue;
-            string rejectWhy = AIBrain.ApproachRouteRejectWhy(plan, routeWhy);
             if (!string.IsNullOrEmpty(stickyTargetKey) && string.Equals(stickyTargetKey, key, StringComparison.Ordinal))
             {
                 stickyNoRoute = m; stickyWhy = rejectWhy;
@@ -996,16 +1051,16 @@ public static partial class AICook
     // field choose a side of a put) is chosen among the bag's ingredients by the pair it makes: better than eating raw first,
     // then the most hunger over raw, the most hunger, the larger batch, the key order (BestPair's order, every valid pair kept).
     // A clear with no slot: input0, then input1.
-    private static AICandidate InputRow(World w, Entity p, AIObservation o, string currentKey, LifeSelection s, PotView pot)
+    private static AICandidate InputRow(World w, Entity p, AIObservation o, string currentKey, LifeSelection s, PotView pot, bool checkWalk = true)
     {
         if (s.Mode == "clear")
         {
-            if (!string.IsNullOrEmpty(s.Item)) return ExactCandidate(w, p, o, currentKey, s);
-            foreach (var slot in new[] { "slot0", "slot1" }) { var q = s.Copy(); q.Item = slot; var c = ExactCandidate(w, p, o, currentKey, q); if (c != null) return c; }
+            if (!string.IsNullOrEmpty(s.Item)) return ExactCandidateCore(w, p, o, currentKey, s, checkWalk);
+            foreach (var slot in new[] { "slot0", "slot1" }) { var q = s.Copy(); q.Item = slot; var c = ExactCandidateCore(w, p, o, currentKey, q, checkWalk); if (c != null) return c; }
             return null;
         }
         bool openA = string.IsNullOrEmpty(s.Item), openB = s.Mode == "put" && string.IsNullOrEmpty(s.Second);
-        if (!openA && !openB) return ExactCandidate(w, p, o, currentKey, s);
+        if (!openA && !openB) return ExactCandidateCore(w, p, o, currentKey, s, checkWalk);
         var keys = new List<string>();
         foreach (var x in Ingredients(w, p)) { string k = IngredientKey(x.item.objectID, x.item.variation); if (!keys.Contains(k)) keys.Add(k); }
         keys.Sort(StringComparer.Ordinal);
@@ -1014,7 +1069,7 @@ public static partial class AICook
             foreach (var b in s.Mode != "put" ? new List<string> { s.Second ?? "" } : openB ? keys : new List<string> { s.Second })
             {
                 var q = s.Copy(); q.Item = a; if (s.Mode == "put") q.Second = b;
-                var c = ExactCandidate(w, p, o, currentKey, q);
+                var c = ExactCandidateCore(w, p, o, currentKey, q, checkWalk: false);
                 if (c?.cook == null) continue;
                 var x = c.cook;
                 var pair = x.Mode == "fill" ? (x.TargetSlot == 0 ? Predict(w, x.A, pot.inB) : Predict(w, pot.inA, x.A)) : Predict(w, x.A, x.B);
@@ -1022,6 +1077,8 @@ public static partial class AICook
                 pair.n = c.itemCount;
                 if (best == null || PairBefore(pair, bestPair)) { best = c; bestPair = pair; }
             }
+        if (best != null && checkWalk && best.kind == "cook" && !CanReachVisiblePotWalkOnly(w, p, pot.id, pot.tile))
+            return VisiblePotWalk(w, p, pot, best.life ?? s);
         return best;
     }
     // a before b: better than raw, more hunger over raw, more hunger, more dishes this time (ties: the first, key order)
@@ -1076,9 +1133,8 @@ public static partial class AICook
                         parts.Add(S.lastWalkNoWayWhy);
                     else
                     {
-                        var stands = AICraft.StandTilesFor(w, p, new AIMemory.Station { id = target.id, tile = target.tile });
-                        if (AIApproach.FirstCached(w, p, stands, out _, out string planWhy) == null)
-                            parts.Add($"솥 ({target.tile.x},{target.tile.y})로 갈 길 없음({planWhy})");
+                        if (!AICraft.TryApproachPlan(w, p, new AIMemory.Station { id = target.id, tile = target.tile }, out _, out _, out string rejectWhy))
+                            parts.Add($"솥 ({target.tile.x},{target.tile.y})로 갈 길 없음({rejectWhy})");
                     }
                 }
             }
@@ -1090,10 +1146,9 @@ public static partial class AICook
             {
                 foreach (var m in eligible)
                 {
-                    var stands = AICraft.StandTilesFor(w, p, new AIMemory.Station { id = m.id, tile = m.tile });
-                    if (AIApproach.FirstCached(w, p, stands, out _, out string planWhy) == null)
+                    if (!AICraft.TryApproachPlan(w, p, new AIMemory.Station { id = m.id, tile = m.tile }, out _, out _, out string rejectWhy))
                     {
-                        parts.Add($"솥 ({m.tile.x},{m.tile.y})로 갈 길 없음({planWhy})");
+                        parts.Add($"솥 ({m.tile.x},{m.tile.y})로 갈 길 없음({rejectWhy})");
                         break;
                     }
                 }

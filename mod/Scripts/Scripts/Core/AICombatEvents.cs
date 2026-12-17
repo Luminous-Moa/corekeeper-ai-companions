@@ -19,13 +19,13 @@ using System;
 using System.Collections.Generic;
 
 public enum CombatReleaseWhy { AllKilled, Escaped, Dropped, Down, ModeEnded, Deferred }   // 모두 처치·이탈·내려놓음·쓰러짐·모드 끝·미룸
-public enum CombatFleeCause { None, Health, Boss, Other }   // 도망 까닭: 없음·체력·보스·그 밖(무기 없음·무기 부서짐·진척 없음 등)
+public enum CombatFleeCause { None, Health, Boss, Other, Unwinnable }   // 도망 까닭: 없음·체력·보스·그 밖·감당 못 할 강적
 public struct CombatTaken    { public string Member; public float At; public string CutKey; public float X, Y; }
 public struct CombatReleased { public string Member; public float At; public CombatReleaseWhy Why;
                                public float X, Y;            // 끝난 자리
                                public float Moved;           // 넘겨받은 자리에서 옮겨 간 거리(칸)
                                public bool Fled;             // 벗어나며 옮겼는지
-                               public float FlightX, FlightY; public CombatFleeCause FlightKind;   // 마지막 도망을 시작한 자리와 까닭(Fled일 때)
+                               public float FlightX, FlightY; public CombatFleeCause FlightKind; public string FlightFoe;   // 마지막 도망을 시작한 자리·까닭·적 이름(Fled일 때)
                                public bool HasDeferred; public int DeferX, DeferY; }   // 까닭이 미룸: 미룬 목적지(가던 중간 지점) 또는 막힌 칸
 
 public static class AICombatEvents
@@ -72,13 +72,13 @@ public sealed class CombatEpisode
     // line: escaped, a drop, fought on, down, the mode's end). Escaped above is set from that same end, so the round line's
     // escaped= and the event's Why come from one value.
     public bool FlightOn; public float FlightAt = -1f, FlightX, FlightY; public int FlightPlans, Flights; public string FlightTo = "", FlightEnd = "";
-    public CombatFleeCause FlightKind;   // the flight's reason, read when it starts (the boss mark is cleared before the Released)
+    public CombatFleeCause FlightKind; public string FlightFoe = "";   // the flight's reason and worst foe name, read when it starts
     // 재확인 G1 (2a 실기 2): the flight's retreat point and whether it was reached — the last leg's rule outlives a restarted skill
     public bool RetreatDone, HasRetreat; public (int x, int y) RetreatTile;
-    public bool BeginFlight(float now, float x, float y, CombatFleeCause kind = CombatFleeCause.Other)
+    public bool BeginFlight(float now, float x, float y, CombatFleeCause kind = CombatFleeCause.Other, string foeName = "")
     {
         if (!Open || FlightOn) return false;   // a restarted skill goes on with the same flight
-        FlightOn = true; Fleeing = true; FlightAt = now; FlightX = x; FlightY = y; FlightKind = kind; FlightPlans = 0; FlightTo = ""; FlightEnd = ""; Flights++; RetreatDone = false; HasRetreat = false; RetreatTile = default;
+        FlightOn = true; Fleeing = true; FlightAt = now; FlightX = x; FlightY = y; FlightKind = kind; FlightFoe = foeName ?? ""; FlightPlans = 0; FlightTo = ""; FlightEnd = ""; Flights++; RetreatDone = false; HasRetreat = false; RetreatTile = default;
         return true;
     }
     public bool EndFlight(CombatFlightEnd end)
@@ -93,7 +93,7 @@ public sealed class CombatEpisode
     {
         if (Open) { Note(now, x, y); return false; }
         Open = true; FightN = fightN; FoeId = foeId; TakenAt = now; TakeX = x; TakeY = y; Fleeing = false; Fled = false; Escaped = false;
-        FlightOn = false; FlightAt = -1f; FlightKind = CombatFleeCause.None; FlightPlans = 0; Flights = 0; FlightTo = ""; FlightEnd = ""; RetreatDone = false; HasRetreat = false; RetreatTile = default;
+        FlightOn = false; FlightAt = -1f; FlightKind = CombatFleeCause.None; FlightFoe = ""; FlightPlans = 0; Flights = 0; FlightTo = ""; FlightEnd = ""; RetreatDone = false; HasRetreat = false; RetreatTile = default;
         Note(now, x, y);
         return true;
     }
@@ -110,7 +110,7 @@ public sealed class CombatEpisode
         if (!Open) return false;
         Open = false; Fleeing = false; Sent++;
         ev = new CombatReleased { Member = member ?? "", At = LastAt, Why = why, X = LastX, Y = LastY, Moved = Moved, Fled = Fled, HasDeferred = false,
-            FlightX = Fled ? FlightX : LastX, FlightY = Fled ? FlightY : LastY, FlightKind = Fled ? FlightKind : CombatFleeCause.None };
+            FlightX = Fled ? FlightX : LastX, FlightY = Fled ? FlightY : LastY, FlightKind = Fled ? FlightKind : CombatFleeCause.None, FlightFoe = Fled ? (FlightFoe ?? "") : "" };
         return true;
     }
 }

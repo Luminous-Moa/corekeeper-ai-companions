@@ -225,6 +225,7 @@ public static partial class AIBrain
                 {
                     int2 t = new int2(x, y);
                     if (!AIVision.CanSee(o.pos, (float2)t) || !RootSkill.IsRoot(trr, t)) continue;
+                    if (AIEdge.IsProtectedRoot(t)) continue;
                     roots.Add((math.distance(o.pos.xz, (float2)t), t));
                 }
                 roots.Sort((a, b) => a.d.CompareTo(b.d));

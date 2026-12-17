@@ -668,7 +668,7 @@ public sealed partial class GatherScriptState : MoveScriptState
         // is shut or its deferral runs (AIWayMemory.AskFled, the move rules' one judgement); the gate of this look reads R3's foods
         var FP = FightSpotParams.Default; bool gate = false;
         bool Placed(GatherRow r) => r.Kind == "explore" || r.Kind == "travel_turn" || r.HasPos;
-        string SpotOut(GatherRow r) => Way.FledSpots.Count == 0 || !Placed(r) ? "" : (Way.AskFled(WayChooser.Code, false, f.X, f.Y, r.X, r.Y, gate, now, FP, out string sw).Skip ? sw : "");
+        string SpotOut(GatherRow r) => Way.FledSpots.Count == 0 || !Placed(r) ? "" : (Way.AskFled(WayChooser.Code, false, f.X, f.Y, r.X, r.Y, gate, now, FP, out string sw, r.Route).Skip ? sw : "");
         if (Way.FledSpots.Count > 0)
         {
             Way.ExpireFled(now, FP, Unix(now));

@@ -1101,6 +1101,22 @@ public static class AIWFields
         "AIKoreanItems._exact\tX\t게임 데이터: I2.Loc 한글 품목명 정확 일치 역조회 사전",
         "AIMiningData._miningDataWorld\tX\t게임 데이터: 채굴 아이템 게임 자료 캐시 대상 월드",
         "AITunnel.ExtraDataMiningBonus\tX\t게임 데이터: 채굴 도구 게임 자료 보너스 조회 훅",
+        "AITravel.State.FirstSeenSeq\tX\t관측: 런타임 처음 관측 타일 순번 캐시(초기 로드 타일은 0 취급)",
+        "AITravel.State.SeenSeq\tX\t관측: 런타임 처음 관측 타일 증가 순번",
+        "AITravel.State.ResetGen\tX\t관측: 지도 초기화 세대 번호",
+        "AIExpedition.State.ObsCounts\tX\t관측: 인벤토리 품목 수량 재사용 버퍼",
+        "AIExpedition.State.LastObsCounts\tX\t관측: 직전 프레임 인벤토리 품목 수량 스냅샷 버퍼",
+        "AIExpedition.State.ObsInv\tX\t관측: ObserveInventory 전달용 재사용 사전 버퍼",
+        "AIExpedition.State.ObsBefore\tX\t관측: OrderAcquired 증분 계산용 재사용 사전 버퍼",
+        "AIExpedition.State.HasLastObs\tX\t관측: 직전 프레임 인벤토리 스냅샷 보유 여부",
+        "AIBaseArea._switchRoot\tX\t파일: 스위치 경로 캐시 기준 persistentDataPath",
+        "AIBaseArea._switchDir\tX\t파일: 스위치 폴더 캐시 경로",
+        "AIBasePlan._switchRoot\tX\t파일: 스위치 경로 캐시 기준 persistentDataPath",
+        "AIBasePlan._switchDir\tX\t파일: 스위치 폴더 캐시 경로",
+        "AIWallData._hostQueryWorld\tX\t핸들: 호스트 벽 설치 쿼리 캐시 월드",
+        "AIWallData._hostQuery\tX\t핸들: 호스트 벽 설치 EntityQuery 캐시",
+        "AIShare._smeltOffRoot\tX\t파일: smeltorder.off 경로 캐시 기준 persistentDataPath",
+        "AIShare._smeltOffPath\tX\t파일: smeltorder.off 캐시 경로",
     };
 
     static Dictionary<string, Line> _parsed;

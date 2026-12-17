@@ -78,11 +78,14 @@ public static partial class AIPlanner
     private static void ChestSkipStep(World server, Entity player, PlanStep st)
     {
         var note = st.ChestSkip; string why = AIChestSort.FormatPlace(note); string text = st.Text;
-        AIPlayerSpikeMod.Log($"PLAN {AIAgent.Cur.Name}: step {S.Plan.Index + 1}/{S.Plan.Count} '{text}' passed over (chest check): {(why == "" ? "said with the chest step before it" : why)}");
+        string logWhy = why != "" ? why : string.Equals(st.Do, "take", StringComparison.OrdinalIgnoreCase) ? "paired chest place skipped" : "said with the chest step before it";
+        AIPlayerSpikeMod.Log($"PLAN {AIAgent.Cur.Name}: step {S.Plan.Index + 1}/{S.Plan.Count} '{text}' passed over (chest check): {logWhy}");
         if (note != null && !note.IsSilent) AddEventRecord(EventRecord.StorageChestPlace(note, S.Plan.Source), force: true);
+        string endWhy = "상자 건너뜀" + (why != "" ? " — " + why : string.Equals(st.Do, "take", StringComparison.OrdinalIgnoreCase) ? " — 뒤의 상자 놓기 건너뜀" : "");
+        AIExperience.StepNotStarted(server, player, st, new StepResult { Source = S.Plan.Source, Outcome = "cancelled", By = EndBy.Code, Cls = "", What = endWhy, EndWhy = endWhy });
         S._shareWalkDirty = true;
         if (AIChestSortPlan.After(S.Plan.HasNext) == AIPlanShare.SoftNext.NextStep) { S._planNext = true; return; }
-        OnGoalEnded(server, player, "goal_done", text + " (상자 건너뜀)", "상자 건너뜀" + (why != "" ? " — " + why : ""), S.Plan.Source);
+        OnGoalEnded(server, player, "goal_done", text + " (상자 건너뜀)", endWhy, S.Plan.Source);
     }
 
     // 3-6 Apply (재검수 새5): step 1 of the plan just set is marked — true: handled (the caller records 'taken' and returns)

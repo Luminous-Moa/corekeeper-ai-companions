@@ -335,6 +335,7 @@ public static partial class AIBody
     public static void Reset()
     {
         AIInventory.Reset();
+        AIBodyPlans.Reset();
         DropPress("AI 초기화", Time.realtimeSinceStartup);   // 합치기 전 수정 C2
         ForceClearDoorObs();
         S.suppressOwnDoorTrackTile = null;
@@ -1285,6 +1286,23 @@ public static partial class AIBody
         if (slot >= buf.Length) return ObjectID.None;
         broken = buf[slot].objectID != ObjectID.None && PlayerController.ItemIsBroken(buf[slot].objectData);
         return buf[slot].objectID;
+    }
+
+    internal static void FillInventoryCounts(World server, Entity player, Dictionary<ObjectID, int> dst)
+    {
+        dst.Clear();
+        var em = server.EntityManager;
+        if (!em.HasBuffer<ContainedObjectsBuffer>(player)) return;
+        var buf = em.GetBuffer<ContainedObjectsBuffer>(player, true);
+        for (int i = 0; i < buf.Length; i++)
+        {
+            var id = buf[i].objectID;
+            if (id == ObjectID.None) continue;
+            ObjectInfo info = PugDatabase.GetObjectInfo(id, buf[i].variation);
+            int n = info != null && !info.isStackable ? 1 : buf[i].amount;
+            dst.TryGetValue(id, out int c);
+            dst[id] = c + n;
+        }
     }
 
     internal static Dictionary<ObjectID, int> InventoryCounts(World server, Entity player)

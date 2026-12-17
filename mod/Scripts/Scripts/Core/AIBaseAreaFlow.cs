@@ -127,6 +127,7 @@ public sealed class JudgeJob
     public int NoJudge;                              // reads in a row that could not be judged (C1 검수 L3; show: 판단 불가 n번)
     public string UnreadWhy;                         // why the last read did not start (C5 검수 H1: logged when it changes)
     public bool More; public JudgeWhy MoreWhy;       // a trigger came after this one was sent: once more after it (no queue)
+    public bool BypassCap; public bool MoreBypassCap;
     public bool Review;                              // 3판 2.2: turn 2 — its answer is the turn-1 answer's review (Close on any end)
     public string NoJudgeWhy = "";                   // 3판 2.4-6: why the last read could not be judged (MapRead CanJudge false)
     public string MoreOnly; public int MoreR;        // … with the test command's member and the window r it asked for (C1 검수 L4)
@@ -201,7 +202,7 @@ public sealed class JudgeFlow
     public const long WaitLogMs = 5 * 60 * 1000L;    // waiting this long: one log line (show: 로드 기다림 n분)
     public const long NotJudgeableMs = 10 * 1000L;   // a read that cannot be judged (CanJudge false): look again after this
     public const long LostMs = 180 * 1000L;          // no reply this long (the mod waits 160 s): a failed call
-    public const int HourCalls = 8; public const long HourMs = 60 * 60 * 1000L;   // 7장: the last shield
+    public const int HourCalls = 50; public const long HourMs = 60 * 60 * 1000L;   // hourly call cap across all judge kinds
     public static readonly long[] RetryMs = { 60 * 1000L, 5 * 60 * 1000L, 15 * 60 * 1000L, 60 * 60 * 1000L };   // 6.4: 1 · 5 · 15분, then 60분 once
     public const double FewObjects = 0.9;            // 4장 안전판: fewer than 90 % of the map judged before → wait once more
     public const long LoadFullWaitMs = 60 * 1000L;   // 기지범위 v2 (2-2 3, M8): a staged kind waits this long a step for its whole window, then the disk is enough
@@ -241,9 +242,10 @@ public sealed class JudgeFlow
     }
     /// <summary>3판 2.1: the auto gap of this kind and base forgotten (a first design asked again a minute after two unreadable answers).</summary>
     public void ClearGap(JudgeKind kind, string baseId) { if (kind != null) _lastStart.Remove(K(kind.Name, baseId ?? "base")); }
-    /// <summary>TPC R1 (live-2-result-r1 결함 후보 1): how long the hourly cap holds the next send (0: not capped) — the game says it.</summary>
-    public long HourWaitMs(long now) { Prune(now); return _calls.Count >= HourCalls ? Math.Max(1, _calls[0] + HourMs - now) : 0; }
+    /// <summary>Time until the hourly cap allows the next non-bypass send (0 when not capped).</summary>
+    public long HourWaitMs(long now) { Prune(now); return _calls.Count >= HourCalls ? Math.Max(1, _calls[_calls.Count - HourCalls] + HourMs - now) : 0; }
     static bool Asked(JudgeWhy w) => Host(w) || w == JudgeWhy.Test;
+    static int Priority(JudgeJob j) => j == null ? -1 : (j.BypassCap || j.Why == JudgeWhy.Test) ? 2 : Asked(j.Why) ? 1 : 0;
 
     static string K(string kind, string baseId) => (kind ?? "") + "|" + (baseId ?? "");
     public int Gen(string kind, string baseId) => _gen.TryGetValue(K(kind, baseId), out int g) ? g : 0;
@@ -322,10 +324,11 @@ public sealed class JudgeFlow
     /// </summary>
     /// ownKind (review-t1low L1): a T2 bumps this kind's generation only, not every kind of the base — the T2 that First makes once the
     /// switch is on again (the base moved while it was off; the other kinds, e.g. base_plan, may already work at the new point).
-    public JudgeTrig Trigger(JudgeKind kind, string baseId, int x, int y, JudgeWhy why, long now, int minR = 0, string member = null, bool ownKind = false)
+    public JudgeTrig Trigger(JudgeKind kind, string baseId, int x, int y, JudgeWhy why, long now, int minR = 0, string member = null, bool ownKind = false, bool bypassCap = false)
     {
         if (!Registered(kind)) { Say($"trigger {Tag(why)} refused: kind {kind?.Name ?? "-"} not registered"); return JudgeTrig.Refused; }
         baseId = baseId ?? "base";
+        bool bypass = bypassCap || why == JudgeWhy.Test;
         bool restarted = false;
         if (why == JudgeWhy.Moved) restarted = Bump(ownKind ? kind.Name : null, baseId, "base moved") > 0;
         var old = Find(kind.Name, baseId);
@@ -338,13 +341,16 @@ public sealed class JudgeFlow
                 case JudgeState.Queued:
                 case JudgeState.Waiting:
                     if (Rank(why) > Rank(old.Why)) old.Why = why;
+                    if (bypass) old.BypassCap = true;
                     if (why == JudgeWhy.HostAnswer && old.What == "first") old.What = "notes";
                     if (test) { SetOnly(old, member); old.NotBefore = Math.Min(old.NotBefore, now); }
+                    else if (!Auto(why)) { old.NotBefore = Math.Min(old.NotBefore, Math.Max(now, NextAllowed(kind, baseId, why, now))); }
                     if (minR > old.R) old.R = minR;
                     Say($"{head} merged into #{old.Id} ({old.State}: not read yet)");
                     return JudgeTrig.Merged;
                 case JudgeState.Reading:
                 case JudgeState.Ready:
+                    if (bypass) old.BypassCap = true;
                     if (why == JudgeWhy.HostAnswer && old.What == "first") old.What = "notes";
                     if (test) SetOnly(old, member);
                     if (minR > old.R) { old.R = minR; old.Map = null; old.State = JudgeState.Waiting; old.LastLook = -1; old.WaitSince = -1; }
@@ -352,8 +358,8 @@ public sealed class JudgeFlow
                     return JudgeTrig.Merged;
                 case JudgeState.Resting:
                     if (Auto(why)) { Say($"{head} merged into #{old.Id} (resting)"); return JudgeTrig.Merged; }
-                    // a host / test trigger while the call is being tried again later: try it now (the map read again), not after the retries
-                    old.NotBefore = Math.Min(old.NotBefore, Math.Max(now, NextAllowed(kind, baseId, why, now))); old.ReadAgain = true;
+                    if (bypass) old.BypassCap = true;
+                    old.NotBefore = Math.Min(old.NotBefore, test ? now : Math.Max(now, NextAllowed(kind, baseId, why, now))); old.ReadAgain = true;
                     if (why == JudgeWhy.HostAnswer) old.What = "notes";
                     if (test) SetOnly(old, member);
                     if (minR > old.R) old.R = minR;
@@ -361,6 +367,7 @@ public sealed class JudgeFlow
                     return JudgeTrig.Merged;
                 default:   // Sent
                     if (!old.More || Rank(why) >= Rank(old.MoreWhy)) { old.MoreWhy = why; old.MoreOnly = test ? member : null; }
+                    if (bypass) old.MoreBypassCap = true;
                     old.More = true; old.MoreR = Math.Max(old.MoreR, minR);
                     Say($"{head} joined: #{old.Id} was sent, once more after it");
                     return JudgeTrig.Merged;
@@ -369,7 +376,7 @@ public sealed class JudgeFlow
         long at = why == JudgeWhy.Test ? now : NextAllowed(kind, baseId, why, now);
         if (Auto(why) && at > now && why != JudgeWhy.First) { Say($"rate-limited {Tag(why)} {kind.Name} {baseId} next in {Min(at - now)}"); return JudgeTrig.Limited; }
         var j = new JudgeJob { Id = ++_jobSeq, Kind = kind, BaseId = baseId, X = x, Y = y, Why = why, Gen = Gen(kind.Name, baseId), NotBefore = at, Only = member,
-                               R = Math.Max(kind.Radius, minR), What = why == JudgeWhy.HostAnswer ? "notes" : "first" };
+                               R = Math.Max(kind.Radius, minR), What = why == JudgeWhy.HostAnswer ? "notes" : "first", BypassCap = bypass };
         _jobs.Add(j);
         if (!_gen.ContainsKey(K(kind.Name, baseId))) _gen[K(kind.Name, baseId)] = 0;   // known: a later Bump of its base (kind null) finds it, so a result handed out goes stale (검수 M2)
         Say($"{head} #{j.Id} r={j.R}" + (at > now ? $" after {Min(at - now)} ({(Auto(why) ? "auto" : "host")} gap)" : ""));
@@ -442,7 +449,7 @@ public sealed class JudgeFlow
         // (T1 waiting for the gap's end is for the game's T1, review-b8a-fix 꼭 1; not a second call after this one)
         if (j.MoreWhy == JudgeWhy.First && NextAllowed(j.Kind, j.BaseId, JudgeWhy.First, now) > now) { Say($"rate-limited T1 {j.Kind.Name} {j.BaseId} (one more): the judgement that just ended stands for it"); return; }
         // 기지범위 v2 (M8): a staged kind starts again from its first step (only the r the trigger asked for is carried)
-        Trigger(j.Kind, j.BaseId, j.X, j.Y, j.MoreWhy, now, j.Kind.Staged ? j.MoreR : Math.Max(j.R, j.MoreR), j.MoreWhy == JudgeWhy.Test ? j.MoreOnly : null);
+        Trigger(j.Kind, j.BaseId, j.X, j.Y, j.MoreWhy, now, j.Kind.Staged ? j.MoreR : Math.Max(j.R, j.MoreR), j.MoreWhy == JudgeWhy.Test ? j.MoreOnly : null, bypassCap: j.MoreBypassCap);
     }
 
     void Prune(long now) { _calls.RemoveAll(t => now - t >= HourMs || t > now); _sends.RemoveAll(t => now - t.at >= HourMs || t.at > now); }
@@ -498,34 +505,33 @@ public sealed class JudgeFlow
             {
                 if (_inflight != null || now < j.NotBefore) return JudgeDo.Nothing;
                 Prune(now);
-                // 3판 2.1: turn 2 under a cap (the runner's 8 an hour or its kind's) ends the judgement with turn 1 (Close) — it would hold
-                // the runner's one slot up to an hour
-                if (j.Review && (_calls.Count >= HourCalls || SendAllowed(j.Kind, now) > now))
+                bool bypass = j.BypassCap || j.Why == JudgeWhy.Test;
+                if (!bypass)
                 {
-                    Say($"rate-limited #{j.Id}: turn 2 not sent (calls {_calls.Count}/h, {j.Kind.Name} {SendsInHour(j.Kind.Name, now)}/h) — turn 1 kept");
-                    Finish(j, new JudgeDo { Act = JudgeAct.Close, Job = j, Map = j.Map, Final = true, Why = "2턴 보냄 한도" }, now);
-                    return _out.Count > 0 ? _out.Dequeue() : JudgeDo.Nothing;
-                }
-                long kindAt = SendAllowed(j.Kind, now);
-                if (kindAt > now)
-                {
-                    // 3판 2.1: this kind's sends of the hour used up — the job rests till one frees (the line let go for the other kinds)
-                    j.State = JudgeState.Resting; j.NotBefore = kindAt; _active = null;
-                    if (!j.HourLogged) { j.HourLogged = true; Say($"rate-limited #{j.Id} {j.Kind.Name} sends {SendsInHour(j.Kind.Name, now)}/{j.Kind.HourSends} an hour — next in {Min(kindAt - now)}"); }
-                    return JudgeDo.Nothing;
-                }
-                if (_calls.Count >= HourCalls)
-                {
-                    // TPC R1: under the cap an automatic job does not keep the runner's one slot from a host's or a test's judgement waiting
-                    // — it goes back to rest (its map kept) and the asked one is sent first when the hour frees a call
-                    if (!Asked(j.Why) && _jobs.Exists(o => o != j && o.State == JudgeState.Queued && Asked(o.Why) && now >= o.NotBefore))
+                    if (j.Review && (_calls.Count >= HourCalls || SendAllowed(j.Kind, now) > now))
                     {
-                        j.State = JudgeState.Resting; _active = null;
-                        Say($"rate-limited #{j.Id}: the slot given to a host / test judgement waiting");
+                        Say($"rate-limited #{j.Id}: turn 2 not sent (calls {_calls.Count}/h, {j.Kind.Name} {SendsInHour(j.Kind.Name, now)}/h) — turn 1 kept");
+                        Finish(j, new JudgeDo { Act = JudgeAct.Close, Job = j, Map = j.Map, Final = true, Why = "2턴 보냄 한도" }, now);
+                        return _out.Count > 0 ? _out.Dequeue() : JudgeDo.Nothing;
+                    }
+                    long kindAt = SendAllowed(j.Kind, now);
+                    if (kindAt > now)
+                    {
+                        j.State = JudgeState.Resting; j.NotBefore = kindAt; _active = null;
+                        if (!j.HourLogged) { j.HourLogged = true; Say($"rate-limited #{j.Id} {j.Kind.Name} sends {SendsInHour(j.Kind.Name, now)}/{j.Kind.HourSends} an hour — next in {Min(kindAt - now)}"); }
                         return JudgeDo.Nothing;
                     }
-                    if (!j.HourLogged) { j.HourLogged = true; Say($"rate-limited #{j.Id} calls {_calls.Count}/h next in {Min(_calls[0] + HourMs - now)}"); }
-                    return JudgeDo.Nothing;
+                    if (_calls.Count >= HourCalls)
+                    {
+                        if (_jobs.Exists(o => o != j && (o.State == JudgeState.Queued || o.State == JudgeState.Resting) && now >= o.NotBefore && Priority(o) > Priority(j)))
+                        {
+                            j.State = JudgeState.Resting; j.NotBefore = Math.Max(j.NotBefore, _calls[_calls.Count - HourCalls] + HourMs); _active = null;
+                            Say($"rate-limited #{j.Id}: the slot given to a higher-priority judgement waiting");
+                            return JudgeDo.Nothing;
+                        }
+                        if (!j.HourLogged) { j.HourLogged = true; Say($"rate-limited #{j.Id} calls {_calls.Count}/h next in {Min(_calls[_calls.Count - HourCalls] + HourMs - now)}"); }
+                        return JudgeDo.Nothing;
+                    }
                 }
                 j.HourLogged = false;
                 if (j.Only == null && AIBaseAreaFlow.WorldMembers != null)
@@ -568,8 +574,7 @@ public sealed class JudgeFlow
         foreach (var j in _jobs)
         {
             if (!(j.State == JudgeState.Queued || j.State == JudgeState.Resting) || now < j.NotBefore) continue;
-            // TPC R1: a host's or a test's judgement before an automatic one (then the kinds' order, then the oldest)
-            if (best == null || Asked(j.Why) && !Asked(best.Why) || Asked(j.Why) == Asked(best.Why) && (j.Kind.Order < best.Kind.Order || j.Kind.Order == best.Kind.Order && j.Id < best.Id)) best = j;
+            if (best == null || Priority(j) > Priority(best) || Priority(j) == Priority(best) && (j.Kind.Order < best.Kind.Order || j.Kind.Order == best.Kind.Order && j.Id < best.Id)) best = j;
 
         }
         if (best == null) return null;
@@ -829,7 +834,17 @@ public static class AIBaseAreaFlow
     /// <summary>The world's members on now (id, shown name) in the members' table order — the game registers it; null (tests): the
     /// judge kinds' own members.</summary>
     public static Func<IList<(string Id, string Name)>> WorldMembers;
-    public static string OffPath(string aiPlayersDir) => Path.Combine(aiPlayersDir, OffFile);
+    sealed class PathCache { public readonly string Dir, Path; public PathCache(string d, string p) { Dir = d; Path = p; } }
+    static PathCache _offCache, _shareOffCache;
+    static string CachedPath(ref PathCache slot, string aiPlayersDir, string file)
+    {
+        var c = System.Threading.Volatile.Read(ref slot);
+        if (c != null && string.Equals(c.Dir, aiPlayersDir, StringComparison.Ordinal)) return c.Path;
+        string p = Path.Combine(aiPlayersDir, file);
+        if (aiPlayersDir != null) System.Threading.Volatile.Write(ref slot, new PathCache(aiPlayersDir, p));
+        return p;
+    }
+    public static string OffPath(string aiPlayersDir) => CachedPath(ref _offCache, aiPlayersDir, OffFile);
     /// <summary>The base area switch: true (on) unless the off file is there; false when the look throws (the game's look does not
     /// throw: a look that fails there reads as no file — on).</summary>
     public static bool SwitchOn(string aiPlayersDir, Func<string, bool> exists)
@@ -841,7 +856,7 @@ public static class AIBaseAreaFlow
     // 기지범위-판정-통일 (2026-11-26, HEAD 결정): with the file there the shared judgement and the base design's InMain both take the radius 20
     // (an emergency off — every 'inside the base' test goes through it); the design's slot placing and the widen's Breach keep the range.
     public const string ShareOffFile = "basearea-share.off";
-    public static string ShareOffPath(string aiPlayersDir) => Path.Combine(aiPlayersDir, ShareOffFile);
+    public static string ShareOffPath(string aiPlayersDir) => CachedPath(ref _shareOffCache, aiPlayersDir, ShareOffFile);
     /// <summary>C8's switch: true unless basearea-share.off is there; false when the look throws (as SwitchOn).</summary>
     public static bool ShareSwitchOn(string aiPlayersDir, Func<string, bool> exists)
     {

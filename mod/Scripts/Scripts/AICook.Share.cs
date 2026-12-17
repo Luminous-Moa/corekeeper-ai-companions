@@ -128,7 +128,7 @@ public static partial class AICook
     // The clearout of a pot a put cannot use now: another dish in the output of an empty pot (Use / Mine), or the input a stalled
     // pot still holds (one input left, nobody sending). Only with a pair in the bag to put in after. What comes out: my own dish
     // or an ingredient of the pair this step puts → the bag; anything else → a shared chest.
-    private static AICandidate ClearoutRow(World w, Entity p, AIObservation o, string currentKey, PotView pot, LifeSelection goal)
+    private static AICandidate ClearoutRow(World w, Entity p, AIObservation o, string currentKey, PotView pot, LifeSelection goal, bool checkWalk = true)
     {
         if (!HasPair(w, p)) return null;
         var use = UseOf(pot);
@@ -147,7 +147,7 @@ public static partial class AICook
         // the goal revision of now: the execution check (AILife.ExecuteStale) refuses a choice made under another goal; no Bind (it would
         // give a mode outside the goal a count of 1)
         var q = new LifeSelection { Branch = "cook", Mode = "clearout", Item = item, Second = keep ? "keep" : "", Where = PotKey(pot), GoalRevision = AIGoals.GoalRevision };
-        return ExactCandidate(w, p, o, currentKey, q);
+        return ExactCandidateCore(w, p, o, currentKey, q, checkWalk);
     }
 
     // ------------------------------------------------------------------ put records

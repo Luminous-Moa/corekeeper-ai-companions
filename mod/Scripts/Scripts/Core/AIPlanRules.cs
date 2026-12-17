@@ -332,8 +332,8 @@ public sealed class AlertEventQueue<T> where T : class
 
 public enum ChestPlaceEventKind { Silent = 0, Allowed = 1, Skipped = 2, PlacingLost = 3 }
 public enum ChestPlaceWho { Llm = 0, Host = 1, Test = 2 }
-public enum ChestSkipKind { None = 0, HasEmpty = 1, Unknown = 2, NoWant = 3, HasRoom = 4 }
-public enum ChestAllowKind { None = 0, UnusedWait = 1, GroupFull = 2, AllFull = 3 }
+public enum ChestSkipKind { None = 0, HasEmpty = 1, Unknown = 2, NoWant = 3, HasRoom = 4, UnclassifiedRoom = 5, OtherPlacing = 6 }
+public enum ChestAllowKind { None = 0, UnusedWait = 1, GroupFull = 2, AllFull = 3, UnclassifiedNeed = 4 }
 
 // Immutable structured fact for chest craft/place skip, allow, and placing-lost judgements.
 public sealed class ChestSkipNote : IEventPayload
@@ -363,6 +363,8 @@ public sealed class ChestSkipNote : IEventPayload
     public int RoledEmpty { get; }
     public string FullItem { get; }
     public int RepeatCount { get; }
+    public int FillPercent { get; }
+    public bool RoledBase { get; }
     public bool IsSilent => Kind == ChestPlaceEventKind.Silent;
 
     public ChestSkipNote(
@@ -387,7 +389,9 @@ public sealed class ChestSkipNote : IEventPayload
         int unusedWaiting = 0,
         int roledEmpty = 0,
         string fullItem = "",
-        int repeatCount = 0)
+        int repeatCount = 0,
+        int fillPercent = -1,
+        bool roledBase = false)
     {
         Kind = kind;
         Who = who;
@@ -420,6 +424,8 @@ public sealed class ChestSkipNote : IEventPayload
         RoledEmpty = roledEmpty;
         FullItem = fullItem ?? "";
         RepeatCount = repeatCount;
+        FillPercent = fillPercent;
+        RoledBase = roledBase;
     }
 
     public ChestSkipNote WithRepeat(int repeatCount)
@@ -427,7 +433,7 @@ public sealed class ChestSkipNote : IEventPayload
         if (repeatCount < 2 || repeatCount == RepeatCount) return this;
         return new ChestSkipNote(
             Kind, Who, IsCraft, Item, Count, SkipKind, EmptyTotal, EmptyCoords, EmptyMore, PlacingCount,
-            UnknownCount, RoomRole, RoomX, RoomY, RoomFree, RoomItem, AllowKind, Group, UnusedWaiting, RoledEmpty, FullItem, repeatCount);
+            UnknownCount, RoomRole, RoomX, RoomY, RoomFree, RoomItem, AllowKind, Group, UnusedWaiting, RoledEmpty, FullItem, repeatCount, FillPercent, RoledBase);
     }
 }
 

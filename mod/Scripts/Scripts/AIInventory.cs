@@ -811,6 +811,8 @@ public static partial class AIInventory
         var station = new AIMemory.Station { id = memory.id, tile = memory.tile };
         var stands = AICraft.StandTilesFor(world, player, station);
         wall = false; if (stands.Count > 0) return stands;
+        stands = AICraft.RootStandTilesFor(world, player, station);
+        if (stands.Count > 0) return stands;
         stands = AICraft.WallTilesFor(world, player, station);
         wall = stands.Count > 0; return stands;
     }

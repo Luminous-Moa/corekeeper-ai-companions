@@ -167,10 +167,12 @@ public sealed partial class CombatScriptSkill : AISkill
     // place → 'cannot flee' ① latched now (a health leave fights on — the rows then say 'cannot flee → stay'; another lets go)
     // 2c-p (design-2c.md 8.3): fightOn = this leave is one the script answers with "fight on" when there is no way to run (the
     // no-progress door of a melee fight — AICombatHandoff.Answer); the weapon leaves are not (no weapon to fight on with)
-    private BodyInput Leave(World server, Entity player, AICombatSense.Reads sense, AICombatSense.Foe target, string why, float now, bool health = false, bool fightOn = false)
+    private BodyInput Leave(World server, Entity player, AICombatSense.Reads sense, AICombatSense.Foe target, string why, float now, bool health = false, bool fightOn = false, bool unwinnable = false, string unwinnableFoe = "")
     {
         DropEat("leave", now);   // 검수 중2 (2026-11-15): a leave wins over an eat under way; the next eat looks at its gap again
         _st.FleeFightOn = fightOn;   // 2c-p: what the flight does when it finds no way (FleeCannot)
+        _st.FleeUnwinnable = !_st.BossFlee && unwinnable;
+        _st.FleeFoeName = _st.FleeUnwinnable ? (unwinnableFoe ?? "") : "";
         if (!_st.CannotFlee(now) && FleeCanStart(server, player, sense, target, _st, now))
         {
             _st.FleeOrder = true; _st.FleeHealth = health; _st.FleeWhy = why ?? ""; _st.EngageClockPending = false;
@@ -442,7 +444,7 @@ public sealed partial class CombatScriptSkill : AISkill
             // P1a (3.5.1-4): the 'cannot flee' answer already runs — the flight tried again tries by itself; a hold with no melee weapon
             // asks again when the 15 s 'cannot flee' hold is over (no idle frame every RuleSeconds meanwhile)
             if (call.Health && (_st.FleeRetry || _st.HoldNoStrike && !_st.HasArm && _st.CannotFlee(now))) call = CombatCall.None;
-            if (AICombatDecide.Acts(call, P)) return Leave(server, player, sense, target, "이탈 규칙 — " + call.Why + " (규칙 " + call.Rule + ")", now, call.Health);
+            if (AICombatDecide.Acts(call, P)) return Leave(server, player, sense, target, "이탈 규칙 — " + call.Why + " (규칙 " + call.Rule + ")", now, call.Health, false, call.Unwinnable, call.UnwinnableFoe);
         }
 
         // 2b: the eat (AICombatScriptSkill.Kit.cs) — while it runs the hand holds the food and the primary is let go; the body
@@ -553,7 +555,7 @@ public sealed partial class CombatScriptSkill : AISkill
             if (!(f.TargetsMe || AICombatScript.HitTargetsMe(false, f.HitMeAt > -900f ? now - f.HitMeAt : -1f, P))) continue;
             bool threat = false;
             try { threat = AIEdge.ObserveThreat(server, player, f.E, f.Id, f.Pos, f.Dist, range); } catch { }
-            if (threat || AIBrain.CombatScriptRangedOpenFoe(f, now)) return true;
+            if (threat || AIBrain.CombatScriptRangedOpenFoe(f, now, allowMemory: true)) return true;
         }
         return false;
     }
@@ -716,7 +718,7 @@ public sealed partial class CombatScriptSkill : AISkill
         {
             AbortGuardApproach(server, player, now, "보스 합류", restoreWeapon: false);
             _st.GuardOnly = false; _st.GuardTarget = CombatEntityKey.Null;
-            _st.BossFlee = true;
+            _st.BossFlee = true; _st.LeaveRule = "boss:leave";
             _st.Category = AICombatBoss.HasCap((int)bossFoe.Id, BossCapabilities.JumpLandingBox) ? CombatFightCategory.SlimeBoss : CombatFightCategory.Boss;
             AIBrain.CombatScriptSetBossName(bossFoe.Name);
             AIBrain.CombatScriptSetHeld(bossFoe.E);

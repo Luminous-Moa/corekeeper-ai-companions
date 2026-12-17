@@ -46,6 +46,7 @@ public static partial class AIFarm
         public readonly HashSet<int2> growthLogged = new HashSet<int2>();
         public readonly FarmChecked checkedPlots = new FarmChecked();
         public float lastWaterScan = -999f;
+        public bool waterNeedsImportCompact;
         public int harvested;
     }
     private static State StateOf(AIAgent a) => a.Get<State>(AISlot.Farm);
@@ -59,7 +60,7 @@ public static partial class AIFarm
 
     // ------------------------------------------------------------------ memory (memory.json via AIMemory)
 
-    public static void ClearMemory() { var s = S; s.water.Clear(); s.growthLogged.Clear(); ClearFarmMemory(); }
+    public static void ClearMemory() { var s = S; s.water.Clear(); s.waterNeedsImportCompact = false; s.growthLogged.Clear(); ClearFarmMemory(); }
     // 기억 SQLite B6 W12: what this memory holds now (copies; reads only) for the memory database's attach snapshot
     internal static List<(int2 tile, long seen)> WaterNow() { var l = new List<(int2, long)>(); foreach (var kv in S.water) l.Add((kv.Key, kv.Value)); return l; }
 
@@ -68,6 +69,19 @@ public static partial class AIFarm
         var s = S;
         for (int i = 0; d.waterXY != null && 2 * i + 1 < d.waterXY.Length; i++)
             s.water[new int2(d.waterXY[2 * i], d.waterXY[2 * i + 1])] = d.waterSeen != null && i < d.waterSeen.Length ? d.waterSeen[i] : 0;
+        if (s.water.Count > 1)
+        {
+            string wid = AIPlayerSpikeMod.WorldId;
+            if (!string.IsNullOrEmpty(wid) && AIBase.BasesLoaded(wid))
+            {
+                s.waterNeedsImportCompact = false;
+                if (AIFarmPlotOrder.DedupeAndTrimWater(s.water, AIBase.BaseTile).Count > 0) AIMemory.MarkDirty();
+            }
+            else
+            {
+                s.waterNeedsImportCompact = true;
+            }
+        }
     }
 
     public static void Export(AIMemory.Data d)
@@ -99,19 +113,52 @@ public static partial class AIFarm
         s.lastWaterScan = now;
         var view = AIVision.ViewRect(pos);
         bool changed = false;
+        string wid = AIPlayerSpikeMod.WorldId;
+        bool basesReady = !string.IsNullOrEmpty(wid) && AIBase.BasesLoaded(wid);
+        if (s.waterNeedsImportCompact && basesReady)
+        {
+            s.waterNeedsImportCompact = false;
+            var impEvicted = AIFarmPlotOrder.DedupeAndTrimWater(s.water, AIBase.BaseTile);
+            if (impEvicted.Count > 0)
+            {
+                changed = true;
+                for (int i = 0; i < impEvicted.Count; i++) changes?.Water.Add((impEvicted[i], false));
+            }
+        }
+        var seenWater = new List<int2>();
         for (int x = view.X0; x <= view.X1; x++)
             for (int z = view.Y0; z <= view.Y1; z++)
             {
                 var t = new int2(x, z);
-                bool w = IsWater(tr, t);
-                if (w && HasStand(tr, t))
-                {
-                    if (!s.water.ContainsKey(t)) { changed = true; changes?.Water.Add((t, true)); }
-                    s.water[t] = unix;
-                    changes?.WaterSeen.Add(t);
-                }
+                bool w = IsWater(tr, t) && HasStand(tr, t);
+                if (w) seenWater.Add(t);
                 else if (s.water.Remove(t)) { changed = true; changes?.Water.Add((t, false)); }
             }
+        for (int i = 0; i < seenWater.Count; i++)
+        {
+            var t = seenWater[i];
+            if (s.water.ContainsKey(t))
+            {
+                s.water[t] = unix;
+                changes?.WaterSeen.Add(t);
+            }
+            else if (!AIFarmPlotOrder.HasNearbyWater(s.water, t))
+            {
+                s.water[t] = unix;
+                changed = true;
+                changes?.Water.Add((t, true));
+                changes?.WaterSeen.Add(t);
+            }
+        }
+        if (basesReady || string.IsNullOrEmpty(wid))
+        {
+            var capEvicted = AIFarmPlotOrder.TrimWaterMemory(s.water, AIBase.BaseTile);
+            if (capEvicted.Count > 0)
+            {
+                changed = true;
+                for (int i = 0; i < capEvicted.Count; i++) changes?.Water.Add((capEvicted[i], false));
+            }
+        }
         AIFarmPlotBook.Adopt(tr, pos, view);
         RefreshPersistentFarmInView();
         if (changed) AIMemory.MarkDirty();
@@ -202,6 +249,19 @@ public static partial class AIFarm
         return (int)math.round(d.secs + LaterSeconds(server, d.next));
     }
 
+    // True when the seed prefab or any object along its growth chain (-1534320058, up to 4 steps) carries RootPlantCD.
+    internal static bool IsRootPlantSeed(World server, ObjectID seed)
+    {
+        ObjectID cur = seed;
+        for (int i = 0; i <= 4 && cur != ObjectID.None; i++)
+        {
+            var d = GrowData(server, cur);
+            if (d.isRoot) return true;
+            cur = d.next;
+        }
+        return false;
+    }
+
     // ------------------------------------------------------------------ crops
 
     // later: seconds of the objects it turns into after its last stage (a seed becomes a plant: PlantsGrowingSystem,
@@ -210,13 +270,15 @@ public static partial class AIFarm
     // root: RootPlantCD (RootPlant, CoralRootPlant, GleamRootPlant) — no hoe target, harvested by hitting it (farmfix B)
     public struct Crop { public Entity e; public ObjectID id; public bool ripe, root; public int stage, stages; public float stageTime, timer, later; public ObjectID harvest, next; public int n; }
 
-    private static readonly Dictionary<ObjectID, (float secs, ObjectID next)> _growData = new Dictionary<ObjectID, (float, ObjectID)>();
+    private static readonly Dictionary<ObjectID, (float secs, ObjectID next, bool isRoot)> _growData = new Dictionary<ObjectID, (float, ObjectID, bool)>();
 
-    // Whole growing time of an object kind from its prefab (stages x stage time) and what it turns into; cached.
-    private static (float secs, ObjectID next) GrowData(World server, ObjectID id)
+    // Whole growing time of an object kind from its prefab (stages x stage time), next object, and RootPlantCD flag; cached only on successful prefab lookup.
+    private static (float secs, ObjectID next, bool isRoot) GrowData(World server, ObjectID id)
     {
+        if (id == ObjectID.None) return (0f, ObjectID.None, false);
         if (_growData.TryGetValue(id, out var d)) return d;
-        d = (0f, ObjectID.None);
+        d = (0f, ObjectID.None, false);
+        if (server == null || !server.IsCreated) return d;
         try
         {
             var em = server.EntityManager;
@@ -226,21 +288,24 @@ public static partial class AIFarm
                 {
                     var bank = q.GetSingleton<PugDatabase.DatabaseBankCD>().databaseBankBlob;
                     Entity prefab = PugDatabase.GetPrimaryPrefabEntity(id, bank, 0);
-                    if (prefab != Entity.Null && em.HasComponent<ObjectPropertiesCD>(prefab))
+                    if (prefab != Entity.Null)
                     {
-                        var pr = em.GetComponentData<ObjectPropertiesCD>(prefab);
-                        int st = 0; float t = 0f;
-                        try { st = pr.Get<int>(1963487001); } catch { }
-                        try { t = pr.Get<float>(-965595447); } catch { }
-                        ObjectID nx = ObjectID.None;
-                        try { if (!pr.TryGet<ObjectID>(-1534320058, out nx)) nx = ObjectID.None; } catch { nx = ObjectID.None; }
-                        d = (math.max(0, st) * math.max(0f, t), nx);
+                        bool isRoot = em.HasComponent<RootPlantCD>(prefab);
+                        int st = 0; float t = 0f; ObjectID nx = ObjectID.None;
+                        if (em.HasComponent<ObjectPropertiesCD>(prefab))
+                        {
+                            var pr = em.GetComponentData<ObjectPropertiesCD>(prefab);
+                            try { st = pr.Get<int>(1963487001); } catch { }
+                            try { t = pr.Get<float>(-965595447); } catch { }
+                            try { if (!pr.TryGet<ObjectID>(-1534320058, out nx)) nx = ObjectID.None; } catch { nx = ObjectID.None; }
+                        }
+                        d = (math.max(0, st) * math.max(0f, t), nx, isRoot);
+                        _growData[id] = d;
                     }
                 }
             }
         }
         catch { }
-        _growData[id] = d;
         return d;
     }
 
@@ -597,6 +662,11 @@ public static partial class AIFarm
             return false;
         }
         var s = Take(server, player, AIBody.Pos(server, player));
+        if (HasCuttableObstacleRoots(server, player, s.me, "", "", null, null, s))
+        {
+            fact = FarmGoalDoneFact.NotDone(FarmNotDoneReason.RootsToCut);
+            return false;
+        }
         if (AIFarmPlotBook.PlanEnds(s, FieldSeen(s)))
         {
             string unfit = AIFarmPlotBook.PlanWait(s);
@@ -693,7 +763,7 @@ public static partial class AIFarm
         var rangeRoots = RangeRoots(server, player, me, g.mode, request.Item, g.where, null, snap, out string rootNoHand);
         var rootToCut = new List<int2>(); var rootLeft = new List<(int2 t, string why)>();
         AIFarmRoots.Sort(rangeRoots, rootNoHand, rootToCut, rootLeft);
-        if (rootToCut.Count > 0)
+        if (rootToCut.Count > 0 || HasCuttableObstacleRoots(server, player, me, g.mode, request.Item, g.where, null, snap))
         {
             fact = FarmGoalDoneFact.NotDone(FarmNotDoneReason.RootsToCut);
             return AIFarmPlotOrder.AreaEnd.No;
@@ -900,7 +970,17 @@ public static partial class AIFarm
                 tiles.AddRange(NewPlotTiles(w, p, me, count, out var hoeHeld, snap, designated));
                 held.AddRange(hoeHeld);
                 break;
-            case "fill": foreach (var t in S.water.Keys) if (AIVision.CanSee(me, t) && IsWater(wet, t)) tiles.Add(t); break;
+            case "fill":
+            {
+                var v = AIVision.ViewRect(me);
+                for (int x = v.X0; x <= v.X1; x++)
+                    for (int z = v.Y0; z <= v.Y1; z++)
+                    {
+                        var t = new int2(x, z);
+                        if (AIVision.CanSee(me, t) && IsWater(wet, t) && HasStand(wet, t)) tiles.Add(t);
+                    }
+                break;
+            }
         }
         if (!designated && snap.held.TryGetValue(request.Mode ?? "", out var snapHeld)) held.AddRange(snapHeld);
         held.RemoveAll(t => !InWhere(t, request.Where) || !InWhere(t, upperWhere));
@@ -1386,9 +1466,15 @@ public static partial class AIFarm
     {
         var tr = new AITileReader(server);
         int2 stand;
+        bool hit = false;
+        if (role != FarmRole.GroundOutWalk && AIVision.CanSee(me, target))
+        {
+            var crops = CropsInView(server, me);
+            if (crops.TryGetValue(target, out var crop) && crop.root && crop.ripe) hit = true;
+        }
         bool hasStand = role == FarmRole.GroundOutWalk
             ? GroundFixSkill.TryNearestStand(server, player, tr, me, target, out stand)
-            : StandFor(server, player, tr, me, target, out stand, hit: false);
+            : StandFor(server, player, tr, me, target, out stand, hit: hit);
         if (!hasStand) return false;
         if (stand.Equals(AIBody.TileOf(me))) return true;
         return AIBrain.CanUseApproachPlan(AIBrain.PlanC(server, player, stand, out _, walkOnly: true));
@@ -1622,7 +1708,7 @@ public static partial class AIFarm
         if (AIVision.CanSee(me, t)) return false;
         if (request.Mode == "fill")
         {
-            if (S.water.ContainsKey(t) && AIFarmPlotOrder.CanWantsWater(WaterCan(w, p, out _, out int cw, out int cm, out _), cw, cm))
+            if ((S.water.ContainsKey(t) || AIFarmPlotOrder.HasNearbyWater(S.water, t)) && AIFarmPlotOrder.CanWantsWater(WaterCan(w, p, out _, out int cw, out int cm, out _), cw, cm))
             { tile = t; isFill = true; return true; }
             return false;
         }

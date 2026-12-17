@@ -108,15 +108,23 @@ public static class AIApproachRules
         foreach (var f in sense.Foes)
         {
             if (IsStuckPassed(f.E, now)) continue;
-            bool inSet = f.TargetsMe && f.Dist <= range || gathering && f.Dist <= A.PreStrikeTiles || hurt;
+            bool rangedOpen = AIBrain.CombatScriptRangedOpenFoe(f, now);
+            bool inSet = f.TargetsMe && f.Dist <= range || gathering && f.Dist <= A.PreStrikeTiles || hurt || rangedOpen;
             if (!inSet) continue;
-            if (!hurt && run.JudgedAt.TryGetValue(f.E, out float t0) && now - t0 < A.JudgeSeconds) continue;
+            if (!hurt && !rangedOpen && run.JudgedAt.TryGetValue(f.E, out float t0) && now - t0 < A.JudgeSeconds) continue;
             run.JudgedAt[f.E] = now;
             if (f.TargetsMe && JudgePass(server, player, sense, f, targeting, now, run, A)) continue;
-            if (!f.TargetsMe && gathering && JudgePre(server, player, sense, f, now, run, A))
+            if (!f.TargetsMe && !rangedOpen && gathering && JudgePre(server, player, sense, f, now, run, A))
             {
                 AIEdge.ObserveThreat(server, player, f.E, f.Id, f.Pos, f.Dist, range);   // the entry words (threatWhy) and the history
                 enter("prestrike");
+                return;
+            }
+            if (rangedOpen)
+            {
+                AIEdge.RecordRangedOpenThreat(f.E, f.Id, f.Dist);
+                AIPlayerSpikeMod.Log($"COMBAT-ENTRY sense-ranged e={f.E.Index} {f.Id} {f.Dist:F1}칸: 원거리 사선 개방으로 바로 진입");
+                enter("sense-ranged");
                 return;
             }
             if (!f.TargetsMe && !hurt) continue;
@@ -205,7 +213,7 @@ public static class AIApproachRules
         var i = new PassByIn
         {
             HasDest = dest, TargetingMe = targeting,
-            Ranged = k != null && (k.Range || k.RangeMax > 0f), Boss = k != null && k.Boss, Chase = k != null ? k.Chase : -1f,
+            Ranged = k != null && (k.Range || k.Beam || k.Mortar || k.RangeMax > 0f), Boss = k != null && k.Boss, Chase = k != null ? k.Chase : -1f,
             Charge = k != null && k.Charge, Jump = k != null && k.Jump, LungeMax = k != null ? k.LungeMax : 0f,
             MyWalk = myWalk, Gap = f.Dist, Reach = k != null && k.Reach > 0f ? k.Reach : P.FoeReachFallback,
             HurtRecent = AIVitals.HurtRecently(A.HurtSeconds, now) || now - f.HitMeAt <= A.HurtSeconds,

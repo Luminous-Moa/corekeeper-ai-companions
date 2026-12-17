@@ -235,6 +235,7 @@ public static class AICraft
         if (string.IsNullOrEmpty(selection.Where)) return NoExact(itemText, whereText, "where 없음");
         if (observation == null) observation = AIObservation.Take(world, player, false);
         Entity at = Entity.Null; string label = selection.Where;
+        Station visibleStation = null;
         if (selection.Where != "hand")
         {
             var inView = StationsInView(world, player);
@@ -250,8 +251,7 @@ public static class AICraft
                     if (!PrefabManual(world, memory.id)) { memNotes.Add($"기억한 {mid}: 자동 가공 시설로 봄(제작 버튼 아님)"); continue; }
                     if (IsMaterialShortAt(world, player, item, memory.tile, mid))
                         return NoExact(itemText, whereText, $"기억한 {mid} 10칸 안 재료 부족");
-                    var route = AIApproach.FirstCached(world, player, StandTilesFor(world, player, memory), out int2 stand, out _);
-                    if (route == null) { noWay = true; return NoExact(itemText, whereText, $"기억한 {mid}로 가는 길 없음"); }
+                    if (!TryApproachPlan(world, player, memory, out int2 stand, out _, out _)) { noWay = true; return NoExact(itemText, whereText, $"기억한 {mid}로 가는 길 없음"); }
                     RememberedMaterialFacts(world, player, item, memory.tile, out bool takeFirst);
                     var walk = AIApproach.WalkCandidate(stand, $"기억한 제작대 {memory.id}", false, WalkTargetKind.CraftStation);
                     walk.craftWalk = CraftRole.CheckWalk;
@@ -263,6 +263,7 @@ public static class AICraft
                 return NoExact(itemText, whereText, $"보이는 제작대 중 {selection.Where}와 같은 것 없음(보이는 제작대: {(seen.Count == 0 ? "없음" : string.Join(", ", seen))}){(memNotes.Count > 0 ? "; " + string.Join("; ", memNotes) : "; 같은 id의 기억한 제작대 없음")}");
             }
             at = station.entity;
+            visibleStation = station;
         }
         int requested = selection.RequestedCount > 0 ? selection.RequestedCount : 1;
         if (selection.MatchesGoal && selection.Goal is AIGoal goal && ReferenceEquals(goal, AIGoals.Goal) && goal.kind == GoalKind.Craft && goal.count > 0)
@@ -287,6 +288,24 @@ public static class AICraft
         // 공용생활 M4 (design.md 1-8, §11 N-2): the button would draw another plan's share from the chests beside it — not offered
         string drawShort = ShareDrawShort(world, player, recipe);
         if (drawShort != null) return NoExact(itemText, whereText, drawShort);
+        if (visibleStation != null)
+        {
+            var stile = AIBody.TileOf(visibleStation.pos);
+            if (!CanReachVisibleStationWalkOnly(world, player, visibleStation.id, stile))
+            {
+                if (!TryApproachPlan(world, player, new AIMemory.Station { id = visibleStation.id, tile = stile }, out int2 stand, out _, out string rejectWhy))
+                {
+                    noWay = true;
+                    return NoExact(itemText, whereText, $"보이는 {label}로 가는 길 없음({rejectWhy})");
+                }
+                LastExactWhy = "";
+                var walk = AIApproach.WalkCandidate(stand, $"제작대 {visibleStation.id}", false, WalkTargetKind.CraftStation);
+                walk.craftWalk = CraftRole.CheckWalk;
+                TakeFirstWalks.Remove(walk.key);
+                walk.life = selection.Copy();
+                return walk;
+            }
+        }
         LastExactWhy = "";
         string key = recipe.Key;
         var binding = selection.Copy(); binding.RequestedCount = requested; binding.OfferedCount = recipe.ExpectedOutput;
@@ -872,6 +891,69 @@ public static class AICraft
         return ShareDrawShort(world, player, recipe) == null;
     }
 
+    // Stand tiles around a visible station that AIWalkStep can directly arrive at (not object-blocked, within walk tolerance, and no blocked orthogonal pair for diagonal corners).
+    internal static List<int2> DirectWalkStandsFor(World world, Entity player, ObjectID stationId, int2 tile, float reach)
+    {
+        var raw = StandTilesFor(world, player, new AIMemory.Station { id = stationId, tile = tile });
+        if (raw.Count == 0) return raw;
+        var tr = new AITileReader(world);
+        HashSet<int2> objBlocked;
+        try { objBlocked = AIObjects.BlockedInView(world, player, out _); } catch { objBlocked = null; }
+        float tol = reach - 0.4f;
+        var res = new List<int2>(raw.Count);
+        for (int i = 0; i < raw.Count; i++)
+        {
+            int2 st = raw[i];
+            if (math.distance((float2)st, (float2)tile) > tol) continue;
+            if (objBlocked != null && objBlocked.Contains(st)) continue;
+            if (st.x != tile.x && st.y != tile.y)
+            {
+                var a = new int2(st.x, tile.y);
+                var b = new int2(tile.x, st.y);
+                if (!tr.Walkable(a) || !tr.Walkable(b) || (objBlocked != null && (objBlocked.Contains(a) || objBlocked.Contains(b))))
+                    continue;
+            }
+            res.Add(st);
+        }
+        return res;
+    }
+
+    // Returns true when an in-view station is within StationRange or reachable by a usable direct walk-only route.
+    internal static bool CanReachVisibleStationWalkOnly(World world, Entity player, ObjectID stationId, int2 tile)
+    {
+        float dist = math.distance(AIBody.Pos(world, player).xz, (float2)tile);
+        if (dist <= StationRange) return true;
+        var stands = DirectWalkStandsFor(world, player, stationId, tile, StationRange);
+        return stands.Count > 0 && AIBrain.CanUseApproachPlan(AIApproach.FirstCached(world, player, stands, out _, out _, walkOnly: true));
+    }
+
+    // Plans a non-walkOnly approach route to a station: tries StandTilesFor first and falls back to RootStandTilesFor only on failure.
+    internal static bool TryApproachPlan(World server, Entity player, AIMemory.Station s, out int2 stand, out int steps, out string rejectWhy)
+    {
+        var plan = AIApproach.FirstCached(server, player, StandTilesFor(server, player, s), out stand, out string why);
+        if (AIBrain.CanUseApproachPlan(plan))
+        {
+            steps = plan.path.Count;
+            rejectWhy = "";
+            return true;
+        }
+        var roots = RootStandTilesFor(server, player, s);
+        if (roots.Count > 0)
+        {
+            var rootPlan = AIApproach.FirstCached(server, player, roots, out int2 rootStand, out _);
+            if (AIBrain.CanUseApproachPlan(rootPlan))
+            {
+                stand = rootStand;
+                steps = rootPlan.path.Count;
+                rejectWhy = "";
+                return true;
+            }
+        }
+        steps = -1;
+        rejectWhy = AIBrain.ApproachRouteRejectWhy(plan, why);
+        return false;
+    }
+
     // Read-only craft approach probe sharing recipe, manual-station, and 10-tile stock checks with candidate generation.
     internal static DestApproachProbe EvaluateCraftApproach(World world, Entity player, AIObservation observation, AIGoal g, string stickyTargetKey, bool hasPlanWait,
         Func<string, bool> isExhausted, Func<ObjectID, bool> hasTeamStationAlt, Func<ObjectID, bool> hasBagPlaceSpot)
@@ -904,16 +986,21 @@ public static class AICraft
                 if (!Manual(world, seen.entity) || !seen.recipes.Contains(g.item)) return p;
                 if (!CanActAtVisibleStation(world, player, seen.entity, g.item, requested)) return p;
                 var tile = AIBody.TileOf(seen.pos);
+                bool canAct = CanReachVisibleStationWalkOnly(world, player, seen.id, tile);
+                int steps = 0; string routeWhy = "";
+                bool usable = canAct || TryApproachPlan(world, player, new AIMemory.Station { id = seen.id, tile = tile }, out _, out steps, out routeWhy);
                 p.Eligible = true;
                 p.DirectNamed = true;
-                p.CanActNow = true;
-                p.RouteSteps = 0;
+                p.HasAlternative = false;
+                p.CanActNow = canAct;
+                p.RouteSteps = canAct ? 0 : usable ? steps : -1;
                 p.X = tile.x;
                 p.Y = tile.y;
                 p.Prefix = "제작대 접근";
                 p.TargetLabel = $"제작대 {seen.id} ({tile.x},{tile.y})";
                 p.TargetKey = where;
                 p.StationId = seen.id.ToString();
+                p.RouteWhy = usable ? "" : routeWhy;
                 return p;
             }
             AIMemory.Station? memFound = null;
@@ -926,20 +1013,19 @@ public static class AICraft
             var target = memFound.Value;
             if (!PrefabRecipes(world, target.id).Contains(g.item) || !PrefabManual(world, target.id)) return p;
             if (IsMaterialShortAt(world, player, g.item, target.tile, where)) return p;
-            var plan = AIApproach.FirstCached(world, player, StandTilesFor(world, player, target), out _, out string routeWhy);
-            bool usable = AIBrain.CanUseApproachPlan(plan);
+            bool memUsable = TryApproachPlan(world, player, target, out _, out int memSteps, out string memRouteWhy);
             p.Eligible = true;
             p.DirectNamed = true;
             p.HasAlternative = false;
             p.CanActNow = false;
-            p.RouteSteps = usable ? plan.path.Count : -1;
+            p.RouteSteps = memUsable ? memSteps : -1;
             p.X = target.tile.x;
             p.Y = target.tile.y;
             p.Prefix = "제작대 접근";
             p.TargetLabel = $"제작대 {target.id} ({target.tile.x},{target.tile.y})";
             p.TargetKey = where;
             p.StationId = target.id.ToString();
-            p.RouteWhy = usable ? "" : AIBrain.ApproachRouteRejectWhy(plan, routeWhy);
+            p.RouteWhy = memUsable ? "" : memRouteWhy;
             return p;
         }
 
@@ -947,31 +1033,51 @@ public static class AICraft
 
         bool canActNow = false;
         bool hasAlt = hasPlanWait;
-        foreach (var s in inView)
-        {
-            if (!Manual(world, s.entity) || !s.recipes.Contains(g.item)) continue;
-            if (CanActAtVisibleStation(world, player, s.entity, g.item, requested)) { canActNow = true; hasAlt = true; break; }
-        }
-
-        var remStations = RememberedStationsFor(world, player, g.item);
         AIMemory.Station? stickyNoRoute = null; string stickyKey = ""; string stickyWhy = "";
         AIMemory.Station? firstNoRoute = null; string firstKey = ""; string firstWhy = "";
         AIMemory.Station? firstRoutable = null; string firstRoutableKey = ""; int firstRoutableSteps = -1;
+        var seenChecked = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var s in inView)
+        {
+            if (!Manual(world, s.entity) || !s.recipes.Contains(g.item)) continue;
+            if (!CanActAtVisibleStation(world, player, s.entity, g.item, requested)) continue;
+            var tile = AIBody.TileOf(s.pos);
+            string sid = StationId(s);
+            seenChecked.Add(sid);
+            if (CanReachVisibleStationWalkOnly(world, player, s.id, tile)) { canActNow = true; hasAlt = true; break; }
+            var smem = new AIMemory.Station { id = s.id, tile = tile };
+            if (TryApproachPlan(world, player, smem, out _, out int visSteps, out string rejectWhy))
+            {
+                hasAlt = true;
+                if (!firstRoutable.HasValue) { firstRoutable = smem; firstRoutableKey = sid; firstRoutableSteps = visSteps; }
+                continue;
+            }
+            if (isExhausted != null && isExhausted(sid)) continue;
+            if (!string.IsNullOrEmpty(stickyTargetKey) && string.Equals(stickyTargetKey, sid, StringComparison.Ordinal))
+            {
+                stickyNoRoute = smem; stickyKey = sid; stickyWhy = rejectWhy;
+            }
+            if (!firstNoRoute.HasValue)
+            {
+                firstNoRoute = smem; firstKey = sid; firstWhy = rejectWhy;
+            }
+        }
+
+        var remStations = RememberedStationsFor(world, player, g.item);
         var stationKinds = new HashSet<ObjectID>();
         foreach (var mem in remStations)
         {
             stationKinds.Add(mem.id);
             string mid = AIPlaces.ObjectId("station", mem.id.ToString(), mem.tile.x, mem.tile.y);
+            if (seenChecked.Contains(mid)) continue;
             if (IsMaterialShortAt(world, player, g.item, mem.tile, mid)) continue;
-            var plan = AIApproach.FirstCached(world, player, StandTilesFor(world, player, mem), out _, out string routeWhy);
-            if (AIBrain.CanUseApproachPlan(plan))
+            if (TryApproachPlan(world, player, mem, out _, out int remSteps, out string rejectWhy))
             {
                 hasAlt = true;
-                if (!firstRoutable.HasValue) { firstRoutable = mem; firstRoutableKey = mid; firstRoutableSteps = plan.path.Count; }
+                if (!firstRoutable.HasValue) { firstRoutable = mem; firstRoutableKey = mid; firstRoutableSteps = remSteps; }
                 continue;
             }
             if (isExhausted != null && isExhausted(mid)) continue;
-            string rejectWhy = AIBrain.ApproachRouteRejectWhy(plan, routeWhy);
             if (!string.IsNullOrEmpty(stickyTargetKey) && string.Equals(stickyTargetKey, mid, StringComparison.Ordinal))
             {
                 stickyNoRoute = mem; stickyKey = mid; stickyWhy = rejectWhy;
@@ -1050,6 +1156,34 @@ public static class AICraft
     // known wall tiles next to the footprint, the footprint's sides before its corners, nearest to the AI first. A walk whose
     // target is such a wall digs to it and through it (TunnelSkill, target wall); for a chest closed in by walls only.
     public static List<int2> WallTilesFor(World server, Entity player, AIMemory.Station s) => RingTiles(server, player, s, true);
+
+    // Visible, non-protected, non-crop big-root tiles adjacent to a station footprint, ordered sides before corners and nearest first.
+    public static List<int2> RootStandTilesFor(World server, Entity player, AIMemory.Station s)
+    {
+        var res = new List<int2>();
+        ObjectInfo info = PugDatabase.GetObjectInfo(s.id);
+        int2 size = info != null ? new int2(math.max(1, info.prefabTileSize.x), math.max(1, info.prefabTileSize.y)) : new int2(1, 1);
+        int2 corner = info != null ? new int2(info.prefabCornerOffset.x, info.prefabCornerOffset.y) : int2.zero;
+        int2 b = s.tile + corner;
+        if (info != null && info.centerIsAtEntityPosition) b = s.tile - size / 2;
+        var tr = new AITileReader(server);
+        float3 me = AIBody.Pos(server, player);
+        Dictionary<int2, AIFarm.Crop> crops = null;
+        for (int x = b.x - 1; x <= b.x + size.x; x++)
+            for (int y = b.y - 1; y <= b.y + size.y; y++)
+            {
+                bool inside = x >= b.x && x < b.x + size.x && y >= b.y && y < b.y + size.y;
+                if (inside) continue;
+                var t = new int2(x, y);
+                if (!AIVision.CanSee(me, t) || !RootSkill.IsRoot(tr, t) || tr.HasWall(t, out _, out _, out _) || AIEdge.IsProtectedRoot(t)) continue;
+                if (crops == null) crops = AIFarm.CropsInView(server, me);
+                if (crops.ContainsKey(t)) continue;
+                res.Add(t);
+            }
+        bool Corner(int2 t) => (t.x < b.x || t.x >= b.x + size.x) && (t.y < b.y || t.y >= b.y + size.y);
+        res.Sort((p, q) => Corner(p) != Corner(q) ? Corner(p).CompareTo(Corner(q)) : math.distance(me.xz, (float2)p).CompareTo(math.distance(me.xz, (float2)q)));
+        return res;
+    }
     private static List<int2> RingTiles(World server, Entity player, AIMemory.Station s, bool walls)
     {
         var res = new List<int2>();

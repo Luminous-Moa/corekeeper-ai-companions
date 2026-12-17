@@ -201,7 +201,7 @@ public static partial class AIBrain
             try { hits = GatherMoreHits(server, player, prepared, tiles, t, r, est, rootDmg, breakDmg); } catch { hits = -1; }
             bool noRoom = items.Count > 0; foreach (var id in items) if (Room(id)) noRoom = false;
             bool inBase = false;
-            try { inBase = t.kind != "pickup" && (AIEdge.RootJoinRefusal(t.tile) != null || AIEdge.AnyIsEdgeTile(t.tile)); } catch { }
+            try { inBase = t.kind != "pickup" && (AIEdge.IsProtectedRoot(t.tile) || AIEdge.IsProtectedWall(t.tile)); } catch { }
             var names = new List<string>(); foreach (var id in items) names.Add(id.ToString());
             bool yields = AIGatherMore.Yields(me, names, t.tile.x, t.tile.y, now);
             r.MoreOut = AIGatherMore.TargetOut(hits, pickDur, pick, inBase, yields, noRoom) ?? "";

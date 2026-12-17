@@ -1355,12 +1355,12 @@ export function createFront({ cfg = {}, logsDir, env = process.env, gate = null,
         Object.assign(L, { need: d.v.need, why: 'code' });
       } else if (!sit) {
         L.utt = utt.slice(0, 300);
-        // E: a line for other members only — nothing to look up for this one
+        // a line for other members only — nothing to look up for this one
         const others = namesOthers(utt, member, members);
         if (others) { L.skipped = 'names-other'; L.to = others; L.total_ms = now() - t0; write(L); return { block: '', log: L, failRefs: [] }; }
         wantTiles = wantTilesFor(report, member, members, { addressedText: utt, signal, game: ctx.game });
         replant = wantTiles && speech.addressed && replantOnly(utt, member, members);
-        // D: the same words again within the window → the earlier decision (waited for when still running)
+        // the same words again within the window → the earlier decision (waited for when still running)
         const latestOrder = latestOrderOf(gf);
         const oid = latestOrder && String(latestOrder.text || '').trim() === utt ? latestOrder.id : '';
         const mk = `${world}|${member}|${oid}|${normUtt(utt)}`;

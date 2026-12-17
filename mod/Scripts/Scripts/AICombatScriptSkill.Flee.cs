@@ -235,7 +235,9 @@ public sealed partial class CombatScriptSkill
         {
             _st.Fleeing = true; _fActive = true; _fRangedWalk = false;
             if (_st.BossFlee && _st.BossFleeStartAt < 0f) _st.BossFleeStartAt = now;
-            bool newFlight = ep == null || ep.BeginFlight(now, sense.Me.x, sense.Me.z, _st.BossFlee ? CombatFleeCause.Boss : _st.FleeHealth ? CombatFleeCause.Health : CombatFleeCause.Other);   // false: a restarted skill goes on with the same flight (its one end line)
+            var cause = _st.BossFlee ? CombatFleeCause.Boss : _st.FleeUnwinnable ? CombatFleeCause.Unwinnable : _st.FleeHealth ? CombatFleeCause.Health : CombatFleeCause.Other;
+            string foeName = !string.IsNullOrEmpty(_st.FleeFoeName) ? _st.FleeFoeName : (chaser != null ? chaser.Name : "");
+            bool newFlight = ep == null || ep.BeginFlight(now, sense.Me.x, sense.Me.z, cause, foeName);   // false: a restarted skill goes on with the same flight (its one end line)
             _fStartAt = !newFlight && ep.FlightAt >= 0f ? ep.FlightAt : now;
             if (ep == null) { _fEpLocal.RetreatDone = false; _fEpLocal.HasRetreat = false; }   // 재확인 G1: a new flight clears them (CombatEpisode.BeginFlight)
             _fFrom = sense.Me; _fClearSince = -1f; _fPlans = 0; _fRetries = 0; _fWatch.Reset(); _fBody.Reset(); _fDodging = false; _fDodgedInDoor = false; _fRetargeted = false; _fAwayRetried = false; _fBack = false; _fHomeWait = false; _turn = 0; StopWalk();

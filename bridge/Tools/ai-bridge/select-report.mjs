@@ -111,6 +111,8 @@ function keepSet(items, base, tok, forced) {
   return [...keep].filter((i) => i >= 0 && i < items.length).sort((a, b) => a - b);
 }
 
+const isModCountLine = (x) => typeof x === 'string' && x.startsWith('(') && x.endsWith(')');
+
 // forced: Map(list id -> indexes the search wants kept). Returns the report to send (the input is not changed)
 // and the cut lists [{id, n, m, chars, kept, idx}].
 export function cutReport(report, { forced = new Map(), skipNames = [] } = {}) {
@@ -122,20 +124,27 @@ export function cutReport(report, { forced = new Map(), skipNames = [] } = {}) {
     if (!Array.isArray(list) || list.length < 2) continue;
     const chars = JSON.stringify(list).length;
     if (chars <= BIG_CHARS) continue;
-    const idx = keepSet(list, L.base(list), tok, forced.get(L.id));
-    if (idx.length >= list.length) continue;
+    const keepModTail = !L.morePath && !L.mark && isModCountLine(list[list.length - 1]);
+    const work = keepModTail ? list.slice(0, -1) : list;
+    if (work.length < 2) continue;
+    const idx = keepSet(work, L.base(work), tok, forced.get(L.id));
+    if (idx.length >= work.length) continue;
     let cut;
     if (L.morePath) {
-      cut = idx.map((i) => list[i]);
-      out = setAt(out, L.path, cut);
-      const prevMore = getAt(out, L.morePath);
-      const nextMore = (Number.isInteger(prevMore) && prevMore > 0 ? prevMore : 0) + (list.length - idx.length);
-      out = setAt(out, L.morePath, nextMore);
+      cut = idx.map((i) => work[i]);
     } else {
-      cut = [...idx.map((i) => list[i]), L.mark ? L.mark(list, idx) : cutMark(list.length, idx.length)];
-      out = setAt(out, L.path, cut);
+      cut = [...idx.map((i) => work[i]), L.mark ? L.mark(work, idx) : cutMark(work.length, idx.length)];
+      if (keepModTail) cut.push(list[list.length - 1]);
     }
-    cuts.push({ id: L.id, n: list.length, m: idx.length, chars, kept: JSON.stringify(cut).length, idx });
+    const kept = JSON.stringify(cut).length;
+    if (kept >= chars) continue;
+    out = setAt(out, L.path, cut);
+    if (L.morePath) {
+      const prevMore = getAt(out, L.morePath);
+      const nextMore = (Number.isInteger(prevMore) && prevMore > 0 ? prevMore : 0) + (work.length - idx.length);
+      out = setAt(out, L.morePath, nextMore);
+    }
+    cuts.push({ id: L.id, n: work.length, m: idx.length, chars, kept, idx });
   }
   return { report: out, cuts };
 }

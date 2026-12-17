@@ -9,6 +9,13 @@ public static class AITravelRules
     // through `first`) read the fork before it moved. It first steps into the chosen first cell; the fork is said from there.
     public const string ForkHalt = WalkHaltWords.ForkOutcome;   // TravelSkill's halt outcome at a fork (the exit record's words)
     public static int ProgressBucket(int observedCount) => observedCount / 16;
+    // Checks whether key was already in map when (capturedGen, capturedSeq) was recorded; tiles absent from firstSeenSeq belong to initial load (seq 0).
+    public static bool WasKnownAt(int capturedGen, int currentGen, int capturedSeq,
+        Dictionary<Cell, bool> map, Dictionary<Cell, int> firstSeenSeq, Cell key)
+    {
+        if (capturedGen != currentGen || map == null || !map.ContainsKey(key)) return false;
+        return firstSeenSeq == null || !firstSeenSeq.TryGetValue(key, out int first) || first <= capturedSeq;
+    }
     public static bool StepInBeforeFork(bool hereIsEntry, bool hereIsFirst) => hereIsEntry && !hereIsFirst;
     // 가방상자 실기5 고칠 것 1 (noway t1020-1109: '북쪽 통로로 출발' from the one-cell corridor (-46,6) into the one-cell junction
     // (-46,7) halted 79 times with 0 cells): a run started on a corridor cell whose chosen first cell is an area cell (a

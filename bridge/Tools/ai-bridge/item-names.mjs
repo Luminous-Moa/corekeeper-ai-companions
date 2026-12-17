@@ -1,5 +1,34 @@
 import biomes from './biome-ko.json' with { type: 'json' };
 
+// Display-only fallbacks for unmapped ground blocks and raw PugTilemap.Tileset names.
+const GOAL_GROUND_KO = {
+  Dirt: '진흙 바닥', Stone: '돌 바닥', Obsidian: '흑요석 바닥', Lava: '용암 돌 바닥', Extras: '기타 지형',
+  LarvaHive: '애벌레 군집 바닥', Nature: '풀 바닥', Mold: '곰팡이 바닥', Sea: '해변 모래 바닥',
+  Clay: '점토 바닥', Sand: '모래 바닥', Turf: '이끼 바닥', City: '도시 바닥재', Desert: '사막 모래 바닥',
+  DesertTemple: '사원 바닥', DesertTemple2: '미로 바닥', Snow: '눈 바닥', Meadow: '초원 바닥',
+  DarkStone: '어두운 돌 바닥', Crystal: '크리스털 바닥', Alien: '외계 기술 바닥', GrimyStone: '때 묻은 돌 바닥',
+  Eerie: '으스스한 지형', Glass: '유리 바닥', Explosive: '폭발 지형', NaturalExplosive: '자연 폭발 지형',
+  ExplosiveForest: '숲 폭발 지형', ExplosiveDesert: '사막 폭발 지형', MAX_VALUE: '미확인 지형',
+  Passage: '통로 바닥', Oasis: '오아시스 바닥', Moss: '이끼 덩굴 바닥', Excavation: '발굴지 바닥',
+  ExcavationRock: '발굴지 암석 바닥', ExcavationDungeon: '발굴지 던전 바닥',
+  ExcavationBorder: '발굴지 경계 바닥', ExcavationVoid: '발굴지 공허 바닥',
+  BaseBuildingWood: '나무 건축재', BaseBuildingStone: '돌 건축재', BaseBuildingUnpainted: '무도색 건축재',
+  BaseBuildingScarlet: '진홍 건축재', BaseBuildingCoral: '산호 건축재', BaseBuildingGalaxite: '갈락사이트 건축재',
+  BaseBuildingMetal: '금속 건축재', BaseBuildingValentine: '밸런타인 건축재', BaseBuildingEaster: '부활절 건축재',
+  BaseBuildingMeadow: '초원 건축재', BasebuildingGleamWood: '빛나는 나무 건축재', BaseBuildingExcavation: '발굴지 건축재',
+};
+for (const [color, ko] of Object.entries({
+  Yellow: '노란색', Green: '초록색', Red: '빨간색', Purple: '보라색', Blue: '파란색', Brown: '갈색',
+  White: '흰색', Black: '검은색', Orange: '주황색', Pink: '분홍색', Cyan: '하늘색', Grey: '회색', Peach: '복숭아색', Teal: '청록색',
+})) {
+  GOAL_GROUND_KO['BaseBuilding' + color] = ko + ' 건축재';
+  GOAL_GROUND_KO['Glass' + color] = ko + ' 유리 바닥';
+}
+for (const ts of ['Moss', 'Passage', 'Excavation', 'ExcavationRock', 'ExcavationDungeon', 'ExcavationBorder', 'ExcavationVoid']) {
+  GOAL_GROUND_KO['Ground' + ts + 'Block'] = GOAL_GROUND_KO[ts];
+}
+GOAL_GROUND_KO.GroundOasisblock = GOAL_GROUND_KO.Oasis;
+
 const DISAMBIGUATE = new Map([
   ['WallTurfBlock', '이끼 블록(토양)'],
   ['WallMossBlock', '이끼 블록(이끼)'],
@@ -139,6 +168,16 @@ export function createItemNames(game) {
     const item = v => idToDisplay.get(v) || translateText(v, { protectQuotes: false });
     function visit(v, path) {
       if (typeof v === 'string') {
+        if (path.startsWith('state.work.goal_ground.')) {
+          // Glass is also an item ID. In terrain and seed conditions it denotes the tileset.
+          const terrain = path.endsWith('.ground') || path.endsWith('.seed_fit');
+          const text = translateText(v, { protectedNames: terrain ? ['Glass'] : [] });
+          return text.replace(/\bplan:[\w-]+|(벽 )?\b([A-Za-z]\w*)\b/g, (token, wall, id) => {
+            if (!Object.hasOwn(GOAL_GROUND_KO, id)) return token;
+            const ko = GOAL_GROUND_KO[id];
+            return wall ? wall + ko.replace(/ 바닥재?$/, '') : ko;
+          });
+        }
         if (itemFields.has(path)) return item(v);
         if (path === 'timeline[].effects[].detail') return translateText(v, { protectedNames: names, protectQuotes: false });
         return show(v);

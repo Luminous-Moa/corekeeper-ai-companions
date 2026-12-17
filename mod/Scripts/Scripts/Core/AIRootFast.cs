@@ -95,14 +95,6 @@ public static class AIRootFast
         return (int)Math.Min(room, int.MaxValue);
     }
 
-    // (나) 재검수 N1: why a root that came into view may not join — with this member's own base plan, the shape's reading
-    // (AIBaseGuard.RootJoinRefusal: inside, or an edge tile in the candidate's words); without one (only one member may have
-    // picked the edge plan of the shared base), any tile within a shared base's radius (AIShare.InSharedBase: the main base
-    // or an outpost, BaseChestRadius) — the base comes first, a root not taken in is only the old way. null when it may
-    public const string NoPlanSharedBase = "공용 기지 반경 안(이 멤버는 기지 둘레 계획이 없음)";
-    public static string JoinRefusal(bool planActive, string shapeRefusal, bool inSharedBase)
-        => planActive ? shapeRefusal : inSharedBase ? NoPlanSharedBase : null;
-
     // 목표 넘침 (2026-11-15 impl-fix.md, live-result.md 3절: after the goal's last root the group cut two more roots 3 times
     // in 9 while that root's wood flew in, 0.55-0.79 s): whether an all-roots group holds the start of its next root. Only the
     // start is held: the goal is still completed by the wood in the bag (AIGoals.CheckDone) — the wood flying in is never

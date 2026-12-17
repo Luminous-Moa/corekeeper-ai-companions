@@ -72,6 +72,7 @@ public static partial class AIShare
         if (plan.HeldStep != null) left.Add(plan.HeldStep);   // a held plan keeps its steps' gear
         left.AddRange(plan.HeldRest());
         if (plan.StoppedRest != null) left.AddRange(plan.StoppedRest);
+        left = AIUnusedGear.FilterPlanStepsForUse(left, plan.KindOf);
         var taken = PlanTakenNow();
         foreach (var p in pieces)
         {

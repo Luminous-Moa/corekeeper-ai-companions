@@ -301,6 +301,11 @@ internal static partial class AIWayLayer
             if (cleared > 0)
                 AIPlayerSpikeMod.Log($"SCRIPT move clear boss fled spot ({x:F1},{y:F1}) r={radius:F1} cleared={cleared} area=move");
         }
+        internal static List<(float x, float y, float r)> ActiveFledZones(float now, float meX, float meY, bool destStep)
+        {
+            var mem = Of() ?? Loaded(AIAgent.Cur?.Id)?.Mem;
+            return mem != null ? mem.ActiveFledZones(now, meX, meY, destStep, FightSpotParams.Default) : null;
+        }
         static Held Loaded(string member) => !string.IsNullOrEmpty(member) && _held.TryGetValue(member, out var h) && h.World == (AIPlayerSpikeMod.WorldId ?? "") ? h : null;
         internal static AIWayMemory LoadedMem(string member) => Loaded(member)?.Mem;
         // ---- a start that halts where it began (TravelSkill: a dead end, a fork, a loop, the dark, lost — after 0 cells): its way out

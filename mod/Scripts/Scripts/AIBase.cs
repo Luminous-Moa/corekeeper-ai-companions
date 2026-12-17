@@ -1288,55 +1288,6 @@ public static partial class AIBase
         return true;
     }
 
-    // Food out of an own chest (AIFood, hungry with no hunger food in the bag): the food kind with the most hunger per
-    // item in a chest that was seen holding it; up to 5 of it.
-    public static List<AICandidate> FoodTakeCandidates(World server, Entity player, AIObservation o, string curKey, string why)
-    {
-        var res = new List<AICandidate>();
-        var known = KnownChests();   // 기지 자원 원칙 1-2: with basestock.on a base chest is the table's (seen or not); off: the memory
-        if (known.Count == 0) return res;
-        List<ChestView> inView = null;
-        var best = new List<(ChestMem c, ObjectID id, int has, int hunger)>();
-        foreach (var c in known)
-        {
-            if (c.openedUnix == 0) continue;
-            foreach (var kv in c.items)
-            {
-                int h = kv.Value > 0 ? AIFood.HungerAdd(server, kv.Key, 0) : 0;
-                if (h > 0) best.Add((c, kv.Key, kv.Value, h));
-            }
-        }
-        if (best.Count == 0) return res;
-        NoteNeed(best.ConvertAll(b => b.id), 5, $"배고픔 {o.hunger} — 먹을 것", "food");   // 상자 트리 (검수 1 S2): short, no hidden-choice words
-        best.Sort((a, b) => b.hunger != a.hunger ? b.hunger.CompareTo(a.hunger) : math.distance(o.pos.xz, (float2)a.c.tile).CompareTo(math.distance(o.pos.xz, (float2)b.c.tile)));
-        inView = ChestsInView(server, player);
-        // Review-2 N6: up to AIChestAreas.SplitAbove sources every (chest, food) source stays a choice (제약 해제: no
-        // supply alternative is cut). Above that (a shared food warehouse) one choice per food kind — its best (nearest
-        // after hunger) chest; the other chests holding it stay choosable through the life storage tree (take → area →
-        // chest).
-        bool many = best.Count > AIChestAreas.SplitAbove;
-        // Review-3 R6: when even the food kinds are more than SplitAbove, kinds of the same hunger value form one group
-        // (a semantic step, not a page): one choice per hunger value, its best source; the other kinds and chests stay
-        // choosable through the life storage tree (take → area → chest → slot).
-        var kindCount = new HashSet<ObjectID>(); foreach (var b in best) kindCount.Add(b.id);
-        bool manyKinds = many && kindCount.Count > AIChestAreas.SplitAbove;
-        var shown = new HashSet<string>(); int takeFails = 0;
-        foreach (var b in best)
-        {
-            string group = manyKinds ? "h" + b.hunger : many ? b.id.ToString() : b.c.tile.x + "," + b.c.tile.y + ":" + b.id;
-            if (shown.Contains(group)) continue;   // review-4 F3: a group is used up only by a choice actually made
-            int elsewhere = many ? best.FindAll(x => x.id == b.id).Count - 1 : 0;
-            var sameHunger = new SortedSet<string>(StringComparer.Ordinal);
-            if (manyKinds) foreach (var x in best) if (x.hunger == b.hunger && x.id != b.id) sameHunger.Add(x.id.ToString());
-            string more = (elsewhere > 0 ? $"; 같은 음식이 든 다른 기억 상자 {elsewhere}개는 생활 꺼내기에서 고름" : "")
-                + (sameHunger.Count > 0 ? $"; 배고픔 +{b.hunger}인 다른 음식 {sameHunger.Count}종({string.Join(", ", sameHunger)})도 기억한 상자에 있음, 생활 꺼내기에서 고름" : "");
-            if (takeFails >= RouteTriesPerDecision && !InViewChest(inView, b.c)) continue;   // budget spent: in-view sources (no route search) still offered; the life tree reaches every chest
-            if (TakeOrGo(server, player, b.c, b.id, math.min(5, b.has), b.has, inView, o.pos, curKey, $"{why} {b.id}는 하나에 배고픔 +{b.hunger}{more}", false, res, out bool noRouteF)) shown.Add(group);
-            else if (noRouteF) takeFails++;   // only a missing route spends the per-decision budget (review-5 G2)
-        }
-        return res;
-    }
-
     // Items of a kind (`want`) out of an own chest seen holding them (먹거리 자급 2: seeds for the field): the kind with
     // the most in one chest, up to `max`; one option ("take" in view, else "go to the remembered chest").
     // chestOk (가방 남김 기본값 후속, 2026-11-24): only these chests (null: every known chest, as before)
@@ -1548,10 +1499,6 @@ public static class AIFood
             var dup = combat.Find(c => c.key == k);
             if (dup != null) { dup.healOverTime = AIItems.HealOverTime(server, f.id, f.variation); continue; }
             res.Add(new AICandidate { kind = "eat", key = k, itemId = f.id, itemVariation = f.variation, healOverTime = AIItems.HealOverTime(server, f.id, f.variation) });
-        }
-        {
-            try { res.AddRange(AIBase.FoodTakeCandidates(server, player, o, curKey, $"현재 배고픔 {h}/100({Meaning(h)}), 가방의 먹거리 종류 {food.Count}개. 음식 비축을 더 꺼내거나 해당 상자로 이동할 수 있음.")); }
-            catch (Exception e) { AIPlayerSpikeMod.LogError("food: chest options failed", e); }
         }
         if (res.Count > 0) AIPlayerSpikeMod.Log($"FOOD: hunger {h}: options {string.Join(" | ", res.ConvertAll(c => c.key))}");
         return res;

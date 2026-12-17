@@ -563,7 +563,7 @@ public partial class FarmSkill : AISkill, ILifeResult, IFarmGame, IFailureFacts
     {
         _fails.Add(t.x, t.y, cause, detail, reached, blocking, key, kinds, whyCode: "no_reach");
         string shown = string.IsNullOrEmpty(kinds) ? cause : $"{cause}(막는 것: {kinds})";
-        AIFarm.NoteFarmFail(_act, t, noStand8 ? WayReason.NoStand : WayReason.FarmHold, detail == "" ? shown : shown + ": " + detail, shown);
+        AIFarm.NoteFarmFail(_act, t, noStand8 ? WayReason.NoStand : WayReason.FarmHold, detail == "" ? shown : shown + ": " + detail, shown, accessFail: true, blocking: blocking);
     }
     // farmfix A P1: a hit's change — the crop gone or replaced, or its health lower than at the press.
     // farmfix R2 (review): the 3x3 around the hit crop read at the press too (SettleHit compares it)

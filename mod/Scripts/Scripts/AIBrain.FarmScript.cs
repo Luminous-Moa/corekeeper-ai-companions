@@ -557,48 +557,59 @@ public static partial class AIBrain
                 }
             }
 
-            // 2. Roots (auto vs designated range).
-            if (string.IsNullOrEmpty(mode))
+            // 2. Roots (plot-covered roots plus in-view stand/path obstacle roots, preferring immediately reachable outer roots).
             {
-                var toCut = AIFarmRoots.ToCut(snap);
-                if (toCut.Count > 0)
+                var allRoots = new HashSet<int2>();
+                string rootNoHand = null;
+                FarmRole rootRole = FarmRole.None;
+                if (string.IsNullOrEmpty(mode))
                 {
-                    var rootCands = new List<AICandidate>();
-                    AIFarmRoots.ScriptCandidatesFor(server, player, o, curKey, snap.roots, snap.rootNoHand, rootCands);
-                    for (int i = 0; i < rootCands.Count; i++)
+                    rootRole = FarmRole.RootAuto;
+                    if (snap != null)
                     {
-                        var rc = rootCands[i];
-                        AddCand(rc, new FarmRowMeta
-                        {
-                            Role = FarmRole.RootAuto,
-                            TileX = rc.tile.x,
-                            TileY = rc.tile.y,
-                            IsRootCut = true,
-                        });
+                        foreach (var rt in snap.roots) allRoots.Add(rt);
+                        if (allRoots.Count > 0) rootNoHand = snap.rootNoHand;
                     }
                 }
-            }
-            else if (designated && (mode == "hoe" || mode == "plant" || mode == "water"))
-            {
-                var covered = AIFarm.RangeRootsForScript(server, player, o.pos, mode, request.Item, request.Where, snap, out string noHand);
-                var rootCut = new List<int2>();
-                var rootLeft = new List<(int2 t, string why)>();
-                AIFarmRoots.Sort(covered, noHand, rootCut, rootLeft);
-                if (rootCut.Count > 0)
+                else if (mode == "harvest")
                 {
-                    var rootCands = new List<AICandidate>();
-                    AIFarmRoots.ScriptCandidatesFor(server, player, o, curKey, covered, noHand, rootCands);
-                    for (int i = 0; i < rootCands.Count; i++)
+                    rootRole = FarmRole.RootHarvest;
+                }
+                else if (mode == "hoe" || mode == "plant" || mode == "water")
+                {
+                    rootRole = mode == "hoe" ? FarmRole.RootHoe : FarmRole.RootWaterOrPlant;
+                    if (designated)
                     {
-                        var rc = rootCands[i];
-                        AddCand(rc, new FarmRowMeta
+                        var covered = AIFarm.RangeRootsForScript(server, player, o.pos, mode, request.Item, request.Where, snap, out string rNoHand);
+                        foreach (var rt in covered) allRoots.Add(rt);
+                        if (allRoots.Count > 0) rootNoHand = rNoHand;
+                    }
+                }
+                if (rootRole != FarmRole.None)
+                {
+                    AIFarm.CollectObstacleRoots(server, player, o.pos, mode, request.Item, request.Where, Goal.where, snap, allRoots, out string obsNoHand);
+                    if (rootNoHand == null && allRoots.Count > 0) rootNoHand = obsNoHand ?? AIFarmRoots.NoHand(server, player);
+                    if (allRoots.Count > 0)
+                    {
+                        var rTr = new AITileReader(server);
+                        HashSet<int2> rBlocked;
+                        try { rBlocked = AIObjects.BlockedInView(server, player, out _); } catch { rBlocked = new HashSet<int2>(); }
+                        var rShut = AIEdge.ShutDoorsNear(server, AIBody.TileOf(o.pos), 30);
+                        Func<int2, bool> preferOuter = rt => RootSkill.TryStandFor(rTr, rBlocked, rShut, o.pos, rt, out var st) && (b.Reachable(st) || b.DoorReachable(rt));
+                        var rootCands = new List<AICandidate>();
+                        AIFarmRoots.ScriptCandidatesFor(server, player, o, curKey, allRoots, rootNoHand, rootCands, preferOuter);
+                        for (int i = 0; i < rootCands.Count; i++)
                         {
-                            Role = mode == "hoe" ? FarmRole.RootHoe : FarmRole.RootWaterOrPlant,
-                            TileX = rc.tile.x,
-                            TileY = rc.tile.y,
-                            IsDesignated = true,
-                            IsRootCut = true,
-                        });
+                            var rc = rootCands[i];
+                            AddCand(rc, new FarmRowMeta
+                            {
+                                Role = rootRole,
+                                TileX = rc.tile.x,
+                                TileY = rc.tile.y,
+                                IsDesignated = designated,
+                                IsRootCut = true,
+                            });
+                        }
                     }
                 }
             }

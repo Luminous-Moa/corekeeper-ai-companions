@@ -134,10 +134,22 @@ public static class AIPlacedWallBook
 
     // review-b8b 좋음 8 (HEAD): the world left with basearea.off and baseplan.off both in (AIBasePlan.Left is not reached then) —
     // AIBaseArea.Frame tells every frame whether a world is hosted; hosted → not: the waiting batch written at once
+    sealed class HostTickState
+    {
+        public World Server;
+        public string World;
+        public uint LastTick;
+        public bool HasTick;
+        public int StepSeq;
+        public void Reset() { Server = null; World = null; HasTick = false; StepSeq = 0; }
+    }
     static bool _hosted;
+    static readonly HostTickState _hostTick = new HostTickState();
+
     public static void HostedFrame(bool hosted, World server)
     {
         if (_hosted && !hosted) { FlushNow(); _hostWatch.Clear(); }
+        if (!hosted) { _hostTick.Reset(); AIWallData.ClearHostPlacementQuery(); }
         _hosted = hosted;
         if (hosted && server != null && server.IsCreated) WatchHostFrame(server);
     }
@@ -158,7 +170,35 @@ public static class AIPlacedWallBook
         {
             string w = AIPlayerSpikeMod.WorldIdNow;
             if (string.IsNullOrEmpty(w)) return;
-            AIWallData.ReadHostPlacements(server, _hostSnaps);
+            if (_hostTick.Server != server || _hostTick.World != w)
+            {
+                _hostTick.Server = server;
+                _hostTick.World = w;
+                _hostTick.HasTick = false;
+                _hostTick.StepSeq = 0;
+                _hostWatch.Clear();
+            }
+            bool tickKnown = false;
+            uint tick = 0;
+            try
+            {
+                var nq = AIReadQuery<Unity.NetCode.NetworkTime>.Of(server);
+                if (nq.CalculateEntityCount() == 1)
+                {
+                    var st = nq.GetSingleton<Unity.NetCode.NetworkTime>().ServerTick;
+                    if (st.IsValid) { tickKnown = true; tick = st.TickIndexForValidTick; }
+                }
+            }
+            catch { }
+            if (tickKnown && _hostTick.HasTick && tick == _hostTick.LastTick) return;
+            int nextSeq = _hostTick.StepSeq + 1;
+            AIWallData.ReadHostPlacements(server, _hostSnaps, nextSeq);
+            _hostTick.StepSeq = nextSeq;
+            if (tickKnown)
+            {
+                _hostTick.HasTick = true;
+                _hostTick.LastTick = tick;
+            }
             var book = Book(w);
             _hostWatch.Step(
                 w,

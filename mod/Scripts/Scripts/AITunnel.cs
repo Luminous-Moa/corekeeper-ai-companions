@@ -365,8 +365,9 @@ public static partial class AITunnel
 
         internal sealed class FrontierScratch
         {
-            internal readonly Dictionary<int2, (int2 t, string dir, int nov, int cost)> Best = new Dictionary<int2, (int2, string, int, int)>();
-            internal readonly Dictionary<int2, (int2 t, string dir, int nov, int cost)> DeepBest = new Dictionary<int2, (int2, string, int, int)>();
+            internal static readonly string[] DirNames = { "동", "서", "북", "남" };
+            internal readonly Dictionary<int2, (int2 t, byte dirIdx, int nov, int cost)> Best = new Dictionary<int2, (int2, byte, int, int)>();
+            internal readonly Dictionary<int2, (int2 t, byte dirIdx, int nov, int cost)> DeepBest = new Dictionary<int2, (int2, byte, int, int)>();
             internal readonly Dictionary<int2, FrontierNode> Nodes = new Dictionary<int2, FrontierNode>();
             internal readonly HashSet<int2> ExplosiveBlocked = new HashSet<int2>();
             internal readonly HashSet<int2> EdgeBlocked = new HashSet<int2>();
@@ -376,7 +377,7 @@ public static partial class AITunnel
             internal readonly Heap Heap = new Heap();
             internal readonly Queue<int2> WalkQueue = new Queue<int2>();
 
-            internal const int PoolMax = 4, KeepMaxNodes = 1 << 16;
+            internal const int PoolMax = 4, KeepMaxNodes = 1 << 18;
             static readonly Stack<FrontierScratch> _pool = new Stack<FrontierScratch>();
             internal static int Pooled => _pool.Count;
             internal static long Taken, Reused;
@@ -416,8 +417,8 @@ public static partial class AITunnel
         private readonly Func<int2, ObjectID, bool> _closeWall;
         private readonly bool _allowEdge;
         private FrontierScratch _scratch;
-        private Dictionary<int2, (int2 t, string dir, int nov, int cost)> _best;
-        private Dictionary<int2, (int2 t, string dir, int nov, int cost)> _deepBest;
+        private Dictionary<int2, (int2 t, byte dirIdx, int nov, int cost)> _best;
+        private Dictionary<int2, (int2 t, byte dirIdx, int nov, int cost)> _deepBest;
         private Dictionary<int2, FrontierNode> _nodes;
         private HashSet<int2> _explosiveBlocked;
         private HashSet<int2> _edgeBlocked;
@@ -524,7 +525,7 @@ public static partial class AITunnel
                 _nodes[t] = node;
                 return -1;
             }
-            if (f.Wall && !_allowEdge && _batch.OpensEdge(t))
+            if (!_allowEdge && ((f.Wall && _batch.OpensEdge(t)) || _batch.IsProtectedRoot(t, f)))
             {
                 _edgeBlocked.Add(t);
                 node.EvalCost = -1;
@@ -587,86 +588,93 @@ public static partial class AITunnel
             return rectNov > 0;
         }
 
-        // Expands up to n more tiles; true when the search is finished (Result filled).
-        public bool Step(int n)
+        // Expands up to n more tiles (stopping once maxMs elapsed in this call when maxMs > 0); true when finished.
+        public bool Step(int n, double maxMs = 0)
         {
             if (Done || _disposed) return true;
+            long stepT0 = maxMs > 0 ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+            long maxTicks = maxMs > 0 ? Math.Max(1L, (long)(maxMs * System.Diagnostics.Stopwatch.Frequency / 1000.0)) : 0;
             Time.Start();
-            _batch.BeginReadStep();
-            int work = 0;
-            while (!_walkDone && work < n)
+            try
             {
-                if (_walkQueue.Count == 0) { _walkDone = true; _walkComplete = true; break; }
-                if (_walkExpanded >= WalkReachSafetyCap) { _walkDone = true; _walkComplete = false; break; }
-                var c = _walkQueue.Dequeue();
-                _walkExpanded++;
-                work++;
-                foreach (var d in Dirs)
+                _batch.BeginReadStep();
+                int work = 0;
+                while (!_walkDone && work < n)
                 {
-                    if ((d.x > 0 && c.x == int.MaxValue) || (d.x < 0 && c.x == int.MinValue) || (d.y > 0 && c.y == int.MaxValue) || (d.y < 0 && c.y == int.MinValue)) continue;
-                    int2 nb = c + d;
-                    if (_nodes.TryGetValue(nb, out var nbn) && (nbn.Flags & FlagWalkReach) != 0) continue;
-                    int k = EvalCost(nb, out bool breaks, out _, out _);
-                    if (k < 0 || breaks) continue;
-                    nbn = _nodes[nb];
-                    nbn.Flags |= FlagWalkReach;
-                    _nodes[nb] = nbn;
-                    _walkQueue.Enqueue(nb);
-                }
-            }
-            while (_walkDone && _heap.Count > 0 && work < n)
-            {
-                var (f, c) = _heap.Pop();
-                if (!_nodes.TryGetValue(c, out var cNode) || (cNode.Flags & FlagHasCost) == 0 || f > cNode.Cost) continue;
-                Expanded++;
-                work++;
-                int2 v = c - Start;
-                string dir = math.abs(v.x) >= math.abs(v.y) ? (v.x > 0 ? "동" : "서") : (v.y > 0 ? "북" : "남");
-                if (!_best.ContainsKey(c) && cNode.EvalFillKind == FillKind.None)
-                {
-                    int directNov = AITravel.ConnectedUnknown(c);
-                    if (directNov > 0) _best[c] = (c, dir, directNov, f);
-                    else if (_walkComplete && (cNode.Flags & FlagWalkReach) == 0
-                        && (UnlimitedWalls || cNode.Walls <= DeepMaxWalls)
-                        && (Math.Abs((long)c.x - Start.x) + Math.Abs((long)c.y - Start.y)) <= DeepMaxManhattan
-                        && !_deepBest.ContainsKey(c))
+                    if (work > 0 && maxTicks > 0 && System.Diagnostics.Stopwatch.GetTimestamp() - stepT0 >= maxTicks) break;
+                    if (_walkQueue.Count == 0) { _walkDone = true; _walkComplete = true; break; }
+                    if (_walkExpanded >= WalkReachSafetyCap) { _walkDone = true; _walkComplete = false; break; }
+                    var c = _walkQueue.Dequeue();
+                    _walkExpanded++;
+                    work++;
+                    foreach (var d in Dirs)
                     {
-                        if (TryDeepNovelty(c, in cNode, out int rectNov, out bool scanned))
-                            _deepBest[c] = (c, dir, rectNov, f);
-                        if (scanned) work += DeepScanWorkWeight;
+                        if ((d.x > 0 && c.x == int.MaxValue) || (d.x < 0 && c.x == int.MinValue) || (d.y > 0 && c.y == int.MaxValue) || (d.y < 0 && c.y == int.MinValue)) continue;
+                        int2 nb = c + d;
+                        if (_nodes.TryGetValue(nb, out var nbn) && (nbn.Flags & FlagWalkReach) != 0) continue;
+                        int k = EvalCost(nb, out bool breaks, out _, out _);
+                        if (k < 0 || breaks) continue;
+                        nbn = _nodes[nb];
+                        nbn.Flags |= FlagWalkReach;
+                        _nodes[nb] = nbn;
+                        _walkQueue.Enqueue(nb);
                     }
                 }
-                short curWalls = cNode.Walls;
-                foreach (var d in Dirs)
+                while (_walkDone && _heap.Count > 0 && work < n)
                 {
-                    if ((d.x > 0 && c.x == int.MaxValue) || (d.x < 0 && c.x == int.MinValue) || (d.y > 0 && c.y == int.MaxValue) || (d.y < 0 && c.y == int.MinValue)) continue;
-                    int2 nb = c + d;
-                    int k = EvalCost(nb, out _, out bool isWall, out FillKind fillKind);
-                    if (k < 0) continue;
-                    int ng = f + k;
-                    var nbn = _nodes[nb];
-                    if ((nbn.Flags & FlagHasCost) != 0 && nbn.Cost <= ng) continue;
-                    byte nw = cNode.FillW, np = cNode.FillP, nl = cNode.FillL;
-                    if (fillKind != FillKind.None)
+                    if (work > 0 && maxTicks > 0 && System.Diagnostics.Stopwatch.GetTimestamp() - stepT0 >= maxTicks) break;
+                    var (f, c) = _heap.Pop();
+                    if (!_nodes.TryGetValue(c, out var cNode) || (cNode.Flags & FlagHasCost) == 0 || f > cNode.Cost) continue;
+                    Expanded++;
+                    work++;
+                    int2 v = c - Start;
+                    byte dirIdx = math.abs(v.x) >= math.abs(v.y) ? (v.x > 0 ? (byte)0 : (byte)1) : (v.y > 0 ? (byte)2 : (byte)3);
+                    if (!_best.ContainsKey(c) && cNode.EvalFillKind == FillKind.None)
                     {
-                        int inw = nw + (fillKind == FillKind.Water ? 1 : 0);
-                        int inp = np + (fillKind == FillKind.Pit ? 1 : 0);
-                        int inl = nl + (fillKind == FillKind.Lava ? 1 : 0);
-                        int nf = inw + inp + inl;
-                        if (nf > _maxFills) { _fillLimitClusters.Add(ClusterKey(nb)); continue; }
-                        if (_batch.FillCaps == null || !AIFillCross.Enough(_batch.FillCaps.Items, inw, inp, inl, out _)) { _fillShortClusters.Add(ClusterKey(nb)); continue; }
-                        nw = (byte)Math.Min(255, inw); np = (byte)Math.Min(255, inp); nl = (byte)Math.Min(255, inl);
+                        int directNov = AITravel.ConnectedUnknown(c);
+                        if (directNov > 0) _best[c] = (c, dirIdx, directNov, f);
+                        else if (_walkComplete && (cNode.Flags & FlagWalkReach) == 0
+                            && (UnlimitedWalls || cNode.Walls <= DeepMaxWalls)
+                            && (Math.Abs((long)c.x - Start.x) + Math.Abs((long)c.y - Start.y)) <= DeepMaxManhattan
+                            && !_deepBest.ContainsKey(c))
+                        {
+                            if (TryDeepNovelty(c, in cNode, out int rectNov, out bool scanned))
+                                _deepBest[c] = (c, dirIdx, rectNov, f);
+                            if (scanned) work += DeepScanWorkWeight;
+                        }
                     }
-                    nbn.Cost = ng;
-                    nbn.Parent = c;
-                    nbn.Walls = isWall && curWalls < short.MaxValue ? (short)(curWalls + 1) : curWalls;
-                    nbn.FillW = nw; nbn.FillP = np; nbn.FillL = nl;
-                    nbn.Flags |= FlagHasCost;
-                    _nodes[nb] = nbn;
-                    _heap.Push(ng, nb);
+                    short curWalls = cNode.Walls;
+                    foreach (var d in Dirs)
+                    {
+                        if ((d.x > 0 && c.x == int.MaxValue) || (d.x < 0 && c.x == int.MinValue) || (d.y > 0 && c.y == int.MaxValue) || (d.y < 0 && c.y == int.MinValue)) continue;
+                        int2 nb = c + d;
+                        int k = EvalCost(nb, out _, out bool isWall, out FillKind fillKind);
+                        if (k < 0) continue;
+                        int ng = f + k;
+                        var nbn = _nodes[nb];
+                        if ((nbn.Flags & FlagHasCost) != 0 && nbn.Cost <= ng) continue;
+                        byte nw = cNode.FillW, np = cNode.FillP, nl = cNode.FillL;
+                        if (fillKind != FillKind.None)
+                        {
+                            int inw = nw + (fillKind == FillKind.Water ? 1 : 0);
+                            int inp = np + (fillKind == FillKind.Pit ? 1 : 0);
+                            int inl = nl + (fillKind == FillKind.Lava ? 1 : 0);
+                            int nf = inw + inp + inl;
+                            if (nf > _maxFills) { _fillLimitClusters.Add(ClusterKey(nb)); continue; }
+                            if (_batch.FillCaps == null || !AIFillCross.Enough(_batch.FillCaps.Items, inw, inp, inl, out _)) { _fillShortClusters.Add(ClusterKey(nb)); continue; }
+                            nw = (byte)Math.Min(255, inw); np = (byte)Math.Min(255, inp); nl = (byte)Math.Min(255, inl);
+                        }
+                        nbn.Cost = ng;
+                        nbn.Parent = c;
+                        nbn.Walls = isWall && curWalls < short.MaxValue ? (short)(curWalls + 1) : curWalls;
+                        nbn.FillW = nw; nbn.FillP = np; nbn.FillL = nl;
+                        nbn.Flags |= FlagHasCost;
+                        _nodes[nb] = nbn;
+                        _heap.Push(ng, nb);
+                    }
                 }
             }
-            Time.Stop();
+            finally { Time.Stop(); }
             if (!_walkDone || _heap.Count > 0) return false;
             Done = true;
             Blocked = new FrontierBlockedCounts(_explosiveBlocked.Count, _edgeBlocked.Count, _placedBlocked.Count, _fillLimitClusters.Count, _fillShortClusters.Count);
@@ -674,11 +682,11 @@ public static partial class AITunnel
             foreach (var kv in _best)
             {
                 bool walkReachable = _nodes.TryGetValue(kv.Key, out var rn) && (rn.Flags & FlagWalkReach) != 0;
-                direct.Add((kv.Value.t, kv.Value.dir, kv.Value.nov, kv.Value.cost, false, walkReachable));
+                direct.Add((kv.Value.t, FrontierScratch.DirNames[kv.Value.dirIdx], kv.Value.nov, kv.Value.cost, false, walkReachable));
             }
             direct.Sort((a, b) => a.cost.CompareTo(b.cost));
             var deep = new List<(int2 t, string dir, int novelty, int cost, bool deep, bool walkReachable)>(_deepBest.Count);
-            foreach (var kv in _deepBest) if (!_best.ContainsKey(kv.Key)) deep.Add((kv.Value.t, kv.Value.dir, kv.Value.nov, kv.Value.cost, true, false));
+            foreach (var kv in _deepBest) if (!_best.ContainsKey(kv.Key)) deep.Add((kv.Value.t, FrontierScratch.DirNames[kv.Value.dirIdx], kv.Value.nov, kv.Value.cost, true, false));
             deep.Sort((a, b) => a.cost.CompareTo(b.cost));
             Result = new List<(int2 t, string dir, int novelty, int cost, bool deep, bool walkReachable)>(direct.Count + deep.Count);
             Result.AddRange(direct);
@@ -725,8 +733,9 @@ public static partial class AITunnel
                 if (materialPlans != null) job = materialPlans.Run(server, player, target);
                 else
                 {
-                    job = BeginPlan(server, player, target, damageOverride, allowEdge, walkOnly, noExplosive, closeWall, legHint, banFill, strictEdge, maxFills);
-                    job.RunUntilDone();
+                    job = new PlanJob(new PlanBatch(server, player, null, true, pooled: true), target, damageOverride, allowEdge, true, false, walkOnly, noExplosive, closeWall, legHint, false, banFill, strictEdge, maxFills, ownsBatch: true);
+                    try { job.RunUntilDone(); }
+                    finally { job.Abandon(); }
                 }
                 reason = job.Reason;
                 LastReasonShape = job.ReasonShape;
@@ -742,11 +751,57 @@ public static partial class AITunnel
         new PlanJob(server, player, target, damageOverride, allowEdge, walkOnly, noExplosive, closeWall, legHint, banFill, strictEdge, maxFills);
 
     public static PlanJob BeginBodyPlan(World server, Entity player, float3 at, int2 target, int damageOverride = -1, bool allowEdge = false, bool walkOnly = false, bool noExplosive = false, Func<int2, ObjectID, bool> closeWall = null, AILegHint legHint = null, Func<int2, FillKind, bool> banFill = null, int maxFills = -1) =>
-        new PlanJob(new PlanBatch(server, player, at, false), target, damageOverride, allowEdge, true, false, walkOnly, noExplosive, closeWall, legHint, false, banFill, false, maxFills);
+        new PlanJob(new PlanBatch(server, player, at, false, pooled: true), target, damageOverride, allowEdge, true, false, walkOnly, noExplosive, closeWall, legHint, false, banFill, false, maxFills, ownsBatch: true);
 
-    // 할당줄이기 alloc1 (impl-5.md A1·A2): the decision preparation's batch takes its tile tables and its merged expansions'
-    // parts from pools; the preparation gives them back (Release) when it is done with the batch. A body plan's batch does not.
+    // Pooled batch for synchronous multi-stand callers sharing one capture and continued merge expansion within a frame.
+    internal static PlanBatch BeginSyncBatch(World server, Entity player) =>
+        new PlanBatch(server, player, null, true, pooled: true);
+
+    internal static TunnelPlan PlanInBatch(ref PlanBatch batch, World server, Entity player, int2 target, out string reason, bool walkOnly = false,
+        [System.Runtime.CompilerServices.CallerFilePath] string callerFile = "", [System.Runtime.CompilerServices.CallerLineNumber] int callerLine = 0)
+    {
+        if (batch == null || batch.Changed || batch.Released)
+        {
+            batch?.Release();
+            batch = null;
+            return Plan(server, player, target, out reason, walkOnly: walkOnly, callerFile: callerFile, callerLine: callerLine);
+        }
+        long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
+        bool changed;
+        TunnelPlan res;
+        try
+        {
+            using (AIFrameProf.S("tunnel.plan"))
+            {
+                var job = batch.BeginValidatedSyncPlan(target, walkOnly);
+                try { job.RunUntilDone(); }
+                finally { job.Abandon(); }
+                changed = job.Changed || batch.Changed;
+                reason = job.Reason;
+                LastReasonShape = job.ReasonShape;
+                LastBlockKind = job.BlockKind;
+                LastUnseenBlocked = job.Result == null && job.UnseenBlocked;
+                res = job.Result;
+            }
+        }
+        finally { AIFrameProf.PlanSyncAdd(callerFile, callerLine, (System.Diagnostics.Stopwatch.GetTimestamp() - t0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency); }
+        if (changed)
+        {
+            batch.Release();
+            batch = null;
+            return Plan(server, player, target, out reason, walkOnly: walkOnly, callerFile: callerFile, callerLine: callerLine);
+        }
+        return res;
+    }
+
+    // Pooled batch for decision preparations; the caller releases its tile tables and expansions when done.
     public static PlanBatch BeginBatch(World server, Entity player, float3? capturedPos = null) =>
         new PlanBatch(server, player, capturedPos, false, pooled: true);
+
+    internal static void ClearPools()
+    {
+        PlanBatch.TileScratch.ClearPool();
+        FrontierJob.FrontierScratch.ClearPool();
+    }
 
 }

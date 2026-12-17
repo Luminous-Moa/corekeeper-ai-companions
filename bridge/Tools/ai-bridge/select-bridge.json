@@ -29,7 +29,8 @@
     "smelt_alert": { "ko": "받아들여진 답이 없는 가공 계기", "when": { "state": "smelt_alert" }, "to": ["smelt"] },
     "smelt_overlap": { "ko": "같은 시설 줄 때문에 꺼내기에서 오래 서 있을 것으로 어림됨", "when": { "state": "smelt_overlap" }, "to": ["smelt"] },
     "smelt_deferred": { "ko": "게임 쪽이 결과물을 쓰지 않을 꺼내기를 미뤄 둠", "when": { "state": "smelt_deferred" }, "to": ["smelt"] },
-    "low_hp": { "ko": "체력이 낮음", "when": { "state": "low_hp" }, "to": ["eat"] }
+    "low_hp": { "ko": "체력이 낮음", "when": { "state": "low_hp" }, "to": ["eat"] },
+    "low_hunger": { "ko": "배고픔이 낮고 먹을 음식이 없음", "when": { "trigger": ["low_hunger"] }, "to": ["take", "cook", "gather"] }
   },
   "templates": [
     ["\\bcraft\\b|개 만들기", "craft"],

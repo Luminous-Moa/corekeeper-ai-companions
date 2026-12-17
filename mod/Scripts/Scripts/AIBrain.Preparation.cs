@@ -713,10 +713,16 @@ public static partial class AIBrain
         return true;
     }
 
+    internal sealed class SyncBatchScope : IDisposable
+    {
+        internal AITunnel.PlanBatch Batch;
+        public void Dispose() { Batch?.Release(); Batch = null; }
+    }
+
     internal static TunnelPlan PlanC(World server, Entity player, int2 target, out string why, bool walkOnly = false, bool noExplosive = false,
         bool allowEdge = false, Func<int2, ObjectID, bool> closeWall = null, bool strictEdge = false, int maxFills = -1,
-        [CallerFilePath] string callerFile = "", [CallerLineNumber] int callerLine = 0, AITunnel.MaterialPlans materialPlans = null)
-        => PlanCCore(server, player, target, out why, out _, walkOnly, noExplosive, allowEdge, closeWall, strictEdge, maxFills, callerFile, callerLine, materialPlans);
+        [CallerFilePath] string callerFile = "", [CallerLineNumber] int callerLine = 0, AITunnel.MaterialPlans materialPlans = null, SyncBatchScope syncBatch = null)
+        => PlanCCore(server, player, target, out why, out _, walkOnly, noExplosive, allowEdge, closeWall, strictEdge, maxFills, callerFile, callerLine, materialPlans, syncBatch);
 
     internal static TunnelPlan PlanCWithUnseen(World server, Entity player, int2 target, out string why, out bool unseenBlocked,
         bool walkOnly = false, bool noExplosive = false, bool allowEdge = false, Func<int2, ObjectID, bool> closeWall = null,
@@ -724,7 +730,7 @@ public static partial class AIBrain
         => PlanCCore(server, player, target, out why, out unseenBlocked, walkOnly, noExplosive, allowEdge, closeWall, strictEdge, maxFills, callerFile, callerLine);
 
     private static TunnelPlan PlanCCore(World server, Entity player, int2 target, out string why, out bool unseenBlocked, bool walkOnly, bool noExplosive,
-        bool allowEdge, Func<int2, ObjectID, bool> closeWall, bool strictEdge, int maxFills, string callerFile, int callerLine, AITunnel.MaterialPlans materialPlans = null)
+        bool allowEdge, Func<int2, ObjectID, bool> closeWall, bool strictEdge, int maxFills, string callerFile, int callerLine, AITunnel.MaterialPlans materialPlans = null, SyncBatchScope syncBatch = null)
     {
         unseenBlocked = false;
         float now = Time.realtimeSinceStartup;
@@ -800,6 +806,11 @@ public static partial class AIBrain
                     !allowEdge && maxFills == -1 && !AITunnel.PlanBatch.WindowOff && !AITunnel.PlanBatch.MergeOff &&
                     !AIWindowLeg.Inside((me.x, me.y), AIWindowLeg.Radius, (target.x, target.y)))
                     plan = AITunnel.PlanMaterial(server, player, target, out why, materialPlans, callerFile, callerLine);
+                else if (syncBatch != null && !allowEdge && !noExplosive && closeWall == null && !strictEdge && maxFills < 0)
+                {
+                    if (syncBatch.Batch == null) syncBatch.Batch = AITunnel.BeginSyncBatch(server, player);
+                    plan = AITunnel.PlanInBatch(ref syncBatch.Batch, server, player, target, out why, walkOnly: policy == PlanPolicy.WalkOnly, callerFile: callerFile, callerLine: callerLine);
+                }
                 else
                     plan = AITunnel.Plan(server, player, target, out why, allowEdge: allowEdge, walkOnly: policy == PlanPolicy.WalkOnly, noExplosive: policy != PlanPolicy.WalkOnly && noExplosive, closeWall: closeWall, strictEdge: strictEdge, maxFills: maxFills, callerFile: callerFile, callerLine: callerLine);
                 unseenBlocked = plan == null && AITunnel.LastUnseenBlocked;

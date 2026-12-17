@@ -53,27 +53,54 @@ public static partial class AIBasePlan
         var seeds = SeedsNow(server, table, out var blockItems);
         foreach (var ts in table.Hoeable) fit.BlockParts.AddRange(BlockPartsOf(table, ts, blockItems));
         AIFarmPlanFacts.SumBlocks(fit);
-        foreach (var s in seeds.Keys)
+        var fitSeeds = new List<ObjectID>(seeds.Keys);
+        if (rec?.Farm != null)
+            foreach (var pc in rec.Farm.Crops)
+                if (Enum.TryParse(pc.Seed ?? "", out ObjectID sid) && sid != ObjectID.None && !seeds.ContainsKey(sid) && !fitSeeds.Contains(sid))
+                    fitSeeds.Add(sid);
+        foreach (var s in fitSeeds)
         {
             var g = SeedGround(s, table);
             fit.SeedGrounds[s.ToString()] = g;
             fit.SeedItems[s.ToString()] = AIFarmPlanFacts.ItemsOf(g, table);
-            if (_seedUnread.Contains(s)) fit.SeedUnknown.Add(s.ToString());   // review-b10 확인 3: its lists were not read — not known
+            if (_seedUnread.Contains(s)) fit.SeedUnknown.Add(s.ToString());
         }
         if (AIFarmPlanFacts.Settle(fit)) Log("farm facts: every seed's ground came back empty — the lists taken as not read (the crops as answered)");
         var crops = FarmZoneRead(server, player, rec, fit);
+        var harvestToSeed = new Dictionary<ObjectID, string>();
+        var knownSeeds = new HashSet<ObjectID>();
         foreach (var kv in seeds)
         {
             AIFarm.IsSeed(server, kv.Key, out ObjectID harvest);
+            knownSeeds.Add(kv.Key);
+            if (harvest != ObjectID.None && !harvestToSeed.ContainsKey(harvest)) harvestToSeed[harvest] = kv.Key.ToString();
             var f = new FarmSeedFact
             {
                 Seed = kv.Key.ToString(), Crop = harvest == ObjectID.None ? "" : harvest.ToString(), Bag = kv.Value.bag, Chest = kv.Value.chest,
                 GrowSec = AIFarm.GrowSeconds(server, kv.Key), Raw = RawText(server, harvest),
+                RootSpreads = AIFarm.IsRootPlantSeed(server, kv.Key),
             };
             foreach (var c in crops.Values) if (c.id == kv.Key || harvest != ObjectID.None && c.harvest == harvest) f.Planted++;
             AIFarmPlanFacts.Fill(f, fit);
             input.Seeds.Add(f);
         }
+        if (rec?.Farm != null)
+            foreach (var pc in rec.Farm.Crops)
+                if (Enum.TryParse(pc.Seed ?? "", out ObjectID sid) && sid != ObjectID.None && !knownSeeds.Contains(sid))
+                {
+                    knownSeeds.Add(sid);
+                    if (AIFarm.IsSeed(server, sid, out ObjectID h) && h != ObjectID.None && !harvestToSeed.ContainsKey(h)) harvestToSeed[h] = sid.ToString();
+                }
+        if (crops.Count > 0)
+            for (int i = 0; i < fit.Zone.Count; i++)
+            {
+                var z = fit.Zone[i];
+                if (z.Code != 'p' || !crops.TryGetValue((z.X, z.Y), out var c)) continue;
+                if (knownSeeds.Contains(c.id)) z.CropSeed = c.id.ToString();
+                else if (c.harvest != ObjectID.None && harvestToSeed.TryGetValue(c.harvest, out var sName)) z.CropSeed = sName;
+                else if (AIFarm.IsSeed(server, c.id)) z.CropSeed = c.id.ToString();
+                fit.Zone[i] = z;
+            }
         input.Seeds.Sort((a, b) => a.Count != b.Count ? b.Count.CompareTo(a.Count) : string.CompareOrdinal(a.Seed, b.Seed));
         input.FarmRoom = AIFarmPlanFacts.Room(fit, AIBasePlanFlow.HasFarmZone(rec));
         if (rec.Farm != null) foreach (var c in rec.Farm.Crops) input.Previous.Add((c.Seed, c.Tiles));
@@ -156,7 +183,7 @@ public static partial class AIBasePlan
             else continue;   // a wall, a floor, water …: no farm tile
             bool water = false;
             foreach (var d in new[] { (1, 0), (-1, 0), (0, 1), (0, -1) }) if (tr.Top(new Unity.Mathematics.int2(p.x + d.Item1, p.y + d.Item2)).tileType == TileType.water) { water = true; break; }
-            fit.Zone.Add(new FarmZoneTile { X = p.x, Y = p.y, Code = code, Ground = c.TopTileset ?? "", NearWater = water, NoDig = noDig.Contains(c.TopTileset ?? ""), NearRail = hard.Count > 0 && NearHard(p) });
+            fit.Zone.Add(new FarmZoneTile { X = p.x, Y = p.y, Code = code, Ground = c.TopTileset ?? "", CropSeed = "", NearWater = water, NoDig = noDig.Contains(c.TopTileset ?? ""), NearRail = hard.Count > 0 && NearHard(p) });
         }
         fit.Zone.Sort((a, b) => a.Y != b.Y ? b.Y.CompareTo(a.Y) : a.X.CompareTo(b.X));   // the same order every read (the fit takes tiles in it)
         int rx0 = x0 - RegionPad, ry0 = y0 - RegionPad, rx1 = Math.Min(x1 + RegionPad, rx0 + RegionMax - 1), ry1 = Math.Min(y1 + RegionPad, ry0 + RegionMax - 1);
@@ -758,7 +785,7 @@ public static partial class AIBasePlan
         }
         // review-b10 좋음 8: no seed in the bags or the main base's chests — said so, no judgement started (its read would rest up to 60 min)
         if (FarmSeenNow(server).Seeds.Count == 0) { AIPlayerSpikeMod.Reply("밭 계획: 씨앗이 없어 밭을 정할 수 없음(가방이나 기지 상자에 씨앗이 있어야 함)"); return; }
-        var tr = _brain.Farm(l, JudgeWhy.HostAgain, now, "F5 host");
+        var tr = _brain.Farm(l, JudgeWhy.HostAgain, now, "F5 host", host: true);
         Log($"F5 host again: {tr}");
         long left = Math.Max(1, (_brain.Flow.NextAllowed(AIBasePlanFlow.FarmPlan, l.BaseId, JudgeWhy.HostAgain, now) - now + 999) / 1000);
         AIPlayerSpikeMod.Reply(tr == JudgeTrig.Later ? $"밭 계획: 방금 판단했음 — {left}초 뒤 다시 정할게" : tr == JudgeTrig.Merged ? "밭 계획: 이미 정하는 중"

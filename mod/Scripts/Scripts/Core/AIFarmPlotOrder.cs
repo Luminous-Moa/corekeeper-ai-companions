@@ -45,6 +45,115 @@ public static class AIFarmPlotOrder
     // farmdefect 1 (2026-11-16, base14g L8-1 #66 / F4 #38: a fill step with no water in view had no direct choice; the judge
     // walked the life list three times, 16 SENDs, then held, then the upper LLM gave the tile): the remembered waters to walk
     // to, best first — the old FillOption weight (distance to the field + half the distance to the body), at most n
+    public const int WaterClusterDist = 3;
+    public const int MaxKnownWater = 64;
+    public const int BaseProtectedWater = 24;
+
+    public static bool HasNearbyWater(Dictionary<int2, long> water, int2 tile, int minDist = WaterClusterDist)
+    {
+        if (water == null || minDist <= 1) return false;
+        foreach (var k in water.Keys)
+        {
+            if (k.x == tile.x && k.y == tile.y) continue;
+            if (math.max(math.abs(k.x - tile.x), math.abs(k.y - tile.y)) < minDist) return true;
+        }
+        return false;
+    }
+
+    public static List<int2> TrimWaterMemory(Dictionary<int2, long> water, int2 anchor, int maxCount = MaxKnownWater, int protectedNear = BaseProtectedWater)
+    {
+        var evicted = new List<int2>();
+        if (water == null || maxCount <= 0 || water.Count <= maxCount) return evicted;
+        var entries = new List<(int2 tile, long seen, long dist2)>(water.Count);
+        foreach (var kv in water)
+        {
+            long dx = (long)kv.Key.x - anchor.x, dy = (long)kv.Key.y - anchor.y;
+            entries.Add((kv.Key, kv.Value, dx * dx + dy * dy));
+        }
+        entries.Sort((a, b) =>
+        {
+            int c = a.dist2.CompareTo(b.dist2);
+            if (c != 0) return c;
+            c = b.seen.CompareTo(a.seen);
+            if (c != 0) return c;
+            c = a.tile.x.CompareTo(b.tile.x);
+            return c != 0 ? c : a.tile.y.CompareTo(b.tile.y);
+        });
+        int prot = math.min(math.max(0, protectedNear), maxCount);
+        var keep = new HashSet<int2>();
+        for (int i = 0; i < prot && i < entries.Count; i++) keep.Add(entries[i].tile);
+        int remNeed = maxCount - keep.Count;
+        if (remNeed > 0 && prot < entries.Count)
+        {
+            var rest = entries.GetRange(prot, entries.Count - prot);
+            rest.Sort((a, b) =>
+            {
+                int c = b.seen.CompareTo(a.seen);
+                if (c != 0) return c;
+                c = a.dist2.CompareTo(b.dist2);
+                if (c != 0) return c;
+                c = a.tile.x.CompareTo(b.tile.x);
+                return c != 0 ? c : a.tile.y.CompareTo(b.tile.y);
+            });
+            for (int i = 0; i < remNeed && i < rest.Count; i++) keep.Add(rest[i].tile);
+        }
+        for (int i = 0; i < entries.Count; i++)
+        {
+            if (!keep.Contains(entries[i].tile) && water.Remove(entries[i].tile)) evicted.Add(entries[i].tile);
+        }
+        return evicted;
+    }
+
+    public static List<int2> DedupeAndTrimWater(Dictionary<int2, long> water, int2 anchor, int minDist = WaterClusterDist, int maxCount = MaxKnownWater, int protectedNear = BaseProtectedWater)
+    {
+        var evicted = new List<int2>();
+        if (water == null || water.Count == 0) return evicted;
+        if (minDist > 1 && water.Count > 1)
+        {
+            var entries = new List<(int2 tile, long seen, long dist2)>(water.Count);
+            foreach (var kv in water)
+            {
+                long dx = (long)kv.Key.x - anchor.x, dy = (long)kv.Key.y - anchor.y;
+                entries.Add((kv.Key, kv.Value, dx * dx + dy * dy));
+            }
+            entries.Sort((a, b) =>
+            {
+                int c = a.dist2.CompareTo(b.dist2);
+                if (c != 0) return c;
+                c = b.seen.CompareTo(a.seen);
+                if (c != 0) return c;
+                c = a.tile.x.CompareTo(b.tile.x);
+                return c != 0 ? c : a.tile.y.CompareTo(b.tile.y);
+            });
+            var kept = new List<int2>(math.min(entries.Count, math.max(1, maxCount)));
+            var next = new Dictionary<int2, long>(kept.Capacity);
+            for (int i = 0; i < entries.Count; i++)
+            {
+                var e = entries[i];
+                bool hasNear = false;
+                for (int j = 0; j < kept.Count; j++)
+                {
+                    var k = kept[j];
+                    if (math.max(math.abs(k.x - e.tile.x), math.abs(k.y - e.tile.y)) < minDist) { hasNear = true; break; }
+                }
+                if (hasNear)
+                {
+                    evicted.Add(e.tile);
+                }
+                else
+                {
+                    kept.Add(e.tile);
+                    next[e.tile] = e.seen;
+                }
+            }
+            water.Clear();
+            foreach (var kv in next) water[kv.Key] = kv.Value;
+        }
+        var capEvicted = TrimWaterMemory(water, anchor, maxCount, protectedNear);
+        if (capEvicted.Count > 0) evicted.AddRange(capEvicted);
+        return evicted;
+    }
+
     public static List<int2> WaterOrder(IEnumerable<int2> water, int2 field, float2 me, int n)
     {
         var l = new List<(float d, int i, int2 t)>(); int k = 0;

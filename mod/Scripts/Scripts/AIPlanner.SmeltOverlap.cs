@@ -146,11 +146,22 @@ public static partial class AIPlanner
         return true;
     }
 
-    // Collects ready smelt alerts with deferred-batch wait estimates when smeltdefer/smeltoverlap switches are active.
+    private static bool IsSmeltLoadOwned(SmeltLoad l)
+    {
+        if (l == null) return false;
+        string me = AIAgent.Cur.Name;
+        bool orderOn = AIShare.SmeltOrderOn;
+        bool planTakes = PlanTakesSmelt(l.Key, l.Output);
+        bool hasOpenHold = orderOn && AIShare.Order.HoldsOf(me).Exists(h => h.Station == l.Key && h.Output == l.Output);
+        int orderLeft = orderOn ? AIShare.Order.LeftOf(me, l.Key, l.Output) : 0;
+        bool batchDeferred = !orderOn && SmeltDeferOn && Ov.Batches.Get(l.Key, l.Output)?.Deferred == true;
+        return AISmeltRules.IsOwnedLoad(orderOn, planTakes, hasOpenHold, orderLeft, SmeltDeferOn, batchDeferred);
+    }
+
+    // Collects ready smelt alerts for owned loads whose full owned output is done, skipping loads with a deterministic active take ahead.
     private static List<SmeltAlertEvent> SmeltReadyEvents(World server, Entity player)
     {
-        if (!SmeltBatchesOn) return AISmelt.TakeReadyEvents();
-        var est = new Dictionary<string, SmeltWaitEst>(StringComparer.Ordinal);
+        var est = SmeltDeferOn ? new Dictionary<string, SmeltWaitEst>(StringComparer.Ordinal) : null;
         SmeltWaitEst Back(SmeltLoad l)
         {
             if (est.TryGetValue(l.Key, out var e)) return e;
@@ -166,8 +177,8 @@ public static partial class AIPlanner
             readyAt = l => { var e = Back(l); return e.Known && e.W > 0f ? (long)Math.Ceiling(e.End) : 0L; };
             backWait = l => { var e = Back(l); return (e.Known, e.W); };
         }
-        return AISmelt.TakeReadyEvents(readyAt, backWait,
-            l => S.Plan.Keeps && SmeltOverlap.TakeAheadKnown(S.Plan.KeepsSteps(), S.Plan.KeepsIndex, l.Key, l.Output, Ov.Batches.Get(l.Key, l.Output)?.TakeStep));
+        return AISmelt.TakeReadyEvents(readyAt, backWait, IsSmeltLoadOwned,
+            l => S.Plan.Active && SmeltOverlap.TakeAheadKnown(S.Plan.KeepsSteps(), S.Plan.KeepsIndex, l.Key, l.Output, SmeltBatchesOn ? Ov.Batches.Get(l.Key, l.Output)?.TakeStep : null));
     }
 
     // Captures active deferred smelt rows with millisecond observation timestamps and open order-book holds.

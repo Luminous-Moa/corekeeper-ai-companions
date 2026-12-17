@@ -573,6 +573,69 @@ public static class AISmeltRules
         }
         return res;
     }
+
+    // Returns true when this character currently owns a smelt load (order-book hold when SmeltOrderOn; plan/defer fallback when off).
+    public static bool IsOwnedLoad(bool smeltOrderOn, bool planTakes, bool hasOpenOrderHold, int orderLeft, bool smeltDeferOn, bool batchDeferred)
+    {
+        if (smeltOrderOn)
+            return (planTakes || hasOpenOrderHold) && orderLeft > 0;
+        return planTakes || (smeltDeferOn && batchDeferred);
+    }
+
+    // Returns owned loads ready to wake the upper LLM once all owned loads for the same output have finished.
+    public static List<SmeltLoad> ReadyNowOwned(
+        IEnumerable<SmeltLoad> loads,
+        long nowUnix,
+        string busyKey,
+        Func<SmeltLoad, long> readyAt,
+        Func<SmeltLoad, bool> isOwned,
+        Func<SmeltLoad, bool> skip = null)
+        => ReadyNowOwned(loads, nowUnix, busyKey, readyAt, isOwned, skip, out _);
+
+    // Also outputs markAlerted: every completed owned load in an output group that actually woke (so a skipped/busy sibling
+    // in the same completed batch does not trigger a second wake on a later tick; if the whole group is skipped, nothing is marked).
+    public static List<SmeltLoad> ReadyNowOwned(
+        IEnumerable<SmeltLoad> loads,
+        long nowUnix,
+        string busyKey,
+        Func<SmeltLoad, long> readyAt,
+        Func<SmeltLoad, bool> isOwned,
+        Func<SmeltLoad, bool> skip,
+        out List<SmeltLoad> markAlerted)
+    {
+        var res = new List<SmeltLoad>();
+        markAlerted = new List<SmeltLoad>();
+        if (loads == null) return res;
+        var all = new List<SmeltLoad>();
+        var incompleteOutputs = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var l in loads)
+        {
+            if (l == null || l.Expected <= 0 || l.Taken >= l.Expected || l.Alerted || l.ReadyUnix <= 0) continue;
+            if (isOwned != null && !isOwned(l)) continue;
+            all.Add(l);
+            long at = readyAt != null ? Math.Max(l.ReadyUnix, readyAt(l)) : l.ReadyUnix;
+            if (nowUnix < at && !string.IsNullOrEmpty(l.Output)) incompleteOutputs.Add(l.Output);
+        }
+        var wokenOutputs = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var l in all)
+        {
+            if (l.Key == busyKey) continue;
+            if (!string.IsNullOrEmpty(l.Output) && incompleteOutputs.Contains(l.Output)) continue;
+            long at = readyAt != null ? Math.Max(l.ReadyUnix, readyAt(l)) : l.ReadyUnix;
+            if (nowUnix < at || skip != null && skip(l)) continue;
+            res.Add(l);
+            if (!string.IsNullOrEmpty(l.Output)) wokenOutputs.Add(l.Output);
+        }
+        if (res.Count == 0) return res;
+        foreach (var l in all)
+        {
+            long at = readyAt != null ? Math.Max(l.ReadyUnix, readyAt(l)) : l.ReadyUnix;
+            if (nowUnix < at) continue;
+            if (res.Contains(l) || (!string.IsNullOrEmpty(l.Output) && wokenOutputs.Contains(l.Output)))
+                markAlerted.Add(l);
+        }
+        return res;
+    }
     public static string ReadyText(string key, string output, int expected, long putUnix, long nowUnix)
         => $"{key}: 내가 넣어 둔 {output} {expected}개분 가공이 예상상 다 됐음(넣은 지 {Ago(nowUnix - putUnix)}; 출력은 기지 공용)";
     public static string ReadyText(SmeltLoad l, long nowUnix)

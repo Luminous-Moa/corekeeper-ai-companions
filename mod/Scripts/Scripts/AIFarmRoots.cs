@@ -3,6 +3,7 @@
 // root cut (the "root" action, RootSkill) and stays open while one is left to cut. What leaves a covered plot out of this goal step —
 // a cut that failed (alone or in a gather group), covered again after AIFarmRootRule.MaxCuts cuts, a body that cannot hold what cuts a
 // root (the same hand rule as the option assembly) — is one count (FarmRootBook.Sort) the end, the options and the end words read.
+using System;
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
 using Unity.Entities;
@@ -38,12 +39,12 @@ public static class AIFarmRoots
 
     static void Sort(AIFarm.Snap s, List<int2> cut, List<(int2 t, string why)> left)
     {
-        if (s != null) Book.Sort(AIGoals.GoalRevision, s.roots, s.rootNoHand, cut, left);
+        if (s != null) Book.Sort(AIGoals.GoalRevision, s.roots, s.rootNoHand, cut, left, AIEdge.IsProtectedRoot);
     }
 
     public static void Sort(IEnumerable<int2> covered, string noHand, List<int2> cut, List<(int2 t, string why)> left)
     {
-        if (covered != null) Book.Sort(AIGoals.GoalRevision, covered, noHand, cut, left);
+        if (covered != null) Book.Sort(AIGoals.GoalRevision, covered, noHand, cut, left, AIEdge.IsProtectedRoot);
     }
 
     /// <summary>The covered plots in view still to cut in this goal step.</summary>
@@ -69,11 +70,11 @@ public static class AIFarmRoots
 
     // Script-path root candidate builder: does not mark Offered during candidate build;
     // NoteOffered is called only when the RootSkill actually starts.
-    internal static void ScriptCandidatesFor(World w, Entity p, AIObservation o, string curKey, IEnumerable<int2> covered, string noHand, List<AICandidate> result)
+    internal static void ScriptCandidatesFor(World w, Entity p, AIObservation o, string curKey, IEnumerable<int2> covered, string noHand, List<AICandidate> result, Func<int2, bool> preferFirst = null)
     {
         var cut = new List<int2>();
         Sort(covered, noHand, cut, null);
-        EmitCandidates(w, p, o, curKey, cut, result);
+        EmitCandidates(w, p, o, curKey, cut, result, preferFirst);
     }
 
     internal static void NoteOffered(int2 t)
@@ -82,10 +83,18 @@ public static class AIFarmRoots
         Book.Offered(AIGoals.GoalRevision, t);
     }
 
-    static void EmitCandidates(World w, Entity p, AIObservation o, string curKey, List<int2> cut, List<AICandidate> result)
+    static void EmitCandidates(World w, Entity p, AIObservation o, string curKey, List<int2> cut, List<AICandidate> result, Func<int2, bool> preferFirst = null)
     {
         if (cut.Count == 0) return;
-        cut.Sort((a, c) => math.distance(o.pos.xz, (float2)a).CompareTo(math.distance(o.pos.xz, (float2)c)));
+        cut.Sort((a, c) =>
+        {
+            if (preferFirst != null)
+            {
+                bool pa = preferFirst(a), pc = preferFirst(c);
+                if (pa != pc) return pa ? -1 : 1;
+            }
+            return math.distance(o.pos.xz, (float2)a).CompareTo(math.distance(o.pos.xz, (float2)c));
+        });
         int n = 0;
         foreach (var t in cut)
         {
@@ -102,6 +111,8 @@ public static class AIFarmRoots
     public static void Ended(AISkill skill)
     {
         if (!(skill is RootSkill) || AIAgent.Cur == null || !TileOf(skill.Key, out var t)) return;
+        if (skill.Status == SkillStatus.Done)
+            AIFarm.ReleaseAccessHoldsAfterRootCut(t);
         int rev = AIGoals.GoalRevision; var b = Book;
         if (!b.WasOffered(rev, t)) return;
         if (skill.Status == SkillStatus.Done)

@@ -32,6 +32,8 @@ public struct CombatCall
     public string Rule;      // the row's name (the record and the lines)
     public string Why;       // a sentence for the release reason
     public bool NoFlee;      // 2a-2 검수 M1: this leave hands the fight to the decision model as 2a-1 did (no running away)
+    public bool Unwinnable;  // full-HP one-hit-down or zero-damage foe
+    public string UnwinnableFoe;
     public static CombatCall None => new CombatCall { Rule = "", Why = "" };
 }
 
@@ -73,6 +75,7 @@ public struct CombatLeaveFacts
     public bool Leave; public CombatCall Call;
     public string Worst; public int WorstId, OneHit; public string Src;
     public int Hp, HitsICanTake, HitsToKill, TargetId, Threats;
+    public int MaxHpHitsICanTake; public bool WorstIsBoss;
     public string Text()
     {
         string n(int v) => v == int.MaxValue ? "?" : v.ToString();
@@ -135,6 +138,10 @@ public struct CombatEatCall
 public static class AICombatDecide
 {
     static string N(int v) => v == int.MaxValue ? "?" : v.ToString();
+
+    // True when the foe cannot be beaten by recovering HP alone (one-hit-down at full HP or zero damage).
+    public static bool IsUnwinnableFlee(int maxHpHitsICanTake, bool noDamage, CombatScriptParams P)
+        => (maxHpHitsICanTake > 0 && maxHpHitsICanTake <= P.OneHitDown) || noDamage;
 
     // Returns whether recovery wait is satisfied: >= 4 hits-to-down, or >= 95% HP against a foe whose full-HP hits-to-down is under 4.
     public static bool RecoveryAllows(int curHitsICanTake, int maxHpHitsICanTake, float hpRatio, CombatScriptParams P)
@@ -281,6 +288,9 @@ public static class AICombatDecide
         return write;
     }
     public static string RecordKey(string q, int heldId, int fightN) => $"{q}:e{heldId}:{fightN}";
+
+    public static string EngageOutcomeKey(string engageNoteKey, int heldId, int fightN)
+        => !string.IsNullOrEmpty(engageNoteKey) ? engageNoteKey : RecordKey("engage", heldId, fightN);
     // 2b 실기 낮-2 (2026-11-15): the round line's leaveRule — the last leave of this fight that ACTED (the engage's or the
     // escape rows': the body ran away or let the fight go), "<rule>:leave". A later stay (no-threat, cannot-flee after a
     // flight that could not be made) does not clear it — retreatRule keeps its meaning (the last escape row decided).

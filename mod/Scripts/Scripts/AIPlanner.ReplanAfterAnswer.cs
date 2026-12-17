@@ -2,7 +2,7 @@
 // reported now, else it waits in the slot as "action_replan" (over a waiting smelt_overlap only). A waiting replan is let go when the
 // answer of the report on the way sets a new plan or puts the goal down (Core ReplanLetGo): the reason was about the goal of that time and
 // rides on the next report. It is kept when a request behind it is free (aboutGoal false: a fact not about the goal — a maintenance tool
-// lost, resources left unchecked on leaving a site, both told once); a let-go replan gives the slot back what it went over (a smelt_overlap).
+// lost, salvage station gone, or smelt stall); a let-go replan gives the slot back what it went over (a smelt_overlap).
 using System.Runtime.CompilerServices;
 using Unity.Entities;
 

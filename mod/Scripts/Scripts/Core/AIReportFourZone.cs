@@ -1125,6 +1125,7 @@ public static class AIReportFourZone
         }
         gn.Append('}');
         parts.Add(gn.ToString());
+        if (g?.GoalGround != null) parts.Add("\"goal_ground\":" + AIReportGoalGround.RenderJson(g.GoalGround, esc));
 
         // step (conditional).
         if (g != null && g.StepOk)

@@ -1,7 +1,5 @@
-// AIPlanReport — builds the report JSON the upper LLM gets (refactor plan 2-계획.md S4). Moved from AIPlanner with the
-// code text kept: the report state (report id, last goal, events, rejected answer, gather food, health timer) stays in
-// AIPlanner's per-character state and is read through same-named members below. The report bytes and the
-// "PLANNER: report #n sent" line (read by replay.mjs) do not change.
+// AIPlanReport builds the upper LLM's JSON from each character's report state.
+// replay.mjs reads the "PLANNER: report #n sent" line.
 using System;
 using System.Collections.Generic;
 using System.Text;
@@ -130,7 +128,7 @@ public static partial class AIPlanReport
         AIBaseStockReader.NoteReportSize(reportId, teamJson, baseFields);
     }
 
-    // 보고 줄이기 M1: the keys and items the slim report keeps past its recent part — the plan's steps and the extra goals
+    // the keys and items the slim report keeps past its recent part — the plan's steps and the extra goals
     // (by_goal), and those with the goal now (the field observation's targets)
     internal static List<string> SlimPinKeys()
     {
@@ -148,8 +146,8 @@ public static partial class AIPlanReport
         return AIReportSlim.PinKeys(steps, extra);
     }
 
-    public const int CraftMax = int.MaxValue;   // 제작대-놓기 §2.8: can_do.craft items in all (the rest counted in craft_more)
-    public const int CraftChars = int.MaxValue, PlaceChars = int.MaxValue;   // 검수 보고 길이: can_do.craft / can_do.place characters (the rest counted)
+    public const int CraftMax = int.MaxValue;   // can_do.craft items in all (the rest counted in craft_more)
+    public const int CraftChars = int.MaxValue, PlaceChars = int.MaxValue;   // can_do.craft / can_do.place characters (the rest counted)
 
     // Escapes report strings and replaces raw control characters (U+0000-U+001F) with spaces via AIReportStock.Esc.
     internal static string EscOf(string s) => Esc(s);

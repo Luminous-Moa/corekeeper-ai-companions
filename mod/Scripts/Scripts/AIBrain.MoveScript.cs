@@ -542,7 +542,23 @@ public static partial class AIBrain
             // A dig offered by the watch uses the unified in-base placed-wall rule.
             // 헤맴 상한 (DriftTiles) · 못 본 곳 파기: a dig's place (the target tile) — the fence reads it (MoveRunState.DriftAway); the
             // build's dig into ground not seen yet is marked (its way was checked for walls someone else made when it was offered)
-            if (c.kind == "dig") { r.X = c.tile.x; r.Y = c.tile.y; r.Blind = c.digBlind; r.DigWall = c.digWall; r.EstSeconds = c.exploreEstSeconds; r.HasFill = c.exploreHasFill; r.WalkOnly = c.digWalkOnly; }
+            if (c.kind == "dig")
+            {
+                r.X = c.tile.x; r.Y = c.tile.y; r.Blind = c.digBlind; r.DigWall = c.digWall; r.EstSeconds = c.exploreEstSeconds; r.HasFill = c.exploreHasFill; r.WalkOnly = c.digWalkOnly;
+                if (prepared != null && prepared.Context != null && prepared.Context.Plans != null)
+                {
+                    if (c.digBlind)
+                    {
+                        if (TryBlindCachedPlan(prepared.Context.Plans, c.tile, prepared.Context.Trapped, out var blindPlan, c.digMaxFills)) r.Route = blindPlan.path;
+                    }
+                    else
+                    {
+                        long key = ((long)c.tile.x << 32) ^ (uint)c.tile.y;
+                        if (c.digAvoidExplosive && prepared.Context.Plans.TryGetValue(NoExplosiveKey(key), out var round) && round.plan != null) r.Route = round.plan.path;
+                        else if (prepared.Context.Plans.TryGetValue(key, out var planned) && planned.plan != null) r.Route = planned.plan.path;
+                    }
+                }
+            }
             if (c.kind == "continue") { r.WalkOnly = cur != null && cur.IsWalkOnly; }
             // 커밋 5: a goto / home / grave step's destination walks (a goal dig: progress, not the map verdict's, not a way out),
             // the base keeping's repair rows and the wall blocks lying about (바꿈 1)

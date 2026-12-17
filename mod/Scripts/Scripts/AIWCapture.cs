@@ -298,6 +298,17 @@ public static class AIWCalc
     static int _seq;
     static readonly string _session = DateTime.Now.ToString("HHmmss", CultureInfo.InvariantCulture);
 
+    public static AICalcRecord BeginExploreFrontier(float now, int2 start, int2 me, bool trapped)
+    {
+        if (!AISceneLog.On) return null;
+        return Begin("explore.frontier", now, new[]
+        {
+            new KeyValuePair<string, string>("start", start.x + "," + start.y),
+            new KeyValuePair<string, string>("me", me.x + "," + me.y),
+            new KeyValuePair<string, string>("trapped", trapped ? "1" : "0"),
+        });
+    }
+
     public static AICalcRecord Begin(string kind, float now, IEnumerable<KeyValuePair<string, string>> args)
     {
         if (!AISceneLog.On) return null;   // recording off (scenes.off): no record (End(null) does nothing)

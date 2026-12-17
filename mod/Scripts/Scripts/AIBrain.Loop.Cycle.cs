@@ -76,10 +76,7 @@ public static partial class AIBrain
         if (c.kind == "travel_turn")
         {
             if (AITravel.TryApplyTurn(server, player, c, out string why))
-            {
                 DropHeld("travel turn selected");
-                AIExpedition.Choosing(server, player, c);
-            }
             _needCall = why != null; _needReason = why ?? "공간 출구 예약";
             return;
         }
@@ -99,7 +96,6 @@ public static partial class AIBrain
             _needCall = true; _needReason = "AI가 동작 중단을 선택";
             return;
         }
-        AIExpedition.Choosing(server, player, c);
         AISkill s = AIActions.Make(c);
         if (s != null && c.kind == "explore") s.Tag = "explore:" + c.exploreDirection;
         AIVitals.NoteChoice(Trim(Summary(c), 50));

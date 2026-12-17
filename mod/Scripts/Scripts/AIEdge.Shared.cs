@@ -249,22 +249,13 @@ public static partial class AIEdge
     private static string SharedRootJoinRefusal(int2 t)
     {
         var active = SharedActiveStates();
-        var bases = AIShare.SharedBases();
-        int idx = AIShareBases.IndexAt(bases, t.x, t.y);
-        ShareBase hit = idx >= 0 ? bases[idx] : default;
         var plans = new List<(BaseShape shape, (int x, int y) seed)>(active.Count);
         foreach (var entry in active)
         {
             var shape = ShapeCached(entry.state);
             if (shape != null) plans.Add((shape, (entry.state.seed.x, entry.state.seed.y)));
         }
-        return AIBaseGuard.SharedRootJoinRefusal(
-            (t.x, t.y),
-            plans,
-            idx >= 0,
-            idx >= 0 ? (Func<(int x, int y), bool>)(p => AIShareBases.InBase(hit, p.x, p.y)) : null,
-            idx >= 0 ? (hit.X, hit.Y) : default,
-            AIRootFast.NoPlanSharedBase);
+        return AIBaseGuard.SharedRootJoinRefusal((t.x, t.y), plans);
     }
 
     private static List<SharedEdgeDoorEntry> BuildSharedDoorEntries()

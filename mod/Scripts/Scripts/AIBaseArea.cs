@@ -35,7 +35,20 @@ using UnityEngine.Networking;
 
 public static class AIBaseArea
 {
-    static string SwitchDir => Path.Combine(Application.persistentDataPath, "AIPlayers");
+    static string _switchRoot, _switchDir;
+    static string SwitchDir
+    {
+        get
+        {
+            string root = Application.persistentDataPath;
+            if (!string.Equals(_switchRoot, root, StringComparison.Ordinal) || _switchDir == null)
+            {
+                _switchRoot = root;
+                _switchDir = Path.Combine(root, "AIPlayers");
+            }
+            return _switchDir;
+        }
+    }
     /// <summary>The off file (AIPlayers\basearea.off): there = off. No file (or only an old basearea.on) = on.</summary>
     public static string SwitchPath => AIBaseAreaFlow.OffPath(SwitchDir);
     /// <summary>
@@ -175,10 +188,12 @@ public static class AIBaseArea
     public static void Frame(bool hosted, World server)
     {
         float now = Time.realtimeSinceStartup;
-        AIPlacedWallBook.HostedFrame(hosted && server != null && server.IsCreated, server);
+        using (AIFrameProf.S("basearea.hostwall"))
+            AIPlacedWallBook.HostedFrame(hosted && server != null && server.IsCreated, server);
         if (hosted && server != null && server.IsCreated)
         {
-            try { AIBaseAreaRead.Frame(server, now); } catch (Exception e) { AIPlayerSpikeMod.LogError("basearea read frame failed", e); }
+            using (AIFrameProf.S("basearea.read"))
+                try { AIBaseAreaRead.Frame(server, now); } catch (Exception e) { AIPlayerSpikeMod.LogError("basearea read frame failed", e); }
         }
         if (!hosted || server == null || !server.IsCreated) { if (_world != null) Leave("월드를 나감"); return; }
         string w = AIPlayerSpikeMod.WorldIdNow;   // null till the hosted world's id is read this frame (not the last world's)
@@ -198,14 +213,19 @@ public static class AIBaseArea
         PumpSave(); PumpMapLoad();
         if (_moatRev != Rev || _moatMaps != _maps.Count) { _moatRev = Rev; _moatMaps = _maps.Count; Moats(); }   // 해자: once a range change (or a map made again)
         if (_pending.Count > 0) AttachPending();       // C5b: dug tiles kept for a base that has a record now
-        if (on) { try { GrowFrame(server, now); } catch (Exception e) { AIPlayerSpikeMod.LogError("basearea: grow failed", e); } }               // tiles dug next to the range put in at once (basearea-grow.off: not)
+        using (AIFrameProf.S("basearea.grow.frame"))
+            if (on) { try { GrowFrame(server, now); } catch (Exception e) { AIPlayerSpikeMod.LogError("basearea: grow failed", e); } }               // tiles dug next to the range put in at once (basearea-grow.off: not)
         if (_pinSaveAt >= 0 && now >= _pinSaveAt) { _pinSaveAt = -1; Save(null, null); }   // C5b: the 5 s batch
         if (on) LookAsks(now);                         // C6: a question closes when its member left the world or a day went
         if (on && !_t1Done) First();
-        try { AIBaseStockReader.Watch(server); } catch (Exception e) { AIPlayerSpikeMod.LogError("basearea: base stock watch failed", e); }   // keeps the shared chest table's load hold updated even when no member is in the world
-        AIBasePlan.Frame(server, _flow);               // 기지 설계 B8a: the brain's look (P1 · P4), its file, its notices — nothing with baseplan.off
-        try { Drive(server); } catch (Exception e) { AIPlayerSpikeMod.LogError("basearea: judge frame failed", e); }
-        if (on) { try { Watch(server); } catch (Exception e) { AIPlayerSpikeMod.LogError("basearea: watch failed", e); WatchNext(null); } }   // C7 (10장)
+        using (AIFrameProf.S("basearea.stock"))
+            try { AIBaseStockReader.Watch(server); } catch (Exception e) { AIPlayerSpikeMod.LogError("basearea: base stock watch failed", e); }   // keeps the shared chest table's load hold updated even when no member is in the world
+        using (AIFrameProf.S("basearea.plan"))
+            AIBasePlan.Frame(server, _flow);               // 기지 설계 B8a: the brain's look (P1 · P4), its file, its notices — nothing with baseplan.off
+        using (AIFrameProf.S("basearea.drive"))
+            try { Drive(server); } catch (Exception e) { AIPlayerSpikeMod.LogError("basearea: judge frame failed", e); }
+        using (AIFrameProf.S("basearea.watch"))
+            if (on) { try { Watch(server); } catch (Exception e) { AIPlayerSpikeMod.LogError("basearea: watch failed", e); WatchNext(null); } }   // C7 (10장)
         ShareSnap(share);                              // C8 검수 L8: a range a judgement put in this frame is handed over this frame (same reference: nothing done)
     }
 
@@ -1389,7 +1409,7 @@ public static class AIBaseArea
         WatchReset();
         Save(null, null);
         var p = BasePoint();
-        var tr = _flow.Trigger(Kind, Main, p.x, p.y, JudgeWhy.HostAgain, NowMs);
+        var tr = _flow.Trigger(Kind, Main, p.x, p.y, JudgeWhy.HostAgain, NowMs, bypassCap: by == "host");
         Log($"recognition started by {by}: the watch from its start, trigger T4 {tr}");
         return new BaseAreaReply(AIBaseAreaStop.Start, BaseAreaReplyKind.Started, true);
     }
@@ -1415,7 +1435,7 @@ public static class AIBaseArea
             else Log("redo note dropped: no record of the base point");
         }
         bool waiting = _flow.Waiting(Kind, Main, JudgeWhy.HostAgain, NowMs);   // a second redo joins the one already waiting
-        var tr = _flow.Trigger(Kind, Main, p.x, p.y, JudgeWhy.HostAgain, NowMs);   // read from r 20
+        var tr = _flow.Trigger(Kind, Main, p.x, p.y, JudgeWhy.HostAgain, NowMs, bypassCap: by == "host");   // read from r 20
         bool applied = tr != JudgeTrig.Refused;
         if (applied)
         {

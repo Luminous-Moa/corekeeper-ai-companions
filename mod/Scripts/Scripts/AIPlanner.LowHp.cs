@@ -73,6 +73,98 @@ public static partial class AIPlanner
         catch (Exception e) { AIPlayerSpikeMod.LogError("planner: low_hp fight end failed", e); }
     }
 
+    // per character and world state for low_hunger
+    sealed class LowHungerRun { public string World; public readonly AILowHungerTell Tell = new AILowHungerTell(); public float BagAt = -99f; public int Foods; }
+    static readonly Dictionary<string, LowHungerRun> _lowHunger = new Dictionary<string, LowHungerRun>(StringComparer.Ordinal);
+    static LowHungerRun LowHungerCur
+    {
+        get
+        {
+            string id = AIAgent.Cur.Id ?? "";
+            string world = AIPlayerSpikeMod.WorldId ?? "";
+            if (!_lowHunger.TryGetValue(id, out var r) || r.World != world) _lowHunger[id] = r = new LowHungerRun { World = world };
+            return r;
+        }
+    }
+    static AILowHungerTell LowHunger => LowHungerCur.Tell;
+
+    // Counts edible hunger foods in the bag (HungerAdd > 0 and not health-reducing), cached for 1 second.
+    static void LowHungerBag(World server, Entity player, float now, out int foods)
+    {
+        var r = LowHungerCur;
+        if (now - r.BagAt < 1f) { foods = r.Foods; return; }
+        foods = 0;
+        try
+        {
+            foreach (var f in AIFood.InBag(server, player))
+            {
+                if (f.count <= 0) continue;
+                var conds = AICombatArms.GameConds(server, player, f.id, f.variation, out _);
+                StepFeedRule.Effects(conds, out _, out _, out _, out bool hurts);
+                if (!hurts) foods++;
+            }
+        }
+        catch (Exception e) { AIPlayerSpikeMod.LogError("planner: low_hunger bag read failed (counted as food: no low_hunger)", e); foods = 1; }
+        r.BagAt = now; r.Foods = foods;
+    }
+
+    // Returns true while the current goal is already returning home, cooking, or taking/gathering food.
+    static bool IsFoodSeekingGoal(World server)
+    {
+        var g = AIBrain.Goal;
+        if (g == null || !g.IsReal) return false;
+        if (g.kind == GoalKind.Home || g.kind == GoalKind.Cook) return true;
+        if ((g.kind == GoalKind.Take || g.kind == GoalKind.Gather) && g.item != ObjectID.None && server != null)
+        {
+            try { return AIFood.HungerAdd(server, g.item, 0) > 0 || AICook.IsCookedFood(server, g.item, 0); }
+            catch { return false; }
+        }
+        return false;
+    }
+
+    static bool LowHungerNow(World server, Entity player, float now, out int hunger, out int foods, out bool down)
+    {
+        hunger = -1; foods = 0; down = false;
+        var em = server.EntityManager;
+        if (!em.Exists(player) || !em.HasComponent<HungerCD>(player)) return false;
+        if (em.HasComponent<HealthCD>(player)) down = em.GetComponentData<HealthCD>(player).health <= 0;
+        hunger = em.GetComponentData<HungerCD>(player).hunger;
+        var t = LowHunger;
+        if (down || hunger < 0 || hunger > t.HungerLine) { foods = 1; return false; }
+        LowHungerBag(server, player, now, out foods);
+        return foods == 0;
+    }
+
+    // Runs each tick after TickLowHp; disarms when low_hp is already in flight or pending.
+    static void TickLowHunger(World server, Entity player, float now)
+    {
+        try
+        {
+            LowHungerNow(server, player, now, out int hunger, out int foods, out bool down);
+            if (hunger < 0) return;
+            var t = LowHunger;
+            bool lowHpActive = (HasWaitingRequest && S.Delivery.Trigger == "low_hp") || _pendingTrigger == "low_hp";
+            if (lowHpActive && !down && hunger <= t.HungerLine && foods == 0 && t.Armed)
+            {
+                t.CoverByOther(true);
+                AIPlayerSpikeMod.Log($"PLANNER: low_hunger covered by low_hp (hunger {hunger} ≤{t.HungerLine}, no edible food in the bag)");
+            }
+            var step = t.Step(now, hunger, hunger > t.HungerLine ? 1 : foods, AIBrain.CombatModeOn, down, Watching, IsFoodSeekingGoal(server));
+            if (t.ReArmed) AIPlayerSpikeMod.Log($"PLANNER: low_hunger re-armed (hunger {hunger} >{t.ReArmLine})");
+            if (t.LeftToFight) AIPlayerSpikeMod.Log($"PLANNER: low_hunger left to fight_end (fight open; hunger {hunger})");
+            if (step != LowHpStep.Tell) return;
+            AIPlayerSpikeMod.Log($"PLANNER: low_hunger trigger (hunger {hunger} ≤{t.HungerLine}, no edible food in the bag){(_req != null ? $" (report #{_reqReport} on the way; this one waits)" : "")}");
+            Report(server, player, "low_hunger");
+        }
+        catch (Exception e) { AIPlayerSpikeMod.LogError("planner: low_hunger tick failed", e); }
+    }
+
+    static void LowHungerFightEnded(World server, Entity player, bool reported)
+    {
+        try { LowHunger.FightEnded(reported, LowHungerNow(server, player, UnityEngine.Time.realtimeSinceStartup, out _, out _, out _)); }
+        catch (Exception e) { AIPlayerSpikeMod.LogError("planner: low_hunger fight end failed", e); }
+    }
+
     // the waiting report: a more or equally urgent one replaces it, a less urgent one is dropped — both said in one line
     static void PendingPut(string kind)
     {

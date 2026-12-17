@@ -44,7 +44,7 @@ public static partial class AIBasePlan
             case JudgeTrig.Merged: return "기지 설계: 이미 설계하는 중 — 그 판단에 이어서 할게";
             case JudgeTrig.Limited: return $"기지 설계: 이번 한 시간 판단 {AIBasePlanFlow.HourJudges}번을 다 써서 지금은 못 함";
             case JudgeTrig.Refused: case null: return "기지 설계: 판단을 받지 못함";
-            default: return "기지 설계: 다시 설계할게" + HourNote();
+            default: return "기지 설계: 다시 설계할게";
         }
     }
 
@@ -186,12 +186,14 @@ public static partial class AIBasePlan
             case "clear":
                 _set.Bases.RemoveAll(b => b.BaseId == l.BaseId);
                 _brain.Flow.Bump(AIBasePlanFlow.BasePlan.Name, l.BaseId, "clear"); _brain.Flow.Bump(AIBasePlanFlow.FarmPlan.Name, l.BaseId, "clear");
+                AIBasePlanPlace.ResetSession();
                 Save(null);
                 AIPlayerSpikeMod.Reply("[시험용] 본 기지 설계 기록을 지움");
                 return;
             case "reload":
                 Writes.BeforeReload();
                 _loaded = false;
+                AIBasePlanPlace.ResetSession();
                 _brain.Flow.Bump(AIBasePlanFlow.BasePlan.Name, null, "reload"); _brain.Flow.Bump(AIBasePlanFlow.FarmPlan.Name, null, "reload");
                 if (EnsureLoaded(Time.realtimeSinceStartup)) AIPlayerSpikeMod.Reply($"[시험용] base-plan.json 다시 읽음: 기지 {_set?.Bases.Count ?? 0}개");
                 else AIPlayerSpikeMod.Reply("[시험용] base-plan.json을 지금 읽지 못함(5초 뒤 다시)");
@@ -204,6 +206,6 @@ public static partial class AIBasePlan
     {
         var l = LookNow(); var rec = _set.Find(l.BaseId);
         var tr = _brain.Host(rec, l, NowMs, true, member);
-        AIPlayerSpikeMod.Reply($"[시험용] 기지 설계 판단 {tr}: 기지 ({l.X},{l.Y}){(member != null ? " 멤버 " + member : "")}{HourNote()}");
+        AIPlayerSpikeMod.Reply($"[시험용] 기지 설계 판단 {tr}: 기지 ({l.X},{l.Y}){(member != null ? " 멤버 " + member : "")}");
     }
 }

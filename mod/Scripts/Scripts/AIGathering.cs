@@ -94,7 +94,7 @@ public static class AIGathering
                 target = new AIGatherTarget("mine", candidate.key, "mine:" + wall.tileset + ":" + ore + ":" + oreTileset,
                     candidate.tile, Entity.Null, product, 0, wall.tileset, ore, oreTileset, candidate.progress);
             }
-            else if (candidate.kind == "root")
+            else if (candidate.kind == "root" && !AIEdge.IsProtectedRoot(candidate.tile))
             {
                 foreach (var layer in tr.Layers(candidate.tile)) if (layer.tileType == TileType.bigRoot)
                 { target = new AIGatherTarget("root", candidate.key, "root:" + layer.tileset, candidate.tile,
@@ -332,6 +332,7 @@ public sealed class AIGatherRuntime : IAIGatherRuntime
         }
         if (target.Kind == "root")
         {
+            if (AIEdge.IsProtectedRoot(target.Tile)) return "공용 기지 둘레·문 옆 큰 뿌리라 채집 제외";
             foreach (var layer in tr.Layers(target.Tile)) if (layer.tileType == TileType.bigRoot && layer.tileset == target.Tileset) return null;
             return "선택한 뿌리가 이미 없거나 종류가 바뀜";
         }
@@ -389,11 +390,8 @@ public sealed class AIGatherRuntime : IAIGatherRuntime
     public Dictionary<ObjectID, int> Counts(World server, Entity player) => AIBody.InventoryCounts(server, player);
     public float3 Position(World server, Entity player) => AIBody.Pos(server, player);
     public bool DropLeft(World server, Entity player, AIGatherTarget target) => RootPull.DropLeft(server, player, target.Tile);   // rootfast
-    // rootfast: a root in view of the group's kind (Check), not inside the base and not one the candidate's words call an edge
-    // tile (검수 F1: AIEdge.RootJoinRefusal → AIBaseGuard.RootJoinRefusal, the reading of AIEdge.EdgeTileNote; a root group
-    // outside could follow diagonal roots past a corner into the base, and IsEdgeTile is false for every inside tile), not
-    // an edge tile of the repair either (IsEdgeTile), and no user ceiling active (RootLimit refuses every root then)
-    public bool MayJoin(World server, Entity player, AIGatherTarget target) => target.Kind == "root" && Check(server, player, target) == null && AIEdge.RootJoinRefusal(target.Tile) == null && !AIEdge.AnyIsEdgeTile(target.Tile) && AIExpedition.ActiveLimits().Count == 0;   // rootfast
+    // Allows a visible same-kind root to join when not on a protected base perimeter or door side and no explicit limit is active.
+    public bool MayJoin(World server, Entity player, AIGatherTarget target) => target.Kind == "root" && Check(server, player, target) == null && !AIEdge.IsProtectedRoot(target.Tile) && AIExpedition.ActiveLimits().Count == 0;
     public bool RootGoal(World server, Entity player, out long count, out long progress, out long flying) => RootPull.Goal(server, player, out count, out progress, out flying);   // rootfast 목표 넘침 (AIBreakSkills.cs RootPull.Goal)
 }
 

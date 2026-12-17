@@ -95,12 +95,7 @@ public static partial class AIBrain
                         st._fJob = new AITunnel.FrontierJob(server, player, trappedNow ? null : placedCloser, trappedNow, maxFills, fillSig, existingFillCaps: fillCaps, unlimitedWalls: digMode);
                     st._fJobStarted = tf; st._fJobFrames = 0; st._fJobNoNewGen = nonewGen; st._fJobTrapped = trappedNow; st._fJobFillSig = fillSig; st._fJobUnlimitedWalls = digMode;
                     AIPlayerSpikeMod.Log($"BRAIN: frontier search start at=({me.x},{me.y}) trapped={trappedNow} maxFills={maxFills} fillSig={fillSig} openWalk={JudgeWalk.New} unlimitedWalls={digMode} reason={(have ? $"stale(age={age:F1}s,moved={moved})" : "none")}");
-                    st._fJobCalc = AIWCalc.Begin("explore.frontier", tf, new[]
-                    {
-                        new KeyValuePair<string, string>("start", st._fJob.Start.x + "," + st._fJob.Start.y),
-                        new KeyValuePair<string, string>("me", me.x + "," + me.y),
-                        new KeyValuePair<string, string>("trapped", trappedNow ? "1" : "0"),
-                    });
+                    st._fJobCalc = AIWCalc.BeginExploreFrontier(tf, st._fJob.Start, me, trappedNow);
                 }
                 if (!MoveBlindRules.FrontierCacheUsable(have, age, moved, JudgeWalk.New))
                 {
@@ -138,7 +133,7 @@ public static partial class AIBrain
                 MoveBlindRules.Queue bq;
                 using (AIFrameProf.S("cand.digout"))
                 {
-                    bq = AIBrain.MoveScriptBlindQueue(server, player, tierEnds.ConvertAll(e => (e.t.x, e.t.y, e.novelty, e.cost)), me, avoid, S._blindAvoid, fromWatch, ref rejects, fillAvail, digMode: digMode, followHost: _followHost);
+                    bq = AIBrain.MoveScriptBlindQueue(server, player, tierEnds.ConvertAll(e => (e.t.x, e.t.y, e.novelty, e.cost)), me, avoid, S._blindAvoid, fromWatch, ref rejects, fillAvail, digMode: digMode, followHost: _followHost, mePos: o.pos.xz, now: tnow);
                     rejects.Fenced += bq.Fenced;
                 }
                 int tries = 0; bool tierRanOut = false;

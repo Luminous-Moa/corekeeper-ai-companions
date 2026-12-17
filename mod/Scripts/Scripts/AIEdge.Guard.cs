@@ -121,10 +121,10 @@ public static partial class AIEdge
     public static bool IsBaseDoor(int2 t) => AIBase.InWorldBase(t) || AnyIsEdgeTile(t) || AnyIsInside(t);
     public static bool IsProtectedWall(int2 t) => AIBaseGuard.IsProtectedWall(WallFact(t));
     public static bool OpensEdge(int2 t) => WallFact(t).OpensEdge;
-    // rootfast 검수 F1 (2026-11-15): a root a running root group may not take in — inside this character's base, or an edge tile
-    // (the same shape and reading as AIBaseGuard.EdgeTileNote); 재검수 N1: with no base plan of its own, any tile
-    // within a shared base's radius (AIRootFast.JoinRefusal). null when it may
+    // Perimeter or door-side refusal for a big root; null when allowed (including base interior).
     public static string RootJoinRefusal(int2 t) => SharedRootJoinRefusal(t);
+    // True when a big root on tile t protects a base perimeter, hung-door side, or open edge tile.
+    public static bool IsProtectedRoot(int2 t) => RootJoinRefusal(t) != null || AnyIsEdgeTile(t);
 
     // an edge tile of the plan: a gap tile, a remembered placed wall the repair covers (also a door's side wall), or not
     // inside with an inside 4-neighbour

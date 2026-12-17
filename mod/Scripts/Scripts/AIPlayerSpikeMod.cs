@@ -472,10 +472,13 @@ public partial class AIPlayerSpikeMod : IMod
                     try { DisposeThinWorld(reason); } catch (Exception e) { LogError("dispose failed", e); }
                 }
             }
+            AIShare.Clear();
+            AIShare.ChestSortClear();
+            if (AIRecords.Writer.Done < AIRecords.Writer.Posted) _leaveGroupPosted = true;
         }
         finally { LeaveGroupEnd(reason); }
-        AIShare.Clear();   // 공용생활 (design.md 1-4): leaving the world clears the shared claims and the board
-        AIShare.ChestSortClear();   // 상자분류정리 K3: the placing marks, the skip repeats and the CHEST-PASS record go with the world (whatever the switch)
+        AIWallData.ClearHostPlacementQuery();
+        AITunnel.ClearPools();
         AIQuickStack.Clear();   // the quick stack rounds are memory only: they go with the world
         AIPlanner.StationBoard.Clear();   // 시설 계획 겹침: the rows of base stations taken go with the world (whatever the switch)
         // the world's talk goes with the world (검수 F5); the line numbers keep counting, so "new" stays right

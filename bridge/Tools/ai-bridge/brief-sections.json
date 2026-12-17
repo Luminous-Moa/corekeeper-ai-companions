@@ -20,6 +20,7 @@
     { "id": "b.f.recent_failures", "kind": "field", "group": "fields", "follows": ["timeline:failure_group"], "start": "- timeline(failure_group):", "lines": 1 },
     { "id": "b.f.events", "kind": "field", "group": "fields", "follows": ["timeline:event"], "start": "- timeline(event):", "lines": 1 },
     { "id": "b.f.work", "kind": "always", "start": "- state.work:", "lines": 8 },
+    { "id": "b.f.goal_ground", "kind": "field", "group": "fields", "follows": ["state.work.goal_ground"], "start": "- state.work.goal_ground(있을 때):", "lines": 1 },
     { "id": "b.f.expedition", "kind": "field", "group": "fields", "follows": ["state.work.expedition"], "start": "- state.work.expedition(있을 때):", "lines": 1 },
     { "id": "b.f.avoid", "kind": "field", "group": "fields", "follows": ["state.work.avoid"], "start": "- state.work.avoid(있을 때):", "lines": 1 },
     { "id": "b.f.body", "kind": "always", "start": "- state.body:", "lines": 3 },

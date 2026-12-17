@@ -300,6 +300,7 @@ public sealed class ExpRun
     public ExpCond cDown;         // conditions at the last down in the run (null: none)
     public int craftMissing = -1; // craft goals at the end: material units still missing for one (AICraft.Materials)
     public int craftStation = -1; // ... a station that makes it: 0 none known, 1 remembered, 2 at hand (in view or by hand)
+    public int placeSlot = -1;    // main-base plan place goals at the end: 0 no usable free slot, 1 usable free slot, -1 not applicable / unknown
     public long t0, t1;           // unix seconds
     public double play0, play1;   // play seconds of this character in this world
     public long ev0, ev1;         // goal_start / goal_end event ids
@@ -338,7 +339,7 @@ public sealed class ExpRun
     public string ToJson() =>
         $"{{\"run\":{ExpJson.S(run)},\"sess\":{ExpJson.S(sess)},\"key\":{ExpJson.S(key)},\"kind\":{ExpJson.S(kind)},\"item\":{ExpJson.S(item)},\"count\":{count},\"start\":{start},\"resets\":{resets},\"source\":{ExpJson.S(source)},\"source_raw\":{ExpJson.S(sourceRaw)}," +
         $"\"outcome\":{ExpJson.S(outcome)}{(by != EndBy.None ? ",\"by\":" + ExpJson.S(ByWire(by)) : "")},\"cls\":{ExpJson.S(cls)},\"cause\":{ExpJson.S(cause)},\"got\":{got},\"secs\":{ExpJson.N(secs)},\"downs\":{downs},\"down_by\":{ExpJson.Arr(downBy)},\"area\":{ExpJson.S(area)}," +
-        $"\"c0\":{c0.ToJson()},\"c1\":{c1.ToJson()},\"cdown\":{(cDown == null ? "null" : cDown.ToJson())},\"cmiss\":{craftMissing},\"cst\":{craftStation},\"t0\":{t0},\"t1\":{t1},\"play0\":{ExpJson.N(play0)},\"play1\":{ExpJson.N(play1)},\"ev0\":{ev0},\"ev1\":{ev1}{(to != "" ? ",\"to\":" + ExpJson.S(to) : "")}" +
+        $"\"c0\":{c0.ToJson()},\"c1\":{c1.ToJson()},\"cdown\":{(cDown == null ? "null" : cDown.ToJson())},\"cmiss\":{craftMissing},\"cst\":{craftStation}{(placeSlot >= 0 ? ",\"ps\":" + placeSlot : "")},\"t0\":{t0},\"t1\":{t1},\"play0\":{ExpJson.N(play0)},\"play1\":{ExpJson.N(play1)},\"ev0\":{ev0},\"ev1\":{ev1}{(to != "" ? ",\"to\":" + ExpJson.S(to) : "")}" +
         $"{(took >= 0 ? ",\"took\":" + took : "")}{(moved >= 0 ? ",\"moved\":" + moved : "")}{(doneM >= 0 ? $",\"done_n\":{doneN},\"done_m\":{doneM}" : "")}{(tile != null && tile.Length == 2 ? $",\"tile\":[{tile[0]},{tile[1]}]" : "")}{BlockedJson()}{ActsJson()}" +
         $"{OrdersJson("orders_set", ordersSet)}{OrdersJson("orders_end", ordersEnd)}}}";
     private static string OrdersJson(string key, int[] ids) =>
@@ -371,7 +372,7 @@ public sealed class ExpRun
             source = ExpJson.GetS(d, "source"), sourceRaw = ExpJson.GetS(d, "source_raw"),
             outcome = ExpJson.GetS(d, "outcome"), cls = ExpJson.GetS(d, "cls"), cause = ExpJson.GetS(d, "cause"), got = ExpJson.GetI(d, "got", -1),
             secs = ExpJson.GetD(d, "secs"), downs = ExpJson.GetI(d, "downs"), downBy = ExpJson.GetSA(d, "down_by"), area = ExpJson.GetS(d, "area"),
-            c0 = ExpCond.From(ExpJson.GetO(d, "c0")), c1 = ExpCond.From(ExpJson.GetO(d, "c1")), cDown = cd == null ? null : ExpCond.From(cd), craftMissing = ExpJson.GetI(d, "cmiss", -1), craftStation = ExpJson.GetI(d, "cst", -1),
+            c0 = ExpCond.From(ExpJson.GetO(d, "c0")), c1 = ExpCond.From(ExpJson.GetO(d, "c1")), cDown = cd == null ? null : ExpCond.From(cd), craftMissing = ExpJson.GetI(d, "cmiss", -1), craftStation = ExpJson.GetI(d, "cst", -1), placeSlot = ExpJson.GetI(d, "ps", -1),
             t0 = ExpJson.GetL(d, "t0"), t1 = ExpJson.GetL(d, "t1"), play0 = ExpJson.GetD(d, "play0"), play1 = ExpJson.GetD(d, "play1"),
             ev0 = ExpJson.GetL(d, "ev0"), ev1 = ExpJson.GetL(d, "ev1"), to = ExpJson.GetS(d, "to"),
             took = ExpJson.GetI(d, "took", -1), moved = ExpJson.GetI(d, "moved", -1), tile = ExpEndExtra.TileOf(d),
@@ -421,7 +422,7 @@ public sealed class ExpRun
             c0 = ExpCond.CopyOf(src.c0) ?? new ExpCond(),
             c1 = ExpCond.CopyOf(src.c1) ?? new ExpCond(),
             cDown = ExpCond.CopyOf(src.cDown),
-            craftMissing = src.craftMissing, craftStation = src.craftStation,
+            craftMissing = src.craftMissing, craftStation = src.craftStation, placeSlot = src.placeSlot,
             t0 = src.t0, t1 = src.t1, play0 = src.play0, play1 = src.play1, ev0 = src.ev0, ev1 = src.ev1,
             took = src.took, moved = src.moved, doneN = src.doneN, doneM = src.doneM,
             tile = CopyInts(src.tile), ordersSet = CopyInts(src.ordersSet), ordersEnd = CopyInts(src.ordersEnd),
@@ -478,8 +479,9 @@ public static class ExpResolve
     }
 
     // A change that can undo this block, measured from the block's end to `later` (ore: remembered ores of the item
-    // later; craft: missing material units and station 0 none / 1 remembered / 2 at hand, -1 unknown).
-    public static bool Measured(ExpRun r, ExpCond later, int oreLater, int craftMissLater, int craftStLater, out string why)
+    // later; craft: missing material units and station 0 none / 1 remembered / 2 at hand, -1 unknown;
+    // placeSlotLater: -1 not a base-plan item / unknown, 0 still no usable design slot, 1 usable design slot now).
+    public static bool Measured(ExpRun r, ExpCond later, int oreLater, int craftMissLater, int craftStLater, out string why, int placeSlotLater = -1)
     {
         var e = r.EndCond;
         int ds = SeenDelta(e, later);
@@ -497,6 +499,14 @@ public static class ExpResolve
                 if (r.craftStation >= 0 && craftStLater > r.craftStation) { why = craftStLater == 2 ? "그 뒤 이 품목을 만드는 제작대가 가까이 있음" : "그 뒤 이 품목을 만드는 제작대를 기억함"; return true; }
                 if (r.craftMissing > 0 && craftMissLater >= 0 && craftMissLater < r.craftMissing) { why = $"그 뒤 모자란 재료 {r.craftMissing}→{craftMissLater}개"; return true; }
                 break;
+            case "no_spot":
+                if (r.placeSlot == 0)
+                {
+                    if (placeSlotLater > 0) { why = "기지 설계에 놓을 자리가 생김"; return true; }
+                    if (placeSlotLater == 0) break;
+                }
+                if (ds >= step) { why = $"그 뒤 새 땅 {ds}칸을 봄"; return true; }
+                break;
             case "no_place":
                 if (ds >= step) { why = $"그 뒤 새 땅 {ds}칸을 봄"; return true; }
                 break;
@@ -511,7 +521,7 @@ public static class ExpResolve
         why = ""; return false;
     }
 
-    private static string Unchanged(ExpRun r, ExpCond now, int craftMiss, int craftSt)
+    private static string Unchanged(ExpRun r, ExpCond now, int craftMiss, int craftSt, int placeSlot = -1)
     {
         switch (Cls(r))
         {
@@ -522,6 +532,7 @@ public static class ExpResolve
                     return r.EndCond.ore >= 0 && ds > 0 ? $"새 땅 {ds}칸을 봤지만 {r.item}은(는) 더 기억하지 못함" : "그 뒤 새로 찾은 땅·광석 없음";
                 }
             case "cannot_craft": return $"모자란 재료 {(craftMiss >= 0 ? craftMiss + "개" : "모름")}·제작대 {(craftSt == 2 ? "가까이 있음" : craftSt == 1 ? "기억함" : craftSt == 0 ? "모름" : "?")} 그대로";
+            case "no_spot": return r.placeSlot == 0 && placeSlot == 0 ? "기지 설계에 놓을 자리가 아직 없음" : "그 뒤 새로 본 땅 없음";
             case "only_wait": return "잠깐 할 행동이 없던 상태";
             default: return "그 뒤 새로 본 땅 없음";
         }
@@ -535,7 +546,7 @@ public static class ExpResolve
         {
             var b = blocks[i];
             var nx = blocks[i + 1];
-            if (Measured(b, nx.EndCond, nx.EndCond.ore, nx.craftMissing, nx.craftStation, out _)) break;
+            if (Measured(b, nx.EndCond, nx.EndCond.ore, nx.craftMissing, nx.craftStation, out _, nx.placeSlot)) break;
             n++;
         }
         return n;
@@ -544,24 +555,25 @@ public static class ExpResolve
     private static bool StartsWithNewLand(string s) => s != null && s.Length >= 3 && s[0] == '새' && s[1] == ' ' && s[2] == '땅';
 
     // blocks: the key's blocks after its last completion, end order (the latest is judged).
-    public static ExpVerdict Judge(List<ExpRun> blocks, ExpCond now, double playNow, Func<string, int> oreNow, Func<string, (int miss, int st)> craftNow, out string why, out int streak)
+    public static ExpVerdict Judge(List<ExpRun> blocks, ExpCond now, double playNow, Func<string, int> oreNow, Func<string, (int miss, int st)> craftNow, out string why, out int streak, Func<string, int> placeSlotNow = null)
     {
         var r = blocks[blocks.Count - 1];
         int oreL = r.item != "" && oreNow != null ? oreNow(r.item) : -1;
         var cr = r.item != "" && craftNow != null && Cls(r) == "cannot_craft" ? craftNow(r.item) : (-1, -1);
-        return Judge(blocks, now, playNow, oreL, cr.Item1, cr.Item2, out why, out streak);
+        int placeSlotL = r.item != "" && placeSlotNow != null && Cls(r) == "no_spot" ? placeSlotNow(r.item) : -1;
+        return Judge(blocks, now, playNow, oreL, cr.Item1, cr.Item2, out why, out streak, placeSlotL);
     }
 
-    public static ExpVerdict Judge(List<ExpRun> blocks, ExpCond now, double playNow, int oreLater, int craftMissLater, int craftStLater, out string why, out int streak)
+    public static ExpVerdict Judge(List<ExpRun> blocks, ExpCond now, double playNow, int oreLater, int craftMissLater, int craftStLater, out string why, out int streak, int placeSlotLater = -1)
     {
         var r = blocks[blocks.Count - 1];
         streak = Streak(blocks);
-        if (Measured(r, now, oreLater, craftMissLater, craftStLater, out why)) return ExpVerdict.Changed;
+        if (Measured(r, now, oreLater, craftMissLater, craftStLater, out why, placeSlotLater)) return ExpVerdict.Changed;
         string cls = Cls(r);
-        if (cls == "tool_weak" && r.EndCond.toolLv >= 0 && now.toolLv >= 0) { why = Unchanged(r, now, craftMissLater, craftStLater); return ExpVerdict.Standing; }
+        if (cls == "tool_weak" && r.EndCond.toolLv >= 0 && now.toolLv >= 0) { why = Unchanged(r, now, craftMissLater, craftStLater, placeSlotLater); return ExpVerdict.Standing; }
         double since = Math.Max(0, playNow - r.play1), wait = Wait(cls, streak);
-        if (since >= wait) { string u = Unchanged(r, now, craftMissLater, craftStLater); why = $"{ExpReport.Dur(since)} 지남, {(StartsWithNewLand(u) ? u : "바뀐 것은 못 봄")}"; return ExpVerdict.Stale; }
-        why = $"{Unchanged(r, now, craftMissLater, craftStLater)}, {ExpReport.Dur(wait - since)} 뒤 다시 볼 수 있음"; return ExpVerdict.Standing;
+        if (since >= wait) { string u = Unchanged(r, now, craftMissLater, craftStLater, placeSlotLater); why = $"{ExpReport.Dur(since)} 지남, {(StartsWithNewLand(u) ? u : "바뀐 것은 못 봄")}"; return ExpVerdict.Stale; }
+        why = $"{Unchanged(r, now, craftMissLater, craftStLater, placeSlotLater)}, {ExpReport.Dur(wait - since)} 뒤 다시 볼 수 있음"; return ExpVerdict.Standing;
     }
 
     public static List<string> FightDiff(ExpCond then, ExpCond now)
@@ -616,6 +628,7 @@ public sealed class ExpGoalFact
     public int OreNow = -1;
     public int CraftMissingNow = -1;
     public int CraftStationNow = -1;
+    public int PlaceSlotNow = -1;
 }
 
 // Structured snapshot of report.experience for pure rendering and side-fact serialization.
@@ -749,16 +762,16 @@ public static class ExpReport
         return l;
     }
 
-    public static ExpVerdict BlockState(List<ExpRun> all, ExpCond now, double playNow, Func<string, int> oreNow, Func<string, (int, int)> craftNow)
+    public static ExpVerdict BlockState(List<ExpRun> all, ExpCond now, double playNow, Func<string, int> oreNow, Func<string, (int, int)> craftNow, Func<string, int> placeSlotNow = null)
     {
         var bl = BlocksSinceDone(all);
-        return bl.Count == 0 ? ExpVerdict.None : ExpResolve.Judge(bl, now, playNow, oreNow, craftNow, out _, out _);
+        return bl.Count == 0 ? ExpVerdict.None : ExpResolve.Judge(bl, now, playNow, oreNow, craftNow, out _, out _, placeSlotNow);
     }
 
-    public static string KeyPart(List<ExpRun> all, ExpCond now, double playNow, Func<string, int> oreNow, Func<string, (int, int)> craftNow, long unixNow = 0)
+    public static string KeyPart(List<ExpRun> all, ExpCond now, double playNow, Func<string, int> oreNow, Func<string, (int, int)> craftNow, long unixNow = 0, Func<string, int> placeSlotNow = null)
     {
         var bl = BlocksSinceDone(all);
-        int oreL = -1, craftMiss = -1, craftSt = -1;
+        int oreL = -1, craftMiss = -1, craftSt = -1, placeSlot = -1;
         if (bl.Count > 0)
         {
             var r = bl[bl.Count - 1];
@@ -769,14 +782,16 @@ public static class ExpReport
                 craftMiss = cr.Item1;
                 craftSt = cr.Item2;
             }
+            if (r.item != "" && placeSlotNow != null && ExpResolve.Cls(r) == "no_spot")
+                placeSlot = placeSlotNow(r.item);
         }
-        return KeyPart(all, now, playNow, oreL, craftMiss, craftSt, unixNow);
+        return KeyPart(all, now, playNow, oreL, craftMiss, craftSt, unixNow, placeSlot);
     }
 
     public static string KeyPart(ExpGoalFact g, ExpCond now, double playNow, long unixNow = 0)
-        => KeyPart(g.Runs, now, playNow, g.OreNow, g.CraftMissingNow, g.CraftStationNow, unixNow);
+        => KeyPart(g.Runs, now, playNow, g.OreNow, g.CraftMissingNow, g.CraftStationNow, unixNow, g.PlaceSlotNow);
 
-    private static string KeyPart(List<ExpRun> all, ExpCond now, double playNow, int oreLater, int craftMissLater, int craftStLater, long unixNow)
+    private static string KeyPart(List<ExpRun> all, ExpCond now, double playNow, int oreLater, int craftMissLater, int craftStLater, long unixNow, int placeSlotLater = -1)
     {
         int done = 0, blocked = 0, lastDone = -1;
         for (int i = 0; i < all.Count; i++)
@@ -794,7 +809,7 @@ public static class ExpReport
         var parts = new List<string>();
         if (bl.Count > 0)
         {
-            verdict = ExpResolve.Judge(bl, now, playNow, oreLater, craftMissLater, craftStLater, out string why, out int streak);
+            verdict = ExpResolve.Judge(bl, now, playNow, oreLater, craftMissLater, craftStLater, out string why, out int streak, placeSlotLater);
             string ck = ClsKo(ExpResolve.Cls(bl[bl.Count - 1]));
             string rep = streak > 1 ? $"; 바뀐 것 없이 연속 {streak}번" : "";
             if (verdict == ExpVerdict.Standing) parts.Add($"아직 풀리지 않은 막힘({ck}: {why}{rep})");
@@ -831,16 +846,16 @@ public static class ExpReport
 
     // 1. the goal just done or running, 2. goals that can be chosen now whose block still stands, 3. ... worth a retry,
     // 4. goals blocked or with downs in the last 3 play hours, 5. ... with a block too old to judge, 6. the rest, latest first
-    public static List<string> PickKeys(ExpBook book, string lastKey, IList<string> candidates, double playNow, ExpCond now, Func<string, int> oreNow, Func<string, (int, int)> craftNow)
-        => PickKeys(book, lastKey, candidates, playNow, now, oreNow, craftNow, out _);
+    public static List<string> PickKeys(ExpBook book, string lastKey, IList<string> candidates, double playNow, ExpCond now, Func<string, int> oreNow, Func<string, (int, int)> craftNow, Func<string, int> placeSlotNow = null)
+        => PickKeys(book, lastKey, candidates, playNow, now, oreNow, craftNow, out _, placeSlotNow);
     // urgent: how many of the keys are of 1–4 (보고 줄이기 M1: the slim by_goal keeps those)
-    public static List<string> PickKeys(ExpBook book, string lastKey, IList<string> candidates, double playNow, ExpCond now, Func<string, int> oreNow, Func<string, (int, int)> craftNow, out int urgent)
+    public static List<string> PickKeys(ExpBook book, string lastKey, IList<string> candidates, double playNow, ExpCond now, Func<string, int> oreNow, Func<string, (int, int)> craftNow, out int urgent, Func<string, int> placeSlotNow = null)
     {
         var keys = new List<string>();
         void Add(string k) { if (!string.IsNullOrEmpty(k) && book.ByKey.ContainsKey(k) && !keys.Contains(k)) keys.Add(k); }
         Add(lastKey);
         var known = candidates == null ? new List<string>() : candidates.Where(k => book.ByKey.ContainsKey(k)).Distinct().OrderByDescending(k => book.ByKey[k][book.ByKey[k].Count - 1].play1).ToList();
-        var state = known.ToDictionary(k => k, k => BlockState(book.ByKey[k], now, playNow, oreNow, craftNow));
+        var state = known.ToDictionary(k => k, k => BlockState(book.ByKey[k], now, playNow, oreNow, craftNow, placeSlotNow));
         foreach (var k in known) if (state[k] == ExpVerdict.Standing) Add(k);
         foreach (var k in known) if (state[k] == ExpVerdict.Changed) Add(k);
         for (int i = book.Rows.Count - 1; i >= 0 && playNow - book.Rows[i].play1 <= DangerPlaySec; i--)
@@ -878,15 +893,15 @@ public static class ExpReport
     // slim (보고 줄이기 M1, AITestSwitches.ReportSlim; Core/AIReportSlim): recent and by_goal keep the recent part only, each
     // with a count line; null: the part as before
     // unixNow: the real now of the report (the run times by the real clock); 0: the play time as before
-    public static string Build(ExpBook book, ExpCond now, double playNow, string lastKey, IList<string> candidates, Func<string, int> oreNow = null, ExpRun open = null, Func<string, (int, int)> craftNow = null, ExpSlim slim = null, long unixNow = 0)
-        => RenderJson(BuildFacts(book, now, playNow, lastKey, candidates, oreNow, open, craftNow, slim, unixNow));
+    public static string Build(ExpBook book, ExpCond now, double playNow, string lastKey, IList<string> candidates, Func<string, int> oreNow = null, ExpRun open = null, Func<string, (int, int)> craftNow = null, ExpSlim slim = null, long unixNow = 0, Func<string, int> placeSlotNow = null)
+        => RenderJson(BuildFacts(book, now, playNow, lastKey, candidates, oreNow, open, craftNow, slim, unixNow, placeSlotNow));
 
     // Closed Book rows are immutable after Book.Add; copy only the list wrapper here (Open and Now are copied separately).
-    private static ExpGoalFact CaptureGoalFact(List<ExpRun> src, Func<string, int> oreNow, Func<string, (int, int)> craftNow)
+    private static ExpGoalFact CaptureGoalFact(List<ExpRun> src, Func<string, int> oreNow, Func<string, (int, int)> craftNow, Func<string, int> placeSlotNow = null)
     {
         var runs = new List<ExpRun>(src);
         var bl = BlocksSinceDone(runs);
-        int oreL = -1, craftMiss = -1, craftSt = -1;
+        int oreL = -1, craftMiss = -1, craftSt = -1, placeSlot = -1;
         if (bl.Count > 0)
         {
             var r = bl[bl.Count - 1];
@@ -897,11 +912,13 @@ public static class ExpReport
                 craftMiss = cr.Item1;
                 craftSt = cr.Item2;
             }
+            if (r.item != "" && placeSlotNow != null && ExpResolve.Cls(r) == "no_spot")
+                placeSlot = placeSlotNow(r.item);
         }
-        return new ExpGoalFact { Runs = runs, OreNow = oreL, CraftMissingNow = craftMiss, CraftStationNow = craftSt };
+        return new ExpGoalFact { Runs = runs, OreNow = oreL, CraftMissingNow = craftMiss, CraftStationNow = craftSt, PlaceSlotNow = placeSlot };
     }
 
-    public static ExpReportFacts BuildFacts(ExpBook book, ExpCond now, double playNow, string lastKey, IList<string> candidates, Func<string, int> oreNow = null, ExpRun open = null, Func<string, (int, int)> craftNow = null, ExpSlim slim = null, long unixNow = 0)
+    public static ExpReportFacts BuildFacts(ExpBook book, ExpCond now, double playNow, string lastKey, IList<string> candidates, Func<string, int> oreNow = null, ExpRun open = null, Func<string, (int, int)> craftNow = null, ExpSlim slim = null, long unixNow = 0, Func<string, int> placeSlotNow = null)
     {
         var condNow = ExpCond.CopyOf(now) ?? new ExpCond();
         var f = new ExpReportFacts
@@ -932,8 +949,8 @@ public static class ExpReport
         if (slim == null)
         {
             for (int i = book.Rows.Count - 1; i >= 0; i--) AddRecent(book.Rows[i]);
-            var keys = PickKeys(book, lastKey, candidates, playNow, condNow, oreNow, craftNow);
-            foreach (var k in keys) f.ByGoal.Add(CaptureGoalFact(book.ByKey[k], oreNow, craftNow));
+            var keys = PickKeys(book, lastKey, candidates, playNow, condNow, oreNow, craftNow, placeSlotNow);
+            foreach (var k in keys) f.ByGoal.Add(CaptureGoalFact(book.ByKey[k], oreNow, craftNow, placeSlotNow));
             return f;
         }
 
@@ -946,11 +963,11 @@ public static class ExpReport
             if (keep) AddRecent(r); else cut++;
         }
         f.RecentMore = cut;
-        var all = PickKeys(book, lastKey, candidates, playNow, condNow, oreNow, craftNow, out int urgent);
+        var all = PickKeys(book, lastKey, candidates, playNow, condNow, oreNow, craftNow, out int urgent, placeSlotNow);
         var slimKeys = new List<string>();
         for (int i = 0; i < urgent && slimKeys.Count < ExpSlim.ByGoalCap; i++) slimKeys.Add(all[i]);
         if (slim.PinKeys != null) foreach (var k in slim.PinKeys) if (book.ByKey.ContainsKey(k) && !slimKeys.Contains(k)) slimKeys.Add(k);
-        foreach (var k in slimKeys) f.ByGoal.Add(CaptureGoalFact(book.ByKey[k], oreNow, craftNow));
+        foreach (var k in slimKeys) f.ByGoal.Add(CaptureGoalFact(book.ByKey[k], oreNow, craftNow, placeSlotNow));
         if (all.Count > slimKeys.Count) f.ByGoalMore = all.Count - slimKeys.Count;
         return f;
     }
@@ -1572,12 +1589,12 @@ public sealed class ExpRecorder
         Prof?.Invoke("exp.state", Ms(t0));
     }
 
-    public ExpReportFacts CaptureReport(ExpCond now, string lastKey, IList<string> candidates, Func<string, int> oreNow = null, Func<string, (int, int)> craftNow = null, ExpSlim slim = null, long unixNow = 0)
+    public ExpReportFacts CaptureReport(ExpCond now, string lastKey, IList<string> candidates, Func<string, int> oreNow = null, Func<string, (int, int)> craftNow = null, ExpSlim slim = null, long unixNow = 0, Func<string, int> placeSlotNow = null)
     {
         now = now ?? new ExpCond();
-        return ExpReport.BuildFacts(Book, now, Play, lastKey, candidates, oreNow, Open, craftNow, slim, unixNow);
+        return ExpReport.BuildFacts(Book, now, Play, lastKey, candidates, oreNow, Open, craftNow, slim, unixNow, placeSlotNow);
     }
 
-    public string Report(ExpCond now, string lastKey, IList<string> candidates, Func<string, int> oreNow = null, Func<string, (int, int)> craftNow = null, ExpSlim slim = null, long unixNow = 0)
-        => ExpReport.RenderJson(CaptureReport(now, lastKey, candidates, oreNow, craftNow, slim, unixNow));
+    public string Report(ExpCond now, string lastKey, IList<string> candidates, Func<string, int> oreNow = null, Func<string, (int, int)> craftNow = null, ExpSlim slim = null, long unixNow = 0, Func<string, int> placeSlotNow = null)
+        => ExpReport.RenderJson(CaptureReport(now, lastKey, candidates, oreNow, craftNow, slim, unixNow, placeSlotNow));
 }

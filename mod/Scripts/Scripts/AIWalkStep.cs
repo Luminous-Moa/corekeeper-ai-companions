@@ -67,7 +67,8 @@ public sealed class AIWalkStep
     private bool _arrivedLogged;
     private bool _holdArriveLogged;
 
-    private HashSet<int2> _seenAtStart = new HashSet<int2>();
+    private int _seenGenAtStart = -1;
+    private int _seenSeqAtStart;
     private readonly HashSet<int2> _walkedTiles = new HashSet<int2>();
     private int _unknownSteps;
     private bool _knownPathAtStart;
@@ -189,7 +190,7 @@ public sealed class AIWalkStep
         _noPathRetry = true;
         _knownOnly = false;
         AITravel.ObserveView(server, player, true);
-        _seenAtStart = AITravel.SnapshotKnown();
+        AITravel.CaptureSeenMark(out _seenGenAtStart, out _seenSeqAtStart);
         _walkedTiles.Clear();
         _unknownSteps = 0;
         _leakLogged = false;
@@ -264,7 +265,7 @@ public sealed class AIWalkStep
             leadShape, string.IsNullOrEmpty(FailReasonShape) ? FailReason : FailReasonShape, NoWay?.KeyWords, tailShape,
             NoWay != null ? (leadTarget ?? tailTarget) : (leadTarget ?? FailReasonTarget ?? tailTarget));
 
-    private bool KnownAtStart(int2 t) => _seenAtStart.Contains(t);
+    private bool KnownAtStart(int2 t) => AITravel.WasKnownAt(_seenGenAtStart, _seenSeqAtStart, t);
 
     private bool KnownPathExists(int2 start, int2 goal)
         => AITravel.KnownPath(start, goal, n => !_objBlockedAtStart.Contains(n), Tolerance) != null;

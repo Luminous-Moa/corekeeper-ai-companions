@@ -856,7 +856,7 @@ public static class AIGoals
         {
             // the K3 side gather beside a held plan: its own run ends as it is; no result, no report — the held step waits for the answer
             bool done = x.Path == StepPath.Finished || x.Path == StepPath.UpperStop;
-            ClearGoal(new GoalEnd(x.EndWhy ?? x.Detail ?? "", done ? "completed" : "blocked", ""));
+            ClearGoal(new GoalEnd(x.EndWhy ?? x.Detail ?? "", done ? "completed" : "blocked", done ? "" : AIStepResult.ClsOf(x.Why)));
             AIBody.Stop(server, player, now, stopReason, true);
             AIPlanner.K3SideEnded(server, player, done, null, x.Detail);
             AIBrain.WakePendingBreach(server, player);

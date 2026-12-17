@@ -345,10 +345,13 @@ public static class AICombatFacts
     }
 
     // the fight's outcome (Note, once per fight at its round line)
-    public static string OutcomeJson(bool taken, bool killed, float secondsToKill, int hpStart, int hpEnd, int hits, bool downed, bool released, string releaseWhy, string engageRule, string retreatRule)
-        => "{\"taken\":" + (taken ? "true" : "false") + ",\"killed\":" + (killed ? "true" : "false") + ",\"secondsToKill\":" + (secondsToKill >= 0f ? Fl(secondsToKill) : "null")
-            + ",\"hpStart\":" + hpStart + ",\"hpEnd\":" + hpEnd + ",\"hpLost\":" + Math.Max(0, hpStart - hpEnd) + ",\"hits\":" + hits + ",\"downed\":" + (downed ? "true" : "false")
-            + ",\"released\":" + (released ? "true" : "false") + ",\"releaseWhy\":\"" + Esc(releaseWhy) + "\",\"engageRule\":\"" + Esc(engageRule) + "\",\"retreatRule\":\"" + Esc(retreatRule) + "\"}";
+    public static string OutcomeJson(bool taken, bool killed, float secondsToKill, int hpStart, int hpEnd, int hits, bool downed, bool released, string releaseWhy, string engageRule, string retreatRule, string leaveRule = "")
+    {
+        int endHp = downed ? 0 : hpEnd;
+        return "{\"taken\":" + (taken ? "true" : "false") + ",\"killed\":" + (killed ? "true" : "false") + ",\"secondsToKill\":" + (secondsToKill >= 0f ? Fl(secondsToKill) : "null")
+            + ",\"hpStart\":" + hpStart + ",\"hpEnd\":" + endHp + ",\"hpLost\":" + Math.Max(0, hpStart - endHp) + ",\"hits\":" + hits + ",\"downed\":" + (downed ? "true" : "false")
+            + ",\"released\":" + (released ? "true" : "false") + ",\"releaseWhy\":\"" + Esc(releaseWhy) + "\",\"engageRule\":\"" + Esc(engageRule) + "\",\"retreatRule\":\"" + Esc(retreatRule) + "\",\"leaveRule\":\"" + Esc(leaveRule) + "\"}";
+    }
 
     // one text for the take / rule lines
     public static string Text(in CombatFightFacts f)

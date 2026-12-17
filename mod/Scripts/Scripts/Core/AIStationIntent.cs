@@ -24,7 +24,7 @@ public static class StationIntentParams
     public const int TileNear = 2;              // a placed record and a board station this close are the same station
     public const string Trigger = "station_taken";
     public const string OffSwitch = "stationintent.off";   // AIPlayers/<this> turns it off
-    public const string Making = "만들기", Placing = "놓기", Made = "만든 것", Placed = "놓았음";
+    public const string Making = "만들기", Placing = "놓기", Made = "만든 것", Placed = "놓았음", WaitingPlace = "배치 대기";
 }
 
 public sealed class StationPlanItem
@@ -33,6 +33,7 @@ public sealed class StationPlanItem
     public string State = "";
     public int StepIndex = -1, StepTotal;
     public int Count = 1;                                   // how many of the station the step makes or places (placed: 1)
+    public bool Claim = true;                               // true: counts against other members' plans; false: shared for reference only
     public bool HasTile; public int X, Y;
 }
 public sealed class StationPlanRow
@@ -64,12 +65,13 @@ public sealed class StationPlanBoard
     {
         var r = Row(member);
         if (!Live(r, nowMs, held)) return false;
-        foreach (var it in r.Items) if (it.Kind == kind && it.BaseId == baseId) return true;
+        foreach (var it in r.Items) if (it.Claim && it.Kind == kind && it.BaseId == baseId) return true;
         return false;
     }
 }
 
 public sealed class SiBase { public string Id = "", Label = ""; }
+public sealed class SiDeferred { public string Kind = ""; public bool Claim; }
 public sealed class SiTarget { public string Kind = "", BaseId = "", BaseLabel = ""; public int Craft = -1, Place = -1; }
 public sealed class SiPlaced
 {
@@ -301,7 +303,7 @@ public static class StationIntentRules
             int cnt = 0; var words = new List<string>();
             foreach (var it in r.Items)
             {
-                if (it.Kind != t.Kind || it.BaseId != t.BaseId) continue;
+                if (!it.Claim || it.Kind != t.Kind || it.BaseId != t.BaseId) continue;
                 words.Add(StateWords(it, r.Member));
                 if (it.HasTile && fresh.Exists(s => Near(s.X, s.Y, it.X, it.Y))) continue;   // the same station as (a)
                 cnt += Math.Max(1, it.Count);
@@ -322,6 +324,7 @@ public static class StationIntentRules
             case StationIntentParams.Placing: return $"놓기 단계 {it.StepIndex + 1}/{it.StepTotal}";
             case StationIntentParams.Made: return $"만듦·{member} 가방";
             case StationIntentParams.Placed: return $"놓았음 @{it.X},{it.Y}";
+            case StationIntentParams.WaitingPlace: return $"배치 대기·{member} 가방";
             default: return it.State;
         }
     }
@@ -509,7 +512,7 @@ public static class StationIntentRules
         return null;
     }
     // steps / index: the plan (or the host goal as one step) and its step now — null: none; bag(kind): that kind in my bag
-    public static StationPlanRow PlanRow(string member, string source, IList<PlanStep> steps, int index, IList<SiTarget> targets, Func<string, int> bag, IList<SiPlaced> placed, long nowMs)
+    public static StationPlanRow PlanRow(string member, string source, IList<PlanStep> steps, int index, IList<SiTarget> targets, Func<string, int> bag, IList<SiPlaced> placed, long nowMs, SiBase main = null, IList<SiDeferred> deferred = null)
     {
         var r = new StationPlanRow { Member = member ?? "", Source = source ?? "", PutMs = nowMs };
         int total = steps?.Count ?? 0;
@@ -529,6 +532,18 @@ public static class StationIntentRules
         if (placed != null)
             foreach (var q in placed)
                 r.Items.Add(new StationPlanItem { Kind = q.Kind, BaseId = q.BaseId, BaseLabel = q.BaseLabel, State = StationIntentParams.Placed, StepIndex = q.StepIndex, StepTotal = total, HasTile = true, X = q.X, Y = q.Y });
+        if (deferred != null && main != null)
+        {
+            string mainId = main.Id ?? "", mainLabel = main.Label ?? "";
+            foreach (var d in deferred)
+            {
+                if (d == null || string.IsNullOrEmpty(d.Kind)) continue;
+                int inBag = bag?.Invoke(d.Kind) ?? 0;
+                if (inBag <= 0) continue;
+                if (r.Items.Exists(x => x.Kind == d.Kind && x.BaseId == mainId && x.State != StationIntentParams.Placed)) continue;
+                r.Items.Add(new StationPlanItem { Kind = d.Kind, BaseId = mainId, BaseLabel = mainLabel, State = StationIntentParams.WaitingPlace, Count = inBag, Claim = d.Claim });
+            }
+        }
         return r;
     }
     // team.members[].builds: the row's items in words
@@ -536,7 +551,7 @@ public static class StationIntentRules
     {
         var l = new List<string>();
         if (r == null) return l;
-        bool host = !r.Source.StartsWith("llm:", StringComparison.Ordinal);
+        bool host = !string.IsNullOrEmpty(r.Source) && !r.Source.StartsWith("llm:", StringComparison.Ordinal);
         foreach (var it in r.Items)
         {
             string s;
@@ -546,10 +561,16 @@ public static class StationIntentRules
                 case StationIntentParams.Placing: s = $"{it.Kind} 놓기({it.StepIndex + 1}/{it.StepTotal}단계)"; break;
                 case StationIntentParams.Made: s = $"{it.Kind} 만듦·가방(놓는 단계 없음)"; break;
                 case StationIntentParams.Placed: s = $"{it.Kind} 놓았음 @{it.X},{it.Y}"; break;
+                case StationIntentParams.WaitingPlace:
+                {
+                    string qty = it.Count > 1 ? $"×{it.Count}" : "";
+                    s = it.Claim ? $"{it.Kind}{qty} 배치 대기·가방" : $"{it.Kind}{qty} 배치 대기·가방(참고·자동 제외 안 함)";
+                    break;
+                }
                 default: continue;
             }
             if (it.BaseLabel != "") s += $" [{it.BaseLabel}]";
-            if (host && it.State != StationIntentParams.Placed) s += "(호스트 지시)";
+            if (host && it.State != StationIntentParams.Placed && it.State != StationIntentParams.WaitingPlace) s += "(호스트 지시)";
             l.Add(s);
         }
         return l;

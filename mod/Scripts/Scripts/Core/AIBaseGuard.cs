@@ -866,19 +866,6 @@ public static class AIBaseGuard
     // the enemy fact when its only way to the AI goes through never-seen tiles (combat entry 2026-11-08)
     public const string UnseenOnlyNote = "이 적이 나에게 올 길은 본 적 없는 칸을 거쳐야만 이어짐(아는 길 없음).";
 
-    // The enemy states (game StateID names) in which its chase / attack target is current (TargetsMe in AIEdge.Reach).
-    // 검수 작은 것 4 (2026-11-08): TookDamage (the hit flinch keeps its chase target: hitting an enemy that chases this AI made
-    // it "not targeting me" for that moment) and the bosses' attack / move states (StateID: SlimeBossJump, ScarabBossCharge,
-    // SnakeBossMove, ...), in which a boss acts on its chase target, count too. The target field must still be this AI.
-    public static bool CombatStateName(string state) => Array.IndexOf(CombatStates, state) >= 0;
-    public static readonly string[] CombatStates =
-    {
-        "Chase", "MeleeAttack", "MeleeAttackContinuous", "RangeAttack", "JumpAttack", "Charge", "BeamAttack", "RayAttack", "IdleInCombat",
-        "TookDamage", "ShootMortarProjectile", "Enrage",
-        "SlimeBossJump", "SlimeBossTauntJump", "ScarabBossCharge", "ScarabBossSpawnBombScarabs", "SnakeBossMove", "HydraBossBuriedCombat",
-        "GiantCicadaBossSlamArms", "BirdBossSpawnBeams", "BirdBossSpawnStones", "OctopusBossSpawnTentacles", "CoreBossSpawnBeams", "CoreBossSpawnVoid",
-    };
-
     public static bool IsCombatThreat(EnemyReach r, float dist, float range, bool hurt, bool targetsMe)
         => dist <= range && (targetsMe && (r.known || dist <= HitReach && HitsAcross(r)) || AIFirstStrike.MayHaveHurt(hurt, r, dist));
     // N11 (재실기 2026-11-09): which branch of IsCombatThreat holds, in words, for the COMBAT start log ("위협 아님" when none)
@@ -1289,14 +1276,10 @@ public static class AIBaseGuard
         return AIPlaces.NearDoor((at.x, at.y), (target.x, target.y), edgeD, myD, out door);
     }
 
-    // Evaluates shared perimeter shapes first, then preserves shared-base radius refusal when no plan covers the base containing the tile.
+    // Evaluates shared perimeter shapes and refuses only perimeter or door-side big roots.
     public static string SharedRootJoinRefusal(
         (int x, int y) tile,
-        IEnumerable<(BaseShape shape, (int x, int y) seed)> plans,
-        bool inAnyBase,
-        Func<(int x, int y), bool> inTileBase,
-        (int x, int y) tileBaseCenter,
-        string noPlanRefusal)
+        IEnumerable<(BaseShape shape, (int x, int y) seed)> plans)
     {
         if (plans != null)
         {
@@ -1307,17 +1290,7 @@ public static class AIBaseGuard
                 if (refusal != null) return refusal;
             }
         }
-        if (!inAnyBase) return null;
-        if (plans != null)
-        {
-            foreach (var p in plans)
-            {
-                if (p.shape == null) continue;
-                if ((inTileBase != null && inTileBase(p.seed)) || p.shape.Inside(tileBaseCenter.x, tileBaseCenter.y))
-                    return null;
-            }
-        }
-        return noPlanRefusal;
+        return null;
     }
 
     // Shared protection predicate for mine/gather/tunnel callers.
@@ -1330,6 +1303,13 @@ public static class AIBaseGuard
         if (isTargetWall) return "공용 기지 둘레·문 옆 벽이라 채집 불가";
         if (allowEdge || inEdgeOk) return null;
         return "공용 기지 둘레·문 옆 벽을 지나는 길이라 굴착 불가";
+    }
+
+    // Pre-break guard before TunnelSkill starts a child RootSkill on a route big root.
+    public static string TunnelBreakProtectedRootStop(bool isProtected, bool allowEdge, bool inEdgeOk)
+    {
+        if (!isProtected || allowEdge || inEdgeOk) return null;
+        return "공용 기지 둘레·문 옆 큰 뿌리를 지나는 길이라 굴착 불가";
     }
     public static string DoorFallText((int x, int y) d) => $"기지 문 ({d.x},{d.y}) 옆 벽 — 캐면 문이 떨어짐(문은 가방으로 들어감, 단계 3 실측) — 문 칸이 열려 둘레가 열림(적 지나감)";
 
@@ -1345,6 +1325,19 @@ public static class AIBaseGuard
             if (fact.OpensEdge) res.Add((w, fact.Text));
         }
         return res;
+    }
+
+    // Filters out PathBreak.RootTile entries so dig-edge wall allowlists only cover actual base walls.
+    public static List<((int x, int y) t, string note)> DigEdgeWalls(
+        IEnumerable<(int x, int y, bool isRootTile)> walls,
+        Func<(int x, int y), EdgeWallFact> factOf,
+        ICollection<(int x, int y)> ok = null)
+    {
+        if (walls == null) return new List<((int x, int y) t, string note)>();
+        var filtered = new List<(int x, int y)>();
+        foreach (var w in walls)
+            if (!w.isRootTile) filtered.Add((w.x, w.y));
+        return EdgeWallsOn(filtered, factOf, ok);
     }
 
     // the dig option's fact (the enemy dig option's words, with each wall's sentence): "" when no wall opens the edge
@@ -1384,15 +1377,10 @@ public static class AIBaseGuard
     public static string DigEdgeStopShape(List<((int x, int y) t, string note)> edge) =>
         $"멈춤: 길을 다시 찾으니 기지 둘레를 파는 길만 남음(고를 때 없던 둘레 벽).{DigEdgeShape(edge)} 문으로 가는 길이 없음";
 
-    // Live-run fix 7: a big root (or a placed object) on an edge tile closes the edge like a wall; cutting it opens the
-    // edge (the wood goal cut 7 edge roots and opened the base). "" when t is no edge tile.
-    // rootfast 검수 F1 (2026-11-15, 나무채집느림): a root a running root group may not take in as it comes into view — inside
-    // the base, or an edge tile in the candidate's words (EdgeTileNote below: the edge set off the inside, a hung door's side).
-    // null when it may; else the reason
+    // Refuses a big root on a base perimeter or hung-door side tile; allows base interior tiles.
     public static string RootJoinRefusal(BaseShape s, (int x, int y) t)
     {
         if (s == null) return null;
-        if (s.Inside(t.x, t.y)) return "기지 안 칸";
         string note = EdgeTileNote(s, t, "큰 뿌리");
         return note == "" ? null : note;
     }

@@ -135,6 +135,9 @@ public static class AIFarmBeds
         var taken = new bool[fit.Zone.Count];
         var picked = new List<(int i, bool fix, string seed, string to)>();
         var noDigSaid = new HashSet<string>(StringComparer.Ordinal);
+        var bedSeeds = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var b in beds ?? new List<FarmBed>())
+            if (!fit.Unknown(b.Seed) && tilesOf.ContainsKey(b.Seed)) bedSeeds.Add(b.Seed);
         foreach (var b in beds ?? new List<FarmBed>())
         {
             if (fit.Unknown(b.Seed) || !tilesOf.ContainsKey(b.Seed)) continue;
@@ -146,9 +149,10 @@ public static class AIFarmBeds
                     {
                         if (!at.TryGetValue((x, y), out int i) || taken[i]) continue;
                         var z = fit.Zone[i];
-                        if (z.Code == 'p' || z.NearRail) continue;
+                        if (z.NearRail) continue;
                         bool right = b.Ground != "" ? z.Ground == b.Ground : g.Contains(z.Ground);
-                        if (right && Usable(z.Code)) { taken[i] = true; picked.Add((i, false, b.Seed, z.Ground)); continue; }
+                        bool plantedOk = z.Code == 'p' && (string.IsNullOrEmpty(z.CropSeed) || z.CropSeed == b.Seed || !bedSeeds.Contains(z.CropSeed));
+                        if (right && (Usable(z.Code) || plantedOk)) { taken[i] = true; picked.Add((i, false, b.Seed, z.Ground)); continue; }
                         if (right || b.Ground == "" || !fit.GroundOn || string.IsNullOrEmpty(z.Ground) || z.Code != '.' && z.Code != 'd' && z.Code != ',') continue;
                         if (z.NearWater || z.NoDig) { water++; continue; }
                         taken[i] = true; picked.Add((i, true, b.Seed, b.Ground));
@@ -210,7 +214,8 @@ public static class AIFarmBeds
             for (int i = 0; i < fit.Zone.Count && got < c.tiles; i++)
             {
                 var z = fit.Zone[i];
-                if (!taken[i] && (Usable(z.Code) || z.Code == 'p') && g.Contains(z.Ground)) { taken[i] = true; got++; fc.Taken.Add((z.X, z.Y)); }
+                bool plantedOk = z.Code == 'p' && (string.IsNullOrEmpty(z.CropSeed) || z.CropSeed == c.seed || !bedSeeds.Contains(z.CropSeed));
+                if (!taken[i] && (Usable(z.Code) || plantedOk) && g.Contains(z.Ground)) { taken[i] = true; got++; fc.Taken.Add((z.X, z.Y)); }
             }
             int shortBy = c.tiles - got;
             bool widen = false;

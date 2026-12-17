@@ -28,7 +28,16 @@ public static class AIBaseAreaGrow
     public const string WhyGrowOff = "basearea-grow.off", WhyStopped = "recognition stopped", WhyNoRecord = "no record of the base point",
         WhyDisk = "disk record", WhyNoMap = "no judged map", WhyNoEncl = "judged map with no enclosure", WhyOtherPoint = "judged map of another base point";
 
-    public static string OffPath(string aiPlayersDir) => Path.Combine(aiPlayersDir, OffFile);
+    sealed class PathCache { public readonly string Dir, Path; public PathCache(string d, string p) { Dir = d; Path = p; } }
+    static PathCache _offCache;
+    public static string OffPath(string aiPlayersDir)
+    {
+        var c = System.Threading.Volatile.Read(ref _offCache);
+        if (c != null && string.Equals(c.Dir, aiPlayersDir, StringComparison.Ordinal)) return c.Path;
+        string p = Path.Combine(aiPlayersDir, OffFile);
+        if (aiPlayersDir != null) System.Threading.Volatile.Write(ref _offCache, new PathCache(aiPlayersDir, p));
+        return p;
+    }
     /// <summary>The grow switch: on unless basearea-grow.off is there; false when the look throws.</summary>
     public static bool SwitchOn(string aiPlayersDir, Func<string, bool> exists)
     {

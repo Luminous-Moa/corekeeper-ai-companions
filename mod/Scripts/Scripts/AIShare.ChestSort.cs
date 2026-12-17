@@ -216,6 +216,7 @@ public static partial class AIShare
             if (!mb.set || !AIChestSortBase.BaseAt(mb.x, mb.y, out var b) || ScopeOfBase(b) == ChestSortScope.None) return none;
             var rows = AIChestSortBase.Rows(b.Id, out bool live);
             var roles = RolesFor(server, b, rows, live);
+            if (ScopeOfBase(b) == ChestSortScope.Full && roles == null && _roles == null && NowMs < _rolesRetryMs) return none;
             if (roles != null) foreach (var r in rows) if (roles.Rank(r.Key, ChestGroup.Block) > 0) blockTiles.Add((r.X, r.Y));
             var f = AIBaseWiden.WidenPlaceFacts(rows, roles, live, b.Id, block.ToString(), want, StackOfName(server, block.ToString()), ChestPlacingBoard.Shared.Others(b.Id, AIAgent.Cur.Name, NowMs));
             return AIChestSort.PlaceAllowed(f);   // 기지 넓히기 1차 X13 (review-impl1 하7): ChestTaken by the store's pick only when it uses the decision
@@ -259,10 +260,21 @@ public static partial class AIShare
         string path = RolesPath(w);
         try
         {
-            string text = System.IO.File.Exists(path) ? System.IO.File.ReadAllText(path, System.Text.Encoding.UTF8)
-                : System.IO.File.Exists(path + ".tmp") ? System.IO.File.ReadAllText(path + ".tmp", System.Text.Encoding.UTF8) : "";
+            bool waited = AIRecords.WaitPath(path, "chest-roles.json load");
+            if (!waited)
+            {
+                _rolesRetryMs = NowMs + 5000;
+                AIPlayerSpikeMod.Log($"CHEST-ROLES: {path} writer busy (roles none, read again in 5 s)");
+                return null;
+            }
+            string text = "";
+            if (System.IO.File.Exists(path)) text = System.IO.File.ReadAllText(path, System.Text.Encoding.UTF8);
+            else if (System.IO.File.Exists(path + ".tmp"))
+            {
+                string tmpText = System.IO.File.ReadAllText(path + ".tmp", System.Text.Encoding.UTF8);
+                if (AICharLoad.LooksWhole(tmpText)) text = tmpText;
+            }
             var s = ChestRoleStore.Parse(text);
-            // review-k34 B4 (HEAD 결정): a file of another form is left unread and never saved over — the roles live in memory only this world
             if (s == null) { _roles = new ChestRoleStore(); _rolesMemoryOnly = true; AIPlayerSpikeMod.Log($"CHEST-ROLES: {path} is not a roles file of this form — left as it is (never saved over); the roles are kept in memory only"); return _roles; }
             _roles = s;
             AIPlayerSpikeMod.Log($"CHEST-ROLES: read {path} ({s.Bases.Count} bases)");
@@ -273,16 +285,23 @@ public static partial class AIShare
     private static void SaveRoles()
     {
         if (_roles == null || string.IsNullOrEmpty(_rolesWorld)) return;
-        RoledDrop();   // K5 (review-k5 L5): the roles changed — the deposits' / stores' copy of them is read again
-        if (_rolesMemoryOnly) { _rolesDirty = false; return; }   // review-k34 B4: the file there is of another form — not saved over
-        string path = RolesPath(_rolesWorld);
+        RoledDrop();
+        if (_rolesMemoryOnly) { _rolesDirty = false; return; }
+        string world = _rolesWorld;
+        string path = RolesPath(world);
+        var target = _roles;
         try
         {
-            System.IO.Directory.CreateDirectory(System.IO.Path.GetDirectoryName(path));
-            string tmp = path + ".tmp";
-            System.IO.File.WriteAllText(tmp, _roles.Write(), new System.Text.UTF8Encoding(false));
-            if (System.IO.File.Exists(path)) System.IO.File.Replace(tmp, path, null); else System.IO.File.Move(tmp, path);
+            string text = target.Write();
             _rolesDirty = false;
+            AIRecords.Writer.Replace(path, text, AIRecordWriter.Utf8, null, failedPath =>
+            {
+                if (ReferenceEquals(_roles, target) && _rolesWorld == world && string.Equals(path, failedPath, StringComparison.Ordinal))
+                {
+                    _rolesDirty = true;
+                    _rolesRetryMs = NowMs + 5000;
+                }
+            });
         }
         catch (Exception e) { _rolesDirty = true; _rolesRetryMs = NowMs + 5000; AIPlayerSpikeMod.LogError($"CHEST-ROLES: {path} not saved (kept in memory, tried again)", e); }
     }
@@ -387,12 +406,41 @@ public static partial class AIShare
     }
 
     // ---------------------------------------------------------------- inside
-    // the tile a place where names, else the base I stand in (StandingBase: the one I am in, else the main base) — "base" / an area
+    // Resolves a chest place where to target coordinates matching AIPlaceGoal.Resolve(..., place: true) without mixing main base and outposts.
     private static void PlaceTile(World server, Entity player, string where, out float x, out float y)
     {
-        if (AIPlanCode.TileOf(where, out int tx, out int ty)) { x = tx; y = ty; return; }
+        string w = (where ?? "").Trim();
+        if (AIBasePick.Parse(w, out bool pickMain, out int px, out int py))
+        {
+            if (pickMain) { var mb = AIShareBases.Main(SharedBases()); x = mb.X; y = mb.Y; return; }
+            x = px; y = py; return;
+        }
+        if (string.Equals(w, "core", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(w, "farm", StringComparison.OrdinalIgnoreCase)
+            || w.StartsWith("plan:", StringComparison.OrdinalIgnoreCase)
+            || w.StartsWith("base:", StringComparison.OrdinalIgnoreCase))
+        {
+            var mb = AIShareBases.Main(SharedBases());
+            x = mb.X; y = mb.Y; return;
+        }
+        if (string.Equals(w, "here", StringComparison.OrdinalIgnoreCase))
+        {
+            float3 hp = AIBody.Pos(server, player);
+            x = hp.x; y = hp.z; return;
+        }
+        if (AIChestAreas.IsArea(w) && AIChestAreas.Parse(w, out int2 min, out int size)) { x = min.x + size / 2f; y = min.y + size / 2f; return; }
+        if (AIPlanCode.TileOf(w, out int tx, out int ty)) { x = tx; y = ty; return; }
+        if (TryFirstPair(w, "rect:", out int rx, out int ry) || TryFirstPair(w, "line:", out rx, out ry)) { x = rx; y = ry; return; }
         float3 p = AIBody.Pos(server, player);
         var b = StandingBase(p.x, p.z); x = b.X; y = b.Y;
+    }
+
+    private static bool TryFirstPair(string w, string prefix, out int x, out int y)
+    {
+        x = y = 0;
+        if (!w.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) return false;
+        var parts = w.Substring(prefix.Length).Split(',');
+        return parts.Length >= 2 && int.TryParse(parts[0].Trim(), out x) && int.TryParse(parts[1].Trim(), out y);
     }
 
     // ofPlan: the steps judged belong to the plan running now (its ended takes stay in the bag, D-K5b); false: a plan just received (not set)
@@ -411,12 +459,12 @@ public static partial class AIShare
             var roles = readOnly
                 ? (ScopeOfBase(b) == ChestSortScope.Full ? Roles(readOnly: true)?.Get(b.Id) : null)
                 : RolesFor(server, b, rows, live);   // K4: the main base's roles (an outpost: none — 3-1's no-roles rule)
+            if (ScopeOfBase(b) == ChestSortScope.Full && roles == null && _roles == null && NowMs < _rolesRetryMs) return none;
             var f = new ChestPlaceFacts
             {
                 IsChest = true, InBase = true, Host = source == "host", Test = source == "test", Craft = craft, Count = count, Item = item.ToString(),
                 Chests = rows, Roles = roles, TableLive = live, BaseId = b.Id, Placing = ChestPlacingBoard.Shared.Others(b.Id, me, now),
             };
-            if (live) f.Want = WantNow(server, player, laterSteps, ofPlan ? PlanTakenNow() : null);
             f.UnusedWaiting = UnusedWaitBoard.Shared.Waiting(b.Id, now);   // 안 쓰는 물건 정리 X7a (결정 Q5 (a)): 안씀 pieces waiting for room
             var d = AIChestSort.PlaceAllowed(f);
             if (!readOnly)
@@ -430,29 +478,6 @@ public static partial class AIShare
         catch (Exception e) { AIPlayerSpikeMod.LogError("chestsort: chest check failed (as before)", e); return none; }
     }
 
-    // 3-1: what the chest would be for — the later store steps' items (gear too; a store with no item: the bag's surplus), else the bag's
-    // surplus as the T1 tidy reads it (AIShareRules.TidyPlan over TidyItems; no gear: Core WantOf leaves it out)
-    private static List<ChestWant> WantNow(World server, Entity player, IList<PlanStep> laterSteps, Dictionary<string, int> taken)
-    {
-        var inv = AIBody.InventoryCounts(server, player);
-        var rest = laterSteps ?? new List<PlanStep>();
-        var surplus = new List<ChestWant>();
-        // 가방 남김 기본값 후속 (2026-11-24, 위험 3): the chest items left out (AIChestSort.WantRows) — the chest to place is no surplus asking for room
-        foreach (var t in AIShareRules.TidyPlan(AIChestSort.WantRows(ChestTidyItems(server, player, rest, taken)), new HashSet<string>()))
-            if (t.Put > 0 && Enum.TryParse(t.Item, out ObjectID sid)) surplus.Add(WantOf(server, sid, t.Put));
-        var stores = new List<ChestWant>(); bool plain = false;
-        foreach (var st in rest)
-        {
-            if (st == null || st.Do != "store") continue;
-            if (string.IsNullOrEmpty(st.Item) || st.Item == "null" || st.Item == "none") { plain = true; continue; }
-            if (!AIBrain.TryItemPublic(st.Item, out ObjectID id, out _)) continue;
-            int have = inv.TryGetValue(id, out int k) ? k : 0;
-            int n = st.Count > 0 ? st.Count : Math.Max(0, have - Math.Max(0, st.Keep));
-            if (n > 0) stores.Add(WantOf(server, id, n));
-        }
-        if (plain) foreach (var w in surplus) if (w.Group != ChestGroup.Gear && !stores.Exists(s => s.Item == w.Item)) stores.Add(w);
-        return AIChestSort.WantOf(stores, surplus);
-    }
     // D-K5b (live-k5/cause.md 3-4 (나)): what this plan's take steps took out — the steps done and the one running — stays in the bag, as
     // TidySteps' T1 keeps it: the same steps (Done + Current) through the same rule (AIShareRules.PlanTaken). null: no plan
     private static Dictionary<string, int> PlanTakenNow()
@@ -460,11 +485,6 @@ public static partial class AIShare
         var st = AIPlanner.Cur.Plan;
         if (!st.Active) return null;
         return TidyBagNeeds.Taken(st, includeCurrent: true);
-    }
-    private static ChestWant WantOf(World server, ObjectID id, int n)
-    {
-        var facts = AIChestSortFacts.Read(server, id);
-        return new ChestWant { Item = id.ToString(), Group = AIChestSort.Group(facts), N = n, Stack = facts.Stack };
     }
 
     // a line logged when it differs from this member's last one of that key (the store goal's lines are built every decision)

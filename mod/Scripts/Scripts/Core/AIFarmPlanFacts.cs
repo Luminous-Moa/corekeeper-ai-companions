@@ -98,6 +98,7 @@ public struct FarmZoneTile
     public int X, Y;
     public char Code;          // '.' untilled hoeable · ',' the hoe cannot till · 'd' tilled, empty · 'p' a crop
     public string Ground;      // the ground's tileset ("" not known)
+    public string CropSeed;    // planted crop's seed name when Code == 'p' ("" not known)
     public bool NearWater;     // water or lava 4-next to it
     public bool NoDig;         // review-b10 좋음 5 (5.4 사실 7): ground the shovel cannot dig (Obsidian · ExcavationBorder · nonDiggableGroundTilesets)
     public bool NearRail;      // 기지 설계 3판 4.1 C4b: within 2 of rail or laid floor — the hoe would dig them out, the script does not till it (no room)

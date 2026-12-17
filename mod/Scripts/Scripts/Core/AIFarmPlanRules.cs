@@ -21,6 +21,7 @@ public sealed class FarmSeedFact
     public string Seed = "", Crop = "", Raw = "", Grounds = "";
     public int Bag, Chest, GrowSec, GroundOk = -1, Planted;
     public string Fixable = "";   // the usable blocks of its grounds with the ground fix on ("WallStoneBlock 6"; "" none): the line says a ground fix could seat it
+    public bool RootSpreads;      // true when this seed grows into a root-spreading plant
     public int Count => Bag + Chest;
 }
 
@@ -49,7 +50,7 @@ public sealed class FarmPlanVerdict
 public static class AIFarmPlanRules
 {
     public const int BedsCoordsRev = 3;   // a plan judged before this rev: its beds not shown again (their x could be the map head's digits)
-    public const int PromptRev = 4, MaxTiles = 200, MinTotal = 10, MaxTotal = 400, AskMax = 2;
+    public const int PromptRev = 5, MaxTiles = 200, MinTotal = 10, MaxTotal = 400, AskMax = 2;
 
     static string I(int v) => v.ToString(CultureInfo.InvariantCulture);
 
@@ -66,6 +67,7 @@ public static class AIFarmPlanRules
         if (s.GroundOk >= 0) sb.Append(" / 밭 구역에 맞는 바닥 ").Append(I(s.GroundOk)).Append("칸");
         sb.Append(" / 지금 심은 칸 ").Append(I(s.Planted));
         if (s.Fixable != "") sb.Append(" (바닥을 바꾸면 심을 수 있음: 쓸 수 있는 ").Append(s.Fixable).Append(')');
+        if (s.RootSpreads) sb.Append(" [큰 뿌리 번식 — 일반 기지 밭 비권장]");
         return sb.ToString();
     }
 
@@ -82,12 +84,13 @@ public static class AIFarmPlanRules
         sb.Append("- 합계가 밭 구역 자리보다 커도 된다(그러면 기지를 넓힌다). 한 작물 1~").Append(I(MaxTiles)).Append("칸, 합계 ").Append(I(MaxTotal)).Append("칸까지.\n");
         sb.Append("- 합계는 ").Append(I(MinTotal)).Append("칸 이상으로 정한다(씨앗이 적어도 거두면 씨앗이 다시 나오니 밭을 미리 잡는다).\n");
         sb.Append("- 심지 않을 씨앗 가운데 나중을 위해 남겨 둘 것은 keep_seeds에 적는다(상자에 둔다).\n");
+        sb.Append("- 주변 칸으로 통행을 막는 큰 뿌리를 번식시키는 씨앗은 일반 기지 밭에 심지 않고 keep_seeds에 둔다(호스트가 요청했거나 다른 심을 씨앗이 없을 때만 고른다).\n");
         sb.Append("- 씨앗 이름은 [씨앗] 줄의 이름을 그대로 쓴다.\n");
         if (ground)
         {
             sb.Append("- 밭 구역 칸에 작물을 앉히려면 beds에 작물·바닥·직사각형을 준다. 그 칸의 바닥이 다르면 프로그램이 삽으로 파고 맞는 블록으로 메운다(칸당 블록 1개).\n");
             sb.Append("- 칸을 파면 그 칸의 원래 바닥 블록(Wall…Block) 1개가 나오고, 다른 칸을 그 바닥으로 바꾸는 데 쓸 수 있다.\n");
-            sb.Append("- @(작물)·#(쓸 수 없음) 칸은 쓰지 않고, '못 바꿈' 줄의 칸은 바닥을 바꾸지 않는다. 이미 맞는 칸을 먼저 쓴다. 한 번에 바꾸는 칸은 ").Append(I(AIFarmBeds.MaxFixes)).Append("칸까지. 앞서 바꾼 칸은 되도록 그대로 둔다.\n");
+            sb.Append("- #(쓸 수 없음) 칸은 쓰지 않고, @(작물) 칸과 '못 바꿈' 줄의 칸은 바닥을 바꾸지 않는다(이미 바닥이 맞는 @(작물) 칸은 그 작물 구역에 넣을 수 있다). 이미 맞는 칸을 먼저 쓴다. 한 번에 바꾸는 칸은 ").Append(I(AIFarmBeds.MaxFixes)).Append("칸까지. 앞서 바꾼 칸은 되도록 그대로 둔다.\n");
             sb.Append("- 블록은 기지 안 것만 쓴다. 모자라면 그만큼 줄이고 why에 적는다.\n");
             sb.Append("- beds의 rects는 직사각형 [x1,y1,x2,y2](양끝 포함) 목록이고, [밭 구역] 지도의 월드 칸 좌표로 준다: x는 지도 머리의 x= 범위 안 값, y는 줄 앞 숫자. 맨 윗줄의 끝자리 숫자를 그대로 좌표로 쓰지 않는다.\n");
             sb.Append("답은 JSON 하나만: {\"crops\":[{\"seed\":\"씨앗 이름\",\"tiles\":12,\"why\":\"한 줄\"}],\"beds\":[{\"seed\":\"씨앗 이름\",\"ground\":\"바닥 이름\",\"rects\":[[x1,y1,x2,y2]]}],\"keep_seeds\":[\"씨앗 이름\"],\"why\":\"한두 문장\"}\n\n");
@@ -140,7 +143,16 @@ public static class AIFarmPlanRules
         if (d == null) return Fail(v, bad, asked);
         v.Why = ExpJson.GetS(d, "why");
         var known = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var s in input.Seeds) known.Add(s.Seed);
+        var rootSpread = new HashSet<string>(StringComparer.Ordinal);
+        bool hasNonRoot = false;
+        foreach (var s in input.Seeds)
+        {
+            known.Add(s.Seed);
+            if (s.RootSpreads) rootSpread.Add(s.Seed);
+            else hasNonRoot = true;
+        }
+        bool blockRootSpread = input.HostNotes.Count == 0 && hasNonRoot && rootSpread.Count > 0;
+        var droppedRoot = new List<string>();
         if (!(d.TryGetValue("crops", out var cv) && cv is List<object> cl)) return Fail(v, "crops 칸(작물 목록)이 없음", asked);
         var seen = new HashSet<string>(StringComparer.Ordinal);
         for (int i = 0; i < cl.Count; i++)
@@ -149,6 +161,13 @@ public static class AIFarmPlanRules
             string seed = ExpJson.GetS(c, "seed").Trim();
             if (!known.Contains(seed)) { v.Warnings.Add($"crops[{i}] 버림: 모르는 씨앗 '{seed}'"); continue; }
             if (!AIBasePlanSet.Num(c.TryGetValue("tiles", out var tv) ? tv : null, out int tiles) || tiles < 1 || tiles > MaxTiles) { v.Warnings.Add($"crops[{i}] {seed} 버림: tiles가 1~{MaxTiles} 정수가 아님"); continue; }
+            if (blockRootSpread && rootSpread.Contains(seed))
+            {
+                v.Warnings.Add($"crops[{i}] {seed} 버림: 큰 뿌리 번식 씨앗은 일반 기지 밭에서 제외하고 keep_seeds에 둠");
+                if (!v.KeepSeeds.Contains(seed)) v.KeepSeeds.Add(seed);
+                if (!droppedRoot.Contains(seed)) droppedRoot.Add(seed);
+                continue;
+            }
             if (!seen.Add(seed)) { v.Warnings.Add($"crops[{i}] {seed} 버림: 같은 씨앗이 또 나옴"); continue; }
             v.Crops.Add((seed, tiles, ExpJson.GetS(c, "why")));
         }
@@ -160,8 +179,9 @@ public static class AIFarmPlanRules
             if (!v.KeepSeeds.Contains(s)) v.KeepSeeds.Add(s);
         }
         v.Beds.AddRange(AIFarmBeds.Read(d, v.Warnings));
-        if (v.Crops.Count == 0) return Fail(v, "쓸 수 있는 작물이 없음", asked);
-        if (v.Total < MinTotal) return Fail(v, $"합계 {I(v.Total)}칸 < {I(MinTotal)}", asked);
+        string rootWhy = droppedRoot.Count > 0 ? $" (큰 뿌리 번식 씨앗 {string.Join(", ", droppedRoot)} 제외 — 큰 뿌리 번식 씨앗은 일반 기지 밭에 심지 말고 다른 씨앗으로 채움)" : "";
+        if (v.Crops.Count == 0) return Fail(v, "쓸 수 있는 작물이 없음" + rootWhy, asked);
+        if (v.Total < MinTotal) return Fail(v, $"합계 {I(v.Total)}칸 < {I(MinTotal)}" + rootWhy, asked);
         if (v.Total > MaxTotal) return Fail(v, $"합계 {I(v.Total)}칸 > {I(MaxTotal)}", asked);
         v.Result = FarmPlanVerdict.Kind.Accept;
         return v;

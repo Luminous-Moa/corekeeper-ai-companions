@@ -17,6 +17,7 @@ public static partial class AIShare
 
     public const string SmeltOrderOffFile = "smeltorder.off";
     private static bool _sordOff, _sordSaid; private static float _sordAt = float.NegativeInfinity;
+    private static string _smeltOffRoot, _smeltOffPath;
     // 고침 1 (하2): the first read (before any Tick: the planner runs first) reads the file at once — no frame on with smeltorder.off
     public static bool SmeltOrderOn { get { if (!_sordSaid) SmeltOrderSwitch(Time.realtimeSinceStartup); return !_sordOff; } }
     // the switch file, read at most every 2 s (from Tick); its SWITCH-FILE line at the first read and when it changes
@@ -25,7 +26,17 @@ public static partial class AIShare
         if (now - _sordAt < 2f && now >= _sordAt) return;
         _sordAt = now;
         bool off = false;
-        try { off = File.Exists(Path.Combine(Application.persistentDataPath, "AIPlayers", SmeltOrderOffFile)); } catch { }
+        try
+        {
+            string root = Application.persistentDataPath;
+            if (!string.Equals(_smeltOffRoot, root, StringComparison.Ordinal) || _smeltOffPath == null)
+            {
+                _smeltOffRoot = root;
+                _smeltOffPath = Path.Combine(root, "AIPlayers", SmeltOrderOffFile);
+            }
+            off = AIFileFlags.Exists(_smeltOffPath);
+        }
+        catch { }
         if (off == _sordOff && _sordSaid) return;
         _sordOff = off; _sordSaid = true;
         AIPlayerSpikeMod.Log($"SWITCH-FILE smelt order: {(off ? "OFF (smeltorder.off: a shared furnace's shares as before; the order book is kept as a shadow only)" : "ON (default; a shared furnace's results are split by the order they went in; AIPlayers/smeltorder.off turns it off)")}");
