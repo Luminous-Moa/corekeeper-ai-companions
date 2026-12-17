@@ -412,7 +412,10 @@ async function start() {
     console.error(e?.code === 'EADDRINUSE' ? `ai-bridge: 포트 ${PORT}이 이미 사용 중입니다 — 브리지가 이미 켜져 있는지 확인하세요.` : `ai-bridge: 서버 시작 실패: ${e?.message || e}`);
     process.exit(1);
   });
-  server.listen(PORT, '127.0.0.1', () => console.log(`ai-bridge listening on http://127.0.0.1:${server.address().port}`));
+  server.listen(PORT, '127.0.0.1', () => {
+    if (!FAKE_CHAT && llm) llm.pruneSeeds();
+    console.log(`ai-bridge listening on http://127.0.0.1:${server.address().port}`);
+  });
 }
 
 if (isMain()) await start();

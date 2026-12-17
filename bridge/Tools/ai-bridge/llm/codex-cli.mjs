@@ -146,6 +146,7 @@ async function ensureSeed({ key, bin, model, effort, system, deadline, signal, h
     const [exe, ...pre] = [].concat(bin);
     const seedDir = path.join(home, 'codex-seed-cwd');
     const seedOut = path.join(seedDir, `seed-${crypto.randomUUID()}.txt`);
+    entry.seedOut = seedOut;
     const args = codexSeedArgs({ model, effort, outFile: seedOut });
     const seedTimeout = 45000;
     entry.promise = (async () => {
@@ -296,4 +297,126 @@ export function helperDirs(home) {
     for (const e of fs.readdirSync(dir, { withFileTypes: true })) if (e.isDirectory()) { if (fs.existsSync(path.join(dir, e.name, '.lock'))) lock++; else noLock++; }
   } catch { /* no folder yet */ }
   return { lock, noLock, warn: noLock > 1000 };
+}
+
+const ROLLOUT_FILE_RE = /^rollout-.*\.jsonl$/i;
+const SEED_TMP_RE = /^seed-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.txt$/i;
+const YEAR_DIR_RE = /^\d{4}$/;
+const TWO_DIGIT_DIR_RE = /^\d{2}$/;
+
+// Resolve a nested directory strictly under `home` without traversing any symlink/junction.
+function safeSubdir(home, ...segments) {
+  let homeReal;
+  try {
+    const hst = fs.lstatSync(home);
+    if (hst.isSymbolicLink() || !hst.isDirectory()) return null;
+    homeReal = fs.realpathSync(home);
+  } catch { return null; }
+  let cur = home;
+  for (const seg of segments) {
+    cur = path.join(cur, seg);
+    try {
+      const st = fs.lstatSync(cur);
+      if (st.isSymbolicLink() || !st.isDirectory()) return null;
+      const real = fs.realpathSync(cur);
+      const rel = path.relative(homeReal, real);
+      if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) return null;
+    } catch { return null; }
+  }
+  return cur;
+}
+
+// Remove old rollout session files under <home>/codex-home/sessions/YYYY/MM/DD and orphaned seed-<uuid>.txt files under <home>/codex-seed-cwd.
+// Never follows symlinks/junctions (including on root folders) and never throws. Active and in-flight seeds are protected.
+export function pruneOldSeeds(home, options) {
+  const out = { removed: 0, kept: 0, dirsRemoved: 0, seedTmpRemoved: 0 };
+  if (!home || typeof home !== 'string') return out;
+  const opts = options && typeof options === 'object' ? options : {};
+  const maxAgeMs = opts.maxAgeMs ?? 24 * 60 * 60 * 1000;
+  const maxKeep = opts.maxKeep ?? 20;
+  const nowMs = Number.isFinite(opts.nowMs) ? opts.nowMs : Date.now();
+  const keepCap = Number.isFinite(maxKeep) && maxKeep >= 0 ? Math.floor(maxKeep) : 20;
+  const ageLimit = Number.isFinite(maxAgeMs) && maxAgeMs >= 0 ? maxAgeMs : 24 * 60 * 60 * 1000;
+  const activeTids = new Set([...seedCache.values()].map((s) => s?.threadId).filter(Boolean));
+  const hasInFlight = inFlightSeeds.size > 0;
+  const activeSeedOuts = new Set([...inFlightSeeds.values()].map((e) => e?.seedOut).filter(Boolean));
+
+  const sessionsRoot = safeSubdir(home, 'codex-home', 'sessions');
+  if (sessionsRoot) {
+    const found = [];
+    const dayDirs = [], monthDirs = [], yearDirs = [];
+    const listDirs = (dir, re) => {
+      try {
+        return fs.readdirSync(dir, { withFileTypes: true })
+          .filter((e) => !e.isSymbolicLink() && e.isDirectory() && re.test(e.name))
+          .map((e) => path.join(dir, e.name));
+      } catch { return []; }
+    };
+    for (const yDir of listDirs(sessionsRoot, YEAR_DIR_RE)) {
+      yearDirs.push(yDir);
+      for (const mDir of listDirs(yDir, TWO_DIGIT_DIR_RE)) {
+        monthDirs.push(mDir);
+        for (const dDir of listDirs(mDir, TWO_DIGIT_DIR_RE)) {
+          dayDirs.push(dDir);
+          let files;
+          try { files = fs.readdirSync(dDir, { withFileTypes: true }); } catch { continue; }
+          for (const e of files) {
+            if (e.isSymbolicLink() || !e.isFile() || !ROLLOUT_FILE_RE.test(e.name)) continue;
+            const full = path.join(dDir, e.name);
+            try {
+              const st = fs.lstatSync(full);
+              if (!st.isSymbolicLink() && st.isFile()) found.push({ full, name: e.name, mtimeMs: st.mtimeMs });
+            } catch { /* vanished */ }
+          }
+        }
+      }
+    }
+    found.sort((a, b) => b.mtimeMs - a.mtimeMs);
+    let keptNonActive = 0;
+    for (const item of found) {
+      let isActive = false;
+      for (const tid of activeTids) {
+        if (item.name.endsWith(`-${tid}.jsonl`) || item.name === `rollout-${tid}.jsonl`) { isActive = true; break; }
+      }
+      if (!isActive && hasInFlight && nowMs - item.mtimeMs < 60_000) isActive = true;
+      if (isActive) { out.kept++; continue; }
+      const tooOld = nowMs - item.mtimeMs > ageLimit;
+      const overCap = keptNonActive >= keepCap;
+      if (tooOld || overCap) {
+        try { fs.unlinkSync(item.full); out.removed++; } catch { out.kept++; }
+      } else {
+        keptNonActive++;
+        out.kept++;
+      }
+    }
+    for (const group of [dayDirs, monthDirs, yearDirs]) {
+      for (const dir of group) {
+        try {
+          if (fs.readdirSync(dir).length === 0) {
+            fs.rmdirSync(dir);
+            out.dirsRemoved++;
+          }
+        } catch { /* non-empty or busy */ }
+      }
+    }
+  }
+
+  const seedDir = safeSubdir(home, 'codex-seed-cwd');
+  if (seedDir) {
+    try {
+      for (const e of fs.readdirSync(seedDir, { withFileTypes: true })) {
+        if (e.isSymbolicLink() || !e.isFile() || !SEED_TMP_RE.test(e.name)) continue;
+        const full = path.join(seedDir, e.name);
+        if (activeSeedOuts.has(full)) continue;
+        try {
+          const st = fs.lstatSync(full);
+          if (!st.isSymbolicLink() && st.isFile() && nowMs - st.mtimeMs > ageLimit) {
+            fs.unlinkSync(full);
+            out.seedTmpRemoved++;
+          }
+        } catch { /* vanished */ }
+      }
+    } catch { /* no seedDir yet */ }
+  }
+  return out;
 }

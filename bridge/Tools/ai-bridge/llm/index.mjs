@@ -135,5 +135,13 @@ export function createLlm({ table, secrets = {}, home = bridgeHome(), cliDir = S
     return { 'claude-cli': await C.version({ bin: bin.claude, home }), 'codex-cli': await X.version({ bin: bin.codex, home }), '@anthropic-ai/sdk': sdk('@anthropic-ai/sdk'), openai: sdk('openai') };
   }
 
-  return { call, cancel, status, check, versions };
+  // Bridge-startup only: prune old codex seed sessions once the bridge owns its port (never called by read-only check/status).
+  function pruneSeeds(options) {
+    if (!waysOf(table).includes('codex-cli')) return { removed: 0, kept: 0, dirsRemoved: 0, seedTmpRemoved: 0 };
+    const p = X.pruneOldSeeds(home, options);
+    if (p.removed > 0 || p.dirsRemoved > 0 || p.seedTmpRemoved > 0) log({ event: 'codex_seeds_pruned', ...p });
+    return p;
+  }
+
+  return { call, cancel, status, check, versions, pruneSeeds };
 }
