@@ -31,9 +31,18 @@ public static class ExpJson
     public static string Esc(string s)
     {
         if (string.IsNullOrEmpty(s)) return "";
-        var sb = new StringBuilder(s.Length + 8);
-        foreach (char c in s)
+        int first = -1;
+        for (int i = 0; i < s.Length; i++)
         {
+            char c = s[i];
+            if (c == '\\' || c == '"' || c < 0x20) { first = i; break; }
+        }
+        if (first < 0) return s;
+        var sb = new StringBuilder(s.Length + 8);
+        if (first > 0) sb.Append(s, 0, first);
+        for (int i = first; i < s.Length; i++)
+        {
+            char c = s[i];
             switch (c)
             {
                 case '\\': sb.Append("\\\\"); break;

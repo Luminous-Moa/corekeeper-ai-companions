@@ -16,6 +16,8 @@ internal sealed class InFlightReport
     public long TimelineSeqAtGather;      // Gather 끝 시점 AITimelineSeq.Current() 스냅숏
     public int Rev, Downs, OrderSeq;
     public string Trigger = "", PlanSource;
+    public bool IsReask;
+    public bool IsBackoff;
     public AIGoal Goal;
     public float StartAt;
     public bool ThinkTold;
@@ -57,11 +59,16 @@ public static partial class AIPlanner
     private static BuiltReport BuildReport(World server, Entity player, string trigger, out int reportId)
         => AIPlanReport.BuildReport(server, player, trigger, out reportId);
 
-    private static void Down(float now, string why, float retryIn, string trigger)
+    private static void Down(float now, string why, float retryIn, string trigger, bool isReask = false, bool isBackoff = false)
     {
         bool first = S._down == null;
         S._down = why; _retryAt = now + retryIn;
-        if (KeepForRetry(trigger ?? "retry", why)) _pendingTrigger = trigger ?? "retry";
+        string want = trigger ?? "retry";
+        if (KeepForRetry(want, why))
+        {
+            _pendingTrigger = want;
+            if (_pendingTrigger == want) { S._pendingIsReask = isReask; S._pendingIsBackoff = isBackoff; }
+        }
         AIPlayerSpikeMod.Log($"PLANNER: upper LLM unavailable ({why}); auto stays on, asking again in {retryIn:F0}s");
         if (!S._downTold || first) { S._downTold = true; AIPlayerSpikeMod.Reply($"[{AIAgent.Cur.Name}] 위쪽 LLM을 지금 쓸 수 없음({Trim(why, 80)}). {retryIn / 60f:F0}분 뒤 다시 묻습니다. 그동안 목표가 없으면 제자리에서 기다립니다.", ChatKind.Error); }
     }
@@ -85,7 +92,7 @@ public static partial class AIPlanner
         if (d == null) return;
         Dropped++;
         // Restore trigger before SettleDelivery so BagTidyAnswerEnd sees _pendingTrigger.
-        RestoreTrigger(d.Trigger);
+        RestoreTrigger(d.Trigger, d.IsReask, d.IsBackoff);
         SettleDelivery(SettleMode.Lost);
         AIPlayerSpikeMod.Log($"PLANNER: request dropped ({why}); trigger '{_pendingTrigger}' waits for the release");
     }
@@ -133,7 +140,6 @@ public static partial class AIPlanner
             clearFarmNotes: d.FarmFixNotesTaken,
             clearFirstRepair: d.FirstRepairCarried,
             clearExpedition: true,
-            clearK3Since: !d.Dispatched,
             resetHeldFirst: d.MarkedHeldFirst,
             resetPauseReport: d.MarkedPauseReport);
         AlertsSettled(rid, false);
@@ -158,24 +164,35 @@ public static partial class AIPlanner
     }
 
     // Incoming trigger during hold / return / _inAnswer accepts equal-or-higher priority (>=) so newer host_goal replaces older host_said.
-    private static void HoldTrigger(string trigger)
+    private static void HoldTrigger(string trigger, bool isReask = false, bool isBackoff = false)
     {
         if (trigger == null) return;
-        if (_pendingTrigger == null || PlanInbox.Priority(trigger) >= PlanInbox.Priority(_pendingTrigger)) _pendingTrigger = trigger;
+        if (_pendingTrigger == null || PlanInbox.Priority(trigger) >= PlanInbox.Priority(_pendingTrigger))
+        {
+            _pendingTrigger = trigger;
+            if (_pendingTrigger == trigger) { S._pendingIsReask = isReask; S._pendingIsBackoff = isBackoff; }
+        }
     }
 
     // Restoring an unsent-discarded / cancelled / rolled-back trigger uses strict > so it never overwrites a newer equal-priority trigger.
-    private static void RestoreTrigger(string trigger)
+    private static void RestoreTrigger(string trigger, bool isReask = false, bool isBackoff = false)
     {
         if (trigger == null) return;
-        if (_pendingTrigger == null || PlanInbox.Priority(trigger) > PlanInbox.Priority(_pendingTrigger)) _pendingTrigger = trigger;
+        if (_pendingTrigger == null || PlanInbox.Priority(trigger) > PlanInbox.Priority(_pendingTrigger))
+        {
+            _pendingTrigger = trigger;
+            if (_pendingTrigger == trigger) { S._pendingIsReask = isReask; S._pendingIsBackoff = isBackoff; }
+        }
     }
 
     // 3-지연.md: timed for the frame profiler (AIFrameProf): building and sending the upper-LLM report in the game
     private static void Report(World server, Entity player, string trigger)
     { RouteFlushIdle(); using (AIFrameProf.S("planner.report")) ReportImpl(server, player, trigger); }
 
-    private static void ReportImpl(World server, Entity player, string trigger)
+    private static void Report(World server, Entity player, string trigger, bool isReask, bool isBackoff = false)
+    { RouteFlushIdle(); using (AIFrameProf.S("planner.report")) ReportImpl(server, player, trigger, isReask, isBackoff); }
+
+    private static void ReportImpl(World server, Entity player, string trigger, bool isReask = false, bool isBackoff = false)
     {
         if (AITestControl.UpperOff)
         {
@@ -185,25 +202,27 @@ public static partial class AIPlanner
             AIPlayerSpikeMod.Log($"TEST-ONLY upper off: report '{trigger}' dropped (no upper-model call)");
             return;
         }
-        if (AITestControl.Held) { HoldTrigger(trigger); AIPlayerSpikeMod.Log($"PLANNER: report '{trigger}' held (/ai hold); waiting '{_pendingTrigger}'"); return; }
-        if (AITestControl.ReturnHoldsReport) { HoldTrigger(trigger); AIPlayerSpikeMod.Log($"PLANNER: report '{trigger}' held (TEST-ONLY arena return on its way); waiting '{_pendingTrigger}'"); return; }
+        if (AITestControl.Held) { HoldTrigger(trigger, isReask, isBackoff); AIPlayerSpikeMod.Log($"PLANNER: report '{trigger}' held (/ai hold); waiting '{_pendingTrigger}'"); return; }
+        if (AITestControl.ReturnHoldsReport) { HoldTrigger(trigger, isReask, isBackoff); AIPlayerSpikeMod.Log($"PLANNER: report '{trigger}' held (TEST-ONLY arena return on its way); waiting '{_pendingTrigger}'"); return; }
         if (S._inAnswer)
         {
             float now = Time.realtimeSinceStartup;
-            HoldTrigger(trigger);
+            HoldTrigger(trigger, isReask, isBackoff);
             // Clear stale future _retryAt when not down; clamp past _retryAt to now when down.
             if (S._down == null) _retryAt = now;
             else if (_retryAt < now) _retryAt = now;
             AIPlayerSpikeMod.Log($"PLANNER: report '{trigger}' deferred (inside Answer); waiting '{_pendingTrigger}'");
             return;
         }
-        if (HasWaitingRequest) { _pendingTrigger = trigger; return; }
-        if (S._down != null && Time.realtimeSinceStartup < _retryAt) { _pendingTrigger = trigger; AIPlayerSpikeMod.Log($"PLANNER: report '{trigger}' kept for the retry in {_retryAt - Time.realtimeSinceStartup:F0}s ({S._down})"); return; }
+        if (HasWaitingRequest) { _pendingTrigger = trigger; if (_pendingTrigger == trigger) { S._pendingIsReask = isReask; S._pendingIsBackoff = isBackoff; } return; }
+        if (S._down != null && Time.realtimeSinceStartup < _retryAt) { _pendingTrigger = trigger; if (_pendingTrigger == trigger) { S._pendingIsReask = isReask; S._pendingIsBackoff = isBackoff; } AIPlayerSpikeMod.Log($"PLANNER: report '{trigger}' kept for the retry in {_retryAt - Time.realtimeSinceStartup:F0}s ({S._down})"); return; }
         if (S.Inbox.HasPending)
         {
             string w = S.Inbox.Pending.Kind;
-            if (PlanInbox.Priority(w) > PlanInbox.Priority(trigger)) trigger = w;
+            if (PlanInbox.Priority(w) > PlanInbox.Priority(trigger)) { trigger = w; isReask = S._pendingIsReask; isBackoff = S._pendingIsBackoff; }
             S.Inbox.Clear();
+            S._pendingIsReask = false;
+            S._pendingIsBackoff = false;
         }
         int g0 = GC.CollectionCount(0), g1 = GC.CollectionCount(1), g2 = GC.CollectionCount(2);
         double cpu0 = AISysProbe.ThreadCpuMs();
@@ -236,7 +255,7 @@ public static partial class AIPlanner
             long needBarrier = AIRecords.Writer.Barrier();
             long heldAtTicks = System.Diagnostics.Stopwatch.GetTimestamp();
             bool held = !AIRecords.Writer.IsDone(needBarrier);
-            bool heldView = AIPlanRules.HeldView(S.Plan.IsHeld, AIBrain.Goal.IsReal, AIBrain.Goal.source, S.HeldK3Source);
+            bool heldView = AIPlanRules.HeldView(S.Plan.IsHeld, AIBrain.Goal.IsReal);
             string planSource = AIPlanRules.PlanKey(S.Plan.Active, S.Plan.Source, heldView, S.Plan.Held?.Source);
             string sentLine = $"PLANNER: report #{rid} sent trigger={trigger} rev={rev} reportChars={report.Length} buildMs={reportMs:F1}{buildExtra}";
             d = new InFlightReport
@@ -249,6 +268,8 @@ public static partial class AIPlanner
                 Downs = AIVitals.Downs,
                 OrderSeq = S.HostOrderSeq,
                 Trigger = trigger ?? "",
+                IsReask = isReask,
+                IsBackoff = isBackoff,
                 PlanSource = planSource,
                 Goal = AIGoals.Goal,
                 StartAt = Time.realtimeSinceStartup,
@@ -284,7 +305,7 @@ public static partial class AIPlanner
         catch
         {
             // Restore taken trigger before RollbackUnbuilt so BagTidyAnswerEnd sees _pendingTrigger.
-            RestoreTrigger(trigger);
+            RestoreTrigger(trigger, isReask, isBackoff);
             RollbackUnbuilt(rid, req);
             throw;
         }
@@ -299,7 +320,7 @@ public static partial class AIPlanner
                 // Roll back only if SendWebRequest failed before Dispatched became true (never resend on post-send exception).
                 if (!d.Dispatched && ReferenceEquals(S.Delivery, d))
                 {
-                    RestoreTrigger(d.Trigger);
+                    RestoreTrigger(d.Trigger, d.IsReask, d.IsBackoff);
                     SettleDelivery(SettleMode.Lost);
                 }
                 throw;
@@ -317,7 +338,6 @@ public static partial class AIPlanner
             clearFarmNotes: true,
             clearFirstRepair: rid > 0,
             clearExpedition: rid > 0,
-            clearK3Since: rid > 0,
             resetHeldFirst: false,
             resetPauseReport: false);
         if (rid > 0) BagTidyAnswerEnd(rid, false);
@@ -330,7 +350,6 @@ public static partial class AIPlanner
         bool clearFarmNotes,
         bool clearFirstRepair,
         bool clearExpedition,
-        bool clearK3Since,
         bool resetHeldFirst,
         bool resetPauseReport)
     {
@@ -338,12 +357,6 @@ public static partial class AIPlanner
         if (clearFarmNotes) AIBasePlan.FarmFixNotesSettled(meId, false);
         if (clearFirstRepair && rid > 0) AIFirstRepair.Lost(meId, rid);
         if (clearExpedition && rid > 0) AIExpedition.ReportLost(rid);
-        if (clearK3Since && rid > 0 && S.K3.Since != null)
-        {
-            if (S.K3.Since.Report == rid) S.K3.Since.Report = 0;
-            for (int i = 0; i < S.K3.Since.Puts.Count; i++)
-                if (S.K3.Since.Puts[i].LastSent == rid) S.K3.Since.Puts[i].LastSent = 0;
-        }
         if (resetHeldFirst && S.Plan.IsHeld && S.Plan.Held.FirstReport == rid) S.Plan.Held.FirstReport = 0;
         if (resetPauseReport && S._pauseReport == rid) S._pauseReport = 0;
     }
@@ -362,6 +375,7 @@ public static partial class AIPlanner
         S._reqReport = d.ReportId;
         S._reqTrigger = d.Trigger;
         S._reqOrderSeq = d.OrderSeq;
+        if (!d.IsReask && !d.IsBackoff) _askedAgain = false;
         Calls++;
         S._lastPlanAt = now;
         // Mark Held.FirstReport / _pauseReport only if the current hold/pause identity still matches what Gather built.
@@ -407,17 +421,17 @@ public static partial class AIPlanner
         // /ai hold or arena return started while report was held -> cancel unsent delivery and restore trigger.
         if (AITestControl.Held || AITestControl.ReturnHoldsReport)
         {
-            RestoreTrigger(d.Trigger);
+            RestoreTrigger(d.Trigger, d.IsReask, d.IsBackoff);
             SettleDelivery(SettleMode.Lost, now);
             AIPlayerSpikeMod.Log($"PLANNER: held report #{d.ReportId} cancelled before send ({(AITestControl.Held ? "/ai hold" : "arena return")}); trigger '{_pendingTrigger}' waits");
             return;
         }
         // Goal rev changed (outside same plan) or down occurred while held -> discard stale unsent body and rebuild now.
-        bool heldView = AIPlanRules.HeldView(S.Plan.IsHeld, AIBrain.Goal.IsReal, AIBrain.Goal.source, S.HeldK3Source);
+        bool heldView = AIPlanRules.HeldView(S.Plan.IsHeld, AIBrain.Goal.IsReal);
         bool revStale = AIPlanRules.RevStale(d.Rev, AIBrain.GoalRevision, d.PlanSource, AIPlanRules.PlanNow(S.Plan.Active || heldView, AIPlanRules.PlanKey(S.Plan.Active, S.Plan.Source, heldView, S.Plan.Held?.Source), null, AIBrain.Goal.IsReal));
         if (revStale || AIVitals.Downs != d.Downs)
         {
-            RestoreTrigger(d.Trigger);
+            RestoreTrigger(d.Trigger, d.IsReask, d.IsBackoff);
             SettleDelivery(SettleMode.Lost, now);
             _retryAt = now;
             AIPlayerSpikeMod.Log($"PLANNER: held report #{d.ReportId} invalidated before send ({(revStale ? $"goal_rev {d.Rev}->{AIBrain.GoalRevision}" : $"downs {d.Downs}->{AIVitals.Downs}")}); rebuilding '{_pendingTrigger}'");
@@ -547,7 +561,6 @@ public static partial class AIPlanner
                 clearFarmNotes: d.FarmFixNotesTaken,
                 clearFirstRepair: d.FirstRepairCarried,
                 clearExpedition: true,
-                clearK3Since: !d.Dispatched,
                 resetHeldFirst: false,
                 resetPauseReport: false);
         }
@@ -609,12 +622,15 @@ public static partial class AIPlanner
         AIPlayerSpikeMod.Log($"PLAN {AIAgent.Cur.Name}: owed {owed} goes with the waiting report ({w} -> {_pendingTrigger})");
     }
 
-    // A re-ask after a rejected answer goes now. The host's words keep their trigger (chat boundary stays unadvanced on Lost);
-    // other reports go as "retry".
-    private static void AskAgainNow(float now)
+    // A re-ask after a rejected answer goes now unless a higher-priority report is already waiting.
+    private static bool AskAgainNow(float now)
     {
-        if (AIPlanRules.IsHostTrigger(_reqTrigger)) _pendingTrigger = _reqTrigger;
-        else _pendingTrigger = "retry";
+        string want = AIPlanRules.IsHostTrigger(_reqTrigger) ? _reqTrigger : "retry";
+        if (_pendingTrigger != null && PlanInbox.Priority(want) < PlanInbox.Priority(_pendingTrigger))
+            return false;
+        _pendingTrigger = want;
         _retryAt = now;
+        S._pendingIsReask = true;
+        return true;
     }
 }

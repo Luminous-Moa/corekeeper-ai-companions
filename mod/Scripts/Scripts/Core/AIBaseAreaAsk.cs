@@ -1190,7 +1190,6 @@ public static class AIBaseAreaReport
         else if (f.Source == "fallback") sb.Append($"임시 범위(LLM 판단 못 함{(string.IsNullOrEmpty(f.Why) ? "" : ": " + Cut(f.Why, 50))}), 구역 {zones}개 {tiles}칸");
         else if (f.Source == "host") sb.Append($"호스트가 정한 범위, 구역 {zones}개 {tiles}칸");
         else if (f.Local) sb.Append($"코드가 정함(흔적 없음): 기지점이 있는 방 구역 {zones}개 {tiles}칸, {Ago(f.NowSec - f.Unix)} 전");
-        else if (f.EmptyCore) sb.Append($"고른 곳 없음({(string.IsNullOrEmpty(f.Member) ? "LLM" : f.Member)}) — 기지점이 있는 방 {tiles}칸으로 봐");
         else sb.Append($"구역 {zones}개 {tiles}칸, {Ago(f.NowSec - f.Unix)} 전 {(string.IsNullOrEmpty(f.Member) ? "LLM" : f.Member)} 판단");
         if (f.PinPlaces > 0) sb.Append($" · 호스트 고정 {f.PinPlaces}곳");
         int dug = f.Dug;
@@ -1259,14 +1258,14 @@ public sealed class BaseAreaAskFact
 
 /// <summary>
 /// The main base's range as the report's base.area fields need it, read off the record at Gather: how it was decided (Source, Local,
-/// IsEmpty, EmptyCore, Member, the judge's Why), zones and tiles in use, host pins, dug tiles, the open questions, a wide base zone
+/// IsEmpty, Member, the judge's Why), zones and tiles in use, host pins, dug tiles, the open questions, a wide base zone
 /// (WideArea when HasWide), the record's and the report's time. WallNote is the watch's wall and stop note as the game side says it;
 /// NoticeSaid is what the mod told the host of the range (area_notice) and NoticeAgoS its age.
 /// </summary>
 public sealed class BaseAreaFact
 {
     public int Zones, Tiles, PinPlaces, Dug;
-    public bool IsEmpty, Local, EmptyCore, Partial;
+    public bool IsEmpty, Local, Partial;
     public string Source = "", Member = "", Why = "";
     public long Unix, NowSec;
     public bool HasWide; public int WideArea;
@@ -1280,7 +1279,7 @@ public sealed class BaseAreaFact
         var f = new BaseAreaFact
         {
             Zones = rec.ZonesChosen.Count, Tiles = rec.ToRange().Inside.Count,
-            IsEmpty = rec.IsEmpty, Local = rec.Local, EmptyCore = rec.EmptyCore, Partial = rec.Partial,
+            IsEmpty = rec.IsEmpty, Local = rec.Local, Partial = rec.Partial,
             Source = rec.Source, Member = rec.Member, Why = rec.Why, Unix = rec.Unix, NowSec = nowSec,
             PinPlaces = rec.Pins.Places, Dug = rec.Pins.DugTiles().Count,
             WallNote = wallNote,

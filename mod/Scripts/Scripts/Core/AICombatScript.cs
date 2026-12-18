@@ -54,7 +54,8 @@ public class CombatScriptParams : StepScriptParams
     public float LightTiles = 8f, LightHitSeconds = 1.5f;   // the light keep: the enemy targets me (or hit me this recently), this near, nothing between
     public float SenseTiles = 12f;                      // enemies read every frame (design 2.2)
     public float TailCutTiles = 6f;                     // a threat that targets me this near cuts a door-closing tail (design 2.1)
-    public float StuckReleaseSeconds = 15f;             // review 2, 2.1-1: target health unchanged and no hit this long → release
+    public float StuckReleaseSeconds = 15f;             // target health unchanged and no hit this long → release
+    public float NoDamageStuckSeconds = 12f;            // one-sided stuck: hurt without dealing damage this long → escape
     public float NoThreatHurtSeconds = 2f;              // design 2.3 '위협 없음' (가): no threat but hurt this long → release
     public int MaxEmergencyStops = 3;                   // 3rd real exception stops combat script into emergency back-off
     public float EmergencyCooldownSeconds = 1.0f;       // back-off cooldown after 1st/2nd real exception
@@ -130,6 +131,11 @@ public class CombatScriptParams : StepScriptParams
     // "cannot flee" ④ (AICombatFlee.RangedPursuitCost) [실기 근접여러마리 2·3차, 첫 값 — 실기로 맞춤]: a flight's pace is this share of my walk
     // (5 flights from CavelingSkirmisher: 2.9~3.6 tiles/s, mean 3.2 of 5.7), and this share of a ranged chaser's shots hits a running body (12 of 19)
     public float FleeRunShare = 0.55f, FleeShotHitShare = 0.6f;
+    public float PursuitFreeDist = 8.0f;                // ranged pursuer at or beyond this distance does not block flee
+    public int PursuitMaxThreats = 1;                   // ranged pursuer only blocks flee in 1v1 (threats <= this)
+    public float RangedQuietWindowSeconds = 30f;        // window to count zero-contact sense-ranged mode ends
+    public int RangedQuietMaxCount = 2;                 // zero-contact sense-ranged ends in window before short pass
+    public float RangedQuietPassSeconds = 15f;          // short suppression duration for repeated zero-contact ranged corner entries
     public float FleeReentrySeconds = 30f;              // design 6 / 8.2 cs-flee: the same enemy taken again this soon after an escape is counted
     public float FleeAwayTiles = 8f;                    // the open tile away: the lower bound of its score cap (AICombatFlee.AwayCap = max(this, FleeClearTiles) + 1 — FleeClearTiles decides it now); also the old keep-away pick's minDist in the tests
     public float FleeClearTiles = 10f, FleeClearSeconds = 2f, FleeMinTiles = 4f;   // escaped: no enemy this near targets me for this long, after this many tiles
@@ -542,9 +548,9 @@ public sealed class CombatScriptState : StepScriptState
     public float FleePendingUntil = -1f;
     public bool FleePending(float now) => now < FleePendingUntil;
     public void LatchFleePending(string why, float now, CombatScriptParams P) { CannotFleeUntil = FleePendingUntil = now + P.FleePendingSeconds; CannotFleeWhy = why ?? ""; }
-    // the progress clock (review 2, 2.1-1): the target and its health, when either last changed, when I was last hit
+    // Progress clock: target and its health, last change, last observed dealt damage, last hurt.
     public int TargetId = -1, TargetHp = -1;
-    public float TargetHpAt = -1f, LastHurtAt = -999f;
+    public float TargetHpAt = -1f, LastDealtAt = -1f, LastHurtAt = -999f;
     float _noThreatHurtSince = -1f;
     // 2d-1a (design-2d.md 개정 2): the charge body's memory of this fight (Core/AICombatCommit.cs — the forced count and the
     // relocations outlive a restarted skill) and the round line's counts: the charges of the held one when it was taken (-1 not
@@ -618,7 +624,7 @@ public sealed class CombatScriptState : StepScriptState
         FirstTakeHandled = false;
         Starts = 0; Restarts = 0; TailCuts = 0; Exceptions = 0; Stance = "";
         MeleeSlot = -1; HeldId = -1; KilledAt = -1f; Swings = 0; SwingsUnderGate = 0; SwingsUnderGateOverTick = 0; Tells0 = 0; Hits0 = 0; OneHitSeen = 0; PerSwingSeen = 0; TakeX = 0f; TakeY = 0f; MaxFromTake = 0f; Downed = false;
-        TargetId = -1; TargetHp = -1; TargetHpAt = -1f; LastHurtAt = -999f; _noThreatHurtSince = -1f;
+        TargetId = -1; TargetHp = -1; TargetHpAt = -1f; LastDealtAt = -1f; LastHurtAt = -999f; _noThreatHurtSince = -1f;
         MyHitSum = 0; MyHitN = 0; EngageRule = ""; RetreatRule = ""; LeaveRule = ""; RetreatSaid = -1; HeldBackSaid = false; EngageNoted = false; HpAtFight = -1;
         EngageNoteKey = ""; EngageSeq = 0; EngageAt = -1f; EngageHits0 = 0; EngageKilledAt = -1f; EscapeHp = -1; EscapeHits = -1; EngageRetreatRule = ""; EngageLeaveRule = "";
         FleeOrder = false; Fleeing = false; FleeHealth = false; FleeUnwinnable = false; FleeFoeName = ""; FleeEarlyHealth = false; RespawnEvacuate = false; FleeFightOn = false; FleeWhy = ""; FleePlanned = null;
@@ -646,8 +652,11 @@ public sealed class CombatScriptState : StepScriptState
         if (SafetyHeld) { SafetyHeld = false; Retakes++; Count("retake"); }
         CommitBody.ClearTransient();   // review-2d1a 좋음-3: the charge body starts its moves over at a (re)take; its counts stay (H15)
         if (TookAt < 0f) TookAt = now;
-        TargetHpAt = now;   // the progress clock starts when the script takes the fight
+        RestartProgressClock(now);   // the progress clock starts when the script takes the fight
     }
+
+    // Resets both target-change and dealt-damage progress timestamps when resuming or taking combat control.
+    public void RestartProgressClock(float now) { TargetHpAt = now; LastDealtAt = now; }
 
     // The hook can retake the fight once the safety valve passes.
     public void Hold(string why, CombatFightCategory cat, float now)
@@ -659,7 +668,7 @@ public sealed class CombatScriptState : StepScriptState
     }
 
     // the health flight's rest is over (my health rose, the rest's seconds passed): the hold body strikes again, its progress clock from now
-    public void EndHold(float now) { if (!HoldNoStrike) return; HoldNoStrike = false; TargetHpAt = now; }
+    public void EndHold(float now) { if (!HoldNoStrike) return; HoldNoStrike = false; RestartProgressClock(now); }
 
     // emergency (P1a 3.5.1-3): the emergency branch's release (exceptions, the restart limit, the host's stop, the hook's own
     // failure) — the leave check does not lift it (G9 stays until P7)
@@ -720,24 +729,37 @@ public sealed class CombatScriptState : StepScriptState
         Count("unrelease");
     }
 
-    // Every frame of the combat skill: the target (-1 none) and its health, whether I lost health this frame.
+    // Every frame of the combat skill: the target (-1 none, -2 many cumulative damage) and its health/sum, whether I lost health this frame.
     public void Progress(int targetId, int targetHp, bool hurtNow, float now)
     {
         if (targetId != TargetId) { TargetId = targetId; TargetHp = targetHp; TargetHpAt = now; }
-        else if (targetHp != TargetHp) { TargetHp = targetHp; TargetHpAt = now; }
+        else if (targetHp != TargetHp)
+        {
+            if (targetId == -2 ? targetHp > TargetHp : targetId >= 0 && targetHp < TargetHp) LastDealtAt = now;
+            TargetHp = targetHp; TargetHpAt = now;
+        }
         if (hurtNow) LastHurtAt = now;
     }
 
-    // review 2, 2.1-1: the target's health has not changed for the door's seconds and I was not hit either.
-    // 2c-p: not while the hold body holds its place on purpose (it does not strike — no progress is what it is for)
-    public bool Stuck(float now, CombatScriptParams P, float doorSeconds = -1f)
+    // True when taking hits without reducing enemy health for NoDamageStuckSeconds (disabled in measure mode or while cannot-flee is latched).
+    public bool StuckIsOneSided(float now, CombatScriptParams P, bool measure = false)
     {
-        if (!InCharge || TookAt < 0f || HoldNoStrike || FleeRetry || JumpKeepingAway) return false;   // P1a: nor while the flight is tried again (it does not strike); 검수 1 B2: nor the jump body's keep-away
+        if (measure || !InCharge || TookAt < 0f || HoldNoStrike || FleeRetry || JumpKeepingAway || CannotFlee(now) || FleePending(now)) return false;
+        float dealtAnchor = Math.Max(TookAt, LastDealtAt);
+        return LastHurtAt >= dealtAnchor && now - dealtAnchor >= P.NoDamageStuckSeconds;
+    }
+
+    // True when no progress occurred for the threshold (either quiet stalemate or one-sided hits without dealing damage).
+    public bool Stuck(float now, CombatScriptParams P, float doorSeconds = -1f, bool measure = false)
+    {
+        if (!InCharge || TookAt < 0f || HoldNoStrike || FleeRetry || JumpKeepingAway) return false;
         float door = doorSeconds > 0f ? doorSeconds : P.StuckReleaseSeconds;
         float last = Math.Max(TookAt, Math.Max(TargetHpAt, StuckIgnoresHurt ? -1f : LastHurtAt));
-        return now - last >= door;
+        if (now - last >= door) return true;
+        return StuckIsOneSided(now, P, measure);
     }
     public float StuckFor(float now) => InCharge && TookAt >= 0f ? now - Math.Max(TookAt, Math.Max(TargetHpAt, StuckIgnoresHurt ? -1f : LastHurtAt)) : 0f;
+    public float OneSidedStuckFor(float now) => InCharge && TookAt >= 0f ? now - Math.Max(TookAt, LastDealtAt) : 0f;
 
     // Time spent taking damage with no threat enemy (poison, fire, a floor).
     public bool NoThreatHurt(bool noThreat, bool hurtRecently, float now, CombatScriptParams P)
@@ -1311,6 +1333,40 @@ public static class AICombatScript
 
     public static bool StuckPassActive(float until, float now) => now < until;
     public static bool StuckPassHitReleases(float markedAt, float hitMeAt) => hitMeAt > markedAt;
+
+    // Tracks repeated zero-contact sense-ranged mode ends for one enemy to suppress corner entry ping-pong.
+    public struct RangedQuietState
+    {
+        public int Count;
+        public float FirstAt;
+        public float PassSetAt;
+        public float PassUntil;
+    }
+
+    public static bool NoteRangedQuietEnd(ref RangedQuietState s, float now, CombatScriptParams P)
+    {
+        if (s.Count <= 0 || now - s.FirstAt > P.RangedQuietWindowSeconds)
+        {
+            s.FirstAt = now;
+            s.Count = 1;
+        }
+        else
+        {
+            s.Count++;
+        }
+        if (s.Count >= P.RangedQuietMaxCount)
+        {
+            s.PassSetAt = now;
+            s.PassUntil = now + P.RangedQuietPassSeconds;
+            return true;
+        }
+        return false;
+    }
+
+    public static bool RangedQuietActive(in RangedQuietState s, float now) => now < s.PassUntil;
+
+    public static bool RangedQuietShouldRelease(in RangedQuietState s, float hitMeAt, bool rangedAttackingMe, bool blocked)
+        => hitMeAt > s.PassSetAt || (rangedAttackingMe && !blocked);
 
     // review 2, 2.1-4: a walk whose straight step is not open, or that does not move (0.3 s, under 0.1 tiles — the same test as
     // DetonateSkill's), tries the next of these turns from the wanted direction, in order.

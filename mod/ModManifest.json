@@ -837,6 +837,10 @@
             "guid": "6b0d53d228e444f69522b888328020f5"
         },
         {
+            "path": "Scripts/Scripts/Core/AIFarmRootConfirm.cs",
+            "guid": "1faa4ff2dd2a4f7d92fefc946eea192a"
+        },
+        {
             "path": "Scripts/Scripts/Core/AIFarmRoot.cs",
             "guid": "d72d9fad471e0a10c615faa179114724"
         },
@@ -959,10 +963,6 @@
         {
             "path": "Scripts/Scripts/Core/AICraftScript.cs",
             "guid": "986d405128a0e1b61799d892d6653d87"
-        },
-        {
-            "path": "Scripts/Scripts/Core/AICraftK3.cs",
-            "guid": "67b40f6f149830e2351b3456d3fd8db4"
         },
         {
             "path": "Scripts/Scripts/Core/AICraftChain.cs",
@@ -1697,10 +1697,6 @@
             "guid": "d21e0a3fb0fa0b6448d3e4b044497063"
         },
         {
-            "path": "Scripts/Scripts/AIPlanner.CraftK3.cs",
-            "guid": "18b7cbced55c5c9f97a010507827a738"
-        },
-        {
             "path": "Scripts/Scripts/AIPlanner.CraftAsk.cs",
             "guid": "c433c381f74705fd0cc90bae9369cbb1"
         },
@@ -1983,6 +1979,10 @@
         {
             "path": "Scripts/Scripts/AIExpCore.cs",
             "guid": "fb851a81432f94530b78017c3ed22e5c"
+        },
+        {
+            "path": "Scripts/Scripts/AIEnemyFilter.cs",
+            "guid": "7b4f9c2a8e1d46039c5f3a81e2d04b6e"
         },
         {
             "path": "Scripts/Scripts/AIEdgeSkills.cs",

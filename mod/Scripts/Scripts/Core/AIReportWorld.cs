@@ -440,6 +440,9 @@ public sealed class FoodFacts
 {
     public int Hunger = -1;
     public List<BagFoodFact> Bag = new List<BagFoodFact>();
+    public bool? HasSafeBagEdible;
+    public List<BaseChestHealFood> BaseChestEdibleFoods;
+    public bool BaseChestEdibleChecked;
     public List<VisibleFoodSourceFact> Visible = new List<VisibleFoodSourceFact>();
     public List<DroppedFoodFact> Dropped = new List<DroppedFoodFact>();
     public List<LearnedFoodFact> Learned = new List<LearnedFoodFact>();
@@ -494,9 +497,15 @@ public sealed class CraftRecipeLine
 
     public static string MatsText(IReadOnlyList<(string Id, int Need, int Have)> mats)
     {
-        var parts = new List<string>();
-        if (mats != null) foreach (var x in mats) parts.Add($"{x.Id} {x.Have}/{x.Need}");
-        return parts.Count == 0 ? "재료 정보 없음" : string.Join(", ", parts);
+        if (mats == null || mats.Count == 0) return "재료 정보 없음";
+        var sb = new StringBuilder(mats.Count * 20);
+        for (int i = 0; i < mats.Count; i++)
+        {
+            if (i > 0) sb.Append(", ");
+            var x = mats[i];
+            sb.Append(x.Id).Append(' ').Append(x.Have).Append('/').Append(x.Need);
+        }
+        return sb.ToString();
     }
 
     public string Text => $"{Item}: {MatsText(Mats)}";
@@ -1466,80 +1475,153 @@ public static class AIReportWorld
         return "[" + string.Join(",", lines) + "]";
     }
 
+    private static readonly Func<string, string> StandardEsc = AIReportStock.Esc;
+
     public static string CanDoObject4Zone(ReportWorldFacts w, bool canRecoverGrave, Func<string, string> esc)
     {
         var c = w?.CanDo ?? new CanDoCoreFacts();
-        var gatherParts = new List<string>();
-        if (c.Gather != null)
+        bool pieceSafeEsc = esc == null || esc == StandardEsc;
+        var sb = new StringBuilder(4096);
+        sb.Append('{');
+        if (c.Gather != null && c.Gather.Count > 0)
         {
+            sb.Append('"').Append(AIGoalKinds.Of(GoalKind.Gather).WireName).Append("\":[");
             for (int i = 0; i < c.Gather.Count; i++)
-                gatherParts.Add($"\"{E(esc, c.Gather[i])}\"");
+            {
+                if (i > 0) sb.Append(',');
+                sb.Append('"').Append(E(esc, c.Gather[i])).Append('"');
+            }
+            sb.Append("],");
         }
-        var craftParts = new List<string>();
+        sb.Append('"').Append(AIGoalKinds.Of(GoalKind.Explore).WireName).Append("\":true,");
+        sb.Append('"').Append(AIGoalKinds.Of(GoalKind.Follow).WireName).Append("\":true,");
+        sb.Append('"').Append(AIGoalKinds.Of(GoalKind.Goto).WireName).Append("\":true,");
+        sb.Append('"').Append(AIGoalKinds.Of(GoalKind.Craft).WireName).Append("\":{");
         if (c.CraftGroups != null)
         {
+            bool firstGroup = true;
             for (int gi = 0; gi < c.CraftGroups.Count; gi++)
             {
                 var g = c.CraftGroups[gi];
                 if (g == null) continue;
-                var itemParts = new List<string>();
+                if (!firstGroup) sb.Append(',');
+                firstGroup = false;
+                sb.Append('"').Append(E(esc, g.Where)).Append("\":[");
                 if (g.Items != null)
                 {
                     for (int ii = 0; ii < g.Items.Count; ii++)
-                        itemParts.Add($"\"{E(esc, g.Items[ii]?.Text ?? "")}\"");
+                    {
+                        if (ii > 0) sb.Append(',');
+                        var line = g.Items[ii];
+                        if (pieceSafeEsc)
+                        {
+                            sb.Append('"');
+                            if (line != null)
+                            {
+                                sb.Append(E(esc, line.Item)).Append(": ");
+                                if (line.Mats == null || line.Mats.Count == 0)
+                                {
+                                    sb.Append("재료 정보 없음");
+                                }
+                                else
+                                {
+                                    for (int mi = 0; mi < line.Mats.Count; mi++)
+                                    {
+                                        if (mi > 0) sb.Append(", ");
+                                        var m = line.Mats[mi];
+                                        sb.Append(E(esc, m.Id)).Append(' ').Append(m.Have).Append('/').Append(m.Need);
+                                    }
+                                }
+                            }
+                            sb.Append('"');
+                        }
+                        else
+                        {
+                            sb.Append('"').Append(E(esc, line?.Text ?? "")).Append('"');
+                        }
+                    }
                 }
-                craftParts.Add($"\"{E(esc, g.Where)}\":[{string.Join(",", itemParts)}]");
+                sb.Append(']');
             }
         }
-        var placeParts = new List<string>();
+        sb.Append("},");
+        if (c.CraftMore > 0) sb.Append("\"craft_more\":").Append(c.CraftMore).Append(',');
+        sb.Append('"').Append(AIGoalKinds.Of(GoalKind.Place).WireName).Append("\":[");
         if (c.Place != null)
         {
+            bool firstPlace = true;
             for (int i = 0; i < c.Place.Count; i++)
             {
                 var p = c.Place[i];
-                if (p != null) placeParts.Add($"\"{E(esc, $"{p.Item}:{p.Count}")}\"");
+                if (p == null) continue;
+                if (!firstPlace) sb.Append(',');
+                firstPlace = false;
+                if (pieceSafeEsc) sb.Append('"').Append(E(esc, p.Item)).Append(':').Append(p.Count).Append('"');
+                else sb.Append('"').Append(E(esc, $"{p.Item}:{p.Count}")).Append('"');
             }
         }
-        var nearParts = new List<string>();
+        sb.Append("],");
+        if (c.PlaceMore > 0) sb.Append("\"place_more\":").Append(c.PlaceMore).Append(',');
+        sb.Append("\"stations_in_view\":[");
         if (c.StationsInView != null)
         {
             for (int i = 0; i < c.StationsInView.Count; i++)
-                nearParts.Add($"\"{E(esc, c.StationsInView[i])}\"");
+            {
+                if (i > 0) sb.Append(',');
+                sb.Append('"').Append(E(esc, c.StationsInView[i])).Append('"');
+            }
         }
-        var huntParts = new List<string>();
-        if (c.Hunt != null)
+        sb.Append("],");
+        sb.Append('"').Append(AIGoalKinds.Of(GoalKind.Store).WireName).Append("\":").Append(c.CanStore ? "true," : "false,");
+        sb.Append('"').Append(AIGoalKinds.Of(GoalKind.Home).WireName).Append("\":").Append(c.CanHome ? "true," : "false,");
+        sb.Append('"').Append(AIGoalKinds.Of(GoalKind.Farm).WireName).Append("\":").Append(w?.Farm?.CanFarm == true ? "true," : "false,");
+        sb.Append('"').Append(AIGoalKinds.Of(GoalKind.Cook).WireName).Append("\":").Append(c.CanCook ? "true," : "false,");
+        sb.Append('"').Append(AIGoalKinds.Of(GoalKind.Smelt).WireName).Append("\":").Append(SmeltCanDoJson(w, esc)).Append(',');
+        if (c.Hunt != null && c.Hunt.Count > 0)
         {
+            sb.Append('"').Append(AIGoalKinds.Of(GoalKind.Hunt).WireName).Append("\":[");
             for (int hi = 0; hi < c.Hunt.Count; hi++)
-                huntParts.Add($"\"{E(esc, c.Hunt[hi])}\"");
+            {
+                if (hi > 0) sb.Append(',');
+                sb.Append('"').Append(E(esc, c.Hunt[hi])).Append('"');
+            }
+            sb.Append("],");
         }
-        string smeltJson = SmeltCanDoJson(w, esc);
-
-        var sb = new StringBuilder("{");
-        if (gatherParts.Count > 0) sb.Append($"\"{AIGoalKinds.Of(GoalKind.Gather).WireName}\":[{string.Join(",", gatherParts)}],");
-        sb.Append($"\"{AIGoalKinds.Of(GoalKind.Explore).WireName}\":true,");
-        sb.Append($"\"{AIGoalKinds.Of(GoalKind.Follow).WireName}\":true,");
-        sb.Append($"\"{AIGoalKinds.Of(GoalKind.Goto).WireName}\":true,");
-        sb.Append($"\"{AIGoalKinds.Of(GoalKind.Craft).WireName}\":{{{string.Join(",", craftParts)}}},");
-        if (c.CraftMore > 0) sb.Append($"\"craft_more\":{c.CraftMore},");
-        sb.Append($"\"{AIGoalKinds.Of(GoalKind.Place).WireName}\":[{string.Join(",", placeParts)}],");
-        if (c.PlaceMore > 0) sb.Append($"\"place_more\":{c.PlaceMore},");
-        sb.Append($"\"stations_in_view\":[{string.Join(",", nearParts)}],");
-        sb.Append($"\"{AIGoalKinds.Of(GoalKind.Store).WireName}\":{(c.CanStore ? "true" : "false")},");
-        sb.Append($"\"{AIGoalKinds.Of(GoalKind.Home).WireName}\":{(c.CanHome ? "true" : "false")},");
-        sb.Append($"\"{AIGoalKinds.Of(GoalKind.Farm).WireName}\":{(w?.Farm?.CanFarm == true ? "true" : "false")},");
-        sb.Append($"\"{AIGoalKinds.Of(GoalKind.Cook).WireName}\":{(c.CanCook ? "true" : "false")},");
-        sb.Append($"\"{AIGoalKinds.Of(GoalKind.Smelt).WireName}\":{smeltJson},");
-        if (huntParts.Count > 0) sb.Append($"\"{AIGoalKinds.Of(GoalKind.Hunt).WireName}\":[{string.Join(",", huntParts)}],");
-        sb.Append($"\"{AIGoalKinds.Of(GoalKind.Grave).WireName}\":{(canRecoverGrave ? "true" : "false")},");
-        sb.Append($"\"{AIGoalKinds.Of(GoalKind.Sleep).WireName}\":{(c.CanSleep ? "true" : "false")}");
-        sb.Append('}');
+        sb.Append('"').Append(AIGoalKinds.Of(GoalKind.Grave).WireName).Append("\":").Append(canRecoverGrave ? "true," : "false,");
+        sb.Append('"').Append(AIGoalKinds.Of(GoalKind.Sleep).WireName).Append("\":").Append(c.CanSleep ? "true}" : "false}");
         return sb.ToString();
     }
 
+    public const int HungerEatBelow = 75;
+
     public static string HungerNoteText(ReportWorldFacts w)
     {
-        if (w?.Food == null) return "";
-        return $"{HungerMeaning(w.Food.Hunger)}.";
+        var food = w?.Food;
+        if (food == null) return "";
+        string baseText = $"{HungerMeaning(food.Hunger)}.";
+        bool hasSafeBag = food.HasSafeBagEdible ?? (food.Bag != null && food.Bag.Count > 0);
+        if (food.Hunger < 0 || food.Hunger >= HungerEatBelow || hasSafeBag) return baseText;
+        string bagClause = (food.Bag == null || food.Bag.Count == 0)
+            ? " 가방의 먹을 음식: 없음."
+            : " 가방의 안전한 먹을 음식: 없음.";
+        string chestClause = "";
+        if (food.BaseChestEdibleFoods != null && food.BaseChestEdibleFoods.Count > 0)
+        {
+            var parts = new List<string>(food.BaseChestEdibleFoods.Count);
+            for (int i = 0; i < food.BaseChestEdibleFoods.Count; i++)
+            {
+                var cf = food.BaseChestEdibleFoods[i];
+                if (cf != null && cf.Count > 0 && !string.IsNullOrEmpty(cf.ItemId))
+                    parts.Add($"{cf.ItemId} {cf.Count}");
+            }
+            if (parts.Count > 0) chestClause = $" 기지 상자의 먹을 음식: {string.Join(", ", parts)}.";
+            else if (food.BaseChestEdibleChecked) chestClause = " 기지 상자의 먹을 음식: 없음.";
+        }
+        else if (food.BaseChestEdibleChecked)
+        {
+            chestClause = " 기지 상자의 먹을 음식: 없음.";
+        }
+        return baseText + bagClause + chestClause;
     }
 
     public static string FoodBagText(ReportWorldFacts w)

@@ -287,6 +287,7 @@ public static partial class AIBrain
             if (observeStage)
             {
                 long ts = Stopwatch.GetTimestamp();
+                int g0 = GC.CollectionCount(0);
                 switch (job.ObserveStage)
                 {
                     case 0:
@@ -300,13 +301,13 @@ public static partial class AIBrain
                         catch (Exception e) { AIPlayerSpikeMod.LogError("memory: observe before decision failed", e); }
                         job.ObserveHookMs = AIWState.HookMs - hook0;
                         recordingMs = job.ObserveHookMs;
-                        StepTimed(job, "start:memory", ts);
+                        StepTimed(job, "start:memory", ts, g0);
                         break;
                     }
                     case 1:
                         AIFrameProf.Phase = "start:take";
                         job.Observed = AIObservation.Take(server, player, true, AISceneLog.On);   // S0w: with the view grid while scenes are recorded
-                        StepTimed(job, "start:take", ts);
+                        StepTimed(job, "start:take", ts, g0);
                         break;
                     case 2:
                     {
@@ -326,7 +327,7 @@ public static partial class AIBrain
                                 + " state " + AIFmt.F(wide?.StateMs ?? 0, 2) + " mem " + AIFmt.F(wide?.MemMs ?? 0, 2) + " tile " + AIFmt.F(wide?.TileMs ?? 0, 2)
                                 + " hooks " + AIFmt.F(hookMs, 2) + " reset " + (wide?.Frame?.Reset == true ? "yes" : "no")
                                 + " gc0 +" + (GC.CollectionCount(0) - job.ObserveGc0) + " gcMax +" + (GC.CollectionCount(GC.MaxGeneration) - job.ObserveGc2));
-                        StepTimed(job, "start:window", ts);
+                        StepTimed(job, "start:window", ts, g0);
                         break;
                     }
                     default:
@@ -339,7 +340,7 @@ public static partial class AIBrain
                         bool breach = job.Breach || AIEdge.PlanActive && AIEdge.BreachPending;
                         job.PrewarmTargets = PrewarmFor(false)?.Stable;
                         job.Steps = PreparationSteps(job, breach).GetEnumerator();
-                        StepTimed(job, "start:observe", ts);
+                        StepTimed(job, "start:observe", ts, g0);
                         break;
                     }
                 }
@@ -354,11 +355,11 @@ public static partial class AIBrain
             while (!observeStage && slice.Elapsed.TotalMilliseconds - recordingMs < frameLeft && slice.Elapsed.TotalMilliseconds - recordingMs < sliceCap)
             {
                 // 3-지연.md: each step is timed under the phase it started in (a slow one is a frame-profiler note)
-                string phase = AIFrameProf.Phase; long t0 = Stopwatch.GetTimestamp();
+                string phase = AIFrameProf.Phase; long t0 = Stopwatch.GetTimestamp(); int g0 = GC.CollectionCount(0);
                 bool more = job.Steps != null && job.Steps.MoveNext();
                 bool through = false;   // 모드성능2 R2
                 while (more && job.Steps != null && !job.Disposed && R2Through(job) && job.Steps.Current == R2Split) { through = true; more = job.Steps.MoveNext(); }   // 모드성능2 R2 검수 M3: the run through is the one step timed below
-                StepTimed(job, phase == AIFrameProf.Phase ? phase : phase + ">" + AIFrameProf.Phase, t0);
+                StepTimed(job, phase == AIFrameProf.Phase ? phase : phase + ">" + AIFrameProf.Phase, t0, g0);
                 if (!through) R2Learn(job.R2Next, (Stopwatch.GetTimestamp() - t0) * 1000.0 / Stopwatch.Frequency);   // 모드성능2 R2
                 if (job.Disposed || job.Steps == null || S.Preparation != job) break;
                 bool atSplit = more && job.Steps.Current == R2Split;   // 모드성능2 R2
@@ -423,14 +424,16 @@ public static partial class AIBrain
     // 3-지연.md: one preparation step longer than this is said in the frame profiler (it alone can make a frame long)
     // 모드성능 S0 (설계 3-①): 8 -> 2 ms, so the big steps left inside a 1.25 ms budget (120 Hz) are found by their phase
     private const double SlowStepMs = 2.0;
-    private static void StepTimed(Preparation job, string phase, long t0)
+    private static void StepTimed(Preparation job, string phase, long t0, int g0)
     {
         double ms = (Stopwatch.GetTimestamp() - t0) * 1000.0 / Stopwatch.Frequency;
+        bool gcHit = GC.CollectionCount(0) != g0;
         job.PhaseMs.TryGetValue(phase, out double sum); job.PhaseMs[phase] = sum + ms;
-        AIFrameProf.Steps.Add(phase, ms);   // 모드성능2 R0 P7: the step size bands of the BUDGET line
+        string tag = gcHit ? phase + "(gc)" : phase;
+        AIFrameProf.Steps.Add(tag, ms);   // 모드성능2 R0 P7: the step size bands of the BUDGET line
         if (ms < SlowStepMs) return;
         job.SlowSteps++;
-        AIFrameProf.Note($"prep step {ms:F1}ms at {phase}");
+        AIFrameProf.Note($"prep step {ms:F1}ms at {tag}");
     }
 
     private static IEnumerable<int> PreparationSteps(Preparation job, bool breach)

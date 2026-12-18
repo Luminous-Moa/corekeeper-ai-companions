@@ -108,8 +108,8 @@ public static partial class AIBrain
             f.RoomNone = any && !room;
         }
         catch { }
-        try { int n = 0; foreach (var h in AIItems.HealingInInventory(server, player)) n += h.count; f.HealFood = n; } catch { }
-        try { int n = 0; foreach (var h in AIFood.InBag(server, player)) n += h.count; f.HungerFood = n; } catch { }
+        try { f.HealFood = CountHealingInInventory(server, player); } catch { }
+        try { f.HungerFood = AIFood.CountInBag(server, player); } catch { }
         try
         {
             var em = server.EntityManager;
@@ -118,6 +118,25 @@ public static partial class AIBrain
         }
         catch { }
         return f;
+    }
+
+    // Counts healing eatables across the full ContainedObjectsBuffer without intermediate collection allocations.
+    private static int CountHealingInInventory(World server, Entity player)
+    {
+        var em = server.EntityManager;
+        if (!em.HasBuffer<ContainedObjectsBuffer>(player)) return 0;
+        var buf = em.GetBuffer<ContainedObjectsBuffer>(player, true);
+        int total = 0;
+        for (int i = 0; i < buf.Length; i++)
+        {
+            var id = buf[i].objectID;
+            if (id == ObjectID.None) continue;
+            ObjectInfo info = PugDatabase.GetObjectInfo(id, buf[i].variation);
+            if (info == null || info.objectType != ObjectType.Eatable) continue;
+            if (string.IsNullOrEmpty(AIItems.HealInfo(server, id, buf[i].variation))) continue;
+            total += info.isStackable ? buf[i].amount : 1;
+        }
+        return total;
     }
 
     // ---- AIGoals.RefreshCompletion: the observation while it goes on (no number in it: it changes only when the state does).

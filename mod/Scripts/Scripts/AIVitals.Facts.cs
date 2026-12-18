@@ -8,6 +8,27 @@ using Unity.Mathematics;
 public static partial class AIVitals
 {
     internal static void TrackHp(int hp, float now) => AIReportVitals.TrackHp(ref S._hpSeen, ref S._hpSince, hp, now);
+    internal static int BurnDotNow => AIAgent.Cur != null ? S.BurnDotNow : 0;
+    internal static void SetBurnDotNow(int dot) { if (AIAgent.Cur != null) S.BurnDotNow = dot > 0 ? dot : 0; }
+
+    internal static bool HasActiveDotCondition(World server, Entity player)
+    {
+        if (server == null || player == Entity.Null) return false;
+        try
+        {
+            var em = server.EntityManager;
+            if (!em.Exists(player) || !em.HasBuffer<ConditionsBuffer>(player)) return false;
+            var cb = em.GetBuffer<ConditionsBuffer>(player, true);
+            for (int i = 0; i < cb.Length; i++)
+            {
+                var c = cb[i].condition;
+                if (c.toBeRemoved || c.conditionData.value <= 0) continue;
+                if (IsDot(c.conditionData.conditionID.ToString())) return true;
+            }
+        }
+        catch { }
+        return false;
+    }
 
     public static List<DownEntry> RecentDownEntries(int n)
     {

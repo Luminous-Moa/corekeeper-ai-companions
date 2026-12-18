@@ -540,6 +540,9 @@ public static partial class AIBasePlanPlace
         return _defers.SigFor(member);
     }
 
+    internal static string DeferredSigForUnchecked(string member)
+        => _defers.All.Count == 0 ? "" : _defers.SigFor(member);
+
     public static List<string> DeferredItemsFor(string member)
     {
         if (!AIBasePlan.On || string.IsNullOrEmpty(member)) return new List<string>();

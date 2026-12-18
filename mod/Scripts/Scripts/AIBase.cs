@@ -1399,6 +1399,125 @@ public static partial class AIBase
         AIPlayerSpikeMod.Log("BASE: " + txt);
         AIPlayerSpikeMod.Reply(txt + " · 바꾸기: " + CommandHelp);
     }
+
+    // Evaluates whether an edible item's consumed conditions are free of negative debuffs and HP harm.
+    internal static bool IsSafeEdibleConditions(World server, ObjectID id, int variation, ConditionsTable condTable, out bool heals)
+    {
+        heals = false;
+        if (server == null || condTable == null) return false;
+        var raw = AIItems.ConsumedConditions(server, id, variation);
+        if (raw == null || raw.Count == 0) return true;
+        var conds = new List<(string id, int value, float duration)>(raw.Count);
+        for (int ci = 0; ci < raw.Count; ci++)
+        {
+            var r = raw[ci];
+            if (condTable.GetConditionInfo(r.id).isNegative) return false;
+            conds.Add((r.id.ToString(), r.value, r.duration));
+        }
+        StepFeedRule.Effects(conds, out _, out _, out heals, out bool hurts);
+        return !hurts;
+    }
+
+    // Counts carried edible items that are safe to eat (excludes harmful or negative-condition foods).
+    internal static int CountSafeBagEdible(World server, IList<(ObjectID id, int variation, int count, int hunger, string heal)> bagFood)
+    {
+        if (bagFood == null || bagFood.Count == 0) return 0;
+        var condTable = ConditionsTable.GetTable();
+        if (condTable == null)
+        {
+            int rawTotal = 0;
+            for (int i = 0; i < bagFood.Count; i++) rawTotal += Math.Max(0, bagFood[i].count);
+            return rawTotal;
+        }
+        int safeTotal = 0;
+        for (int i = 0; i < bagFood.Count; i++)
+        {
+            var f = bagFood[i];
+            if (f.count <= 0) continue;
+            if (IsSafeEdibleConditions(server, f.id, f.variation, condTable, out _)) safeTotal += f.count;
+        }
+        return safeTotal;
+    }
+
+    // Single read-only scan over confirmed base chests for both healing foods and safe raw edible foods.
+    internal static void CaptureConfirmedBaseChestFoods(
+        World server,
+        IList<ChestMem> mems,
+        IList<StockChest> stockChests,
+        IList<ShareBase> bases,
+        Func<ShareBase, float, float, bool?> baseAreaHook,
+        bool wantHeal,
+        bool wantEdible,
+        out List<BaseChestHealFood> healFoods,
+        out List<BaseChestHealFood> edibleFoods,
+        out bool baseChestEdibleChecked)
+    {
+        healFoods = null;
+        edibleFoods = null;
+        baseChestEdibleChecked = false;
+        if (server == null || (!wantHeal && !wantEdible)) return;
+        if (mems == null || mems.Count == 0 || bases == null || bases.Count == 0) return;
+
+        var condTable = ConditionsTable.GetTable();
+        var itemCache = new Dictionary<ObjectID, (bool safeHeal, bool safeEdible, bool isCooked)>();
+        var healEntries = wantHeal ? new List<BaseChestHealInput>() : null;
+        var edibleEntries = wantEdible ? new List<BaseChestHealInput>() : null;
+        bool anyConfirmedChest = false;
+        bool hasUncheckedEdible = condTable == null;
+
+        for (int i = 0; i < mems.Count; i++)
+        {
+            var m = mems[i];
+            if (m == null) continue;
+            if (stockChests != null && i < stockChests.Count && stockChests[i] != null && stockChests[i].Way.NoWay) continue;
+            if (!AIBaseStockTake.ConfirmedTable(m.fromTable, m.tableFresh, m.openedUnix)) continue;
+            if (AIShareBases.IndexAt(bases, m.tile.x, m.tile.y, AIShareBases.R, baseAreaHook) < 0) continue;
+            anyConfirmedChest = true;
+            if (condTable == null || m.items == null || m.items.Count == 0) continue;
+
+            foreach (var kv in m.items)
+            {
+                if (kv.Value <= 0) continue;
+                var id = kv.Key;
+                if (!itemCache.TryGetValue(id, out var eval))
+                {
+                    bool safeHeal = false, safeEdible = false, isCooked = false;
+                    var info = PugDatabase.GetObjectInfo(id, 0);
+                    if (info != null && info.objectType == ObjectType.Eatable)
+                    {
+                        isCooked = AICook.IsCookedFood(server, id, 0);
+                        if (!isCooked && IsSafeEdibleConditions(server, id, 0, condTable, out bool heals))
+                        {
+                            safeHeal = heals;
+                            safeEdible = AIFood.HungerAdd(server, id, 0) > 0;
+                        }
+                    }
+                    eval = (safeHeal, safeEdible, isCooked);
+                    itemCache[id] = eval;
+                }
+                if (eval.isCooked) { hasUncheckedEdible = true; continue; }
+                bool addHeal = wantHeal && eval.safeHeal;
+                bool addEdible = wantEdible && eval.safeEdible;
+                if (!addHeal && !addEdible) continue;
+                string itemName = id.ToString();
+                AIShare.ChestShareInfoReadOnly(itemName, m.tile.x, m.tile.y, out bool shared, out int boardN, out int mineUnseen, out int mineChestNow);
+                var input = new BaseChestHealInput
+                {
+                    ItemId = itemName,
+                    InChest = kv.Value,
+                    Shared = shared,
+                    BoardN = boardN,
+                    MineUnseen = mineUnseen,
+                    SharedBudget = mineChestNow,
+                };
+                if (addHeal) healEntries.Add(input);
+                if (addEdible) edibleEntries.Add(input);
+            }
+        }
+        if (wantHeal) healFoods = AIReportVitals.SumBaseChestHealingFoods(healEntries, maxItems: 6);
+        if (wantEdible) edibleFoods = AIReportVitals.SumBaseChestHealingFoods(edibleEntries, maxItems: 6);
+        baseChestEdibleChecked = wantEdible && anyConfirmedChest && !hasUncheckedEdible;
+    }
 }
 
 // AIFood — eating for hunger outside combat (생활-기지 piece 2 A; report: work/2026-11/2026-11-04-생활-기지/
@@ -1487,6 +1606,25 @@ public static class AIFood
         }
         res.Sort((a, b) => b.Item4.CompareTo(a.Item4));
         return res;
+    }
+
+    public static int CountInBag(World server, Entity player)
+    {
+        var em = server.EntityManager;
+        if (!em.HasBuffer<ContainedObjectsBuffer>(player)) return 0;
+        var buf = em.GetBuffer<ContainedObjectsBuffer>(player, true);
+        int end = em.HasComponent<CraftingCD>(player) ? math.min(buf.Length, em.GetComponentData<CraftingCD>(player).outputSlotIndex) : buf.Length;
+        if (end <= 0) end = buf.Length;
+        int total = 0;
+        for (int i = 0; i < end; i++)
+        {
+            var id = buf[i].objectID;
+            if (id == ObjectID.None) continue;
+            if (HungerAdd(server, id, buf[i].variation) <= 0) continue;
+            ObjectInfo info = PugDatabase.GetObjectInfo(id, buf[i].variation);
+            total += info != null && !info.isStackable ? 1 : buf[i].amount;
+        }
+        return total;
     }
 
     public static string Meaning(int h) => AIReportWorld.HungerMeaning(h);

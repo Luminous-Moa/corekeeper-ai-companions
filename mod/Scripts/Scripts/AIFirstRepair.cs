@@ -23,13 +23,25 @@ public static partial class AIFirstRepair
     static readonly string Item = AIFirstRepairRules.Item;
     static readonly FirstRepairState St = new FirstRepairState();
     static bool? _onSaid;
+    static string _offPath;
 
     public static bool On
     {
         get
         {
             bool on;
-            try { on = !AIFileFlags.Exists(Path.Combine(Application.persistentDataPath, "AIPlayers", AIFirstRepairRules.OffFile)); } catch { on = false; }
+            try
+            {
+                string path = _offPath;
+                if (path == null)
+                {
+                    string root = Application.persistentDataPath;
+                    path = Path.Combine(root ?? "", "AIPlayers", AIFirstRepairRules.OffFile);
+                    if (!string.IsNullOrEmpty(root)) _offPath = path;
+                }
+                on = !AIFileFlags.Exists(path);
+            }
+            catch { on = false; }
             if (_onSaid != on) { _onSaid = on; AIPlayerSpikeMod.Log($"SWITCH-FILE first repair station: {(on ? "ON (default; AIPlayers/firstrepair.off turns it off)" : "OFF (firstrepair.off)")}"); }
             return on;
         }

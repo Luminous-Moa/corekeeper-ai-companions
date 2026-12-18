@@ -48,7 +48,6 @@ public static partial class AIPlanner
     // The one place a result is applied. queue: a report inside Apply waits as the next one (a received plan's step 1, 지킬 것 6).
     internal static void Settle(World server, Entity player, StepResult r, bool queue = false)
     {
-        if (K3SideOwns(r.Source)) { K3SideEnded(server, player, r.Outcome == "completed", null, r.What); return; }   // the K3 side goal is never a step result
         string trigger = r.Trigger ?? "goal_done";
         if (HostStoreGoOn(server, player, trigger, r.Step, r.Source)) return;   // 상자분류정리 K5: a host store done with a share left → the next share
         bool done = r.Outcome == "completed" || r.Path == StepPath.Defer;
@@ -63,18 +62,38 @@ public static partial class AIPlanner
             // the side work of a step that ended well (a soft step that was the last ends the plan as done)
             if (done || r.Path == StepPath.SoftFail && !S.Plan.HasNext) DoneSide(server, player, r, now);
         }
-        bool handled = false, k3Asks = false;
+        bool handled = false;
         if (inPlan && r.Holds)
         {
             handled = CodeHandles(server, player, r, trigger, now);
-            k3Asks = !handled && K3Flow.Asks(trigger, S.Plan, S.K3);
         }
-        RunSteps(server, player, r, AIStepResult.SettleSteps(r, inPlan, inPlan && !S.Plan.HasNext, handled, k3Asks), new SettleRun { Trigger = trigger, Done = done, Ended = ended, Queue = queue });
+        bool invalidUseRepeatWait = false;
+        if (!handled && r.Outcome == "blocked" && AIInventoryRules.IsInvalidUseDetail(r.What)
+            && (string.IsNullOrEmpty(r.Source) || !string.Equals(S._invalidUseRepeatSource, r.Source, StringComparison.Ordinal)))
+        {
+            string curItem = r.Ended?.Item;
+            if (string.IsNullOrEmpty(curItem) && inPlan) curItem = S.Plan.Current?.Item;
+            if (string.IsNullOrEmpty(curItem) && AIGoals.Goal != null && AIGoals.Goal.item != ObjectID.None) curItem = AIGoals.Goal.item.ToString();
+            int curHostSeq = S.HostOrderSeq;
+            int curBagFood = SafeBagEdibleCountNow(server, player);
+            invalidUseRepeatWait = AIPlanRules.InvalidUseRepeatWait(
+                S._invalidUseRepeatItem, S._invalidUseRepeatHostSeq, S._invalidUseRepeatBagFood,
+                S._invalidUseRepeatAt, S._invalidUseRepeatCount,
+                curItem, curHostSeq, curBagFood, now, AIPlanHoldRules.RepeatWaitSeconds,
+                out int nextCount);
+            S._invalidUseRepeatItem = curItem;
+            S._invalidUseRepeatSource = r.Source;
+            S._invalidUseRepeatHostSeq = curHostSeq;
+            S._invalidUseRepeatBagFood = curBagFood;
+            S._invalidUseRepeatAt = now;
+            S._invalidUseRepeatCount = nextCount;
+        }
+        RunSteps(server, player, r, AIStepResult.SettleSteps(r, inPlan, inPlan && !S.Plan.HasNext, handled), new SettleRun { Trigger = trigger, Done = done, Ended = ended, Queue = queue, RepeatWait = invalidUseRepeatWait, InPlan = inPlan });
     }
 
-    private sealed class SettleRun { public string Trigger; public bool Done, Ended, Queue; public PlanStep Gather; }
+    private sealed class SettleRun { public string Trigger; public bool Done, Ended, Queue, RepeatWait, InPlan; }
 
-    // the steps of a result in their order (Settle; K3HoldThen runs the ones after the K3 decision)
+    // Runs result settlement steps in order.
     private static void RunSteps(World server, Entity player, StepResult r, List<SettleStep> steps, SettleRun c)
     {
         string trigger = c.Trigger; bool done = c.Done, ended = c.Ended, queue = c.Queue;
@@ -85,10 +104,6 @@ public static partial class AIPlanner
             {
                 case SettleStep.RecordLast: RecordLast(r); break;
                 case SettleStep.CodeHandled: RecordEndedInInterval(r); return;
-                case SettleStep.K3Decide:
-                    // 제작 K3 손 규칙: a craft step blocked for want of materials — mine the raw material while the answer is awaited, or wait for the way read
-                    if (K3Blocked(server, player, r)) return;
-                    break;
                 case SettleStep.Hold: HoldNow(server, player, r, now); break;
                 case SettleStep.TidyHeld: BagTidyHeld(); break;
                 case SettleStep.OrderNote:
@@ -101,13 +116,27 @@ public static partial class AIPlanner
                 }
                 case SettleStep.EventLine: AddResultEvent(r); break;
                 case SettleStep.Report:
-                    if (queue) { if (_pendingTrigger == null || PlanInbox.Priority(trigger) > PlanInbox.Priority(_pendingTrigger)) _pendingTrigger = trigger; _retryAt = now; break; }
+                    if (c.RepeatWait)
+                    {
+                        if (!queue && !Auto && string.IsNullOrEmpty(r.Source)) break;
+                        if (_pendingTrigger == null || PlanInbox.Priority(trigger) > PlanInbox.Priority(_pendingTrigger))
+                        {
+                            _pendingTrigger = trigger;
+                            _retryAt = now + AIPlanHoldRules.RepeatWaitSeconds;
+                            S._pendingIsReask = false;
+                            S._pendingIsBackoff = false;
+                            AIPlayerSpikeMod.Log($"PLAN {AIAgent.Cur.Name}: repeated invalid-use block ({r.Step}): waiting {AIPlanHoldRules.RepeatWaitSeconds:F0}s before next report ({trigger})");
+                        }
+                        else
+                        {
+                            AIPlayerSpikeMod.Log($"PLAN {AIAgent.Cur.Name}: repeated invalid-use block ({r.Step}): waiting report ({_pendingTrigger}) kept");
+                        }
+                        break;
+                    }
+                    if (queue) { if (_pendingTrigger == null || PlanInbox.Priority(trigger) > PlanInbox.Priority(_pendingTrigger)) { _pendingTrigger = trigger; _retryAt = now; } break; }
                     if (!Auto && string.IsNullOrEmpty(r.Source)) break;   // a real goal ended with auto off: reported only with a source
                     if (S._owedPlanTrigger != null && trigger == S._owedPlanTrigger && _req != null) break;   // owed (실게임3 M1): the answer on the way decides
                     Report(server, player, trigger);
-                    break;
-                case SettleStep.IdleOrK3Side:   // while the answer is awaited: the K3 side gather (a yes), else the idle work (the held plan is kept)
-                    if (c.Gather != null) K3SideStart(server, player, c.Gather); else IdleStart(server, player, $"{r.Step}: {r.Word}");
                     break;
                 case SettleStep.Advance:
                     if (done && PauseNow(server, player, r, trigger, now)) return;
@@ -126,8 +155,8 @@ public static partial class AIPlanner
                     S.Plan.Clear();
                     break;
                 case SettleStep.IdleStart:
-                    // 사용자 플레이 3 A2: a plan / goal ended well with auto off — the idle work starts, so the periodic look keeps asking
-                    if (AIIdleWork.StartAfterDone(Auto, ended, S.Plan.Active, AIBrain.Goal.IsReal, S.Idle.Active, r.Source)) IdleStart(server, player, $"{r.Step}: 끝남", true);
+                    if (c.InPlan && r.Holds) IdleStart(server, player, $"{r.Step}: {r.Word}");
+                    else if (AIIdleWork.StartAfterDone(Auto, ended, S.Plan.Active, AIBrain.Goal.IsReal, S.Idle.Active, r.Source)) IdleStart(server, player, $"{r.Step}: 끝남", true);
                     break;
             }
         }
@@ -156,7 +185,6 @@ public static partial class AIPlanner
     // the owed deposit / the tidy at the plan's end (공용생활 큐), the route's rest (상자분류정리 K5)
     private static void DoneSide(World server, Entity player, StepResult r, float now)
     {
-        K3SinceStep();   // K3 실기 결함 1: a code smelt put of the K3 plan that ended done
         K1TakeDone(now);
         OverlapPutDone(r.Source, r.Step);
         if (S.Plan.IsFirst(S.Plan.Current)) S.Plan.FirstDone();
@@ -208,12 +236,10 @@ public static partial class AIPlanner
         S._planNext = false;
     }
 
-    // keep on the held step: the K3 side gather ends first (its goal cleared, noted), the idle work stops, the step gets its C5
-    // again as at its first start, and it starts again on the next tick (no start, no report here)
+    // Stops idle work, resets C5 usage for the held step, and schedules resume on the next tick.
     private static void ResumeHeldNow(World server, Entity player, float now, string by)
     {
         var held = S.Plan.HeldStep;
-        K3SideEnd(server, player, now, "keep");
         if (S.Idle.Active) S.Idle.Stop("붙잡힌 단계를 다시 함");
         S._c5Used.Remove(held);
         S.Plan.ResumeHeld();
@@ -221,12 +247,11 @@ public static partial class AIPlanner
         AIPlayerSpikeMod.Log($"PLAN {AIAgent.Cur.Name}: resumes held step {S.Plan.Index + 1}/{S.Plan.Count} '{held?.Text}' (next tick; {by})");
     }
 
-    // a keep that waited (KeepWaits): its time has come — not while another goal than the K3 side gather runs, nor while an answer
-    // has arrived and is not applied yet (FinishAnswer later in this tick takes it first; a keep there starts the step at once)
+    // Resumes a delayed keep when due, unless another real goal is running or a finished answer awaits processing.
     private static void HeldResumeTick(World server, Entity player, float now)
     {
         if (!S.Plan.HeldResumeDue(now)) return;
-        if (AIBrain.Goal.IsReal && AIBrain.Goal.source != S.HeldK3Source) return;
+        if (AIBrain.Goal.IsReal) return;
         if (S.Delivery != null && !S.Delivery.Held && S.Delivery.Req != null && S.Delivery.Req.isDone) return;
         ResumeHeldNow(server, player, now, "the keep's wait ended");
     }
@@ -239,7 +264,7 @@ public static partial class AIPlanner
         if (act == AIPlanHoldRules.HeldAct.Stay) return HeldAnswerOutcome.NotHandled;   // the held plan stays; a step of the answer goes as before (refused: no step now)
         var held = S.Plan.HeldStep;
         if (act == AIPlanHoldRules.HeldAct.RejectCount) { NoteRejected(AIPlanHoldRules.CountRefused); return HeldAnswerOutcome.Rejected; }
-        if (AIBrain.Goal.IsReal && AIBrain.Goal.source != S.HeldK3Source) { NoteRejected(AIPlanHoldRules.OtherGoalRefused(AIBrain.Goal.Text)); return HeldAnswerOutcome.Rejected; }
+        if (AIBrain.Goal.IsReal) { NoteRejected(AIPlanHoldRules.OtherGoalRefused(AIBrain.Goal.Text)); return HeldAnswerOutcome.Rejected; }
         if (act == AIPlanHoldRules.HeldAct.Resume)
         {
             // a step blocked again and again: it stays held (the idle work goes on) and starts again later (HeldResumeTick)
@@ -251,7 +276,6 @@ public static partial class AIPlanner
             ResumeHeldNow(server, player, now, $"report #{_reqReport}");
             return HeldAnswerOutcome.Resumed;
         }
-        K3SideEnd(server, player, now, "accept");   // the K3 side gather ends first (its goal cleared, noted)
         if (S.Idle.Active) S.Idle.Stop("붙잡힌 단계를 받아들임");
         var res = S.Plan.Held.Result; string src = S.Plan.Held.Source;
         if (res != null)
@@ -331,7 +355,7 @@ public static partial class AIPlanner
 
     internal static StepResult NoteCleared(AIGoal g, string outcome, EndBy by, string why, float at, bool sameAgain = false, int[] ordersBefore = null, bool byAnswer = false, int goalRev = 0, long endSeq = 0, long timelineSeq = 0, long causeSeq = 0, bool countChanged = false)
     {
-        if (g == null || !g.IsReal || K3SideOwns(g.source)) return null;
+        if (g == null || !g.IsReal) return null;
         long resolvedEndSeq = endSeq > 0 ? endSeq : AITimelineSeq.Next();
         long resolvedTimelineSeq = timelineSeq > 0 ? timelineSeq : resolvedEndSeq;
         var r = AIStepResult.Cleared(outcome, by, why, string.IsNullOrEmpty(g.stepText) ? g.Text : g.stepText, g.source, at, UnixNow, AIStepResult.OrdersOf(g.hostOrders, CarriedIds(g.source), ordersBefore), goalRev, resolvedEndSeq, resolvedTimelineSeq, causeSeq, countChanged);

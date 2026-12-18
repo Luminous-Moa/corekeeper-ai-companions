@@ -148,7 +148,7 @@ public static partial class AIPlanner
             int goalKind = goalReal ? (int)g.kind : -1;
             string goalSrc = goalReal ? (g.source ?? "") : "";
             bool basePlanOn = AIBasePlan.On;
-            string defSig = basePlanOn ? AIBasePlanPlace.DeferredSigFor(AIAgent.Cur.Name) : "";
+            string defSig = basePlanOn ? AIBasePlanPlace.DeferredSigForUnchecked(AIAgent.Cur.Name) : "";
             int placedCnt = si.Placed.Count;
             bool withinRefresh = ms - si.RowAtMs < StationIntentParams.RefreshMs;
             if (withinRefresh && si.MatchesRowKey(planSrc, planIdx, planCnt, goalReal, goalKind, goalSrc, basePlanOn, defSig, placedCnt))

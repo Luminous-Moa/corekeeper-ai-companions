@@ -16,6 +16,8 @@ public static partial class AIBrain
 
     internal static int BlindMaxFills(bool fromWatch) => Math.Max(0, BlindParams(fromWatch).DigBlindMaxFills);
 
+    internal static bool BlindFenceFallbackWanted => MoveRunState.IsDest(Goal.kind) || (DestApproachOn && !DestApproachWalkOnly);
+
     internal static bool ExploreBlindWanted(List<AICandidate> lCraft, bool judgedNow)
     {
         var p = MoveRunParams.For(AIAgent.Cur.Id);
@@ -27,7 +29,7 @@ public static partial class AIBrain
 
     internal static MoveBlindRules.Queue MoveScriptBlindQueue(World server, Entity player, List<(int x, int y, int novelty, int cost)> ends, int2 me, List<(int x, int y, int r)> avoid,
         IList<(int x, int y, float until, int r, MoveBlindRules.BlindRejectKind kind)> blindAvoid, bool fromWatch, ref MoveBlindRules.BlindRejectCounts rejects, int fillAvail = 0, bool digMode = false, FollowHostState followHost = default,
-        float2? mePos = null, float now = -1f)
+        float2? mePos = null, float now = -1f, bool allowFenceFallback = false)
     {
         bool hasDest = false; bool useFence = false; int2 dest = default; var P = BlindParams(fromWatch, digMode);
         bool destOrFollow = MoveRunState.IsDest(Goal.kind) || DestApproachOn || Goal.kind == GoalKind.Follow;
@@ -66,8 +68,13 @@ public static partial class AIBrain
         }
         for (int i = 0; i < ends.Count; i++)
         {
-            if (!MoveBlindRules.Reachable(me.x, me.y, ends[i].x, ends[i].y, P, fillAvail)) { rejects.OutOfRange++; continue; }
-            if (!MoveBlindRules.InFence(ends[i].x, ends[i].y, hasDest, dest.x, dest.y, fence)) continue;
+            if (!MoveBlindRules.Reachable(me.x, me.y, ends[i].x, ends[i].y, P, fillAvail))
+            {
+                if (!allowFenceFallback) rejects.OutOfRange++;
+                continue;
+            }
+            if (!allowFenceFallback && !MoveBlindRules.InFence(ends[i].x, ends[i].y, hasDest, dest.x, dest.y, fence)) continue;
+            if (allowFenceFallback && MoveBlindRules.InFence(ends[i].x, ends[i].y, hasDest, dest.x, dest.y, fence)) continue;
             if (MoveBlindRules.Covered(ends[i].x, ends[i].y, avoid))
             {
                 if (MoveBlindRules.TryAvoidRejectKind(ends[i].x, ends[i].y, blindAvoid, out var ak))
@@ -78,7 +85,7 @@ public static partial class AIBrain
                 || MoveBlindRules.AvoidZoneBlocked(posX, posY, ends[i].x, ends[i].y, blindAvoidZones))
                 rejects.FledZone++;
         }
-        return MoveBlindRules.BuildQueue(ends, me.x, me.y, P, avoid, hasDest, dest.x, dest.y, fence, fillAvail, fledZones, blindAvoidZones, posX, posY);
+        return MoveBlindRules.BuildQueue(ends, me.x, me.y, P, avoid, hasDest, dest.x, dest.y, fence, fillAvail, fledZones, blindAvoidZones, posX, posY, fenceFallback: allowFenceFallback);
     }
 
     internal static string MoveScriptBlindNo(TunnelPlan plan, bool fromWatch, bool allowEdge, out bool heap, out MoveBlindRules.BlindRejectKind rejectKind, bool isWallEnd = false, bool digMode = false)

@@ -35,17 +35,15 @@ using UnityEngine.Networking;
 
 public static class AIBaseArea
 {
-    static string _switchRoot, _switchDir;
+    static string _switchDir;
     static string SwitchDir
     {
         get
         {
+            if (_switchDir != null) return _switchDir;
             string root = Application.persistentDataPath;
-            if (!string.Equals(_switchRoot, root, StringComparison.Ordinal) || _switchDir == null)
-            {
-                _switchRoot = root;
-                _switchDir = Path.Combine(root, "AIPlayers");
-            }
+            if (string.IsNullOrEmpty(root)) return Path.Combine(root ?? "", "AIPlayers");
+            _switchDir = Path.Combine(root, "AIPlayers");
             return _switchDir;
         }
     }
@@ -1027,8 +1025,7 @@ public static class AIBaseArea
         // before was the disk already (q · T1 · a host's '다시' giving the same empty answer); not with a recheck's notice
         if (v != null && v.Local) { int st = AIBaseAreaAsk.Close(rec, AIBaseAreaAsk.StStale); if (st > 0) Log($"ask closed stale: the code decided the range ({st})"); }
         if (!told && v != null && v.Empty && !v.Local && On && AIBaseAreaStop.Asks(_set.Stopped) && (prev == null || !prev.Disk && !prev.EmptyCore))
-            SayOrHold(Speaker(d.Job), rec.EmptyCore ? $"기지점 둘레를 봤는데 기지로 고른 곳이 없어 기지점이 있는 방({tiles}칸)으로 볼게. 둘레에 물건·바닥이 늘면 다시 볼게."
-                                                    : $"기지점 둘레를 봤는데 기지로 고른 곳이 없어 둘레 {AIBaseAreaMap.DiskR}칸으로 볼게. 둘레에 물건·바닥이 늘면 다시 볼게.");
+            SayOrHold(Speaker(d.Job), $"기지점 둘레를 봤는데 기지로 고른 곳이 없어 둘레 {AIBaseAreaMap.DiskR}칸으로 볼게. 둘레에 물건·바닥이 늘면 다시 볼게.");
         if (v != null && !v.Local && On) Ask(rec, m, v, range, prev, d.Job, quiet);   // C6 (9.1 · 9.2 · 9.3): the questions settled, new ones asked (the code's core room asks nothing; a quiet judgement none)
         Save(rec, m.Input);
     }

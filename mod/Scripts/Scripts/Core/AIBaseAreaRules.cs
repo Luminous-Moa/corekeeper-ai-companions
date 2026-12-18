@@ -127,12 +127,12 @@ public static class AIBaseAreaRules
         if (numbers.Count > 0) v.Warnings.Add("숫자로 온 구역 이름을 글자로 읽음: " + string.Join(",", numbers));
         if (dropped.Count > 0) v.Warnings.Add("구역 이름이 아닌 원소 버림: " + string.Join(", ", dropped));
         if (v.Unknown.Count > 0) v.Warnings.Add("모르는 구역 이름 버림: " + string.Join(",", v.Unknown));
-        // 기지범위 v2 (5장): base [] is an answer — no zone is a base (the core room or the disk of 20 then: Accepted); only ids all
-        // unknown is a bad answer. Map version 3: other zones chosen — the core room put in with them (PutBase)
+        // An empty base [] is accepted as no chosen zone (disk of 20) when no core room exists, or as the core room alone when
+        // AlwaysBase exists; unknown-only ids are still rejected before inserting the core room.
+        if (v.Base.Count == 0 && v.Unknown.Count > 0) { v.Error = $"아는 구역 이름이 없음(모르는 이름 {string.Join(",", v.Unknown)})"; return v; }
         PutBase(m, v);
         if (v.Base.Count == 0)
         {
-            if (v.Unknown.Count > 0) { v.Error = $"아는 구역 이름이 없음(모르는 이름 {string.Join(",", v.Unknown)})"; return v; }
             v.Empty = true; v.Ok = true;
             return v;
         }
@@ -608,14 +608,14 @@ public static class AIBaseAreaRules
     }
 
     /// <summary>
-    /// 사용자 결정: the base point's zone of the enclosure (map version 3: the core room, WideTiles at most) is always the base — an
-    /// answer that chose other zones but left it out gets it put in by the code (out of unsure too; AddedBase, a warning). An empty
-    /// answer stays empty (Accepted: the core room then); the host's drop does not take it out (ApplyPins).
+    /// The base point's zone of the enclosure (map version 3: the core room, WideTiles at most) is always the base — an answer that
+    /// left it out (including an empty base [] with no unknown id) gets it put in by the code (out of unsure too; AddedBase, a
+    /// warning). The host's drop does not take it out (ApplyPins).
     /// </summary>
     static void PutBase(AreaMap m, AreaVerdict v)
     {
         var z = AIBaseAreaMap.AlwaysBase(m);
-        if (z == null || v.Base.Count == 0 || v.Base.Contains(z.id)) return;
+        if (z == null || v.Base.Contains(z.id)) return;
         v.Base.Insert(0, z.id); v.Unsure.Remove(z.id); v.AddedBase = true;
         v.Warnings.Add($"기지점 구역 {z.id}는 늘 기지라 코드가 넣음");
     }

@@ -451,8 +451,8 @@ public static class AIGrave
 
     // ------------------------------------------------------------------ options for the action model
 
-    // (나) every own grave in view (any goal); (가) under the step, the walk to its grave while it is not in view.
-    public static List<AICandidate> Candidates(World server, Entity player, AIObservation o, string curKey)
+    // Offers reachable own graves in view (any goal); under a recover_grave step, walks to an unseen or unreachable step grave.
+    public static List<AICandidate> Candidates(World server, Entity player, AIObservation o, string curKey, Func<int2, bool> canReach)
     {
         var res = new List<AICandidate>();
         bool step = AIGoals.Goal.kind == GoalKind.Grave;
@@ -461,13 +461,17 @@ public static class AIGrave
         var vis = InView(server, player, o.pos);
         var lostOnDown = LostOnDownInView(server.EntityManager, tracked, vis);
         int offered = 0, old = 0, far = 0;
+        bool seenStepGrave = false;
+        int2 stepGraveTile = s.Target;
         foreach (var g in vis)   // nearest first
         {
             if (!g.mine) continue;
             bool forStep = step && s.HasTarget && !s.GroundMode && (s.Found ? g.e == s.Grave : Near(g.tile, s.Target));   // 여러 번 회수: a grave near the ground items is not this step's   // ①: the step's own grave entity once found
             if (forStep && !s.Found) { s.Grave = g.e; s.Found = true; AIPlayerSpikeMod.Log($"GRAVE: the step's grave seen at ({g.tile.x},{g.tile.y})"); }
+            if (forStep) { seenStepGrave = true; stepGraveTile = g.tile; }
             string k = "grave:" + g.e.Index;
             if (k == curKey) continue;   // opening it now ("continue")
+            if (canReach != null && !canReach(g.tile)) continue;
             // N9: only a grave of this session's lost_on_down (the nearest few) or the step's; the old ones are one fact line
             bool known = lostOnDown.Contains(g.e);
             if (!AIGraveRules.Offer(known, forStep, offered)) { if (known) far++; else old++; continue; }
@@ -487,15 +491,18 @@ public static class AIGrave
             s.LastWhy = recNow.Count == 0 ? AIGraveRules.GoneNothingText(s.Target.x, s.Target.y, lost) + AIGraveRules.FullSuffix(s.FullNear) : "";   // 검수1 중요2
             return res;
         }
-        bool seen = AIVision.CanSee(o.pos, (float2)s.Target);
-        if (seen)
+        if (!seenStepGrave)
         {
-            int others = 0; foreach (var g in vis) if (!g.mine && Near(g.tile, s.Target)) others++;
-            var known = Known(server, out _);
-            s.LastWhy = AIGraveRules.NotThere(s.Target.x, s.Target.y, true, others, AIGraveRules.GoneAt(known, s.Target.x, s.Target.y) >= 0);
-            return res;
+            bool seen = AIVision.CanSee(o.pos, (float2)s.Target);
+            if (seen)
+            {
+                int others = 0; foreach (var g in vis) if (!g.mine && Near(g.tile, s.Target)) others++;
+                var known = Known(server, out _);
+                s.LastWhy = AIGraveRules.NotThere(s.Target.x, s.Target.y, true, others, AIGraveRules.GoneAt(known, s.Target.x, s.Target.y) >= 0);
+                return res;
+            }
         }
-        string why = AIPlaceGoal.WalkTo(server, player, curKey, s.Target, $"내 무덤 ({s.Target.x},{s.Target.y})", "무덤을 열려고", res);
+        string why = AIPlaceGoal.WalkTo(server, player, curKey, stepGraveTile, $"내 무덤 ({stepGraveTile.x},{stepGraveTile.y})", "무덤을 열려고", res);
         s.LastWhy = why;
         return res;
     }

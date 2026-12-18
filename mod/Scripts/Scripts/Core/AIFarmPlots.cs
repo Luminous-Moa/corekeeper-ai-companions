@@ -21,6 +21,7 @@ public sealed class AIFarmPlots
 
     public sealed class Plot { public int2 Tile; public long Since; public int GoneSeen; }
     readonly Dictionary<int2, Plot> _p = new Dictionary<int2, Plot>();
+    internal Dictionary<int2, Plot> RawEntries => _p;
 
     public int Count => _p.Count;
     public bool Has(int2 t) => _p.ContainsKey(t);

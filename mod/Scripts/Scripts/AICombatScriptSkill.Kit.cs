@@ -25,7 +25,7 @@ public sealed partial class CombatScriptSkill
     private AICombatDecide.CombatArmSeen _armSeen = AICombatDecide.ArmNone;
     // the eat
     private int _ceStage, _ceVar, _ceSlot = -1, _ceCount0, _ceHp0, _ceSeq0; private ObjectID _ceId;
-    private float _ceRuleAt = -99f, _ceRetryAt = -99f, _ceAt, _ceHandAt = -1f, _ceEatenAt, _ceBackAt = -1f, _cePressAt = -1f, _ceTimerLeft, _ceTimerLen, _ceBuff;
+    private float _ceRuleAt = -99f, _ceRetryAt = -99f, _ceAt, _ceHandAt = -1f, _ceEatenAt, _ceBackAt = -1f, _cePressAt = -1f, _ceTimerLeft, _ceTimerLen, _ceBuff, _ceDoorPauseAt = -1f;
     private bool _ceHealthNoted, _ceLockDone; private string _ceRuleSaid = ""; private float _ceHeldSaidAt = -99f;
 
     private struct EatOut { public bool Active; public int Slot; public bool Secondary; }
@@ -121,31 +121,33 @@ public sealed partial class CombatScriptSkill
     // this fight's seen swings were the old weapon's
     private void NewWeapon() { _st.MyHitSum = 0; _st.MyHitN = 0; _st.PerSwingSeen = 0; }
 
-    // ---- the eat (design 2.5 / 3.1). Called every frame of the fighting body after the escape rows.
-    private EatOut EatStep(World server, Entity player, AICombatSense.Reads sense, AICombatSense.Foe target, float now)
+    // Runs in-combat or fleeing eat step without interrupting movement.
+    private EatOut EatStep(World server, Entity player, AICombatSense.Reads sense, AICombatSense.Foe target, float now, bool fleeing = false)
     {
         var P = CombatScriptParams.Default;
         var em = server.EntityManager;
         var eo = new EatOut { Slot = -1 };
+        _ceDoorPauseAt = -1f;
+        var eatTarget = fleeing ? null : target;
         if (_ceStage == 0)
         {
             if (now < _ceRetryAt || now - _ceRuleAt < P.RuleSeconds) return eo;
             _ceRuleAt = now;
-            var f = EatFacts(server, player, sense, target, now, out ObjectID id, out int variation, out int slot, out string foods);
+            var f = EatFacts(server, player, sense, eatTarget, now, out ObjectID id, out int variation, out int slot, out string foods, !fleeing);
             var c = AICombatDecide.EatRule(f, P);
             // 2b 실기 낮-1: about to eat on a buff read from the cache → the running conditions afresh, the rows once more
             bool reread = false;
             if (f.FoodHeal > 0 && AICombatDecide.EatReadBuffAgain(c, AICombatArms.BuffReadAge(now), P))
             {
                 AICombatArms.ForgetBuff();
-                f = EatFacts(server, player, sense, target, now, out id, out variation, out slot, out foods);
+                f = EatFacts(server, player, sense, eatTarget, now, out id, out variation, out slot, out foods, !fleeing);
                 c = AICombatDecide.EatRule(f, P); reread = true;
             }
             string word = c.Rule == "" ? "" : c.Rule + ":" + (c.Eat ? "eat" : c.Wait ? "wait" : "no");
             if (word != _ceRuleSaid)
             {
                 _ceRuleSaid = word;
-                AIPlayerSpikeMod.Log($"COMBAT-SCRIPT eatrule fight=#{_st.FightN} rule={(c.Rule == "" ? "-" : c.Rule)} call={(c.Decided ? (c.Eat ? "eat" : c.Wait ? "wait" : "no") : "none")} why='{c.Why}' hp={sense.Hp} missing={f.Missing} food={(f.FoodHeal > 0 ? id + "@slot" + slot + " heal " + f.FoodHeal : "-")} foods=[{foods}] buffLeft={(f.FoodHot ? f.BuffLeft.ToString("F1") + "s" : "-")} attached={(f.Attached ? 1 : 0)} gap={(f.Gap ? 1 : 0)}('{f.GapWhy}'){(reread ? " buffReread=1" : "")}");
+                AIPlayerSpikeMod.Log($"COMBAT-SCRIPT eatrule fight=#{_st.FightN} rule={(c.Rule == "" ? "-" : c.Rule)} call={(c.Decided ? (c.Eat ? "eat" : c.Wait ? "wait" : "no") : "none")} why='{c.Why}' hp={sense.Hp} missing={f.Missing} food={(f.FoodHeal > 0 ? id + "@slot" + slot + " heal " + f.FoodHeal : "-")} foods=[{foods}] buffLeft={(f.FoodHot ? f.BuffLeft.ToString("F1") + "s" : "-")} attached={(f.Attached ? 1 : 0)} gap={(f.Gap ? 1 : 0)}('{f.GapWhy}'){(reread ? " buffReread=1" : "")}{(fleeing ? " flee=1" : "")}");
             }
             if (!c.Eat) return eo;
             // 검수 낮-9: a food eaten in the last BuffReadSeconds (this script's or the decision model's eat) — its heal buff is put on
@@ -160,8 +162,8 @@ public sealed partial class CombatScriptSkill
             _ceSlot = AICombatArms.ToHotbar(server, player, slot, _st.WeaponSlot, -1, out swap, _st.Ranged ? _st.MeleeSlot : _st.RangedSlot);   // 원거리 R1: both weapon slots kept (design-2c 3.1, 검수 하-3)
             if (_ceSlot < 0) { AIPlayerSpikeMod.Log($"COMBAT-SCRIPT eat none fight=#{_st.FightN}: {id} in bag slot {slot} has no hotbar room (tried again in {P.EatRetrySeconds:F0}s)"); _ceRetryAt = now + P.EatRetrySeconds; return eo; }
             _ceId = id; _ceVar = variation; _ceCount0 = CountOf(server, player, id); _ceHp0 = sense.Hp; _ceAt = now; _ceHandAt = -1f; _ceBuff = f.BuffLeft;
-            _ceStage = 1; _st.Stance = "싸움: 먹기";
-            AIPlayerSpikeMod.Log($"COMBAT-SCRIPT eat start fight=#{_st.FightN} rule={c.Rule} {id} count {_ceCount0} slot {_ceSlot}{(swap != "" ? " (" + swap + ")" : "")} hp {_ceHp0} missing={f.Missing} heal={f.FoodHeal} buffLeft={(f.FoodHot ? f.BuffLeft.ToString("F1") + "s" : "-")} gap='{f.GapWhy}' foePhase={(target != null ? target.Phase : 0)} dist={(target != null ? target.Dist.ToString("F2") : "-")}");
+            _ceStage = 1; _st.Stance = fleeing ? "달아남: 먹기" : "싸움: 먹기";
+            AIPlayerSpikeMod.Log($"COMBAT-SCRIPT eat start fight=#{_st.FightN} rule={c.Rule} {id} count {_ceCount0} slot {_ceSlot}{(swap != "" ? " (" + swap + ")" : "")} hp {_ceHp0} missing={f.Missing} heal={f.FoodHeal} buffLeft={(f.FoodHot ? f.BuffLeft.ToString("F1") + "s" : "-")} gap='{f.GapWhy}' foePhase={(target != null ? target.Phase : 0)} dist={(target != null ? target.Dist.ToString("F2") : "-")}{(fleeing ? " flee=1" : "")}");
         }
         if (_ceStage == 1)
         {
@@ -174,15 +176,15 @@ public sealed partial class CombatScriptSkill
             {
                 _ceStage = 2; _ceEatenAt = now; _ceBackAt = -1f; _cePressAt = -1f; _ceTimerLeft = 0f; _ceTimerLen = 0f; _ceSeq0 = AIMotion.SwingSeq; _ceHealthNoted = false; _ceLockDone = false;
                 _st.Eats++;
-                AIPlayerSpikeMod.Log($"COMBAT-SCRIPT eat done fight=#{_st.FightN} id={_ceId} askToInHand={(_ceHandAt >= 0f ? (_ceHandAt - _ceAt).ToString("F3") : "-")}s inHandToEaten={(_ceHandAt >= 0f ? (now - _ceHandAt).ToString("F3") : "-")}s total={now - _ceAt:F3}s hp {_ceHp0}->{sense.Hp} eats={_st.Eats} foePhase={(target != null ? target.Phase : 0)} dist={(target != null ? target.Dist.ToString("F2") : "-")}");
+                AIPlayerSpikeMod.Log($"COMBAT-SCRIPT eat done fight=#{_st.FightN} id={_ceId} askToInHand={(_ceHandAt >= 0f ? (_ceHandAt - _ceAt).ToString("F3") : "-")}s inHandToEaten={(_ceHandAt >= 0f ? (now - _ceHandAt).ToString("F3") : "-")}s total={now - _ceAt:F3}s hp {_ceHp0}->{sense.Hp} eats={_st.Eats} foePhase={(target != null ? target.Phase : 0)} dist={(target != null ? target.Dist.ToString("F2") : "-")}{(fleeing ? " flee=1" : "")}");
                 try { AIVitals.NoteAte(_ceId, now); AIExperience.Ate(server, player, _ceId, _ceVar); } catch (Exception e) { AIPlayerSpikeMod.LogError("combat script: eat record failed", e); }
                 eo.Active = false; eo.Secondary = false;   // back to the weapon from this frame
-                _st.Stance = "싸움";
+                _st.Stance = fleeing ? "달아남" : "싸움";
             }
             else if (stepNow == CombatEatStep.GiveUp)
             {
                 AIPlayerSpikeMod.Log($"COMBAT-SCRIPT eat none fight=#{_st.FightN}: {_ceId} was not eaten within {P.EatGiveUpSeconds:F0} s (in hand {(_ceHandAt >= 0f ? $"after {_ceHandAt - _ceAt:F3}s" : "never")}); tried again in {P.EatRetrySeconds:F0}s");
-                _ceStage = 0; _ceRetryAt = now + P.EatRetrySeconds; eo.Active = false; eo.Secondary = false; _st.Stance = "싸움";
+                _ceStage = 0; _ceRetryAt = now + P.EatRetrySeconds; eo.Active = false; eo.Secondary = false; _st.Stance = fleeing ? "달아남" : "싸움";
             }
             return eo;
         }
@@ -197,25 +199,42 @@ public sealed partial class CombatScriptSkill
         return eo;
     }
 
-    // 검수 중2 (2026-11-15, 2b 검수 참고 4): an eat under way (stage 1: the food asked into the hand, the gap looked at when it
-    // started) is dropped when the body leaves (Leave) or comes back to fight after a flight it could not make (FleeCannot):
-    // the next eat goes through EatRule and its gap again. A leave wins over an eat when both apply on one frame (the escape
-    // rows run first): a health leave means one hit can down me — staying in its reach with the food in the hand (asked → in hand → eaten; the body
-    // dodges meanwhile but does not leave) is the larger risk, and most foods heal over time (LarvaMeat 58 over 20 s) so the
-    // eat would not lift the one-hit-down at once; with no way to run the cannot-flee row fights on and the eat has its turn
-    // (with its gap). An eat already eaten (stage 2: the lockout measure) is not touched. Whether an INSTANT heal (a potion)
-    // should go before the leave is left to HEAD (it needs the food's heal kind in the escape rows).
+    // Finalizes an in-flight stage-1 eat whose item count already decreased before the flight ends.
+    private void SettleEatenStage1(World server, Entity player, AICombatSense.Reads sense, float now, bool fleeing)
+    {
+        if (_ceStage != 1) return;
+        if (CountOf(server, player, _ceId) >= _ceCount0) return;
+        _ceStage = 2; _ceEatenAt = now; _ceBackAt = -1f; _cePressAt = -1f; _ceTimerLeft = 0f; _ceTimerLen = 0f; _ceSeq0 = AIMotion.SwingSeq; _ceHealthNoted = false; _ceLockDone = false;
+        _st.Eats++;
+        AIPlayerSpikeMod.Log($"COMBAT-SCRIPT eat done fight=#{_st.FightN} id={_ceId} askToInHand={(_ceHandAt >= 0f ? (_ceHandAt - _ceAt).ToString("F3") : "-")}s inHandToEaten={(_ceHandAt >= 0f ? (now - _ceHandAt).ToString("F3") : "-")}s total={now - _ceAt:F3}s hp {_ceHp0}->{sense.Hp} eats={_st.Eats} foePhase=0 dist=-{(fleeing ? " flee=1" : "")}");
+        try { AIVitals.NoteAte(_ceId, now); AIExperience.Ate(server, player, _ceId, _ceVar); } catch (Exception e) { AIPlayerSpikeMod.LogError("combat script: eat record failed", e); }
+    }
+
+    // Freezes the stage-1 give-up clock while a fleeing door step yields the secondary input to door interaction.
+    private void PauseEatForDoor(float now)
+    {
+        if (_ceStage == 1)
+        {
+            if (_ceDoorPauseAt >= 0f && now > _ceDoorPauseAt)
+                _ceAt += Math.Min(0.25f, now - _ceDoorPauseAt);
+            _ceDoorPauseAt = now;
+        }
+        else _ceDoorPauseAt = -1f;
+    }
+
     private void DropEat(string why, float now)
     {
+        _ceDoorPauseAt = -1f;
+        if (why == "leave") _ceRuleAt = now - 99f;
         if (_ceStage != 1) return;
         AIPlayerSpikeMod.Log($"COMBAT-SCRIPT eat none fight=#{_st.FightN}: {_ceId} dropped before it was eaten ({why}; the next eat looks at its gap again)");
         _ceStage = 0; _ceRuleSaid = ""; _ceRuleAt = now - 99f;
-        if (_st.Stance == "싸움: 먹기") _st.Stance = "싸움";
+        if (_st.Stance == "싸움: 먹기" || _st.Stance == "달아남: 먹기") _st.Stance = "싸움";
     }
 
     // Builds eat-decision facts (missing HP, best food/potion, heal buff left, threat attachment, and gap).
-    private CombatEatFacts EatFacts(World server, Entity player, AICombatSense.Reads sense, AICombatSense.Foe target, float now, out ObjectID id, out int variation, out int slot, out string foods)
-        => BuildEatFacts(server, player, sense, target, now, out id, out variation, out slot, out foods, checkAttached: true, oneHit: _st.LastOneHit);
+    private CombatEatFacts EatFacts(World server, Entity player, AICombatSense.Reads sense, AICombatSense.Foe target, float now, out ObjectID id, out int variation, out int slot, out string foods, bool checkAttached = true)
+        => BuildEatFacts(server, player, sense, target, now, out id, out variation, out slot, out foods, checkAttached: checkAttached, oneHit: _st.LastOneHit);
 
     internal static CombatEatFacts BuildEatFacts(World server, Entity player, AICombatSense.Reads sense, AICombatSense.Foe target, float now, out ObjectID id, out int variation, out int slot, out string foods, bool checkAttached = true, int oneHit = 0)
     {
@@ -231,7 +250,8 @@ public sealed partial class CombatScriptSkill
         var parts = new System.Collections.Generic.List<string>(); f.SmallestHeal = 0;
         foreach (var x in list) { parts.Add(x.Id + ":" + x.Heal); if (f.SmallestHeal == 0 || x.Heal < f.SmallestHeal) f.SmallestHeal = x.Heal; }
         foods = string.Join(",", parts);
-        int k = AICombatDecide.PickFoodOrPotion(list, hp, max, f.Missing, P, out f.PotionWhy, () => AICombatArms.HealBuffLeft(server, player, new CombatFood { HealsOverTime = true }, now), oneHit);
+        int dotNow = sense != null ? Math.Max(0, sense.DotNow) : 0;
+        int k = AICombatDecide.PickFoodOrPotion(list, hp, max, f.Missing, P, out f.PotionWhy, () => AICombatArms.HealBuffLeft(server, player, new CombatFood { HealsOverTime = true }, now), oneHit, dotNow);
         if (k >= 0)
         {
             var food = list[k];

@@ -66,7 +66,7 @@ public static partial class AIBrain
     {
         if (!(s is TunnelSkill t) || s.Status != SkillStatus.Done || !t.ArrivedAtStart || string.IsNullOrEmpty(s.Key)) return;
         var m = NpInstant;
-        m.Note(s.Key, t.ArrivedAtStartPos.x, t.ArrivedAtStartPos.z, now);
+        m.Note(s.Key, t.ArrivedAtStartPos.x, t.ArrivedAtStartPos.z, now, t.Target.x, t.Target.y, t.EffectiveArriveTiles);
         AIPlayerSpikeMod.Log($"NOPROGRESS: walk {s.Key} ended at once at ({t.ArrivedAtStartPos.x:F2},{t.ArrivedAtStartPos.z:F2}) ({m.Count} in a row); not offered again from this spot for {InstantDoneMemory.HoldSeconds:F0}s");
     }
     // in the build, after the goal refinement: the held walk is left out (its fact goes to the upper LLM's events once)

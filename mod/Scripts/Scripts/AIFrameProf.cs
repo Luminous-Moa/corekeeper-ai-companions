@@ -145,6 +145,13 @@ public static class AIFrameProf
     // the frame's allocation from the caller (AIPerf: Unity's frame allocation recorder) when it has one; null: from AllocSource
     public static Func<long> FrameAlloc;
     public static string FrameAllocSource;
+    public static Func<string> HitchRecorders;
+    internal static string HitchRecordersField()
+    {
+        var fn = HitchRecorders;
+        if (fn == null) return "";
+        try { return fn() ?? ""; } catch (Exception) { return ""; }
+    }
     static long _frameA0 = -1; static int _frameAg = -1;
     public static readonly AISectionWindow Sections = new AISectionWindow(MaxSections);
     public static readonly AIGcWindow Gc = new AIGcWindow();
@@ -251,7 +258,7 @@ public static class AIFrameProf
                     + $"{(_hitchesSinceLine > 0 ? $"; {_hitchesSinceLine} more hitch(es) since the last line" : "")}"
                     + (dCpu >= 0 ? $"; main thread cpu {dCpu:F1}ms" : "") + (dPf >= 0 ? $"; page faults +{dPf}" : "")   // 구현 3: before " | sections" (frame-hitch/hitch.mjs reads past it)
                     + (_waitInit ? AIWaitProbe.Fields(in _waitPrev, in _waitNow, AIWaitProbe.CyclesPerMs, atNow) : "")   // waitdiag: "; probe main=… at=…", also before " | sections"
-                    + (_waitInit ? AIWaitProbe.PagingFields(in _waitPrev, in _waitNow) : "") + AIHardFaults.Field()   // goals.check 대기 5.2: "; sys hard-fault reads +N pages +M" (the machine's hard faults); 검수 M2: "; proc hard faults +N in 1.0s, 0.4s old" (this process, all its threads: the last 1 s sample window, which ENDED x s before this line — it may lie before the frame; the HITCHPF line has the window covering it)
+                    + (_waitInit ? AIWaitProbe.PagingFields(in _waitPrev, in _waitNow) : "") + AIHardFaults.Field() + HitchRecordersField()   // goals.check 대기 5.2: "; sys hard-fault reads +N pages +M" (the machine's hard faults); 검수 M2: "; proc hard faults +N in 1.0s, 0.4s old" (this process, all its threads: the last 1 s sample window, which ENDED x s before this line — it may lie before the frame; the HITCHPF line has the window covering it)
                     + $" | sections: {(top.Count == 0 ? "-" : string.Join(", ", top))}"
                     + $" | AIs: {(ag.Count == 0 ? "-" : string.Join("; ", ag))}"
                     + $"{(f.notes.Count > 0 ? " | notes: " + string.Join("; ", f.notes) : "")}"

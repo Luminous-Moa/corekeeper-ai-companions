@@ -88,7 +88,7 @@ public static class AIGoals
     }
 
     // e.Why is the sentence logs and experience records keep; e.Outcome and e.Cls carry the result as explicit values.
-    // By: who ended it; Result: its end as the report's last end (AIPlanner.NoteCleared; null for a result's end and the K3 side gather)
+    // By: who ended it; Result: its end as the report's last end (AIPlanner.NoteCleared; null for a result's end)
     public static (string Source, string Outcome, string Cls, string Why, EndBy By, StepResult Result, int GoalRev) LastCleared { get => S.LastCleared; set => S.LastCleared = value; }
 
     public static void ClearGoal(GoalEnd e)
@@ -733,7 +733,20 @@ public static class AIGoals
 
     private static string RefreshCompletion(World server, Entity player, float now)
     {
-        _lastGoalCheck = now;
+        int slotIndex = -1, joinedCount = 0;
+        var cur = AIAgent.Cur;
+        var all = AIAgent.All;
+        if (all != null)
+        {
+            for (int i = 0; i < all.Length; i++)
+            {
+                var a = all[i];
+                if (a == null || !AIPlayerSpikeMod.IsJoined(a)) continue;
+                if (ReferenceEquals(a, cur)) slotIndex = joinedCount;
+                joinedCount++;
+            }
+        }
+        _lastGoalCheck = AIRunGate.StaggeredCheckMark(now, _lastGoalCheck, slotIndex, joinedCount);
         var nextFact = GoalCompletionFact.Empty;
         string pending = "현재 완료 조건을 확인하지 못함";
         var completion = AIGoalKinds.Of(Goal.kind)?.Completion;
@@ -861,16 +874,6 @@ public static class AIGoals
     // stops and the planner applies the result (AIPlanner.Settle: the plan goes on, holds or reports).
     public static void EndGoal(World server, Entity player, float now, StepEndIn x, EndOrder order, string stopReason)
     {
-        if (AIPlanner.K3SideOwns(x.Source))
-        {
-            // the K3 side gather beside a held plan: its own run ends as it is; no result, no report — the held step waits for the answer
-            bool done = x.Path == StepPath.Finished || x.Path == StepPath.UpperStop;
-            ClearGoal(new GoalEnd(x.EndWhy ?? x.Detail ?? "", done ? "completed" : "blocked", done ? "" : AIStepResult.ClsOf(x.Why)));
-            AIBody.Stop(server, player, now, stopReason, true);
-            AIPlanner.K3SideEnded(server, player, done, null, x.Detail);
-            AIBrain.WakePendingBreach(server, player);
-            return;
-        }
         if (x.Path == StepPath.Finished) AIFarm.AreaVerdictFor(Goal, ref x);   // a count-less range farm step: done n/n, or blocked with the tiles not done
         if (x.FromGoal && x.Path != StepPath.CannotStart && x.Path != StepPath.Orphaned) x.Done = EndingDone(server, player, Goal);
         var r = AIPlanner.DecideNow(x);

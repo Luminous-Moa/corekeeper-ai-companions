@@ -106,6 +106,7 @@ public static class AIChargeWatch
             {
                 var pos = em.GetComponentData<LocalTransform>(e).Position;
                 if (!AIChargeMath.Watched(new V2(pos.x, pos.z), _ais)) continue;
+                if (!AIEnemyFilter.IsHostileEnemy(em, e)) continue;
                 var od = em.GetComponentData<ObjectDataCD>(e);
                 if (!_brutes.TryGetValue(e, out var b))
                 {

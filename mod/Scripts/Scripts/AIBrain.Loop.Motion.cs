@@ -57,7 +57,9 @@ public static partial class AIBrain
             {
                 if (em.GetComponentData<HealthCD>(e).health <= 0) continue;
                 float d = math.distance(em.GetComponentData<LocalTransform>(e).Position.xz, me.xz);
-                if (d <= r) res.Add((e, em.HasComponent<ObjectDataCD>(e) ? em.GetComponentData<ObjectDataCD>(e).objectID : ObjectID.None, d));
+                if (d > r) continue;
+                if (!AIEnemyFilter.IsHostileEnemy(em, e, player)) continue;
+                res.Add((e, em.HasComponent<ObjectDataCD>(e) ? em.GetComponentData<ObjectDataCD>(e).objectID : ObjectID.None, d));
             }
         return res;
     }

@@ -1473,41 +1473,6 @@ public static class AICombatBossRead
     private static bool IsEntityDestroyed(EntityManager em, Entity e)
         => em.HasComponent<EntityDestroyedCD>(e) && em.IsComponentEnabled<EntityDestroyedCD>(e);
 
-    private static bool IsFriendlyOrNonPlayerHittingFaction(EntityManager em, Entity e)
-    {
-        if (!em.HasComponent<FactionCD>(e)) return false;
-        var fac = em.GetComponentData<FactionCD>(e);
-        switch (fac.faction)
-        {
-            case FactionID.Player:
-            case FactionID.PlayerMinion:
-            case FactionID.AttacksAllButNotPlayer:
-            case FactionID.Neutral:
-            case FactionID.Merchant:
-            case FactionID.CanOnlyBeAttackedByPlayerOrExplosion:
-                return true;
-        }
-        if (fac.factionsLookUp.IsCreated && fac.faction != FactionID.None)
-        {
-            int idx = (int)fac.faction;
-            ref var mask = ref fac.factionsLookUp.Value.canAttackBitMask;
-            if (idx >= 0 && idx < mask.Length && (mask[idx] & (1UL << (int)FactionID.Player)) == 0UL)
-                return true;
-        }
-        return false;
-    }
-
-    private static bool IsPlayerOwnedOrFriendly(EntityManager em, Entity e)
-    {
-        if (em.HasComponent<OwnerReferenceCD>(e))
-        {
-            Entity owner = em.GetComponentData<OwnerReferenceCD>(e).owner;
-            if (owner != Entity.Null && em.Exists(owner) && em.HasComponent<PlayerGhost>(owner))
-                return true;
-        }
-        return IsFriendlyOrNonPlayerHittingFaction(em, e);
-    }
-
     private static void CollectMortars(EntityManager em, float3 me, BossHazard[] hazards, ref int count)
     {
         using (var ents = _mortarQ.ToEntityArray(Allocator.Temp))
@@ -1525,7 +1490,7 @@ public static class AICombatBossRead
                 Entity e = ents[i];
                 if (IsEntityDestroyed(em, e)) continue;
                 if (em.HasComponent<HealthCD>(e) && em.GetComponentData<HealthCD>(e).health <= 0) continue;
-                if (IsPlayerOwnedOrFriendly(em, e)) continue;
+                if (AIEnemyFilter.IsPlayerOwnedOrFriendly(em, e)) continue;
 
                 float r = math.max(AICombatBoss.MortarDangerRadius, m.radius + 0.5f);
                 AddHazard(hazards, ref count, BossHazard.Circle(tp.x, tp.z, r));
@@ -1566,7 +1531,7 @@ public static class AICombatBossRead
                     : attacks[i].continuousDamage;
                 if (cd.disableDamage || cd.damage <= 0 || (cd.requiresRunningTimer && !cd.timer.isRunning)) continue;
 
-                if (IsPlayerOwnedOrFriendly(em, e)) continue;
+                if (AIEnemyFilter.IsPlayerOwnedOrFriendly(em, e)) continue;
 
                 if (em.HasComponent<DirectionBasedOnVariationCD>(e))
                 {
@@ -1629,7 +1594,7 @@ public static class AICombatBossRead
                 bool hasHealth = em.HasComponent<HealthCD>(e);
                 int hp = hasHealth ? em.GetComponentData<HealthCD>(e).health : 0;
                 if (hasHealth && hp <= 0) continue;
-                if (IsPlayerOwnedOrFriendly(em, e)) continue;
+                if (AIEnemyFilter.IsPlayerOwnedOrFriendly(em, e)) continue;
 
                 if (hasHealth && hp > 0
                     && em.HasComponent<HealingProjectileCD>(e)

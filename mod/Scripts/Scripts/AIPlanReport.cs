@@ -50,8 +50,8 @@ public static partial class AIPlanReport
     {
         Lap.Start();
         var f = AIReportGather.Run(server, player, trigger, out reportId);
-        string report = Render(f, Lap, out string teamJson, out string baseFields, out var exposure, out bool teamSucceeded);
-        Settle(f, teamJson, baseFields);
+        string report = Render(f, Lap, out string teamJson, out string baseFields, out var exposure, out bool teamSucceeded, out var rendered);
+        Settle(f, teamJson, baseFields, rendered);
         var built = new BuiltReport
         {
             ReportId = f.ReportId,
@@ -93,6 +93,9 @@ public static partial class AIPlanReport
         => Render(f, lap, out teamJson, out baseFields, out _, out _);
 
     internal static string Render(ReportFacts f, AIBuildLap lap, out string teamJson, out string baseFields, out FourZoneExposure exposure, out bool teamSucceeded)
+        => Render(f, lap, out teamJson, out baseFields, out exposure, out teamSucceeded, out _);
+
+    internal static string Render(ReportFacts f, AIBuildLap lap, out string teamJson, out string baseFields, out FourZoneExposure exposure, out bool teamSucceeded, out FourZoneRenderResult rendered)
     {
         lap?.Mark("rp.obs");
         string hpNote = AIReportVitals.HpNote(f.Vitals);
@@ -115,24 +118,44 @@ public static partial class AIPlanReport
             Me = f.Me,
             BagTidyDraft = f.BagTidyDraft,
             ChatNameOf = id => AIAgent.ById(id)?.Name ?? id,
-            Esc = s => Esc(s),
+            Esc = AIReportStock.Esc,
             HpNoteOverride = hpNote,
         };
-        var rendered = AIReportFourZone.Render(input);
+        rendered = AIReportFourZone.Render(input);
         if (rendered.TeamError != null) AIPlayerSpikeMod.LogError("planner: team failed", rendered.TeamError);
         teamJson = rendered.Team.Json;
         baseFields = rendered.BaseFields;
         exposure = rendered.Exposure;
         teamSucceeded = rendered.Team.Succeeded;
-        lap?.Mark("rp.mates");
+        lap?.Mark("rp.render");
         return rendered.ReportJson;
     }
 
-    // After Render: the report size line (BASESTOCK … report #n), from the fields as drawn.
-    private static void Settle(ReportFacts f, string teamJson, string baseFields)
+    // After Render: the report size line (BASESTOCK … report #n) and per-zone render timings.
+    private static void Settle(ReportFacts f, string teamJson, string baseFields, FourZoneRenderResult rendered)
     {
         int reportId = f.ReportId;
         AIBaseStockReader.NoteReportSize(reportId, teamJson, baseFields);
+        if (rendered != null)
+        {
+            AIFrameProf.Add("rp.time", rendered.TimelineMs);
+            AIFrameProf.Add("rp.work", rendered.WorkMs);
+            AIFrameProf.Add("rp.body", rendered.BodyMs);
+            AIFrameProf.Add("rp.team", rendered.TeamMs);
+            AIFrameProf.Add("rp.world", rendered.WorldMs);
+            AIFrameProf.Add("rp.recent", rendered.RecentMs);
+            AIFrameProf.Add("rp.join", rendered.JoinMs);
+            double totalMs = rendered.TimelineMs + rendered.WorkMs + rendered.BodyMs + rendered.TeamMs
+                + rendered.WorldMs + rendered.RecentMs + rendered.JoinMs;
+            if (totalMs >= 10.0)
+            {
+                AIPlayerSpikeMod.Log(string.Format(
+                    System.Globalization.CultureInfo.InvariantCulture,
+                    "REPORT-ZONES #{0}: time={1:F2} work={2:F2} body={3:F2} team={4:F2} world={5:F2} recent={6:F2} join={7:F2}",
+                    reportId, rendered.TimelineMs, rendered.WorkMs, rendered.BodyMs, rendered.TeamMs,
+                    rendered.WorldMs, rendered.RecentMs, rendered.JoinMs));
+            }
+        }
     }
 
     // the keys and items the slim report keeps past its recent part — the plan's steps and the extra goals

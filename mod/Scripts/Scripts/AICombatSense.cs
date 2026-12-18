@@ -102,7 +102,8 @@ public static class AICombatSense
         public int TestHpTo = -1, TestHpFrame = -1;   // 2b 실기 낮-4: the test command 'hp' set this health on this frame (NoteTestHp)
         // P2 (3.8, R2-I5): my walk multiplier from my slow conditions (read every BuffReadSeconds), what it was made of
         public float MySlow = 1f, MySlowAt = -99f, MySlowCell = 1f; public string MySlowText = "";
-        public int DotSeen;               // ace247e3 실기 결함 1: the largest burn seen on me (value × ticks)
+        public int DotSeen;               // largest burn seen in current fight (value × ticks) for one-hit estimation
+        public int DotNow;                // currently active burning remaining damage (0 when no burn is active)
         public float FirstFoeAt = -1f;    // realtime an enemy was first within the sense range (since none was)
         public string Event = "";         // what changed this frame ("" nothing): the hook's heavy observation runs on it
         public CombatMeasure Measure = new CombatMeasure();
@@ -330,26 +331,28 @@ public static class AICombatSense
             RangeKnown = k.RangeP != null && k.RangeP.Straight && AIRangeRead.StraightOf(em, e) };
     }
 
-    // a wall tile on the straight line (the game starts an attack only with nothing between; the same test as the tell reads use)
+    // Checks whether any wall tile blocks the straight DDA line between me and enemy (shared with Shoot.cs wall tile set).
     private static bool Blocked(AITileReader tr, float2 me, float2 enemy)
     {
-        float len = math.distance(me, enemy);
-        for (float s = 0.5f; s < len - 0.3f; s += 0.25f)
+        int myX = AICombatFire.CellOf(me.x), myY = AICombatFire.CellOf(me.y);
+        int eX = AICombatFire.CellOf(enemy.x), eY = AICombatFire.CellOf(enemy.y);
+        return AICombatFire.LineShut(me.x, me.y, enemy.x, enemy.y, myX, myY, eX, eY, (x, y) =>
         {
-            float2 p = math.lerp(me, enemy, s / math.max(len, 0.01f));
-            if (tr.HasWall(new int2((int)math.round(p.x), (int)math.round(p.y)), out _, out _, out _)) return true;
-        }
-        return false;
+            tr.Read(new int2(x, y), out var cl);
+            return cl.ShutsLine ? FireCell.Wall : FireCell.Clear;
+        }, out _, out _, out _);
     }
 
     // The read of this frame (once per frame per character; the hook and the skill both ask).
-    public static Reads Frame(World server, Entity player, float now)
+    public static Reads Frame(World server, Entity player, float now) => Frame(server, player, now, false);
+
+    internal static Reads Frame(World server, Entity player, float now, bool suppressDropHeuristic)
     {
         var st = Cur;
         if (st.Frame == Time.frameCount) return st;
         st.Frame = Time.frameCount;
         long t0 = Stopwatch.GetTimestamp();
-        try { using (AIFrameProf.S("combat.sense")) Read(server, player, now, st); }
+        try { using (AIFrameProf.S("combat.sense")) Read(server, player, now, st, suppressDropHeuristic); }
         catch (Exception e) { AIPlayerSpikeMod.LogError("combat script: sense failed", e); }
         st.SenseCost.Add((Stopwatch.GetTimestamp() - t0) * 1000.0 / Stopwatch.Frequency);
         foreach (var l in st.Measure.Lines) AIPlayerSpikeMod.Log("COMBAT-MEASURE " + l);
@@ -379,7 +382,7 @@ public static class AICombatSense
         st.CostLineAt = now; st.CostLineCalls = 0;
     }
 
-    private static void Read(World server, Entity player, float now, Reads st)
+    private static void Read(World server, Entity player, float now, Reads st, bool suppressDropHeuristic = false)
     {
         var em = server.EntityManager;
         var P = CombatScriptParams.Default;
@@ -443,6 +446,7 @@ public static class AICombatSense
                 // Shaman was past the sense's 12 tiles, so RangedNear could not see it): a ranged kind is read to RangedSenseTiles
                 if (d > P.SenseTiles && !(d <= P.RangedSenseTiles && RangedKindAt(em, ents[i])) && !bossInRange && !AIBrain.CombatScriptIsGuarding(ents[i])) continue;
                 var e = ents[i];
+                if (!AIEnemyFilter.IsHostileEnemy(em, e, player)) continue;
                 int ehp = em.GetComponentData<HealthCD>(e).health;
                 if (ehp <= 0) continue;
                 if (!st.By.TryGetValue(e, out var f))
@@ -531,7 +535,7 @@ public static class AICombatSense
         {
             st.Samples.Add(new CombatFoeSample { Id = f.E.Index, Name = f.Name, Phase = f.Phase, PhaseLeft = f.PhaseLeft, Anticipation = f.Kind.Anticipation, AttackLen = f.Kind.AttackLen, HitDone = f.HitDone, State0 = f.State0, X = f.Pos.x, Y = f.Pos.z, Zone = f.Zone, ZoneOf = f.TellStarts ? ZoneOf(f, st) : null, RecTick = f.RecTick });   // the zone's text only on the frame its tell line is made
         }
-        st.Measure.Frame(new CombatMeSample { T = st.T, Tick = st.Tick, TickRate = st.TickRate, Hp = hp, HpIsHit = st.HurtNow, X = st.Me.x, Y = st.Me.z }, st.Samples);
+        st.Measure.Frame(new CombatMeSample { T = st.T, Tick = st.Tick, TickRate = st.TickRate, Hp = hp, HpIsHit = st.HurtNow && !suppressDropHeuristic, X = st.Me.x, Y = st.Me.z }, st.Samples);
         if (st.Measure.LastHitFoe >= 0)
         {
             foreach (var f in st.Foes) if (f.E.Index == st.Measure.LastHitFoe) { f.HitMeAt = now; AIApproachRules.CheckStuckPassHitRelease(f.E, now); }
@@ -594,10 +598,11 @@ public static class AICombatSense
         // ConditionID is 29 (AIGameFacts conditions / AIGearKgData) — and a burn on me may be no timed condition of RunningConditions.
         // Read now as the damage probe does (DMGPROBE 'dot:Burning(condition)', AIVitals.HurtWhy): every ConditionsBuffer entry, by id
         // 29 or the name Burning; the ticks from its time left when RunningConditions has it, else the default ticks
+        int curDot = 0;
         try
         {
             var em = server.EntityManager;
-            if (!em.HasBuffer<ConditionsBuffer>(player)) return;
+            if (!em.HasBuffer<ConditionsBuffer>(player)) { st.DotNow = 0; AIVitals.SetBurnDotNow(0); return; }
             var b = em.GetBuffer<ConditionsBuffer>(player, true);
             float left = -1f;
             for (int i = 0; i < b.Length; i++)
@@ -607,10 +612,13 @@ public static class AICombatSense
                 if (left < 0f) { try { foreach (var rc in AIItems.RunningConditions(server, player)) if (AICombatFacts.IsBurning((int)rc.id, rc.id.ToString())) left = Math.Max(left, rc.left); } catch { } }
                 int ticks = AICombatFacts.SeenBurnTicks(left, CombatScriptParams.Default);
                 int dot = c.conditionData.value * ticks;
+                curDot += dot;
                 if (dot > st.DotSeen) { AIPlayerSpikeMod.Log($"COMBAT-SCRIPT dot seen {c.conditionData.conditionID} id={(int)c.conditionData.conditionID} value={c.conditionData.value} left={(left >= 0f ? left.ToString("F1") + "s" : "not timed")} ticks={ticks} → {dot} (was {st.DotSeen}; the default {CombatScriptParams.Default.RangedDotTick}×{CombatScriptParams.Default.RangedDotTicks})"); st.DotSeen = dot; }
             }
         }
         catch { }
+        st.DotNow = curDot;
+        AIVitals.SetBurnDotNow(curDot);
     }
 
     private static void MySlowRead(EntityManager em, Entity player, float now, Reads st)

@@ -157,6 +157,7 @@ public sealed class ExploreAsk
     public (float x, float y)? Dest;
     public bool DigMode;
     public bool DestDigOrder;
+    public bool NearestKnownExit;
     public bool NoDig;
 }
 
@@ -449,7 +450,9 @@ public abstract partial class MoveScriptState : StepScriptState
         if (known.Count > 0 && KnownExitPicks < P.KnownExitTries)
         {
             KnownExitPicks++;
-            int k = KnownExitDraw(known, pick);
+            int k = ask.NearestKnownExit && ask.Dest.HasValue
+                ? KnownExitNearest(rows, known, ask.Dest.Value.x, ask.Dest.Value.y)
+                : KnownExitDraw(known, pick);
             return ask.Take(k, RuleName(ask, "R6f-가본출구"), rest + $" 새 곳이 안 보여 가 본 출구로({KnownExitPicks}/{P.KnownExitTries}번째)" + backNote, CatExplore, "known-exit");
         }
         if (back >= 0)
@@ -465,7 +468,7 @@ public abstract partial class MoveScriptState : StepScriptState
 
     // ---- 커밋 4 M-포기한땅뿐 (설계 2-1): the room the body stood in before the one it stands in now. The wiring tells the room's
     // id at every look (0 on a corridor: nothing changes); kept in the state because a TravelSkill is made anew at every start
-    int _room, _prevRoom; bool _backOnly;
+    int _room, _prevRoom; protected bool _backOnly;
     public int PrevRoom => _prevRoom;
     public int Room => _room;
     // this look's ExploreStep took no row because its only walk to new ground was M-포기한땅뿐 (the caller stands: no walk of a known exit while waiting)
@@ -574,5 +577,21 @@ public abstract partial class MoveScriptState : StepScriptState
         if (known.Count > 1) pick.Draw = Draws;
         pick.Similar = known.Count;
         return k;
+    }
+
+    // Selects the known exit closest in straight-line distance to the destination.
+    protected int KnownExitNearest<TRow>(IList<TRow> rows, List<int> known, float dx, float dy) where TRow : MoveRow
+    {
+        int best = known[0];
+        var rb = rows[best];
+        float bestD = Tiles(rb.HasFrontier ? rb.FX : rb.X, rb.HasFrontier ? rb.FY : rb.Y, dx, dy);
+        for (int j = 1; j < known.Count; j++)
+        {
+            int idx = known[j];
+            var r = rows[idx];
+            float d = Tiles(r.HasFrontier ? r.FX : r.X, r.HasFrontier ? r.FY : r.Y, dx, dy);
+            if (d < bestD - 1e-4f) { bestD = d; best = idx; }
+        }
+        return best;
     }
 }

@@ -105,6 +105,7 @@ public class StepFacts
     // 체력 먹기: the heal still coming from heal-over-time conditions running on me (StepHealRule.PendingHeal) and the most
     // seconds one of them has left (0: none runs). Read only when a build has a healing eat choice.
     public int HotPending; public float HotLeft;
+    public int DotPending;             // active burning remaining damage (AIVitals.BurnDotNow updated by AICombatSense.BurnRead)
     public bool RecoveryWait;          // combat recovery-wait state mirrored via AIWayLayer.Memory
     public bool HasHealFood;           // whether the character holds any non-medicine healing food
 }
@@ -272,7 +273,7 @@ public abstract class StepScriptState
         if (!awareNear && now - LastHealEatAt >= P.HealEatGapSeconds && now - LastEatAt >= P.EatGapSeconds)
         {
             var foods = HealFoods(rows, usable);
-            int k = StepHealRule.Pick(foods, f.Hp, f.MaxHp, hpFrac, f.HotPending, f.HotLeft, P.EatHpStart, P.EatFitShare, P.HotWaitSeconds, out string rule, out string why);
+            int k = StepHealRule.Pick(foods, f.Hp, f.MaxHp, hpFrac, f.HotPending, f.HotLeft, P.EatHpStart, P.EatFitShare, P.HotWaitSeconds, out string rule, out string why, f.DotPending);
             if (k >= 0) { LastHealEatAt = now; LastEatAt = now; return take(foods[k].row, rule, why + $", {P.DangerTiles:F0}칸 안 적 없음", CatEat, ""); }
             if (f.RecoveryWait && hpFrac < 0.95f && f.HotLeft <= P.HotWaitSeconds && foods.Count > 0)
             {
@@ -383,32 +384,35 @@ public static class StepHealRule
     //        (more health per bite; the smaller ones stay for a small gap later), then an instant heal (it lands now), then the
     //        row order.
     public static int Pick(IList<(int row, int heal, bool hot)> foods, int hp, int maxHp, float hpFrac, int pending, float hotLeft,
-        float eatHpStart, float fitShare, float hotWait, out string rule, out string why)
+        float eatHpStart, float fitShare, float hotWait, out string rule, out string why, int dotPending = 0)
     {
         rule = ""; why = "";
         if (foods == null || foods.Count == 0) return -1;
         pending = Math.Max(0, pending);
-        int missing = Math.Max(0, maxHp - hp), room = Math.Max(0, missing - pending);
+        int dot = Math.Max(0, dotPending);
+        int missing = Math.Max(0, maxHp - hp);
+        bool burnEmergency = dot > 0 && maxHp > 0 && (hp <= dot || hp - dot <= maxHp * eatHpStart);
+        int room = Math.Max(0, missing + (burnEmergency ? dot : 0) - pending);
         bool hotBusy = hotLeft > hotWait;
         string pend = pending > 0 ? $"(오는 지속 회복 {pending}, {hotLeft:F0}초 남음 — 빼면 {room})" : "";
-        if (hpFrac <= eatHpStart)
+        if (hpFrac <= eatHpStart || burnEmergency)
         {
             int pick = -1, use = int.MinValue;
             for (int k = 0; k < foods.Count; k++)
             {
                 var x = foods[k];
-                if (x.heal <= 0 || x.hot && hotBusy) continue;   // 검수 M2: it would replace the running heal (or be ignored) — no help in the emergency either
+                if (x.heal <= 0 || x.hot && hotBusy) continue;
                 int u = Math.Min(x.heal, room);
                 if (pick < 0 || u > use || u == use && (!x.hot && foods[pick].hot || x.hot == foods[pick].hot && x.heal < foods[pick].heal)) { pick = k; use = u; }
             }
-            // no heal known: the first of unknown heal, as before — but not while a heal over time runs (재검수 N5: whether it heals
-            // over time is not known either, so it might only replace the running one): then it waits
             if (pick < 0 && !hotBusy) { for (int k = 0; k < foods.Count; k++) if (foods[k].heal <= 0) { pick = k; break; } }
-            if (pick < 0) return -1;   // only foods that heal over time while one runs: wait for it to end
+            if (pick < 0) return -1;
             var p = foods[pick];
             rule = LowRule;
             string healTxt = p.heal > 0 ? $"음식 회복 {p.heal}{(p.heal > room ? $"(넘치는 {p.heal - room})" : "")}" : "음식 회복 모름";
-            why = $"체력 {hp}/{maxHp}이 {eatHpStart * 100:F0}% 이하라 위급 — 낭비와 상관없이 먹음(평소에는 잃은 체력이 음식 회복의 {fitShare * 100:F0}% 이상일 때만): 잃은 체력 {missing}{pend}, {healTxt}";
+            why = burnEmergency && hpFrac > eatHpStart
+                ? $"활성 화상 예상 피해 {dot}(체력 {hp}/{maxHp} → {Math.Max(0, hp - dot)})로 위급 — 낭비와 상관없이 먹음: 잃은 체력 {missing}{pend}, {healTxt}"
+                : $"체력 {hp}/{maxHp}이 {eatHpStart * 100:F0}% 이하라 위급 — 낭비와 상관없이 먹음(평소에는 잃은 체력이 음식 회복의 {fitShare * 100:F0}% 이상일 때만): 잃은 체력 {missing}{pend}, {healTxt}";
             return pick;
         }
         int best = -1;

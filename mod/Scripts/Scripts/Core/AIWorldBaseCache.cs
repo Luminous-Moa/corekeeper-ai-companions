@@ -36,6 +36,7 @@ internal sealed class AIWorldBaseCache
 
     AIWorldBaseSet Fallback => _fallback ?? (_fallback = new AIWorldBaseSet());
     internal bool IsLoaded(string world) => _set != null && _world == world;
+    internal AIWorldBaseSet LoadedSet => _set;
     // hitchport: the failed reads of this world so far (0 for another world), and whether its next read is still waited for
     internal int ReadFailures(string world) => _world == world ? _readFailures : 0;
     internal bool ReadWaiting(string world) => _world == world && _set == null && _now() < _readRetryAt;

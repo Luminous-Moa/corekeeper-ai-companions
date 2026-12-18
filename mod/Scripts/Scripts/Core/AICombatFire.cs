@@ -186,7 +186,7 @@ public static class AICombatFire
     }
 
     // the first shut cell of one line (my cell and the target's left out); false: clear
-    static bool LineShut(float ax, float ay, float bx, float by, int myX, int myY, int tX, int tY, Func<int, int, FireCell> cell, out int hx, out int hy, out FireCell why)
+    public static bool LineShut(float ax, float ay, float bx, float by, int myX, int myY, int tX, int tY, Func<int, int, FireCell> cell, out int hx, out int hy, out FireCell why)
     {
         int fx = 0, fy = 0; FireCell w = FireCell.Clear; bool shut = false;
         Cells(ax, ay, bx, by, (x, y) =>

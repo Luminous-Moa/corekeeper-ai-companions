@@ -120,21 +120,33 @@ public static partial class AIBrain
                 }
             }
             if (pending) yield break;
-            int added = 0, addedWallMass = 0, tier0Added = 0; float tnow = Time.realtimeSinceStartup; var tried = new List<(int x, int y, int r)>();
+            int added = 0, addedWallMass = 0, tier0Added = 0, staleSkipped = 0; float tnow = Time.realtimeSinceStartup; var tried = new List<(int x, int y, int r)>();
             foreach (var c in lDigExplore) if (c.exploreDig != 0) tried.Add((c.tile.x, c.tile.y, MoveBlindRules.ClusterTiles));
             bool ranOut = true;
             var rejects = new MoveBlindRules.BlindRejectCounts();
-            for (int tier = 0; tier < 2; tier++)
+            for (int tier = 0; tier < 3; tier++)
             {
-                if (tier == 1 && !MoveBlindRules.ShouldEnterDeepTier(digMode, added, addedWallMass, deepEnds.Count)) break;
-                bool bonusOnly = MoveBlindRules.IsPureWallBonusTier(tier, digMode, tier0Added);
-                var tierEnds = tier == 0 ? directEnds : deepEnds;
+                if (tier == 1 && !MoveBlindRules.ShouldEnterDeepTier(digMode, added, addedWallMass, deepEnds.Count)) continue;
+                bool fenceFallback = tier == 2;
+                if (fenceFallback && (added > 0 || !ranOut || rejects.Fenced <= 0 || JudgeWalk.New || hasJudgeDig
+                    || !AIBrain.BlindFenceFallbackWanted))
+                    break;
+                bool bonusOnly = !fenceFallback && MoveBlindRules.IsPureWallBonusTier(tier, digMode, tier0Added);
+                List<(int2 t, string dir, int novelty, int cost, bool deep, bool walkReachable)> tierEnds;
+                if (tier == 0) tierEnds = directEnds;
+                else if (tier == 1) tierEnds = deepEnds;
+                else
+                {
+                    tierEnds = new List<(int2 t, string dir, int novelty, int cost, bool deep, bool walkReachable)>(directEnds.Count + deepEnds.Count);
+                    tierEnds.AddRange(directEnds);
+                    tierEnds.AddRange(deepEnds);
+                }
                 if (tierEnds.Count == 0) continue;
                 MoveBlindRules.Queue bq;
                 using (AIFrameProf.S("cand.digout"))
                 {
-                    bq = AIBrain.MoveScriptBlindQueue(server, player, tierEnds.ConvertAll(e => (e.t.x, e.t.y, e.novelty, e.cost)), me, avoid, S._blindAvoid, fromWatch, ref rejects, fillAvail, digMode: digMode, followHost: _followHost, mePos: o.pos.xz, now: tnow);
-                    rejects.Fenced += bq.Fenced;
+                    bq = AIBrain.MoveScriptBlindQueue(server, player, tierEnds.ConvertAll(e => (e.t.x, e.t.y, e.novelty, e.cost)), me, avoid, S._blindAvoid, fromWatch, ref rejects, fillAvail, digMode: digMode, followHost: _followHost, mePos: o.pos.xz, now: tnow, allowFenceFallback: fenceFallback);
+                    if (!fenceFallback) rejects.Fenced += bq.Fenced;
                 }
                 int tries = 0; bool tierRanOut = false;
                 for (int qn = 0; ; qn++)
@@ -144,6 +156,7 @@ public static partial class AIBrain
                     bool stopTier = false;
                     (int2 t, string dir, int novelty, int cost, bool deep, bool walkReachable) f = default;
                     string k = "";
+                    bool isWall = false, isRoot = false;
                     using (AIFrameProf.S("cand.digout"))
                     {
                         while (true)
@@ -157,6 +170,34 @@ public static partial class AIBrain
                             if (k == curKey || lDigExplore.Exists(c => c.key == k) || DirectRoute(k)) continue;
                             if (BlindNearTried(f.t, tried)) continue;
                             if (AIWayLayer.Memory.SkipTile(f.t.x, f.t.y, true)) continue;
+                            if (AIVision.CanSee(o.pos, f.t))
+                            {
+                                tr.Read(f.t, out var cell);
+                                isWall = cell.HasWall;
+                                isRoot = cell.HasRoot;
+                            }
+                            else
+                            {
+                                byte mapWhy = AITravel.MapWhy(f.t);
+                                isWall = mapWhy == AIMapWhy.Wall;
+                                isRoot = mapWhy == AIMapWhy.Root;
+                            }
+                            bool isWallOrRoot = isWall || isRoot;
+                            float distToEnd = math.distance(o.pos.xz, (float2)f.t);
+                            if (MoveBlindRules.IsAlreadyArrivedEmptyEnd(isWallOrRoot, distToEnd, AIPlaces.TunnelArrive))
+                            {
+                                staleSkipped++;
+                                continue;
+                            }
+                            if (!f.deep && !isWallOrRoot)
+                            {
+                                bool hasUnseen = !AITravel.Known(f.t) || AIInventory.HasUnseenCardinalNeighbor(server, player, f.t);
+                                if (MoveBlindRules.IsStaleKnownFrontierEnd(f.deep, isWallOrRoot, hasUnseen))
+                                {
+                                    staleSkipped++;
+                                    continue;
+                                }
+                            }
                             tries++; bq.Planned();
                             break;
                         }
@@ -189,20 +230,6 @@ public static partial class AIBrain
                             tried.Add((f.t.x, f.t.y, MoveBlindRules.RefuseRadius(false)));
                             continue;
                         }
-                        bool isWall, isRoot;
-                        if (AIVision.CanSee(o.pos, f.t))
-                        {
-                            tr.Read(f.t, out var cell);
-                            isWall = cell.HasWall;
-                            isRoot = cell.HasRoot;
-                        }
-                        else
-                        {
-                            byte mapWhy = AITravel.MapWhy(f.t);
-                            isWall = mapWhy == AIMapWhy.Wall;
-                            isRoot = mapWhy == AIMapWhy.Root;
-                        }
-                        bool digWall = isWall || isRoot;
                         bool heap = false;
                         string no = AIBrain.MoveScriptBlindNo(plan, fromWatch, trappedNow, out heap, out var rejectKind, isWallEnd: isWall, digMode: digMode);
                         if (no != null)
@@ -215,6 +242,7 @@ public static partial class AIBrain
                         }
                         if (bonusOnly && (!isWall || plan.fills.Count > 0))
                             continue;
+                        bool digWall = isWall || isRoot;
                         float secs = plan.EstimatedSeconds;
                         TunnelSkill.TripMemoryNote(server, f.t);   // reading the member's trip record lets it go when its release condition is met
                         lDigExplore.Add(new AICandidate { kind = "dig", key = k, tile = f.t, digWall = digWall, digOut = true, targetLabel = $"{f.dir}쪽 기억한 탐색 끝", progress = Goal.kind == GoalKind.Explore,
@@ -230,30 +258,43 @@ public static partial class AIBrain
             }
             using (AIFrameProf.S("cand.digout"))
             {
-                MoveBlindRules.RoundAfter(ranOut, added, tnow, ref st._blindRound, ref st._blindOpenSince);
-                st._blindOpen = !st._blindRound;
-                if (added == 0)
+                if (added == 0 && ranOut && staleSkipped > 0 && rejects.ReportedTotal == 0 && rejects.NoPath == 0 && rejects.ZeroWalls == 0)
                 {
-                    if (JudgeWalk.New || lDigExplore.Count > 0)
-                    {
-                        st._blindNote = "";
-                    }
-                    else
-                    {
-                        int usableFrontier = directEnds.Count + deepEnds.Count;
-                        if (usableFrontier == 0)
-                        {
-                            rejects.Explosive += frontierBlocked.Explosive;
-                            rejects.BaseEdge += frontierBlocked.BaseEdge + frontierBlocked.Placed;
-                            rejects.FillLimit += frontierBlocked.FillLimit;
-                            rejects.FillShort += frontierBlocked.FillShort;
-                        }
-                        string note = MoveBlindRules.NoOfferNote(usableFrontier, ranOut, in rejects);
-                        st._blindNote = note;
-                        if (fromWatch && !string.IsNullOrEmpty(note)) blocks.Add(note);
-                    }
+                    st._frontier = null;
+                    st._frontierAt = -99f;
+                    if (MoveBlindRules.ShouldSetFrontierPending(JudgeWalk.New, hasJudgeDig, digMode)) st._fPending = true;
+                    st._blindPending = true;
+                    st._blindOpen = false;
+                    st._blindNote = "";
+                    AIPlayerSpikeMod.Log($"BRAIN: dig-out cache invalidated — {staleSkipped} stale/arrived empty ends skipped");
                 }
-                if (added > 0) AIPlayerSpikeMod.Log($"BRAIN: dig-out choices {added} ({why}){(fromWatch ? " [watch]" : " [blind]")} trapped={trappedNow}; frontier result {age:F0}s old, moved {moved}");
+                else
+                {
+                    MoveBlindRules.RoundAfter(ranOut, added, tnow, ref st._blindRound, ref st._blindOpenSince);
+                    st._blindOpen = !st._blindRound;
+                    if (added == 0)
+                    {
+                        if (JudgeWalk.New || lDigExplore.Count > 0)
+                        {
+                            st._blindNote = "";
+                        }
+                        else
+                        {
+                            int usableFrontier = directEnds.Count + deepEnds.Count;
+                            if (usableFrontier == 0)
+                            {
+                                rejects.Explosive += frontierBlocked.Explosive;
+                                rejects.BaseEdge += frontierBlocked.BaseEdge + frontierBlocked.Placed;
+                                rejects.FillLimit += frontierBlocked.FillLimit;
+                                rejects.FillShort += frontierBlocked.FillShort;
+                            }
+                            string note = MoveBlindRules.NoOfferNote(usableFrontier, ranOut, in rejects);
+                            st._blindNote = note;
+                            if (fromWatch && !string.IsNullOrEmpty(note)) blocks.Add(note);
+                        }
+                    }
+                    if (added > 0) AIPlayerSpikeMod.Log($"BRAIN: dig-out choices {added} ({why}){(fromWatch ? " [watch]" : " [blind]")} trapped={trappedNow}; frontier result {age:F0}s old, moved {moved}");
+                }
             }
         }
 

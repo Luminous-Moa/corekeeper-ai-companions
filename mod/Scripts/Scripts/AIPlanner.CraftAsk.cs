@@ -151,7 +151,7 @@ public static partial class AIPlanner
             // reads ore walls): other items are not read (the straight guess as before — none known: wait)
             Way = item =>
             {
-                if (!K3Rule.IsOre(item) || !Enum.TryParse(item, out ObjectID id)) return null;
+                if (!K1Rule.IsOre(item) || !Enum.TryParse(item, out ObjectID id)) return null;
                 double seen = double.MaxValue;
                 foreach (var (p, ore) in AIMemory.AllOres()) if (ore.ore == id && AIVision.CanSee(me, p)) seen = Math.Min(seen, math.distance(me.xz, (float2)p));
                 var last = S._k1Ways.Last(item, K1Ways.CellOf(me.x, me.z), now); bool found = last != null && last.Found;   // 검수 G2: read here and lately, else reading
@@ -189,7 +189,7 @@ public static partial class AIPlanner
     private static void K1WayTick(World server, Entity player, float now)
     {
         var items = new List<string>();
-        foreach (var s in S.Plan.Rest()) if (s != null && s.Do == "gather" && K3Rule.IsOre(s.Item) && !items.Contains(s.Item)) items.Add(s.Item);
+        foreach (var s in S.Plan.Rest()) if (s != null && s.Do == "gather" && K1Rule.IsOre(s.Item) && !items.Contains(s.Item)) items.Add(s.Item);
         if (items.Count == 0) return;
         float3 me = AIBody.Pos(server, player);
         S._k1Ways.Tick(items, now, it => Enum.TryParse(it, out ObjectID id) ? AIBrain.BeginRememberedWay(server, player, id) : null, j => AIBrain.StepRememberedWay(server, player, j), K1Ways.CellOf(me.x, me.z));   // 검수 G2: another cell reads again

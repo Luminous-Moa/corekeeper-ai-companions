@@ -15,6 +15,16 @@ public static class AIRunGate
     public const float GoalCheckNow = float.NegativeInfinity;
     public static bool GoalCheckDue(float now, float lastCheck) => now - lastCheck >= GoalCheckSeconds;
 
+    // Aligns normal-period goal completion checks to per-member phase slots while preserving immediate checks.
+    public static float StaggeredCheckMark(float now, float prevLastCheck, int slotIndex, int slotCount)
+    {
+        if (slotCount <= 1 || slotIndex < 0 || float.IsInfinity(prevLastCheck)) return now;
+        double period = GoalCheckSeconds;
+        double phase = (slotIndex % slotCount) * period / slotCount;
+        double nextDue = Math.Ceiling((now + period * 0.5 - phase) / period) * period + phase;
+        return (float)(nextDue - period);
+    }
+
     // D11 (2026-11-09 1st run t364.6-503.4: 70 calls, 51 of them a 2 s wait, 40 calls a minute, the host standing): under a
     // follow goal with the host near and standing, "wait" is a watch by the host. It ends when the host moves more than
     // HostWatchMoveTiles from where it stood (the follow is asked at once) or after HostWatchSeconds. Enemies, a health

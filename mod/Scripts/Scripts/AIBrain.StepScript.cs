@@ -677,6 +677,7 @@ public static partial class AIBrain
             }
             catch (Exception e) { AIPlayerSpikeMod.LogError("step script: hot/food read failed", e); }
         }
+        f.DotPending = AIVitals.BurnDotNow;
         AIWayLayer.Memory.MarkDangerRows(o.pos.x, o.pos.z, f.Now, f, cands, rows, exemptGoal: Goal.kind == GoalKind.Hunt, runningDest: RunningWalkTarget(server, cands), candTile: c => CandidateDangerTile(server, c));
     }
 }

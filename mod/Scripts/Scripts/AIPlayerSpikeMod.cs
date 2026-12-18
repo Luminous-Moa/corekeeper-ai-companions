@@ -352,6 +352,7 @@ public partial class AIPlayerSpikeMod : IMod
         try { AIDecisionsApi.FlushUsage(); } catch (Exception e) { LogError("usage flush failed", e); }   // 7-실기2분석 A1: the last usage stays
         AIChatScreenLayer.Shutdown();
         AIInfoPanel.Shutdown();
+        AIPerf.Shutdown();
         DisposeAll("mod shutdown");
         AIRecords.Stop("mod shutdown");   // 기록쓰기분리 condition 4: the records queued by the leaving (each DisposeThinWorld flushed too) are on disk
         AISceneLog.Close("mod shutdown", 1000);   // scene replay S0: SCENE-STATS and the play file's end

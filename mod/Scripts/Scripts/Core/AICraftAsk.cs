@@ -334,6 +334,8 @@ public sealed class K1Screen
 
 public static class K1Rule
 {
+    public static bool IsOre(string item) => !string.IsNullOrEmpty(item) && item.EndsWith("Ore", StringComparison.Ordinal);
+
     // a step that may be done first: an allowed kind, doable now with the bag (not by an earlier later step's product), something to
     // do; a store not of the result, with a count and a chest named
     public static bool Allowed(K1Row r, string output)

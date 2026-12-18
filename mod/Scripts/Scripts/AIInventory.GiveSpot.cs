@@ -58,6 +58,15 @@ public static partial class AIInventory
         if (recipient == null) return;
         AIPlanner.OnCoopItemDelivered(sender.Id, recipient.Id, move.beforeFrom.objectID.ToString(), moved, UnityEngine.Time.realtimeSinceStartup);
     }
+
+    // Pure metadata check: returns a clear Korean explanation when the item's ObjectType is not usable via this mod's use action.
+    internal static string InvalidUseWhy(ObjectID item, int variation = 0)
+    {
+        if (item == ObjectID.None) return null;
+        var info = PugDatabase.GetObjectInfo(item, variation) ?? (variation != 0 ? PugDatabase.GetObjectInfo(item, 0) : null);
+        if (info == null || UseKind(info)) return null;
+        return AIInventoryRules.InvalidUseReason(item.ToString(), info.objectType.ToString());
+    }
 }
 
 public sealed partial class InventorySkill

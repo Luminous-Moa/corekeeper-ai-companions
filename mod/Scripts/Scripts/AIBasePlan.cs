@@ -35,17 +35,15 @@ using UnityEngine;
 
 public static partial class AIBasePlan
 {
-    static string _switchRoot, _switchDir;
+    static string _switchDir;
     static string SwitchDir
     {
         get
         {
+            if (_switchDir != null) return _switchDir;
             string root = Application.persistentDataPath;
-            if (!string.Equals(_switchRoot, root, StringComparison.Ordinal) || _switchDir == null)
-            {
-                _switchRoot = root;
-                _switchDir = Path.Combine(root, "AIPlayers");
-            }
+            if (string.IsNullOrEmpty(root)) return Path.Combine(root ?? "", "AIPlayers");
+            _switchDir = Path.Combine(root, "AIPlayers");
             return _switchDir;
         }
     }

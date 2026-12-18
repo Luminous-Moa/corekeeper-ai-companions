@@ -819,4 +819,24 @@ public static class AICombatMany
         foreach (var x in t) { if (x.Kind == ManyKind.Melee) a++; else if (x.Kind == ManyKind.Jump) b++; else if (x.Kind == ManyKind.Charge) c++; else if (x.Kind == ManyKind.Shooter) d++; else if (x.Kind == ManyKind.Guess) gs++; else e++; }
         return $"melee:{a},jump:{b},charge:{c},shooter:{d},guess:{gs},unknown:{e}";
     }
+
+    // True only when a ranged dodge requests actual movement rather than a stationary Wait/Hold.
+    public static bool RangeDodgeMoves(bool rangeDodgeActive, bool isShooter, bool waits, float moveX, float moveY)
+        => rangeDodgeActive && isShooter && !waits && (moveX * moveX + moveY * moveY) > 1e-6f;
+
+    // Applies an active moving ranged dodge onto a shooter threat; stationary waits leave Hazard and ShotGateOk intact.
+    public static void ApplyRangeDodgeThreat(ref ManyThreat t, bool rangeDodgeActive, bool isShooter, bool waits, float moveX, float moveY)
+    {
+        if (!RangeDodgeMoves(rangeDodgeActive, isShooter, waits, moveX, moveY)) return;
+        if (!t.Hazard) { t.Hazard = true; t.PreferX = moveX; t.PreferY = moveY; t.Need = 1f; t.HitIn = 0.2f; }
+        t.ShotGateOk = false;
+    }
+
+    // Stops a non-dodge move that would step back into a shooter's clear lane or safe distance.
+    public static bool FilterClearMove(bool dodging, bool keepsClear, ref float moveX, ref float moveY)
+    {
+        if (dodging || (moveX * moveX + moveY * moveY) <= 1e-6f || keepsClear) return false;
+        moveX = 0f; moveY = 0f;
+        return true;
+    }
 }

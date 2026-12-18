@@ -283,7 +283,7 @@ public static partial class AIPlanner
     // softly) put in front of it; only those that can start now. Returns the step that starts now (Plan.Current)
     private static PlanStep DeferReturnBefore(World server, Entity player, PlanStep st)
     {
-        if (!AITestSwitches.ChestSortActive || st == null || !S.Plan.Active || S.Plan.IsFirst(st)) return st;
+        if (!AITestSwitches.ChestSortActive || st == null || !S.Plan.Active || S.Plan.IsFirst(st) || IsInvalidUseStep(st)) return st;
         try
         {
             var dep = AIShare.DeferReturnSteps(server, player, AIPlanRules.IsHostTrigger(S.PlanTrigger), S.Plan.KindOf(st));

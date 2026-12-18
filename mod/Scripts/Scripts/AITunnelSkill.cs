@@ -45,6 +45,7 @@ public class TunnelSkill : AISkill
     // sets the distance its option was offered by (AIPlaces.StandWalkArrive), so "offered" and "arrived" never disagree.
     public float Arrive;
     private float ArriveTiles => AIPlaces.WalkArrive(Arrive);
+    internal float EffectiveArriveTiles => ArriveTiles;
     // 탐험 지도 판정 검수 1 고칠 것 3: the dig choices of the map verdict carry no route hazard fact (the build makes no route
     // plan for them; the verdict's own way crosses no explosive wall). When the route planned here does cross one — the
     // planner takes the cheapest way, not the verdict's — the walk does not start (or stops at the replan) and fails with

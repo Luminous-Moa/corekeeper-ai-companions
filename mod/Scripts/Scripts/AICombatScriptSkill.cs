@@ -223,7 +223,7 @@ public sealed partial class CombatScriptSkill : AISkill
         if ((health || _st.LeaveTaken || _st.BossFlee || _st.Category == CombatFightCategory.Jump || !_st.HasArm) && _st.CannotFlee(now)) return CannotFleeAnswer(why, now);
         if (fightOn && _st.HasArm && _st.CannotFlee(now))   // 원거리 R1: the ranged weapon fights on too
         {
-            _st.TargetHpAt = now; _st.StuckIgnoresHurt = true;   // the progress clock again (review-2cp 중-1: only my damage counts now)
+            _st.RestartProgressClock(now); _st.StuckIgnoresHurt = true;
             AIPlayerSpikeMod.Log($"COMBAT-SCRIPT answer fight=#{_st.FightN} branch=cannotflee answer=fightOn leave='{why}' cannotFlee='{_st.CannotFleeWhy}' — no way to run: the script fights on");
             return BodyInput.Idle;
         }
@@ -268,7 +268,7 @@ public sealed partial class CombatScriptSkill : AISkill
         var a = AICombatHandoff.CannotFleeAnswer(_st.Category, _st.HasArm, _st.BossFlee);
         if (a == CombatHandAnswer.Hold && !_st.HoldNoStrike) { _st.HoldNoStrike = true; _st.HoldStartAt = now; _st.HoldRetryTries = 0; }
         else if (a == CombatHandAnswer.FleeRetry && !_st.FleeRetry) { _st.FleeRetry = true; _st.FleeRetryAt = now; _st.FleeRetryTries = 0; _st.FleeRetries++; }
-        else if (a == CombatHandAnswer.FightOn) { _st.TargetHpAt = now; return BodyInput.Idle; }   // fights on from the next frame (as before 2c-p); 재검수 B3: the progress clock again (as the fightOn row)
+        else if (a == CombatHandAnswer.FightOn) { _st.RestartProgressClock(now); return BodyInput.Idle; }
         else return BodyInput.Idle;   // the answer already runs
         AIPlayerSpikeMod.Log($"COMBAT-SCRIPT answer fight=#{_st.FightN} branch=cannotflee answer={a} leave='{why}' cannotFlee='{_st.CannotFleeWhy}' cat={AICombatHandoff.Word(_st.Category)} weapon=slot{_st.MeleeSlot} — no way to run: {(a == CombatHandAnswer.Hold ? "the body holds (dodge, no strike)" : "the flight is tried again every " + CombatScriptParams.Default.FleeRetrySeconds.ToString("F0") + "s (fleeRetry), a melee wind-up dodged meanwhile")} (P1a 3.5.1-4: not released)");
         return BodyInput.Idle;
@@ -338,6 +338,7 @@ public sealed partial class CombatScriptSkill : AISkill
 
     private BodyInput Step(World server, Entity player, float now)
     {
+        _shPlayer = player;
         var P = CombatScriptParams.Default;
         if (_firstTick < 0f)
         {
@@ -345,6 +346,14 @@ public sealed partial class CombatScriptSkill : AISkill
             _swingSeqSaid = AIMotion.SwingSeq;
             AIPlayerSpikeMod.Log($"COMBAT-MEASURE entry fight=#{_st.FightN} why={Why.Replace(' ', '_')} fightSeenToStart={StartTime - _st.FightSeenAt:F3}s startToFirstTick={now - StartTime:F3}s (fightSeen = the first brain frame that saw this fight on)");
         }
+        var bi = StepBody(server, player, now, P);
+        if (_shots.Count > 0 && _shActiveFrame != Time.frameCount)
+            ShotWatchActive(server, player, now, AICombatSense.Frame(server, player, now));
+        return bi;
+    }
+
+    private BodyInput StepBody(World server, Entity player, float now, CombatScriptParams P)
+    {
         if (_st.RespawnEvacuate && _st.FleeOrder) return Flee(server, player, now);
         if (!AIBrain.CombatModeOn || AIBrain.CombatModeNumber != _st.FightN) return EndSelf(CombatSelfEnd.ModeEnded, "전투 모드 끝");
         if (_st.Released) return EndSelf(CombatSelfEnd.Released, "내려놓음: " + _st.ReleaseWhy);
@@ -365,7 +374,7 @@ public sealed partial class CombatScriptSkill : AISkill
         var target = Target(sense);
         // the release doors (review 2, 2.1-1; design 2.3 '위협 없음' 가)
         _st.Progress(target != null ? target.E.Index : -1, target != null ? target.Hp : -1, sense.HurtNow || sense.LastHurtAt == now, now);
-        if (_st.Stuck(now, P, _plan.Door))
+        if (_st.Stuck(now, P, _plan.Door, measure: true))
             return EndSelf(CombatSelfEnd.ModeEnded, $"측정 진척 없음 {AIFmt.F(_st.StuckFor(now), 0)}초");
         if (_st.NoThreatHurt(_st.Threats == 0 && target == null, AIVitals.HurtRecently(AIBaseGuard.HurtSeconds, now), now, P))
             return EndSelf(CombatSelfEnd.ModeEnded, $"측정 위협 적 없이 {AIFmt.F(P.NoThreatHurtSeconds, 0)}초 동안 맞음");
@@ -464,8 +473,11 @@ public sealed partial class CombatScriptSkill : AISkill
         _st.Progress(target != null ? target.E.Index : -1, target != null ? target.Hp : -1, hurt, now);
         if (!GuardApproachActive && _st.Stuck(now, P))
         {
-            string sw = $"진척 없음 {AIFmt.F(_st.StuckFor(now), 0)}초(대상 체력 그대로이고 나도 안 맞음)";
-            return HandleStuck(server, player, sense, target, sw, now);
+            bool oneSided = _st.StuckIsOneSided(now, P);
+            string sw = oneSided
+                ? $"진척 없음 {AIFmt.F(_st.OneSidedStuckFor(now), 0)}초(적에게 피해를 못 주고 일방 피격 정체)"
+                : $"진척 없음 {AIFmt.F(_st.StuckFor(now), 0)}초(대상 체력 그대로이고 나도 안 맞음)";
+            return HandleStuck(server, player, sense, target, sw, now, oneSided);
         }
         // Hold body (dodge and bait, no strike): ends on hit or after HoldMaxSeconds when armed; ends stretch on offTarget.
         if (_st.HoldNoStrike)
@@ -584,9 +596,9 @@ public sealed partial class CombatScriptSkill : AISkill
         return bi;
     }
 
-    // Shared 15s stuck handler for Fight and ManyFight: all categories (including Charge) flee first;
-    // per-foe 2nd repeat within 60s reports upward and marks non-boss 15s stuck-pass before closing combat mode.
-    private BodyInput HandleStuck(World server, Entity player, AICombatSense.Reads sense, AICombatSense.Foe target, string why, float now)
+    // Shared 15s stuck handler for Fight and ManyFight: flees first; per-foe 2nd quiet stuck within 60s closes combat mode with 15s pass,
+    // while 12s one-sided hurt stuck reports its distinct reason and keeps attempting flee instead of closing mode while taking hits.
+    private BodyInput HandleStuck(World server, Entity player, AICombatSense.Reads sense, AICombatSense.Foe target, string why, float now, bool oneSided = false)
     {
         if (_st.GuardOnly) return EndGuardHelp("동료 돕기 중단 — " + why);
         var P = CombatScriptParams.Default;
@@ -596,8 +608,8 @@ public sealed partial class CombatScriptSkill : AISkill
         bool isBoss = _st.BossFlee || _st.Category == CombatFightCategory.Boss || _st.Category == CombatFightCategory.SlimeBoss || (target != null && target.Kind != null && target.Kind.Boss);
         if (!isBoss)
         {
-            int repeatCount = AIBrain.NoteCombatStuckRepeat(server, player, foe, foeName, sense.Hp, now);
-            if (repeatCount >= 2)
+            int repeatCount = AIBrain.NoteCombatStuckRepeat(server, player, foe, foeName, sense.Hp, now, oneSided);
+            if (!oneSided && repeatCount >= 2)
             {
                 if (foe != Entity.Null) AIApproachRules.MarkStuckPass(foe, now, P.StuckPassSeconds);
                 string endWhy = $"전투 정체 {repeatCount}회 반복 — 15초 지나치기 후 비전투 복귀";
@@ -1239,6 +1251,7 @@ public sealed partial class CombatScriptSkill : AISkill
         try { FleeCleanup(server); } catch { }   // 2a-2: the running-away walk's navigator
         try { CommitFlush(now, false, "the skill ends"); } catch { }   // live-2d1a-2 결함 C: before the round line
         try { RangeFlush(now); } catch { }   // R 몸: a shot still tracked writes its end line before the round line
+        try { ShotFlush(server, now); } catch { }
         try { ManyEnd(now, "skill end"); } catch { }   // ⑥r: the many body's end line before the round line
         try { GuardApproachCleanup(server, now); } catch { }
         try { BossCleanup(server, now); } catch { }

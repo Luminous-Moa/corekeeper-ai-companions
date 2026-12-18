@@ -7,9 +7,6 @@ public enum CraftSmeltEventKind
 {
     CraftK1PutBack = 1,
     CraftK1MovedAhead = 2,
-    CraftK3StartGather = 3,
-    CraftK3GatherEnded = 4,
-    CraftK3Credited = 5,
     SmeltWaitInfo = 6,
     SmeltAllCredited = 7,
     MaterialsInserted = 8,
@@ -97,80 +94,6 @@ public sealed class CraftK1MovedAheadPayload : IEventPayload
     {
         SmeltLeftSec = smeltLeftSec;
         StepRef = stepRef ?? StepRefFact.None;
-    }
-}
-
-public sealed class CraftK3StartGatherPayload : IEventPayload
-{
-    public int StepNo { get; }
-    public int PlanCount { get; }
-    public StepRefFact StepRef { get; }
-    public string RawItem { get; }
-    public int RawNeed { get; }
-    public bool IsSeen { get; }
-    public int X { get; }
-    public int Y { get; }
-    public int MaxSec { get; }
-
-    public CraftK3StartGatherPayload(
-        int stepNo,
-        int planCount,
-        StepRefFact stepRef,
-        string rawItem,
-        int rawNeed,
-        bool isSeen,
-        int x,
-        int y,
-        int maxSec)
-    {
-        StepNo = stepNo;
-        PlanCount = planCount;
-        StepRef = stepRef ?? StepRefFact.None;
-        RawItem = rawItem ?? "";
-        RawNeed = rawNeed;
-        IsSeen = isSeen;
-        X = x;
-        Y = y;
-        MaxSec = maxSec;
-    }
-}
-
-public sealed class CraftK3GatherEndedPayload : IEventPayload
-{
-    public StepRefFact StepRef { get; }
-    public bool Done { get; }
-
-    public CraftK3GatherEndedPayload(StepRefFact stepRef, bool done)
-    {
-        StepRef = stepRef ?? StepRefFact.None;
-        Done = done;
-    }
-}
-
-public sealed class CraftK3CreditedPayload : IEventPayload
-{
-    private static readonly IReadOnlyList<K3CreditEntry> EmptyEntries = Array.AsReadOnly(new K3CreditEntry[0]);
-
-    public IReadOnlyList<K3CreditEntry> Entries { get; }
-
-    public CraftK3CreditedPayload(IReadOnlyList<K3CreditEntry> entries)
-    {
-        if (entries == null || entries.Count == 0)
-        {
-            Entries = EmptyEntries;
-        }
-        else
-        {
-            var arr = new K3CreditEntry[entries.Count];
-            for (int i = 0; i < entries.Count; i++)
-            {
-                var e = entries[i];
-                arr[i] = e == null
-                    ? new K3CreditEntry(K3CreditKind.GatherSkip, StepRefFact.None, StepRefFact.None, "", 0, "", false)
-                    : new K3CreditEntry(e.Kind, e.StepRef, e.ReducedStepRef, e.Item, e.Count, e.Station, e.ViaInflight);
-            }
-            Entries = Array.AsReadOnly(arr);
-        }
     }
 }
 
@@ -446,18 +369,6 @@ public sealed partial class EventRecord
         => new EventRecord(EventKind.CraftSmeltEvent, unix: unix, goalRev: goalRev, causeId: causeId, subKind: (int)CraftSmeltEventKind.CraftK1MovedAhead,
             payload: new CraftK1MovedAheadPayload(smeltLeftSec, stepRef));
 
-    public static EventRecord CraftK3StartGather(int stepNo, int planCount, StepRefFact stepRef, string rawItem, int rawNeed, bool isSeen, int x, int y, int maxSec, string causeId = "", long unix = 0, int goalRev = 0)
-        => new EventRecord(EventKind.CraftSmeltEvent, unix: unix, goalRev: goalRev, causeId: causeId, subKind: (int)CraftSmeltEventKind.CraftK3StartGather,
-            payload: new CraftK3StartGatherPayload(stepNo, planCount, stepRef, rawItem, rawNeed, isSeen, x, y, maxSec));
-
-    public static EventRecord CraftK3GatherEnded(StepRefFact stepRef, bool done, string causeId = "", long unix = 0, int goalRev = 0)
-        => new EventRecord(EventKind.CraftSmeltEvent, unix: unix, goalRev: goalRev, causeId: causeId, subKind: (int)CraftSmeltEventKind.CraftK3GatherEnded,
-            payload: new CraftK3GatherEndedPayload(stepRef, done));
-
-    public static EventRecord CraftK3Credited(int answerReport, IReadOnlyList<K3CreditEntry> entries, string causeId = "", long unix = 0, int goalRev = 0)
-        => new EventRecord(EventKind.CraftSmeltEvent, unix: unix, goalRev: goalRev, causeId: causeId, answerReport: answerReport, subKind: (int)CraftSmeltEventKind.CraftK3Credited,
-            payload: new CraftK3CreditedPayload(entries));
-
     public static EventRecord CraftSmeltWaitInfo(
         int takeIndex,
         string output,
@@ -560,22 +471,6 @@ public static partial class AIReportEvents
             {
                 var p = ev.Payload as CraftK1MovedAheadPayload;
                 return p == null ? "" : $"제련(남은 약 {p.SmeltLeftSec}초)을 기다리는 동안 뒤 단계 '{p.StepRef.Text}'를 먼저 함(코드 판단). 끝나면 꺼내기로 돌아감";
-            }
-            case CraftSmeltEventKind.CraftK3StartGather:
-            {
-                var p = ev.Payload as CraftK3StartGatherPayload;
-                return p == null ? "" : $"계획 {p.StepNo}/{p.PlanCount}단계 '{p.StepRef.Text}'이(가) 재료가 모자라 막힘. 위쪽 답을 기다리는 동안 모자란 원료 {p.RawItem} {p.RawNeed}개를 직접 캐러 감"
-                    + $"(기다리는 중 채집: {(p.IsSeen ? "보이는" : "기억한")} {p.RawItem} ({p.X},{p.Y}), 최대 {p.MaxSec}초). 끝나도 막힌 단계는 다시 하지 않고 답을 기다림";
-            }
-            case CraftSmeltEventKind.CraftK3GatherEnded:
-            {
-                var p = ev.Payload as CraftK3GatherEndedPayload;
-                return p == null ? "" : $"막힌 동안 원료 캐기 '{p.StepRef.Text}' 끝({(p.Done ? "끝냄" : "끝내지 못함")}): 막힌 단계는 다시 하지 않고 답을 기다림";
-            }
-            case CraftSmeltEventKind.CraftK3Credited:
-            {
-                var p = ev.Payload as CraftK3CreditedPayload;
-                return p == null ? "" : K3SinceRule.EventText(ev.AnswerReport, p.Entries);
             }
             case CraftSmeltEventKind.SmeltWaitInfo:
             {

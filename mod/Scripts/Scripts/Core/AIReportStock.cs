@@ -674,7 +674,7 @@ public static class AIReportStock
             ? (IList<StockOutsideLine>)f.OutsideLines
             : computedOutside;
 
-        var sb = new StringBuilder();
+        var sb = new StringBuilder(4096);
         sb.Append("{\"v\":").Append(SideV.ToString(CultureInfo.InvariantCulture)).Append(",\"scopes\":{");
         bool first = true;
         if (f.Scopes != null)
@@ -684,13 +684,33 @@ public static class AIReportStock
                 if (p == null) continue;
                 if (!first) sb.Append(',');
                 first = false;
-                sb.Append(Str(p.Scope)).Append(":{\"label\":").Append(Str(p.Label)).Append(",\"summed\":").Append(p.Summed.ToString(CultureInfo.InvariantCulture));
+                AppendStr(sb, p.Scope);
+                sb.Append(":{\"label\":");
+                AppendStr(sb, p.Label);
+                sb.Append(",\"summed\":").Append(p.Summed.ToString(CultureInfo.InvariantCulture));
                 if (p.Scope.StartsWith("base:", StringComparison.Ordinal)) sb.Append(",\"stale\":").Append(p.Stale ? "true" : "false");
-                sb.Append(",\"items\":").Append(ItemsJson(p.Items));
+                sb.Append(",\"items\":");
+                AppendItemsJson(sb, p.Items);
                 sb.Append(",\"unseen\":[");
-                for (int i = 0; i < p.Unseen.Count; i++) { if (i > 0) sb.Append(','); sb.Append($"{{\"at\":[{p.Unseen[i].X},{p.Unseen[i].Y}],\"base\":{Str(p.Unseen[i].BaseId)}}}"); }
+                for (int i = 0; i < p.Unseen.Count; i++)
+                {
+                    if (i > 0) sb.Append(',');
+                    sb.Append("{\"at\":[").Append(p.Unseen[i].X.ToString(CultureInfo.InvariantCulture))
+                      .Append(',').Append(p.Unseen[i].Y.ToString(CultureInfo.InvariantCulture))
+                      .Append("],\"base\":");
+                    AppendStr(sb, p.Unseen[i].BaseId);
+                    sb.Append('}');
+                }
                 sb.Append("],\"noway\":[");
-                for (int i = 0; i < p.NoWay.Count; i++) { if (i > 0) sb.Append(','); sb.Append($"{{\"at\":[{p.NoWay[i].X},{p.NoWay[i].Y}],\"items\":{ItemsJson(p.NoWay[i].Items)}}}"); }
+                for (int i = 0; i < p.NoWay.Count; i++)
+                {
+                    if (i > 0) sb.Append(',');
+                    sb.Append("{\"at\":[").Append(p.NoWay[i].X.ToString(CultureInfo.InvariantCulture))
+                      .Append(',').Append(p.NoWay[i].Y.ToString(CultureInfo.InvariantCulture))
+                      .Append("],\"items\":");
+                    AppendItemsJson(sb, p.NoWay[i].Items);
+                    sb.Append('}');
+                }
                 sb.Append("]}");
             }
         }
@@ -701,7 +721,12 @@ public static class AIReportStock
             {
                 var o = outsideLines[i];
                 if (i > 0) sb.Append(',');
-                sb.Append($"{{\"at\":[{o.X},{o.Y}],\"line\":{o.Line.ToString(CultureInfo.InvariantCulture)},\"items\":{ItemsJson(o.Items)}}}");
+                sb.Append("{\"at\":[").Append(o.X.ToString(CultureInfo.InvariantCulture))
+                  .Append(',').Append(o.Y.ToString(CultureInfo.InvariantCulture))
+                  .Append("],\"line\":").Append(o.Line.ToString(CultureInfo.InvariantCulture))
+                  .Append(",\"items\":");
+                AppendItemsJson(sb, o.Items);
+                sb.Append('}');
             }
         }
         sb.Append("],\"stations\":[");
@@ -711,7 +736,15 @@ public static class AIReportStock
             {
                 var s = f.Stations[i];
                 if (i > 0) sb.Append(',');
-                sb.Append($"{{\"key\":{Str(s.Key)},\"kind\":{Str(s.Kind)},\"id\":{Str(s.Id)},\"x\":{s.X.ToString(CultureInfo.InvariantCulture)},\"y\":{s.Y.ToString(CultureInfo.InvariantCulture)},\"in_view\":{(s.InView ? "true" : "false")}}}");
+                sb.Append("{\"key\":");
+                AppendStr(sb, s.Key);
+                sb.Append(",\"kind\":");
+                AppendStr(sb, s.Kind);
+                sb.Append(",\"id\":");
+                AppendStr(sb, s.Id);
+                sb.Append(",\"x\":").Append(s.X.ToString(CultureInfo.InvariantCulture))
+                  .Append(",\"y\":").Append(s.Y.ToString(CultureInfo.InvariantCulture))
+                  .Append(",\"in_view\":").Append(s.InView ? "true" : "false").Append('}');
             }
         }
         sb.Append("],\"chests\":[");
@@ -721,12 +754,15 @@ public static class AIReportStock
             {
                 var c = f.Chests[i];
                 if (i > 0) sb.Append(',');
-                sb.Append("{\"key\":").Append(Str(c.Key))
-                  .Append(",\"id\":").Append(Str(c.Id))
-                  .Append(",\"x\":").Append(c.X.ToString(CultureInfo.InvariantCulture))
+                sb.Append("{\"key\":");
+                AppendStr(sb, c.Key);
+                sb.Append(",\"id\":");
+                AppendStr(sb, c.Id);
+                sb.Append(",\"x\":").Append(c.X.ToString(CultureInfo.InvariantCulture))
                   .Append(",\"y\":").Append(c.Y.ToString(CultureInfo.InvariantCulture))
-                  .Append(",\"base\":").Append(Str(c.BaseId))
-                  .Append(",\"opened\":").Append(c.Opened ? "true" : "false")
+                  .Append(",\"base\":");
+                AppendStr(sb, c.BaseId);
+                sb.Append(",\"opened\":").Append(c.Opened ? "true" : "false")
                   .Append(",\"free\":").Append(c.Free.ToString(CultureInfo.InvariantCulture))
                   .Append(",\"slots\":").Append(c.Slots.ToString(CultureInfo.InvariantCulture))
                   .Append(",\"opened_unix\":").Append(c.OpenedUnix.ToString(CultureInfo.InvariantCulture))
@@ -735,9 +771,13 @@ public static class AIReportStock
                   .Append(",\"table_live\":").Append(c.TableLive ? "true" : "false")
                   .Append(",\"table_stale\":").Append(c.TableStale ? "true" : "false")
                   .Append(",\"prompt_visible\":").Append(c.PromptVisible ? "true" : "false")
-                  .Append(",\"role\":").Append(RoleJson(c.Role));
+                  .Append(",\"role\":");
+                AppendRoleJson(sb, c.Role);
                 if ((!string.IsNullOrEmpty(c.BaseId) || c.GoalTargeted) && c.Opened)
-                    sb.Append(",\"items\":").Append(ItemsJson(c.Items));
+                {
+                    sb.Append(",\"items\":");
+                    AppendItemsJson(sb, c.Items);
+                }
                 sb.Append('}');
             }
         }
@@ -776,7 +816,8 @@ public static class AIReportStock
             }
             sb.Append("]}");
         }
-        sb.Append(",\"standing\":").Append(Str(f.StandingBaseId ?? ""));
+        sb.Append(",\"standing\":");
+        AppendStr(sb, f.StandingBaseId ?? "");
         if (!includeTeamShown && f.Team?.KeptBaseRows != null)
         {
             int headOffset = f.Team.HeadLines?.Count ?? 0;
@@ -794,11 +835,14 @@ public static class AIReportStock
                 {
                     if (i > 0) sb.Append(',');
                     var bl = baseLines[i];
-                    sb.Append("{\"base\":").Append(Str(bl.baseId))
-                      .Append(",\"line\":").Append(bl.line.ToString(CultureInfo.InvariantCulture))
-                      .Append(",\"head\":").Append(Str(bl.head))
-                      .Append(",\"tail\":").Append(Str(bl.tail))
-                      .Append('}');
+                    sb.Append("{\"base\":");
+                    AppendStr(sb, bl.baseId);
+                    sb.Append(",\"line\":").Append(bl.line.ToString(CultureInfo.InvariantCulture))
+                      .Append(",\"head\":");
+                    AppendStr(sb, bl.head);
+                    sb.Append(",\"tail\":");
+                    AppendStr(sb, bl.tail);
+                    sb.Append('}');
                 }
                 sb.Append(']');
             }
@@ -810,8 +854,9 @@ public static class AIReportStock
             {
                 var bb = f.BaseBounds[i];
                 if (i > 0) sb.Append(',');
-                sb.Append("{\"id\":").Append(Str(bb?.Id ?? ""))
-                  .Append(",\"x\":").Append((bb?.X ?? 0).ToString(CultureInfo.InvariantCulture))
+                sb.Append("{\"id\":");
+                AppendStr(sb, bb?.Id ?? "");
+                sb.Append(",\"x\":").Append((bb?.X ?? 0).ToString(CultureInfo.InvariantCulture))
                   .Append(",\"y\":").Append((bb?.Y ?? 0).ToString(CultureInfo.InvariantCulture))
                   .Append(",\"r\":").Append((bb?.R ?? 0).ToString(CultureInfo.InvariantCulture))
                   .Append(",\"boxes\":[");
@@ -849,8 +894,9 @@ public static class AIReportStock
             {
                 if (i > 0) sb.Append(',');
                 var tt = f.TargetedTakes[i];
-                sb.Append("{\"item\":").Append(Str(tt.item))
-                  .Append(",\"x\":").Append(tt.x.ToString(CultureInfo.InvariantCulture))
+                sb.Append("{\"item\":");
+                AppendStr(sb, tt.item);
+                sb.Append(",\"x\":").Append(tt.x.ToString(CultureInfo.InvariantCulture))
                   .Append(",\"y\":").Append(tt.y.ToString(CultureInfo.InvariantCulture))
                   .Append('}');
             }
@@ -874,15 +920,28 @@ public static class AIReportStock
         }
     }
 
-    private static string RoleJson(ChestRoleFact role)
+    private static void AppendRoleJson(StringBuilder sb, ChestRoleFact role)
     {
         if (role == null || role.Kind == ChestRoleKind.None || role.Kind == ChestRoleKind.Spare)
-            return "{\"kind\":\"none\",\"groups\":[],\"tag\":\"\"}";
+        {
+            sb.Append("{\"kind\":\"none\",\"groups\":[],\"tag\":\"\"}");
+            return;
+        }
         if (role.Kind == ChestRoleKind.Keep)
-            return "{\"kind\":\"keep\",\"groups\":[],\"tag\":" + Str(role.Text) + "}";
+        {
+            sb.Append("{\"kind\":\"keep\",\"groups\":[],\"tag\":");
+            AppendStr(sb, role.Text);
+            sb.Append('}');
+            return;
+        }
         if (role.Kind == ChestRoleKind.Unused)
-            return "{\"kind\":\"unused\",\"groups\":[],\"tag\":" + Str(role.Text) + "}";
-        var sb = new StringBuilder("{\"kind\":\"groups\",\"groups\":[");
+        {
+            sb.Append("{\"kind\":\"unused\",\"groups\":[],\"tag\":");
+            AppendStr(sb, role.Text);
+            sb.Append('}');
+            return;
+        }
+        sb.Append("{\"kind\":\"groups\",\"groups\":[");
         bool first = true;
         if (role.GroupList != null)
         {
@@ -892,32 +951,62 @@ public static class AIReportStock
                 if (name.Length == 0) continue;
                 if (!first) sb.Append(',');
                 first = false;
-                sb.Append(Str(name));
+                AppendStr(sb, name);
             }
         }
-        sb.Append("],\"tag\":").Append(Str(role.Text)).Append('}');
-        return sb.ToString();
+        sb.Append("],\"tag\":");
+        AppendStr(sb, role.Text);
+        sb.Append('}');
     }
 
-    private static string ItemsJson(IDictionary<string, int> items)
+    private static void AppendItemsJson(StringBuilder sb, IDictionary<string, int> items)
     {
-        var keys = new List<string>();
-        if (items != null) foreach (var kv in items) if (kv.Value > 0) keys.Add(kv.Key);
-        keys.Sort(string.CompareOrdinal);
-        var sb = new StringBuilder("{");
-        for (int i = 0; i < keys.Count; i++) { if (i > 0) sb.Append(','); sb.Append(Str(keys[i])).Append(':').Append(items[keys[i]].ToString(CultureInfo.InvariantCulture)); }
-        return sb.Append('}').ToString();
-    }
-
-    private static string Str(string s)
-    {
-        var sb = new StringBuilder("\"");
-        foreach (char ch in s ?? "")
+        sb.Append('{');
+        if (items != null && items.Count > 0)
         {
-            if (ch == '"' || ch == '\\') sb.Append('\\').Append(ch);
-            else if (ch < 0x20) sb.Append($"\\u{(int)ch:x4}");
-            else sb.Append(ch);
+            var keys = new List<string>(items.Count);
+            foreach (var kv in items) if (kv.Value > 0) keys.Add(kv.Key);
+            if (keys.Count > 0)
+            {
+                keys.Sort(string.CompareOrdinal);
+                for (int i = 0; i < keys.Count; i++)
+                {
+                    if (i > 0) sb.Append(',');
+                    AppendStr(sb, keys[i]);
+                    sb.Append(':').Append(items[keys[i]].ToString(CultureInfo.InvariantCulture));
+                }
+            }
         }
-        return sb.Append('"').ToString();
+        sb.Append('}');
+    }
+
+    private static void AppendStr(StringBuilder sb, string s)
+    {
+        sb.Append('"');
+        if (!string.IsNullOrEmpty(s))
+        {
+            int first = -1;
+            for (int i = 0; i < s.Length; i++)
+            {
+                char ch = s[i];
+                if (ch == '"' || ch == '\\' || ch < 0x20) { first = i; break; }
+            }
+            if (first < 0)
+            {
+                sb.Append(s);
+            }
+            else
+            {
+                if (first > 0) sb.Append(s, 0, first);
+                for (int i = first; i < s.Length; i++)
+                {
+                    char ch = s[i];
+                    if (ch == '"' || ch == '\\') sb.Append('\\').Append(ch);
+                    else if (ch < 0x20) sb.Append("\\u").Append(((int)ch).ToString("x4", CultureInfo.InvariantCulture));
+                    else sb.Append(ch);
+                }
+            }
+        }
+        sb.Append('"');
     }
 }

@@ -2,6 +2,7 @@
 // Produces the rendered JSON together with a single-source FourZoneExposure for side-fact serialization. Unity-free.
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Text;
 
 public sealed class FourZoneInput
@@ -64,6 +65,13 @@ public sealed class FourZoneRenderResult
     public Exception TeamError;
     public string BaseFields = "";
     public FourZoneExposure Exposure = new FourZoneExposure();
+    public double TimelineMs;
+    public double WorkMs;
+    public double BodyMs;
+    public double TeamMs;
+    public double WorldMs;
+    public double RecentMs;
+    public double JoinMs;
 }
 
 public static class AIReportFourZone
@@ -110,6 +118,9 @@ public static class AIReportFourZone
         float nowT = input.NowT;
         long lastAnsweredSeq = input.LastAnsweredTimelineSeq;
 
+        double toMs = 1000.0 / Stopwatch.Frequency;
+        long t0 = Stopwatch.GetTimestamp();
+
         // 1. Collect timeline entries and split chat / fights / downs against the cursor.
         var built = BuildTimeline(input, esc, nameOf, nowUnix, nowT, lastAnsweredSeq);
 
@@ -134,6 +145,7 @@ public static class AIReportFourZone
             if (lastFailureIdx >= 0) renderedTimeline.Insert(lastFailureIdx + 1, built.FailureOverflowJson);
             else renderedTimeline.Add(built.FailureOverflowJson);
         }
+        long t1 = Stopwatch.GetTimestamp();
 
         // 2. Render state.work and collect any extra fail_refs exposed in full stopped.why.
         string workJson = RenderWork(
@@ -153,13 +165,17 @@ public static class AIReportFourZone
             long fid = extraShownFailRefs[i];
             if (fid > 0 && !FourZoneExposure.ContainsLong(shownFailRefs, fid)) shownFailRefs.Add(fid);
         }
+        long t2 = Stopwatch.GetTimestamp();
 
         // 3. Render state.body.
         string bodyJson = RenderBody(input, esc);
+        long t3 = Stopwatch.GetTimestamp();
 
         // 4. Render state.world (including team rendering and fallback chest inclusion).
         var team = AIReportStock.RenderTeam(input.Stock, esc, out Exception teamError);
+        long t4 = Stopwatch.GetTimestamp();
         string worldJson = RenderWorld(input, team, esc, out string baseFields);
+        long t5 = Stopwatch.GetTimestamp();
 
         // 5. Render recent (disjoint from timeline by cursor and EndSeq exclusion).
         string recentJson = RenderRecent(
@@ -167,9 +183,10 @@ public static class AIReportFourZone
             built.RecentChat, built.RecentFights, built.RecentDowns,
             built.TimelineEndSeqs, built.SuppressedEndSeqs,
             out var filteredExpFacts, out var recentFirstEnded);
+        long t6 = Stopwatch.GetTimestamp();
 
         // 6. Assemble top-level 4-zone JSON (exact 4 keys: wake, timeline, state, recent).
-        var sb = new StringBuilder();
+        var sb = new StringBuilder(24576);
         sb.Append("{\"wake\":{\"trigger\":\"").Append(E(esc, input.Trigger)).Append('"');
         if (input.Slim) sb.Append(",\"slim\":true");
         sb.Append("},\"timeline\":[");
@@ -183,6 +200,8 @@ public static class AIReportFourZone
           .Append(",\"world\":").Append(worldJson)
           .Append("},\"recent\":").Append(recentJson)
           .Append('}');
+        string reportJson = sb.ToString();
+        long t7 = Stopwatch.GetTimestamp();
 
         var exposure = new FourZoneExposure
         {
@@ -198,11 +217,18 @@ public static class AIReportFourZone
 
         return new FourZoneRenderResult
         {
-            ReportJson = sb.ToString(),
+            ReportJson = reportJson,
             Team = team,
             TeamError = teamError,
             BaseFields = baseFields,
             Exposure = exposure,
+            TimelineMs = (t1 - t0) * toMs,
+            WorkMs = (t2 - t1) * toMs,
+            BodyMs = (t3 - t2) * toMs,
+            TeamMs = (t4 - t3) * toMs,
+            WorldMs = (t5 - t4) * toMs,
+            RecentMs = (t6 - t5) * toMs,
+            JoinMs = (t7 - t6) * toMs,
         };
     }
 
@@ -631,7 +657,7 @@ public static class AIReportFourZone
                 string to = ChatToText(l, nameOf);
                 if (l.Seq > seenSeq)
                 {
-                    var sb = new StringBuilder();
+                    var sb = new StringBuilder(160);
                     sb.Append("{\"kind\":\"chat\",\"id\":").Append(l.Seq)
                       .Append(",\"ago_s\":").Append(ago)
                       .Append(",\"who\":\"").Append(E(esc, l.From)).Append('"')
@@ -651,7 +677,7 @@ public static class AIReportFourZone
                 }
                 else
                 {
-                    var sb = new StringBuilder();
+                    var sb = new StringBuilder(160);
                     sb.Append("{\"id\":").Append(l.Seq)
                       .Append(",\"ago_s\":").Append(ago)
                       .Append(",\"who\":\"").Append(E(esc, l.From)).Append('"')
@@ -1118,11 +1144,11 @@ public static class AIReportFourZone
         heldStoppedWhyInFull = false;
         extraShownFailRefs = new List<long>();
         var g = input.Goal;
-        var parts = new List<string>();
+        var parts = new List<string>(8);
 
         // goal_now (always present).
         string runningLine = ExpReport.RunningLineOf(input.World?.Experience);
-        var gn = new StringBuilder("\"goal_now\":{");
+        var gn = new StringBuilder("\"goal_now\":{", 256);
         if (g != null && g.Real)
         {
             gn.Append("\"text\":\"").Append(E(esc, g.Text)).Append('"')
@@ -1314,7 +1340,7 @@ public static class AIReportFourZone
 
     private static string RenderBody(FourZoneInput input, Func<string, string> esc)
     {
-        var parts = new List<string>();
+        var parts = new List<string>(10);
 
         parts.Add(TrimTrailingComma(AIReportGear.MeField(input.Me, input.Vitals, input.Gear, esc)));
 
@@ -1348,7 +1374,7 @@ public static class AIReportFourZone
 
     private static string RenderWorld(FourZoneInput input, TeamRenderResult team, Func<string, string> esc, out string baseFields)
     {
-        var parts = new List<string>();
+        var parts = new List<string>(16);
 
         string basePart = AIReportStock.BaseJson(input.Stock, esc);
         parts.Add(basePart);
@@ -1415,7 +1441,7 @@ public static class AIReportFourZone
         out AIGoalCount.EndedRow recentFirstEnded)
     {
         recentFirstEnded = null;
-        var parts = new List<string>();
+        var parts = new List<string>(8);
 
         if (recentChat != null && recentChat.Count > 0)
             parts.Add("\"chat\":[" + string.Join(",", recentChat) + "]");
@@ -1657,10 +1683,16 @@ public static class AIReportFourZone
     {
         if (l.ToAll) return "모두";
         if (l.ToIds == null || l.ToIds.Count == 0) return "";
-        var names = new string[l.ToIds.Count];
+        if (l.ToIds.Count == 1)
+            return (nameOf != null ? nameOf(l.ToIds[0]) : l.ToIds[0]) ?? "";
+        var sb = new StringBuilder(l.ToIds.Count * 12);
         for (int i = 0; i < l.ToIds.Count; i++)
-            names[i] = nameOf != null ? nameOf(l.ToIds[i]) : l.ToIds[i];
-        return string.Join(",", names);
+        {
+            if (i > 0) sb.Append(',');
+            string nm = nameOf != null ? nameOf(l.ToIds[i]) : l.ToIds[i];
+            if (nm != null) sb.Append(nm);
+        }
+        return sb.ToString();
     }
 
     private static void FindBundleTiming(FindAlertBundle bundle, out long seq, out long unix)

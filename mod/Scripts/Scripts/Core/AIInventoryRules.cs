@@ -71,4 +71,39 @@ public static class AIInventoryRules
 
     // Allows opening a chest on an errand only when within reach and no dug placed-wall fill is pending.
     public static bool ErrandOpenNow(float dist, float reach, bool fillPending) => !fillPending && dist <= reach;
+
+    public const string InvalidUseCorePhrase = "이 모드의 use로 먹거나 사용할 수 없음";
+
+    public static bool IsInvalidUseDetail(string detail)
+        => !string.IsNullOrEmpty(detail) && detail.Contains(InvalidUseCorePhrase);
+
+    // Maps non-usable game object types to plain Korean labels, reusing AIHandCapabilities for gear and tools/weapons.
+    public static string NonUsableKindLabel(string objectTypeName, string itemName = "")
+    {
+        if (AIHandCapabilities.IsGearKind(objectTypeName)) return "착용 장비(equip 대상)";
+        if (AIHandCapabilities.Holdable(objectTypeName, itemName ?? "")) return "도구·무기(손에 드는 hold 대상)";
+        switch (objectTypeName)
+        {
+            case "NonUsable": return "일반 재료·교환품";
+            case "Valuable": return "가치품(판매·수집용)";
+            case "PlaceablePrefab": return "바닥·공간에 놓는 물건(place 대상)";
+            case "UniqueCraftingComponent": return "제작 재료";
+            default: return "비사용 품목";
+        }
+    }
+
+    // Explains why an item cannot be used via this mod's use action or automatic eating, without duplicating food lists.
+    public static string InvalidUseReason(string itemName, string objectTypeName)
+    {
+        string name = string.IsNullOrEmpty(itemName) ? "해당 품목" : itemName;
+        string kind = NonUsableKindLabel(objectTypeName, name);
+        string head = $"{name}: {kind}이라 {InvalidUseCorePhrase}(직접 use뿐 아니라 일반 행동 중 자동 식사로도 먹지 않음).";
+        bool foodHint = !AIHandCapabilities.IsGearKind(objectTypeName)
+            && !AIHandCapabilities.Holdable(objectTypeName, name)
+            && objectTypeName != "PlaceablePrefab";
+        return foodHint ? head + " 실제 먹을 수 있는 음식은 배고픔 안내에서 확인." : head;
+    }
+
+    public static string TakeForInvalidUseReason(string itemName, string invalidUseWhy)
+        => $"뒤의 use {itemName} 단계를 실행할 수 없어 꺼내지 않고 막힘 — {invalidUseWhy}";
 }

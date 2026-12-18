@@ -287,9 +287,13 @@ public static class AIFarmPlanFacts
     }
 
     /// <summary>The farm plan in one line (the report, the host summary) — "" with none.</summary>
-    public static string Report(BasePlanFarm f) => Report(FarmPlanLine.Of(f));
+    public static string Report(BasePlanFarm f) => Report(FarmPlanLine.Of(f), null);
 
-    public static string Report(FarmPlanLine f)
+    public static string Report(BasePlanFarm f, Func<string, bool> isRootSpread) => Report(FarmPlanLine.Of(f), isRootSpread);
+
+    public static string Report(FarmPlanLine f) => Report(f, null);
+
+    public static string Report(FarmPlanLine f, Func<string, bool> isRootSpread)
     {
         if (f == null) return "";
         var sb = new StringBuilder();
@@ -299,7 +303,16 @@ public static class AIFarmPlanFacts
             parts.Add(c.Short <= 0 ? $"{c.Seed} {I(c.Tiles)}칸"
                 : $"{c.Seed} {I(c.Tiles)}칸({CutWords(c.Cut)} {I(c.Short)}칸 줄임)");   // 꼭 1: the words by why it was cut
         sb.Append(parts.Count > 0 ? string.Join(", ", parts) : "없음");
-        if (f.KeepSeeds.Count > 0) sb.Append(" · 상자에 남길 씨앗 ").Append(string.Join(", ", f.KeepSeeds));
+        if (f.KeepSeeds.Count > 0)
+        {
+            var keeps = new List<string>(f.KeepSeeds.Count);
+            for (int i = 0; i < f.KeepSeeds.Count; i++)
+            {
+                string ks = f.KeepSeeds[i];
+                keeps.Add(isRootSpread != null && isRootSpread(ks) ? ks + "(큰 뿌리 번식)" : ks);
+            }
+            sb.Append(" · 상자에 남길 씨앗 ").Append(string.Join(", ", keeps));
+        }
         return sb.ToString();
     }
 

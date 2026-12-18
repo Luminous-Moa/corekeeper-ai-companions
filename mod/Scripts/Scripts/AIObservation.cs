@@ -125,6 +125,7 @@ public class AIObservation
                 var h = em.GetComponentData<HealthCD>(e);
                 if (h.health <= 0) continue;
                 if (em.HasComponent<EntityDestroyedCD>(e) && em.IsComponentEnabled<EntityDestroyedCD>(e)) continue;
+                if (!AIEnemyFilter.IsHostileEnemy(em, e, player)) continue;
                 float3 p = em.GetComponentData<LocalTransform>(e).Position;
                 if (!AIVision.CanSee(o.pos, p.xz)) continue;
                 o.enemies.Add(new SeenEnemy

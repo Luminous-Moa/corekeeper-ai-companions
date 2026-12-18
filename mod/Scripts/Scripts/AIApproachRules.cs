@@ -26,6 +26,7 @@ public static class AIApproachRules
         public readonly Dictionary<Entity, float> Passed = new Dictionary<Entity, float>();   // when its pass ended (the fight record leaves it out a while)
         public readonly AIApproachBans<Entity> Bans = new AIApproachBans<Entity>();            // let go because the script did not take it
         public readonly Dictionary<Entity, (float markedAt, float until)> StuckPass = new Dictionary<Entity, (float, float)>(); // per-foe 15s stuck-pass expiry table
+        public readonly Dictionary<Entity, AICombatScript.RangedQuietState> RangedQuiet = new Dictionary<Entity, AICombatScript.RangedQuietState>(); // per-foe repeated zero-contact sense-ranged suppression table
         public readonly Dictionary<Entity, float> SkipUntil = new Dictionary<Entity, float>(); // a pre-strike refused after the dear reads: not read again until
         public readonly Dictionary<Entity, float> JudgedAt = new Dictionary<Entity, float>();
         public readonly HashSet<Entity> FightSaid = new HashSet<Entity>(), SkipSaid = new HashSet<Entity>();
@@ -74,6 +75,43 @@ public static class AIApproachRules
             AIPlayerSpikeMod.Log($"PASS stuck-pass release e={foe.Index} hitMeAt={AIFmt.F(hitMeAt, 2)} > markedAt={AIFmt.F(p.markedAt, 2)}");
         }
     }
+    public static void ResetRangedQuiet()
+    {
+        if (Mine(out var r)) r.RangedQuiet.Clear();
+    }
+    public static void NoteRangedQuietEnd(Entity foe, float now, CombatScriptParams P)
+    {
+        if (foe == Entity.Null) return;
+        var run = Cur;
+        if (run.RangedQuiet.Count >= 64 && !run.RangedQuiet.ContainsKey(foe)) run.RangedQuiet.Clear();
+        run.RangedQuiet.TryGetValue(foe, out var st);
+        bool suppressed = AICombatScript.NoteRangedQuietEnd(ref st, now, P);
+        run.RangedQuiet[foe] = st;
+        if (suppressed)
+            AIPlayerSpikeMod.Log($"COMBAT-ENTRY ranged-quiet-pass e={foe.Index} count={st.Count} suppress={AIFmt.F(P.RangedQuietPassSeconds, 0)}s");
+    }
+    public static void ClearRangedQuiet(Entity foe)
+    {
+        if (foe == Entity.Null || !Mine(out var r)) return;
+        r.RangedQuiet.Remove(foe);
+    }
+    static bool ShouldReleaseRangedQuiet(Entity foe, in AICombatScript.RangedQuietState st, float hitMeAt, bool rangedAttackingMe, bool blocked)
+    {
+        if (!AICombatScript.RangedQuietShouldRelease(st, hitMeAt, rangedAttackingMe, blocked)) return false;
+        AIPlayerSpikeMod.Log($"COMBAT-ENTRY ranged-quiet-release e={foe.Index} hit={(hitMeAt > st.PassSetAt ? 1 : 0)} attacking={(rangedAttackingMe && !blocked ? 1 : 0)}");
+        return true;
+    }
+    public static bool IsRangedQuietPassed(Entity foe, float now, float hitMeAt, bool rangedAttackingMe, bool blocked)
+    {
+        if (foe == Entity.Null || !Mine(out var r)) return false;
+        if (!r.RangedQuiet.TryGetValue(foe, out var st) || !AICombatScript.RangedQuietActive(st, now)) return false;
+        if (ShouldReleaseRangedQuiet(foe, st, hitMeAt, rangedAttackingMe, blocked))
+        {
+            r.RangedQuiet.Remove(foe);
+            return false;
+        }
+        return true;
+    }
     // the fight record (AIExperience) opens no fight for an enemy being walked past or one whose pass ended within PassedKeepSeconds
     public static bool ExcludeFromFight(Entity e)
     {
@@ -116,6 +154,7 @@ public static class AIApproachRules
             if (f.TargetsMe && JudgePass(server, player, sense, f, targeting, now, run, A)) continue;
             if (!f.TargetsMe && !rangedOpen && gathering && JudgePre(server, player, sense, f, now, run, A))
             {
+                ClearRangedQuiet(f.E);
                 AIEdge.ObserveThreat(server, player, f.E, f.Id, f.Pos, f.Dist, range);   // the entry words (threatWhy) and the history
                 enter("prestrike");
                 return;
@@ -125,11 +164,13 @@ public static class AIApproachRules
                 AIEdge.RecordRangedOpenThreat(f.E, f.Id, f.Dist);
                 AIPlayerSpikeMod.Log($"COMBAT-ENTRY sense-ranged e={f.E.Index} {f.Id} {f.Dist:F1}칸: 원거리 사선 개방으로 바로 진입");
                 enter("sense-ranged");
+                AIBrain.NoteCombatEntryRanged(f.E);
                 return;
             }
             if (!f.TargetsMe && !hurt) continue;
             if (f.Dist <= range && AIEdge.ObserveThreat(server, player, f.E, f.Id, f.Pos, f.Dist, range))
             {
+                ClearRangedQuiet(f.E);
                 AIPlayerSpikeMod.Log($"COMBAT-ENTRY sense e={f.E.Index} {f.Id} {f.Dist:F1}칸: {(f.TargetsMe ? "노림 8칸 안" : "맞음")}으로 바로 진입");
                 enter("sense");
                 return;
@@ -140,7 +181,7 @@ public static class AIApproachRules
     // ---- (가) the ends, every frame
     static void Tidy(World server, Entity player, AICombatSense.Reads sense, float now, bool modeOn, bool gathering, Run run, ApproachParams A)
     {
-        if (run.Pass.Count == 0 && run.Pre.Count == 0 && run.Passed.Count == 0 && run.Bans.Count == 0 && run.SkipUntil.Count == 0 && run.StuckPass.Count == 0) return;
+        if (run.Pass.Count == 0 && run.Pre.Count == 0 && run.Passed.Count == 0 && run.Bans.Count == 0 && run.SkipUntil.Count == 0 && run.StuckPass.Count == 0 && run.RangedQuiet.Count == 0) return;
         bool moving = run.Pass.Count > 0 && DestWalk(server, player, now, run);
         _gone.Clear();
         foreach (var kv in run.Pass)
@@ -192,6 +233,20 @@ public static class AIApproachRules
                 }
             }
             foreach (var e in _gone) run.StuckPass.Remove(e);
+        }
+        if (run.RangedQuiet.Count > 0)
+        {
+            var P = CombatScriptParams.Default;
+            _gone.Clear();
+            foreach (var kv in run.RangedQuiet)
+            {
+                bool active = AICombatScript.RangedQuietActive(kv.Value, now);
+                if (!active && now - kv.Value.FirstAt > P.RangedQuietWindowSeconds) { _gone.Add(kv.Key); continue; }
+                if (active && sense != null && sense.By.TryGetValue(kv.Key, out var sf)
+                    && ShouldReleaseRangedQuiet(kv.Key, kv.Value, sf.HitMeAt, sf.RangedAttackingMe, sf.Blocked))
+                    _gone.Add(kv.Key);
+            }
+            foreach (var e in _gone) run.RangedQuiet.Remove(e);
         }
         if (run.Pass.Count == 0) { run.FightSaid.Clear(); run.Samples.Clear(); }
     }

@@ -221,7 +221,7 @@ public static partial class AIBrain
             // what to gather: the gather item, or the missing gatherable materials of a craft goal (preparation path)
             lCraft = null;
             wanted = WantedItems(server, player, out lCraft);
-            AIGoalFeatures.AddCandidates(server, player, o, curKey, lCraft);
+            AIGoalFeatures.AddCandidates(server, player, o, curKey, lCraft, t => Reachable(t) || StandReachable(t));
             WalksAfterTakes(lCraft);   // 가방상자 실기2 [5]: the remembered station's walk after the material takes
         }   // 모드성능2 R2
         public void PrepEdge()   // 모드성능2 R2: ③ the base edge's rows

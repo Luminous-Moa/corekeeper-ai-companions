@@ -500,11 +500,23 @@ public static partial class AIBasePlan
     }
 
     /// <summary>The farm plan and ground-fix text for the report's farm.plan field without one-shot fix notes; null with baseplan.off or no farm plan at the base point.</summary>
-    public static string FarmReportText()
+    public static string FarmReportText(World server)
     {
         var rec = FarmRecordNow();
         if (rec == null) return null;
-        return AIFarmPlanFacts.Report(rec.Farm) + AIFarmGroundFixRun.ReportPart(rec, null);
+        return AIFarmPlanFacts.Report(rec.Farm, RootSpreadPredicate(server)) + AIFarmGroundFixRun.ReportPart(rec, null);
+    }
+
+    public static string FarmReportText() => FarmReportText(null);
+
+    /// <summary>The current main base's farm plan record (null when off, unloaded, or absent).</summary>
+    internal static BasePlanFarm MainFarmPlan() => FarmRecordNow()?.Farm;
+
+    static Func<string, bool> RootSpreadPredicate(World server)
+    {
+        if (server == null) return null;
+        return seed => AIBrain.TryItemPublic(seed ?? "", out ObjectID sid, out _) && sid != ObjectID.None
+            && AIFarm.IsSeed(server, sid) && AIFarm.IsRootPlantSeed(server, sid);
     }
 
     /// <summary>The farm plan record of the base point the farm report part says (null: none, baseplan.off).</summary>

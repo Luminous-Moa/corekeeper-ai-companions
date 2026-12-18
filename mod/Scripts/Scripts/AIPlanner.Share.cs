@@ -256,6 +256,7 @@ public static partial class AIPlanner
     {
         try
         {
+            if (IsInvalidUseStep(S.Plan.Current)) return;
             if (AIPlanRules.IsHostTrigger(S.PlanTrigger) || !AtAnyBase(server, player)) return;
             var dep = AIShare.DepositSteps(true);
             if (dep == null || dep.Count == 0) { ShareFrontTidy(server, player, 0); return; }

@@ -335,6 +335,9 @@ internal static class AIReportWorldGather
             {
                 Hunger = f.O.hunger,
                 Bag = bagFoods,
+                HasSafeBagEdible = f.BagSafeEdibleCount > 0,
+                BaseChestEdibleFoods = f.BaseChestEdibleFoods,
+                BaseChestEdibleChecked = f.BaseChestEdibleChecked,
                 Visible = f.VisibleFoodSources ?? new List<VisibleFoodSourceFact>(),
                 Dropped = f.DroppedFoods ?? new List<DroppedFoodFact>(),
                 Learned = f.LearnedFoods ?? new List<LearnedFoodFact>(),

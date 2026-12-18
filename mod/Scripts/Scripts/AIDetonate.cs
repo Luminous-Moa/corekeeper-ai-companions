@@ -266,8 +266,7 @@ public static class AIDetonate
         // 2차 2-2: the dodge's own walk is free
         if (cur is DodgeSkill && cur.Status == SkillStatus.Running && !AIBody.TailRunning) return move;
         float3 p = AIBody.Pos(server, player);
-        // 좋을 것 5: one frame's walk (a long frame moves more than 0.1 tile)
-        float step = Math.Max(0.1f, AIBody.WalkSpeed * Time.deltaTime);
+        float step = Math.Max(AIDetonateRules.FilterMinStep, AIBody.WalkSpeed * Time.deltaTime * 2f);
         string src = s.ZoneOpen && AIDetonateRules.BlocksMove(p.x, p.z, move.x, move.y, s.Remaining, s.DSafe, step) ? "own"
             : groups != null && AIDetonateRules.BlocksMove(p.x, p.z, move.x, move.y, groups, step) ? "watch" : null;
         if (src == null) return move;
@@ -1267,7 +1266,7 @@ public class DodgeSkill : AISkill
     private readonly List<int> _ids;
     private readonly string _cut;
     private (int x, int y) _first;
-    private float _start, _limitAt, _stuckSince, _moveStartAt = -1f, _leftAtStart = -1f;
+    private float _start, _limitAt, _stuckSince, _moveStartAt = -1f, _leftAtStart = -1f, _exitPad;
     private double _serverStart;
     private List<(int x, int y)> _path; private int _pathIdx; private bool _greedy, _noWayLogged;
     private float3 _lastPos, _stuckAnchor, _startPos;
@@ -1286,7 +1285,8 @@ public class DodgeSkill : AISkill
         return l;
     }
 
-    private static List<AIDetonateRules.Group> Groups(List<AIBlastWatch.Lit> lits) => lits.ConvertAll(l => new AIDetonateRules.Group { Cells = l.Cluster, DSafe = l.DSafe });
+    private static List<AIDetonateRules.Group> Groups(List<AIBlastWatch.Lit> lits, float pad = 0f)
+        => lits.ConvertAll(l => new AIDetonateRules.Group { Cells = l.Cluster, DSafe = l.DSafe + pad });
 
     // F2·R3: the guard = the latest expected end of the clusters dodged − the start + 0.5 (at least 2.0), counted again
     // whenever a cluster joins
@@ -1341,20 +1341,33 @@ public class DodgeSkill : AISkill
         var here0 = (here.x, here.y);
         Func<(int x, int y), bool> avoid = c => others.Count > 0 && AIDetonateRules.MinDist(c.x, c.y, others) < rl || ov.Exists(d => AIDetonateRules.TowardOverflow(here0, c, d));
         if (ov.Count > 0) AIPlayerSpikeMod.Log($"DODGE overflow: away from {ov.Count} cluster(s) going on past the read square");
-        _path = budget > 0f ? AIDetonateRules.PickDodge((here.x, here.y), walkable, Groups(lits), budget, avoid) : null;
+        var baseGroups = Groups(lits);
+        _exitPad = 0f;
+        _path = null;
+        if (budget > 0f)
+        {
+            var padded = AIDetonateRules.PickDodge((here.x, here.y), walkable, Groups(lits, AIDetonateRules.DodgeExitPad), budget, avoid);
+            if (padded != null && (padded.Count > 0 || AIDetonateRules.GroupMargin(pos.x, pos.z, baseGroups) >= AIDetonateRules.DodgeExitPad))
+            {
+                _path = padded;
+                _exitPad = AIDetonateRules.DodgeExitPad;
+            }
+            else
+            {
+                _path = AIDetonateRules.PickDodge((here.x, here.y), walkable, baseGroups, budget, avoid);
+            }
+        }
         _pathIdx = 0;
         if (_path == null)
         {
-            float need = -AIDetonateRules.GroupMargin(pos.x, pos.z, Groups(lits));
+            float need = -AIDetonateRules.GroupMargin(pos.x, pos.z, baseGroups);
             AIPlayerSpikeMod.Log(budget <= 0f ? $"DODGE cannot-clear need={need:F2} have={budget:F1}칸 (left {left:F2}s)" : $"DODGE greedy (no way out within {budget:F1} tiles)");
-            // fix13 (2-6, 13판 L8): no way out in time — still the farthest cell reachable (never walking past the lit walls),
-            // not only the one-cell greedy step that stops at the first corner
             int far = AIDetonateRules.FarSteps(left);
-            _path = AIDetonateRules.PickDodgeFarthest((here.x, here.y), walkable, Groups(lits), far, avoid);
+            _path = AIDetonateRules.PickDodgeFarthest((here.x, here.y), walkable, baseGroups, far, avoid);
             if (_path != null && _path.Count > 0)
             {
                 var end = _path[_path.Count - 1];
-                AIPlayerSpikeMod.Log($"DODGE farthest to ({end.x},{end.y}) in {_path.Count} steps (of {far}), margin {AIDetonateRules.GroupMargin(here.x, here.y, Groups(lits)):F2} -> {AIDetonateRules.GroupMargin(end.x, end.y, Groups(lits)):F2}");
+                AIPlayerSpikeMod.Log($"DODGE farthest to ({end.x},{end.y}) in {_path.Count} steps (of {far}), margin {AIDetonateRules.GroupMargin(here.x, here.y, baseGroups):F2} -> {AIDetonateRules.GroupMargin(end.x, end.y, baseGroups):F2}");
                 _greedy = false;
             }
             else { _path = null; _greedy = true; }
@@ -1376,12 +1389,14 @@ public class DodgeSkill : AISkill
         if (lits.Count == 0) return End(server, player, now, pos, SkillStatus.Done, "무리 끝남", "cluster-closed");
         var groups = Groups(lits);
         float margin = AIDetonateRules.GroupMargin(pos.x, pos.z, groups);
-        if (margin >= 0f) return End(server, player, now, pos, SkillStatus.Done, "도착", "dodge-arrived");
+        if (margin >= _exitPad) return End(server, player, now, pos, SkillStatus.Done, "도착", "dodge-arrived");
         if (now >= _limitAt) return End(server, player, now, pos, SkillStatus.Failed, "고장 막이", "failsafe");
         // a teleport drops the way; stuck for 0.3 s (under 0.1 tile): the greedy step
         if (math.distance(pos.xz, _lastPos.xz) > 1.5f && !_greedy) { _greedy = true; AIPlayerSpikeMod.Log($"DODGE tp-moved to ({pos.x:F2},{pos.z:F2}); the way is dropped"); }
         if (math.distance(pos.xz, _stuckAnchor.xz) > 0.1f) { _stuckSince = now; _stuckAnchor = pos; }
         else if (!_greedy && now - _stuckSince > 0.3f) { _greedy = true; AIPlayerSpikeMod.Log("DODGE greedy (stuck 0.3 s)"); }
+        if (_exitPad > 0f && margin >= 0f && (_greedy || _path == null || _path.Count == 0))
+            return End(server, player, now, pos, SkillStatus.Done, "도착", "dodge-arrived");
         _lastPos = pos;
         float2 target;
         if (!_greedy && _path != null && _path.Count > 0)
@@ -1390,7 +1405,11 @@ public class DodgeSkill : AISkill
             if (math.distance(pos.xz, new float2(c.x, c.y)) < 0.35f)
             {
                 if (_pathIdx < _path.Count - 1) { _pathIdx++; c = _path[_pathIdx]; }
-                else { Plan(server, player, pos, lits, out _); return new BodyInput(); }   // 2-3: at the way's end but not out (a cluster joined): a new way
+                else
+                {
+                    if (_exitPad > 0f && margin >= 0f) return End(server, player, now, pos, SkillStatus.Done, "도착", "dodge-arrived");
+                    Plan(server, player, pos, lits, out _); return new BodyInput();
+                }
             }
             target = new float2(c.x, c.y);
         }

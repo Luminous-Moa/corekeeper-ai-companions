@@ -98,6 +98,11 @@ public class AITileReader
         public bool HasFence, HasImmune, HasDug, HasWatered;
         public bool HasWater, HasBridge;   // crossfill2 C3: some layer is water (lava too) / a bridge — water over ground (no bridge) the body does not pass
         public TileCD Wall, Top, Root;
+        public bool ShutsLine => HasWall
+            || Top.tileType == TileType.wall
+            || Top.tileType == TileType.thinWall
+            || Top.tileType == TileType.greatWall
+            || Top.tileType == TileType.ancientCrystal;
         public int OreTileset;
         internal int TopPriority;
         public bool Walkable => Top.tileType.IsWalkableTile();

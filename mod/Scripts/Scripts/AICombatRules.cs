@@ -242,14 +242,22 @@ public static class AICombatRules
     {
         var P = CombatScriptParams.Default;
         var held = AIBrain.CombatScriptHeld;
+        int targetingMe = 0;
+        foreach (var f in sense.Foes) if (f.Hp > 0 && (f.TargetsMe || f.E == held)) targetingMe++;
         if (st.Pursued(now))
         {
             AICombatSense.Foe pf = null;
             foreach (var f in sense.Foes) if (f.E.Index == st.PursuedFoe && f.E.Version == st.PursuedFoeVer) { pf = f; break; }
-            if (AICombatFlee.PursuitHolds(true, pf != null, pf != null && (pf.TargetsMe || pf.E == held), pf != null && pf.Kind != null ? pf.Kind.Chase : -1f, P.Walk * sense.MySlow, P)) return true;
-            if (!quiet) AIPlayerSpikeMod.Log($"COMBAT-SCRIPT cannotflee fight=#{st.FightN} e={st.PursuedFoe} ④ released — {(pf == null ? "the chaser is gone" : !(pf.TargetsMe || pf.E == held) ? "the chaser does not target me" : "the chaser is no longer faster than my walk allows")} (was '{st.PursuedWhy}')");
+            if (AICombatFlee.PursuitHolds(true, pf != null, pf != null && (pf.TargetsMe || pf.E == held), pf != null && pf.Kind != null ? pf.Kind.Chase : -1f, P.Walk * sense.MySlow, P, pf != null ? pf.Dist : 0f, targetingMe)) return true;
+            string releaseWhy = pf == null ? "the chaser is gone"
+                : !(pf.TargetsMe || pf.E == held) ? "the chaser does not target me"
+                : targetingMe > P.PursuitMaxThreats ? $"multiple threats ({targetingMe})"
+                : pf.Dist >= P.PursuitFreeDist ? $"chaser distance opened ({pf.Dist:F1} >= {P.PursuitFreeDist:F1})"
+                : "the chaser is no longer faster than my walk allows";
+            if (!quiet) AIPlayerSpikeMod.Log($"COMBAT-SCRIPT cannotflee fight=#{st.FightN} e={st.PursuedFoe} ④ released — {releaseWhy} (was '{st.PursuedWhy}')");
             st.ClearPursued();
         }
+        if (targetingMe > P.PursuitMaxThreats) return false;
         CombatMyEffects me = default; int maxHp = -1;
         try
         {
@@ -259,7 +267,7 @@ public static class AICombatRules
                 if (k == null || k.Boss || k.RangeP == null || k.RangeMax <= 0f || f.Dist > k.RangeMax || !(f.TargetsMe || f.E == held)) continue;
                 if (maxHp < 0) { me = MyEffects(server, player, now); var em = server.EntityManager; maxHp = em.HasComponent<HealthCD>(player) ? AIExperience.MaxHp(em, player, em.GetComponentData<HealthCD>(player)) : 0; }
                 int oneHit = AICombatFacts.Taken(TakenIn(server, player, f, me, maxHp, seenOf != null ? seenOf(f.E.Index) : 0, -1, now), P).OneHit;
-                var c = AICombatFlee.RangedPursuitCost(AICombatFlee.PursuitIn(f.Dist, P.Walk * sense.MySlow, k.Chase, k.RangeMax, k.ChaseGiveUpMax, k.ChaseNeverGivesUp, k.RangeP, oneHit), P);
+                var c = AICombatFlee.RangedPursuitCost(AICombatFlee.PursuitIn(f.Dist, P.Walk * sense.MySlow, k.Chase, k.RangeMax, k.ChaseGiveUpMax, k.ChaseNeverGivesUp, k.RangeP, oneHit, targetingMe), P);
                 if (!AICombatFlee.Pursued(c, sense.Hp)) continue;
                 st.LatchPursued($"④ {f.Name} {f.Dist:F1}칸(쫓기 {k.Chase:0.#}, 사거리 {k.RangeMax:0.#}): {AICombatFlee.PursuitText(c, oneHit, sense.Hp, P)}", f.E.Index, f.E.Version, now, P);
                 if (!quiet) AIPlayerSpikeMod.Log($"COMBAT-SCRIPT cannotflee fight=#{st.FightN} e={f.E.Index} why='{st.PursuedWhy}' — a health leave stays (held {P.CannotFleeHoldSeconds:F0}s; other flights as ever)");
@@ -852,7 +860,7 @@ public static class AICombatRules
         bool acts = AICombatDecide.Acts(call, P);
         st.LeaveRule = AICombatDecide.LeaveRuleAfter(st.LeaveRule, call, acts);   // 2b 실기 낮-2: a leave that acts is kept for the round line (a later stay does not clear it)
         st.EngageLeaveRule = AICombatDecide.LeaveRuleAfter(st.EngageLeaveRule, call, acts);
-        if (AICombatDecide.RetreatRecord(ref st.RetreatSaid, call, acts, out bool answer))
+        if (AICombatDecide.RetreatRecord(ref st.RetreatSaid, st.RetreatRule, call, acts, out bool answer))
         {
             st.RetreatRule = Word(call, acts);
             st.EngageRetreatRule = st.RetreatRule;

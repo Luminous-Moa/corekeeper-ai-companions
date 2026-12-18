@@ -203,25 +203,33 @@ public static class AINoProgress
         => v == null || !v.Stalled ? "" : $" [같은 곳을 맴도는 중: 최근 {N(v.Seconds)}초·결정 {v.Decisions}개 동안 위치 {BoxText(v)} 안, 새로 본 칸 없음 — 벽을 파서 나가는 길]";
 }
 
-// Holds walk keys that ended immediately at Start without moving while standing near the same spot for HoldSeconds.
+// Holds walk keys that ended immediately at Start without moving while standing near the same spot or inside the target arrival radius for HoldSeconds.
 public sealed class InstantDoneMemory
 {
     public const float MoveTiles = 0.3f, HoldSeconds = 30f;
     public const int MaxEntries = 32;
-    struct Entry { public string key; public float x, y, at; public int count; }
+    struct Entry { public string key; public float x, y, at, tx, ty, arrive; public int count; }
     readonly List<Entry> _entries = new List<Entry>();
     public string Logged = "";                 // the fact last written to the log / the upper LLM's events (once per change)
     public int Count { get; private set; }     // times in a row the same walk ended at once on the same spot
-    public void Note(string key, float x, float y, float now)
+    static bool WithinRadius(float x, float y, float tx, float ty, float r)
+    {
+        float dx = x - tx, dy = y - ty;
+        return dx * dx + dy * dy <= r * r;
+    }
+    static bool StillAtInstantSpot(Entry e, float x, float y)
+        => (Math.Abs(x - e.x) <= MoveTiles && Math.Abs(y - e.y) <= MoveTiles)
+           || (e.arrive > 0f && WithinRadius(x, y, e.tx, e.ty, e.arrive));
+    public void Note(string key, float x, float y, float now, float targetX = 0f, float targetY = 0f, float arriveTiles = 0f)
     {
         string k = key ?? "";
         for (int i = 0; i < _entries.Count; i++)
         {
             if (_entries[i].key != k) continue;
             var e = _entries[i];
-            bool again = Math.Abs(x - e.x) <= MoveTiles && Math.Abs(y - e.y) <= MoveTiles;
+            bool again = StillAtInstantSpot(e, x, y);
             e.count = again ? e.count + 1 : 1;
-            e.x = x; e.y = y; e.at = now;
+            e.x = x; e.y = y; e.at = now; e.tx = targetX; e.ty = targetY; e.arrive = arriveTiles;
             _entries[i] = e;
             Count = e.count;
             return;
@@ -232,7 +240,7 @@ public sealed class InstantDoneMemory
                 if (now - _entries[i].at >= HoldSeconds) _entries.RemoveAt(i);
             if (_entries.Count >= MaxEntries) _entries.RemoveAt(0);
         }
-        _entries.Add(new Entry { key = k, x = x, y = y, at = now, count = 1 });
+        _entries.Add(new Entry { key = k, x = x, y = y, at = now, tx = targetX, ty = targetY, arrive = arriveTiles, count = 1 });
         Count = 1;
     }
     public bool Held(string key, float x, float y, float now)
@@ -241,7 +249,7 @@ public sealed class InstantDoneMemory
         for (int i = 0; i < _entries.Count; i++)
         {
             var e = _entries[i];
-            if (e.key == key && now - e.at < HoldSeconds && Math.Abs(x - e.x) <= MoveTiles && Math.Abs(y - e.y) <= MoveTiles)
+            if (e.key == key && now - e.at < HoldSeconds && StillAtInstantSpot(e, x, y))
                 return true;
         }
         return false;

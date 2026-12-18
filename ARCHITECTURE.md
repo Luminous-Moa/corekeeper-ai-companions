@@ -2,8 +2,8 @@
 
 > 이 문서는 **Core Keeper AI Companions**가 단순한 LLM 채팅 봇이나 매크로가 아니라, **Unity Netcode 멀티플레이어 엔진 위에서 실제로 살아 움직이는 멀티 에이전트 게임 AI 런타임**으로서 어떤 기술적 난제를 어떻게 해결했는지를 코드 근거와 함께 정리한 문서입니다.
 >
-> 이 저장소(`mod/` · `bridge/`)에는 테스트·개발 도구를 제외한 **순수 실행 코드 약 264,880줄**이 그대로 공개되어 있습니다:
-> - **게임 모드 (C#)**: `mod/Scripts/` **609파일** (순수 로직 **~244,200줄**, 중 **334파일**이 Unity 런타임과 분리된 순수 규칙 코어 `mod/Scripts/Scripts/Core/`)
+> 이 저장소(`mod/` · `bridge/`)에는 테스트·개발 도구를 제외한 **순수 실행 코드 약 265,620줄**이 그대로 공개되어 있습니다:
+> - **게임 모드 (C#)**: `mod/Scripts/` **609파일** (순수 로직 **~244,950줄**, 중 **334파일**이 Unity 런타임과 분리된 순수 규칙 코어 `mod/Scripts/Scripts/Core/`)
 > - **로컬 브리지 · 설치 · 지식 구축 (Node.js 24 ESM)**: `bridge/` **66개 `.mjs` 모듈** (**~20,670줄**)
 
 ---
@@ -16,7 +16,7 @@
 ```text
 ┌────────────────────────────────────────────────────────────────────────────┐
 │  [실시간 실행 층] Core Keeper Mod (C# / Unity ECS + Netcode Thin Client)   │
-│  mod/Scripts/Scripts/ (609 .cs, ~244k LOC · Core/ 334 Unity-free files)    │
+│  mod/Scripts/Scripts/ (609 .cs, ~245k LOC · Core/ 334 Unity-free files)    │
 │  · 단일 프로세스 내 다중 Netcode Thin Client 스폰 & 커스텀 패킷 펌프         │
 │  · 공정 시야(AIViewRect) + 관측 타일 전용 A*·굴착·횡단(Cross-Fill)          │
 │  · 행동 말단 LLM 호출 0%: 전투·보스·채집·제작·제련·요리·농사·정비 전 영역  │

@@ -566,17 +566,24 @@ public static class AIDetonateRules
         return now - since >= tWait ? End.Quiet : End.Running;
     }
 
-    // R2: the zone's move filter. A move (dx, dy) from (x, y) is cut when a step along it would bring the body closer to
-    // a remaining wall that is within dSafe of where the step ends.
+    public const float DodgeExitPad = 0.6f;     // extra clearance beyond DSafe aimed by DodgeSkill before ending
+    public const float FilterMinStep = 0.5f;    // minimum predicted lookahead for FilterMove (exceeds one 20 Hz server tick)
+
+    // Blocks a move (dx, dy) from (x, y) if the closest point on the predicted segment [0, step] enters dSafe while moving closer.
     public static bool BlocksMove(float x, float y, float dx, float dy, IList<(int x, int y)> remaining, float dSafe, float step = 0.1f)
     {
         float len = (float)Math.Sqrt(dx * dx + dy * dy);
         if (len < 1e-4f || remaining == null || remaining.Count == 0) return false;
-        float nx = x + dx / len * step, ny = y + dy / len * step;
+        float ux = dx / len, uy = dy / len;
         foreach (var w in remaining)
         {
-            float d0 = Dist(x, y, w), d1 = Dist(nx, ny, w);
-            if (d1 < dSafe && d1 < d0 - 1e-5f) return true;
+            float rx = w.x - x, ry = w.y - y;
+            float proj = rx * ux + ry * uy;
+            if (proj <= 1e-5f) continue;
+            float t = proj < step ? proj : step;
+            float cx = x + ux * t, cy = y + uy * t;
+            float d0 = Dist(x, y, w), dMin = Dist(cx, cy, w);
+            if (dMin < dSafe && dMin < d0 - 1e-5f) return true;
         }
         return false;
     }

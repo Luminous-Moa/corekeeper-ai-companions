@@ -2,10 +2,11 @@
 using System;
 using System.Collections.Generic;
 using Unity.Entities;
+using Unity.Mathematics;
 
 public static class AIGoalFeatures
 {
-    public static void AddCandidates(World server, Entity player, AIObservation o, string curKey, List<AICandidate> dest)
+    public static void AddCandidates(World server, Entity player, AIObservation o, string curKey, List<AICandidate> dest, Func<int2, bool> canReach)
     {
         // base and chests (생활-기지): go home, store into a base chest, place a chest, take missing materials out
         if (AIGoals.Goal.kind != GoalKind.None && (!AIInventory.OwnsGoal(AIGoals.Goal) || AIGoals.Goal.kind == GoalKind.Store))
@@ -35,8 +36,8 @@ public static class AIGoalFeatures
         if (AIGoals.Goal.kind == GoalKind.Smelt) { try { dest.AddRange(AISmelt.Candidates(server, player, o)); } catch (Exception e) { AIPlayerSpikeMod.LogError("brain: smelt candidates failed", e); } }
         // goto / place goals (제작대-놓기): walk to the place, the place options there, a rect / line in order
         if (AIGoals.Goal.kind == GoalKind.Goto || AIGoals.Goal.kind == GoalKind.Place) { try { dest.AddRange(AIPlaceGoal.Candidates(server, player, o, curKey)); } catch (Exception e) { AIPlayerSpikeMod.LogError("brain: place goal candidates failed", e); } }
-        // 실기 D9: "내 무덤 열기" for every own grave in view (any goal, (나)); under a recover_grave step also the walk to it ((가))
-        try { dest.AddRange(AIGrave.Candidates(server, player, o, curKey)); } catch (Exception e) { AIPlayerSpikeMod.LogError("brain: grave candidates failed", e); }
+        // Offers reachable own graves in view (any goal) and walks to an unseen or unreachable recover_grave target.
+        try { dest.AddRange(AIGrave.Candidates(server, player, o, curKey, canReach)); } catch (Exception e) { AIPlayerSpikeMod.LogError("brain: grave candidates failed", e); }
         if (AIGoals.Goal.kind == GoalKind.Hunt) { try { dest.AddRange(AIBossHunt.Candidates(server, player, o, curKey)); } catch (Exception e) { AIPlayerSpikeMod.LogError("brain: boss hunt candidates failed", e); } }
     }
 

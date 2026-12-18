@@ -385,7 +385,7 @@ public static class AIStepRefusal
 }
 
 // The order the planner applies a result in (SettleSteps)
-public enum SettleStep { RecordLast, CodeHandled, K3Decide, Hold, TidyHeld, OrderNote, EventLine, IdleOrK3Side, Report, Advance, PlanEnd, K3SideEnd, IdleStart, None }
+public enum SettleStep { RecordLast, CodeHandled, Hold, TidyHeld, OrderNote, EventLine, Report, Advance, PlanEnd, IdleStart, None }
 
 // Where a result's basis is read from (one place: AIPlanner.StepResult Basis)
 public interface IStepBasis { StepBasis Of(in StepEndIn x); }
@@ -718,21 +718,18 @@ public static partial class AIStepResult
     }
 
     // The order a result is applied in. inPlan: a step of the plan; lastStep: no step after it; codeHandled: a block the code
-    // handles (a step done first put back, a route tried with another chest, a soft step passed over); k3Asks: the K3 rule
-    // looks at this block (a craft step short of materials); k3Side: the K3 raw gather that ran while the plan was held ended.
-    public static List<SettleStep> SettleSteps(StepResult r, bool inPlan, bool lastStep, bool codeHandled, bool k3Asks, bool k3Side = false)
+    // handles (a step done first put back, a route tried with another chest).
+    public static List<SettleStep> SettleSteps(StepResult r, bool inPlan, bool lastStep, bool codeHandled)
     {
         var s = new List<SettleStep>();
-        if (k3Side) { s.Add(SettleStep.K3SideEnd); s.Add(SettleStep.EventLine); s.Add(SettleStep.IdleStart); return s; }
         s.Add(SettleStep.RecordLast);
         if (r == null) return s;
         if (!inPlan) { s.Add(SettleStep.OrderNote); s.Add(SettleStep.EventLine); s.Add(SettleStep.IdleStart); s.Add(SettleStep.Report); return s; }
         if (r.Holds)
         {
             if (codeHandled) { s.Add(SettleStep.CodeHandled); return s; }
-            if (k3Asks) s.Add(SettleStep.K3Decide);
             s.Add(SettleStep.Hold); s.Add(SettleStep.TidyHeld); s.Add(SettleStep.OrderNote); s.Add(SettleStep.EventLine);
-            s.Add(SettleStep.Report); s.Add(SettleStep.IdleOrK3Side);
+            s.Add(SettleStep.Report); s.Add(SettleStep.IdleStart);
             return s;
         }
         if (!lastStep) { s.Add(SettleStep.EventLine); s.Add(SettleStep.Advance); return s; }

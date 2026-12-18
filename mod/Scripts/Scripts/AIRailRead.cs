@@ -59,10 +59,8 @@ public static class AIRailRead
     private static readonly Dictionary<Entity, AIRail.Hold> _holds = new Dictionary<Entity, AIRail.Hold>();
     private static AIRail.Hold HoldOf(Entity player) { if (!_holds.TryGetValue(player, out var h)) _holds[player] = h = new AIRail.Hold(); return h; }
 
-    // 검수 H2 / 재검수 3: enemies that can shield a swing, within reach of the AI, as points: alive, not destroyed, not
-    // cattle, not immune to damage (ImmuneToDamageCD Immune — burrowed / invulnerable). The query is the kept one
-    // (AIReadQuery, made once per world); read only when a hit point's cell holds a rail (AIRail.RailHit).
-    private static List<float2> EnemiesNear(World server, float3 me)
+    // Living hostile enemies within reach that can shield a rail swing (non-hostile cattle/mounts/pets/critters/dummies and immune enemies excluded).
+    private static List<float2> EnemiesNear(World server, Entity player, float3 me)
     {
         var em = server.EntityManager;
         var res = new List<float2>();
@@ -70,7 +68,7 @@ public static class AIRailRead
             foreach (var e in ents)
             {
                 if (!em.HasComponent<HealthCD>(e) || !em.HasComponent<LocalTransform>(e)) continue;
-                if (em.GetComponentData<HealthCD>(e).health <= 0 || em.HasComponent<CattleCD>(e)) continue;
+                if (em.GetComponentData<HealthCD>(e).health <= 0 || !AIEnemyFilter.IsHostileEnemy(em, e, player)) continue;
                 if (em.HasComponent<EntityDestroyedCD>(e) && em.IsComponentEnabled<EntityDestroyedCD>(e)) continue;
                 if (em.HasComponent<ImmuneToDamageCD>(e) && em.GetComponentData<ImmuneToDamageCD>(e).Value == ImmuneToDamageState.Immune) continue;
                 float3 p = em.GetComponentData<LocalTransform>(e).Position;
@@ -127,7 +125,7 @@ public static class AIRailRead
         List<float2> enemies = null;   // read only when a hit point's cell holds a rail (RailHit asks the rail first)
         bool EnemyNear(float x, float y)
         {
-            if (enemies == null) enemies = EnemiesNear(server, p);
+            if (enemies == null) enemies = EnemiesNear(server, player, p);
             foreach (var e in enemies) if (AIRail.EnemyShields(p.x, p.z, x, y, e.x, e.y)) return true;
             return false;
         }

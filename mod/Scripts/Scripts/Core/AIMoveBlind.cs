@@ -179,11 +179,14 @@ public static class MoveBlindRules
         return idx;
     }
     public static Queue BuildQueue(IList<(int x, int y, int novelty, int cost)> ends, int mx, int my, MoveRunParams p,
-        IList<(int x, int y, int r)> avoid, bool hasDest, float dx, float dy, float fence, int fillAvail = 0, IList<(float x, float y, float r)> fledZones = null, IList<(float x, float y, float r)> avoidZones = null, float meX = float.NaN, float meY = float.NaN)
+        IList<(int x, int y, int r)> avoid, bool hasDest, float dx, float dy, float fence, int fillAvail = 0, IList<(float x, float y, float r)> fledZones = null, IList<(float x, float y, float r)> avoidZones = null, float meX = float.NaN, float meY = float.NaN, bool fenceFallback = false)
     {
-        var near = NearOrder(ends, mx, my, p, avoid, hasDest, dx, dy, fence, fillAvail, fledZones, avoidZones, meX, meY);
-        var main = Pick(ends, mx, my, hasDest, dx, dy, p, avoid, fence, fillAvail, fledZones, avoidZones, meX, meY);
-        return new Queue(near, main) { Fenced = FencedOut(ends, mx, my, p, hasDest, dx, dy, fence, fillAvail) };
+        float effFence = fenceFallback ? -1f : fence;
+        var near = fenceFallback
+            ? new List<int>()
+            : NearOrder(ends, mx, my, p, avoid, hasDest, dx, dy, effFence, fillAvail, fledZones, avoidZones, meX, meY);
+        var main = Pick(ends, mx, my, hasDest, dx, dy, p, avoid, effFence, fillAvail, fledZones, avoidZones, meX, meY);
+        return new Queue(near, main) { Fenced = fenceFallback ? 0 : FencedOut(ends, mx, my, p, hasDest, dx, dy, fence, fillAvail) };
     }
 
     // the build's plan order: Next gives the next end not given yet from the queue whose turn it is (main first, then near, …; that
@@ -245,6 +248,14 @@ public static class MoveBlindRules
     // Rejects a zero-wall, zero-fill frontier plan when walkable ends are excluded and the plan is not a confirmed partial leg.
     public static bool RejectZeroWalkEnd(bool excludeWalk, int walls, int fills, bool partial, bool walkComplete)
         => excludeWalk && walls == 0 && fills == 0 && (!partial || !walkComplete);
+
+    // Rejects an empty blind-dig end (not a wall/root tile) already within arrival radius.
+    public static bool IsAlreadyArrivedEmptyEnd(bool digWall, float distToEnd, float arriveTiles)
+        => !digWall && distToEnd <= arriveTiles;
+
+    // Rejects a stale non-deep empty frontier end whose tile and cardinal neighbors are all already known/visible.
+    public static bool IsStaleKnownFrontierEnd(bool deep, bool digWall, bool hasUnseenNeighbor)
+        => !deep && !digWall && !hasUnseenNeighbor;
 
     // Returns the active dig-out limits; clones params when watch recovery or unlimited wall digging applies.
     public static MoveRunParams EffectiveParams(MoveRunParams p, bool fromWatch, bool unlimitedWalls = false)

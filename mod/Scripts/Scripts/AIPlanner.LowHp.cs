@@ -171,6 +171,7 @@ public static partial class AIPlanner
         var ib = S.Inbox;
         string old = ib.HasPending ? ib.Pending.Kind : null;
         ib.Put(new PlanTrigger(kind));
+        if (ib.HasPending && ib.Pending.Kind == kind) { S._pendingIsReask = false; S._pendingIsBackoff = false; }
         if (old == null || old == kind) return;
         if (ib.HasPending && ib.Pending.Kind == kind) AIPlayerSpikeMod.Log($"PLANNER: waiting '{old}' replaced by '{kind}'");
         else AIPlayerSpikeMod.Log($"PLANNER: '{kind}' dropped, '{old}' waits (more urgent)");

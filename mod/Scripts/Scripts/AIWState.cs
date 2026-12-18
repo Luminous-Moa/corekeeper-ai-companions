@@ -212,6 +212,23 @@ public static class AIWState
     /// entry; keyed by (player, Y): the player's {text of Y: X} (the same text as before: a dictionary keyed by text).
     /// reused: the last frozen copy served (the same object at the same version, or the same plain value).
     /// </summary>
+    // Unwraps world-shared wrappers into their plain data before freezing.
+    static bool UnwrapWorldField(object v, out object unwrapped)
+    {
+        if (v is AIWorldBaseCache bc) { unwrapped = bc.LoadedSet; return true; }
+        if (v is AIFarmPlots fp) { unwrapped = fp.RawEntries; return true; }
+        unwrapped = null;
+        return false;
+    }
+
+    static Type WarmTypeOf(Acc a)
+    {
+        var t = a.F?.FieldType ?? a.Static?.FieldType;
+        if (t == typeof(AIWorldBaseCache)) return typeof(AIWorldBaseSet);
+        if (t == typeof(AIFarmPlots)) return typeof(Dictionary<Unity.Mathematics.int2, AIFarmPlots.Plot>);
+        return t;
+    }
+
     // S fields are written whole (Of), M fields entry by entry (Entries): each has its own freeze
     static object Fz(Acc a, object v) => a.Kind == AIWFields.M ? AIWText.FreezeEntries(v) : AIWText.Freeze(v);
 
@@ -222,6 +239,11 @@ public static class AIWState
         {
             var d = a.SG.Get(null);
             live = d;
+            if (UnwrapWorldField(d, out var unwrapped))
+            {
+                frozen = Fz(a, unwrapped);
+                return true;
+            }
             if (d is IDictionary dict)
             {
                 int? ver = a.StaticValueOnly ? AIWText.VersionOf(d) : null;
@@ -565,6 +587,7 @@ public static class AIWState
     // a static cache frozen again without its cache (the check's fresh copy)
     static object FreshStatic(Acc a, Entity player, object d)
     {
+        if (UnwrapWorldField(d, out var unwrapped)) return Fz(a, unwrapped);
         if (!(d is IDictionary dict)) return Fz(a, d);
         var mine = new SortedDictionary<string, object>(StringComparer.Ordinal);
         foreach (DictionaryEntry de in dict)
@@ -663,8 +686,8 @@ public static class AIWState
         if (_warmed) return;
         _warmed = true;
         var types = new List<Type>();
-        foreach (var a in _s) types.Add(a.F?.FieldType ?? a.Static?.FieldType);
-        foreach (var a in _m) types.Add(a.F?.FieldType ?? a.Static?.FieldType);
+        foreach (var a in _s) types.Add(WarmTypeOf(a));
+        foreach (var a in _m) types.Add(WarmTypeOf(a));
         ThreadPool.QueueUserWorkItem(_ =>
         {
             try { var seen = new HashSet<Type>(); foreach (var t in types) AIWText.Warm(t, 0, seen); }

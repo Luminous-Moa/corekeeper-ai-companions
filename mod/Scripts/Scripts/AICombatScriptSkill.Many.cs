@@ -101,9 +101,12 @@ public sealed partial class CombatScriptSkill
         _st.Progress(-2, (int)Math.Min(int.MaxValue, _mm.DamageSum), hurt, now);
         if (!GuardApproachActive && _st.Stuck(now, P))
         {
-            string sw = $"진척 없음 {AIFmt.F(_st.StuckFor(now), 0)}초(여럿: 어느 위협 체력도 그대로이고 처치도 없고 나도 안 맞음)";
+            bool oneSided = _st.StuckIsOneSided(now, P);
+            string sw = oneSided
+                ? $"진척 없음 {AIFmt.F(_st.OneSidedStuckFor(now), 0)}초(여럿: 적에게 피해를 못 주고 일방 피격 정체)"
+                : $"진척 없음 {AIFmt.F(_st.StuckFor(now), 0)}초(여럿: 어느 위협 체력도 그대로이고 처치도 없고 나도 안 맞음)";
             ManyEnd(now, "stuck");
-            return HandleStuck(server, player, sense, target, sw, now);
+            return HandleStuck(server, player, sense, target, sw, now, oneSided);
         }
         // 3.8 / 검수 1 중요 4: RangedStuckSeconds from the first shot after the last damage on any threat, with a shot in it and none still flying
         _mm.NoteShots(_st.Shots, now);
@@ -197,8 +200,21 @@ public sealed partial class CombatScriptSkill
             var line = FireNow(server, player, sense, tf, now);
             ShotWatch(server, player, now, sense, tf, st0, handReady, line, new CombatBodyOut { State = o.Shoot ? CombatBodyState.Strike : CombatBodyState.Bait, ShotWhy = o.ShotWhy, Primary = o.Shoot });
         }
-        if (math.lengthsq(want) > 1e-6f) { bi.move = Walk(server, player, sense, want, now, o.Dodging ? 3 : 5); if (o.Dodging && math.lengthsq(bi.move) > 1e-6f && !bi.primary) bi.face = bi.move; }
+        float wx = want.x, wy = want.y;
+        if (AICombatMany.FilterClearMove(o.Dodging, RangeKeepsClear(sense, want), ref wx, ref wy)) want = new float2(wx, wy);
+        if (math.lengthsq(want) > 1e-6f)
+        {
+            bi.move = Walk(server, player, sense, want, now, o.Dodging ? 3 : 5);
+            float bx = bi.move.x, by = bi.move.y;
+            if (AICombatMany.FilterClearMove(o.Dodging, RangeKeepsClear(sense, bi.move), ref bx, ref by))
+            {
+                bi.move = new float2(bx, by);
+                StopWalk();
+            }
+            if (o.Dodging && math.lengthsq(bi.move) > 1e-6f && !bi.primary) bi.face = bi.move;
+        }
         else StopWalk();
+        if (o.Mode == ManyMode.Melee && tf != null) _mMeleeWalked = math.lengthsq(bi.move) > 1e-6f;
         ManyLines(o, now, sense, tf);
         return bi;
     }
@@ -284,8 +300,7 @@ public sealed partial class CombatScriptSkill
                     {
                         if (f.ShotHasLine && now - f.ShotAt < 1.5f) { t.HasLane = true; t.LaneX = f.ShotFrom.x; t.LaneY = f.ShotFrom.y; t.LaneDX = f.ShotDir.x; t.LaneDY = f.ShotDir.y; t.LaneW = 0.6f; }
                         else if (f.RangeAimMe && f.RangeHasLine && f.RangePhase != RangePhase.Ready) { t.HasLane = true; t.LaneX = f.RangeFrom.x; t.LaneY = f.RangeFrom.y; t.LaneDX = f.RangeDir.x; t.LaneDY = f.RangeDir.y; t.LaneW = 0.6f; }
-                        if (rd && f.E == _rShooter && !t.Hazard) { t.Hazard = true; t.PreferX = rdm.x; t.PreferY = rdm.y; t.Need = 1f; t.HitIn = 0.2f; }
-                        if (rd && f.E == _rShooter) t.ShotGateOk = false;
+                        AICombatMany.ApplyRangeDodgeThreat(ref t, rd, f.E == _rShooter, _rLast.Waits, rdm.x, rdm.y);
                     }
                     // Mixed non-boss charger: apply the shared sideways charge dodge when a charge is watched.
                     if (k == ManyKind.Guess && _mGuessCharge.Contains(f.E))

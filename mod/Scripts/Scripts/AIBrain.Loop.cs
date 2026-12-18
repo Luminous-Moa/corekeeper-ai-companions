@@ -382,6 +382,7 @@ public static partial class AIBrain
                 AIPlayerSpikeMod.Log("BRAIN: AI is down (health 0); waiting for recovery");
                 CancelPendingChoices("AI down");
                 StepScriptDropPicks("AI down");
+                CombatScriptOnDown(server, player, now);
                 CombatTrack(now, false, "쓰러짐");
                 BrainBlocked("down", now);   // 결함 4: no reading of the combat mode until the stand-up (CombatAfterBlock there)
                 if (Verbose) AIPlayerSpikeMod.Reply("AI: 쓰러졌습니다. 다시 일어날 때까지 판단을 쉽니다.", ChatKind.Status);

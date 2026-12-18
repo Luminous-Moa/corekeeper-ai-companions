@@ -60,13 +60,12 @@ public static class AIPlanRules
         => planActive ? planSource : goalReal ? null : endedSource;
 
     // The plan as the stale-answer rule sees it (the report's plan source and PlanNow's): the running plan's source.
-    // heldView: a plan held at its blocked step with no real goal running or only the K3 raw gather beside it — an answer to the
-    // report that showed it is not stale for the goal revisions that gather makes ("{source}|붙잡힘"); any other goal: no key.
+    // heldView: a plan held at its blocked step with no real goal running ("{source}|붙잡힘"); any other goal: no key.
     public static string PlanKey(bool planActive, string planSource, bool heldView = false, string heldSource = null)
         => !planActive ? (heldView && heldSource != null ? heldSource + HeldKeyTail : null) : planSource;
     public const string HeldKeyTail = "|붙잡힘";
-    public static bool HeldView(bool held, bool goalReal, string goalSource, string heldK3Source)
-        => held && (!goalReal || (heldK3Source != null && goalSource == heldK3Source));
+    public static bool HeldView(bool held, bool goalReal)
+        => held && !goalReal;
 
     // A plan ended while a report about it was on the way (실게임3 M1): its plan_done / goal_done call is owed instead
     // of sent. After the answer: set / hold replace it (no call); keep / ask / talk-only leave nothing to go on, so the
@@ -160,23 +159,35 @@ public static class AIPlanRules
         return -1;
     }
 
-    // Pulls the cut back by one step when the cut step is an invalid use and the immediately preceding step (j == cut - 1) is a matching take.
-    public static void PullBackCutForInvalidUse(IList<PlanStep> steps, IList<string> errs, bool cutIsInvalidUse, out int cut, out string cutWhy)
+    // True when steps[index] is a take immediately followed by a use of the same non-empty item.
+    public static bool IsTakeFollowedBySameItemUse(IList<PlanStep> steps, int index)
     {
-        cut = PlanCut(errs);
-        cutWhy = cut >= 0 && errs != null && cut < errs.Count ? errs[cut] : null;
-        if (cut > 0 && cutIsInvalidUse && steps != null && cut < steps.Count)
-        {
-            var prev = steps[cut - 1];
-            var cur = steps[cut];
-            if (prev != null && cur != null
-                && string.Equals(prev.Do, "take", StringComparison.Ordinal)
-                && !string.IsNullOrEmpty(prev.Item)
-                && string.Equals(prev.Item, cur.Item, StringComparison.OrdinalIgnoreCase))
-            {
-                cut = cut - 1;
-            }
-        }
+        if (steps == null || index < 0 || index + 1 >= steps.Count) return false;
+        var cur = steps[index];
+        var next = steps[index + 1];
+        return cur != null && next != null
+            && string.Equals(cur.Do, "take", StringComparison.Ordinal)
+            && string.Equals(next.Do, "use", StringComparison.Ordinal)
+            && !string.IsNullOrEmpty(cur.Item)
+            && string.Equals(cur.Item, next.Item, StringComparison.OrdinalIgnoreCase);
+    }
+
+    // Delays immediate re-report when the exact same invalid-use item repeats under unchanged host order and safe bag food count.
+    public static bool InvalidUseRepeatWait(
+        string prevItem, int prevHostSeq, int prevBagFood, float prevAt, int prevCount,
+        string curItem, int curHostSeq, int curBagFood, float now, float waitSeconds,
+        out int nextCount)
+    {
+        bool same = !string.IsNullOrEmpty(curItem)
+            && string.Equals(prevItem, curItem, StringComparison.OrdinalIgnoreCase)
+            && prevHostSeq == curHostSeq
+            && prevBagFood == curBagFood
+            && prevCount > 0
+            && prevAt >= 0f
+            && now >= prevAt
+            && now - prevAt < waitSeconds;
+        nextCount = same ? prevCount + 1 : 1;
+        return same && nextCount >= 2;
     }
 
     // No step could be taken (cut 0): ask again at once only when nothing runs (no goal, no plan, no step about to

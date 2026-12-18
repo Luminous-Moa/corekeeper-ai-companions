@@ -1134,17 +1134,20 @@ public static partial class AIInventory
         {
             if (!IsCarried(world, player, g.slot) || !Read(world, player, g.slot, out var named) || named.objectID != g.item)
             {
-                why = UseSlotMismatch(world, player, g);
+                why = InvalidUseWhy(g.item, 0) ?? UseSlotMismatch(world, player, g);
                 return null;
             }
             sources.Add(g.slot);
         }
         else foreach (int i in CarriedSlots(world, player)) if (Read(world, player, i, out var x) && x.objectID == g.item) sources.Add(i);
-        if (sources.Count == 0) { why = $"가방·파우치에 {g.item}이 없음"; return null; }
+        if (sources.Count == 0) { why = InvalidUseWhy(g.item, 0) ?? $"가방·파우치에 {g.item}이 없음"; return null; }
         bool usable = false;
+        int firstVar = 0; bool haveVar = false;
         foreach (int from in sources)
         {
-            if (!Read(world, player, from, out var item) || !UseKind(Info(item))) continue;
+            if (!Read(world, player, from, out var item)) continue;
+            if (!haveVar) { firstVar = item.variation; haveVar = true; }
+            if (!UseKind(Info(item))) continue;
             usable = true;
             AIInventoryMove best = null; int bestRank = int.MaxValue;
             foreach (var move in MenuMoves(world, player, player, from, "use", Entity.Null, Entity.Null, "", 1))
@@ -1155,7 +1158,7 @@ public static partial class AIInventory
             }
             if (best != null) { why = null; return MenuCandidate(best); }
         }
-        why = usable ? $"{g.item}을 쓸 핫바 칸으로 옮길 수 있는 이동이 없음" : $"{g.item}은 사용할 수 있는 종류(먹기·쓰기·연주)가 아님";
+        why = usable ? $"{g.item}을 쓸 핫바 칸으로 옮길 수 있는 이동이 없음" : (InvalidUseWhy(g.item, firstVar) ?? $"{g.item}의 물품 정보를 확인할 수 없어 사용할 수 없음");
         return null;
     }
     private static string UseSlotMismatch(World world, Entity player, AIGoal g)

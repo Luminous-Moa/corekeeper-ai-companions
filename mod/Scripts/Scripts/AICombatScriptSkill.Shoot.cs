@@ -19,12 +19,13 @@ using Unity.Collections;
 using Unity.Entities;
 using Unity.Mathematics;
 using Unity.Transforms;
+using UnityEngine;
 
 public sealed partial class CombatScriptSkill
 {
     private bool _shStarted; private string _shLineSaid; private float _shLineAt = -99f; private FireLineOut _shLine; private int _shMeX = int.MinValue, _shMeY, _shFoeX, _shFoeY; private Entity _shFoe;
     private uint _shStart0; private bool _shStartSet; private float _shStretchAt = -1f; private int _shStretchShots;
-    private float _shReachAt = -99f, _shKeepAt = -99f, _shSwapAt = -99f; private bool _shFarSaid, _shLastWeaponLost; private float _shLastShotAt = -99f, _shFarSince = -1f, _shShutSince = -1f, _shShutDist, _shSeekAt = -1f, _shKiteShutSince = -1f; private int _shSeeks; private bool _shSeeking; private int _shSeekX, _shSeekY; private float _shUnderSince = -1f, _shUnderDist, _shLrAt = -99f; private Entity _shTgt = Entity.Null; private int _shTgtHp = -1; private CombatBodyState _shSaid = CombatBodyState.Idle; private string _shWhySaid = ""; private float _shBodyAt = -99f;
+    private float _shReachAt = -99f, _shKeepAt = -99f, _shSwapAt = -99f; private bool _shFarSaid, _shLastWeaponLost; private float _shLastShotAt = -99f, _shFarSince = -1f, _shShutSince = -1f, _shShutDist, _shSeekAt = -1f, _shKiteShutSince = -1f; private int _shSeeks; private bool _shSeeking; private int _shSeekX, _shSeekY; private float _shUnderSince = -1f, _shUnderDist, _shLrAt = -99f; private CombatBodyState _shSaid = CombatBodyState.Idle; private string _shWhySaid = ""; private float _shBodyAt = -99f;
 
     private void UpdateKiteLineShut(bool lineOpen, float now)
     {
@@ -32,9 +33,13 @@ public sealed partial class CombatScriptSkill
         if (_shKiteShutSince < 0f) _shKiteShutSince = now;
         _st.LineShutFor = now - _shKiteShutSince;
     }
-    private sealed class ShotTrack { public int N; public float At, D; public Entity E = Entity.Null, Target; public int Hp0; public float2 From, Last; public bool Found; public string Other = ""; public bool HitTarget; public float EndAt = -1f; public float MeX, MeY; public int Dmg; }
+    private sealed class ShotTrack { public int N; public float At, D; public Entity E = Entity.Null, Target; public int Hp0; public float2 From, Last; public bool Found; public string Other = ""; public bool HitTarget; public bool LastResort; public float EndAt = -1f; public float MeX, MeY; public int Dmg; }
     private readonly List<ShotTrack> _shots = new List<ShotTrack>();
     private readonly HashSet<Entity> _shSeen = new HashSet<Entity>();
+    private readonly Dictionary<Entity, int> _shTargetHp = new Dictionary<Entity, int>();
+    private readonly List<Entity> _shTargetKeys = new List<Entity>();
+    private Entity _shPlayer = Entity.Null;
+    private int _shActiveFrame = -1;
     private static EntityQuery _projQ, _cattleQ, _petQ, _critQ, _ntQ; private static World _shQWorld;
 
     private static void ShootQueries(World server)
@@ -69,8 +74,7 @@ public sealed partial class CombatScriptSkill
             try
             {
                 tr.Read(new int2(x, y), out var cl);
-                var t = cl.Top.tileType;
-                return cl.HasWall || t == TileType.wall || t == TileType.thinWall || t == TileType.greatWall || t == TileType.ancientCrystal ? FireCell.Wall : FireCell.Clear;
+                return cl.ShutsLine ? FireCell.Wall : FireCell.Clear;
             }
             catch { return FireCell.Unread; }
         }
@@ -314,11 +318,12 @@ public sealed partial class CombatScriptSkill
         return true;
     }
 
-    // ---- the shots: one per RangeWeaponSlot cooldown start with the ranged weapon in the hand; each followed to its fate
+    // Detects new ranged shots and delegates active shot tracking to ShotWatchActive.
     private void ShotWatch(World server, Entity player, float now, AICombatSense.Reads sense, AICombatSense.Foe target, uint start, bool handReady, in FireLineOut line, in CombatBodyOut o)
     {
         var P = CombatScriptParams.Default;
         var em = server.EntityManager;
+        _shPlayer = player;
         if (!_shStartSet) { _shStartSet = true; _shStart0 = start; }
         else if (start != 0 && start != _shStart0)
         {
@@ -327,27 +332,37 @@ public sealed partial class CombatScriptSkill
             {
                 _st.Shots++; _shStretchShots++; if (_shStretchAt < 0f) _shStretchAt = now; _shLastShotAt = now;
                 if (!line.Open) _st.ShotsLineShut++;
-                var sh = new ShotTrack { N = _st.Shots, At = now, D = target != null ? target.Dist : -1f, Target = target != null ? target.E : Entity.Null, Hp0 = target != null ? target.Hp : -1, MeX = sense.Me.x, MeY = sense.Me.z };
+                Entity targetE = target != null ? target.E : Entity.Null;
+                if (target != null && targetE != Entity.Null)
+                {
+                    bool hasActive = false;
+                    foreach (var s in _shots) if (s.Target == targetE) { hasActive = true; break; }
+                    if (!hasActive) _shTargetHp[targetE] = target.Hp;
+                }
+                var sh = new ShotTrack { N = _st.Shots, At = now, D = target != null ? target.Dist : -1f, Target = targetE, Hp0 = target != null ? target.Hp : -1, LastResort = _st.RangedLast, MeX = sense.Me.x, MeY = sense.Me.z };
                 _shots.Add(sh);
                 AICombatArms.SlotItem(server, player, _st.RangedSlot, out _, out _, out int dur);
                 AIPlayerSpikeMod.Log($"COMBAT-SCRIPT shot fight=#{_st.FightN} n={sh.N} e={(target != null ? target.E.Index : -1)} d={sh.D:F2} line={(line.Wide ? "wide" : line.Open ? "open" : "shut:" + line.Why)} dur={dur} at=({sense.Me.x:F2},{sense.Me.z:F2}) recoil={_st.RangedRecoil:F2}{(_st.RangedRecoil > 0f ? $" need={AICombatFire.RecoilNeed(_st.RangedRecoil, P):F2} back={BackRun(sense, target):F2}" : "")} gate={o.Gate:F3} lead={o.Lead:F3} next={o.NextTell:F2}({o.NextSrc}) foePhase={(target != null ? target.Phase : 0)} hp={sense.Hp} foeHp={(target != null ? target.Hp : -1)}");
             }
         }
-        // R1 실기 결함 1: the target's health drops of this frame go to the one shot whose window holds them (AICombatFire.DropShot)
-        if (target != null)
-        {
-            if (_shTgt == target.E && _shTgtHp > 0 && target.Hp < _shTgtHp && _shots.Count > 0)
-            {
-                var l = new List<(float, float, bool, int)>(_shots.Count);
-                foreach (var s in _shots) l.Add((s.At, s.D, s.HitTarget && s.Target == target.E, s.Target == target.E ? s.Dmg : 1));
-                int k = AICombatFire.DropShot(l, now, P);
-                if (k >= 0) _shots[k].Dmg += _shTgtHp - target.Hp;
-            }
-            _shTgt = target.E; _shTgtHp = target.Hp;
-        }
-        if (_shots.Count == 0) return;
-        // the projectiles of mine: a new one within ShotFateSeconds of a shot is that shot's
-        var live = new HashSet<Entity>();
+        ShotWatchActive(server, player, now, sense);
+    }
+
+    private void RecordProjectileHit(EntityManager em, Entity e, ShotTrack sh, AICombatSense.Reads sense)
+    {
+        var h = em.GetComponentData<ProjectileCD>(e).lastHitEnemy;
+        if (h == Entity.Null || sh.Other != "" || sh.HitTarget) return;
+        h = AIJumpRead.Resolve(em, h);
+        if (h == sh.Target) sh.HitTarget = true;
+        else sh.Other = sense.By.ContainsKey(h) ? "enemy" : em.Exists(h) && em.HasComponent<PlayerGhost>(h) ? "player" : em.Exists(h) && em.HasComponent<CattleCD>(h) ? "creature" : "object";
+    }
+
+    // Scans owned projectiles to bind new shots and record projectile collision hits before HP-drop attribution.
+    private void ScanShotProjectiles(World server, Entity player, float now, AICombatSense.Reads sense, HashSet<Entity> live)
+    {
+        if (_shots.Count == 0 || server == null || player == Entity.Null || sense == null) return;
+        var P = CombatScriptParams.Default;
+        var em = server.EntityManager;
         try
         {
             ShootQueries(server);
@@ -355,49 +370,118 @@ public sealed partial class CombatScriptSkill
                 foreach (var e in ents)
                 {
                     if (em.GetComponentData<OwnerReferenceCD>(e).owner != player) continue;
-                    if (em.HasComponent<HealthCD>(e) && em.GetComponentData<HealthCD>(e).health <= 0) continue;   // R1 실기 결함 1: a spent projectile (it hit; health 0) is gone — as the R0 probe read it
-                    live.Add(e);
                     ShotTrack sh = null;
                     foreach (var s in _shots) if (s.E == e) { sh = s; break; }
+                    if (sh != null) RecordProjectileHit(em, e, sh, sense);
+                    if (em.HasComponent<HealthCD>(e) && em.GetComponentData<HealthCD>(e).health <= 0) continue;
+                    live.Add(e);
                     if (sh == null)
                     {
                         if (_shSeen.Contains(e)) continue;
                         foreach (var s in _shots) if (!s.Found && now - s.At <= P.ShotFateSeconds + P.FirePressSeconds) { sh = s; break; }
                         _shSeen.Add(e); if (_shSeen.Count > 256) _shSeen.Clear();
                         if (sh == null) continue;
-                        if (math.distance(em.GetComponentData<LocalTransform>(e).Position.xz, sense.Me.xz) > 2f) continue;   // a new one of this shot starts at my body (the musket's 0.71 ahead)
+                        if (math.distance(em.GetComponentData<LocalTransform>(e).Position.xz, sense.Me.xz) > 2f) continue;
                         sh.E = e; sh.Found = true; sh.From = em.GetComponentData<LocalTransform>(e).Position.xz;
                     }
                     var lp = em.GetComponentData<LocalTransform>(e).Position.xz;
-                    if (sh.Found && math.distance(lp, sh.Last) > 3f && math.lengthsq(sh.Last) > 0f) { live.Remove(e); continue; }   // R2 실기 결함 4 (stop=(2,82) far from the fight): a jump of 3+ tiles in a frame is no flight — it ended where it was
+                    if (sh.Found && math.distance(lp, sh.Last) > 3f && math.lengthsq(sh.Last) > 0f) { live.Remove(e); continue; }
                     sh.Last = lp;
-                    var h = em.GetComponentData<ProjectileCD>(e).lastHitEnemy;
-                    if (h != Entity.Null && sh.Other == "" && !sh.HitTarget)
-                    {
-                        h = AIJumpRead.Resolve(em, h);
-                        if (h == sh.Target) sh.HitTarget = true;
-                        else sh.Other = sense.By.ContainsKey(h) ? "enemy" : em.Exists(h) && em.HasComponent<PlayerGhost>(h) ? "player" : em.Exists(h) && em.HasComponent<CattleCD>(h) ? "creature" : "object";
-                    }
+                    RecordProjectileHit(em, e, sh, sense);
                 }
         }
         catch { }
+    }
+
+    // Tracks HP drops for each distinct target referenced by active shots; outside ranged mode, only confirmed HitTarget shots receive HP-drop damage.
+    private void CheckShotTargetDrops(World server, float now, AICombatSense.Reads sense, bool allowUnconfirmedDrop)
+    {
+        if (_shots.Count == 0 || sense == null) return;
+        var P = CombatScriptParams.Default;
+        _shTargetKeys.Clear();
+        foreach (var s in _shots)
+            if (s.Target != Entity.Null && !_shTargetKeys.Contains(s.Target))
+                _shTargetKeys.Add(s.Target);
+        foreach (var tE in _shTargetKeys)
+        {
+            int curHp;
+            if (sense.By.TryGetValue(tE, out var tf))
+            {
+                curHp = tf.Hp;
+            }
+            else
+            {
+                if (!_shTargetHp.TryGetValue(tE, out int prevCheck) || prevCheck <= 0) continue;
+                bool killed = false;
+                try { if (server != null) killed = AITargetEnd.How(server.EntityManager, tE, prevCheck, out _) == SkillEnd.Killed; } catch { }
+                if (!killed) continue;
+                curHp = 0;
+            }
+            if (_shTargetHp.TryGetValue(tE, out int prevHp) && prevHp > 0 && curHp < prevHp)
+            {
+                var l = new List<(float, float, bool, int)>(_shots.Count);
+                foreach (var s in _shots) l.Add((s.At, s.D, s.HitTarget && s.Target == tE, s.Target == tE ? s.Dmg : 1));
+                int k = AICombatFire.DropShot(l, now, P);
+                if (k >= 0 && (allowUnconfirmedDrop || (_shots[k].HitTarget && _shots[k].Target == tE)))
+                    _shots[k].Dmg += prevHp - curHp;
+            }
+            _shTargetHp[tE] = curHp;
+        }
+    }
+
+    // Updates projectiles, per-target HP drops, and fate settlement for in-flight shots at most once per frame.
+    private void ShotWatchActive(World server, Entity player, float now, AICombatSense.Reads sense)
+    {
+        if (_shots.Count == 0 || _shActiveFrame == Time.frameCount) return;
+        _shActiveFrame = Time.frameCount;
+        if (player != Entity.Null) _shPlayer = player;
+        var P = CombatScriptParams.Default;
+        var live = new HashSet<Entity>();
+        ScanShotProjectiles(server, player, now, sense, live);
+        CheckShotTargetDrops(server, now, sense, allowUnconfirmedDrop: _st.Ranged);
         for (int k = _shots.Count - 1; k >= 0; k--)
         {
             var sh = _shots[k];
-            bool gone = AICombatFire.ShotOver(sh.Found, !live.Contains(sh.E), sh.At, sh.D, now, P) || now - sh.At > 2.5f;   // 결함 1: not found — its own window; found — its end (2.5 s at most: 32 tiles at 15)
+            bool gone = AICombatFire.ShotOver(sh.Found, !live.Contains(sh.E), sh.At, sh.D, now, P) || now - sh.At > 2.5f;
             if (gone && sh.EndAt < 0f) sh.EndAt = now;
             if (sh.EndAt < 0f || now - sh.EndAt < P.ShotFateSeconds) continue;
             _shots.RemoveAt(k);
             ShotEnd(server, player, sense, sh, now);
         }
+        if (_shots.Count == 0) _shTargetHp.Clear();
     }
-    private void ShotEnd(World server, Entity player, AICombatSense.Reads sense, ShotTrack sh, float now)
+
+    // Allows the brain hook to flush pending ranged shots before logging the round summary.
+    internal void FlushShotsNow(World server, float now) => ShotFlush(server, now);
+
+    // Settles any remaining tracked shots before skill cleanup or brain round summary.
+    private void ShotFlush(World server, float now)
+    {
+        if (_shots.Count == 0) return;
+        var sense = AICombatSense.Cur;
+        if (server != null && sense != null)
+        {
+            ScanShotProjectiles(server, _shPlayer, now, sense, new HashSet<Entity>());
+            CheckShotTargetDrops(server, now, sense, allowUnconfirmedDrop: _st.Ranged);
+        }
+        for (int k = 0; k < _shots.Count; k++)
+        {
+            var sh = _shots[k];
+            if (sh.EndAt < 0f) sh.EndAt = now;
+            ShotEnd(server, _shPlayer, sense, sh, now, learn: false);
+        }
+        _shots.Clear();
+        _shTargetHp.Clear();
+    }
+
+    private void ShotEnd(World server, Entity player, AICombatSense.Reads sense, ShotTrack sh, float now, bool learn = true)
     {
         var P = CombatScriptParams.Default;
-        sense.By.TryGetValue(sh.Target, out var tf);
-        bool drop = sh.Dmg > 0;   // 결함 1: this shot's own drop (its window), not every drop till its projectile's end
+        AICombatSense.Foe tf = null;
+        if (sense != null) sense.By.TryGetValue(sh.Target, out tf);
+        bool drop = sh.Dmg > 0;
         bool endShut = false; int sx = 0, sy = 0;
-        if (sh.Found && tf != null && sh.Other == "" && !sh.HitTarget)
+        if (server != null && sh.Found && tf != null && sh.Other == "" && !sh.HitTarget)
         {
             // where it ended: its last cell and 0.6 tiles on along its way
             var dir = sh.Last - sh.From; float l = math.length(dir); dir = l > 1e-4f ? dir / l : float2.zero;
@@ -414,8 +498,8 @@ public sealed partial class CombatScriptSkill
         }
         var fate = AICombatFire.ShotFateOf(sh.Found, sh.HitTarget, sh.Other, endShut, drop);
         if (fate == CombatShotFate.Hit) _st.ShotHits++; else if (fate == CombatShotFate.Stopped) _st.ShotStopped++; else if (fate == CombatShotFate.Lost) _st.ShotLost++; else if (fate == CombatShotFate.Unread) _st.ShotUnread++; else _st.ShotOther++;
-        string changed = _st.RangedLast ? "" : AICombatFire.AfterShot(_st.Fire, fate, sh.MeX, sh.MeY, sx, sy, now, P);   // 결함 3: a last resort's (bent) shots teach no stop rule
-        if (changed != "") _shLineAt = -99f;   // the line is looked at again with it
+        string changed = !learn || sh.LastResort || _st.RangedLast ? "" : AICombatFire.AfterShot(_st.Fire, fate, sh.MeX, sh.MeY, sx, sy, now, P);
+        if (changed != "") _shLineAt = -99f;
         AIPlayerSpikeMod.Log($"COMBAT-SCRIPT shot end fight=#{_st.FightN} n={sh.N} fate={AICombatFire.FateWord(fate)} d={sh.D:F2} flight={(sh.EndAt - sh.At):F2}s found={(sh.Found ? 1 : 0)}{(sh.Other != "" ? " other=" + sh.Other : "")}{(endShut ? $" stop=({sx},{sy})" : "")} dmg={sh.Dmg}{(changed != "" ? " stopRule=" + changed : "")} (shots {_st.Shots}, hits {_st.ShotHits})");
     }
 

@@ -85,7 +85,7 @@ public static partial class AIVitals
         public readonly List<GraveHelpSaid> HelpSaid = new List<GraveHelpSaid>();   // 무덤도움판정 (2026-11-23): says near a help grave whose yes/no answer is on the way
         public int HelpSeq;   // one question key per say
         public readonly List<GraveAsk> Asks = new List<GraveAsk>();   // 무덤 도움 요청 ((라) 2026-11-16, Core/AIGraveAsk): this connection's
-        public int _hpSeen = -1;
+        public int _hpSeen = -1, BurnDotNow;
         public float _hpSince;
         public readonly List<TileCD> _floorLayers = new List<TileCD>(8);
     }
@@ -209,7 +209,7 @@ public static partial class AIVitals
 
     public static void Reset()
     {
-        _hist.Clear(); _down = false; _prevHp = -1; Downs = 0; _choices.Clear();
+        _hist.Clear(); _down = false; _prevHp = -1; Downs = 0; _choices.Clear(); S.BurnDotNow = 0;
         S._hits.Clear(); S._blasts.Clear(); S._expNear.Clear(); S._lastDown = null; S._evidenceErr = false;
         S._lastDmgTick = -1; S._recordErr = false;
         S._bagAlive = null; S._gravesAlive = null; S._downLoss = null; S.Losses.Clear(); S.Graves.Clear();
@@ -835,7 +835,7 @@ public static partial class AIVitals
         string id = em.HasComponent<ObjectDataCD>(a) ? em.GetComponentData<ObjectDataCD>(a).objectID.ToString() : "";
         if (em.HasComponent<PlayerGhost>(a)) { r.Kind = "player"; r.Name = "플레이어"; }
         else if (em.HasComponent<ExplosionCD>(a)) { r.Kind = "explosion"; r.Name = id != "" ? id : "Explosion"; }
-        else if (id != "" && (em.HasComponent<EnemyCD>(a) || HostileFaction(em, a))) { r.Kind = "enemy"; r.Name = id; }
+        else if (id != "" && (em.HasComponent<EnemyCD>(a) ? AIEnemyFilter.IsHostileEnemy(em, a, player) : !AIEnemyFilter.IsPlayerOwnedOrFriendly(em, a, player) && HostileFaction(em, a))) { r.Kind = "enemy"; r.Name = id; }
         else { r.Kind = "other"; r.Name = id != "" ? id : "이름없음"; }
         return r;
     }
@@ -1102,7 +1102,7 @@ public static partial class AIVitals
         }
         catch (Exception) { return true; }
     }
-    private static bool IsDot(string n) => n == "Poisoned" || n == "Burning" || n == "AuraBurning" || n.EndsWith("DamageOverTime") && !n.Contains("Immune") && !n.Contains("Apply");
+    internal static bool IsDot(string n) => n == "Poisoned" || n == "Burning" || n == "AuraBurning" || n.EndsWith("DamageOverTime") && !n.Contains("Immune") && !n.Contains("Apply");
 
     private static string HurtWhy(World server, Entity player, float3 pos)
     {
@@ -1357,7 +1357,7 @@ public class EatSkill : AISkill
     private readonly ObjectID _id;
     private readonly int _variation;
     private int _slot, _countBefore, _hpBefore;
-    private float _ateAt;
+    private float _ateAt, _pressAt = -1f;
     private bool _enemyNear;   // 검수 고칠 것-2
     public bool CombatOwned;
     public EatSkill(ObjectID id, int variation) { Name = "먹기"; _id = id; _variation = variation; Key = $"eat:{id}"; }
@@ -1412,14 +1412,14 @@ public class EatSkill : AISkill
             ObserveOnce("eat-unconfirmed", $"3초 동안 {_id} 소비를 확인하지 못함. 먹기 입력을 놓고 실제 수량을 확인하는 중");
             return new BodyInput { slot = _slot };
         }
-        // first 0.4 s only select the slot, then hold second interact
-        bool hold = now - StartTime > 0.4f;
+        // CombatOwned eats press secondary as soon as the food slot is in hand; non-combat waits 0.4 s for slot settle.
+        bool hold = (CombatOwned && AIBody.HeldHotbarSlot(em, player) == _slot) || now - StartTime > 0.4f;
+        if (hold && _pressAt < 0f) _pressAt = now;
         return new BodyInput { slot = _slot, secondary = hold };
     }
 
-    // P1a (전투 전종 설계 3.5.1-5): seconds the secondary has been held with the food in the hand (-1: not yet, or already eaten) —
-    // the combat script's leave lets such an eat finish first (AICombatScript.LeaveWaitsForEat)
-    internal float HeldFor(float now) => _ateAt > 0f ? -1f : now - StartTime - 0.4f;
+    // Seconds the secondary has been held with the food in hand (-1: not yet, or already eaten).
+    internal float HeldFor(float now) => _ateAt > 0f || _pressAt < 0f ? -1f : now - _pressAt;
 }
 
 // Short combat move: get to at least `minDist` tiles from every enemy in view, for at most `maxSeconds`, along open
@@ -1452,7 +1452,7 @@ public class KeepAwaySkill : AISkill
                 if (em.GetComponentData<HealthCD>(e).health <= 0) continue;
                 float3 p = em.GetComponentData<LocalTransform>(e).Position;
                 float d = math.distance(p.xz, me.xz);
-                if (d >= dist || d > 20f || !AIVision.CanSee(me, p.xz)) continue;
+                if (d >= dist || d > 20f || !AIVision.CanSee(me, p.xz) || !AIEnemyFilter.IsHostileEnemy(em, e, player)) continue;
                 dist = d; pos = p; id = em.HasComponent<ObjectDataCD>(e) ? em.GetComponentData<ObjectDataCD>(e).objectID : ObjectID.None;
             }
         return dist < float.MaxValue;
@@ -1496,7 +1496,7 @@ public class KeepAwaySkill : AISkill
             {
                 if (em.GetComponentData<HealthCD>(e).health <= 0) continue;
                 float3 p = em.GetComponentData<LocalTransform>(e).Position;
-                if (math.distance(p.xz, me.xz) > 20f || !AIVision.CanSee(me, p.xz)) continue;
+                if (math.distance(p.xz, me.xz) > 20f || !AIVision.CanSee(me, p.xz) || !AIEnemyFilter.IsHostileEnemy(em, e, player)) continue;
                 var id = em.HasComponent<ObjectDataCD>(e) ? em.GetComponentData<ObjectDataCD>(e).objectID : ObjectID.None;
                 if (!_zoneOfKind.TryGetValue(id, out float r)) { r = AIEnemyTell.ZoneRadius(em, e, id); if (id != ObjectID.None) _zoneOfKind[id] = r; }
                 l.Add(new KeepAwayFoe(p.x, p.z, r));

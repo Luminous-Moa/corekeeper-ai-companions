@@ -301,8 +301,81 @@ public static class AIPerf
     // 모드성능2 R0 G0 (design-2.md 3-②): once — the game's GC settings, the section allocation counter AIFrameProf picked, and
     // Unity's frame allocation recorder ("GC Allocated In Frame", a release-player counter) when it can be read: the GCSTAT
     // lines' allocation then comes from it (every managed allocation of the frame), else from AIFrameProf's counter
+    private struct HitchRec
+    {
+        public string Tag;
+        public Unity.Profiling.ProfilerRecorder Rec;
+        public bool Valid;
+        public bool IsNs;
+    }
     private static bool _gcSaid;
     private static Unity.Profiling.ProfilerRecorder _frameAlloc;
+    private static HitchRec[] _hitchRecs;
+
+    private static HitchRec TryStartRec(string tag, Unity.Profiling.ProfilerCategory cat, string name)
+    {
+        try
+        {
+            var r = Unity.Profiling.ProfilerRecorder.StartNew(cat, name, 1, Unity.Profiling.ProfilerRecorderOptions.Default);
+            if (r.Valid)
+                return new HitchRec { Tag = tag, Rec = r, Valid = true, IsNs = r.UnitType == Unity.Profiling.ProfilerMarkerDataUnit.TimeNanoseconds };
+            r.Dispose();
+        }
+        catch (System.Exception) { }
+        return new HitchRec { Tag = tag };
+    }
+
+    private static string FormatHitchRecorders()
+    {
+        var recs = _hitchRecs;
+        if (recs == null) return "";
+        System.Text.StringBuilder sb = null;
+        for (int i = 0; i < recs.Length; i++)
+        {
+            if (!recs[i].Valid) continue;
+            long cur = recs[i].Rec.CurrentValue;
+            long prev = recs[i].Rec.LastValue;
+            if (sb == null) sb = new System.Text.StringBuilder(96).Append("; rec");
+            sb.Append(' ').Append(recs[i].Tag).Append('=');
+            if (recs[i].IsNs)
+            {
+                sb.Append((cur / 1000000.0).ToString("F1", System.Globalization.CultureInfo.InvariantCulture))
+                  .Append('/')
+                  .Append((prev / 1000000.0).ToString("F1", System.Globalization.CultureInfo.InvariantCulture))
+                  .Append("ms");
+            }
+            else
+            {
+                sb.Append(cur.ToString(System.Globalization.CultureInfo.InvariantCulture))
+                  .Append('/')
+                  .Append(prev.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            }
+        }
+        return sb != null ? sb.ToString() : "";
+    }
+
+    public static void Shutdown()
+    {
+        AIFrameProf.HitchRecorders = null;
+        AIFrameProf.FrameAlloc = null;
+        AIFrameProf.FrameAllocSource = null;
+        try { if (_frameAlloc.Valid) _frameAlloc.Dispose(); } catch (System.Exception) { }
+        _frameAlloc = default;
+        var recs = _hitchRecs;
+        _hitchRecs = null;
+        if (recs != null)
+        {
+            for (int i = 0; i < recs.Length; i++)
+            {
+                if (!recs[i].Valid) continue;
+                try { recs[i].Rec.Dispose(); } catch (System.Exception) { }
+            }
+        }
+        _gcSaid = false;
+        _start = -1f;
+        _dt.Clear();
+    }
+
     private static void GcStart()
     {
         if (_gcSaid) return;
@@ -315,7 +388,23 @@ public static class AIPerf
             if (_frameAlloc.Valid) { AIFrameProf.FrameAlloc = () => _frameAlloc.LastValue; AIFrameProf.FrameAllocSource = "recorder"; rec = "recorder"; }
         }
         catch (System.Exception e) { rec = "none (" + e.GetType().Name + ")"; }
-        using (AIAgent.Enter(null)) AIPlayerSpikeMod.Log($"GCSTAT start: incremental={inc} sliceNs={slice} {AIFrameProf.AllocNote} frameAlloc={rec}");
+        _hitchRecs = new[]
+        {
+            TryStartRec("gc", Unity.Profiling.ProfilerCategory.Memory, "GC.Collect"),
+            TryStartRec("job", Unity.Profiling.ProfilerCategory.Internal, "WaitForJobGroupID"),
+            TryStartRec("sem", Unity.Profiling.ProfilerCategory.Internal, "Semaphore.WaitForSignal"),
+            TryStartRec("gfx", Unity.Profiling.ProfilerCategory.Render, "Gfx.WaitForPresentOnGfxThread"),
+        };
+        var recDesc = new System.Collections.Generic.List<string>(4);
+        for (int i = 0; i < _hitchRecs.Length; i++)
+        {
+            if (!_hitchRecs[i].Valid) continue;
+            string unit = _hitchRecs[i].IsNs ? "ns" : _hitchRecs[i].Rec.UnitType.ToString().ToLowerInvariant();
+            recDesc.Add(_hitchRecs[i].Tag + "(" + unit + ")");
+        }
+        if (recDesc.Count > 0) AIFrameProf.HitchRecorders = FormatHitchRecorders;
+        string recSummary = recDesc.Count > 0 ? string.Join(",", recDesc) : "none";
+        using (AIAgent.Enter(null)) AIPlayerSpikeMod.Log($"GCSTAT start: incremental={inc} sliceNs={slice} {AIFrameProf.AllocNote} frameAlloc={rec} rec={recSummary}");
     }
 
     private static void Begin(Unity.Entities.World server, float now)

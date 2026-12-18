@@ -189,17 +189,20 @@ public static partial class AIPlanner
                 var plan = PlanFrom(server, player, 0, ref w, materialPlans);
                 f = AIPlanMaterials.Fill(plan, w);
             }
+            var appliedInserts = new List<(PlanStep before, List<PlanStep> steps, PlanInsertWhy why)>();
             foreach (var ins in f.Inserts)
             {
+                if (TakeForInvalidUseWhy(ins.before) != null) continue;
                 if (!S.Plan.InsertFill(f, ins.before, ins.steps)) continue;
+                appliedInserts.Add(ins);
                 AIPlayerSpikeMod.Log($"PLAN {AIAgent.Cur.Name}: prep inserted: {string.Join(" → ", ins.steps.ConvertAll(x => x.Text))} before {ins.before.Text}");
             }
             if (first != null) S._c5Used.Add(first);   // 5-3: the first step had its P1 · P2 here (C5 does not run again for it)
             PublishShareWalk(server, player, w);   // 공용생활 (검수 impl-1 A4): the walk record after Fill
             S._lastShortRaw.Clear(); foreach (var r in f.ShortRaw) S._lastShortRaw.Add(r);
-            if (f.Inserted)
+            if (appliedInserts.Count > 0)
             {
-                AIPlanMaterials.ExtractInserted(f.Inserts, out var stepRefs, out var whys);
+                AIPlanMaterials.ExtractInserted(appliedInserts, out var stepRefs, out var whys);
                 p2Event = EventRecord.CraftMaterialsInserted(stepRefs, whys, _reqReport, S.Plan.Source);
             }
             if (f.NoRoute.Count > 0) p1Event = EventRecord.CraftMaterialsNoRoute(false, f.NoRoute, StepRefFact.None, _reqReport, S.Plan.Source);
@@ -270,7 +273,7 @@ public static partial class AIPlanner
     // tick, or the plan ends as done: its end words carry the reason once); part of it left → it starts with the rest, said once here
     private static bool CoveredTakeGate(World server, Entity player, PlanStep st)
     {
-        if (st == null || !st.TakeCovered) return false;
+        if (st == null || !st.TakeCovered || TakeForInvalidUseWhy(st) != null) return false;
         int k = S.Plan.Index + 1, n = S.Plan.Count;
         if (st.GoalCount > 0) { AddEventRecord(EventRecord.CraftMaterialsCoveredRest(k, n, StepRefFact.Of(st), st.Covered, st.GoalCount, S.Plan.Source), force: true); return false; }
         int bagTotal = BagTotalOf(server, player, st.Item);
