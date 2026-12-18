@@ -75,6 +75,7 @@ public static class AIBaseWidenDoorRun
             foreach (var e in ents)
             {
                 if (em.HasComponent<PlayerGhost>(e)) continue;
+                if (!AICraft.IsBossStatueActivated(server, e)) continue;
                 var p = em.GetComponentData<LocalTransform>(e).Position;
                 if (!AIBasePlanPlace.InMain(AIBody.TileOf(p))) continue;
                 var s = new AICraft.Station { entity = e, id = em.GetComponentData<ObjectDataCD>(e).objectID, pos = p, dist = math.distance(me.xz, p.xz) };

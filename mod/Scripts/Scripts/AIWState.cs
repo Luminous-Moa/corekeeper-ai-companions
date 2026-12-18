@@ -95,8 +95,23 @@ public static class AIWState
     /// <summary>The M fields written by hooks (Note) where they change: big and changing every second.</summary>
     public static readonly string[] HookedFields =
     {
-        "AIMemory.State._ores", "AITravel.State.Map", "AIKnowledge.State.tiles",
+        "AIMemory.State._ores", "AITravel.State.Map", "AITravel.State.Why", "AITravel.State.Tileset", "AITravel.State.OverGround", "AIKnowledge.State.tiles",
     };
+    public const int LargeMCheckThreshold = 4096;
+    public const int LargeMCheckStride = 16;
+
+    internal static bool ShouldRunMCheck(bool isLarge, long checkPass, bool fullOn)
+        => !isLarge || fullOn || (checkPass % LargeMCheckStride) == 0;
+
+    static bool IsMCheckFullOn()
+    {
+        try
+        {
+            string dir = UnityEngine.Application.persistentDataPath;
+            return !string.IsNullOrEmpty(dir) && AIFileFlags.Exists(System.IO.Path.Combine(dir, "AIPlayers", "mcheck-full.on"));
+        }
+        catch { return false; }
+    }
 
     static List<Acc> _s, _m;
     static Dictionary<string, Acc> _sByKey;
@@ -478,7 +493,9 @@ public static class AIWState
         foreach (var m in AIWText.Marks) marks.Add(m);   // (the S fields' marks, as before: prev-text)
         long tm = Stopwatch.GetTimestamp();
         f.M = new object[_m.Count]; f.MKind = new byte[_m.Count]; f.MCount = new int[_m.Count];
-        f.MCheck = !f.Reset && _m.Count > 0 ? (int)(ma.CheckM++ % _m.Count) : -1;
+        long checkTurn = !f.Reset && _m.Count > 0 ? ma.CheckM++ : -1;
+        f.MCheck = checkTurn >= 0 ? (int)(checkTurn % _m.Count) : -1;
+        long checkPass = checkTurn >= 0 ? checkTurn / _m.Count : -1;
         string me = agent.Id + "\u0001";
         List<int> full = null;
         lock (_needLock)
@@ -504,13 +521,23 @@ public static class AIWState
                     }
                     else if (whole) { f.M[i] = AIWText.FreezeEntries(v); f.MKind[i] = 4; }
                     else f.MKind[i] = 3;
-                    if (i == f.MCheck) f.MCheckFull = whole ? f.M[i] : AIWText.FreezeEntries(v);
+                    if (i == f.MCheck)
+                    {
+                        if (whole) f.MCheckFull = f.M[i];
+                        else if (ShouldRunMCheck(f.MCount[i] > LargeMCheckThreshold, checkPass, IsMCheckFullOn()))
+                            f.MCheckFull = AIWText.FreezeEntries(v);
+                    }
                     continue;
                 }
                 if (!Frozen(a, agent, player, out var fz, out var live, out bool reused)) continue;
                 if (reused && !f.Reset) f.MKind[i] = 1;
                 else { f.M[i] = fz; f.MKind[i] = 2; }
-                if (i == f.MCheck) f.MCheckFull = f.MKind[i] == 2 ? fz : a.Static != null ? FreshStatic(a, player, live) : Fz(a, live);
+                if (i == f.MCheck)
+                {
+                    if (f.MKind[i] == 2) f.MCheckFull = fz;
+                    else if (ShouldRunMCheck(AIWText.CountOf(live) > LargeMCheckThreshold, checkPass, IsMCheckFullOn()))
+                        f.MCheckFull = a.Static != null ? FreshStatic(a, player, live) : Fz(a, live);
+                }
             }
             catch (Exception e) { AIPlayerSpikeMod.LogError("scenes: memory field " + a.Key + " failed", e); }
             finally { a.Ticks += Stopwatch.GetTimestamp() - ft; }
@@ -548,6 +575,27 @@ public static class AIWState
             if (tf[0] != null && tf[0].GetValue(de.Key) is Entity e1 && e1 == player) mine[AIWText.Of(tf[1]?.GetValue(de.Key))] = de.Value;
         }
         return Fz(a, mine);
+    }
+
+    /// <summary>Invalidates any warmed snapshot and schedules a full resync for a hooked M field whose collection was cleared or bulk-loaded in place.</summary>
+    public static void RequestFull(AIAgent agent, string field)
+    {
+        if (agent == null || string.IsNullOrEmpty(field) || _hookIdx == null) return;
+        if (!_hookIdx.TryGetValue(field, out int hi)) return;
+        if (!_main.TryGetValue(agent, out var ma)) return;
+        var w = ma.Warm;
+        if (w != null && hi < w.PreSynced.Length)
+        {
+            w.PreSynced[hi] = false;
+            w.PreRef[hi] = null;
+            w.PreWhole[hi] = null;
+            if (w.PostNotes.Count > 0) w.PostNotes.RemoveAll(n => string.Equals(n.Field, field, StringComparison.Ordinal));
+        }
+        if (ma.Synced)
+        {
+            if (ma.Notes.Count > 0) ma.Notes.RemoveAll(n => string.Equals(n.Field, field, StringComparison.Ordinal));
+            lock (_needLock) _needFull.Add(agent.Id + "\u0001" + hi);
+        }
     }
 
     /// <summary>A hook (main thread): an entry of an M field changed (value null = removed; isSet: a set element, value "1").</summary>

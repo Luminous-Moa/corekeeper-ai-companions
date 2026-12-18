@@ -299,7 +299,15 @@ public static class AIGoals
             return;
         }
         else if (AIGoalKinds.IsHostWord(GoalKind.Explore, a)) kind = GoalKind.Explore;
-        else if (AIGoalKinds.IsHostWord(GoalKind.Follow, a)) kind = GoalKind.Follow;
+        else if (AIGoalKinds.IsHostWord(GoalKind.Follow, a))
+        {
+            string fWhere = parts.Length >= 4 ? parts[3] : null;
+            string bad = AIPlanner.CheckFollowGoal(server, player, fWhere);
+            if (bad != null) { AIPlayerSpikeMod.Reply($"AI 따라가기: {bad}"); return; }
+            SetGoal(server, player, GoalKind.Follow, ObjectID.None, "", 1, "host", fWhere);
+            AIPlayerSpikeMod.Reply($"AI 목표: {Goal.Text}. {PickerWords(Goal.kind)} 행동을 고릅니다. /ai goal 로 진행 보기, /ai stop 으로 해제.", HostGoalKind);
+            return;
+        }
         else if (AIGoalKinds.IsHostWord(GoalKind.Home, a)) kind = GoalKind.Home;
         else if (AIGoalKinds.IsHostWord(GoalKind.Farm, a)) { kind = GoalKind.Farm; n = 0; }
         else if (AIGoalKinds.IsHostWord(GoalKind.Cook, a)) { kind = GoalKind.Cook; n = 0; }
@@ -392,6 +400,7 @@ public static class AIGoals
         g.maxCount = kind == GoalKind.Gather ? maxCount : -1;
         g.maxOrder = maxOrder;
         if (kind == GoalKind.Gather) g.where = AILifeGoalForm.Text(where) ?? "";
+        if (kind == GoalKind.Follow) g.where = AITeammates.NormalizeTargetWhere(where);
         if (kind == GoalKind.Cook && g.second != "" && TryItemPublic(g.second, out ObjectID secondId, out _)) g.second = secondId.ToString();
         if (kind == GoalKind.Gather || kind == GoalKind.Craft || kind == GoalKind.Place)
         {
@@ -846,7 +855,7 @@ public static class AIGoals
     // The facts of the goal now for its end (its text, source and wire do, the plan step it ran: the words the report shows, the host
     // orders it was set with, its values), read before it is cleared
     public static StepEndIn EndIn(StepPath path, string detail, string endWhy)
-        => new StepEndIn { Path = path, Step = Goal.Text, Source = Goal.source, GoalDo = AIGoalKinds.Of(Goal.kind)?.WireName, Where = Goal.where, Detail = detail, EndWhy = endWhy, DoneN = -1, GroundCut = -1, HeldCut = -1, FromGoal = true, GoalStep = Goal.stepText, GoalOrders = Goal.hostOrders, Ended = AIPlanner.EndedOf(Goal), GoalRev = AIBrain.GoalRevision, FailToken = AIExperience.CurrentFailToken() };
+        => new StepEndIn { Path = path, Step = Goal.Text, Source = Goal.source, GoalDo = AIGoalKinds.Of(Goal.kind)?.WireName, Where = Goal.where, Detail = detail, EndWhy = endWhy, DoneN = -1, GroundCut = -1, HeldCut = -1, FromGoal = true, GoalStep = Goal.stepText, GoalOrders = Goal.hostOrders, Ended = AIPlanner.EndedOf(Goal), GoalRev = AIBrain.GoalRevision, FailToken = AIExperience.CurrentFailToken(), ErrandFail = AIBase.ErrandFailedFor(Goal) ? AIBase.ErrandFailKind : ErrandFailKind.None };
 
     // A step or goal ends: its result is decided in one place (AIStepResult.Decide), the goal is cleared with it, the chosen body run
     // stops and the planner applies the result (AIPlanner.Settle: the plan goes on, holds or reports).

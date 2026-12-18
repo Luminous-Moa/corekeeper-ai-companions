@@ -26,13 +26,11 @@ public static partial class AIPlanner
     private enum SiAt { Set, Refused, LimitAsk, LimitStop, OverlapKeep }
     private static long SiNowMs => (long)Math.Round(UnixNowF * 1000);
     private static bool SiHeld(string member) { var a = AIAgent.Find(member); return a != null && a.Hold; }
-    private static readonly Dictionary<ObjectID, bool> _siStation = new Dictionary<ObjectID, bool>();   // game data: per kind
 
     private static string SiStationKind(World server, string item)
     {
         if (string.IsNullOrEmpty(item) || !AIBrain.TryItemPublic(item, out ObjectID id, out _) || id == ObjectID.None) return null;
-        if (!_siStation.TryGetValue(id, out bool st)) _siStation[id] = st = AIPlaceGoal.IsCraftStation(server, id);
-        return st ? id.ToString() : null;
+        return AIPlaceGoal.TryIsSharedBaseFacility(server, id, out bool st) && st ? id.ToString() : null;
     }
     private static SiBase SiBaseAt(int x, int y) => AIShare.BaseAt(x, y, out var b) ? new SiBase { Id = b.Id, Label = b.Main ? "" : b.Label } : null;
     private static SiBase SiMain() { var m = AIShareBases.Main(AIShare.SharedBases()); return new SiBase { Id = m.Id, Label = "" }; }
@@ -87,7 +85,7 @@ public static partial class AIPlanner
         try
         {
             long ms = SiNowMs;
-            if (at == SiAt.Set) { StationIntentRow(server, player, ms); si.RowSig = SiSig(); si.SetCredit(p?.Source, p?.Credit); }
+            if (at == SiAt.Set) { StationIntentRow(server, player, ms); si.RowSig = SiSig(); SyncSiRowKey(si); si.SetCredit(p?.Source, p?.Credit); }
             if (p == null) return;
             string text = null;
             if (!p.AllDropped)
@@ -119,7 +117,14 @@ public static partial class AIPlanner
     private static string SiSig()
     {
         var g = AIBrain.Goal;
-        return $"{S.Plan.Source}|{S.Plan.Index}|{S.Plan.Count}|{(g != null && g.IsReal ? g.kind.ToString() + ":" + g.source : "-")}|{AIBasePlanPlace.DeferredSigFor(AIAgent.Cur.Name)}|{S.SI.Placed.Count}";
+        return $"{S.Plan.Source}|{S.Plan.Index}|{S.Plan.Count}|{(g != null && g.IsReal ? g.kind.ToString() + ":" + g.source : "-")}|{(AIBasePlan.On ? 1 : 0)}|{AIBasePlanPlace.DeferredSigFor(AIAgent.Cur.Name)}|{S.SI.Placed.Count}";
+    }
+    private static void SyncSiRowKey(StationIntentState si)
+    {
+        var g = AIBrain.Goal;
+        bool gReal = g != null && g.IsReal;
+        bool bp = AIBasePlan.On;
+        si.SetRowKey(S.Plan.Source ?? "", S.Plan.Index, S.Plan.Count, gReal, gReal ? (int)g.kind : -1, gReal ? (g.source ?? "") : "", bp, bp ? AIBasePlanPlace.DeferredSigFor(AIAgent.Cur.Name) : "", si.Placed.Count);
     }
     private static void TickStationIntent(World server, Entity player, float now)
     {
@@ -136,10 +141,26 @@ public static partial class AIPlanner
                 if (sent) StationIntentRules.NoteCall(si.Calls, ms / 1000.0);
                 AIPlayerSpikeMod.Log($"STATION-INTENT {(sent ? "sent" : "replaced")} {AIAgent.Cur.Name}: {(sent ? StationIntentParams.Trigger : $"{_pendingTrigger ?? S.Delivery?.Trigger ?? _reqTrigger ?? "-"} goes instead")}");
             }
-            string sig = SiSig();
-            if (sig == si.RowSig && ms - si.RowAtMs < StationIntentParams.RefreshMs) return;
+            var g = AIBrain.Goal;
+            string planSrc = S.Plan.Source ?? "";
+            int planIdx = S.Plan.Index, planCnt = S.Plan.Count;
+            bool goalReal = g != null && g.IsReal;
+            int goalKind = goalReal ? (int)g.kind : -1;
+            string goalSrc = goalReal ? (g.source ?? "") : "";
+            bool basePlanOn = AIBasePlan.On;
+            string defSig = basePlanOn ? AIBasePlanPlace.DeferredSigFor(AIAgent.Cur.Name) : "";
+            int placedCnt = si.Placed.Count;
+            bool withinRefresh = ms - si.RowAtMs < StationIntentParams.RefreshMs;
+            if (withinRefresh && si.MatchesRowKey(planSrc, planIdx, planCnt, goalReal, goalKind, goalSrc, basePlanOn, defSig, placedCnt))
+                return;
+            if (withinRefresh && si.RowSig != null && SiSig() == si.RowSig)
+            {
+                si.SetRowKey(planSrc, planIdx, planCnt, goalReal, goalKind, goalSrc, basePlanOn, defSig, placedCnt);
+                return;
+            }
             StationIntentRow(server, player, ms);
             si.RowSig = SiSig();
+            SyncSiRowKey(si);
             si.KeepCredit(S.Plan.KeepsSource);
             int gone = StationIntentRules.Forget(si.Keys, StationBoard, ms, SiHeld, (k, x, y) => AIShare.StationsOfKind(k).FindIndex(b => b.X == x && b.Y == y) >= 0);
             if (gone > 0) AIPlayerSpikeMod.Log($"STATION-INTENT forget {AIAgent.Cur.Name}: {gone} fact(s) gone; kept [{string.Join(" ", si.Keys)}]");

@@ -52,6 +52,7 @@ public struct CombatEngageFacts
     public float HpRatio;            // my health / max (the recovery full-HP check)
     public bool RecoveryWait;        // waiting to recover after a health-based escape
     public int MaxHpHitsICanTake;    // full-HP hits-to-down against this foe (<= 0 or int.MaxValue means uncomputed)
+    public bool RangedKiteOk;        // safe ranged one-hit kiting conditions met (straight-shot ranged arm, open line, avoidable non-ranged non-boss foe)
 }
 
 public struct CombatEscapeFacts
@@ -66,6 +67,7 @@ public struct CombatEscapeFacts
     public bool HasEngageClock;      // true while an active engage clock is running (false keeps HeldLeave compatibility)
     public float EngageElapsed;      // seconds elapsed since engage clock started
     public bool NewFoeOneHitDown;    // true if a newly joined foe put me in one-hit-down danger at its join transition
+    public bool RangedKiteSafe;      // true while ranged one-hit kiting safety invariants remain intact
 }
 
 // P1a (전투 전종 설계 3.5.1-3): the leave check of a fight the script does not hold (made by S/AICombatRules.cs) — the worst threat,
@@ -161,9 +163,37 @@ public static class AICombatDecide
             : Leave("guard-avoid", f.RecoveryWait ? "회복 대기 중 — 동료 돕기 보류" : "호스트·동료를 노리는 적 — 돕기 조건 미달", false);
     }
 
-    // Returns whether a pure mate-guard helper should stop after the minimum engage time due to low hits-to-down.
+    // Returns whether safe ranged one-hit kiting can begin against a single avoidable non-ranged, non-boss enemy.
+    public static bool RangedOneHitCanStart(
+        bool hasRangedArm, bool rangedNoDamage, bool boss, bool foeRanged, CombatAvoid avoid,
+        bool lineOpen, float dist, float shootMax, float zone, bool isCharger,
+        int threatsTargetingMe, bool recoveryWait, CombatScriptParams P)
+    {
+        if (!hasRangedArm || rangedNoDamage || boss || foeRanged) return false;
+        if (avoid != CombatAvoid.Avoidable) return false;
+        if (!lineOpen || dist > shootMax) return false;
+        if (threatsTargetingMe > 1 || recoveryWait) return false;
+        return isCharger
+            ? dist >= P.RangedOneHitChargeMinDist
+            : dist > zone + P.RangedOneHitMinPad;
+    }
+
+    // Returns whether ongoing ranged one-hit kiting remains safe (caller checks RangedKiteOnly, ranged arm, cornered, and commit NoPlace).
+    public static bool RangedOneHitCanKeep(
+        int threats, bool foeRanged, bool isCharger, bool chargeSafePhase,
+        float dist, float zone, float lineShutFor, CombatScriptParams P)
+    {
+        if (threats > 1 || foeRanged) return false;
+        if (lineShutFor >= P.RangedOneHitLineShutSeconds) return false;
+        return isCharger
+            ? (chargeSafePhase || dist >= 1.5f)
+            : dist > zone;
+    }
+
+    // Returns whether a pure mate-guard helper should stop due to one-hit danger immediately, or low hits-to-down after minimum engage time.
     public static bool GuardHelpStop(int worstHitsICanTake, float engageElapsed, CombatScriptParams P)
-        => engageElapsed >= P.MinEngageSeconds && worstHitsICanTake != int.MaxValue && worstHitsICanTake <= P.EscapeMaxHitsToLeave;
+        => worstHitsICanTake != int.MaxValue
+            && (worstHitsICanTake <= P.OneHitDown || (engageElapsed >= P.MinEngageSeconds && worstHitsICanTake <= P.EscapeMaxHitsToLeave));
 
     // Decides whether to engage a threat based on weapon, boss, damage, mate-guard, pursuit, one-hit-down, and recovery wait rules.
     public static CombatCall EngageRule(in CombatEngageFacts f, CombatScriptParams P)
@@ -177,7 +207,11 @@ public static class AICombatDecide
         if (f.CannotFlee) return Fight("cannot-flee", "달아날 수 없음");
         if (f.Pursued) return Fight("ranged-pursuit", "달아나는 동안 원거리 추격자의 탄에 쓰러짐 — 남아 싸움");
         if (f.HitsICanTake <= P.OneHitDown && f.HitsToKill > P.InterimFinishHits)
+        {
+            if (f.RangedKiteOk)
+                return Fight("ranged-one-hit-kite", $"원거리 무기+열린 사선+회피 가능 적(버팀 {N(f.HitsICanTake)}대) — 거리 유지 사격");
             return Leave("one-hit-down", $"한 대에 쓰러질 수 있고(버팀 {N(f.HitsICanTake)}대) {N(f.HitsToKill)}타 남음", true);
+        }
         if (f.RecoveryWait && !RecoveryAllows(f.HitsICanTake, f.MaxHpHitsICanTake, f.HpRatio, P))
             return Leave("recovery-wait-flee", $"회복 대기 중({N(f.HitsICanTake)}대에 쓰러짐) — 도주", true);
         if (f.HitsToKill <= P.InterimFinishHits && f.HitsICanTake >= 2 && f.Avoid != CombatAvoid.Unavoidable) return Fight("two-swings", $"{f.HitsToKill}타 남고 {N(f.HitsICanTake)}대 버팀");
@@ -210,14 +244,13 @@ public static class AICombatDecide
         if (f.TargetHitsToKill == 1) return Fight("one-swing-left", "대상이 한 타 남음");
         if (f.CannotFlee) return Fight("cannot-flee", "달아날 수 없음");
         if (f.Pursued) return Fight("ranged-pursuit", "달아나는 동안 원거리 추격자의 탄에 쓰러짐 — 남아 싸움");
-        if (f.HasEngageClock && f.EngageElapsed < P.MinEngageSeconds)
-        {
-            if (f.NewFoeOneHitDown) return Leave("new-foe-one-hit-down", "새 합류 적 1대에 쓰러짐 위험 — 즉시 도주", true);
-            return CombatCall.None;
-        }
-        if (f.WorstHitsICanTake <= P.OneHitDown && (f.HasEngageClock || f.SumHitsToKill > P.InterimFinishHits))
+        if (f.HasEngageClock && f.EngageElapsed < P.MinEngageSeconds && f.NewFoeOneHitDown)
+            return Leave("new-foe-one-hit-down", "새 합류 적 1대에 쓰러짐 위험 — 즉시 도주", true);
+        if (f.WorstHitsICanTake <= P.OneHitDown && !f.RangedKiteSafe && (f.HasEngageClock || f.SumHitsToKill > P.InterimFinishHits))
             return Leave("one-hit-down", $"한 대에 쓰러질 수 있고(버팀 {N(f.WorstHitsICanTake)}대) {N(f.SumHitsToKill)}타 남음", true);
-        if (f.HasEngageClock && f.WorstHitsICanTake <= P.EscapeMaxHitsToLeave && f.WorstHitsICanTake != int.MaxValue)
+        if (f.HasEngageClock && f.EngageElapsed < P.MinEngageSeconds)
+            return CombatCall.None;
+        if (f.HasEngageClock && !f.RangedKiteSafe && f.WorstHitsICanTake <= P.EscapeMaxHitsToLeave && f.WorstHitsICanTake != int.MaxValue)
             return Leave("low-hits-escape", $"교전 10초 경과 후 {f.WorstHitsICanTake}대에 쓰러짐(≤{P.EscapeMaxHitsToLeave}대) — 도주", true);
         return CombatCall.None;
     }
@@ -289,8 +322,82 @@ public static class AICombatDecide
     }
     public static string RecordKey(string q, int heldId, int fightN) => $"{q}:e{heldId}:{fightN}";
 
+    public static string EngageRecordKey(int heldId, int fightN, int seq)
+        => seq <= 0 ? RecordKey("engage", heldId, fightN) : RecordKey("engage", heldId, fightN) + "#" + seq;
+
     public static string EngageOutcomeKey(string engageNoteKey, int heldId, int fightN)
         => !string.IsNullOrEmpty(engageNoteKey) ? engageNoteKey : RecordKey("engage", heldId, fightN);
+
+    // Initializes stretch-scoped engage state and returns the record key for this engage stretch.
+    public static string BeginEngageStretch(CombatScriptState st, float now, int hp, int hitsNow, string engageRule, string leaveRule = "")
+    {
+        st.EngageRule = engageRule ?? "";
+        st.HpAtFight = hp;
+        st.EngageAt = now;
+        st.EngageHits0 = hitsNow;
+        st.EngageKilledAt = -1f;
+        st.EngageRetreatRule = "";
+        st.EngageLeaveRule = leaveRule ?? "";
+        st.EngageNoted = true;
+        st.EngageNoteKey = EngageRecordKey(st.HeldId, st.FightN, st.EngageSeq);
+        return st.EngageNoteKey;
+    }
+
+    // Closes the active engage stretch and builds its stretch-scoped outcome JSON without clearing fight-wide rules.
+    public static bool CloseEngageStretch(CombatScriptState st, bool closingPrior, bool taken, float fightKilledAt, float fightAt, int hpNow, int hitsNow, bool downed, bool fled, bool escaped, bool released, string releaseWhy, out string key, out string outcomeJson)
+    {
+        key = "";
+        outcomeJson = "";
+        if (st == null || !st.EngageNoted) return false;
+        st.EngageNoted = false;
+        key = EngageOutcomeKey(st.EngageNoteKey, st.HeldId, st.FightN);
+        st.EngageNoteKey = "";
+        int endHp;
+        int stretchHits;
+        float stretchKilledAt;
+        float stretchStart;
+        if (closingPrior)
+        {
+            endHp = st.EscapeHp >= 0 ? st.EscapeHp : hpNow;
+            int endHitsRaw = st.EscapeHits >= 0 ? st.EscapeHits : hitsNow;
+            stretchHits = Math.Max(0, endHitsRaw - st.EngageHits0);
+            stretchKilledAt = st.EngageKilledAt;
+            stretchStart = st.EngageSeq == 0 && fightAt >= 0f ? fightAt : st.EngageAt;
+            st.EngageSeq++;
+            st.RetreatSaid = -1;
+        }
+        else
+        {
+            endHp = hpNow;
+            stretchHits = st.EngageSeq == 0 ? hitsNow : Math.Max(0, hitsNow - st.EngageHits0);
+            stretchKilledAt = st.EngageKilledAt >= 0f
+                ? st.EngageKilledAt
+                : (st.EngageSeq == 0 ? fightKilledAt : (fightKilledAt >= 0f && st.EngageAt >= 0f && fightKilledAt >= st.EngageAt ? fightKilledAt : -1f));
+            stretchStart = st.EngageSeq == 0 && fightAt >= 0f ? fightAt : (st.EngageAt >= 0f ? st.EngageAt : fightAt);
+        }
+        float secs = stretchKilledAt >= 0f && stretchStart >= 0f ? Math.Max(0f, stretchKilledAt - stretchStart) : -1f;
+        outcomeJson = AICombatFacts.OutcomeJson(taken, stretchKilledAt >= 0f, secs, st.HpAtFight, endHp, stretchHits, downed, released, releaseWhy, st.EngageRule, st.EngageRetreatRule, st.EngageLeaveRule, fled, escaped);
+        return true;
+    }
+
+    // Determines whether a taken fight ended by hand-back/escape/emergency-stop and supplies the release reason.
+    public static bool OutcomeReleased(bool taken, bool stReleased, string stReleaseWhy, bool endedByEscape, bool escaped, string escapeWhy, bool emergencyStopped, string emergencyWhy, out string why)
+    {
+        if (!taken) { why = ""; return false; }
+        if (stReleased) { why = stReleaseWhy ?? ""; return true; }
+        if (escaped || endedByEscape)
+        {
+            why = !string.IsNullOrEmpty(escapeWhy) ? escapeWhy : (escaped ? "escaped" : "released");
+            return true;
+        }
+        if (emergencyStopped)
+        {
+            why = !string.IsNullOrEmpty(emergencyWhy) ? emergencyWhy : "emergency-stop";
+            return true;
+        }
+        why = "";
+        return false;
+    }
     // 2b 실기 낮-2 (2026-11-15): the round line's leaveRule — the last leave of this fight that ACTED (the engage's or the
     // escape rows': the body ran away or let the fight go), "<rule>:leave". A later stay (no-threat, cannot-flee after a
     // flight that could not be made) does not clear it — retreatRule keeps its meaning (the last escape row decided).
@@ -629,11 +736,12 @@ public static class AICombatDecide
     // would refuse it — 'buff' — and by game rule R18 it would be ignored or replace the running one).
     // why: the words for the record ("": no potion on hand fits the missing health).
     public static int PotionLine(int heal, int maxHp, CombatScriptParams P) => (int)Math.Floor(P.PotionAfterHpShare * maxHp - heal + 1e-6);
-    public static int PickFoodOrPotion(IReadOnlyList<CombatFood> foods, int hp, int maxHp, int missing, CombatScriptParams P, out string why, Func<float> hotLeft = null)
+    public static int PickFoodOrPotion(IReadOnlyList<CombatFood> foods, int hp, int maxHp, int missing, CombatScriptParams P, out string why, Func<float> hotLeft = null, int oneHit = 0)
     {
         why = "";
         if (foods == null || foods.Count == 0) return -1;
         var food = new List<CombatFood>(); var pot = new List<CombatFood>(); var foodAt = new List<int>(); var potAt = new List<int>();
+        var keptQuick = new List<CombatFood>(); var keptQuickAt = new List<int>();
         int keptHeal = 0, keptLine = 0;
         for (int k = 0; k < foods.Count; k++)
         {
@@ -642,16 +750,22 @@ public static class AICombatDecide
             if (f.Heal <= 0 || f.Heal > missing + P.EatWasteAllowed) continue;   // a potion that does not fit is no question
             int line = PotionLine(f.Heal, maxHp, P);
             if (hp <= line) { pot.Add(f); potAt.Add(k); }
-            else if (f.Heal > keptHeal) { keptHeal = f.Heal; keptLine = line; }
+            else
+            {
+                if (f.Heal > keptHeal) { keptHeal = f.Heal; keptLine = line; }
+                if (!f.HealsOverTime) { keptQuick.Add(f); keptQuickAt.Add(k); }
+            }
         }
         var quick = new List<CombatFood>(); var quickAt = new List<int>(); var slow = new List<CombatFood>(); var slowAt = new List<int>();
         for (int k = 0; k < pot.Count; k++) if (pot[k].HealsOverTime) { slow.Add(pot[k]); slowAt.Add(potAt[k]); } else { quick.Add(pot[k]); quickAt.Add(potAt[k]); }
         int qi = PickFood(quick, missing, P);
         if (qi >= 0) { var p = quick[qi]; why = $"물약 {p.Id}(회복 {p.Heal}) — 체력 {hp} ≤ 마실 선 {PotionLine(p.Heal, maxHp, P)}이라 바로 마심"; return quickAt[qi]; }
+        bool hotRead = false; float hotVal = 0f;
+        float ReadHot() { if (!hotRead) { hotRead = true; hotVal = hotLeft != null ? hotLeft() : 0f; } return hotVal; }
         string slowWhy = "";
         if (slow.Count > 0)
         {
-            float left = hotLeft != null ? hotLeft() : 0f;
+            float left = ReadHot();
             if (left <= P.EatBuffSeconds)
             {
                 int si = PickFood(slow, missing, P);
@@ -660,6 +774,42 @@ public static class AICombatDecide
             else slowWhy = $"지속 회복 음료는 지속 회복이 {left:F1}초 남아 못 마심";
         }
         int fi = PickFood(food, missing, P);
+        bool blockedByHot = false;
+        if (fi >= 0 && food[fi].HealsOverTime && hotLeft != null)
+        {
+            float left = ReadHot();
+            if (left > P.EatBuffSeconds)
+            {
+                var instantFood = new List<CombatFood>(); var instantFoodAt = new List<int>();
+                for (int k = 0; k < food.Count; k++) if (!food[k].HealsOverTime) { instantFood.Add(food[k]); instantFoodAt.Add(foodAt[k]); }
+                int ifi = PickFood(instantFood, missing, P);
+                if (ifi >= 0)
+                {
+                    why = keptHeal > 0 ? $"물약(회복 {keptHeal})은 아낌 — 체력 {hp}/{maxHp} > 마실 선 {keptLine}(마신 뒤 {P.PotionAfterHpShare * 100:F0}% 이하일 때)" : "";
+                    if (slowWhy != "") why = why == "" ? slowWhy : why + "; " + slowWhy;
+                    return instantFoodAt[ifi];
+                }
+                blockedByHot = true;
+            }
+        }
+        if ((fi < 0 || blockedByHot) && oneHit > 0 && AICombatFacts.HitsICanTake(hp, oneHit) <= P.OneHitDown && keptQuick.Count > 0)
+        {
+            var rescue = new List<CombatFood>(); var rescueAt = new List<int>();
+            for (int k = 0; k < keptQuick.Count; k++)
+            {
+                if (AICombatFacts.HitsICanTake(hp + keptQuick[k].Heal, oneHit) >= 2)
+                {
+                    rescue.Add(keptQuick[k]); rescueAt.Add(keptQuickAt[k]);
+                }
+            }
+            int ri = PickFood(rescue, missing, P);
+            if (ri >= 0)
+            {
+                var p = rescue[ri];
+                why = $"위급 물약 {p.Id}(회복 {p.Heal}) — 1방 컷 위기({hp}/{oneHit})에서 2방 이상 확보";
+                return rescueAt[ri];
+            }
+        }
         why = keptHeal > 0 ? $"물약(회복 {keptHeal})은 아낌 — 체력 {hp}/{maxHp} > 마실 선 {keptLine}(마신 뒤 {P.PotionAfterHpShare * 100:F0}% 이하일 때)" : "";
         if (slowWhy != "") why = why == "" ? slowWhy : why + "; " + slowWhy;
         return fi >= 0 ? foodAt[fi] : -1;

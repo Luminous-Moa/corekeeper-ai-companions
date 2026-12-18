@@ -7,15 +7,87 @@
 //                    GiveSpotSpent: those seconds are not the 20 s approach's (하-1).
 //   A3 OtherTakenTail  the failure '지정 수령자 이외의 플레이어가 가져감' says who (the pickup's target entity, CaptureDelivery); the spot
 //                    it was put down at is a failed spot for the retry
+using System;
 using System.Collections.Generic;
+using Inventory;
 using Unity.Collections;
 using Unity.Entities;
 using Unity.Mathematics;
 using Unity.Transforms;
 
+public static partial class AIInventory
+{
+    internal static string RecipientName(World world, Entity player, string name)
+    {
+        try { var p = Recipient(world, player, name); if (p != null && !string.IsNullOrEmpty(p.name) && p.name != "이름 모름") return p.name; } catch { }
+        if (string.IsNullOrWhiteSpace(name)) return "";
+        if (AITeammates.IsHostToken(name)) { string h = AIBody.HostName(); if (h != "") return h; }
+        try { if (AITeammates.Target(world, player, name, out _, out _, out string tn, out _, out _, out _) && !string.IsNullOrEmpty(tn) && tn != "이름 모름") return tn; } catch { }
+        return AITeammates.NormalizeTargetWhere(name);
+    }
+
+    private static SeenPlayer Recipient(World world, Entity player, string name)
+    {
+        if (string.IsNullOrWhiteSpace(name)) return null;
+        return AITeammates.Visible(world, player).Find(p => (p.maxHealth <= 0 || p.health > 0) && AITeammates.MatchesSeenPlayer(name, p));
+    }
+
+    internal static string CheckGiveRecipient(World world, Entity player, string where, out Entity target, out float3 pos, out string name, out bool live, out float dist)
+    {
+        target = Entity.Null; pos = default; name = ""; live = false; dist = -1f;
+        if (string.IsNullOrWhiteSpace(where)) return "지정 수령자가 없음";
+        if (AITeammates.IsSelf(player, where)) return "자기 자신에게는 건넬 수 없음";
+        if (!AITeammates.Target(world, player, where, out target, out pos, out name, out _, out live, out _))
+            return "받는 사람이 안 보임(월드에서 찾을 수 없음)";
+        if (target == player) return "자기 자신에게는 건넬 수 없음";
+        if (!AITeammates.IsTargetAlive(world, target)) return "지정 수령자가 쓰러져 있음";
+        dist = math.distance(AIBody.Pos(world, player).xz, pos.xz);
+        if (dist > AIGiveFacts.GiveMaxTrackTiles)
+            return $"지정 수령자가 너무 멀리 있음({dist:F0}칸, 최대 {(int)AIGiveFacts.GiveMaxTrackTiles}칸)";
+        return null;
+    }
+
+    private static void NotifyCoopGiveDelivered(World world, AIInventoryMove move, int moved)
+    {
+        if (move == null || move.mode != "give" || moved <= 0 || move.beforeFrom.objectID == ObjectID.None) return;
+        var sender = AIAgent.Cur;
+        if (sender == null) return;
+        AIAgent recipient = move.recipient != Entity.Null ? AIPlayerSpikeMod.AiAgentOf(move.recipient) : null;
+        if (recipient == null && !string.IsNullOrWhiteSpace(move.recipientName)) recipient = AIAgent.Find(move.recipientName);
+        if (recipient == null && !string.IsNullOrWhiteSpace(move.goal?.where)) recipient = AIAgent.Find(move.goal.where);
+        if (recipient == null) return;
+        AIPlanner.OnCoopItemDelivered(sender.Id, recipient.Id, move.beforeFrom.objectID.ToString(), moved, UnityEngine.Time.realtimeSinceStartup);
+    }
+}
+
 public sealed partial class InventorySkill
 {
+    public bool PreSendSightLost { get; private set; }
+    private float2 _walkTargetPos;
     private readonly AIGiveSpot.Stepper _spot = new AIGiveSpot.Stepper();
+
+    private bool EnsureWalkTarget(World world, Entity player, float3 position, float reach, bool reached, float now)
+    {
+        if (!_walk.Active)
+        {
+            if (reached) return true;
+            _walkTargetPos = position.xz;
+            _walk.Start(world, player, AIBody.TileOf(position), math.max(0.2f, reach - 0.2f), now);
+            return false;
+        }
+        if (!reached && math.distance(position.xz, _walkTargetPos) >= 1.5f)
+        {
+            _walkTargetPos = position.xz;
+            _walk.Retarget(world, AIBody.TileOf(position), now);
+        }
+        return false;
+    }
+
+    private BodyInput FinishGiveStale(FailureReasonFact stale)
+    {
+        if (_move.mode == "give" && stale.Text == AIGiveSpot.RecipientStaleWords) PreSendSightLost = true;
+        return Finish(SkillStatus.Failed, stale);
+    }
     private Entity _otherTaker = Entity.Null;
     private static readonly Dictionary<string, AIGiveSpot.Memo> _spotMemo = new Dictionary<string, AIGiveSpot.Memo>();
     // keyed by the member Id (code-review-8 재검수 신-하-3); no member: a memo of its own that nothing keeps
@@ -80,4 +152,41 @@ public sealed partial class InventorySkill
         PrepareFailure(AIGiveSpot.OtherTakenWords + "(재전송 없음) — 가져간 쪽 Entity(#:#)");
         return $" — 가져간 쪽 {_otherTaker}";
     }
+}
+
+public abstract partial class InventoryDeliveryWatchSystem : SystemBase
+{
+    protected abstract bool SourcePhase { get; }
+    private readonly List<InventorySkill> _watching = new List<InventorySkill>();
+    internal void Watch(InventorySkill skill) { if (!_watching.Contains(skill)) _watching.Add(skill); }
+    internal void Forget(InventorySkill skill) { _watching.Remove(skill); }
+    protected sealed override void OnUpdate()
+    {
+        if (_watching.Count == 0) return;
+        EntityManager.CompleteAllTrackedJobs();
+        for (int i = _watching.Count - 1; i >= 0; i--)
+        {
+            var skill = _watching[i];
+            if (!skill.DeliveryWatchActive(World)) { _watching.RemoveAt(i); continue; }
+            skill.CaptureDelivery(World, SourcePhase);
+        }
+    }
+}
+
+// The game queues pickup transfers in PickUpItemSystem, then consumes them inside this group.
+[DisableAutoCreation]
+[UpdateInGroup(typeof(InventorySystemGroup))]
+[UpdateBefore(typeof(InventoryUpdateSystem))]
+public sealed partial class InventoryDeliveryObservationSystem : InventoryDeliveryWatchSystem
+{
+    protected override bool SourcePhase => false;
+}
+
+// Capture the sender's block target before auto-pickup replaces it with the receiver.
+[DisableAutoCreation]
+[UpdateInGroup(typeof(Unity.NetCode.PredictedSimulationSystemGroup))]
+[UpdateBefore(typeof(PickUpItemSystem))]
+public sealed partial class InventoryDeliverySourceObservationSystem : InventoryDeliveryWatchSystem
+{
+    protected override bool SourcePhase => true;
 }

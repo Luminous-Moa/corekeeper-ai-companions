@@ -394,10 +394,30 @@ public sealed class AIBasePlanSet
     public const string FileName = "base-plan.json";
     public static string RelPath(string world) => System.IO.Path.Combine("AIPlayers", world ?? "", FileName);
     public readonly List<BasePlanRecord> Bases = new List<BasePlanRecord>();
+    public int PrefSeq;
+    public bool HasPrefBase;
+    public int PrefBaseX, PrefBaseY;
+    public readonly List<BasePlanPref> Prefs = new List<BasePlanPref>();
     public Dictionary<string, object> Extra;
 
     public BasePlanRecord Find(string baseId) => Bases.Find(b => b.BaseId == baseId);
     public void Put(BasePlanRecord r) { int i = Bases.FindIndex(b => b.BaseId == r.BaseId); if (i < 0) Bases.Add(r); else Bases[i] = r; }
+    public void SetPrefBase(int x, int y) { HasPrefBase = true; PrefBaseX = x; PrefBaseY = y; }
+    public List<string> PrefTexts()
+    {
+        var l = new List<string>(Prefs.Count);
+        foreach (var p in Prefs) if (p != null && !string.IsNullOrEmpty(p.Text)) l.Add(p.Text);
+        return l;
+    }
+    public List<string> PrefTextsFor(int x, int y)
+        => HasPrefBase && (PrefBaseX != x || PrefBaseY != y) ? new List<string>() : PrefTexts();
+    public List<BasePlanPrefView> PrefViews()
+    {
+        if (Prefs.Count == 0) return null;
+        var l = new List<BasePlanPrefView>(Prefs.Count);
+        foreach (var p in Prefs) if (p != null && !string.IsNullOrEmpty(p.Id) && !string.IsNullOrEmpty(p.Text)) l.Add(new BasePlanPrefView(p.Id, p.Text));
+        return l.Count > 0 ? l : null;
+    }
 
     // S4 6.7: only the 'doing' dig jobs of that base (copies: the caller may keep them across frames)
     public List<OpenDig> OpenDigs(string baseId)
@@ -454,6 +474,20 @@ public sealed class AIBasePlanSet
         sb.Append("{\"v\":").Append(Version).Append(",\n\"bases\":[");
         for (int i = 0; i < Bases.Count; i++) { sb.Append(i > 0 ? ",\n" : "\n"); WriteRecord(sb, Bases[i]); }
         sb.Append("\n]");
+        if (PrefSeq > 0) sb.Append(",\n\"pref_seq\":").Append(I(PrefSeq));
+        if (Prefs.Count > 0 && HasPrefBase) sb.Append(",\n\"pref_base\":{\"x\":").Append(I(PrefBaseX)).Append(",\"y\":").Append(I(PrefBaseY)).Append('}');
+        if (Prefs.Count > 0)
+        {
+            sb.Append(",\n\"prefs\":[");
+            for (int i = 0; i < Prefs.Count; i++)
+            {
+                var p = Prefs[i];
+                sb.Append(i > 0 ? ",\n " : "\n ").Append("{\"id\":").Append(ExpJson.S(p.Id)).Append(",\"text\":").Append(ExpJson.S(p.Text));
+                BPJson.Extra(sb, p.Extra);
+                sb.Append('}');
+            }
+            sb.Append("\n]");
+        }
         BPJson.Extra(sb, Extra);
         sb.Append("}\n");
         return sb.ToString();
@@ -624,7 +658,7 @@ public sealed class AIBasePlanSet
         if (d == null || !(d.TryGetValue("v", out var vv) && vv is double v && v == Math.Floor(v))) return ReadResult.Unreadable;
         if (v > Version) return ReadResult.Future;
         if (v < 1 || !(d.TryGetValue("bases", out var bv) && bv is List<object> bl)) return ReadResult.Unreadable;
-        var s = new AIBasePlanSet { Extra = BPJson.Unknown(d, "v", "bases") };
+        var s = new AIBasePlanSet { Extra = BPJson.Unknown(d, "v", "bases", "pref_seq", "pref_base", "prefs") };
         var w = warnings ?? new List<string>();
         for (int i = 0; i < bl.Count; i++)
         {
@@ -634,8 +668,63 @@ public sealed class AIBasePlanSet
             if (s.Find(r.BaseId) != null) { w.Add($"bases[{i}]: 기지 id '{r.BaseId}'가 둘 — 뒤의 것 버림"); continue; }
             s.Bases.Add(r);
         }
+        ReadPrefs(d, s, w);
         set = s;
         return ReadResult.Ok;
+    }
+
+    static void ReadPrefs(Dictionary<string, object> d, AIBasePlanSet s, List<string> w)
+    {
+        if (d.TryGetValue("pref_seq", out var psv) && psv != null)
+        {
+            if (Num(psv, out int ps) && ps >= 0 && ps <= AIBasePlanPrefs.MaxSeq) s.PrefSeq = ps;
+            else { w.Add($"pref_seq가 0..{AIBasePlanPrefs.MaxSeq} 정수가 아님 — 0으로"); s.PrefSeq = 0; }
+        }
+        if (d.TryGetValue("pref_base", out var pbv) && pbv != null)
+        {
+            if (pbv is Dictionary<string, object> pbd && Int(pbd, "x", out int pbx) && Int(pbd, "y", out int pby))
+                s.SetPrefBase(pbx, pby);
+            else
+            {
+                s.HasPrefBase = false;
+                w.Add("pref_base가 정수 {x,y} 객체가 아님 — 버림");
+            }
+        }
+        int maxIdNum = 0;
+        if (d.TryGetValue("prefs", out var prv) && prv != null)
+        {
+            if (!(prv is List<object> prl))
+            {
+                w.Add("prefs가 목록이 아님 — 버림");
+            }
+            else
+            {
+                var seenIds = new HashSet<string>(StringComparer.Ordinal);
+                for (int i = 0; i < prl.Count; i++)
+                {
+                    if (!(prl[i] is Dictionary<string, object> pd)) { w.Add($"prefs[{i}]: 객체가 아님 — 버림"); continue; }
+                    string rawId = pd.TryGetValue("id", out var idv) ? idv as string : null;
+                    string id = AIBasePlanPrefs.NormalizeId(rawId);
+                    if (id == null || !AIBasePlanPrefs.TryParseIdNum(id, out int idNum)) { w.Add($"prefs[{i}]: id가 틀림 — 버림"); continue; }
+                    string rawText = pd.TryGetValue("text", out var tv) ? tv as string : null;
+                    string text = AIBasePlanPrefs.NormalizeText(rawText, out bool trunc);
+                    if (text.Length == 0) { w.Add($"prefs[{i}] ({id}): text가 비어 있음 — 버림"); continue; }
+                    if (trunc) w.Add($"prefs[{i}] ({id}): text가 {AIBasePlanPrefs.MaxTextLen}자를 넘어 자름");
+                    if (seenIds.Contains(id)) { w.Add($"prefs[{i}]: 중복 id '{id}' — 버림"); continue; }
+                    if (s.Prefs.Exists(existing => AIBasePlanPrefs.SameText(existing.Text, text))) { w.Add($"prefs[{i}] ({id}): 중복 내용 — 버림"); continue; }
+                    seenIds.Add(id);
+                    s.Prefs.Add(new BasePlanPref { Id = id, Text = text, Extra = BPJson.Unknown(pd, "id", "text") });
+                    if (idNum > maxIdNum) maxIdNum = idNum;
+                }
+                if (s.Prefs.Count > AIBasePlanPrefs.MaxItems)
+                {
+                    int drop = s.Prefs.Count - AIBasePlanPrefs.MaxItems;
+                    s.Prefs.RemoveRange(0, drop);
+                    w.Add($"prefs가 {AIBasePlanPrefs.MaxItems}건을 넘어 앞쪽 {drop}건 버림");
+                }
+            }
+        }
+        s.PrefSeq = Math.Min(AIBasePlanPrefs.MaxSeq, Math.Max(s.PrefSeq, maxIdNum));
     }
 
     static readonly string[] RecordKeys = { "base", "gen", "source", "by", "unix", "prompt_rev", "input", "area_rev", "area_source", "zones", "slots", "rows", "farm_plan", "signals", "digs", "grounds", "walls_seen", "warnings", "moves", "asks", "asked_objects", "moves_left", "p7", "door_wait", "door_store", "members0" };

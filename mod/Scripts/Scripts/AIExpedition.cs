@@ -44,6 +44,7 @@ public static class AIExpedition
         // 선택지 사실 결함 ② (2026-11-10): when the upper reason was given and for which step (it stays while the step changes)
         public float UpperGuidanceAt = -1f; public int UpperGuidanceRev = -1; public string UpperGuidanceStep = "";
         public readonly Dictionary<AIGoal, WorkRecord> Work = new Dictionary<AIGoal, WorkRecord>();
+        public readonly Queue<AIGoal> WorkOrder = new Queue<AIGoal>();
         public readonly Dictionary<string, ExpeditionLimit> Limits = new Dictionary<string, ExpeditionLimit>();
         public readonly Dictionary<string, long> OrderAcquired = new Dictionary<string, long>();
         public readonly HashSet<int> BodyOwners = new HashSet<int>();
@@ -76,6 +77,7 @@ public static class AIExpedition
         public bool HasLastObs;
     }
     private const int ItemNameCacheCap = 4096;
+    private const int MaxWorkRecords = 16;
     private static readonly Dictionary<ObjectID, string> _itemNames = new Dictionary<ObjectID, string>();
     private static string ItemName(ObjectID id)
     {
@@ -239,9 +241,18 @@ public static class AIExpedition
                 previous.Acquired = Math.Max(previous.Acquired, SecuredOf(s, s.Goal));   // 잃은 광석: what a down took and did not come back is not secured
             }
             s.Goal = AIGoals.Goal; s.Suspended = null;
+            ExpeditionPruning.KeepOnlyGoal(s.GoalStarts, s.Goal);
+            ExpeditionPruning.KeepOnlyGoal(s.GoalLoss, s.Goal);
+            ExpeditionPruning.PruneOldWork(s.Work, s.WorkOrder, s.Goal, MaxWorkRecords);
+            ExpeditionPruning.PruneMissingOrders(s.Limits, id => AIPlanner.Cur.Orders.Find(id) != null);
+            ExpeditionPruning.PruneMissingOrders(s.OrderAcquired, id => AIPlanner.Cur.Orders.Find(id) != null);
             if (!s.GoalStarts.ContainsKey(s.Goal)) s.GoalStarts[s.Goal] = s.Ledger.Acquired(s.Goal.item.ToString());
             if (s.Goal.kind == GoalKind.Gather && !s.Work.ContainsKey(s.Goal))
+            {
                 s.Work[s.Goal] = new WorkRecord { Goal = s.Goal, Start = s.GoalStarts[s.Goal], Location = s.Goal.where, Selection = "아직 선택하지 않음" };
+                s.WorkOrder.Enqueue(s.Goal);
+                ExpeditionPruning.PruneOldWork(s.Work, s.WorkOrder, s.Goal, MaxWorkRecords);
+            }
             s.LimitOwnerError = "";
             s.LimitOwnerErrorKind = LimitOwnerErrorKind.None;
             s.LimitOwnerOrderId = 0;
@@ -376,6 +387,12 @@ public static class AIExpedition
         foreach (var addition in additions) s.Limits[addition.Key]=addition.Value;
         return null;
     }
+    internal static bool HasActiveLimits()
+    {
+        var s = Sync();
+        if (s.Limits.Count == 0 && s.Goal.maxCount < 0) return false;
+        return Limits(s, out _).Count > 0;
+    }
     public static IReadOnlyList<ExpeditionLimit> ActiveLimits()
     {
         var s=Sync(); var active=Limits(s, out var keys);
@@ -474,7 +491,11 @@ public static class AIExpedition
         var browseable = list.FindAll(c => query.Contains(c.key) && c.kind != "gather_group" && c.kind != "continue"
             && c.entity == Entity.Null && c.life == null && !goalDirect.Contains(c) && !(KeepGoalDirect && c.progress) && !c.pathBlocker   // D16: a cell blocking the goal's way stays direct
             && !(c.progress && (s.Goal.kind == GoalKind.Goto || s.Goal.kind == GoalKind.Home || s.Goal.kind == GoalKind.Grave || s.Goal.kind == GoalKind.Hunt)));   // destination walks stay direct
-        list.RemoveAll(c => browseable.Contains(c));
+        if (browseable.Count > 0)
+        {
+            var browseSet = new HashSet<AICandidate>(browseable);
+            list.RemoveAll(c => browseSet.Contains(c));
+        }
         return browseable;
     }
 

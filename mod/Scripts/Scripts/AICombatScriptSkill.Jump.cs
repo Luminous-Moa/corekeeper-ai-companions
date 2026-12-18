@@ -45,6 +45,7 @@ public sealed partial class CombatScriptSkill
         }
         var o = AICombatJump.Step(JumpIn(server, player, now, sense, target, handReady, swingLeft, _st.HoldNoStrike || _st.FleeRetry, false), _jm, J);
         JumpLines(o, now, sense, target, J, hurt);
+        TrackMeleeSwing(server, player, eat.Active);
         // 검수 1 B2: the keep-away (my walk cannot make the dodge) is no 'no progress' — and when it lasts JumpKeepAwayFleeSeconds the
         // fight is run away from (a slime is slow); no way to run: the jump body goes on (fight on / hold) — never the decision model
         _st.JumpKeepingAway = o.State == CombatJumpState.KeepAway || o.State == CombatJumpState.Relocate;   // 재검수 B3: a move off the slow floor is part of the keep-away (the door, the 8 s)

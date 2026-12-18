@@ -130,9 +130,6 @@ public static class AITripStops
 // result yet (Cut), the old 'blocked' words an old travel memory may hold (OldBlocked), words not known (Unknown)
 public enum ExitOutcome { Unknown, Passed, Aborted, Cut, Gone, NavFail, Relost, DarkEdge, SideNone, SideMany, ArrivedNothing, Lost, DarkWay, Fork, Loop, DeadEnd, OldBlocked }
 
-// Classification of how a chest errand ended so callers do not re-parse Korean failure strings.
-public enum ErrandFailKind { None, WalkBlocked, ChestFull, MissingItem, Other }
-
 public static class ExitOutcomes
 {
     public static ExitOutcome OfHalt(MoveHalt h)

@@ -8,6 +8,8 @@
 // (If Scripts/Core is ever flattened, this file becomes Scripts/AICoreOutcomes.cs: a rename only.)
 
 // How a skill ended, where the brain cares (AIBrain.OnSkillEnded, TunnelSkill). None = nothing special.
+public enum ErrandFailKind { None, WalkBlocked, ChestFull, MissingItem, Other }
+
 public enum SkillEnd { None, NoPath, Stuck, Timeout, Down, Killed }
 
 // A rejected upper-LLM answer: Stale (asked again later, AIPlanner.Apply) or Other (asked again at once).
@@ -578,5 +580,22 @@ public static class AIDownCause
         var old = System.Text.RegularExpressions.Regex.Match(line ?? "", @"마지막으로 본 적: (\w+)");
         if (old.Success) res.Add(old.Groups[1].Value);
         return res;
+    }
+}
+
+// Confirmed target-side tool-short wall seal produced by path verification.
+public readonly struct ToolShortSealInfo
+{
+    public readonly bool Confirmed;
+    public readonly int NeedDamage;
+    public readonly int TestedDamage;
+    public readonly (int x, int y)[] BlockTiles;
+
+    public ToolShortSealInfo(bool confirmed, int needDamage, int testedDamage, (int x, int y)[] blockTiles)
+    {
+        Confirmed = confirmed && needDamage > 0;
+        NeedDamage = Confirmed ? needDamage : 0;
+        TestedDamage = testedDamage;
+        BlockTiles = Confirmed ? blockTiles : null;
     }
 }

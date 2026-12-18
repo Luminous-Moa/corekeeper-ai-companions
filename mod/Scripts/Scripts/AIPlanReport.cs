@@ -28,6 +28,8 @@ internal sealed class BuiltReport
     public string MaintOptSigNext;
     public bool FarmFixNotesTaken;
     public bool FirstRepairCarried;
+    public bool HasMainBase;
+    public int MainBaseX, MainBaseY, MainBaseMoveVer;
     public GoalFacts Goal;
     public ReportGearFacts Gear;
     public ReportStockFacts Stock;
@@ -70,6 +72,10 @@ public static partial class AIPlanReport
             MaintOptSigNext = f.MaintOptSigNext,
             FarmFixNotesTaken = f.FarmFixNotesTaken,
             FirstRepairCarried = f.FirstRepair != null && f.FirstRepair.Carry,
+            HasMainBase = f.BaseBasesLoaded,
+            MainBaseX = f.BaseTile.x,
+            MainBaseY = f.BaseTile.y,
+            MainBaseMoveVer = f.BaseMainMoveVer,
             Goal = f.Goal,
             Gear = f.Gear,
             Stock = f.Stock,
@@ -105,6 +111,7 @@ public static partial class AIPlanReport
             Events = f.EventsFacts,
             Chat = f.ChatFacts,
             Obs = f.Obs ?? ReportObsFacts.Empty,
+            CoopAlerts = f.CoopAlertEvents,
             Me = f.Me,
             BagTidyDraft = f.BagTidyDraft,
             ChatNameOf = id => AIAgent.ById(id)?.Name ?? id,

@@ -71,6 +71,7 @@ public sealed class CombatFlightPlan
     public string Home = ""; public bool HomeWait; public double HomeMs;
     // 모드성능 검수 3 M4: no leg because the last way (exact) is still searched — a short wait (CombatScriptState.LatchFleePending), not 'cannot flee'
     public bool Pending;
+    public bool HasDoor; public (int x, int y) DoorTile;   // first passable door tile on Way, if the planned escape goes through a door
 }
 
 // "cannot flee" ④ (AICombatFlee.RangedPursuitCost): a ranged chaser's numbers and what a flight from it costs

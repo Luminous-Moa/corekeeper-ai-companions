@@ -2,7 +2,7 @@
 
 Core Keeper 게임 속에서 **Claude, ChatGPT 같은 AI가 실제 플레이어 캐릭터(몸)를 갖고**, 채팅으로 자연스럽게 대화하고 기억하며 함께 탐험·전투·생활하는 동료 모드입니다.
 
-> 현재 **한국어 · Windows 64-bit(x64) · Node.js 24 이상**을 지원하는 초기 데모 버전(`0.1.2-demo`)입니다.
+> 현재 **한국어 · Windows 64-bit(x64) · Node.js 24 이상**을 지원하는 초기 데모 버전(`0.2.0-demo`)입니다.
 
 ---
 
@@ -15,6 +15,7 @@ Core Keeper 게임 속에서 **Claude, ChatGPT 같은 AI가 실제 플레이어 
 
 - 에이전트가 전제 확인·릴리스 다운로드·모드 설치(창작마당 또는 GitHub Releases 수동 설치)·브리지 초기화·포트 설정·게임 지식 구축까지 차례대로 대신 진행합니다.
 - **Node.js 24 설치(미설치 시)·AI 계정 로그인·API 키 입력·브리지 창 실행 및 유지·게임 UI 조작**만 보안 및 환경상 사용자에게 안내합니다.
+- **스팀 창작마당 (모드 본체 구독)**: [Core Keeper AI Companions [KR Only]](https://steamcommunity.com/sharedfiles/filedetails/?id=3857687446) *(구독만으로 실행되지 않으며 아래 로컬 브리지 설치가 필요합니다)*
 - 상세 설치 절차서: [INSTALL.md](INSTALL.md)
 - 릴리스 다운로드 (모드 ZIP · 브리지 ZIP): [GitHub Releases](https://github.com/Luminous-Moa/corekeeper-ai-companions/releases)
 

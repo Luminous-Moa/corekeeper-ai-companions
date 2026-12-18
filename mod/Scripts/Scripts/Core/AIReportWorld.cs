@@ -308,6 +308,7 @@ public sealed class HostFacts
     public bool InWorld = true;
     public int Distance;
     public string Name = "";
+    public int StillSeconds;
 }
 
 public sealed class SmeltEventFacts
@@ -1180,8 +1181,9 @@ public static class AIReportWorld
 
     public static string HostField(ReportWorldFacts w)
     {
-        bool inWorld = w?.Host == null ? true : w.Host.InWorld;
-        int dist = w?.Host?.Distance ?? 0;
+        var h = w?.Host;
+        bool inWorld = h == null ? true : h.InWorld;
+        int dist = h?.Distance ?? 0;
         return $"\"host\":{{\"in_world\":{(inWorld ? "true" : "false")},\"distance\":{dist}}},";
     }
 
@@ -1193,6 +1195,8 @@ public static class AIReportWorld
         sb.Append("{\"in_world\":").Append(inWorld ? "true" : "false");
         if (inWorld) sb.Append(",\"distance\":").Append(h?.Distance ?? 0);
         if (!string.IsNullOrEmpty(h?.Name)) sb.Append(",\"name\":\"").Append(E(esc, h.Name)).Append('"');
+        if (inWorld && h != null && h.StillSeconds >= (int)HostStillTracker.ReportMinSeconds)
+            sb.Append(",\"still_s\":").Append(h.StillSeconds);
         sb.Append('}');
         return sb.ToString();
     }
@@ -1233,7 +1237,6 @@ public static class AIReportWorld
             float dx = p.MeX - x, dz = p.MeZ - y;
             return (float)Math.Sqrt(dx * dx + dz * dz);
         }
-        string Ago(long u) => u > 0 ? $", {AIReportStock.Ago(u, nowUnix)}에 봄" : "";
 
         float baseDist = D(p.BaseX, p.BaseY);
         lines.Add(new PlaceLine
@@ -1276,7 +1279,11 @@ public static class AIReportWorld
                     Sub = "pot",
                     Key = pk,
                     Dist = d,
-                    Text = $"{pk} 요리 솥, {AIFmt.F(d, 0)}칸{(pot.InMain ? ", 기지 안" : "")}{(pot.Avoid == null ? "" : ", " + pot.Avoid.Why)}{Ago(pot.SeenUnix)}",
+                    FormatKind = PlaceLine.FmtPot,
+                    FmtInMain = pot.InMain,
+                    FmtExtra = pot.Avoid == null ? null : (pot.Avoid.Why ?? ""),
+                    FmtSeenUnix = pot.SeenUnix,
+                    FmtNowUnix = nowUnix,
                 });
             }
         }
@@ -1295,7 +1302,10 @@ public static class AIReportWorld
                     Sub = "station",
                     Key = sk,
                     Dist = d,
-                    Text = $"{sk} 제작대, {AIFmt.F(d, 0)}칸{(st.InMain ? ", 기지 안" : "")}{Ago(st.SeenUnix)}",
+                    FormatKind = PlaceLine.FmtStation,
+                    FmtInMain = st.InMain,
+                    FmtSeenUnix = st.SeenUnix,
+                    FmtNowUnix = nowUnix,
                 });
             }
         }
@@ -1312,7 +1322,9 @@ public static class AIReportWorld
                     Sub = "boss",
                     Key = bk,
                     Dist = d,
-                    Text = $"{bk} 보스, {AIFmt.F(d, 0)}칸{Ago(b.SeenUnix)}",
+                    FormatKind = PlaceLine.FmtBoss,
+                    FmtSeenUnix = b.SeenUnix,
+                    FmtNowUnix = nowUnix,
                 });
             }
         }
@@ -1327,7 +1339,11 @@ public static class AIReportWorld
                     Group = "ore",
                     Sub = ore.Ore,
                     Dist = d,
-                    Text = $"{AIPlaces.ObjectId("ore", ore.Ore, ore.X, ore.Y)} 광석 벽, {AIFmt.F(d, 0)}칸{Ago(ore.SeenUnix)}",
+                    FormatKind = PlaceLine.FmtOre,
+                    FmtX = ore.X,
+                    FmtY = ore.Y,
+                    FmtSeenUnix = ore.SeenUnix,
+                    FmtNowUnix = nowUnix,
                 });
             }
         }
@@ -1341,11 +1357,29 @@ public static class AIReportWorld
                 {
                     Group = "water",
                     Dist = d,
-                    Text = $"water:{wt.X},{wt.Y} 아는 물, {AIFmt.F(d, 0)}칸",
+                    FormatKind = PlaceLine.FmtWater,
+                    FmtX = wt.X,
+                    FmtY = wt.Y,
                 });
             }
         }
         return lines;
+    }
+
+    // Formats deferred PlaceLine entries on demand when selected by AIPlaces.Pick.
+    internal static string FormatPlaceLine(PlaceLine l)
+    {
+        if (l == null || l.Text != null || l.FormatKind == PlaceLine.FmtText) return l?.Text;
+        string ago = l.FmtSeenUnix > 0 ? $", {AIReportStock.Ago(l.FmtSeenUnix, l.FmtNowUnix)}에 봄" : "";
+        switch (l.FormatKind)
+        {
+            case PlaceLine.FmtOre: return $"{AIPlaces.ObjectId("ore", l.Sub, l.FmtX, l.FmtY)} 광석 벽, {AIFmt.F(l.Dist, 0)}칸{ago}";
+            case PlaceLine.FmtWater: return $"water:{l.FmtX},{l.FmtY} 아는 물, {AIFmt.F(l.Dist, 0)}칸";
+            case PlaceLine.FmtStation: return $"{l.Key} 제작대, {AIFmt.F(l.Dist, 0)}칸{(l.FmtInMain ? ", 기지 안" : "")}{ago}";
+            case PlaceLine.FmtPot: return $"{l.Key} 요리 솥, {AIFmt.F(l.Dist, 0)}칸{(l.FmtInMain ? ", 기지 안" : "")}{(l.FmtExtra == null ? "" : ", " + l.FmtExtra)}{ago}";
+            case PlaceLine.FmtBoss: return $"{l.Key} 보스, {AIFmt.F(l.Dist, 0)}칸{ago}";
+            default: return l.Text;
+        }
     }
 
     // Renders "places":[...],"places_more":{...} using Core's TeamRenderResult (failed/absent team restores outside-team entries).
@@ -1358,7 +1392,7 @@ public static class AIReportWorld
         var lines = BuildPlaceLines(w?.Places, w?.Unix ?? 0);
         if (teamShown != null && teamShown.Count > 0)
             lines.RemoveAll(l => (l.Sub == "station" || l.Sub == "chest" && !l.IsChestArea) && !string.IsNullOrEmpty(l.Key) && teamShown.Contains(l.Key));
-        var pick = slim ? AIPlaces.Pick(lines, out var more, slim: true) : AIPlaces.Pick(lines, out more);
+        var pick = slim ? AIPlaces.Pick(lines, out var more, slim: true, format: FormatPlaceLine) : AIPlaces.Pick(lines, out more, format: FormatPlaceLine);
         var sb = new StringBuilder();
         sb.Append("\"places\":[");
         for (int i = 0; i < pick.Count; i++) { if (i > 0) sb.Append(','); sb.Append('"').Append(E(esc, pick[i])).Append('"'); }

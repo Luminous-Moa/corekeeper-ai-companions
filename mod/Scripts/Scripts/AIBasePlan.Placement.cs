@@ -30,11 +30,13 @@ public static partial class AIBasePlan
             server = server ?? _readServer;
             if (server != null && server.IsCreated && Enum.TryParse(item, out ObjectID id) && id != ObjectID.None)
             {
-                if (AIBase.IsChestItem(server, id)) return "chest";
-                if (AICook.IsPotItem(server, id)) return "cook";
-                if (AISmelt.IsProcessStation(server, id)) return "smelt";
-                string byName = AIBasePlanRules.RowKindByName(item);
-                return byName == "make" ? "make" : "station";
+                bool isChest = AIBase.IsChestItem(server, id);
+                bool isPot = AICook.IsPotItem(server, id);
+                bool isPowerSource = AIPlaceGoal.IsPowerSourceFacility(server, id);
+                bool isProcess = AISmelt.IsProcessStation(server, id);
+                bool reqElec = AIPlaceGoal.RequiresElectricity(server, id);
+                bool isMakeByName = AIBasePlanRules.RowKindByName(item) == "make";
+                return AIFacilityRules.RowKindFor(isChest, isPot, isPowerSource, isProcess, reqElec, isMakeByName);
             }
         }
         catch (Exception e) { AIPlayerSpikeMod.LogError($"baseplan: {item} row kind read failed (by name)", e); }
@@ -112,7 +114,7 @@ public static partial class AIBasePlan
         var live = AIBaseWidenSteps.Objs(server, player);
         if (occupied == null)
         {
-            try { occupied = AIObjects.OccupiedInView(server, player); }
+            try { occupied = AIObjects.PassOccupiedInView(server, player); }
             catch { occupied = new HashSet<int2>(); }
         }
         bool Walk(int x, int y)
@@ -122,7 +124,7 @@ public static partial class AIBasePlan
             if (live.Doors.Contains((x, y))) return true;   // a door, whoever hung it, is walked through (the walk sees a host door at it and passes)
             if (AIPlaceGrid.SpawnPad(x, y)) return true;
             tr.Read(t, out var cell);
-            return cell.Walkable && !cell.HasFence && !AIFarm.IsWater(tr, t) && !occupied.Contains(t) && !live.Objs.ContainsKey((x, y));
+            return cell.Walkable && !cell.HasFence && !AIFarm.IsWater(tr, t) && !occupied.Contains(t) && !live.WalkBlockedObjs.Contains((x, y));
         }
         bool Stand(int x, int y) => !AIPlaceGrid.SpawnPad(x, y) && !live.Doors.Contains((x, y));
         return new BaseWallAccess(layout, (x, y) => inside.Contains((x, y)), Walk, Stand, Reserved);

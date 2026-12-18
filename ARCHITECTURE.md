@@ -2,9 +2,9 @@
 
 > 이 문서는 **Core Keeper AI Companions**가 단순한 LLM 채팅 봇이나 매크로가 아니라, **Unity Netcode 멀티플레이어 엔진 위에서 실제로 살아 움직이는 멀티 에이전트 게임 AI 런타임**으로서 어떤 기술적 난제를 어떻게 해결했는지를 코드 근거와 함께 정리한 문서입니다.
 >
-> 이 저장소(`mod/` · `bridge/`)에는 테스트·개발 도구를 제외한 **순수 실행 코드 약 253,100줄**이 그대로 공개되어 있습니다:
-> - **게임 모드 (C#)**: `mod/Scripts/` **601파일** (순수 로직 **~233,600줄**, 중 **330파일**이 Unity 런타임과 분리된 순수 규칙 코어 `mod/Scripts/Scripts/Core/`)
-> - **로컬 브리지 · 설치 · 지식 구축 (Node.js 24 ESM)**: `bridge/` **65개 `.mjs` 모듈** (**~19,440줄**)
+> 이 저장소(`mod/` · `bridge/`)에는 테스트·개발 도구를 제외한 **순수 실행 코드 약 264,880줄**이 그대로 공개되어 있습니다:
+> - **게임 모드 (C#)**: `mod/Scripts/` **609파일** (순수 로직 **~244,200줄**, 중 **334파일**이 Unity 런타임과 분리된 순수 규칙 코어 `mod/Scripts/Scripts/Core/`)
+> - **로컬 브리지 · 설치 · 지식 구축 (Node.js 24 ESM)**: `bridge/` **66개 `.mjs` 모듈** (**~20,670줄**)
 
 ---
 
@@ -16,7 +16,7 @@
 ```text
 ┌────────────────────────────────────────────────────────────────────────────┐
 │  [실시간 실행 층] Core Keeper Mod (C# / Unity ECS + Netcode Thin Client)   │
-│  mod/Scripts/Scripts/ (601 .cs, ~233k LOC · Core/ 330 Unity-free files)    │
+│  mod/Scripts/Scripts/ (609 .cs, ~244k LOC · Core/ 334 Unity-free files)    │
 │  · 단일 프로세스 내 다중 Netcode Thin Client 스폰 & 커스텀 패킷 펌프         │
 │  · 공정 시야(AIViewRect) + 관측 타일 전용 A*·굴착·횡단(Cross-Fill)          │
 │  · 행동 말단 LLM 호출 0%: 전투·보스·채집·제작·제련·요리·농사·정비 전 영역  │
@@ -26,7 +26,7 @@
                                 │ HTTP JSON (127.0.0.1 루프백 전용, AbortSignal 전파)
                                 │ /v1/plan · /v1/health
 ┌───────────────────────────────▼────────────────────────────────────────────┐
-│  [판단·계획 층] Local Bridge (Node.js 24 ESM, 65 .mjs, ~19k LOC)           │
+│  [판단·계획 층] Local Bridge (Node.js 24 ESM, 66 .mjs, ~20.7k LOC)         │
 │  bridge/Tools/ai-bridge/ · bridge/Tools/knowledge/                         │
 │  · Prompt Caching 최적화 앞단 고정 + 3단계 보고·규칙 동적 선별 조립         │
 │  · 결정론적 재고·제작 수량 산수 + 한국어↔게임 ID 양방향 단일 계층           │
@@ -61,9 +61,9 @@
 
 ## 3. 치팅 0% 공정 관측 & 100% 결정론적 실시간 실행 엔진 (C#)
 
-- **근거 코드**: `mod/Scripts/Scripts/Core/` (329파일), `AIViewRect.cs`, `AIWalkStepRules.cs`, `AITunnelSearch.cs`, `AIWayRules.cs`, `AIWayMemory.cs`, `AICombat*.cs`, `AIBossHunt.cs`, `AIMiningData.cs`, `AIBaseArea.cs`, `AIBasePlan*.cs`, `AIStationIntent.cs`, `AIOwedStore.cs`
+- **근거 코드**: `mod/Scripts/Scripts/Core/` (334파일), `AIViewRect.cs`, `AIWalkStepRules.cs`, `AITunnelSearch.cs`, `AIWayRules.cs`, `AIWayMemory.cs`, `AICombat*.cs`, `AIBossHunt.cs`, `AIMiningData.cs`, `AIBaseArea.cs`, `AIBasePlan*.cs`, `AIStationIntent.cs`, `AIOwedStore.cs`
 
-### 3.1 Unity-free 순수 규칙 코어 분리 (`Core/`, 329파일)
+### 3.1 Unity-free 순수 규칙 코어 분리 (`Core/`, 334파일)
 - 이동·탐험·전투·채집·제작·제련·요리·농사·정비·기억·보고 사실 모델의 핵심 규칙을 Unity ECS 런타임과 분리해 순수 C# 코어(`Core/`)로 구축했습니다.
 - 행동 말단 선택에는 외부 판단 모델이나 LLM을 **0%** 사용합니다. 상위 LLM이 다단계 계획(예: *"나무 모으기 → 작업대 제작 → 곡괭이 만들기"*)을 내려보내면, C# 실행 엔진이 조건 충족을 직접 관측하고 **LLM 재호출 없이 다음 단계로 즉시 자동 전환**합니다.
 

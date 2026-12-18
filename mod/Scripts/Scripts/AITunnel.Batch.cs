@@ -83,6 +83,7 @@ public static partial class AITunnel
         internal int BreakDamage; internal string BreakNote = "";   // 검수 작은 것 7: natural objects are broken with the attack weapon
         internal int RootDamage; internal string RootNote = "";     // 가방상자 실기결함 1: a big root is cut with a mining tool (no beam weapon)
         private HashSet<int2> objBlocked;
+        private HashSet<int2> objOccupied;
         private Dictionary<int2, AIObjects.Breakable> breakables;   // 2026-11-08 (AIPathBreak): natural objects the route may break
         private readonly Dictionary<int, (bool ok, int hp, int red, ObjectID obj)> wallInfo = new Dictionary<int, (bool, int, int, ObjectID)>();
         private readonly Dictionary<int, (bool ok, int hp, int red, ObjectID obj)> rootInfo = new Dictionary<int, (bool, int, int, ObjectID)>();
@@ -111,6 +112,7 @@ public static partial class AITunnel
         private Dictionary<int2, bool> edgeFacts;
         private Dictionary<int2, bool> rootEdgeFacts;
         private TileScratch scratch;
+        private readonly bool forFrontier;
         private int capturedAtRelease;
         public bool Released { get; private set; }
         internal sealed class TileScratch
@@ -121,12 +123,16 @@ public static partial class AITunnel
             internal readonly Dictionary<int2, bool> RootEdge = new Dictionary<int2, bool>();
             internal readonly Dictionary<int2, int> Costs = new Dictionary<int2, int>();   // A7: the first shared trees' cost table
             internal bool CostsTaken;
-            /// <summary>At most this many idle tables (4 members' live preparations); one grown past KeepMaxTiles is dropped.</summary>
-            internal const int PoolMax = 4, KeepMaxTiles = 1 << 17;
+            /// <summary>Idle pool caps: windowed batches keep up to PoolMax tables (<= KeepMaxTiles); frontier batches use a separate smaller pool.</summary>
+            internal const int PoolMax = 4, KeepMaxTiles = 1 << 14;
+            internal const int FrontierPoolMax = 2, FrontierKeepMaxTiles = 1 << 17;
             static readonly Stack<TileScratch> _pool = new Stack<TileScratch>();
+            static readonly Stack<TileScratch> _frontierPool = new Stack<TileScratch>();
             internal static int Pooled => _pool.Count;
-            internal static long Taken, Reused;   // diagnostics (tests)
+            internal static int FrontierPooled => _frontierPool.Count;
+            internal static long Taken, Reused, FrontierTaken, FrontierReused;   // diagnostics (tests)
             internal static TileScratch Take() { Taken++; if (_pool.Count > 0) { Reused++; return _pool.Pop(); } return new TileScratch(); }
+            internal static TileScratch TakeForFrontier() { FrontierTaken++; if (_frontierPool.Count > 0) { FrontierReused++; return _frontierPool.Pop(); } return new TileScratch(); }
             internal static void Give(TileScratch s)
             {
                 int n = s.Read.Count;
@@ -134,7 +140,14 @@ public static partial class AITunnel
                 if (n > KeepMaxTiles || _pool.Count >= PoolMax || _pool.Contains(s)) return;
                 _pool.Push(s);
             }
-            internal static void ClearPool() => _pool.Clear();
+            internal static void GiveForFrontier(TileScratch s)
+            {
+                int n = s.Read.Count;
+                s.Facts.Clear(); s.Read.Clear(); s.Edge.Clear(); s.RootEdge.Clear(); s.Costs.Clear(); s.CostsTaken = false;
+                if (n > FrontierKeepMaxTiles || _frontierPool.Count >= FrontierPoolMax || _frontierPool.Contains(s)) return;
+                _frontierPool.Push(s);
+            }
+            internal static void ClearPool() { _pool.Clear(); _frontierPool.Clear(); }
         }
         /// <summary>alloc1 A1·A2: the owner (the preparation) is done with this batch: its tile tables and its merged expansions'
         /// parts go back to their pools. Once; nothing of the batch may be read after it (its tables are gone: a read throws).
@@ -143,13 +156,16 @@ public static partial class AITunnel
         {
             if (Released) return;
             Released = true;
+            objOccupied = null;
+            avoidZones = null; capturedAvoidFor = null;
             foreach (var g in mergeGroups.Values) g.Release();
             foreach (var t in sharedTrees.Values) t.Release();
             if (scratch == null) return;
             capturedAtRelease = tileFacts.Count;
             var s = scratch; scratch = null;
             tileFacts = null; readTiles = null; edgeFacts = null; rootEdgeFacts = null;
-            TileScratch.Give(s);
+            if (forFrontier) TileScratch.GiveForFrontier(s);
+            else TileScratch.Give(s);
         }
         private int validationPhase, validationIndex;
         public bool Ready { get; private set; }
@@ -175,13 +191,17 @@ public static partial class AITunnel
         public static Func<World, Entity, float3, FillCaps> FillCapsFor;
         private Func<World, Entity, float3, FillCaps> capturedCapsFor;
         public FillCaps FillCaps { get; private set; }
+        public static Func<(int x, int y, int r)[]> AvoidZonesFor;
+        private Func<(int x, int y, int r)[]> capturedAvoidFor;
+        private (int x, int y, int r)[] avoidZones;
 
-        internal PlanBatch(World server, Entity player, float3? capturedPos, bool checkMovement, bool pooled = false)
+        internal PlanBatch(World server, Entity player, float3? capturedPos, bool checkMovement, bool pooled = false, bool forFrontier = false)
         {
             this.server = server; this.player = player; this.capturedPos = capturedPos; this.checkMovement = checkMovement;
+            this.forFrontier = forFrontier;
             WindowRadius = WindowOff ? 0 : AIWindowLeg.Radius;
             Pooled = pooled;
-            var s = pooled ? TileScratch.Take() : new TileScratch();
+            var s = pooled ? (forFrontier ? TileScratch.TakeForFrontier() : TileScratch.Take()) : new TileScratch();
             if (pooled) scratch = s;
             tileFacts = s.Facts; readTiles = s.Read; edgeFacts = s.Edge; rootEdgeFacts = s.RootEdge;
         }
@@ -189,7 +209,7 @@ public static partial class AITunnel
         // Captures a single-step pooled snapshot for frontier search sharing ReadFact and CostOf, optionally reusing or capturing FillCaps.
         internal static PlanBatch ForFrontier(World server, Entity player, bool allowEdge, bool useFillCaps = true, FillCaps existingFillCaps = null)
         {
-            var b = new PlanBatch(server, player, null, false, pooled: true);
+            var b = new PlanBatch(server, player, null, false, pooled: true, forFrontier: true);
             try
             {
                 b.Position = AIBody.Pos(server, player);
@@ -201,8 +221,8 @@ public static partial class AITunnel
                 b.RootDamage = canRoot ? PlannedDamage(server, player, out _, out b.RootNote, wall: false) : 0;
                 bool canBreak = AIBody.CanHitObject(server, player, out _, out _);
                 b.BreakDamage = canBreak ? PlannedBreakDamage(server, player, b.RootDamage, out b.BreakNote) : 0;
-                try { b.objBlocked = AIObjects.BlockedInView(server, player, out _); b.breakables = AIObjects.BreakableInView(server, player); }
-                catch { b.objBlocked = new HashSet<int2>(); b.breakables = null; }
+                try { b.objBlocked = AIObjects.BlockedInView(server, player, out _); b.objOccupied = AIObjects.OccupiedInView(server, player); b.breakables = AIObjects.BreakableInView(server, player); }
+                catch { b.objBlocked = new HashSet<int2>(); b.objOccupied = null; b.breakables = null; }
                 if (useFillCaps)
                 {
                     if (existingFillCaps != null) b.FillCaps = existingFillCaps;
@@ -214,6 +234,8 @@ public static partial class AITunnel
                     else b.FillCaps = null;
                 }
                 else b.FillCaps = null;
+                b.capturedAvoidFor = AvoidZonesFor;
+                if (b.capturedAvoidFor != null) { try { b.avoidZones = b.capturedAvoidFor(); } catch { b.avoidZones = null; } }
                 b.Ready = true;
                 return b;
             }
@@ -254,13 +276,15 @@ public static partial class AITunnel
                     case 2:
                         try
                         {
-                            if (checkMovement) { objBlocked = AIObjects.BlockedInView(server, player, out _); breakables = AIObjects.BreakableInView(server, player); }
-                            else { breakables = new Dictionary<int2, AIObjects.Breakable>(); objBlocked = AIObjects.BlockedInViewAt(server, player, Position, breakables); }
+                            if (checkMovement) { objBlocked = AIObjects.BlockedInView(server, player, out _); objOccupied = AIObjects.OccupiedInView(server, player); breakables = AIObjects.BreakableInView(server, player); }
+                            else { breakables = new Dictionary<int2, AIObjects.Breakable>(); objBlocked = AIObjects.BlockedInViewAt(server, player, Position, breakables); objOccupied = AIObjects.OccupiedInViewAt(server, player, Position, objBlocked); }
                         }
-                        catch { objBlocked = new HashSet<int2>(); breakables = null; MarkChanged("장애물 관측 실패"); }
+                        catch { objBlocked = new HashSet<int2>(); objOccupied = null; breakables = null; MarkChanged("장애물 관측 실패"); }
                         // crossfill X2: the fill caps once (null with no hook: the test tools)
                         capturedCapsFor = FillCapsFor;
                         if (capturedCapsFor != null) { try { FillCaps = capturedCapsFor(server, player, Position); } catch { FillCaps = null; } }
+                        capturedAvoidFor = AvoidZonesFor;
+                        if (capturedAvoidFor != null) { try { avoidZones = capturedAvoidFor(); } catch { avoidZones = null; } }
                         Ready = true;
                         break;
                 }
@@ -331,8 +355,34 @@ public static partial class AITunnel
             Damage == other.Damage && MiningEffect == other.MiningEffect && DamageNote == other.DamageNote &&
             RootDamage == other.RootDamage && RootNote == other.RootNote &&
             BreakDamage == other.BreakDamage && BreakNote == other.BreakNote &&
-            ReferenceEquals(objBlocked, other.objBlocked) && ReferenceEquals(breakables, other.breakables) &&
-            ReferenceEquals(capturedCapsFor, other.capturedCapsFor) && SameFillCaps(FillCaps, other.FillCaps);
+            ReferenceEquals(objBlocked, other.objBlocked) && SameTileSet(objOccupied, other.objOccupied) && ReferenceEquals(breakables, other.breakables) &&
+            ReferenceEquals(capturedCapsFor, other.capturedCapsFor) && SameFillCaps(FillCaps, other.FillCaps) &&
+            ReferenceEquals(capturedAvoidFor, other.capturedAvoidFor) && SameAvoidZones(avoidZones, other.avoidZones);
+
+        private static bool SameTileSet(HashSet<int2> a, HashSet<int2> b)
+            => ReferenceEquals(a, b) || (a != null && b != null && a.Count == b.Count && a.SetEquals(b));
+
+        private static bool SameAvoidZones((int x, int y, int r)[] a, (int x, int y, int r)[] b)
+        {
+            int na = a == null ? 0 : a.Length, nb = b == null ? 0 : b.Length;
+            if (na != nb) return false;
+            for (int i = 0; i < na; i++)
+                if (a[i].x != b[i].x || a[i].y != b[i].y || a[i].r != b[i].r) return false;
+            return true;
+        }
+
+        internal int AvoidPenalty(int x, int y)
+        {
+            var zones = avoidZones;
+            if (zones == null || zones.Length == 0) return 0;
+            for (int i = 0; i < zones.Length; i++)
+            {
+                var z = zones[i];
+                int p = AIWayRules.AvoidTilePenalty(z.x, z.y, z.r, x, y, Start.x, Start.y);
+                if (p > 0) return p;
+            }
+            return 0;
+        }
 
         private static bool SameFillCaps(FillCaps a, FillCaps b)
         {
@@ -413,7 +463,7 @@ public static partial class AITunnel
         internal TileFact Fact(int2 t)
         {
             if (tileFacts.TryGetValue(t, out var f)) return f;
-            f = ReadFact(t, objBlocked);
+            f = ReadFact(t, objBlocked, objOccupied);
             tileFacts.Add(t, f); readTiles.Add(t);
             return f;
         }
@@ -475,7 +525,7 @@ public static partial class AITunnel
 
         // Builds an immutable TileFact. In-view tiles read live tile layers; out-of-view tiles read only AITravel memory and static prefab data.
         // During validation, out-of-view tiles reuse the original observed memory fields so concurrent map growth does not cause false invalidation.
-        private TileFact ReadFact(int2 t, HashSet<int2> blocked, TileFact? validated = null)
+        private TileFact ReadFact(int2 t, HashSet<int2> blocked, HashSet<int2> occupied, TileFact? validated = null)
         {
             var f = new TileFact { Cost = -1 };
             f.Seen = AIVision.CanSee(Position, t);
@@ -496,6 +546,11 @@ public static partial class AITunnel
                 {
                     if (cell.HasRoot)
                         PopulateRootFact(ref f, cell.Root.tileset);
+                    else if ((blocked != null && blocked.Contains(t)) || (occupied != null && occupied.Contains(t)))
+                    {
+                        f.Blocked = true;
+                        f.Fill = FillKind.None;
+                    }
                     else if (FillCaps != null)
                     {
                         var top = cell.Top;
@@ -653,7 +708,7 @@ public static partial class AITunnel
                         var t = readTiles[validationIndex++];
                         var original = tileFacts[t];
                         // Re-read in-view tiles live via tr.Read and revalidate out-of-view tiles from memory and edge/door state without tr.Read.
-                        var current = ReadFact(t, objBlocked, original);
+                        var current = ReadFact(t, objBlocked, objOccupied, original);
                         if (!original.Equals(current))
                         { MarkChanged("타일 (" + t.x + "," + t.y + ")"); break; }
                         if (edgeFacts.TryGetValue(t, out bool edge) &&
@@ -732,6 +787,7 @@ public static partial class AITunnel
                 return -1;
             }
             value = batch.CostOf(f, damage);   // AIPathBreak: walls and breakable obstacles (검수 작은 것 6·7: objects by the weapon, shared by their tiles)
+            if (value >= 0) value += batch.AvoidPenalty(x, y);
             costs.Add(t, value);
             if (!f.Known) Unknown++;
             else if ((f.Wall && !f.WallOk) || (f.Break == PathBreak.RootTile && f.Tileset == AIMapWhy.UnknownTileset)) UnknownWalls++;
@@ -788,7 +844,7 @@ public static partial class AITunnel
             fact = default;
             var t = new int2(x, y);
             var f = batch.Fact(t);
-            if (walkOnly) { fact.Unknown = !f.Known; return f.Solid ? -1 : f.Cost; }
+            if (walkOnly) { fact.Unknown = !f.Known; if (f.Solid || f.Cost < 0) return -1; return f.Cost + batch.AvoidPenalty(x, y); }
             if (!allowEdge && batch.IsProtectedRoot(t, f)) return -1;
             int cost = batch.CostOf(f, damage);
             if (noExplosive && f.Wall && cost >= 0 && ExplosiveObj(f.Object)) return -1;   // 폭발 벽 2차 C4: visited, no fact
@@ -799,6 +855,7 @@ public static partial class AITunnel
                 fact.ToolShort = true; fact.Example = (int)f.Object; fact.ExampleIsNone = f.Object == ObjectID.None;
                 fact.RedOk = f.WallOk; fact.Red = f.Red;
             }
+            if (cost >= 0) cost += batch.AvoidPenalty(x, y);
             return cost;
         }
 

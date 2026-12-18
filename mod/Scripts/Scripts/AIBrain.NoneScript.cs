@@ -246,6 +246,7 @@ public static partial class AIBrain
         }
         if (d.DeferSeconds > 0f && !d.ClearIssue)
         {
+            if (d.Rule == StepScriptState.RuleDangerWait) StopSkillForDangerWait(server, player, now);
             NoneReflexFlow.ApplyNoneDefer(now, d.DeferSeconds, run.ObsIssueSeq, run.Rev, S._issueSeq, Revision,
                 ref run.DeferReobserveAt,
                 () => ConsumeNoneIssue(run.ObsIssueSeq, run.Rev),

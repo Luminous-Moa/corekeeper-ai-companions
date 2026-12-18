@@ -94,12 +94,16 @@ public static partial class AIPlanner
             var have = AIGoalCountSources.Have(server, player, id, default, false);
             w.BagMaterial[name] = have.Material; w.BagTotal[name] = have.Total;   // 검수 M2: the total leaves the cursor slot out
         }
+        var visibleTiles = AIChestStock.VisibleChestTiles(server, player);
+        long nowUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        bool hasLooked = AIBase.JustLooked(nowUnix, out int2 lookedTile);
         var baseKeys = materialPlans == null ? null : new HashSet<string>(StringComparer.Ordinal);
         foreach (var ch in AIChestStock.Chests())
         {
             if (!ch.Opened) { w.Unseen.Add($"{ch.X},{ch.Y}"); continue; }
             if (!AIBaseStockTake.ConfirmedTable(ch.FromTable, ch.Fresh, 1)) w.Unseen.Add($"{ch.X},{ch.Y}");
-            var pc = new PlanChest { Key = $"{ch.X},{ch.Y}", X = ch.X, Y = ch.Y };
+            bool active = AIStockScope.IsActiveChest(ch.BaseId, visibleTiles.Contains(new int2(ch.X, ch.Y)), hasLooked && ch.X == lookedTile.x && ch.Y == lookedTile.y);
+            var pc = new PlanChest { Key = $"{ch.X},{ch.Y}", X = ch.X, Y = ch.Y, Active = active };
             foreach (var kv in ch.Items) if (kv.Value > 0) pc.Items[kv.Key] = kv.Value;
             if (pc.Items.Count == 0) continue;
             w.Chests.Add(pc);
@@ -112,13 +116,12 @@ public static partial class AIPlanner
             string k = (where ?? "") + "|" + (item ?? "");
             if (takeIn.TryGetValue(k, out var f)) return f;
             Id(item, out var iid);
-            var part = AIChestStock.TakeIn(server, player, where, iid);
+            var part = AIChestStock.TakeIn(server, player, where, iid, visibleTiles, nowUnix);
             var keys = new HashSet<string>(StringComparer.Ordinal);
             if (part != null) { foreach (var c in part.In) keys.Add($"{c.X},{c.Y}"); foreach (var c in part.NoWay) keys.Add($"{c.X},{c.Y}"); }
             return takeIn[k] = pc => keys.Contains(pc.Key);
         };
-        // a store step supplies a later take when every chest a store with its where may put into is one the take takes from (the executor's
-        // AIInventory.ChestWhere both ways over the known chests); a store naming no place picks its chest later: not counted
+        // a store step supplies a later take when every chest a store with its where may put into is one the take takes from
         var feeds = new Dictionary<string, bool>(StringComparer.Ordinal);
         w.StoreFeeds = (storeWhere, takeWhere, item) =>
         {
@@ -127,9 +130,9 @@ public static partial class AIPlanner
             f = false;
             if (!string.IsNullOrEmpty(storeWhere) && storeWhere != "null" && Id(item, out var iid))
             {
-                var into = new List<AIBase.ChestMem>();   // the report's chest stock (its snapshot's memories)
+                var into = new List<AIBase.ChestMem>();
                 foreach (var c in AIChestStock.Chests()) { var m = AIChestStock.MemAt(c.X, c.Y); if (m != null && AIInventory.ChestWhere(server, player, storeWhere, m, ObjectID.None, true)) into.Add(m); }
-                f = into.Count > 0 && into.TrueForAll(m => AIInventory.ChestWhere(server, player, takeWhere, m, iid));
+                f = into.Count > 0 && into.TrueForAll(m => AIInventory.ChestWhere(server, player, takeWhere, m, iid, false, visibleTiles, nowUnix));
             }
             return feeds[k] = f;
         };

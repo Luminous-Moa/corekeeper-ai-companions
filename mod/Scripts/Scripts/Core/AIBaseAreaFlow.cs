@@ -117,6 +117,7 @@ public sealed class JudgeJob
     public int Id; public JudgeKind Kind; public string BaseId = "base"; public int X, Y; public JudgeWhy Why; public int Gen;
     public JudgeState State = JudgeState.Queued;
     public int R;                                    // the window r of the next read
+    public int ReadSeq;                              // read attempt sequence to drop stale async map builds
     public long NotBefore, WaitSince = -1, LastLook = -1;
     public bool WaitLogged, HourLogged, ReadAgain, StoodIn;
     public object Map; public string MapHash = ""; public int Objects = -1, Defers;
@@ -324,7 +325,7 @@ public sealed class JudgeFlow
     /// </summary>
     /// ownKind (review-t1low L1): a T2 bumps this kind's generation only, not every kind of the base — the T2 that First makes once the
     /// switch is on again (the base moved while it was off; the other kinds, e.g. base_plan, may already work at the new point).
-    public JudgeTrig Trigger(JudgeKind kind, string baseId, int x, int y, JudgeWhy why, long now, int minR = 0, string member = null, bool ownKind = false, bool bypassCap = false)
+    public JudgeTrig Trigger(JudgeKind kind, string baseId, int x, int y, JudgeWhy why, long now, int minR = 0, string member = null, bool ownKind = false, bool bypassCap = false, bool reread = false)
     {
         if (!Registered(kind)) { Say($"trigger {Tag(why)} refused: kind {kind?.Name ?? "-"} not registered"); return JudgeTrig.Refused; }
         baseId = baseId ?? "base";
@@ -353,7 +354,22 @@ public sealed class JudgeFlow
                     if (bypass) old.BypassCap = true;
                     if (why == JudgeWhy.HostAnswer && old.What == "first") old.What = "notes";
                     if (test) SetOnly(old, member);
-                    if (minR > old.R) { old.R = minR; old.Map = null; old.State = JudgeState.Waiting; old.LastLook = -1; old.WaitSince = -1; }
+                    if (minR > old.R) { old.R = minR; old.Map = null; old.State = JudgeState.Waiting; old.LastLook = -1; old.WaitSince = -1; old.ReadSeq++; }
+                    else if (reread)
+                    {
+                        if (old.Review || old.Asked > 0)
+                        {
+                            if (!old.More || Rank(why) >= Rank(old.MoreWhy)) { old.MoreWhy = why; old.MoreOnly = test ? member : null; }
+                            if (bypass) old.MoreBypassCap = true;
+                            old.More = true;
+                            old.MoreR = Math.Max(old.MoreR, minR);
+                        }
+                        else
+                        {
+                            if (Rank(why) > Rank(old.Why)) old.Why = why;
+                            old.Map = null; old.State = JudgeState.Waiting; old.LastLook = -1; old.WaitSince = -1; old.ReadSeq++;
+                        }
+                    }
                     Say($"{head} merged into #{old.Id} ({old.State}: not sent yet)");
                     return JudgeTrig.Merged;
                 case JudgeState.Resting:
@@ -499,6 +515,7 @@ public sealed class JudgeFlow
                 }
                 Say($"wait load key {j.LoadKey} held after {Min(now - j.WaitSince)}{how}");
                 j.State = JudgeState.Reading;
+                j.ReadSeq++;
                 return new JudgeDo { Act = JudgeAct.Read, Job = j, Gen = j.Gen };   // C1 2차 N1: every JudgeDo carries its generation
             }
             case JudgeState.Ready:
@@ -596,9 +613,10 @@ public sealed class JudgeFlow
     /// table differs, the world changed): back to waiting with the next look waitMs later (UnreadMs; a lasting why UnreadLongMs) —
     /// not at once (that would hand the read out again the same frame). The log line only when the why changes.
     /// </summary>
-    public void Unread(JudgeJob j, long now, string why, long waitMs = UnreadMs)
+    public void Unread(JudgeJob j, long now, string why, long waitMs = UnreadMs, int readSeq = 0)
     {
         if (j == null || j != _active || j.State != JudgeState.Reading) return;
+        if (readSeq > 0 && readSeq != j.ReadSeq) return;
         j.State = JudgeState.Waiting; j.LastLook = now; j.NotBefore = now + Math.Max(0, waitMs);
         if (j.UnreadWhy != why) { j.UnreadWhy = why; Say($"read #{j.Id} not read: {why} — looking again in {Min(waitMs)}"); }
     }
@@ -609,13 +627,16 @@ public sealed class JudgeFlow
     /// the object-count guard — when it holds fewer than 90 % of the objects of the map judged before at this r (at most twice; then
     /// judged with a warning).
     /// </summary>
-    public void MapRead(JudgeJob j, JudgeMap m, long now)
+    public void MapRead(JudgeJob j, JudgeMap m, long now, int readSeq = 0)
     {
-        if (j == null || j != _active || j.State != JudgeState.Reading)
+        if (j == null || j != _active || j.State != JudgeState.Reading || (readSeq > 0 && readSeq != j.ReadSeq))
         {
             // C1 2차 N4: a job still there (a wider r joined in while it was read) reads again — not gone
             bool alive = j != null && j.State != JudgeState.Done && _jobs.Contains(j);
-            Say(!alive ? $"read dropped #{j?.Id}: the job is gone" : j.State == JudgeState.Waiting ? $"read dropped #{j.Id}: 작업이 남아 다시 읽는 중 (r={j.R})" : $"read dropped #{j.Id}: not reading ({j.State})");
+            Say(!alive ? $"read dropped #{j?.Id}: the job is gone"
+                : readSeq > 0 && readSeq != j.ReadSeq ? $"read dropped #{j.Id}: stale read #{readSeq} (now #{j.ReadSeq})"
+                : j.State == JudgeState.Waiting ? $"read dropped #{j.Id}: 작업이 남아 다시 읽는 중 (r={j.R})"
+                : $"read dropped #{j.Id}: not reading ({j.State})");
             return;
         }
         j.State = JudgeState.Waiting; j.LastLook = -1;

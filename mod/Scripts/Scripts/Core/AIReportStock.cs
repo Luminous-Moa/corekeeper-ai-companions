@@ -22,6 +22,7 @@ public sealed class StockBaseFacts
     public int Distance;
     public List<StockOutpostFact> Outposts = new List<StockOutpostFact>();
     public BaseAreaFact Area;   // the main base's range record as read at Gather (null: no record or the switch off)
+    public List<BasePlanPrefView> PlanPrefs;
 }
 
 public sealed class StockBagStorable
@@ -56,10 +57,24 @@ public sealed class StockChestRow
     public long OpenedUnix, SeenUnix;
     public float Dist;
     public string RoleTag = "";
+    public ChestRoleFact Role = ChestRoleFact.None;
     public bool ShownInTeam;
-    public bool JustLooked;   // the chest this member's last look goal opened, within AIChestPointRules.JustLookedSeconds
+    public bool InView;
+    public bool JustLooked;
+    public bool GoalTargeted;
+    public bool OutsideActive => AIStockScope.IsOutsideReportChest(BaseId, InView, JustLooked, GoalTargeted);
+    // True when the chest belongs to the active prompt surface (any base chest in team.base, or an active outside chest).
+    // Remains true in >40 area-summary mode because area summary lines still represent those active chests.
+    public bool PromptVisible => !string.IsNullOrEmpty(BaseId) || OutsideActive;
     public ChestWay Way;
     public Dictionary<string, int> Items = new Dictionary<string, int>(StringComparer.Ordinal);
+}
+
+public sealed class StockBaseBound
+{
+    public string Id = "";
+    public int X, Y, R;
+    public List<(int x1, int y1, int x2, int y2)> Boxes = new List<(int, int, int, int)>();
 }
 
 // one chest area (AIChestAreas): its id, its tile square, how many chests and the nearest one's distance from the member
@@ -70,12 +85,23 @@ public sealed class ChestAreaFact
     public float Near;
 }
 
+public sealed class ChestPeerSealFact
+{
+    public int X, Y;
+    public string By = "";
+    public long Unix;
+    public int NeedDamage;
+    public int TestedDamage;
+}
+
 public sealed class StockChestAreaLine
 {
     public ChestAreaFact Area = new ChestAreaFact();
     public int OpenedCount;
     public int FoodChests;
     public List<string> Foods = new List<string>();
+    public int SealedCount;
+    public List<string> SealedCoords = new List<string>();
 }
 
 public enum StockChestIdKind { Chest, Area, Base }
@@ -91,6 +117,7 @@ public sealed class StockChestIdRow
     public int AreaCount;
     public bool Main;
     public int X, Y, Dist;
+    public string SealTag = "";
 }
 
 // one bag slot: Amount is the item's amount (durability or fill when it has one), MaxDurability / MaxFullness 0 when it has none
@@ -136,6 +163,7 @@ public sealed class StockPlaceChestRow
     public int AreaCount;
     public bool InMain;
     public long SeenUnix;
+    public string SealTag = "";
 }
 
 public sealed class ReportStockFacts
@@ -154,6 +182,10 @@ public sealed class ReportStockFacts
     public int FarmSeedsInChests;
     public List<StockPlaceChestRow> PlaceChests = new List<StockPlaceChestRow>();
     public TeamFacts Team;
+    public string StandingBaseId = "";
+    public List<StockBaseBound> BaseBounds = new List<StockBaseBound>();
+    public List<(int x, int y)> Targeted = new List<(int, int)>();
+    public List<(string item, int x, int y)> TargetedTakes = new List<(string, int, int)>();
 }
 
 public readonly struct TeamRenderResult
@@ -182,15 +214,25 @@ public static class AIReportStock
 
     public static string Esc(string s)
     {
-        var t = (s ?? "").Replace("\\", "\\\\").Replace("\"", "\\\"").Replace("\n", " ");
-        for (int i = 0; i < t.Length; i++)
-            if (t[i] < ' ')
-            {
-                var c = t.ToCharArray();
-                for (int j = i; j < c.Length; j++) if (c[j] < ' ') c[j] = ' ';
-                return new string(c);
-            }
-        return t;
+        if (string.IsNullOrEmpty(s)) return "";
+        int first = -1;
+        for (int i = 0; i < s.Length; i++)
+        {
+            char ch = s[i];
+            if (ch == '\\' || ch == '"' || ch < ' ') { first = i; break; }
+        }
+        if (first < 0) return s;
+        var sb = new StringBuilder(s.Length + 8);
+        if (first > 0) sb.Append(s, 0, first);
+        for (int i = first; i < s.Length; i++)
+        {
+            char ch = s[i];
+            if (ch == '\\') sb.Append("\\\\");
+            else if (ch == '"') sb.Append("\\\"");
+            else if (ch < ' ') sb.Append(' ');
+            else sb.Append(ch);
+        }
+        return sb.ToString();
     }
 
     public static string Ago(long unix, long nowUnix)
@@ -220,6 +262,32 @@ public static class AIReportStock
         return head + $"{when} 빈 칸 {c.Free}/{c.Slots}, 든 것 {ItemsText(c.Items)}";
     }
 
+    public static ChestPeerSealFact FindPeerSeal(IList<ChestPeerSealFact> seals, int x, int y)
+    {
+        if (seals == null) return null;
+        for (int i = 0; i < seals.Count; i++)
+        {
+            var s = seals[i];
+            if (s != null && s.X == x && s.Y == y) return s;
+        }
+        return null;
+    }
+
+    public static ChestWay MergeChestWay(ChestWay own, ChestPeerSealFact peer, int myPlannedDamage, bool inBase = false)
+    {
+        if (own.ToolSeal && own.NeedDamage > 0)
+        {
+            if (inBase || (myPlannedDamage >= 0 && myPlannedDamage > own.NeedDamage))
+                return default;
+            return new ChestWay(true, own.AtUnix, own.HasFrom, own.FromX, own.FromY, own.Why, true, own.NeedDamage, myPlannedDamage >= 0 ? myPlannedDamage : own.TestedDamage, own.SealedBy);
+        }
+        if (!inBase && peer != null && peer.NeedDamage > 0 && (myPlannedDamage < 0 || myPlannedDamage <= peer.NeedDamage))
+            return new ChestWay(true, peer.Unix, false, 0, 0, "", true, peer.NeedDamage, myPlannedDamage >= 0 ? myPlannedDamage : peer.TestedDamage, peer.By);
+        return own;
+    }
+
+    public static string SealTagOf(ChestWay w) => w.ToolSeal && w.NeedDamage > 0 ? $"도구 부족 벽(필요 >{w.NeedDamage})" : "";
+
     public static List<string> ChestLines(ReportStockFacts f, Func<string, string> esc, bool includeTeamShown = false)
     {
         var lines = new List<string>();
@@ -231,7 +299,15 @@ public static class AIReportStock
             {
                 if (a == null) continue;
                 string food = a.FoodChests > 0 ? $", 마지막으로 열었을 때 음식이 든 상자 {a.FoodChests}개({string.Join(", ", a.Foods)})" : "";
-                lines.Add($"\"{esc($"{AreaText(a.Area, false)} — 열어 본 것 {a.OpenedCount}개{food}; 상자별 내용은 그 구역에 가서 봄")}\"");
+                string sealedPart = "";
+                if (a.SealedCount > 0)
+                {
+                    string coords = a.SealedCoords != null && a.SealedCoords.Count > 0
+                        ? $"({string.Join(", ", a.SealedCoords)}{(a.SealedCount > a.SealedCoords.Count ? " 등" : "")})"
+                        : "";
+                    sealedPart = $", 도구 부족 막힘 {a.SealedCount}개{coords}";
+                }
+                lines.Add($"\"{esc($"{AreaText(a.Area, false)} — 열어 본 것 {a.OpenedCount}개{food}{sealedPart}; 상자별 내용은 그 구역에 가서 봄")}\"");
             }
             string jlArea = JustLookedLine(f, esc, includeTeamShown, areaMode: true);
             if (jlArea != null) lines.Add(jlArea);
@@ -239,7 +315,7 @@ public static class AIReportStock
         }
         foreach (var c in f.Chests)
         {
-            if (c == null || (!includeTeamShown && c.ShownInTeam)) continue;
+            if (!ShouldIncludeChestLine(c, includeTeamShown)) continue;
             string line = ChestText(c, f.AsOfUnix) + AIStockWords.ChestNoWayTail(c.Way, f.AsOfUnix);
             lines.Add($"\"{esc(line)}\"");
         }
@@ -248,14 +324,13 @@ public static class AIReportStock
         return lines;
     }
 
-    // The chest a look just opened, one line after the others when its own chest line is not among them (the area lines, or a
-    // chest the team table shows): at most one.
+    // The chest a look just opened, one line after the others when its own chest line is not among them: at most one.
     static string JustLookedLine(ReportStockFacts f, Func<string, string> esc, bool includeTeamShown, bool areaMode)
     {
         foreach (var c in f.Chests)
         {
             if (c == null || !c.JustLooked) continue;
-            if (!areaMode && (includeTeamShown || !c.ShownInTeam)) return null;
+            if (!areaMode && ShouldIncludeChestLine(c, includeTeamShown)) return null;
             return $"\"{esc(AIChestPointRules.JustLookedHead + ChestText(c, f.AsOfUnix))}\"";
         }
         return null;
@@ -280,7 +355,16 @@ public static class AIReportStock
         }
         string outPart = outposts.Count > 0 ? $",\"outposts\":[{string.Join(",", outposts)}]" : "";
         string where = b.HasWhere || b.MainSet ? AIWorldBaseSet.MainText(b.MainSet, b.MainX, b.MainY, b.MainBy) : "";
-        return $"\"base\":{{\"where\":\"{esc(where)}\",\"distance\":{b.Distance.ToString(CultureInfo.InvariantCulture)}{outPart}{AIBaseAreaReport.FieldsOf(b.Area, esc)}}}";
+        string prefPart = "";
+        if (b.PlanPrefs != null && b.PlanPrefs.Count > 0)
+        {
+            var prefs = new List<string>(b.PlanPrefs.Count);
+            foreach (var p in b.PlanPrefs)
+                if (p != null && !string.IsNullOrEmpty(p.Id) && !string.IsNullOrEmpty(p.Text))
+                    prefs.Add($"{{\"id\":\"{esc(p.Id)}\",\"text\":\"{esc(p.Text)}\"}}");
+            if (prefs.Count > 0) prefPart = $",\"plan_prefs\":[{string.Join(",", prefs)}]";
+        }
+        return $"\"base\":{{\"where\":\"{esc(where)}\",\"distance\":{b.Distance.ToString(CultureInfo.InvariantCulture)}{outPart}{AIBaseAreaReport.FieldsOf(b.Area, esc)}{prefPart}}}";
     }
 
     public static string BagStorableText(IList<StockBagStorable> list)
@@ -302,6 +386,86 @@ public static class AIReportStock
 
     public static string TeamJson(ReportStockFacts f, Func<string, string> esc) =>
         f?.Team == null ? null : AIShareBoard.RenderTeamJson(f.Team, esc);
+
+    public const int CoopBudgetChars = 600;
+
+    // Renders state.world.team.coop array with a separate budget (up to 4 items, ~600 chars). Returns null when empty.
+    public static string RenderCoopArrayJson(
+        IList<CoopView> coop,
+        Func<string, string> esc,
+        int maxItems = CoopParams.MaxSnapshotItems,
+        int maxChars = CoopBudgetChars)
+    {
+        if (coop == null || coop.Count == 0 || maxItems <= 0) return null;
+        string E(string s) => esc == null ? Esc(s) : esc(s ?? "");
+        var entries = new List<string>(Math.Min(maxItems, coop.Count));
+        int totalChars = 2; // "[]"
+        for (int i = 0; i < coop.Count && entries.Count < maxItems; i++)
+        {
+            var v = coop[i];
+            if (v == null) continue;
+            string itemJson = RenderCoopItemJson(v, E);
+            int addChars = itemJson.Length + (entries.Count > 0 ? 1 : 0);
+            if (entries.Count > 0 && maxChars > 0 && totalChars + addChars > maxChars) break;
+            entries.Add(itemJson);
+            totalChars += addChars;
+        }
+        return entries.Count == 0 ? null : "[" + string.Join(",", entries) + "]";
+    }
+
+    private static string RenderCoopItemJson(CoopView v, Func<string, string> E)
+    {
+        var sb = new StringBuilder();
+        sb.Append("{\"id\":\"").Append(E(v.Id)).Append('"');
+        sb.Append(",\"kind\":\"").Append(E(v.Kind)).Append('"');
+        sb.Append(",\"state\":\"").Append(E(v.State)).Append('"');
+        sb.Append(",\"by\":\"").Append(E(v.ByName)).Append('"');
+        sb.Append(",\"what\":\"").Append(E(v.What)).Append('"');
+        if (!string.IsNullOrEmpty(v.Where)) sb.Append(",\"where\":\"").Append(E(v.Where)).Append('"');
+        if (!string.IsNullOrEmpty(v.Item)) sb.Append(",\"item\":\"").Append(E(v.Item)).Append('"');
+        if (v.Count > 0) sb.Append(",\"count\":").Append(v.Count);
+        if (v.Kind == "help" && !string.IsNullOrEmpty(v.Item))
+            sb.Append(",\"delivered\":").Append(v.DeliveredCount);
+        if (v.Need > 0) sb.Append(",\"need\":").Append(v.Need);
+        if (v.ToNames != null && v.ToNames.Count > 0)
+        {
+            sb.Append(",\"to\":[");
+            for (int i = 0; i < v.ToNames.Count; i++)
+            {
+                if (i > 0) sb.Append(',');
+                sb.Append('"').Append(E(v.ToNames[i])).Append('"');
+            }
+            sb.Append(']');
+        }
+        if (v.Partners != null && v.Partners.Count > 0)
+        {
+            sb.Append(",\"partners\":[");
+            for (int i = 0; i < v.Partners.Count; i++)
+            {
+                if (i > 0) sb.Append(',');
+                sb.Append('"').Append(E(v.Partners[i])).Append('"');
+            }
+            sb.Append(']');
+        }
+        if (v.Responses != null && v.Responses.Count > 0)
+        {
+            sb.Append(",\"responses\":[");
+            for (int i = 0; i < v.Responses.Count; i++)
+            {
+                var r = v.Responses[i];
+                if (i > 0) sb.Append(',');
+                sb.Append("{\"who\":\"").Append(E(r.WhoName)).Append("\",\"state\":\"").Append(E(r.State)).Append('"');
+                if (!string.IsNullOrEmpty(r.Note)) sb.Append(",\"note\":\"").Append(E(r.Note)).Append('"');
+                if (r.Rounds > 0) sb.Append(",\"rounds\":").Append(r.Rounds);
+                sb.Append('}');
+            }
+            sb.Append(']');
+        }
+        sb.Append(",\"ago_s\":").Append(Math.Max(0, v.AgeSeconds));
+        if (!string.IsNullOrEmpty(v.CloseReason)) sb.Append(",\"close_reason\":\"").Append(E(v.CloseReason)).Append('"');
+        sb.Append('}');
+        return sb.ToString();
+    }
 
     // Renders team JSON and derives local mutual-exclusion sets only when team rendering succeeds.
     // On failure or absent team, returns TeamRenderResult.None so outside-team paths recover without mutating Gather history or outside_lines.
@@ -363,7 +527,9 @@ public static class AIReportStock
         if (r == null) return "";
         if (r.Kind == StockChestIdKind.Area) return $"구역 상자 {r.AreaCount}개";
         if (r.Kind == StockChestIdKind.Base) return AIBasePick.Desc(r.Main, r.X, r.Y, r.Dist);
-        return r.ObjectId + (!r.Opened ? ", 안 열어 봄" : "");
+        string desc = r.ObjectId + (!r.Opened ? ", 안 열어 봄" : "");
+        if (!string.IsNullOrEmpty(r.SealTag)) desc += ", " + r.SealTag;
+        return desc;
     }
 
     // a bag slot's state: the wear (AIGearWear.StateFacts) of a durability item, the fill of a fillable one, else null
@@ -405,7 +571,8 @@ public static class AIReportStock
         float dist = r.Dist;
         if (r.IsChestArea) return $"{r.Key} 공용 상자, {dist:F0}칸 — {r.AreaId} 구역의 상자 {r.AreaCount}개 중 가장 가까운 것{(r.InMain ? ", 기지 안" : "")}";
         string ago = r.SeenUnix > 0 ? $", {Ago(r.SeenUnix, nowUnix)}에 봄" : "";
-        return $"{r.Key} 공용 상자, {dist:F0}칸{(r.InMain ? ", 기지 안" : "")}{ago}";
+        string seal = !string.IsNullOrEmpty(r.SealTag) ? ", " + r.SealTag : "";
+        return $"{r.Key} 공용 상자, {dist:F0}칸{(r.InMain ? ", 기지 안" : "")}{ago}{seal}";
     }
 
     public static int FarmSeedsCount(ReportStockFacts f) => f?.FarmSeedsInChests ?? 0;
@@ -422,8 +589,45 @@ public static class AIReportStock
         return res;
     }
 
-    private static bool ShouldIncludeChestLine(StockChestRow c, bool includeTeamShown)
-        => c != null && (includeTeamShown || !c.ShownInTeam);
+    // Single inclusion predicate shared by ChestLines and RenderedChestSideIndices.
+    public static bool ShouldIncludeChestLine(StockChestRow c, bool includeTeamShown)
+    {
+        if (c == null) return false;
+        if (!string.IsNullOrEmpty(c.BaseId)) return includeTeamShown || !c.ShownInTeam;
+        return c.OutsideActive;
+    }
+
+    // Returns true when a chest row is eligible for state.world.places before area splitting.
+    public static bool ShouldIncludePlaceChest(StockChestRow c)
+        => c != null && !c.ShownInTeam && (string.IsNullOrEmpty(c.BaseId) ? c.OutsideActive : true);
+
+    // Filters individual chest candidates for inventory_actions.chest_ids before area splitting.
+    public static List<StockChestRow> FilterChestIdCandidates(IList<StockChestRow> chests, IList<StockPart> scopes)
+    {
+        var baseUnseenKeys = new HashSet<string>(StringComparer.Ordinal);
+        if (scopes != null)
+        {
+            for (int i = 0; i < scopes.Count; i++)
+            {
+                var p = scopes[i];
+                if (p == null || string.IsNullOrEmpty(p.Scope) || !p.Scope.StartsWith("base:", StringComparison.Ordinal)) continue;
+                for (int j = 0; j < p.Unseen.Count && j < AIStockScope.UnseenShown; j++)
+                    if (p.Unseen[j] != null && !string.IsNullOrEmpty(p.Unseen[j].Key)) baseUnseenKeys.Add(p.Unseen[j].Key);
+            }
+        }
+        var res = new List<StockChestRow>();
+        if (chests == null) return res;
+        for (int i = 0; i < chests.Count; i++)
+        {
+            var c = chests[i];
+            if (c == null) continue;
+            bool keep = string.IsNullOrEmpty(c.BaseId)
+                ? c.OutsideActive
+                : (c.Way.NoWay || c.JustLooked || c.GoalTargeted || baseUnseenKeys.Contains(c.Key));
+            if (keep) res.Add(c);
+        }
+        return res;
+    }
 
     public static void RenderedChestSideIndices(
         ReportStockFacts f,
@@ -457,38 +661,18 @@ public static class AIReportStock
     }
 
     public static string BridgeJson(ReportStockFacts f)
-        => BridgeJsonCore(f, includeTeamShown: f?.Team == null, recomputeFromRendered: false);
+        => BridgeJsonCore(f, includeTeamShown: false);
 
     public static string BridgeJson(ReportStockFacts f, bool includeTeamShown)
-        => BridgeJsonCore(f, includeTeamShown: includeTeamShown, recomputeFromRendered: true);
+        => BridgeJsonCore(f, includeTeamShown: includeTeamShown);
 
-    private static string BridgeJsonCore(ReportStockFacts f, bool includeTeamShown, bool recomputeFromRendered)
+    private static string BridgeJsonCore(ReportStockFacts f, bool includeTeamShown)
     {
         if (f == null) return "{\"v\":2,\"scopes\":{},\"outside_lines\":[],\"stations\":[],\"chests\":[]}";
-        IList<StockOutsideLine> outsideLines;
-        List<(int x, int y, int line)> chestNoWay;
-        if (recomputeFromRendered)
-        {
-            RenderedChestSideIndices(f, includeTeamShown, out var computedOutside, out chestNoWay);
-            outsideLines = computedOutside;
-        }
-        else
-        {
-            outsideLines = f.OutsideLines;
-            chestNoWay = new List<(int x, int y, int line)>();
-            var areaLines = includeTeamShown ? f.ChestAreaLinesAll : f.ChestAreaLines;
-            if (areaLines == null && f.Chests != null)
-            {
-                int lineIdx = 0;
-                for (int i = 0; i < f.Chests.Count; i++)
-                {
-                    var c = f.Chests[i];
-                    if (!ShouldIncludeChestLine(c, includeTeamShown)) continue;
-                    if (c.Way.NoWay) chestNoWay.Add((c.X, c.Y, lineIdx));
-                    lineIdx++;
-                }
-            }
-        }
+        RenderedChestSideIndices(f, includeTeamShown, out var computedOutside, out var chestNoWay);
+        IList<StockOutsideLine> outsideLines = !includeTeamShown && f.OutsideLines != null && f.OutsideLines.Count > 0
+            ? (IList<StockOutsideLine>)f.OutsideLines
+            : computedOutside;
 
         var sb = new StringBuilder();
         sb.Append("{\"v\":").Append(SideV.ToString(CultureInfo.InvariantCulture)).Append(",\"scopes\":{");
@@ -537,13 +721,30 @@ public static class AIReportStock
             {
                 var c = f.Chests[i];
                 if (i > 0) sb.Append(',');
-                sb.Append($"{{\"key\":{Str(c.Key)},\"id\":{Str(c.Id)},\"x\":{c.X.ToString(CultureInfo.InvariantCulture)},\"y\":{c.Y.ToString(CultureInfo.InvariantCulture)},\"base\":{Str(c.BaseId)}}}");
+                sb.Append("{\"key\":").Append(Str(c.Key))
+                  .Append(",\"id\":").Append(Str(c.Id))
+                  .Append(",\"x\":").Append(c.X.ToString(CultureInfo.InvariantCulture))
+                  .Append(",\"y\":").Append(c.Y.ToString(CultureInfo.InvariantCulture))
+                  .Append(",\"base\":").Append(Str(c.BaseId))
+                  .Append(",\"opened\":").Append(c.Opened ? "true" : "false")
+                  .Append(",\"free\":").Append(c.Free.ToString(CultureInfo.InvariantCulture))
+                  .Append(",\"slots\":").Append(c.Slots.ToString(CultureInfo.InvariantCulture))
+                  .Append(",\"opened_unix\":").Append(c.OpenedUnix.ToString(CultureInfo.InvariantCulture))
+                  .Append(",\"noway\":").Append(c.Way.NoWay ? "true" : "false")
+                  .Append(",\"from_table\":").Append(c.FromTable ? "true" : "false")
+                  .Append(",\"table_live\":").Append(c.TableLive ? "true" : "false")
+                  .Append(",\"table_stale\":").Append(c.TableStale ? "true" : "false")
+                  .Append(",\"prompt_visible\":").Append(c.PromptVisible ? "true" : "false")
+                  .Append(",\"role\":").Append(RoleJson(c.Role));
+                if ((!string.IsNullOrEmpty(c.BaseId) || c.GoalTargeted) && c.Opened)
+                    sb.Append(",\"items\":").Append(ItemsJson(c.Items));
+                sb.Append('}');
             }
         }
         sb.Append(']');
         var baseNoWay = new List<(int x, int y)>();
         var baseNoWaySeen = new HashSet<(int, int)>();
-        if ((!recomputeFromRendered || !includeTeamShown) && f.Team?.KeptBaseRows != null)
+        if (!includeTeamShown && f.Team?.KeptBaseRows != null)
         {
             for (int i = 0; i < f.Team.KeptBaseRows.Count; i++)
             {
@@ -575,7 +776,126 @@ public static class AIReportStock
             }
             sb.Append("]}");
         }
+        sb.Append(",\"standing\":").Append(Str(f.StandingBaseId ?? ""));
+        if (!includeTeamShown && f.Team?.KeptBaseRows != null)
+        {
+            int headOffset = f.Team.HeadLines?.Count ?? 0;
+            var baseLines = new List<(string baseId, int line, string head, string tail)>();
+            for (int i = 0; i < f.Team.KeptBaseRows.Count; i++)
+            {
+                var row = f.Team.KeptBaseRows[i];
+                if (row == null || !row.Chest || row.NoWay) continue;
+                baseLines.Add((row.BaseId ?? "", headOffset + i, AIShareBoard.BaseChestHead(row), AIShareBoard.BaseChestTail(row)));
+            }
+            if (baseLines.Count > 0)
+            {
+                sb.Append(",\"base_lines\":[");
+                for (int i = 0; i < baseLines.Count; i++)
+                {
+                    if (i > 0) sb.Append(',');
+                    var bl = baseLines[i];
+                    sb.Append("{\"base\":").Append(Str(bl.baseId))
+                      .Append(",\"line\":").Append(bl.line.ToString(CultureInfo.InvariantCulture))
+                      .Append(",\"head\":").Append(Str(bl.head))
+                      .Append(",\"tail\":").Append(Str(bl.tail))
+                      .Append('}');
+                }
+                sb.Append(']');
+            }
+        }
+        if (f.BaseBounds != null && f.BaseBounds.Count > 0)
+        {
+            sb.Append(",\"base_bounds\":[");
+            for (int i = 0; i < f.BaseBounds.Count; i++)
+            {
+                var bb = f.BaseBounds[i];
+                if (i > 0) sb.Append(',');
+                sb.Append("{\"id\":").Append(Str(bb?.Id ?? ""))
+                  .Append(",\"x\":").Append((bb?.X ?? 0).ToString(CultureInfo.InvariantCulture))
+                  .Append(",\"y\":").Append((bb?.Y ?? 0).ToString(CultureInfo.InvariantCulture))
+                  .Append(",\"r\":").Append((bb?.R ?? 0).ToString(CultureInfo.InvariantCulture))
+                  .Append(",\"boxes\":[");
+                if (bb?.Boxes != null)
+                {
+                    for (int j = 0; j < bb.Boxes.Count; j++)
+                    {
+                        if (j > 0) sb.Append(',');
+                        var bx = bb.Boxes[j];
+                        sb.Append('[').Append(bx.x1.ToString(CultureInfo.InvariantCulture))
+                          .Append(',').Append(bx.y1.ToString(CultureInfo.InvariantCulture))
+                          .Append(',').Append(bx.x2.ToString(CultureInfo.InvariantCulture))
+                          .Append(',').Append(bx.y2.ToString(CultureInfo.InvariantCulture)).Append(']');
+                    }
+                }
+                sb.Append("]}");
+            }
+            sb.Append(']');
+        }
+        if (f.Targeted != null && f.Targeted.Count > 0)
+        {
+            sb.Append(",\"targeted\":[");
+            for (int i = 0; i < f.Targeted.Count; i++)
+            {
+                if (i > 0) sb.Append(',');
+                sb.Append('[').Append(f.Targeted[i].x.ToString(CultureInfo.InvariantCulture))
+                  .Append(',').Append(f.Targeted[i].y.ToString(CultureInfo.InvariantCulture)).Append(']');
+            }
+            sb.Append(']');
+        }
+        if (f.TargetedTakes != null && f.TargetedTakes.Count > 0)
+        {
+            sb.Append(",\"targeted_takes\":[");
+            for (int i = 0; i < f.TargetedTakes.Count; i++)
+            {
+                if (i > 0) sb.Append(',');
+                var tt = f.TargetedTakes[i];
+                sb.Append("{\"item\":").Append(Str(tt.item))
+                  .Append(",\"x\":").Append(tt.x.ToString(CultureInfo.InvariantCulture))
+                  .Append(",\"y\":").Append(tt.y.ToString(CultureInfo.InvariantCulture))
+                  .Append('}');
+            }
+            sb.Append(']');
+        }
         sb.Append('}');
+        return sb.ToString();
+    }
+
+    private static string GroupWireName(int g)
+    {
+        switch (g)
+        {
+            case ChestGroup.Mineral: return "mineral";
+            case ChestGroup.Block: return "block";
+            case ChestGroup.Material: return "material";
+            case ChestGroup.Food: return "food";
+            case ChestGroup.Gear: return "gear";
+            case ChestGroup.Placeable: return "placeable";
+            default: return "";
+        }
+    }
+
+    private static string RoleJson(ChestRoleFact role)
+    {
+        if (role == null || role.Kind == ChestRoleKind.None || role.Kind == ChestRoleKind.Spare)
+            return "{\"kind\":\"none\",\"groups\":[],\"tag\":\"\"}";
+        if (role.Kind == ChestRoleKind.Keep)
+            return "{\"kind\":\"keep\",\"groups\":[],\"tag\":" + Str(role.Text) + "}";
+        if (role.Kind == ChestRoleKind.Unused)
+            return "{\"kind\":\"unused\",\"groups\":[],\"tag\":" + Str(role.Text) + "}";
+        var sb = new StringBuilder("{\"kind\":\"groups\",\"groups\":[");
+        bool first = true;
+        if (role.GroupList != null)
+        {
+            for (int i = 0; i < role.GroupList.Count; i++)
+            {
+                string name = GroupWireName(role.GroupList[i]);
+                if (name.Length == 0) continue;
+                if (!first) sb.Append(',');
+                first = false;
+                sb.Append(Str(name));
+            }
+        }
+        sb.Append("],\"tag\":").Append(Str(role.Text)).Append('}');
         return sb.ToString();
     }
 

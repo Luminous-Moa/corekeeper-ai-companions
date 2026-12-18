@@ -204,6 +204,7 @@ public sealed class StoreAsk
     public int Keep = -1;        // -1 = none given (count and keep may both be given: both hold, 검수 review2 새2)
     public string Named = "";    // the original where (chest:… / base / "")
     public string NamedKey;      // the chest key the where named, or null
+    public bool ForceUnused;     // true when the original store targeted an [안 씀] chest (preserved across avoid/re-expansions)
 }
 // 검수 review2 B'3: what a store may put — the game side's storable list (AIBase.Storable: no tools, weapons, food …), one row per bag
 // slot, with its group and stack size (not the raw bag)
@@ -583,18 +584,20 @@ public static partial class AIChestSort
         sub = (six ? 0 : 10) + (c.Has(item) > 0 ? 0 : c.Opened ? 1 : 2);
         return 5;
     }
-    // the chests in deposit order for one item (ties: nearer, more free, key); keep and full ones left out
-    public static List<(SortChest c, int rank)> RoleOrder(IList<SortChest> chests, ChestRoleTable t, int g, string item, int stack, float fromX, float fromY, bool anyRoom = false)
+    // the chests in deposit order for one item (within the same role rank, healthy chests sort ahead of way-failed ones)
+    public static List<(SortChest c, int rank)> RoleOrder(IList<SortChest> chests, ChestRoleTable t, int g, string item, int stack, float fromX, float fromY, bool anyRoom = false, Func<int, int, int> wayRank = null)
     {
-        var l = new List<(SortChest c, int rank, int sub, float d)>();
+        var l = new List<(SortChest c, int rank, int way, int sub, float d)>();
         if (chests != null) foreach (var c in chests)
             {
                 int r = RoleRank(c, t, g, item, stack, out int sub, anyRoom); if (r < 0) continue;
-                l.Add((c, r, sub, (c.X - fromX) * (c.X - fromX) + (c.Y - fromY) * (c.Y - fromY)));
+                int w = wayRank != null ? wayRank(c.X, c.Y) : 0;
+                l.Add((c, r, w, sub, (c.X - fromX) * (c.X - fromX) + (c.Y - fromY) * (c.Y - fromY)));
             }
         l.Sort((a, b) =>
         {
             int d = a.rank.CompareTo(b.rank); if (d != 0) return d;
+            d = a.way.CompareTo(b.way); if (d != 0) return d;
             d = a.sub.CompareTo(b.sub); if (d != 0) return d;
             d = a.d.CompareTo(b.d); if (d != 0) return d;
             d = b.c.Free.CompareTo(a.c.Free); if (d != 0) return d;
@@ -862,7 +865,7 @@ public static partial class AIChestSort
     // table was read and is not stale. 검수 review2 새1: one scratch copy of the chests and the roles for all the items — every share
     // takes its slots (Free, the item's stack) and a spare it goes into becomes g's next chest in the copy (RoleChanges), and the ranks
     // are asked again (RoleRank itself changes nothing). 새2: count and keep both hold. 새3: no table / nothing / no room → Status, no step.
-    public static ExpandResult Expand(StoreAsk ask, IList<StoreItem> items, IList<SortChest> chests, ChestRoleTable t, bool tableOk, float fromX, float fromY)
+    public static ExpandResult Expand(StoreAsk ask, IList<StoreItem> items, IList<SortChest> chests, ChestRoleTable t, bool tableOk, float fromX, float fromY, Func<int, int, int> wayRank = null)
     {
         var res = new ExpandResult { Named = ask?.Named ?? "", NamedKey = ask?.NamedKey };
         if (ask == null) { res.Status = ExpandStatus.NothingToStore; return res; }
@@ -893,8 +896,8 @@ public static partial class AIChestSort
         bool any = false;
         // X3 (design 3-2 'Expand 지목'): a gear item named into a [안 씀] chest goes there; full → another [안 씀] (nearest), none → no room.
         // Any other item (or no [안 씀] named) by the roles as before
-        bool unusedNamed = ask.NamedKey != null && roles.IsUnused(ask.NamedKey);
-        List<(SortChest c, int rank)> Order(int g, string item, int stack) => unusedNamed && g == ChestGroup.Gear ? UnusedOrder(view, roles, ask.NamedKey, item, stack, fromX, fromY) : RoleOrder(view, roles, g, item, stack, fromX, fromY);
+        bool unusedNamed = ask.ForceUnused || (ask.NamedKey != null && roles.IsUnused(ask.NamedKey));
+        List<(SortChest c, int rank)> Order(int g, string item, int stack) => unusedNamed && g == ChestGroup.Gear ? UnusedOrder(view, roles, ask.NamedKey, item, stack, fromX, fromY, wayRank) : RoleOrder(view, roles, g, item, stack, fromX, fromY, wayRank: wayRank);
         foreach (var it in put)
         {
             int a = it.N;
@@ -940,12 +943,17 @@ public static partial class AIChestSort
         if (res.Steps.Count == 1 && res.Over.Count == 0 && res.Left.Count == 0 && res.Capped.Count == 0 && res.RoleChanges.Count == 0 && ask.NamedKey != null && res.Steps[0].Chest == ask.NamedKey) res.Unchanged = true;
         return res;
     }
-    // X3: the [안 씀] chests with room for a gear item — the named one first, then the others nearest first (rank 0: in place)
-    static List<(SortChest c, int rank)> UnusedOrder(IList<SortChest> chests, ChestRoleTable t, string named, string item, int stack, float fromX, float fromY)
+    // [안 씀] chests with room for a gear item: named chest first, then healthy chests ahead of way-failed ones, nearest first.
+    static List<(SortChest c, int rank)> UnusedOrder(IList<SortChest> chests, ChestRoleTable t, string named, string item, int stack, float fromX, float fromY, Func<int, int, int> wayRank = null)
     {
-        var l = new List<(SortChest c, float d)>();
-        foreach (var c in chests) if (c != null && t.IsUnused(c.Key) && Room(c, item, stack) > 0) l.Add((c, c.Key == named ? -1f : (c.X - fromX) * (c.X - fromX) + (c.Y - fromY) * (c.Y - fromY)));
-        l.Sort((a, b) => { int d = a.d.CompareTo(b.d); return d != 0 ? d : string.CompareOrdinal(a.c.Key, b.c.Key); });
+        var l = new List<(SortChest c, bool isNamed, int way, float d)>();
+        foreach (var c in chests) if (c != null && t.IsUnused(c.Key) && Room(c, item, stack) > 0) l.Add((c, c.Key == named, wayRank != null ? wayRank(c.X, c.Y) : 0, (c.X - fromX) * (c.X - fromX) + (c.Y - fromY) * (c.Y - fromY)));
+        l.Sort((a, b) =>
+        {
+            int d = b.isNamed.CompareTo(a.isNamed); if (d != 0) return d;
+            d = a.way.CompareTo(b.way); if (d != 0) return d;
+            d = a.d.CompareTo(b.d); return d != 0 ? d : string.CompareOrdinal(a.c.Key, b.c.Key);
+        });
         return l.ConvertAll(x => (x.c, 0));
     }
     public static ExpandNext NextOf(ExpandResult r)

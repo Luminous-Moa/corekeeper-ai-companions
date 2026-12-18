@@ -508,6 +508,24 @@ public static partial class AIEdge
         return Entity.Null;
     }
 
+    // Returns a placed object (or door) on tile t whose ObjectID satisfies match, or Entity.Null.
+    internal static Entity PlacedMatchAt(World server, int2 t, Func<ObjectID, bool> match)
+    {
+        if (match == null) return Entity.Null;
+        var em = server.EntityManager;
+        using (var q = em.CreateEntityQuery(ComponentType.ReadOnly<ObjectDataCD>(), ComponentType.ReadOnly<LocalTransform>(), ComponentType.ReadOnly<HealthCD>()))
+        using (var ents = q.ToEntityArray(Allocator.Temp))
+            foreach (var e in ents)
+            {
+                if (AIWorldFacts.IsExcludedPlacedEntity(em, e)) continue;
+                if (!math.all(AIBody.TileOf(em.GetComponentData<LocalTransform>(e).Position) == t)) continue;
+                var od = em.GetComponentData<ObjectDataCD>(e);
+                if (!AIWorldFacts.IsPlacedObjectOrDoor(em, e, od.objectID)) continue;
+                if (match(od.objectID)) return e;
+            }
+        return Entity.Null;
+    }
+
     // every placed object (or door) on the given tiles, one query (the options look at many gap tiles)
     internal static Dictionary<int2, (Entity e, ObjectID id)> PlacedOn(World server, HashSet<int2> tiles)
     {

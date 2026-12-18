@@ -20,11 +20,20 @@ internal sealed class AIBasePlanWrites
     }
 
     internal bool Settled => (_active == null || _active.IsCompleted) && !_pending.HasValue;
+    internal bool ActiveCompleted => _active != null && _active.IsCompleted;
 
     internal void Save(string mapPath, string mapText, string setPath, string setText)
     {
-        var next = (mapPath, mapText, setPath, setText, _generation);
-        if (_active != null && !_active.IsCompleted) { _pending = next; return; }
+        if (_active != null && _active.IsCompleted) Pump();
+        var next = (mapPath, mapText, setPath, setText, generation: _generation);
+        if (_active != null)
+        {
+            if (_pending.HasValue && next.mapPath == null && _pending.Value.mapPath != null
+                && _pending.Value.generation == next.generation && _pending.Value.setPath == next.setPath)
+                next = (_pending.Value.mapPath, _pending.Value.mapText, next.setPath, next.setText, next.generation);
+            _pending = next;
+            return;
+        }
         Start(next);
     }
 

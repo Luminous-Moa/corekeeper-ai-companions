@@ -20,6 +20,10 @@ public static partial class AIBase
             AsOfUnix = f.Unix,
             Scopes = new List<StockPart>(stockParts),
             Team = f.Team,
+            StandingBaseId = f.StandingBaseId ?? "",
+            BaseBounds = f.BaseBounds != null ? new List<StockBaseBound>(f.BaseBounds) : new List<StockBaseBound>(),
+            Targeted = f.TargetedChestTiles != null ? new List<(int x, int y)>(f.TargetedChestTiles) : new List<(int, int)>(),
+            TargetedTakes = f.TargetedTakes != null ? new List<(string item, int x, int y)>(f.TargetedTakes) : new List<(string, int, int)>(),
         };
 
         // base + outposts + area part (from pre-captured ReportFacts values)
@@ -34,6 +38,7 @@ public static partial class AIBase
             MainBy = f.BaseMainBy ?? "",
             Distance = (int)math.round(math.distance(pos.xz, (float2)f.BaseTile)),
             Area = f.BaseArea,
+            PlanPrefs = f.BasePlanPrefs,
         };
         foreach (var ob in worldBases)
         {
@@ -60,11 +65,13 @@ public static partial class AIBase
         paired.Sort((a, b) => a.dist.CompareTo(b.dist));
 
         var shown = f.TeamShown;
-        bool looked = JustLooked(f.Unix, out int2 lookedTile);
         foreach (var p in paired)
         {
             var sc = p.sc;
             var mem = p.mem;
+            bool inBase = !string.IsNullOrEmpty(sc.BaseId);
+            var peerSeal = !inBase ? AIReportStock.FindPeerSeal(f.ChestPeerSeals, sc.X, sc.Y) : null;
+            var way = AIReportStock.MergeChestWay(sc.Way, peerSeal, f.MyPlannedDamage, inBase);
             var row = new StockChestRow
             {
                 Key = sc.Key,
@@ -83,29 +90,16 @@ public static partial class AIBase
                 SeenUnix = mem.seenUnix,
                 Dist = p.dist,
                 RoleTag = sc.Tag ?? "",
+                Role = sc.Role ?? ChestRoleFact.None,
                 ShownInTeam = shown != null && shown.Count > 0 && shown.Contains(sc.Key),
-                JustLooked = looked && sc.X == lookedTile.x && sc.Y == lookedTile.y,
-                Way = sc.Way,
+                InView = sc.InView,
+                JustLooked = sc.JustLooked,
+                GoalTargeted = sc.GoalTargeted,
+                Way = way,
             };
             foreach (var kv in mem.items)
                 if (kv.Value > 0) row.Items[kv.Key.ToString()] = kv.Value;
             stock.Chests.Add(row);
-        }
-
-        void CollectOutside(List<StockChestRow> list)
-        {
-            int lineIdx = 0;
-            foreach (var c in list)
-            {
-                if (c.ShownInTeam) continue;
-                if (c.BaseId == "")
-                {
-                    var items = new Dictionary<string, int>(StringComparer.Ordinal);
-                    if (c.Opened) foreach (var kv in c.Items) if (kv.Value > 0) items[kv.Key] = kv.Value;
-                    stock.OutsideLines.Add(new StockOutsideLine { X = c.X, Y = c.Y, Line = lineIdx, Items = items });
-                }
-                lineIdx++;
-            }
         }
 
         List<StockChestAreaLine> BuildAreaLines(List<StockChestRow> rows)
@@ -117,10 +111,17 @@ public static partial class AIBase
             {
                 int opened = 0;
                 int foodChests = 0;
+                int sealedCount = 0;
                 var foods = new SortedSet<string>(StringComparer.Ordinal);
+                var sealedCoords = new List<string>(3);
                 foreach (var c in a.items)
                 {
                     if (c.Opened && c.OpenedUnix != 0) opened++;
+                    if (c.Way.ToolSeal && c.Way.NeedDamage > 0)
+                    {
+                        sealedCount++;
+                        if (sealedCoords.Count < 3) sealedCoords.Add($"({c.X},{c.Y})");
+                    }
                     bool any = false;
                     foreach (var kv in c.Items)
                     {
@@ -138,22 +139,21 @@ public static partial class AIBase
                     OpenedCount = opened,
                     FoodChests = foodChests,
                     Foods = new List<string>(foods),
+                    SealedCount = sealedCount,
+                    SealedCoords = sealedCoords,
                 });
             }
             return areaLines;
         }
 
-        if (stock.Chests.Count <= AIChestAreas.SplitAbove)
-        {
-            CollectOutside(stock.Chests);
-        }
-        else
-        {
-            var rest = stock.Chests.FindAll(c => !c.ShownInTeam);
-            stock.ChestAreaLines = BuildAreaLines(rest);
-            if (stock.ChestAreaLines == null) CollectOutside(rest);
-            stock.ChestAreaLinesAll = rest.Count == stock.Chests.Count ? stock.ChestAreaLines : BuildAreaLines(stock.Chests);
-        }
+        var visibleChests = stock.Chests.FindAll(c => AIReportStock.ShouldIncludeChestLine(c, false));
+        var visibleChestsAll = stock.Chests.FindAll(c => AIReportStock.ShouldIncludeChestLine(c, true));
+        if (visibleChests.Count > AIChestAreas.SplitAbove)
+            stock.ChestAreaLines = BuildAreaLines(visibleChests);
+        if (visibleChestsAll.Count > AIChestAreas.SplitAbove)
+            stock.ChestAreaLinesAll = visibleChestsAll.Count == visibleChests.Count && stock.ChestAreaLines != null
+                ? stock.ChestAreaLines
+                : BuildAreaLines(visibleChestsAll);
 
         // stations: 4-source union (f.Stations, AICook.KnownPots, the remembered and base board craft/facility stations, f.Near)
         var stationByKey = new Dictionary<string, StockStationRow>(StringComparer.Ordinal);
@@ -182,12 +182,11 @@ public static partial class AIBase
                 AddStation(AIPlaces.ObjectId("pot", p.id.ToString(), p.tile.x, p.tile.y), "pot", p.id.ToString(), p.tile.x, p.tile.y, false);
             }
         }
-        if ((f.PlanStations ?? f.MemoryStations) != null)
+        if (f.SharedStations != null)
         {
-            foreach (var st in f.PlanStations ?? f.MemoryStations)
+            foreach (var st in f.SharedStations)
             {
                 if (potTiles.Contains(st.tile)) continue;
-                if (!AIPlaceGoal.IsCraftStation(server, st.id) && !AIMaintenanceRules.IsFacility(st.id.ToString())) continue;
                 AddStation(AIPlaces.ObjectId("station", st.id.ToString(), st.tile.x, st.tile.y), "station", st.id.ToString(), st.tile.x, st.tile.y, false);
             }
         }
@@ -231,11 +230,12 @@ public static partial class AIBase
                 inv.BagSlots.Add(AIGearState.BagSlot(i, a, AIInventory.Quantity(a), usable: AIInventory.UseKind(AIInventory.Info(a))));
             }
         }
-        var idAreas = AIChestAreas.Split(stock.Chests, c => new int2(c.X, c.Y), null);
+        var chestIdCandidates = AIReportStock.FilterChestIdCandidates(stock.Chests, stockParts);
+        var idAreas = chestIdCandidates.Count > AIChestAreas.SplitAbove ? AIChestAreas.Split(chestIdCandidates, c => new int2(c.X, c.Y), null) : null;
         if (idAreas == null)
         {
-            foreach (var c in stock.Chests)
-                stock.ChestIds.Add(new StockChestIdRow { Id = $"chest:{c.X},{c.Y}", Kind = StockChestIdKind.Chest, ObjectId = c.Id, Opened = c.Opened });
+            foreach (var c in chestIdCandidates)
+                stock.ChestIds.Add(new StockChestIdRow { Id = $"chest:{c.X},{c.Y}", Kind = StockChestIdKind.Chest, ObjectId = c.Id, Opened = c.Opened, SealTag = AIReportStock.SealTagOf(c.Way) });
         }
         else
         {
@@ -268,10 +268,11 @@ public static partial class AIBase
         }
         stock.FarmSeedsInChests = seedsInChests;
 
-        // places chest lines (from f.StockSnap.Chests, with Key and IsChestArea)
+        // places chest lines (filtered before area splitting to prevent base chest area leakage)
         string mainBaseId = "base";
         if (f.SharedBases != null) foreach (var b in f.SharedBases) if (b.Main) { mainBaseId = b.Id; break; }
-        var placeAreas = stock.Chests.Count > AIChestAreas.SplitAbove ? AIChestAreas.Split(stock.Chests, c => new int2(c.X, c.Y), null) : null;
+        var placeEligible = stock.Chests.FindAll(AIReportStock.ShouldIncludePlaceChest);
+        var placeAreas = placeEligible.Count > AIChestAreas.SplitAbove ? AIChestAreas.Split(placeEligible, c => new int2(c.X, c.Y), null) : null;
         if (placeAreas != null)
         {
             foreach (var a in placeAreas)
@@ -292,7 +293,7 @@ public static partial class AIBase
         }
         else
         {
-            foreach (var c in stock.Chests)
+            foreach (var c in placeEligible)
             {
                 bool inMain = !string.IsNullOrEmpty(c.BaseId) && c.BaseId == mainBaseId;
                 stock.PlaceChests.Add(new StockPlaceChestRow
@@ -302,6 +303,7 @@ public static partial class AIBase
                     Dist = c.Dist,
                     InMain = inMain,
                     SeenUnix = c.SeenUnix,
+                    SealTag = AIReportStock.SealTagOf(c.Way),
                 });
             }
         }

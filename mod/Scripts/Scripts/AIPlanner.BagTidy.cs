@@ -137,8 +137,9 @@ public static partial class AIPlanner
             bool ga = kind == "가", na = kind == "나", retry = kind == "retry";
             float3 p = AIBody.Pos(server, player); bool inMain = AIShare.InMainBase(p.x, p.z);
             bool asker = UnusedAsker(inMain, inMain && !HostHoldOpen && kind != null);
+            using var materialPlans = inMain ? new AITunnel.MaterialPlans() : null;
             List<AIBagTidy.Row> bag = null, soon = null, put = inMain ? new List<AIBagTidy.Row>() : null;
-            if (inMain) AIShare.TidyAskRows(server, player, S.Plan.Active ? S.Plan.Source : "", out bag, out soon, put);
+            if (inMain) AIShare.TidyAskRows(server, player, S.Plan.Active ? S.Plan.Source : "", out bag, out soon, put, materialPlans);
             string psig = put != null && put.Count > 0 ? AIBagTidy.Sig(put) : null;
             List<AIBagTidy.KeptRow> keptRows = null;
             string ksig = "";
@@ -165,7 +166,7 @@ public static partial class AIPlanner
                 {
                     led.Asked(reportId, showBag ? sig : null, showSoon ? soon.ConvertAll(x => x.Item) : null, showBag ? bag.Count : 0, now, trigger);
                     AIPlayerSpikeMod.Log($"BAGTIDY {AIAgent.Cur.Name}: report #{reportId} {trigger} carries tidy_ask{(ga ? " (가)" : na ? " (나)" : " (retry)")}: bag {(showBag ? bag.Count : 0)}, soon {(showSoon ? soon.Count : 0)}{(gearCount > 0 ? $", gear {gearCount} lines" : "")}");
-                    if (psig != null) { AIShare.PutRowsTo(server, player, put); led.PutTold(reportId, psig, now); }
+                    if (psig != null) { AIShare.PutRowsTo(server, player, put, materialPlans); led.PutTold(reportId, psig, now); }
                     return new BagTidyDraft
                     {
                         HasTidyAsk = true,
@@ -186,7 +187,7 @@ public static partial class AIPlanner
                 AIPlayerSpikeMod.Log($"BAGTIDY {AIAgent.Cur.Name}: report #{reportId} {trigger} carries stash_kept ({ksig})");
                 return new BagTidyDraft { Fallback = BagTidyFallbackKind.KeptOnly, KeptRows = TakeKept() };
             }
-            AIShare.PutRowsTo(server, player, put);
+            AIShare.PutRowsTo(server, player, put, materialPlans);
             led.PutTold(reportId, psig, now);
             AIPlayerSpikeMod.Log($"BAGTIDY {AIAgent.Cur.Name}: report #{reportId} {trigger} carries tidy_put ({put.Count})");
             return new BagTidyDraft { Fallback = BagTidyFallbackKind.PutAndKept, PutRows = BagTidyDraft.CopyRows(put), KeptRows = TakeKept() };

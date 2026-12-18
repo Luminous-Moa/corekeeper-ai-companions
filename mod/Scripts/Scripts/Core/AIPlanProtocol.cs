@@ -62,6 +62,9 @@ public sealed class PlanAnswer
     // action); null when missing or neither. An entry that is not an object keeps Do null (the planner names it). Applied
     // only while the answer follows or ends a host instruction (AIWorldBaseRules.OrderFor).
     public List<BaseInput> Base;
+    // "coop": shared cooperation board operations (single object or array up to 2); null when missing or neither.
+    public List<CoopInput> Coop;
+    public PlanPrefInput PlanPref;
     // "farm_plan": "again" — the member asks the base design for the farm plan made again for the seeds now (any member; a JSON true
     // reads the same). Anything else, or missing: false (AIPlanner.ApplyFarmPlanAsk).
     public bool FarmPlanAgain;
@@ -103,6 +106,24 @@ public sealed class BaseInput
     public string Do;
     public string At;
     public string Note;
+}
+
+// One entry of an answer's "coop" as read (validated by AICoopBoard): Op null when the entry is not an object;
+// Count / Need -1 when missing, -2 when not a positive integer; To normalized to a list of trimmed strings.
+public sealed class CoopInput
+{
+    public string Op;
+    public string Id;
+    public string Kind;
+    public string What;
+    public string Where;
+    public string Item;
+    public int Count = -1;
+    public int Need = -1;
+    public string Note;
+    public List<string> To;
+    public bool Invalid;
+    public string InvalidReason;
 }
 
 public static class AIPlanProtocol
@@ -213,6 +234,9 @@ public static class AIPlanProtocol
                                                              Note = e.TryGetValue("note", out var nv2) ? nv2 as string : null });
                 }
             }
+            if (a.TryGetValue("coop", out var cv)) p.Coop = ReadCoop(cv);
+            if (a.TryGetValue("plan_pref", out var ppv) && ppv is Dictionary<string, object> ppm)
+                p.PlanPref = ReadPlanPref(ppm);
             if (a.TryGetValue("plan", out var pv) && pv is List<object> pl)
             {
                 p.Plan = new List<PlanStep>();
@@ -237,6 +261,45 @@ public static class AIPlanProtocol
             r.Answer = p;
         }
         return r;
+    }
+
+    private static PlanPrefInput ReadPlanPref(Dictionary<string, object> d)
+    {
+        var pp = new PlanPrefInput();
+        bool any = false;
+        if (d.TryGetValue("clear", out var cv) && cv is bool cb && cb) { pp.Clear = true; any = true; }
+        if (d.TryGetValue("remove", out var rv) && rv != null)
+        {
+            if (rv is string rs) { pp.Remove = new List<string> { rs }; any = true; }
+            else if (rv is List<object> rl)
+            {
+                var list = new List<string>();
+                foreach (var x in rl) if (x is string s) list.Add(s);
+                if (list.Count > 0) { pp.Remove = list; any = true; }
+            }
+        }
+        if (d.TryGetValue("set", out var sv) && sv is Dictionary<string, object> sm)
+        {
+            var list = new List<(string Id, string Text)>();
+            foreach (var kv in sm) if (kv.Value is string s) list.Add((kv.Key, s));
+            if (list.Count > 0) { pp.Set = list; any = true; }
+        }
+        if (d.TryGetValue("add", out var av) && av != null)
+        {
+            if (av is string s1) { pp.Add = new List<string> { s1 }; any = true; }
+            else if (av is List<object> al)
+            {
+                var list = new List<string>();
+                foreach (var x in al) if (x is string s) list.Add(s);
+                if (list.Count > 0) { pp.Add = list; any = true; }
+            }
+        }
+        if (d.TryGetValue("redesign", out var rdv) && rdv is string rds && !string.IsNullOrWhiteSpace(rds))
+        {
+            pp.Redesign = rds;
+            any = true;
+        }
+        return any ? pp : null;
     }
 
     // 안 쓰는 물건 정리 X2b (design 4-3): a stash name is of the ObjectID form (as valuable: ^[A-Za-z][A-Za-z0-9_]{0,63}$); a value is true (0: all in),
@@ -419,6 +482,92 @@ public static class AIPlanProtocol
         if (value is bool b) { given = true; return b; }
         invalid = true;
         return false;
+    }
+
+    public static List<CoopInput> ReadCoop(object value)
+    {
+        if (value == null) return null;
+        List<object> rawList;
+        if (value is List<object> list) rawList = list;
+        else if (value is Dictionary<string, object> single) rawList = new List<object> { single };
+        else return null;
+
+        var result = new List<CoopInput>(rawList.Count);
+        for (int i = 0; i < rawList.Count; i++)
+        {
+            if (i >= 2)
+            {
+                result.Add(new CoopInput { Invalid = true, InvalidReason = "coop은 한 답에 최대 2개까지" });
+                continue;
+            }
+            var e = rawList[i] as Dictionary<string, object>;
+            if (e == null)
+            {
+                result.Add(new CoopInput { Invalid = true, InvalidReason = "객체가 아님" });
+                continue;
+            }
+            var item = new CoopInput
+            {
+                Op = CoopString(e, "op", lower: true, out bool opBad),
+                Id = CoopString(e, "id", lower: false, out bool idBad),
+                Kind = CoopString(e, "kind", lower: true, out bool kindBad),
+                What = CoopString(e, "what", lower: false, out bool whatBad),
+                Where = CoopString(e, "where", lower: false, out bool whereBad),
+                Item = CoopString(e, "item", lower: false, out bool itemBad),
+                Note = CoopString(e, "note", lower: false, out bool noteBad),
+                Count = ExplicitPositive(e, "count"),
+                Need = ExplicitPositive(e, "need"),
+                To = CoopToList(e, out bool toBad),
+            };
+            if (opBad) { item.Invalid = true; item.InvalidReason = "op은 문자열이어야 함"; }
+            else if (idBad) { item.Invalid = true; item.InvalidReason = "id는 문자열이어야 함"; }
+            else if (kindBad) { item.Invalid = true; item.InvalidReason = "kind는 문자열이어야 함"; }
+            else if (whatBad) { item.Invalid = true; item.InvalidReason = "what은 문자열이어야 함"; }
+            else if (whereBad) { item.Invalid = true; item.InvalidReason = "where는 문자열이어야 함"; }
+            else if (itemBad) { item.Invalid = true; item.InvalidReason = "item은 문자열이어야 함"; }
+            else if (noteBad) { item.Invalid = true; item.InvalidReason = "note는 문자열이어야 함"; }
+            else if (toBad) { item.Invalid = true; item.InvalidReason = "to는 비지 않은 문자열 또는 문자열 배열이어야 함"; }
+            result.Add(item);
+        }
+        return result;
+    }
+
+    private static string CoopString(Dictionary<string, object> d, string key, bool lower, out bool badType)
+    {
+        badType = false;
+        if (d == null || !d.TryGetValue(key, out var v) || v == null) return null;
+        if (!(v is string s)) { badType = true; return null; }
+        string t = s.Trim();
+        if (t.Length == 0) return null;
+        return lower ? t.ToLowerInvariant() : t;
+    }
+
+    private static List<string> CoopToList(Dictionary<string, object> d, out bool bad)
+    {
+        bad = false;
+        if (d == null || !d.TryGetValue("to", out var v) || v == null) return null;
+        if (v is string s)
+        {
+            string t = s.Trim();
+            if (t.Length == 0) { bad = true; return null; }
+            return new List<string> { t };
+        }
+        if (v is List<object> list)
+        {
+            if (list.Count == 0) { bad = true; return null; }
+            var res = new List<string>(list.Count);
+            var seen = new HashSet<string>(System.StringComparer.Ordinal);
+            for (int i = 0; i < list.Count; i++)
+            {
+                if (!(list[i] is string es)) { bad = true; return null; }
+                string t = es.Trim();
+                if (t.Length == 0) { bad = true; return null; }
+                if (seen.Add(t)) res.Add(t);
+            }
+            return res;
+        }
+        bad = true;
+        return null;
     }
 
     // What the old Field(text, key) gave for this key (see the header).

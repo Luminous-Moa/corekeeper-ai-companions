@@ -39,12 +39,18 @@ public sealed class PlaceRef
 // One line of the report's places list (the game side fills it; Pick chooses what goes in).
 public sealed class PlaceLine
 {
+    public const byte FmtText = 0, FmtOre = 1, FmtWater = 2, FmtStation = 3, FmtPot = 4, FmtBoss = 5;
     public string Group;   // fixed · mine · other · ore · water
     public string Sub;     // ore kind (one per kind), else ""
     public string Key;     // object identifier ("station:..." / "chest:..." / "pot:..."), null when none
     public bool IsChestArea;
     public float Dist;
     public string Text;
+    internal byte FormatKind;
+    internal int FmtX, FmtY;
+    internal long FmtSeenUnix, FmtNowUnix;
+    internal bool FmtInMain;
+    internal string FmtExtra;
 }
 
 public static class AIPlaces
@@ -413,6 +419,13 @@ public static class AIPlaces
         return best < float.MaxValue;
     }
 
+    // Tilemap vs entity placement check matching PlaceObjectSlot (TileCD on prefab; fallback to !isPseudoTileType without prefab).
+    public static bool IsTilemapPlaced(bool hasTileType, bool hasPrefab, bool hasTileCd, bool isPseudoTileType)
+    {
+        if (!hasTileType) return false;
+        return hasPrefab ? hasTileCd : !isPseudoTileType;
+    }
+
     // 실게임2 P3: the tile types whose item goes on water (by name: Core has no TileType) — a bridge
     public static bool TileGoesOnWater(string tileType) => string.Equals(tileType, "bridge", StringComparison.OrdinalIgnoreCase);
 
@@ -569,9 +582,9 @@ public static class AIPlaces
     // kind and water the nearest SlimWaterNear, each cut kind with a count line at the end of the list (more counts
     // them as before). slim false: the list as before.
     public const int SlimOreNear = 6, SlimWaterNear = 3;
-    public static List<string> Pick(List<PlaceLine> lines, out Dictionary<string, int> more, int maxChars = PlacesChars, bool slim = false)
+    public static List<string> Pick(List<PlaceLine> lines, out Dictionary<string, int> more, int maxChars = PlacesChars, bool slim = false, Func<PlaceLine, string> format = null)
     {
-        if (slim) return PickSlim(lines, out more, maxChars);
+        if (slim) return PickSlim(lines, out more, maxChars, format);
         var mo = new Dictionary<string, int>(); more = mo;
         var res = new List<string>();
         int used = 0;
@@ -585,10 +598,20 @@ public static class AIPlaces
             int n = 0;
             foreach (var l in g)
             {
-                int len = (l.Text ?? "").Length + 3;
-                bool fits = res.Count < PlacesMax && n < cap && used + len <= maxChars && (!perSub || subs.Add(l.Sub ?? ""));
-                if (fits) { res.Add(l.Text); n++; used += len; }
-                else { string k = group == "mine" || group == "other" ? (l.Sub ?? group) : group; mo.TryGetValue(k, out int c); mo[k] = c + 1; }
+                if (res.Count < PlacesMax && n < cap && (!perSub || !subs.Contains(l.Sub ?? "")))
+                {
+                    string txt = l.Text ?? (format != null ? format(l) : null);
+                    int len = (txt ?? "").Length + 3;
+                    if (used + len <= maxChars)
+                    {
+                        if (perSub) subs.Add(l.Sub ?? "");
+                        res.Add(txt); n++; used += len;
+                        continue;
+                    }
+                }
+                string k = group == "mine" || group == "other" ? (l.Sub ?? group) : group;
+                mo.TryGetValue(k, out int c);
+                mo[k] = c + 1;
             }
         }
         Take("fixed", int.MaxValue, false);
@@ -599,7 +622,7 @@ public static class AIPlaces
         return res;
     }
 
-    private static List<string> PickSlim(List<PlaceLine> lines, out Dictionary<string, int> more, int maxChars)
+    private static List<string> PickSlim(List<PlaceLine> lines, out Dictionary<string, int> more, int maxChars, Func<PlaceLine, string> format)
     {
         var mo = new Dictionary<string, int>(); more = mo;
         var res = new List<string>();
@@ -620,10 +643,19 @@ public static class AIPlaces
                 string sub = l.Sub ?? "";
                 if (!subAll.ContainsKey(sub)) { subOrder.Add(sub); subAll[sub] = 0; subKept[sub] = 0; }
                 subAll[sub]++;
-                int len = (l.Text ?? "").Length + 3;
-                bool fits = res.Count < PlacesMax && n < cap && used + len <= maxChars && subKept[sub] < perSubCap;
-                if (fits) { res.Add(l.Text); n++; used += len; subKept[sub]++; }
-                else { string k = group == "mine" || group == "other" ? (l.Sub ?? group) : group; mo.TryGetValue(k, out int c); mo[k] = c + 1; }
+                if (res.Count < PlacesMax && n < cap && subKept[sub] < perSubCap)
+                {
+                    string txt = l.Text ?? (format != null ? format(l) : null);
+                    int len = (txt ?? "").Length + 3;
+                    if (used + len <= maxChars)
+                    {
+                        res.Add(txt); n++; used += len; subKept[sub]++;
+                        continue;
+                    }
+                }
+                string k = group == "mine" || group == "other" ? (l.Sub ?? group) : group;
+                mo.TryGetValue(k, out int c);
+                mo[k] = c + 1;
             }
             if (line != null) foreach (var sub in subOrder) if (subKept[sub] < subAll[sub]) tail.Add(line(sub, subAll[sub], subKept[sub]));
         }

@@ -137,13 +137,11 @@ export function dropRules(r, { prefetched = false, recall = true, gearFacts = nu
   if (!ef.known || !ef.chat.some((c) => !c.host && !c.is_me)) drop.add('b.r.mates');
   if (!filled(world.team?.members)) drop.add('b.r.share');   // shared base rule accompanies state.world.team.members
   const canDropSafety = vf.known && !['back_up', 'fight_end'].includes(trig) && vf.losses.length === 0 && hp != null && hp >= 0.6 && !filled(work.avoid);
-  if (canDropSafety) {
-    drop.add('b.avoid');
-    // the problem field and its rule are also about a goal that keeps stalling
-    if (!STALL.includes(trig)) { drop.add('b.problem'); drop.add('b.r.problem'); }
-  }
+  if (canDropSafety) drop.add('b.avoid');
   const hasHostOrders = Array.isArray(work.host_orders) && work.host_orders.some((o) => o?.text);
   if (!hasHostOrders && !trig.startsWith('host')) drop.add('b.r.host');
+  const hasOpenHostOrders = Array.isArray(work.host_orders) && work.host_orders.some((o) => o?.text && o.closed !== true);
+  if (!hasOpenHostOrders && !trig.startsWith('host')) drop.add('b.plan_pref');
   // Base actions apply to host base instructions or an active state.world.base.area_notice.
   if (!/기지|전초|거점|본진|범위|인식|base|outpost/i.test(J(work.host_orders)) && !filled(world.base?.area_notice)) drop.add('b.base');
   if (hints && typeof hints === 'object') {

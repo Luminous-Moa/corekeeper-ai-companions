@@ -18,8 +18,13 @@ public static partial class AIShare
         try
         {
             bool any = false; ShareBase main = default; foreach (var b in SharedBases()) if (b.Main) { main = b; any = true; break; }
-            if (!any || !RoledOn(server, main, out var rows, out var roles, fresh: true)) return;
+            if (!any || !RoledOn(server, main, out var rows, out var roles, fresh: true))
+            {
+                if (hostEvent) Board.Sort = new ChestTeamView { Counted = false, HostEvent = true };
+                return;
+            }
             Board.Sort = AIChestReport.View(rows, roles, hostEvent);
+            if (Board.Sort == null && hostEvent) Board.Sort = new ChestTeamView { Counted = false, HostEvent = true };
         }
         catch (Exception e) { Board.Sort = null; AIPlayerSpikeMod.LogError("chestsort: the report's roles failed (team.base as before)", e); }
     }

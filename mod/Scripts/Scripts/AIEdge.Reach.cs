@@ -279,6 +279,7 @@ public static partial class AIEdge
         bool inView = AIVision.CanSee(AIBody.Pos(server, player), pos.xz);
         if (!AIBaseGuard.IsGuardThreat(mate, inView)) return false;
         float now = Time.realtimeSinceStartup;
+        if (AIWayLayer.Memory.InRespawnGrace(now)) return false;
         if (!AIBrain.CombatScriptIsGuarding(e))
         {
             if (!AICombatRules.EvaluateGuardHelp(server, player, e, id, pos, dist, reach, now, AIBrain.CombatScriptRecoveryWait, out var ev))

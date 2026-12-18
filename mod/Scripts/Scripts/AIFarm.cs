@@ -159,7 +159,7 @@ public static partial class AIFarm
                 for (int i = 0; i < capEvicted.Count; i++) changes?.Water.Add((capEvicted[i], false));
             }
         }
-        AIFarmPlotBook.Adopt(tr, pos, view);
+        AIFarmPlotBook.Adopt(server, player, tr, pos, view);
         RefreshPersistentFarmInView();
         if (changed) AIMemory.MarkDirty();
     }
@@ -268,7 +268,7 @@ public static partial class AIFarm
     // property -1534320058 = the object to grow into; that object starts at stage 0 on the same watered tile), so
     // "ripe in" counts the whole chain (a seed's own 120 s plus the plant's 2 x 240 s, ai2 2026-11-04 F5).
     // root: RootPlantCD (RootPlant, CoralRootPlant, GleamRootPlant) — no hoe target, harvested by hitting it (farmfix B)
-    public struct Crop { public Entity e; public ObjectID id; public bool ripe, root; public int stage, stages; public float stageTime, timer, later; public ObjectID harvest, next; public int n; }
+    public struct Crop { public Entity e; public ObjectID id; public int variation; public bool ripe, root; public int stage, stages; public float stageTime, timer, later; public ObjectID harvest, next; public int n; }
 
     private static readonly Dictionary<ObjectID, (float secs, ObjectID next, bool isRoot)> _growData = new Dictionary<ObjectID, (float, ObjectID, bool)>();
 
@@ -345,7 +345,8 @@ public static partial class AIFarm
     public static Crop Read(World server, Entity e)
     {
         var em = server.EntityManager;
-        var c = new Crop { e = e, id = em.GetComponentData<ObjectDataCD>(e).objectID, root = em.HasComponent<RootPlantCD>(e) };
+        var obj = em.GetComponentData<ObjectDataCD>(e);
+        var c = new Crop { e = e, id = obj.objectID, variation = obj.variation, root = em.HasComponent<RootPlantCD>(e) };
         bool props = em.HasComponent<ObjectPropertiesCD>(e);
         ObjectPropertiesCD pr = props ? em.GetComponentData<ObjectPropertiesCD>(e) : default;
         if (em.HasComponent<GrowingCD>(e))
@@ -498,6 +499,7 @@ public static partial class AIFarm
         public readonly List<int2> bare = new List<int2>();
         public readonly List<int2> roots = new List<int2>();   // plots in view a big root lies on, no crop (AIFarmRoots): to cut, not watered or planted
         public readonly List<int2> rootCrops = new List<int2>();   // crop plots in view a big root lies on: tended as crop plots, not cut
+        public List<int2> rootsCuttable, rootsIsolated;   // unified outer-reachability resolution for roots on plots
         public string rootNoHand;   // with roots: why the body cannot hold what cuts a root now (null: it can)
         public Dictionary<int2, Crop> crops;
         // plots in view an act leaves out for a while: not in empty (plant), dry (water) or ripe (harvest)
@@ -550,6 +552,7 @@ public static partial class AIFarm
             if (S.growthLogged.Add(t)) AIPlayerSpikeMod.Log($"FARM: crop {c.id} on plot ({t.x},{t.y}): stage {c.stage}/{c.stages}, stage time {c.stageTime:F0}s, timer {c.timer:F0}s, watered {watered}, harvest {c.harvest} x{c.n}{(c.next != ObjectID.None ? $", then {c.next} (+{c.later:F0}s)" : "")}; ripe in {(left < 0 ? "?" : left.ToString("F0") + "s")}");
         }
         if (s.roots.Count > 0) s.rootNoHand = AIFarmRoots.NoHand(server, player);   // the cut options' hand rule, read by the count the end uses
+        if (s.roots.Count > 0) AIFarmRoots.ResolveSnap(server, player, me, tr, s);
         s.seeds = SeedsInBag(server, player);
         foreach (var x in s.seeds) s.seedsBag += x.count;
         s.seedsChest = SeedsInChests(server);
@@ -762,7 +765,7 @@ public static partial class AIFarm
         }
         var rangeRoots = RangeRoots(server, player, me, g.mode, request.Item, g.where, null, snap, out string rootNoHand);
         var rootToCut = new List<int2>(); var rootLeft = new List<(int2 t, string why)>();
-        AIFarmRoots.Sort(rangeRoots, rootNoHand, rootToCut, rootLeft);
+        AIFarmRoots.SortReachable(server, player, me, snap?.crops, rangeRoots, rootNoHand, rootToCut, rootLeft);
         if (rootToCut.Count > 0 || HasCuttableObstacleRoots(server, player, me, g.mode, request.Item, g.where, null, snap))
         {
             fact = FarmGoalDoneFact.NotDone(FarmNotDoneReason.RootsToCut);
@@ -854,15 +857,13 @@ public static partial class AIFarm
     private struct SeedSlot { public int slot; public ContainedObjectsBuffer item; }
     private static string ItemKey(ContainedObjectsBuffer x) => x.objectID + (x.variation == 0 ? "" : "#v" + x.variation);
     private static bool ItemFilter(string value, ObjectID id, int variation = 0) => string.IsNullOrEmpty(value) || value == "all" || value == id.ToString() || value == id + "#v" + variation;
-    // farmfix C (base14e2 live run fw1 t=842-848: a water goal item=HeartBerryPlant over 6 HeartBerrySeed never watered,
-    // 'water 가능한 0칸'): a water / harvest item filter takes a crop of the item's growth chain (a seed and the plant it
-    // grows into; the prefab's next object, ObjectPropertiesCD -1534320058, as SeedConfirmed reads it; Core
-    // AIFarmPlotOrder.SameChain)
+    // Matches water/harvest crop filters against crop id, growth chain, direct harvest drop, and prefab harvest drops along the growth chain.
     private static bool CropItem(World w, string item, Crop crop)
     {
-        if (ItemFilter(item, crop.id)) return true;
+        if (ItemFilter(item, crop.id, crop.variation)) return true;
         int hash = item.IndexOf('#');
         if (!Enum.TryParse(hash >= 0 ? item.Substring(0, hash) : item, out ObjectID id) || id == ObjectID.None) return false;
+        if (crop.harvest == id) return true;
         try
         {
             var em = w.EntityManager;
@@ -870,13 +871,29 @@ public static partial class AIFarm
             {
                 if (q.CalculateEntityCount() != 1) return false;
                 var bank = q.GetSingleton<PugDatabase.DatabaseBankCD>().databaseBankBlob;
-                return AIFarmPlotOrder.SameChain((int)id, (int)crop.id, n =>
+                Entity PrefabOf(int n)
                 {
-                    Entity e = PugDatabase.GetPrimaryPrefabEntity((ObjectID)n, bank, 0);
-                    if (e == Entity.Null || !em.HasComponent<ObjectPropertiesCD>(e)) return 0;
-                    var pr = em.GetComponentData<ObjectPropertiesCD>(e);
-                    return pr.TryGet<ObjectID>(-1534320058, out var next) ? (int)next : 0;
-                });
+                    Entity e = crop.variation != 0 ? PugDatabase.GetPrimaryPrefabEntity((ObjectID)n, bank, crop.variation) : Entity.Null;
+                    return e != Entity.Null ? e : PugDatabase.GetPrimaryPrefabEntity((ObjectID)n, bank, 0);
+                }
+                return AIFarmPlotOrder.MatchesCrop(
+                    (int)id,
+                    (int)crop.id,
+                    (int)crop.harvest,
+                    n =>
+                    {
+                        Entity e = PrefabOf(n);
+                        if (e == Entity.Null || !em.HasComponent<ObjectPropertiesCD>(e)) return 0;
+                        var pr = em.GetComponentData<ObjectPropertiesCD>(e);
+                        return pr.TryGet<ObjectID>(-1534320058, out var next) ? (int)next : 0;
+                    },
+                    n =>
+                    {
+                        Entity e = PrefabOf(n);
+                        return e != Entity.Null && em.HasComponent<PlantCD>(e)
+                            ? (int)em.GetComponentData<PlantCD>(e).objectToDropWhenHarvested
+                            : 0;
+                    });
             }
         }
         catch { return false; }
@@ -1279,6 +1296,7 @@ public static partial class AIFarm
                 if (info.objectType == ObjectType.Hoe) { slot = EquipmentSlotType.HoeSlot; name = "hoe"; }
                 else if (info.objectType == ObjectType.WaterCan) { slot = EquipmentSlotType.WaterCanSlot; name = "watercan"; }
                 else if (info.objectType == ObjectType.Seeder) { slot = EquipmentSlotType.SeederSlot; name = "seeder"; }
+                else if (info.objectType == ObjectType.Shovel) { slot = EquipmentSlotType.ShovelSlot; name = "shovel"; }
                 else { slot = EquipmentSlotType.NonUsableSlot; name = null; }
                 if (name != null)
                 {
@@ -1299,7 +1317,7 @@ public static partial class AIFarm
                         var buf = em.GetBuffer<PlacementSizeByEquipmentTypeBuffer>(p, true);
                         // review L1: GetElementForEquipment is ElementAt (no length check in a release build); its slots
                         // are Shovel 0, WaterCan 1, Hoe 2, Roofing 3, Seeder 4 (PlacementSizeByEquipmentTypeBufferExtensions)
-                        int index = slot == EquipmentSlotType.WaterCanSlot ? 1 : slot == EquipmentSlotType.HoeSlot ? 2 : 4;
+                        int index = slot == EquipmentSlotType.ShovelSlot ? 0 : slot == EquipmentSlotType.WaterCanSlot ? 1 : slot == EquipmentSlotType.HoeSlot ? 2 : 4;
                         if (buf.Length > index) r.Var = buf.GetElementForEquipment(slot).sizeVariationToPlace;
                     }
                     r.Read = AIToolSize.ResolveRange(r.Max, prefabRead, r.Resizable, r.Var >= 0, r.Var, out r.K);
@@ -1920,7 +1938,7 @@ public static partial class AIFarm
         {
             var covered = RangeRoots(w, p, me, effReq.Mode, effReq.Item, effReq.Where, upper, snap, out string noHand);
             var toCut = new List<int2>(); var rLeft = new List<(int2 t, string why)>();
-            AIFarmRoots.Sort(covered, noHand, toCut, rLeft);
+            AIFarmRoots.SortReachable(w, p, me, snap?.crops, covered, noHand, toCut, rLeft);
             foreach (var x in rLeft) rootLeftTiles.Add(x.t);
             rootLeftCount = rootLeftTiles.Count;
         }

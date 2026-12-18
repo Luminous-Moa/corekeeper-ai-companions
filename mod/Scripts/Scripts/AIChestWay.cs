@@ -17,6 +17,7 @@ public static class AIChestWay
 
     // The record. The only writers of the chest's way.
     internal static void Found(int2 tile) => AIWayLayer.Memory.ChestFound(tile);
+    internal static void PlanFound(int2 tile) => AIWayLayer.Memory.Planned(tile, WayPlanSays.Found, "", $"chest:{tile.x},{tile.y}");
     internal static void NotFound(int2 tile, int2? from, string why) => AIWayLayer.Memory.NoteChestNoWay(tile, from, why);
 
     // A plan that reaches the chest itself (not a first leg to the decision window's edge).

@@ -19,6 +19,12 @@ public sealed class FloorLeftLog
     public bool Has(string source, string item) => !string.IsNullOrEmpty(source) && _l.Exists(x => x.Source == source && x.Item == item);
 }
 
+public static class AIGiveFacts
+{
+    public const float GiveMaxTrackTiles = 60f;
+    public const float GiveTrackMaxSeconds = 45f;
+}
+
 // The give skill's time limits (design 2-5 규칙 3): no recipient within a tile 20 s after the skill started -> failed; no receipt 6 s
 // after the drop -> failed, and what lies on the floor is told ("바닥에 둠").
 public static class AIGiveLimits

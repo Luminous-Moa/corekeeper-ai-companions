@@ -56,6 +56,7 @@ public static partial class AIMemSql
         public readonly HashSet<string> tilesKnown = new HashSet<string>(), dropsKnown = new HashSet<string>();
         public readonly List<string> newTiles = new List<string>(), newDrops = new List<string>();
         public readonly Dictionary<string, long> chestPresence = new Dictionary<string, long>();
+        public readonly AIMemChestReadGuard chestReadGuard = new AIMemChestReadGuard();
         // 기억 SQLite B4: a station instance's last presence written (PresenceEverySecs), a tile mark's last seen written
         // (OreSeenEverySecs / WaterSeenEverySecs; key (0 ore | 1 water, x, y)) — the database's own, of this play
         public readonly AIMemPresence stationPresence = new AIMemPresence();   // B13 R2: per instance and tile (a walking station)

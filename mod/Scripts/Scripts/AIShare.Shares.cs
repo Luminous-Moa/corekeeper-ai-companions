@@ -193,6 +193,18 @@ public static partial class AIShare
         if (M.Said.Add("take:" + why)) { if (M.Said.Count > 64) M.Said.Clear(); AIPlayerSpikeMod.Log($"SHARE {AIAgent.Cur.Name}: {why}"); }
         return allowed;
     }
+    // Read-only shared quota lookup for report capture; never mutates M.TakeCut, Registry._chestTakes, or M.Said.
+    internal static void ChestShareInfoReadOnly(string item, int cx, int cy, out bool shared, out int boardN, out int mineUnseen, out int mineChestNow)
+    {
+        shared = false; boardN = 0; mineUnseen = 0; mineChestNow = 0;
+        if (string.IsNullOrEmpty(item)) return;
+        var bc = InSharedBase(cx, cy) && HeldByOthers(item) ? Board.OpenedAt(cx, cy) : null;
+        if (bc == null) return;
+        shared = true;
+        boardN = bc.Items.TryGetValue(item, out int bn) ? bn : 0;
+        mineUnseen = Registry.UnseenChestTakeReadOnly(AIAgent.Cur.Name, item, bc.Key, boardN, NowMs);
+        mineChestNow = Usable(item).MineChestNow;
+    }
     // a share cut of item was seen since sinceMs (unix ms): where and the others' share there then
     public static bool TakeCutSince(string item, long sinceMs, out string where, out int othersHeld)
         => M.TakeCut.Since(item, sinceMs, out where, out othersHeld);

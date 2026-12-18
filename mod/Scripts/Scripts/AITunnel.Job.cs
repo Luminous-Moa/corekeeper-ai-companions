@@ -153,6 +153,10 @@ public static partial class AITunnel
         public bool AllCapped => !Changed && allCapped;
         public AITunnelSearch.PlanBlockKind BlockKind { get; private set; }
         public bool UnseenBlocked { get; private set; }
+        public bool ConfirmedToolShort { get; private set; }
+        public int ConfirmedToolShortRed { get; private set; }
+        public int PlannedDamageUsed => plan.damage;
+        public (int x, int y)[] ConfirmedToolShortTiles { get; private set; }
 
         public PlanJob(World server, Entity player, int2 target, int damageOverride = -1, bool allowEdge = false, bool walkOnly = false, bool noExplosive = false, Func<int2, ObjectID, bool> closeWall = null, AILegHint legHint = null, Func<int2, FillKind, bool> banFill = null, bool strictEdge = false, int maxFills = -1)
             : this(new PlanBatch(server, player, null, true), target, damageOverride, allowEdge, true, false, walkOnly, noExplosive, closeWall, legHint, false, banFill, strictEdge, maxFills) { }
@@ -400,13 +404,20 @@ public static partial class AITunnel
             oldGate = g; oldSecond = second; oldInside = inside; fp1 = p1; fd2 = d2; fp2 = p2;
             // farleg F1: every target with no way in the window — the front gate decides (D1·D3·D5)
             frontSecond = false;
+            if (fs != null && fs.frontTally != null) fs.frontTally.Reset();
             frontJob = new AIWindowLeg.FrontJob(start, batch.WinLo, batch.WinHi, t, d1, p1, legHint, ClassifyFn);
             return true;
         }
         // crossfill X4 (3-3, M8): the route's fill tiles more than the bag's items (AIFillCross.Enough) — the plan with them closed (noFill: its own
         // search) runs once more at this job's end; its way is the result with the fact (fillNote), or none with the fact in the reason
         // (검수 S10: in one object made only when used)
-        private sealed class FillSide { public PlanJob job; public (int w, int p, int l, int need, int bag) shortc; public bool overCap; public Dictionary<string, int> why; }
+        private sealed class FillSide
+        {
+            public PlanJob job;
+            public (int w, int p, int l, int need, int bag) shortc;
+            public bool overCap;
+            public AIFillCross.FrontFillTally frontTally;
+        }
         private FillSide fs;
         private PlanJob noFillJob { get => fs?.job; set => (fs ?? (fs = new FillSide())).job = value; }
         private (int w, int p, int l, int need, int bag) fillShort { get => fs?.shortc ?? default; set => (fs ?? (fs = new FillSide())).shortc = value; }
@@ -455,21 +466,24 @@ public static partial class AITunnel
                 reasonShape = noFillJob.ReasonShape + "; " + AIFillCross.ShortWordsShape(w, p, l);
             }
         }
-        // crossfill X4 (5절): why the water / pit tiles a plan met were not fill tiles (blocks, a base, lava) — counted by FrontClassify
-        private HashSet<(int x, int y)> frontOverGround;
-        private Dictionary<string, int> fillWhy { get => fs?.why; set => (fs ?? (fs = new FillSide())).why = value; }
-        private void NoteFillWhy(int x, int y, FillKind k)
+        // Counts target-side unfilled water, pit, lava, and over-ground tiles once per coordinate during FrontClassify.
+        private bool IsFrontToward(int x, int y)
+            => frontJob != null && AITrip.Dist((x, y), (target.x, target.y)) < frontJob.StartH;
+
+        private void NoteFillWhy(int x, int y, FillKind k, bool waterOverGround)
         {
-            var caps = batch.FillCaps; if (caps == null || k == FillKind.None) return;
-            string why = AIFillCross.WhyNot(caps, k, caps.InBase != null && caps.InBase(x, y), caps.Banned?.Invoke(x, y) == true);   // 재검수 R3: the member's failed cells said so if (why == "") return;
-            if (fillWhy == null) fillWhy = new Dictionary<string, int>();
-            fillWhy.TryGetValue(why, out int n); fillWhy[why] = n + 1;
+            if (!waterOverGround && (batch.FillCaps == null || k == FillKind.None)) return;
+            var side = fs ?? (fs = new FillSide());
+            var tally = side.frontTally ?? (side.frontTally = new AIFillCross.FrontFillTally());
+            tally.Note(x, y, k, waterOverGround, IsFrontToward(x, y), batch.FillCaps);
         }
         private AIWindowLeg.Gate oldGate; private bool oldSecond, oldInside, frontSecond;
         private List<(int x, int y)> shutEdge; private double shutEdgeDrift;   // crossfill2 검수5 I1: a pocket's leg's old edge route (null: none)
         private Func<(int x, int y), (int x, int y)> fp1, fp2; private AIWindowLeg.Dist fd2;
         private AIWindowLeg.FrontJob frontJob;
         private ObjectID frontToolShortExample = ObjectID.None;
+        private int frontToolShortRed;
+        private List<(int x, int y)> frontToolShortTiles;
         private AIWindowLeg.Classify _classifyFn; private AIWindowLeg.Classify ClassifyFn => _classifyFn ?? (_classifyFn = FrontClassify);   // 검수 M3: one delegate a job
         // the old edge gate: a far target with no front gate (FrontDone)
         private void OldLeg()
@@ -494,7 +508,8 @@ public static partial class AITunnel
             var fj = frontJob;
             if (!fj.Result.Found && !frontSecond && fd2 != null)
             {
-                frontSecond = true; frontToolShortExample = ObjectID.None; frontOverGround = null;
+                frontSecond = true; frontToolShortExample = ObjectID.None; frontToolShortRed = 0; frontToolShortTiles?.Clear();
+                if (fs != null && fs.frontTally != null) fs.frontTally.Reset();
                 frontJob = new AIWindowLeg.FrontJob((batch.Start.x, batch.Start.y), batch.WinLo, batch.WinHi, (target.x, target.y), fd2, fp2, legHint, ClassifyFn);
                 return false;
             }
@@ -503,7 +518,7 @@ public static partial class AITunnel
             plan.frontWordsShape = AIWindowLeg.BlockWordsShape(fj.Facts, plan.toolShortSeen, frontToolShortExample == ObjectID.None ? "" : frontToolShortExample.ToString(), plan.damage);
             if (batch.FillCaps != null)
             {
-                int og = frontOverGround?.Count ?? 0;
+                int og = fs?.frontTally?.OverGround.Count ?? 0;
                 plan.frontWords = FillFrontWords(plan.frontWords, fj.Facts, og);
                 plan.frontWordsShape = FillFrontWordsShape(plan.frontWordsShape, fj.Facts, og);
             }
@@ -539,10 +554,13 @@ public static partial class AITunnel
         {
             if (f.Water > 0)
             {
-                string top = ""; int tn = 0;
-                if (fillWhy != null) foreach (var kv in fillWhy) if (kv.Value > tn || kv.Value == tn && string.CompareOrdinal(kv.Key, top) < 0) { top = kv.Key; tn = kv.Value; }
-                var w = new List<string>(2);
-                if (f.Water - overGround > 0) w.Add($"목표 쪽 메우지 않은 물·구덩이 {f.Water - overGround}칸{(top == "" ? "" : $"({top})")}");
+                var w = new List<string>(4);
+                var tally = fs?.frontTally;
+                int nw = tally?.WaterN ?? 0, np = tally?.PitN ?? 0, nl = tally?.LavaN ?? 0;
+                if (nw + np + nl > 0)
+                    w.AddRange(AIFillCross.UnfilledParts(nw, AIFillCross.FrontFillTally.TopWhy(tally.WaterWhy), np, AIFillCross.FrontFillTally.TopWhy(tally.PitWhy), nl, AIFillCross.FrontFillTally.TopWhy(tally.LavaWhy), true));
+                else if (f.Water - overGround > 0)
+                    w.Add($"목표 쪽 메우지 않은 물·구덩이 {f.Water - overGround}칸");
                 if (overGround > 0) w.Add($"목표 쪽 바닥 위 물 {overGround}칸(지나갈 수 없고 메우면 벽이 섬)");
                 words = words.Replace($"목표 쪽 물·구덩이 {f.Water}칸", string.Join("; ", w));
             }
@@ -552,10 +570,13 @@ public static partial class AITunnel
         {
             if (f.Water > 0)
             {
-                string top = ""; int tn = 0;
-                if (fillWhy != null) foreach (var kv in fillWhy) if (kv.Value > tn || kv.Value == tn && string.CompareOrdinal(kv.Key, top) < 0) { top = kv.Key; tn = kv.Value; }
-                var w = new List<string>(2);
-                if (f.Water - overGround > 0) w.Add($"목표 쪽 메우지 않은 물·구덩이 #칸{(top == "" ? "" : $"({top})")}");
+                var w = new List<string>(4);
+                var tally = fs?.frontTally;
+                int nw = tally?.WaterN ?? 0, np = tally?.PitN ?? 0, nl = tally?.LavaN ?? 0;
+                if (nw + np + nl > 0)
+                    w.AddRange(AIFillCross.UnfilledPartsShape(nw, AIFillCross.FrontFillTally.TopWhy(tally.WaterWhy), np, AIFillCross.FrontFillTally.TopWhy(tally.PitWhy), nl, AIFillCross.FrontFillTally.TopWhy(tally.LavaWhy), true));
+                else if (f.Water - overGround > 0)
+                    w.Add("목표 쪽 메우지 않은 물·구덩이 #칸");
                 if (overGround > 0) w.Add("목표 쪽 바닥 위 물 #칸(지나갈 수 없고 메우면 벽이 섬)");
                 words = words.Replace("목표 쪽 물·구덩이 #칸", string.Join("; ", w));
             }
@@ -570,9 +591,13 @@ public static partial class AITunnel
                 if (f.Tileset == AIMapWhy.UnknownTileset) return AIWindowLeg.Block.Unknown;
                 if (batch.CostOf(f, plan.damage) >= 0) return AIWindowLeg.Block.Other;   // a wall closed for this plan (walk only, explosive, edge, someone else's)
                 if (frontToolShortExample == ObjectID.None) frontToolShortExample = f.Object;
+                if (f.WallOk && f.Red > 0) frontToolShortRed = frontToolShortRed == 0 ? f.Red : math.min(frontToolShortRed, f.Red);
+                if (frontToolShortTiles == null) frontToolShortTiles = new List<(int x, int y)>(16);
+                if (frontToolShortTiles.Count < 16) frontToolShortTiles.Add((x, y));
                 return AIWindowLeg.Block.ToolShort;
             }
-            if (!f.Walkable && (f.Break == PathBreak.None || f.Break == PathBreak.Fill)) { NoteFillWhy(x, y, f.Fill); if (f.WaterOverGround) (frontOverGround ?? (frontOverGround = new HashSet<(int x, int y)>())).Add((x, y)); return AIWindowLeg.Block.Water; }
+            if (f.Blocked) return AIWindowLeg.Block.Other;
+            if (!f.Walkable && (f.Break == PathBreak.None || f.Break == PathBreak.Fill)) { NoteFillWhy(x, y, f.Fill, f.WaterOverGround); return AIWindowLeg.Block.Water; }
             return AIWindowLeg.Block.Other;
         }
         private long RouteCost(List<(int x, int y)> route)
@@ -581,7 +606,9 @@ public static partial class AITunnel
             foreach (var q in route)
             {
                 if (!batch.TryFact(new int2(q.x, q.y), out var f)) return -1;
-                c += walkOnly ? f.Cost : batch.CostOf(f, plan.damage);
+                int step = walkOnly ? f.Cost : batch.CostOf(f, plan.damage);
+                if (step >= 0) step += batch.AvoidPenalty(q.x, q.y);
+                c += step;
             }
             return c;
         }
@@ -607,7 +634,7 @@ public static partial class AITunnel
         private int Cost(int2 t)
         {
             var f = batch.Fact(t);
-            if (walkOnly) { if (visited.Add(t) && !f.Known) unknown++; return f.Solid ? -1 : f.Cost; }
+            if (walkOnly) { if (visited.Add(t) && !f.Known) unknown++; if (f.Solid || f.Cost < 0) return -1; return f.Cost + batch.AvoidPenalty(t.x, t.y); }
             if (!allowEdge && batch.IsProtectedRoot(t, f)) { visited.Add(t); return -1; }
             int cost = batch.CostOf(f, plan.damage);   // AIPathBreak (검수 작은 것 6·7: objects by the weapon, shared by their tiles)
             if (noExplosive && f.Wall && cost >= 0 && ExplosiveObj(f.Object)) { sawExplosive = true; visited.Add(t); return -1; }   // no way through an explosive wall
@@ -624,6 +651,7 @@ public static partial class AITunnel
                     if (f.WallOk) plan.toolShortRed = plan.toolShortRed == 0 ? f.Red : math.min(plan.toolShortRed, f.Red);
                 }
             }
+            if (cost >= 0) cost += batch.AvoidPenalty(t.x, t.y);
             return cost;
         }
 
@@ -727,6 +755,14 @@ public static partial class AITunnel
                 if (plan.frontRun && plan.front.Settled > 0 && !allCapped)
                 {
                     UnseenBlocked = plan.frontFacts.Unknown > 0;
+                    bool unknownWalls = plan.sharedSearch && sharedSearch.Trees.UnknownWalls > 0;
+                    if (!walkOnly && !UnseenBlocked && BlockKind == AITunnelSearch.PlanBlockKind.Other
+                        && plan.frontFacts.ToolShort > 0 && plan.frontFacts.Water == 0 && !unknownWalls && frontToolShortRed > 0)
+                    {
+                        ConfirmedToolShort = true;
+                        ConfirmedToolShortRed = frontToolShortRed;
+                        ConfirmedToolShortTiles = frontToolShortTiles != null && frontToolShortTiles.Count > 0 ? frontToolShortTiles.ToArray() : null;
+                    }
                     string head = plan.sharedSearch ? "공유 검색에서 관측한 범위에 뚫을 수 있는 경로 없음" : walkOnly ? "열린 아는 길 없음" : "뚫을 수 있는 길 없음";
                     reason = $"{head}: {plan.frontWords}";
                     reasonShape = $"{head}: {(string.IsNullOrEmpty(plan.frontWordsShape) ? plan.frontWords : plan.frontWordsShape)}";
@@ -740,6 +776,12 @@ public static partial class AITunnel
                 if (plan.sharedSearch)
                 {
                     UnseenBlocked = unknown > 0;
+                    if (!walkOnly && !allCapped && !UnseenBlocked && BlockKind == AITunnelSearch.PlanBlockKind.Other
+                        && plan.toolShortSeen > 0 && unknown == 0 && sharedSearch.Trees.UnknownWalls == 0 && plan.toolShortRed > 0)
+                    {
+                        ConfirmedToolShort = true;
+                        ConfirmedToolShortRed = plan.toolShortRed;
+                    }
                     reason = allCapped ? "공유 검색 상한 안에 경로를 찾지 못함(길 없음은 미확정)"
                         : "공유 검색에서 관측한 범위에 뚫을 수 있는 경로 없음";
                     reasonShape = reason;
@@ -768,16 +810,43 @@ public static partial class AITunnel
                     var parts = new List<string>();
                     var partShapes = new List<string>();
                     if (unknown > 0) { parts.Add($"아직 못 본 곳을 지나야 함(경계 {unknown}칸)"); partShapes.Add("아직 못 본 곳을 지나야 함(경계 #칸)"); }
-                    int water = 0, overGround = 0; string why = "";
-                    if (merged == null || material) foreach (var vt in Visited) if (batch.TryFact(vt, out var vf) && vf.WaterOverGround) overGround++; else if (batch.TryFact(vt, out vf) && vf.Fill != FillKind.None && vf.Break != PathBreak.Fill) { water++; if (why == "") why = AIFillCross.WhyNot(batch.FillCaps, vf.Fill, batch.FillCaps.InBase != null && batch.FillCaps.InBase(vt.x, vt.y), batch.FillCaps.Banned?.Invoke(vt.x, vt.y) == true); }
-                    if (water > 0) { parts.Add($"메우지 않은 물·구덩이 {water}칸{(why == "" ? "" : $"({why})")}"); partShapes.Add($"메우지 않은 물·구덩이 #칸{(why == "" ? "" : $"({why})")}"); }
+                    int nw = 0, np = 0, nl = 0, overGround = 0;
+                    string waterWhy = "", pitWhy = "", lavaWhy = "";
+                    if (merged == null || material) foreach (var vt in Visited)
+                    {
+                        if (!batch.TryFact(vt, out var vf)) continue;
+                        if (vf.WaterOverGround) overGround++;
+                        else if (vf.Fill != FillKind.None && vf.Break != PathBreak.Fill)
+                        {
+                            string w = AIFillCross.WhyNot(batch.FillCaps, vf.Fill, batch.FillCaps.InBase != null && batch.FillCaps.InBase(vt.x, vt.y), batch.FillCaps.Banned?.Invoke(vt.x, vt.y) == true);
+                            if (vf.Fill == FillKind.Water) { nw++; if (waterWhy == "" && w != "") waterWhy = w; }
+                            else if (vf.Fill == FillKind.Pit) { np++; if (pitWhy == "" && w != "") pitWhy = w; }
+                            else if (vf.Fill == FillKind.Lava) { nl++; if (lavaWhy == "" && w != "") lavaWhy = w; }
+                        }
+                    }
+                    parts.AddRange(AIFillCross.UnfilledParts(nw, waterWhy, np, pitWhy, nl, lavaWhy, false));
+                    partShapes.AddRange(AIFillCross.UnfilledPartsShape(nw, waterWhy, np, pitWhy, nl, lavaWhy, false));
                     if (overGround > 0) { parts.Add($"바닥 위 물 {overGround}칸(지나갈 수 없고 메우면 벽이 섬)"); partShapes.Add("바닥 위 물 #칸(지나갈 수 없고 메우면 벽이 섬)"); }   // crossfill2 C3
                     if (toolShortN > 0) { parts.Add($"도구 부족 벽 {toolShortN}개({plan.toolShortExample}, 추정 피해 {plan.damage})"); partShapes.Add($"도구 부족 벽 #개({plan.toolShortExample}, 추정 피해 #)"); }
+                    if (!walkOnly && !UnseenBlocked && BlockKind == AITunnelSearch.PlanBlockKind.Other
+                        && toolShortN > 0 && unknown == 0 && nw == 0 && np == 0 && nl == 0 && overGround == 0 && plan.toolShortRed > 0)
+                    {
+                        ConfirmedToolShort = true;
+                        ConfirmedToolShortRed = plan.toolShortRed;
+                        ConfirmedToolShortTiles = CopyToolShortTiles(toolShort);
+                    }
                     reason = parts.Count == 0 ? "뚫을 수 있는 길 없음" : "뚫을 수 있는 길 없음: " + string.Join("; ", parts);
                     reasonShape = partShapes.Count == 0 ? "뚫을 수 있는 길 없음" : "뚫을 수 있는 길 없음: " + string.Join("; ", partShapes);
                     return;
                 }
                 UnseenBlocked = !allCapped && unknown > 0;
+                if (!walkOnly && !allCapped && !UnseenBlocked && BlockKind == AITunnelSearch.PlanBlockKind.Other
+                    && toolShortN > 0 && unknown == 0 && plan.toolShortRed > 0)
+                {
+                    ConfirmedToolShort = true;
+                    ConfirmedToolShortRed = plan.toolShortRed;
+                    ConfirmedToolShortTiles = CopyToolShortTiles(toolShort);
+                }
                 reason = allCapped ? $"이번 검색 예산 안에 경로를 찾지 못함(탐색 상한, 길 없음은 미확정); 관측한 도구 부족 벽 {toolShortN}개"
                     : toolShortN > 0 ? $"뚫을 수 있는 길 없음: 도구 부족 벽 {toolShortN}개({plan.toolShortExample}, 추정 피해 {plan.damage})로 막힘"
                     : unknown > 0 ? "뚫을 수 있는 길 없음: 아직 못 본 곳을 지나야 함" : "뚫을 수 있는 길 없음";
@@ -788,6 +857,23 @@ public static partial class AITunnel
             }
             BlockKind = AITunnelSearch.PlanBlockKind.None;
             UnseenBlocked = false;
+            ConfirmedToolShort = false;
+            ConfirmedToolShortRed = 0;
+            ConfirmedToolShortTiles = null;
+        }
+
+        private static (int x, int y)[] CopyToolShortTiles(HashSet<int2> src)
+        {
+            if (src == null || src.Count == 0) return null;
+            int n = math.min(16, src.Count);
+            var arr = new (int x, int y)[n];
+            int idx = 0;
+            foreach (var t in src)
+            {
+                if (idx >= n) break;
+                arr[idx++] = (t.x, t.y);
+            }
+            return arr;
         }
 
         // Each call adds at most one route tile and inspects its wall/risk data, so long paths and alternatives

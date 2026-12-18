@@ -170,6 +170,18 @@ public static class AIAllocMeter
         if (heapCostNs >= 0 && heapCostNs <= 500) return "heap";
         return null;
     }
+    // Splits scope and frame-fallback allocation sources: heap probes stay on frame-end GCSTAT unless scope heap sampling is opted in.
+    public static void ResolveSources(string picked, bool scopeHeapOn, out string scopeSource, out string frameFallbackSource, out string noteLabel)
+    {
+        if (picked == "thread") { scopeSource = "thread"; frameFallbackSource = "thread"; noteLabel = "thread"; }
+        else if (picked == "heap")
+        {
+            frameFallbackSource = "heap";
+            scopeSource = scopeHeapOn ? "heap" : null;
+            noteLabel = scopeHeapOn ? "heap" : "frame-heap";
+        }
+        else { scopeSource = null; frameFallbackSource = null; noteLabel = "off"; }
+    }
     // bytes between two readings, or -1 when not countable (a collection between them, or the reading went down)
     public static long Delta(long before, long after, int gcBefore, int gcAfter) => gcAfter != gcBefore || after < before ? -1 : after - before;
 }

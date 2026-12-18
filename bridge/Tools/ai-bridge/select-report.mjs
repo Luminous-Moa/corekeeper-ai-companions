@@ -33,7 +33,7 @@ export const LISTS = [
   { id: 'chat', path: ['recent', 'chat'], morePath: ['recent', 'chat_more'], base: (a) => [...lastN(a, 8), ...a.map((x, i) => (x?.host === true ? i : -1)).filter((i) => i >= 0).slice(-4)] },
   { id: 'recent_fights', path: ['recent', 'fights'], morePath: ['recent', 'fights_more'], base: (a) => lastN(a, 4) },
   { id: 'recent_downs', path: ['recent', 'downs'], morePath: ['recent', 'downs_more'], base: (a) => lastN(a, 6) },
-  { id: 'chests', path: ['state', 'world', 'chests'], base: (a) => firstN(a, 8) },   // nearest first
+  { id: 'chests', path: ['state', 'world', 'chests'], base: (a) => [...firstN(a, 8), ...a.map((x, i) => (typeof x === 'string' && x.startsWith('방금 열어 본 상자:') ? i : -1)).filter((i) => i >= 0)] },   // nearest first; preserve JustLooked tail
   { id: 'places', path: ['state', 'world', 'places'], base: (a) => placesBase(a), mark: (a, idx) => placesMark(a, idx) },
   { id: 'exp.recent', path: ['recent', 'experience', 'recent'], base: (a) => firstN(a, 12) },   // newest first
   { id: 'exp.by_goal', path: ['recent', 'experience', 'by_goal'], base: (a) => [...a.map((x, i) => (x && x.block !== undefined && x.block !== '없음' ? i : -1)).filter((i) => i >= 0).slice(0, 8), ...firstN(a, 4)] },

@@ -189,9 +189,20 @@ public static partial class AIBrain
                             tried.Add((f.t.x, f.t.y, MoveBlindRules.RefuseRadius(false)));
                             continue;
                         }
-                        bool isWall = AIVision.CanSee(o.pos, f.t)
-                            ? tr.HasWall(f.t, out _, out _, out _)
-                            : AITravel.MapWhy(f.t) == AIMapWhy.Wall;
+                        bool isWall, isRoot;
+                        if (AIVision.CanSee(o.pos, f.t))
+                        {
+                            tr.Read(f.t, out var cell);
+                            isWall = cell.HasWall;
+                            isRoot = cell.HasRoot;
+                        }
+                        else
+                        {
+                            byte mapWhy = AITravel.MapWhy(f.t);
+                            isWall = mapWhy == AIMapWhy.Wall;
+                            isRoot = mapWhy == AIMapWhy.Root;
+                        }
+                        bool digWall = isWall || isRoot;
                         bool heap = false;
                         string no = AIBrain.MoveScriptBlindNo(plan, fromWatch, trappedNow, out heap, out var rejectKind, isWallEnd: isWall, digMode: digMode);
                         if (no != null)
@@ -206,7 +217,7 @@ public static partial class AIBrain
                             continue;
                         float secs = plan.EstimatedSeconds;
                         TunnelSkill.TripMemoryNote(server, f.t);   // reading the member's trip record lets it go when its release condition is met
-                        lDigExplore.Add(new AICandidate { kind = "dig", key = k, tile = f.t, digWall = isWall, digOut = true, targetLabel = $"{f.dir}쪽 기억한 탐색 끝", progress = Goal.kind == GoalKind.Explore,
+                        lDigExplore.Add(new AICandidate { kind = "dig", key = k, tile = f.t, digWall = digWall, digOut = true, targetLabel = $"{f.dir}쪽 기억한 탐색 끝", progress = Goal.kind == GoalKind.Explore,
                             exploreEstSeconds = secs, exploreHasFill = plan.fills.Count > 0, digMaxFills = maxFills });
                         AIBrain.MoveScriptBlindMark(lDigExplore[lDigExplore.Count - 1]);
                         AIBrain.MoveCommonTrappedMark(lDigExplore[lDigExplore.Count - 1]);

@@ -116,6 +116,10 @@ public static partial class AIBase
     }
     // The chest this member's look goal just opened: the report says its line even when the chest list is area lines or the team
     // table shows the chest (AIReportStock.ChestLines). One at a time: the next look's chest replaces it.
+    static AIBase()
+    {
+        AIInventory.JustLookedAt = (unix, t) => JustLooked(unix, out int2 lt) && math.all(lt == t);
+    }
     internal static void NoteLooked(int2 tile, long unix) { S.lookedTile = tile; S.lookedUnix = unix; }
     internal static bool JustLooked(long nowUnix, out int2 tile)
     {
@@ -217,6 +221,8 @@ public static partial class AIBase
     }
     // the world's bases are read (not the stand-in of a failed read): only then may they change and be saved
     internal static bool BasesLoaded(string w) { Bases(); return WorldBaseCache.IsLoaded(w); }   // S4 C5 검수 낮음 1: AIBaseArea waits for it (T1)
+    private static int _mainMoveVersion;
+    internal static int MainMoveVersion => _mainMoveVersion;
     public static string BasesPath(string worldId) => System.IO.Path.Combine(Application.persistentDataPath, "AIPlayers", worldId, AIWorldBaseSet.FileName);
     public const int BasesTakeWaitMs = 10000;   // mainfile A5: the first read of a world waits this long at most (then the core, read again later)
     private static long _basesLastPost, _basesRetrySeq;   // mainfile A5: the writer's number of the last post / of a retried save (its "saved on a retry" line once it is on disk)
@@ -327,6 +333,7 @@ public static partial class AIBase
         if (act == AIWorldBaseRules.MoveMain) { try { AIBaseArea.BaseMoved(core ? 0 : at.x, core ? 0 : at.y); } catch (Exception e) { AIPlayerSpikeMod.LogError("basearea: base moved failed", e); } }
         // 기지 설계 B8a (P2, plan-b8 2장 (나)): after S4's T2 — base_plan · farm_plan bumped, open dig jobs stopped; nothing with baseplan.off
         if (act == AIWorldBaseRules.MoveMain) { try { AIBasePlan.BaseMoved(core ? 0 : at.x, core ? 0 : at.y); } catch (Exception e) { AIPlayerSpikeMod.LogError("baseplan: base moved failed", e); } }
+        if (AIWorldBaseRules.EffectiveMainMoved(c)) _mainMoveVersion++;
         AIPlayerSpikeMod.Log($"BASE: world bases — {done} ({how}, by {AIAgent.Cur.Name}); now {set.Text()}");
         int2 tile = act == AIWorldBaseRules.RemoveOutpost ? new int2(c.X, c.Y) : at;
         string which = act == AIWorldBaseRules.MoveMain ? (core ? "main_core" : "main") : act == AIWorldBaseRules.AddOutpost ? "outpost" : "outpost_removed";
@@ -457,6 +464,7 @@ public static partial class AIBase
         AIBaseStockReader.ReadView(v, placed ? "placed" : "opened");
         var t = AIBody.TileOf(v.pos);
         AIChestWay.Found(t);   // opened: the chest was reached
+        AIWayLayer.Memory.ReleaseChestToolSealAll(t);
         if (!S.chests.TryGetValue(t, out var m) || m.id != v.id)
         {
             m = new ChestMem { id = v.id, tile = t };
@@ -1199,7 +1207,7 @@ public static partial class AIBase
                         if (AIWayLayer.Memory.PlanResult(m.tile, plan, $"chest:{m.tile.x},{m.tile.y}", ref why) == WayPlanSays.None) plan = null;   // a pocket's first leg is no way to the chest
                         if (plan == null) { AIChestWay.NotFound(m.tile, AIBody.TileOf(pos), why); AIPlayerSpikeMod.Log($"BASE: remembered chest ({m.tile.x},{m.tile.y}): no route ({why})"); if (++routeTries >= RouteTriesPerDecision) break; continue; }   // a per-decision route budget, not a choice cap
                         if (!designated && AIWayLayer.Memory.SkipPartialPlanNone(m.tile, plan)) continue;
-                        if (AIChestWay.Reaches(plan)) AIChestWay.Found(m.tile);   // a way to the chest itself (a first leg is no proof)
+                        if (AIChestWay.Reaches(plan)) AIChestWay.PlanFound(m.tile);   // route planning clears PlanNone only while preserving walk-failure records
                         string k = $"dig:{st.x},{st.y}";
                         if (k == curKey) { n++; break; }
                         if (designated) AIWayLayer.Memory.InRangePlanNone(m.tile);   // the read of the way memory (it lets a checked record go)
@@ -1695,6 +1703,7 @@ public class TakeSkill : AISkill
     private readonly int _amount;
     private readonly AIWalkStep _walk = new AIWalkStep();
     private bool _sent;
+    private bool _pendingNoted;
     private float _sentAt;
     private string _postedRun = "";
     private int _before, _expect, _bagBeforeSend, _chestBeforeSend;
@@ -1713,7 +1722,14 @@ public class TakeSkill : AISkill
         _tile = AIBody.TileOf(cp);
         Facts.Add($"take {_item} x{_amount} from chest at ({cp.x:F1},{cp.z:F1}); bag had {_before}");
         if (math.distance(AIBody.Pos(server, player).xz, cp.xz) > AIBase.ChestReach)
-            _walk.Start(server, player, AIBody.TileOf(cp), AIBase.ChestReach - 0.4f, now);
+        {
+            ObjectID chestId = em.HasComponent<ObjectDataCD>(_chest) ? em.GetComponentData<ObjectDataCD>(_chest).objectID : ObjectID.None;
+            var stands = AICraft.StandTilesFor(server, player, new AIMemory.Station { id = chestId, tile = _tile });
+            if (InventorySkill.TryPickFastStand(server, player, stands, cp, out int2 walkStand))
+                _walk.Start(server, player, walkStand, InventorySkill.FastChestStandTol, now);
+            else
+                _walk.Start(server, player, AIBody.TileOf(cp), AIBase.ChestReach - 0.4f, now);
+        }
         return true;
     }
 
@@ -1731,6 +1747,16 @@ public class TakeSkill : AISkill
         }
         if (!_sent)
         {
+            float reachDist = math.distance(AIBody.Pos(server, player).xz, cp.xz);
+            if (reachDist > AIBase.ChestReach)
+            {
+                string reachWhy = $"상자 ({_tile.x},{_tile.y}) 옆까지 걸었지만 손 닿는 거리({AIBase.ChestReach:0.#}칸) 안에 들지 못함(지금 {reachDist:0.0}칸)";
+                string reachShape = "상자 (#,#) 옆까지 걸었지만 손 닿는 거리(#칸) 안에 들지 못함(지금 #칸)";
+                var wf = WalkFailWords.Of("", reachWhy, null, null, "", NavFail.None, null, "", reachShape);
+                PreRecordedWayId = AIBase.StoredTakeNoRoute(server, _item, _tile, wf, SkillEnd.None, Key);
+                NoteWalk(wf);
+                return Finish(SkillStatus.Failed, wf.Reason, SkillEnd.None);
+            }
             var m = AIBase.NoteOpened(server, _chest);
             if (m == null) return Finish(SkillStatus.Failed, "상자로 열어 볼 수 없음");
             m.items.TryGetValue(_item, out int has);
@@ -1771,7 +1797,7 @@ public class TakeSkill : AISkill
         }
         if (now - _sentAt > 2f)
         {
-            AIBase.NoteOpened(server, _chest);
+            if (!_pendingNoted) { _pendingNoted = true; AIBase.NoteOpened(server, _chest); }
             ObserveOnce("take-pending", $"상자 이동 요청 결과 확인 중: {_item} {c - _before}/{_expect}개. 중복 요청 없이 계속 관측");
         }
         return BodyInput.Idle;

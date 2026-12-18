@@ -309,6 +309,25 @@ public static class AIFarmPlotOrder
         return false;
     }
 
+    // Matches a crop against an item filter by growth chain, direct harvest drop id, or any prefab harvest drop along the crop's growth chain.
+    public static bool MatchesCrop(int item, int cropId, int cropHarvest, System.Func<int, int> next, System.Func<int, int> harvestOf, int depth = 5)
+    {
+        if (SameChain(item, cropId, next, depth)) return true;
+        if (item == 0) return false;
+        if (cropHarvest != 0 && cropHarvest == item) return true;
+        if (cropId == 0 || harvestOf == null) return false;
+        int cur = cropId;
+        for (int i = 0; i <= depth && cur != 0; i++)
+        {
+            if (harvestOf(cur) == item) return true;
+            if (next == null) break;
+            int nx = next(cur);
+            if (nx == cur) break;
+            cur = nx;
+        }
+        return false;
+    }
+
     // cand: candidate tiles in scan order (not changed); plots: the tiles already in the field; b: the AI's tile;
     // me: the AI's position (x, z). Score = 10 x distance to the nearest plot (or picked tile) + distance to b; with no
     // plot at all, the first pick is the tile nearest to me.

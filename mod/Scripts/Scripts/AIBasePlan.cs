@@ -129,6 +129,12 @@ public static partial class AIBasePlan
             {
                 _lookAt = now + LookSec;
                 var l = LookNow(); var rec = _set.Find(l.BaseId);
+                AIBasePlanPrefs.SyncPrefBase(_set, l.X, l.Y, out int clearedPrefs, out bool prefStamped);
+                if (clearedPrefs > 0)
+                {
+                    Log($"base moved to ({l.X},{l.Y}): cleared {clearedPrefs} host plan pref(s)");
+                    AIBaseTidyRun.Tell($"[기지 설계] 본 기지가 옮겨져 이전 기지 배치·밭 선호 {clearedPrefs}건을 비웠어.");
+                }
                 int rev = rec?.AreaRev ?? 0;
                 _brain.Look(rec, l, NowMs);
                 if (rec != null && rec.AtPoint(l.X, l.Y)) MoveAskTick(server, rec);   // ②단계 N7: the switch off, the expiry, a question opened
@@ -145,7 +151,7 @@ public static partial class AIBasePlan
                     catch (Exception e) { AIPlayerSpikeMod.LogError("baseplan: farm look failed", e); }
                 }
                 bool changed = _brain.TakeChanged();                 // review-b8a 꼭 1: open dig jobs of another point stopped (B8b: or a gear release)
-                if (rec != null && (rec.AreaRev != rev || changed)) Save(null);   // the record's area_rev taken to this session's (P4 not needed)
+                if (clearedPrefs > 0 || prefStamped || (rec != null && (rec.AreaRev != rev || changed))) Save(null);   // the record's area_rev taken to this session's (P4 not needed)
             }
             SayNotices();
         }
@@ -312,8 +318,108 @@ public static partial class AIBasePlan
         if (waits > 0) { Log($"base moved: {waits} door_wait spot(s) of the old point forgotten"); AIBaseTidyRun.Tell($"[기지 설계] 옛 기지의 열어 둔 출구 {waits}곳은 그대로야 — 직접 막아 줘."); }
         int ended = _brain.Moved(rec, Main, UnixSec);
         if (rec != null) foreach (var md in rec.Digs) if (!md.Open) _widen.SealEnded(md.Id, UnixSec);   // 고침4 검수 하1: the jobs the move stopped — their seal walls end as WidenEnded does
+        AIBasePlanPrefs.SyncPrefBase(_set, x, y, out int clearedPrefs, out bool stamped);
+        if (clearedPrefs > 0)
+        {
+            Log($"base moved to ({x},{y}): cleared {clearedPrefs} host plan pref(s)");
+            AIBaseTidyRun.Tell($"[기지 설계] 본 기지가 옮겨져 이전 기지 배치·밭 선호 {clearedPrefs}건을 비웠어.");
+        }
         Log($"base moved to ({x},{y}): {ended} judgement(s) ended");
-        if (rec != null) Save(null);
+        if (rec != null || clearedPrefs > 0 || stamped) Save(null);
+    }
+
+    static void SyncPrefsForPoint(int x, int y)
+    {
+        if (_set == null) return;
+        AIBasePlanPrefs.SyncPrefBase(_set, x, y, out int cleared, out bool stamped);
+        if (cleared > 0)
+        {
+            Log($"base moved to ({x},{y}): cleared {cleared} host plan pref(s)");
+            AIBaseTidyRun.Tell($"[기지 설계] 본 기지가 옮겨져 이전 기지 배치·밭 선호 {cleared}건을 비웠어.");
+        }
+        if (cleared > 0 || stamped) Save(null);
+    }
+
+    public static List<BasePlanPrefView> ReportPrefs(bool basesLoaded, int baseX, int baseY)
+    {
+        if (!On || !CurrentWorldLoaded || !basesLoaded) return null;
+        if (_set.Prefs.Count == 0 || (_set.HasPrefBase && (_set.PrefBaseX != baseX || _set.PrefBaseY != baseY))) return null;
+        return _set.PrefViews();
+    }
+
+    public static bool ApplyMemberPlanPref(World server, PlanPrefInput input, out PlanPrefApplyResult result, out string redesignNote, out bool redesignTried, out string blockWhy)
+    {
+        result = new PlanPrefApplyResult();
+        redesignNote = "";
+        redesignTried = false;
+        blockWhy = null;
+        if (input == null) return false;
+        if (!On) { blockWhy = "기지 설계가 꺼져 있어(baseplan.off) 선호를 저장하지 못함"; return false; }
+        if (_load == AIBasePlanStore.Load.Future && _world == AIPlayerSpikeMod.WorldId) { blockWhy = "기지 설계: base-plan.json이 새 버전이라 읽거나 고치지 않음"; return false; }
+        if (!CurrentWorldLoaded || !AIBase.BasesLoaded(_world)) { blockWhy = "기지 설계: 아직 읽지 못함(조금 뒤 다시)"; return false; }
+        var l = LookNow();
+        AIBasePlanPrefs.SyncPrefBase(_set, l.X, l.Y, out int clearedMoved, out bool stamped);
+        if (clearedMoved > 0)
+        {
+            Log($"base moved to ({l.X},{l.Y}): cleared {clearedMoved} host plan pref(s)");
+            AIBaseTidyRun.Tell($"[기지 설계] 본 기지가 옮겨져 이전 기지 배치·밭 선호 {clearedMoved}건을 비웠어.");
+        }
+        result = AIBasePlanPrefs.Apply(_set, input, l.X, l.Y);
+        if (result.Changed || clearedMoved > 0 || stamped) Save(null);
+
+        if (!string.IsNullOrWhiteSpace(input.Redesign))
+        {
+            string normRedesign = AIBasePlanPrefs.NormalizeRedesign(input.Redesign);
+            string rawLow = input.Redesign.Trim().ToLowerInvariant();
+            if (normRedesign == null)
+            {
+                if (rawLow != "none")
+                    result.Errors.Add($"모르는 redesign 값 '{input.Redesign}'(base·farm·both)");
+            }
+            else
+            {
+                long now = NowMs;
+                bool wantBase = normRedesign == "base" || normRedesign == "both";
+                bool wantFarm = normRedesign == "farm" || normRedesign == "both";
+                bool baseTried = false;
+                string baseNote = null;
+                if (wantBase)
+                {
+                    var tr = _brain.PlanPrefBase(l, now, reread: true);
+                    Log($"plan_pref base redesign: {tr}");
+                    baseTried = tr == JudgeTrig.Queued || tr == JudgeTrig.Later || tr == JudgeTrig.Restarted || tr == JudgeTrig.Merged;
+                    if (baseTried) redesignTried = true;
+                    baseNote = PlanPrefBaseWords(tr, l, now);
+                }
+                bool farmTried = false;
+                bool farmDeferredToBase = false;
+                string farmNote = null;
+                if (wantFarm)
+                {
+                    farmNote = RequestMemberFarmRedesign(server, l, now, reread: true, alsoBase: baseTried, out farmTried, out farmDeferredToBase);
+                    if (farmTried) redesignTried = true;
+                }
+                redesignNote = AIBasePlanPrefs.ResolveRedesignResults(
+                    wantBase, baseTried, baseNote,
+                    wantFarm, farmTried, farmNote,
+                    farmDeferredToBase, result.Changed || result.Tried,
+                    result.Errors);
+            }
+        }
+        return true;
+    }
+
+    static string PlanPrefBaseWords(JudgeTrig? tr, BasePlanLook l, long now)
+    {
+        long left = Math.Max(1, (_brain.Flow.NextAllowed(AIBasePlanFlow.BasePlan, l.BaseId, JudgeWhy.HostAgain, now) - now + 999) / 1000);
+        switch (tr)
+        {
+            case JudgeTrig.Later: return $"기지 설계: 방금 판단했음({left}초 뒤 다시 설계함)";
+            case JudgeTrig.Merged: return "기지 설계: 진행 중인 판단에 합쳐 다시 설계함";
+            case JudgeTrig.Limited: return $"기지 설계: 이번 한 시간 판단 {AIBasePlanFlow.HourJudges}번을 다 써서 지금은 못 함";
+            case JudgeTrig.Refused: case null: return "기지 설계: 판단을 받지 못함";
+            default: return "기지 설계 다시 요청함";
+        }
     }
 
 }

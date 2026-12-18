@@ -30,11 +30,17 @@ using System.Text;
 public sealed class AIJournal
 {
     public const int Version = 1;
+    private struct NowEntry
+    {
+        public long Rev;
+        public string Val;
+        public NowEntry(long rev, string val) { Rev = rev; Val = val; }
+    }
+
     // per key: its values in revision order (a removal is a null value)
     readonly Dictionary<string, List<KeyValuePair<long, string>>> _hist = new Dictionary<string, List<KeyValuePair<long, string>>>(StringComparer.Ordinal);
-    readonly Dictionary<string, string> _now = new Dictionary<string, string>(StringComparer.Ordinal);
-    // 2차 수정: the keys of history per field (the text before the first '|'), so a split field's entries are found
-    // without walking every key (EntriesAt with a "<field>|" prefix)
+    readonly Dictionary<string, NowEntry> _now = new Dictionary<string, NowEntry>(StringComparer.Ordinal);
+    // Keys of history per field (text before first '|') maintained for KeepRevs == 0 replay lookups.
     readonly Dictionary<string, List<string>> _byField = new Dictionary<string, List<string>>(StringComparer.Ordinal);
     public long Rev { get; private set; }
     /// <summary>The revision this journal started at (a reset): values before it are unknown.</summary>
@@ -117,46 +123,93 @@ public sealed class AIJournal
         if (rev < Rev) throw new ArgumentException("journal: revision " + rev + " before " + Rev);
         Rev = rev;
         if (Base < 0) Base = rev;
-        _now.TryGetValue(key, out var cur);
-        if (cur == value) { NoteHash(rev); return false; }
-        if (!_hist.TryGetValue(key, out var h))
+        bool hadNow = _now.TryGetValue(key, out var cur);
+        string curVal = hadNow ? cur.Val : null;
+        if (curVal == value) { NoteHash(rev); return false; }
+        if (KeepRevs > 0)
         {
-            _hist[key] = h = new List<KeyValuePair<long, string>>(1);
-            int bar = key.IndexOf('|');
-            if (bar >= 0)
+            if (!_hist.TryGetValue(key, out var h))
             {
-                string field = key.Substring(0, bar);
-                if (!_byField.TryGetValue(field, out var keys)) _byField[field] = keys = new List<string>();
-                keys.Add(key);
+                if (!hadNow)
+                {
+                    _hash ^= EntryHash(key, value);
+                    _now[key] = new NowEntry(rev, value);
+                    NoteHash(rev);
+                    return true;
+                }
+                if (cur.Rev == rev)
+                {
+                    _hash ^= EntryHash(key, curVal);
+                    if (value != null)
+                    {
+                        _hash ^= EntryHash(key, value);
+                        _now[key] = new NowEntry(rev, value);
+                    }
+                    else
+                    {
+                        _now.Remove(key);
+                    }
+                    NoteHash(rev);
+                    return true;
+                }
+                _hist[key] = h = new List<KeyValuePair<long, string>>(2)
+                {
+                    new KeyValuePair<long, string>(cur.Rev, curVal),
+                    new KeyValuePair<long, string>(rev, value),
+                };
+                HistoryEntries += 2;
+            }
+            else
+            {
+                if (h.Count > 0 && h[h.Count - 1].Key == rev) h[h.Count - 1] = new KeyValuePair<long, string>(rev, value);
+                else { h.Add(new KeyValuePair<long, string>(rev, value)); HistoryEntries++; }
+            }
+            if (h.Count > 2)
+            {
+                // Drop values older than the kept window (the last one at or before the cut stays).
+                long cut = rev - KeepRevs; int drop = 0;
+                while (drop + 1 < h.Count && h[drop + 1].Key <= cut) drop++;
+                if (drop > 0) { h.RemoveRange(0, drop); HistoryEntries -= drop; }
             }
         }
-        if (h.Count > 0 && h[h.Count - 1].Key == rev) h[h.Count - 1] = new KeyValuePair<long, string>(rev, value);
-        else { h.Add(new KeyValuePair<long, string>(rev, value)); HistoryEntries++; }
-        if (KeepRevs > 0 && h.Count > 2)
+        else
         {
-            // F6: drop the values no window can ask for any more (the last one at or before the cut stays)
-            long cut = rev - KeepRevs; int drop = 0;
-            while (drop + 1 < h.Count && h[drop + 1].Key <= cut) drop++;
-            if (drop > 0) { h.RemoveRange(0, drop); HistoryEntries -= drop; }
+            if (!_hist.TryGetValue(key, out var h))
+            {
+                _hist[key] = h = new List<KeyValuePair<long, string>>(1);
+                int bar = key.IndexOf('|');
+                if (bar >= 0)
+                {
+                    string field = key.Substring(0, bar);
+                    if (!_byField.TryGetValue(field, out var keys)) _byField[field] = keys = new List<string>();
+                    keys.Add(key);
+                }
+            }
+            if (h.Count > 0 && h[h.Count - 1].Key == rev) h[h.Count - 1] = new KeyValuePair<long, string>(rev, value);
+            else { h.Add(new KeyValuePair<long, string>(rev, value)); HistoryEntries++; }
         }
-        if (cur != null) _hash ^= EntryHash(key, cur);
+        if (curVal != null) _hash ^= EntryHash(key, curVal);
         if (value != null) _hash ^= EntryHash(key, value);
-        if (value == null) _now.Remove(key); else _now[key] = value;
+        if (value == null) _now.Remove(key); else _now[key] = new NowEntry(rev, value);
         NoteHash(rev);
         return true;
     }
 
-    public string Current(string key) => _now.TryGetValue(key, out var v) ? v : null;
+    public string Current(string key) => _now.TryGetValue(key, out var v) ? v.Val : null;
     public bool Has(string key) => _now.ContainsKey(key);
 
     /// <summary>The value at the end of rev (null: absent then); KnownAt says whether the journal covers rev at all.</summary>
     public string At(string key, long rev)
     {
-        if (!_hist.TryGetValue(key, out var h)) return null;
-        // the last change at or before rev (binary search over the revisions)
-        int lo = 0, hi = h.Count - 1, found = -1;
-        while (lo <= hi) { int mid = (lo + hi) >> 1; if (h[mid].Key <= rev) { found = mid; lo = mid + 1; } else hi = mid - 1; }
-        return found < 0 ? null : h[found].Value;
+        if (_hist.TryGetValue(key, out var h))
+        {
+            // the last change at or before rev (binary search over the revisions)
+            int lo = 0, hi = h.Count - 1, found = -1;
+            while (lo <= hi) { int mid = (lo + hi) >> 1; if (h[mid].Key <= rev) { found = mid; lo = mid + 1; } else hi = mid - 1; }
+            return found < 0 ? null : h[found].Value;
+        }
+        if (_now.TryGetValue(key, out var cur) && cur.Rev <= rev) return cur.Val;
+        return null;
     }
 
     public bool KnownAt(long rev)
@@ -173,7 +226,9 @@ public sealed class AIJournal
     public List<KeyValuePair<string, string>> Entries(string prefix = "")
     {
         var l = new List<KeyValuePair<string, string>>();
-        foreach (var kv in _now) if (kv.Key.StartsWith(prefix, StringComparison.Ordinal)) l.Add(kv);
+        foreach (var kv in _now)
+            if (kv.Key.StartsWith(prefix, StringComparison.Ordinal))
+                l.Add(new KeyValuePair<string, string>(kv.Key, kv.Value.Val));
         l.Sort((a, b) => string.CompareOrdinal(a.Key, b.Key));
         return l;
     }
@@ -182,23 +237,41 @@ public sealed class AIJournal
     public List<KeyValuePair<string, string>> EntriesAt(long rev, string prefix = "")
     {
         var l = new List<KeyValuePair<string, string>>();
-        int bar = prefix.IndexOf('|');
-        if (bar >= 0 && bar == prefix.Length - 1)
+        if (KeepRevs == 0)
         {
-            if (_byField.TryGetValue(prefix.Substring(0, bar), out var keys))
-                foreach (var k in keys)
+            int bar = prefix.IndexOf('|');
+            if (bar >= 0 && bar == prefix.Length - 1)
+            {
+                if (_byField.TryGetValue(prefix.Substring(0, bar), out var keys))
+                    foreach (var k in keys)
+                    {
+                        string v = At(k, rev);
+                        if (v != null) l.Add(new KeyValuePair<string, string>(k, v));
+                    }
+            }
+            else
+                foreach (var kv in _hist)
                 {
-                    string v = At(k, rev);
-                    if (v != null) l.Add(new KeyValuePair<string, string>(k, v));
+                    if (!kv.Key.StartsWith(prefix, StringComparison.Ordinal)) continue;
+                    string v = At(kv.Key, rev);
+                    if (v != null) l.Add(new KeyValuePair<string, string>(kv.Key, v));
                 }
         }
         else
+        {
             foreach (var kv in _hist)
             {
                 if (!kv.Key.StartsWith(prefix, StringComparison.Ordinal)) continue;
                 string v = At(kv.Key, rev);
                 if (v != null) l.Add(new KeyValuePair<string, string>(kv.Key, v));
             }
+            foreach (var kv in _now)
+            {
+                if (kv.Value.Rev > rev || _hist.ContainsKey(kv.Key)) continue;
+                if (!kv.Key.StartsWith(prefix, StringComparison.Ordinal)) continue;
+                l.Add(new KeyValuePair<string, string>(kv.Key, kv.Value.Val));
+            }
+        }
         l.Sort((a, b) => string.CompareOrdinal(a.Key, b.Key));
         return l;
     }
@@ -302,5 +375,75 @@ public sealed class AIJournals
         else if (l.Kind == "mem") l.ApplyTo(MemOf(l.Agent));
         else if (l.Kind == "state") l.ApplyTo(StateOf(l.Agent));
         else if (l.Kind == "sdef") foreach (var c in l.Changes) SDef.Apply(SDef.Rev, c.Key, c.Value);
+    }
+}
+
+/// <summary>Current-value-only mirror for scene file headers (tiles, mem, state, and recent calculation records without per-key history).</summary>
+public sealed class AIJournalMirror
+{
+    public sealed class Table
+    {
+        readonly Dictionary<string, string> _now = new Dictionary<string, string>(StringComparer.Ordinal);
+        public long Rev { get; private set; }
+        public long Base { get; private set; } = -1;
+        public int Count => _now.Count;
+
+        public void Apply(AIJournal.Line l)
+        {
+            if (l.Reset)
+            {
+                _now.Clear();
+                Rev = l.Rev;
+                Base = l.Rev;
+            }
+            for (int i = 0; i < l.Changes.Count; i++)
+            {
+                if (l.Rev < Rev) throw new ArgumentException("journal: revision " + l.Rev + " before " + Rev);
+                Rev = l.Rev;
+                if (Base < 0) Base = l.Rev;
+                var c = l.Changes[i];
+                if (c.Value == null) _now.Remove(c.Key);
+                else _now[c.Key] = c.Value;
+            }
+            if (l.Changes.Count == 0 && !l.Reset && l.Rev > Rev)
+            {
+                Rev = l.Rev;
+                if (Base < 0) Base = l.Rev;
+            }
+        }
+
+        public List<KeyValuePair<string, string>> Entries()
+        {
+            var l = new List<KeyValuePair<string, string>>(_now.Count);
+            foreach (var kv in _now) l.Add(kv);
+            l.Sort((a, b) => string.CompareOrdinal(a.Key, b.Key));
+            return l;
+        }
+    }
+
+    public readonly Table Tiles = new Table();
+    public readonly Dictionary<string, Table> Mem = new Dictionary<string, Table>(StringComparer.Ordinal);
+    public readonly Dictionary<string, Table> State = new Dictionary<string, Table>(StringComparer.Ordinal);
+    public readonly Dictionary<string, AICalcRecord> Calcs = new Dictionary<string, AICalcRecord>(StringComparer.Ordinal);
+
+    Table MemOf(string agent)
+    {
+        string k = agent ?? "";
+        if (!Mem.TryGetValue(k, out var t)) Mem[k] = t = new Table();
+        return t;
+    }
+
+    Table StateOf(string agent)
+    {
+        string k = agent ?? "";
+        if (!State.TryGetValue(k, out var t)) State[k] = t = new Table();
+        return t;
+    }
+
+    public void Apply(AIJournal.Line l)
+    {
+        if (l.Kind == "tile") Tiles.Apply(l);
+        else if (l.Kind == "mem") MemOf(l.Agent).Apply(l);
+        else if (l.Kind == "state") StateOf(l.Agent).Apply(l);
     }
 }

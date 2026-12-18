@@ -868,6 +868,10 @@ public static partial class AIBasePlanRules
         public void LayRows(BasePlanVerdict v, List<RowIn> rows, BasePlanAsk ask)
         {
             var a = _g.A;
+            var prevRowTiles = new HashSet<(int x, int y, string kind)>();
+            if (_g.In?.Previous?.Rows != null)
+                foreach (var pr in _g.In.Previous.Rows)
+                    if (pr != null) foreach (var pt in pr.Tiles()) prevRowTiles.Add((pt.x, pt.y, pr.Kind ?? ""));
             var aisleOf = new Dictionary<(int x, int y), int>();
             foreach (var r in rows) foreach (var t in r.Row.Tiles()) { var ft = (t.x + BasePlanRow.Dx(r.Row.Front), t.y + BasePlanRow.Dy(r.Row.Front)); if (!aisleOf.ContainsKey(ft)) aisleOf[ft] = r.N; }
             var path = new HashSet<(int x, int y)>();
@@ -887,7 +891,11 @@ public static partial class AIBasePlanRules
                     if (!_g.InPlan(t.x, t.y)) { Cut(t, "창 밖"); continue; }
                     int i = _g.Idx(t.x, t.y);
                     char c = _s[i];
-                    if (AIBasePlanMap.IsObject(c) || _objectCells.Contains(i)) { Cut(t, "이미 물건이 있는 칸"); continue; }
+                    if (AIBasePlanMap.IsObject(c) || _objectCells.Contains(i))
+                    {
+                        if (prevRowTiles.Contains((t.x, t.y, r.Row.Kind ?? ""))) continue;
+                        Cut(t, "이미 물건이 있는 칸"); continue;
+                    }
                     if (Math.Abs(t.x - a.baseX) + Math.Abs(t.y - a.baseY) <= 1) { Cut(t, "기지 지점·그 4방"); continue; }
                     if (c == 'x') { Cut(t, "기지 범위 밖"); continue; }
                     if (c != '.' && c != ',' && c != '=' && c != 'g') { Cut(t, "놓을 수 없는 칸(벽·물·용암·레일·일군 땅·스폰 받침)"); continue; }

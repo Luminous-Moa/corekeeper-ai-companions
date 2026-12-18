@@ -50,7 +50,6 @@ public static partial class AIShare
     public static void NoteGone(string key) { try { if (AIBaseStockReader.GoneIsReread(key)) return; Board.MarkGone(key, NowMs); } catch (Exception e) { AIPlayerSpikeMod.LogError("share: gone mark failed", e); } }
 
     // ------------------------------------------------------------------ the board from this member's memory (4-1)
-    private static readonly Dictionary<ObjectID, bool> _boardKind = new Dictionary<ObjectID, bool>();
     private static void UploadMemory(World server, string me, long ms)
     {
         var seen = new HashSet<string>(StringComparer.Ordinal);
@@ -69,10 +68,7 @@ public static partial class AIShare
             if (s.id == ObjectID.SalvageAndRepairStation) AIFirstRepair.Seen(s.tile.x, s.tile.y);   // 수리대 챙기기 (설계 2.4): one standing in a base's reach is the world's first (no notice) — nothing with firstrepair.off
             if (seen.Contains(key)) { if (s.placed && Board.Stations.TryGetValue(key, out var b0) && string.IsNullOrEmpty(b0.PlacedBy)) b0.PlacedBy = me; continue; }
             bool pot = AICook.IsPotItem(server, s.id);
-            // a crafting station, or a maintenance facility (기지 시설, s015-check 2026-11-15: the repair station has no recipe list, so
-            // IsCraftStation left it off the board and team.base carried it for no one; places and the place check still ask IsCraftStation)
-            if (!_boardKind.TryGetValue(s.id, out bool board)) _boardKind[s.id] = board = AIPlaceGoal.IsCraftStation(server, s.id) || AIMaintenanceRules.IsFacility(s.id.ToString());   // game data: cached per kind
-            if (pot || !board) continue;   // pots come from AICook (below: the pots this member saw, with their slots)
+            if (pot || !AIPlaceGoal.TryIsSharedBaseFacility(server, s.id, out bool board) || !board) continue;   // pots come from AICook (below: the pots this member saw, with their slots)
             Board.PutStation(new BoardStation { Key = key, Kind = s.id.ToString(), X = s.tile.x, Y = s.tile.y, SeenBy = me, SeenMs = s.seenUnix * 1000, PlacedBy = s.placed ? me : "", Process = AISmelt.IsProcessStation(server, s.id), Pot = pot });
         }
         foreach (var bp in AICook.BoardPots(me)) Board.PutStation(bp);   // the base pots: the board's Busy / state words
@@ -225,12 +221,13 @@ public static partial class AIShare
         long ms = nowMs > 0 ? nowMs : NowMs;
         var a = AIAgent.Cur; var me0 = M; var (bx, by, _) = SharedBase();
         float fx = me0.Placed ? me0.X : bx, fy = me0.Placed ? me0.Y : by;
-        var t = AIShareBoard.BuildTeam(Board, a.Name, MyKeys(), SharedBases(), fx, fy, SharedRows(a.Name, baseFurnaces, ms, reportShareEvals), MineOwedFacts(a.Name), ms0 => AIMemory.Ago(ms0 / 1000), out TeamBudgetMetrics metrics, ms, AIBaseStockReader.State, AIPlanner.StationBuildsFor, AIChestStock.Parts(), baseFurnaces);
+        var coop = AIPlanner.CoopSnapshotFor(a.Id, Time.realtimeSinceStartup);
+        var t = AIShareBoard.BuildTeam(Board, a.Name, MyKeys(), SharedBases(), fx, fy, SharedRows(a.Name, baseFurnaces, ms, reportShareEvals), MineOwedFacts(a.Name), ms0 => AIMemory.Ago(ms0 / 1000), out TeamBudgetMetrics metrics, ms, AIBaseStockReader.State, AIPlanner.StationBuildsFor, AIChestStock.Parts(), baseFurnaces, coop);
         if (!AIShareBoard.HasTeam(t)) return null;
         NoteShown(reportId, t.CopyShownByKind());
         shown = t.CopyShownIds(); foreach (var m in t.Members) if (!m.Omitted.Contains("now")) members.Add(m.Name);
         int baseCount = t.HeadLines.Count + t.KeptBaseRows.Count;
-        AIPlayerSpikeMod.Log($"SHARE {a.Name}: team for report #{reportId}: members {t.Members.Count} ({metrics.MembersChars} chars), base {baseCount} ({metrics.BaseChars}), shared {t.KeptSharedRows.Count} ({metrics.SharedChars}), ids {t.ShownIds.Count}{(t.Dropped.Count > 0 ? ", dropped " + string.Join(",", t.Dropped) : "")}");
+        AIPlayerSpikeMod.Log($"SHARE {a.Name}: team for report #{reportId}: members {t.Members.Count} ({metrics.MembersChars} chars), base {baseCount} ({metrics.BaseChars}), shared {t.KeptSharedRows.Count} ({metrics.SharedChars}), coop {t.Coop.Count}, ids {t.ShownIds.Count}{(t.Dropped.Count > 0 ? ", dropped " + string.Join(",", t.Dropped) : "")}");
         return t;
     }
     // team.shared: every item a claim, backed share, deposit or owed entry of any member is on

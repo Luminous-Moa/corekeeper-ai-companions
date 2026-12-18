@@ -20,6 +20,7 @@ public sealed class HostOrder
     public int Id;          // 1, 2, … per member (AIPlanner.State.HostOrderSeq)
     public string Text;     // the chat line or "/ai goal …"
     public float At;        // when it was given (realtime seconds)
+    public float ClosedAt;  // when it closed (realtime seconds; 0 if still open or unrecorded)
     public long Unix;       // when it was given (UTC Unix seconds)
     public string State;    // 받음 / 따름 / 미룸 / 막힘 (open) · 포기 / 끝남 / 답함 / 멈춤 / 밀려남 (closed)
     // why it is in that state: fixed words (Note), the result that changed it (NoteResult: AIStepResult.OrderNote),
@@ -50,6 +51,7 @@ public sealed class HostOrder
         copy.Id = src.Id;
         copy.Text = src.Text;
         copy.At = src.At;
+        copy.ClosedAt = src.ClosedAt;
         copy.Unix = src.Unix;
         copy.State = src.State;
         copy.Note = src.Note;

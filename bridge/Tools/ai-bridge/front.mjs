@@ -1380,7 +1380,14 @@ export function createFront({ cfg = {}, logsDir, env = process.env, gate = null,
       if (!qs.length) { L.self_filtered = true; L.total_ms = now() - t0; write(L); return { block: '', log: L, failRefs: [] }; }
       const tq = now();
       const summaries = [];
-      const res = runQueries(ctx, qs, { maxQ: qs.length, sections: true, autoSpeech: !sit, foldFarmGoals: replant, wantTiles, farmSummaries: summaries });
+      const prevMode = ctx.baseChestRecallMode;
+      ctx.baseChestRecallMode = 'narrow';
+      let res;
+      try {
+        res = runQueries(ctx, qs, { maxQ: qs.length, sections: true, autoSpeech: !sit, foldFarmGoals: replant, wantTiles, farmSummaries: summaries });
+      } finally {
+        ctx.baseChestRecallMode = prevMode;
+      }
       const bo = sit || fallback ? { situation: sit ? triggerKo(trigger) : '', fallback, code: !!d.code } : undefined;
       const kinds = qs.map((q) => q.q);
       const tc = ctx.memTime === true ? { ...memTimeCut, now: nowMs(ctx) } : null;

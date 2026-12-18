@@ -39,6 +39,8 @@ internal sealed class InFlightReport
     public string MaintOptSigNext;        // Gather 시점 계산한 정비 시그니처 (null: 갱신 없음)
     public bool FarmFixNotesTaken;        // Gather 시점 밭 바닥 고침 메모를 잡았는지
     public bool FirstRepairCarried;       // Gather 시점 first_repair_station 대기 표시를 걸었는지
+    public bool HasMainBase;
+    public int MainBaseX, MainBaseY, MainBaseMoveVer;
     public bool MarkedHeldFirst;          // DispatchDelivery가 Held.FirstReport를 이 보고 번호로 적었는지
     public bool MarkedPauseReport;        // DispatchDelivery가 S._pauseReport를 이 보고 번호로 적었는지
 }
@@ -271,6 +273,10 @@ public static partial class AIPlanner
                 MaintOptSigNext = built.MaintOptSigNext,
                 FarmFixNotesTaken = built.FarmFixNotesTaken,
                 FirstRepairCarried = built.FirstRepairCarried,
+                HasMainBase = built.HasMainBase,
+                MainBaseX = built.MainBaseX,
+                MainBaseY = built.MainBaseY,
+                MainBaseMoveVer = built.MainBaseMoveVer,
             };
             S.Delivery = d;
             req = null;   // owned by S.Delivery
@@ -545,9 +551,13 @@ public static partial class AIPlanner
                 resetHeldFirst: false,
                 resetPauseReport: false);
         }
-        // PartialLimitRejected also rejected the plan, so drop its pending expedition ledger copy.
+        // PartialLimitRejected also rejected the plan, so drop its pending expedition ledger copy,
+        // and settle coop alerts whose answer.coop non-commit ops were already applied.
         if (mode == SettleMode.PartialLimitRejected)
+        {
             AIExpedition.ReportLost(rid);
+            S.CoopAlert.Answered();
+        }
 
         using (AIFrameProf.S("pl.end.alerts"))
             AlertsSettled(rid, alertsAccepted);

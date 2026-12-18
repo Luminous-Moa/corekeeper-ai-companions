@@ -58,6 +58,16 @@ public static partial class AIVitals
         foreach (var h in AIItems.HealingInInventory(server, player))
             hp.BagHeals.Add(new BagHealFood { ItemId = h.id.ToString(), Count = h.count, HealInfo = h.info });
 
+        if (f.BaseChestHealingFoods != null)
+        {
+            for (int i = 0; i < f.BaseChestHealingFoods.Count; i++)
+            {
+                var cf = f.BaseChestHealingFoods[i];
+                if (cf != null && cf.Count > 0)
+                    hp.BaseChestHealingFoods.Add(new BaseChestHealFood { ItemId = cf.ItemId, Count = cf.Count });
+            }
+        }
+
         hp.StillSeconds = AIReportVitals.StillSeconds(S._hpSeen, S._hpSince, o.health, f.NowT, out bool hasHpSample);
         hp.HasHpSample = hasHpSample;
 

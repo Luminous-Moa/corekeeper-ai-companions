@@ -12,6 +12,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { cutReport } from './select-report.mjs';
+import { formatBaseChests } from './select-base-chests.mjs';
 import { retrieve, viewForCall, loadTable } from './select-retrieve.mjs';
 import { makeSideBundle, isSideBundle, sideMeta } from './sidefacts.mjs';
 import { readStock } from './stock.mjs';
@@ -67,7 +68,7 @@ export function createSelector({ game = null, briefRaw, cfg = {}, logsDir = null
     },
     // Raw side inputs (stock, goalFacts, ...) are validated once per call unless a validated `side` bundle is supplied.
     // Missing or invalid side values produce warnings and unknown state (never falling back to report text).
-    select({ pk = '', report, view = null, name, hostName = '', prefetched = false, recall = true, mem = null, nowSec = null, stock = null, goalFacts = null, eventsFacts = null, gearFacts = null, vitalsFacts = null, worldFacts = null, obsFacts = null, side = null, hints = null }) {
+    select({ pk = '', report, view = null, name, hostName = '', prefetched = false, recall = true, canRecall = recall, mem = null, nowSec = null, stock = null, goalFacts = null, eventsFacts = null, gearFacts = null, vitalsFacts = null, worldFacts = null, obsFacts = null, side = null, hints = null }) {
       const t0 = performance.now();
       if (!report || typeof report !== 'object' || Array.isArray(report)) throw new Error('the report is not an object');   // plan.mjs then sends it as it is
       const sw = switches();
@@ -91,7 +92,8 @@ export function createSelector({ game = null, briefRaw, cfg = {}, logsDir = null
       const cut = sw.cut ? cutReport(report, { forced: R.forced, skipNames: [host, name] }) : { report: { ...report }, cuts: [] };
       const cutEvents = cut.cuts.some((c) => c.id === 'chat') ? sliceEventsFacts(ef, cut.report) : ef;
       const sideForBrief = cutEvents === ef ? S0 : makeSideBundle({ ...S0, events: cutEvents });
-      const out = cut.report;
+      const baseChests = formatBaseChests(cut.report, { side: sideForBrief, game, search: R, sw, canRecall });
+      const out = baseChests.report;
       let hostAdded = false;
       const hostObj = out.state?.world?.host;
       if (host && hostObj && typeof hostObj === 'object' && !Array.isArray(hostObj) && !('name' in hostObj)) {
@@ -114,6 +116,9 @@ export function createSelector({ game = null, briefRaw, cfg = {}, logsDir = null
         noWayChests: R.noWayChests || [],
         log: {
           on: true, switches: sw, slim: slim || undefined, report_chars: reportChars, sent_chars: sentChars, cuts: cut.cuts.map((c) => ({ list: c.id, n: c.n, m: c.m })),
+          base_chest_lod: baseChests.applied ? baseChests.lod : undefined,
+          base_chest_changed: baseChests.changed || undefined,
+          base_chest_warn: baseChests.warns.length ? baseChests.warns : undefined,
           sections: B.sections, dropped: B.dropped, field_lines: B.fields ? B.fields.length : null, varying_ids: B.varyingIds || undefined,
           // brief_chars: fixed system prompt + varying turn header; fixed_chars / varying_chars record each part.
           brief_chars: brief.length + B.varying.length, brief_head_chars: brief.length, fixed_chars: brief.length, varying_chars: B.varying.length, brief_note: S.ok ? undefined : S.why,

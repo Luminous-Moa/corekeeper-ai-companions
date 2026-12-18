@@ -351,9 +351,13 @@ public static partial class AIInventoryMenu
     {
         var chests = AIBase.KnownChests();
         if (named) chests = chests.FindAll(m => math.all(m.tile == tile));
-        // base 통일: the base words — the main base's chests only (the goal counts only those: AIInventory.ChestWhere), sorting on or off; no
-        // outpost chest first, no other base after (none there: no row — the base store's old take / place / make lines, AIBase.Candidates)
-        if (baseWord) chests = chests.FindAll(m => AIInventory.BaseWhereChest(world, player, true, g.where, m.tile));   // 보관base-통합: the one chest rule (검수 사소 3: with a base area's area)
+        if (baseWord) chests = chests.FindAll(m => AIInventory.BaseWhereChest(world, player, true, g.where, m.tile));
+        if (g.kind == GoalKind.Take && (string.IsNullOrEmpty(g.where) || g.where == "null"))
+        {
+            var vis = AIInventory.VisibleChestTiles(world, player);
+            long unix = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            chests = chests.FindAll(m => AIInventory.IsActiveTakeChest(world, player, m, vis, unix));
+        }
         // 상자-후보-기지밖 F1: sorting on and the roles not deciding — a store naming no chest or area offers no chest outside every world base
         // here too (AIBase.Candidates' rule A, AIChestSort.StoreChestOffered); off: every known chest as before
         // F1 검수 사소 2: nor a chest of a sorted base (AIShare.PrepStoreOk, Candidates' K5 3-7 1 · 4 — no 'any chest' store into it; the roles

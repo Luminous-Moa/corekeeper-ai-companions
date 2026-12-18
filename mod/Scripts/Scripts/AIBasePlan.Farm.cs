@@ -37,7 +37,10 @@ public static partial class AIBasePlan
         _readBy = reader;
         FarmPlanInput facts; FarmFit fit;
         using (AIFrameProf.S("baseplan.farm")) facts = FarmFacts(server, player, rec, out fit);
-        if (AIBaseArea.On) facts.HostNotes.AddRange(AIBaseArea.HostNotes(job.BaseId));   // the host's words the range judge gets
+        bool basesLoaded = AIBase.BasesLoaded(_world);
+        var mb = basesLoaded ? AIBase.WorldBase() : default;
+        int mainX = mb.set ? mb.x : 0, mainY = mb.set ? mb.y : 0;
+        if (_set != null && basesLoaded && mainX == job.X && mainY == job.Y) facts.HostNotes.AddRange(_set.PrefTextsFor(job.X, job.Y));
         var jm = AIBasePlanFlow.MapOf(facts, fit);
         if (jm.Payload != null && !string.IsNullOrEmpty(jm.Text)) { if (_text.Count > 8) _text.Clear(); _text[jm.Payload] = jm.Text; _lastText = jm.Text; }
         Log($"farm facts {job.BaseId}: seeds {facts.Seeds.Count} kind(s), farm room {facts.FarmRoom}, grounds {(fit.Known ? "known" : "not known")}, zone {fit.Zone.Count} tile(s), region [{string.Join(",", fit.Region)}]{(jm.CanJudge ? "" : " — not judged: " + jm.Why)}");
@@ -790,6 +793,40 @@ public static partial class AIBasePlan
         long left = Math.Max(1, (_brain.Flow.NextAllowed(AIBasePlanFlow.FarmPlan, l.BaseId, JudgeWhy.HostAgain, now) - now + 999) / 1000);
         AIPlayerSpikeMod.Reply(tr == JudgeTrig.Later ? $"밭 계획: 방금 판단했음 — {left}초 뒤 다시 정할게" : tr == JudgeTrig.Merged ? "밭 계획: 이미 정하는 중"
             : tr == JudgeTrig.Limited ? $"밭 계획: 이번 한 시간 판단 {AIBasePlanFlow.HourJudges}번을 다 써서 지금은 못 함" : tr == JudgeTrig.Refused || tr == null ? "밭 계획: 판단을 받지 못함" : "밭 계획: 다시 정할게");
+    }
+
+    internal static string RequestMemberFarmRedesign(World server, BasePlanLook l, long now, bool reread, bool alsoBase, out bool tried, out bool deferredToBase)
+    {
+        tried = false;
+        deferredToBase = false;
+        var rec = _set?.Find(l.BaseId);
+        bool here = rec != null && rec.AtPoint(l.X, l.Y);
+        if (!here)
+        {
+            if (alsoBase)
+            {
+                deferredToBase = true;
+                return "본 기지 설계가 없어 기지 설계부터 시작함(밭 계획은 첫 밭과 씨앗이 준비되면 자동 판단)";
+            }
+            return "밭 계획: 기지 설계가 먼저 있어야 함";
+        }
+        var ready = AIBasePlanFlow.FirstFarmReady(rec, () => FirstFarmSoil(server, rec));
+        if (ready != true)
+            return "밭 계획: 첫 밭 자리가 아직 준비되지 않아 다시 정하지 못함";
+        if (FarmSeenNow(server).Seeds.Count == 0)
+            return "밭 계획: 씨앗이 없어 밭을 정할 수 없음";
+        var tr = _brain.PlanPrefFarm(l, now, reread: reread);
+        Log($"plan_pref farm redesign: {tr}");
+        tried = tr == JudgeTrig.Queued || tr == JudgeTrig.Later || tr == JudgeTrig.Restarted || tr == JudgeTrig.Merged;
+        long left = Math.Max(1, (_brain.Flow.NextAllowed(AIBasePlanFlow.FarmPlan, l.BaseId, JudgeWhy.HostAgain, now) - now + 999) / 1000);
+        switch (tr)
+        {
+            case JudgeTrig.Later: return $"밭 계획: 방금 판단했음({left}초 뒤 다시 정함)";
+            case JudgeTrig.Merged: return "밭 계획: 진행 중인 판단에 합쳐 다시 정함";
+            case JudgeTrig.Limited: return $"밭 계획: 이번 한 시간 판단 {AIBasePlanFlow.HourJudges}번을 다 써서 지금은 못 함";
+            case JudgeTrig.Refused: case null: return "밭 계획: 판단을 받지 못함";
+            default: return "밭 계획 다시 정함";
+        }
     }
 
     /// <summary>F8: a member's answer "farm_plan": "again" (AIPlanner.ApplyFarmPlanAsk) — the main base's farm plan judged again for the

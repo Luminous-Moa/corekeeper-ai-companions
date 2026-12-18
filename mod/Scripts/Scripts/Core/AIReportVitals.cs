@@ -12,6 +12,22 @@ public sealed class BagHealFood
     public string HealInfo = "";
 }
 
+public sealed class BaseChestHealFood
+{
+    public string ItemId = "";
+    public int Count;
+}
+
+public sealed class BaseChestHealInput
+{
+    public string ItemId = "";
+    public int InChest;
+    public bool Shared;
+    public int BoardN;
+    public int MineUnseen;
+    public int SharedBudget;
+}
+
 public sealed class HpFact
 {
     public int Hp, MaxHp, TileX, TileY;
@@ -23,6 +39,7 @@ public sealed class HpFact
     public bool HasHpSample;
     public float StillSeconds;
     public List<BagHealFood> BagHeals = new List<BagHealFood>();
+    public List<BaseChestHealFood> BaseChestHealingFoods = new List<BaseChestHealFood>();
 }
 
 public sealed class FightFact
@@ -166,6 +183,50 @@ public static class AIReportVitals
         return hp == null ? "0/0" : $"{hp.Hp}/{hp.MaxHp}";
     }
 
+    // Aggregates confirmed base-chest healing foods while deducting each item's shared quota budget once across chests.
+    public static List<BaseChestHealFood> SumBaseChestHealingFoods(IList<BaseChestHealInput> entries, int maxItems = 6)
+    {
+        if (entries == null || entries.Count == 0) return null;
+        var totals = new Dictionary<string, int>(StringComparer.Ordinal);
+        var remBudget = new Dictionary<string, int>(StringComparer.Ordinal);
+        for (int i = 0; i < entries.Count; i++)
+        {
+            var e = entries[i];
+            if (e == null || string.IsNullOrEmpty(e.ItemId) || e.InChest <= 0) continue;
+            int allowed;
+            if (!e.Shared)
+            {
+                allowed = e.InChest;
+            }
+            else
+            {
+                if (!remBudget.TryGetValue(e.ItemId, out int rem))
+                    rem = Math.Max(0, e.SharedBudget);
+                int boardN = Math.Max(0, e.BoardN);
+                int outside = Math.Max(0, e.InChest - boardN);
+                int sharedInChest = e.InChest - outside;
+                int gone = AIShareRules.MineGone(e.InChest, boardN, e.MineUnseen);
+                if (gone > 0) rem = Math.Max(0, rem - gone);
+                int takeShared = Math.Min(sharedInChest, rem);
+                rem -= takeShared;
+                remBudget[e.ItemId] = rem;
+                allowed = outside + takeShared;
+            }
+            if (allowed <= 0) continue;
+            totals[e.ItemId] = (totals.TryGetValue(e.ItemId, out int cur) ? cur : 0) + allowed;
+        }
+        if (totals.Count == 0) return null;
+        var res = new List<BaseChestHealFood>(totals.Count);
+        foreach (var kv in totals) res.Add(new BaseChestHealFood { ItemId = kv.Key, Count = kv.Value });
+        res.Sort((a, b) =>
+        {
+            int d = b.Count.CompareTo(a.Count);
+            return d != 0 ? d : string.CompareOrdinal(a.ItemId, b.ItemId);
+        });
+        if (maxItems > 0 && res.Count > maxItems) res.RemoveRange(maxItems, res.Count - maxItems);
+        return res;
+    }
+
     public static string MeTile(ReportVitalsFacts f)
     {
         var hp = f?.Hp;
@@ -201,10 +262,23 @@ public static class AIReportVitals
             foreach (var h in hp.BagHeals) parts.Add($"{h.ItemId} {h.Count}({h.HealInfo})");
             bagHeal = string.Join(", ", parts);
         }
+        string chestHeal = "";
+        if (hp.Hp < hp.MaxHp && (hp.BagHeals == null || hp.BagHeals.Count == 0)
+            && hp.BaseChestHealingFoods != null && hp.BaseChestHealingFoods.Count > 0)
+        {
+            var cparts = new List<string>(hp.BaseChestHealingFoods.Count);
+            for (int i = 0; i < hp.BaseChestHealingFoods.Count; i++)
+            {
+                var cf = hp.BaseChestHealingFoods[i];
+                if (cf != null && cf.Count > 0 && !string.IsNullOrEmpty(cf.ItemId))
+                    cparts.Add($"{cf.ItemId} {cf.Count}");
+            }
+            if (cparts.Count > 0) chestHeal = $" 기지 상자 회복 음식: {string.Join(", ", cparts)}.";
+        }
         string still = hp.Hp < hp.MaxHp && hp.HasHpSample && hp.StillSeconds >= 60f
             ? $" 지금 체력은 {(hp.StillSeconds / 60f).ToString("F0", CultureInfo.InvariantCulture)}분째 {hp.Hp}에서 그대로."
             : "";
-        return $"체력은 {regen}. 가방의 회복 음식: {bagHeal}.{still}";
+        return $"체력은 {regen}. 가방의 회복 음식: {bagHeal}.{chestHeal}{still}";
     }
 
     public static IReadOnlyDictionary<string, int> CopyMap(IDictionary<string, int> src)

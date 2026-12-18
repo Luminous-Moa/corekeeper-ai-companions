@@ -14,6 +14,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Text;
+using Unity.Entities;
 using Unity.Mathematics;
 using UnityEngine;
 
@@ -36,6 +37,65 @@ internal static partial class AIWayLayer
             public (int x, int y) TakeAt; public int TakeId = -1, TakeFrame = -1;
         }
         static readonly Dictionary<string, Held> _held = new Dictionary<string, Held>(StringComparer.Ordinal);
+        static readonly StepScriptParams _defaultStepParams = new StepScriptParams();
+        static readonly Dictionary<string, bool> _recoveryWait = new Dictionary<string, bool>(StringComparer.Ordinal);
+        static readonly Dictionary<string, float> _respawnGraceUntil = new Dictionary<string, float>(StringComparer.Ordinal);
+
+        internal static void SetRecoveryWait(string member, bool value)
+        {
+            if (string.IsNullOrEmpty(member)) return;
+            _recoveryWait[member] = value;
+        }
+        internal static void SetRecoveryWait(bool value) => SetRecoveryWait(AIAgent.InScope?.Id, value);
+        internal static bool RecoveryWaitOf(string member) => !string.IsNullOrEmpty(member) && _recoveryWait.TryGetValue(member, out bool v) && v;
+        internal static bool RecoveryWait => RecoveryWaitOf(AIAgent.InScope?.Id);
+
+        internal static void SetRespawnGraceUntil(string member, float until)
+        {
+            if (string.IsNullOrEmpty(member)) return;
+            _respawnGraceUntil[member] = until;
+        }
+        internal static void SetRespawnGraceUntil(float until) => SetRespawnGraceUntil(AIAgent.InScope?.Id, until);
+        internal static float RespawnGraceUntilOf(string member) => !string.IsNullOrEmpty(member) && _respawnGraceUntil.TryGetValue(member, out float v) ? v : -99f;
+        internal static float RespawnGraceUntil => RespawnGraceUntilOf(AIAgent.InScope?.Id);
+        internal static bool InRespawnGrace(float now) => now < RespawnGraceUntil;
+
+        internal static bool HasFledSpots
+        {
+            get
+            {
+                var mem = Of() ?? Loaded(AIAgent.Cur?.Id)?.Mem;
+                return mem != null && mem.FledSpots.Count > 0;
+            }
+        }
+
+        internal static bool TryDangerSpotCoords(string member, int spotId, out float x, out float y)
+        {
+            x = 0f; y = 0f;
+            if (spotId < 0) return false;
+            var mem = (!string.IsNullOrEmpty(member) ? Loaded(member)?.Mem : null) ?? Of();
+            if (mem == null) return false;
+            for (int i = 0; i < mem.FledSpots.Count; i++)
+            {
+                var s = mem.FledSpots[i];
+                if (s != null && s.Live && s.Id == spotId)
+                {
+                    x = s.Ev.Fled.X; y = s.Ev.Fled.Y;
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        internal static bool IsDangerSpotLive(string member, int spotId)
+        {
+            if (spotId < 0) return false;
+            var mem = (!string.IsNullOrEmpty(member) ? Loaded(member)?.Mem : null) ?? Of();
+            if (mem == null) return false;
+            for (int i = 0; i < mem.FledSpots.Count; i++)
+                if (mem.FledSpots[i] != null && mem.FledSpots[i].Live && mem.FledSpots[i].Id == spotId) return true;
+            return false;
+        }
 
         // the member's memory in this world (member scope: its folder and its map)
         internal static AIWayMemory Of() => HeldOf(AIAgent.InScope?.Id)?.Mem;
@@ -157,6 +217,11 @@ internal static partial class AIWayLayer
         internal static void ResetMember() => ResetMember(AIAgent.InScope?.Id);
         internal static void ResetMember(string member)
         {
+            if (!string.IsNullOrEmpty(member))
+            {
+                _recoveryWait.Remove(member);
+                _respawnGraceUntil.Remove(member);
+            }
             if (string.IsNullOrEmpty(member) || !_held.TryGetValue(member, out var h)) return;
             if (h.Path == null) { _held.Remove(member); return; }
             float now = Time.realtimeSinceStartup;
@@ -305,6 +370,137 @@ internal static partial class AIWayLayer
         {
             var mem = Of() ?? Loaded(AIAgent.Cur?.Id)?.Mem;
             return mem != null ? mem.ActiveFledZones(now, meX, meY, destStep, FightSpotParams.Default) : null;
+        }
+
+        // Evaluates whether a world tile sits inside an active fled/down danger zone using caller-provided HP, HoT, and food state.
+        internal static bool HasActiveDangerAt(float x, float y, float now, int hp, int maxHp, float hotLeft, bool hasHealFood)
+            => TryActiveDangerSpotAt(x, y, now, hp, maxHp, hotLeft, hasHealFood, out _, out _, out _);
+
+        internal static bool TryActiveDangerSpotAt(float x, float y, float now, int hp, int maxHp, float hotLeft, bool hasHealFood, out float sx, out float sy, out float sr)
+        {
+            sx = 0f; sy = 0f; sr = 0f;
+            var mem = Of() ?? Loaded(AIAgent.Cur?.Id)?.Mem;
+            if (mem == null || mem.FledSpots.Count == 0) return false;
+            var fp = FightSpotParams.Default;
+            mem.ExpireFled(now, fp, DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+            if (mem.FledSpots.Count == 0) return false;
+            bool gateNow = AIWayMemory.EvalGate(hp, maxHp, hotLeft, RecoveryWait, hasHealFood, _defaultStepParams, fp);
+            if (!mem.HasActiveDangerAt(x, y, gateNow, now, fp, out _, out var spot) || spot == null) return false;
+            sx = spot.Ev.Fled.X; sy = spot.Ev.Fled.Y; sr = fp.Tiles;
+            return true;
+        }
+
+        // Marks step rows (and retreat/continue rows) whose destination enters or stays inside an active danger zone.
+        internal static void MarkDangerRows(float meX, float meY, float now, StepFacts f, IList<AICandidate> cands, IEnumerable<StepRow> rows, bool exemptGoal = false, int2? runningDest = null, Func<AICandidate, int2?> candTile = null)
+        {
+            var mem = Of() ?? Loaded(AIAgent.Cur?.Id)?.Mem;
+            if (mem == null || mem.FledSpots.Count == 0 || rows == null) return;
+            var fp = FightSpotParams.Default;
+            mem.ExpireFled(now, fp, DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+            if (mem.FledSpots.Count == 0) return;
+            bool gateNow = AIWayMemory.EvalGate(rows, f.Hp, f.MaxHp, f.HotPending, f.HotLeft, f.RecoveryWait, f.HasHealFood, _defaultStepParams, fp);
+            var byKey = new Dictionary<string, AICandidate>(StringComparer.Ordinal);
+            if (cands != null)
+                for (int i = 0; i < cands.Count; i++)
+                    if (cands[i] != null && !string.IsNullOrEmpty(cands[i].key) && !byKey.ContainsKey(cands[i].key))
+                        byKey[cands[i].key] = cands[i];
+            int2? TileOf(AICandidate c)
+            {
+                if (c == null) return null;
+                if (c.hasTile) return c.tile;
+                return candTile != null ? candTile(c) : null;
+            }
+            foreach (var r in rows)
+            {
+                if (r == null) continue;
+                r.InHotZone = false;
+                r.HotZoneWhy = "";
+                r.HotZoneSpotId = -1;
+                if (r.Kind == "eat" || r.Kind == "away" || r.Kind == "stop_action") continue;
+                if (r.Kind == "retreat")
+                {
+                    if (byKey.TryGetValue(r.Key ?? "", out var rc))
+                    {
+                        var rt = TileOf(rc);
+                        if (rt.HasValue && mem.HasActiveDangerAt(rt.Value.x, rt.Value.y, gateNow, now, fp, out string rwhy, out var rspot))
+                        {
+                            r.InHotZone = true; r.HotZoneWhy = rwhy; r.HotZoneSpotId = rspot != null ? rspot.Id : -1;
+                        }
+                    }
+                    continue;
+                }
+                if (exemptGoal) continue;
+                if (r.Kind == "continue")
+                {
+                    string rk = f.RunningKey ?? "";
+                    if (!rk.StartsWith("away:", StringComparison.Ordinal)
+                        && !rk.StartsWith("eat:", StringComparison.Ordinal))
+                    {
+                        if (rk.StartsWith("retreat:", StringComparison.Ordinal))
+                        {
+                            if (runningDest.HasValue
+                                && mem.HasActiveDangerAt(runningDest.Value.x, runningDest.Value.y, gateNow, now, fp, out string rrwhy, out var rrspot))
+                            {
+                                r.InHotZone = true; r.HotZoneWhy = rrwhy; r.HotZoneSpotId = rrspot != null ? rrspot.Id : -1;
+                            }
+                        }
+                        else if (rk.StartsWith("follow:", StringComparison.Ordinal))
+                        {
+                            if (runningDest.HasValue
+                                && mem.HasActiveDangerAt(runningDest.Value.x, runningDest.Value.y, gateNow, now, fp, out string fcwhy, out var fcspot))
+                            {
+                                r.InHotZone = true; r.HotZoneWhy = fcwhy; r.HotZoneSpotId = fcspot != null ? fcspot.Id : -1;
+                            }
+                        }
+                        else if (runningDest.HasValue
+                            && mem.PeekDanger(meX, meY, runningDest.Value.x, runningDest.Value.y, gateNow, now, fp, out string cwhy, out var cspot))
+                        {
+                            r.InHotZone = true; r.HotZoneWhy = cwhy; r.HotZoneSpotId = cspot != null ? cspot.Id : -1;
+                        }
+                        else if ((rk.StartsWith("wait:host", StringComparison.Ordinal) || rk.StartsWith("farmwait", StringComparison.Ordinal))
+                            && mem.HasActiveDangerAt(meX, meY, gateNow, now, fp, out string wwhy, out var wspot))
+                        {
+                            r.InHotZone = true; r.HotZoneWhy = wwhy; r.HotZoneSpotId = wspot != null ? wspot.Id : -1;
+                        }
+                    }
+                    continue;
+                }
+                if (r.Kind == "wait")
+                {
+                    string wk = r.Key ?? "";
+                    bool stayWait = wk.StartsWith("wait:host", StringComparison.Ordinal) || wk.StartsWith("farmwait", StringComparison.Ordinal);
+                    if (stayWait)
+                    {
+                        float wx = meX, wy = meY;
+                        if (byKey.TryGetValue(wk, out var wc))
+                        {
+                            var wt = TileOf(wc);
+                            if (wt.HasValue) { wx = wt.Value.x; wy = wt.Value.y; }
+                        }
+                        if (mem.HasActiveDangerAt(wx, wy, gateNow, now, fp, out string wwhy, out var wspot))
+                        {
+                            r.InHotZone = true; r.HotZoneWhy = wwhy; r.HotZoneSpotId = wspot != null ? wspot.Id : -1;
+                        }
+                    }
+                    continue;
+                }
+                // Exploration/travel_turn rows and non-dest exploration digs use AskFled/SpotOut (preserving polyline detours & GateWasOpen).
+                if (r.Kind == "explore" || r.Kind == "travel_turn") continue;
+                if (r.Kind == "dig" && r is MoveRow && !(r is MoveRunRow mr && mr.Dest)) continue;
+                if (r.Kind == "dig" && r is GatherRow) continue;
+                if (!byKey.TryGetValue(r.Key ?? "", out var c)) continue;
+                var ct = TileOf(c);
+                if (!ct.HasValue) continue;
+                IReadOnlyList<int2> route = r is MoveRow mv ? mv.Route : null;
+                string dwhy; WayFail dspot;
+                bool hot = r.Kind == "follow" && (route == null || route.Count < 2)
+                    ? mem.HasActiveDangerAt(ct.Value.x, ct.Value.y, gateNow, now, fp, out dwhy, out dspot)
+                    : mem.PeekDanger(meX, meY, ct.Value.x, ct.Value.y, gateNow, now, fp, out dwhy, out dspot, route);
+                if (hot)
+                {
+                    r.InHotZone = true; r.HotZoneWhy = dwhy; r.HotZoneSpotId = dspot != null ? dspot.Id : -1;
+                }
+            }
         }
         static Held Loaded(string member) => !string.IsNullOrEmpty(member) && _held.TryGetValue(member, out var h) && h.World == (AIPlayerSpikeMod.WorldId ?? "") ? h : null;
         internal static AIWayMemory LoadedMem(string member) => Loaded(member)?.Mem;

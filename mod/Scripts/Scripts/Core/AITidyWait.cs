@@ -16,15 +16,16 @@ public sealed class TidyWaitState
     public int Downs;                        // AIVitals.Downs at the open (a down closes it, 재검수 R4-3)
     public bool Running;                     // a tidy errand in flight
     public readonly SortedSet<string> Failed = new SortedSet<string>(StringComparer.Ordinal);   // items whose store failed in this wait
+    public readonly Dictionary<string, int> WalkRetries = new Dictionary<string, int>(StringComparer.Ordinal);
     public void Open(string opened, string why, float now, int downs)
     {
-        Active = true; Opened = opened ?? ""; Why = why ?? ""; StartedAt = now; Downs = downs; Running = false; Failed.Clear();
+        Active = true; Opened = opened ?? ""; Why = why ?? ""; StartedAt = now; Downs = downs; Running = false; Failed.Clear(); WalkRetries.Clear();
     }
     // closes it; false when it was not open
     public bool Close(string why)
     {
         if (!Active) return false;
-        Active = false; Why = why ?? ""; Running = false; Failed.Clear();
+        Active = false; Why = why ?? ""; Running = false; Failed.Clear(); WalkRetries.Clear();
         return true;
     }
 }

@@ -61,6 +61,32 @@ public static class MoveBlindRules
         }
         return false;
     }
+    // Avoid-zone filter for frontier ends: outside effR excludes ends within effR;
+    // inside effR excludes ends that do not move strictly outward or cut deeper through the zone.
+    public static bool AvoidZoneBlocked(float meX, float meY, int endX, int endY, IList<(float x, float y, float r)> avoidZones)
+    {
+        if (avoidZones == null || avoidZones.Count == 0) return false;
+        for (int i = 0; i < avoidZones.Count; i++)
+        {
+            var z = avoidZones[i];
+            float dMe = (float)Math.Sqrt((meX - z.x) * (meX - z.x) + (meY - z.y) * (meY - z.y));
+            float dEnd = (float)Math.Sqrt((endX - z.x) * (endX - z.x) + (endY - z.y) * (endY - z.y));
+            if (dMe <= z.r)
+            {
+                if (dEnd <= dMe) return true;
+                if (dMe > 1f)
+                {
+                    float dx = endX - meX, dy = endY - meY, l = dx * dx + dy * dy;
+                    float t = l < 1e-6f ? 0f : Math.Max(0f, Math.Min(1f, ((z.x - meX) * dx + (z.y - meY) * dy) / l));
+                    float sx = meX + t * dx - z.x, sy = meY + t * dy - z.y;
+                    if (Math.Sqrt(sx * sx + sy * sy) < dMe - 1f) return true;
+                }
+                continue;
+            }
+            if (dEnd <= z.r) return true;
+        }
+        return false;
+    }
     public static List<int> Pick(IList<(int x, int y, int novelty, int cost)> ends, int mx, int my, bool hasDest, float dx, float dy, MoveRunParams P, IList<(int x, int y)> avoid, int fillAvail = 0)
         => Pick(ends, mx, my, hasDest, dx, dy, P, avoid == null ? null : new List<(int x, int y)>(avoid).ConvertAll(a => (a.x, a.y, ClusterTiles)), -1f, fillAvail);
     // 호스트문채집 검수 1 M2 (HEAD 결정 (가): a dest step digs behind the body only within the fence): the fence of a dest step — the
@@ -122,12 +148,13 @@ public static class MoveBlindRules
     public const float RoundWaitSeconds = 150f;
     public static bool RoundWait(float openFor) => openFor >= 0f && openFor <= RoundWaitSeconds;
     public static bool RoundOver(float openFor) => openFor > RoundWaitSeconds;
-    public static List<int> Pick(IList<(int x, int y, int novelty, int cost)> ends, int mx, int my, bool hasDest, float dx, float dy, MoveRunParams P, IList<(int x, int y, int r)> avoid, float fence = -1f, int fillAvail = 0, IList<(float x, float y, float r)> fledZones = null)
+    public static List<int> Pick(IList<(int x, int y, int novelty, int cost)> ends, int mx, int my, bool hasDest, float dx, float dy, MoveRunParams P, IList<(int x, int y, int r)> avoid, float fence = -1f, int fillAvail = 0, IList<(float x, float y, float r)> fledZones = null, IList<(float x, float y, float r)> avoidZones = null, float meX = float.NaN, float meY = float.NaN)
     {
+        float px = float.IsNaN(meX) ? mx : meX, py = float.IsNaN(meY) ? my : meY;
         var keep = new List<(int x, int y, int novelty, int cost)>(); var map = new List<int>();
         for (int i = 0; i < ends.Count; i++)
         {
-            if (!Reachable(mx, my, ends[i].x, ends[i].y, P, fillAvail) || Covered(ends[i].x, ends[i].y, avoid) || FledCovered(ends[i].x, ends[i].y, fledZones) || !InFence(ends[i].x, ends[i].y, hasDest, dx, dy, fence)) continue;
+            if (!Reachable(mx, my, ends[i].x, ends[i].y, P, fillAvail) || Covered(ends[i].x, ends[i].y, avoid) || FledCovered(ends[i].x, ends[i].y, fledZones) || AvoidZoneBlocked(px, py, ends[i].x, ends[i].y, avoidZones) || !InFence(ends[i].x, ends[i].y, hasDest, dx, dy, fence)) continue;
             keep.Add(ends[i]); map.Add(i);
         }
         var res = new List<int>(); foreach (int j in Order(keep, hasDest, dx, dy)) res.Add(map[j]);
@@ -140,21 +167,22 @@ public static class MoveBlindRules
     // fits is still planned at every build, whatever the size of a far band refused by the limits (K3). A dest step's near ends are
     // only those whose straight line to the destination is at most the body's own + NearDestSlackTiles (no digging away behind)
     public const float NearDestSlackTiles = 4f;
-    public static List<int> NearOrder(IList<(int x, int y, int novelty, int cost)> ends, int mx, int my, MoveRunParams P, IList<(int x, int y, int r)> avoid, bool hasDest = false, float dx = 0f, float dy = 0f, float fence = -1f, int fillAvail = 0, IList<(float x, float y, float r)> fledZones = null)
+    public static List<int> NearOrder(IList<(int x, int y, int novelty, int cost)> ends, int mx, int my, MoveRunParams P, IList<(int x, int y, int r)> avoid, bool hasDest = false, float dx = 0f, float dy = 0f, float fence = -1f, int fillAvail = 0, IList<(float x, float y, float r)> fledZones = null, IList<(float x, float y, float r)> avoidZones = null, float meX = float.NaN, float meY = float.NaN)
     {
+        float px = float.IsNaN(meX) ? mx : meX, py = float.IsNaN(meY) ? my : meY;
         var idx = new List<int>();
         float bodyLine = (float)Math.Sqrt((mx - dx) * (mx - dx) + (my - dy) * (my - dy));
         bool Toward(int i) => !hasDest || Math.Sqrt((ends[i].x - dx) * (ends[i].x - dx) + (ends[i].y - dy) * (ends[i].y - dy)) <= bodyLine + NearDestSlackTiles;
-        for (int i = 0; i < ends.Count; i++) if (Reachable(mx, my, ends[i].x, ends[i].y, P, fillAvail) && !Covered(ends[i].x, ends[i].y, avoid) && !FledCovered(ends[i].x, ends[i].y, fledZones) && Toward(i) && InFence(ends[i].x, ends[i].y, hasDest, dx, dy, fence)) idx.Add(i);
+        for (int i = 0; i < ends.Count; i++) if (Reachable(mx, my, ends[i].x, ends[i].y, P, fillAvail) && !Covered(ends[i].x, ends[i].y, avoid) && !FledCovered(ends[i].x, ends[i].y, fledZones) && !AvoidZoneBlocked(px, py, ends[i].x, ends[i].y, avoidZones) && Toward(i) && InFence(ends[i].x, ends[i].y, hasDest, dx, dy, fence)) idx.Add(i);
         int M(int i) => Math.Abs(ends[i].x - mx) + Math.Abs(ends[i].y - my);
         idx.Sort((a, b) => { int c = M(a).CompareTo(M(b)); if (c == 0) c = ends[a].cost.CompareTo(ends[b].cost); return c != 0 ? c : a.CompareTo(b); });
         return idx;
     }
     public static Queue BuildQueue(IList<(int x, int y, int novelty, int cost)> ends, int mx, int my, MoveRunParams p,
-        IList<(int x, int y, int r)> avoid, bool hasDest, float dx, float dy, float fence, int fillAvail = 0, IList<(float x, float y, float r)> fledZones = null)
+        IList<(int x, int y, int r)> avoid, bool hasDest, float dx, float dy, float fence, int fillAvail = 0, IList<(float x, float y, float r)> fledZones = null, IList<(float x, float y, float r)> avoidZones = null, float meX = float.NaN, float meY = float.NaN)
     {
-        var near = NearOrder(ends, mx, my, p, avoid, hasDest, dx, dy, fence, fillAvail, fledZones);
-        var main = Pick(ends, mx, my, hasDest, dx, dy, p, avoid, fence, fillAvail, fledZones);
+        var near = NearOrder(ends, mx, my, p, avoid, hasDest, dx, dy, fence, fillAvail, fledZones, avoidZones, meX, meY);
+        var main = Pick(ends, mx, my, hasDest, dx, dy, p, avoid, fence, fillAvail, fledZones, avoidZones, meX, meY);
         return new Queue(near, main) { Fenced = FencedOut(ends, mx, my, p, hasDest, dx, dy, fence, fillAvail) };
     }
 

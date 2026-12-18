@@ -392,6 +392,7 @@ public partial class AIPlayerSpikeMod : IMod
             _wasHostedForDebt = true;
             if (!string.IsNullOrEmpty(WorldIdNow)) AIDigFillDebtBook.EnsureWorld(WorldIdNow, Time.realtimeSinceStartup);
             try { using (AIFrameProf.Top("path")) AIPathWorker.Frame(server); } catch (Exception e) { LogError("path worker frame failed", e); }
+            if (!string.IsNullOrEmpty(WorldIdNow)) try { AIFarmPlotBook.ObserveHostHoe(server); } catch (Exception e) { LogError("farm: host hoe observe failed", e); }
         }
         // Every member has its own state machine; members that are off just sit in Stage.Disabled.
         // charsave 구현 3 (review G2): out of the hosted game every member leaves this frame — one records flush after the last
@@ -483,6 +484,8 @@ public partial class AIPlayerSpikeMod : IMod
         AIPlanner.StationBoard.Clear();   // 시설 계획 겹침: the rows of base stations taken go with the world (whatever the switch)
         // the world's talk goes with the world (검수 F5); the line numbers keep counting, so "new" stays right
         AIPlanner.Chat.Clear();
+        AIPlanner.ResetCoop();
+        AITeammates.ResetHostStill();
         bool flushed = AIDigFillDebtBook.FlushForLeaving(reason, clearAfter: true);
         PendingBaseWallBook.ClearAll(reason);
         if (flushed) DigFillDebt.ClearAll();
@@ -1387,6 +1390,7 @@ public partial class AIPlayerSpikeMod : IMod
         try { if (!OtherAgentInWorld()) AISceneLog.Close("leaving (" + reason + ")"); AIWState.Forget(AIAgent.Cur); }   // S-e: the old State's collections go
         catch (Exception e) { LogError("scene log close failed", e); }
         try { AIShare.Withdraw(AIAgent.Cur.Name); } catch (Exception e) { LogError("share: withdraw failed", e); }   // 공용생활 (design.md 1-4): the member leaves, its claims go at once
+        try { if (AIAgent.Cur != null) AIPlanner.CoopMemberLeft(AIAgent.Cur.Id, Time.realtimeSinceStartup); } catch (Exception e) { LogError("coop: member left failed", e); }
         AITravel.DropReadAhead();   // travelload: a read ahead of this join not taken goes (a join again starts its own)
         Log($"disposing thin world ({reason})");
         PumpEnabled = false; // the driver disposes ThinIf's queues on world disposal

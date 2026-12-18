@@ -9,7 +9,7 @@
     "equip": { "ko": "가방·장비(장착·해제·들기·버리기·건네기)", "brief": ["b.r.inventory"] },
     "maintain": { "ko": "장비 수리·업그레이드", "brief": ["b.do.maintain"] },
     "recover_grave": { "ko": "내 무덤 열기", "brief": ["b.do.grave"] },
-    "avoid": { "ko": "피할 곳 지정·문제 보고(답의 avoid·problem 칸)", "brief": ["b.avoid", "b.problem", "b.r.problem"] },
+    "avoid": { "ko": "피할 곳 지정(답의 avoid 칸)", "brief": ["b.avoid"] },
     "place": { "ko": "놓기", "brief": ["b.do.place"] },
     "farm": { "ko": "농사", "brief": ["b.do.farm"] },
     "cook": { "ko": "요리", "brief": ["b.do.cook"] },

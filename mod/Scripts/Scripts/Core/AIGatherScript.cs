@@ -662,8 +662,9 @@ public sealed partial class GatherScriptState : MoveScriptState
         own = running && f.RunningKey == CommitRunKey && cont >= 0;
         int boom = 0; foreach (var r in rows) if (r.Explosive) { bool det = DetonateUsable(r, now); if (!det) boom++; if (r.Progress) { pick.NExplosive++; if (det) pick.NDetonate++; } }
         if (boom > 0) stepNote += $" [폭발성 벽을 부수는 길·벽이라 뺀 선택지 {boom}개]";
+        LastDangerSpotId = -1;
         // 폭발 벽 2차 C5: an Explosive dig is usable only when it may be lit open (its cost + DetonateCost, rule R6x)
-        bool UsableNoSpot(GatherRow r) => (!r.Explosive || DetonateUsable(r, now)) && !Excluded(r.ExKey, now) && !(f.StallObjects && (MemberStalled(r, now) || CellStalled(r, now))) && !(running && r.Key == f.RunningKey) && WayOk(r);
+        bool UsableNoSpot(GatherRow r) => (!r.Explosive || DetonateUsable(r, now)) && !Excluded(r.ExKey, now) && !(f.StallObjects && (MemberStalled(r, now) || CellStalled(r, now))) && !(running && r.Key == f.RunningKey) && WayOk(r) && (!r.InHotZone || r.Kind == "retreat");
         // the places fled (the member's Fled records): a row with a place whose way from here passes one is left out while its gate
         // is shut or its deferral runs (AIWayMemory.AskFled, the move rules' one judgement); the gate of this look reads R3's foods
         var FP = FightSpotParams.Default; bool gate = false;
@@ -672,12 +673,14 @@ public sealed partial class GatherScriptState : MoveScriptState
         if (Way.FledSpots.Count > 0)
         {
             Way.ExpireFled(now, FP, Unix(now));
-            gate = Way.Gate(rows, UsableNoSpot, f.Hp, f.MaxHp, f.HotPending, f.HotLeft, P, f.Partial, FP);
+            gate = Way.Gate(rows, UsableNoSpot, f.Hp, f.MaxHp, f.HotPending, f.HotLeft, P, f.Partial, FP, recoveryWait: f.RecoveryWait, hasHealFood: f.HasHealFood ? true : (bool?)null);
             int outN = 0; string outWhy = "";
             foreach (var srow in rows) { string sw1 = SpotOut(srow); if (sw1 != "") { outN++; if (outWhy == "") outWhy = sw1; } }
             if (outN > 0) stepNote += $" [싸운 자리 근처라 뺀 선택지 {outN}개: {outWhy}{(outWhy == "문 닫힘" ? $"(체력 {(int)Math.Round(hpFrac * 100)}%)" : "")}]";
         }
         bool Usable(GatherRow r) => UsableNoSpot(r) && SpotOut(r) == "";
+        bool contInHot = cont >= 0 && (rows[cont].InHotZone || (Way.FledSpots.Count > 0 && rows[cont].HasPos && Way.PeekDanger(f.X, f.Y, rows[cont].X, rows[cont].Y, gate, now, FP, out _, out _, rows[cont].Route)));
+        if (contInHot && own && CommitCat != CatRetreat && CommitCat != CatEat) { ClearCommit(); own = false; }
         // the failure memory, asked once a row (its key and way out) at a look: an exit (its mouth cells and way out, else its gate)
         // and a dig with a place — a live record leaves the row out (kept in MemSkips once a key). No other row is asked
         bool WayOk(GatherRow r) => !WayAsk(r).Skip;
@@ -887,7 +890,23 @@ public sealed partial class GatherScriptState : MoveScriptState
             int k = KnownExitDraw(known, pick);
             return Take(k, "R5-기다리며탐험", wwhy + " — 그동안 가 본 출구로 걸으며 살핌", CatExplore, "known-exit");
         }
-        if (cont >= 0 && !HandLetGo(f.RunningKey)) return Take(cont, "R5-하던일유지", wwhy + " — 하던 일은 이어 감", null, "");   // 채집 손 규칙: not the trip it let go
+        int hotGatherSpotId = contInHot ? rows[cont].HotZoneSpotId : -1;
+        string hotGatherWhy = contInHot ? DangerWhy(rows[cont].HotZoneWhy) : "";
+        if (hotGatherWhy == "")
+            foreach (var r in rows)
+                if (r.InHotZone && r.Kind != "retreat" && r.Kind != "away" && r.Kind != "eat" && r.Kind != "wait" && r.Kind != "stop_action")
+                { hotGatherWhy = DangerWhy(r.HotZoneWhy); hotGatherSpotId = r.HotZoneSpotId; break; }
+        if (hotGatherWhy != "")
+        {
+            LastDangerSpotId = hotGatherSpotId;
+            _progressAt = now;
+            pick.Nothing = false;
+            string dwhy = $"활성 위험 구역 대기({hotGatherWhy})" + noRetreat + noFood;
+            if (wait >= 0 && !rows[wait].InHotZone) return Take(wait, RuleDangerWait, dwhy, null, "");
+            pick.Rule = RuleDangerWait; pick.Why = dwhy + stepNote; Count(pick.Rule);
+            return pick;
+        }
+        if (cont >= 0 && !contInHot && !HandLetGo(f.RunningKey)) return Take(cont, "R5-하던일유지", wwhy + " — 하던 일은 이어 감", null, "");   // 채집 손 규칙: not the trip it let go
         if (wait >= 0) return Take(wait, "R5-기다림", wwhy, null, "");
         pick.Rule = "R5-할일없음"; pick.Why = wwhy + stepNote; Count(pick.Rule);
         return pick;

@@ -1,6 +1,6 @@
 // AIStockWords — the words and JSON made of the chest stock scopes (AIStockScope). Every item name goes through nameOf (default:
 // the internal name as it is), so the item names change in one place. Unity-free (core-tests STK).
-//   SumPart     "본 기지 상자 합(상자 7개) AncientCoin 48·CopperOre 22"
+//   SumPartItems "본 기지 상자 합(상자 7개) AncientCoin 48·CopperOre 22" ("없음" when 0 accessible chests)
 //   NoWayLine   "가는 길 없는 상자 [장비] chest:InventoryAncientChest@31,16 빈 칸 11/18: CopperBar 5 — 2분 전 (11,16)에서 길 못 찾음(…)"
 //   SharedNoWay "(가는 길 없는 상자 몫 5는 뺌)"
 //   Json        the bridge's "stock" object (no braces): "v":1,"scopes":{…},"outside_lines":[…]
@@ -24,13 +24,11 @@ public static class AIStockWords
         foreach (var k in keys) parts.Add($"{Name(k, nameOf)} {items[k]}");
         return string.Join("·", parts);
     }
-    // a scope's sum: "본 기지 상자 합(상자 7개) AncientCoin 48·…"
-    // no chest counted (every one unseen or with no way): no contents said, not '비어 있음'
-    public static string SumPart(StockPart p, Func<string, string> nameOf = null, Func<string, bool> shown = null) =>
-        p == null ? "" : p.Summed == 0 ? $"{p.Label}(상자 0개 — 셀 수 있는 상자 없음)" : $"{p.Label}(상자 {p.Summed}개) {ItemList(p.Items, nameOf, shown)}";
-    // one chest with no way: its identifier and free slots, what it holds, when and from where the walk found none and the walk's words
-    // tag: the chest's role tag as the line shows it (null: the chest's own Tag); why false: the walk's words left out (the rest as it is)
-    public static string NoWayLine(StockChest c, long nowUnix, Func<string, string> nameOf = null, string tag = null, bool why = true)
+    // Scope sum for team.base chest line; returns "없음" when no accessible chest is summed.
+    public static string SumPartItems(StockPart p, Func<string, string> nameOf = null, Func<string, bool> shown = null) =>
+        p == null || p.Summed == 0 ? "없음" : $"{p.Label}(상자 {p.Summed}개) {ItemList(p.Items, nameOf, shown)}";
+    // Formats a no-way chest line with its identifier, free slots, items, and walk failure details.
+    public static string NoWayLine(StockChest c, long nowUnix, Func<string, string> nameOf = null, string tag = null)
     {
         if (c == null) return "";
         var sb = new StringBuilder();
@@ -38,7 +36,7 @@ public static class AIStockWords
         tag = tag ?? c.Tag;
         if (!string.IsNullOrEmpty(tag)) sb.Append(tag).Append(' ');
         sb.Append(c.Key).Append($" 빈 칸 {c.Free}/{c.Slots}: {ItemList(c.Items, nameOf)}");
-        sb.Append(" — ").Append(WayWords(c.Way, nowUnix, why));
+        sb.Append(" — ").Append(WayWords(c.Way, nowUnix, true));
         return sb.ToString();
     }
     // "2분 전 (11,16)에서 길 못 찾음(…)" — the time made from the record's unix time and now (at send); why: with the walk's words
@@ -49,10 +47,16 @@ public static class AIStockWords
         string words = why && !string.IsNullOrEmpty(w.Why) ? $"({w.Why})" : "";
         return $"{ago}{from}길 못 찾음{words}";
     }
-    // the chests field's tail of a chest with no way: " — 가는 길 없음(2분 전 (2,5)에서)" (the walk's words are team.base's)
+    // the chests field's tail of a chest with no way or a tool-short wall seal
     public static string ChestNoWayTail(ChestWay w, long nowUnix)
     {
         if (!w.NoWay) return "";
+        if (w.ToolSeal && w.NeedDamage > 0)
+        {
+            string cur = w.TestedDamage >= 0 ? $", 현재 {w.TestedDamage}" : "";
+            string by = !string.IsNullOrEmpty(w.SealedBy) ? $", {w.SealedBy} 확인" : "";
+            return $" — 도구 부족 벽(필요 채굴력 >{w.NeedDamage}{cur}{by})";
+        }
         string ago = w.AtUnix > 0 ? AIBaseStock.Ago(nowUnix * 1000L, w.AtUnix * 1000L) : "";
         string from = w.HasFrom ? $"({w.FromX},{w.FromY})에서" : "";
         string inner = ago != "" && from != "" ? ago + " " + from : ago + from;
@@ -87,6 +91,21 @@ public static class AIStockWords
         string u = AIStockScope.UnseenWords(unseen, c => unseenWay != null && unseenWay.TryGetValue(c.Key, out var w) ? UnseenNoWay(w) : "");
         if (u != "") parts.Add(u);
         return string.Join("; ", parts) + (saw != "" ? $". 상자를 새로 열어 보거나 {name}이(가) 상자에 들어오거나 {name}을(를) 구하면 꺼낼 수 있음" : "");
+    }
+    // Formats up to ListMax inactive far remembered chests holding item for default take block hints.
+    public static string FarMemoryTakeHint(string item, IList<(int x, int y, int count, long openedUnix)> farChests, long nowUnix, bool anyInActive = false)
+    {
+        if (farChests == null || farChests.Count == 0) return "";
+        var list = new List<string>();
+        for (int i = 0; i < farChests.Count && i < ListMax; i++)
+        {
+            var c = farChests[i];
+            string when = c.openedUnix > 0 && nowUnix > 0 ? $", {AgoWords(Math.Max(0, nowUnix - c.openedUnix))}" : "";
+            list.Add($"chest:{c.x},{c.y}({c.count}개{when})");
+        }
+        string more = farChests.Count > ListMax ? $" 외 {farChests.Count - ListMax}곳" : "";
+        string lead = anyInActive ? "지금 꺼낼 수 있는 기지·시야 내 상자 없음" : $"기지·시야 내 상자 가운데 {item} 없음";
+        return $"{lead} (먼 기억 상자: {string.Join(" · ", list)}{more} — 꺼내려면 where:\"chest:x,y\" 지목)";
     }
 
     // ---- a store / take the upper model or the host asked for: the chest it tried and why, the chests not gone to yet, the facts known

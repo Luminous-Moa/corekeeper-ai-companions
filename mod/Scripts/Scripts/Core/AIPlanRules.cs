@@ -160,6 +160,25 @@ public static class AIPlanRules
         return -1;
     }
 
+    // Pulls the cut back by one step when the cut step is an invalid use and the immediately preceding step (j == cut - 1) is a matching take.
+    public static void PullBackCutForInvalidUse(IList<PlanStep> steps, IList<string> errs, bool cutIsInvalidUse, out int cut, out string cutWhy)
+    {
+        cut = PlanCut(errs);
+        cutWhy = cut >= 0 && errs != null && cut < errs.Count ? errs[cut] : null;
+        if (cut > 0 && cutIsInvalidUse && steps != null && cut < steps.Count)
+        {
+            var prev = steps[cut - 1];
+            var cur = steps[cut];
+            if (prev != null && cur != null
+                && string.Equals(prev.Do, "take", StringComparison.Ordinal)
+                && !string.IsNullOrEmpty(prev.Item)
+                && string.Equals(prev.Item, cur.Item, StringComparison.OrdinalIgnoreCase))
+            {
+                cut = cut - 1;
+            }
+        }
+    }
+
     // No step could be taken (cut 0): ask again at once only when nothing runs (no goal, no plan, no step about to
     // start) and not asked again already since the last answer that was taken — once, so a model that keeps naming
     // the same impossible step does not loop. Otherwise the next report (the 2-minute look, a trigger) carries the why.

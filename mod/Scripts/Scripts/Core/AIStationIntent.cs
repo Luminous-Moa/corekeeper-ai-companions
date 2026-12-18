@@ -206,13 +206,36 @@ public sealed class StationIntentState
     public readonly List<SiPlaced> Placed = new List<SiPlaced>();
     public readonly HashSet<string> PlacedNoted = new HashSet<string>(StringComparer.Ordinal);   // the place records noted (once each)
     public string RowSig; public long RowAtMs;
+    public bool RowKeyValid;
+    public string RowPlanSource, RowGoalSource, RowDefSig;
+    public int RowPlanIndex = -1, RowPlanCount = -1, RowGoalKind = -1, RowPlacedCount;
+    public bool RowGoalReal, RowBasePlanOn;
     public bool CallQueued;                                          // station_taken waits in the inbox (counted once it is sent)
     public static string CreditKey(string kind, string baseId) => (kind ?? "") + "|" + (baseId ?? "");
     public int CreditFor(string source, string kind, string baseId) => source != null && source == CreditSource && kind != null && Credit.TryGetValue(CreditKey(kind, baseId), out int d) ? d : 0;
     public void SetCredit(string source, IDictionary<string, int> credit) { CreditSource = source; Credit.Clear(); if (credit != null) foreach (var kv in credit) Credit[kv.Key] = kv.Value; }
     // the credit is for the plan running now only
     public void KeepCredit(string planSource) { if (CreditSource != null && CreditSource != planSource) { CreditSource = null; Credit.Clear(); } }
-    public void Clear() { Pending = null; Keys.Clear(); CreditSource = null; Credit.Clear(); Calls.Clear(); Placed.Clear(); PlacedNoted.Clear(); RowSig = null; RowAtMs = 0; CallQueued = false; }
+    public bool MatchesRowKey(string planSrc, int planIdx, int planCnt, bool goalReal, int goalKind, string goalSrc, bool basePlanOn, string defSig, int placedCnt)
+        => RowKeyValid && RowPlanIndex == planIdx && RowPlanCount == planCnt && RowGoalReal == goalReal && RowGoalKind == goalKind
+            && RowBasePlanOn == basePlanOn && RowPlacedCount == placedCnt
+            && string.Equals(RowPlanSource, planSrc, StringComparison.Ordinal)
+            && string.Equals(RowGoalSource, goalSrc, StringComparison.Ordinal)
+            && string.Equals(RowDefSig, defSig, StringComparison.Ordinal);
+    public void SetRowKey(string planSrc, int planIdx, int planCnt, bool goalReal, int goalKind, string goalSrc, bool basePlanOn, string defSig, int placedCnt)
+    {
+        RowKeyValid = true;
+        RowPlanSource = planSrc; RowPlanIndex = planIdx; RowPlanCount = planCnt;
+        RowGoalReal = goalReal; RowGoalKind = goalKind; RowGoalSource = goalSrc;
+        RowBasePlanOn = basePlanOn; RowDefSig = defSig; RowPlacedCount = placedCnt;
+    }
+    public void Clear()
+    {
+        Pending = null; Keys.Clear(); CreditSource = null; Credit.Clear(); Calls.Clear(); Placed.Clear(); PlacedNoted.Clear();
+        RowSig = null; RowAtMs = 0; CallQueued = false;
+        RowKeyValid = false; RowPlanSource = null; RowGoalSource = null; RowDefSig = null;
+        RowPlanIndex = -1; RowPlanCount = -1; RowGoalKind = -1; RowPlacedCount = 0; RowGoalReal = false; RowBasePlanOn = false;
+    }
 }
 
 public static class StationIntentRules

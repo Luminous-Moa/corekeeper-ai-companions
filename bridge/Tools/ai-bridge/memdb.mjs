@@ -90,6 +90,21 @@ export class MemDbReader {
       currentChests: (member) => db.prepare(
         `SELECT c.occupancy_key, c.x, c.y, c.entity_id, c.contents_oid, o.observed_utc AS contents_utc, o.complete, o.via
            FROM v_chest_current c LEFT JOIN observations o ON o.observation_id = c.contents_oid WHERE c.member_id = ? ORDER BY c.occupancy_key`).all(member),
+      // chest observations (and chest-tile absences naming no instance) in observation_id order after `after`, up to upToSeq
+      chestObservations: ({ member, after = 0, upToSeq, limit = 2000 } = {}) => (after > 0
+        ? db.prepare(
+          `SELECT o.observation_id, o.entity_id, o.aspect, o.occupancy_key, o.x, o.y, o.observed_utc, o.complete, o.via
+             FROM observations o LEFT JOIN entities e ON e.entity_id = o.entity_id
+             WHERE o.observation_id > ? AND +o.member_id = ? AND o.committed_sequence <= ?
+               AND (e.kind = 'chest' OR (o.entity_id IS NULL AND o.aspect = 'absence'))
+             ORDER BY o.observation_id LIMIT ?`).all(after, member, upTo(upToSeq), limit)
+        : db.prepare(
+          `SELECT o.observation_id, o.entity_id, o.aspect, o.occupancy_key, o.x, o.y, o.observed_utc, o.complete, o.via
+             FROM observations o LEFT JOIN entities e ON e.entity_id = o.entity_id
+             WHERE o.member_id = ? AND o.committed_sequence <= ?
+               AND (e.kind = 'chest' OR (o.entity_id IS NULL AND o.aspect = 'absence'))
+             ORDER BY o.observation_id LIMIT ?`).all(member, upTo(upToSeq), limit)),
+      maxObservationId: (upToSeq) => Number(db.prepare('SELECT observation_id AS m FROM observations WHERE committed_sequence <= ? ORDER BY observation_id DESC LIMIT 1').get(upTo(upToSeq))?.m ?? 0),
       contents: (observationId) => db.prepare(
         `SELECT i.slot, e.source_id AS kind, i.amount FROM observation_items i JOIN entities e ON e.entity_id = i.kind_entity WHERE i.observation_id = ? ORDER BY i.slot`).all(observationId),
       alternatives: (member) => db.prepare(

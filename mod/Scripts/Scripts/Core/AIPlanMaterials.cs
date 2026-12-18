@@ -49,7 +49,7 @@ public sealed class PlanRecipeSeen
     public PlanCraftCost Recall(string item, string where) => !string.IsNullOrEmpty(item) && Named(where) && _seen.TryGetValue(item + "|" + where, out var c) ? Copy(c) : null;
     public void Clear() => _seen.Clear();
 }
-public sealed class PlanChest { public string Key = ""; public int X, Y; public Dictionary<string, int> Items = new Dictionary<string, int>(StringComparer.Ordinal); }
+public sealed class PlanChest { public string Key = ""; public int X, Y; public bool Active = true; public Dictionary<string, int> Items = new Dictionary<string, int>(StringComparer.Ordinal); }
 // the draw source of the part of the chests beside a station that is no shared place (impl-5-share-review S1): recorded with no
 // place (StepTake counts it; AIShare.InSharedPlace makes no claim of it)
 public static class PlanDrawSource { public const string Outside = "outside"; }
@@ -653,8 +653,8 @@ public static class AIPlanMaterials
             // found lately (실기 craftbase-1 s7) comes after the chests with a way (a past failure only orders; the take step tries it and
             // ends blocked if it fails) — r.NoRoute says what is taken from such a chest
             var wayFirst = new List<PlanChest>();
-            foreach (var c in w.Chests) if (w.ChestRoute == null || w.ChestRoute(c)) wayFirst.Add(c);
-            foreach (var c in w.Chests) if (w.ChestRoute != null && !w.ChestRoute(c)) wayFirst.Add(c);
+            foreach (var c in w.Chests) if (c.Active && (w.ChestRoute == null || w.ChestRoute(c))) wayFirst.Add(c);
+            foreach (var c in w.Chests) if (c.Active && w.ChestRoute != null && !w.ChestRoute(c)) wayFirst.Add(c);
             if (need > 0)
                 foreach (var c in wayFirst)
                 {

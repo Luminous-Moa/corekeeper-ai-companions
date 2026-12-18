@@ -24,7 +24,14 @@ public sealed partial class CombatScriptSkill
 {
     private bool _shStarted; private string _shLineSaid; private float _shLineAt = -99f; private FireLineOut _shLine; private int _shMeX = int.MinValue, _shMeY, _shFoeX, _shFoeY; private Entity _shFoe;
     private uint _shStart0; private bool _shStartSet; private float _shStretchAt = -1f; private int _shStretchShots;
-    private float _shReachAt = -99f, _shKeepAt = -99f, _shSwapAt = -99f; private bool _shFarSaid; private float _shLastShotAt = -99f, _shFarSince = -1f, _shShutSince = -1f, _shShutDist, _shSeekAt = -1f; private int _shSeeks; private bool _shSeeking; private int _shSeekX, _shSeekY; private float _shUnderSince = -1f, _shUnderDist, _shLrAt = -99f; private Entity _shTgt = Entity.Null; private int _shTgtHp = -1; private CombatBodyState _shSaid = CombatBodyState.Idle; private string _shWhySaid = ""; private float _shBodyAt = -99f;
+    private float _shReachAt = -99f, _shKeepAt = -99f, _shSwapAt = -99f; private bool _shFarSaid, _shLastWeaponLost; private float _shLastShotAt = -99f, _shFarSince = -1f, _shShutSince = -1f, _shShutDist, _shSeekAt = -1f, _shKiteShutSince = -1f; private int _shSeeks; private bool _shSeeking; private int _shSeekX, _shSeekY; private float _shUnderSince = -1f, _shUnderDist, _shLrAt = -99f; private Entity _shTgt = Entity.Null; private int _shTgtHp = -1; private CombatBodyState _shSaid = CombatBodyState.Idle; private string _shWhySaid = ""; private float _shBodyAt = -99f;
+
+    private void UpdateKiteLineShut(bool lineOpen, float now)
+    {
+        if (lineOpen) { _shKiteShutSince = -1f; _st.LineShutFor = 0f; return; }
+        if (_shKiteShutSince < 0f) _shKiteShutSince = now;
+        _st.LineShutFor = now - _shKiteShutSince;
+    }
     private sealed class ShotTrack { public int N; public float At, D; public Entity E = Entity.Null, Target; public int Hp0; public float2 From, Last; public bool Found; public string Other = ""; public bool HitTarget; public float EndAt = -1f; public float MeX, MeY; public int Dmg; }
     private readonly List<ShotTrack> _shots = new List<ShotTrack>();
     private readonly HashSet<Entity> _shSeen = new HashSet<Entity>();
@@ -202,7 +209,11 @@ public sealed partial class CombatScriptSkill
 
     // ---- 4.5 · design-2c 8.2-4 · 3.2 ①: the ranged weapon kept (a leave's reason, or null; a switch to melee sets _st.Ranged false)
     private string KeepRanged(World server, Entity player, AICombatSense.Reads sense, AICombatSense.Foe target, float now)
-        => KeepRanged(server, player, sense, target, now, out _);
+    {
+        string res = KeepRanged(server, player, sense, target, now, out bool lost);
+        _shLastWeaponLost = lost;
+        return res;
+    }
     private string KeepRanged(World server, Entity player, AICombatSense.Reads sense, AICombatSense.Foe target, float now, out bool weaponLost)
     {
         weaponLost = false;
@@ -218,7 +229,7 @@ public sealed partial class CombatScriptSkill
                 bool hasHealthy = (AICombatFire.RangedOk(ba, out _) && !AICombatFire.Worn(ba, P))
                     || AICombatArms.PickRangedQuiet(server, player, s) >= 0
                     || AICombatArms.Spare(server, player, -1);
-                weaponLost = !hasHealthy;
+                weaponLost = _st.RangedKiteOnly || !hasHealthy;
                 return "원거리 무기를 꺼낼 핫바 칸이 없고 근접 무기도 없음";
             }
             return null;
@@ -260,7 +271,7 @@ public sealed partial class CombatScriptSkill
                     if (h < 0)
                     {
                         if (ToMelee(server, player, target, now, why)) return null;
-                        weaponLost = false;
+                        weaponLost = true;
                         return "원거리 무기 " + why + " — 예비를 꺼낼 칸이 없고 근접 무기도 없음";
                     }
                     k = h;
@@ -295,6 +306,7 @@ public sealed partial class CombatScriptSkill
     // the switch to the melee weapon (the picked one, else a pick now); false: none
     private bool ToMelee(World server, Entity player, AICombatSense.Foe target, float now, string why)
     {
+        if (_st.RangedKiteOnly) return false;
         if (_st.MeleeSlot < 0) _st.MeleeSlot = AICombatArms.Pick(server, player, target, _st, now, out _, out _, out _);
         if (_st.MeleeSlot < 0) return false;
         _st.Ranged = false; _st.Wields++; _shSwapAt = now; _st.SwapAt = now; _st.MeleeWhy = why ?? ""; _body.Reset(); _bodySaid = CombatBodyState.Idle; _armAt = -99f;
@@ -432,13 +444,14 @@ public sealed partial class CombatScriptSkill
             return Leave(server, player, sense, target, "원거리 R1 — 돌진 종은 원거리로 상대하지 않음(R2)", now);
         }
         var line = FireNow(server, player, sense, target, now);
+        UpdateKiteLineShut(line.Open, now);
         bi.face = AIBody.DirTo(sense.Me, target.Pos.xz);
         if (JumpKind(target)) return ShootJump(server, player, now, sense, target, eat, handReady, hurt, line, start, bi);
         // 원거리 R2: the numbers of this enemy for the change to melee and the band
         float chase = target.Kind != null && target.Kind.Chase > 0f ? target.Kind.Chase : P.FoeChaseFallback, reach = target.Kind != null && target.Kind.Reach > 0f ? target.Kind.Reach : P.FoeReachFallback;
         bool first = _st.RangedWhy == "first" && _st.MeleeSlot >= 0;
         bool slow = target.Kind != null && AICombatFire.KeepsOff(target.Kind.Chase, P.Walk, Shooter(target) || target.Kind.Range || target.Kind.RangeMax > 0f, P);
-        float keepMin = slow && _st.RangedWhy != "unreachable" ? AICombatFire.KeepMin(false, false, target.Zone, 0f, P) : 0f;
+        float keepMin = (slow || _st.RangedKiteOnly) && _st.RangedWhy != "unreachable" ? AICombatFire.KeepMin(false, false, target.Zone, 0f, P) : 0f;
         float sinceShot = now - _shLastShotAt;
         float swingRest = 0f; try { AIMotion.Swing(server, player, out swingRest, out _, out _); } catch { }
         // design-2c 5.5: the change to melee — within SwitchTiles of the running shot (its swap waits the common cooldown, R0 M6)
@@ -468,8 +481,16 @@ public sealed partial class CombatScriptSkill
         };
         var o = AICombatBody.Step(bin, _body, P);
         _st.Dodging = o.State == CombatBodyState.Dodge;
-        // design-2c 5.3: cornered keeping off a slow enemy — the melee weapon if any
-        if (o.Cornered && _st.MeleeSlot >= 0 && ToMelee(server, player, target, now, "cornered")) return bi;
+        // design-2c 5.3: cornered keeping off a slow enemy — the melee weapon if any (or flee when in ranged one-hit kite mode)
+        if (o.Cornered)
+        {
+            if (_st.RangedKiteOnly)
+            {
+                if (TryKiteBreakLeave(server, player, sense, target, "원거리 카이팅 궁지", weaponLost: false, now, out var cornerOut))
+                    return cornerOut;
+            }
+            else if (_st.MeleeSlot >= 0 && ToMelee(server, player, target, now, "cornered")) return bi;
+        }
         // design-2c 6: walking to the cell the line opens from (a dodge comes first; no shot on the way — the line is shut)
         if (seek && o.State != CombatBodyState.Dodge) { var to = new float2(_shSeekX, _shSeekY) - sense.Me.xz; o.MoveX = to.x; o.MoveY = to.y; o.Primary = false; o.State = CombatBodyState.Approach; o.ShotWhy = "lineseek"; }
         if (_st.FleeRetry) AICombatScript.RetryKeepOut(ref o, sense.Me.x, sense.Me.z, target.Pos.x, target.Pos.z, AICombatScript.RetryKeepZone(target.Zone, target.Kind != null ? target.Kind.RangeMax : 0f, target.Blocked, P), P);
@@ -550,7 +571,15 @@ public sealed partial class CombatScriptSkill
         {
             var away = math.normalizesafe(sense.Me.xz - target.Pos.xz, new float2(1f, 0f));
             AICombatBody.PickDodge(sense.Ground, sense.Me.x, sense.Me.z, away.x, away.y, P.CornerRun, out float kx, out float ky, out _);
-            if (sense.Ground.FreeRun(sense.Me.x, sense.Me.z, kx, ky, P.CornerRun + 0.25f) < P.CornerRun - 1e-3f && _st.MeleeSlot >= 0 && ToMelee(server, player, target, now, "cornered")) return bi;
+            if (sense.Ground.FreeRun(sense.Me.x, sense.Me.z, kx, ky, P.CornerRun + 0.25f) < P.CornerRun - 1e-3f)
+            {
+                if (_st.RangedKiteOnly)
+                {
+                    if (TryKiteBreakLeave(server, player, sense, target, "원거리 카이팅(점프) 궁지", weaponLost: false, now, out var jCornerOut))
+                        return jCornerOut;
+                }
+                else if (_st.MeleeSlot >= 0 && ToMelee(server, player, target, now, "cornered")) return bi;
+            }
         }
         bool keep = !o.Dodging && (!o.CanClear && target.Dist < J.KeepOut || band);
         string why = o.Dodging ? "dodge" : keep ? "keepAway" : _st.FleeRetry ? "hold" : !AICombatFire.JumpShotOk(target.JumpPhase, target.JumpLeft, J) ? "jumpStop" : !line.Open ? "line" : target.Dist > _st.Fire.Max(P) ? "far" : !handReady ? "hand" : "";

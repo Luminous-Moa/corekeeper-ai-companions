@@ -224,6 +224,21 @@ public static class AIBaseStockReader
                 if (em.HasComponent<CraftingCD>(e) && em.GetComponentData<CraftingCD>(e).craftingType == CraftingType.Cattle) continue;
                 if (seen.Add(e)) l.Add(e);
             }
+        var powerDesc = new EntityQueryDesc
+        {
+            All = new[] { ComponentType.ReadOnly<Pug.Automation.ElectricityCD>(), ComponentType.ReadOnly<ObjectDataCD>(), ComponentType.ReadOnly<LocalTransform>() },
+            None = new[] { ComponentType.ReadOnly<PlayerGhost>() },
+            Options = EntityQueryOptions.IncludeDisabledEntities,
+        };
+        using (var q = em.CreateEntityQuery(powerDesc))
+        using (var ents = q.ToEntityArray(Allocator.Temp))
+            foreach (var e in ents)
+            {
+                if (em.HasComponent<EntityDestroyedCD>(e) && em.IsComponentEnabled<EntityDestroyedCD>(e)) continue;
+                var elec = em.GetComponentData<Pug.Automation.ElectricityCD>(e);
+                if (elec.sourceEnergy <= 1 || elec.blocksElectricityOnSpecificVariation) continue;
+                if (seen.Add(e)) l.Add(e);
+            }
         return l;
     }
 
@@ -236,9 +251,10 @@ public static class AIBaseStockReader
         if (id == ObjectID.None) return StationClass.Reject;
         if (_stationClass.TryGetValue(id, out var cached)) { process = cached.process; pot = cached.pot; return cached.accept ? StationClass.Accept : StationClass.Reject; }
         if (PugDatabase.GetObjectInfo(id) == null || !AICook.IsDbReady(server)) return StationClass.Defer;
+        if (!AIPlaceGoal.TryIsSharedBaseFacility(server, id, out bool shared)) return StationClass.Defer;
         process = AISmelt.IsProcessStation(server, id);
         pot = AICook.IsPotItem(server, id);
-        bool accept = AIPlaceGoal.IsCraftStation(server, id) || AIMaintenanceRules.IsFacility(id.ToString()) || process || pot;
+        bool accept = shared || process || pot;
         _stationClass[id] = (accept, process, pot);
         return accept ? StationClass.Accept : StationClass.Reject;
     }

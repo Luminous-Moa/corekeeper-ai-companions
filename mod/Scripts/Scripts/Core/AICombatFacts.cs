@@ -314,6 +314,29 @@ public static class AICombatFacts
         return a && b ? CombatAvoid.Unavoidable : CombatAvoid.Avoidable;
     }
 
+    // Evaluates avoidability using the enemy's actual attack profile (melee timing, charge profile, or jump profile).
+    public static CombatAvoid AvoidableForKind(bool melee, float range, float zone, float anticipation, float cooldownMin, float swingLen, JumpProfile jumpP, CommitProfile commitP, CombatScriptParams P, out string why)
+    {
+        if (melee) return Avoidable(range, zone, anticipation, cooldownMin, swingLen, P, out why);
+        string f(float v) => v.ToString("0.00", CultureInfo.InvariantCulture);
+        if (commitP != null && commitP.Anticipation > 0f && commitP.HitReach > 0f)
+        {
+            float walk = Math.Max(0.1f, P.Walk);
+            float tClear = commitP.StartDelay + (commitP.HitReach + commitP.SideMargin) / walk;
+            float budget = commitP.Anticipation + P.VictimHitDelay;
+            why = $"돌진 옆회피 {f(tClear)}초 / 전조+판정 {f(budget)}초 ({commitP.Source})";
+            return tClear <= budget ? CombatAvoid.Avoidable : CombatAvoid.Unavoidable;
+        }
+        if (jumpP != null && jumpP.Air > 0f && jumpP.Range > 0f)
+        {
+            float reach = jumpP.Reach(P.Walk);
+            float need = jumpP.ClearTiles + jumpP.ClearPad;
+            why = $"점프 체공 이동 {f(reach)}칸 / 안전거리 {f(need)}칸 ({jumpP.Source})";
+            return jumpP.CanClear(P.Walk) ? CombatAvoid.Avoidable : CombatAvoid.Unavoidable;
+        }
+        return Avoidable(range, zone, anticipation, cooldownMin, swingLen, P, out why);
+    }
+
     // ---- JSON for the yes/no record (AIYesNo.NoteCode facts, AIYesNo.Note outcome): one strict JSON object
     public static string Esc(string s)
     {
@@ -344,13 +367,14 @@ public static class AICombatFacts
             + ",\"acted\":" + (acted ? "true" : "false") + ",\"heldBack\":" + (call.Decided && !call.Fight && !acted ? "true" : "false") + "}";
     }
 
-    // the fight's outcome (Note, once per fight at its round line)
-    public static string OutcomeJson(bool taken, bool killed, float secondsToKill, int hpStart, int hpEnd, int hits, bool downed, bool released, string releaseWhy, string engageRule, string retreatRule, string leaveRule = "")
+    // the fight's outcome (Note, once per engage stretch)
+    public static string OutcomeJson(bool taken, bool killed, float secondsToKill, int hpStart, int hpEnd, int hits, bool downed, bool released, string releaseWhy, string engageRule, string retreatRule, string leaveRule = "", bool fled = false, bool escaped = false)
     {
         int endHp = downed ? 0 : hpEnd;
         return "{\"taken\":" + (taken ? "true" : "false") + ",\"killed\":" + (killed ? "true" : "false") + ",\"secondsToKill\":" + (secondsToKill >= 0f ? Fl(secondsToKill) : "null")
             + ",\"hpStart\":" + hpStart + ",\"hpEnd\":" + endHp + ",\"hpLost\":" + Math.Max(0, hpStart - endHp) + ",\"hits\":" + hits + ",\"downed\":" + (downed ? "true" : "false")
-            + ",\"released\":" + (released ? "true" : "false") + ",\"releaseWhy\":\"" + Esc(releaseWhy) + "\",\"engageRule\":\"" + Esc(engageRule) + "\",\"retreatRule\":\"" + Esc(retreatRule) + "\",\"leaveRule\":\"" + Esc(leaveRule) + "\"}";
+            + ",\"released\":" + (released ? "true" : "false") + ",\"releaseWhy\":\"" + Esc(releaseWhy) + "\",\"engageRule\":\"" + Esc(engageRule) + "\",\"retreatRule\":\"" + Esc(retreatRule) + "\",\"leaveRule\":\"" + Esc(leaveRule)
+            + "\",\"fled\":" + (fled ? "true" : "false") + ",\"escaped\":" + (escaped ? "true" : "false") + "}";
     }
 
     // one text for the take / rule lines

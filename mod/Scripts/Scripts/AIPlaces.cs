@@ -593,7 +593,7 @@ public static partial class AIPlaceGoal
     private static bool Holds(World server, AITileReader tr, ObjectID item, int2 p)
     {
         ObjectInfo info = PugDatabase.GetObjectInfo(item, 0);
-        return info != null && info.tileType != TileType.none
+        return info != null && AIPlaceSpot.IsTilemapItem(server, item)
             ? tr.Layers(p).Exists(l => l.tileType == info.tileType)
             : AIPlaceSpot.EntityOn(server, item, p, new int2(1, 1), null) != Entity.Null;
     }
@@ -1610,7 +1610,7 @@ public static partial class AIPlaceGoal
             // base does not stand in for this one) — the report's snapshot of that base too
             var nowOfKind = AIShare.StationsOfKind(kind).FindAll(b => AIShare.SameBase(b.X, b.Y, t.Center.x, t.Center.y));
             if (shown != null) shown = new List<string>(shown).FindAll(k => !AISmeltRules.TryStationTile(k, out int kx, out int ky) || AIShare.SameBase(kx, ky, t.Center.x, t.Center.y));
-            var d = AIShareBoard.PlaceCheck(kind, s.ShareCount0, IsCraftStation(server, g.item), host, AIShare.InSharedBase(t.Center.x, t.Center.y), AIShareBoard.ReportOf(g.source), shown, nowOfKind, AIPlanner.StationIntentCredit(g.source, kind, t.Center.x, t.Center.y));   // 시설 계획 겹침: less what the answer's filter counted
+            var d = AIShareBoard.PlaceCheck(kind, s.ShareCount0, IsSharedBaseFacility(server, g.item), host, AIShare.InSharedBase(t.Center.x, t.Center.y), AIShareBoard.ReportOf(g.source), shown, nowOfKind, AIPlanner.StationIntentCredit(g.source, kind, t.Center.x, t.Center.y));   // 시설 계획 겹침: less what the answer's filter counted
             if (first || !d.Go) AIPlayerSpikeMod.Log($"PLACEGOAL {AIAgent.Cur.Name}: {(d.Go ? "PLACE-CHECK go" : "PLACE-SKIP")} {kind} ({g.source}): {d.Log}");
             if (!d.Go) { s.ShareSkip = d.Text; return d.Text; }
             if (d.Count < Math.Max(1, g.count) && d.Text != "")
@@ -1638,6 +1638,111 @@ public static partial class AIPlaceGoal
         if (AICook.IsPotItem(server, id) || decor) return false;
         foreach (var r in AICraft.PrefabRecipes(server, id)) if (!AICook.IsCookedFood(server, r, 0)) return true;
         return false;
+    }
+
+    internal struct FacilityFlags
+    {
+        public bool IsCraftStation;
+        public bool IsMaintenance;
+        public bool IsPowerSource;
+        public bool RequiresElectricity;
+        public bool IsShared => AIFacilityRules.IsSharedBaseFacility(IsCraftStation, IsMaintenance, IsPowerSource);
+    }
+
+    private static readonly Dictionary<ObjectID, FacilityFlags> _facilityCache = new Dictionary<ObjectID, FacilityFlags>();
+
+    // Evaluates and caches ECS-derived facility flags once the game database is loaded; returns false without caching while DB is unavailable.
+    internal static bool TryGetFacilityFlags(World server, ObjectID id, out FacilityFlags flags)
+    {
+        flags = default;
+        if (id == ObjectID.None) return true;
+        if (_facilityCache.TryGetValue(id, out flags)) return true;
+        if (server == null || !server.IsCreated) return false;
+        ObjectInfo info = PugDatabase.GetObjectInfo(id, 0);
+        if (info == null || !AICook.IsDbReady(server)) return false;
+
+        var em = server.EntityManager;
+        Entity prefab = AIGameData.PrimaryPrefab(em, id, 0);
+        bool isPlaceable = info.objectType == ObjectType.PlaceablePrefab;
+
+        bool hasElectricity = prefab != Entity.Null && em.HasComponent<Pug.Automation.ElectricityCD>(prefab);
+        int sourceEnergy = 0;
+        bool isLever = false;
+        bool requiresElectricity = false;
+        if (hasElectricity)
+        {
+            var elec = em.GetComponentData<Pug.Automation.ElectricityCD>(prefab);
+            sourceEnergy = elec.sourceEnergy;
+            isLever = elec.blocksElectricityOnSpecificVariation;
+            requiresElectricity = elec.ShouldDisplayedRequireElectricity();
+        }
+
+        bool hasCrafting = prefab != Entity.Null && em.HasComponent<CraftingCD>(prefab);
+        int craftingType = hasCrafting ? (int)em.GetComponentData<CraftingCD>(prefab).craftingType : -1;
+        int recipeCount = AICraft.PrefabRecipes(server, id).Count;
+
+        flags = new FacilityFlags
+        {
+            IsCraftStation = IsCraftStation(server, id),
+            IsMaintenance = AIFacilityRules.IsMaintenance(isPlaceable, hasCrafting, craftingType, recipeCount),
+            IsPowerSource = AIFacilityRules.IsPowerSource(isPlaceable, hasElectricity, sourceEnergy, isLever),
+            RequiresElectricity = requiresElectricity,
+        };
+        _facilityCache[id] = flags;
+        return true;
+    }
+
+    internal static bool TryIsSharedBaseFacility(World server, ObjectID id, out bool shared)
+    {
+        shared = false;
+        if (!TryGetFacilityFlags(server, id, out var flags)) return false;
+        shared = flags.IsShared;
+        return true;
+    }
+
+    internal static bool IsPowerSourceFacility(World server, ObjectID id)
+        => TryGetFacilityFlags(server, id, out var flags) && flags.IsPowerSource;
+
+    internal static bool IsMaintenanceFacility(World server, ObjectID id)
+        => TryGetFacilityFlags(server, id, out var flags) && flags.IsMaintenance;
+
+    internal static bool IsSharedBaseFacility(World server, ObjectID id)
+        => TryGetFacilityFlags(server, id, out var flags) && flags.IsShared;
+
+    internal static bool RequiresElectricity(World server, ObjectID id)
+        => TryGetFacilityFlags(server, id, out var flags) && flags.RequiresElectricity;
+
+    // Visible power-source facilities, kept separate from AICraft.StationsInView so crafting never treats them as craft stations.
+    internal static List<AICraft.Station> PowerFacilitiesInView(World server, Entity player)
+    {
+        var res = new List<AICraft.Station>();
+        var em = server.EntityManager;
+        float3 me = AIBody.Pos(server, player);
+        using (var q = em.CreateEntityQuery(new EntityQueryDesc
+        {
+            All = new[]
+            {
+                ComponentType.ReadOnly<Pug.Automation.ElectricityCD>(),
+                ComponentType.ReadOnly<ObjectDataCD>(),
+                ComponentType.ReadOnly<Unity.Transforms.LocalTransform>(),
+            },
+            None = new[] { ComponentType.ReadOnly<PlayerGhost>() },
+        }))
+        using (var ents = q.ToEntityArray(Unity.Collections.Allocator.Temp))
+        {
+            for (int i = 0; i < ents.Length; i++)
+            {
+                var e = ents[i];
+                if (em.HasComponent<EntityDestroyedCD>(e) && em.IsComponentEnabled<EntityDestroyedCD>(e)) continue;
+                var id = em.GetComponentData<ObjectDataCD>(e).objectID;
+                if (!IsPowerSourceFacility(server, id)) continue;
+                float3 p = em.GetComponentData<Unity.Transforms.LocalTransform>(e).Position;
+                if (!AIVision.CanSee(me, p.xz)) continue;
+                res.Add(new AICraft.Station { entity = e, id = id, pos = p, dist = math.distance(me.xz, p.xz) });
+            }
+        }
+        res.Sort((a, b) => a.dist.CompareTo(b.dist));
+        return res;
     }
 }
 
@@ -1670,11 +1775,12 @@ public class PlaceTilesSkill : AISkill
     {
         var tr = new AITileReader(server);
         ObjectInfo info = PugDatabase.GetObjectInfo(_item, 0);
+        bool isTilemap = info != null && AIPlaceSpot.IsTilemapItem(server, _item);
         while (_cur == null)
         {
             if (_i >= _tiles.Count) return Finish(SkillStatus.Done, $"{_item} {_done}칸 놓음({string.Join(", ", _log)})");
             int2 t = _tiles[_i];
-            bool has = info != null && info.tileType != TileType.none ? tr.Layers(t).Exists(l => l.tileType == info.tileType) : AIPlaceSpot.EntityOn(server, _item, t, new int2(1, 1), null) != Entity.Null;
+            bool has = isTilemap ? tr.Layers(t).Exists(l => l.tileType == info.tileType) : AIPlaceSpot.EntityOn(server, _item, t, new int2(1, 1), null) != Entity.Null;
             if (has) { _i++; _log.Add($"({t.x},{t.y}) 이미 있음"); continue; }
             AIBody.InventoryCounts(server, player).TryGetValue(_item, out int have);
             if (have <= 0) return Finish(SkillStatus.Failed, FailureReasonFact.Fixed($"재료 떨어짐: {_tiles.Count}칸 중 {_done}칸 놓음, 남은 {_tiles.Count - _i}칸(다음 ({t.x},{t.y}))", "재료 떨어짐: #칸 중 #칸 놓음, 남은 #칸(다음 (#,#))", $"({t.x},{t.y})"));

@@ -45,6 +45,8 @@ public sealed partial class CombatScriptSkill
 
         if (boss == null || boss.Hp <= 0)
         {
+            if (_st.MeleeSlot >= 0 && _st.MeleeSlot < 10) TrackMeleeSwing(server, player, false);
+            if (_st.RangedSlot >= 0 && _st.RangedSlot < 10) TrackBossRangedShot(server, player, false);
             HandleBossGone(server, player, em, now);
             StopWalk();
             return BodyInput.Idle;
@@ -293,6 +295,9 @@ public sealed partial class CombatScriptSkill
                 bi.face = math.normalizesafe(bossAimPos - sense.Me.xz, bi.face);
         }
 
+        if (hasMelee) TrackMeleeSwing(server, player, eat.Active);
+        if (hasRanged) TrackBossRangedShot(server, player, eat.Active);
+
         float arenaMax = math.max(frame.Spec.SafeRadius, frame.Spec.ResetRadius - 0.5f);
         float2 want = new float2(bo.MoveX, bo.MoveY);
         if (math.lengthsq(want) > 1e-6f) bi.move = WalkBoss(server, player, sense, want, now, arenaBound, new float2(frame.ArenaX, frame.ArenaY), arenaMax);
@@ -418,7 +423,8 @@ public sealed partial class CombatScriptSkill
 
         if (confirmed)
         {
-            _st.KilledAt = now;
+            if (_st.KilledAt < 0f) _st.KilledAt = now;
+            if (_st.EngageKilledAt < 0f) _st.EngageKilledAt = now;
             AICombatBossRead.ClearAttempt(_bossId, _bossArenaTile);
             AICombatBossRead.ClearAllowGrace(_bossEntity);
             AICombatBossRead.ClearApproachBlocked(_bossEntity);

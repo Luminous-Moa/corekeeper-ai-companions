@@ -67,12 +67,23 @@ public static class AITravel
     internal static int MapRev => S.MapRev;   // the member's map changes so far (the failure memory's recheck reads it)
     internal static AITravelRules.Cell Cell(int2 p) => new AITravelRules.Cell(p.x, p.y);
     internal static int2 Tile(AITravelRules.Cell p) => new int2(p.X, p.Y);
+    private static void RequestTravelHooksFull()
+    {
+        var agent = AIAgent.Cur;
+        if (agent == null) return;
+        AIWState.RequestFull(agent, "AITravel.State.Map");
+        AIWState.RequestFull(agent, "AITravel.State.Why");
+        AIWState.RequestFull(agent, "AITravel.State.Tileset");
+        AIWState.RequestFull(agent, "AITravel.State.OverGround");
+    }
+
     private static State Ensure()
     {
         var s = S; string world = AIPlayerSpikeMod.WorldId ?? "";
         if (s.World == world) return s;
         Save(s); // retain the last observation before switching worlds, even inside the periodic-save window
         s.World = world; s.Map.Clear(); s.OverGround.Clear(); s.Why.Clear(); s.Tileset.Clear(); s.FirstSeenSeq.Clear(); s.SeenSeq = 0; s.ResetGen++; s.Grid.Clear(); s.Exits.Clear(); s.ExitSeq = 0; s.NextObserve = s.NextSave = 0; s.HasObsTile = false; s.Dirty = false;
+        RequestTravelHooksFull();
         s.Areas.Reset(); s.Analysis = null; s.Ids.Clear(); s.AnalysisDirty = true; s.NextAnalyze = s.NextOutside = 0; s.MapRev++; s.HomeGen++; s.HomeChanges.Clear(); s.HomeOverflow = false; foreach (var j in s.Judges) j.Look = null;
         s.Path = string.IsNullOrEmpty(world) ? null : System.IO.Path.Combine(AIMemory.CharDir(world), FileName);
         _ahead.TryGetValue(AIAgent.Cur.Id, out var ahead); _ahead.Remove(AIAgent.Cur.Id);   // travelload: used once (or not at all)
@@ -172,6 +183,7 @@ public static class AITravel
                 AIMapWhy.Note(s.Why, c, walk, why);
                 AIMapWhy.NoteTileset(s.Tileset, c, walk, why, AIMapWhy.TilesetAt(d.mat, d.walk, why, i));
             }
+        RequestTravelHooksFull();
         bool kinds = d?.exitKeys != null && d.exitKinds != null && d.exitKinds.Length == d.exitKeys.Length;
         if (d?.exitKeys != null)
             for (int i = 0; i < d.exitKeys.Length; i++)
@@ -261,8 +273,11 @@ public static class AITravel
                     {
                         s.Map[key] = walk;
                         if (!hadKey) s.FirstSeenSeq[key] = ++s.SeenSeq;
-                        if (AISceneLog.On) AIWState.Note("AITravel.State.Map", key, walk);
                     }
+                    if (mapChanged) { if (AISceneLog.On) AIWState.Note("AITravel.State.Map", key, walk); }
+                    if (ogChanged) { if (AISceneLog.On) AIWState.Note("AITravel.State.OverGround", key, og ? "1" : null, isSet: true); }
+                    if (whyChanged) { if (AISceneLog.On) AIWState.Note("AITravel.State.Why", key, s.Why.TryGetValue(key, out byte storedWhy) ? (object)storedWhy : null); }
+                    if (tsChanged) { if (AISceneLog.On) AIWState.Note("AITravel.State.Tileset", key, s.Tileset.TryGetValue(key, out byte storedTs) ? (object)storedTs : null); }
                     if (mapChanged || ogChanged) { s.Grid.Set(key, walk && !og); s.AnalysisDirty = true; if (s.HomeChanges.Count < HomeChangesMax) s.HomeChanges.Add(key); else s.HomeOverflow = true; }
                     if (mapChanged || ogChanged || whyChanged || tsChanged) { s.Dirty = true; s.MapRev++; }
                     if (memSql) AIMemSql.Cell(key.X, key.Y);
@@ -402,6 +417,11 @@ public static class AITravel
     internal static List<int2> KnownPath(int2 start, int2 goal, Func<int2, bool> allowed = null, float tolerance = 0f, Func<int2, bool> openToo = null)
     {
         var path = AITravelRules.KnownPath(Cell(start), Cell(goal), Ensure().Map, p => allowed == null || allowed(Tile(p)), tolerance, openToo == null ? (Func<AITravelRules.Cell, bool>)null : p => openToo(Tile(p)));
+        return path == null ? null : path.ConvertAll(Tile);
+    }
+    internal static List<int2> KnownPathAvoiding(int2 start, int2 goal, Func<int2, bool> allowed, float tolerance, Func<int2, bool> openToo, (int x, int y, int r)[] avoidZones, out bool usedFallback)
+    {
+        var path = AITravelRules.KnownPathAvoiding(Cell(start), Cell(goal), Ensure().Map, p => allowed == null || allowed(Tile(p)), tolerance, openToo == null ? (Func<AITravelRules.Cell, bool>)null : p => openToo(Tile(p)), avoidZones, out usedFallback);
         return path == null ? null : path.ConvertAll(Tile);
     }
     // 이동 문 고침 review-2 N2: toward the goal (AITravelRules.KnownPathToward), the same ceiling

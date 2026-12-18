@@ -78,6 +78,9 @@ public class StepRow
     public float Dist;
     public float EnemyDist = -1f;      // from the choice's place to the nearest enemy in view (-1 none)
     public bool OneHitEnemy;           // an enemy kind that downed the character in one hit is within DangerTiles of the choice's place
+    public bool InHotZone;             // destination or path enters an active danger zone
+    public string HotZoneWhy = "";     // human-readable reason for the active danger zone block
+    public int HotZoneSpotId = -1;     // active danger spot id blocking this row (-1 none)
 }
 
 // The facts of one look every area has.
@@ -102,6 +105,8 @@ public class StepFacts
     // 체력 먹기: the heal still coming from heal-over-time conditions running on me (StepHealRule.PendingHeal) and the most
     // seconds one of them has left (0: none runs). Read only when a build has a healing eat choice.
     public int HotPending; public float HotLeft;
+    public bool RecoveryWait;          // combat recovery-wait state mirrored via AIWayLayer.Memory
+    public bool HasHealFood;           // whether the character holds any non-medicine healing food
 }
 
 // What one look picked.
@@ -117,6 +122,10 @@ public abstract class StepScriptState
 {
     public const string CatEat = "eat", CatRetreat = "retreat";
     public const string RuleLoopFight = "R1-싸우기";   // R1 asks for a fight instead of a retreat (Core/AIRetreatLoop.cs)
+    public const string RuleDangerWait = "H-위험구역대기";   // waits outside an active danger zone without triggering IsRetreatRule
+    public static string DangerWhy(string why) => string.IsNullOrEmpty(why) ? "활성 위험 구역" : why;
+    public int LastDangerSpotId = -1;
+    public string LastRule = "";
     // an R1 pick that retreats (R1-싸우기 does not: it stands while the fight is judged)
     // a running skill that is a retreat (RetreatSkill retreat:x,y) or a keep-away (KeepAwaySkill away:near / away:far)
     public static bool IsRetreatKey(string key) => key != null && (key.StartsWith("retreat:", StringComparison.Ordinal) || key.StartsWith("away:", StringComparison.Ordinal));
@@ -185,7 +194,7 @@ public abstract class StepScriptState
     // ---- what a live comparison counts
     public int Decisions, Replans; public float WastedSeconds;
     public readonly SortedDictionary<string, int> ByRule = new SortedDictionary<string, int>(StringComparer.Ordinal);
-    protected void Count(string rule) { Decisions++; ByRule[rule] = ByRule.TryGetValue(rule, out int n) ? n + 1 : 1; }
+    protected void Count(string rule) { Decisions++; LastRule = rule ?? ""; ByRule[rule] = ByRule.TryGetValue(rule, out int n) ? n + 1 : 1; }
 
     // the upward ask: at most once per ReplanGapSeconds and never while one is on its way
     protected bool MayAskUpward(StepFacts f, StepScriptParams P) => !f.ReplanPending && f.Now - LastReplanAt >= P.ReplanGapSeconds;
@@ -229,7 +238,7 @@ public abstract class StepScriptState
         // R3's "no enemy near": an enemy that targets me or is within the pre-strike tiles (a still one 4-8 tiles off does not stop
         // eating); not filled (NaN): the R1 distance as before
         bool awareNear = float.IsNaN(f.EnemyDistAware) ? enemyNear : f.EnemyDistAware >= 0f && f.EnemyDistAware <= P.DangerTiles;
-        if (own && CommitCat == CatRetreat && (danger || now - CommitAt < P.RetreatHoldSeconds))
+        if (own && CommitCat == CatRetreat && !(cont >= 0 && rows[cont].InHotZone) && (danger || now - CommitAt < P.RetreatHoldSeconds))
             return take(cont, "R1-물러남유지", danger ? dangerWhy : $"물러나기 최소 유지 {P.RetreatHoldSeconds:F0}초", null, "");
         if (danger)
         {
@@ -243,7 +252,9 @@ public abstract class StepScriptState
                 int w = FindKind(rows, "wait", usable);
                 return take(w, RuleLoopFight, $"같은 적({f.EnemyWayName} {AIFmt.F(ed, 1)}칸, 노리지 않는 적) 때문에 물러나기 {RetreatLoop.LoopMax}번(체력 {AIFmt.F(P.FleeHpEnd * 100f, 0)}% 회복 전, 마지막 {AIFmt.F(f.Loop.SinceLast(f.EnemyWayE, now), 0)}초 전) — 이번엔 물러나지 않고 싸움", null, "");
             }
-            int r = FindKind(rows, "retreat", usable); if (r < 0) r = FindKind(rows, "away", usable);
+            int r = FindKind(rows, "retreat", usable);
+            if (r >= 0 && rows[r].InHotZone) r = -1;
+            if (r < 0) r = FindKind(rows, "away", usable);
             if (r >= 0 && loop) f.Loop.Note(f.EnemyWayE, f.EnemyWayName, rows[r].Kind == "retreat" ? "retreat" : rows[r].Key, now);
             if (r >= 0) { Fleeing = true; if (f.Loop != null) f.Loop.Fleeing = true; return take(r, "R1-위급물러남", dangerWhy, CatRetreat, ""); }
             noRetreat = " 위급(" + dangerWhy + ")인데 물러날 선택지가 없음.";
@@ -263,6 +274,15 @@ public abstract class StepScriptState
             var foods = HealFoods(rows, usable);
             int k = StepHealRule.Pick(foods, f.Hp, f.MaxHp, hpFrac, f.HotPending, f.HotLeft, P.EatHpStart, P.EatFitShare, P.HotWaitSeconds, out string rule, out string why);
             if (k >= 0) { LastHealEatAt = now; LastEatAt = now; return take(foods[k].row, rule, why + $", {P.DangerTiles:F0}칸 안 적 없음", CatEat, ""); }
+            if (f.RecoveryWait && hpFrac < 0.95f && f.HotLeft <= P.HotWaitSeconds && foods.Count > 0)
+            {
+                int rk = AIWayMemory.EatPick(foods, Math.Max(0, f.MaxHp - f.Hp), f.HotPending, f.HotLeft, P.HotWaitSeconds);
+                if (rk >= 0)
+                {
+                    LastHealEatAt = now; LastEatAt = now;
+                    return take(foods[rk].row, "R3-회복대기완충", $"회복 대기 완충({f.Hp}/{f.MaxHp}, {hpFrac * 100f:F0}% < 95%), {P.DangerTiles:F0}칸 안 적 없음", CatEat, "");
+                }
+            }
             if (foods.Count == 0 && hpFrac <= P.EatHpStart) noFood += " 체력이 낮은데 회복 음식이 없음.";
         }
         if (Feeding && !danger && now - LastEatAt >= P.EatGapSeconds)

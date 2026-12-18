@@ -28,6 +28,7 @@ public static class AIObjects
     // one result per character per frame: BuildCandidates asked this once and every tunnel plan again (8-10 times a
     // build, each a query over every object with a collider)
     private static readonly Dictionary<Entity, (int frame, int2 me, HashSet<int2> set, string note)> _frame = new Dictionary<Entity, (int, int2, HashSet<int2>, string)>();
+    private static readonly Dictionary<Entity, (int frame, int2 me, HashSet<int2> set)> _occFrame = new Dictionary<Entity, (int, int2, HashSet<int2>)>();
 
     // A player or creature body within ~1 tile of t (a walk stopped by a body is not a blocked tile).
     public static bool BodyNear(World server, Entity player, int2 t)
@@ -71,7 +72,7 @@ public static class AIObjects
     private static long EntKey(Entity e) => ((long)e.Index << 32) | (uint)e.Version;
     // 검수 F5: another world (AIMemory.Ensure): the large objects and per-frame results of the last one go
     // (the keys are entities, which a new world numbers again)
-    public static void ClearMemory() { _bigSeen.Clear(); _frame.Clear(); _what.Clear(); _critterOnly.Clear(); _craftable = null; CraftableComplete = false; }
+    public static void ClearMemory() { _bigSeen.Clear(); _frame.Clear(); _occFrame.Clear(); _what.Clear(); _critterOnly.Clear(); _craftable = null; CraftableComplete = false; }
 
     // 폭발 벽 2차 C1 (detonate2-design 4-2): every object id someone can make — the hand recipes and the recipe list of every
     // station prefab in the game data (all ObjectIDs, like AISmelt.Catalog). Built once per world (ClearMemory).
@@ -145,9 +146,42 @@ public static class AIObjects
     }
 
     // 코어-안전지대 단계 2 live run: tiles a placed object occupies although it has no blocking collider (a torch): the
-    // game refuses placing there and its path search does not walk onto them. For placing only (walking keeps
+    // game refuses placing there and its path search does not walk onto them. For placing and fill planning (walking keeps
     // BlockedInView); with the blocked tiles.
     public static HashSet<int2> OccupiedInView(World server, Entity player)
+    {
+        int frame = Time.frameCount;
+        float3 me = AIBody.Pos(server, player);
+        int2 meTile = AIBody.TileOf(me);
+        if (_occFrame.TryGetValue(player, out var fc) && fc.frame == frame && math.all(fc.me == meTile)) return fc.set;
+        var res = OccupiedInViewAt(server, player, me, BlockedInView(server, player, out _));
+        _occFrame[player] = (frame, meTile, res);
+        return res;
+    }
+
+    public static HashSet<int2> OccupiedInViewAt(World server, Entity player, float3 position, HashSet<int2> blocked = null)
+    {
+        var res = blocked != null ? new HashSet<int2>(blocked) : new HashSet<int2>(BlockedInViewAt(server, player, position));
+        var em = server.EntityManager;
+        using (var q = em.CreateEntityQuery(ComponentType.ReadOnly<ObjectDataCD>(), ComponentType.ReadOnly<LocalTransform>()))
+        using (var ents = q.ToEntityArray(Allocator.Temp))
+            foreach (var e in ents)
+            {
+                if (e == player || em.HasComponent<PlayerGhost>(e) || em.HasComponent<EnemyCD>(e) || em.HasComponent<PickUpItemCD>(e) || em.HasComponent<TileCD>(e) || em.HasComponent<CritterCD>(e)) continue;
+                float3 p = em.GetComponentData<LocalTransform>(e).Position;
+                if (!AIVision.CanSee(position, p.xz)) continue;
+                var od = em.GetComponentData<ObjectDataCD>(e);
+                ObjectInfo info = PugDatabase.GetObjectInfo(od.objectID, 0);
+                if (info == null || info.objectType != ObjectType.PlaceablePrefab) continue;
+                int2 t = AIBody.TileOf(p);
+                int2 size = new int2(math.max(1, info.prefabTileSize.x), math.max(1, info.prefabTileSize.y));
+                for (int x = 0; x < size.x; x++) for (int y = 0; y < size.y; y++) res.Add(t + new int2(info.prefabCornerOffset.x + x, info.prefabCornerOffset.y + y));
+            }
+        return res;
+    }
+
+    // Tiles occupied for walking and stand reach: same as OccupiedInView, except walkable pseudo-tile entities (e.g. wires) are passable unless another obstacle shares the tile.
+    public static HashSet<int2> PassOccupiedInView(World server, Entity player)
     {
         var res = new HashSet<int2>(BlockedInView(server, player, out _));
         var em = server.EntityManager;
@@ -157,6 +191,8 @@ public static class AIObjects
             foreach (var e in ents)
             {
                 if (e == player || em.HasComponent<PlayerGhost>(e) || em.HasComponent<EnemyCD>(e) || em.HasComponent<PickUpItemCD>(e) || em.HasComponent<TileCD>(e) || em.HasComponent<CritterCD>(e)) continue;
+                if (em.HasComponent<EntityDestroyedCD>(e) && em.IsComponentEnabled<EntityDestroyedCD>(e)) continue;
+                if (em.HasComponent<PseudoTileCD>(e) && em.GetComponentData<PseudoTileCD>(e).tileType.IsWalkableTile()) continue;
                 float3 p = em.GetComponentData<LocalTransform>(e).Position;
                 if (!AIVision.CanSee(me, p.xz)) continue;
                 var od = em.GetComponentData<ObjectDataCD>(e);

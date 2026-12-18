@@ -235,6 +235,31 @@ export function viewForCall(game, view, r, goalFacts = null, eventsFacts = null,
 // The chests' counts come from the mod's chest stock beside the report (body.stock, stock.mjs): the know scope (아는 상자 합(남의 몫
 // 포함), the chests a take with no where takes from; a chest with no way left out and said by place, a chest no one read inside said
 // by place). No report text is read for them; no stock: nothing counted, the words say the contents were not asked.
+// Maps directly targeted take items to their structured chest counts or unopened status from body.stock.
+function directTakeChestMap(st) {
+  const byItem = new Map();
+  if (!st?.has || !Array.isArray(st.targetedTakes) || !st.targetedTakes.length) return byItem;
+  const chestByXY = new Map();
+  for (const c of st.chests) {
+    chestByXY.set(`${c.x},${c.y}`, c);
+  }
+  const seen = new Set();
+  for (const { item, x, y } of st.targetedTakes) {
+    const xy = `${x},${y}`;
+    const key = `${item}@${xy}`;
+    if (seen.has(key)) continue;
+    const c = chestByXY.get(xy);
+    if (!c) continue;
+    seen.add(key);
+    const entry = c.opened === true && c.items !== null
+      ? { x, y, n: Math.max(0, +c.items[item] || 0), opened: true }
+      : { x, y, n: null, opened: false };
+    if (!byItem.has(item)) byItem.set(item, []);
+    byItem.get(item).push(entry);
+  }
+  return byItem;
+}
+
 export function stateOf(r, game, stock = null, gearFacts = null, worldFacts = null, validatedSide = null) {
   const ni = nameIndex(game);
   const bodyBag = r?.state?.body?.me?.bag;
@@ -246,6 +271,7 @@ export function stateOf(r, game, stock = null, gearFacts = null, worldFacts = nu
   }
   const st = S0 ? S0.stock : readStock(stock);
   const wf = S0 ? S0.world : readWorldFacts(worldFacts);
+  const targetedTakes = directTakeChestMap(st);
   const S = { bag, stock: st.has, placesShort: filled(r?.state?.world?.places_more) };
   S.have = (nm) => +bag[nm] || 0;
   S.smelt = (nm) => smeltOf(wf, nm);
@@ -256,10 +282,17 @@ export function stateOf(r, game, stock = null, gearFacts = null, worldFacts = nu
   S.chestLines = (nm) => st.outsideLines.filter((x) => +x.items[nm] > 0).map((x) => x.line);
   S.stations = (nm) => stationsOf(st, nm);
   S.placed = (nm) => placedOf(st, nm);
+  S.targetedChests = (nm) => targetedTakes.get(nm) || [];
   return S;
 }
 // "아는 상자 합(남의 몫 포함)에 22" / "…에 없음; 가는 길 없는 상자 (31,16)에 5" / no stock: the contents not asked
 const chestText = (c) => knowText(c);
+const targetedText = (S, nm) => {
+  const list = S?.targetedChests ? S.targetedChests(nm) : [];
+  return list.length
+    ? `, 지목 상자 ${list.map((t) => (t.opened ? `chest:${t.x},${t.y}: ${t.n}개` : `chest:${t.x},${t.y}: 안 열어 봄`)).join(', ')}`
+    : '';
+};
 
 // State predicates the bridge table names (select-bridge.json situations.when.state).
 export const STATES = {
@@ -853,12 +886,13 @@ export function factLines(game, R, S, dn) {
   const L_ = (k) => label(game, k);
   const topMade = new Map((R.trees || []).filter((t) => t.state === 'make' && !t.carried).map((t) => [t.k, t]));
   const cond = (nd) => {
+    const nm = game?.nodes?.[nd.k]?.name || '';
     const base = `${L_(nd.k)} ×${nd.q} [가방 ${nd.have}/${nd.q}`;
     // the one judgement (the mod's AIStockJudge, the shared table): the bag, then the know scope's count, the unseen chests said
     const v = judge(nd.q, nd.have, nd.chest.total, nd.chest.unseen);
     if (v.verdict === 'met') return `${base} ${v.words}]`;
     recordNoWay(R._noWaySet, nd.chest);
-    const ch = `, ${chestText(nd.chest)}`;
+    const ch = `, ${chestText(nd.chest)}${targetedText(S, nm)}`;
     const open = nd.state === 'unknown' ? ` · ${UNKNOWN}` : nd.state !== 'make' ? '' : !seen.has(nd.k) ? ' · 만드는 법은 아래 줄' : ` · 만드는 법은 위의 ${L_(nd.k)} 줄과 같음`;
     if (nd.chest.none) return `${base}${ch}${open}]`;   // no body.stock: no shortage judged from the chests
     if (v.verdict === 'take') return `${base}${ch} ${v.words}]`;
@@ -892,10 +926,11 @@ export function factLines(game, R, S, dn) {
     if (n >= FACT_LINES) { over = true; return; }
     n++;
     const t = nd.top;
+    const nm = game?.nodes?.[nd.k]?.name || '';
     const head = !t ? `${L_(nd.k)} ×${nd.lack} 만들기(위 재료의 모자란 양)`
-      : t.goal ? `${L_(nd.k)} ×${nd.lack} 만들기(${t.from}; 가방에 지금 ${nd.have}개)`
-        : t.n == null ? `${L_(nd.k)}${t.more ? ' 더' : ''} 만들기(${t.from}; 수량 없음: 1개분${t.more ? `; 가방에 지금 ${nd.have}개` : ''})`
-          : `${L_(nd.k)} ×${nd.lack}${t.more ? ' 더' : ''} 만들기(${t.from}; 가방에 지금 ${nd.have}개${nd.chest.total ? `, ${(recordNoWay(R._noWaySet, nd.chest), chestText(nd.chest))}` : ''})`;
+      : t.goal ? `${L_(nd.k)} ×${nd.lack} 만들기(${t.from}; 가방에 지금 ${nd.have}개${targetedText(S, nm)})`
+        : t.n == null ? `${L_(nd.k)}${t.more ? ' 더' : ''} 만들기(${t.from}; 수량 없음: 1개분${t.more ? `; 가방에 지금 ${nd.have}개` : ''}${targetedText(S, nm)})`
+          : `${L_(nd.k)} ×${nd.lack}${t.more ? ' 더' : ''} 만들기(${t.from}; 가방에 지금 ${nd.have}개${nd.chest.total ? `, ${(recordNoWay(R._noWaySet, nd.chest), chestText(nd.chest))}` : ''}${targetedText(S, nm)})`;
     L.push(`${head} — ${nd.make.kind === 'process' ? '자동 가공(smelt)' : '제작(craft)'}: 시설(하나면 됨) ${stationText(nd.make.any)} / 재료(모두 필요) ${nd.make.all.map(cond).join(', ') || '없음'}`);
     for (const c of nd.make.all) walk(c);
   };
@@ -904,12 +939,13 @@ export function factLines(game, R, S, dn) {
     if (seen.has(t.k)) continue;
     const amt = `${t.top.n == null ? '' : ` ×${t.top.n}`}${t.top.more ? ' 더' : ''}`;
     if (t.carried) { line(`${t.top.from}의 ${L_(t.k)}${amt} — ${t.carried} · 가방에 지금 ${t.have}개 · 만드는 법은 이번 입력에 싣지 않음`); continue; }
-    if (t.state === 'met') { seen.add(t.k); line(`${t.top.from}의 ${L_(t.k)}${amt} — ${S.wornOnly(game.nodes[t.k].name) ? '손에 들었거나 착용 중(가방 수량에는 없음)' : `가방에 이미 ${t.have}개 있음`}${t.top.n == null ? '(지시에 수량 없음)' : ''}`); }
-    else if (t.state === 'chest') { seen.add(t.k); line(`${t.top.from}의 ${L_(t.k)}${amt} — 가방에 ${t.have}개, ${chestText(t.chest)}`, t.chest); }
-    else if (t.state === 'unknown') { seen.add(t.k); line(`${t.top.from}의 ${L_(t.k)}${amt} — 가방에 ${t.have}개, ${chestText(t.chest)} · ${UNKNOWN}`, t.chest); }
+    const nm = game?.nodes?.[t.k]?.name || '';
+    if (t.state === 'met') { seen.add(t.k); line(`${t.top.from}의 ${L_(t.k)}${amt} — ${S.wornOnly(nm) ? '손에 들었거나 착용 중(가방 수량에는 없음)' : `가방에 이미 ${t.have}개 있음`}${t.top.n == null ? '(지시에 수량 없음)' : ''}`); }
+    else if (t.state === 'chest') { seen.add(t.k); line(`${t.top.from}의 ${L_(t.k)}${amt} — 가방에 ${t.have}개, ${chestText(t.chest)}${targetedText(S, nm)}`, t.chest); }
+    else if (t.state === 'unknown') { seen.add(t.k); line(`${t.top.from}의 ${L_(t.k)}${amt} — 가방에 ${t.have}개, ${chestText(t.chest)}${targetedText(S, nm)} · ${UNKNOWN}`, t.chest); }
     else walk(t);
   }
-  for (const h of R.holds) line(`모으는 것(${h.from}) ${L_(h.k)} — ${h.n == null ? '수량 없음' : `${h.from === '지금 목표' ? '남은 양' : '수량'} ${h.n}${h.more ? ' 더' : ''}`}, 가방에 ${h.have}개, ${chestText(h.chest)}`, h.chest);
+  for (const h of R.holds) line(`모으는 것(${h.from}) ${L_(h.k)} — ${h.n == null ? '수량 없음' : `${h.from === '지금 목표' ? '남은 양' : '수량'} ${h.n}${h.more ? ' 더' : ''}`}, 가방에 ${h.have}개, ${chestText(h.chest)}${targetedText(S, game?.nodes?.[h.k]?.name || '')}`, h.chest);
   // one material in several lines: each line counted it against the same bag and chests on its own
   const uses = new Map();
   // (not below a material that a line above makes as a wanted thing: that line's amount may be this very material)

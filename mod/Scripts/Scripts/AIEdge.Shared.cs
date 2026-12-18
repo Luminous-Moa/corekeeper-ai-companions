@@ -14,6 +14,11 @@ public static partial class AIEdge
     private static string _cachedWorld = "";
     private static int _cachedVer = -1;
     private static int _cachedLiveSig;
+    private static HashSet<int2> _diskDoorSet;
+    private static List<int2> _diskDoorOrder;
+    private static string _diskDoorWorld = "";
+    private static int _diskDoorVer = -1;
+    private static int _diskDoorLiveSig;
 
     private static string ConfirmedWorldId => AIPlayerSpikeMod.WorldIdNow ?? "";
 
@@ -35,6 +40,8 @@ public static partial class AIEdge
             if (!string.IsNullOrEmpty(me)) _sharedCache.DropDiskMember(me);
         }
         _cachedActive = null;
+        _diskDoorSet = null;
+        _diskDoorOrder = null;
         _sharedCache.BumpVersion();
     }
 
@@ -298,26 +305,49 @@ public static partial class AIEdge
         return AIBaseGuard.CollectJoiningEdgeDoors((at.x, at.y), (target.x, target.y), entries, p => used != null && used(new int2(p.x, p.y)), out excludedPlanDoors);
     }
 
+    // Caches offline disk snapshot door tiles keyed by (world, PlanMutationVer, LiveStatesSignature), preserving first-seen order.
+    private static void EnsureDiskDoorCache(string worldId)
+    {
+        int ver = PlanMutationVer;
+        int sig = LiveStatesSignature(worldId);
+        if (_diskDoorSet != null && _diskDoorVer == ver && _diskDoorLiveSig == sig && string.Equals(_diskDoorWorld, worldId, StringComparison.Ordinal))
+            return;
+        var set = _diskDoorSet ?? (_diskDoorSet = new HashSet<int2>());
+        var order = _diskDoorOrder ?? (_diskDoorOrder = new List<int2>());
+        set.Clear();
+        order.Clear();
+        var mem = CollectMemoryStates();
+        foreach (var entry in _sharedCache.OfflineDiskPlans(worldId, mem, ScanWorldEdgeSnapshots))
+        {
+            foreach (var d in entry.plan.doors.Keys)
+                if (set.Add(d)) order.Add(d);
+            foreach (var d in entry.plan.myDoors)
+                if (set.Add(d)) order.Add(d);
+        }
+        _diskDoorWorld = worldId;
+        _diskDoorVer = _sharedCache.MutationVer;
+        _diskDoorLiveSig = sig;
+    }
+
     private static bool DiskTeamDoorTile(int2 t)
     {
         string w = ConfirmedWorldId;
         if (string.IsNullOrEmpty(w)) return false;
-        var mem = CollectMemoryStates();
-        foreach (var entry in _sharedCache.OfflineDiskPlans(w, mem, ScanWorldEdgeSnapshots))
-            if (entry.plan.doors.ContainsKey(t) || entry.plan.myDoors.Contains(t))
-                return !IsWalkDoorTile(t);
-        return false;
+        EnsureDiskDoorCache(w);
+        if (_diskDoorSet.Count == 0) return false;
+        return _diskDoorSet.Contains(t) && !IsWalkDoorTile(t);
     }
 
     private static IEnumerable<int2> DiskTeamDoorTiles()
     {
         string w = ConfirmedWorldId;
         if (string.IsNullOrEmpty(w)) yield break;
-        var mem = CollectMemoryStates();
-        foreach (var entry in _sharedCache.OfflineDiskPlans(w, mem, ScanWorldEdgeSnapshots))
+        EnsureDiskDoorCache(w);
+        if (_diskDoorOrder.Count == 0) yield break;
+        for (int i = 0; i < _diskDoorOrder.Count; i++)
         {
-            foreach (var d in entry.plan.doors.Keys) if (!IsWalkDoorTile(d)) yield return d;
-            foreach (var d in entry.plan.myDoors) if (!IsWalkDoorTile(d)) yield return d;
+            var d = _diskDoorOrder[i];
+            if (!IsWalkDoorTile(d)) yield return d;
         }
     }
 }

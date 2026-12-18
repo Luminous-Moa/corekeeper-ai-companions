@@ -4,6 +4,7 @@ using System;
 using System.Collections.Generic;
 using Unity.Entities;
 using Unity.Mathematics;
+using Unity.Transforms;
 
 public static partial class AIBrain
 {
@@ -25,6 +26,8 @@ public static partial class AIBrain
         public Func<bool> SuppressAfterBuildCheck;  // suppresses CheckGoalAfterBuild when this area owns build resolution
         public Func<bool> HasPendingPick;           // true while this area holds an unapplied pick for the current agent
         public Func<bool> HasSafetyPick;            // true while this area holds an unapplied retreat/keep-away pick
+        public Func<string> LastRule;               // rule name of this area's latest decision
+        public Func<int> LastDangerSpotId;          // danger spot id blocking this area's latest decision (-1 none)
     }
 
     // the table's order is the order the areas are asked in; their goal kinds do not overlap (each area's *StepRules.Owns)
@@ -45,6 +48,8 @@ public static partial class AIBrain
             KeepGoalDirect = () => GatherScriptInCharge,
             HasPendingPick = () => _gsRuns.TryGetValue(MbWho, out var g) && (g.Pending || g.Pick != null),
             HasSafetyPick = () => _gsRuns.TryGetValue(MbWho, out var g) && g.Pending && IsSafetyPick(g.Pick),
+            LastRule = () => _gsRuns.TryGetValue(MbWho, out var g) ? (g.St?.LastRule ?? "") : "",
+            LastDangerSpotId = () => _gsRuns.TryGetValue(MbWho, out var g) ? (g.St?.LastDangerSpotId ?? -1) : -1,
         },
         new StepArea
         {
@@ -62,6 +67,8 @@ public static partial class AIBrain
                 || (CraftScriptInCharge && (Goal.kind == GoalKind.Sleep || Goal.kind == GoalKind.Look || Goal.kind == GoalKind.SortChest)),
             HasPendingPick = () => _csRuns.TryGetValue(MbWho, out var c) && (c.Pending || c.Pick != null),
             HasSafetyPick = () => _csRuns.TryGetValue(MbWho, out var c) && c.Pending && IsSafetyPick(c.Pick),
+            LastRule = () => _csRuns.TryGetValue(MbWho, out var c) ? (c.St?.LastRule ?? "") : "",
+            LastDangerSpotId = () => _csRuns.TryGetValue(MbWho, out var c) ? (c.St?.LastDangerSpotId ?? -1) : -1,
         },
         // the move rules (AIBrain.MoveScript.cs) — third; for the steps they own only (MoveStepRules.Owns)
         new StepArea
@@ -83,6 +90,8 @@ public static partial class AIBrain
             SuppressAfterBuildCheck = () => Goal.kind == GoalKind.Follow,
             HasPendingPick = () => _msRuns.TryGetValue(MbWho, out var m) && (m.Pending || m.Pick != null),
             HasSafetyPick = () => _msRuns.TryGetValue(MbWho, out var m) && m.Pending && IsSafetyPick(m.Pick),
+            LastRule = () => _msRuns.TryGetValue(MbWho, out var m) ? (m.St?.LastRule ?? "") : "",
+            LastDangerSpotId = () => _msRuns.TryGetValue(MbWho, out var m) ? (m.St?.LastDangerSpotId ?? -1) : -1,
         },
         // The farm rules (AIBrain.FarmScript.cs) — fourth
         new StepArea
@@ -106,6 +115,8 @@ public static partial class AIBrain
             SuppressAfterBuildCheck = () => FarmScriptInCharge,
             HasPendingPick = () => _fsRuns.TryGetValue(MbWho, out var f) && (f.Pending || f.Pick != null),
             HasSafetyPick = () => _fsRuns.TryGetValue(MbWho, out var f) && f.Pending && IsSafetyPick(f.Pick),
+            LastRule = () => _fsRuns.TryGetValue(MbWho, out var f) ? (f.St?.LastRule ?? "") : "",
+            LastDangerSpotId = () => _fsRuns.TryGetValue(MbWho, out var f) ? (f.St?.LastDangerSpotId ?? -1) : -1,
         },
         new StepArea
         {
@@ -127,6 +138,8 @@ public static partial class AIBrain
             SuppressAfterBuildCheck = () => MaintenanceScriptInCharge,
             HasPendingPick = () => _mtsRuns.TryGetValue(MbWho, out var m) && (m.Pending || m.Pick != null),
             HasSafetyPick = () => _mtsRuns.TryGetValue(MbWho, out var m) && m.Pending && IsSafetyPick(m.Pick),
+            LastRule = () => _mtsRuns.TryGetValue(MbWho, out var m) ? (m.St?.LastRule ?? "") : "",
+            LastDangerSpotId = () => _mtsRuns.TryGetValue(MbWho, out var m) ? (m.St?.LastDangerSpotId ?? -1) : -1,
         },
         new StepArea
         {
@@ -136,6 +149,8 @@ public static partial class AIBrain
             InCharge = () => NoneIssueInCharge,
             HasPendingPick = () => _nsRuns.TryGetValue(MbWho, out var n) && (n.Pending || n.Pick != null),
             HasSafetyPick = () => _nsRuns.TryGetValue(MbWho, out var n) && n.Pending && IsSafetyPick(n.Pick),
+            LastRule = () => _nsRuns.TryGetValue(MbWho, out var n) ? (n.St?.LastRule ?? "") : "",
+            LastDangerSpotId = () => _nsRuns.TryGetValue(MbWho, out var n) ? (n.St?.LastDangerSpotId ?? -1) : -1,
         },
     };
 
@@ -243,28 +258,49 @@ public static partial class AIBrain
         float maxSq = DigFillDebt.DebtMaxDist * DigFillDebt.DebtMaxDist;
         AICandidate pick = null;
         float pickDist2 = 0f;
+        bool skippedHot = false;
         if (cands != null)
         {
+            bool dangerRead = false;
+            int dHp = 1, dMaxHp = 1; float dHot = 0f; bool dHasFood = false;
             foreach (var c in cands)
             {
                 if (!IsDebtCandidate(c)) continue;
                 float dx = c.tile.x - me.x, dy = c.tile.y - me.z;
                 float d2 = dx * dx + dy * dy;
                 if (d2 < minSq || d2 > maxSq) continue;
+                if (AIWayLayer.Memory.HasFledSpots)
+                {
+                    if (!dangerRead)
+                    {
+                        ReadLiveDangerInput(server, player, out dHp, out dMaxHp, out dHot, out dHasFood);
+                        dangerRead = true;
+                    }
+                    if (AIWayLayer.Memory.HasActiveDangerAt(c.tile.x, c.tile.y, now, dHp, dMaxHp, dHot, dHasFood))
+                    {
+                        skippedHot = true;
+                        continue;
+                    }
+                }
                 pick = c; pickDist2 = d2;
                 break;
             }
         }
         if (pick == null)
         {
-            bool anyUntold = false;
-            foreach (var it in d.Items)
+            if (skippedHot)
+                st.BackoffUntil = now + DebtStaleBackoff;
+            else
             {
-                float dx = it.X - me.x, dy = it.Y - me.z;
-                if (dx * dx + dy * dy >= minSq && !it.Told) { anyUntold = true; break; }
+                bool anyUntold = false;
+                foreach (var it in d.Items)
+                {
+                    float dx = it.X - me.x, dy = it.Y - me.z;
+                    if (dx * dx + dy * dy >= minSq && !it.Told) { anyUntold = true; break; }
+                }
+                if (anyUntold || AIShare.AvailWallBag(server, player).Count > 0)
+                    st.BackoffUntil = now + 2f;
             }
-            if (anyUntold || AIShare.AvailWallBag(server, player).Count > 0)
-                st.BackoffUntil = now + 2f;
             st.Ready = false; st.ReadyFrame = -1;
             return false;
         }
@@ -283,6 +319,12 @@ public static partial class AIBrain
         if (rev != Revision || StepScriptBlockedByCombat || S._needEmergency || AITestControl.Held) return;
         var cur = AIBody.Current != null && AIBody.Current.Status == SkillStatus.Running ? AIBody.Current : null;
         if (cur != null) return;
+        if (HasActiveDangerAtLive(server, player, c.tile.x, c.tile.y, now))
+        {
+            st.BackoffUntil = now + DebtStaleBackoff; st.Ready = false; st.ReadyFrame = -1;
+            AIPlayerSpikeMod.Log($"SCRIPT DF-빚메우기 skip({c.key}): 활성 위험 구역");
+            return;
+        }
         string stale = AIActions.Stale(server, player, c);
         if (stale != null)
         {
@@ -310,6 +352,146 @@ public static partial class AIBrain
         return owner.PickSafe(server, player, now, prepared, o, cands);
     }
 
+    private static void ReadLiveDangerInput(World server, Entity player, out int hp, out int maxHp, out float hotLeft, out bool hasHealFood)
+    {
+        hp = 1; maxHp = 1; hotLeft = 0f; hasHealFood = false;
+        try
+        {
+            var em = server.EntityManager;
+            if (em.Exists(player) && em.HasComponent<HealthCD>(player))
+            {
+                var h = em.GetComponentData<HealthCD>(player);
+                hp = h.health;
+                maxHp = AIExperience.MaxHp(em, player, h);
+            }
+            ReadHotAndFoods(server, player, maxHp, out _, out _, out hotLeft, out hasHealFood);
+        }
+        catch (Exception e) { AIPlayerSpikeMod.LogError("step script: live danger input read failed", e); }
+    }
+
+    private static void ReadHotAndFoods(World server, Entity player, int maxHp, out List<CombatFood> foods, out int hotPending, out float hotLeft, out bool hasHealFood)
+    {
+        foods = null; hotPending = 0; hotLeft = 0f; hasHealFood = false;
+        float eff = AICombatArms.HealEffectiveness(server, player);
+        foods = AICombatArms.Foods(server, player, maxHp, eff);
+        for (int i = 0; i < foods.Count; i++) if (!foods[i].Medicine && foods[i].Heal > 0) { hasHealFood = true; break; }
+        var running = new List<(string, int, float)>();
+        foreach (var c in AIItems.RunningConditions(server, player)) running.Add((c.id.ToString(), c.value, c.left));
+        hotPending = StepHealRule.PendingHeal(running, maxHp, eff, out hotLeft);
+    }
+
+    internal static bool HasActiveDangerAtLive(World server, Entity player, float x, float y, float now)
+        => TryActiveDangerSpotLive(server, player, x, y, now, out _, out _, out _);
+
+    internal static bool TryActiveDangerSpotLive(World server, Entity player, float x, float y, float now, out float sx, out float sy, out float sr)
+    {
+        sx = 0f; sy = 0f; sr = 0f;
+        if (!AIWayLayer.Memory.HasFledSpots) return false;
+        ReadLiveDangerInput(server, player, out int hp, out int maxHp, out float hotLeft, out bool hasHealFood);
+        return AIWayLayer.Memory.TryActiveDangerSpotAt(x, y, now, hp, maxHp, hotLeft, hasHealFood, out sx, out sy, out sr);
+    }
+
+    private static void StopSkillForDangerWait(World server, Entity player, float now)
+    {
+        var cur = AIBody.Current;
+        if (cur == null || cur.Status != SkillStatus.Running) return;
+        string k = cur.Key ?? "";
+        if (k.StartsWith("away:", StringComparison.Ordinal) || k.StartsWith("eat:", StringComparison.Ordinal)) return;
+        _applying = true;
+        try { AIBody.Stop(server, player, now, "위험 구역 대기: 작업 중단", hard: false); }
+        finally { _applying = false; }
+    }
+
+    private sealed class DangerWaitState
+    {
+        public int SpotId = -1;
+        public float Since = -1f;
+        public readonly HashSet<int> ReportedSpotIds = new HashSet<int>();
+    }
+    private static readonly Dictionary<string, DangerWaitState> _dangerWaits = new Dictionary<string, DangerWaitState>(StringComparer.Ordinal);
+    private const float DangerWaitReportSeconds = 15f;
+
+    private static void NoteDangerWaitReport(string rule, int spotId, float now)
+    {
+        string who = MbWho;
+        if (string.IsNullOrEmpty(who)) return;
+        if (!_dangerWaits.TryGetValue(who, out var dw)) _dangerWaits[who] = dw = new DangerWaitState();
+        if (dw.ReportedSpotIds.Count > 0)
+            dw.ReportedSpotIds.RemoveWhere(id => !AIWayLayer.Memory.IsDangerSpotLive(who, id));
+        if (rule != StepScriptState.RuleDangerWait || spotId < 0)
+        {
+            dw.SpotId = -1;
+            dw.Since = -1f;
+            return;
+        }
+        if (dw.SpotId != spotId) { dw.SpotId = spotId; dw.Since = now; }
+        if (dw.Since >= 0f && now - dw.Since >= DangerWaitReportSeconds && !dw.ReportedSpotIds.Contains(spotId))
+        {
+            if (AIWayLayer.Memory.TryDangerSpotCoords(who, spotId, out float sx, out float sy))
+            {
+                dw.ReportedSpotIds.Add(spotId);
+                AIPlanner.AddEventRecord(EventRecord.ExecObserved($"위험 구역(({sx:F0},{sy:F0}) 근처) 때문에 작업 보류 중 — 안전거리 대기", GoalRevision));
+            }
+        }
+    }
+
+    private static int2? EntityTile(World server, Entity e)
+    {
+        if (e == Entity.Null) return null;
+        try
+        {
+            var em = server.EntityManager;
+            if (em.Exists(e) && em.HasComponent<LocalTransform>(e))
+            {
+                var p = em.GetComponentData<LocalTransform>(e).Position;
+                return new int2((int)Math.Round(p.x), (int)Math.Round(p.z));
+            }
+        }
+        catch { }
+        return null;
+    }
+
+    private static int2? CandidateDangerTile(World server, AICandidate c)
+    {
+        if (c == null) return null;
+        if (c.hasTile) return c.tile;
+        if (c.inventory != null)
+        {
+            if (c.inventory.mode == "give" && c.inventory.recipient != Entity.Null)
+                return EntityTile(server, c.inventory.recipient);
+            if (c.inventory.errandChest != 0 || (c.inventory.mode != null && c.inventory.mode.StartsWith("errand_", StringComparison.Ordinal)))
+                return c.inventory.errandTile;
+        }
+        if (c.entity != Entity.Null) return EntityTile(server, c.entity);
+        return null;
+    }
+
+    private static int2? RunningWalkTarget(World server, List<AICandidate> cands)
+    {
+        if (cands != null)
+            for (int i = 0; i < cands.Count; i++)
+                if (cands[i] != null && cands[i].kind == "continue")
+                {
+                    var ct = CandidateDangerTile(server, cands[i]);
+                    if (ct.HasValue) return ct;
+                }
+        var cur = AIBody.Current;
+        if (cur == null || cur.Status != SkillStatus.Running || string.IsNullOrEmpty(cur.Key)) return null;
+        var place = WayNotes.PlaceOfKey(cur.Key);
+        if (place.Kind == WayPlaceKind.Tile) return new int2(place.X, place.Y);
+        if (WayNotes.ErrandChestTile(cur.Key, out int ex, out int ey)) return new int2(ex, ey);
+        if (cands != null && cur.Key.StartsWith("inventory:give:", StringComparison.Ordinal))
+        {
+            for (int i = 0; i < cands.Count; i++)
+                if (cands[i]?.inventory != null && cands[i].inventory.mode == "give" && cands[i].inventory.recipient != Entity.Null)
+                {
+                    var rt = EntityTile(server, cands[i].inventory.recipient);
+                    if (rt.HasValue) return rt;
+                }
+        }
+        return null;
+    }
+
     // Record the observation used by a script decision before its pick is queued for the next tick.
     private static float RecordScriptDecision(float now, Preparation prepared, AIObservation o, List<AICandidate> cands, string partialReason = null)
     {
@@ -335,6 +517,9 @@ public static partial class AIBrain
         if (AIDetonate.Waiting) return;   // 폭발 벽 2차 2-5 (F3): no pick of the look before the blast is applied while the brain waits
         ApplyDebtPick(server, player, now);
         foreach (var a in _stepAreas) if (a.Apply != null) a.Apply(server, player, now);
+        var owner = StepScriptOwner();
+        if (owner != null && owner.LastRule != null)
+            NoteDangerWaitReport(owner.LastRule(), owner.LastDangerSpotId != null ? owner.LastDangerSpotId() : -1, now);
     }
 
     private static void StepScriptFrame(World server, Entity player, float now, bool running)
@@ -440,47 +625,58 @@ public static partial class AIBrain
     }
     private static void StepFoodFill(World server, Entity player, AIObservation o, List<AICandidate> cands, IEnumerable<StepRow> rows, StepFacts f)
     {
+        f.RecoveryWait = AIWayLayer.Memory.RecoveryWait;
         bool any = false;
         foreach (var r in rows) if (r.Kind == "eat") { any = true; break; }
-        if (!any) return;
-        var byKey = new Dictionary<string, AICandidate>(StringComparer.Ordinal);
-        foreach (var c in cands) if (c.kind == "eat" && c.key != null && !byKey.ContainsKey(c.key)) byKey[c.key] = c;
-        try
+        bool needHotOrFood = any || f.RecoveryWait || AIWayLayer.Memory.HasFledSpots;
+        if (any)
         {
-            foreach (var r in rows)
+            var byKey = new Dictionary<string, AICandidate>(StringComparer.Ordinal);
+            foreach (var c in cands) if (c.kind == "eat" && c.key != null && !byKey.ContainsKey(c.key)) byKey[c.key] = c;
+            try
             {
-                if (r.Kind != "eat" || !byKey.TryGetValue(r.Key ?? "", out var c) || c.itemId == ObjectID.None) continue;
-                r.HungerAdd = AIFood.HungerAdd(server, c.itemId, c.itemVariation);
-                r.Medicine = StepHealRule.IsMedicine(c.itemId.ToString());
-                var conds = AICombatArms.GameConds(server, player, c.itemId, c.itemVariation, out _);
-                if (conds == null) continue;   // not readable: its effects stay unknown (-1)
-                StepFeedRule.Effects(conds, out int sec, out int sum, out bool heals, out bool hurts, ConditionPermanent);
-                r.EffectSeconds = sec; r.EffectSum = sum; r.Hurts = hurts;
-                if (heals) r.Heal = true;
-                r.Medicine = StepHealRule.IsMedicine(c.itemId.ToString(), heals, r.HungerAdd);   // 재검수 N2: a healing drink with no hunger too
+                foreach (var r in rows)
+                {
+                    if (r.Kind != "eat" || !byKey.TryGetValue(r.Key ?? "", out var c) || c.itemId == ObjectID.None) continue;
+                    r.HungerAdd = AIFood.HungerAdd(server, c.itemId, c.itemVariation);
+                    r.Medicine = StepHealRule.IsMedicine(c.itemId.ToString());
+                    var conds = AICombatArms.GameConds(server, player, c.itemId, c.itemVariation, out _);
+                    if (conds == null) continue;   // not readable: its effects stay unknown (-1)
+                    StepFeedRule.Effects(conds, out int sec, out int sum, out bool heals, out bool hurts, ConditionPermanent);
+                    r.EffectSeconds = sec; r.EffectSum = sum; r.Hurts = hurts;
+                    if (heals) r.Heal = true;
+                    r.Medicine = StepHealRule.IsMedicine(c.itemId.ToString(), heals, r.HungerAdd);
+                }
             }
+            catch (Exception e) { AIPlayerSpikeMod.LogError("step script: the foods' effect facts failed (R4 eats in the build's order)", e); }
+            try
+            {
+                ReadHotAndFoods(server, player, o.maxHealth, out var foods, out int pending, out float left, out bool hasHealFood);
+                f.HasHealFood = hasHealFood;
+                foreach (var r in rows)
+                {
+                    if (r.Kind != "eat" || !byKey.TryGetValue(r.Key ?? "", out var c)) continue;
+                    string id = c.itemId.ToString();
+                    // a cooked dish's heal is in its cooked conditions, which the row's heal word (AIItems.HealInfo: the raw
+                    // conditionData) does not see: the full heal says it heals
+                    foreach (var x in foods) if (x.Id == id && x.Variation == c.itemVariation) { r.Heal = true; r.HealHp = x.Heal; r.HealsOverTime = x.HealsOverTime; break; }
+                }
+                f.HotPending = pending;
+                f.HotLeft = left;
+            }
+            catch (Exception e) { AIPlayerSpikeMod.LogError("step script: the healing foods' heal failed (R3 eats only in the emergency)", e); }
         }
-        catch (Exception e) { AIPlayerSpikeMod.LogError("step script: the foods' effect facts failed (R4 eats in the build's order)", e); }
-        try
+        else if (needHotOrFood)
         {
-            float eff = AICombatArms.HealEffectiveness(server, player);
-            var foods = AICombatArms.Foods(server, player, o.maxHealth, eff);
-            foreach (var r in rows)
+            try
             {
-                if (r.Kind != "eat" || !byKey.TryGetValue(r.Key ?? "", out var c)) continue;
-                string id = c.itemId.ToString();
-                // a cooked dish's heal is in its cooked conditions, which the row's heal word (AIItems.HealInfo: the raw
-                // conditionData) does not see: the full heal says it heals
-                foreach (var x in foods) if (x.Id == id && x.Variation == c.itemVariation) { r.Heal = true; r.HealHp = x.Heal; r.HealsOverTime = x.HealsOverTime; break; }
+                ReadHotAndFoods(server, player, o.maxHealth, out _, out int pending, out float left, out bool hasHealFood);
+                f.HasHealFood = hasHealFood;
+                f.HotPending = pending;
+                f.HotLeft = left;
             }
-            any = false;
-            foreach (var r in rows) if (r.Heal) { any = true; break; }
-            if (!any) return;
-            var running = new List<(string, int, float)>();
-            foreach (var c in AIItems.RunningConditions(server, player)) running.Add((c.id.ToString(), c.value, c.left));
-            f.HotPending = StepHealRule.PendingHeal(running, o.maxHealth, eff, out float left);
-            f.HotLeft = left;
+            catch (Exception e) { AIPlayerSpikeMod.LogError("step script: hot/food read failed", e); }
         }
-        catch (Exception e) { AIPlayerSpikeMod.LogError("step script: the healing foods' heal failed (R3 eats only in the emergency)", e); }
+        AIWayLayer.Memory.MarkDangerRows(o.pos.x, o.pos.z, f.Now, f, cands, rows, exemptGoal: Goal.kind == GoalKind.Hunt, runningDest: RunningWalkTarget(server, cands), candTile: c => CandidateDangerTile(server, c));
     }
 }

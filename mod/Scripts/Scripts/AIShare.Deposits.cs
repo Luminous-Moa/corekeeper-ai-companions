@@ -140,7 +140,10 @@ public static partial class AIShare
     // the deposit / tidy chest of item inside base b (BaseChestRadius round it), nearest to (fromX, fromY) as AIShareClaims.DepositChest ranks
     // order (not null): no way is planned and nothing is picked — the chests the pick would try go into it in that order (the words of a
     // deposit that failed name the ones not gone to yet: the same picks, not a second rule)
-    public static ShareChestSpot DepositChestIn(World server, Entity player, ObjectID item, float fromX, float fromY, ShareBase b, List<ShareChestSpot> order = null, bool fresh = true)
+    public static ShareChestSpot DepositChestIn(World server, Entity player, ObjectID item, float fromX, float fromY, ShareBase b, List<ShareChestSpot> order = null, bool fresh = true, int maxRank = 2, Action<bool> onRankSkipped = null)
+        => DepositChestInInternal(server, player, item, fromX, fromY, b, order, fresh, null, maxRank, onRankSkipped);
+
+    internal static ShareChestSpot DepositChestInInternal(World server, Entity player, ObjectID item, float fromX, float fromY, ShareBase b, List<ShareChestSpot> order = null, bool fresh = true, AITunnel.MaterialPlans materialPlans = null, int maxRank = 2, Action<bool> onRankSkipped = null)
     {
         var spots = new List<ShareChestSpot>(); var mem = new Dictionary<ShareChestSpot, AIBase.ChestMem>();
         foreach (var c in AIBase.KnownChests())   // 기지 자원 동기화 #14: the table's base chests (R2: the executor takes their identifiers, K3)
@@ -149,21 +152,19 @@ public static partial class AIShare
                 Remembered = !c.fromTable || AIBase.Remembers(c) };   // #36 (G8): on a tie my memory's chest first (its route record fits)
             spots.Add(s); mem[s] = c;
         }
-        if (RoledDepositIn(server, player, item, fromX, fromY, b, spots, mem, out var roled, order, fresh)) return roled;   // sorted base picks by roles (off / not Full / table not Live falls through below)
-        return PickByWay(server, player, spots, mem, spots => AIShareClaims.DepositChest(spots, (x, y) => AIShareBases.InBase(b, x, y), fromX, fromY, StackOf(item)), order);   // fallback: base b's own judgement
+        if (RoledDepositIn(server, player, item, fromX, fromY, b, spots, mem, out var roled, order, fresh, materialPlans, maxRank, onRankSkipped)) return roled;   // sorted base picks by roles (off / not Full / table not Live falls through below)
+        return PickByWay(server, player, spots, mem, spots => AIShareClaims.DepositChest(spots, (x, y) => AIShareBases.InBase(b, x, y), fromX, fromY, StackOf(item)), order, materialPlans, maxRank, onRankSkipped);   // fallback: base b's own judgement
     }
-    // The failure memory orders the base chests (WayChestOrder: no record, a walk failed there, a way not found) — a past failure never
-    // leaves a chest out: the pick runs within the first order that has a chest, then the next; a way planned for each (the errand's own
-    // ErrandRoute) and MaxPlans plans at most in one pick (each stands up to three stands: one frame stays short). null: none of them.
-    // order: every chest the pick gives, in turn, with no way planned (null returned)
+    // Orders base chests by failure memory rank (0 healthy, 1 walk failed, 2 no way) up to maxRank; reports when higher-rank candidates exist.
     public const int MaxPlans = 4;
-    internal static ShareChestSpot PickByWay(World server, Entity player, List<ShareChestSpot> spots, Dictionary<ShareChestSpot, AIBase.ChestMem> mem, Func<List<ShareChestSpot>, ShareChestSpot> pick, List<ShareChestSpot> order = null)
+    internal static ShareChestSpot PickByWay(World server, Entity player, List<ShareChestSpot> spots, Dictionary<ShareChestSpot, AIBase.ChestMem> mem, Func<List<ShareChestSpot>, ShareChestSpot> pick, List<ShareChestSpot> order = null, AITunnel.MaterialPlans materialPlans = null, int maxRank = 2, Action<bool> onRankSkipped = null)
     {
         var route = new Dictionary<ShareChestSpot, bool>(); var rank = new Dictionary<ShareChestSpot, int>();
         foreach (var s in spots) { route[s] = s.Route; rank[s] = AIWayLayer.Memory.ChestRank(new Unity.Mathematics.int2(s.X, s.Y)); }
         var noPlan = new HashSet<ShareChestSpot>(); ShareChestSpot got = null; int plans = 0;
         int max = order != null ? int.MaxValue : MaxPlans;
-        for (int r = 0; r <= 2 && got == null && plans < max; r++)
+        int rankCap = maxRank < 0 ? 0 : (maxRank > 2 ? 2 : maxRank);
+        for (int r = 0; r <= rankCap && got == null && plans < max; r++)
         {
             foreach (var s in spots) s.Route = route[s] && rank[s] == r && !noPlan.Contains(s);
             while (plans < max)
@@ -171,10 +172,15 @@ public static partial class AIShare
                 var best = pick(spots); if (best == null) break;
                 plans++;
                 if (order != null) { order.Add(best); noPlan.Add(best); best.Route = false; continue; }
-                AIInventory.ErrandRoute(server, player, mem[best], out int steps);
+                AIInventory.ErrandRoute(server, player, mem[best], out int steps, out _, materialPlans: materialPlans);
                 if (steps >= 0) { got = best; break; }
                 noPlan.Add(best); best.Route = false;
             }
+        }
+        if (got == null && order == null && rankCap < 2 && onRankSkipped != null)
+        {
+            foreach (var s in spots) s.Route = route[s] && rank[s] > rankCap && !noPlan.Contains(s);
+            onRankSkipped(pick(spots) != null);
         }
         foreach (var s in spots) s.Route = route[s] && !noPlan.Contains(s);
         return got;

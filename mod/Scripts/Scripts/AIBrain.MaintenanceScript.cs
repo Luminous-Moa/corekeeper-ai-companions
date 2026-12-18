@@ -478,6 +478,7 @@ public static partial class AIBrain
 
         if (d.Kind == MaintPickKind.StandRetry)
         {
+            if (d.Rule == StepScriptState.RuleDangerWait) StopSkillForDangerWait(server, player, now);
             float retrySec = d.RetrySeconds > 0f ? d.RetrySeconds : MaintenanceScriptParams.Default.RetrySeconds;
             run.RetryUntil = now + retrySec;
             _retryAt = run.RetryUntil;

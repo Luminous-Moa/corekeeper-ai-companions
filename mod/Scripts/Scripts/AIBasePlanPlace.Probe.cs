@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using Unity.Entities;
 using Unity.Mathematics;
 
@@ -65,7 +66,22 @@ public static partial class AIBasePlanPlace
 
             string use = AIBasePlan.PlaceUse(server, player, item);
             var dig = AIBasePlan.DigTodo();
-            var ordered = AIBasePlanSlots.Ordered(slots, item.ToString(), size.x, size.y, member, now, _holds, onlyId, use, dig: dig, near: AIFirstRepair.NearSlots(item, slots));
+            IList<BasePlanSlot> probeSlots = slots;
+            for (int i = 0; i < slots.Count; i++)
+            {
+                var s = slots[i];
+                if (s != null && s.State == BasePlanSlot.Placed && math.distance(me.xz, new float2(s.X, s.Y)) <= AIPlaceSpot.SearchR && !HasBaseItemAt(server, new int2(s.X, s.Y)))
+                {
+                    if (ReferenceEquals(probeSlots, slots)) probeSlots = new List<BasePlanSlot>(slots);
+                    probeSlots[i] = new BasePlanSlot
+                    {
+                        Id = s.Id, Zone = s.Zone, Item = s.Item, By = s.By, State = BasePlanSlot.Free,
+                        Seen = "", PlacedBy = "", X = s.X, Y = s.Y, W = s.W, H = s.H, Unix = s.Unix,
+                        Use = s.Use, Pair = s.Pair, Origin = "", ForMove = s.ForMove, Moved = 0, Extra = s.Extra,
+                    };
+                }
+            }
+            var ordered = AIBasePlanSlots.Ordered(probeSlots, item.ToString(), size.x, size.y, member, now, _holds, onlyId, use, dig: dig, near: NearSlotsFor(server, item, probeSlots));
             bool accessBlocked = false;
             int triedCount = 0;
             BasePlanSlot stickyFar = null; string stickyWhy = "";

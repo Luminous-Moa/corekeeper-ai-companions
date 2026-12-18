@@ -186,7 +186,7 @@ public sealed class K1State
     {
         waited = 0f; string k = WaitKey;
         if (k == null) return null;
-        waited = now - WaitSince; WaitKey = null; WaitSince = -1f;
+        waited = now - WaitSince; WaitKey = null; WaitSince = -1f; CodeKey = null;
         return k;
     }
 }

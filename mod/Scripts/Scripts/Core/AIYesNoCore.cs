@@ -684,13 +684,24 @@ public sealed class AIYesNoEngine
     public void Note(string memberId, string key, string outcomeJson, double now)
     {
         if (!RecordOn || Record == null) return;
-        _lastId.TryGetValue((memberId ?? "") + "|" + (key ?? ""), out long id);
+        string mk = (memberId ?? "") + "|" + (key ?? "");
+        _lastId.TryGetValue(mk, out long id);
         var sb = new StringBuilder(160);
         sb.Append("{\"ev\":\"note\",\"id\":").Append(id).Append(",\"at\":"); AIYesNoBody.Q(sb, Clock());
         sb.Append(",\"t\":").Append(Num(now, 2)).Append(",\"member\":"); AIYesNoBody.Q(sb, memberId);
         sb.Append(",\"key\":"); AIYesNoBody.Q(sb, key);
         sb.Append(",\"outcome\":").Append(RawJson(outcomeJson)).Append('}');
         Record(sb.ToString());
+        ClearCodeRepeat(mk + "|");
+    }
+
+    private void ClearCodeRepeat(string prefix)
+    {
+        if (_codeAt.Count == 0) return;
+        List<string> drop = null;
+        foreach (var k in _codeAt.Keys)
+            if (k.StartsWith(prefix, StringComparison.Ordinal)) (drop ?? (drop = new List<string>())).Add(k);
+        if (drop != null) foreach (var k in drop) { _codeAt.Remove(k); _codeAns.Remove(k); }
     }
 
     // A decision the caller's own code made without asking (a rule that was clear), as a line of the same record file, so

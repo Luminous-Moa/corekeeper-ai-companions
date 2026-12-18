@@ -28,4 +28,19 @@ public static partial class AIWayRules
         int d = AIPathBreak.TileDamage(kind, damage, planDamage, rootDamage, breakDamage);
         return AIPathBreak.Cost(known, hp, red, d);
     }
+
+    public const int AvoidDetourCost = 200;
+
+    // Per-tile detour penalty inside an avoid circle (0 outside or when stepping strictly outward from inside).
+    public static int AvoidTilePenalty(int zx, int zy, int zr, int x, int y, float startX, float startY)
+    {
+        long r2 = (long)zr * zr;
+        long dx = x - zx, dy = y - zy;
+        long d2 = dx * dx + dy * dy;
+        if (d2 > r2) return 0;
+        double sdx = startX - zx, sdy = startY - zy;
+        double s2 = sdx * sdx + sdy * sdy;
+        if (s2 <= r2 && (double)d2 > s2) return 0;
+        return AvoidDetourCost;
+    }
 }

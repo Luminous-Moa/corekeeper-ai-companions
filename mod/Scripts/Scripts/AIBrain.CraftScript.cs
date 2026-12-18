@@ -110,10 +110,10 @@ public static partial class AIBrain
     private static CraftScriptState CsState(CraftScriptRun run, float now)
     {
         int rev = AIGoals.GoalRevision;
-        if (run.St != null && run.GoalRev == rev) return run.St;
+        if (run.St != null && run.GoalRev == rev) { run.St.Way = AIWayLayer.Memory.Of(); return run.St; }
         if (run.St != null) CraftScriptStats(run, now, "end");
         uint seed = run.St != null ? run.St.Seed * 1664525u + 1013904223u : (uint)Environment.TickCount ^ (uint)(AIAgent.Cur.Id ?? "").GetHashCode();
-        run.St = new CraftScriptState(seed); run.GoalRev = rev; run.Standing = 0f; run.LastStats = now; run.Pending = false; run.Pick = null; run.StallSeenAt = -1f; run.CookWork = 0;
+        run.St = new CraftScriptState(seed) { Way = AIWayLayer.Memory.Of() }; run.GoalRev = rev; run.Standing = 0f; run.LastStats = now; run.Pending = false; run.Pick = null; run.StallSeenAt = -1f; run.CookWork = 0;
         run.DirectEnd = DirectEndKind.None; run.DirectEndReason = ""; run.DirectSupplyWhy = "";
         AIPlayerSpikeMod.Log($"SCRIPT ① rules in charge of goal '{Goal.Text}' (rev {rev}); seed={run.St.Seed} area=craft");
         return run.St;
@@ -143,6 +143,16 @@ public static partial class AIBrain
         tile = new int2(pick.X, pick.Y);
         SetDirectChestPin(run, goalRev, tile, Goal);
         AIPlayerSpikeMod.Log($"SCRIPT direct chest picked: goal='{Goal.Text}' chest=({tile.x},{tile.y}) rev={goalRev} area=craft");
+        return true;
+    }
+
+    internal static bool TryDirectChestPinTile(out int2 tile)
+    {
+        tile = default;
+        if (Goal == null || !Goal.IsReal || !AIChestPointRules.IsVerb(Goal.kind)) return false;
+        if (!_csRuns.TryGetValue(AIAgent.Cur?.Id ?? "", out var run)) return false;
+        if (run.ChestPinRev != AIGoals.GoalRevision) return false;
+        tile = run.ChestPinTile;
         return true;
     }
 
@@ -296,7 +306,10 @@ public static partial class AIBrain
         bool idle = IdleInCharge;
         bool tidyWait = TidyWaitInCharge;
         if (!CraftScriptInCharge && !idle && !tidyWait) { if (run.St != null) run.St.Away(); return; }
-        if (running && !_needCall && S.Preparation == null && now - _lastCallStart >= CraftScriptHeartbeatSeconds) { _needCall = true; _needReason = tidyWait ? "정리 전용 대기 점검" : idle ? "대기 작업 점검" : "① 실행기 점검"; }
+        if (running && !_needCall && S.Preparation == null
+            && (now - _lastCallStart >= CraftScriptHeartbeatSeconds
+                || (Goal.kind == GoalKind.Give && run.St != null && run.St.CommitTier == CraftRole.GiveApproach && run.St.GiveTrackBudgetOver(now))))
+        { _needCall = true; _needReason = tidyWait ? "정리 전용 대기 점검" : idle ? "대기 작업 점검" : "① 실행기 점검"; }
         if (idle || tidyWait || run.St == null) return;
         if (!running) run.Standing += dt;
         if (run.GoalRev == AIGoals.GoalRevision && now - run.LastStats >= 60f) CraftScriptStats(run, now, "60s");
@@ -345,7 +358,7 @@ public static partial class AIBrain
                 },
                 () =>
                 {
-                    AIShare.TidyErrandEnded(wait, s.Status == SkillStatus.Done, TidyFailKind.SkillFailed, AIFailureText.CleanReason(s.Reason));
+                    AIShare.TidyErrandEnded(wait, s.Status == SkillStatus.Done, TidyFailKind.SkillFailed, AIFailureText.CleanReason(s.Reason), (s as InventorySkill)?.ErrandFail ?? ErrandFailKind.Other);
                     _needCall = true; _needReason = wait ? "정리 전용 대기: 넣기 끝" : "대기 작업: 가방 정리 끝";
                 });
             return;
@@ -386,7 +399,7 @@ public static partial class AIBrain
         }
         if (string.IsNullOrEmpty(s.Key)) return;
         if (!_csRuns.TryGetValue(AIAgent.Cur.Id ?? "", out var run) || run.St == null || run.GoalRev != AIGoals.GoalRevision) return;
-        try { run.St.NoteEnd(s.Key, s.Status == SkillStatus.Done ? 0 : s.Status == SkillStatus.Failed ? 1 : 2, s.Reason, s is PlaceSkill ps && ps.TileFault, now, CraftScriptParams.For(AIAgent.Cur.Id), s.FailHead, s.Walk?.Owns(s.Reason) == true); }
+        try { run.St.NoteEnd(s.Key, s.Status == SkillStatus.Done ? 0 : s.Status == SkillStatus.Failed ? 1 : 2, s.Reason, s is PlaceSkill ps && ps.TileFault, now, CraftScriptParams.For(AIAgent.Cur.Id), s.FailHead, s.Walk?.Owns(s.Reason) == true, s is InventorySkill invSkill && invSkill.PreSendSightLost); }
         catch (Exception e) { AIPlayerSpikeMod.LogError("① rules: end note failed", e); }
         if (Goal.kind == GoalKind.Cook && s.ObservationGoalRevision == run.GoalRev
             && s is ILifeResult lr && !(s is CookSkill cs && cs.IsClearout)) run.CookWork += Math.Max(0, lr.ConfirmedWork);
@@ -461,7 +474,29 @@ public static partial class AIBrain
         {
             switch (Goal.kind)
             {
-                case GoalKind.Give: case GoalKind.Drop: add.AddRange(AIInventory.ScriptDropRows(server, player, o, cur)); break;
+                case GoalKind.Give:
+                {
+                    add.AddRange(AIInventory.ScriptDropRows(server, player, o, cur));
+                    if (!AIInventory.RecipientVisible(server, player, Goal.where)
+                        && AIInventory.CheckGiveRecipient(server, player, Goal.where, out Entity te, out float3 tp, out string tn, out bool live, out _) == null)
+                    {
+                        string fk = "follow:" + te.Index;
+                        cands.RemoveAll(x => x.kind == "follow" && x.key == fk);
+                        add.Add(new AICandidate
+                        {
+                            kind = "follow",
+                            key = fk,
+                            entity = te,
+                            tile = AIBody.TileOf(tp),
+                            targetLabel = string.IsNullOrEmpty(tn) ? Goal.where : tn,
+                            progress = true,
+                            offScreen = true,
+                            lastKnown = live ? (float3?)null : tp,
+                        });
+                    }
+                    break;
+                }
+                case GoalKind.Drop: add.AddRange(AIInventory.ScriptDropRows(server, player, o, cur)); break;
                 case GoalKind.Equip: case GoalKind.Hold: case GoalKind.Unequip: { var d = AIInventoryMenu.ScriptDirectLeaf(server, player, o, cur); if (d != null) add.Add(d); break; }
                 case GoalKind.Store: case GoalKind.Take:
                 {
@@ -559,7 +594,10 @@ public static partial class AIBrain
                 if (AIInventoryMenu.IsGoalChestDirect(c) || _csLoaded.Contains(c.key ?? "") && c.inventory != null && AIInventory.Errand(c.inventory.mode)) return CraftRole.Chest;
                 if (Goal.kind == GoalKind.Store && CraftScriptState.StorePrepRow(k, c.progress)) return CraftRole.ChestPrep;
                 return "";
-            case GoalKind.Give: return k == "inventory" && c.actionMode == "give" ? CraftRole.Give : "";
+            case GoalKind.Give:
+                if (k == "inventory" && c.actionMode == "give") return CraftRole.Give;
+                if (k == "follow" && (_csLoaded.Contains(c.key ?? "") || c.progress)) return CraftRole.GiveApproach;
+                return "";
             case GoalKind.Drop: return k == "inventory" && c.actionMode == "drop" ? CraftRole.Drop : "";
             case GoalKind.Equip: case GoalKind.Hold: case GoalKind.Unequip:
                 return k == "inventory" && c.inventory != null && (c.inventory.mode == "equip" || c.inventory.mode == "hold" || c.inventory.mode == "unequip") && c.progress ? CraftRole.Direct : "";
@@ -596,6 +634,7 @@ public static partial class AIBrain
         var sel = AICraft.StepRecipe(server, player, Goal.item, AILifeGoalForm.Text(where), out Entity read);
         List<(ObjectID id, int need, int have)> m;
         if (sel != null) { var inv = AIBody.InventoryCounts(server, player); m = sel.Costs.ConvertAll(x => (x.id, x.need, inv.TryGetValue(x.id, out int h) ? h : 0)); }
+        else if (AICraft.IsLockedByInactiveBossStatue(server, player, Goal.item)) return;
         else m = AICraft.Materials(server, player, Goal.item, 1);
         if (m.Count == 0) return;
         bool hand = sel != null && read == Entity.Null;   // the hand: the button takes from the chests near the character (AICraft.CraftChests)
@@ -876,7 +915,9 @@ public static partial class AIBrain
             try
             {
                 string item = Goal.item.ToString();
-                var scope = AIChestStock.TakeIn(server, player, Goal.where, Goal.item);
+                long nowUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+                var visibleTiles = AIChestStock.VisibleChestTiles(server, player);
+                var scope = AIChestStock.TakeIn(server, player, Goal.where, Goal.item, visibleTiles, nowUnix);
                 var noWay = new List<StockChest>(); var held = new List<string>(); int reach = 0, asked = 0, found = 0;
                 foreach (var c in AIStockScope.Holding(scope, item))
                 {
@@ -885,9 +926,8 @@ public static partial class AIBrain
                     if (mem != null && asked++ < 4 && AIChestWay.Check(server, player, mem).NoWay) { noWay.Add(c); found++; continue; }   // a counted chest found with no way now
                     if (mem != null && mem.fromTable) { string why = AIInventory.TakeUnusedWhy(server, player, Goal, mem, c.Items[item]); if (why != null) held.Add($"상자 ({c.X},{c.Y})에 {item} {c.Items[item]} 있으나 {why}"); }
                 }
-                reach = scope == null ? 0 : scope.Summed - found;   // the scope's chests with a way (the same count as team.base's '(상자 n개)')
-                bool picked = AIBasePick.Parse(Goal.where, out _, out _, out _);   // 기지 선택: the picked base's chests only
-                // the named chest no one read inside: its way asked once (a walk finding none is recorded) and said with its reason
+                reach = scope == null ? 0 : scope.Summed - found;
+                bool picked = AIBasePick.Parse(Goal.where, out _, out _, out _);
                 Dictionary<string, ChestWay> unseenWay = null;
                 if (scope != null && AIInventory.GoalChestWhere("take", out int2 named) != null)
                     foreach (var u in scope.Unseen)
@@ -897,9 +937,9 @@ public static partial class AIBrain
                         var way = u.Way.NoWay ? u.Way : mem != null ? AIChestWay.Check(server, player, mem) : default(ChestWay);
                         if (way.NoWay) unseenWay = new Dictionary<string, ChestWay> { [u.Key] = way };
                     }
-                long nowUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
                 bool namedTake = AIInventory.GoalChestWhere("take", out int2 takeTile) != null;
-                var takeNm = namedTake ? AIBase.KnownChests().Find(m => math.all(m.tile == takeTile)) : null;
+                var knownTake = AIBase.KnownChests();
+                var takeNm = namedTake ? knownTake.Find(m => math.all(m.tile == takeTile)) : null;
                 var takeVis = takeNm != null ? AIInventory.MenuVisibleChest(server, player, takeNm) : Entity.Null;
                 bool takeConfirmed = takeNm != null && (takeVis != Entity.Null || AIBaseStockTake.ConfirmedTable(takeNm.fromTable, takeNm.tableFresh, takeNm.openedUnix));
                 int takeHas = takeNm == null ? 0 : takeVis != Entity.Null ? AIInventory.ChestCount(server, takeVis, Goal.item, -1) : (takeNm.items.TryGetValue(Goal.item, out int tn) ? tn : 0);
@@ -911,6 +951,7 @@ public static partial class AIBrain
                 }
                 else
                 {
+                    bool noWhereTake = string.IsNullOrEmpty(Goal.where) || Goal.where == "null";
                     List<(int x, int y, long seenUnix)> seen = null;
                     if (!namedTake && scope != null && !scope.In.Exists(s => !noWay.Contains(s) && s.Items.TryGetValue(item, out int sn) && sn > 0))
                     {
@@ -918,8 +959,31 @@ public static partial class AIBrain
                         with.Sort((s1, s2) => ((s1.X - at.x) * (s1.X - at.x) + (s1.Y - at.z) * (s1.Y - at.z)).CompareTo((s2.X - at.x) * (s2.X - at.x) + (s2.Y - at.z) * (s2.Y - at.z)));
                         seen = with.ConvertAll(s => (s.X, s.Y, AIChestStock.MemAt(s.X, s.Y)?.openedUnix ?? 0L));
                     }
-                    f.ChestNote = AIStockWords.TakeBlockNote(scope?.Label ?? AIStockScope.KnowLabel, reach, item, held.Count > 0, picked, noWay, held, scope?.Unseen, unseenWay: unseenWay, seen: seen, nowUnix: nowUnix)
+                    string baseNote = AIStockWords.TakeBlockNote(scope?.Label ?? AIStockScope.KnowLabel, reach, item, held.Count > 0, picked, noWay, held, scope?.Unseen, unseenWay: unseenWay, seen: seen, nowUnix: nowUnix)
                         + (namedTake ? TakeOthersWords(server, player, takeTile, nowUnix, "다른 상자", item) : "");
+                    string farHint = "";
+                    if (noWhereTake)
+                    {
+                        bool anyInActive = noWay.Count > 0 || held.Count > 0
+                            || (scope != null && scope.In.Exists(s => s.Items.TryGetValue(item, out int sn) && sn > 0));
+                        var at = AIBody.Pos(server, player);
+                        var far = new List<(int x, int y, int count, long openedUnix, float d2)>();
+                        foreach (var m in knownTake)
+                        {
+                            if (m == null || m.openedUnix <= 0 || m.items == null) continue;
+                            if (!m.items.TryGetValue(Goal.item, out int fn) || fn <= 0) continue;
+                            if (AIInventory.IsActiveTakeChest(server, player, m, visibleTiles, nowUnix)) continue;
+                            float dx = m.tile.x - at.x, dy = m.tile.y - at.z;
+                            far.Add((m.tile.x, m.tile.y, fn, m.openedUnix, dx * dx + dy * dy));
+                        }
+                        if (far.Count > 0)
+                        {
+                            far.Sort((a, b) => a.d2.CompareTo(b.d2));
+                            var farArgs = far.ConvertAll(x => (x.x, x.y, x.count, x.openedUnix));
+                            farHint = AIStockWords.FarMemoryTakeHint(item, farArgs, nowUnix, anyInActive);
+                        }
+                    }
+                    f.ChestNote = farHint != "" ? $"{baseNote}. {farHint}" : baseNote;
                     if (noWay.Count > 0 || unseenWay != null) f.ChestNoWay = true;
                 }
             }
@@ -1045,7 +1109,17 @@ public static partial class AIBrain
                 bool namedChest = Goal.whereExplicit && !Goal.byCode && AIFacilityAct.TryChestTile(Goal.where, out namedX, out namedY);
                 f.ChestNoWay = AIBase.ErrandFailKind == ErrandFailKind.WalkBlocked
                     && (!namedChest || (AIBase.ErrandFailTile.x == namedX && AIBase.ErrandFailTile.y == namedY));
-                try { f.ChestNote = TriedChestNote(server, player, Goal.kind == GoalKind.Store); AIPlayerSpikeMod.Log($"CRAFT-RULES {AIAgent.Cur?.Name}: {Goal.kind} errand failed once — step ends (chest {AIBase.ErrandFailTile.x},{AIBase.ErrandFailTile.y})"); }
+                try
+                {
+                    string triedNote = TriedChestNote(server, player, Goal.kind == GoalKind.Store);
+                    if (Goal.kind == GoalKind.Take && (string.IsNullOrEmpty(Goal.where) || Goal.where == "null") && Goal.item != ObjectID.None)
+                    {
+                        string farHint = BuildFarTakeHint(server, player, Goal.item, AIBase.ErrandFailKind != ErrandFailKind.MissingItem);
+                        if (farHint != "") triedNote = $"{triedNote}. {farHint}";
+                    }
+                    f.ChestNote = triedNote;
+                    AIPlayerSpikeMod.Log($"CRAFT-RULES {AIAgent.Cur?.Name}: {Goal.kind} errand failed once — step ends (chest {AIBase.ErrandFailTile.x},{AIBase.ErrandFailTile.y})");
+                }
                 catch (Exception e) { AIPlayerSpikeMod.LogError("① rules: tried chest note failed", e); }
             }
         }
@@ -1055,7 +1129,38 @@ public static partial class AIBrain
             {
                 f.InBag = AIBody.InventoryCounts(server, player).TryGetValue(Goal.item, out int n) && n > 0;
                 f.Delivered = AIInventory.Delivered(Goal);
-                if (Goal.kind == GoalKind.Give) f.RecipientVisible = AIInventory.CheckGoal(server, player, Goal.kind, Goal.item, 1, Goal.where, -1, -1) == null || !f.InBag;
+                if (Goal.kind == GoalKind.Give)
+                {
+                    f.RecipientVisible = AIInventory.RecipientVisible(server, player, Goal.where);
+                    if (!f.RecipientVisible)
+                    {
+                        string whyGone = AIInventory.CheckGiveRecipient(server, player, Goal.where, out _, out float3 tp, out _, out _, out float rdist);
+                        if (whyGone == null)
+                        {
+                            f.RecipientTrackable = true;
+                            f.HasRecipientPos = true;
+                            f.RecipientX = tp.x;
+                            f.RecipientY = tp.z;
+                            f.TargetDist = rdist;
+                            AIApproachRules.RowEnemies(true, new int2((int)math.round(tp.x), (int)math.round(tp.z)), o, P.DangerTiles, out _, out bool targetOneHit);
+                            f.RecipientOneHitEnemy = targetOneHit;
+                        }
+                        else
+                        {
+                            f.RecipientTrackable = false;
+                            f.RecipientGoneWhy = whyGone;
+                        }
+                    }
+                    else if (cur != null && cur.Key == st.CommitRunKey && st.CommitTier == CraftRole.GiveApproach
+                        && AITeammates.Target(server, player, Goal.where, out _, out float3 vtp, out _, out _, out _, out _))
+                    {
+                        f.HasRecipientPos = true;
+                        f.RecipientX = vtp.x;
+                        f.RecipientY = vtp.z;
+                        AIApproachRules.RowEnemies(true, new int2((int)math.round(vtp.x), (int)math.round(vtp.z)), o, P.DangerTiles, out _, out bool targetOneHit);
+                        f.RecipientOneHitEnemy = targetOneHit;
+                    }
+                }
                 f.FloorLeft = Goal.kind == GoalKind.Give && AIInventory.FloorLeft(Goal) != null;   // 실기 6 K9b: left on the floor once in this step → not again
                 if (f.FloorLeft && AIInventory.FloorCounts(Goal, out int fput, out int fafter)) { f.FloorPut = fput; f.FloorBagAfter = fafter; f.BagNow = AIInventory.Available(server, player, Goal.item); }   // 검수 G1-a: what came back
             }
@@ -1152,12 +1257,34 @@ public static partial class AIBrain
         return w == "" ? "" : lead + w;
     }
 
+    private static string BuildFarTakeHint(World server, Entity player, ObjectID itemId, bool assumeActiveHolds)
+    {
+        long nowUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        var visibleTiles = AIInventory.VisibleChestTiles(server, player);
+        var at = AIBody.Pos(server, player);
+        bool anyInActive = assumeActiveHolds;
+        var far = new List<(int x, int y, int count, long openedUnix, float d2)>();
+        foreach (var m in AIBase.KnownChests())
+        {
+            if (m == null || m.openedUnix <= 0 || m.items == null) continue;
+            if (!m.items.TryGetValue(itemId, out int fn) || fn <= 0) continue;
+            if (AIInventory.IsActiveTakeChest(server, player, m, visibleTiles, nowUnix)) { anyInActive = true; continue; }
+            float dx = m.tile.x - at.x, dy = m.tile.y - at.z;
+            far.Add((m.tile.x, m.tile.y, fn, m.openedUnix, dx * dx + dy * dy));
+        }
+        if (far.Count == 0) return "";
+        far.Sort((a, b) => a.d2.CompareTo(b.d2));
+        return AIStockWords.FarMemoryTakeHint(itemId.ToString(), far.ConvertAll(x => (x.x, x.y, x.count, x.openedUnix)), nowUnix, anyInActive);
+    }
+
     private static string TakeOthersWords(World server, Entity player, int2 skip, long nowUnix, string head, string itemName)
     {
         var holding = new List<(int x, int y, string seen)>(); var unknown = new List<(int x, int y)>();
+        var visibleTiles = AIInventory.VisibleChestTiles(server, player);
         foreach (var m in OrderedChests(server, player, false))
         {
             if (math.all(m.tile == skip)) continue;
+            if (!AIInventory.IsActiveTakeChest(server, player, m, visibleTiles, nowUnix)) continue;
             if (m.openedUnix == 0) unknown.Add((m.tile.x, m.tile.y));
             else if (m.openedUnix > 0 && m.items.TryGetValue(Goal.item, out int n) && n > 0) holding.Add((m.tile.x, m.tile.y, Seen(m, false, nowUnix)));
         }
@@ -1332,6 +1459,13 @@ public static partial class AIBrain
     // Hands off an exhausted destination approach into CraftScript's standard blocked-end pipeline.
     internal static void CraftScriptBlockFromApproach(World server, Entity player, float now, DestApproachBlock block)
     {
+        if (block.ToolShortConfirmed && block.ToolShortNeedDamage > 0
+            && !string.IsNullOrEmpty(block.TargetKey)
+            && block.TargetKey.StartsWith("chest:", StringComparison.Ordinal)
+            && !AIBase.InWorldBase(new int2(block.X, block.Y)))
+        {
+            AIWayLayer.Memory.NoteChestToolSeal(new int2(block.X, block.Y), block.ToolShortNeedDamage, block.TestedDamage, block.BlockTiles, block.Why);
+        }
         var run = CsRun;
         // a look / sort_chest goal: the approach's end is the run's end kind, settled where every direct end is (CraftScriptCheckDirectDone)
         if (AIChestPointRules.IsVerb(Goal.kind))

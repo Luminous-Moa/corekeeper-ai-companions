@@ -922,7 +922,7 @@ public sealed class BasePlanBrain
     }
 
     // host: manual host command — bypasses judge-down cooldown and hourly cap
-    JudgeTrig? Start(JudgeKind k, string baseId, int x, int y, JudgeWhy why, long now, string what, string member = null, bool host = false)
+    JudgeTrig? Start(JudgeKind k, string baseId, int x, int y, JudgeWhy why, long now, string what, string member = null, bool host = false, bool reread = false)
     {
         bool bypassCap = host || why == JudgeWhy.Test;
         if (why != JudgeWhy.Test)
@@ -951,7 +951,7 @@ public sealed class BasePlanBrain
             }
         }
         bool had = Job(k, baseId) != null;
-        var tr = Flow.Trigger(k, baseId, x, y, why, now, 0, member, bypassCap: bypassCap);
+        var tr = Flow.Trigger(k, baseId, x, y, why, now, 0, member, bypassCap: bypassCap, reread: reread);
         if (!had && (tr == JudgeTrig.Queued || tr == JudgeTrig.Later || tr == JudgeTrig.Restarted) && why != JudgeWhy.Test) _starts.Add((k.Name, now));
         if (!had && tr != JudgeTrig.Limited && tr != JudgeTrig.Refused) _downWaitSaid.Remove(baseId);
         Say($"{what}: {k.Name} {baseId} ({x},{y}) {why} → {tr}");
@@ -1133,6 +1133,18 @@ public sealed class BasePlanBrain
         var freed = AIBasePlanFlow.Unstick(rec, AIBasePlanFlow.ByHostAgain);
         if (freed.Count > 0) Say("stuck released (host): " + string.Join(", ", freed));
         return Start(AIBasePlanFlow.BasePlan, l.BaseId, l.X, l.Y, test ? JudgeWhy.Test : JudgeWhy.HostAgain, now, test ? "P5 test" : "P5 host", member, host: true);
+    }
+
+    public JudgeTrig? PlanPrefBase(BasePlanLook l, long now, bool reread)
+    {
+        if (l == null || !l.On) return null;
+        return Start(AIBasePlanFlow.BasePlan, l.BaseId, l.X, l.Y, JudgeWhy.HostAgain, now, "plan_pref base", host: false, reread: reread);
+    }
+
+    public JudgeTrig? PlanPrefFarm(BasePlanLook l, long now, bool reread)
+    {
+        if (l == null || !l.On) return null;
+        return Start(AIBasePlanFlow.FarmPlan, l.BaseId, l.X, l.Y, JudgeWhy.HostAgain, now, "plan_pref farm", host: false, reread: reread);
     }
 
     /// <summary>A farm_plan trigger (F1 · F2 · F5 · F6): auto First / Changed, host HostAgain.</summary>

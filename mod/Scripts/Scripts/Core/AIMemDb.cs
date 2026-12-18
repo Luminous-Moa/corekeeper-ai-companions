@@ -57,6 +57,7 @@ public sealed class AIMemDb : IDisposable
     public const string Schema5 = AIMemSchema.Schema5;
     public const string Schema6 = AIMemSchema.Schema6;
     public const string FileName = "memory.sqlite";
+    public const long DefaultJournalSizeLimit = 50L * 1024 * 1024;
 
     public readonly string Path, WorldId;
     public string GenerationId { get; private set; }
@@ -84,7 +85,7 @@ public sealed class AIMemDb : IDisposable
 
     // Opens (and when the file is missing, creates) the world's database. expectGeneration: the generation this writer saw
     // before (null at the first open of a process). Throws AIMemDbRefused (nothing written) or AISqliteException.
-    public static AIMemDb Open(string path, string worldId, string expectGeneration = null, int busyMs = 1000)
+    public static AIMemDb Open(string path, string worldId, string expectGeneration = null, int busyMs = 1000, long journalSizeLimit = DefaultJournalSizeLimit)
     {
         if (string.IsNullOrEmpty(worldId)) throw new AIMemDbRefused("no world id");
         var db = new AIMemDb(path, worldId);
@@ -97,7 +98,7 @@ public sealed class AIMemDb : IDisposable
             db.Created = Create(path, worldId);
         }
         db._c = AISqlite.Open(path, create: false, readOnly: false, busyMs: busyMs);
-        try { db.Verify(expectGeneration); }
+        try { db.Verify(expectGeneration, journalSizeLimit); }
         catch { db._c.Close(); db._c = null; throw; }
         return db;
     }
@@ -139,7 +140,7 @@ public sealed class AIMemDb : IDisposable
     // Reads first, changes nothing until the file is known to be this world's finished database (only then WAL is set:
     // a foreign SQLite file is never switched to WAL). A file SQLite cannot read (not a database, corrupt) is refused;
     // a busy one is not decided here (the writer tries again).
-    private void Verify(string expectGeneration)
+    private void Verify(string expectGeneration, long journalSizeLimit)
     {
         List<string[]> r;
         try
@@ -161,6 +162,7 @@ public sealed class AIMemDb : IDisposable
         string jm = _c.Scalar("PRAGMA journal_mode=WAL");
         if (!string.Equals(jm, "wal", StringComparison.OrdinalIgnoreCase)) throw new AIMemDbRefused("WAL mode not available (journal_mode " + jm + ")");
         _c.Exec("PRAGMA synchronous=NORMAL");
+        if (journalSizeLimit >= 0) _c.Exec("PRAGMA journal_size_limit=" + journalSizeLimit.ToString(CultureInfo.InvariantCulture));
         if (v < SchemaVersion) AIMemSchema.Migrate(_c, v);
         GenerationId = g;
         Committed = long.Parse(r[0][3], CultureInfo.InvariantCulture);

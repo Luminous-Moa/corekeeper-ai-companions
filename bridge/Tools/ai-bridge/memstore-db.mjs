@@ -211,10 +211,10 @@ function readKnown(db, c, member, S, game) {
 //   SnapTiles): the rows past the last read's sequence are read again (the member's rows, by the primary key).
 // The lists given out are made again each decision (the projections are small) or, for the tile marks, when one of their rows
 // changed; their order is the old reads': every list is sorted (sortSpatial, the points' sort) on keys unique per tile.
-const OBS_COLS = 'o.observation_id AS id, o.entity_id AS e, o.aspect AS a, o.observed_utc AS t, o.via, o.x, o.y, o.occupancy_key AS occ, o.slots, o.free, en.kind AS ek, en.name AS en';
+const OBS_COLS = 'o.observation_id AS id, o.entity_id AS e, o.aspect AS a, o.observed_utc AS t, o.via, o.x, o.y, o.span_w AS w, o.span_h AS h, o.occupancy_key AS occ, o.slots, o.free, en.kind AS ek, en.name AS en';
 const inJson = (ids) => JSON.stringify([...ids]);
 function readProj(db, c, member, game, S) {
-  const p = c.proj ??= { oid: 0, ev: 0, link: 0, names: new Map(), occ: { station: new Map(), chest: new Map() }, maxC: new Map(), ent: new Map(), kinds: new Map(), looks: new Map(),
+  const p = c.proj ??= { oid: 0, ev: 0, link: 0, names: new Map(), occ: { station: new Map(), chest: new Map() }, maxC: new Map(), finds: new Map(), hasFindObs: false, ent: new Map(), kinds: new Map(), looks: new Map(),
     marks: { seq: -1, rows: { ore: new Map(), water: new Map(), farm: new Map() }, out: {} } };
   const cold = p.oid === 0 && p.ev === 0;
   // the observations
@@ -222,6 +222,21 @@ function readProj(db, c, member, game, S) {
   const obs = cold ? stmt(db, `SELECT ${OBS_COLS} FROM observations o LEFT JOIN entities en ON en.entity_id = o.entity_id WHERE o.member_id = ? ORDER BY o.observation_id`).all(member)
     : stmt(db, `SELECT ${OBS_COLS} FROM observations o LEFT JOIN entities en ON en.entity_id = o.entity_id WHERE o.observation_id > ? AND +o.member_id = ? ORDER BY o.observation_id`).all(p.oid, member);
   for (const o of obs) {
+    if (o.ek === 'find' && o.e != null) {
+      p.hasFindObs = true;
+      if (!p.ent.has(o.e)) { let nm = p.names.get(o.en); if (nm === undefined) p.names.set(o.en, nm = o.en); p.ent.set(o.e, { name: nm, links: [], P: undefined }); fresh.push(o.e); }
+      let f = p.finds.get(o.e);
+      if (!f) p.finds.set(o.e, (f = { present: false, x: null, y: null, w: undefined, h: undefined, first: null, seen: null, sized: null }));
+      if (o.a === 'absence') { f.present = false; f.x = null; f.y = null; f.w = undefined; f.h = undefined; f.first = null; f.seen = null; f.sized = null; }
+      else if (o.a === 'presence') {
+        const t = o.t == null ? null : Number(o.t);
+        if (t != null && (f.first == null || t < f.first)) f.first = t;
+        if (f.w !== o.w || f.h !== o.h) { f.w = o.w; f.h = o.h; f.sized = t; }
+        else if (t != null && (f.sized == null || t < f.sized)) f.sized = t;
+        f.x = o.x; f.y = o.y; f.seen = o.t; f.present = true;
+      } else f.present = false;
+      continue;
+    }
     const view = o.ek === 'station' ? 'station' : o.ek === 'chest' || (o.e == null && o.a === 'absence') ? 'chest' : null;
     if (!view) continue;
     if (o.e != null && !p.ent.has(o.e)) { let nm = p.names.get(o.en); if (nm === undefined) p.names.set(o.en, nm = o.en); p.ent.set(o.e, { name: nm, links: [], P: undefined }); fresh.push(o.e); }
@@ -404,71 +419,84 @@ const jp = (s) => { try { return JSON.parse(s); } catch { return null; } };
 // a take makes the record (outcome the placeholder) when there is none, then visits + 1 and seq = ++ExitSeq; a result of an
 // exit with no record changes nothing, an aborted one of 0 steps only over the placeholder, else outcome, steps and
 // seq = ++ExitSeq. Exported for the tests (the rule table against the C#).
-export function foldExits(events, max = MAX_EXIT_RECORDS) {
-  let recs = new Map(), counter = 0;
+function applyExitEvents(state, events, max = MAX_EXIT_RECORDS) {
   for (const e of events) {
     const d = typeof e.payload === 'string' ? jp(e.payload) : e.payload;
     if (!d) continue;
     if (e.kind === 'state_snapshot') {
       if (d.part !== 'travel') continue;
-      recs = new Map(); counter = Number(d.exit_seq) || 0;
-      for (const x of Array.isArray(d.exits) ? d.exits : []) if (Array.isArray(x) && typeof x[0] === 'string') recs.set(x[0], { outcome: String(x[1] ?? ''), steps: +x[2] || 0, visits: +x[3] || 0, seq: +x[4] || 0 });
+      state.recs = new Map(); state.counter = Number(d.exit_seq) || 0;
+      for (const x of Array.isArray(d.exits) ? d.exits : []) if (Array.isArray(x) && typeof x[0] === 'string') state.recs.set(x[0], { outcome: String(x[1] ?? ''), steps: +x[2] || 0, visits: +x[3] || 0, seq: +x[4] || 0 });
     } else if (e.kind === 'exit_taken') {
       const key = String(d.key || ''); if (!key) continue;
-      let r = recs.get(key);
+      let r = state.recs.get(key);
       if (!r) {
-        recs.set(key, r = { outcome: EXIT_PLACEHOLDER, steps: 0, visits: 0, seq: 0 });
-        while (recs.size > max) { let oldest = null, seq = Infinity; for (const [k, v] of recs) if (v.seq < seq) { seq = v.seq; oldest = k; } recs.delete(oldest); }
+        state.recs.set(key, r = { outcome: EXIT_PLACEHOLDER, steps: 0, visits: 0, seq: 0 });
+        while (state.recs.size > max) { let oldest = null, seq = Infinity; for (const [k, v] of state.recs) if (v.seq < seq) { seq = v.seq; oldest = k; } state.recs.delete(oldest); }
       }
-      r.visits++; r.seq = ++counter; if (e.t != null) r.t = Number(e.t);
+      r.visits++; r.seq = ++state.counter; if (e.t != null) r.t = Number(e.t);
     } else if (e.kind === 'exit_result') {
-      const r = recs.get(String(d.key || ''));
+      const r = state.recs.get(String(d.key || ''));
       if (!r) continue;
       const steps = +d.steps || 0;
       if (d.aborted === true && steps === 0 && r.outcome !== EXIT_PLACEHOLDER) continue;
-      r.outcome = String(d.outcome ?? ''); r.steps = steps; r.seq = ++counter; if (e.t != null) r.t = Number(e.t);
+      r.outcome = String(d.outcome ?? ''); r.steps = steps; r.seq = ++state.counter; if (e.t != null) r.t = Number(e.t);
     }
   }
+}
+function materializeExits(recs) {
   const out = [];
-  // out.at (not part of the records: an array's own property, never serialised): key -> the time of the newest event that
-  // changed it after the snapshot (G4's H8 window: travel-memory.json is saved every 10 s)
   out.at = new Map();
   for (const [key, r] of recs) { const m = EXIT_KEY.exec(key); if (m) { out.push({ key, x: +m[1], y: +m[2], dir: m[3], outcome: r.outcome, steps: r.steps, visits: r.visits, seq: r.seq }); if (r.t != null) out.at.set(key, r.t); } }
   return out;
 }
+export function foldExits(events, max = MAX_EXIT_RECORDS) {
+  const state = { recs: new Map(), counter: 0 };
+  applyExitEvents(state, events, max);
+  return materializeExits(state.recs);
+}
 
-// Observed tiles (1x1, state='seen') and each tile's first time, kept in the row cache and read on by rowid.
-// A delta turn merges new rows in primary-key (cx, cy) order and rebuilds Set/Map immutably so earlier decisions stay untouched.
+// Exits folded incrementally in the row cache; resets only when a newer part-travel snapshot appears.
+function readExits(db, c, member, S) {
+  const lastTravel = stmt(db, `SELECT MAX(event_id) AS id FROM events WHERE member_id = ? AND source = 'mem' AND kind = 'state_snapshot' AND json_extract(payload_json, '$.part') = 'travel' AND committed_sequence <= ?`).get(member, S)?.id ?? 0;
+  let ex = c.exits;
+  if (!ex || ex.snapId !== lastTravel) {
+    ex = c.exits = { snapId: lastTravel, lastEid: 0, recs: new Map(), counter: 0, out: null };
+    if (lastTravel) {
+      applyExitEvents(ex, stmt(db, `SELECT kind, payload_json AS payload, occurred_utc AS t FROM events WHERE event_id = ?`).all(lastTravel));
+      applyExitEvents(ex, stmt(db, `SELECT kind, payload_json AS payload, occurred_utc AS t FROM events WHERE member_id = ? AND kind IN ('exit_taken', 'exit_result') AND source = 'mem' AND event_id > ? AND committed_sequence <= ? ORDER BY committed_sequence, event_id`).all(member, lastTravel, S));
+    } else {
+      applyExitEvents(ex, stmt(db, `SELECT kind, payload_json AS payload, occurred_utc AS t FROM events WHERE member_id = ? AND kind IN ('exit_taken', 'exit_result') AND source = 'mem' AND committed_sequence <= ? ORDER BY committed_sequence, event_id`).all(member, S));
+    }
+    const maxEid = stmt(db, 'SELECT COALESCE(MAX(event_id), 0) AS m FROM events').get().m;
+    ex.lastEid = Number(maxEid) || 0;
+    ex.out = materializeExits(ex.recs);
+  } else {
+    const rows = stmt(db, `SELECT kind, payload_json AS payload, occurred_utc AS t FROM events WHERE event_id > ? AND +member_id = ? AND source = 'mem' AND kind IN ('exit_taken', 'exit_result') AND committed_sequence <= ? ORDER BY committed_sequence, event_id`).all(ex.lastEid, member, S);
+    const maxEid = stmt(db, 'SELECT COALESCE(MAX(event_id), 0) AS m FROM events').get().m;
+    if (Number(maxEid) > ex.lastEid) ex.lastEid = Number(maxEid);
+    if (rows.length) { applyExitEvents(ex, rows); ex.out = materializeExits(ex.recs); }
+  }
+  const copy = ex.out.slice();
+  copy.at = ex.out.at;
+  return copy;
+}
+
+// Observed tiles (1x1, state='seen') and each tile's first time, kept in the row cache and updated in place by rowid.
 function readCells(db, c, member) {
   let cc = c.cells;
-  if (!cc || cc.cellSize !== 1) cc = c.cells = { cellSize: 1, rid: 0, seen: [], sets: null };
-  const add = [];
+  if (!cc || cc.cellSize !== 1) cc = c.cells = { cellSize: 1, rid: 0, seen: new Set(), cellAt: new Map() };
   const rows = cc.rid
     ? stmt(db, `SELECT rowid AS rid, cx, cy, first_utc FROM spatial_cells WHERE rowid > ? AND +member_id = ? AND cell_size = 1 AND coord_sys = 'world' AND state = 'seen'`).all(cc.rid, member)
     : stmt(db, `SELECT rowid AS rid, cx, cy, first_utc FROM spatial_cells WHERE member_id = ? AND cell_size = 1 AND coord_sys = 'world' AND state = 'seen'`).all(member);
-  for (const r of rows) add.push([Number(r.cx), Number(r.cy), r.first_utc == null ? null : Number(r.first_utc)]);
+  for (const r of rows) {
+    const k = `${Number(r.cx)},${Number(r.cy)}`;
+    cc.seen.add(k);
+    if (r.first_utc != null) cc.cellAt.set(`seen|${k}`, Number(r.first_utc));
+  }
   const max = stmt(db, 'SELECT MAX(rowid) AS m FROM spatial_cells').get().m;
   if (max != null && max > cc.rid) cc.rid = max;
-  if (!cc.sets || add.length) {
-    if (add.length) {
-      const a = cc.seen, b = add.sort((u, v) => u[0] - v[0] || u[1] - v[1]), out = [];
-      let i = 0, j = 0;
-      while (i < a.length || j < b.length) {
-        if (i < a.length && j < b.length && a[i] === b[j][0] && a[i + 1] === b[j][1]) { out.push(a[i], a[i + 1], a[i + 2]); i += 3; j++; }
-        else if (j >= b.length || (i < a.length && (a[i] - b[j][0] || a[i + 1] - b[j][1]) < 0)) { out.push(a[i], a[i + 1], a[i + 2]); i += 3; }
-        else { out.push(b[j][0], b[j][1], b[j][2]); j++; }
-      }
-      cc.seen = out;
-    }
-    const cellAt = new Map(), seen = new Set(), a = cc.seen;
-    for (let i = 0; i < a.length; i += 3) {
-      const k = `${a[i]},${a[i + 1]}`;
-      seen.add(k);
-      if (a[i + 2] != null) cellAt.set(`seen|${k}`, a[i + 2]);
-    }
-    cc.sets = { seen, cellAt };
-  }
-  return cc.sets;
+  return { seen: cc.seen, cellAt: cc.cellAt };
 }
 
 // the spatial lists in FileStore.spatial's shape (memstore.mjs memSpatial; design 2.1, 2.2), ordered by the same sortSpatial
@@ -519,15 +547,7 @@ function readSpatial(db, c, member, game, S, P) {
   const { water } = markLists(P), farm = [];   // the field: the world's farm-plots.json (DbStore.spatial)
   // (B13 fix-review 중요-1: each cell's first time beside the sets — G4's db_ahead window, cellTimes())
   const { seen, cellAt } = readCells(db, c, member);
-  // B11 review 사소-1: the member's last travel snapshot (up to S) and the takes / results after it only — never every snapshot
-  const lastTravel = db.prepare(`SELECT MAX(event_id) AS id FROM events WHERE member_id = ? AND source = 'mem' AND kind = 'state_snapshot' AND json_extract(payload_json, '$.part') = 'travel' AND committed_sequence <= ?`).get(member, S)?.id ?? 0;
-  // 기억DB 빠르게 (조사 2.4-B): after the snapshot by the events' own id range (the old WHERE took ix_events_run's member part
-  // and read every event of the member); with no snapshot the member's exit events by ix_events_member_kind — the same rows
-  const exits = foldExits(lastTravel
-    ? stmt(db, `SELECT kind, payload_json AS payload, occurred_utc AS t FROM events WHERE event_id >= ? AND +member_id = ? AND source = 'mem' AND committed_sequence <= ?
-      AND (event_id = ? OR kind IN ('exit_taken', 'exit_result')) ORDER BY committed_sequence, event_id`).all(lastTravel, member, S, lastTravel)
-    : stmt(db, `SELECT kind, payload_json AS payload, occurred_utc AS t FROM events WHERE member_id = ? AND kind IN ('exit_taken', 'exit_result') AND source = 'mem' AND committed_sequence <= ?
-      ORDER BY committed_sequence, event_id`).all(member, S));
+  const exits = readExits(db, c, member, S);
   // avoid: per zone its newest zone event (exp avoid_set / avoid_clear, the snapshot's avoid_set) up to S, in force when avoid_set
   const avoid = [];
   for (const r of stmt(db, `SELECT e.kind, e.payload_json AS p FROM entities z JOIN event_entities ee ON ee.entity_id = z.entity_id AND ee.role = 'zone'
@@ -540,27 +560,27 @@ function readSpatial(db, c, member, game, S, P) {
     if (!xy || !Number.isFinite(+xy[0]) || !Number.isFinite(+xy[1])) continue;
     avoid.push({ x: +xy[0], y: +xy[1], r: +d.r || 0, why: String(d.why || ''), set: +d.set || 0 });
   }
-  // finds now (design 2.2-a; core-tests FindsNowSql), findsKept (2.2-c), noDamage (2.2-b)
+  // finds now (from incremental readProj state), findsKept, noDamage
   const finds = [];
-  for (const r of stmt(db, `WITH last AS (
-      SELECT o.entity_id, MAX(o.observation_id) AS oid FROM observations o JOIN entities e ON e.entity_id = o.entity_id AND e.kind = 'find'
-      WHERE o.member_id = ?1 AND o.committed_sequence <= ?2 GROUP BY o.entity_id)
-    SELECT json_extract(k.static_json, '$.object_id') AS oid, k.source_id AS kname, o.x, o.y, o.span_w AS w, o.span_h AS h,
-      (SELECT MIN(p.observed_utc) FROM observations p WHERE p.member_id = ?1 AND p.entity_id = o.entity_id AND p.aspect = 'presence' AND p.committed_sequence <= ?2
-         AND p.observation_id > COALESCE((SELECT MAX(a.observation_id) FROM observations a WHERE a.member_id = ?1 AND a.entity_id = o.entity_id AND a.aspect = 'absence' AND a.committed_sequence <= ?2), 0)) AS first,
-      o.observed_utc AS seen,
-      (SELECT MIN(p.observed_utc) FROM observations p WHERE p.member_id = ?1 AND p.entity_id = o.entity_id AND p.aspect = 'presence' AND p.committed_sequence <= ?2
-         AND p.observation_id > MAX(COALESCE((SELECT MAX(a.observation_id) FROM observations a WHERE a.member_id = ?1 AND a.entity_id = o.entity_id AND a.aspect = 'absence' AND a.committed_sequence <= ?2), 0),
-           COALESCE((SELECT MAX(d.observation_id) FROM observations d WHERE d.member_id = ?1 AND d.entity_id = o.entity_id AND d.aspect = 'presence' AND d.committed_sequence <= ?2
-             AND (d.span_w IS NOT o.span_w OR d.span_h IS NOT o.span_h)), 0))) AS sized
-    FROM last l JOIN observations o ON o.observation_id = l.oid
-    JOIN entity_links li ON li.from_entity = o.entity_id AND li.relation = 'instance_of' JOIN entities k ON k.entity_id = li.to_entity
-    WHERE o.aspect = 'presence'`).all(member, S)) {
-    const id = idOf(r.oid, r.kname);
-    if (id != null) { finds.push({ kind: 'find', id, key: `o:${id}`, x: Number(r.x), y: Number(r.y), w: Math.max(1, T(r.w)), h: Math.max(1, T(r.h)), first: T(r.first), seen: T(r.seen), placed: false }); at('find', id, Number(r.x), Number(r.y), { first: T(r.first), size: r.sized == null ? null : T(r.sized) }); }   // (size: its first look with this size since the absence — B13 네 번째 실기 훑기)
+  for (const [eid, f] of P.p.finds) {
+    if (!f.present) continue;
+    const x = P.p.ent.get(eid);
+    if (!x) continue;
+    for (const lid of x.links) {
+      const k = P.p.kinds.get(lid);
+      if (!k) continue;
+      const id = idOf(k.oid, k.sid);
+      if (id != null) {
+        finds.push({ kind: 'find', id, key: `o:${id}`, x: Number(f.x), y: Number(f.y), w: Math.max(1, T(f.w)), h: Math.max(1, T(f.h)), first: T(f.first), seen: T(f.seen), placed: false });
+        at('find', id, Number(f.x), Number(f.y), { first: T(f.first), size: f.sized == null ? null : T(f.sized) });
+      }
+    }
   }
-  const kept = db.prepare(`SELECT EXISTS(SELECT 1 FROM observations o JOIN entities e ON e.entity_id = o.entity_id AND e.kind = 'find' WHERE o.member_id = ? AND o.committed_sequence <= ?) AS a,
-      (SELECT json_extract(payload_json, '$.finds_kept') FROM events WHERE member_id = ? AND kind = 'state_snapshot' AND json_extract(payload_json, '$.part') = 'memory' AND committed_sequence <= ? ORDER BY event_id DESC LIMIT 1) AS b`).get(member, S, member, S);
+  let findsKept = P.p.hasFindObs;
+  if (!findsKept) {
+    const kept = stmt(db, `SELECT json_extract(payload_json, '$.finds_kept') AS b FROM events WHERE member_id = ? AND kind = 'state_snapshot' AND json_extract(payload_json, '$.part') = 'memory' AND committed_sequence <= ? ORDER BY event_id DESC LIMIT 1`).get(member, S);
+    findsKept = Number(kept?.b) === 1;
+  }
   const noDamage = [], ndAt = new Map();
   for (const r of stmt(db, `SELECT json_extract(payload_json, '$.id') AS id, json_extract(payload_json, '$.tile[0]') AS x, json_extract(payload_json, '$.tile[1]') AS y, json_extract(payload_json, '$.seen') AS t
       FROM events WHERE member_id = ? AND source = 'mem' AND kind = 'no_damage' AND committed_sequence <= ? ORDER BY event_id`).all(member, S)) {
@@ -569,7 +589,7 @@ function readSpatial(db, c, member, game, S, P) {
     const n = { id: Number(r.id), x: Number(r.x), y: Number(r.y), t }; ndAt.set(k, n); noDamage.push(n);
   }
   const exitAt = exits.at;
-  const sp = sortSpatial({ stations, ores, chests, farm, water, seen, exits, avoid, finds, findsKept: !!kept?.a || Number(kept?.b) === 1, noDamage });
+  const sp = sortSpatial({ stations, ores, chests, farm, water, seen, exits, avoid, finds, findsKept, noDamage });
   sp.exits.at = exitAt;
   Object.defineProperty(sp, 'cellAt', { value: cellAt, enumerable: false });
   Object.defineProperty(sp, 'changeAt', { value: changeAt, enumerable: false });   // not part of the lists (never copied or serialised)

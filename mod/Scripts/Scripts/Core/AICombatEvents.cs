@@ -19,7 +19,7 @@ using System;
 using System.Collections.Generic;
 
 public enum CombatReleaseWhy { AllKilled, Escaped, Dropped, Down, ModeEnded, Deferred }   // 모두 처치·이탈·내려놓음·쓰러짐·모드 끝·미룸
-public enum CombatFleeCause { None, Health, Boss, Other, Unwinnable }   // 도망 까닭: 없음·체력·보스·그 밖·감당 못 할 강적
+public enum CombatFleeCause { None, Health, EarlyHealth, Boss, Other, Unwinnable, Down, RespawnEvacuate }   // 도망 까닭: 없음·체력·초반체력·보스·그 밖·감당 못 할 강적·쓰러짐·부활대피
 public struct CombatTaken    { public string Member; public float At; public string CutKey; public float X, Y; }
 public struct CombatReleased { public string Member; public float At; public CombatReleaseWhy Why;
                                public float X, Y;            // 끝난 자리

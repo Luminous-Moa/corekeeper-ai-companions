@@ -89,7 +89,7 @@ public sealed class ManyMemory
     public readonly Dictionary<int, Foe> Foes = new Dictionary<int, Foe>();
     public ManyMode Mode = ManyMode.Stand; public float ModeAt = -99f;
     public int TargetId = -1; public float TargetAt = -99f;
-    public float CornerSince = -1f, ReopenSince = -1f;
+    public float CornerSince = -1f, ReopenSince = -1f, DodgeTrapSince = -1f; public int DodgeChain;
     public float KiteRefAt = -1f, KiteRefDist;   // impl (CSM corner pocket): the kite's gain clock — the nearest near threat's distance when it last grew KiteGain
     // 재검수 2 중요 1: a walk asked for that does not move — since when (-1 not walking), from where; Stuck: ManyStuckSeconds under ManyStuckTiles
     public float WalkSince = -1f, WalkFromX, WalkFromY, StuckAt = -1f, MeleeWalkSince = -1f, MeleeFromX, MeleeFromY; public bool LastMoved, Stuck; public int StuckFrames;
@@ -129,7 +129,7 @@ public sealed class ManyMemory
     public void Reset()
     {
         OrbitSign = 0; OrbitSignAt = -99f; OrbitAt = -99f; OrbitTurns = 0; OrbitFrames = 0; KiteWayKind = -1; KiteWayDeg = 0f;
-        Foes.Clear(); Mode = ManyMode.Stand; ModeAt = -99f; TargetId = -1; TargetAt = -99f; CornerSince = -1f; ReopenSince = -1f; LastDodgeBy = -1;
+        Foes.Clear(); Mode = ManyMode.Stand; ModeAt = -99f; TargetId = -1; TargetAt = -99f; CornerSince = -1f; ReopenSince = -1f; DodgeTrapSince = -1f; DodgeChain = 0; LastDodgeBy = -1;
         MeleeOkAt = -1f; DamageSum = 0; DmgAt = -1f; Kills = 0; StretchAt = -1f; StretchShots = 0; ShotsSeen = -1; StretchDmgAt = -2f; KiteRefAt = -1f; ModeFlips = 0; Cornered = 0; ForcedDodges = 0; Dodges = 0; DodgeTime = 0f; Time = 0f; LastAt = -1f; FoesMax = 0;
     }
     public float DodgeShare => Time > 1e-4f ? DodgeTime / Time : 0f;
@@ -566,21 +566,46 @@ public static class AICombatMany
         o.Run = arun; o.BestRun = bestRun; o.LastWayKind = m.KiteWayKind; o.LastWayDeg = m.KiteWayDeg;
 
         // 1. dodge
-        int u = -1; float least = float.MaxValue;
-        for (int k = 0; k < t.Count; k++) if (t[k].Hazard && t[k].HitIn < least) { least = t[k].HitIn; u = k; }
+        int u = -1, hazardN = 0; float least = float.MaxValue;
+        for (int k = 0; k < t.Count; k++) if (t[k].Hazard) { hazardN++; if (t[k].HitIn < least) { least = t[k].HitIn; u = k; } }
         if (u >= 0)
         {
             DodgePick(i.MeX, i.MeY, t, u, i.G, P, out float dx, out float dy, out bool forced, out string pick);
             o.Mode = ManyMode.Dodge; o.Dodging = true; o.DodgeBy = u; o.Forced = forced; o.Pick = pick; o.MoveX = dx; o.MoveY = dy; o.ShotWhy = "dodge";
-            if (m.LastDodgeBy != t[u].Id) { m.Dodges++; if (forced) m.ForcedDodges++; }
+            if (m.LastDodgeBy != t[u].Id) { m.Dodges++; m.DodgeChain++; if (forced) m.ForcedDodges++; }
             m.LastDodgeBy = t[u].Id; m.LastDodgeX = dx; m.LastDodgeY = dy; m.DodgeTime += dt;
             if (m.KiteRefAt >= 0f) m.KiteRefAt += dt;   // 검수 1 중요 2: the dodge's time is not the kite's
             m.ReopenSince = -1f;
-            if (i.InMelee) o.MeleeStrikeOk = false;
+            if (i.InMelee) { o.MeleeStrikeOk = false; m.DodgeTrapSince = -1f; }
+            else
+            {
+                bool dodgeShortWay = bestRun < P.ManyShortWay - 1e-3f;
+                bool hardTrap = (apick == "none" || m.Stuck) && (hazardN >= 2 || m.DodgeChain >= 2);
+                bool shortTrap = dodgeShortWay && m.DodgeChain >= 2;
+                float nearest = float.MaxValue;
+                for (int k = 0; k < t.Count; k++) if (t[k].Kind != ManyKind.Unknown) nearest = Math.Min(nearest, t[k].Dist);
+                bool trapNow = o.NearN >= 2 && (hardTrap || shortTrap) && nearest <= P.SwingReach - P.ApproachInside;
+                if (trapNow)
+                {
+                    if (m.DodgeTrapSince < 0f) m.DodgeTrapSince = i.Now;
+                    if (i.Now - m.DodgeTrapSince >= P.ManyCornerSeconds - 1e-4f && i.HasMelee && !i.NoStrike && !i.NoCornerMelee)
+                    {
+                        o.ToMelee = true;
+                        o.CornerWhy = "dodgeTrap";
+                        m.Cornered++;
+                        m.CornerSince = -1f;
+                        m.DodgeTrapSince = -1f;
+                        m.KiteRefAt = -1f;
+                    }
+                }
+                else m.DodgeTrapSince = -1f;
+            }
             m.LastMoved = dx * dx + dy * dy > 1e-6f;
             return o;
         }
         m.LastDodgeBy = -1;
+        m.DodgeTrapSince = -1f;
+        m.DodgeChain = 0;
 
         // the melee weapon (cornered): the skill's 1:1 melee body at the target; a new swing only while every other threat is quiet
         if (i.InMelee)

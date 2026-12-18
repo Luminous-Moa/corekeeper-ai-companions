@@ -50,6 +50,7 @@ const ATTACH_MAX = 12;
 const PATH_NEAR = 24;                 // b2 outside the chest lines: a path word this near the tile
 export const TEAM_REUSE_MS = 30000;   // team mates' memory.json: looked at again at most this often (R2)
 const SQL_PAGE = 500, SQL_PAGES = 2;  // SQLite: rows per page and pages per kind per call (R3); the rest the next call
+const SQL_OBS_PAGE = 2000;            // SQLite: chest observations read per incremental page
 
 const J = (v) => (typeof v === 'string' ? v : JSON.stringify(v));
 const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -514,40 +515,87 @@ function sqlState(reader, member, gen) {
   let m = sqlStates.get(reader);
   if (!m) sqlStates.set(reader, (m = new Map()));
   let s = m.get(member);
-  if (!s || s.gen !== gen) m.set(member, (s = { gen, after: { order: 0, session_start: 0, session_end: 0 }, pending: [], seg: 0, filled: false, groups: new Map(), contents: new Map() }));
+  if (!s || s.gen !== gen) m.set(member, (s = { gen, after: { order: 0, session_start: 0, session_end: 0 }, pending: [], seg: 0, filled: false, groups: new Map(), contents: new Map(), obsAfter: 0, chestOcc: new Map(), chestMaxC: new Map() }));
   return s;
 }
-// B13 live 4 (묶음⑤'s design: open readOnly per judgment, close in finally): the connection is closed when the read ends — a
-// reader kept per world held the database for the whole play, so -wal / -shm stayed after the game quit. The incremental
-// state (sqlStates, the expected generation) stays with the reader object, not its connection
 function readOnce(reader, fn) { try { return reader.read(fn); } finally { try { reader.close?.(); } catch { /* closed */ } } }
-function sqliteSide(reader, member, scenes) {
+function sqliteSide(reader, member, scenes, over = () => false) {
   const want = new Set(), needOrders = scenes.some((s) => s.scene === 'c' && s.cue);
   for (const s of scenes) for (const it of s.items || []) if (it.id === 'b1' && it.key?.item) want.add(it.key.item);
   if (!want.size && !needOrders) return { db: null };
+  if (over()) return { db: { ok: false, why: 'budget' }, err: true };
   const res = readOnce(reader, (api, b) => {
     const st = sqlState(reader, member, b?.generation ?? null);
     const byItem = new Map();
+    let chestsBudget = false;
     if (want.size) {
-      for (const c of api.currentChests(member)) {
-        if (c.contents_oid == null) continue;
-        let list = st.contents.get(c.contents_oid);
-        if (!list) st.contents.set(c.contents_oid, (list = api.contents(c.contents_oid)));
-        for (const it of list) {
-          const k = String(it.kind || '').replace(/^o:/, '');
-          if (!(+it.amount > 0)) continue;
-          (byItem.get(k) || byItem.set(k, []).get(k)).push({ tile: [Number(c.x), Number(c.y)], n: Number(it.amount) });
+      if (typeof api.chestObservations === 'function') {
+        let complete = false;
+        for (;;) {
+          if (over()) { chestsBudget = true; break; }
+          const rows = api.chestObservations({ member, after: st.obsAfter, limit: SQL_OBS_PAGE });
+          for (const o of rows) {
+            const oid = Number(o.observation_id);
+            const eid = o.entity_id == null ? null : Number(o.entity_id);
+            if (o.aspect === 'contents' && eid != null && !(st.chestMaxC.get(eid) >= oid)) st.chestMaxC.set(eid, oid);
+            if (o.occupancy_key != null) {
+              let occ = st.chestOcc.get(o.occupancy_key);
+              if (!occ) st.chestOcc.set(o.occupancy_key, (occ = { last: null, gone: 0 }));
+              occ.last = { id: oid, e: eid, a: o.aspect, x: o.x, y: o.y };
+              if (o.aspect === 'absence') occ.gone = oid;
+            }
+            if (oid > st.obsAfter) st.obsAfter = oid;
+          }
+          if (rows.length < SQL_OBS_PAGE) {
+            const maxOid = typeof api.maxObservationId === 'function' ? Number(api.maxObservationId()) : st.obsAfter;
+            if (maxOid > st.obsAfter) st.obsAfter = maxOid;
+            complete = true;
+            break;
+          }
+        }
+        if (complete) {
+          for (const occ of st.chestOcc.values()) {
+            if (!occ.last || occ.last.a === 'absence') continue;
+            const mc = occ.last.e == null ? null : st.chestMaxC.get(occ.last.e);
+            const cid = mc != null && mc > occ.gone ? mc : null;
+            if (cid == null) continue;
+            let list = st.contents.get(cid);
+            if (!list) {
+              if (over()) { chestsBudget = true; break; }
+              st.contents.set(cid, (list = api.contents(cid)));
+            }
+            for (const it of list) {
+              const k = String(it.kind || '').replace(/^o:/, '');
+              if (!(+it.amount > 0)) continue;
+              (byItem.get(k) || byItem.set(k, []).get(k)).push({ tile: [Number(occ.last.x), Number(occ.last.y)], n: Number(it.amount) });
+            }
+          }
+        }
+      } else if (over()) {
+        chestsBudget = true;
+      } else {
+        for (const c of api.currentChests(member)) {
+          if (c.contents_oid == null) continue;
+          let list = st.contents.get(c.contents_oid);
+          if (!list) {
+            if (over()) { chestsBudget = true; break; }
+            st.contents.set(c.contents_oid, (list = api.contents(c.contents_oid)));
+          }
+          for (const it of list) {
+            const k = String(it.kind || '').replace(/^o:/, '');
+            if (!(+it.amount > 0)) continue;
+            (byItem.get(k) || byItem.set(k, []).get(k)).push({ tile: [Number(c.x), Number(c.y)], n: Number(it.amount) });
+          }
         }
       }
     }
     let orders = null;
     if (needOrders) {
-      // the same connection rule as the files: session_end ends one, session_start begins one, in commit order. A kind
-      // that hit the page cap holds the others back at its last row (they wait in pending), so the order stays right.
       let complete = true, limit = Infinity;
       for (const kind of ['order', 'session_start', 'session_end']) {
         let pages = 0;
         for (;;) {
+          if (over()) { complete = false; limit = Math.min(limit, st.after[kind]); break; }
           const rows = api.events({ member, after: st.after[kind], kind, limit: SQL_PAGE });
           st.pending.push(...rows);
           if (rows.length) st.after[kind] = Number(rows[rows.length - 1].committed_sequence);
@@ -569,7 +617,7 @@ function sqliteSide(reader, member, scenes) {
       const v = [...st.groups.values()];
       orders = { open_same: v.filter((o) => o.seg === st.seg && OPEN_STATES.has(o.now)).length, prev_session_end: v.filter((o) => o.seg < st.seg && o.now === END_STATE).length, prev_unclosed: v.filter((o) => o.seg < st.seg && OPEN_STATES.has(o.now)).length, complete };
     }
-    return { byItem, orders };
+    return { byItem, chestsBudget, orders };
   });
   if (!res.ok) return { db: { ok: false, why: res.why, detail: res.detail ? String(res.detail).slice(0, 120) : undefined }, err: true };
   return { db: { ok: true, committed: res.boundary.committed, generation: res.boundary.generation, boundary_matched: 'unknown' }, value: res.value };
@@ -579,6 +627,7 @@ function attachSqlite(scenes, side, game) {
     if (side.err) { if (['a3', 'b1', 'c1'].includes(it.id)) it.sqlite = { status: 'lookup_error', why: side.db.why }; continue; }
     if (it.id === 'a3' || it.id === 'b2') it.sqlite = { status: 'unsupported' };
     if (it.id === 'b1' && side.value && it.key?.item) {
+      if (side.value.chestsBudget) { it.sqlite = { status: 'lookup_error', why: 'budget' }; continue; }
       const k = nameTest(game, it.key.item), list = [...(side.value.byItem.get(it.key.item) || []), ...(k.id != null ? side.value.byItem.get(String(k.id)) || [] : [])];
       const hit = it.key.tile ? list.filter((c) => sameTile(c.tile, it.key.tile)) : list;
       it.sqlite = { status: hit.length ? 'memory' : 'none', chests: hit.slice(0, CAP.keys) };
@@ -647,7 +696,7 @@ export function observe(input, opts = {}) {
   if (opts.sqlite) {
     line.backend.push('sqlite');
     try {
-      const side = opts.sqlite.reader ? sqliteSide(opts.sqlite.reader, input.member, line.scenes) : { db: opts.sqlite.db, err: true };
+      const side = opts.sqlite.reader ? sqliteSide(opts.sqlite.reader, input.member, line.scenes, over) : { db: opts.sqlite.db, err: true };
       line.db = side.db;
       if (side.db) attachSqlite(line.scenes, side, I.game);
     } catch (e) { line.db = { ok: false, why: 'read', detail: String(e?.message || e).slice(0, 120) }; }

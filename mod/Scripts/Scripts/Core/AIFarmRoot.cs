@@ -10,6 +10,9 @@ using Unity.Mathematics;
 public static class AIFarmRootRule
 {
     public const int MaxCuts = 3;   // cuts of one plot in one goal step; covered again after them: left out
+    public const int OuterSearchMaxDepth = 4;
+    static readonly int2[] Dirs4 = { new int2(1, 0), new int2(-1, 0), new int2(0, 1), new int2(0, -1) };
+
     /// <summary>A plot read in view is a tile to cut (not to water or plant) when a big root lies on it and no crop does (a crop plot stays
     /// one: harvested and watered as it is, not cut).</summary>
     public static bool Covered(bool inView, bool root, bool crop) => inView && root && !crop;
@@ -22,6 +25,61 @@ public static class AIFarmRootRule
         if (mode == "water") return isPlot && !hasCrop && !watered && (string.IsNullOrEmpty(item) || item == "all" || item == "ground");
         if (mode == "hoe") return !isPlot && !hasDug && !blocked && groundHoeable && hasStand;
         return false;
+    }
+
+    /// <summary>Resolves candidate roots to reachable outer cuttable roots: keeps directly reachable candidates,
+    /// expands unreachable inner roots via 4-way BFS (up to maxDepth) through adjacent cuttable roots to find reachable outer roots,
+    /// and excludes completely isolated roots (optionally recording them in isolated).</summary>
+    public static List<int2> ResolveOuterCuttable(
+        IEnumerable<int2> candidates,
+        Func<int2, bool> isCuttableRoot,
+        Func<int2, bool> isReachableRoot,
+        int maxDepth = OuterSearchMaxDepth,
+        List<int2> isolated = null)
+    {
+        var result = new List<int2>();
+        if (candidates == null || isReachableRoot == null) return result;
+        var added = new HashSet<int2>();
+        var isolatedAdded = isolated != null ? new HashSet<int2>() : null;
+        int limit = maxDepth < 0 ? 0 : maxDepth;
+        foreach (var c in candidates)
+        {
+            if (isCuttableRoot != null && !isCuttableRoot(c)) continue;
+            if (isReachableRoot(c))
+            {
+                if (added.Add(c)) result.Add(c);
+                continue;
+            }
+            bool foundForC = false;
+            if (limit > 0 && isCuttableRoot != null)
+            {
+                var visited = new HashSet<int2> { c };
+                var queue = new Queue<(int2 tile, int depth)>();
+                queue.Enqueue((c, 0));
+                while (queue.Count > 0)
+                {
+                    var (cur, depth) = queue.Dequeue();
+                    if (depth >= limit) continue;
+                    for (int i = 0; i < 4; i++)
+                    {
+                        var nxt = cur + Dirs4[i];
+                        if (!visited.Add(nxt) || !isCuttableRoot(nxt)) continue;
+                        if (isReachableRoot(nxt))
+                        {
+                            foundForC = true;
+                            if (added.Add(nxt)) result.Add(nxt);
+                        }
+                        else if (depth + 1 < limit)
+                        {
+                            queue.Enqueue((nxt, depth + 1));
+                        }
+                    }
+                }
+            }
+            if (!foundForC && isolated != null && isolatedAdded.Add(c))
+                isolated.Add(c);
+        }
+        return result;
     }
 }
 

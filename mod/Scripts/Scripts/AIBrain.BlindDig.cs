@@ -35,6 +35,18 @@ public static partial class AIBrain
         float posY = mePos.HasValue ? mePos.Value.y : me.y;
         float tnow = now >= 0f ? now : UnityEngine.Time.realtimeSinceStartup;
         var fledZones = AIWayLayer.Memory.ActiveFledZones(tnow, posX, posY, destOrFollow);
+        var avoidZones = AIPlanner.AvoidZonesNow();
+        List<(float x, float y, float r)> blindAvoidZones = null;
+        if (avoidZones != null && avoidZones.Count > 0)
+        {
+            int margin = destOrFollow ? 0 : AIAvoidRules.GeneralMarginTiles;
+            blindAvoidZones = new List<(float x, float y, float r)>(avoidZones.Count);
+            for (int i = 0; i < avoidZones.Count; i++)
+            {
+                var az = avoidZones[i];
+                blindAvoidZones.Add((az.X, az.Y, az.R + margin));
+            }
+        }
         if (MoveRunState.IsDest(Goal.kind) || (DestApproachOn && !DestApproachWalkOnly))
         {
             hasDest = MoveDest(server, player, out dest, out _);
@@ -62,10 +74,11 @@ public static partial class AIBrain
                     rejects.Add(ak);
                 continue;
             }
-            if (MoveBlindRules.FledCovered(ends[i].x, ends[i].y, fledZones))
+            if (MoveBlindRules.FledCovered(ends[i].x, ends[i].y, fledZones)
+                || MoveBlindRules.AvoidZoneBlocked(posX, posY, ends[i].x, ends[i].y, blindAvoidZones))
                 rejects.FledZone++;
         }
-        return MoveBlindRules.BuildQueue(ends, me.x, me.y, P, avoid, hasDest, dest.x, dest.y, fence, fillAvail, fledZones);
+        return MoveBlindRules.BuildQueue(ends, me.x, me.y, P, avoid, hasDest, dest.x, dest.y, fence, fillAvail, fledZones, blindAvoidZones, posX, posY);
     }
 
     internal static string MoveScriptBlindNo(TunnelPlan plan, bool fromWatch, bool allowEdge, out bool heap, out MoveBlindRules.BlindRejectKind rejectKind, bool isWallEnd = false, bool digMode = false)

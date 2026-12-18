@@ -123,6 +123,8 @@ public static class AIHandCapabilities
     public static string BeamNotForTarget(string objectId) => $"고른 {objectId}은(는) 광선 무기라 벽만 캠(광선은 벽 칸에서만 멈춰 뿌리·물체를 지나침) — 뿌리·물체는 캐는 도구(곡괭이·망치·드릴)로";
     // 검수 1 F2: the fact when an object (a crate, a crop hit to harvest) is hit with the pick / bare hands instead of the beam weapon
     public static string BeamObjectText(string beam, string hand) => $"광선 무기 {beam}은(는) 물체를 지나쳐 {(string.IsNullOrEmpty(hand) ? "캐는 도구" : hand)}(으)로 침";
+    // Fact when a non-melee weapon is replaced by a melee weapon, mining tool, or bare hand for hitting an object.
+    public static string NonMeleeObjectText(string weapon, string hand) => $"원거리 무기 {weapon}은(는) 근접 물체 타격에 쓰지 않고 {(string.IsNullOrEmpty(hand) ? "근접 도구" : hand)}(으)로 침";
     // 가방상자 실기결함 1: a root cut that has not cut in this long while swinging in reach ends as failed (the reason is
     // said) instead of going on: the live run continued 20 times after "12초 동안 휘둘러도 안 캐짐".
     public const float RootNoProgressSeconds = 12f;

@@ -606,13 +606,12 @@ public static partial class AIInventory
     // store — a store goal's "base" / "base:area:…" is BaseWhereChest's store rule: every chest in the main base's range wherever I stand
     // (기지 선택 base 범위 · 보관base-통합, 사용자 결정 "llm이 지정 안하고 기지라고만 하면 코어쪽 우선"; design #11's 'the chest in reach at the
     // core' is the take's only now). A take and every other caller (store false): as before
-    internal static bool ChestWhere(World world, Entity player, string where, AIBase.ChestMem chest, ObjectID takeItem = ObjectID.None, bool store = false)
+    internal static bool ChestWhere(World world, Entity player, string where, AIBase.ChestMem chest, ObjectID takeItem = ObjectID.None, bool store = false, HashSet<int2> visibleTiles = null, long nowUnix = 0)
     {
-        if (string.IsNullOrEmpty(where) || where == "null") return true;
-        if (AIBasePick.Is(where)) return AIBase.InPickedBase(where, chest.tile);   // 기지 선택: only that base's chests (no table copies from elsewhere)
-        // 보관base-통합 검수 사소 3: the area of "base:area:…" is BaseWhereChest's (one place) — the table's copies keep to it as before
+        if (string.IsNullOrEmpty(where) || where == "null") return store || takeItem == ObjectID.None || IsActiveTakeChest(world, player, chest, visibleTiles, nowUnix);
+        if (AIBasePick.Is(where)) return AIBase.InPickedBase(where, chest.tile);
         if (IsBaseWhere(where)) return BaseTableTake(chest, takeItem) && BaseAreaHolds(where, chest.tile) || BaseWhereChest(world, player, store, where, chest.tile);
-        if (AIChestAreas.IsArea(where)) return InArea(where, chest);   // an area id from chest_ids (review-2 N2, review-3 R1)
+        if (AIChestAreas.IsArea(where)) return InArea(where, chest);
         return where == $"chest:{chest.tile.x},{chest.tile.y}";
     }
     // ③-2 '막힘 글을 사실대로': why a base table chest with the item and a known way gives take goal g no row (null: it may give one)
@@ -799,7 +798,7 @@ public static partial class AIInventory
         if (AIWayLayer.Memory.PlanResult(memory.tile, plan, $"chest:{memory.tile.x},{memory.tile.y}", ref why) == WayPlanSays.None) plan = null;   // a pocket's first leg is no way to the chest
         if (plan != null && plan.noCloser) { why = AIWayMemory.EnclosedWords(plan.frontWords); plan = null; }
         if (plan == null) { noWayWhy = why ?? ""; return $"아는 길 없음({why})"; }
-        if (recordFound && AIChestWay.Reaches(plan)) AIChestWay.Found(memory.tile);   // a way to the chest itself (a first leg is no proof)
+        if (recordFound && AIChestWay.Reaches(plan)) AIChestWay.PlanFound(memory.tile);   // route planning clears PlanNone only while preserving walk-failure records
         steps = plan.path.Count;
         return AIWayLayer.Facts.ErrandRouteWords(world, player, memory.tile, plan);
     }
@@ -1090,18 +1089,6 @@ public static partial class AIInventory
         return result;
     }
     internal static bool RecipientVisible(World world, Entity player, string name) => Recipient(world, player, name) != null;
-    // The name a give goes to as the game shows it (호스트-기억, review F2): the visible recipient's name; "host"/"호스트"
-    // not in view -> the host's name; else the words as given.
-    internal static string RecipientName(World world, Entity player, string name)
-    {
-        try { var p = Recipient(world, player, name); if (p != null && !string.IsNullOrEmpty(p.name) && p.name != "이름 모름") return p.name; } catch { }
-        if (name == "host" || name == "호스트") { string h = AIBody.HostName(); if (h != "") return h; }
-        return name ?? "";
-    }
-    private static SeenPlayer Recipient(World world, Entity player, string name)
-    {
-        return AITeammates.Visible(world, player).Find(p => (p.maxHealth <= 0 || p.health > 0) && ((name == "host" || name == "호스트") && !p.isAi || string.Equals(p.name, name, StringComparison.OrdinalIgnoreCase)));
-    }
     // 실행층 정비 ① 커밋 3 (design 2-6): the give / drop rows of the current goal, loaded for the ① rules (AIBrain.CraftScriptLoad,
     // only while they are in charge) — the ordinary build has them only under a chest-naming store / take (AIGoalFeatures)
     internal static List<AICandidate> ScriptDropRows(World world, Entity player, AIObservation observation, string key)
@@ -1194,11 +1181,10 @@ public static partial class AIInventory
         if (kind == GoalKind.Drop || kind == GoalKind.Give)
         {
             if (item == ObjectID.None || count <= 0) return "내려놓거나 전달할 물품과 양수 개수 필요";
-            // 실행층 정비 ① 커밋 5 (5-1, 지킬 것 7): the bag lacking it is 'short' only with every other check passed — a give whose
-            // recipient is in view, no slot named (the sentences and their order as before)
-            bool none = Available(world, player, item, slot) <= 0, unseen = kind == GoalKind.Give && Recipient(world, player, where) == null;
-            if (none) { if (!unseen && slot < 0) AIStepShort.Mark(); return "지정 물품/출발 슬롯이 가방에 없음"; }
-            if (unseen) return "지정 수령자가 현재 보이지 않거나 쓰러져 있음";
+            string recipientErr = kind == GoalKind.Give ? AIInventory.CheckGiveRecipient(world, player, where, out _, out _, out _, out _, out _) : null;
+            bool none = Available(world, player, item, slot) <= 0;
+            if (none) { if (recipientErr == null && slot < 0) AIStepShort.Mark(); return "지정 물품/출발 슬롯이 가방에 없음"; }
+            if (recipientErr != null) return recipientErr;
             return null;
         }
         if (kind != GoalKind.Equip && kind != GoalKind.Unequip && kind != GoalKind.Hold) return "지원하지 않는 가방 동작";
@@ -1284,8 +1270,9 @@ public static partial class AIInventory
             if (gearSource) { var capacity = CapacityAfterRemovalFact(world, player, m.from); if (capacity.HasValue) return capacity; }
             if (m.mode == "give")
             {
-                var recipient = Recipient(world, player, m.recipientName);
-                if (recipient == null || recipient.entity != m.recipient) return FailureReasonFact.Fixed("선택한 수령자가 현재 보이지 않거나 달라짐");
+                string targetWhere = !string.IsNullOrEmpty(m.goal?.where) ? m.goal.where : m.recipientName;
+                var recipient = Recipient(world, player, targetWhere);
+                if (recipient == null || recipient.entity != m.recipient) return FailureReasonFact.Fixed(AIGiveSpot.RecipientStaleWords);
             }
             return null;
         }
@@ -1485,6 +1472,7 @@ public static partial class AIInventory
         if (moved > 0 && move.IsFloorMove)
         {
             try { AIShare.NoteGaveAway(world, player, move.beforeFrom.objectID, moved, move.mode == "give" ? move.recipientName : ""); } catch (Exception e) { AIPlayerSpikeMod.LogError("inventory: share give note failed", e); }
+            try { NotifyCoopGiveDelivered(world, move, moved); } catch (Exception e) { AIPlayerSpikeMod.LogError("inventory: coop give note failed", e); }
         }
         if (move.mode == "hold" && Read(world, player, move.to, out var item))
         {
@@ -1838,7 +1826,7 @@ public sealed partial class InventorySkill : AISkill, ILifeResult
         if (!em.Exists(target) || !em.HasComponent<LocalTransform>(target)) return Finish(SkillStatus.Failed, "다가갈 대상이 사라짐");
         var position = em.GetComponentData<LocalTransform>(target).Position;
         bool reached = math.distance(AIBody.Pos(world, player).xz, position.xz) <= reach;
-        if (!_walk.Active) { if (reached) return null; _walk.Start(world, player, AIBody.TileOf(position), math.max(0.2f, reach - 0.2f), now); }
+        if (EnsureWalkTarget(world, player, position, reach, reached, now)) return null;
         var state = _walk.Step(world, player, now, out var walkIn, arriveNow: reached, holdSlot: -1);
         if (state == WalkStatus.Failed) return FinishWalkFail(_walk, "대상에게 가지 못함: ");
         if (state == WalkStatus.Arrived) { _walk.Stop(); return reached ? (BodyInput?)null : walkIn; }
@@ -1894,6 +1882,16 @@ public sealed partial class InventorySkill : AISkill, ILifeResult
         }
         return ErrandEnd(world, SkillStatus.Failed, Carry(walk, $"기억한 상자 {where}로 가지 못함: ", "", "기억한 상자 chest:#,#로 가지 못함: ", ""), ErrandFailKind.Other, walk?.End == SkillEnd.Down ? SkillEnd.Down : SkillEnd.None);
     }
+    internal const float FastChestStandMaxDist = AIBase.ChestReach - 0.35f;
+    internal const float FastChestStandTol = 0.30f;
+
+    private BodyInput ErrandOutOfReach(World world, Entity player, string where, string whereShape, float dist)
+    {
+        string reachWhy = $"기억한 상자 {where} 옆까지 걸었지만 손 닿는 거리({AIBase.ChestReach:0.#}칸) 안에 들지 못함(지금 {dist:0.0}칸)";
+        string reachShape = $"기억한 상자 {whereShape} 옆까지 걸었지만 손 닿는 거리(#칸) 안에 들지 못함(지금 #칸)";
+        return ErrandWalkFailed(world, player, where, WalkFailWords.Of("", reachWhy, null, null, "", NavFail.None, null, "", reachShape), SkillEnd.None, WalkStop.None, null, unseen: false);
+    }
+
     private BodyInput ErrandTick(World world, Entity player, float now)
     {
         var memory = AIInventory.ErrandMemory(_move);
@@ -1912,7 +1910,7 @@ public sealed partial class InventorySkill : AISkill, ILifeResult
             }
             else
             {
-                // Walks through walls/objects use planned TunnelSkill; an open visible chest uses TunnelSkill.FastWalk.
+                // Walks through walls/objects use planned TunnelSkill; an open visible chest uses TunnelSkill.FastWalk to an open stand within ChestReach.
                 bool arrived = false;
                 if (_errandWalk == null)
                 {
@@ -1922,12 +1920,22 @@ public sealed partial class InventorySkill : AISkill, ILifeResult
                     {
                         bool noStandUnseen = stands.Count == 0 && AIInventory.HasUnseenCardinalNeighbor(world, player, memory.tile);
                         bool unseen = AIDestApproachRules.IsErrandWalkUnseenFail(ErrandFailKind.WalkBlocked, planUnseen, null, noStandUnseen);
+                        TryNoteChestToolSeal(world, player, memory, stands, unseen, why);
                         return ErrandWalkFailed(world, player, where, WalkFailWords.Of("", $"기억한 상자 {where}로 가는 아는 길 없음: {why}", null, null, "", NavFail.None, null, "", $"기억한 상자 {whereShape}로 가는 아는 길 없음: {why}"), SkillEnd.None, WalkStop.None, null, unseen);
                     }
-                    if (view != null && plan.Open && plan.breaks.Count == 0)
+                    bool openStand = !wallStand && plan.Open && AIChestWay.Reaches(plan) && plan.breaks.Count == 0;
+                    int2 fastStand = stand;
+                    bool useFast = view != null && openStand
+                        && (math.distance((float2)stand, view.pos.xz) <= FastChestStandMaxDist
+                            || TryPickFastStand(world, player, stands, view.pos, out fastStand));
+                    if (useFast)
                     {
-                        _errandWalk = TunnelSkill.FastWalk(AIBody.TileOf(view.pos), $"상자 {where}", AIBase.ChestReach - 0.4f, allowBlockedTarget: true, withNavTail: false);
-                        _errandWalk.Start(world, player, now);
+                        _errandWalk = TunnelSkill.FastWalk(fastStand, $"상자 {where}", FastChestStandTol, allowBlockedTarget: false, withNavTail: false);
+                        if (!_errandWalk.Start(world, player, now))
+                        {
+                            var doneInput = FinishFastStart(world, player, where, whereShape, view);
+                            if (doneInput.HasValue) return doneInput.Value;
+                        }
                     }
                     else
                     {
@@ -1939,7 +1947,7 @@ public sealed partial class InventorySkill : AISkill, ILifeResult
                         }
                     }
                 }
-                if (_errandWalk != null && !_errandWalk.IsFastWalk)
+                if (_errandPhase == "go" && _errandWalk != null && !_errandWalk.IsFastWalk)
                 {
                     if (!arrived)
                     {
@@ -1953,8 +1961,20 @@ public sealed partial class InventorySkill : AISkill, ILifeResult
                     if (view.dist <= AIBase.ChestReach) { _errandBox = view.entity; _errandPhase = "open"; }
                     else
                     {
-                        _errandWalk = TunnelSkill.FastWalk(AIBody.TileOf(view.pos), $"상자 {where}", AIBase.ChestReach - 0.4f, allowBlockedTarget: true, withNavTail: false);
-                        _errandWalk.Start(world, player, now);
+                        var postStands = AIInventory.ChestStands(world, player, memory, out bool postWall);
+                        if (!postWall && TryPickFastStand(world, player, postStands, view.pos, out int2 postStand))
+                        {
+                            _errandWalk = TunnelSkill.FastWalk(postStand, $"상자 {where}", FastChestStandTol, allowBlockedTarget: false, withNavTail: false);
+                            if (!_errandWalk.Start(world, player, now))
+                            {
+                                var doneInput = FinishFastStart(world, player, where, whereShape, view);
+                                if (doneInput.HasValue) return doneInput.Value;
+                            }
+                        }
+                        else
+                        {
+                            return ErrandOutOfReach(world, player, where, whereShape, math.distance(AIBody.Pos(world, player).xz, view.pos.xz));
+                        }
                     }
                 }
                 if (_errandPhase == "go" && _errandWalk != null && _errandWalk.IsFastWalk)
@@ -1988,9 +2008,7 @@ public sealed partial class InventorySkill : AISkill, ILifeResult
                     float d = math.distance(AIBody.Pos(world, player).xz, view.pos.xz);
                     if (d > AIBase.ChestReach)
                     {
-                        string reachWhy = $"기억한 상자 {where} 옆까지 걸었지만 손 닿는 거리({AIBase.ChestReach:0.#}칸) 안에 들지 못함(지금 {d:0.0}칸)";
-                        string reachShape = $"기억한 상자 {whereShape} 옆까지 걸었지만 손 닿는 거리(#칸) 안에 들지 못함(지금 #칸)";
-                        return ErrandWalkFailed(world, player, where, WalkFailWords.Of("", reachWhy, null, null, "", NavFail.None, null, "", reachShape), SkillEnd.None, WalkStop.None, null, unseen: false);
+                        return ErrandOutOfReach(world, player, where, whereShape, d);
                     }
                     _errandBox = view.entity;
                     _errandPhase = "open";
@@ -2212,7 +2230,7 @@ public sealed partial class InventorySkill : AISkill, ILifeResult
         var em = world.EntityManager;
         if (!_sent)
         {
-            var stale = AIInventory.StaleFact(world, player, _move); if (stale.HasValue) return Finish(SkillStatus.Failed, stale.Value);
+            var stale = AIInventory.StaleFact(world, player, _move); if (stale.HasValue) return FinishGiveStale(stale.Value);
             if (_move.mode == "give")
             {
                 // The give step fails after 20 seconds of approach without getting within a tile of the recipient.
@@ -2222,7 +2240,7 @@ public sealed partial class InventorySkill : AISkill, ILifeResult
                 if (now - StartTime > 30f) ObserveOnce("inventory-recipient-approach", "수령자 접근 30초 경과, 아직 내려놓지 않음");
                 var navigation = Navigate(world, player, _move.recipient, 1.0f, now); if (navigation.HasValue) return navigation.Value;
                 var targetPosition = em.GetComponentData<LocalTransform>(_move.recipient).Position;
-                if (!AIVision.CanSee(AIBody.Pos(world, player), targetPosition.xz)) return Finish(SkillStatus.Failed, "수령자가 현재 보이지 않아 내려놓지 않음");
+                if (!AIVision.CanSee(AIBody.Pos(world, player), targetPosition.xz)) { PreSendSightLost = true; return Finish(SkillStatus.Failed, "수령자가 현재 보이지 않아 내려놓지 않음"); }
                 var aside = GiveSpotTick(world, player, targetPosition, now); if (aside.HasValue) return aside.Value;   // unusedfix-8 결함 A2: no other player in pickup reach of the put-down spot (AIInventory.GiveSpot.cs)
                 _recipientBefore = AIInventory.MatchingCount(world, _move.recipient, _move.beforeFrom);
                 if (_recipientBefore < 0) return Finish(SkillStatus.Failed, "수령자 가방의 전달 전 수량을 관측할 수 없어 내려놓지 않음");
@@ -2569,41 +2587,4 @@ public static class AIInventoryBulk
         return $"{what}: 가방·파우치에서 빠진 수량 {moved}개, 지켜본 상자 쪽 증가 {math.max(0L, gained)}개"
             + (m.mode == "quickstack_nearby" ? "(게임은 물품을 떨어뜨려 상자로 끌어당김; 증가가 적으면 아직 끌려가는 중이거나 지켜보지 않은 상자로 갔을 수 있음)" : "");
     }
-}
-
-public abstract partial class InventoryDeliveryWatchSystem : SystemBase
-{
-    protected abstract bool SourcePhase { get; }
-    private readonly List<InventorySkill> _watching = new List<InventorySkill>();
-    internal void Watch(InventorySkill skill) { if (!_watching.Contains(skill)) _watching.Add(skill); }
-    internal void Forget(InventorySkill skill) { _watching.Remove(skill); }
-    protected sealed override void OnUpdate()
-    {
-        if (_watching.Count == 0) return;
-        EntityManager.CompleteAllTrackedJobs();
-        for (int i = _watching.Count - 1; i >= 0; i--)
-        {
-            var skill = _watching[i];
-            if (!skill.DeliveryWatchActive(World)) { _watching.RemoveAt(i); continue; }
-            skill.CaptureDelivery(World, SourcePhase);
-        }
-    }
-}
-
-// The game queues pickup transfers in PickUpItemSystem, then consumes them inside this group.
-[DisableAutoCreation]
-[UpdateInGroup(typeof(InventorySystemGroup))]
-[UpdateBefore(typeof(InventoryUpdateSystem))]
-public sealed partial class InventoryDeliveryObservationSystem : InventoryDeliveryWatchSystem
-{
-    protected override bool SourcePhase => false;
-}
-
-// Capture the sender's block target before auto-pickup replaces it with the receiver.
-[DisableAutoCreation]
-[UpdateInGroup(typeof(Unity.NetCode.PredictedSimulationSystemGroup))]
-[UpdateBefore(typeof(PickUpItemSystem))]
-public sealed partial class InventoryDeliverySourceObservationSystem : InventoryDeliveryWatchSystem
-{
-    protected override bool SourcePhase => true;
 }

@@ -102,6 +102,8 @@ public sealed class WayEvidence
     public int PlaceRoom;                                 // the space the place lies in (ground given up; 0 not known)
     public bool InRange;                                  // judged inside the decision window
     public int Tool = -1;                                 // the dig power the way was planned with (-1 not known)
+    public int NeedDamage;                                // minimum target-side wall damage reduction for a tool-short chest seal (> 0)
+    public bool ChestToolSeal => NeedDamage > 0;
     public long Layer; public bool LayerKnown;            // a fill: the cell's layers
     public (int x, int y, int ground)[] Grounds; public int Seed = -1;   // a plot: each cell's ground, the seed
     public byte TileState = 255;                          // a farm cell: dug · wet · crop bits (255 not known)
@@ -318,8 +320,8 @@ public sealed partial class AIWayMemory
     public bool Dirty;                                    // a saved record changed since the last save
     public int Ver;                                       // +1 at every change
     public int Asks, Checks, QuickUse;
-    public int ChestVer;                                  // +1 when a PlanNone or a Failed of one cell (radius 0) is noted or let go (AIChestWay.Ver)
-    static bool ChestKind(WayFail r) => (r.Reason == WayReason.PlanNone || r.Reason == WayReason.Failed) && r.Place.Kind == WayPlaceKind.Tile && r.Place.R <= 0f;
+    public int ChestVer;                                  // +1 when a PlanNone, Failed, or ChestToolSeal of one cell (radius 0) is noted or let go (AIChestWay.Ver)
+    static bool ChestKind(WayFail r) => (r.Reason == WayReason.PlanNone || r.Reason == WayReason.Failed || (r.Reason == WayReason.NoPath && r.Ev.ChestToolSeal)) && r.Place.Kind == WayPlaceKind.Tile && r.Place.R <= 0f;
     public double AskMs;                                  // the time the asks took (Ask · Facts · LiveWhere), ms
     static long Tick0() => System.Diagnostics.Stopwatch.GetTimestamp();
     void Took(long t0) { AskMs += (System.Diagnostics.Stopwatch.GetTimestamp() - t0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency; }
@@ -455,7 +457,7 @@ public sealed partial class AIWayMemory
         if (!PlaceMeets(r, at, P.ChoiceMovedTiles)) return false;
         if (r.Reason == WayReason.GroundMismatch && extra.HasSeed && r.Ev.Seed >= 0 && extra.Seed != r.Ev.Seed) return false;
         if (extra.Act != null && (r.Reason == WayReason.FarmNoChange || r.Reason == WayReason.FarmHarm || r.Reason == WayReason.FarmSize || r.Reason == WayReason.FarmHold) && r.Sub != extra.Act) return false;
-        if (r.Reason == WayReason.NoPath && me != null && r.Ev.FromKnown && WayNowAt.BodyKnown(me) && Moved(r, me)) return !me.InRange(r.Place.X, r.Place.Y) && r.Ev.InRange;
+        if (r.Reason == WayReason.NoPath && !(extra.Wherever && r.Ev.ChestToolSeal) && me != null && r.Ev.FromKnown && WayNowAt.BodyKnown(me) && Moved(r, me)) return !me.InRange(r.Place.X, r.Place.Y) && r.Ev.InRange;
         if (r.Reason == WayReason.PlanNone && !extra.Wherever && me != null && r.Ev.FromKnown && WayNowAt.BodyKnown(me) && Moved(r, me)) return !me.InRange(r.Place.X, r.Place.Y) && r.Ev.InRange;
         return true;
     }
@@ -526,6 +528,8 @@ public sealed partial class AIWayMemory
     bool ToolRose(WayFail r, IWayNow me) => ToolRoseCore(r, me, false);
     bool ToolRoseCore(WayFail r, IWayNow me, bool readOnly)
     {
+        if (r.Ev.ChestToolSeal)
+            return me.Tool >= 0 && me.Tool > r.Ev.NeedDamage;
         if (r.Ev.Tool < 0) return false;
         int best = readOnly ? Math.Max(ToolHigh, me.Tool) : SeeTool(me.Tool);
         return best >= 0 && best > r.Ev.Tool;
@@ -805,6 +809,54 @@ public sealed partial class AIWayMemory
             }
         }
         return (res, errors);
+    }
+
+    sealed class SealCheckNow : IWayNow, IWayBodyKnown
+    {
+        readonly IWayNow _in;
+        readonly int _tool;
+        public SealCheckNow(IWayNow inner, int tool) { _in = inner ?? WayNowNone.It; _tool = tool; }
+        public bool BodyKnown => false;
+        public float Now => _in.Now;
+        public long Unix => _in.Unix;
+        public (int x, int y) Body => (0, 0);
+        public int Room => 0;
+        public bool InRange(int x, int y) => false;
+        public byte MapCell(int x, int y) => _in.MapCell(x, y);
+        public byte MapWhy(int x, int y) => _in.MapWhy(x, y);
+        public int Tool => _tool;
+        public long Layer(int x, int y) => _in.Layer(x, y);
+        public int GroundAt(int x, int y) => _in.GroundAt(x, y);
+        public byte TileState(int x, int y) => _in.TileState(x, y);
+    }
+
+    // Read-only extraction of outside-base ChestToolSeal records from a member's AIWayMemory without mutating memory state.
+    public static (List<(int x, int y, long unix, int needDamage, int testedDamage)> seals, List<Exception> errors) CaptureChestToolSeals(
+        AIWayMemory mem,
+        IWayNow peerNow,
+        int myPlannedDamage,
+        Func<int, int, bool> isInBase = null)
+    {
+        var seals = new List<(int x, int y, long unix, int needDamage, int testedDamage)>();
+        if (mem == null || mem.Live.Count == 0 || peerNow == null) return (seals, null);
+        List<Exception> errors = null;
+        var checkNow = new SealCheckNow(peerNow, myPlannedDamage);
+        foreach (var r in mem.Live)
+        {
+            if (r == null || !r.Live || r.Id <= 0 || r.Reason != WayReason.NoPath || r.Place.Kind != WayPlaceKind.Tile || r.Place.R > 0f) continue;
+            var ev = r.Ev;
+            if (ev == null || !ev.ChestToolSeal) continue;
+            if (isInBase != null && isInBase(r.Place.X, r.Place.Y)) continue;
+            if (myPlannedDamage >= 0 && myPlannedDamage > ev.NeedDamage) continue;
+            try
+            {
+                var filter = new WayAskFor { Reasons = why => why == WayReason.NoPath, Ignore = other => other.Id != r.Id, Wherever = true };
+                if (mem.PeekAsk(WayChooser.Named, r.Place, checkNow, filter).Rec?.Id == r.Id)
+                    seals.Add((r.Place.X, r.Place.Y, r.LastUnix, ev.NeedDamage, ev.Tool));
+            }
+            catch (Exception e) { (errors ??= new List<Exception>()).Add(e); }
+        }
+        return (seals, errors);
     }
 
     // the latest live record that meets a place by its time at `now` alone (nothing let go, no evidence read) — MoveRunState.WayLeftOut, read by the tests

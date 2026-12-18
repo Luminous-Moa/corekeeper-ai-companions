@@ -377,7 +377,7 @@ public static partial class AITunnel
             internal readonly Heap Heap = new Heap();
             internal readonly Queue<int2> WalkQueue = new Queue<int2>();
 
-            internal const int PoolMax = 4, KeepMaxNodes = 1 << 18;
+            internal const int PoolMax = 2, KeepMaxNodes = 1 << 17;
             static readonly Stack<FrontierScratch> _pool = new Stack<FrontierScratch>();
             internal static int Pooled => _pool.Count;
             internal static long Taken, Reused;
@@ -544,6 +544,7 @@ public static partial class AITunnel
             breaks = f.Wall || f.Break != PathBreak.None;
             isWall = f.Wall;
             fillKind = f.Break == PathBreak.Fill ? f.Fill : FillKind.None;
+            cost += _batch.AvoidPenalty(t.x, t.y);
             node.EvalCost = cost;
             node.EvalFillKind = fillKind;
             node.Flags |= FlagHasEval;
@@ -792,6 +793,52 @@ public static partial class AITunnel
             return Plan(server, player, target, out reason, walkOnly: walkOnly, callerFile: callerFile, callerLine: callerLine);
         }
         return res;
+    }
+
+    // Verifies whether every tried stand of a target (up to 3) is blocked specifically by confirmed target-side tool-short walls.
+    internal static ToolShortSealInfo CheckToolShortSeal(World server, Entity player, IList<int2> stands)
+    {
+        if (server == null || stands == null || stands.Count == 0) return default;
+        int prevRed = LastToolShortRed;
+        var prevBlock = LastBlockKind;
+        bool prevUnseen = LastUnseenBlocked;
+        string prevShape = LastReasonShape;
+        try
+        {
+            int tries = math.min(3, stands.Count);
+            int minRed = 0;
+            int testedDamage = -1;
+            var tileSet = new HashSet<(int x, int y)>();
+            var tiles = new List<(int x, int y)>(16);
+            for (int i = 0; i < tries; i++)
+            {
+                var job = new PlanJob(new PlanBatch(server, player, null, true, pooled: true), stands[i], -1, false, true, false, false, false, null, null, false, null, false, -1, ownsBatch: true);
+                try
+                {
+                    job.RunUntilDone();
+                    if (job.Changed || job.Result != null || !job.ConfirmedToolShort || job.ConfirmedToolShortRed <= 0)
+                        return default;
+                    minRed = minRed == 0 ? job.ConfirmedToolShortRed : math.min(minRed, job.ConfirmedToolShortRed);
+                    testedDamage = job.PlannedDamageUsed;
+                    if (job.ConfirmedToolShortTiles != null)
+                    {
+                        for (int k = 0; k < job.ConfirmedToolShortTiles.Length && tiles.Count < 16; k++)
+                            if (tileSet.Add(job.ConfirmedToolShortTiles[k])) tiles.Add(job.ConfirmedToolShortTiles[k]);
+                    }
+                }
+                finally { job.Abandon(); }
+            }
+            if (minRed <= 0) return default;
+            return new ToolShortSealInfo(true, minRed, testedDamage, tiles.Count > 0 ? tiles.ToArray() : null);
+        }
+        catch (Exception e) { AIPlayerSpikeMod.LogError("tunnel: tool-short seal check failed", e); return default; }
+        finally
+        {
+            LastToolShortRed = prevRed;
+            LastBlockKind = prevBlock;
+            LastUnseenBlocked = prevUnseen;
+            LastReasonShape = prevShape;
+        }
     }
 
     // Pooled batch for decision preparations; the caller releases its tile tables and expansions when done.

@@ -202,7 +202,9 @@ public static partial class AIBrain
                 AIApproachRules.RowEnemies(t.hasTile, t.tile, o, P.DangerTiles, out r.EnemyDist, out r.OneHitEnemy);
             rows.Add(r);
         }
+        var cur = AIBody.Current != null && AIBody.Current.Status == SkillStatus.Running ? AIBody.Current : null;
         var f = new GatherFacts { Now = now, X = o.pos.x, Y = o.pos.z, Hp = o.health, MaxHp = o.maxHealth, Hunger = o.hunger, ReplanPending = AIPlanner.ReplanPending, HeadWalk = Math.Max(-1, headWalk) };
+        f.RunningKey = cur?.Key ?? "";
         f.ToolShort = Goal.kind == GoalKind.Gather && _toolShortRed > 0;   // the build found main goal targets or ways the tool cannot break
         StepFoodFill(server, player, o, cands, rows, f);   // 체력 먹기 · 배고픔 먹기 순서: R3's heal numbers, R4's order facts
         AIApproachRules.FillStepEnemies(o, f, P);   // EnemyDist / OneHitNear as before, EnemyDistWay (R1 while careful), EnemyDistAware (R3)
@@ -223,8 +225,6 @@ public static partial class AIBrain
         try { f.BagFull = Goal.item != ObjectID.None && !AIBody.BagHasRoomFor(server, player, Goal.item); } catch { }
         try { if (!f.BagFull && RootPull.GoalBagFull(server, player, Goal.item)) f.BagFull = true; } catch { }   // rootfast 뿌리 남은 결함 하3: the goal item's stacks full at 9999 is a full bag too
         try { f.SeenCells = AITravel.ProgressBucketCount; } catch { }
-        var cur = AIBody.Current != null && AIBody.Current.Status == SkillStatus.Running ? AIBody.Current : null;
-        f.RunningKey = cur?.Key ?? "";
         if (cur is AIGatherSkill rootGroup && rootGroup.RootNow(out int2 rootAt)) { f.RunAt = true; f.RunX = rootAt.x; f.RunY = rootAt.y; }   // rootfast 뿌리 남은 결함 ③: a root group's place is its root now
         f.StallObjects = true; if (cur is AIGatherSkill nowGroup) f.RunObject = nowGroup.NowKey;   // 버섯 부수기 무진척: a no-progress step leaves out the object (the member the group works on now) with the choice
         var np = NoProgressNow; f.WatchStalled = np.Stalled; f.WatchTravelLike = np.TravelLike;

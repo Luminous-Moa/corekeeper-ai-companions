@@ -244,7 +244,7 @@ public static partial class AIBrain
         if (AIFieldChoices.ListGoal(Goal.kind))
             AIFieldChoices.WayBeforeGather(candidates, c => c.progress && (c.kind == "store" || c.kind == "take" || c.kind == "inventory"),
                 c => Array.IndexOf(AIFieldChoices.GatherKinds, c.kind ?? "") >= 0);
-        candidates = AvoidZones(candidates);
+        candidates = AvoidZones(server, player, candidates);
         return candidates;
     }
 
@@ -295,19 +295,25 @@ public static partial class AIBrain
         return count;
     }
 
-    // 실기 D7 (2026-11-09 user decision; Core/AIAvoidZones): a move / goal option whose destination is inside a zone the
-    // upper LLM set ("avoid") is left out while another way remains; else it stays and says the zone's why. Combat options
-    // and the rest are not judged (AIAvoidRules.Judged).
-    private static List<AICandidate> AvoidZones(List<AICandidate> candidates)
+    // Filters move and goal candidates against active avoid zones using current position and planned routes.
+    private static List<AICandidate> AvoidZones(World server, Entity player, List<AICandidate> candidates)
     {
         try
         {
             var zones = AIPlanner.AvoidZonesNow();
             if (zones.Count == 0) return candidates;
+            float3 pos = AIBody.Pos(server, player);
+            bool destStep = MoveRunState.IsDest(Goal.kind);
+            var plans = _building?.Plans;
+            bool trapped = _building != null && _building.Trapped;
             var rows = new List<AvoidRow>(candidates.Count);
             foreach (var c in candidates)
+            {
                 rows.Add(new AvoidRow { kind = c.kind ?? "", label = c.targetLabel ?? "", hasTile = c.hasTile, x = c.tile.x, y = c.tile.y, progress = c.progress });
-            string log = AIAvoidRules.Apply(rows, zones);
+                var route = AvoidCandidateRoute(c, plans, trapped);
+                if (route != null) rows[rows.Count - 1].route = route;
+            }
+            string log = AIAvoidRules.Apply(rows, zones, pos.x, pos.z, destStep);
             if (log == "") return candidates;
             var kept = new List<AICandidate>(candidates.Count);
             for (int i = 0; i < candidates.Count; i++)
@@ -319,6 +325,27 @@ public static partial class AIBrain
             return kept;
         }
         catch (Exception e) { AIPlayerSpikeMod.LogError("brain: avoid-zone refinement failed", e); return candidates; }
+    }
+
+    private static List<(int x, int y)> AvoidCandidateRoute(AICandidate c, Dictionary<long, (float at, int2 from, TunnelPlan plan, string why)> plans, bool trapped)
+    {
+        if (c == null || !c.hasTile || plans == null) return null;
+        TunnelPlan tp = null;
+        if (c.digBlind)
+        {
+            TryBlindCachedPlan(plans, c.tile, trapped, out tp, c.digMaxFills);
+        }
+        else if (c.kind == "dig")
+        {
+            long key = ((long)c.tile.x << 32) ^ (uint)c.tile.y;
+            if (c.digWalkOnly && plans.TryGetValue(PlanKey(c.tile, PlanPolicy.WalkOnly), out var walkP) && walkP.plan != null) tp = walkP.plan;
+            else if (c.digAvoidExplosive && plans.TryGetValue(NoExplosiveKey(key), out var round) && round.plan != null) tp = round.plan;
+            else if (plans.TryGetValue(key, out var planned) && planned.plan != null) tp = planned.plan;
+        }
+        if (tp == null || tp.path == null || tp.path.Count < 2) return null;
+        var pts = new List<(int x, int y)>(tp.path.Count);
+        for (int i = 0; i < tp.path.Count; i++) pts.Add((tp.path[i].x, tp.path[i].y));
+        return pts;
     }
 
     // The goal as the field refinement sees it (RefineForGoal).

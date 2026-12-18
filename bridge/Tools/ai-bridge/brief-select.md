@@ -16,11 +16,11 @@ goal.do 전체 목록(종류마다 한 줄: 하는 일 · 얻는 것 · 필요�
 - 농사(farm): 공용 밭을 일구고(hoe)·심고(plant)·물 채우고(fill)·물 주고(water)·거둠(harvest) · 얻는 것: 작물 · 필요한 것: mode마다 — hoe 괭이, plant 씨앗+판 땅, fill 물뿌리개+아는 물, water 물 든 물뿌리개, harvest 다 자란 작물
 - 요리(cook): 요리 솥에 재료 둘을 넣고(put) 요리를 꺼냄(take) · 얻는 것: 요리 음식 · 필요한 것: 빈/사용 가능 아는 요리 솥, 요리 재료 둘
 - 정비(maintain): 수리(repair; slots·all로 복수 수리 가능)·강화(upgrade)·pending 회수(recover)·분해(salvage) · 얻는 것: 회복/강화/회수 장비, 폐품 조각(ScrapPart)+반환 재료 · 필요한 것: repair·salvage는 SalvageAndRepairStation, upgrade·recover는 UpgradeForge, 비용 재료(가방), 업그레이드·분해에는 item과 slot 둘 다
-- 가방·장비(equip·unequip·hold·drop·give): 착용·해제·손에 들기·내려놓기·보이는 상대에게 건네기 · 얻는 것: 바뀐 착용·손 상태, give는 상대 수령 · 필요한 것: inventory_actions 실제 item 이름(slot만으로는 안 됨; unequip은 착용 슬롯 가능), give는 보이는 수령자
+- 가방·장비(equip·unequip·hold·drop·give): 착용·해제·손에 들기·내려놓기·상대에게 건네기 · 얻는 것: 바뀐 착용·손 상태, give는 상대 수령 · 필요한 것: inventory_actions 실제 item 이름(slot만으로는 안 됨; unequip은 착용 슬롯 가능), give는 수령자(화면 밖 60칸 이내 자동 추적)
 - 무덤 열기(recover_grave): 내 무덤으로 가서 휘둘러 엶 · 얻는 것: 무덤 물건(가방) · 필요한 것: 남은 내 무덤(lost_on_down.grave)
 - 가기(goto): 장소로 걸어감(길 파기, 기지 밖 물·구덩이 블록 메우기) · 얻는 것: 그 장소 도착 · 필요한 것: 장소 식별자(places·tile:x,y)
 - 탐험(explore): 미탐색 구역 이동(mode "dig"는 미확인 벽 우선 파기; 끝은 직접 중단) · 얻는 것: 새 구역·광석·시설·상자 기억 · 필요한 것: 언제든 됨
-- 따라가기(follow): 호스트를 따라다님 · 얻는 것: 호스트 곁 · 필요한 것: 월드 내 호스트
+- 따라가기(follow): 호스트나 동료 AI를 따라다님 · 얻는 것: 대상 곁 · 필요한 것: 월드 내 호스트 또는 동료 AI(where 생략=호스트)
 - 기지로(home): 기지로 귀환 · 얻는 것: 기지 도착 · 필요한 것: 기지 위치(base; 미지정 시 코어)
 - 잠자기(sleep): 시야 안 내/빈 침대에서 잠(인자 없음, 수면 확인 뒤 완료) · 얻는 것: 휴식·체력 회복 · 필요한 것: 시야 안 내/빈 침대(can_do.sleep)
 - 사용(use): 가방 물건 1회 직접 씀(자동 꺼내기 없음; 입력만 확인되면 결과 모름) · 얻는 것: 소비 효과 또는 시전 입력 · 필요한 것: inventory_actions 가방 item(선택 slot)

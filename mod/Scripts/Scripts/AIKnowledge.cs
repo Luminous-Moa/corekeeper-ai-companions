@@ -84,11 +84,15 @@ public static class AIKnowledge
         if (inv == null) inv = AIBody.InventoryCounts(world, player);
         var known = OpenStationKinds(world, player, withTiles, inv);
         var recipes = new HashSet<ObjectID>(AICraft.HandRecipes(world, player));
-        foreach (var station in new List<ObjectID>(known)) foreach (var item in AICraft.PrefabRecipes(world, station)) recipes.Add(item);
+        foreach (var station in new List<ObjectID>(known))
+        {
+            if (!AICraft.IsBossStatueRecipesOpen(world, station)) continue;
+            foreach (var item in AICraft.PrefabRecipes(world, station)) recipes.Add(item);
+        }
         foreach (var item in recipes)
         {
             known.Add(item);
-            foreach (var material in AICraft.Materials(world, player, item, 1, inv)) known.Add(material.id);
+            AICraft.AddMaterialIds(item, known);
         }
         known.Remove(ObjectID.None);
         var result = new List<ObjectID>(known);

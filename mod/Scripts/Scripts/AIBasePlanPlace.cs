@@ -63,7 +63,20 @@ public static partial class AIBasePlanPlace
     /// <summary>A base item (2.3 · 6.1): a crafting station, a chest or a cooking pot — and the repair station while firstrepair is on.</summary>
     // 수리대 챙기기 고침 (합본 ⑪ 실기): the repair station has no recipe (not IsCraftStation) — left out here, the hook returned null at once
     // and S1 · S2 (its named slot) were never reached. firstrepair.off: not a base item, as before
-    public static bool BaseItem(World server, ObjectID id) => id != ObjectID.None && (AIBase.IsChestItem(server, id) || AICook.IsPotItem(server, id) || AIPlaceGoal.IsCraftStation(server, id) || AISmelt.IsProcessStation(server, id) || (id == AIFirstRepair.Station && AIFirstRepair.On));
+    public static bool BaseItem(World server, ObjectID id) => id != ObjectID.None && (AIBase.IsChestItem(server, id) || AICook.IsPotItem(server, id) || AIPlaceGoal.IsCraftStation(server, id) || AISmelt.IsProcessStation(server, id) || AIPlaceGoal.IsPowerSourceFacility(server, id) || (id == AIFirstRepair.Station && AIFirstRepair.On));
+
+    // Distinguishes live occupancy of an existing plan slot (includes all shared base facilities) from BaseItem routing eligibility.
+    internal static bool SlotOccupantItem(World server, ObjectID id)
+        => id != ObjectID.None && (BaseItem(server, id) || AIPlaceGoal.IsSharedBaseFacility(server, id));
+
+    static IList<(int x, int y)> NearSlotsFor(World server, ObjectID item, IList<BasePlanSlot> slots)
+    {
+        var repair = AIFirstRepair.NearSlots(item, slots);
+        if (repair != null && repair.Count > 0) return repair;
+        if (slots == null || !AIFacilityRules.NearElectricalAnchor(AIPlaceGoal.IsPowerSourceFacility(server, item), AIPlaceGoal.RequiresElectricity(server, item))) return null;
+        var anchors = AIFacilityRules.ElectricalNearSlots(slots, name => Enum.TryParse(name, out ObjectID sid) && sid != ObjectID.None && AIFacilityRules.NearElectricalAnchor(AIPlaceGoal.IsPowerSourceFacility(server, sid), AIPlaceGoal.RequiresElectricity(server, sid)));
+        return anchors.Count > 0 ? anchors : null;
+    }
 
     /// <summary>The walk or root-clearing step to a design slot (role PlanSlotWalk).</summary>
     public static bool IsWalk(AICandidate c) => c != null && (c.kind == "dig" || c.kind == "root") && c.targetLabel == WalkLabel && c.itemId != ObjectID.None;
@@ -153,7 +166,7 @@ public static partial class AIBasePlanPlace
             // TPC R1 (결함 후보 3): a placed slot near this member whose object is gone (taken away, picked up) is free again — read on the server
             if (slots != null)
                 foreach (var s in slots)
-                    if (s.State == BasePlanSlot.Placed && math.distance(me.xz, new float2(s.X, s.Y)) <= AIPlaceSpot.SearchR && AIEdge.PlacedAt(server, new int2(s.X, s.Y), out _) == Entity.Null)
+                    if (s.State == BasePlanSlot.Placed && math.distance(me.xz, new float2(s.X, s.Y)) <= AIPlaceSpot.SearchR && !HasBaseItemAt(server, new int2(s.X, s.Y)))
                     { s.State = BasePlanSlot.Free; s.Seen = ""; s.PlacedBy = ""; s.Origin = ""; s.Moved = 0; AIBasePlan.SlotChanged($"{s.Id} ({s.X},{s.Y}) free again: its object is gone", freed: true); }   // 검수 중요 1: the deferrals with a slot now end
             string use = slots != null ? AIBasePlan.PlaceUse(server, player, item) : null;   // 3판 2.5: the row kind (a station), null a chest
             var dig = slots != null ? AIBasePlan.DigTodo() : null;   // 기지 넓히기 W2 (2.4): the slots on tiles still to dig are waited on, not picked
@@ -161,7 +174,7 @@ public static partial class AIBasePlanPlace
             var tried = new List<string>();
             var accessBlocked = new HashSet<BasePlanSlot>();
             if (slots != null)
-                foreach (var s in AIBasePlanSlots.Ordered(slots, item.ToString(), size.x, size.y, member, now, _holds, onlyId, use, dig: dig, near: AIFirstRepair.NearSlots(item, slots)))   // 수리대 챙기기 S1: a repair station nearest the workbench / anvil first (other items: null, as before)
+                foreach (var s in AIBasePlanSlots.Ordered(slots, item.ToString(), size.x, size.y, member, now, _holds, onlyId, use, dig: dig, near: NearSlotsFor(server, item, slots)))
                 {
                     if (tried.Count >= 4) break;   // the ones tried are left out 3 min: the next build looks at the slots after them (review-b9 확인 6)
                     var anchor = new int2(s.X, s.Y);
@@ -628,12 +641,16 @@ public static partial class AIBasePlanPlace
         return TryPlanRootCut(rootSides, out rootTile, out routeSteps);
     }
 
+    static bool HasBaseItemAt(World server, int2 t)
+        => AIEdge.PlacedMatchAt(server, t, id => SlotOccupantItem(server, id)) != Entity.Null;
+
     // a slot in reach that cannot take the item now: the item itself there (seen) → placed; anything else stays free (a body, a
     // dropped thing, a wall someone put — looked at again next time, 6.3)
     static void Seen(World server, Entity player, float3 me, BasePlanSlot s, ObjectID item)
     {
         if (!AIVision.CanSee(me, new float2(s.X, s.Y))) return;
         if (!AIObjects.ObjectAt(player, new int2(s.X, s.Y), out ObjectID there) || there == ObjectID.None) return;
+        if (!SlotOccupantItem(server, there)) return;
         int2 sz = AIPlaceSpot.SizeOf(there);
         if (AIBasePlanSlots.Fits(s, there.ToString(), sz.x, sz.y) == 0) return;
         s.State = BasePlanSlot.Placed; s.Seen = there.ToString(); s.Unix = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
@@ -642,11 +659,11 @@ public static partial class AIBasePlanPlace
     }
 
     /// <summary>PlaceSkill saw item placed with its corner at anchor: the design slot there (fitting it) placed by this member.</summary>
-    public static void NotePlaced(ObjectID item, int2 anchor)
+    public static void NotePlaced(World server, ObjectID item, int2 anchor)
     {
         try
         {
-            if (!AIBasePlan.On) return;
+            if (!AIBasePlan.On || !BaseItem(server, item)) return;
             var slots = AIBasePlan.PlanSlots(out _, out _);
             int2 sz = AIPlaceSpot.SizeOf(item);
             var s = AIBasePlanSlots.At(slots, item.ToString(), anchor.x, anchor.y, sz.x, sz.y);

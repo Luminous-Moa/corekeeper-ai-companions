@@ -1,6 +1,7 @@
 import * as kg from '../knowledge/kg.mjs';
 import { displayKo } from './item-names.mjs';
 import { BIOME_KO, HEARD_SHOW, LINKS, NOTICE_KEEP, byDist, cellCenter, dist, measuredGot, observedCount, playAt, strip } from './memderive.mjs';
+import { isInBaseBounds } from './stock.mjs';
 
 // Importance of an event kind for the index and the order of results (design 4.1: downs first).
 // session_end (접속 끝 지시 처리, 2026-11-15): the join's boundary, in the index only while the bridge's lastJoinOrders is on
@@ -299,7 +300,9 @@ function evLine0(ctx, r, read) {
     case 'avoid_set': case 'avoid_clear': {
       if (!LINKS.heard) return `${head} ${r.kind}`;   // (memall: off = f1e55448, the bare kind)
       const at = r.at === 'core' ? '코어' : r.at || '장소 모름', rr = r.r != null ? ` 반경 ${r.r}` : '', why = `(${r.why || '까닭 없음'})`;
-      const by = `${r.report != null ? ` · 보고 #${r.report}에 답한 판단` : ''} (위쪽 판단이 정한 것)`;
+      const by = r.report != null && r.report <= 0
+        ? ' (자동 만료·기지 정리)'
+        : `${r.report != null ? ` · 보고 #${r.report}에 답한 판단` : ''} (위쪽 판단이 정한 것)`;
       if (r.kind === 'avoid_set') return `${head} 피할 곳 정함 ${at}${rr}${why}${r.was ? ` · 전에는${r.was.r != null ? ` 반경 ${r.was.r}` : ''}(${r.was.why || '까닭 없음'})` : ''}${r.zones != null ? ` · 그 뒤 피할 곳 ${r.zones}곳` : ''}${by}`;
       return `${head} 피할 곳 풂 ${at}${rr}${why}${r.held != null ? ` · 걸려 있던 시간 ${r.held < 90 ? `${Math.round(r.held)}초` : r.held < 5400 ? `${Math.round(r.held / 60)}분` : `${(r.held / 3600).toFixed(1)}시간`}` : ''}${r.set ? ` · 정한 때 ${unixAgo(ctx, r.set)}` : ''}${r.zones != null ? ` · 그 뒤 피할 곳 ${r.zones}곳` : ''}${by}`;
     }
@@ -761,27 +764,128 @@ export function exitSections(blocked, dead, xy, order, show, how, home0 = false)
     ...sec(`지금 기억 · 막다른 길 ${dead.length}곳(통로 끝 — ${order}${home ? `, 코어·기지 ${BASE_DEAD}칸 안의 ${home}곳은 셈만 — 보려면 {"q":"near","place":"base","radius":${BASE_DEAD}}` : ''}${more(far.length, DEAD_SHOW, how)})`, far.slice(0, DEAD_SHOW).map((e) => exitText(e, xy)), dead.length > 0)];
 }
 
-// base chests are omitted from spatial chest memory so the prompt relies on the report's live team.base / chests
-export const isBaseChest = (ctx, c) => !!(ctx?.baseChests && c && ctx.baseChests.has(`${c.x},${c.y}`));
+const stockChestBaseMap = new WeakMap();
+
+function stockBaseAt(st, xy) {
+  if (!st?.has || !Array.isArray(st.chests)) return undefined;
+  let map = stockChestBaseMap.get(st);
+  if (!map) {
+    map = new Map();
+    for (const c of st.chests) {
+      const k = `${c.x},${c.y}`;
+      if (!map.has(k) || c.base !== '') map.set(k, c.base !== '');
+    }
+    stockChestBaseMap.set(st, map);
+  }
+  return map.get(xy);
+}
+
+// Base chests are omitted from spatial chest memory so live body.stock (or team.base) is the single source of truth.
+// When a tile is present in ctx.stock.chests, its base flag is authoritative; base_bounds only suppresses tiles absent from stock.
+export function isBaseChest(ctx, c) {
+  if (!c) return false;
+  const xy = `${c.x},${c.y}`;
+  const known = stockBaseAt(ctx?.stock, xy);
+  if (known !== undefined) return known;
+  if (ctx?.baseChests?.has(xy)) return true;
+  return isInBaseBounds(ctx?.stock, c.x, c.y);
+}
 export const baseChestCountNote = (n) => `[기지 상자 ${n}개 — 최신 내용은 이번 보고의 team.base·chests 참고]`;
 export const BASE_CHEST_INSIDE_NOTE = '[기지 상자 내용은 이번 보고의 team.base·chests 참고]';
 
-// near show + chest (2026-11-18 near-선택조회, user decision 2 + review 고칠 점 5): the 8-chest cap is lifted — the chests
-// looked into, nearest first, with what was in them up to CHEST_SEEN_MAX chests and CHEST_SEEN_CHARS letters; the ones never
-// looked into (only their place is known: the same words on every line) on one line, CHEST_UNSEEN_MAX places at most, with the
-// oldest "last seen" of them (is it still there?)
-const CHEST_SEEN_MAX = 30, CHEST_SEEN_CHARS = 4000, CHEST_UNSEEN_MAX = 40;
-export function chestSection(ctx, ch, xy) {
+export const CHEST_SEEN_MAX = 30, CHEST_SEEN_CHARS = 4000, CHEST_UNSEEN_MAX = 40;
+
+export function basePlaceLabel(baseId) {
+  return !baseId || baseId === 'base' ? '본 기지' : `전초기지 ${baseId}`;
+}
+
+export function baseChestFreshness(ctx, c) {
+  const kind = c.fromTable && c.tableLive
+    ? (c.tableStale ? '기지 표·오래됨' : '기지 표')
+    : '열람 기억';
+  return c.openedUnix > 0 ? `${kind}, ${unixAgo(ctx, c.openedUnix)}` : kind;
+}
+
+export function baseItemLabel(ctx, itemId, withKey = false) {
+  const k = ctx?.store?.objKey?.(itemId) || ctx?.game?.byName?.get(itemId) || '';
+  if (!k) return itemId;
+  const name = shortName(ctx, k);
+  return withKey ? `${name} ${k}` : name;
+}
+
+export function liveBaseCountNote(chests, outposts = []) {
+  const list = Array.isArray(chests) ? chests : [];
+  const mainN = list.filter((c) => c.base === 'base').length;
+  const outN = list.length - mainN;
+  const parts = [];
+  if (mainN > 0) parts.push(`본 기지 ${mainN}개`);
+  if (outN > 0) parts.push(`전초기지 ${outN}개`);
+  const scopeDesc = parts.length ? `(${parts.join(', ')})` : '';
+  const outHint = outposts.length ? ` · 전초기지는 {"q":"near","place":"${outposts[0]}","show":["chest"]}` : '';
+  return `[기지 상자 ${list.length}개${scopeDesc} — 상세는 {"q":"near","place":"base","show":["chest"]}${outHint}]`;
+}
+
+export function collectCappedRows(items, cap, format) {
+  const rows = [];
+  for (const item of items) {
+    const line = format(item);
+    if (cap.rows <= 0 || cap.chars - line.length < 0) break;
+    rows.push(line);
+    cap.rows--;
+    cap.chars -= line.length;
+  }
+  return rows;
+}
+
+export function liveBaseChestLine(ctx, c, xy, matchedItems = null) {
+  const place = basePlaceLabel(c.base);
+  const roleTag = c.role?.tag ? `${c.role.tag} ` : '';
+  const idText = c.key || `chest:${c.id || 'InventoryChest'}@${c.x},${c.y}`;
+  const meta = [];
+  if (xy) meta.push(`거리 ${Math.round(dist(xy, c.x, c.y))}`);
+  if (c.slots != null && c.slots > 0 && c.free != null) meta.push(`${c.slots}칸 중 빈 칸 ${c.free}`);
+  meta.push(baseChestFreshness(ctx, c));
+  if (c.noway) meta.push('가는 길 없음');
+  let body;
+  if (!c.opened) {
+    body = '안을 아직 못 봄';
+  } else if (Array.isArray(matchedItems)) {
+    body = matchedItems.map(([id, n]) => `${baseItemLabel(ctx, id, true)}×${n}`).join(', ');
+  } else if (!c.items || typeof c.items !== 'object') {
+    body = '내용 확인 안 됨';
+  } else {
+    const entries = Object.entries(c.items).filter(([, n]) => n > 0).sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1));
+    body = !entries.length
+      ? '비어 있음'
+      : `${entries.slice(0, CHEST_ITEMS).map(([id, n]) => `${baseItemLabel(ctx, id)}×${n}`).join(', ')}${entries.length > CHEST_ITEMS ? ` 외 ${entries.length - CHEST_ITEMS}종` : ''}`;
+  }
+  return `${place} ${roleTag}${idText}(${meta.join(', ')}): ${body}`;
+}
+
+export function liveBaseChestSection(ctx, chests, xy, cap = { rows: CHEST_SEEN_MAX, chars: CHEST_SEEN_CHARS }, titlePrefix = '지금 기억 · 기지 상자', outposts = []) {
+  if (!Array.isArray(chests) || !chests.length) return [];
+  const accessible = chests.filter((c) => !c.noway);
+  const noway = chests.filter((c) => c.noway);
+  const ordered = [...accessible, ...noway];
+  const rows = collectCappedRows(ordered, cap, (c) => liveBaseChestLine(ctx, c, xy));
+  if (!rows.length) return [liveBaseCountNote(ordered, outposts)];
+  const cut = ordered.length - rows.length;
+  const note = `접근 가능 ${accessible.length}개${noway.length ? `, 가는 길 없음 ${noway.length}개` : ''}, 가까운 순${cut > 0 ? `, ${rows.length}개만 — 더 보려면 더 작은 radius 또는 {"q":"find","text":"품목명"}` : ''}`;
+  return sec(`${titlePrefix} ${ordered.length}개(${note})`, rows);
+}
+
+// near show + chest: outside chests up to CHEST_SEEN_MAX / CHEST_SEEN_CHARS (shared cap when supplied).
+export function chestSection(ctx, ch, xy, cap = null, skipBaseNote = false) {
   if (!ch.length) return [];
   const outside = ch.filter((c) => !isBaseChest(ctx, c)), baseCount = ch.length - outside.length;
-  if (!outside.length) return baseCount > 0 ? [baseChestCountNote(baseCount)] : [];
-  const seen = outside.filter((c) => c.opened > 0), unseen = outside.filter((c) => !(c.opened > 0)), rows = [];
-  let chars = 0;
-  for (const c of seen) { const l = chestLine(ctx, c, xy); if (rows.length >= CHEST_SEEN_MAX || (rows.length && chars + l.length > CHEST_SEEN_CHARS)) break; rows.push(l); chars += l.length; }
+  if (!outside.length) return !skipBaseNote && baseCount > 0 ? [baseChestCountNote(baseCount)] : [];
+  const seen = outside.filter((c) => c.opened > 0), unseen = outside.filter((c) => !(c.opened > 0));
+  const lim = cap || { rows: CHEST_SEEN_MAX, chars: CHEST_SEEN_CHARS };
+  const rows = collectCappedRows(seen, lim, (c) => chestLine(ctx, c, xy));
   const nSeen = rows.length, cut = seen.length - nSeen, us = unseen.slice(0, CHEST_UNSEEN_MAX);
   let oldest = 0; for (const c of unseen) if (c.seen > 0 && (!oldest || c.seen < oldest)) oldest = c.seen;
   if (unseen.length) rows.push(`안을 본 적 없음 ${unseen.length}개(가까운 순, 자리만${unseen.length > us.length ? `, ${us.length}개만` : ''}): ${us.map((c) => `tile:${c.x},${c.y}`).join(' · ')}${unseen.length > us.length ? ` 외 ${unseen.length - us.length}개` : ''} · 마지막으로 본 때(가장 오래된 것) ${oldest ? unixAgo(ctx, oldest) : '때 모름'}`);
   const res = sec(`지금 기억 · 상자 ${outside.length}개(가까운 순 — 안을 본 ${seen.length}개는 내용까지${cut ? `, ${nSeen}개만 — 더 보려면 더 작은 radius, 또는 물건으로 {"q":"find","text":"물건 이름"}` : ''}${unseen.length ? `, 안을 본 적 없는 ${unseen.length}개는 자리만 한 줄로` : ''})`, rows);
-  if (baseCount > 0) res.push(baseChestCountNote(baseCount));
+  if (!skipBaseNote && baseCount > 0) res.push(baseChestCountNote(baseCount));
   return res;
 }

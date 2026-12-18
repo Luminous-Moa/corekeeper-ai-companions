@@ -44,7 +44,8 @@ public struct FarmPlanTile
     public bool Root;        // in view: a big root over the tilled tile (cut first, AIFarmRootRule) — no empty tile to plant
     public bool Room;        // AIFarmPlotOrder.PlanRoom (untilled, the hoe's rule without the view, the crop's ground)
     public bool Fix;         // a fix tile of the plan whose ground is not its target yet (no crop on it): not counted as tilled, empty or room
-    public bool FixDo;       // a Fix tile this member can do now (AIFarmGroundFix.Doable: the switch, a 1×1 shovel, a block, no open pit, not left out)
+    public bool FixDo;       // a Fix tile this member can do now (AIFarmGroundFix.Doable: the switch, a shovel, a block, no open pit, not left out)
+    public string FixWhy;    // why Fix is not doable now ("" when doable or unspecified)
 }
 
 public sealed class FarmPlanViewInput
@@ -66,6 +67,8 @@ public sealed class FarmPlanView
     public int PlanSeeds, Want, Plots, InView, Room, RoomInView, Tilled;
     public int Left;   // plan total − tilled plan tiles (the plan's tiles still to till, whether the zones have room for them or not)
     public int GroundTodo;   // the fix tiles this member can do now (FixDo); the goal does not end while there are some
+    public int GroundFixLeft;   // all remaining fix tiles not of their target ground yet (Fix)
+    public string GroundFixBlockedWhy = "";   // reason when GroundFixLeft > 0 and GroundTodo == 0
     public bool GroundKeeps => GroundTodo > 0;   // the one rule: fix tiles I can do keep the farm goal (NothingLeft, AIFarmPlotBook.PlanKeeps)
     public readonly List<(int x, int y)> GroundHere = new List<(int x, int y)>();        // GroundTodo tiles in view
     public readonly List<(int x, int y)> GroundOut = new List<(int x, int y)>();         // GroundTodo tiles out of view (the walk)
@@ -236,11 +239,18 @@ public sealed class FarmPlanView
         var roomOf = new Dictionary<string, int>(StringComparer.Ordinal);
         var room = new List<(FarmPlanTile t, (int x, int y) key, string g)>();
         int tilledAny = 0, tilledNoPatch = 0;
+        var fixSeen = new HashSet<(int x, int y)>();
         foreach (var t in i.Tiles)
         {
             var key = (t.X, t.Y);
             if (v.SeedOf.ContainsKey(key)) continue;
-            if (t.Fix) { if (t.FixDo && !v.GroundHere.Contains(key) && !v.GroundOut.Contains(key)) { v.GroundTodo++; (t.InView ? v.GroundHere : v.GroundOut).Add(key); } continue; }   // not tilled, empty or room until its ground is fixed
+            if (t.Fix)
+            {
+                if (fixSeen.Add(key)) v.GroundFixLeft++;
+                if (t.FixDo && !v.GroundHere.Contains(key) && !v.GroundOut.Contains(key)) { v.GroundTodo++; (t.InView ? v.GroundHere : v.GroundOut).Add(key); }
+                else if (!t.FixDo && string.IsNullOrEmpty(v.GroundFixBlockedWhy) && !string.IsNullOrEmpty(t.FixWhy)) v.GroundFixBlockedWhy = t.FixWhy;
+                continue;
+            }   // not tilled, empty or room until its ground is fixed
             string g = GroupOf(t.Seed);
             v.SeedOf[key] = g;
             if (t.Tilled)
@@ -311,6 +321,7 @@ public sealed class FarmPlanView
         foreach (var kv in v.Short) if (kv.Value > 0 && Have(kv.Key) > 0) { v.SeedsAvail = true; break; }
         if (v.Plantable) v.SeedsAvail = true;   // 꼭 1: my tilled empty plan tiles with their seed still to plant
         v.NothingLeft = v.Want == 0 && !v.Plantable && !v.GroundKeeps;
+        if (v.GroundTodo > 0) v.GroundFixBlockedWhy = "";
         v.Plots = Math.Max(0, i.ZonePlots);
         v.InView = Math.Max(0, Math.Min(i.ZoneInView, v.Plots));
         var order = new List<string>();

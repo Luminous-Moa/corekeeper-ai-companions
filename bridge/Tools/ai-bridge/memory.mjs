@@ -8,7 +8,7 @@ import path from 'node:path';
 export { AIPLAYERS, asStore, findGame, withMemoryStore } from './memstore.mjs';
 export { linksFollow, orderLinker, planGoalKeys, talkNames } from './memderive.mjs';
 export { B1_HEAD, ago, atTime, nowMs, runLine, tagUnix, clockU1, clockRel } from './memrender.mjs';
-export { QUERY_HELP, freezeQueries, memoryIndex, runQueries, sentenceNames, withTimeHelp } from './memquery.mjs';
+export { QUERY_HELP, freezeQueries, isSpatialOn, memoryIndex, runQueries, sentenceNames, withTimeHelp } from './memquery.mjs';
 
 let heardWarned = '';
 

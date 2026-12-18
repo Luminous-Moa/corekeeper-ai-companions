@@ -105,11 +105,40 @@ public static class PlanHostNotes
         for (int i = raw.Count - 1; i >= 0 && notes.Count < MaxCount; i--)
         {
             string n = raw[i] ?? "";
-            if (chars + n.Length > MaxChars) n = n.Substring(0, Math.Max(0, MaxChars - chars));
+            int nLen = CodePoints(n);
+            if (chars + nLen > MaxChars)
+            {
+                n = TakeCodePoints(n, Math.Max(0, MaxChars - chars));
+                nLen = CodePoints(n);
+            }
             if (n == "") break;
-            notes.Insert(0, n); chars += n.Length;
+            notes.Insert(0, n); chars += nLen;
         }
         return notes.Count == 0 ? "없음" : string.Join(" / ", notes);
+    }
+
+    static int CodePoints(string s)
+    {
+        int n = 0;
+        for (int i = 0; i < s.Length; i++)
+        {
+            n++;
+            if (char.IsHighSurrogate(s[i]) && i + 1 < s.Length && char.IsLowSurrogate(s[i + 1])) i++;
+        }
+        return n;
+    }
+
+    static string TakeCodePoints(string s, int max)
+    {
+        if (max <= 0 || string.IsNullOrEmpty(s)) return "";
+        int cp = 0;
+        for (int i = 0; i < s.Length; i++)
+        {
+            if (cp == max) return s.Substring(0, i);
+            cp++;
+            if (char.IsHighSurrogate(s[i]) && i + 1 < s.Length && char.IsLowSurrogate(s[i + 1])) i++;
+        }
+        return s;
     }
 }
 
@@ -120,7 +149,7 @@ public static class AIBasePlanMap
     // words of rev 2 byte for byte, only the record's prompt_rev is 3)
     // PromptRev 4 (3판 3절): information only — [게임 사실] · [답 형식] with rows · [공간 표]; no instruction lines (Q1 · Q2 · Q3 · Q5, the
     // four zones a must, store 20 tiles, T2 · T4)
-    public const int MaxWindow = 64, Margin = 6, BandMargin = 12, NoZoneR = 20, PromptRev = 4, MaxFacts = 30;
+    public const int MaxWindow = 64, Margin = 6, BandMargin = 12, NoZoneR = 20, PromptRev = 4;
     // fixed marks of the commonest natural walls (설계 3.2: 1 Dirt · 2 Clay · 3 Stone · 4 Sand …); the others take the next marks
     static readonly string[] FixedMaterials = { "Dirt", "Clay", "Stone", "Sand", "Turf", "Meadow", "Nature", "Mold", "Desert" };
     const string MorePool = "abceijklmnoqstuvwyz";   // never d f g p r x (other marks) nor a capital
@@ -368,7 +397,7 @@ public static class AIBasePlanMap
     public static string MembersText(BasePlanInput input) => input.Members == 0 && input.MembersComing > 0 ? $" · 멤버 접속 전(곧 들어올 멤버 {input.MembersComing}명)" : $" · 멤버 {input.Members}명";
     public const string MembersLater = "멤버 접속 전 설계: 나중 멤버가 가져올 작업대류·상자를 위해 아무 작업대나 받는 자리 4개와 상자 자리 2개를 남겨 줘";
 
-    // the fact lines (30 at most)
+    // the fact lines
     public static List<string> Facts(BasePlanGrid g)
     {
         var a = g.A; var input = g.In;
@@ -388,9 +417,8 @@ public static class AIBasePlanMap
         }
         var doors = new List<string>();
         foreach (var d in Sorted(g.Doors)) if (g.InPlan(d.x, d.y)) doors.Add($"({d.x},{d.y}) 문");
-        if (doors.Count > 0) l.Add("문: " + string.Join(", ", doors.Count > 8 ? doors.GetRange(0, 8) : doors) + (doors.Count > 8 ? $" 외 {doors.Count - 8}" : ""));
-        var things = new List<string>(); int more = 0;
-        // ②단계 N3 (2.4): with the move switch on, the objects numbered (owner · what does not fit · what keeps it) for moves[].n
+        if (doors.Count > 0) l.Add("문: " + string.Join(", ", doors));
+        var things = new List<string>();
         if (input.Move)
         {
             var objs = AIBasePlanMove.Objects(g);
@@ -402,23 +430,57 @@ public static class AIBasePlanMap
             if (o.kind != "station" && o.kind != "chest" && o.kind != "pot" || o.tiles.Count == 0) continue;
             var b = Box(o.tiles);
             if (!g.InPlan(b.x0, b.y0) || !g.InRange(b.x0, b.y0)) continue;
-            if (things.Count >= 10) { more++; continue; }
             things.Add($"{o.id} ({b.x0},{b.y0}) {b.x1 - b.x0 + 1}×{b.y1 - b.y0 + 1}");
         }
-        if (things.Count > 0) { l.Add("지금 기지 안 물건(옮기기 꺼짐 — 옮기지 않음):"); foreach (var t in things) l.Add("  " + t); if (more > 0) l.Add($"  외 {more}개"); }
+        if (things.Count > 0) { l.Add("지금 기지 안 물건(옮기기 꺼짐 — 옮기지 않음):"); foreach (var t in things) l.Add("  " + t); }
         if (input.ToPlace.Count > 0) l.Add("앞으로 놓을 시설: " + string.Join(", ", input.ToPlace.ConvertAll(p => $"{p.item} {p.w}×{p.h}")));
-        l.Add(NearFact);   // 3판 3.4: a game fact (the chest sort picks its chest by these), always — not tied to a switch
+        l.Add(NearFact);
         foreach (var f in input.FarmLines) l.Add(f);
         if (input.Previous != null && input.Previous.Zones.Count > 0)
             l.Add("앞 설계: " + string.Join(" · ", input.Previous.Zones.ConvertAll(z => $"{z.Id}({z.Kind}) {Rects(z.Rects)}")));
-        if (input.Previous != null && input.Previous.Rows.Count > 0)   // 3판 2.7: the rows of the design before
-            l.Add("앞 설계 줄: " + string.Join(" · ", input.Previous.Rows.ConvertAll(RowText)));
+        if (input.Previous != null && input.Previous.Rows.Count > 0)
+        {
+            var openRows = new List<string>();
+            var seenRows = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var r in input.Previous.Rows)
+                foreach (var seg in OpenRowSegments(g, r))
+                {
+                    string rt = RowText(seg);
+                    if (seenRows.Add(rt)) openRows.Add(rt);
+                }
+            if (openRows.Count > 0)
+                l.Add("앞 설계 줄: " + string.Join(" · ", openRows));
+        }
         if (!string.IsNullOrEmpty(input.Signal))
             l.Add(input.Signal == SignalNow.FirstFarmKey ? "넓힐 까닭: 씨앗을 처음 심을 수 있는 밭이 아직 없음." :
                 input.Signal == "farm" ? "넓힐 까닭: 밭 계획 칸 수가 밭 구역 자리보다 큼" : $"넓힐 까닭: {input.Signal.Substring(5)} 크기 자리가 남지 않음");
         l.Add("호스트 말: " + PlanHostNotes.Display(input.HostNotes));
-        if (l.Count > MaxFacts) { int cut = l.Count - MaxFacts + 1; l.RemoveRange(MaxFacts - 2, cut); l.Insert(MaxFacts - 2, $"(사실 {cut}줄 줄임)"); }
         return l;
+    }
+
+    // Extracts contiguous in-plan segments of a row that do not already hold an object.
+    public static List<BasePlanRow> OpenRowSegments(BasePlanGrid g, BasePlanRow r)
+    {
+        var segs = new List<BasePlanRow>();
+        if (g == null || r == null) return segs;
+        var tiles = r.Tiles();
+        int start = -1;
+        for (int i = 0; i <= tiles.Count; i++)
+        {
+            bool open = i < tiles.Count && g.InPlan(tiles[i].x, tiles[i].y) && !IsObject(g.At(tiles[i].x, tiles[i].y));
+            if (open)
+            {
+                if (start < 0) start = i;
+            }
+            else if (start >= 0)
+            {
+                var first = tiles[start];
+                var last = tiles[i - 1];
+                segs.Add(new BasePlanRow { Zone = r.Zone, Kind = r.Kind, X0 = first.x, Y0 = first.y, X1 = last.x, Y1 = last.y, Front = r.Front });
+                start = -1;
+            }
+        }
+        return segs;
     }
 
     static List<(int x, int y)> Sorted(HashSet<(int x, int y)> s) { var l = new List<(int x, int y)>(s); l.Sort((p, q) => p.y != q.y ? q.y.CompareTo(p.y) : p.x.CompareTo(q.x)); return l; }

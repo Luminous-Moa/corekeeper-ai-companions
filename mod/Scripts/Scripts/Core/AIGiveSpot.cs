@@ -19,6 +19,7 @@ public static class AIGiveSpot
 {
     public const string OtherTakenWords = "내려놓은 물건을 지정 수령자 이외의 플레이어가 가져감";
     public static bool OtherTaken(string reason) => reason != null && reason.Contains(OtherTakenWords);
+    public const string RecipientStaleWords = "선택한 수령자가 현재 보이지 않거나 달라짐";
 
     public const float Margin = 0.3f;        // past another player's pickup reach by this much (the floor item lands near the feet, not on them)
     public static readonly float[] Rings = { 0.5f, 0.85f };   // stand points this far from the recipient (within the give's 1-tile approach and the recipient's reach)

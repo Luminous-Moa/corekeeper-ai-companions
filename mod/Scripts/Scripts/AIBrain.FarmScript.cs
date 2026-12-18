@@ -592,12 +592,9 @@ public static partial class AIBrain
                     if (allRoots.Count > 0)
                     {
                         var rTr = new AITileReader(server);
-                        HashSet<int2> rBlocked;
-                        try { rBlocked = AIObjects.BlockedInView(server, player, out _); } catch { rBlocked = new HashSet<int2>(); }
-                        var rShut = AIEdge.ShutDoorsNear(server, AIBody.TileOf(o.pos), 30);
-                        Func<int2, bool> preferOuter = rt => RootSkill.TryStandFor(rTr, rBlocked, rShut, o.pos, rt, out var st) && (b.Reachable(st) || b.DoorReachable(rt));
+                        var resolvedRoots = AIFarmRoots.ResolveOuterCuttable(server, player, o.pos, rTr, snap?.crops, allRoots, rootNoHand, st => b.Reachable(st) || b.DoorReachTile(st));
                         var rootCands = new List<AICandidate>();
-                        AIFarmRoots.ScriptCandidatesFor(server, player, o, curKey, allRoots, rootNoHand, rootCands, preferOuter);
+                        AIFarmRoots.ScriptCandidatesFor(server, player, o, curKey, resolvedRoots, rootNoHand, rootCands);
                         for (int i = 0; i < rootCands.Count; i++)
                         {
                             var rc = rootCands[i];
@@ -1629,6 +1626,7 @@ public static partial class AIBrain
 
         if (d.Kind == FarmPickKind.StandRetry)
         {
+            if (d.Rule == StepScriptState.RuleDangerWait) StopSkillForDangerWait(server, player, now);
             float retrySec = d.RetrySeconds > 0f ? d.RetrySeconds : FarmScriptParams.Default.RetrySeconds;
             run.RetryUntil = now + retrySec;
             _retryAt = run.RetryUntil;

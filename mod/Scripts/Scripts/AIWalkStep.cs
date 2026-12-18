@@ -89,6 +89,17 @@ public sealed class AIWalkStep
 
     internal const float DoorNotPassableSeconds = 30f;
     private static readonly Dictionary<(string id, int2 t), float> _doorNotPassableAt = new Dictionary<(string id, int2 t), float>();
+    public static Func<(int x, int y, int r)[]> AvoidZonesFor;
+    private (int x, int y, int r)[] _avoidZonesNow;
+    private long _avoidSig;
+    private bool _avoidFallback;
+    private int2 _avoidOrigin;
+
+    private static (int x, int y, int r)[] CurrentAvoidZones()
+    {
+        try { var fn = AvoidZonesFor; return fn != null ? fn() : null; }
+        catch { return null; }
+    }
 
     private NoWayReach _noWayReach;
     private int _noWayEst = -1;
@@ -186,6 +197,9 @@ public sealed class AIWalkStep
         _lastProgressT = now;
         _lastProgressPos = p;
         _path = null;
+        _avoidZonesNow = null;
+        _avoidSig = 0L;
+        _avoidFallback = false;
         _shortHopTried = false;
         _noPathRetry = true;
         _knownOnly = false;
@@ -207,6 +221,7 @@ public sealed class AIWalkStep
         _arrivedLogged = false;
         _leakLogged = false;
         _holdArriveLogged = false;
+        _avoidFallback = false;
         if (_doorStep == null) _path = null;
         if (!AIDoorPass.RetargetKeepsDoors(_doorStep != null, _doorsPassable))
         {
@@ -232,6 +247,9 @@ public sealed class AIWalkStep
         }
         Active = false;
         _path = null;
+        _avoidZonesNow = null;
+        _avoidSig = 0L;
+        _avoidFallback = false;
         _holdArriveLogged = false;
         _lastServer = null;
         _lastPlayer = Entity.Null;
@@ -427,6 +445,30 @@ public sealed class AIWalkStep
                     _path = null;
                     break;
                 }
+            if (_path != null)
+            {
+                var az = CurrentAvoidZones();
+                long sig = AITravelRules.AvoidZonesHash(az);
+                if (sig != _avoidSig)
+                {
+                    _avoidZonesNow = az;
+                    _avoidSig = sig;
+                    _avoidFallback = false;
+                    _walkCache.Clear();
+                    if (az != null && az.Length > 0)
+                    {
+                        for (int i = math.max(0, _pathIdx); i < _path.Count; i++)
+                        {
+                            if (AITravelRules.AvoidTileBlocked(az, _path[i].x, _path[i].y, cur.x, cur.y))
+                            {
+                                AIPlayerSpikeMod.Log($"nav: avoid zone now covers planned path at ({_path[i].x},{_path[i].y}); replanning");
+                                _path = null;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         if (_path == null)
@@ -451,7 +493,14 @@ public sealed class AIWalkStep
             int2 from = new int2(pfrom.x, pfrom.y);
             if (!math.all(from == cur)) AIPlayerSpikeMod.Log($"nav: own tile {cur} is {(shutA.Contains(cur) ? "a shut door (pressed against it)" : "blocked (pressed against an object / stuck there)")}; planning from {from}");
             if (_doorsPassable) TakeDoorsNow(server, pos);
-            _path = AITravel.KnownPath(from, _segGoal ?? Target, allowed, _segGoal.HasValue ? 0f : Tolerance, _doorsPassable ? (Func<int2, bool>)DoorOpenToo : null);
+            _avoidZonesNow = CurrentAvoidZones();
+            _avoidSig = AITravelRules.AvoidZonesHash(_avoidZonesNow);
+            _avoidOrigin = from;
+            _avoidFallback = false;
+            if (_avoidZonesNow != null && _avoidZonesNow.Length > 0)
+                _path = AITravel.KnownPathAvoiding(from, _segGoal ?? Target, allowed, _segGoal.HasValue ? 0f : Tolerance, _doorsPassable ? (Func<int2, bool>)DoorOpenToo : null, _avoidZonesNow, out _avoidFallback);
+            else
+                _path = AITravel.KnownPath(from, _segGoal ?? Target, allowed, _segGoal.HasValue ? 0f : Tolerance, _doorsPassable ? (Func<int2, bool>)DoorOpenToo : null);
             if (_path != null && !math.all(from == cur)) _path.Insert(0, from);
             _pathIdx = 0;
             Replans++;
@@ -736,6 +785,7 @@ public sealed class AIWalkStep
                 if (!_walkCache.TryGetValue(t, out bool w))
                 {
                     w = !_blockedDoors.Contains(t) && AITravel.KnownWalkable(t) && !_objBlockedNow.Contains(t);
+                    if (w && !_avoidFallback && AITravelRules.AvoidTileBlocked(_avoidZonesNow, t.x, t.y, _avoidOrigin.x, _avoidOrigin.y)) w = false;
                     _walkCache[t] = w;
                 }
                 if (!w) return false;

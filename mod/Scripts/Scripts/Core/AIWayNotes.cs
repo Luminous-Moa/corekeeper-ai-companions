@@ -256,8 +256,10 @@ public static partial class WayNotes
         }
         return string.Join("; ", l);
     }
-    // a chest's way as the chest facts read it (AIChestWay.Of): a way not found or a walk there failed — when, where the member stood, what blocked
-    public static ChestWay ChestWayOf(WayFail r) => r == null ? default(ChestWay) : new ChestWay(true, r.LastUnix, r.Ev.FromKnown, r.Ev.From.x, r.Ev.From.y, r.Ev.Blocks);
+    // a chest's way as the chest facts read it (AIChestWay.Of): a way not found, a walk failure, or a tool-short wall seal
+    public static ChestWay ChestWayOf(WayFail r) => r == null ? default(ChestWay)
+        : new ChestWay(true, r.LastUnix, r.Ev.FromKnown, r.Ev.From.x, r.Ev.From.y, r.Ev.Blocks,
+            r.Reason == WayReason.NoPath && r.Ev.ChestToolSeal, r.Ev.NeedDamage, r.Ev.Tool);
     // a far walk's stop as a fact of the target's option: when, where it stopped and why, the ring that has not changed since
     public static string TripLine(WayFail r, float now)
     {

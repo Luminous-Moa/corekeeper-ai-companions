@@ -269,6 +269,7 @@ public static partial class AIBrain
         // 이동 문 고침 M1b (R1-3b): reached, or next to a tile reached, by the in-view flood that also passes the closed doors the walk may
         // pass (PassDoorTile) — the shared reach (ReachableInView, its walk lengths) is as it was; this one is made once per build on its first ask
         internal bool DoorReachable(int2 t) { if (doorReach == null) doorReach = ReachableInViewDoors(tr, o, me, objB); return AIDoorPass.ReachedOrBeside(doorReach, t.x, t.y); }
+        internal bool DoorReachTile(int2 t) { if (doorReach == null) doorReach = ReachableInViewDoors(tr, o, me, objB); return doorReach.Contains((t.x, t.y)); }
         bool NeedsPick(AICandidate c) => c.kind == "mine" || c.kind == "root" || (c.kind == "dig" && (PlanC(server, player, c.tile, out _)?.walls.Count ?? 1) > 0);
         // 첫채집 (2026-11-27): a pick-hand break (sea shell, wingcover, feather) needs the root hand (a pick or a free hand), not a weapon
         bool BodyCan(AICandidate c) => c.kind == "continue" || ((canMine || !NeedsPick(c)) && (canFight || c.kind != "break" || c.pickHand)
@@ -375,6 +376,7 @@ public static partial class AIBrain
             {
                 wait.entity = _followHost.Entity;
                 wait.key = "wait:host:" + _followHost.Entity.Index;
+                wait.targetLabel = _followHost.Label;
             }
             List<AsmCand> edgeCut;
             using (AIFrameProf.S("cand.asm.finish")) AICandidateAssembler.Finish(alist, A(wait), 0, out edgeCut);

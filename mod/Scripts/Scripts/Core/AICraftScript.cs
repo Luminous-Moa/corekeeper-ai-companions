@@ -36,6 +36,7 @@ public sealed class CraftScriptParams : StepScriptParams
     // unusedfix-8 결함 A (실기 90018423 t=1772.8): a give that failed because another player took the put-down item (AIGiveSpot.OtherTaken)
     // is given again this many times in one step while the bag still holds the item, instead of being left out at once ('건네기 줄 없음')
     public int GiveOtherTakenRetries = 2;
+    public int GiveSightLostRetries = 5;
     public static readonly CraftScriptParams Default = new CraftScriptParams();
     public static CraftScriptParams For(string memberId) => Default;
 }
@@ -57,6 +58,7 @@ public static class CraftRole
     public const string Chest = "chest";               // a chest errand for store / take (the targeted one, or the one the brain loaded, 2-4 · 2-6)
     public const string ChestPrep = "chest_prep";      // the chest preparation way when there is no chest (AIBase.ChestTarget → make a chest)
     public const string Give = "give", Drop = "drop";  // the give / drop rows (AIInventory.DropCandidates, loaded 2-6)
+    public const string GiveApproach = "give_approach";
     public const string Direct = "direct";             // equip / hold direct leaf (AIInventoryMenu.GoalDirectLeaf, loaded 2-6)
     public const string TeamStation = "team_station";  // 공용생활 C4: the walk to a base station of the kind to place that another member saw (loaded)
     // 요리 스크립트 (2026-11-14): the cook rows (AICook ExactCandidate / Candidates / ScriptRows) — put / fill / clear into a known pot
@@ -113,6 +115,11 @@ public sealed class CraftFacts : StepFacts
     public string CookShortWhy = "";
     // give / drop (2-5)
     public bool RecipientVisible = true;
+    public bool RecipientTrackable;
+    public bool HasRecipientPos;
+    public float RecipientX, RecipientY;
+    public bool RecipientOneHitEnemy;
+    public string RecipientGoneWhy = "";
     public bool InBag = true;         // the step's item is in the bag
     public bool Delivered;            // already handed over (the step's end judgement is the existing one)
     public bool FloorLeft;            // 실기 6 K9b: this give step already left its item on the floor unreceived (the give skill's receipt limit)
@@ -295,10 +302,18 @@ public sealed class CraftScriptState : StepScriptState
         || role == CraftRole.CookPut || role == CraftRole.CookTake;
     bool AccessRow(CraftRow row) => _accessKey != "" && row.NamedFacility && row.ExKey == _accessKey && row.Role == _lastFailRole;
     string _stepKey; int _done; float _dist = -1f; string _hand = ""; int _smeltOut; float _smeltLeft = -1f; int _baseWait;
+    public AIWayMemory Way;
     public int PlaceFails;            // place tiles failed for the tile's sake in a row
     public int CookLookAgain;         // 요리 스크립트 fix-1: builds in a row a dish cooked with no wait row (CookLookAgainMax)
     public int GiveOtherTaken;        // unusedfix-8 결함 A: gives of this step given again after another player took the item (GiveOtherTakenRetries)
+    public float GiveTrackElapsed;
+    public int GiveSightLost;
+    float _giveTrackLastAt = -1f;
     public string LastBlocked = "";
+
+    public override void ClearCommit() { base.ClearCommit(); _giveTrackLastAt = -1f; }
+    public bool GiveTrackBudgetOver(float now)
+        => GiveTrackElapsed + (_giveTrackLastAt >= 0f && now > _giveTrackLastAt ? now - _giveTrackLastAt : 0f) >= AIGiveFacts.GiveTrackMaxSeconds;
 
     static float ClockOf(CraftFacts f, CraftScriptParams P)
     {
@@ -342,14 +357,17 @@ public sealed class CraftScriptState : StepScriptState
     // A skill ended (the brain tells every end while a ① step runs). status: 0 done, 1 failed, 2 cancelled. tileFault: the
     // place skill's failure was the tile's (AIPlace TileFault) — that tile is left out and counted (2-3). head: the failure's
     // short words for the left-out table (AISkill.FailHead: a walk's head, else the reason); null: the reason
-    public void NoteEnd(string runKey, int status, string reason, bool tileFault, float now, CraftScriptParams P, string head = null, bool walkFailure = false)
+    public void NoteEnd(string runKey, int status, string reason, bool tileFault, float now, CraftScriptParams P, string head = null, bool walkFailure = false, bool preSendSightLost = false)
     {
         if (string.IsNullOrEmpty(runKey) || runKey != CommitRunKey) return;
         string key = CommitKey, tier = CommitTier;
+        if (tier == CraftRole.GiveApproach && _giveTrackLastAt >= 0f && now > _giveTrackLastAt)
+            GiveTrackElapsed += now - _giveTrackLastAt;
         ClearCommit();
         if (status == 1)
         {
             if (AIGiveSpot.OtherTaken(reason) && GiveOtherTaken < P.GiveOtherTakenRetries) { GiveOtherTaken++; return; }
+            if (preSendSightLost && tier == CraftRole.Give && GiveSightLost < P.GiveSightLostRetries && GiveTrackElapsed < AIGiveFacts.GiveTrackMaxSeconds) { GiveSightLost++; return; }
             string failWhy = head ?? reason ?? "";
             Defer(key, now + P.FailExcludeSeconds, DeferKind.FailRest, "실패: " + failWhy, failWhy.Trim());
             _accessKey = _namedPick && (FacilityWalk(tier) || FacilityUse(tier) && walkFailure) ? key : "";
@@ -371,7 +389,7 @@ public sealed class CraftScriptState : StepScriptState
         // a new step (or the first look, or back after a fight): the clocks start over
         if (_stepKey != f.StepKey || _away || now - LastDecisionAt > P.AwaySeconds)
         {
-            if (_stepKey != f.StepKey) { StallSteps = 0; PlaceFails = 0; CookLookAgain = 0; GiveOtherTaken = 0; LastBlocked = ""; _lastKey = ""; _accessKey = ""; _namedPick = _namedWalk = false; _lastFailRole = ""; _lastFailWhy = ""; if (f.RunningKey != CommitRunKey) ClearCommit(); }
+            if (_stepKey != f.StepKey) { StallSteps = 0; PlaceFails = 0; CookLookAgain = 0; GiveOtherTaken = 0; GiveTrackElapsed = 0f; GiveSightLost = 0; _giveTrackLastAt = -1f; LastBlocked = ""; _lastKey = ""; _accessKey = ""; _namedPick = _namedWalk = false; _lastFailRole = ""; _lastFailWhy = ""; if (f.RunningKey != CommitRunKey) ClearCommit(); }
             _stepKey = f.StepKey; _progressAt = now; _done = f.Done; _dist = f.TargetDist; _hand = f.HandState ?? ""; _smeltOut = f.SmeltOut; _smeltLeft = f.SmeltLeft; _baseWait = f.BaseWaitTicks;
         }
         _away = false; LastDecisionAt = now;
@@ -387,7 +405,32 @@ public sealed class CraftScriptState : StepScriptState
         for (int i = 0; i < rows.Count; i++) { if (rows[i].Kind == "continue" && cont < 0) cont = i; if (rows[i].Kind == "wait" && wait < 0) wait = i; }
         bool running = !string.IsNullOrEmpty(f.RunningKey);
         bool own = running && f.RunningKey == CommitRunKey && cont >= 0;
-        bool Usable(CraftRow r) => !Excluded(r.ExKey, now) && !(running && r.Key == f.RunningKey);
+        if (running && f.RunningKey == CommitRunKey && CommitTier == CraftRole.GiveApproach)
+        {
+            if (_giveTrackLastAt >= 0f && now > _giveTrackLastAt) GiveTrackElapsed += now - _giveTrackLastAt;
+            _giveTrackLastAt = now;
+        }
+        else
+        {
+            _giveTrackLastAt = -1f;
+        }
+        bool giveTrackTimedOut = GiveTrackElapsed >= AIGiveFacts.GiveTrackMaxSeconds;
+        bool Usable(CraftRow r) => !Excluded(r.ExKey, now) && !(running && r.Key == f.RunningKey) && (!r.InHotZone || r.Kind == "retreat");
+        bool contHot = cont >= 0 && rows[cont].InHotZone;
+        if (contHot && own && CommitCat != CatRetreat && CommitCat != CatEat) { ClearCommit(); own = false; }
+        LastDangerSpotId = -1;
+        string FindHotZoneWhy(out int spotId)
+        {
+            spotId = -1;
+            if (contHot) { spotId = rows[cont].HotZoneSpotId; return DangerWhy(rows[cont].HotZoneWhy); }
+            for (int i = 0; i < rows.Count; i++)
+            {
+                var r = rows[i];
+                if (r.InHotZone && r.Kind != "retreat" && r.Kind != "away" && r.Kind != "eat" && r.Kind != "wait" && r.Kind != "stop_action")
+                { spotId = r.HotZoneSpotId; return DangerWhy(r.HotZoneWhy); }
+            }
+            return "";
+        }
         string note = "";
         CraftPick Take(int i, string rule, string why, string cat, string tier)
         {
@@ -398,6 +441,8 @@ public sealed class CraftScriptState : StepScriptState
                 bool same = r.ExKey == CommitKey;
                 CommitKey = r.ExKey; CommitCat = cat; CommitTier = tier; if (!same) CommitAt = now; _lastKey = r.ExKey;
                 CommitRunKey = r.Key;
+                if (tier == CraftRole.GiveApproach) _giveTrackLastAt = now;
+                else _giveTrackLastAt = -1f;
                 _namedPick = r.NamedFacility;
                 _namedWalk = _namedPick && FacilityWalk(tier);
                 if (cat == CatStep) _accessKey = "";
@@ -412,8 +457,13 @@ public sealed class CraftScriptState : StepScriptState
             ClearCommit(); Count(pick.Rule);
             return pick;
         }
-        CraftPick Block(string why, StepWhy kind, bool moveBlocked = false, bool access = false)
+        CraftPick Block(string why, StepWhy kind, bool moveBlocked = false, bool access = false, bool allowDangerWait = true)
         {
+            if (allowDangerWait)
+            {
+                string hotWhy = FindHotZoneWhy(out int hotSpotId);
+                if (hotWhy != "") return DangerWait(hotWhy, hotSpotId);
+            }
             if (f.ReplanPending)
             {
                 pick.Index = -1;
@@ -435,6 +485,14 @@ public sealed class CraftScriptState : StepScriptState
         CraftPick PlanWait()
         {
             pick.Index = -1; pick.Rule = PlanWaitRule; pick.Why = f.PlanWait + note;
+            _progressAt = now; ClearCommit(); _lastKey = ""; Count(pick.Rule);
+            return pick;
+        }
+        CraftPick DangerWait(string hotWhy, int spotId)
+        {
+            LastDangerSpotId = spotId;
+            pick.Index = wait >= 0 && !rows[wait].InHotZone ? wait : -1;
+            pick.Rule = RuleDangerWait; pick.Why = $"활성 위험 구역 대기({hotWhy})" + note;
             _progressAt = now; ClearCommit(); _lastKey = ""; Count(pick.Rule);
             return pick;
         }
@@ -467,6 +525,30 @@ public sealed class CraftScriptState : StepScriptState
         // ---- the smelt take stall (2-2): the alert was told and it stalls on SmeltStallMoreSeconds more
         if (f.Step == GoalKind.Smelt && f.Mode == "take" && f.SmeltStalled && f.SmeltAlertAt >= 0f && now - f.SmeltAlertAt >= P.SmeltStallMoreSeconds)
             return Block($"꺼내기 정체: 정체 알림 뒤 {now - f.SmeltAlertAt:F0}초 더 출력도 남은 시간도 그대로", StepWhy.Stalled);
+
+        bool GiveRecipientDanger(bool runningApproach, out string why)
+        {
+            why = "";
+            if (f.Step != GoalKind.Give || (!runningApproach && (f.RecipientVisible || !f.RecipientTrackable))) return false;
+            bool targetOneHit = f.RecipientOneHitEnemy;
+            if (!targetOneHit)
+            {
+                for (int i = 0; i < rows.Count; i++)
+                    if (rows[i].Role == CraftRole.GiveApproach && rows[i].OneHitEnemy) { targetOneHit = true; break; }
+            }
+            return FollowSafetyRules.CheckTargetDanger(f.HasRecipientPos ? Way : null, f.RecipientX, f.RecipientY, f.X, f.Y, now, FightSpotParams.Default.Tiles, false, targetOneHit, out _, out why);
+        }
+        string GiveDangerWhy(string dangerWhy) => string.IsNullOrEmpty(dangerWhy) ? "수령자 근처에 치명 위협이 있어 접근 중단" : "수령자 근처에 치명 위협이 있어 접근 중단 — " + dangerWhy;
+        string GiveGoneWhy() => string.IsNullOrEmpty(f.RecipientGoneWhy) ? "받는 사람이 안 보임(추적 불가)" : f.RecipientGoneWhy;
+
+        if (own && CommitCat == CatStep && CommitTier == CraftRole.GiveApproach && f.Step == GoalKind.Give)
+        {
+            if (!f.InBag && !f.Delivered) return Block("가방에 그 물품이 없음", StepWhy.NoItem);
+            if (f.FloorLeft && !f.Delivered) return Block(FloorWhy(f.FloorPut, f.FloorBagAfter, f.BagNow), StepWhy.NotTaken);
+            if (GiveRecipientDanger(true, out string runDangerWhy)) return Block(GiveDangerWhy(runDangerWhy), StepWhy.NoRecipient);
+            if (giveTrackTimedOut) return Block("받는 사람 추적 시간 초과(45초)", StepWhy.NoRecipient);
+            if (!f.RecipientVisible && !f.RecipientTrackable) return Block(GiveGoneWhy(), StepWhy.NoRecipient);
+        }
 
         // ---- hold: what runs is the step's work → it goes on
         if (own && CommitCat == CatStep) return Take(cont, "C-하던일계속", $"하던 일({CommitKey})을 이어 감", null, CommitTier);
@@ -591,9 +673,30 @@ public sealed class CraftScriptState : StepScriptState
                 // 실기 6 K9b (seg-k-k9b 389~441: one sword left on the floor four times — it came back into the bag between): one
                 // give step puts its item on the floor once; after that the step ends blocked and the report says where it lies
                 if (f.Step == GoalKind.Give && f.FloorLeft && !f.Delivered) return Block(FloorWhy(f.FloorPut, f.FloorBagAfter, f.BagNow), StepWhy.NotTaken);
-                if (f.Step == GoalKind.Give && !f.RecipientVisible) return Block("받는 사람이 안 보임(찾아가지 않음)", StepWhy.NoRecipient);
+                if (f.Step == GoalKind.Give && !f.RecipientVisible)
+                {
+                    if (!f.RecipientTrackable) return Block(GiveGoneWhy(), StepWhy.NoRecipient);
+                    if (GiveRecipientDanger(false, out string dangerWhy)) return Block(GiveDangerWhy(dangerWhy), StepWhy.NoRecipient);
+                    if (giveTrackTimedOut) return Block("받는 사람 추적 시간 초과(45초)", StepWhy.NoRecipient);
+                    int app = Find(CraftRole.GiveApproach);
+                    if (app >= 0)
+                    {
+                        var picked = Step(app, "C7-수령자추적", "받는 사람이 화면 밖이라 따라가기로 접근");
+                        _giveTrackLastAt = now;
+                        return picked;
+                    }
+                    string appWhy = LeftOutReason(rows, now, CraftRole.GiveApproach);
+                    bool appMove = HasLeftOutWalk(rows, now, CraftRole.GiveApproach);
+                    return Block(string.IsNullOrEmpty(appWhy) ? "받는 사람에게 접근할 수 없음(추적 후보 없음)" : $"받는 사람에게 접근할 수 없음 — {appWhy}", StepWhy.NoRecipient, moveBlocked: appMove);
+                }
                 int i = Find(f.Step == GoalKind.Give ? CraftRole.Give : CraftRole.Drop);
                 if (i >= 0) return Step(i, f.Step == GoalKind.Give ? "C7-건네기" : "C7-내려놓기", f.Step == GoalKind.Give ? "받는 사람이 보여 건네기 줄" + (GiveOtherTaken > 0 ? $"(앞 건네기를 다른 플레이어가 주워 다시 건넴 {GiveOtherTaken}/{P.GiveOtherTakenRetries})" : "") : "내려놓기 줄");
+                if (f.Step == GoalKind.Give)
+                {
+                    for (int k = 0; k < rows.Count; k++)
+                        if (rows[k].Role == CraftRole.Give && rows[k].InHotZone)
+                            return Block($"받는 사람이 위험 구역 안({DangerWhy(rows[k].HotZoneWhy)}) — 건네기 중단", StepWhy.NoRecipient, allowDangerWait: false);
+                }
                 string giveWhy = LeftOutReason(rows, now, f.Step == GoalKind.Give ? CraftRole.Give : CraftRole.Drop);
                 string giveHead = f.Step == GoalKind.Give ? "건네기 줄 없음" : "내려놓기 줄 없음";
                 return Block(string.IsNullOrEmpty(giveWhy) ? giveHead : $"{giveHead} — {giveWhy}", StepWhy.RuleGap);
@@ -618,7 +721,8 @@ public sealed class CraftScriptState : StepScriptState
             {
                 if (f.DirectRunning)
                 {
-                    if (cont >= 0) return Take(cont, "C-하던일계속", $"하던 일({f.RunningKey})을 이어 감", CatStep, CraftRole.Direct);
+                    if (cont >= 0 && !rows[cont].InHotZone) return Take(cont, "C-하던일계속", $"하던 일({f.RunningKey})을 이어 감", CatStep, CraftRole.Direct);
+                    if (cont >= 0 && rows[cont].InHotZone) return DangerWait(DangerWhy(rows[cont].HotZoneWhy), rows[cont].HotZoneSpotId);
                     pick.Index = -1; pick.Rule = "C-직접실행대기"; pick.Why = "진행 중인 직접 회차를 계속 기다림" + note;
                     Count(pick.Rule);
                     return pick;

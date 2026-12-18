@@ -91,14 +91,14 @@ public static partial class AIChestReport
         return h.HostEvent ? $"본 기지 상자: {counts} · 호스트 요청 변경 있음" : $"본 기지 상자: {counts}";
     }
 
-    // Applies main-base role tags and returns the team.base head rows (the main base chests' counts; none when it says nothing).
+    // Applies main-base role tags to NoWay chest rows and returns the team.base head rows.
     public static List<TeamChestHeadFact> Apply(List<TeamBaseRow> rows, ChestTeamView v)
     {
         var head = new List<TeamChestHeadFact>();
         if (v == null || rows == null) return head;
         foreach (var r in rows)
         {
-            if (r == null || !r.Chest || r.Outpost || !r.Table) continue;
+            if (r == null || !r.Chest || !r.NoWay || r.Outpost) continue;
             foreach (var it in r.Items) it.Tag = v.Tags.TryGetValue(it.Key, out var tag) ? tag : "";
         }
         var h = HeadOf(v);

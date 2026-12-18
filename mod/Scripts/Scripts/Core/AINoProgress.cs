@@ -203,24 +203,49 @@ public static class AINoProgress
         => v == null || !v.Stalled ? "" : $" [같은 곳을 맴도는 중: 최근 {N(v.Seconds)}초·결정 {v.Decisions}개 동안 위치 {BoxText(v)} 안, 새로 본 칸 없음 — 벽을 파서 나가는 길]";
 }
 
-// 반복오류 2026-11-11 (C): a walk that ended in its Start with the body already "there" (no step, nothing dug) did nothing.
-// The same walk is not offered again while the character still stands on that spot (MoveTiles) for HoldSeconds: offered ->
-// done at once -> offered again was the 343-time loop. Any of the walk-to-a-stand choices is covered (their key is the
-// stand: dig:x,y). Moving away, another key or the time passing lets it be offered again.
+// Holds walk keys that ended immediately at Start without moving while standing near the same spot for HoldSeconds.
 public sealed class InstantDoneMemory
 {
     public const float MoveTiles = 0.3f, HoldSeconds = 30f;
-    string _key = ""; float _x, _y, _at = -9999f;
+    public const int MaxEntries = 32;
+    struct Entry { public string key; public float x, y, at; public int count; }
+    readonly List<Entry> _entries = new List<Entry>();
     public string Logged = "";                 // the fact last written to the log / the upper LLM's events (once per change)
     public int Count { get; private set; }     // times in a row the same walk ended at once on the same spot
     public void Note(string key, float x, float y, float now)
     {
-        bool again = key == _key && Math.Abs(x - _x) <= MoveTiles && Math.Abs(y - _y) <= MoveTiles;
-        Count = again ? Count + 1 : 1;
-        _key = key ?? ""; _x = x; _y = y; _at = now;
+        string k = key ?? "";
+        for (int i = 0; i < _entries.Count; i++)
+        {
+            if (_entries[i].key != k) continue;
+            var e = _entries[i];
+            bool again = Math.Abs(x - e.x) <= MoveTiles && Math.Abs(y - e.y) <= MoveTiles;
+            e.count = again ? e.count + 1 : 1;
+            e.x = x; e.y = y; e.at = now;
+            _entries[i] = e;
+            Count = e.count;
+            return;
+        }
+        if (_entries.Count >= MaxEntries)
+        {
+            for (int i = _entries.Count - 1; i >= 0; i--)
+                if (now - _entries[i].at >= HoldSeconds) _entries.RemoveAt(i);
+            if (_entries.Count >= MaxEntries) _entries.RemoveAt(0);
+        }
+        _entries.Add(new Entry { key = k, x = x, y = y, at = now, count = 1 });
+        Count = 1;
     }
     public bool Held(string key, float x, float y, float now)
-        => _key != "" && key == _key && now - _at < HoldSeconds && Math.Abs(x - _x) <= MoveTiles && Math.Abs(y - _y) <= MoveTiles;
+    {
+        if (string.IsNullOrEmpty(key)) return false;
+        for (int i = 0; i < _entries.Count; i++)
+        {
+            var e = _entries[i];
+            if (e.key == key && now - e.at < HoldSeconds && Math.Abs(x - e.x) <= MoveTiles && Math.Abs(y - e.y) <= MoveTiles)
+                return true;
+        }
+        return false;
+    }
     // The build's step as one rule: the walks held now are taken out of the list and returned (C: the only place the repeat
     // fixes remove a choice — a walk that just proved to do nothing from this spot).
     public List<T> Hold<T>(List<T> list, Func<T, bool> isWalk, Func<T, string> key, float x, float y, float now)

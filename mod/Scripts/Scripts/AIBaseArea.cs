@@ -386,8 +386,6 @@ public static class AIBaseArea
     static (int x, int y) BasePoint() { var mb = AIBase.WorldBase(); return mb.set ? (mb.x, mb.y) : (0, 0); }
     /// <summary>The base's range, or null (no record, the record of another base point: stale — the radius rule then).</summary>
     public static AreaRange Range(string baseId) => _shareRead ? null : RangeOf(baseId);   // C8: not from a file read for the shared side alone
-    /// <summary>The host's words kept on the base's range record, as the range judge gets them (NotesFor); the record Range reads, none: empty.</summary>
-    public static List<string> HostNotes(string baseId) => _shareRead ? new List<string>() : AIBaseAreaAsk.NotesFor(Live(baseId));
     /// <summary>The main base's range in use, its tiles (every word of the range's size counts this one).</summary>
     static int TilesNow() => RangeOf(Main)?.Inside.Count ?? 0;
     static AreaRange RangeOf(string baseId)

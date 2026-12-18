@@ -204,16 +204,19 @@ public static partial class AIMaintenance
                 foreach (var x in sreq.Parts) c.SalvageBack.Add((x.item.ToString(), x.min, x.max));
             }
         }
-        var mats = AICraft.Materials(world, player, item.objectID, 1, invAll);
-        if (mats != null && mats.Count > 0)
+        if (!AICraft.IsLockedByInactiveBossStatue(world, player, item.objectID))
         {
-            foreach (var m in mats)
+            var mats = AICraft.Materials(world, player, item.objectID, 1, invAll);
+            if (mats != null && mats.Count > 0)
             {
-                int shared = 0;
-                try { shared = Math.Max(0, AIShare.Usable(m.id.ToString()).MineChestNow); } catch { }
-                c.NewCost.Add(new BuildMatFact { ItemId = m.id.ToString(), Need = m.need, Bag = m.have, Shared = shared });
+                foreach (var m in mats)
+                {
+                    int shared = 0;
+                    try { shared = Math.Max(0, AIShare.Usable(m.id.ToString()).MineChestNow); } catch { }
+                    c.NewCost.Add(new BuildMatFact { ItemId = m.id.ToString(), Need = m.need, Bag = m.have, Shared = shared });
+                }
+                if (AICraft.KnownRecipe(world, player, item.objectID, out string at, recordWhy: false, input: chain)) c.NewAt = at;
             }
-            if (AICraft.KnownRecipe(world, player, item.objectID, out string at, recordWhy: false, input: chain)) c.NewAt = at;
         }
     }
 

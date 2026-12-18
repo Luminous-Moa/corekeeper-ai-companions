@@ -5,6 +5,7 @@
 using System;
 using System.Collections.Generic;
 using Unity.Entities;
+using UnityEngine;
 
 public static partial class AIPlanner
 {
@@ -62,6 +63,7 @@ public static partial class AIPlanner
     // one event line names every order it closed
     private static void OnOrderStopped(HostOrder o, string was, string why, string wasSource)
     {
+        if (!o.Open) o.ClosedAt = Time.realtimeSinceStartup;
         AIPlayerSpikeMod.Log($"ORDER {AIAgent.Cur.Name}: host instruction #{o.Id} '{Trim(o.Text, 100)}' {was} -> {o.State} (report #{_reqReport}): {Trim(why, 160)}");
         AIExperience.Order(o.Text, was, o.State, why, _reqReport, _reqTrigger, S._orderAbout, extra: AIJoinEnd.OrderIdExtra(o.Id));
     }

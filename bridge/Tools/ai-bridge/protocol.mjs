@@ -26,6 +26,24 @@ const INVENTORY_DO = ['equip', 'unequip', 'hold', 'take', 'drop', 'give'];
 export const COUNT_IS = ['total', 'more'];
 export const BASE_ACTIONS = ['move_main', 'add_outpost', 'remove_outpost', 'area_stop', 'area_start', 'area_redo'];   // 제작쪽 실기결함 2: the answer's "base" (Core/AIWorldBases.cs); area_stop · area_start: the base range recognition stopped / started; area_redo: judged again with the host's words (note) (Core/AIBaseAreaStop.cs)
 export const BASE_NOTE_MAX = 120;   // area_redo's note: the gist of the host's words, cut to this
+export const COOP_OPS = ['open', 'accept', 'propose', 'decline', 'start', 'done', 'cancel'];
+export const COOP_KINDS = ['escort', 'help'];
+export const COOP_MAX = 2;
+export const COOP_NEED_MAX = 3;
+export const COOP_TEXT_MAX = 100;
+const COOP_KEYS = {
+  open: ['op', 'kind', 'what', 'to', 'need', 'where', 'item', 'count'],
+  accept: ['op', 'id', 'note'],
+  propose: ['op', 'id', 'note', 'to'],
+  decline: ['op', 'id', 'note'],
+  start: ['op', 'id', 'to'],
+  done: ['op', 'id', 'note'],
+  cancel: ['op', 'id', 'note'],
+};
+export const PLAN_PREF_TEXT_MAX = 100;   // plan_pref entry text: trimmed and cut to this many code points
+const PLAN_PREF_KEYS = ['clear', 'remove', 'set', 'add', 'redesign'];
+const PLAN_PREF_ID = /^p[1-9]\d{0,8}$/;
+const PLAN_PREF_REDESIGN = ['base', 'farm', 'both'];
 function countIsShape(g, warn, at) {
   if (!Object.hasOwn(g, 'count_is')) return;
   const raw = g.count_is;
@@ -58,6 +76,13 @@ export function goalShape(g, warn, at = 'goal') {
     if (g.mode != null && g.mode !== 'dig') return 'explore mode must be dig';
   }
   if (g.do === 'craft' && g.where != null && typeof g.where !== 'string') return 'craft where must be a string';
+  if (g.do === 'follow') {
+    if (g.where === null) delete g.where;
+    else if (g.where !== undefined) {
+      if (typeof g.where !== 'string' || !g.where.trim()) return 'follow where must be a nonempty string';
+      g.where = g.where.trim();
+    }
+  }
   if (g.do === 'maintain') {
     if (!['repair', 'upgrade', 'recover', 'salvage'].includes(g.mode)) return 'maintain mode must be repair/upgrade/recover/salvage';
     if (Object.hasOwn(g, 'count') && (!Number.isInteger(g.count) || g.count !== 1)) return 'maintain count must be 1';
@@ -428,6 +453,96 @@ export function shape(a, warn, drops) {
       if (a.base.length === 0) delete a.base;
     }
   }
+  // "plan_pref": host base/farm design preference updates and optional immediate redesign request.
+  // Accepts clear, remove, set, add, redesign; bad parts are dropped individually and reported in drops.
+  if (a.plan_pref === null) delete a.plan_pref;
+  if (a.plan_pref !== undefined) {
+    const p = a.plan_pref;
+    if (!p || typeof p !== 'object' || Array.isArray(p)) {
+      drop(`plan_pref ${show(p)} 뺌(객체가 아님: {"add","set","remove","clear","redesign"} 꼴)`);
+      delete a.plan_pref;
+    } else {
+      for (const k of Object.keys(p)) if (!PLAN_PREF_KEYS.includes(k)) {
+        drop(`plan_pref의 알 수 없는 칸 ${show(k)} 뺌(쓸 수 있는 칸: ${PLAN_PREF_KEYS.join('·')})`);
+        delete p[k];
+      }
+      if (Object.hasOwn(p, 'clear')) {
+        if (p.clear === false || p.clear === null || p.clear === undefined) delete p.clear;
+        else if (p.clear !== true) { drop(`plan_pref.clear ${show(p.clear)} 뺌(true만 받음)`); delete p.clear; }
+      }
+      if (Object.hasOwn(p, 'remove')) {
+        if (p.remove === null || p.remove === undefined) delete p.remove;
+        else if (typeof p.remove !== 'string' && !Array.isArray(p.remove)) {
+          drop(`plan_pref.remove ${show(p.remove)} 뺌(목록이나 문자열이 아님: ["p1"] 꼴)`);
+          delete p.remove;
+        } else {
+          const one = typeof p.remove === 'string';
+          const list = one ? [p.remove] : p.remove;
+          const out = [];
+          for (const [i, v] of list.entries()) {
+            const label = one ? 'plan_pref.remove' : `plan_pref.remove[${i}]`;
+            const id = typeof v === 'string' ? v.trim().toLowerCase() : '';
+            if (!PLAN_PREF_ID.test(id)) drop(`${label} ${show(v)} 뺌(번호는 p1 꼴)`);
+            else out.push(id);
+          }
+          if (out.length) p.remove = out; else delete p.remove;
+        }
+      }
+      if (Object.hasOwn(p, 'set')) {
+        if (p.set === null || p.set === undefined) delete p.set;
+        else if (typeof p.set !== 'object' || Array.isArray(p.set)) {
+          drop(`plan_pref.set ${show(p.set)} 뺌(객체가 아님: {"p1": "내용"} 꼴)`);
+          delete p.set;
+        } else {
+          const out = {};
+          for (const [k, v] of Object.entries(p.set)) {
+            const id = k.trim().toLowerCase();
+            if (!PLAN_PREF_ID.test(id)) { drop(`plan_pref.set의 ${show(k)}: ${show(v)} 뺌(번호는 p1 꼴)`); continue; }
+            const trimmed = typeof v === 'string' ? v.trim() : '';
+            if (!trimmed) { drop(`plan_pref.set의 ${show(id)}: ${show(v)} 뺌(${typeof v === 'string' ? '비지 않은 글자' : '글자가 아님'})`); continue; }
+            const chars = [...trimmed];
+            if (chars.length > PLAN_PREF_TEXT_MAX) drop(`plan_pref.set의 ${show(id)}는 앞 ${PLAN_PREF_TEXT_MAX}자만 유지했고 초과분은 잘림`);
+            out[id] = chars.slice(0, PLAN_PREF_TEXT_MAX).join('');
+          }
+          if (Object.keys(out).length) p.set = out; else delete p.set;
+        }
+      }
+      if (Object.hasOwn(p, 'add')) {
+        if (p.add === null || p.add === undefined) delete p.add;
+        else if (typeof p.add !== 'string' && !Array.isArray(p.add)) {
+          drop(`plan_pref.add ${show(p.add)} 뺌(목록이나 문자열이 아님: ["내용"] 꼴)`);
+          delete p.add;
+        } else {
+          const one = typeof p.add === 'string';
+          const list = one ? [p.add] : p.add;
+          const out = [];
+          for (const [i, v] of list.entries()) {
+            const label = one ? 'plan_pref.add' : `plan_pref.add[${i}]`;
+            const trimmed = typeof v === 'string' ? v.trim() : '';
+            if (!trimmed) { drop(`${label} ${show(v)} 뺌(${typeof v === 'string' ? '비지 않은 글자' : '글자가 아님'})`); continue; }
+            const chars = [...trimmed];
+            if (chars.length > PLAN_PREF_TEXT_MAX) drop(`${label}는 앞 ${PLAN_PREF_TEXT_MAX}자만 유지했고 초과분은 잘림`);
+            out.push(chars.slice(0, PLAN_PREF_TEXT_MAX).join(''));
+          }
+          if (out.length) p.add = out; else delete p.add;
+        }
+      }
+      if (Object.hasOwn(p, 'redesign')) {
+        const raw = p.redesign;
+        if (raw === null || raw === undefined || raw === false) delete p.redesign;
+        else if (typeof raw === 'string') {
+          const w = raw.trim().toLowerCase();
+          if (!w || w === 'none') delete p.redesign;
+          else if (PLAN_PREF_REDESIGN.includes(w)) p.redesign = w;
+          else { drop(`plan_pref.redesign ${show(raw)} 뺌(값은 ${PLAN_PREF_REDESIGN.join('·')} 가운데 하나)`); delete p.redesign; }
+        } else {
+          drop(`plan_pref.redesign ${show(raw)} 뺌(값은 ${PLAN_PREF_REDESIGN.join('·')} 가운데 하나)`);
+          delete p.redesign;
+        }
+      }
+      if (Object.keys(p).length === 0) delete a.plan_pref;
+    }
+  }
   // "farm_plan": "again" — any member asks the base design for the farm plan made again (the mod: AIPlanner.ApplyFarmPlanAsk). "again"
   // (case and spaces aside) or true is kept as "again"; anything else is dropped and told (shape_dropped). A JSON null is no field.
   if (a.farm_plan === null || a.farm_plan === false) delete a.farm_plan;
@@ -449,6 +564,111 @@ export function shape(a, warn, drops) {
   // "about" (2026-11-11 기억 연결): the memory keys the answer is about. A bad part is dropped, never the whole answer:
   // the mod writes the keys into the d.about of the chat / order / plan_result events this answer makes.
   if (a.about !== undefined) { const k = aboutKeys(a.about, drop); if (k) a.about = k; else delete a.about; }
+  // "coop": shared cooperation board operations (single object or array <= COOP_MAX). Invalid entries are dropped into drops without rejecting the answer.
+  if (a.coop === null) delete a.coop;
+  if (a.coop != null) {
+    const list = Array.isArray(a.coop) ? a.coop : (typeof a.coop === 'object' ? [a.coop] : null);
+    if (!list) {
+      drop(`coop ${show(a.coop)} 뺌(객체 또는 배열이 아님)`);
+      delete a.coop;
+    } else {
+      const one = !Array.isArray(a.coop);
+      const kept = [];
+      const trimCap = (raw, label, field) => {
+        const t = raw.trim();
+        const chars = Array.from(t);
+        if (chars.length > COOP_TEXT_MAX) {
+          drop(`${label}의 ${field}는 앞 ${COOP_TEXT_MAX}자만 유지했고 초과분은 잘림`);
+          return chars.slice(0, COOP_TEXT_MAX).join('');
+        }
+        return t;
+      };
+      const parseTo = (v) => {
+        if (typeof v === 'string') {
+          const t = v.trim();
+          return t ? [t] : null;
+        }
+        if (Array.isArray(v) && v.length > 0) {
+          const out = [], seen = new Set();
+          for (const x of v) {
+            if (typeof x !== 'string' || !x.trim()) return null;
+            const t = x.trim();
+            if (!seen.has(t)) { seen.add(t); out.push(t); }
+          }
+          return out.length > 0 ? out : null;
+        }
+        return null;
+      };
+      for (let i = 0; i < list.length; i++) {
+        const e = list[i];
+        const label = one ? 'coop' : `coop[${i}]`;
+        const bad = (why) => { drop(`${label} ${show(e)} 뺌(${why})`); };
+        if (kept.length >= COOP_MAX) { bad(`한 답에 최대 ${COOP_MAX}개까지만 받음`); continue; }
+        if (!e || typeof e !== 'object' || Array.isArray(e)) { bad('객체가 아님'); continue; }
+        const op = typeof e.op === 'string' ? e.op.trim().toLowerCase() : '';
+        if (!COOP_OPS.includes(op)) { bad(`op는 ${COOP_OPS.join('·')}`); continue; }
+        e.op = op;
+        const allow = COOP_KEYS[op];
+        for (const k of Object.keys(e)) {
+          if (allow.includes(k)) continue;
+          if (e[k] !== null) drop(`${label}의 알 수 없는 칸 ${show(k)} 뺌(쓸 수 있는 칸: ${allow.join('·')})`);
+          delete e[k];
+        }
+        if (op === 'open') {
+          const kind = typeof e.kind === 'string' ? e.kind.trim().toLowerCase() : '';
+          if (!COOP_KINDS.includes(kind)) { bad(`kind는 ${COOP_KINDS.join('·')}`); continue; }
+          e.kind = kind;
+          if (typeof e.what !== 'string' || !e.what.trim()) { bad('open에는 비지 않은 what이 필요함'); continue; }
+          e.what = trimCap(e.what, label, 'what');
+          if (e.need === null) delete e.need;
+          else if (e.need !== undefined && (!Number.isInteger(e.need) || e.need < 1 || e.need > COOP_NEED_MAX)) { bad(`need는 1~${COOP_NEED_MAX} 정수`); continue; }
+          if (e.where === null) delete e.where;
+          else if (e.where !== undefined) {
+            if (typeof e.where !== 'string' || !e.where.trim()) { bad('where는 비지 않은 문자열'); continue; }
+            e.where = e.where.trim();
+          }
+          if (e.item === null) delete e.item;
+          else if (e.item !== undefined) {
+            if (typeof e.item !== 'string' || !ITEM_NAME.test(e.item)) { bad(`item은 ${NAME_WHY}`); continue; }
+          }
+          if (e.count === null) delete e.count;
+          else if (e.count !== undefined && !posInt(e.count)) { bad('count는 1 이상의 정수'); continue; }
+          if (e.to === null) delete e.to;
+          else if (e.to !== undefined) {
+            const to = parseTo(e.to);
+            if (!to) { bad('to는 비지 않은 이름 또는 이름 배열'); continue; }
+            e.to = to;
+          }
+        } else {
+          if (typeof e.id !== 'string' || !e.id.trim()) { bad(`${op}에는 비지 않은 id가 필요함`); continue; }
+          e.id = e.id.trim();
+          if (op === 'propose') {
+            if (typeof e.note !== 'string' || !e.note.trim()) { bad('propose에는 비지 않은 note가 필요함'); continue; }
+            e.note = trimCap(e.note, label, 'note');
+          } else if (Object.hasOwn(e, 'note')) {
+            if (e.note === null) delete e.note;
+            else if (typeof e.note !== 'string' || !e.note.trim()) {
+              drop(`${label}의 note ${show(e.note)} 뺌(${typeof e.note === 'string' ? '비지 않은 글자' : '글자가 아님'})`);
+              delete e.note;
+            } else {
+              e.note = trimCap(e.note, label, 'note');
+            }
+          }
+          if (op === 'propose' || op === 'start') {
+            if (e.to === null) delete e.to;
+            else if (e.to !== undefined) {
+              const to = parseTo(e.to);
+              if (!to) { bad('to는 비지 않은 이름 또는 이름 배열'); continue; }
+              e.to = to;
+            }
+          }
+        }
+        kept.push(e);
+      }
+      if (kept.length > 0) a.coop = kept;
+      else delete a.coop;
+    }
+  }
   return null;
 }
 

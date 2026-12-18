@@ -223,6 +223,60 @@ public static class AITravelRules
     // cell observed at all (unknown is still no edge); also as the goal itself. null: the search as before
     public static List<Cell> KnownPath(Cell start, Cell goal, IDictionary<Cell, bool> observed, Func<Cell, bool> allowed = null, float tolerance = 0f, Func<Cell, bool> openToo = null)
         => KnownPathCapped(start, goal, observed, allowed, tolerance, openToo, int.MaxValue, out _, out _);
+
+    // True when (x, y) lies inside any avoid circle without stepping strictly outward from a start inside that circle.
+    public static bool AvoidTileBlocked((int x, int y, int r)[] avoidZones, int x, int y, float startX, float startY)
+    {
+        if (avoidZones == null || avoidZones.Length == 0) return false;
+        for (int i = 0; i < avoidZones.Length; i++)
+        {
+            var z = avoidZones[i];
+            long r2 = (long)z.r * z.r;
+            long dx = x - z.x, dy = y - z.y;
+            long d2 = dx * dx + dy * dy;
+            if (d2 > r2) continue;
+            double sdx = startX - z.x, sdy = startY - z.y;
+            double s2 = sdx * sdx + sdy * sdy;
+            if (s2 <= r2 && (double)d2 > s2) continue;
+            return true;
+        }
+        return false;
+    }
+
+    // Order-sensitive hash of active avoid zone tuples for change detection during live walking.
+    public static long AvoidZonesHash((int x, int y, int r)[] avoidZones)
+    {
+        if (avoidZones == null || avoidZones.Length == 0) return 0L;
+        unchecked
+        {
+            long h = 1469598103934665603L;
+            for (int i = 0; i < avoidZones.Length; i++)
+            {
+                h = (h ^ avoidZones[i].x) * 1099511628211L;
+                h = (h ^ avoidZones[i].y) * 1099511628211L;
+                h = (h ^ avoidZones[i].r) * 1099511628211L;
+            }
+            return h == 0L ? 1L : h;
+        }
+    }
+
+    // Two-pass known-tile pathfinding: first routes completely around active avoid zones (allowing outward escape from inside),
+    // falling back to the unrestricted search only when no detour exists (e.g. target itself lies inside a zone).
+    public static List<Cell> KnownPathAvoiding(
+        Cell start, Cell goal, IDictionary<Cell, bool> observed,
+        Func<Cell, bool> allowed, float tolerance, Func<Cell, bool> openToo,
+        (int x, int y, int r)[] avoidZones, out bool usedFallback)
+    {
+        usedFallback = false;
+        if (avoidZones != null && avoidZones.Length > 0)
+        {
+            Func<Cell, bool> allowedAvoiding = n => (allowed == null || allowed(n)) && !AvoidTileBlocked(avoidZones, n.X, n.Y, start.X, start.Y);
+            var detour = KnownPath(start, goal, observed, allowedAvoiding, tolerance, openToo);
+            if (detour != null) return detour;
+            usedFallback = true;
+        }
+        return KnownPath(start, goal, observed, allowed, tolerance, openToo);
+    }
     // 이동 문 고침 review-1 R2: the same search with a ceiling — at most maxCells cells taken off the queue (capped: it stopped there,
     // no way said); dequeued: how many it took (the cost). int.MaxValue: KnownPath as before
     public static List<Cell> KnownPathCapped(Cell start, Cell goal, IDictionary<Cell, bool> observed, Func<Cell, bool> allowed, float tolerance, Func<Cell, bool> openToo, int maxCells, out bool capped, out int dequeued)

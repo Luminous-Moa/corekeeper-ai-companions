@@ -17,6 +17,7 @@
 //                        no tile can take now): the fact and how a member asks for the plan made again (the answer's "farm_plan")
 using System;
 using System.Collections.Generic;
+using PugTilemap;
 using Unity.Entities;
 using Unity.Mathematics;
 using UnityEngine;
@@ -124,17 +125,230 @@ public static class AIFarmPlotBook
 
     // ------------------------------------------------------------------ the field from what a member sees
 
-    // AIFarm.Observe (every 5 s): the dug-up ground in view inside a base (one the host dug, another member's, an old plot) is put into
-    // the field. view: the tiles in view from pos (AIVision.ViewRect).
-    public static void Adopt(AITileReader tr, float3 pos, AIViewRect view)
+    static int _hostHoeFrame = -1;
+    static string _hostHoeWorld;
+    static Unity.NetCode.NetworkTick _hostHoeTick = Unity.NetCode.NetworkTick.Invalid;
+    static bool _hostHoeTickInit;
+    static float _hostHoeSeenAt = -999f;
+    static Entity _cachedHost;
+    static World _cachedHostWorld;
+    static readonly Dictionary<int2, bool> _prevHoeTileDug = new Dictionary<int2, bool>();
+    static string _occErr;
+
+    static void ResetHostHoe(World server, string worldId, Entity host)
     {
-        var b = Book(); int n = 0;
+        _hostHoeWorld = worldId;
+        _cachedHostWorld = server;
+        _cachedHost = host;
+        _hostHoeTick = Unity.NetCode.NetworkTick.Invalid;
+        _hostHoeTickInit = false;
+        _hostHoeSeenAt = -999f;
+        _prevHoeTileDug.Clear();
+    }
+
+    static bool TryReadOccupancy(World server, Entity viewer, out HashSet<int2> blocked, out HashSet<int2> occupied)
+    {
+        blocked = null; occupied = null;
+        if (server == null) return false;
+        try
+        {
+            blocked = AIObjects.BlockedInView(server, viewer, out _);
+            occupied = AIObjects.OccupiedInView(server, viewer);
+            if (blocked == null || occupied == null) return false;
+            _occErr = null;
+            return true;
+        }
+        catch (Exception e)
+        {
+            string msg = e.GetType().Name + ": " + e.Message;
+            if (_occErr != msg)
+            {
+                _occErr = msg;
+                AIPlayerSpikeMod.LogError("FARM: occupancy read failed; deferring plot adoption", e);
+            }
+            return false;
+        }
+    }
+
+    static void SnapshotHoeRegion(AITileReader tr, int2 start, int k)
+    {
+        _prevHoeTileDug.Clear();
+        if (!tr.Ok || k <= 1) return;
+        for (int dx = -1; dx <= k; dx++)
+            for (int dy = -1; dy <= k; dy++)
+            {
+                var t = new int2(start.x + dx, start.y + dy);
+                tr.Read(t, out var cell);
+                _prevHoeTileDug[t] = cell.HasDug;
+            }
+    }
+
+    // Watches the local host player's GhostEffectEventBuffer once per frame for HoeSlot DigGround events and adopts newly hoed base tiles.
+    public static void ObserveHostHoe(World server)
+    {
+        int frame = Time.frameCount;
+        if (_hostHoeFrame == frame) return;
+        _hostHoeFrame = frame;
+        if (server == null || !server.IsCreated) return;
+        string w = AIPlayerSpikeMod.WorldId ?? "";
+        bool resetNeeded = w != _hostHoeWorld || !ReferenceEquals(_cachedHostWorld, server);
+        var em = server.EntityManager;
+        Entity host = resetNeeded ? Entity.Null : _cachedHost;
+        if (host == Entity.Null || !AIBody.IsHostEntity(server, host))
+        {
+            host = AIBody.HostEntity(server);
+            if (resetNeeded || host != _cachedHost)
+                ResetHostHoe(server, w, host);
+        }
+        if (host == Entity.Null || !em.Exists(host)) return;
+
+        float now = Time.realtimeSinceStartup;
+        bool holdingHoe = false;
+        bool holdingShovel = false;
+        if (em.HasComponent<PlayerEquipment.EquipmentSlotCD>(host))
+        {
+            var st = em.GetComponentData<PlayerEquipment.EquipmentSlotCD>(host).slotType;
+            holdingHoe = st == PlayerEquipment.EquipmentSlotType.HoeSlot;
+            holdingShovel = st == PlayerEquipment.EquipmentSlotType.ShovelSlot;
+            if (holdingHoe) _hostHoeSeenAt = now;
+            else if (holdingShovel) _hostHoeSeenAt = -999f;
+        }
+        bool recentHoe = holdingHoe || (!holdingShovel && now - _hostHoeSeenAt <= 1f);
+        if (!recentHoe) _prevHoeTileDug.Clear();
+
+        AIFarm.ToolRange hoeRange = default;
+        bool hasMultiHoe = false;
+        if (holdingHoe && em.HasComponent<EquippedObjectCD>(host))
+        {
+            hoeRange = AIFarm.ReadToolRange(server, host, em.GetComponentData<EquippedObjectCD>(host).containedObject);
+            hasMultiHoe = hoeRange.Read && hoeRange.K > 1 && hoeRange.GameStartRead;
+        }
+
+        if (!em.HasBuffer<GhostEffectEventBuffer>(host))
+        {
+            if (hasMultiHoe) SnapshotHoeRegion(new AITileReader(server), hoeRange.GameStart, hoeRange.K);
+            return;
+        }
+        var buf = em.GetBuffer<GhostEffectEventBuffer>(host, true);
+
+        // First observation after world/server/host reset: record baseline tick only, never adopt past buffered events.
+        if (!_hostHoeTickInit)
+        {
+            var initMax = Unity.NetCode.NetworkTick.Invalid;
+            for (int i = 0; i < buf.Length; i++)
+            {
+                var ev = buf[i];
+                if (!ev.Tick.IsValid) continue;
+                if (!initMax.IsValid || ev.Tick.IsNewerThan(initMax)) initMax = ev.Tick;
+            }
+            _hostHoeTick = initMax;
+            _hostHoeTickInit = true;
+            if (hasMultiHoe) SnapshotHoeRegion(new AITileReader(server), hoeRange.GameStart, hoeRange.K);
+            return;
+        }
+        if (buf.Length == 0)
+        {
+            if (hasMultiHoe) SnapshotHoeRegion(new AITileReader(server), hoeRange.GameStart, hoeRange.K);
+            return;
+        }
+
+        var maxTick = _hostHoeTick;
+        bool hasNewDig = false;
+        for (int i = 0; i < buf.Length; i++)
+        {
+            var ev = buf[i];
+            if (!ev.Tick.IsValid) continue;
+            if (_hostHoeTick.IsValid && !ev.Tick.IsNewerThan(_hostHoeTick)) continue;
+            if (!maxTick.IsValid || ev.Tick.IsNewerThan(maxTick)) maxTick = ev.Tick;
+            if (ev.value.effectID == EffectID.DigGround) hasNewDig = true;
+        }
+        if (!hasNewDig || !recentHoe)
+        {
+            _hostHoeTick = maxTick;
+            if (hasMultiHoe) SnapshotHoeRegion(new AITileReader(server), hoeRange.GameStart, hoeRange.K);
+            return;
+        }
+
+        var cand = new List<int2>();
+        for (int i = 0; i < buf.Length; i++)
+        {
+            var ev = buf[i];
+            if (!ev.Tick.IsValid) continue;
+            if (_hostHoeTick.IsValid && !ev.Tick.IsNewerThan(_hostHoeTick)) continue;
+            if (ev.value.effectID != EffectID.DigGround) continue;
+            var t = AIBody.TileOf(ev.value.position1);
+            if (!cand.Contains(t)) cand.Add(t);
+        }
+        _hostHoeTick = maxTick;
+
+        var tr = new AITileReader(server);
+        if (!tr.Ok) return;
+
+        // Multi-tile hoes can overflow GhostEffectEventBuffer (capacity 3); include placement-square tiles that newly transitioned from undug to dug.
+        if (hasMultiHoe)
+        {
+            foreach (var t in AIFarmRange.Tiles(hoeRange.GameStart, hoeRange.K))
+                if (!cand.Contains(t) && _prevHoeTileDug.TryGetValue(t, out bool wasDug) && !wasDug)
+                    cand.Add(t);
+        }
+        if (cand.Count == 0)
+        {
+            if (hasMultiHoe) SnapshotHoeRegion(tr, hoeRange.GameStart, hoeRange.K);
+            return;
+        }
+
+        if (!TryReadOccupancy(server, host, out var blocked, out var occupied))
+        {
+            if (hasMultiHoe) SnapshotHoeRegion(tr, hoeRange.GameStart, hoeRange.K);
+            return;
+        }
+        var crops = AIFarm.CropsInView(server, AIBody.Pos(server, host));
+        var b = Book();
         var baseAt = MakeBaseAt(BaseList(out _));
+        long unix = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        int added = 0;
+        for (int i = 0; i < cand.Count; i++)
+        {
+            var t = cand[i];
+            if (b.Has(t)) continue;
+            tr.Read(t, out var cell);
+            if (!cell.HasDug || cell.Top.tileType == TileType.pit) continue;
+            bool inBase = baseAt(t) >= 0;
+            bool hasCrop = crops != null && crops.ContainsKey(t);
+            bool blockedTile = t.Equals(int2.zero)
+                || blocked.Contains(t)
+                || (!hasCrop && occupied.Contains(t));
+            if (!AIFarmAdoptRule.ShouldAdopt(inBase, blockedTile, inFarmZone: false, hasCrop: hasCrop, isWatered: false, hostHoed: true)) continue;
+            if (b.Note(t, unix)) added++;
+        }
+        if (added > 0)
+        {
+            AIPlayerSpikeMod.Log($"FARM: {added} host-hoed tile(s) joined the field; field {b.Count} plot(s)");
+            Save();
+        }
+        if (hasMultiHoe) SnapshotHoeRegion(tr, hoeRange.GameStart, hoeRange.K);
+    }
+
+    // AIFarm.Observe (every 5 s): adopts dug-up tiles in view that satisfy AIFarmAdoptRule (in base, not blocked by core/object, and in farm zone / has crop / watered).
+    public static void Adopt(World server, Entity player, AITileReader tr, float3 pos, AIViewRect view)
+    {
+        if (!TryReadOccupancy(server, player, out var blocked, out var occupied)) return;
+        var b = Book(); int n = 0;
+        var baseAt = MakeBaseAt(BaseList(out _), out var inMainFarm);
+        var crops = AIFarm.CropsInView(server, pos);
         for (int x = view.X0; x <= view.X1; x++)
             for (int z = view.Y0; z <= view.Y1; z++)
             {
                 var t = new int2(x, z);
-                if (b.Has(t) || !AIVision.CanSee(pos, t) || !AIFarm.IsDug(tr, t) || baseAt(t) < 0) continue;
+                if (b.Has(t) || !AIVision.CanSee(pos, t) || !AIFarm.IsDug(tr, t)) continue;
+                bool inBase = baseAt(t) >= 0;
+                bool hasCrop = crops != null && crops.ContainsKey(t);
+                bool blockedTile = t.Equals(int2.zero)
+                    || blocked.Contains(t)
+                    || (!hasCrop && occupied.Contains(t));
+                bool inFarmZone = inMainFarm != null && inMainFarm(t);
+                bool isWatered = AIFarm.IsWatered(tr, t);
+                if (!AIFarmAdoptRule.ShouldAdopt(inBase, blockedTile, inFarmZone, hasCrop, isWatered, hostHoed: false)) continue;
                 if (b.Note(t, DateTimeOffset.UtcNow.ToUnixTimeSeconds())) n++;
             }
         if (n == 0) return;
@@ -166,10 +380,12 @@ public static class AIFarmPlotBook
 
     // Single tile-to-base predicate shared across BaseAt, Adopt, Pick, and OutsideFarmRoom so usable farm zones of the main base
     // always belong to the main base (including tiles outside base range or overlapping an outpost).
-    private static Func<int2, int> MakeBaseAt(List<ShareBase> bases)
+    private static Func<int2, int> MakeBaseAt(List<ShareBase> bases) => MakeBaseAt(bases, out _);
+    private static Func<int2, int> MakeBaseAt(List<ShareBase> bases, out Func<int2, bool> mainFarm)
     {
         int mainIdx = bases.FindIndex(b => b.Main);
         var inMainFarm = mainIdx >= 0 ? AIBasePlan.MainFarmZonePred() : null;
+        mainFarm = inMainFarm;
         return t => AIFarmScope.BaseAtWithFarm(
             AIShareBases.IndexAt(bases, t.x, t.y, AIBase.StandRadius),
             mainIdx,
@@ -254,6 +470,8 @@ public static class AIFarmPlotBook
     {
         if (s?.plan == null) return null;
         if (s.plan.Room == 0 && s.plan.Left > 0) { string widen = AIBasePlan.FarmWidenLine(AIBody.TileOf(s.me)); if (widen != "") return widen; }
+        if (s.plan.GroundFixLeft > 0 && s.plan.GroundTodo == 0 && !string.IsNullOrEmpty(s.plan.GroundFixBlockedWhy))
+            return $"바닥 고르기 남은 {s.plan.GroundFixLeft}칸을 지금 할 수 없음({s.plan.GroundFixBlockedWhy})";
         return SeedsUnfit(s);
     }
 

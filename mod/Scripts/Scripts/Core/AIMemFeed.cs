@@ -504,3 +504,66 @@ public sealed class AIMemPresence
         _pruned = utc; _pruneAt = Math.Max(256, 2 * _last.Count);
     }
 }
+
+// Suppresses duplicate chest contents writes within the same Unix second when the tile, slot counts,
+// and sorted item counts are unchanged. Placed reads are always recorded.
+public sealed class AIMemChestReadGuard
+{
+    private struct Entry
+    {
+        public long Unix;
+        public int X, Y, Slots, Free;
+        public string Sig;
+    }
+
+    private readonly Dictionary<string, Entry> _last = new Dictionary<string, Entry>();
+
+    public static string BuildSignature(IReadOnlyList<int> ids, IReadOnlyList<KeyValuePair<string, int>> items)
+    {
+        if (ids == null || items == null) return "";
+        int n = Math.Min(ids.Count, items.Count);
+        if (n == 0) return "";
+        bool sorted = true;
+        for (int i = 1; i < n; i++)
+            if (ids[i] < ids[i - 1]) { sorted = false; break; }
+        int[] order = null;
+        if (!sorted)
+        {
+            order = new int[n];
+            for (int i = 0; i < n; i++) order[i] = i;
+            Array.Sort(order, (a, b) => ids[a] < ids[b] ? -1 : ids[a] > ids[b] ? 1 : 0);
+        }
+        var sb = new StringBuilder(n * 8);
+        for (int i = 0; i < n; i++)
+        {
+            int idx = order == null ? i : order[i];
+            if (i > 0) sb.Append(',');
+            sb.Append(ids[idx].ToString(CultureInfo.InvariantCulture));
+            sb.Append(':');
+            sb.Append(items[idx].Value.ToString(CultureInfo.InvariantCulture));
+        }
+        return sb.ToString();
+    }
+
+    public bool ShouldRecord(string entityKey, string via, long unix, int x, int y, int slots, int free, IReadOnlyList<int> ids, IReadOnlyList<KeyValuePair<string, int>> items)
+    {
+        if (string.IsNullOrEmpty(entityKey)) return true;
+        string sig = BuildSignature(ids, items);
+        var cur = new Entry { Unix = unix, X = x, Y = y, Slots = slots, Free = free, Sig = sig };
+        if (!string.Equals(via, "placed", StringComparison.Ordinal)
+            && _last.TryGetValue(entityKey, out var prev)
+            && prev.Unix == unix && prev.X == x && prev.Y == y && prev.Slots == slots && prev.Free == free && string.Equals(prev.Sig, sig, StringComparison.Ordinal))
+            return false;
+        _last[entityKey] = cur;
+        return true;
+    }
+
+    public void ClearTile(int x, int y)
+    {
+        if (_last.Count == 0) return;
+        List<string> drop = null;
+        foreach (var kv in _last)
+            if (kv.Value.X == x && kv.Value.Y == y) (drop ?? (drop = new List<string>())).Add(kv.Key);
+        if (drop != null) foreach (var k in drop) _last.Remove(k);
+    }
+}

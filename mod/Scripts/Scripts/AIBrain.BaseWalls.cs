@@ -58,6 +58,14 @@ public static partial class AIBrain
     internal static bool MoveTrappedOpen(TunnelSkill sk)
         => sk != null && !sk.UserCommand && _mcTrapped.Open(MbWho, sk.Key, UnityEngine.Time.realtimeSinceStartup);
 
+    // Opens the shared base perimeter for a candidate key offered while trapped (matches WalkPolicy.OpenOwnEdge).
+    internal static bool MoveTrappedEdgeKey(string key)
+        => !string.IsNullOrEmpty(key) && AIEdge.AnyPlanActive && _mcTrapped.Open(MbWho, key, UnityEngine.Time.realtimeSinceStartup);
+
+    // True when a candidate key was offered during a trapped exploration verdict (matches WalkPolicy.StartTrapped).
+    internal static bool MoveTrappedOpenKey(string key)
+        => !string.IsNullOrEmpty(key) && _mcTrapped.Open(MbWho, key, UnityEngine.Time.realtimeSinceStartup);
+
     internal static bool IsDebtCandidate(AICandidate c) => c != null && c.kind == "place" && c.placeDebtFill;
 
     internal static List<AICandidate> DigFillRows(World server, Entity player, List<string> blocks)

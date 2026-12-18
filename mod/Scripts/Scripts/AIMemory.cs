@@ -349,7 +349,15 @@ public static class AIMemory
     private static void ObserveStations(World server, Entity player, float3 pos, long unix, AIMemoryChanges changes)
     {
         var inView = new Dictionary<int2, AICraft.Station>();
-        try { foreach (var s in AICraft.StationsInView(server, player)) inView[AIBody.TileOf(s.pos)] = s; }
+        try
+        {
+            foreach (var s in AICraft.StationsInView(server, player)) inView[AIBody.TileOf(s.pos)] = s;
+            foreach (var s in AIPlaceGoal.PowerFacilitiesInView(server, player))
+            {
+                var t = AIBody.TileOf(s.pos);
+                if (!inView.ContainsKey(t)) inView[t] = s;
+            }
+        }
         catch (Exception e) { AIPlayerSpikeMod.LogError("MEMORY: stations in view failed", e); return; }
         foreach (var kv in inView)
         {

@@ -134,7 +134,8 @@ public enum PolicyEventKind
     BaseAreaStart = 10,
     BaseUnchanged = 11,
     BaseChanged = 12,
-    FarmPlanAsk = 13
+    FarmPlanAsk = 13,
+    BasePlanPref = 14
 }
 
 public enum SessionEventKind
@@ -592,6 +593,16 @@ public sealed partial class EventRecord
             answerReport: answerReport,
             subKind: (int)PolicyEventKind.FarmPlanAsk,
             payload: new PolicyFarmAskPayload(reply));
+
+    public static EventRecord PolicyBasePlanPref(int orderId, string summary, int answerReport, long unix = 0, int goalRev = 0)
+        => new EventRecord(
+            EventKind.PolicyChanged,
+            unix: unix,
+            goalRev: goalRev,
+            answerReport: answerReport,
+            subKind: (int)PolicyEventKind.BasePlanPref,
+            rawWhy: summary ?? "",
+            subject: orderId > 0 ? new EventSubject(orderId: orderId) : null);
 
     public static EventRecord SessionHostStopped(string why, IReadOnlyList<int> closedIds, bool hadPlan, long unix = 0, int goalRev = 0, long timelineSeq = 0)
         => new EventRecord(
@@ -1070,6 +1081,10 @@ public static partial class AIReportEvents
                 var r = (ev.Payload as PolicyFarmAskPayload)?.Reply;
                 return r == null ? "" : BasePlanFarmWords.AskText(r);
             }
+            case PolicyEventKind.BasePlanPref:
+                return s.OrderId > 0
+                    ? $"기지·밭 설계 선호 반영(호스트 지시 #{IdText(s.OrderId)}): {ev.RawWhy}"
+                    : $"기지·밭 설계 선호 반영: {ev.RawWhy}";
             default:
                 return "";
         }

@@ -100,6 +100,7 @@ public static partial class AIMemSql
     public static void ChestGone(ObjectID id, int2 t, long unix)
     {
         var m = Cur; if (m == null) return;
+        m.chestReadGuard.ClearTile(t.x, t.y);
         m.feed.Chest(null, id.ToString(), (int)id, t.x, t.y, "absence", "in_view", true, unix);
     }
 
@@ -113,8 +114,10 @@ public static partial class AIMemSql
         var items = new List<KeyValuePair<string, int>>(ids.Count);
         foreach (int k in ids) items.Add(new KeyValuePair<string, int>(((ObjectID)k).ToString(), v.items[(ObjectID)k]));
         string key = Key(server, v.entity);
-        m.chestPresence[key] = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-        m.feed.Chest(key, v.id.ToString(), (int)v.id, t.x, t.y, "contents", via, true, DateTimeOffset.UtcNow.ToUnixTimeSeconds(), v.slots, v.free, items, ids);
+        long unix = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        m.chestPresence[key] = unix;
+        if (!m.chestReadGuard.ShouldRecord(key, via, unix, t.x, t.y, v.slots, v.free, ids, items)) return;
+        m.feed.Chest(key, v.id.ToString(), (int)v.id, t.x, t.y, "contents", via, true, unix, v.slots, v.free, items, ids);
     }
 
     // ------------------------------------------------------------------ exits and placings (기억 SQLite B3)

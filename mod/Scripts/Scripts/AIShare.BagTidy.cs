@@ -18,6 +18,7 @@ public static partial class AIShare
         public Dictionary<string, int> T1Kept;   // 가방 남김 실기 D3: what the last T1 (chest sorting on) kept as this plan's takes — the next T3 keeps it too, once
         public string T1KeptSource = "", LastPlanSource = "";   // 재검수 3 사소-1: that T1's plan, the plan set last (AIShare.TidyPlanSet)
         public readonly HashSet<string> T3Failed = new HashSet<string>(StringComparer.Ordinal);
+        public readonly Dictionary<string, int> T3WalkRetries = new Dictionary<string, int>(StringComparer.Ordinal);
         public bool T3Running;
         public string Doing = "", DoingItem = "", DoingWhere = ""; public int DoingCount;   // me.bag_tidy while an errand runs
         public string RowsSig = "", WaitSig = "";   // the last T3 / ⑥ rows logged (one line when they change)
@@ -30,7 +31,7 @@ public static partial class AIShare
     internal static void TidyIdleStart(string source, PlanStep at, IList<PlanStep> rest, IList<PlanStep> done)
     {
         if (!AITestSwitches.ChestSortActive) return;
-        var r = Bag; r.T3Source = source ?? ""; r.T3Rest = new List<PlanStep>(); r.T3Failed.Clear(); r.T3Running = false; r.RowsSig = "";
+        var r = Bag; r.T3Source = source ?? ""; r.T3Rest = new List<PlanStep>(); r.T3Failed.Clear(); r.T3WalkRetries.Clear(); r.T3Running = false; r.RowsSig = "";
         if (at != null) r.T3Rest.Add(at);
         if (rest != null) r.T3Rest.AddRange(rest);
         r.T3Taken = AIShareRules.MergeTaken(AIShareRules.PlanTaken(done), AIShareRules.T1KeptFor(r.T1KeptSource, r.LastPlanSource) ? r.T1Kept : null); r.T1Kept = null;   // 가방 남김 실기 D3 · 재검수 3 사소-1
@@ -113,21 +114,34 @@ public static partial class AIShare
         r.Doing = $"{item} {count} → 상자 {Tile(where)}{(role == "" ? "" : "(" + role + ")")}에 넣는 중";
         AIPlanner.UnusedRowApplied(item, where);   // 안 쓰는 물건 정리 X7a: the gear move this row carries (none: a bag row)
     }
-    // it ended: done — the event 'tidy: …' (where it went); not done — the item is left out of this wait, an event
-    internal static void TidyErrandEnded(bool wait, bool ok, TidyFailKind failKind = TidyFailKind.SkillFailed, string skillReason = "")
+    // Records the end of an idle tidy errand; WalkBlocked allows up to ShareTidyGate.MaxWalkRetries retries before excluding the item.
+    internal static void TidyErrandEnded(bool wait, bool ok, TidyFailKind failKind = TidyFailKind.SkillFailed, string skillReason = "", ErrandFailKind errandFail = ErrandFailKind.Other)
     {
         var r = Bag; string item = r.DoingItem, where = r.DoingWhere; int n = r.DoingCount;
         if (!wait) r.T3Running = false;
         r.Doing = ""; r.DoingItem = ""; r.DoingWhere = "";
         AIPlanner.UnusedRowEnded(ok);
         if (item == "") return;
+        string logWhy = failKind == TidyFailKind.NoChestRoute ? "넣을 상자 줄을 만들지 못함(길·자리)" : (skillReason ?? "");
         if (ok) { AIPlanner.AddEventRecord(EventRecord.StorageTidyMoved(item, n, RoleFactAt(where), Tile(where)), force: true); TidyPut(item, where); }
+        else if (failKind != TidyFailKind.NoChestRoute && errandFail == ErrandFailKind.WalkBlocked)
+        {
+            var retries = wait ? AIPlanner.Cur.TidyWait.WalkRetries : r.T3WalkRetries;
+            int tries = (retries.TryGetValue(item, out int cur) ? cur : 0) + 1;
+            retries[item] = tries;
+            if (tries <= ShareTidyGate.MaxWalkRetries)
+            {
+                AIPlayerSpikeMod.Log($"{(wait ? "TIDYWAIT" : "SHARE " + AIAgent.Cur.Name + ": tidy T3")} row {item} {n} {where} walk blocked retry {tries}/{ShareTidyGate.MaxWalkRetries}: {logWhy}");
+                return;
+            }
+            if (wait) AIPlanner.Cur.TidyWait.Failed.Add(item); else r.T3Failed.Add(item);
+            AIPlanner.AddEventRecord(EventRecord.StorageTidyFailed(item, failKind, skillReason), force: true);
+        }
         else
         {
             if (wait) AIPlanner.Cur.TidyWait.Failed.Add(item); else r.T3Failed.Add(item);
             AIPlanner.AddEventRecord(EventRecord.StorageTidyFailed(item, failKind, skillReason), force: true);
         }
-        string logWhy = failKind == TidyFailKind.NoChestRoute ? "넣을 상자 줄을 만들지 못함(길·자리)" : (skillReason ?? "");
         AIPlayerSpikeMod.Log($"{(wait ? "TIDYWAIT" : "SHARE " + AIAgent.Cur.Name + ": tidy T3")} row {item} {n} {where} {(ok ? "ok" : "failed: " + logWhy)}");
     }
     internal static void TidyErrandYield(bool wait)
@@ -160,7 +174,7 @@ public static partial class AIShare
     // tidy_ask's rows (4-2 조건 3): bag — what stays unless named (2-1 '물을 물건', gear out), less what the plan's stash names already;
     // soon — the deferred defaults (torch, Special) not foretold and not named. Each with its role chest and word, '(남은 단계가 씀)' when
     // the rest of the plan (the running one, or the stopped one T3 guards) names it
-    internal static void TidyAskRows(World w, Entity p, string planSource, out List<AIBagTidy.Row> bag, out List<AIBagTidy.Row> soon, List<AIBagTidy.Row> put = null)
+    internal static void TidyAskRows(World w, Entity p, string planSource, out List<AIBagTidy.Row> bag, out List<AIBagTidy.Row> soon, List<AIBagTidy.Row> put = null, AITunnel.MaterialPlans materialPlans = null)
     {
         bag = new List<AIBagTidy.Row>(); soon = new List<AIBagTidy.Row>();
         if (!AITestSwitches.ChestSortActive) return;
@@ -179,7 +193,7 @@ public static partial class AIShare
             bool tell = put != null && AIShareRules.PutTellKind(k);   // 가방 남김 실기 D1: the put row (null: none, as before)
             if (!ask && !defer && !tell || led.Named(it, planSource, now) || defer && led.Foretold(it, now)) continue;
             string to = "";
-            if (ask || defer) try { var spot = DepositChestIn(w, p, kv.Key, m.X, m.Y, main); if (spot != null) { string role = RoleAt(spot.Key); to = (role == "" ? "" : role + " ") + Tile(spot.Key); } } catch { }   // 재검수 3 사소-2: a put row's chest only when it is sent (PutRowsTo)
+            if (ask || defer) try { var spot = DepositChestInInternal(w, p, kv.Key, m.X, m.Y, main, materialPlans: materialPlans); if (spot != null) { string role = RoleAt(spot.Key); to = (role == "" ? "" : role + " ") + Tile(spot.Key); } } catch { }   // a put row's chest is resolved only when it is sent (PutRowsTo)
             var row = new AIBagTidy.Row { Item = it, N = kv.Value - held, To = to, Word = AIBagTidy.KindWord(k, it, PugDatabase.GetObjectInfo(kv.Key, 0)?.objectType.ToString()), Rest = rest != null && rest.Exists(s => s != null && s.Item == it) };
             (ask ? bag : defer ? soon : put).Add(row);
         }
@@ -212,12 +226,12 @@ public static partial class AIShare
         return found;
     }
     // 재검수 3 사소-2: the put rows' chests (the role and tile, as the bag / soon rows) — read only for a report that carries them
-    internal static void PutRowsTo(World w, Entity p, List<AIBagTidy.Row> put)
+    internal static void PutRowsTo(World w, Entity p, List<AIBagTidy.Row> put, AITunnel.MaterialPlans materialPlans = null)
     {
         var m = M; if (put == null || put.Count == 0 || !m.Placed || w == null) return;
         var main = AIShareBases.Main(SharedBases());
         foreach (var r in put)
-            try { if (Enum.TryParse(r.Item, out ObjectID id)) { var spot = DepositChestIn(w, p, id, m.X, m.Y, main); if (spot != null) { string role = RoleAt(spot.Key); r.To = (role == "" ? "" : role + " ") + Tile(spot.Key); } } } catch { }
+            try { if (Enum.TryParse(r.Item, out ObjectID id)) { var spot = DepositChestInInternal(w, p, id, m.X, m.Y, main, materialPlans: materialPlans); if (spot != null) { string role = RoleAt(spot.Key); r.To = (role == "" ? "" : role + " ") + Tile(spot.Key); } } } catch { }
     }
     static string RoleAt(string where) => RoleFactAt(where).Text;
     static ChestRoleFact RoleFactAt(string where)

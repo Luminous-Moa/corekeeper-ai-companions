@@ -88,23 +88,23 @@ public static class AIFrameProf
         public Scope(int i)
         {
             _i = i;
-            var a = _alloc; _a0 = a != null ? a() : 0; _g0 = a != null ? GC.CollectionCount(0) : 0;
+            var a = _scopeAlloc; _a0 = a != null ? a() : 0; _g0 = a != null ? GC.CollectionCount(0) : 0;
             _t0 = Stopwatch.GetTimestamp();
         }
         public void Dispose()
         {
             double ms = (Stopwatch.GetTimestamp() - _t0) * 1000.0 / Stopwatch.Frequency;
             var f = _cur; f.ms[_i] += ms; f.n[_i]++; if (ms > f.max[_i]) f.max[_i] = ms;
-            var a = _alloc;
+            var a = _scopeAlloc;
             if (a != null) { long d = AIAllocMeter.Delta(_a0, a(), _g0, GC.CollectionCount(0)); if (d > 0) f.bytes[_i] += d; }
         }
     }
 
-    // 모드성능2 R0 G0 (design-2.md 3-②): the bytes each section allocated, read from one counter picked once at the first frame
-    // end (AIAllocMeter.Pick: the main thread's own counter where the runtime keeps it, else the heap's used size when reading it
-    // is cheap, else off). AllocSource names it on the SECTIONS / GCSTAT lines; AllocNote is the probe's own words (GCSTAT start).
-    static Func<long> _alloc;
+    // Separate counters for per-scope sampling (_scopeAlloc) and frame-end GCSTAT fallback (_frameFallbackAlloc).
+    static Func<long> _scopeAlloc;
+    static Func<long> _frameFallbackAlloc;
     public static string AllocSource { get; private set; }
+    public static string ScopeAllocSource { get; private set; }
     public static string AllocNote { get; private set; } = "";
     static bool _allocPicked;
     static Func<long> ThreadCounter()
@@ -117,6 +117,12 @@ public static class AIFrameProf
         catch (Exception) { return null; }
     }
     static readonly Func<long> HeapUsed = () => GC.GetTotalMemory(false);
+    public static Func<bool> ScopeHeapCheck;
+    static bool ScopeHeapEnabled()
+    {
+        try { return ScopeHeapCheck != null && ScopeHeapCheck(); }
+        catch { return false; }
+    }
     internal static void PickAlloc(bool force = false)
     {
         if (_allocPicked && !force) return;
@@ -127,9 +133,14 @@ public static class AIFrameProf
         try { if (thread != null) { long t0 = thread(); var junk = new byte[probe]; moved = thread() - t0; GC.KeepAlive(junk); } } catch (Exception) { thread = null; }
         long ns = -1;
         try { var sw = Stopwatch.StartNew(); long x = 0; for (int i = 0; i < 200; i++) x += GC.GetTotalMemory(false) & 1; ns = (long)(sw.Elapsed.TotalMilliseconds * 1e6 / 200); GC.KeepAlive(x); } catch (Exception) { ns = -1; }
-        AllocSource = AIAllocMeter.Pick(thread == null ? -1 : moved, ns, probe);
-        _alloc = AllocSource == "thread" ? thread : AllocSource == "heap" ? HeapUsed : null;
-        AllocNote = $"alloc={AllocSource ?? "off"} (thread counter {(thread == null ? "none" : $"moved {moved} of {probe}")}, heap read {ns} ns)";
+        string picked = AIAllocMeter.Pick(thread == null ? -1 : moved, ns, probe);
+        bool scopeHeap = picked == "heap" && ScopeHeapEnabled();
+        AIAllocMeter.ResolveSources(picked, scopeHeap, out string scopeSrc, out string frameSrc, out string noteLabel);
+        AllocSource = frameSrc;
+        ScopeAllocSource = scopeSrc;
+        _scopeAlloc = scopeSrc == "thread" ? thread : scopeSrc == "heap" ? HeapUsed : null;
+        _frameFallbackAlloc = frameSrc == "thread" ? thread : frameSrc == "heap" ? HeapUsed : null;
+        AllocNote = $"alloc={noteLabel} (thread counter {(thread == null ? "none" : $"moved {moved} of {probe}")}, heap read {ns} ns)";
     }
     // the frame's allocation from the caller (AIPerf: Unity's frame allocation recorder) when it has one; null: from AllocSource
     public static Func<long> FrameAlloc;
@@ -139,7 +150,7 @@ public static class AIFrameProf
     public static readonly AIGcWindow Gc = new AIGcWindow();
     // 모드성능2 R0 P7: the preparation steps by size band (AIBrain.StepTimed), the tail of the BUDGET line
     public static readonly AIStepBands Steps = new AIStepBands();
-    public static string SectionsLineAndReset(float secs) => Sections.LineAndReset(secs, _count, _names, _top, AllocSource);
+    public static string SectionsLineAndReset(float secs) => Sections.LineAndReset(secs, _count, _names, _top, ScopeAllocSource);
     public static string GcLineAndReset(float secs)
     {
         long used = -1; try { used = GC.GetTotalMemory(false); } catch (Exception) { }
@@ -256,7 +267,7 @@ public static class AIFrameProf
         {
             long fa = -1;
             if (FrameAlloc != null) { try { fa = FrameAlloc(); } catch (Exception) { fa = -1; } }
-            else if (_alloc != null) { long a1 = _alloc(); fa = _frameA0 < 0 ? -1 : AIAllocMeter.Delta(_frameA0, a1, _frameAg, g0); _frameA0 = a1; _frameAg = g0; }
+            else if (_frameFallbackAlloc != null) { long a1 = _frameFallbackAlloc(); fa = _frameA0 < 0 ? -1 : AIAllocMeter.Delta(_frameA0, a1, _frameAg, g0); _frameA0 = a1; _frameAg = g0; }
             Gc.Frame(now, dtMs, g0 - _g0, fa);
         }
         if (_watchIds == null) { _watchIds = new int[AIPerfWatch.Watched.Length]; for (int k = 0; k < _watchIds.Length; k++) _watchIds[k] = Id(AIPerfWatch.Watched[k]); }

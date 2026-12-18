@@ -726,8 +726,9 @@ public static partial class AIBrain
 
     internal static TunnelPlan PlanCWithUnseen(World server, Entity player, int2 target, out string why, out bool unseenBlocked,
         bool walkOnly = false, bool noExplosive = false, bool allowEdge = false, Func<int2, ObjectID, bool> closeWall = null,
-        bool strictEdge = false, int maxFills = -1, [CallerFilePath] string callerFile = "", [CallerLineNumber] int callerLine = 0)
-        => PlanCCore(server, player, target, out why, out unseenBlocked, walkOnly, noExplosive, allowEdge, closeWall, strictEdge, maxFills, callerFile, callerLine);
+        bool strictEdge = false, int maxFills = -1, [CallerFilePath] string callerFile = "", [CallerLineNumber] int callerLine = 0,
+        SyncBatchScope syncBatch = null)
+        => PlanCCore(server, player, target, out why, out unseenBlocked, walkOnly, noExplosive, allowEdge, closeWall, strictEdge, maxFills, callerFile, callerLine, syncBatch: syncBatch);
 
     private static TunnelPlan PlanCCore(World server, Entity player, int2 target, out string why, out bool unseenBlocked, bool walkOnly, bool noExplosive,
         bool allowEdge, Func<int2, ObjectID, bool> closeWall, bool strictEdge, int maxFills, string callerFile, int callerLine, AITunnel.MaterialPlans materialPlans = null, SyncBatchScope syncBatch = null)
@@ -803,8 +804,7 @@ public static partial class AIBrain
             else
             {
                 if (materialPlans != null && !materialPlans.Closed && _building == null && policy == PlanPolicy.Plain &&
-                    !allowEdge && maxFills == -1 && !AITunnel.PlanBatch.WindowOff && !AITunnel.PlanBatch.MergeOff &&
-                    !AIWindowLeg.Inside((me.x, me.y), AIWindowLeg.Radius, (target.x, target.y)))
+                    !allowEdge && maxFills == -1 && !AITunnel.PlanBatch.WindowOff && !AITunnel.PlanBatch.MergeOff)
                     plan = AITunnel.PlanMaterial(server, player, target, out why, materialPlans, callerFile, callerLine);
                 else if (syncBatch != null && !allowEdge && !noExplosive && closeWall == null && !strictEdge && maxFills < 0)
                 {

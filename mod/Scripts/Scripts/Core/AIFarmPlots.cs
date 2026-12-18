@@ -179,6 +179,13 @@ public static class AIFarmCropRule
     public static bool FieldUnripe(bool hasPlant, bool hasGrowing, bool finished, bool dug) => FieldCrop(hasPlant, hasGrowing, dug) && !finished;
 }
 
+/// <summary>Decides whether an observed dug-up tile joins the shared farm ledger.</summary>
+public static class AIFarmAdoptRule
+{
+    public static bool ShouldAdopt(bool inBase, bool blockedByCoreOrObject, bool inFarmZone, bool hasCrop, bool isWatered, bool hostHoed)
+        => inBase && !blockedByCoreOrObject && (inFarmZone || hasCrop || isWatered || hostHoed);
+}
+
 // Where a hoe press may make a new plot inside the field's spots (the base's farm room): a tile out of them is
 // no field for the press (the size is made smaller or the tile skipped); inside them the inner rule decides (doors, objects).
 public sealed class AIFarmSpotField : IFarmField

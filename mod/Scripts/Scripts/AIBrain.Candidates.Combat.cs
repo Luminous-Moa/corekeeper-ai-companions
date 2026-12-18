@@ -27,7 +27,10 @@ public static partial class AIBrain
             bool baseIn = AIBaseInside.InShape(spawn);
             bool meIn = baseIn && AIBaseInside.InShape(me);
             if ((math.distance(o.pos.xz, (float2)spawn) > 4f || baseIn && !meIn) && $"retreat:{spawn.x},{spawn.y}" != curKey)
-                foreach (var step in AheadRetreat(spawn)) yield return step;   // (검수5 I1: OpenPlanC's, and the walk-only plan when the option asks it)
+            {
+                if (!HasActiveDangerAtLive(server, player, spawn.x, spawn.y, UnityEngine.Time.realtimeSinceStartup))
+                    foreach (var step in AheadRetreat(spawn)) yield return step;   // (검수5 I1: OpenPlanC's, and the walk-only plan when the option asks it)
+            }
         }
 
         // At low health (the step rules' R1 line) with no retreat and no near keep-away offered, an enemy with a way here within
@@ -69,6 +72,11 @@ public static partial class AIBrain
                 string k = $"retreat:{spawn.x},{spawn.y}";
                 if ((math.distance(o.pos.xz, (float2)spawn) > 4f || baseIn && !meIn) && k != curKey)
                 {
+                    if (HasActiveDangerAtLive(server, player, spawn.x, spawn.y, UnityEngine.Time.realtimeSinceStartup))
+                    {
+                        CombatAwayFar();
+                        return;
+                    }
                     // 검수 F1: the retreat only walks — the open known route (nothing to mine or break), even when breaking a
                     // jar or a root object on the way would be shorter; the dig plan only tells what blocks when there is none
                     var rp = OpenPlanC(server, player, spawn, out string rwhy);

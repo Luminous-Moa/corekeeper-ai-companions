@@ -218,7 +218,14 @@ public class HostWatchSkill : AISkill
     private Unity.Mathematics.float3 _start;
     private bool _started;
     internal Entity Target => _host;
-    public HostWatchSkill(Entity host) { Name = "기다리기(호스트 곁)"; _host = host; string rawKey = "wait:host:" + host.Index; SetWorkKey(rawKey, FailureWorkKeyFact.Named(rawKey, "wait:host:#")); }
+    public HostWatchSkill(Entity host, string label = null)
+    {
+        string who = string.IsNullOrEmpty(label) ? "호스트" : label;
+        Name = $"기다리기({who} 곁)";
+        _host = host;
+        string rawKey = "wait:host:" + host.Index;
+        SetWorkKey(rawKey, FailureWorkKeyFact.Named(rawKey, "wait:host:#"));
+    }
     private bool HostPos(World server, out Unity.Mathematics.float3 p)
     {
         p = default;
@@ -326,6 +333,19 @@ public static class AITestSwitches
         // captures the bag's fill items and the bases' range (AITunnel.PlanBatch.FillCapsFor) and a dig walk fills the route's water / pit / lava tiles
         AIFillCrossGame.LogItemsOnce();
         if (AITunnel.PlanBatch.FillCapsFor == null) AITunnel.PlanBatch.FillCapsFor = AIFillCrossGame.Capture;
+        if (AITunnel.PlanBatch.AvoidZonesFor == null || AIWalkStep.AvoidZonesFor == null)
+        {
+            Func<(int x, int y, int r)[]> avoidSnapshot = () =>
+            {
+                var zones = AIPlanner.AvoidZonesNow();
+                if (zones == null || zones.Count == 0) return null;
+                var snap = new (int x, int y, int r)[zones.Count];
+                for (int i = 0; i < zones.Count; i++) snap[i] = (zones[i].X, zones[i].Y, zones[i].R);
+                return snap;
+            };
+            if (AITunnel.PlanBatch.AvoidZonesFor == null) AITunnel.PlanBatch.AvoidZonesFor = avoidSnapshot;
+            if (AIWalkStep.AvoidZonesFor == null) AIWalkStep.AvoidZonesFor = avoidSnapshot;
+        }
         // 분해대 되찾기 자동: salvtake.off / salvtake.on — off wins, then on, else SalvTakeDefaultOn. A line at the first state and every change
         bool stOnFile = false, stOffFile = false;
         try { stOnFile = File.Exists(Path.Combine(Dir, "salvtake.on")); stOffFile = File.Exists(Path.Combine(Dir, "salvtake.off")); } catch { }

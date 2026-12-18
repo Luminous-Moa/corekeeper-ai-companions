@@ -36,7 +36,7 @@ public static class AIChestStock
         var bases = AIShare.SharedBases();
         var bk = new System.Text.StringBuilder();
         foreach (var b in bases) bk.Append(b.Id).Append('@').Append(b.X).Append(',').Append(b.Y).Append(';');
-        string key = $"{AIBase.ChestVer}|{AIBaseStockReader.State.Ver}|{AIChestWay.Ver}|{bk}|{System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(AIBaseArea.ShareNow ?? (object)"")}";
+        string key = $"{AIBase.ChestVer}|{AIBaseStockReader.State.Ver}|{AIChestWay.Ver}|{AIShare.ChestRolesVer}|{bk}|{System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(AIBaseArea.ShareNow ?? (object)"")}";
         string who = Who; float now = Time.realtimeSinceStartup;
         if (_snaps.TryGetValue(who, out var hit) && hit.Key == key && now < hit.Expiry) return hit;
         using (AIFrameProf.S("stock.snap"))
@@ -45,8 +45,9 @@ public static class AIChestStock
             foreach (var m in AIBase.KnownChests())
             {
                 int i = AIShareBases.IndexAt(bases, m.tile.x, m.tile.y);
+                var role = AIShare.ChestRoleOf(m.id, m.tile.x, m.tile.y);
                 var c = new StockChest { Key = AIPlaces.ObjectId("chest", m.id.ToString(), m.tile.x, m.tile.y), X = m.tile.x, Y = m.tile.y, BaseId = i >= 0 ? bases[i].Id : "",
-                    FromTable = m.fromTable, Opened = m.openedUnix != 0, Stale = m.tableStale, Fresh = m.tableFresh, Free = m.free, Slots = m.slots, Tag = AIShare.ChestRoleWord(m.id, m.tile.x, m.tile.y).Trim(), Way = AIChestWay.Of(m.tile) };
+                    FromTable = m.fromTable, Opened = m.openedUnix != 0, Stale = m.tableStale, Fresh = m.tableFresh, Free = m.free, Slots = m.slots, Role = role, Tag = role.Text, Way = AIChestWay.Of(m.tile) };
                 foreach (var kv in m.items) if (kv.Value > 0) c.Items[kv.Key.ToString()] = kv.Value;
                 s.Chests.Add(c); s.Mems.Add(m);
             }
@@ -57,16 +58,25 @@ public static class AIChestStock
                 if (st != null) p.Stale = st.Stale;
                 s.Parts.Add(p);
             }
-            s.Parts.Add(AIStockScope.Part(AIStockScope.KnowKey, AIStockScope.KnowLabel, s.Chests, true));
             if (_snaps.Count > 16) _snaps.Clear();
             _snaps[who] = s;
             return s;
         }
     }
 
+    // Collects chest tile coordinates currently in view once per call.
+    public static HashSet<int2> VisibleChestTiles(World world, Entity player) => AIInventory.VisibleChestTiles(world, player);
+
+    // Computes the active know scope (base chests, in-view chests, and just-looked chest) without caching.
+    public static StockPart BuildKnow(IList<StockChest> chests, HashSet<int2> visibleTiles, bool hasLooked, int2 lookedTile) =>
+        AIStockScope.BuildKnow(
+            chests,
+            visibleTiles == null ? null : (Func<int, int, bool>)((x, y) => visibleTiles.Contains(new int2(x, y))),
+            hasLooked ? (Func<int, int, bool>)((x, y) => x == lookedTile.x && y == lookedTile.y) : null);
+
     // the snapshot's chests (a copy of the list; the chests themselves are shared — read only)
     public static List<StockChest> Chests() => new List<StockChest>(Now().Chests);
-    // every scope the report sends whole: base:<id> per shared base, then know
+    // cached base:<id> scopes for each shared base
     public static List<StockPart> Parts() => new List<StockPart>(Now().Parts);
     public static StockPart Part(string scope) => Now().Parts.Find(p => p.Scope == scope);
     // the base a chest at (x, y) belongs to ("" outside every base) — team.base's rule
@@ -99,11 +109,18 @@ public static class AIChestStock
         return p;
     }
 
-    // The chests a take with this where takes from (AIInventory.ChestWhere; no where: every known chest = know)
-    public static StockPart TakeIn(World world, Entity player, string where, ObjectID item)
+    // Chests a take with this where takes from; omitted where resolves to the active know scope.
+    public static StockPart TakeIn(World world, Entity player, string where, ObjectID item, HashSet<int2> visibleTiles = null, long nowUnix = 0)
     {
-        if (string.IsNullOrEmpty(where) || where == "null") return Part(AIStockScope.KnowKey);
-        var s = Now(); var l = new List<StockChest>();
+        var s = Now();
+        if (string.IsNullOrEmpty(where) || where == "null")
+        {
+            var vis = visibleTiles ?? VisibleChestTiles(world, player);
+            long unix = nowUnix > 0 ? nowUnix : DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            bool hasLooked = AIBase.JustLooked(unix, out int2 lookedTile);
+            return BuildKnow(s.Chests, vis, hasLooked, lookedTile);
+        }
+        var l = new List<StockChest>();
         for (int i = 0; i < s.Chests.Count; i++) if (AIInventory.ChestWhere(world, player, where, s.Mems[i], item)) l.Add(s.Chests[i]);
         return AIStockScope.Part(AIStockScope.TakeKey(where), AIStockScope.TakeLabel(where), l, true);
     }
@@ -113,15 +130,36 @@ public static class AIChestStock
     // a chest the share count leaves out of the walking stock (AIShare.ReachStockOf)
     public static bool NoWayAt(int x, int y) => AIChestWay.Of(new int2(x, y)).NoWay;
 
-    // Captures one report snapshot (chests, memories, scope parts) for read-only report walks.
-    internal static ReportSnap SnapForReport()
+    // Captures one report snapshot with precomputed visibility, goal-target, just-looked, cached role, and active know scope.
+    internal static ReportSnap SnapForReport(HashSet<int2> visibleTiles, HashSet<int2> targetedTiles, bool hasLooked, int2 lookedTile)
     {
         var s = Now();
+        var chests = new List<StockChest>(s.Chests.Count);
+        for (int i = 0; i < s.Chests.Count; i++)
+        {
+            var c0 = s.Chests[i];
+            var tile = new int2(c0.X, c0.Y);
+            var copy = new StockChest
+            {
+                Key = c0.Key, X = c0.X, Y = c0.Y, BaseId = c0.BaseId,
+                FromTable = c0.FromTable, Opened = c0.Opened, Stale = c0.Stale, Fresh = c0.Fresh,
+                Free = c0.Free, Slots = c0.Slots,
+                Role = c0.Role, Tag = c0.Tag, Way = c0.Way,
+                InView = visibleTiles != null && visibleTiles.Contains(tile),
+                JustLooked = hasLooked && c0.X == lookedTile.x && c0.Y == lookedTile.y,
+                GoalTargeted = targetedTiles != null && targetedTiles.Contains(tile),
+                Items = new Dictionary<string, int>(c0.Items, StringComparer.Ordinal),
+            };
+            chests.Add(copy);
+        }
+        var parts = new List<StockPart>(s.Parts.Count + 1);
+        parts.AddRange(s.Parts);
+        parts.Add(BuildKnow(chests, visibleTiles, hasLooked, lookedTile));
         return new ReportSnap
         {
-            Chests = new List<StockChest>(s.Chests),
+            Chests = chests,
             Mems = new List<AIBase.ChestMem>(s.Mems),
-            Parts = new List<StockPart>(s.Parts),
+            Parts = parts,
         };
     }
 }

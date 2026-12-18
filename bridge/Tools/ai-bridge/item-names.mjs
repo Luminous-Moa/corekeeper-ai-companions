@@ -70,13 +70,16 @@ function protectedNames(report) {
 
 const protectedFields = new Set([
   'state.world.host.name', 'state.world.visible_players[].name', 'state.world.team.members[].name',
+  'state.world.team.coop[].by', 'state.world.team.coop[].what', 'state.world.team.coop[].where',
+  'state.world.team.coop[].to', 'state.world.team.coop[].partners',
+  'state.world.team.coop[].responses[].who', 'state.world.team.coop[].responses[].note',
   'recent.chat[].who', 'recent.chat[].text', 'recent.chat[].to',
   'state.work.host_orders[].text', 'state.work.host_orders[].note', 'state.body.open_requests[].reply',
-  'state.work.avoid[].why', 'state.work.extra[].why',
+  'state.work.avoid[].why', 'state.work.extra[].why', 'state.world.base.plan_prefs[].text',
 ]);
 const itemMaps = new Set(['state.body.me.bag', 'state.body.lost_on_down[].items', 'state.world.can_do.craft', 'state.world.can_do.smelt']);
 const itemFields = new Set([
-  'state.work.extra[].item',
+  'state.work.extra[].item', 'state.world.team.coop[].item',
   'state.body.inventory_actions.bag_slots[].item', 'state.body.inventory_actions.chest_ids[].desc',
   'state.body.me.bag_slots[].item', 'state.world.can_do.gather[]', 'recent.ended[].item',
   'timeline[].ended_counts.item', 'state.world.farm.hoe', 'state.body.chest_ids[].desc',
@@ -187,7 +190,9 @@ export function createItemNames(game) {
       return Object.fromEntries(Object.entries(v).map(([k, value]) => {
         const field = path ? path + '.' + k : k;
         const keep = protectedFields.has(field) || (path === 'timeline[]' &&
-          ((v.kind === 'chat' && ['who', 'text', 'to'].includes(k)) || (v.kind === 'my_decision' && k === 'why')));
+          ((v.kind === 'chat' && ['who', 'text', 'to'].includes(k))
+            || (v.kind === 'coop_event' && ['id', 'text'].includes(k))
+            || (v.kind === 'my_decision' && k === 'why')));
         return [itemMaps.has(path) ? item(k) : k, keep ? structuredClone(value) : visit(value, field)];
       }));
     }
@@ -287,7 +292,8 @@ export function createItemNames(game) {
     if (answer.decision === 'set') {
       const steps = answer.plan ?? [answer.goal];
       if (Array.isArray(steps)) steps.forEach((step, i) => {
-        for (const field of ['item', 'second', 'where']) convert(step, field, answer.plan == null ? 'goal' : 'plan[' + i + ']', true);
+        const fields = step?.do === 'follow' ? ['item', 'second'] : ['item', 'second', 'where'];
+        for (const field of fields) convert(step, field, answer.plan == null ? 'goal' : 'plan[' + i + ']', true);
       });
     }
     for (const key of ['extra', 'avoid', 'base']) {
@@ -297,6 +303,19 @@ export function createItemNames(game) {
       } else if (Array.isArray(value) && value.length) {
         answer[key] = value.filter((e, i) => convert(e, key === 'extra' ? 'item' : 'at', key + '[' + i + ']'));
         if (!answer[key].length) delete answer[key];
+      }
+    }
+    if (answer.coop != null) {
+      const coopOpenHelp = (e) => e && typeof e === 'object' && !Array.isArray(e)
+        && typeof e.op === 'string' && e.op.trim().toLowerCase() === 'open'
+        && typeof e.kind === 'string' && e.kind.trim().toLowerCase() === 'help';
+      if (Array.isArray(answer.coop)) {
+        if (answer.coop.length) {
+          answer.coop = answer.coop.filter((e, i) => !coopOpenHelp(e) || convert(e, 'item', 'coop[' + i + ']'));
+          if (!answer.coop.length) delete answer.coop;
+        }
+      } else if (coopOpenHelp(answer.coop)) {
+        if (!convert(answer.coop, 'item', 'coop')) delete answer.coop;
       }
     }
     for (const key of ['valuable', 'stash']) {

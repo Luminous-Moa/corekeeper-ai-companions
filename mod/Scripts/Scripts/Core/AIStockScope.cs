@@ -22,6 +22,8 @@ public sealed class StockChest        // one known chest of the snapshot
     public bool FromTable, Opened, Stale, Fresh;
     public int Free, Slots;
     public string Tag = "";           // the chest's role tag ("[장비]"; "" when none)
+    public ChestRoleFact Role = ChestRoleFact.None;
+    public bool InView, JustLooked, GoalTargeted;
     public Dictionary<string, int> Items = new Dictionary<string, int>(StringComparer.Ordinal);   // internal names → count
     public ChestWay Way;              // AIChestWay.Of(tile)
 }
@@ -79,6 +81,31 @@ public static class AIStockScope
     public static string TakeLabel(string where) => TakeLabelHead + where + ")";
     public enum NearKind { Smelt, Craft, Hand }
     public static string NearLabel(NearKind k) => k == NearKind.Smelt ? NearSmeltLabel : k == NearKind.Craft ? NearCraftLabel : NearHandLabel;
+
+    // Returns true when a chest belongs to the active stock scope (shared base, in view, or just looked).
+    public static bool IsActiveChest(string baseId, bool inView, bool justLooked) =>
+        !string.IsNullOrEmpty(baseId) || inView || justLooked;
+
+    // Returns true when an outside-base chest should be included in the regular report.
+    public static bool IsOutsideReportChest(string baseId, bool inView, bool justLooked, bool goalTargeted) =>
+        string.IsNullOrEmpty(baseId) && (inView || justLooked || goalTargeted);
+
+    // Builds the know scope from active chests only.
+    public static StockPart BuildKnow(IEnumerable<StockChest> chests, Func<int, int, bool> inView, Func<int, int, bool> justLooked)
+    {
+        var active = new List<StockChest>();
+        if (chests != null)
+        {
+            foreach (var c in chests)
+            {
+                if (c == null) continue;
+                bool v = inView != null && inView(c.X, c.Y);
+                bool j = justLooked != null && justLooked(c.X, c.Y);
+                if (IsActiveChest(c.BaseId, v, j)) active.Add(c);
+            }
+        }
+        return Part(KnowKey, KnowLabel, active, true);
+    }
 
     // The part of a scope: the chests given summed by item. walk: a chest with no way is left out of the sum (listed in NoWay);
     // else it is summed. A chest not opened is listed in Unseen and summed by no one.

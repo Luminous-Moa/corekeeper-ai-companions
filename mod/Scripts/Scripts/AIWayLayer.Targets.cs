@@ -79,6 +79,23 @@ internal static partial class AIWayLayer
             return default(ChestWay);
         }
         internal static void NoteChestNoWay(int2 t, int2? from, string why) => Of()?.NotePlanNone(NowHere(), t.x, t.y, why, $"chest:{t.x},{t.y}", from.HasValue ? (from.Value.x, from.Value.y) : ((int x, int y)?)null, false, AITravel.MapRev);
+        internal static void NoteChestToolSeal(int2 t, int needDamage, int testedDamage, (int x, int y)[] blockTiles, string why)
+        {
+            var m = Of(); if (m == null || needDamage <= 0) return;
+            var r = m.NoteChestToolSeal(NowHere(), t.x, t.y, needDamage, testedDamage, blockTiles, why);
+            if (r != null) AIPlayerSpikeMod.Log($"WAY-CHEST-SEAL {AIAgent.InScope?.Id} tile=({t.x},{t.y}) need>{needDamage} tested={testedDamage} id={r.Id}");
+        }
+        internal static void ReleaseChestToolSealAll(int2 t, string by = "opened")
+        {
+            string world = AIPlayerSpikeMod.WorldId ?? "";
+            float now = Time.realtimeSinceStartup;
+            long unix = System.DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            foreach (var h in _held.Values)
+            {
+                if (h == null || h.World != world || h.Mem == null) continue;
+                h.Mem.ReleaseChestToolSeal(t.x, t.y, by, now, unix);
+            }
+        }
         internal static int ChestVer => Of()?.ChestVer ?? 0;
         internal static float ChestExpiry() => Of()?.ChestExpiry(Time.realtimeSinceStartup) ?? float.PositiveInfinity;
         // a take's walk to a chest failed (AIBase.StoredTakeNoRoute — also a take inside another run, whose end does not reach the

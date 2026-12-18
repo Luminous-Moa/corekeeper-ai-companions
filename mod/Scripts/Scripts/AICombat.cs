@@ -87,6 +87,7 @@ public static partial class AIVitals
         public readonly List<GraveAsk> Asks = new List<GraveAsk>();   // 무덤 도움 요청 ((라) 2026-11-16, Core/AIGraveAsk): this connection's
         public int _hpSeen = -1;
         public float _hpSince;
+        public readonly List<TileCD> _floorLayers = new List<TileCD>(8);
     }
     private static State StateOf(AIAgent a) => a.Get<State>(AISlot.Vitals);
     private static State S => StateOf(AIAgent.Cur);
@@ -384,7 +385,7 @@ public static partial class AIVitals
             if (!AIVision.CanSee(pos, new float2(l.GraveX, l.GraveZ))) continue;
             bool there = em.Exists(kv.Value) && em.HasComponent<PlayerGraveCD>(kv.Value) && (!em.HasComponent<HealthCD>(kv.Value) || em.GetComponentData<HealthCD>(kv.Value).health > 0);
             if (there) l.GraveSeen = now;
-            else { l.Gone = true; l.GoneAt = now; AIPlayerSpikeMod.Log($"VITALS: the grave of down #{l.Down} at ({l.GraveX},{l.GraveZ}) is no longer there"); }
+            else { l.Gone = true; l.GoneAt = now; AIPlayerSpikeMod.Log($"VITALS: the grave of down #{l.Down} at ({l.GraveX},{l.GraveZ}) is no longer there"); if (AIAgent.Cur != null) AIPlanner.OnCoopGraveOpened(AIAgent.Cur.Id, l.GraveX, l.GraveZ, now); }
         }
     }
 
@@ -547,9 +548,16 @@ public static partial class AIVitals
         // live-run fix 6 (사실 6): the max health with conditions (hunger below 25 lowers it by StarvingHealthDecrease ->
         // MaxHealthPercentage, HungerAndRunningSystem; the health above it goes with it, measured 100 -> 75 at hunger 0) — so a
         // starving drop is a lower max, not a hit (AIBaseGuard.HurtBy). 합치기 전 수정 6: read every tick, for every drop check
+        int prevMax = S._maxNow;
         int maxC = em.HasBuffer<SummarizedConditionEffectsBuffer>(player) ? h.GetMaxHealthWithConditions(em.GetBuffer<SummarizedConditionEffectsBuffer>(player, true)) : h.maxHealth;
         S._maxNow = maxC;
         int lost = _prevHp > 0 ? AIBaseGuard.HurtAmount(_prevHp, h.health, maxC) : 0;
+        if (lost > 0 && prevMax > maxC && maxC > 0 && h.health > 0
+            && AIBaseGuard.IsMaxHealthScaleDrop(_prevHp, prevMax, h.health, maxC, IsDamageTickNewNow(em, player)))
+        {
+            lost = 0;
+            AIBaseGuard.RebaseMaxHealthScale(_hist.Count, i => _hist[i].hp, i => _hist[i].maxHp, (i, nh, nm) => { var s = _hist[i]; s.hp = nh; s.maxHp = nm; _hist[i] = s; }, _prevHp, prevMax, h.health, maxC);
+        }
 
         // damage attribution: a drop while exactly one enemy kind is within 2.5 tiles
         HurtHit hit = null;   // 쓰러진 원인: this frame's drop with what did it (null: no drop)
@@ -558,7 +566,7 @@ public static partial class AIVitals
             var o = AIObservation.Take(server, player, false);
             // 쓰러진 원인 (2026-11-11): every drop is put on what did it — an explosion, an enemy that targets the AI
             // within reach, a condition, a projectile — whether or not an enemy is in view (the down sums them)
-            hit = NoteHit(server, player, pos, now, o, lost, _prevHp, h.health, hunger);
+            hit = NoteHit(server, player, pos, now, o, lost, _prevHp, h.health, hunger, prevMax, maxC);
             // 실측결함수정3 N8: a drop with no enemy in view: what was on the AI and around it then (a damage-over-time
             // condition, a projectile from out of view) — the down record names it (run2 t=154.4 had only "원인 모름")
             if (o.enemies.Count == 0)
@@ -885,14 +893,60 @@ public static partial class AIVitals
         return l;
     }
 
+    private static bool IsDamageTickNewNow(EntityManager em, Entity player)
+    {
+        try
+        {
+            long serverTick = ServerTickNow(em);
+            if (serverTick < 0) return true;
+            long dmgTick = -1;
+            if (em.HasComponent<LastDamageTakenTimeCD>(player)) { var t = em.GetComponentData<LastDamageTakenTimeCD>(player).lastDamageTick; if (t.IsValid) dmgTick = t.TickIndexForValidTick; }
+            return dmgTick >= 0 && AIDownCause.DamageTickNew(new HurtEvidence { DamageTick = dmgTick, PrevDamageTick = S._lastDmgTick, ServerTick = serverTick });
+        }
+        catch (Exception e) { if (!S._recordErr) { S._recordErr = true; AIPlayerSpikeMod.LogError("vitals: damage tick read failed", e); } return true; }
+    }
+
+    private static string DamageFloorAt(AITileReader tr, int2 t, List<TileCD> layers)
+    {
+        layers.Clear(); tr.Read(t, out _, layers);
+        for (int i = 0; i < layers.Count; i++)
+        {
+            int tt = (int)layers[i].tileType, ts = layers[i].tileset;
+            if (!AIHazardStep.IsDamageFloor(tt, ts)) continue;
+            if (AIGameFacts.StepEffects(tt, ts, out var eff) && eff != null)
+                for (int j = 0; j < eff.Count; j++)
+                {
+                    if (eff[j].conditionId == AIHazardStep.AcidDamageConditionId) return "산성 바닥";
+                    if (eff[j].conditionId == AIHazardStep.BurningConditionId) return "화염 바닥";
+                }
+            return "위험 바닥";
+        }
+        return "";
+    }
+
+    private static string DamageFloorNear(World server, float3 pos)
+    {
+        try
+        {
+            var tr = new AITileReader(server); if (!tr.Ok) return "";
+            int2 c = AIBody.TileOf(pos); var layers = S._floorLayers;
+            string here = DamageFloorAt(tr, c, layers); if (here != "") return here;
+            for (int dy = -1; dy <= 1; dy++)
+                for (int dx = -1; dx <= 1; dx++)
+                    if (dx != 0 || dy != 0) { string adj = DamageFloorAt(tr, new int2(c.x + dx, c.y + dy), layers); if (adj != "") return adj + "(인접)"; }
+            return "";
+        }
+        catch { return ""; }
+    }
+
     // One health drop on record, with the probe line of what the game itself kept of it. Which gone wall it may be put
     // on, whether that mark is used, and whether it follows the drop before it: AIDownCause.Note (Unity-free, tested).
-    private static HurtHit NoteHit(World server, Entity player, float3 pos, float now, AIObservation o, int lost, int hp0, int hp1, int hunger)
+    private static HurtHit NoteHit(World server, Entity player, float3 pos, float now, AIObservation o, int lost, int hp0, int hp1, int hunger, int prevMax, int maxC)
     {
         var ev = Evidence(server, player, pos, now, o, hunger);
         var hit = AIDownCause.Note(S._hits, S._blasts, ev, pos.x, pos.z, now, lost, hp0, hp1);
         if (hit.Kind == "explosion") AIPlayerSpikeMod.Log($"VITALS: health {hp0} -> {hp1} put on an explosion: {hit.Name} ({hit.Src}, {hit.Dist:F1} tiles)");
-        DamageProbe(server, player, pos, now, hp0, hp1, hit, ev);
+        DamageProbe(server, player, pos, now, hp0, hp1, hit, ev, prevMax, maxC);
         if (ev.DamageTick >= 0) S._lastDmgTick = ev.DamageTick;   // 아군 화살 오인: the next drop's 'tick before'
         return hit;
     }
@@ -911,7 +965,7 @@ public static partial class AIVitals
     }
     private static string ProbeChange(EntityManager em, HealthChange c, Entity player)
         => $"{{대상 {ProbeName(em, c.entity, player)} 가해 {ProbeName(em, c.causedByEntity, player)} 양 {c.amount} 폭발 {(c.damagedByExplosion ? 1 : 0)} 사망 {(c.wasKilled ? 1 : 0)}}}";
-    private static void DamageProbe(World server, Entity player, float3 pos, float now, int hp0, int hp1, HurtHit hit, HurtEvidence ev)
+    private static void DamageProbe(World server, Entity player, float3 pos, float now, int hp0, int hp1, HurtHit hit, HurtEvidence ev, int prevMax, int maxC)
     {
         if (S._probeOff) return;
         if (hp1 > 0 && now - S._probeLogAt < 0.5f) return;
@@ -920,6 +974,7 @@ public static partial class AIVitals
         {
             var em = server.EntityManager;
             var sb = new StringBuilder($"DMGPROBE health {hp0} -> {hp1} mod={hit.Kind}:{hit.Name}({hit.Src})");
+            if (prevMax > 0 || maxC > 0) sb.Append($" maxHp {prevMax}->{maxC}");
             // 1. HealthChangeBuffer on the player itself
             if (em.HasBuffer<HealthChangeBuffer>(player))
             {
@@ -995,6 +1050,14 @@ public static partial class AIVitals
                 }
                 sb.Append($" | ExplosionCD 전체 {ents.Length} 8칸 안 {near.Count}건{(near.Count > 0 ? " " + string.Join(" ", near) : "")}");
             }
+            string floor = DamageFloorNear(server, pos);
+            if (floor != "") sb.Append($" | 위험바닥 {floor}");
+            if (hit.Kind == "unknown" && em.HasBuffer<ConditionsBuffer>(player))
+            {
+                var cb = em.GetBuffer<ConditionsBuffer>(player, true); var conds = new List<string>();
+                for (int i = 0; i < cb.Length && conds.Count < 8; i++) { var cd = cb[i].condition.conditionData; if (cd.conditionID != ConditionID.None) conds.Add($"{cd.conditionID}({cd.value})"); }
+                if (conds.Count > 0) sb.Append($" | 상태({cb.Length}) {string.Join(", ", conds)}");
+            }
             AIPlayerSpikeMod.Log(sb.ToString());
         }
         catch (Exception e) { S._probeOff = true; AIPlayerSpikeMod.LogError("DMGPROBE read failed; the probe is off for this run", e); }
@@ -1044,6 +1107,7 @@ public static partial class AIVitals
     private static string HurtWhy(World server, Entity player, float3 pos)
     {
         var dots = new List<string>(); var shots = new List<string>();
+        string floor = "";
         try
         {
             var em = server.EntityManager;
@@ -1065,9 +1129,11 @@ public static partial class AIVitals
                 shots.Add(AIShots.Label(s.shot));
                 if (shots.Count >= AIShots.Max) break;
             }
+            floor = DamageFloorNear(server, pos);
         }
         catch (Exception ex) { return "확인 오류 " + ex.GetType().Name; }
-        return AIOutcomes.HurtWithoutEnemy(dots, shots);
+        string baseWhy = AIOutcomes.HurtWithoutEnemy(dots, shots);
+        return floor == "" ? baseWhy : (baseWhy == "" ? $"위험 바닥({floor})" : $"{baseWhy}; 위험 바닥({floor})");
     }
 
     private static void Down(World server, Entity player, float now, float3 pos, int hunger)

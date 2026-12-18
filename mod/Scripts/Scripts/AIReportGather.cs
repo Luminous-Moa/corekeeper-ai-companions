@@ -23,11 +23,13 @@ internal sealed class ReportFacts
     public bool HostInWorld = true;
     public float3 Host;
     public string HostName = "";
+    public int HostStillSeconds;
     public List<string> Gather;
     public List<GearAlertEvent> GearAlertEvents;
     public List<SmeltAlertEvent> SmeltAlertEvents;
     public FindEventFacts FindAlertFacts;
     public List<OverlapAlertEvent> OverlapAlertEvents;
+    public IReadOnlyList<CoopAlertEvent> CoopAlertEvents;
     public List<SmeltDeferredRowFact> SmeltDeferredRows;
     public bool StepOk; public AIGoalCount.HaveResult StepHave; public long StepGot; public int StepBag; public string GatherMoreWord;
     public BaseBoundaryFacts BoundaryFacts;
@@ -73,13 +75,21 @@ internal sealed class ReportFacts
     public List<AICook.PotMem> KnownPots;
     public List<AIMemory.Station> MemoryStations;
     public List<AIMemory.Station> PlanStations;
+    public List<AIMemory.Station> SharedStations;
     public List<(string id, bool main, int x, int y, long unix, string by)> WorldBases;
     public List<ShareBase> SharedBases;
     public string BaseText;
     public BaseAreaFact BaseArea;
+    public bool BaseBasesLoaded;
+    public int BaseMainMoveVer;
+    public List<BasePlanPrefView> BasePlanPrefs;
     public bool BaseMainSet; public string BaseMainBy;
     public int2 BaseTile;
     public (string id, bool main, int x, int y) StandingBase;
+    public string StandingBaseId = "";
+    public List<StockBaseBound> BaseBounds;
+    public List<(int x, int y)> TargetedChestTiles;
+    public List<(string item, int x, int y)> TargetedTakes;
     public Func<ShareBase, float, float, bool?> BaseAreaHook;
     public HashSet<string> ChestFoodItems;
     public RepairStationSnapshot RepairStation;
@@ -96,6 +106,9 @@ internal sealed class ReportFacts
     public int FarmWaterKnown;
     public List<(int id, int x, int y)> NoPathLive;
     public PeerBaseLivePayload PeerBaseLive;
+    public int MyPlannedDamage = -1;
+    public List<ChestPeerSealFact> ChestPeerSeals;
+    public List<BaseChestHealFood> BaseChestHealingFoods;
     public ReportFailRefSnapshot FailRefs;
     public List<FarmTileFailFact> FarmTileFails;
     public PlacesFacts PlacesSnap;
@@ -178,11 +191,18 @@ internal static class AIReportGather
         AIReportWorldGather.CaptureFoodSources(server, player, F.O, F.Gather, out F.VisibleFoodSources, out F.DroppedFoods, out F.LearnedFoods, out F.VisibleFoodFailed, out F.LearnedFoodFailed);
         F.HostInWorld = AIBody.TryHostPosition(server, out F.Host);
         F.HostName = AIBody.HostName();
+        if (F.HostInWorld)
+        {
+            var hostEnt = AIBody.HostEntity(server);
+            if (hostEnt != Entity.Null) AITeammates.SampleHostStill(server, hostEnt, F.Host, F.NowT);
+            F.HostStillSeconds = AITeammates.HostStillReportSeconds(F.NowT);
+        }
         Lap.Mark("rg.gather");
         F.GearAlertEvents = AIPlanner.TakeGearAlertEvents();
         F.SmeltAlertEvents = AIPlanner.TakeSmeltAlertEvents();
         F.FindAlertFacts = AIPlanner.TakeFindAlertEvents();
         F.OverlapAlertEvents = AIPlanner.TakeOverlapAlertEvents();
+        F.CoopAlertEvents = AIPlanner.TakeCoopAlerts(AIAgent.Cur?.Id, F.NowT);
         F.SmeltDeferredRows = AIPlanner.CaptureSmeltDeferred(server, player);
         F.StepOk = AIGoals.StepProgress(server, player, out F.StepHave, out F.StepGot, out F.StepBag, out _);
         if (F.StepOk) F.GatherMoreWord = AIBrain.GatherMoreWord(server, player);
@@ -260,7 +280,15 @@ internal static class AIReportGather
         try { F.Team = AIShare.TeamGather(F.ReportId, out F.TeamShown, out F.TeamNames, F.BaseFurnaces, reportNowMs, F.ReportShareEvals); }
         catch (Exception e) { AIPlayerSpikeMod.LogError("planner: team failed", e); F.Team = null; F.TeamShown = null; F.TeamNames = null; }
         Lap.Mark("rg.team");
-        F.StockSnap = AIChestStock.SnapForReport();
+        var visibleChestTiles = AIChestStock.VisibleChestTiles(server, player);
+        var targetedTiles = CollectTargetedChestTiles(out var targetedTakes);
+        bool hasLooked = AIBase.JustLooked(F.Unix, out int2 lookedTile);
+        F.StockSnap = AIChestStock.SnapForReport(visibleChestTiles, targetedTiles, hasLooked, lookedTile);
+        var targetedList = new List<(int x, int y)>(targetedTiles.Count);
+        foreach (var t in targetedTiles) targetedList.Add((t.x, t.y));
+        targetedList.Sort((a, b) => a.x != b.x ? a.x.CompareTo(b.x) : a.y.CompareTo(b.y));
+        F.TargetedChestTiles = targetedList;
+        F.TargetedTakes = targetedTakes;
         F.KnownPots = AICook.KnownPots();
         var memStations = new List<AIMemory.Station>();
         var planStations = new List<AIMemory.Station>();
@@ -280,15 +308,41 @@ internal static class AIReportGather
         }
         F.MemoryStations = memStations;
         F.PlanStations = planStations;
+        var sharedStations = new List<AIMemory.Station>();
+        foreach (var st in planStations)
+        {
+            if (AIPlaceGoal.IsSharedBaseFacility(server, st.id) || AICraft.IsActiveBossStatueAt(server, st.id, st.tile))
+                sharedStations.Add(st);
+        }
+        F.SharedStations = sharedStations;
         F.WorldBases = AIBase.WorldBases();
         F.SharedBases = AIShare.SharedBases();
+        F.BaseBasesLoaded = AIBase.BasesLoaded(AIPlayerSpikeMod.WorldId);
+        F.BaseMainMoveVer = AIBase.MainMoveVersion;
         var baseMain = AIBase.MainBaseFacts();
         F.BaseMainSet = baseMain.set;
         F.BaseMainBy = baseMain.by;
         F.BaseText = AIWorldBaseSet.MainText(baseMain.set, baseMain.x, baseMain.y, baseMain.by);
         F.BaseTile = new int2(baseMain.x, baseMain.y);
         F.StandingBase = AIBase.StandingBase(F.O.pos);
+        var playerTile = AIBody.TileOf(F.O.pos);
+        int standingIdx = AIShareBases.IndexAt(F.SharedBases, playerTile.x, playerTile.y);
+        F.StandingBaseId = standingIdx >= 0 ? (F.SharedBases[standingIdx].Id ?? "") : "";
+        F.BaseBounds = new List<StockBaseBound>(F.SharedBases != null ? F.SharedBases.Count : 0);
+        if (F.SharedBases != null)
+        {
+            int baseR = (int)Math.Round(AIShareBases.R);
+            foreach (var b in F.SharedBases)
+            {
+                var bound = new StockBaseBound { Id = b.Id ?? "", X = b.X, Y = b.Y, R = baseR };
+                var box = AIBaseArea.ShareBox(b);
+                if (box.HasValue) bound.Boxes.Add((box.Value.x0, box.Value.y0, box.Value.x1, box.Value.y1));
+                F.BaseBounds.Add(bound);
+            }
+        }
         F.BaseArea = AIBaseArea.ReportFact();
+        bool showPlanPrefs = AIPlanRules.IsHostTrigger(trigger) || S.Orders.OpenAll().Count > 0;
+        F.BasePlanPrefs = showPlanPrefs ? AIBasePlan.ReportPrefs(F.BaseBasesLoaded, F.BaseTile.x, F.BaseTile.y) : null;
         F.BaseAreaHook = AIShareBases.Area;
         if (F.StockSnap != null && F.StockSnap.Mems.Count > AIChestAreas.SplitAbove)
         {
@@ -310,6 +364,10 @@ internal static class AIReportGather
         Lap.Mark("rg.food");
         F.NoPathLive = CaptureNoPaths(F);
         F.PeerBaseLive = CapturePeerBaseLive(F);
+        try { F.MyPlannedDamage = AITunnel.PlannedDamage(server, player, out _, out _); }
+        catch (Exception e) { AIPlayerSpikeMod.LogError("report: planned mining damage unavailable", e); F.MyPlannedDamage = -1; }
+        F.ChestPeerSeals = CaptureChestPeerSeals(F, F.MyPlannedDamage);
+        F.BaseChestHealingFoods = CaptureBaseChestHealingFoods(server, player, F);
         F.FailRefs = CaptureFailRefs(F);
         Lap.Mark("rg.nopath");
         F.PlacesSnap = AIReportWorldGather.CapturePlaces(server, F);
@@ -340,6 +398,61 @@ internal static class AIReportGather
         return F;
     }
 
+    private static bool TryParseTargetedChestTile(string where, out int2 tile)
+    {
+        tile = default;
+        if (string.IsNullOrEmpty(where) || !where.StartsWith("chest:", StringComparison.Ordinal)) return false;
+        string norm = AIInventoryRules.ChestWhere(where);
+        return AIChestAreas.GoalChest(norm, out tile);
+    }
+
+    private static void AddTargetedChestTile(HashSet<int2> tiles, HashSet<(string item, int x, int y)> takes, string where, bool isTake, string itemName)
+    {
+        if (!TryParseTargetedChestTile(where, out int2 t)) return;
+        tiles.Add(t);
+        if (isTake && !string.IsNullOrEmpty(itemName) && itemName != "null")
+            takes.Add((itemName, t.x, t.y));
+    }
+
+    private static HashSet<int2> CollectTargetedChestTiles(out List<(string item, int x, int y)> targetedTakes)
+    {
+        var tiles = new HashSet<int2>();
+        var takeSet = new HashSet<(string item, int x, int y)>();
+        var g = AIBrain.Goal;
+        if (g != null && g.IsReal)
+            AddTargetedChestTile(tiles, takeSet, g.where, g.kind == GoalKind.Take && g.item != ObjectID.None, g.item != ObjectID.None ? g.item.ToString() : "");
+        if (S.Plan != null)
+        {
+            if (S.Plan.Active)
+            {
+                var steps = S.Plan.Steps();
+                for (int i = Math.Max(0, S.Plan.Index); i < steps.Count; i++)
+                {
+                    var st = steps[i];
+                    if (st != null) AddTargetedChestTile(tiles, takeSet, st.Where, st.Do == "take", st.Item);
+                }
+            }
+            if (S.Plan.IsHeld)
+            {
+                var heldSteps = AIReportGoal.HeldStepsOf(S.Plan);
+                for (int i = Math.Max(0, S.Plan.Held.Index); i < heldSteps.Count; i++)
+                {
+                    var st = heldSteps[i];
+                    if (st != null) AddTargetedChestTile(tiles, takeSet, st.Where, st.Do == "take", st.Item);
+                }
+            }
+        }
+        if (AIBrain.TryDirectChestPinTile(out int2 pinTile)) tiles.Add(pinTile);
+        targetedTakes = new List<(string item, int x, int y)>(takeSet);
+        targetedTakes.Sort((a, b) =>
+        {
+            int c = string.CompareOrdinal(a.item, b.item);
+            if (c != 0) return c;
+            return a.x != b.x ? a.x.CompareTo(b.x) : a.y.CompareTo(b.y);
+        });
+        return tiles;
+    }
+
     // can_do.craft: craftable things with what the bag has against what one needs (hand recipes and stations in view), grouped by
     // where they are made
     private static void Craft(ReportFacts F)
@@ -359,6 +472,15 @@ internal static class AIReportGather
         }
         foreach (var cid in AICraft.HandRecipes(server, player)) Row("손", cid);
         F.Near = AICraft.StationsInView(server, player);
+        var powerNear = AIPlaceGoal.PowerFacilitiesInView(server, player);
+        if (powerNear.Count > 0)
+        {
+            var nearTiles = new HashSet<int2>();
+            for (int i = 0; i < F.Near.Count; i++) nearTiles.Add(AIBody.TileOf(F.Near[i].pos));
+            for (int i = 0; i < powerNear.Count; i++)
+                if (nearTiles.Add(AIBody.TileOf(powerNear[i].pos))) F.Near.Add(powerNear[i]);
+            F.Near.Sort((a, b) => a.dist.CompareTo(b.dist));
+        }
         // a cooking pot's recipe entry (CookedSoup) is not crafted: cooking is the cook goal (AICook); nor are an auto process
         // station's (furnace) results: they go to can_do.smelt (AISmelt)
         foreach (var st in F.Near) { if (AICook.IsPotItem(server, st.id) || !AICraft.PrefabManual(server, st.id)) continue; foreach (var r in st.recipes) Row(st.id.ToString(), r); }
@@ -531,5 +653,143 @@ internal static class AIReportGather
             return payload;
         }
         catch (Exception e) { AIPlayerSpikeMod.LogError("report: peer base live memory unavailable", e); return null; }
+    }
+
+    private static List<ChestPeerSealFact> CaptureChestPeerSeals(ReportFacts f, int myPlannedDamage)
+    {
+        try
+        {
+            string world = AIPlayerSpikeMod.WorldId;
+            if (f == null || f.O == null || f.StockSnap == null || f.StockSnap.Mems == null || f.StockSnap.Mems.Count == 0
+                || string.IsNullOrEmpty(world) || !math.all(math.isfinite(f.O.pos.xz)))
+                return null;
+            var reporter = AIAgent.InScope;
+            if (reporter == null) return null;
+            bool IsInBase(int x, int y) => f.SharedBases != null && f.SharedBases.Count > 0
+                && AIShareBases.IndexAt(f.SharedBases, x, y, AIShareBases.R, f.BaseAreaHook) >= 0;
+            var outsideTiles = new HashSet<(int x, int y)>();
+            for (int i = 0; i < f.StockSnap.Mems.Count; i++)
+            {
+                var t = f.StockSnap.Mems[i].tile;
+                if (!IsInBase(t.x, t.y)) outsideTiles.Add((t.x, t.y));
+            }
+            if (outsideTiles.Count == 0) return null;
+            var byTile = new Dictionary<(int x, int y), ChestPeerSealFact>();
+            foreach (var agent in AIAgent.All)
+            {
+                if (agent == null || agent == reporter || !AIPlayerSpikeMod.IsJoined(agent)) continue;
+                var mem = AIWayLayer.Memory.LoadedMem(agent.Id);
+                if (mem == null || mem.Live.Count == 0) continue;
+                List<(int x, int y, long unix, int needDamage, int testedDamage)> seals = null;
+                List<Exception> errors = null;
+                Exception caught = null;
+                using (AIAgent.Enter(agent))
+                {
+                    try
+                    {
+                        if (AITravel.LoadedFor(world))
+                        {
+                            var peerNow = AIWayLayer.Memory.NowFor((0, 0), 0, f.NowT, bodyKnown: false);
+                            (seals, errors) = AIWayMemory.CaptureChestToolSeals(mem, peerNow, myPlannedDamage, IsInBase);
+                        }
+                    }
+                    catch (Exception e) { caught = e; }
+                }
+                if (caught != null) AIPlayerSpikeMod.LogError($"report: peer chest seal memory unavailable ({agent.Id})", caught);
+                if (errors != null)
+                    foreach (var e in errors) AIPlayerSpikeMod.LogError($"report: unreadable peer chest seal record ({agent.Id})", e);
+                if (seals == null || seals.Count == 0) continue;
+                string by = !string.IsNullOrEmpty(agent.Name) ? agent.Name : (agent.Id ?? "");
+                for (int i = 0; i < seals.Count; i++)
+                {
+                    var s = seals[i];
+                    var key = (s.x, s.y);
+                    if (!outsideTiles.Contains(key)) continue;
+                    if (!byTile.TryGetValue(key, out var cur) || s.unix > cur.Unix || (s.unix == cur.Unix && s.needDamage > cur.NeedDamage))
+                    {
+                        byTile[key] = new ChestPeerSealFact
+                        {
+                            X = s.x,
+                            Y = s.y,
+                            By = by,
+                            Unix = s.unix,
+                            NeedDamage = s.needDamage,
+                            TestedDamage = s.testedDamage,
+                        };
+                    }
+                }
+            }
+            return byTile.Count > 0 ? new List<ChestPeerSealFact>(byTile.Values) : null;
+        }
+        catch (Exception e) { AIPlayerSpikeMod.LogError("report: peer chest seal memory unavailable", e); return null; }
+    }
+
+    private static List<BaseChestHealFood> CaptureBaseChestHealingFoods(World server, Entity player, ReportFacts f)
+    {
+        try
+        {
+            if (server == null || f == null || f.O == null || f.O.health >= f.O.maxHealth) return null;
+            if (f.StockSnap == null || f.StockSnap.Mems == null || f.StockSnap.Mems.Count == 0) return null;
+            if (f.SharedBases == null || f.SharedBases.Count == 0) return null;
+            if (AIItems.HealingInInventory(server, player).Count > 0) return null;
+
+            var safeCache = new Dictionary<ObjectID, bool>();
+            var entries = new List<BaseChestHealInput>();
+            var condTable = ConditionsTable.GetTable();
+            var stockChests = f.StockSnap.Chests;
+            for (int i = 0; i < f.StockSnap.Mems.Count; i++)
+            {
+                var m = f.StockSnap.Mems[i];
+                if (m == null || m.items == null || m.items.Count == 0) continue;
+                if (stockChests != null && i < stockChests.Count && stockChests[i] != null && stockChests[i].Way.NoWay) continue;
+                if (!AIBaseStockTake.ConfirmedTable(m.fromTable, m.tableFresh, m.openedUnix)) continue;
+                if (AIShareBases.IndexAt(f.SharedBases, m.tile.x, m.tile.y, AIShareBases.R, f.BaseAreaHook) < 0) continue;
+                foreach (var kv in m.items)
+                {
+                    if (kv.Value <= 0) continue;
+                    var id = kv.Key;
+                    if (!safeCache.TryGetValue(id, out bool isSafe))
+                    {
+                        isSafe = false;
+                        var info = PugDatabase.GetObjectInfo(id, 0);
+                        if (info != null && info.objectType == ObjectType.Eatable && !AICook.IsCookedFood(server, id, 0) && condTable != null)
+                        {
+                            var raw = AIItems.ConsumedConditions(server, id, 0);
+                            if (raw != null && raw.Count > 0)
+                            {
+                                bool hasNegative = false;
+                                var conds = new List<(string id, int value, float duration)>(raw.Count);
+                                for (int ci = 0; ci < raw.Count; ci++)
+                                {
+                                    var r = raw[ci];
+                                    if (condTable.GetConditionInfo(r.id).isNegative) { hasNegative = true; break; }
+                                    conds.Add((r.id.ToString(), r.value, r.duration));
+                                }
+                                if (!hasNegative)
+                                {
+                                    StepFeedRule.Effects(conds, out _, out _, out bool heals, out bool hurts);
+                                    isSafe = heals && !hurts;
+                                }
+                            }
+                        }
+                        safeCache[id] = isSafe;
+                    }
+                    if (!isSafe) continue;
+                    string itemName = id.ToString();
+                    AIShare.ChestShareInfoReadOnly(itemName, m.tile.x, m.tile.y, out bool shared, out int boardN, out int mineUnseen, out int mineChestNow);
+                    entries.Add(new BaseChestHealInput
+                    {
+                        ItemId = itemName,
+                        InChest = kv.Value,
+                        Shared = shared,
+                        BoardN = boardN,
+                        MineUnseen = mineUnseen,
+                        SharedBudget = mineChestNow,
+                    });
+                }
+            }
+            return AIReportVitals.SumBaseChestHealingFoods(entries, maxItems: 6);
+        }
+        catch (Exception e) { AIPlayerSpikeMod.LogError("report: base chest healing foods capture failed", e); return null; }
     }
 }

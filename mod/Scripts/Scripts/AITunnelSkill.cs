@@ -563,7 +563,7 @@ public class TunnelSkill : AISkill
         catch { return "?"; }
     }
 
-    private bool TargetDone(World server, Entity player, out string why)
+    private bool TargetDone(World server, Entity player, out string why, TunnelPlan plan = null)
     {
         why = "";
         var tr = new AITileReader(server);
@@ -572,7 +572,8 @@ public class TunnelSkill : AISkill
         {
             // judged only when the target is in view (a remembered target is not known until seen again)
             if (!AIVision.CanSee(pos, _target)) return false;
-            if (!tr.HasWall(_target, out _, out _, out _))
+            tr.Read(_target, out var cell);
+            if (!cell.HasWall && !cell.HasRoot)
             {
                 if (_minedTarget) { why = $"목표 벽 ({_target.x},{_target.y}) 부숨"; return true; }
                 why = $"와서 보니 목표 ({_target.x},{_target.y})에 벽이 이미 없음(기억이 옛것)";
@@ -581,7 +582,18 @@ public class TunnelSkill : AISkill
             }
             return false;
         }
-        if (math.distance(pos.xz, (float2)_target) <= ArriveTiles) { why = $"목표 ({_target.x},{_target.y}) 도착"; if (_steps == 0) { ArrivedAtStart = true; ArrivedAtStartPos = pos; } return true; }
+        if (math.distance(pos.xz, (float2)_target) <= ArriveTiles)
+        {
+            var checkPlan = plan ?? _plan;
+            if (AIVision.CanSee(pos, _target) && checkPlan != null && checkPlan.walls.Exists(w => math.all(w.p == _target)))
+            {
+                tr.Read(_target, out var cell);
+                if (cell.HasWall || cell.HasRoot) return false;
+            }
+            why = $"목표 ({_target.x},{_target.y}) 도착";
+            if (_steps == 0) { ArrivedAtStart = true; ArrivedAtStartPos = pos; }
+            return true;
+        }
         return false;
     }
 
@@ -623,7 +635,7 @@ public class TunnelSkill : AISkill
             return false;
         }
         if (RetargetBeside(server, player)) plan = null;   // crossfill2 검수 I4: the end moved beside an object — planned again to it
-        if (TargetDone(server, player, out string doneWhy))
+        if (TargetDone(server, player, out string doneWhy, plan))
         {
             if (TryFill(server, player, now, true)) return true;   // 파고메우기: the walk over — the cells dug are filled first (this step again after each)
             if (_goneOnArrival) Finish(SkillStatus.Failed, SummaryFact(server, player, doneWhy, "와서 보니 목표 (#,#)에 벽이 이미 없음(기억이 옛것)"));

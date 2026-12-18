@@ -26,6 +26,7 @@ public partial class AIPlayerSpikeMod
     // message was an /ai command (then it is not sent to anyone). The game sends "<name>: <text>".
     internal static bool TryHandleChatCommand(string message)
     {
+        AITeammates.NoteHostActivity(Time.realtimeSinceStartup);
         string text = message.Trim();
         if (!IsAiCommand(text))
         {

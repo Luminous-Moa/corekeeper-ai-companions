@@ -23,14 +23,17 @@ public static class AIApproach
 
     public static TunnelPlan FirstCachedWithUnseen(World server, Entity player, IList<int2> stands, out int2 stand, out string why, out bool unseenBlocked)
     {
-        var plan = AIApproachSearch.FirstOfThreeCapped<int2, TunnelPlan>(stands,
-            (int2 tile, out string note, out bool unseen) => AIBrain.PlanCWithUnseen(server, player, tile, out note, out unseen),
-            out stand, out why, out bool anyUnseen,
-            AIBrain.CanUseApproachPlan,
-            AIBrain.ApproachRouteRejectWhy,
-            p => p.nearFront || p.front.Unseen || p.frontFacts.Unknown > 0);
-        unseenBlocked = plan == null && anyUnseen;
-        return plan;
+        using (var shared = stands != null && stands.Count > 1 ? new AIBrain.SyncBatchScope() : null)
+        {
+            var plan = AIApproachSearch.FirstOfThreeCapped<int2, TunnelPlan>(stands,
+                (int2 tile, out string note, out bool unseen) => AIBrain.PlanCWithUnseen(server, player, tile, out note, out unseen, syncBatch: shared),
+                out stand, out why, out bool anyUnseen,
+                AIBrain.CanUseApproachPlan,
+                AIBrain.ApproachRouteRejectWhy,
+                p => p.nearFront || p.front.Unseen || p.frontFacts.Unknown > 0);
+            unseenBlocked = plan == null && anyUnseen;
+            return plan;
+        }
     }
 
     public static AICandidate WalkCandidate(int2 stand, string what, bool progress, WalkTargetKind walkTarget = WalkTargetKind.None) =>

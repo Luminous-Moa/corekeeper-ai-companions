@@ -48,7 +48,7 @@ public static class AISceneLog
     // background thread only
     static FileStream _fs; static AISceneFile.Writer _w; static string _file, _fileDir;
     // A new play file starts with the journals as last written.
-    static AIJournals _mirror = new AIJournals();
+    static AIJournalMirror _mirror = new AIJournalMirror();
     static string _mirrorWorld;
     static readonly HashSet<string> _refsWritten = new HashSet<string>(StringComparer.Ordinal);
     /// <summary>F8: "<Application.version> <buildGUID>" (main thread, once).</summary>
@@ -442,7 +442,7 @@ public static class AISceneLog
         _stats.StartPlay();   // re-check N4: writerBusy and hooks per second over the play's own length, not since the mod loaded
         Log("SCENES: writing " + path);
         // Include defaults and current journal values so each file can be read on its own.
-        if (_mirrorWorld != world) { _mirror = new AIJournals { KeepRevs = AIWState.KeepRevs }; _mirrorWorld = world; _calcOrder.Clear(); }
+        if (_mirrorWorld != world) { _mirror = new AIJournalMirror(); _mirrorWorld = world; _calcOrder.Clear(); }
         if (_sdef != null)
         {
             var d = new AIJournal.Line { Kind = "sdef", Rev = 0 };

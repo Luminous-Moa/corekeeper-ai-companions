@@ -18,6 +18,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using PugTilemap;
 using Unity.Collections;
 using Unity.Entities;
 using Unity.Mathematics;
@@ -38,6 +39,7 @@ public static class AIBaseWidenSteps
     internal sealed class LiveObjs
     {
         public readonly Dictionary<(int x, int y), (string kind, Entity e)> Objs = new Dictionary<(int x, int y), (string kind, Entity e)>();
+        public readonly HashSet<(int x, int y)> WalkBlockedObjs = new HashSet<(int x, int y)>();
         public readonly HashSet<(int x, int y)> Doors = new HashSet<(int x, int y)>(), Items = new HashSet<(int x, int y)>();
     }
     static int _objsFrame = -1; static LiveObjs _objs;
@@ -61,6 +63,8 @@ public static class AIBaseWidenSteps
                 // X7 (review 하10, Q5 = grass · mushrooms · flowers only): natural only for a wild plant by name, never when the catalogue is a part only
                 string kind = id == ObjectID.TheCore || em.HasComponent<CustomSceneObjectCD>(e) ? "fixed" : craftable != null && craftable.Contains(id) ? "person" : AIObjects.CraftableComplete && WildPlant(id) ? "natural" : "person";
                 if (!o.Objs.ContainsKey(k) || kind != "natural") o.Objs[k] = (kind, e);
+                if (!(em.HasComponent<PseudoTileCD>(e) && em.GetComponentData<PseudoTileCD>(e).tileType.IsWalkableTile()))
+                    o.WalkBlockedObjs.Add(k);
             }
         _objs = o; _objsFrame = Time.frameCount;
         return o;

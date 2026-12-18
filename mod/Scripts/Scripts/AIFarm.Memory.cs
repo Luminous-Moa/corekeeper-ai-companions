@@ -355,10 +355,11 @@ public static partial class AIFarm
     {
         var roots = new HashSet<int2>();
         CollectObstacleRoots(server, player, me, mode, item, where, upper, snap, roots, out string noHand);
-        if (roots.Count == 0) return false;
+        if (roots.Count == 0 || noHand != null) return false;
         var cut = new List<int2>();
         AIFarmRoots.Sort(roots, noHand, cut, null);
-        return cut.Count > 0;
+        if (cut.Count == 0) return false;
+        return AIFarmRoots.ResolveOuterCuttable(server, player, me, new AITileReader(server), snap?.crops, cut, noHand).Count > 0;
     }
 
     public static float FarmFailSeconds(string act, int2 t)
@@ -493,7 +494,7 @@ public static partial class AIFarm
         var covered = RangeRoots(w, p, me, request.Mode, request.Item, request.Where, upper, snap, out string noHand);
         if (covered.Count == 0) return "";
         var toCut = new List<int2>(); var left = new List<(int2 t, string why)>();
-        AIFarmRoots.Sort(covered, noHand, toCut, left);
+        AIFarmRoots.SortReachable(w, p, me, snap?.crops, covered, noHand, toCut, left);
         return toCut.Count == 0 && left.Count > 0 ? FarmRootWords.RangeBlocked(left) : "";
     }
 

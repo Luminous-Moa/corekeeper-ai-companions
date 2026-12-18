@@ -99,8 +99,8 @@ public static class AIBaseRetreat
             {
                 bool inWin = m != null && m.g.In(l.x, l.y);
                 lastSteps = Steps(m, l.x, l.y, out lastHow);
-                bool inside = mode == RetreatMode.InsideToBase || mode == RetreatMode.InsidePart;
-                keep = (lastSteps >= 0 || !inWin && !inside) && !(lastSteps >= 0 && lastSteps <= ArriveSteps);
+                bool keepOutOfWin = !inWin && mode == RetreatMode.Ring;
+                keep = (lastSteps >= 0 || keepOutOfWin) && !(lastSteps >= 0 && lastSteps <= ArriveSteps);
             }
         }
         if (keep && mode != RetreatMode.Outside) { how = lastHow; return i.Last.Value; }

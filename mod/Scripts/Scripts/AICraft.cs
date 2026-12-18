@@ -59,31 +59,170 @@ public static class AICraft
         return Enum.TryParse(id, true, out item) && item != ObjectID.None;
     }
     private static string StationId(Station station) => AIPlaces.ObjectId("station", station.id.ToString(), AIBody.TileOf(station.pos).x, AIBody.TileOf(station.pos).y);
-    private static bool Manual(World world, Entity entity) => world.EntityManager.HasComponent<CraftingCD>(entity) && ManualType(world.EntityManager.GetComponentData<CraftingCD>(entity).craftingType);
+    private static bool Manual(World world, Entity entity) => world.EntityManager.HasComponent<CraftingCD>(entity) && ManualType(world.EntityManager.GetComponentData<CraftingCD>(entity).craftingType) && IsBossStatueActivated(world, entity);
     // A craft button station: not a process auto crafter (furnace, pot, extractor...) and not cattle (a cow's "recipe" is
     // its milk, gathered from the animal, not a crafting station's button).
     private static bool ManualType(CraftingType type) => !CraftingCD.IsProcessAutoCrafter(type) && type != CraftingType.Cattle;
-    private static readonly Dictionary<ObjectID, bool> _prefabManual = new Dictionary<ObjectID, bool>();
-    // The same check for a remembered (out of view) station from its prefab, so a remembered furnace or pot is not listed
-    // as a place to craft its auto-process outputs (life gap report: AICraft.cs:59,75-80).
-    public static bool PrefabManual(World server, ObjectID station)
+
+    // Identifies early core boss statues that require crystal insertion before crafting is allowed.
+    internal static bool IsBossStatueEntity(EntityManager em, Entity entity)
     {
-        if (_prefabManual.TryGetValue(station, out bool manual)) return manual;
+        if (entity == Entity.Null) return false;
+        return em.HasComponent<BossStatueCD>(entity)
+            || (em.HasComponent<CraftingCD>(entity) && em.GetComponentData<CraftingCD>(entity).craftingType == CraftingType.BossStatue);
+    }
+
+    // Returns true for non-boss-statue entities and for boss statues activated by a crystal.
+    internal static bool IsBossStatueActivated(World server, Entity entity)
+    {
+        if (entity == Entity.Null) return true;
+        if (server == null || !server.IsCreated) return false;
+        var em = server.EntityManager;
+        if (!em.Exists(entity)) return false;
+        if (!IsBossStatueEntity(em, entity)) return true;
+        if (em.HasComponent<BossStatueCD>(entity) && em.GetComponentData<BossStatueCD>(entity).hasCrystal) return true;
+        if (em.HasBuffer<ContainedObjectsBuffer>(entity))
+        {
+            var buf = em.GetBuffer<ContainedObjectsBuffer>(entity, true);
+            if (buf.Length > 0 && buf[0].objectID != ObjectID.None) return true;
+        }
+        return false;
+    }
+
+    private static readonly Dictionary<ObjectID, bool> _prefabBossStatue = new Dictionary<ObjectID, bool>();
+    private static readonly Dictionary<ObjectID, bool> _prefabManual = new Dictionary<ObjectID, bool>();
+
+    private static bool TryReadPrefabKind(World server, ObjectID station, out bool manual, out bool bossStatue)
+    {
         manual = false;
+        bossStatue = false;
+        if (server == null || !server.IsCreated || station == ObjectID.None) return false;
         try
         {
             var em = server.EntityManager;
             using (var q = em.CreateEntityQuery(ComponentType.ReadOnly<PugDatabase.DatabaseBankCD>()))
             {
+                if (q.CalculateEntityCount() != 1) return false;
                 var bank = q.GetSingleton<PugDatabase.DatabaseBankCD>().databaseBankBlob;
                 Entity prefab = PugDatabase.GetPrimaryPrefabEntity(station, bank, 0);
-                manual = prefab != Entity.Null && em.HasComponent<CraftingCD>(prefab) && ManualType(em.GetComponentData<CraftingCD>(prefab).craftingType);
+                if (prefab == Entity.Null || !em.Exists(prefab)) return false;
+                manual = em.HasComponent<CraftingCD>(prefab) && ManualType(em.GetComponentData<CraftingCD>(prefab).craftingType);
+                bossStatue = IsBossStatueEntity(em, prefab);
+                _prefabManual[station] = manual;
+                _prefabBossStatue[station] = bossStatue;
+                return true;
             }
         }
-        catch { manual = false; }
-        _prefabManual[station] = manual;
-        return manual;
+        catch { return false; }
     }
+
+    internal static bool PrefabNeedsBossStatueActivation(World server, ObjectID station)
+    {
+        if (_prefabBossStatue.TryGetValue(station, out bool needs)) return needs;
+        return TryReadPrefabKind(server, station, out _, out needs) && needs;
+    }
+
+    // Checks activation for a boss statue kind (optionally at a specific tile) in the server world.
+    internal static bool IsBossStatueKindActivated(World server, ObjectID station, int2? tile = null)
+    {
+        if (!PrefabNeedsBossStatueActivation(server, station)) return true;
+        if (server == null || !server.IsCreated) return false;
+        try
+        {
+            var em = server.EntityManager;
+            using (var q = em.CreateEntityQuery(new EntityQueryDesc
+            {
+                All = new[] { ComponentType.ReadOnly<BossStatueCD>(), ComponentType.ReadOnly<ObjectDataCD>() },
+                Options = EntityQueryOptions.IncludeDisabledEntities
+            }))
+            using (var ents = q.ToEntityArray(Allocator.Temp))
+            {
+                foreach (var e in ents)
+                {
+                    if (em.GetComponentData<ObjectDataCD>(e).objectID != station) continue;
+                    if (tile.HasValue)
+                    {
+                        if (em.HasComponent<LocalTransform>(e) && math.all(AIBody.TileOf(em.GetComponentData<LocalTransform>(e).Position) == tile.Value))
+                            return IsBossStatueActivated(server, e);
+                    }
+                    else if (IsBossStatueActivated(server, e))
+                    {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+        catch { return false; }
+    }
+
+    internal static bool IsBossStatueRecipesOpen(World server, ObjectID station) => IsBossStatueKindActivated(server, station);
+
+    // Read-only check for whether an activated boss statue of the given kind stands at the given tile.
+    internal static bool IsActiveBossStatueAt(World server, ObjectID station, int2 tile)
+    {
+        if (station == ObjectID.None || server == null || !server.IsCreated) return false;
+        var em = server.EntityManager;
+        using (var q = em.CreateEntityQuery(new EntityQueryDesc
+        {
+            All = new[] { ComponentType.ReadOnly<BossStatueCD>(), ComponentType.ReadOnly<ObjectDataCD>(), ComponentType.ReadOnly<LocalTransform>() },
+            Options = EntityQueryOptions.IncludeDisabledEntities
+        }))
+        using (var ents = q.ToEntityArray(Allocator.Temp))
+        {
+            foreach (var e in ents)
+            {
+                if (em.GetComponentData<ObjectDataCD>(e).objectID != station) continue;
+                if (!math.all(AIBody.TileOf(em.GetComponentData<LocalTransform>(e).Position) == tile)) continue;
+                if (IsBossStatueActivated(server, e)) return true;
+            }
+        }
+        return false;
+    }
+
+    // Read-only check for whether an item is only offered by inactive boss statues (not craftable by hand or an active statue).
+    internal static bool IsLockedByInactiveBossStatue(World server, Entity player, ObjectID item)
+    {
+        if (item == ObjectID.None || server == null || !server.IsCreated) return false;
+        if (player != Entity.Null)
+        {
+            var hand = HandRecipes(server, player);
+            for (int i = 0; i < hand.Count; i++) if (hand[i] == item) return false;
+        }
+        var em = server.EntityManager;
+        bool hasInactive = false;
+        using (var q = em.CreateEntityQuery(new EntityQueryDesc
+        {
+            All = new[] { ComponentType.ReadOnly<BossStatueCD>(), ComponentType.ReadOnly<CanCraftObjectsBuffer>(), ComponentType.ReadOnly<LocalTransform>() },
+            Options = EntityQueryOptions.IncludeDisabledEntities
+        }))
+        using (var ents = q.ToEntityArray(Allocator.Temp))
+        {
+            foreach (var e in ents)
+            {
+                var recipes = em.GetBuffer<CanCraftObjectsBuffer>(e, true);
+                bool hasItem = false;
+                for (int i = 0; i < recipes.Length; i++)
+                {
+                    if (recipes[i].objectID == item) { hasItem = true; break; }
+                }
+                if (!hasItem) continue;
+                if (IsBossStatueActivated(server, e)) return false;
+                hasInactive = true;
+            }
+        }
+        return hasInactive;
+    }
+
+    private static bool PrefabManualKind(World server, ObjectID station)
+    {
+        if (_prefabManual.TryGetValue(station, out bool manual)) return manual;
+        return TryReadPrefabKind(server, station, out manual, out _) && manual;
+    }
+
+    // Checks whether a station prefab is a manual button station; boss statues also require activation.
+    public static bool PrefabManual(World server, ObjectID station)
+        => PrefabManualKind(server, station) && IsBossStatueKindActivated(server, station);
     // ---- craft chests (shared policy: every chest counts, the host's and other characters' too; see the header)
     // 공용 검수 impl-5-share-review 6-5 3 (impl-6): one constant — the shared side's NearShared (AISmeltRules.ChestRange) and the craft
     // button's chests split the near chests the same way (the server's GetNearbyChestsByDistance 10f for every recipe button)
@@ -161,8 +300,9 @@ public static class AICraft
         {
             string id = AIPlaces.ObjectId("station", station.id.ToString(), station.tile.x, station.tile.y);
             if (inView.Contains(id) || !PrefabRecipes(world, station.id).Contains(wanted)) continue;
+            if (!IsBossStatueKindActivated(world, station.id, station.tile)) continue;
             // F4 (review-20261108-late): a remembered auto process station is said (reason and log), not skipped silently
-            if (!PrefabManual(world, station.id))
+            if (!PrefabManualKind(world, station.id))
             {
                 NoExact(wanted.ToString(), id, "화면 밖 기억한 자동 가공 시설 — craft 범위 밖(smelt put·take로)");
                 result.Add((id, false, $"{id}: 화면 밖 기억한 자동 가공 시설 — craft 범위 밖, smelt put(넣기)·take(꺼내기)로 얻음"));
@@ -248,7 +388,8 @@ public static class AICraft
                     string mid = AIPlaces.ObjectId("station", memory.id.ToString(), memory.tile.x, memory.tile.y);
                     if (mid != selection.Where) continue;
                     if (!PrefabRecipes(world, memory.id).Contains(item)) { memNotes.Add($"기억한 {mid}: 레시피에 {item} 없음"); continue; }
-                    if (!PrefabManual(world, memory.id)) { memNotes.Add($"기억한 {mid}: 자동 가공 시설로 봄(제작 버튼 아님)"); continue; }
+                    if (!IsBossStatueKindActivated(world, memory.id, memory.tile)) { memNotes.Add($"기억한 {mid}: 미활성화 보스 석상"); continue; }
+                    if (!PrefabManualKind(world, memory.id)) { memNotes.Add($"기억한 {mid}: 자동 가공 시설로 봄(제작 버튼 아님)"); continue; }
                     if (IsMaterialShortAt(world, player, item, memory.tile, mid))
                         return NoExact(itemText, whereText, $"기억한 {mid} 10칸 안 재료 부족");
                     if (!TryApproachPlan(world, player, memory, out int2 stand, out _, out _)) { noWay = true; return NoExact(itemText, whereText, $"기억한 {mid}로 가는 길 없음"); }
@@ -320,6 +461,7 @@ public static class AICraft
         // 2026-11-08: each refusal says which check (the station's CraftingType is named — a furnace read as an auto process
         // station is the leading suspect of the CopperBar case; confirmed only in a live run)
         if (!em.Exists(station)) { why = "제작대 엔티티가 없음"; return false; }
+        if (station != player && !IsBossStatueActivated(world, station)) { why = "미활성화 보스 석상에서는 제작할 수 없음"; return false; }
         if (!Manual(world, station)) { why = $"자동 가공 시설로 봄(제작 버튼 아님): {StationTypeText(world, station)}"; return false; }
         if (!em.HasBuffer<CanCraftObjectsBuffer>(station)) { why = "제작대에 레시피 버퍼 없음"; return false; }
         if (station != player && (!em.HasComponent<LocalTransform>(station) || !AIVision.CanSee(AIBody.Pos(world, player), em.GetComponentData<LocalTransform>(station).Position.xz))) { why = "선택 제작대가 현재 관측되지 않음"; return false; }
@@ -576,6 +718,7 @@ public static class AICraft
             foreach (var e in ents)
             {
                 if (em.HasComponent<PlayerGhost>(e)) continue;
+                if (!IsBossStatueActivated(server, e)) continue;
                 float3 p = em.GetComponentData<LocalTransform>(e).Position;
                 if (!AIVision.CanSee(me, p.xz)) continue;
                 var s = new Station { entity = e, id = em.GetComponentData<ObjectDataCD>(e).objectID, pos = p, dist = math.distance(me.xz, p.xz) };
@@ -597,6 +740,14 @@ public static class AICraft
         var b = em.GetBuffer<CanCraftObjectsBuffer>(player, true);
         for (int i = 0; i < b.Length; i++) if (b[i].objectID != ObjectID.None) res.Add(b[i].objectID);
         return res;
+    }
+
+    // Appends the required crafting material ObjectIDs for an item directly into a set without allocating a list.
+    public static void AddMaterialIds(ObjectID item, HashSet<ObjectID> into)
+    {
+        ObjectInfo info = PugDatabase.GetObjectInfo(item);
+        if (info == null || info.requiredObjectsToCraft == null) return;
+        foreach (var r in info.requiredObjectsToCraft) into.Add(r.objectID);
     }
 
     // Materials for one unit (ObjectInfo.requiredObjectsToCraft), and what is missing given the bag.
@@ -687,6 +838,11 @@ public static class AICraft
     public static bool QueueCraft(World server, Entity player, Entity station, ObjectID item, int amount, out string why)
     {
         why = "";
+        if (station != Entity.Null && station != player && !IsBossStatueActivated(server, station))
+        {
+            why = "미활성화 보스 석상에서는 제작할 수 없음";
+            return false;
+        }
         var em = server.EntityManager;
         var data = Create.Craft(item, amount, 0, player, station);
         if (em.HasBuffer<UIActionBuffer>(player))
@@ -1143,7 +1299,8 @@ public static class AICraft
         foreach (var s in KnownMemoryAndBaseStations(AIBody.Pos(server, player)))
         {
             if (!PrefabRecipes(server, s.id).Contains(item)) continue;
-            if (!PrefabManual(server, s.id)) { if (recordWhy) NoExact(item.ToString(), AIPlaces.ObjectId("station", s.id.ToString(), s.tile.x, s.tile.y), "기억한 자동 가공 시설은 제작처로 세지 않음(smelt put·take로)"); continue; }
+            if (!IsBossStatueKindActivated(server, s.id, s.tile)) continue;
+            if (!PrefabManualKind(server, s.id)) { if (recordWhy) NoExact(item.ToString(), AIPlaces.ObjectId("station", s.id.ToString(), s.tile.x, s.tile.y), "기억한 자동 가공 시설은 제작처로 세지 않음(smelt put·take로)"); continue; }
             return s;
         }
         return null;
@@ -1289,20 +1446,32 @@ public static class AICraft
         return null;
     }
 
-    // Moves an item from the bag into the hotbar (an empty hotbar slot, else the last one holding neither pick nor
-    // weapon), like the weapon swap in AIBody.WeaponSlotForAttack. Returns the hotbar slot, -1 if not possible.
-    public static int HotbarSlotFor(World server, Entity player, ObjectID item, out string swap)
+    // Moves an item from the bag into the hotbar (an empty hotbar slot, else a broken same-ID slot when fromSlot is given,
+    // else the last one holding neither pick nor weapon). When fromSlot >= 0, uses that exact slot without picking another slot of the same ID.
+    public static int HotbarSlotFor(World server, Entity player, ObjectID item, out string swap, int fromSlot = -1)
     {
         swap = "";
         var em = server.EntityManager;
         if (!em.HasBuffer<ContainedObjectsBuffer>(player)) return -1;
         var buf = em.GetBuffer<ContainedObjectsBuffer>(player);
-        for (int i = 0; i < 10 && i < buf.Length; i++) if (buf[i].objectID == item) return i;
         int bag = -1;
-        for (int i = 10; i < buf.Length; i++) if (buf[i].objectID == item) { bag = i; break; }
-        if (bag < 0) return -1;
+        if (fromSlot >= 0)
+        {
+            if (fromSlot >= buf.Length || buf[fromSlot].objectID != item) return -1;
+            if (fromSlot < 10) return fromSlot;
+            bag = fromSlot;
+        }
+        else
+        {
+            for (int i = 0; i < 10 && i < buf.Length; i++) if (buf[i].objectID == item) return i;
+            for (int i = 10; i < buf.Length; i++) if (buf[i].objectID == item) { bag = i; break; }
+            if (bag < 0) return -1;
+        }
         int hot = -1;
         for (int i = 0; i < 10 && i < buf.Length; i++) if (buf[i].objectID == ObjectID.None) { hot = i; break; }
+        if (hot < 0 && fromSlot >= 0)
+            for (int i = 9; i >= 0 && i < buf.Length; i--)
+                if (buf[i].objectID == item && PlayerController.ItemIsBroken(buf[i].objectData)) { hot = i; break; }
         if (hot < 0)
             for (int i = 9; i >= 0; i--)
             {

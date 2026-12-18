@@ -54,6 +54,7 @@ public sealed partial class CombatScriptSkill
             CapOff = v != null && v.capOff, Ground = GroundNow(server, player, sense, now), HandReady = handReady, HurtNow = hurt,
             Mode = _st.HoldNoStrike ? CommitMode.Rest : CommitMode.Fight, FoeId = target.E.Index,
         };
+        if (_st.RangedKiteOnly) ci.Mode = CommitMode.Rest;
         var m = _st.CommitBody;
         var o = AICombatCommit.Step(ci, m, CP);
         _st.Dodging = o.State == CommitBodyState.Side || o.State == CommitBodyState.Back;   // P2 (I9a): a safety refusal waits for the side / back step
@@ -106,26 +107,35 @@ public sealed partial class CombatScriptSkill
         if (o.NoPlace)
         {
             if (_st.GuardOnly) return EndGuardHelp("동료 돕기 중단 — 피할 수 없는 자리: " + o.RelWhy);
-            AIPlayerSpikeMod.Log($"COMBAT-SCRIPT relocate fight=#{_st.FightN} e={target.E.Index} none why='{o.RelWhy}' relocations={m.Relocations} forcedInFight={m.ForcedTotal} — 피할 수 없는 자리: the fight is run away from (design-2d 4.8; no way to run: fights on)");
-            var lv = Leave(server, player, sense, target, "피할 수 없는 자리 — " + o.RelWhy, now, false, true);
-            if (_st.FleeOrder || _st.Released) return lv;
+            if (_st.RangedKiteOnly && TryKiteBreakLeave(server, player, sense, target, "원거리 카이팅 돌진 회피 공간 없음 — " + o.RelWhy, weaponLost: false, now, out var kiteOut))
+                return kiteOut;
+            if (!_st.RangedKiteOnly)
+            {
+                AIPlayerSpikeMod.Log($"COMBAT-SCRIPT relocate fight=#{_st.FightN} e={target.E.Index} none why='{o.RelWhy}' relocations={m.Relocations} forcedInFight={m.ForcedTotal} — 피할 수 없는 자리: the fight is run away from (design-2d 4.8; no way to run: fights on)");
+                var lv = Leave(server, player, sense, target, "피할 수 없는 자리 — " + o.RelWhy, now, false, true);
+                if (_st.FleeOrder || _st.Released) return lv;
+            }
         }
         EatLock(server, player, new CombatBodyOut { Primary = o.Primary }, handReady, swingLeft, swingLen, now);   // 2b: the measure of the lockout after an eat (it also lets the next eat come)
         var bi = BodyInput.Idle;
-        if (eat.Active) bi.slot = eat.Slot; else if (_slot >= 0 && _slot < 10) bi.slot = _slot;
+        int baseSlot = _st.RangedKiteOnly ? _st.RangedSlot : _slot;
+        if (eat.Active) bi.slot = eat.Slot; else if (baseSlot >= 0 && baseSlot < 10) bi.slot = baseSlot;
         bi.face = new float2(o.FaceX, o.FaceY);
-        bi.primary = o.Primary && !eat.Active;
+        bi.primary = !_st.RangedKiteOnly && o.Primary && !eat.Active;
         bi.secondary = eat.Active && eat.Secondary;
-        var want = new float2(o.MoveX, o.MoveY);
+        var want = (_st.RangedKiteOnly && (o.State == CommitBodyState.Close || o.State == CommitBodyState.Punish))
+            ? float2.zero
+            : new float2(o.MoveX, o.MoveY);
         // 원거리 R2 (4.6): the ranged weapon beside the charge body — a Keep shot when its next charge is far enough off (and its cap is
         // off), the window shot standing with no melee weapon (AICombatFire.CommitShot); the hand changes back for Close / Punish
         if (_st.RangedSlot >= 0 && _st.RangedSlot < 10 && !eat.Active)
         {
             var P = CombatScriptParams.Default;
             var line = FireNow(server, player, sense, target, now);
-            bool shoot = AICombatFire.CommitShot(o.State, v, target.Dist, _st.MeleeSlot >= 0, line.Open, _st.Fire.Max(P), P, out bool stand, out string cwhy);
+            UpdateKiteLineShut(line.Open, now);
+            bool shoot = AICombatFire.CommitShot(o.State, v, target.Dist, !_st.RangedKiteOnly && _st.MeleeSlot >= 0, line.Open, _st.Fire.Max(P), P, out bool stand, out string cwhy);
             if (shoot) { bi.slot = _st.RangedSlot; bi.primary = AIBody.HeldHotbarSlot(em, player) == _st.RangedSlot; Aim(ref bi, sense, target); }
-            else if (_st.MeleeSlot < 0) { bi.slot = _st.RangedSlot; bi.primary = false; }
+            else if (_st.RangedKiteOnly || _st.MeleeSlot < 0) { bi.slot = _st.RangedSlot; bi.primary = false; }
             if (stand) want = float2.zero;
             string said = shoot ? "go" : cwhy;
             if (said != _cmShotSaid && now - _cmShotAt >= 0.5f) { _cmShotSaid = said; _cmShotAt = now; AIPlayerSpikeMod.Log($"COMBAT-SCRIPT commit shot={said} fight=#{_st.FightN} e={target.E.Index} state={o.State} dist={target.Dist:F2} phase={(v != null ? v.phase.ToString() : "-")} cdLeft={(v != null ? v.cooldownLeft : -1f):F2} vulnLeft={(v != null ? v.vulnLeft : 0f):F2} capKnown={(v != null && v.capKnown ? 1 : 0)} capOff={(ci.CapOff ? 1 : 0)} melee={(_st.MeleeSlot >= 0 ? 1 : 0)} line={(line.Open ? "open" : "shut:" + line.Why)} (원거리 R2 4.6)"); }

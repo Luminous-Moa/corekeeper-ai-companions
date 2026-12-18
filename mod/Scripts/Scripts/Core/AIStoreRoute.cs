@@ -24,6 +24,9 @@ public sealed class StoreRouteOrigin
     public bool Again;                    // 재검수 B'4: the items over the caps expanded once more
     public bool Told;                     // its results went into the plan's line
     public string Source;                 // 검수 review-k5 F1: the plan it was told in (a line of a plan replaced since never waits)
+    public bool OriginNamed;              // true when the original store step explicitly named a chest coordinate
+    public bool OriginUnused;             // true when the original named chest carried the [안 씀] role
+    public readonly HashSet<string> AvoidedChests = new HashSet<string>(StringComparer.Ordinal);
 }
 
 public static class AIStoreRoute
@@ -99,6 +102,37 @@ public static class AIStoreRoute
     // ---------------------------------------------------------------- 4-3-2 1 marks (8-1 27)
     // an LLM store step (never a take); scopeOf: the scope of the base its where points at (chest:x,y / an area: that tile's base; base /
     // base:area: the main base; none: the base the member stands in, else the main base — the game side's StoreScope)
+    public static bool TryTileKey(string where, out string tileKey)
+    {
+        if (AIPlanCode.TileOf(where, out int x, out int y)) { tileKey = $"{x},{y}"; return true; }
+        if (!string.IsNullOrEmpty(where))
+        {
+            int comma = where.IndexOf(',');
+            if (comma > 0 && int.TryParse(where.Substring(0, comma), out int px) && int.TryParse(where.Substring(comma + 1), out int py))
+            {
+                tileKey = $"{px},{py}";
+                return true;
+            }
+        }
+        tileKey = "";
+        return false;
+    }
+    public static bool IsNamedChestWhere(string where)
+        => !string.IsNullOrEmpty(where) && where.StartsWith("chest:", StringComparison.Ordinal) && AIPlanCode.TileOf(where, out _, out _);
+    public static List<SortChest> FilterAvoided(IList<SortChest> rows, string avoid, ICollection<string> avoidedChests)
+    {
+        if (rows == null) return null;
+        if (string.IsNullOrEmpty(avoid) && (avoidedChests == null || avoidedChests.Count == 0)) return rows as List<SortChest> ?? new List<SortChest>(rows);
+        var skip = new HashSet<string>(StringComparer.Ordinal);
+        if (TryTileKey(avoid, out string ak)) skip.Add(ak);
+        if (avoidedChests != null)
+            foreach (var w in avoidedChests)
+                if (TryTileKey(w, out string k)) skip.Add(k);
+        if (skip.Count == 0) return rows as List<SortChest> ?? new List<SortChest>(rows);
+        var filtered = new List<SortChest>(rows.Count);
+        foreach (var c in rows) if (c != null && !skip.Contains($"{c.X},{c.Y}")) filtered.Add(c);
+        return filtered;
+    }
     public static bool Routable(PlanStep st) => st != null && st.Do == "store";
     public static int Mark(IList<PlanStep> steps, Func<PlanStep, ChestSortScope> scopeOf)
     {

@@ -13,11 +13,11 @@ using UnityEngine.Networking;
 public static partial class AIBasePlan
 {
     static UnityWebRequest _req; static JudgeSend _reqSend; static long _reqAt;
-    static Task<JudgeMap> _build; static JudgeJob _buildJob;
+    static Task<JudgeMap> _build; static JudgeJob _buildJob; static int _buildReadSeq;
     static readonly Dictionary<object, string> _text = new Dictionary<object, string>();   // the prompt of a judged map (made on the worker thread)
     static string _lastText = "";                       // the last map text (show writes it to a file)
 
-    static JudgeJob _readJob; static string _readBy;    // the job read last and its reading member (who speaks, 3.7)
+    static JudgeJob _readJob; static int _readSeq; static string _readBy;    // the job read last and its reading member (who speaks, 3.7)
     static World _readServer; static Entity _readPlayer; // B8b: the read's server and member (the facts taken when it ends)
     static readonly Dictionary<string, AreaInput> _before = new Dictionary<string, AreaInput>(StringComparer.Ordinal);   // B8b: base id → the last judged map (PrevCode)
 
@@ -28,6 +28,7 @@ public static partial class AIBasePlan
         _text.Clear();
         _lastText = "";
         _readJob = null;
+        _readSeq = 0;
         _readBy = null;
     }
 
@@ -44,8 +45,10 @@ public static partial class AIBasePlan
     {
         _build = null;
         _buildJob = null;
+        _buildReadSeq = 0;
         _text.Clear();
         _readJob = null;
+        _readSeq = 0;
         _readBy = null;
         _readServer = null;
         _readPlayer = Entity.Null;
@@ -63,12 +66,12 @@ public static partial class AIBasePlan
         if (_req != null && _req.isDone) Replied(flow, now);
         if (_build != null && _build.IsCompleted)
         {
-            var job = _buildJob; var t = _build; _build = null; _buildJob = null;
+            var job = _buildJob; int readSeq = _buildReadSeq; var t = _build; _build = null; _buildJob = null; _buildReadSeq = 0;
             if (flow == null || _brain == null || _brain.Flow != flow) return;
-            if (t.IsFaulted) { AIPlayerSpikeMod.LogError("baseplan: map not built", t.Exception); flow.Unread(job, now, "map not built", JudgeFlow.UnreadLongMs); return; }
+            if (t.IsFaulted) { AIPlayerSpikeMod.LogError("baseplan: map not built", t.Exception); flow.Unread(job, now, "map not built", JudgeFlow.UnreadLongMs, readSeq); return; }
             var jm = t.Result;
-            if (jm.Payload != null && !string.IsNullOrEmpty(jm.Text)) { if (_text.Count > 8) _text.Clear(); _text[jm.Payload] = jm.Text; _lastText = jm.Text; }
-            flow.MapRead(job, jm, now);
+            if ((readSeq == 0 || job == null || readSeq == job.ReadSeq) && jm.Payload != null && !string.IsNullOrEmpty(jm.Text)) { if (_text.Count > 8) _text.Clear(); _text[jm.Payload] = jm.Text; _lastText = jm.Text; }
+            flow.MapRead(job, jm, now, readSeq);
         }
     }
 
@@ -103,17 +106,21 @@ public static partial class AIBasePlan
     {
         var player = AIBaseArea.ReadPlayer(server, out string reader);
         if (player == Entity.Null) { flow.Unread(job, now, AIBaseArea.NoReader, JudgeFlow.UnreadMs); return; }
-        _readJob = job; _readBy = reader; _readServer = server; _readPlayer = player;
+        int readSeq = job.ReadSeq;
+        _readJob = job; _readSeq = readSeq; _readBy = reader; _readServer = server; _readPlayer = player;
         bool ok = AIBaseAreaRead.Read(server, player, reader, AIBaseArea.JoinedDoors(), job.BaseId, job.X, job.Y, job.R, (a, rj) => ReadDone(flow, job, a), out string why);
-        if (!ok) flow.Unread(job, NowMs, why, why.Contains("칸 종류 표") ? JudgeFlow.UnreadLongMs : JudgeFlow.UnreadMs);
+        if (!ok) flow.Unread(job, NowMs, why, why.Contains("칸 종류 표") ? JudgeFlow.UnreadLongMs : JudgeFlow.UnreadMs, readSeq);
     }
 
     // B7 검수 꼭 1: the read's end (the game thread) — the input and the look taken in this one frame, the map built on a worker thread
     static void ReadDone(JudgeFlow flow, JudgeJob job, AreaInput a)
     {
         if (_brain == null || _brain.Flow != flow) return;
+        int readSeq = job == _readJob ? _readSeq : job.ReadSeq;
+        if (readSeq > 0 && readSeq != job.ReadSeq) return;
         if (a == null) { flow.Unread(job, NowMs, "the read stopped"); return; }
         AIPlacedObjectBook.ForgetRead(a);   // 기지 설계 ②단계 N0: the placed-object ledger's rows inside this read with no object of their item now dropped (always on; never throws)
+        AIBase.BasesLoaded(_world);
         var look = LookNow();
         var input = InputOf(a, job, look);
         var ask = AskOf(job, a, input);
@@ -122,6 +129,7 @@ public static partial class AIBasePlan
         _before.TryGetValue(job.BaseId ?? Main, out var before);
         string beforePath = Path.Combine(Dir(_world), InputFileOf(job.BaseId));
         _buildJob = job;
+        _buildReadSeq = readSeq;
         _build = Task.Run(() =>
         {
             if (notReady != "") return new JudgeMap { CanJudge = false, Why = notReady };
@@ -145,7 +153,7 @@ public static partial class AIBasePlan
         input.Redesign = job.Why == JudgeWhy.HostAgain && string.IsNullOrEmpty(input.Signal) && !input.MembersJoined;
         var r = look.AreaOn ? AIBaseArea.Range(job.BaseId) : null;
         if (r != null) input.Range = new HashSet<(int x, int y)>(r.Inside);   // a copy: the worker thread reads it
-        if (look.AreaOn) input.HostNotes.AddRange(AIBaseArea.HostNotes(job.BaseId));   // the host's words the range judge gets
+        if (_set != null && AIBase.BasesLoaded(_world) && look.X == job.X && look.Y == job.Y) input.HostNotes.AddRange(_set.PrefTextsFor(job.X, job.Y));
         var rec = _set?.Find(job.BaseId);
         if (rec != null)
         {

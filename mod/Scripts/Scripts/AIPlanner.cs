@@ -169,6 +169,8 @@ public static partial class AIPlanner
         public readonly SmeltOverlapState SmeltOv = new SmeltOverlapState();
         public readonly OverlapAlertQueue OverlapAlert = new OverlapAlertQueue();
         public long _overlapAlertSeq;
+        public readonly AlertEventQueue<CoopAlertEvent> CoopAlert = new AlertEventQueue<CoopAlertEvent>();
+        public float _coopNextAt;
         public readonly K1Cache _k1Cache = new K1Cache();   // 검수 G3: the later steps and order checks of the same take, plan and bag
         public readonly K1Ways _k1Ways = new K1Ways();      // K1 채집 어림: the later ore gathers' remembered-way reads (one plan per K1 tick)
         // 제작 K3 손 규칙 (AIPlanner.CraftK3.cs, Core/AICraftK3.cs): the decision waiting for its way read, the gather step put in, the gathers per blocked step
@@ -185,7 +187,7 @@ public static partial class AIPlanner
         public readonly HashSet<PlanStep> _shareBefore = new HashSet<PlanStep>();
         public readonly HashSet<PlanStep> _shareBeforeFirst = new HashSet<PlanStep>();   // 제작 K1 (공용 5-2): the steps done first the deposit was looked at before (once each)
         public string _blockNone;   // crossfill X7: the plan the "no fill block in the chests" fact was said for (once a plan)
-        public bool _shareWalkDirty, _shareWalkFailed, _shareTeam; public string _shareWalkSig = "", _shareWalkLine = "", _shareWalkErr; public long _shareWalkProg = long.MinValue; public float _shareWalkAt = -100f;
+        public bool _shareWalkDirty, _shareWalkFailed, _shareTeam; public string _shareWalkSig = "", _shareWalkSource = "", _shareWalkLine = "", _shareWalkErr; public int _shareWalkIndex = -1, _shareWalkCount = -1; public long _shareWalkProg = long.MinValue; public float _shareWalkAt = -100f;
         public readonly HashSet<PlanStep> _emptyUsed = new HashSet<PlanStep>(), _emptyConsumer = new HashSet<PlanStep>();   // K1: R5 once per take and once per consumer step
         public readonly HashSet<string> _noRouteSaid = new HashSet<string>(StringComparer.Ordinal);   // 실기 craftbase-1 s7: the no-way chest words said in this plan
         public readonly HashSet<PlanStep> _depFirstUsed = new HashSet<PlanStep>(); public float _depFirstAt = -100f;   // impl-6 B-2: the deposit-first hook once per step, looked at every 2 s at most
@@ -278,7 +280,7 @@ public static partial class AIPlanner
         S.DownGoalGen = 0; S._orderCauseSeq = 0; S.SuppressedEndSeqs.Clear();
         Auto = false; S.JoinStart.Clear(); _pendingTrigger = null; _retryAt = -1f; ClearEvents(resetSeq: true); _holdUntil = -1f; S._down = null; S._downTold = false;
         S._lastPlanAt = -1000f; S.LastDecision = null; S.Orders.Clear();
-        S.Plan.Clear(); S.Idle.Stop("초기화"); S.PlanDrop.Clear(); S._c5Used.Clear(); S._lastShortRaw.Clear(); S._blockRepeat.Clear(); S._shareBefore.Clear(); S._shareBeforeFirst.Clear(); S._emptyUsed.Clear(); S._emptyConsumer.Clear(); S._noRouteSaid.Clear(); S._depFirstUsed.Clear(); S._shareWalkSig = ""; S.Plan.ForgetStopped(); S._planNext = false; S._startCurrent = false; S.HeldWatch = false; S.Extra.Clear(); S._pendingStop = null; S._pendingStopSent = false; S.K3.Clear(); S._k1Ways.Clear(); S._recipeSeen.Clear();
+        S.Plan.Clear(); S.Idle.Stop("초기화"); S.PlanDrop.Clear(); S._c5Used.Clear(); S._lastShortRaw.Clear(); S._blockRepeat.Clear(); S._shareBefore.Clear(); S._shareBeforeFirst.Clear(); S._emptyUsed.Clear(); S._emptyConsumer.Clear(); S._noRouteSaid.Clear(); S._depFirstUsed.Clear(); S._shareWalkSig = ""; S._shareWalkSource = ""; S._shareWalkIndex = -1; S._shareWalkCount = -1; S.Plan.ForgetStopped(); S._planNext = false; S._startCurrent = false; S.HeldWatch = false; S.Extra.Clear(); S._pendingStop = null; S._pendingStopSent = false; S.K3.Clear(); S._k1Ways.Clear(); S._recipeSeen.Clear();
         S._hostAskedAgain = false; S._hostTries = 0; S._downsTold = AIVitals.Downs;
         S._owedPlanTrigger = null; S._planEndedSource = null; S._ansEnded = null; S._ansOwed = null; S._ansOwedHandled = false; S._ansAbout = null; S._orderAbout = null;
         S.GearAlert.Clear(); S.SmeltAlert.Clear();
@@ -296,6 +298,8 @@ public static partial class AIPlanner
         S.Plan.RouteForget();   // 상자분류정리 K5 (review-k5b M3): the store lines waiting go with the world (empty while off)
         S.SmeltOv.Clear();
         S.OverlapAlert.Clear();
+        S.CoopAlert.Clear();
+        S._coopNextAt = 0f;
         SmeltBoard.Remove(AIAgent.Cur.Name);
         StationIntentReset();   // 시설 계획 겹침: my row off the station board, the facts told and the credits go
     }
@@ -319,7 +323,7 @@ public static partial class AIPlanner
     public static Func<string> AvoidPath = () => null;
     private static long UnixNow => DateTimeOffset.UtcNow.ToUnixTimeSeconds();
 
-    // The list for the world now (loaded from disk when the world changed). No automatic expiry.
+    // The list for the world now (loaded from disk when the world changed), pruning expired and main-base zones.
     private static AIAvoidList AvoidSync()
     {
         var s = S;
@@ -337,7 +341,49 @@ public static partial class AIPlanner
             }
         }
         catch (Exception e) { s.Avoid.Clear(); AIPlayerSpikeMod.Log("PLANNER: avoid-zone file not read (" + e.GetType().Name + "), no zones"); }
+        PruneAvoid(s.Avoid, checkMainBase: true);
         return s.Avoid;
+    }
+
+    private static bool AvoidBasesLoaded()
+    {
+        string world = AIPlayerSpikeMod.WorldId ?? "";
+        return !string.IsNullOrEmpty(world) && AIBase.BasesLoaded(world);
+    }
+
+    private static bool AvoidInMainBase(int x, int y)
+    {
+        try
+        {
+            if (!AvoidBasesLoaded()) return false;
+            return AIShare.InMainBase(x, y);
+        }
+        catch { return false; }
+    }
+
+    private static void PruneAvoid(AIAvoidList list, bool checkMainBase)
+    {
+        if (list == null || list.Count == 0) return;
+        long now = UnixNow;
+        var removed = list.PruneExpired(now);
+        if (checkMainBase && AvoidBasesLoaded())
+        {
+            var inBase = list.PruneWhere(z => AvoidInMainBase(z.X, z.Y));
+            if (inBase.Count > 0) removed.AddRange(inBase);
+        }
+        if (removed.Count == 0) return;
+        SaveAvoid(list);
+        var changes = new List<AvoidChange>(removed.Count);
+        var names = new List<string>(removed.Count);
+        foreach (var z in removed)
+        {
+            changes.Add(new AvoidChange { Kind = AvoidChange.ClearKind, Zone = z });
+            names.Add($"{z.At} r{z.R}");
+        }
+        AIPlayerSpikeMod.Log($"PLANNER: pruned avoid zones ({string.Join(", ", names)}) -> {(list.Count == 0 ? "없음" : list.Text())}");
+        AddEventRecord(EventRecord.PolicyAvoidChanged(list.Zones, -1, now, AIBrain.GoalRevision), force: true);
+        AIExperience.AvoidChanged(changes, list.Count, -1, now);
+        if (AIMemSql.On) AIMemSql.AvoidChanged(changes);
     }
 
     private static void SaveAvoid(AIAvoidList list)
@@ -358,9 +404,10 @@ public static partial class AIPlanner
     private static void ApplyAvoid(List<AvoidInput> avoid)
     {
         if (avoid == null) return;
-        var ok = AIAvoidList.Valid(avoid, out var dropped);
+        var ok = AIAvoidList.Valid(avoid, out var dropped, AvoidInMainBase);
         if (avoid.Count > 0 && ok.Count == 0) { NoteRejected("avoid의 모든 항목이 잘못되어 피할 곳을 바꾸지 않음: " + AIAvoidList.DropText(dropped)); return; }
         var list = AvoidSync();
+        PruneAvoid(list, checkMainBase: true);
         var before = new List<AvoidZone>(list.Zones); long now = UnixNow;   // 기록 쪽 엮기 M2 L8: the zones before, for the avoid_set / avoid_clear events
         string changed = list.Replace(ok, now);
         if (changed != "") { SaveAvoid(list); AIPlayerSpikeMod.Log($"PLANNER: report #{_reqReport} avoid zones {changed}"); AddEventRecord(EventRecord.PolicyAvoidChanged(list.Zones, _reqReport, UnixNow, AIBrain.GoalRevision), force: true); }
@@ -382,9 +429,10 @@ public static partial class AIPlanner
     // the same @모두 line). 검수 1 B3: one host instruction changes the bases once, whichever member answers it, and only an
     // instruction whose words are about a base (AIWorldBaseRules.Gate).
     private static readonly HashSet<string> _baseOrdersApplied = new HashSet<string>();
-    private static void ApplyBase(World server, Entity player, List<BaseInput> acts, HostOrder from)
+    private static readonly HashSet<string> _planPrefOrdersApplied = new HashSet<string>(StringComparer.Ordinal);
+    private static bool ApplyBase(World server, Entity player, List<BaseInput> acts, HostOrder from)
     {
-        if (acts == null || acts.Count == 0) return;
+        if (acts == null || acts.Count == 0) return false;
         // an answer of area_redo only, to a host line that came while the mod's range notice was open: no base word needed
         bool noticeOpen = from != null && acts.TrueForAll(x => (x?.Do ?? "").Trim().ToLowerInvariant() == AIBaseAreaStop.Redo) && AIBaseArea.NoticeOpen(AIWorldBaseSet.MainId, from.At);
         var gate = AIWorldBaseRules.Gate(from, _baseOrdersApplied, noticeOpen);
@@ -394,9 +442,9 @@ public static partial class AIPlanner
             AIPlayerSpikeMod.Log($"PLANNER: report #{_reqReport} base actions NOT applied ({acts.Count}): {gateText}");
             NoteRejected(gateText);
             AIBaseAreaStopApply.Refused(acts, from, _baseOrdersApplied);   // area_stop · area_start: the mod says at once it was not applied
-            return;
+            return false;
         }
-        bool tried = false;
+        bool tried = false, movedMain = false;
         foreach (var b in acts)
         {
             string act = (b.Do ?? "").Trim().ToLowerInvariant();
@@ -410,9 +458,69 @@ public static partial class AIPlanner
             var change = AIBase.ChangeWorldBase(server, player, act, tile, act == AIWorldBaseRules.MoveMain && at.Kind == "core", AIBase.StandRadius,
                 $"report #{_reqReport} for host instruction #{from.Id} '{Trim(from.Text, 60)}', at {AIWorldBaseRules.AtText(where)}");
             if (!change.Changed) { AddEventRecord(EventRecord.PolicyBaseUnchanged(act, where, from.Id, change, _reqReport, UnixNow, AIBrain.GoalRevision), force: true); continue; }
+            if (AIWorldBaseRules.EffectiveMainMoved(change)) movedMain = true;
             AddEventRecord(EventRecord.PolicyBaseChanged(from.Id, change, _reqReport, UnixNow, AIBrain.GoalRevision), force: true);
         }
         if (tried) _baseOrdersApplied.Add(AIWorldBaseRules.OrderKey(from));   // 검수 1 B3: that instruction has had its base change
+        return movedMain;
+    }
+
+    private static void ApplyPlanPref(World server, PlanPrefInput input, HostOrder from, List<HostOrder> directCands, bool movedByThisAnswer)
+    {
+        if (input == null) return;
+        var gate = AIBasePlanPrefs.Gate(directCands, from, _planPrefOrdersApplied);
+        if (gate != null)
+        {
+            string gateText = AIBasePlanPrefs.GateText(gate);
+            AIPlayerSpikeMod.Log($"PLANNER: report #{_reqReport} plan_pref NOT applied: {gateText}");
+            NoteRejected(gateText);
+            return;
+        }
+        if (!movedByThisAnswer && S.Delivery != null && S.Delivery.HasMainBase && AIBase.BasesLoaded(AIPlayerSpikeMod.WorldId))
+        {
+            var mb = AIBase.WorldBase();
+            int curX = mb.set ? mb.x : 0, curY = mb.set ? mb.y : 0;
+            int curVer = AIBase.MainMoveVersion;
+            if (AIBasePlanPrefs.MovedSinceReport(S.Delivery.HasMainBase, S.Delivery.MainBaseX, S.Delivery.MainBaseY, S.Delivery.MainBaseMoveVer, true, curX, curY, curVer, movedByThisAnswer))
+            {
+                string why = "보고 뒤 본 기지가 옮겨져 이전 기지의 설계 선호·재설계 요청을 적용하지 않음";
+                AIPlayerSpikeMod.Log($"PLANNER: report #{_reqReport} plan_pref NOT applied: {why} (report=({S.Delivery.MainBaseX},{S.Delivery.MainBaseY}) v{S.Delivery.MainBaseMoveVer}, now=({curX},{curY}) v{curVer})");
+                NoteRejected(why);
+                return;
+            }
+        }
+        if (!AIBasePlan.ApplyMemberPlanPref(server, input, out var res, out var redesignNote, out var redesignTried, out var blockWhy))
+        {
+            if (!string.IsNullOrEmpty(blockWhy))
+            {
+                AIPlayerSpikeMod.Log($"PLANNER: report #{_reqReport} plan_pref blocked: {blockWhy}");
+                NoteRejected(blockWhy);
+            }
+            return;
+        }
+        if (res.Errors.Count > 0)
+            NoteRejected("plan_pref: " + string.Join("; ", res.Errors));
+        if (res.Changed || res.Tried || redesignTried)
+        {
+            MarkPlanPrefOrdersApplied(from, directCands);
+            string summary = AIBasePlanPrefs.FormatSummary(res, redesignNote);
+            AIPlayerSpikeMod.Log($"PLANNER: report #{_reqReport} plan_pref applied (order #{from.Id}): {summary}");
+            AddEventRecord(EventRecord.PolicyBasePlanPref(from.Id, summary, _reqReport, UnixNow, AIBrain.GoalRevision), force: true);
+        }
+    }
+
+    private static void MarkPlanPrefOrdersApplied(HostOrder chosen, List<HostOrder> directCands)
+    {
+        string ck = AIWorldBaseRules.OrderKey(chosen);
+        if (!string.IsNullOrEmpty(ck)) _planPrefOrdersApplied.Add(ck);
+        if (directCands != null)
+        {
+            for (int i = 0; i < directCands.Count; i++)
+            {
+                string k = AIWorldBaseRules.OrderKey(directCands[i]);
+                if (!string.IsNullOrEmpty(k)) _planPrefOrdersApplied.Add(k);
+            }
+        }
     }
     // 제작쪽 검수 1 S2: the host's tile when an instruction comes (a base action's default / "여기" uses it)
     private static HostOrder HostTileNow(World server, Entity player, HostOrder o)
@@ -449,8 +557,13 @@ public static partial class AIPlanner
         return new BaseAtFact(BaseAtKind.UnknownName, name: at.Name);
     }
 
-    // For the field rule (AIBrain): the zones now.
-    public static IReadOnlyList<AvoidZone> AvoidZonesNow() => AvoidSync().Zones;
+    // For the field rule (AIBrain) and pathfinding: active avoid zones after expiry pruning.
+    public static IReadOnlyList<AvoidZone> AvoidZonesNow()
+    {
+        var list = AvoidSync();
+        PruneAvoid(list, checkMainBase: true);
+        return list.Zones;
+    }
     // 기억 SQLite B6 W12: the list was read for this world already (AvoidSync loads it on its first use; the attach snapshot
     // waits for that and never reads the file earlier itself)
     internal static bool AvoidLoadedFor(string world) => world != null && S.AvoidWorld == world;
@@ -503,6 +616,7 @@ public static partial class AIPlanner
     private static void OnOrderChanged(HostOrder o, string was, string why, string wasSource)
     {
         float now = Time.realtimeSinceStartup;
+        if (!o.Open) o.ClosedAt = now;
         AIPlayerSpikeMod.Log($"ORDER {AIAgent.Cur.Name}: host instruction #{o.Id} '{Trim(o.Text, 100)}' {was} -> {o.State} (report #{_reqReport}, {now - o.At:F0}s after it was given): {Trim(why, 160)}");
         if (o.State == "따름" || o.State == "끝남" || o.State == "답함" || o.State == "미룸" || o.State == "막힘" || o.State == "포기" || o.State == "멈춤" || o.State == "밀려남") AddOrderEvent(o, why, wasSource);
         AIExperience.Order(o.Text, was, o.State, why, _reqReport, _reqTrigger, S._orderAbout, extra: AIJoinEnd.OrderIdExtra(o.Id));
@@ -1031,14 +1145,16 @@ public static partial class AIPlanner
             S.GearAlert.Answered();
             S.SmeltAlert.Answered();
             S.OverlapAlert.Answered();
+            S.CoopAlert.Answered();
             return;
         }
-        bool back = S.GearAlert.HasInFlight || S.SmeltAlert.HasInFlight || S.FindAlert.HasInFlight || S.OverlapAlert.HasInFlight;
+        bool back = S.GearAlert.HasInFlight || S.SmeltAlert.HasInFlight || S.FindAlert.HasInFlight || S.OverlapAlert.HasInFlight || S.CoopAlert.HasInFlight;
         S.GearAlert.Lost();
         S.SmeltAlert.Lost(e => e.DedupKey);
         S.FindAlert.Lost();
         S.OverlapAlert.Lost(UnixNowF);
-        if (back) AIPlayerSpikeMod.Log($"PLANNER: report #{reportId} not taken: its gear/smelt/find/overlap alert goes again with the next report");
+        S.CoopAlert.Lost();
+        if (back) AIPlayerSpikeMod.Log($"PLANNER: report #{reportId} not taken: its gear/smelt/find/overlap/coop alert goes again with the next report");
     }
 
     // Checks stalled smelt takes and completed smelt loads every 2 seconds.
@@ -1375,6 +1491,7 @@ public static partial class AIPlanner
             foreach (var st in later)
             {
                 if (st == null || st.Do != "craft" || !Enum.TryParse(st.Item ?? "", out ObjectID it)) continue;
+                if (AICraft.IsLockedByInactiveBossStatue(server, player, it)) continue;
                 int cnt = Math.Max(1, st.Count);
                 var m = AICraft.Materials(server, player, it, cnt);
                 crafts.Add((st.Do, st.Item, cnt, m.ConvertAll(x => (x.id.ToString(), x.need))));
@@ -1412,7 +1529,7 @@ public static partial class AIPlanner
 
     // 제련 겹침 (검수 중1): nothing waits but (maybe) a smelt_overlap — the lowest kind with periodic: a trigger that goes only when nothing
     // waits goes over it (the overlap words ride on that report), so a smelt_overlap not sent after its count never takes another along
-    private static bool PendingFree => _pendingTrigger == null || _pendingTrigger == SmeltOverlap.Trigger || _pendingTrigger == StationIntentParams.Trigger;   // 시설 계획 겹침: station_taken too (its words are in last_answer_rejected)
+    private static bool PendingFree => _pendingTrigger == null || _pendingTrigger == SmeltOverlap.Trigger || _pendingTrigger == StationIntentParams.Trigger || _pendingTrigger == CoopTrigger;   // 시설 계획 겹침·협력 게시판: lower-priority triggers ride on any waiting report
     // 2026-11-09 공용 자원 반영: the steps after the running one of the plan the current goal belongs to (AISmelt's
     // keep-or-store words after a take); empty when the goal is not a plan step.
     public static List<PlanStep> PlanRest() => S.Plan.Owns(AIGoals.Goal?.source) ? S.Plan.Rest() : new List<PlanStep>();
@@ -1466,6 +1583,7 @@ public static partial class AIPlanner
         {
         TickSmeltBatches(server, player, now);   // 제련 겹침 (2-5 묶음 키): the smelt batches, every 2 s (nothing while its switches are off)
         TickOverlap(server, player, now);   // 제련 겹침 3-1 ②: my row on the board, my takes' waits again when another member's plan changed
+        TickCoop(server, player, now);
         TickStationIntent(server, player, now);   // 시설 계획 겹침: my row of base stations taken, the facts told that are gone
         TickSmeltWait(server, player, now);   // 실행층 정비 ① 커밋 8 (5-7 2)
         }
@@ -1474,7 +1592,7 @@ public static partial class AIPlanner
         {
             // 재실기 N7: a waiting plan_step_unused whose wait already ended (a set replaced the plan, it went on) is not sent
             if (_pendingTrigger != null && AITestControl.ReturnHoldsReport) { }   // 재검수 R1: the waiting report goes after the arena return has arrived
-            else if (_pendingTrigger != null && now >= _retryAt) { string t = _pendingTrigger; _pendingTrigger = null; if (t == AIPlanRules.PauseTrigger && S.Plan.Paused == null) AIPlayerSpikeMod.Log($"PLAN {AIAgent.Cur.Name}: {t} not sent (the plan no longer waits)"); else if (t == SmeltOverlap.Trigger && !OverlapSendNow(server, player, now)) { } else Report(server, player, t); }   // 제련 겹침 3-1 ③ ④: counted again as it goes
+            else if (_pendingTrigger != null && now >= _retryAt) { string t = _pendingTrigger; _pendingTrigger = null; if (t == AIPlanRules.PauseTrigger && S.Plan.Paused == null) AIPlayerSpikeMod.Log($"PLAN {AIAgent.Cur.Name}: {t} not sent (the plan no longer waits)"); else if (t == SmeltOverlap.Trigger && !OverlapSendNow(server, player, now)) { } else if (t == CoopTrigger && !CoopSendNow(now)) { } else Report(server, player, t); }   // 제련 겹침 3-1 ③ ④ · 협력 게시판
             // the periodic look (합의 3) while watching; it replaces the old 2-minute re-ask after a hold
             else if (watching && PlanInbox.PeriodicDue(now, S._lastPlanAt, Period, _pendingTrigger != null, S._down != null)) Report(server, player, "periodic");
             return;
@@ -1546,7 +1664,8 @@ public static partial class AIPlanner
         _lat.Add(ms);
         _tries = 0;
         if (S._down != null) { AIPlayerSpikeMod.Log($"PLANNER: upper LLM answers again (was: {S._down})"); S._down = null; S._downTold = false; }
-        Apply(server, player, now, reply, ms);
+        try { Apply(server, player, now, reply, ms); }
+        finally { ClearCoopTxn(); }
     }
 
     private static void Apply(World server, Entity player, float now, PlanReply reply, float secs)
@@ -1607,6 +1726,8 @@ public static partial class AIPlanner
         string cutNote = a.decision == "set" && cut >= 0 ? AIPlanRules.RefusedNote(steps, cut, cutWhy) : null;
         // 제작쪽 실기결함 2: the host instruction the answer's base actions come from (read before the answer changes the instructions)
         HostOrder baseOrder = an?.Base != null ? AIWorldBaseRules.OrderFor(a.order, a.orders, S.Orders, S._reqOrderSeq, _baseOrdersApplied) : null;   // K1 실기 결함 2: the open base instruction the report carried when the named ones are not about a base
+        List<HostOrder> prefDirectCands = null;
+        HostOrder prefOrder = an?.PlanPref != null ? AIBasePlanPrefs.OrderFor(a.order, a.orders, S.Orders, S._reqOrderSeq, out prefDirectCands, _planPrefOrdersApplied) : null;
         _askedAgain = false; S._fullRejected = null; S._ansPartialRejects = new List<string>();
         { string dropped = AIPlanRules.RejectedStart(null, reply.ShapeDroppedRaw); if (dropped != null) NoteRejected(dropped); }
         if (AIPlanRules.IsHostTrigger(_reqTrigger)) { S._hostAskedAgain = false; S._hostTries = 0; }
@@ -1621,6 +1742,16 @@ public static partial class AIPlanner
             Say(a.say);
             try { AIVitals.GraveHelpSaid(a.decision, a.say, an != null && an.HelpGrave); }   // 검수 1-2: a failure here never stops the rest of the answer
             catch (Exception e) { AIPlayerSpikeMod.LogError("GRAVE: asking whether the say is a help request failed; the answer is applied as it is", e); }
+            if (S.Delivery != null && AIAgent.Cur != null) OnCoopAnswerApplied(AIAgent.Cur.Id, S.Delivery.TimelineSeqAtGather, now);
+        }
+        ApplyCoop(server, player, an?.Coop, a.decision, steps, cut, act == StaleAction.TalkOnly, refusedAll, now, out bool coopRefusedSet, out string coopRefusedWhy);
+        if (coopRefusedSet)
+        {
+            refusedAll = true;
+            cut = 0;
+            cutWhy = coopRefusedWhy;
+            cutNote = coopRefusedWhy;
+            replanEffect = ReplanLetGo.Effect(a.decision, act == StaleAction.TalkOnly, refusedAll, holdMeaning == HoldMeaning.Stop);
         }
         AIPlayerSpikeMod.Log($"PLANNER: report #{_reqReport} APPLY trigger={_reqTrigger} decision={a.decision}{(steps != null ? $" plan=[{string.Join(" → ", steps.ConvertAll(x => x.Text))}]" : "")} order={a.order ?? "-"}{(act == StaleAction.TalkOnly ? " (stale twice: say and order only)" : staleWhy != null ? $" (stale but kept: {staleWhy})" : "")} why='{Trim(a.why, 120)}' after {secs:F1}s");
         if (cutNote != null) AIPlayerSpikeMod.Log($"PLAN {AIAgent.Cur.Name}: report #{_reqReport} step {cut + 1}/{steps.Count} '{steps[cut].Text}' not taken: {cutWhy}{(cut > 0 ? $"; steps 1-{cut} are set" : "; the goal stays as it is")}");
@@ -1638,10 +1769,11 @@ public static partial class AIPlanner
         if (valuableChanged != "") AIPlayerSpikeMod.Log($"PLANNER: report #{_reqReport} valuable kinds {valuableChanged}");
         // secondary goals (2026-11-08 목표계층): the answer's "extra" replaces the list; omitted = unchanged
         ApplyExtra(an?.Extra);
-        // avoid zones (실기 D7): the answer's "avoid" replaces the list; omitted = unchanged; no automatic expiry
+        // avoid zones (실기 D7): the answer's "avoid" replaces the list; omitted = unchanged; 30m automatic expiry
         ApplyAvoid(an?.Avoid);
         // the world's bases (제작쪽 실기결함 2): the answer's "base" actions, only for a host instruction it follows or ends
-        ApplyBase(server, player, an?.Base, baseOrder);
+        bool movedByThisAnswer = ApplyBase(server, player, an?.Base, baseOrder);
+        ApplyPlanPref(server, an?.PlanPref, prefOrder, prefDirectCands, movedByThisAnswer);
         ApplyFarmPlanAsk(server, player, an, act == StaleAction.TalkOnly);   // "farm_plan": "again" — any member asks the farm plan made again
         // "step" belongs to keep / ask (a set carries its own count; hold puts the goal down)
         if (an != null && an.HasStep && a.decision != "keep" && a.decision != "ask")
@@ -1696,6 +1828,7 @@ public static partial class AIPlanner
         if (a.decision != "set") AIExpedition.Accepted(_reqReport, a.why);
         if (a.decision == "keep" || a.decision == "ask")
         {
+            if (a.decision == "keep" && AIAgent.Cur != null && S.Delivery != null) ClearCoopEscortAbandon(AIAgent.Cur.Id, S.Delivery.StartAt);
             // keep: go on with the current goal / plan (or stay as you are); ask: a question in say, the goal goes on
             OwedSettle(a.decision, false, now);
             Applied++;
@@ -1715,6 +1848,7 @@ public static partial class AIPlanner
         }
         if (a.decision == "hold")
         {
+            if (AIAgent.Cur != null) ClearCoopEscortAbandon(AIAgent.Cur.Id);
             // 실행층 정비 ① 커밋 6 (4-0); 검수 G3: a hold that declines (Refuse) is a keep for the idle work — it goes on, so a build of
             // it on the way is still the idle work's (no decision-model call out of a fight)
             if (holdMeaning == HoldMeaning.Refuse && _reqTrigger == "periodic") S.Idle.PeriodicAnswer("hold", IdleWorkParams.Default);   // 검수 반영 3: not a keep (the count starts over)
@@ -1735,6 +1869,7 @@ public static partial class AIPlanner
         var limitReject = AIExpedition.BindPlanLimits(steps, carry);
         if (limitReject != null)
         {
+            RollbackCoopCommit(now);
             S._ansTaken = false;
             S._ansPartial = true;  // Say/OnOrder/LastDecision already applied -> settle events/chat, restore alerts only
             string limitNote = PlanLimitRejection.NoteText(limitReject);
@@ -1772,6 +1907,7 @@ public static partial class AIPlanner
         if (S.Plan.IsHeld) K3SideEnd(server, player, now, "set");   // the K3 side gather beside the held plan ends with it
         S.Plan.Set(src, steps); S.PlanTrigger = _reqTrigger;
         AIShare.TidyPlanSet(src);   // 재검수 3 사소-1: the plan set last (a T1 record of an earlier plan is not T3's; off: nothing)
+        if (AIAgent.Cur != null) ClearCoopEscortAbandon(AIAgent.Cur.Id);
         ChestMarkTaken(chestMarks);   // 상자분류정리 K3 3-6 1: the plan of the marks is taken
         StationIntentTaken(server, player, now, SiAt.Set, ref cutNote);   // 시설 계획 겹침: my row on the board now; the station steps taken out are told with the steps set
         S.K3.Since = null;   // K3 실기 결함 1: a new plan — nothing done for it yet
@@ -1980,10 +2116,27 @@ public static partial class AIPlanner
         if (AIStepRefusal.Take().Met && errs[0] != null) { AIPlayerSpikeMod.Log($"PLAN {AIAgent.Cur.Name}: report #{_reqReport} step 1/{steps.Count} '{steps[0].Text}' already met — {errs[0]}; taken, its goal ends done at once"); errs[0] = null; }
         // 실행층 정비 ① 커밋 5 (5-1 R1, 지킬 것 1·7): a first step that is only short is not cut — P1 · P2 then a second check (Apply)
         if (errs[0] != null && AIStepShort.Marked) { firstShort = errs[0]; errs[0] = null; }
-        for (int i = 1; i < steps.Count && i < max; i++) errs.Add(StepForm(steps[i]) ?? CraftRefused(server, steps[i]));
-        cut = AIPlanRules.PlanCut(errs);
-        if (cut >= 0) cutWhy = errs[cut];
+        int firstInvalidUse = errs[0] != null && UseRefused(steps[0]) != null ? 0 : -1;
+        for (int i = 1; i < steps.Count && i < max; i++)
+        {
+            string formErr = StepForm(steps[i]) ?? CraftRefused(server, steps[i]);
+            string useErr = formErr == null ? UseRefused(steps[i]) : null;
+            if (useErr != null && firstInvalidUse < 0) firstInvalidUse = i;
+            errs.Add(formErr ?? useErr);
+        }
+        int rawCut = AIPlanRules.PlanCut(errs);
+        AIPlanRules.PullBackCutForInvalidUse(steps, errs, rawCut >= 0 && rawCut == firstInvalidUse, out cut, out cutWhy);
         return null;
+    }
+
+    // Rejects a use step at plan acceptance when ObjectInfo proves the item is not usable (not eatable, casting, or instrument).
+    private static string UseRefused(PlanStep s)
+    {
+        if (s == null || s.Do != AIGoalKinds.Of(GoalKind.Use).WireName) return null;
+        if (!AIBrain.TryDeclaredItemPublic(s.Item ?? "", out ObjectID uid, out _)) return null;
+        var info = PugDatabase.GetObjectInfo(uid, 0);
+        if (info == null || AIInventory.UseKind(info)) return null;
+        return $"use {s.Item}: {s.Item}은 사용할 수 있는 종류(먹기·쓰기·연주)가 아님";
     }
 
     // 사용자 플레이 3 F (2부 882.6 ChatGPT craft WaterCan, blocked at every workbench "대체 재료 또는 출력 규칙 미확인"): a craft step
@@ -2090,8 +2243,9 @@ public static partial class AIPlanner
             // Explicit selectors are narrowed in the tree; physical validity is checked at execution.
             if (AILifeGoalForm.Text(mode) != null || AILifeGoalForm.Text(item) != null || AILifeGoalForm.Text(second) != null || AILifeGoalForm.Text(where) != null) return null;
         }
-        // sleep / use: the form only; whether a bed or the item is there is seen when the step runs
-        if (d == AIGoalKinds.Of(GoalKind.Sleep).WireName || d == AIGoalKinds.Of(GoalKind.Use).WireName) return StepForm(formStep);
+        // sleep checks form only; use also checks ObjectInfo via UseRefused before acceptance.
+        if (d == AIGoalKinds.Of(GoalKind.Sleep).WireName) return StepForm(formStep);
+        if (d == AIGoalKinds.Of(GoalKind.Use).WireName) return StepForm(formStep) ?? UseRefused(formStep);
         // look / sort_chest: the form, then only whether the where names a chest this member knows (the way, the contents: when the step runs)
         if (AIChestPointRules.IsVerbWire(d)) return StepForm(formStep) ?? AIStepRefusal.WhereWords(AIInventory.ChestPointKnownWhy(server, player, where));
         if (AIGoalKinds.TryWire(d, out var ik) && (AIGoalKinds.IsInventory(ik) || ik == GoalKind.Store && (!string.IsNullOrEmpty(item) && item != "null" || keep >= 0 || slot >= 0 || count > 0 || !string.IsNullOrEmpty(where))))
@@ -2146,7 +2300,7 @@ public static partial class AIPlanner
         if (d == AIGoalKinds.Of(GoalKind.Farm).WireName) return AIFarm.CanFarm(server, player);
         if (d == AIGoalKinds.Of(GoalKind.Cook).WireName) return AICook.CanCook(server, player);
         if (d == AIGoalKinds.Of(GoalKind.Explore).WireName) return null;
-        if (d == AIGoalKinds.Of(GoalKind.Follow).WireName) return math.lengthsq(AIBody.HostPosition(server, player)) >= 0f ? null : "호스트가 없음";
+        if (d == AIGoalKinds.Of(GoalKind.Follow).WireName) return CheckFollowGoal(server, player, where);
         if (d == AIGoalKinds.Of(GoalKind.Goto).WireName) return AIPlaceGoal.CheckGoto(server, player, where);   // 제작대-놓기 §2.3
         if (d == AIGoalKinds.Of(GoalKind.Place).WireName) return AIPlaceGoal.CheckPlace(server, player, item, count, where);
         if (d == AIGoalKinds.Of(GoalKind.Grave).WireName)   // 실기 D9: the form, then whether that grave is known / still there / mine

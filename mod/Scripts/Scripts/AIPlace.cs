@@ -54,8 +54,10 @@ public static class AIPlaceSpot
         int2 meT = AIEdge.StandTile(server, me);   // 재실측 결함 2
         int2 size = SizeOf(item);
         try { blocked = AIObjects.BlockedInView(server, player, out _); } catch { blocked = new HashSet<int2>(); }
-        HashSet<int2> occupied;   // live run: torches etc. occupy a tile without a blocking collider
+        HashSet<int2> occupied;
         try { occupied = AIObjects.OccupiedInView(server, player); } catch { occupied = blocked; }
+        HashSet<int2> passOccupied;
+        try { passOccupied = AIObjects.PassOccupiedInView(server, player); } catch { passOccupied = blocked; }
         bool baseItem = AIBase.IsChestItem(server, item) || AICook.IsPotItem(server, item);
         int m = SearchR + math.max(size.x, size.y) + 4 + extra;
         int2 lo = meT - m;
@@ -71,15 +73,15 @@ public static class AIPlaceSpot
             water = new bool[n * n], onWater = CanGoOnWater(item), onLand = CanGoOnLand(item), noStand = new bool[n * n], door = new bool[n * n],
             footprintWalkable = PugDatabase.GetObjectInfo(item, 0) is ObjectInfo fi && fi.tileType != TileType.none && fi.tileType.IsWalkableTile(),
         };
-        if (BlocksPassage(item)) g.wallAccess = AIBasePlan.WallAccess(server, player, tr, occupied);
+        if (BlocksPassage(item)) g.wallAccess = AIBasePlan.WallAccess(server, player, tr, passOccupied);
         for (int x = 0; x < n; x++)
             for (int y = 0; y < n; y++)
             {
                 int2 t = lo + new int2(x, y);
                 int i = x * n + y;
                 bool known = AIWorldFacts.IsKnown(me, t);
-                g.pass[i] = known && tr.Walkable(t) && !occupied.Contains(t) && !AIFarm.IsWater(tr, t);
-                g.noPlace[i] = AIPlaceGrid.SpawnPad(t.x, t.y) || known && IsImmune(tr, t);
+                g.pass[i] = known && tr.Walkable(t) && !passOccupied.Contains(t) && !AIFarm.IsWater(tr, t);
+                g.noPlace[i] = AIPlaceGrid.SpawnPad(t.x, t.y) || known && IsImmune(tr, t) || occupied.Contains(t);
                 g.noStand[i] = AIPlaceGrid.SpawnPad(t.x, t.y);   // recheck R1
                 g.door[i] = known && ownDoors.Contains(t);    // 재실측 N-f: the walk to a stand passes own doors
                 g.plot[i] = AIFarm.IsPlot(t);
@@ -503,11 +505,22 @@ public static class AIPlaceSpot
     // placing (`layersBefore`, LayersOn at the pick; review F5); an object (door, fence gate, torch, ...) by an entity of
     // that id on the footprint that was not in `before` (review F4: the game puts it on the aimed tiles,
     // PlacementHandler.cs:220-223, so no tile around them counts).
+    // Returns true when item places onto the tilemap (has TileCD on its server prefab) rather than spawning a placed entity.
+    public static bool IsTilemapItem(World server, ObjectID item)
+    {
+        ObjectInfo info = PugDatabase.GetObjectInfo(item, 0);
+        if (info == null || info.tileType == TileType.none) return false;
+        Entity prefab = server != null && server.IsCreated ? AIGameData.PrimaryPrefab(server.EntityManager, item, 0) : Entity.Null;
+        bool hasPrefab = prefab != Entity.Null;
+        bool hasTileCd = hasPrefab && server.EntityManager.HasComponent<TileCD>(prefab);
+        return AIPlaces.IsTilemapPlaced(true, hasPrefab, hasTileCd, info.tileType.IsPseudoTile());
+    }
+
     public static bool PlacedAt(World server, ObjectID item, int2 anchor, int2 size, HashSet<Entity> before, HashSet<(int2, TileType, int)> layersBefore, out string what)
     {
         what = "";
         ObjectInfo info = PugDatabase.GetObjectInfo(item, 0);
-        if (info != null && info.tileType != TileType.none)
+        if (info != null && IsTilemapItem(server, item))
         {
             var tr = new AITileReader(server);
             var layers = new List<TileCD>(8);   // 칸 읽기 빠른 길 3: one list for the footprint, filled per tile as Layers gave it
@@ -561,6 +574,8 @@ public static class AIPlaceSpot
             {
                 if (em.GetComponentData<ObjectDataCD>(e).objectID != item || (skip != null && skip.Contains(e))) continue;
                 if (em.HasComponent<ContainedObjectsBuffer>(e) && em.HasComponent<PlayerGhost>(e)) continue;
+                if (em.HasComponent<PickUpItemCD>(e)) continue;
+                if (em.HasComponent<EntityDestroyedCD>(e) && em.IsComponentEnabled<EntityDestroyedCD>(e)) continue;
                 int2 t = AIBody.TileOf(em.GetComponentData<LocalTransform>(e).Position);
                 if (t.x >= anchor.x && t.y >= anchor.y && t.x < anchor.x + size.x && t.y < anchor.y + size.y) return e;
             }
@@ -576,6 +591,9 @@ public static class AIPlaceSpot
             foreach (var e in ents)
             {
                 if (em.GetComponentData<ObjectDataCD>(e).objectID != item) continue;
+                if (em.HasComponent<ContainedObjectsBuffer>(e) && em.HasComponent<PlayerGhost>(e)) continue;
+                if (em.HasComponent<PickUpItemCD>(e)) continue;
+                if (em.HasComponent<EntityDestroyedCD>(e) && em.IsComponentEnabled<EntityDestroyedCD>(e)) continue;
                 int2 t = AIBody.TileOf(em.GetComponentData<LocalTransform>(e).Position);
                 if (t.x >= anchor.x - 2 && t.y >= anchor.y - 2 && t.x <= anchor.x + size.x + 1 && t.y <= anchor.y + size.y + 1) res.Add(e);
             }
@@ -664,6 +682,8 @@ public class PlaceSkill : AISkill
         if (AIBase.IsChestItem(server, _item)) foreach (var c in AIBase.ChestsInView(server, player)) _chestsBefore.Add(c.entity);
         if (AICook.IsPotItem(server, _item)) foreach (var p in AICook.PotsInView(server, player)) _chestsBefore.Add(p.entity);   // pots in view before: the new one is remembered at once (AICook)
         foreach (var s in AICraft.StationsInView(server, player)) if (s.id == _item) _chestsBefore.Add(s.entity);   // 실게임3 R-a: stations of this kind before
+        if (AIPlaceGoal.IsPowerSourceFacility(server, _item))
+            foreach (var s in AIPlaceGoal.PowerFacilitiesInView(server, player)) if (s.id == _item) _chestsBefore.Add(s.entity);
         Facts.Add($"item={_item} slot={_slot}");
         return true;
     }
@@ -728,7 +748,7 @@ public class PlaceSkill : AISkill
                     }
                     else if (actualWall != ObjectID.None && (actualWall != _item || _presses == 0))
                         AIPlacedWallBook.NoteFallback(server, actualWall, _target.Value);
-                    return Placed($"{_item} 놓음({_target.Value.x},{_target.Value.y})");
+                    return Placed(server, $"{_item} 놓음({_target.Value.x},{_target.Value.y})");
                 }
                 return Finish(SkillStatus.Failed, FailureReasonFact.Fixed(cut, DigFillRules.FillWatchCutShape(_presses, pressingNow, DigFillRules.FillElapsed(_debtSettleStart, now))));
             }
@@ -744,7 +764,7 @@ public class PlaceSkill : AISkill
                 var ch = AIBase.ChestsInView(server, player).Find(c => c.id == _item && c.dist <= 3f && !_chestsBefore.Contains(c.entity));
                 if (ch != null && AIMemSql.On) AIMemSql.Placed(server, ch.entity, ch.id, ch.pos, false);   // 기억 SQLite B3 W7 (on unless AIPlayers/memsql.off): the chest just placed (moved here — the same MovedOrigin as below —: nothing, D6)
                 if (ch != null && AITestSwitches.ChestSortActive) { var ct = AIBody.TileOf(ch.pos); AIShare.ChestPlaced(ct.x, ct.y); }   // 상자분류정리 K3 2-3: the base's placing mark ends
-                if (ch != null) { bool mo = AIBasePlan.MovedOrigin(AIBody.TileOf(ch.pos), _item); AIBase.NoteOpened(server, ch.entity, !mo); AIPlacedObjectBook.Note(_item, ch.pos, mo); return Placed($"{_item} 놓음 ({ch.pos.x:F0},{ch.pos.z:F0}) {ch.dist:F1}칸{SpotText()}"); }   // 기지 설계 ②단계 N0: the placed-object ledger (always on; logs, never throws)
+                if (ch != null) { bool mo = AIBasePlan.MovedOrigin(AIBody.TileOf(ch.pos), _item); AIBase.NoteOpened(server, ch.entity, !mo); AIPlacedObjectBook.Note(_item, ch.pos, mo); return Placed(server, $"{_item} 놓음 ({ch.pos.x:F0},{ch.pos.z:F0}) {ch.dist:F1}칸{SpotText()}"); }   // 기지 설계 ②단계 N0: the placed-object ledger (always on; logs, never throws)
                 if (now - _pressAt > 2f) ObserveOnce("pending-1", $"가방에서 {_item}이 줄었으나 근처에 보이지 않음");
                 return BodyInput.Idle;
             }
@@ -754,13 +774,15 @@ public class PlaceSkill : AISkill
             {
                 var pv = AICook.PotsInView(server, player).Find(p => p.id == _item && p.dist <= 3f && !_chestsBefore.Contains(p.entity));
                 if (pv != null && AIMemSql.On) AIMemSql.Placed(server, pv.entity, pv.id, pv.pos, true);   // 기억 SQLite B3 W7 (on unless memsql.off): the pot (a station)
-                if (pv != null) { bool mo = AIBasePlan.MovedOrigin(AIBody.TileOf(pv.pos), _item); if (!mo) { AICook.NotePlaced(server, pv.entity); AIMemory.NotePlaced(pv.id, pv.pos); } AIPlacedObjectBook.Note(_item, pv.pos, mo); return Placed($"{_item} 놓음 ({pv.pos.x:F0},{pv.pos.z:F0}) {pv.dist:F1}칸{SpotText()}"); }
+                if (pv != null) { bool mo = AIBasePlan.MovedOrigin(AIBody.TileOf(pv.pos), _item); if (!mo) { AICook.NotePlaced(server, pv.entity); AIMemory.NotePlaced(pv.id, pv.pos); } AIPlacedObjectBook.Note(_item, pv.pos, mo); return Placed(server, $"{_item} 놓음 ({pv.pos.x:F0},{pv.pos.z:F0}) {pv.dist:F1}칸{SpotText()}"); }
                 if (now - _pressAt > 2f) ObserveOnce("pending-2", $"가방에서 {_item}이 줄었으나 근처에 새 솥이 보이지 않음");
                 return BodyInput.Idle;
             }
             // 실게임3 R-a: the station just placed — not one of this kind that stood in view before (an old anvil 1.4 tiles
             // away was named), the one on the chosen footprint first (AIPlaces.NewPlacedIndex)
-            var sts = AICraft.StationsInView(server, player).FindAll(s => s.id == _item);
+            var sts = AIPlaceGoal.IsPowerSourceFacility(server, _item)
+                ? AIPlaceGoal.PowerFacilitiesInView(server, player).FindAll(s => s.id == _item)
+                : AICraft.StationsInView(server, player).FindAll(s => s.id == _item);
             var stBefore = new bool[sts.Count]; var stOn = new bool[sts.Count]; var stDist = new float[sts.Count];
             for (int si = 0; si < sts.Count; si++)
             {
@@ -773,14 +795,14 @@ public class PlaceSkill : AISkill
             var st = sti >= 0 ? sts[sti] : null;
             if (st != null && AIMemSql.On) AIMemSql.Placed(server, st.entity, st.id, st.pos, true);   // 기억 SQLite B3 W7 (on unless memsql.off): the station
             if (st != null && _item == ObjectID.SalvageAndRepairStation) AIFirstRepair.Placed(st.pos);   // 수리대 챙기기 (설계 2.4, 중-4): the first in a base's reach and the host notice (an AI's own, not a person's moved here) — nothing with firstrepair.off
-            if (st != null) { bool mo = AIBasePlan.MovedOrigin(AIBody.TileOf(st.pos), _item); if (!mo) AIMemory.NotePlaced(st.id, st.pos); AIPlacedObjectBook.Note(_item, st.pos, mo); return Placed($"{_item} 놓음 ({st.pos.x:F0},{st.pos.z:F0}) {st.dist:F1}칸{SpotText()}"); }
+            if (st != null) { bool mo = AIBasePlan.MovedOrigin(AIBody.TileOf(st.pos), _item); if (!mo) AIMemory.NotePlaced(st.id, st.pos); AIPlacedObjectBook.Note(_item, st.pos, mo); return Placed(server, $"{_item} 놓음 ({st.pos.x:F0},{st.pos.z:F0}) {st.dist:F1}칸{SpotText()}"); }
             // anything else (코어-안전지대 단계 1: wall blocks, wood wall, fence, floor, door, fence gate, torch): the tile
             // layer or a new object of that kind on the chosen footprint
             if (_spot != null && AIPlaceSpot.PlacedAt(server, _item, _spot.anchor, _spot.size, _sameBefore, _layersBefore, out string what))
             {
                 try { AIEdge.NotePlaced(server, _item, _spot.anchor); } catch (Exception e) { AIPlayerSpikeMod.LogError("edge: note placed failed", e); }
                 AIPlacedWallBook.Note(server, _item, _spot.anchor);   // 기지 설계 B2: a wall tile item → the world's placed-wall ledger (always on; logs, never throws)
-                return Placed($"{_item} 놓음: {what}{SpotText()}");
+                return Placed(server, $"{_item} 놓음: {what}{SpotText()}");
             }
             if (now - _pressAt > 2f) ObserveOnce("pending-3", $"가방에서 {_item}이 줄었으나 고른 칸{(_spot != null ? $" ({_spot.anchor.x},{_spot.anchor.y})" : "")}에 보이지 않음");
             return BodyInput.Idle;
@@ -895,11 +917,11 @@ public class PlaceSkill : AISkill
     private string SpotText() => _spot == null ? "" : $" · 고른 자리 ({_spot.anchor.x},{_spot.anchor.y}) {_spot.why}";
 
     // 제작대-놓기: every placing this skill saw done is noted for the place goal's end check (AIPlaceGoal.GoalDone)
-    private BodyInput Placed(string text)
+    private BodyInput Placed(World server, string text)
     {
         ReleaseWallPress(true);
         if (_spot != null) AIPlaceGoal.NotePlaced(_item, _spot.anchor);
-        if (_spot != null) AIBasePlanPlace.NotePlaced(_item, _spot.anchor);   // 기지 설계 B9: the design slot there placed (placed_by), its hold let go
+        if (_spot != null) AIBasePlanPlace.NotePlaced(server, _item, _spot.anchor);
         return Finish(SkillStatus.Done, text);
     }
 

@@ -110,7 +110,7 @@ export function sceneOf(o, bridge, { travel = false } = {}) {
     select_in: { on: s.on, error: s.error, switches: s.switches, memoryIndex: o.memoryIndex, memTime: o.memTime, joinEnd: o.joinEnd, links: { ...LINKS },
       view0: ctx ? viewToJson(ctx.view0 === undefined ? ctx.view : ctx.view0) : null, widened_at_memory: widened, hostName: s.hostName,
       memSrc: ctx?.memSrc ?? null, dbSince: ctx?.dbSince ?? null, lastKinds: s.log?.last_kinds || [], lastLeft: s.log?.last_left ?? 0,
-      prefetchedFlag: !!(b.pf || b.front), recall: s.recall, nowSec: recvAt / 1000, reportUnix: Number.isFinite(body.report_unix) ? body.report_unix : null },
+      prefetchedFlag: !!(b.pf || b.front), recall: s.recall, canRecall: typeof s.canRecall === 'boolean' ? s.canRecall : !!s.recall, nowSec: recvAt / 1000, reportUnix: Number.isFinite(body.report_unix) ? body.report_unix : null },
     mem_state,
     blocks: { index: b.index || '', pf: b.pf || '', front: b.front || '', lastjoin: b.lastjoin || '', failCarried: b.failCarried || '', searchNote: b.searchNote || '', lasting: b.lasting || '', resultChain: b.resultChain || '' },
     lastjoin_in: b.lastjoinIn || null,

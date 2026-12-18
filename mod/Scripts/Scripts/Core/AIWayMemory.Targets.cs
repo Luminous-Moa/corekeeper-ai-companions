@@ -39,7 +39,7 @@ public enum WayPlanSays { None, Found, Leg }
 // (Failed), a way not found (PlanNone) last — a past failure only orders, it never leaves a chest out
 public static class WayChestOrder
 {
-    public static int Rank(WayReason rec) => rec == WayReason.PlanNone ? 2 : rec == WayReason.Failed ? 1 : 0;
+    public static int Rank(WayReason rec) => rec == WayReason.PlanNone || rec == WayReason.NoPath ? 2 : rec == WayReason.Failed ? 1 : 0;
 }
 
 public sealed partial class AIWayMemory
@@ -89,9 +89,30 @@ public sealed partial class AIWayMemory
 
     // a way found to the cell (a plan reached it, a recheck found it): its PlanNone lets go — how many
     public int FoundWay(IWayNow me, int x, int y, string by = "found") => Release(WayPlace.Tile(x, y), r => r.Reason == WayReason.PlanNone, by, me.Now, me.Unix);
-    // a chest reached or a way to it found (AIChestWay.Found: opened, in reach, a plan that reaches it): its PlanNone and a walk failure
-    // at its cell (the take's walk) let go — how many
-    public int ChestFound(IWayNow me, int x, int y) => Release(WayPlace.Tile(x, y), r => r.Reason == WayReason.PlanNone || r.Reason == WayReason.Failed && r.Place.R <= 0f, "found", me.Now, me.Unix);
+    // A chest reached releases PlanNone and walk Failed at its cell; ChestToolSeal is released only on confirmed NoteOpened.
+    public int ChestFound(IWayNow me, int x, int y) => Release(WayPlace.Tile(x, y), r => r.Reason == WayReason.PlanNone || (r.Reason == WayReason.Failed && r.Place.R <= 0f), "found", me.Now, me.Unix);
+
+    // Records a confirmed target-side tool-short wall seal on a chest tile with its wall MapRing and required damage threshold.
+    public WayFail NoteChestToolSeal(IWayNow me, int x, int y, int needDamage, int testedDamage, (int x, int y)[] blockTiles, string why)
+    {
+        if (me == null || needDamage <= 0) return null;
+        var ringAt = blockTiles != null && blockTiles.Length > 0 ? blockTiles : new[] { (x, y) };
+        int ringR = blockTiles != null && blockTiles.Length > 0 ? 1 : P.DestRing;
+        var ev = WayRing.Of(me, ringAt, ringR, false);
+        ev.NeedDamage = needDamage;
+        ev.Tool = testedDamage;
+        ev.InRange = true;
+        ev.From = me.Body;
+        ev.FromKnown = WayNowAt.BodyKnown(me);
+        ev.FromRoom = me.Room;
+        ev.Blocks = why ?? "";
+        ev.BlockTiles = blockTiles;
+        string words = $"도구 부족 벽(필요 채굴력 >{needDamage}{(testedDamage >= 0 ? $", 현재 {testedDamage}" : "")})";
+        return Note(WayPlace.Tile(x, y, 0f, false, $"chest:{x},{y}"), WayReason.NoPath, "tool-seal", ev, 0, words, me.Now, me.Unix);
+    }
+
+    public int ReleaseChestToolSeal(int x, int y, string by, float now, long unix)
+        => Release(WayPlace.Tile(x, y), r => r.Reason == WayReason.NoPath && r.Ev.ChestToolSeal && r.Place.R <= 0f, by, now, unix);
 
     public HashSet<(int x, int y)> PlanNoneTiles(IWayNow me, bool alsoTrip)
     {
@@ -191,7 +212,12 @@ public sealed partial class AIWayMemory
     WayFail BestChestRec(IWayNow me, int x, int y)
     {
         var at = WayPlace.Tile(x, y);
-        var ask = new WayAskFor { Reasons = w => w == WayReason.PlanNone || w == WayReason.Failed, Wherever = true };
+        var ask = new WayAskFor
+        {
+            Reasons = w => w == WayReason.PlanNone || w == WayReason.Failed || w == WayReason.NoPath,
+            Ignore = r => r.Reason == WayReason.NoPath && !r.Ev.ChestToolSeal,
+            Wherever = true,
+        };
         WayFail best = null;
         int bestRank = 0;
         float bestLeft = -1f;

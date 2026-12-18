@@ -127,7 +127,11 @@ public sealed class NoneIssueState : StepScriptState
         bool retreatBlocked = now < _retreatCooldownUntil;
         bool Usable(NoneRow r) => r != null && !Excluded(r.ExKey, now)
             && !(running && r.Key == f.RunningKey)
-            && !(retreatBlocked && (r.Kind == "retreat" || r.Kind == "away"));
+            && !(retreatBlocked && (r.Kind == "retreat" || r.Kind == "away"))
+            && (!r.InHotZone || r.Kind == "retreat");
+        LastDangerSpotId = -1;
+        bool contHot = cont >= 0 && rows[cont] != null && rows[cont].InHotZone;
+        if (contHot && own && CommitCat != CatRetreat && CommitCat != CatEat) { ClearCommit(); own = false; }
 
         NonePick Take(int index, string rule, string why, string cat, string tier)
         {
@@ -149,7 +153,7 @@ public sealed class NoneIssueState : StepScriptState
         var interrupt = Interrupts(rows, f, P, hpFrac, own, cont, Usable, Take, out _, out _);
         if (interrupt != null) return interrupt;
 
-        if (own && (CommitCat == CatEdge || CommitCat == CatGrave) && cont >= 0)
+        if (own && (CommitCat == CatEdge || CommitCat == CatGrave) && cont >= 0 && !contHot)
             return Take(cont, "N-하던일계속", CommitCat == CatGrave ? "내 무덤 열기를 끝까지" : "둘레 보수를 끝까지", null, "continue");
 
         if (!Careful && !f.OneHitNear)
@@ -178,6 +182,30 @@ public sealed class NoneIssueState : StepScriptState
                 return Take(bestEdge, "N-둘레보수", rows[bestEdge].EdgeOutside ? "바깥에서 둘레를 보수한다" : "안쪽에서 둘레를 보수한다", CatEdge, "edge");
         }
 
+        int hotNoneSpotId = contHot ? rows[cont].HotZoneSpotId : -1;
+        string hotNoneWhy = contHot ? DangerWhy(rows[cont].HotZoneWhy) : "";
+        if (hotNoneWhy == "")
+            for (int i = 0; i < rows.Count; i++)
+            {
+                var r = rows[i];
+                if (r != null && r.InHotZone && (r.OwnGrave || r.EdgeRepair))
+                { hotNoneWhy = DangerWhy(r.HotZoneWhy); hotNoneSpotId = r.HotZoneSpotId; break; }
+            }
+        if (hotNoneWhy != "")
+        {
+            LastDangerSpotId = hotNoneSpotId;
+            ClearCommit();
+            Count(RuleDangerWait);
+            return new NonePick
+            {
+                Index = -1,
+                Rule = RuleDangerWait,
+                Why = $"활성 위험 구역 대기({hotNoneWhy})",
+                DeferSeconds = 2f,
+                ClearIssue = false,
+                Seed = Seed,
+            };
+        }
         return null;
     }
 
@@ -196,7 +224,8 @@ public sealed class NoneIssueState : StepScriptState
         bool retreatBlocked = now < _retreatCooldownUntil;
         bool Usable(NoneRow r) => r != null && !Excluded(r.ExKey, now)
             && !(running && r.Key == f.RunningKey)
-            && !(retreatBlocked && (r.Kind == "retreat" || r.Kind == "away"));
+            && !(retreatBlocked && (r.Kind == "retreat" || r.Kind == "away"))
+            && (!r.InHotZone || r.Kind == "retreat");
 
         float best = float.PositiveInfinity;
         string bestWhy = "";

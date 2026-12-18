@@ -219,7 +219,8 @@ public static class AIBaseTidyRun
             bool near = false;
             var o = AIObservation.Take(server, player, false);
             foreach (var e in o.enemies) if (e.dist <= EnemyNearTiles && e.health > 0) { near = true; break; }
-            bool danger = near || hitAt > 0 && now - hitAt < HitSeconds || h.maxHealth > 0 && h.health * 2 < h.maxHealth;
+            bool hot = AIBrain.HasActiveDangerAtLive(server, player, o.pos.x, o.pos.z, now);
+            bool danger = near || hot || hitAt > 0 && now - hitAt < HitSeconds || h.maxHealth > 0 && h.health * 2 < h.maxHealth;
             _danger[me] = (now, danger, h.health, hitAt);
             return danger;
         }

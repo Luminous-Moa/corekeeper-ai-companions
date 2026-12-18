@@ -158,6 +158,7 @@ public static partial class AIEdge
         if (AICook.IsPotItem(server, id)) return "pot";
         if (n.Contains("Statue") || n.Contains("Altar") || n.Contains("Shrine")) return "statue";
         if (n.Contains("Torch") || n.Contains("Lamp") || n.Contains("Lantern")) return "light";
+        if (AIPlaceGoal.IsSharedBaseFacility(server, id)) return "station";
         if (n.Contains("WorkBench") || n.Contains("Workbench") || n.Contains("Furnace") || n.Contains("Anvil") || n.Contains("Table") || n.Contains("Station") || n.Contains("Cooking")) return "station";
         return "object";
     }

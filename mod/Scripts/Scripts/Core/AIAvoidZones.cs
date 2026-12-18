@@ -1,19 +1,10 @@
-// AIAvoidZones — places the upper LLM tells the field side to avoid (실기 D7, 2026-11-09 user decision). Unity-free
-// (Tools/core-tests, group AV).
+// AIAvoidZones — places the upper LLM tells the field side to avoid. Unity-free (Tools/core-tests, group AV).
 //
 // The plan answer's "avoid": [{"at": "<place>", "r": <tiles>, "why": "<text>"}] replaces the whole list; [] clears it;
-// left out (or null) = unchanged. at is a place identifier with a tile (tile:x,y, ore:/station:/chest:/pot:<ID>@x,y,
-// water:x,y) or core; r a positive integer (tiles, Euclidean from the place's tile). There is no automatic expiry: a zone
-// stays until the upper LLM changes the list. Like the valuable kinds, the list is kept per character and world on disk
-// (avoid-zones.json next to valuable-kinds.json). Every report carries the list with how long ago each zone was set.
-//
-// Field rule (AIAvoidRules.Apply): a move / goal option whose destination tile is inside a zone (remembered ore, chest,
-// station, explore, goto walks, visible gathering, own grave) is left out while another way remains; otherwise it stays
-// with the fact "(상위가 피하라고 한 곳: why …)":
-//   - a goal-progress option inside a zone stays when no goal-progress option outside the zones is offered (the step's
-//     work does not vanish);
-//   - any other option inside a zone stays when no move / goal option outside the zones is offered at all.
-// Combat options, eating, controls, menus, "continue", following and the walk to an enemy are not judged here.
+// left out (or null) = unchanged. Entries expire automatically after AIAvoidList.ExpireSeconds (30 min) and main-base
+// coordinates are rejected. Pathfinding adds AvoidDetourCost inside zones (0 when escaping outward). Field filtering
+// blocks non-destination choices inside/within GeneralMarginTiles or crossing a zone, while keeping explicit destination
+// progress choices only when no outside progress alternative exists.
 using System;
 using System.Collections.Generic;
 using System.Globalization;
@@ -30,14 +21,14 @@ public sealed class AvoidZone
 // One character's avoid list (per world).
 public sealed class AIAvoidList
 {
+    public const long ExpireSeconds = 1800L;
     private readonly List<AvoidZone> _zones = new List<AvoidZone>();
     public IReadOnlyList<AvoidZone> Zones => _zones;
     public int Count => _zones.Count;
     public void Clear() => _zones.Clear();
     public void Load(IEnumerable<AvoidZone> zones) { _zones.Clear(); if (zones != null) _zones.AddRange(zones); }
 
-    // Replace the whole list. A zone sent again with the same place, radius and why keeps the time it was first set (so
-    // set_ago_s stays the age of that decision). Returns a short change note ("" when nothing changed).
+    // Replace the whole list. A zone with the same place and radius keeps its first SetUnix even if why changed.
     public string Replace(List<AvoidZone> next, long nowUnix)
     {
         next = next ?? new List<AvoidZone>();
@@ -46,11 +37,46 @@ public sealed class AIAvoidList
         _zones.Clear();
         foreach (var z in next)
         {
-            var same = old.Find(o => o.At == z.At && o.R == z.R && o.Why == z.Why);
-            _zones.Add(new AvoidZone { At = z.At, X = z.X, Y = z.Y, R = z.R, Why = z.Why ?? "", SetUnix = same != null ? same.SetUnix : nowUnix });
+            var same = old.Find(o => o.At == z.At && o.R == z.R);
+            _zones.Add(new AvoidZone { At = z.At, X = z.X, Y = z.Y, R = z.R, Why = z.Why ?? "", SetUnix = same != null && same.SetUnix > 0 ? same.SetUnix : nowUnix });
         }
         string after = Text();
         return before == after ? "" : $"{(before == "" ? "없음" : before)} -> {(after == "" ? "없음" : after)}";
+    }
+
+    // Removes zones whose age reached expireSeconds and returns the removed zones in list order.
+    public List<AvoidZone> PruneExpired(long nowUnix, long expireSeconds = ExpireSeconds)
+    {
+        var removed = new List<AvoidZone>();
+        if (expireSeconds <= 0) return removed;
+        for (int i = _zones.Count - 1; i >= 0; i--)
+        {
+            var z = _zones[i];
+            if (z.SetUnix <= 0 || nowUnix - z.SetUnix >= expireSeconds)
+            {
+                removed.Add(z);
+                _zones.RemoveAt(i);
+            }
+        }
+        removed.Reverse();
+        return removed;
+    }
+
+    // Removes zones matching the predicate and returns them in list order.
+    public List<AvoidZone> PruneWhere(Func<AvoidZone, bool> match)
+    {
+        var removed = new List<AvoidZone>();
+        if (match == null) return removed;
+        for (int i = _zones.Count - 1; i >= 0; i--)
+        {
+            if (match(_zones[i]))
+            {
+                removed.Add(_zones[i]);
+                _zones.RemoveAt(i);
+            }
+        }
+        removed.Reverse();
+        return removed;
     }
 
     public string Text()
@@ -76,9 +102,11 @@ public sealed class AIAvoidList
         return sb.Append(']').ToString();
     }
 
-    // Keep the entries whose place has a tile and whose radius is a positive integer; the others are in `dropped`, in the answer's
-    // order. A place given twice keeps its first entry.
     public static List<AvoidZone> Valid(List<AvoidInput> next, out List<AvoidDrop> dropped)
+        => Valid(next, out dropped, null);
+
+    // Keep entries with a tile, positive integer radius, and outside the main base; invalid entries are returned in order.
+    public static List<AvoidZone> Valid(List<AvoidInput> next, out List<AvoidDrop> dropped, Func<int, int, bool> isInBase)
     {
         var ok = new List<AvoidZone>(); dropped = new List<AvoidDrop>();
         foreach (var e in next ?? new List<AvoidInput>())
@@ -88,6 +116,7 @@ public sealed class AIAvoidList
             if (!AIPlaces.Read(at, out var r, out PlaceError perr)) { dropped.Add(new AvoidDrop(at, AvoidDropKind.Place, e.R, perr)); continue; }
             if (!r.HasTile && r.Kind != "core") { dropped.Add(new AvoidDrop(at, AvoidDropKind.NoTile, e.R)); continue; }
             if (e.R < 1) { dropped.Add(new AvoidDrop(at, AvoidDropKind.BadRadius, e.R)); continue; }
+            if (isInBase != null && isInBase(r.X, r.Y)) { dropped.Add(new AvoidDrop(at, AvoidDropKind.InBase, e.R)); continue; }
             string norm = AIPlaces.Format(r);
             if (ok.Exists(z => z.At == norm)) { dropped.Add(new AvoidDrop(at, AvoidDropKind.Duplicate, e.R)); continue; }
             ok.Add(new AvoidZone { At = norm, X = r.X, Y = r.Y, R = e.R, Why = e.Why ?? "" });
@@ -109,6 +138,7 @@ public sealed class AIAvoidList
                 case AvoidDropKind.Place: parts[i] = $"{d.At}({AIPlaces.ErrorText(d.PlaceError)})"; break;
                 case AvoidDropKind.NoTile: parts[i] = $"{d.At}(칸이 있는 장소가 아님: tile:x,y·ore:/station:/chest:/pot:<ID>@x,y·water:x,y·core)"; break;
                 case AvoidDropKind.BadRadius: parts[i] = $"{d.At}(r은 양의 정수)"; break;
+                case AvoidDropKind.InBase: parts[i] = $"{d.At}(본 기지 안쪽은 피할 곳으로 지정할 수 없음)"; break;
                 default: parts[i] = $"{d.At}(중복)"; break;
             }
         }
@@ -116,7 +146,7 @@ public sealed class AIAvoidList
     }
 }
 
-public enum AvoidDropKind { NoAt, Place, NoTile, BadRadius, Duplicate }
+public enum AvoidDropKind { NoAt, Place, NoTile, BadRadius, Duplicate, InBase }
 
 // One entry of an answer's "avoid" left out: the place as written (trimmed; null when none), why, its radius and, when the place
 // could not be read, what of it.
@@ -238,12 +268,16 @@ public sealed class AvoidRow
     public bool hasTile;       // the option has a destination tile (x, y)
     public int x, y;
     public bool progress;      // the builder marked it as moving the current goal forward
+    public IReadOnlyList<(int x, int y)> route;
     public bool removed;       // out: left out
     public string note = "";   // out: the fact appended to a kept option inside a zone ("" none)
 }
 
 public static class AIAvoidRules
 {
+    public const int GeneralMarginTiles = 3;
+    public const int AvoidDetourCost = AIWayRules.AvoidDetourCost;
+
     // The options with a destination judged by the rule (the walk to an enemy, "dig" labelled "적 …", is a combat approach).
     public static readonly string[] MoveKinds = { "dig", "explore", "travel_turn", "mine", "break", "root", "pickup", "gather_group", "grave" };
     public const string EnemyLabel = "적 ";
@@ -252,19 +286,71 @@ public static class AIAvoidRules
 
     public static bool Inside(AvoidZone z, int x, int y) { long dx = x - z.X, dy = y - z.Y; return dx * dx + dy * dy <= (long)z.R * z.R; }
 
-    // The first zone holding the tile (null: none).
-    public static AvoidZone ZoneOf(IReadOnlyList<AvoidZone> zones, int x, int y)
+    static float Dist(float ax, float ay, float bx, float by)
+        => (float)Math.Sqrt((ax - bx) * (ax - bx) + (ay - by) * (ay - by));
+
+    static float SegDist(float ax, float ay, float bx, float by, float px, float py)
     {
-        if (zones == null) return null;
-        foreach (var z in zones) if (Inside(z, x, y)) return z;
+        float dx = bx - ax, dy = by - ay, l = dx * dx + dy * dy;
+        float t = l < 1e-6f ? 0f : Math.Max(0f, Math.Min(1f, ((px - ax) * dx + (py - ay) * dy) / l));
+        return Dist(ax + t * dx, ay + t * dy, px, py);
+    }
+
+    // Returns the first avoid zone entered (endpoint within r + extraMargin) or crossed (polyline or straight segment within r),
+    // allowing strictly outward escape moves when already inside r + extraMargin.
+    public static AvoidZone CrossedZone(IReadOnlyList<AvoidZone> zones, float meX, float meY, int rowX, int rowY, int extraMargin, IReadOnlyList<(int x, int y)> route = null)
+    {
+        if (zones == null || zones.Count == 0) return null;
+        int margin = Math.Max(0, extraMargin);
+        for (int zi = 0; zi < zones.Count; zi++)
+        {
+            var z = zones[zi];
+            float effR = z.R + margin;
+            float dMe = Dist(meX, meY, z.X, z.Y);
+            if (dMe <= effR)
+            {
+                if (Dist(rowX, rowY, z.X, z.Y) <= dMe) return z;
+                if (route != null && route.Count >= 2)
+                {
+                    var end = route[route.Count - 1];
+                    if (Dist(end.x, end.y, z.X, z.Y) <= dMe) return z;
+                    float innerLimit = dMe - 1f;
+                    if (innerLimit > 0f)
+                    {
+                        if (SegDist(meX, meY, route[0].x, route[0].y, z.X, z.Y) < innerLimit) return z;
+                        for (int i = 0; i < route.Count - 1; i++)
+                            if (SegDist(route[i].x, route[i].y, route[i + 1].x, route[i + 1].y, z.X, z.Y) < innerLimit) return z;
+                    }
+                }
+                else if (dMe > 1f && SegDist(meX, meY, rowX, rowY, z.X, z.Y) < dMe - 1f)
+                {
+                    return z;
+                }
+                continue;
+            }
+            if (Dist(rowX, rowY, z.X, z.Y) <= effR) return z;
+            if (route != null && route.Count >= 2)
+            {
+                var end = route[route.Count - 1];
+                if (Dist(end.x, end.y, z.X, z.Y) <= effR) return z;
+                if (SegDist(meX, meY, route[0].x, route[0].y, z.X, z.Y) <= z.R) return z;
+                for (int i = 0; i < route.Count - 1; i++)
+                    if (SegDist(route[i].x, route[i].y, route[i + 1].x, route[i + 1].y, z.X, z.Y) <= z.R) return z;
+            }
+            else
+            {
+                if (SegDist(meX, meY, rowX, rowY, z.X, z.Y) <= z.R) return z;
+            }
+        }
         return null;
     }
 
     public static string Fact(AvoidZone z) => $" (상위가 피하라고 한 곳: {(z.Why == "" ? "까닭 없음" : z.Why)} — {z.At} 반경 {z.R}칸 안)";
 
-    // Marks the rows to leave out and the facts of the kept ones inside a zone (see the header). Returns a log line
-    // ("" when no row is inside a zone).
-    public static string Apply(List<AvoidRow> rows, IReadOnlyList<AvoidZone> zones)
+    // Filters move/goal options against avoid zones using polyline/segment crossings and GeneralMarginTiles
+    // for non-destination choices; explicit destination progress rows are kept only when the destination tile
+    // itself is inside the zone and no outside progress alternative exists.
+    public static string Apply(List<AvoidRow> rows, IReadOnlyList<AvoidZone> zones, float meX, float meY, bool destStep = false)
     {
         if (rows == null || zones == null || zones.Count == 0) return "";
         bool outsideAny = false, outsideProgress = false;
@@ -272,7 +358,7 @@ public static class AIAvoidRules
         foreach (var r in rows)
         {
             if (!Judged(r)) continue;
-            var z = ZoneOf(zones, r.x, r.y);
+            AvoidZone z = CrossedZone(zones, meX, meY, r.x, r.y, destStep ? 0 : GeneralMarginTiles, r.route);
             if (z == null) { outsideAny = true; if (r.progress) outsideProgress = true; continue; }
             inside.Add((r, z));
         }
@@ -280,7 +366,7 @@ public static class AIAvoidRules
         int dropped = 0, kept = 0;
         foreach (var (r, z) in inside)
         {
-            bool keep = (r.progress && !outsideProgress) || !outsideAny;
+            bool keep = destStep && r.progress && !outsideProgress && Inside(z, r.x, r.y);
             if (keep) { r.note = Fact(z); kept++; }
             else { r.removed = true; dropped++; }
         }

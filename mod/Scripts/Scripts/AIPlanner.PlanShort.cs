@@ -170,7 +170,7 @@ public static partial class AIPlanner
                     c.OutPerCall = Math.Max(1, sel.BaseOutput);
                 }
                 else if ((seenBefore = S._recipeSeen.Recall(item, at)) != null) c = seenBefore;
-                else
+                else if (!AICraft.IsLockedByInactiveBossStatue(server, player, iid))
                 {
                     foreach (var x in AICraft.Materials(server, player, iid, 1)) c.Costs.Add((x.id.ToString(), x.need));
                     c.Estimated = true;
@@ -210,7 +210,7 @@ public static partial class AIPlanner
             if (ch.Way.NoWay) noWayByKey.Add(key);
             if (!ch.Opened) { w.Unseen.Add(key); continue; }
             if (!AIBaseStockTake.ConfirmedTable(ch.FromTable, ch.Fresh, 1)) w.Unseen.Add(key);
-            var pc = new PlanChest { Key = key, X = ch.X, Y = ch.Y };
+            var pc = new PlanChest { Key = key, X = ch.X, Y = ch.Y, Active = AIStockScope.IsActiveChest(ch.BaseId, ch.InView, ch.JustLooked) };
             foreach (var kv in ch.Items) if (kv.Value > 0) pc.Items[kv.Key] = kv.Value;
             if (pc.Items.Count > 0) w.Chests.Add(pc);
         }
@@ -222,9 +222,10 @@ public static partial class AIPlanner
             if (takeIn.TryGetValue(k, out var fn)) return fn;
             if (string.IsNullOrEmpty(where) || where == "null")
             {
-                var all = new HashSet<string>(StringComparer.Ordinal);
-                foreach (var c in stockChests) if (c.Opened) all.Add($"{c.X},{c.Y}");
-                return takeIn[k] = pc => all.Contains(pc.Key);
+                var activeKeys = new HashSet<string>(StringComparer.Ordinal);
+                foreach (var c in stockChests)
+                    if (c.Opened && AIStockScope.IsActiveChest(c.BaseId, c.InView, c.JustLooked)) activeKeys.Add($"{c.X},{c.Y}");
+                return takeIn[k] = pc => activeKeys.Contains(pc.Key);
             }
             Id(item, out var iid);
             var keys = new HashSet<string>(StringComparer.Ordinal);
@@ -317,7 +318,8 @@ public static partial class AIPlanner
     private static bool ChestWhereReadOnly(string where, StockChest c, ObjectID takeItem, bool store, IList<ShareBase> bases)
     {
         if (c == null) return false;
-        if (string.IsNullOrEmpty(where) || where == "null") return true;
+        if (string.IsNullOrEmpty(where) || where == "null")
+            return store || AIStockScope.IsActiveChest(c.BaseId, c.InView, c.JustLooked);
         var tile = new int2(c.X, c.Y);
         if (AIBasePick.Is(where)) return InPickedBaseReadOnly(where, c, bases);
         if (AIInventory.IsBaseWhere(where))

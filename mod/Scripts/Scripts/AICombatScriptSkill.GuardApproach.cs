@@ -546,7 +546,7 @@ public sealed partial class CombatScriptSkill
     private bool TryReplanGuardApproach(World server, Entity player, AICombatSense.Foe target, float now, string why, out bool handedToOpen)
     {
         handedToOpen = false;
-        if (target == null) return false;
+        if (target == null || AIWayLayer.Memory.InRespawnGrace(now)) return false;
         var reach = AIEdge.ReachOf(server, player, AIEdge.EnemyTile(server, target.Pos), target.Id, target.E);
         if (!AICombatRules.EvaluateGuardHelp(server, player, target.E, target.Id, target.Pos, target.Dist, reach, now, AIBrain.CombatScriptRecoveryWait, out var ev, recheckWhileGuarding: true))
             return false;

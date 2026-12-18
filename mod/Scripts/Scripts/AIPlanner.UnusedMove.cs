@@ -52,17 +52,26 @@ public static partial class AIPlanner
             var f = AIUnusedGearFacts.Read(server, player, false, out _);
             long unix = UnusedUnix;
             var ev = j.LookNotes(f.Pieces, f.Me, false, null, unix, f.NotRead);
+            UnusedRoom unusedRoom = null;
             Func<SortChest> unusedTo = null;
-            if (unusedOk) unusedTo = AIUnusedMove.UnusedTo(new UnusedRoom(rows, roles, at.x, at.z), () => AIShare.UnusedTakeSpare(mainId, rows, roles));
+            if (unusedOk)
+            {
+                unusedRoom = new UnusedRoom(rows, roles, at.x, at.z, (cx, cy) => AIWayLayer.Memory.ChestRank(new int2(cx, cy)));
+                unusedTo = AIUnusedMove.UnusedTo(unusedRoom, () => AIShare.UnusedTakeSpare(mainId, rows, roles));
+            }
             var main = AIShareBases.Main(AIShare.SharedBases());
+            bool lastShareRankSkipped = false;
             Func<GearPiece, string> shareTo = p =>
             {
+                lastShareRankSkipped = false;
                 if (!Enum.TryParse(p.Item, out ObjectID id)) return null;
-                var spot = AIShare.DepositChestIn(server, player, id, at.x, at.z, main);
+                var spot = AIShare.DepositChestIn(server, player, id, at.x, at.z, main, maxRank: 0, onRankSkipped: v => lastShareRankSkipped = v);
                 return spot?.Key;
             };
             var deferred = new List<GearMoveDeferredNote>();
-            var moves = AIUnusedMove.BagMovesStructured(j, f.Pieces, f.Me, unusedTo, shareTo, failed, ev, out int waiting, deferred);
+            var moves = AIUnusedMove.BagMovesStructured(j, f.Pieces, f.Me, unusedTo, shareTo, failed, ev, out int waiting, deferred,
+                unusedRankSkipped: () => unusedRoom != null && unusedRoom.HasRankSkipped,
+                shareRankSkipped: () => lastShareRankSkipped);
             if (!unusedOk) waiting = 0;   // the roles not read: no [안 씀] judged — nothing waits for a chest
             if (ev.Count > 0) { foreach (var e in ev) AddEventRecord(EventRecord.StorageGearMarkCleared(e), force: true); _unusedWorld.Dirty = true; UnusedSave(); }
             var run = UMove;
@@ -120,7 +129,19 @@ public static partial class AIPlanner
             bool room = true;
             if (mv.Value == Judge.Unused) { AIShare.UnusedMainRoles(server, out string mainId); room = mainId != null && AIUnusedMove.RoomAt(AIChestSortBase.Rows(mainId, out _), mv.ToKey); }
             var why = read ? AIUnusedMove.StepCheck(mv, now, room) : AIUnusedMove.StepWhy.Gone;
-            if (why == AIUnusedMove.StepWhy.Go) return false;
+            if (why == AIUnusedMove.StepWhy.Go)
+            {
+                if (mv.Value == Judge.Unused && AIPlanCode.TileOf(st.Where, out int ux, out int uy) && AIWayLayer.Memory.ChestRank(new int2(ux, uy)) > 0)
+                {
+                    run.Steps.Remove(st);
+                    AIPlayerSpikeMod.Log($"UNUSED-MOVE {f.Me}: step '{st.Text}' skipped at start — [안 씀] chest {st.Where} has failed way rank");
+                    S._shareWalkDirty = true;
+                    if (AIPlanShare.AfterSoft(S.Plan.HasNext) == AIPlanShare.SoftNext.NextStep) { S._planNext = true; return true; }
+                    OnGoalEnded(server, player, "goal_done", st.Text + AIPlanShare.ReportMark(AIPlanShare.Tidy), $"장비 옮기기 보류 — [안 씀] 상자 {st.Where} 접근 실패 기록", S.Plan.Source);
+                    return true;
+                }
+                return false;
+            }
             run.Steps.Remove(st);
             var j = UnusedJudged();
             if (j != null && read)

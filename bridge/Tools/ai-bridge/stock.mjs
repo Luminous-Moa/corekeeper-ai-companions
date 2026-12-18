@@ -35,6 +35,9 @@ export function judge(need, bag, n, unseen) {
 }
 
 const isInt32 = (v) => Number.isInteger(v) && v >= -0x80000000 && v <= 0x7fffffff;
+const str = (v, fallback = '') => (typeof v === 'string' ? v : fallback);
+const VALID_ROLE_KINDS = new Set(['none', 'keep', 'unused', 'groups']);
+const VALID_ROLE_GROUPS = new Set(['mineral', 'block', 'material', 'food', 'gear', 'placeable']);
 
 function parseNoWayShown(raw) {
   const empty = { base: [], chests: [] };
@@ -53,9 +56,101 @@ function parseNoWayShown(raw) {
   return { base, chests };
 }
 
-// body.stock -> { has, know: {label, items, noway, unseen}, outsideLines: [{line, items}], stations: [{key, kind, id, x, y, inView}],
-// chests: [{key, id, x, y, base}], nowayShown: {base, chests}, warning }. Read by the side-value rule (sidefacts.mjs readSide): missing,
-// another version or no know scope -> nothing counted, empty lists, and the warning says why. Report text is never read as a fallback.
+function parseRole(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw) || typeof raw.kind !== 'string') return null;
+  const kind = raw.kind === 'spare' ? 'none' : raw.kind;
+  if (!VALID_ROLE_KINDS.has(kind)) return null;
+  const groups = Array.isArray(raw.groups)
+    ? raw.groups.filter((g) => typeof g === 'string' && VALID_ROLE_GROUPS.has(g))
+    : [];
+  const tag = typeof raw.tag === 'string' ? raw.tag : '';
+  return { kind, groups, tag };
+}
+
+function parseItemsObj(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const out = {};
+  for (const [k, v] of Object.entries(raw)) {
+    if (typeof k !== 'string' || !k || !Number.isInteger(v) || v < 0) return null;
+    if (v > 0) out[k] = v;
+  }
+  return out;
+}
+
+function parseBases(scopes) {
+  const bases = new Map();
+  for (const [scope, raw] of Object.entries(scopes)) {
+    if (!scope.startsWith('base:') || !raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+    if (!raw.items || typeof raw.items !== 'object' || Array.isArray(raw.items)) continue;
+    const baseId = scope.slice('base:'.length);
+    bases.set(baseId, {
+      scope,
+      label: str(raw.label),
+      summed: Number.isInteger(raw.summed) && raw.summed >= 0 ? raw.summed : 0,
+      stale: Boolean(raw.stale),
+      items: raw.items,
+      unseen: Array.isArray(raw.unseen) ? raw.unseen : [],
+      noway: Array.isArray(raw.noway) ? raw.noway : [],
+    });
+  }
+  return bases;
+}
+
+function parseBaseLines(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  for (const x of raw) {
+    if (!x || typeof x !== 'object' || Array.isArray(x)) continue;
+    if (typeof x.base !== 'string' || !x.base || !Number.isInteger(x.line) || x.line < 0) continue;
+    if (typeof x.head !== 'string' || !x.head) continue;
+    if (x.tail !== undefined && typeof x.tail !== 'string') continue;
+    out.push({ base: x.base, line: x.line, head: x.head, tail: x.tail || '' });
+  }
+  return out;
+}
+
+function parseBaseBounds(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  for (const b of raw) {
+    if (!b || typeof b !== 'object' || Array.isArray(b)) continue;
+    if (typeof b.id !== 'string' || !b.id || !isInt32(b.x) || !isInt32(b.y) || !Number.isInteger(b.r) || b.r < 0) continue;
+    const boxes = [];
+    if (Array.isArray(b.boxes)) {
+      for (const box of b.boxes) {
+        if (Array.isArray(box) && box.length === 4 && box.every(isInt32)) boxes.push([box[0], box[1], box[2], box[3]]);
+      }
+    }
+    out.push({ id: b.id, x: b.x, y: b.y, r: b.r, boxes });
+  }
+  return out;
+}
+
+function parseTargeted(raw) {
+  const out = new Set();
+  if (!Array.isArray(raw)) return out;
+  for (const row of raw) {
+    if (Array.isArray(row) && row.length === 2 && isInt32(row[0]) && isInt32(row[1])) {
+      out.add(`${row[0]},${row[1]}`);
+    }
+  }
+  return out;
+}
+
+function parseTargetedTakes(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  for (const row of raw) {
+    if (!row || typeof row !== 'object' || Array.isArray(row)) continue;
+    if (typeof row.item !== 'string' || !row.item || !isInt32(row.x) || !isInt32(row.y)) continue;
+    out.push({ item: row.item, x: row.x, y: row.y });
+  }
+  return out;
+}
+
+// body.stock -> { has, know, bases, standing, baseLines, baseBounds, targeted, targetedTakes, outsideLines, stations, chests,
+// nowayShown, hasChestDetail, warning }. Missing, another version or no know scope -> nothing counted and empty lists.
+// Optional metadata never invalidates has/know.
 export function readStock(stock) {
   const scopesCount = stock && typeof stock === 'object' && stock.scopes && typeof stock.scopes === 'object' ? Object.keys(stock.scopes).length : 0;
   const r = readSide({ stock }, 'stock', { v: STOCK_V, unknown: 'chest counts not known', parse: (s) => {
@@ -67,22 +162,60 @@ export function readStock(stock) {
     if (!Array.isArray(s.outside_lines)) return { why: 'has no outside_lines list' };
     if (!Array.isArray(s.stations)) return { why: 'has no stations list' };
     if (!Array.isArray(s.chests)) return { why: 'has no chests list' };
-    const know = { label: String(k.label || '아는 상자 합(남의 몫 포함)'), items: k.items, noway: k.noway, unseen: k.unseen };
-    const outsideLines = s.outside_lines.map((x) => ({ line: +x?.line, items: x?.items && typeof x.items === 'object' ? x.items : {} })).filter((x) => Number.isInteger(x.line) && x.line >= 0);
+    const know = { label: typeof k.label === 'string' && k.label ? k.label : '아는 상자 합(남의 몫 포함)', items: k.items, noway: k.noway, unseen: k.unseen };
+    const bases = parseBases(s.scopes);
+    const standing = str(s.standing);
+    const baseLines = parseBaseLines(s.base_lines);
+    const baseBounds = parseBaseBounds(s.base_bounds);
+    const targeted = parseTargeted(s.targeted);
+    const targetedTakes = parseTargetedTakes(s.targeted_takes);
+    const outsideLines = s.outside_lines
+      .map((x) => {
+        const at = Array.isArray(x?.at) && x.at.length === 2 && isInt32(x.at[0]) && isInt32(x.at[1]) ? [x.at[0], x.at[1]] : null;
+        return { ...(at ? { at } : {}), line: +x?.line, items: x?.items && typeof x.items === 'object' ? x.items : {} };
+      })
+      .filter((x) => Number.isInteger(x.line) && x.line >= 0);
     const stations = s.stations.filter((x) => x && typeof x === 'object' && typeof x.id === 'string' && x.id)
-      .map((x) => ({ key: String(x.key || ''), kind: String(x.kind || ''), id: x.id, x: Number.isFinite(+x.x) ? +x.x : 0, y: Number.isFinite(+x.y) ? +x.y : 0, inView: Boolean(x.in_view) }));
+      .map((x) => ({ key: str(x.key), kind: str(x.kind), id: x.id, x: Number.isFinite(+x.x) ? +x.x : 0, y: Number.isFinite(+x.y) ? +x.y : 0, inView: Boolean(x.in_view) }));
     const chests = s.chests.filter((x) => x && typeof x === 'object' && Number.isFinite(+x.x) && Number.isFinite(+x.y))
-      .map((x) => ({ key: String(x.key || ''), id: String(x.id || ''), x: +x.x, y: +x.y, base: String(x.base || '') }));
+      .map((x) => ({
+        key: str(x.key),
+        id: str(x.id),
+        x: +x.x,
+        y: +x.y,
+        base: str(x.base),
+        opened: typeof x.opened === 'boolean' ? x.opened : null,
+        free: Number.isInteger(x.free) && x.free >= 0 ? x.free : null,
+        slots: Number.isInteger(x.slots) && x.slots >= 0 ? x.slots : null,
+        openedUnix: Number.isFinite(x.opened_unix) && x.opened_unix >= 0 ? Math.floor(x.opened_unix) : 0,
+        noway: typeof x.noway === 'boolean' ? x.noway : false,
+        fromTable: typeof x.from_table === 'boolean' ? x.from_table : false,
+        tableLive: typeof x.table_live === 'boolean' ? x.table_live : false,
+        tableStale: typeof x.table_stale === 'boolean' ? x.table_stale : false,
+        promptVisible: typeof x.prompt_visible === 'boolean' ? x.prompt_visible : true,
+        role: parseRole(x.role),
+        items: parseItemsObj(x.items),
+      }));
     const nowayShown = s.noway_shown === undefined ? { base: [], chests: [] } : parseNoWayShown(s.noway_shown);
-    return { value: { know, outsideLines, stations, chests, nowayShown } };
+    const baseChests = chests.filter((c) => c.base !== '');
+    const hasChestDetail = baseLines.length > 0
+      && baseChests.every((c) => typeof c.opened === 'boolean' && (!(c.opened && !c.noway) || c.items !== null));
+    return { value: { know, bases, standing, baseLines, baseBounds, targeted, targetedTakes, outsideLines, stations, chests, nowayShown, hasChestDetail } };
   } });
   return markSide('stock', {
     has: r.known,
     know: r.known ? r.value.know : null,
+    bases: r.known ? r.value.bases : new Map(),
+    standing: r.known ? r.value.standing : '',
+    baseLines: r.known ? r.value.baseLines : [],
+    baseBounds: r.known ? r.value.baseBounds : [],
+    targeted: r.known ? r.value.targeted : new Set(),
+    targetedTakes: r.known ? r.value.targetedTakes : [],
     outsideLines: r.known ? r.value.outsideLines : [],
     stations: r.known ? r.value.stations : [],
     chests: r.known ? r.value.chests : [],
     nowayShown: r.known ? r.value.nowayShown : { base: [], chests: [] },
+    hasChestDetail: r.known ? r.value.hasChestDetail : false,
     warning: r.warning,
   }, { provided: stock != null, scopesCount });
 }
@@ -96,11 +229,30 @@ export function stationsOf(st, nm) {
   return matched.some((s) => !s.key && s.inView) ? ['화면에 보임'] : [];
 }
 
-// placed facility keys for hostKnowledge: chests return all known chest keys from body.stock.chests; other facilities use stationsOf.
+// placed facility keys for hostKnowledge: chests return only prompt-visible chest keys; other facilities use stationsOf.
 export function placedOf(st, nm) {
   if (!st?.has || !nm) return [];
-  if (/Chest$/.test(nm)) return [...new Set(st.chests.map((c) => c.key).filter(Boolean))];
+  if (/Chest$/.test(nm)) return [...new Set(st.chests.filter((c) => c.promptVisible !== false).map((c) => c.key).filter(Boolean))];
   return stationsOf(st, nm);
+}
+
+// whether tile (x, y) lies inside any base's structured bounds (boxes when present, else radius r).
+export function isInBaseBounds(st, x, y) {
+  if (!st?.has || !Array.isArray(st.baseBounds) || !st.baseBounds.length) return false;
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return false;
+  for (const b of st.baseBounds) {
+    if (b.boxes && b.boxes.length > 0) {
+      for (const [x1, y1, x2, y2] of b.boxes) {
+        const loX = x1 <= x2 ? x1 : x2, hiX = x1 <= x2 ? x2 : x1;
+        const loY = y1 <= y2 ? y1 : y2, hiY = y1 <= y2 ? y2 : y1;
+        if (x >= loX && x <= hiX && y >= loY && y <= hiY) return true;
+      }
+      continue;
+    }
+    const dx = x - b.x, dy = y - b.y;
+    if (dx * dx + dy * dy <= b.r * b.r) return true;
+  }
+  return false;
 }
 
 // tile coordinate set ("x,y") of base chests from an already-validated stock reading; null when unknown.

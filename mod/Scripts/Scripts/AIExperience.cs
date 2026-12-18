@@ -238,17 +238,19 @@ public static class AIExperience
             AIActLog.FlushRunning(server, player);   // the running skill's failures go to the run open when they happened, before it ends
             var r = Rec(server, player);
             if (r == null || g == null) return;
-            // whom the goal is with (호스트-기억): a give's recipient, the host a follow goes after
-            string to = g.kind == GoalKind.Give ? AIInventory.RecipientName(server, player, g.where) : g.kind == GoalKind.Follow ? AIBody.HostName() : null;
+            // whom the goal is with: a give's recipient or a follow's target (host or teammate)
+            string to = g.kind == GoalKind.Give ? AIInventory.RecipientName(server, player, g.where)
+                : g.kind == GoalKind.Follow ? AITeammates.FollowTargetName(server, player, g.where, AIBody.HostName()) : null;
             var p = prev != null && prev.kind != GoalKind.None ? prev : null;
             bool acts = AITestSwitches.ActLog && g.kind == GoalKind.Farm;   // the interaction record: a farm goal's mode and where on its goal lines
-            // look / sort_chest: the where (the chest or the area) is on the goal lines, and another where is another run
+            // look / sort_chest / follow: the where is part of the run identity, so another where starts a new run
             bool chestPoint = AIChestPointRules.IsVerb(g.kind);
-            bool otherRun = p != null && (KeyOf(p) != KeyOf(g) || chestPoint && (p.where ?? "") != (g.where ?? ""));
+            bool splitWhere = chestPoint || g.kind == GoalKind.Follow;
+            bool otherRun = p != null && (KeyOf(p) != KeyOf(g) || splitWhere && (p.where ?? "") != (g.where ?? ""));
             var run = r.GoalStart(g, p, KeyOf(g), g.kind.ToString().ToLowerInvariant(),
                 g.item == ObjectID.None ? "" : g.item.ToString(), g.count, g.source, Cond(server, player), g.startCount, to,
                 p != null && r.Open != null && otherRun ? EndExtra(s, r, p, recordOrders: true) : null,
-                acts ? g.mode ?? "" : null, acts || chestPoint ? g.where ?? "" : null, whereSplits: chestPoint,
+                acts ? g.mode ?? "" : null, acts || splitWhere ? g.where ?? "" : null, whereSplits: splitWhere,
                 prevEndSeq: endSeq, prevTimelineSeq: timelineSeq);
             if (s.runOf != run.run) { s.runOf = run.run; s.runAreas.Clear(); }
             s.failRefs.StartRun(run.run);

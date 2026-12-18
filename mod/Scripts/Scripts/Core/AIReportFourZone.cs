@@ -19,6 +19,7 @@ public sealed class FourZoneInput
     public ReportEventsFacts Events;
     public ReportChatFacts Chat;
     public ReportObsFacts Obs;
+    public IReadOnlyList<CoopAlertEvent> CoopAlerts;
     public MeBodyFacts Me;
     public BagTidyDraft BagTidyDraft;
     public Func<string, string> ChatNameOf;
@@ -67,6 +68,8 @@ public sealed class FourZoneRenderResult
 
 public static class AIReportFourZone
 {
+    public const float ClosedOrderKeepSeconds = 300f;
+
     private struct TimelineEntry
     {
         public long Seq;
@@ -734,6 +737,22 @@ public static class AIReportFourZone
                 });
             }
         }
+        if (input.CoopAlerts != null)
+        {
+            for (int i = 0; i < input.CoopAlerts.Count; i++)
+            {
+                var ev = input.CoopAlerts[i];
+                if (ev == null || string.IsNullOrEmpty(ev.Text)) continue;
+                int agoS = ev.CreatedAt >= 0f && nowT >= ev.CreatedAt ? (int)Math.Floor(nowT - ev.CreatedAt) : 0;
+                timelineItems.Add(new TimelineEntry
+                {
+                    Seq = ev.TimelineSeq,
+                    Order = nextOrder++,
+                    Kind = "coop_event",
+                    Json = $"{{\"kind\":\"coop_event\",\"seq\":{ev.TimelineSeq},\"ago_s\":{agoS},\"id\":\"{E(esc, ev.RequestId)}\",\"text\":\"{E(esc, ev.Text)}\"}}",
+                });
+            }
+        }
 
         // G. fight — split by TimelineSeq > lastAnsweredSeq (omit duplicate ago_s).
         var vitals = input.Vitals;
@@ -1248,6 +1267,9 @@ public static class AIReportFourZone
             {
                 if (!ReferenceEquals(o, latest)) continue;
                 if (FourZoneExposure.ContainsInt(timelineOrderChangedIds, o.Id)) continue;
+                if (o.NoteReport > 0 && myDecisionReport > o.NoteReport + 1) continue;
+                float closedAt = o.ClosedAt > 0f ? o.ClosedAt : o.At;
+                if (nowT - closedAt > ClosedOrderKeepSeconds) continue;
             }
 
             bool transitionInTimeline = FourZoneExposure.ContainsInt(timelineOrderChangedIds, o.Id)
@@ -1279,6 +1301,7 @@ public static class AIReportFourZone
               .Append(",\"text\":\"").Append(E(esc, o.Text)).Append('"')
               .Append(",\"state\":\"").Append(E(esc, o.State)).Append('"');
             if (!isClosed && o.Id == activeOrderId) sb.Append(",\"active\":true");
+            if (!isClosed && latest != null && !ReferenceEquals(o, latest)) sb.Append(",\"earlier\":true");
             sb.Append(",\"ago_s\":").Append(Math.Max(0, (int)(nowT - o.At)));
             if (o.NoteReport > 0) sb.Append(",\"answer_report\":").Append(o.NoteReport);
             if (!string.IsNullOrEmpty(note)) sb.Append(",\"note\":\"").Append(E(esc, note)).Append('"');

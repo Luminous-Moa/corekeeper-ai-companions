@@ -22,6 +22,7 @@ public static partial class AIShare
     // and either fresh is requested or RoledMinMs passed since the last copy; SaveRoles drops the copy immediately.
     // Only while active (the callers check) — off, nothing here runs
     public const long RoledMinMs = 1000;
+    public static int ChestRolesVer { get; private set; }
     private static readonly Dictionary<string, (List<SortChest> rows, ChestRoleTable roles, bool live, int ver, long ms)> _roledAt = new Dictionary<string, (List<SortChest>, ChestRoleTable, bool, int, long)>(StringComparer.Ordinal);
     // the base's table rows, whether they are Live (read, not stale, every row Live) and its roles (null while not Live / not Full)
     // fresh: non-frame callers bypass the 1 s reuse window whenever the stock table version moved (same version still reuses without copying)
@@ -33,10 +34,11 @@ public static partial class AIShare
         if (live) foreach (var c in rows) if (c == null || !c.Live) { live = false; break; }
         var roles = live && ScopeOfBase(b) == ChestSortScope.Full ? RolesFor(server, b, rows, true) : null;
         _roledAt[id] = (rows, roles, live, ver, now);
+        ChestRolesVer++;
         return (rows, roles, live);
     }
     // the roles changed (SaveRoles): the next read copies again
-    private static void RoledDrop() => _roledAt.Clear();
+    private static void RoledDrop() { _roledAt.Clear(); ChestRolesVer++; }
     // the roled picks apply in base b: active, Full, the table Live, the roles made (k ≥ 2)
     private static bool RoledOn(World server, ShareBase b, out List<SortChest> rows, out ChestRoleTable roles, bool fresh = false)
     {
@@ -52,7 +54,7 @@ public static partial class AIShare
     // below it as it was. The same rank: the old rule (nearer, Remembered, more free, key) within the failure memory's order (PickByWay: a
     // chest that failed lately after the others, never left out); a way known (ErrandRoute, MaxPlans plans as the old).
     private static readonly HashSet<string> _overSaid = new HashSet<string>(StringComparer.Ordinal);
-    private static bool RoledDepositIn(World server, Entity player, ObjectID item, float fromX, float fromY, ShareBase b, List<ShareChestSpot> spots, Dictionary<ShareChestSpot, AIBase.ChestMem> mem, out ShareChestSpot pick, List<ShareChestSpot> order = null, bool fresh = false)
+    private static bool RoledDepositIn(World server, Entity player, ObjectID item, float fromX, float fromY, ShareBase b, List<ShareChestSpot> spots, Dictionary<ShareChestSpot, AIBase.ChestMem> mem, out ShareChestSpot pick, List<ShareChestSpot> order = null, bool fresh = false, AITunnel.MaterialPlans materialPlans = null, int maxRank = 2, Action<bool> onRankSkipped = null)
     {
         pick = null;
         if (!AITestSwitches.ChestSortActive) return false;
@@ -61,7 +63,7 @@ public static partial class AIShare
             if (!RoledOn(server, b, out var rows, out var roles, fresh)) return false;
             int g = item == ObjectID.None ? 0 : AIChestSortFacts.Group(server, item), stack = StackOf(item); string name = item.ToString();
             int rank = -1;
-            pick = PickByWay(server, player, spots, mem, s => AIStoreRoute.DepositChestRoled(s, (x, y) => AIChestSortBase.InBase(b, x, y), fromX, fromY, stack, rows, roles, g, name, out rank), order);
+            pick = PickByWay(server, player, spots, mem, s => AIStoreRoute.DepositChestRoled(s, (x, y) => AIChestSortBase.InBase(b, x, y), fromX, fromY, stack, rows, roles, g, name, out rank), order, materialPlans, maxRank, onRankSkipped);
             if (order != null) return true;   // the order only: nothing logged or said
             var row = pick == null ? null : AIStoreRoute.RowAt(rows, pick.X, pick.Y);
             var role = row == null ? ChestRoleFact.None : roles.RoleOf(row.Key);
@@ -143,7 +145,7 @@ public static partial class AIShare
     // 4-3-2 2: a store step (an LLM step, or a route step expanded again: moved = what it put) into role chests — null: not the sorted base
     // (an outpost, outside every base, off: as named). The result's Next says what the gate does (Run / OldPath / Blocked / Done)
     // avoid: a chest left out this time (a route step just blocked there — no way known, or its room was not as the table said)
-    internal static ExpandResult StoreRouteExpand(World server, Entity player, PlanStep st, int moved, out StoreAsk ask, string avoid = null)
+    internal static ExpandResult StoreRouteExpand(World server, Entity player, PlanStep st, int moved, out StoreAsk ask, string avoid = null, ICollection<string> avoidedChests = null, bool clearNamedKey = false, bool forceUnused = false)
     {
         ask = null;
         if (!AITestSwitches.ChestSortActive || st == null || server == null) return null;
@@ -153,12 +155,14 @@ public static partial class AIShare
         var f = RoledFacts(server, b, fresh: true);
         ask = AIStoreRoute.AskOf(st, f.rows, moved, StoreItemName);
         if (ask == null) return new ExpandResult { Status = ExpandStatus.NothingToStore, Named = st.Where ?? "" };
-        var rows = f.rows;
-        if (avoid != null && AIPlanCode.TileOf(avoid, out int ax, out int ay)) { rows = new List<SortChest>(f.rows); rows.RemoveAll(c => c.X == ax && c.Y == ay); ask.NamedKey = null; }
+        bool origUnused = forceUnused || (!clearNamedKey && ask.NamedKey != null && f.roles != null && f.roles.IsUnused(ask.NamedKey));
+        ask.ForceUnused = origUnused;
+        var rows = AIStoreRoute.FilterAvoided(f.rows, avoid, avoidedChests);
+        if (avoid != null || clearNamedKey) ask.NamedKey = null;
         float3 p = AIBody.Pos(server, player);
-        return AIChestSort.Expand(ask, StoreItemsNow(server, player, ask), rows, f.roles, f.live, p.x, p.z);
+        return AIChestSort.Expand(ask, StoreItemsNow(server, player, ask), rows, f.roles, f.live, p.x, p.z, (cx, cy) => AIWayLayer.Memory.ChestRank(new int2(cx, cy)));
     }
-    // 재검수 B'4: the items the caps left (Over · Capped of the last expansion) once more, into the same base
+    // Expands remaining capped/overflow items into the same base while preserving avoided chests, [안 씀] origin constraint, and way-rank ordering.
     internal static ExpandResult StoreRouteAgain(World server, Entity player, StoreRouteOrigin o, ExpandResult last)
     {
         if (!AITestSwitches.ChestSortActive || o?.Step == null || !AIStoreRoute.HasMore(last)) return null;
@@ -167,8 +171,9 @@ public static partial class AIShare
         var bag = StoreItemsNow(server, player, new StoreAsk { Item = o.Ask?.Item, Slot = o.Ask?.Slot ?? -1 });
         var items = AIStoreRoute.AgainItems(last, bag, o.Ask);
         if (items.Count == 0) return null;
+        var rows = AIStoreRoute.FilterAvoided(f.rows, null, o.AvoidedChests);
         float3 p = AIBody.Pos(server, player);
-        return AIChestSort.Expand(new StoreAsk { Named = o.Ask?.Named ?? "" }, items, f.rows, f.roles, f.live, p.x, p.z);   // no NamedKey: never 'unchanged' (it runs)
+        return AIChestSort.Expand(new StoreAsk { Named = o.Ask?.Named ?? "", ForceUnused = o.OriginUnused }, items, rows, f.roles, f.live, p.x, p.z, (cx, cy) => AIWayLayer.Memory.ChestRank(new int2(cx, cy)));
     }
     // 4-3-2 3 (8-1 28): a route step's chest still takes what it puts (true when the table is not Live now: the step as planned)
     internal static bool RouteStepRoomOk(World server, Entity player, PlanStep st)
@@ -184,19 +189,26 @@ public static partial class AIShare
         }
         catch (Exception e) { AIPlayerSpikeMod.LogError("chestsort: route step room check failed (as planned)", e); return true; }
     }
-    // 4-1 (T1 · T2 · the deposits, 4-3-4 끝 줄): a code store step whose chest has no room left now — the roled chest of it now (its key), or null
-    // (keep it: room, not the sorted base, none found)
-    internal static string CodeStoreRepick(World server, Entity player, PlanStep st, out int count)
+    // Re-picks a code store step's chest when full or when its current chest has a failure-memory rank > 0.
+    internal static string CodeStoreRepick(World server, Entity player, PlanStep st, out int count, out bool skipNoAlt, bool tidyOnly = false)
     {
         count = st?.Count ?? 0;
+        skipNoAlt = false;
         if (!AITestSwitches.ChestSortActive || st == null || st.Do != "store" || !AIPlanCode.TileOf(st.Where, out int x, out int y) || !Enum.TryParse(st.Item ?? "", out ObjectID id)) return null;
         try
         {
-            if (!AIChestSortBase.BaseAt(x, y, out var b) || !RoledOn(server, b, out var rows, out _, fresh: true)) return null;
-            if (AIStoreRoute.RoomFor(rows, st.Where, st.Item, AIChestSortFacts.Read(server, id).Stack, 1)) return null;   // design: '0이면'
+            if (!AIChestSortBase.BaseAt(x, y, out var b)) return null;
+            bool wayBlocked = AIWayLayer.Memory.ChestRank(new int2(x, y)) > 0;
+            bool roledOn = RoledOn(server, b, out var rows, out _, fresh: true);
+            if (!wayBlocked && (!roledOn || AIStoreRoute.RoomFor(rows, st.Where, st.Item, AIChestSortFacts.Read(server, id).Stack, 1))) return null;
             float3 p = AIBody.Pos(server, player);
-            var spot = DepositChestIn(server, player, id, p.x, p.z, b);
-            if (spot == null || spot.Key == st.Where) return null;
+            int maxRank = (wayBlocked || tidyOnly) ? 0 : 2;
+            var spot = DepositChestIn(server, player, id, p.x, p.z, b, maxRank: maxRank);
+            if (spot == null || spot.Key == st.Where)
+            {
+                if (wayBlocked) skipNoAlt = true;
+                return null;
+            }
             if (count > 0) count = Math.Max(1, Math.Min(count, DepositRoom(spot, id)));
             return spot.Key;
         }
@@ -346,5 +358,5 @@ public static partial class AIShare
     }
 
     // the world was left (ChestSortClear's line): the frame cache, the said overflows, the host stores
-    private static void StoreRouteClear() { _roledAt.Clear(); _overSaid.Clear(); _hostStore.Clear(); }
+    private static void StoreRouteClear() { _roledAt.Clear(); ChestRolesVer++; _overSaid.Clear(); _hostStore.Clear(); }
 }

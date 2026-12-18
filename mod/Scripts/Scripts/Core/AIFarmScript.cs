@@ -837,7 +837,10 @@ public sealed class FarmScriptState : StepScriptState
 
         bool running = !string.IsNullOrEmpty(f.RunningKey);
         bool own = running && f.RunningKey == CommitRunKey && cont >= 0;
-        bool Usable(FarmRow r) => !Excluded(r.ExKey, now) && !(running && r.Key == f.RunningKey);
+        bool Usable(FarmRow r) => !Excluded(r.ExKey, now) && !(running && r.Key == f.RunningKey) && (!r.InHotZone || r.Kind == "retreat");
+        LastDangerSpotId = -1;
+        bool contHot = cont >= 0 && rows[cont].InHotZone;
+        if (contHot && own && CommitCat != CatRetreat && CommitCat != CatEat) { ClearCommit(); own = false; }
 
         string note = "";
         FarmPick Take(int i, string rule, string why, string cat, string tier)
@@ -1001,6 +1004,21 @@ public sealed class FarmScriptState : StepScriptState
             float retrySec = minExclRem < P.ExcludedRetryCapSeconds ? minExclRem : P.ExcludedRetryCapSeconds;
             if (retrySec < 0.1f) retrySec = 0.1f;
             return StandRetryPick("F-제외만료대기", $"가능한 농사 행이 잠시 제외됨({AIFmt.F(minExclRem, 0)}초 남음)", retrySec, stallExempt);
+        }
+
+        int hotFarmSpotId = contHot ? rows[cont].HotZoneSpotId : -1;
+        string hotFarmWhy = contHot ? DangerWhy(rows[cont].HotZoneWhy) : "";
+        if (hotFarmWhy == "")
+            for (int i = 0; i < rows.Count; i++)
+                if (rows[i].InHotZone && rows[i].Role != FarmRole.None)
+                { hotFarmWhy = DangerWhy(rows[i].HotZoneWhy); hotFarmSpotId = rows[i].HotZoneSpotId; break; }
+        if (hotFarmWhy != "")
+        {
+            LastDangerSpotId = hotFarmSpotId;
+            NoProgressSince = now;
+            _progressAt = now;
+            ClearCommit();
+            return StandRetryPick(RuleDangerWait, $"농사 작업 위험 구역 대기({hotFarmWhy})", P.RetrySeconds, exemptFromLimit: true);
         }
 
         if (f.HasApproachTarget && !f.ApproachDirectNamed && !f.GoalDoneNow && !f.RequestSatisfied && !preBlocked)

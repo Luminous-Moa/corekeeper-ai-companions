@@ -215,9 +215,9 @@ public sealed partial class CombatScriptSkill
 
     // Builds eat-decision facts (missing HP, best food/potion, heal buff left, threat attachment, and gap).
     private CombatEatFacts EatFacts(World server, Entity player, AICombatSense.Reads sense, AICombatSense.Foe target, float now, out ObjectID id, out int variation, out int slot, out string foods)
-        => BuildEatFacts(server, player, sense, target, now, out id, out variation, out slot, out foods, checkAttached: true);
+        => BuildEatFacts(server, player, sense, target, now, out id, out variation, out slot, out foods, checkAttached: true, oneHit: _st.LastOneHit);
 
-    internal static CombatEatFacts BuildEatFacts(World server, Entity player, AICombatSense.Reads sense, AICombatSense.Foe target, float now, out ObjectID id, out int variation, out int slot, out string foods, bool checkAttached = true)
+    internal static CombatEatFacts BuildEatFacts(World server, Entity player, AICombatSense.Reads sense, AICombatSense.Foe target, float now, out ObjectID id, out int variation, out int slot, out string foods, bool checkAttached = true, int oneHit = 0)
     {
         var P = CombatScriptParams.Default;
         var em = server.EntityManager;
@@ -231,7 +231,7 @@ public sealed partial class CombatScriptSkill
         var parts = new System.Collections.Generic.List<string>(); f.SmallestHeal = 0;
         foreach (var x in list) { parts.Add(x.Id + ":" + x.Heal); if (f.SmallestHeal == 0 || x.Heal < f.SmallestHeal) f.SmallestHeal = x.Heal; }
         foods = string.Join(",", parts);
-        int k = AICombatDecide.PickFoodOrPotion(list, hp, max, f.Missing, P, out f.PotionWhy, () => AICombatArms.HealBuffLeft(server, player, new CombatFood { HealsOverTime = true }, now));
+        int k = AICombatDecide.PickFoodOrPotion(list, hp, max, f.Missing, P, out f.PotionWhy, () => AICombatArms.HealBuffLeft(server, player, new CombatFood { HealsOverTime = true }, now), oneHit);
         if (k >= 0)
         {
             var food = list[k];

@@ -36,7 +36,7 @@ public static class AIGoalText
         : g.kind == GoalKind.Grave ? $"내 무덤 열기{(string.IsNullOrEmpty(g.where) ? "" : $" — {g.where}")}(가서 휘둘러 맞힘; 잃은 물건이 다 돌아오거나 더 들어오지 않으면 끝 — 못 들어온 것은 lost_on_down의 missing)"   // 실기 D9
         : g.kind == GoalKind.Place ? $"{g.item}을(를) {g.where}에 놓기{(g.count > 1 ? $" {g.count}개" : "")}"
         : g.kind == GoalKind.Craft ? $"{g.itemName}({g.item}) {g.count}개 만들기" : g.kind == GoalKind.Gather ? $"{g.itemName}({g.item}) {g.count}개 모으기" + (g.maxCount >= 0 ? $" · 명시 확보 상한 {g.maxCount}개(원부탁#{g.maxOrder})" : "")
-        : g.kind == GoalKind.Explore ? (g.mode == "dig" ? "채굴 탐험" : "탐험") : g.kind == GoalKind.Follow ? "호스트 따라가기"
+        : g.kind == GoalKind.Explore ? (g.mode == "dig" ? "채굴 탐험" : "탐험") : g.kind == GoalKind.Follow ? (string.IsNullOrEmpty(g.where) ? "호스트 따라가기" : $"{g.where} 따라가기")
         : g.kind == GoalKind.Store ? (!g.hasItem ? "기지 상자에 보관" : $"기지 상자에 {g.item} 보관") + (g.count > 0 ? $" {g.count}개" : "") + (g.keep >= 0 ? $"(가방에 {g.keep}개 남김)" : "") + (string.IsNullOrEmpty(g.where) ? "" : " " + g.where) : g.kind == GoalKind.Home ? "기지로 돌아가기"
         : g.kind == GoalKind.Farm ? "밭 가꾸기(일구기·심기·물 주기·거두기)" : g.kind == GoalKind.Cook ? "요리하기(솥에 재료 넣기·다 된 요리 꺼내기)"
         : g.kind == GoalKind.Hunt ? HuntText(g)

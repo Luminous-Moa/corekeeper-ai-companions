@@ -105,6 +105,17 @@ public sealed class AIAgent
         new AIAgent(3, "grok", "Grok", "c1a0de0000000000000000000000a004", 7781),
     };
 
+    static AIAgent()
+    {
+        AITeammates.AiMemberLookup = token =>
+        {
+            var a = Find(token);
+            if (a == null) return (false, false, Unity.Entities.Entity.Null, "");
+            bool joined = AIPlayerSpikeMod.IsJoined(a);
+            return (true, joined, joined ? AIPlayerSpikeMod.ServerPlayerOf(a) : Unity.Entities.Entity.Null, a.Name);
+        };
+    }
+
     private static AIAgent _cur;
     public static AIAgent Cur => _cur ?? Outside();
     public static AIAgent InScope => _cur;   // null outside a character scope
@@ -224,6 +235,12 @@ public static class AIPerf
         AIFrameProf.Period.Add(dtMs);
         double periodMs = AIFrameProf.Period.MedianMs;
         AIFrameProf.Budget.EndFrame(dtMs, periodMs, AIBrain.PreparationBudgetMs, AIPrepBudget.Path(periodMs));
+        if (AIFrameProf.ScopeHeapCheck == null)
+            AIFrameProf.ScopeHeapCheck = () =>
+            {
+                string dir = UnityEngine.Application.persistentDataPath;
+                return !string.IsNullOrEmpty(dir) && System.IO.File.Exists(System.IO.Path.Combine(dir, "AIPlayers", "alloc-scope-heap.on"));
+            };
         // 3-지연.md: a long previous frame is said with the mod work that ran in it (AIFrameProf)
         string hitch = AIFrameProf.FrameEnd(now, dtMs);
         if (hitch != null) using (AIAgent.Enter(null)) AIPlayerSpikeMod.Log(hitch);
@@ -392,6 +409,236 @@ public static class AITeammates
         return true;
     }
 
+    // Adapter wired by AIAgent's static constructor for AI member alias and online entity lookup,
+    // keeping AITeammates decoupled from AIAgent.Find / AIPlayerSpikeMod.IsJoined / ServerPlayerOf for SrcCut.
+    internal static Func<string, (bool matched, bool joined, Unity.Entities.Entity entity, string name)> AiMemberLookup;
+
+    private static readonly global::HostStillTracker _hostStill = new global::HostStillTracker();
+
+    public static float HostStillSince => _hostStill.StillSince;
+    public static float HostStillSeconds(float now) => _hostStill.StillSeconds(now);
+    public static int HostStillReportSeconds(float now) => _hostStill.ReportStillSeconds(now);
+    public static void NoteHostActivity(float now) => _hostStill.Reset(now);
+    public static void ResetHostStill() => _hostStill.Clear();
+
+    // Resolves a single canonical human host entity for _hostStill so other human players never overwrite its anchor.
+    private static bool TryCanonicalHost(Unity.Entities.World server, Unity.Entities.Entity excludePlayer, out Unity.Entities.Entity host, out Unity.Mathematics.float3 pos)
+    {
+        host = Unity.Entities.Entity.Null;
+        pos = default;
+        if (server == null) return false;
+        var em = server.EntityManager;
+        using (var q = em.CreateEntityQuery(Unity.Entities.ComponentType.ReadOnly<PlayerGhost>(), Unity.Entities.ComponentType.ReadOnly<Unity.Transforms.LocalTransform>()))
+        using (var ents = q.ToEntityArray(Unity.Collections.Allocator.Temp))
+        {
+            bool foundFallback = false;
+            Unity.Entities.Entity fallbackEntity = Unity.Entities.Entity.Null;
+            Unity.Mathematics.float3 fallbackPos = default;
+            foreach (var e in ents)
+            {
+                if (e == excludePlayer || AIPlayerSpikeMod.IsAiPlayer(e)) continue;
+                if (_hostStill.HasSample && e.Index == _hostStill.HostKey)
+                {
+                    host = e;
+                    pos = em.GetComponentData<Unity.Transforms.LocalTransform>(e).Position;
+                    return true;
+                }
+                if (!foundFallback)
+                {
+                    foundFallback = true;
+                    fallbackEntity = e;
+                    fallbackPos = em.GetComponentData<Unity.Transforms.LocalTransform>(e).Position;
+                }
+            }
+            if (foundFallback)
+            {
+                host = fallbackEntity;
+                pos = fallbackPos;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static void SampleCanonicalHostStill(Unity.Entities.World server, Unity.Entities.Entity host, Unity.Mathematics.float3 pos, float now)
+    {
+        bool swing = false;
+        try { swing = AIMotion.Swing(server, host, out _, out _, out _); } catch { }
+        _hostStill.Sample(host.Index, pos.x, pos.z, now);
+        if (swing) _hostStill.Reset(now);
+    }
+
+    public static void SampleHostStill(Unity.Entities.World server, Unity.Entities.Entity host, Unity.Mathematics.float3 pos, float now)
+    {
+        if (server == null || host == Unity.Entities.Entity.Null) return;
+        if (!TryCanonicalHost(server, Unity.Entities.Entity.Null, out var canonical, out _) || host != canonical) return;
+        SampleCanonicalHostStill(server, canonical, pos, now);
+    }
+
+    public static void SampleWorldHost(Unity.Entities.World server, Unity.Entities.Entity player, float now)
+    {
+        if (server == null || player == Unity.Entities.Entity.Null || !_hostStill.SampleDue(now)) return;
+        if (TryCanonicalHost(server, player, out var he, out var hp) && he != Unity.Entities.Entity.Null)
+            SampleCanonicalHostStill(server, he, hp, now);
+    }
+
+    public static bool IsHostToken(string where)
+    {
+        if (string.IsNullOrEmpty(where)) return true;
+        string w = where.Trim();
+        return w.Length == 0 || string.Equals(w, "host", StringComparison.OrdinalIgnoreCase) || w == "호스트";
+    }
+
+    public static bool IsTargetAlive(Unity.Entities.World server, Unity.Entities.Entity target)
+    {
+        if (server == null || target == Unity.Entities.Entity.Null) return true;
+        var em = server.EntityManager;
+        if (!em.Exists(target) || !em.HasComponent<HealthCD>(target)) return true;
+        var h = em.GetComponentData<HealthCD>(target);
+        return !(h.maxHealth > 0 && h.health <= 0);
+    }
+
+    public static bool IsSelf(Unity.Entities.Entity player, string where)
+    {
+        if (player == Unity.Entities.Entity.Null || IsHostToken(where)) return false;
+        var lookup = AiMemberLookup;
+        if (lookup == null) return false;
+        var m = lookup(where.Trim());
+        return m.matched && m.joined && m.entity == player;
+    }
+
+    public static bool MatchesSeenPlayer(string where, SeenPlayer p)
+    {
+        if (p == null) return false;
+        if (IsHostToken(where)) return !p.isAi;
+        string w = where.Trim();
+        var lookup = AiMemberLookup;
+        if (lookup != null)
+        {
+            var m = lookup(w);
+            if (m.matched)
+                return m.joined && m.entity != Unity.Entities.Entity.Null
+                    ? p.entity == m.entity
+                    : (p.isAi && string.Equals(p.name ?? "", m.name ?? "", StringComparison.OrdinalIgnoreCase));
+        }
+        return string.Equals(p.name ?? "", w, StringComparison.OrdinalIgnoreCase);
+    }
+
+    public static string NormalizeTargetWhere(string where)
+    {
+        if (IsHostToken(where)) return "";
+        string w = where.Trim();
+        var lookup = AiMemberLookup;
+        if (lookup != null)
+        {
+            var m = lookup(w);
+            if (m.matched && !string.IsNullOrEmpty(m.name)) return m.name;
+        }
+        return w;
+    }
+
+    public static string FollowTargetName(Unity.Entities.World server, Unity.Entities.Entity player, string where, string fallbackHostName)
+    {
+        if (IsHostToken(where)) return fallbackHostName ?? "";
+        string w = where.Trim();
+        var lookup = AiMemberLookup;
+        if (lookup != null)
+        {
+            var m = lookup(w);
+            if (m.matched && !string.IsNullOrEmpty(m.name)) return m.name;
+        }
+        if (server != null && player != Unity.Entities.Entity.Null
+            && Target(server, player, w, out _, out _, out string name, out _, out _, out _)
+            && !string.IsNullOrEmpty(name))
+            return name;
+        return w;
+    }
+
+    // Resolves a follow or give target: human host when where is empty/"host"/"호스트", else AI member alias or player name.
+    public static bool Target(
+        Unity.Entities.World server,
+        Unity.Entities.Entity player,
+        string where,
+        out Unity.Entities.Entity target,
+        out Unity.Mathematics.float3 pos,
+        out string name,
+        out bool isAi,
+        out bool live,
+        out float seenAt)
+    {
+        target = Unity.Entities.Entity.Null;
+        pos = default;
+        name = "";
+        isAi = false;
+        live = false;
+        seenAt = -1f;
+        if (server == null) return false;
+        if (IsHostToken(where))
+        {
+            isAi = false;
+            return Host(server, player, out target, out pos, out name, out live, out seenAt);
+        }
+        string w = where.Trim();
+        var em = server.EntityManager;
+        float now = UnityEngine.Time.realtimeSinceStartup;
+        var lookup = AiMemberLookup;
+        if (lookup != null)
+        {
+            var m = lookup(w);
+            if (m.matched)
+            {
+                if (!m.joined || m.entity == Unity.Entities.Entity.Null || m.entity == player) return false;
+                if (em.Exists(m.entity) && em.HasComponent<Unity.Transforms.LocalTransform>(m.entity))
+                {
+                    target = m.entity;
+                    pos = em.GetComponentData<Unity.Transforms.LocalTransform>(m.entity).Position;
+                    string n = NameOf(em, m.entity);
+                    name = n == "이름 모름" && !string.IsNullOrEmpty(m.name) ? m.name : n;
+                    isAi = true;
+                    live = true;
+                    seenAt = now;
+                    return true;
+                }
+                if (S.last.TryGetValue(m.entity, out var lastSeen))
+                {
+                    target = m.entity;
+                    pos = lastSeen.pos;
+                    name = m.name ?? w;
+                    isAi = true;
+                    live = false;
+                    seenAt = lastSeen.t;
+                    return true;
+                }
+                return false;
+            }
+        }
+        foreach (var (e, p) in OtherPlayers(server, player))
+        {
+            string en = NameOf(em, e);
+            if (!string.Equals(en, w, StringComparison.OrdinalIgnoreCase)) continue;
+            target = e;
+            pos = p;
+            name = en;
+            isAi = AIPlayerSpikeMod.IsKnownAiPlayer(e);
+            live = true;
+            seenAt = now;
+            return true;
+        }
+        var s = S;
+        if (s.hostSeenAt >= 0f && !string.IsNullOrEmpty(s.hostSeenName)
+            && string.Equals(s.hostSeenName, w, StringComparison.OrdinalIgnoreCase))
+        {
+            target = s.hostSeen;
+            pos = s.hostSeenPos;
+            name = s.hostSeenName;
+            isAi = false;
+            live = false;
+            seenAt = s.hostSeenAt;
+            return true;
+        }
+        return false;
+    }
+
     // The last list made for this character (Visible), for notes made later in the same decision.
     public static System.Collections.Generic.List<SeenPlayer> Last => S.seen;
 
@@ -460,6 +707,8 @@ public static class AITeammates
         var em = server.EntityManager;
         if (!em.Exists(player)) return res;
         var me = em.GetComponentData<Unity.Transforms.LocalTransform>(player).Position;
+        bool canonicalChecked = false;
+        Unity.Entities.Entity canonicalHost = Unity.Entities.Entity.Null;
         foreach (var (e, p) in OtherPlayers(server, player))
         {
             if (!AIVision.CanSee(me, p.xz)) continue;
@@ -488,6 +737,19 @@ public static class AITeammates
                 if (ne != null && nd <= 3f) { doing.Enemy = ne.id.ToString(); doing.EnemyDist = nd; }
             }
             sp.seenDoing = doing;
+            if (!sp.isAi)
+            {
+                if (!canonicalChecked)
+                {
+                    canonicalChecked = true;
+                    TryCanonicalHost(server, player, out canonicalHost, out _);
+                }
+                if (canonicalHost != Unity.Entities.Entity.Null && e == canonicalHost)
+                {
+                    _hostStill.Sample(e.Index, p.x, p.z, now);
+                    if (doing.Swing) _hostStill.Reset(now);
+                }
+            }
             if (!s.last.TryGetValue(e, out var old) || now - old.t >= 0.3f) s.last[e] = (p, now);
             res.Add(sp);
         }
@@ -870,6 +1132,17 @@ public class FollowSkill : AISkill
         {
             Cleanup(server);
             return Finish(SkillStatus.Failed, $"{_name}이(가) 화면 밖으로 감");
+        }
+
+        if (!Holding && AIBrain.Goal != null && AIBrain.Goal.kind == GoalKind.Follow)
+        {
+            var way = AIWayLayer.Memory.Of();
+            if (way != null && FollowSafetyRules.CheckTargetDanger(way, p.x, p.z, me.x, me.z, now,
+                    FightSpotParams.Default.Tiles, waiting: false, targetOneHitEnemy: false, out _, out string dangerWhy))
+            {
+                Cleanup(server);
+                return Finish(SkillStatus.Done, $"안전 거리 유지: {dangerWhy}");
+            }
         }
 
         if (_state.NoteProgress(now, (me.x, me.z), (p.x, p.z)))

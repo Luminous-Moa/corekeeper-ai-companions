@@ -47,16 +47,38 @@ public static class AIFarmRoots
         if (covered != null) Book.Sort(AIGoals.GoalRevision, covered, noHand, cut, left, AIEdge.IsProtectedRoot);
     }
 
-    /// <summary>The covered plots in view still to cut in this goal step.</summary>
-    public static List<int2> ToCut(AIFarm.Snap s) { var l = new List<int2>(); Sort(s, l, null); return l; }
+    public const string UnreachableRootWhy = "도달 불가(막힘)";
 
-    /// <summary>Captures covered plots left out of this goal step and crop plots with roots as structured lists.</summary>
+    /// <summary>The covered plots in view still to cut in this goal step (filtered to reachable outer cuttable roots when resolved on Snap).</summary>
+    public static List<int2> ToCut(AIFarm.Snap s)
+    {
+        if (s?.rootsCuttable != null) return new List<int2>(s.rootsCuttable);
+        var l = new List<int2>(); Sort(s, l, null); return l;
+    }
+
+    /// <summary>Populates Snap.rootsCuttable and Snap.rootsIsolated using the unified in-view door-aware reachability criterion.</summary>
+    internal static void ResolveSnap(World server, Entity player, float3 pos, AITileReader tr, AIFarm.Snap s)
+    {
+        if (s == null) return;
+        var rawCut = new List<int2>();
+        Sort(s, rawCut, null);
+        var iso = new List<int2>();
+        s.rootsCuttable = rawCut.Count > 0
+            ? ResolveOuterCuttable(server, player, pos, tr, s.crops, rawCut, s.rootNoHand, isolated: iso)
+            : new List<int2>();
+        s.rootsIsolated = iso;
+    }
+
+    /// <summary>Captures covered plots left out of this goal step (including isolated unreachable roots) and crop plots with roots as structured lists.</summary>
     public static void LeftAndCrops(AIFarm.Snap s, out List<(int2 t, string why)> left, out List<int2> rootCrops)
     {
         left = new List<(int2 t, string why)>();
         rootCrops = new List<int2>();
         if (s == null) return;
         Sort(s, null, left);
+        if (s.rootsIsolated != null && s.rootsIsolated.Count > 0)
+            for (int i = 0; i < s.rootsIsolated.Count; i++)
+                left.Add((s.rootsIsolated[i], UnreachableRootWhy));
         if (s.rootCrops != null && s.rootCrops.Count > 0) rootCrops.AddRange(s.rootCrops);
     }
 
@@ -68,13 +90,50 @@ public static class AIFarmRoots
         return FarmRootWords.Left(left) + FarmRootWords.OnCrop(crops);
     }
 
+    // Expands unreachable inner candidate roots to reachable outer cuttable roots via 4-way BFS using unified door-aware stand reachability.
+    internal static List<int2> ResolveOuterCuttable(World server, Entity player, float3 pos, AITileReader tr, Dictionary<int2, AIFarm.Crop> crops, IEnumerable<int2> covered, string noHand, Func<int2, bool> canReachStand = null, List<int2> isolated = null)
+    {
+        if (covered == null || noHand != null || tr == null || !tr.Ok) return new List<int2>();
+        HashSet<int2> blocked;
+        try { blocked = AIObjects.BlockedInView(server, player, out _); } catch { blocked = new HashSet<int2>(); }
+        int2 meTile = AIBody.TileOf(pos);
+        var shut = AIEdge.ShutDoorsNear(server, meTile, 30);
+        if (canReachStand == null)
+        {
+            var doorReach = AIWayLayer.Cell.ReachInViewDoors(tr, pos, meTile, blocked);
+            canReachStand = st => st.Equals(meTile) || doorReach.Contains((st.x, st.y));
+        }
+        bool IsReachable(int2 rt) => RootSkill.TryStandFor(tr, blocked, shut, pos, rt, out _, canReachStand);
+        int rev = AIGoals.GoalRevision;
+        var book = Book;
+        bool IsCuttable(int2 t) => AIVision.CanSee(pos, t)
+            && RootSkill.IsRoot(tr, t)
+            && !AIEdge.IsProtectedRoot(t)
+            && (crops == null || !crops.ContainsKey(t))
+            && book.LeftOut(rev, t) == null;
+        return AIFarmRootRule.ResolveOuterCuttable(covered, IsCuttable, IsReachable, isolated: isolated);
+    }
+
+    /// <summary>Sorts range roots with the same unified outer-reachability resolution used for candidates and Snap.ToCut.</summary>
+    internal static void SortReachable(World server, Entity player, float3 pos, Dictionary<int2, AIFarm.Crop> crops, IEnumerable<int2> covered, string noHand, List<int2> cut, List<(int2 t, string why)> left)
+    {
+        var rawCut = new List<int2>();
+        Sort(covered, noHand, rawCut, left);
+        if (rawCut.Count == 0) return;
+        var iso = new List<int2>();
+        var resolved = ResolveOuterCuttable(server, player, pos, new AITileReader(server), crops, rawCut, noHand, isolated: iso);
+        cut?.AddRange(resolved);
+        if (left != null)
+            for (int i = 0; i < iso.Count; i++) left.Add((iso[i], UnreachableRootWhy));
+    }
+
     // Script-path root candidate builder: does not mark Offered during candidate build;
     // NoteOffered is called only when the RootSkill actually starts.
-    internal static void ScriptCandidatesFor(World w, Entity p, AIObservation o, string curKey, IEnumerable<int2> covered, string noHand, List<AICandidate> result, Func<int2, bool> preferFirst = null)
+    internal static void ScriptCandidatesFor(World w, Entity p, AIObservation o, string curKey, IEnumerable<int2> covered, string noHand, List<AICandidate> result)
     {
         var cut = new List<int2>();
         Sort(covered, noHand, cut, null);
-        EmitCandidates(w, p, o, curKey, cut, result, preferFirst);
+        EmitCandidates(w, p, o, curKey, cut, result);
     }
 
     internal static void NoteOffered(int2 t)
@@ -83,18 +142,10 @@ public static class AIFarmRoots
         Book.Offered(AIGoals.GoalRevision, t);
     }
 
-    static void EmitCandidates(World w, Entity p, AIObservation o, string curKey, List<int2> cut, List<AICandidate> result, Func<int2, bool> preferFirst = null)
+    static void EmitCandidates(World w, Entity p, AIObservation o, string curKey, List<int2> cut, List<AICandidate> result)
     {
         if (cut.Count == 0) return;
-        cut.Sort((a, c) =>
-        {
-            if (preferFirst != null)
-            {
-                bool pa = preferFirst(a), pc = preferFirst(c);
-                if (pa != pc) return pa ? -1 : 1;
-            }
-            return math.distance(o.pos.xz, (float2)a).CompareTo(math.distance(o.pos.xz, (float2)c));
-        });
+        cut.Sort((a, c) => math.distance(o.pos.xz, (float2)a).CompareTo(math.distance(o.pos.xz, (float2)c)));
         int n = 0;
         foreach (var t in cut)
         {

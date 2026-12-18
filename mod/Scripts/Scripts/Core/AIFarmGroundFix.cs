@@ -221,13 +221,32 @@ public static class AIFarmGroundFix
 
     // ---- a new tile
 
-    /// <summary>The presses a shovel needs to break the ground: ceil(hp ÷ damage) when both are read, else the table (Dirt: wood 3,
-    /// copper 2; Stone: wood 9, copper 6), else PressesUnknown.</summary>
+    /// <summary>Fallback digging damage by shovel item name when game data is unavailable (0: unknown).</summary>
+    public static int ShovelDamageByName(string name)
+    {
+        if (string.IsNullOrEmpty(name)) return 0;
+        if (name.IndexOf("Galaxite", StringComparison.Ordinal) >= 0) return 201;
+        if (name.IndexOf("Octarine", StringComparison.Ordinal) >= 0) return 165;
+        if (name.IndexOf("Scarlet", StringComparison.Ordinal) >= 0) return 94;
+        if (name.IndexOf("Iron", StringComparison.Ordinal) >= 0) return 66;
+        if (name.IndexOf("Tin", StringComparison.Ordinal) >= 0) return 41;
+        if (name.IndexOf("Copper", StringComparison.Ordinal) >= 0) return 30;
+        if (name.IndexOf("Wood", StringComparison.Ordinal) >= 0) return 20;
+        return 0;
+    }
+
+    static bool IsKnownShovelDamage(int damage)
+        => damage == 20 || damage == 30 || damage == 41 || damage == 66 || damage == 94 || damage == 165 || damage == 201;
+
+    /// <summary>The presses a shovel needs to break the ground: ceil(hp ÷ damage) when both are read, else the known ground/shovel table, else PressesUnknown.</summary>
     public static int Expected(string ground, int damage, int hp = 0)
     {
         if (hp > 0 && damage > 0) return (hp + damage - 1) / damage;
-        if (ground == "Dirt") { if (damage == 20) return 3; if (damage == 30) return 2; }
-        if (ground == "Stone") { if (damage == 20) return 9; if (damage == 30) return 6; }
+        if (IsKnownShovelDamage(damage))
+        {
+            if (ground == "Dirt") return (60 + damage - 1) / damage;
+            if (ground == "Stone") return (180 + damage - 1) / damage;
+        }
         return PressesUnknown;
     }
 
@@ -239,13 +258,13 @@ public static class AIFarmGroundFix
         return null;
     }
 
-    /// <summary>Why this member digs no new tile now ("" it may): the ground fix off, out of the main base, no 1×1 shovel, an open
+    /// <summary>Why this member digs no new tile now ("" it may): the ground fix off, out of the main base, no shovel, an open
     /// row in the base.</summary>
     public static string MemberWhy(bool groundOn, bool inBase, bool shovel, IList<BasePlanGround> grounds)
     {
         if (!groundOn) return "바닥 고르기 꺼짐";
         if (!inBase) return "본 기지 밖";
-        if (!shovel) return "1칸 삽 없음";
+        if (!shovel) return "삽 없음";
         if (OpenRow(grounds) != null) return "기지에 메우지 않은 구덩이가 있음";
         return "";
     }

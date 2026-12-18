@@ -129,22 +129,60 @@ public static class AIFarmGroundFixRun
         return l;
     }
 
-    /// <summary>A 1×1 shovel in the bag (not broken): its item and its dig damage by the table's names (wood 20, copper 30; else 0 — not known).</summary>
-    internal static bool Shovel(World server, Entity player, out ObjectID id, out int damage)
+    // Reads digging damage from a shovel's equipped conditions, falling back to the shovel name table.
+    static int ShovelDamage(World server, ContainedObjectsBuffer item)
     {
-        id = ObjectID.None; damage = 0;
+        try
+        {
+            if (server != null && server.IsCreated && item.objectID != ObjectID.None)
+            {
+                var em = server.EntityManager;
+                var prefab = AIInventory.Prefab(server, item);
+                if (prefab != Entity.Null && em.Exists(prefab))
+                {
+                    int sum = 0;
+                    var lv = AIGameData.LevelEntity(em, prefab, item.variation, out _);
+                    if (lv != Entity.Null && em.Exists(lv) && em.HasBuffer<GivesConditionsWhenEquippedBuffer>(lv))
+                        sum = SumDiggingIncrease(em.GetBuffer<GivesConditionsWhenEquippedBuffer>(lv, true));
+                    if (sum <= 0 && em.HasBuffer<GivesConditionsWhenEquippedBuffer>(prefab))
+                        sum = SumDiggingIncrease(em.GetBuffer<GivesConditionsWhenEquippedBuffer>(prefab, true));
+                    if (sum > 0) return sum;
+                }
+            }
+        }
+        catch { }
+        return AIFarmGroundFix.ShovelDamageByName(item.objectID.ToString());
+    }
+
+    static int SumDiggingIncrease(DynamicBuffer<GivesConditionsWhenEquippedBuffer> b)
+    {
+        int sum = 0;
+        for (int i = 0; i < b.Length; i++)
+            if (b[i].equipmentCondition.id == ConditionID.DiggingIncrease) sum += b[i].equipmentCondition.value;
+        return sum;
+    }
+
+    /// <summary>Best non-broken shovel in the main bag: prefers highest digging damage, then hotbar slot (all sizes allowed; GroundFixSkill scales to 1×1).</summary>
+    internal static bool Shovel(World server, Entity player, out ObjectID id, out int damage, out int slot)
+    {
+        id = ObjectID.None; damage = 0; slot = -1;
+        bool found = false;
         for (int i = AIInventory.MainStart(server, player); i < AIInventory.MainEnd(server, player); i++)
         {
             if (!AIInventory.Read(server, player, i, out var x) || x.objectID == ObjectID.None) continue;
+            if (AIShare.SortCarried(server, player, x.objectID)) continue;
             var info = PugDatabase.GetObjectInfo(x.objectID, x.variation);
             if (info == null || info.objectType != ObjectType.Shovel || PlayerController.ItemIsBroken(x.objectData)) continue;
-            if (info.prefabTileSize.x > 1 || info.prefabTileSize.y > 1) continue;
-            id = x.objectID;
-            string n = id.ToString();
-            damage = n.IndexOf("Wood", StringComparison.Ordinal) >= 0 ? 20 : n.IndexOf("Copper", StringComparison.Ordinal) >= 0 ? 30 : 0;
-            return true;
+            int dmg = ShovelDamage(server, x);
+            if (!found || dmg > damage || (dmg == damage && i < 10 && slot >= 10))
+            {
+                found = true;
+                id = x.objectID;
+                damage = dmg;
+                slot = i;
+            }
         }
-        return false;
+        return found;
     }
 
     // this member's conditions for a new tile and its blocks, read once a frame
@@ -152,7 +190,7 @@ public static class AIFarmGroundFixRun
     {
         if (_me.TryGetValue(Me, out var v) && v.frame == Time.frameCount) return (v.why, v.blocks);
         bool inBase = AIBasePlanPlace.InMain(AIBody.TileOf(AIBody.Pos(server, player)));
-        string why = AIFarmGroundFix.MemberWhy(AIBasePlan.GroundOn, inBase, Shovel(server, player, out _, out _), rec?.Grounds);
+        string why = AIFarmGroundFix.MemberWhy(AIBasePlan.GroundOn, inBase, Shovel(server, player, out _, out _, out _), rec?.Grounds);
         var blocks = why == "" ? BlocksOf(server, player, true) : new List<GroundFixBlock>();
         _me[Me] = (Time.frameCount, why, blocks);
         return (why, blocks);
@@ -175,10 +213,26 @@ public static class AIFarmGroundFixRun
             ft.Fix = true;
             var rec = AIBasePlan.WidenRecord();
             var me = MeNow(server, player, rec);
-            ft.FixDo = AIFarmGroundFix.Doable(new GroundFixCell(t.x, t.y, farm.Fixes[i].To), me.why, me.blocks, Book(rec), AIBasePlan.Unix);
+            var book = Book(rec);
+            long unix = AIBasePlan.Unix;
+            ft.FixDo = AIFarmGroundFix.Doable(new GroundFixCell(t.x, t.y, farm.Fixes[i].To), me.why, me.blocks, book, unix);
             // in view: the tile itself too (crop, near water, something on it …) — the one place 'can I do it now' is decided; Offer reads it
-            if (ft.FixDo && ft.InView && AIFarmGroundFix.TileWhy(Read(server, player, tr, t), farm.Fixes[i].To) != "") ft.FixDo = false;
-            if (ft.FixDo && Book(rec).StoppedBy(Me, t.x, t.y, AIBasePlan.Unix)) ft.FixDo = false;   // the host stopped me at this tile lately (HostStopSeconds)
+            string tileWhy = "";
+            if (ft.FixDo && ft.InView)
+            {
+                tileWhy = AIFarmGroundFix.TileWhy(Read(server, player, tr, t), farm.Fixes[i].To);
+                if (tileWhy != "") ft.FixDo = false;
+            }
+            bool hostStopped = ft.FixDo && book.StoppedBy(Me, t.x, t.y, unix);   // the host stopped me at this tile lately (HostStopSeconds)
+            if (hostStopped) ft.FixDo = false;
+            if (!ft.FixDo)
+            {
+                if (me.why != "") ft.FixWhy = me.why;
+                else if (!AIFarmGroundFix.HasBlock(me.blocks, farm.Fixes[i].To)) ft.FixWhy = $"바닥 블록 없음({farm.Fixes[i].To})";
+                else if (book.Out(t.x, t.y, unix)) ft.FixWhy = book.Skipped(t.x, t.y) ? "바닥 고르기 건너뜀(단단함·반복 실패)" : "바닥 고르기 일시 보류";
+                else if (tileWhy != "") ft.FixWhy = tileWhy;
+                else if (hostStopped) ft.FixWhy = "호스트 중단으로 일시 보류";
+            }
         }
         catch (Exception e) { AIPlayerSpikeMod.LogError("groundfix: the fix tile read failed (not a fix tile now)", e); ft.Fix = false; ft.FixDo = false; }
     }
@@ -460,7 +514,7 @@ public static class AIFarmGroundFixRun
 /// <summary>One fix tile (or one pit left, fillOnly): the row, the walk, the shovel, the fill, the put back, a wall mined.</summary>
 public partial class GroundFixSkill : AISkill
 {
-    enum Ph { Walk, Dig, Fill, Mine }
+    enum Ph { Walk, Size, Dig, Fill, Mine }
     const float WalkSeconds = 60f, Hold = 0.12f, Gap = 0.55f, TouchEvery = 1f;
     static readonly StallPolicy WalkPolicy = StallPolicy.HardSeconds(WalkSeconds);
     readonly int2 _t; readonly bool _fillOnly;
@@ -472,6 +526,8 @@ public partial class GroundFixSkill : AISkill
     readonly AIWalkStep _walk = new AIWalkStep();
     float _touchAt, _pressAt = -1f, _placeAt;
     GroundFixDig _dig; int _shovelSlot = -1;
+    ObjectID _shovelId = ObjectID.None;
+    AIToolSize.Turner _turn; int _turnAsked; bool _turning;
     PlaceSkill _place; MineSkill _mine;
     WalkFailWords _childWalk; SkillEnd _childEnd; WalkStop _childStop; WalkStopFacts _childStopFacts;
     readonly List<ObjectID> _fills = new List<ObjectID>(); int _fillTry;
@@ -493,6 +549,8 @@ public partial class GroundFixSkill : AISkill
 
     void Subs(World server)
     {
+        if (_turning) { AIFarmTurn.Drop("밭 바닥 고르기 종료", Time.realtimeSinceStartup); _turning = false; }
+        _turn = null; _turnAsked = 0;
         if (_place != null) { _place.Status = SkillStatus.Cancelled; _place.Cleanup(server); _place = null; }
         if (_mine != null) { _mine.Status = SkillStatus.Cancelled; _mine.Cleanup(server); _mine = null; }
         _walk.Stop();
@@ -544,27 +602,22 @@ public partial class GroundFixSkill : AISkill
             var fix = rec.Farm?.Fixes.Find(f => f.X == _t.x && f.Y == _t.y);
             if (fix == null || string.IsNullOrEmpty(fix.Value.To)) return Fail("바닥 고르기 칸이 아님");
             _to = fix.Value.To;
-            bool shovel = AIFarmGroundFixRun.Shovel(server, player, out ObjectID shovelId, out int damage);
+            bool shovel = AIFarmGroundFixRun.Shovel(server, player, out ObjectID shovelId, out int damage, out int shovelSlot);
             string why = AIFarmGroundFix.MemberWhy(AIBasePlan.GroundOn, AIBasePlanPlace.InMain(AIBody.TileOf(pos)), shovel, rec.Grounds);
             if (why != "") return Fail(why);
             var read = AIFarmGroundFixRun.Read(server, player, tr, _t);
             why = AIFarmGroundFix.TileWhy(read, _to);
             if (why != "") { if (read.Player || read.Thing) Book.Ban(_t.x, _t.y, unix); return Fail($"({_t.x},{_t.y}) {why}", $"(#,#) {why}"); }
             if (AIFarmGroundFix.TakeOrder(AIFarmGroundFixRun.BlocksOf(server, player, false), _to).Count == 0) return Fail($"가방에 {_to} 블록 없음");
-            _shovelSlot = AICraft.HotbarSlotFor(server, player, shovelId, out string swap);
+            _shovelSlot = AICraft.HotbarSlotFor(server, player, shovelId, out string swap, shovelSlot);
             if (!string.IsNullOrEmpty(swap)) Facts.Add(swap);
             if (_shovelSlot < 0) return Fail("삽을 손 칸으로 옮길 자리가 없음");
+            _shovelId = shovelId;
             _was = read.Ground;
             _dig = new GroundFixDig(AIFarmGroundFix.Expected(_was, damage));
-            _after = Ph.Dig;
+            _after = Ph.Size;
         }
         if (!StandFor(server, player, tr, pos)) { if (!_fillOnly) Book.Ban(_t.x, _t.y, unix); return Fail("설 칸 없음"); }
-        if (!_fillOnly)
-        {
-            rec.Grounds.Add(AIFarmGroundFix.NewPit(_t.x, _t.y, _was, Me, unix, _to));   // written before the first press
-            _written = true;
-            Saved($"pit row {_was}→{_to} (presses {_dig.Expected}+{AIFarmGroundFix.PressSlack})");
-        }
         _ph = Ph.Walk;
         _walk.Start(server, player, _stand, 0.45f, now, WalkPolicy);
         Facts.Add($"({_t.x},{_t.y}) {_was}→{_to} stand ({_stand.x},{_stand.y})");
@@ -677,15 +730,75 @@ public partial class GroundFixSkill : AISkill
                 }
                 return walkIn;
             }
+            case Ph.Size:
+            {
+                var aim = new float2(_t.x, _t.y);
+                var face = AIBody.DirTo(me, aim);
+                if (!AIInventory.Read(server, player, _shovelSlot, out var held) || held.objectID != _shovelId || PlayerController.ItemIsBroken(held.objectData))
+                    return Finish(SkillStatus.Failed, "삽이 바뀌었거나 부서짐");
+                var sr = AIFarm.ReadToolRange(server, player, held);
+                if (!sr.Read)
+                    return Finish(SkillStatus.Failed, "삽 크기를 읽지 못함 — 안전을 위해 파지 않음");
+                if (sr.K == 1)
+                {
+                    if (_turning) { AIFarmTurn.Drop("크기가 이미 1x1", now); _turning = false; }
+                    _turn = null; _turnAsked = 0;
+                    _ph = Ph.Dig;
+                    return new BodyInput { slot = _shovelSlot, face = face, aim = true, hasPoint = true, point = aim };
+                }
+                if (sr.Max > 1 && !sr.Resizable)
+                    return Finish(SkillStatus.Failed, "삽 크기를 1x1로 줄일 수 없음");
+                if (_turn == null || _turn.Max != sr.Max) { _turn = new AIToolSize.Turner(1, sr.Max); _turnAsked = 0; }
+                var obs = AIFarmTurn.Obs(server, _turnAsked, now, _pressAt);
+                obs.read = sr.Read; obs.var = sr.Var; obs.resizable = sr.Resizable;
+                var step = _turn.Next(obs);
+                if (!string.IsNullOrEmpty(step.Log)) AIPlayerSpikeMod.Log(step.Log);
+                if (step.Drop) { AIFarmTurn.Drop("크기가 이미 1x1", now); _turning = false; }
+                switch (step.Kind)
+                {
+                    case AIToolSize.Turner.Kind.Reached:
+                        _turn = null; _turnAsked = 0; _turning = false;
+                        if (sr.K == 1) _ph = Ph.Dig;
+                        return new BodyInput { slot = _shovelSlot, face = face, aim = true, hasPoint = true, point = aim };
+                    case AIToolSize.Turner.Kind.Failed:
+                        if (_turning) { AIFarmTurn.Drop("삽 크기 조절 실패", now); _turning = false; }
+                        _turn = null; _turnAsked = 0;
+                        return Finish(SkillStatus.Failed, $"삽 크기를 1x1로 줄이지 못함: {step.Why}");
+                    case AIToolSize.Turner.Kind.Ask:
+                        _turnAsked = step.Id; _turning = true;
+                        return new BodyInput { slot = _shovelSlot, face = face, aim = true, hasPoint = true, point = aim, rotatePress = step.Id, rotateTool = (int)_shovelId };
+                    default:
+                        return new BodyInput { slot = _shovelSlot, face = face, aim = true, hasPoint = true, point = aim };
+                }
+            }
             case Ph.Dig:
             {
                 var read = AIFarmGroundFixRun.Read(server, player, tr, _t);
                 if (read.Pit || read.Water)
                 {
+                    if (!_written || !AIFarmGroundFix.Mine(row, Me))
+                        return Finish(SkillStatus.Failed, read.Water ? "파기 전 물이 참 — 건드리지 않음" : "파기 전 이미 구덩이임 — 건드리지 않음");
                     Saved($"dug ({_dig.Presses} presses)");
                     if (!Settle(server, player, AIFarmGroundFix.Look(read), out string sw)) return Finish(SkillStatus.Failed, sw);
                     if (Status != SkillStatus.Running) return Finish(Status, Reason);
                     _ph = _after; return BodyInput.Idle;
+                }
+                var aim = new float2(_t.x, _t.y);
+                var face = AIBody.DirTo(me, aim);
+                if (!AIInventory.Read(server, player, _shovelSlot, out var heldShovel) || heldShovel.objectID != _shovelId || PlayerController.ItemIsBroken(heldShovel.objectData))
+                    return Finish(SkillStatus.Failed, "삽이 바뀌었거나 부서짐");
+                var sr = AIFarm.ReadToolRange(server, player, heldShovel);
+                if (!sr.Read)
+                    return Finish(SkillStatus.Failed, "삽 크기를 읽지 못함 — 안전을 위해 파지 않음");
+                if (sr.K != 1)
+                {
+                    if (sr.Max > 1 && sr.Resizable)
+                    {
+                        _turn = new AIToolSize.Turner(1, sr.Max); _turnAsked = 0;
+                        _ph = Ph.Size;
+                        return new BodyInput { slot = _shovelSlot, face = face, aim = true, hasPoint = true, point = aim };
+                    }
+                    return Finish(SkillStatus.Failed, $"삽 크기가 1x1이 아님({sr.K}x{sr.K}) — 안전을 위해 파지 않음");
                 }
                 _dig.Tick(now);
                 if (_pressAt < 0f || now - _pressAt >= Gap)
@@ -701,15 +814,28 @@ public partial class GroundFixSkill : AISkill
                             $"({_t.x},{_t.y})"));
                     }
                     bool inBag = AIFarmGroundFix.TakeOrder(AIFarmGroundFixRun.BlocksOf(server, player, false), _to).Count > 0;
+                    if (!_written)
+                    {
+                        var rec = Rec;
+                        if (rec == null) return Finish(SkillStatus.Failed, "기지 설계 기록 없음");
+                        if (AIFarmGroundFix.OpenRow(rec.Grounds) != null) return Finish(SkillStatus.Failed, "기지에 메우지 않은 구덩이가 있음");
+                        string preWhy = AIFarmGroundFix.TileWhy(read, _to);
+                        if (preWhy == "" && !inBag) preWhy = "목표 블록이 가방에 없음";
+                        if (preWhy != "") { if (read.Player || read.Thing) Book.Ban(_t.x, _t.y, unix); return Finish(SkillStatus.Failed, FailureReasonFact.Fixed($"({_t.x},{_t.y}) {preWhy}", $"(#,#) {preWhy}", $"({_t.x},{_t.y})")); }
+                        rec.Grounds.Add(AIFarmGroundFix.NewPit(_t.x, _t.y, _was, Me, unix, _to));
+                        row = Row;
+                        _written = true;
+                        Saved($"pit row {_was}→{_to} (presses {_dig.Expected}+{AIFarmGroundFix.PressSlack})");
+                    }
                     string why = AIFarmGroundFix.PressWhy(row, Me, read, _to, inBag);
                     if (why != "") { if (read.Player || read.Thing) Book.Ban(_t.x, _t.y, unix); return Finish(SkillStatus.Failed, FailureReasonFact.Fixed($"({_t.x},{_t.y}) {why}", $"(#,#) {why}", $"({_t.x},{_t.y})")); }
                     _pressAt = now; _dig.Pressed(now);
                 }
-                var aim = new float2(_t.x, _t.y);
-                return new BodyInput { slot = _shovelSlot, face = AIBody.DirTo(me, aim), aim = true, hasPoint = true, point = aim, secondary = now - _pressAt < Hold };
+                return new BodyInput { slot = _shovelSlot, face = face, aim = true, hasPoint = true, point = aim, secondary = now - _pressAt < Hold };
             }
             case Ph.Fill:
             {
+                if (!_written || !AIFarmGroundFix.Mine(row, Me)) { Subs(server); return Finish(SkillStatus.Cancelled, "맡은 구덩이가 아님"); }
                 if (_place == null)
                 {
                     var look = AIFarmGroundFix.BeforeFill(AIFarmGroundFixRun.Read(server, player, tr, _t));

@@ -119,6 +119,9 @@ public static class AIGathering
                 memberOf[target.Key] = candidate;
             }
         }
+        var existingKeys = new HashSet<string>(StringComparer.Ordinal);
+        for (int i = 0; i < candidates.Count; i++)
+            if (candidates[i].key != null) existingKeys.Add(candidates[i].key);
         foreach (var group in AIGatheringRules.Components(targets, t => t.Family, t => t.Tile.x, t => t.Tile.y))
         {
             if (group.Count < 2) continue; // a single observed target already has its direct choice
@@ -127,7 +130,7 @@ public static class AIGathering
             foreach (var target in group) { identities.Add(target.Key); progress |= target.Progress; }
             identities.Sort(StringComparer.Ordinal);
             string key = "gather:" + string.Join("|", identities);
-            if (candidates.Exists(c => c.key == key)) continue;
+            if (!existingKeys.Add(key)) continue;
             var selection = new AIGatherSelection(player, key, group);
             var resources = group.ConvertAll(t => t.Item + "@" + t.Tile.x + "," + t.Tile.y).ToArray();
             // review 막음-2: a group yields what its members yield (a break member's own id is not its product)
@@ -278,7 +281,7 @@ public static class AIGathering
             $"{action} 실제 익은 작물 ({tile.x},{tile.y}) entity={crop.e.Index}:{crop.e.Version}, 원본={crop.id}, PlantCD 기본 산출={crop.harvest}x{crop.n}(보너스 포함 최대량 아님)",
             $"{action} 실제 익은 작물 (#,#) entity=#:#, 원본={crop.id}, PlantCD 기본 산출={crop.harvest}x#(보너스 포함 최대량 아님)", tt);
     }
-    private static bool HasExplicitLimit => AIExpedition.ActiveLimits().Count > 0;
+    private static bool HasExplicitLimit => AIExpedition.HasActiveLimits();
     private static FailureReasonFact UnknownDestructionFact(World server, Entity player, string source, string sourceShape, string target)
     {
         var reasons = new List<string>();

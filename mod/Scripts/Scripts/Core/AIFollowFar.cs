@@ -276,3 +276,81 @@ public sealed class FollowStateMachine
         return string.IsNullOrEmpty(note) ? $" ({limitShape})" : $" ({note} {limitShape})";
     }
 }
+
+// World-level tracker for how long the human host has remained stationary without moving, swinging, or chatting.
+public sealed class HostStillTracker
+{
+    public const float SampleIntervalSeconds = 1f;
+    public const float MoveResetTiles = 1.5f;
+    public const float ReportMinSeconds = 30f;
+    public const float FollowNotifySeconds = 180f;
+
+    private bool _has;
+    private int _hostKey;
+    private float _anchorX;
+    private float _anchorY;
+    private float _stillSince = -1f;
+    private float _lastSampleAt = -1f;
+
+    public bool HasSample => _has;
+    public int HostKey => _hostKey;
+    public float AnchorX => _anchorX;
+    public float AnchorY => _anchorY;
+    public float StillSince => _stillSince;
+    public float LastSampleAt => _lastSampleAt;
+
+    public bool SampleDue(float now) => !_has || now < _lastSampleAt || now - _lastSampleAt >= SampleIntervalSeconds;
+
+    public void Sample(int hostKey, float x, float y, float now)
+    {
+        if (!_has || _hostKey != hostKey || now < _lastSampleAt)
+        {
+            _has = true;
+            _hostKey = hostKey;
+            _anchorX = x;
+            _anchorY = y;
+            _stillSince = now;
+            _lastSampleAt = now;
+            return;
+        }
+        if (now - _lastSampleAt < SampleIntervalSeconds) return;
+        _lastSampleAt = now;
+        float dx = x - _anchorX;
+        float dy = y - _anchorY;
+        if (dx * dx + dy * dy >= MoveResetTiles * MoveResetTiles)
+        {
+            _anchorX = x;
+            _anchorY = y;
+            _stillSince = now;
+        }
+    }
+
+    public void Reset(float now)
+    {
+        if (!_has) return;
+        _stillSince = now;
+        _lastSampleAt = now;
+    }
+
+    public void Clear()
+    {
+        _has = false;
+        _hostKey = 0;
+        _anchorX = 0f;
+        _anchorY = 0f;
+        _stillSince = -1f;
+        _lastSampleAt = -1f;
+    }
+
+    public float StillSeconds(float now)
+    {
+        if (!_has || _stillSince < 0f) return 0f;
+        return Math.Max(0f, now - _stillSince);
+    }
+
+    public int ReportStillSeconds(float now)
+    {
+        float s = StillSeconds(now);
+        return s >= ReportMinSeconds ? (int)Math.Floor(s) : 0;
+    }
+}

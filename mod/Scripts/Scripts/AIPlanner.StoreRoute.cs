@@ -41,15 +41,16 @@ public static partial class AIPlanner
         {
             string kind = S.Plan.KindOf(st);
             if (kind == AIPlanCode.Route) return RouteRecheck(server, player, ref st, now);
-            if (AIPlanShare.Soft(kind)) { if (UnusedStepGate(server, player, st, out bool keepWhere)) return true; if (!keepWhere) CodeStoreRecheck(server, player, st); return false; }   // 안 쓰는 물건 정리 고침 2 (code-review-3 중-1 · 중-2): a gear move step — the four again, an 안씀 step never re-picked
+            if (AIPlanShare.Soft(kind)) { if (UnusedStepGate(server, player, st, out bool keepWhere)) return true; if (!keepWhere && CodeStoreRecheck(server, player, st, now)) return true; return false; }   // 안 쓰는 물건 정리 고침 2 (code-review-3 중-1 · 중-2): a gear move step — the four again, an 안씀 step never re-picked
             if (kind != null || !st.StoreRoute || !AIStoreRoute.Routable(st)) return false;
             if (S.Plan.IsFirst(st)) { if (!S.Plan.RouteLater(st)) RouteFlush(); return false; }   // 제작 Celeris K1: a step done first while the smelting runs stays the object the interleave holds — as named
             if (StoreDeferGate(server, player, st)) return true;   // 상자분류정리 D-S1: no where, outside every base → carried until the main base (the bag full: on below, the A path)
+            bool originNamed = AIStoreRoute.IsNamedChestWhere(st.Where);
             if (OwedStoreGate(server, player, st)) return true;   // basestock K5b N3 (merge-bs, the order D-S1 → N3 → K5): another's share — a base chest (where set, on below) or held
             var r = AIShare.StoreRouteExpand(server, player, st, 0, out var ask);
             if (r != null && r.Next == ExpandNext.Blocked && AIShare.OwedStoreIsRouted(st)) return OwedRouteBlocked(server, player, st, r);   // merge-bs (HEAD 결정): N3's base chest step with no room by the table — held, not failed
             if (r == null) { if (!S.Plan.RouteLater(st)) RouteFlush(); return false; }   // not the sorted base now: as named (F1: the waiting lines go)
-            return RouteAct(server, player, ref st, now, r, new StoreRouteOrigin { Step = st, Ask = ask }, "into role chests");
+            return RouteAct(server, player, ref st, now, r, new StoreRouteOrigin { Step = st, Ask = ask, OriginNamed = originNamed, OriginUnused = originNamed && ask != null && ask.ForceUnused }, "into role chests");
         }
         catch (Exception e) { AIPlayerSpikeMod.LogError("planner: store route gate failed (the step as before)", e); return false; }
     }
@@ -111,20 +112,32 @@ public static partial class AIPlanner
     // 4-3-2 3 (8-1 28): a route step about to start — its chest full for it now → its own amount expanded again into the chests with room now
     private static bool RouteRecheck(World server, Entity player, ref PlanStep st, float now)
     {
-        if (AIShare.RouteStepRoomOk(server, player, st)) return false;
-        var o = S.Plan.OriginOf(st) ?? new StoreRouteOrigin { Step = st };
-        var r = AIShare.StoreRouteExpand(server, player, st, 0, out var ask);
+        var o = S.Plan.OriginOf(st);
+        bool avoided = o != null && o.AvoidedChests.Count > 0 && AIStoreRoute.TryTileKey(st.Where, out string tileKey) && o.AvoidedChests.Contains(tileKey);
+        if (!avoided && AIShare.RouteStepRoomOk(server, player, st)) return false;
+        o = o ?? new StoreRouteOrigin { Step = st, OriginNamed = AIStoreRoute.IsNamedChestWhere(st.Where) };
+        var r = AIShare.StoreRouteExpand(server, player, st, 0, out var ask, avoidedChests: o.AvoidedChests, clearNamedKey: !o.OriginNamed, forceUnused: o.OriginUnused);
         if (r == null) return false;
         if (o.Ask == null) o.Ask = ask;
-        return RouteAct(server, player, ref st, now, r, o, "again (its chest is full now)");
+        return RouteAct(server, player, ref st, now, r, o, avoided ? "again (its chest failed earlier in this store)" : "again (its chest is full now)");
     }
-    // T1 · T2 · the deposits (4-1): put in with a roled chest; full now → the roled chest now
-    private static void CodeStoreRecheck(World server, Entity player, PlanStep st)
+    // Re-picks a code store step's chest when full or way-blocked; returns true when skipped with no healthy alternative.
+    private static bool CodeStoreRecheck(World server, Entity player, PlanStep st, float now)
     {
-        string key = AIShare.CodeStoreRepick(server, player, st, out int count);
-        if (key == null) return;
-        AIPlayerSpikeMod.Log($"STORE-ROUTE {AIAgent.Cur.Name}: code step '{st.Text}' — its chest is full now → {key}{(st.Count > 0 && count != st.Count ? $" (count {st.Count} → {count})" : "")}");
+        string kind = S.Plan.KindOf(st);
+        string key = AIShare.CodeStoreRepick(server, player, st, out int count, out bool skipNoAlt, tidyOnly: kind == AIPlanShare.Tidy);
+        if (key == null)
+        {
+            if (skipNoAlt)
+            {
+                SoftSkip(server, player, st, kind, $"상자 {st.Where} 접근 실패 기록으로 대체 상자 없음");
+                return true;
+            }
+            return false;
+        }
+        AIPlayerSpikeMod.Log($"STORE-ROUTE {AIAgent.Cur.Name}: code step '{st.Text}' — chest repicked → {key}{(st.Count > 0 && count != st.Count ? $" (count {st.Count} → {count})" : "")}");
         st.Where = key; if (st.Count > 0) st.Count = count;
+        return false;
     }
 
     // 4-3-2 2 · Apply: step 1 a marked store — expanded before its SetGoalFrom (Run / as named: false, Apply starts S.Plan.Current); done /
@@ -137,10 +150,11 @@ public static partial class AIPlanner
         {
             bool defer = AIShare.StoreDeferPick(server, player, c, AIPlanRules.IsHostTrigger(S.PlanTrigger)) == DeferPick.Defer;   // 상자분류정리 D-S1: carried — the start helper ends it on the next tick (as done / blocked)
             if (!defer && AIShare.OwedStoreTurn(server, player, c, S.Plan.KindOf(c), out _, out _) != OwedStorePick.AsBefore) return false;   // merge-bs: N3 before K5 (OwedStoreFirst takes it; ToBaseChest · Split · Held)
+            bool originNamed = AIStoreRoute.IsNamedChestWhere(c.Where);
             StoreAsk ask = null;
             var r = defer ? null : AIShare.StoreRouteExpand(server, player, c, 0, out ask);
             if (!defer && r == null) return false;
-            if (!defer && (r.Next == ExpandNext.Run || r.Next == ExpandNext.OldPath)) { var st = c; RouteAct(server, player, ref st, now, r, new StoreRouteOrigin { Step = c, Ask = ask }, "into role chests (step 1)"); return false; }
+            if (!defer && (r.Next == ExpandNext.Run || r.Next == ExpandNext.OldPath)) { var st = c; RouteAct(server, player, ref st, now, r, new StoreRouteOrigin { Step = c, Ask = ask, OriginNamed = originNamed, OriginUnused = originNamed && ask != null && ask.ForceUnused }, "into role chests (step 1)"); return false; }
             bool ran = DeferReceivedFirstStep(server, player, now,
                 "새 계획을 받았고 1단계 보관은 용도 상자 검사로 다음 틱에 정함 — 하던 목표를 끝냄",
                 "received plan: step 1 store routed next tick", "새 계획 1단계 보관 검사");
@@ -161,7 +175,8 @@ public static partial class AIPlanner
         try
         {
             ExpandResult r = null; bool tried = o.Retries < AIStoreRoute.RetryMax;
-            if (tried) { o.Retries++; r = AIShare.StoreRouteExpand(server, player, st, AIInventory.MovedOfLastGoal(), out _, st.Where); }   // the chest it was blocked at left out this time
+            if (AIStoreRoute.TryTileKey(st.Where, out string failedTile)) o.AvoidedChests.Add(failedTile);
+            if (tried) { o.Retries++; r = AIShare.StoreRouteExpand(server, player, st, AIInventory.MovedOfLastGoal(), out _, st.Where, o.AvoidedChests, clearNamedKey: !o.OriginNamed, forceUnused: o.OriginUnused); }   // avoids all previously blocked chests of this origin
             if (r != null && r.Next == ExpandNext.Done) { AIPlayerSpikeMod.Log($"STORE-ROUTE {AIAgent.Cur.Name}: route step '{st.Text}' ended {trigger} with nothing left to put — done"); RoutePass(server, player, st, r.Why, origGoalRev); return true; }
             if (r == null || r.Next != ExpandNext.Run || !S.Plan.RouteReplace(S.Plan.Index, AIStoreRoute.StepsOf(r), o))
             {

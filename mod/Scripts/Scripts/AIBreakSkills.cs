@@ -121,6 +121,10 @@ public class RootSkill : AISkill
 
     // Finds the nearest walkable cardinal tile adjacent to rootTile with no blocking object or shut door.
     public static bool TryStandFor(AITileReader tr, HashSet<int2> blocked, HashSet<int2> shut, float3 me, int2 rootTile, out int2 stand)
+        => TryStandFor(tr, blocked, shut, me, rootTile, out stand, null);
+
+    // Finds the nearest walkable cardinal stand tile adjacent to rootTile; when canReach is supplied, requires canReach(tile).
+    public static bool TryStandFor(AITileReader tr, HashSet<int2> blocked, HashSet<int2> shut, float3 me, int2 rootTile, out int2 stand, Func<int2, bool> canReach)
     {
         stand = rootTile;
         float bd = float.MaxValue;
@@ -129,20 +133,25 @@ public class RootSkill : AISkill
         {
             int2 n = rootTile + d;
             if (!AIEdge.StandOk(tr, n, blocked, shut)) continue;
+            if (canReach != null && !canReach(n)) continue;
             float dd = math.distance(me.xz, (float2)n);
             if (dd < bd) { bd = dd; stand = n; found = true; }
         }
         return found;
     }
 
-    // The nearest walkable side tile of the root with no object on it (the root tile itself when there is none).
+    // The nearest reachable walkable side tile of the root (door-aware in-view flood, then walkOnly PlanC), falling back to any walkable side tile.
     private int2 StandFor(World server, Entity player, float3 me)
     {
         var tr = new AITileReader(server);
         HashSet<int2> ob;
         try { ob = AIObjects.BlockedInView(server, player, out _); } catch { ob = new HashSet<int2>(); }
         var shut = AIEdge.ShutDoorsNear(server, _t, 1);
-        TryStandFor(tr, ob, shut, me, _t, out int2 best);
+        int2 meTile = AIBody.TileOf(me);
+        var doorReach = AIWayLayer.Cell.ReachInViewDoors(tr, me, meTile, ob);
+        if (!TryStandFor(tr, ob, shut, me, _t, out int2 best, n => n.Equals(meTile) || doorReach.Contains((n.x, n.y)))
+            && !TryStandFor(tr, ob, shut, me, _t, out best, n => AIBrain.CanUseApproachPlan(AIBrain.PlanC(server, player, n, out _, walkOnly: true))))
+            TryStandFor(tr, ob, shut, me, _t, out best);
         if (!math.all(best == _t)) Facts.Add($"stand=({best.x},{best.y})");
         return best;
     }

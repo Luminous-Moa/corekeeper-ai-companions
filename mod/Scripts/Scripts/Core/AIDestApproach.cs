@@ -103,6 +103,10 @@ public struct DestApproachBlock
     public string StationId;
     public float ElapsedSeconds;
     public float BestDist;
+    public bool ToolShortConfirmed;
+    public int ToolShortNeedDamage;
+    public int TestedDamage;
+    public (int x, int y)[] BlockTiles;
 }
 
 // Pure state-machine, exhaustion-clock, and reason-formatting rules for off-screen work destination approaches.

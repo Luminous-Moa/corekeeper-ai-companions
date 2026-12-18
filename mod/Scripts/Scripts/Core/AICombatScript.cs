@@ -105,6 +105,10 @@ public class CombatScriptParams : StepScriptParams
     public int RecoveryMinHitsICanTake = 4;             // hits-to-down threshold to leave recovery wait
     public float RecoveryFullHpRatio = 0.95f;           // full-HP recovery ratio for strong foes whose full-HP hits-to-down is under 4
     public float MinEngageSeconds = 10.0f;              // minimum engage duration before health-based escape
+    public float RangedOneHitMinPad = 1.0f;             // extra tile clearance beyond enemy zone to start ranged one-hit kiting
+    public float RangedOneHitChargeMinDist = 2.5f;      // minimum start distance against a charger for ranged one-hit kiting
+    public float RangedOneHitLineShutSeconds = 2.5f;    // max line-blocked duration tolerated during ranged one-hit kiting
+    public float RespawnGraceSeconds = 10.0f;           // post-respawn grace window for suppressing optional engage and evacuating
     public float RuleSeconds = 0.25f;                   // the escape rows are looked at this often during a fight
     // ---- the damage reckoning (design 4)
     public float SeenRatioMin = 0.7f, SeenRatioMax = 1.4f;   // a hit seen this fight / the reckoned centre outside this: the seen hit counts
@@ -382,7 +386,7 @@ public struct CombatObserved
     public CombatSafety Safety; public string SafetyWhy;
     public bool NoMelee;         // taking: no usable melee weapon / damaging tool in the hotbar or the bag (2b)
     public bool Pass; public string PassWhy;   // taking: the engage decision (AICombatDecide.Engage) leaves this fight
-    public bool Flee; public bool FleeHealth;  // 2a-2: … and the script takes it to run away (design 5.6) instead of letting it go; the leave is for a health reason
+    public bool Flee; public bool FleeHealth; public bool FleeEarlyHealth;  // 2a-2: … and the script takes it to run away (design 5.6) instead of letting it go; the leave is for a health reason
     public bool FleeUnwinnable; public string FleeFoeName;
     // 2c-p (design 8.3): a leave that cannot run (Pass without Flee) — the script's answer: FightOn (a non-health leave with
     // no way to run), Hold (the health flight's rest: dodge and bait, no strike), else LetGo as before
@@ -502,11 +506,21 @@ public sealed class CombatScriptState : StepScriptState
     public bool HeldBackSaid;            // a leave for a health reason was held back by InterimReleaseOn in this fight (round line heldBack=1: what the rule would have done)
     public bool EngageNoted; public int HpAtFight = -1;   // a NoteCode was written for this fight's engage (its outcome is owed); my health when it was decided
     public string EngageNoteKey = "";
+    public int EngageSeq;
+    public float EngageAt = -1f;
+    public int EngageHits0;
+    public float EngageKilledAt = -1f;
+    public int EscapeHp = -1;
+    public int EscapeHits = -1;
+    public string EngageRetreatRule = "";
+    public string EngageLeaveRule = "";
     // 2a-2: running away (design 5.6). FleeOrder: a rule's leave asks the body to run away (the engage at the takeover, or the
     // escape rows during the fight); Fleeing: the body runs away now. FleeHealth: the leave was for a health reason (when no
     // place to run to is found such a leave fights on — 'cannot flee'; another leave lets the fight go as before).
     public bool FleeOrder, Fleeing, FleeHealth; public string FleeWhy = "";
     public bool FleeUnwinnable; public string FleeFoeName = "";
+    public bool FleeEarlyHealth;         // health flee triggered before MinEngageSeconds or against a full-HP <=2-hit foe
+    public bool RespawnEvacuate;         // evacuation flight using respawn immunity right after revival
     public bool FleeFightOn;             // 2c-p (design 8.3): a non-health leave whose answer to 'cannot flee' is to fight on (no damage, no progress) — not the weapon leaves
     // 실기 뒤 고침 A: the flight planned where the leave was decided (the engage, the skill's Leave); the body's first plan IS this
     // one (same function, same inputs, same frame) — so a take is never followed by a same-frame 'cannot flee' ①
@@ -549,6 +563,7 @@ public sealed class CombatScriptState : StepScriptState
     public bool RetreatToEnd;            // 3.5.1-6: this flight walks to the retreat point (the 3 s aggro end does not end it)
     public bool BossFlee;                // 3.5.1-7: the fight was taken to run away from a boss
     public bool EndedByEscape;           // 3.5.1-6: the last stretch ended by an escape (the fight goes on for the round line)
+    public string EscapeWhy = "";        // reason recorded when the stretch ended via EscapeEnd
     public float EscapedAt = -999f;      // TPC 실기 결함 2: when it ended (the quiet after it)
     public int LeaveHelds, FleeRetries, BossFlees;   // the round line: leaveHeld= fleeRetry= bossFlee=
     // P2 (3.3 J, 3.5.3 I9a): the body dodges now (the hook holds a safety refusal until the dodge's end); the jump body's counts
@@ -559,7 +574,7 @@ public sealed class CombatScriptState : StepScriptState
     // 원거리 R1 (전투 전종 설계 4절; design-2c 3.2 · 5.2 · 8): the fight's ranged weapon — RangedSlot (picked at the take, 10.. bag), Ranged: the
     // body shoots with it now (RangedWhy: rangedOnly | unreachable), RangedRecoil: its recoil (the musket); the shots' counts (round line)
     // and their memory (Core/AICombatFire FireMemory: learned blocks, the shrunk reach); Wields: weapon-mode changes after the take
-    public int RangedSlot = -1; public bool Ranged, RangedLast, RangedFirst; public int SwitchBacks, HitsICanTakeNow = int.MaxValue; public string MeleeWhy = ""; public float SwapAt = -99f; public string RangedWhy = ""; public float RangedRecoil;   // MeleeWhy / SwapAt: R2 검수 B1, why the body last went to melee and when the hand last changed; RangedLast: R1 실기 결함 3, the last resort (a non-candidate ranged weapon, no way to run)
+    public int RangedSlot = -1; public bool Ranged, RangedLast, RangedFirst, RangedKiteOnly; public int SwitchBacks, HitsICanTakeNow = int.MaxValue, LastOneHit; public float LineShutFor; public string MeleeWhy = ""; public float SwapAt = -99f; public string RangedWhy = ""; public float RangedRecoil;
     public int Shots, ShotHits, ShotStopped, ShotLost, ShotOther, ShotUnread, ShotsLineShut, Wields;
     public readonly FireMemory Fire = new FireMemory();
     // ⑥r (design 3.1판 2.3): the shift between 1:1 and ⑥r inside the fight — since when the observation has seen a category the shift is
@@ -580,6 +595,8 @@ public sealed class CombatScriptState : StepScriptState
     public bool NoThreatPromoting;
     public float EmergencyCooldownUntil = -1f;
     public bool EmergencyStopped;
+    public bool HadEmergencyStop;
+    public string EmergencyStopWhy = "";
     public bool EmergencyReported;
     public float AttackSkillCleanSince = -1f;
     public bool BossBlockedReported;
@@ -589,7 +606,7 @@ public sealed class CombatScriptState : StepScriptState
     public float BossAllowGraceUntil = -1f;
     public readonly BossMemory BossBody = new BossMemory();
     public int WeaponSlot => Ranged ? RangedSlot : MeleeSlot;          // the slot the body holds
-    public bool HasArm => Ranged ? RangedSlot >= 0 : MeleeSlot >= 0;   // a weapon to fight on with (the 'cannot flee' answer)
+    public bool HasArm => RangedKiteOnly ? (Ranged && RangedSlot >= 0) : (Ranged ? RangedSlot >= 0 : MeleeSlot >= 0);   // a weapon to fight on with (the 'cannot flee' answer)
 
     // A new fight: everything of the last one goes. Returns true when it was a new fight.
     public bool BeginFight(int fightN, float now)
@@ -603,21 +620,21 @@ public sealed class CombatScriptState : StepScriptState
         MeleeSlot = -1; HeldId = -1; KilledAt = -1f; Swings = 0; SwingsUnderGate = 0; SwingsUnderGateOverTick = 0; Tells0 = 0; Hits0 = 0; OneHitSeen = 0; PerSwingSeen = 0; TakeX = 0f; TakeY = 0f; MaxFromTake = 0f; Downed = false;
         TargetId = -1; TargetHp = -1; TargetHpAt = -1f; LastHurtAt = -999f; _noThreatHurtSince = -1f;
         MyHitSum = 0; MyHitN = 0; EngageRule = ""; RetreatRule = ""; LeaveRule = ""; RetreatSaid = -1; HeldBackSaid = false; EngageNoted = false; HpAtFight = -1;
-        EngageNoteKey = "";
-        FleeOrder = false; Fleeing = false; FleeHealth = false; FleeUnwinnable = false; FleeFoeName = ""; FleeFightOn = false; FleeWhy = ""; FleePlanned = null;
+        EngageNoteKey = ""; EngageSeq = 0; EngageAt = -1f; EngageHits0 = 0; EngageKilledAt = -1f; EscapeHp = -1; EscapeHits = -1; EngageRetreatRule = ""; EngageLeaveRule = "";
+        FleeOrder = false; Fleeing = false; FleeHealth = false; FleeUnwinnable = false; FleeFoeName = ""; FleeEarlyHealth = false; RespawnEvacuate = false; FleeFightOn = false; FleeWhy = ""; FleePlanned = null;
         WeaponSwaps = 0; Eats = 0; ClearPursued();
         SafetyHeld = false; HeldWhy = ""; HeldAt = -1f; SafetyHolds = 0; Retakes = 0; HeldCategory = CombatFightCategory.None; Category = CombatFightCategory.None;
         PassAnswer = CombatHandAnswer.None; HoldNoStrike = false; Answers = 0; StuckAnswers = 0;
         OkSince = -1f; HoldStartAt = -1f; CauseGone = false; StuckIgnoresHurt = false; FoeAvoid = CombatAvoid.Unknown;
         StallSteps = 0;
         CommitBody.Reset(); CommitCharges0 = -1; CommitCharges = -1; PunishSwings = 0; OffWindowSwings = 0;
-        LeaveCheckAt = -999f; LeaveObserveAt = -999f; LeaveAsk = false; LeaveTaken = false; ReleaseEmergency = false; FleeRetry = false; FleeRetryAt = -999f; FleeRetryTries = 0; JumpKeepingAway = false; HoldRetryAt = -999f; HoldRetryTries = 0; RetreatToEnd = false; BossFlee = false; EndedByEscape = false;
+        LeaveCheckAt = -999f; LeaveObserveAt = -999f; LeaveAsk = false; LeaveTaken = false; ReleaseEmergency = false; FleeRetry = false; FleeRetryAt = -999f; FleeRetryTries = 0; JumpKeepingAway = false; HoldRetryAt = -999f; HoldRetryTries = 0; RetreatToEnd = false; BossFlee = false; EndedByEscape = false; EscapeWhy = "";
         LeaveHelds = 0; FleeRetries = 0; BossFlees = 0;
         Dodging = false; Jumps = 0; JumpHits = 0; JumpForced = 0; JumpKeepAways = 0; JumpRelocations = 0; RangeShots = 0; RangeHits = 0; RangeDodges = 0; RangeForced = 0;
-        RangedSlot = -1; Ranged = false; RangedLast = false; RangedFirst = false; SwitchBacks = 0; HitsICanTakeNow = int.MaxValue; MeleeWhy = ""; SwapAt = -99f; RangedWhy = ""; RangedRecoil = 0f; Shots = 0; ShotHits = 0; ShotStopped = 0; ShotLost = 0; ShotOther = 0; ShotUnread = 0; ShotsLineShut = 0; Wields = 0; Fire.Reset();
+        RangedSlot = -1; Ranged = false; RangedLast = false; RangedFirst = false; RangedKiteOnly = false; SwitchBacks = 0; HitsICanTakeNow = int.MaxValue; LastOneHit = 0; LineShutFor = 0f; MeleeWhy = ""; SwapAt = -99f; RangedWhy = ""; RangedRecoil = 0f; Shots = 0; ShotHits = 0; ShotStopped = 0; ShotLost = 0; ShotOther = 0; ShotUnread = 0; ShotsLineShut = 0; Wields = 0; Fire.Reset();
         ShiftSeenSince = -1f; ShiftAt = -1f; CategoryShifts = 0; DownShifts = 0;
         EngageStartedAt = -1f; EngageClockPending = false; TakeFoes.Clear(); NewFoeOneHitDown = false; GuardOnly = false; GuardTarget = CombatEntityKey.Null; GuardBaseWallsDug = 0; GuardBaseWallsReserved = 0; MinHoldLogAt = -99f;
-        NoThreatOnly = false; NoThreatPromoting = false; EmergencyCooldownUntil = -1f; EmergencyStopped = false; EmergencyReported = false; AttackSkillCleanSince = -1f;
+        NoThreatOnly = false; NoThreatPromoting = false; EmergencyCooldownUntil = -1f; EmergencyStopped = false; HadEmergencyStop = false; EmergencyStopWhy = ""; EmergencyReported = false; AttackSkillCleanSince = -1f;
         BossBlockedReported = false; BossFleeStartAt = -1f; BossFleeRetryFails = 0;
         BossAllowed = false; BossAllowGraceUntil = -1f; BossBody.Reset();
         return true;
@@ -625,7 +642,7 @@ public sealed class CombatScriptState : StepScriptState
 
     public void TakeOver(float now)
     {
-        InCharge = true; Waiting = false; Starts++; EndedByEscape = false;
+        InCharge = true; Waiting = false; Starts++; EndedByEscape = false; EscapeWhy = ""; EscapeHp = -1; EscapeHits = -1;
         if (SafetyHeld) { SafetyHeld = false; Retakes++; Count("retake"); }
         CommitBody.ClearTransient();   // review-2d1a 좋음-3: the charge body starts its moves over at a (re)take; its counts stay (H15)
         if (TookAt < 0f) TookAt = now;
@@ -657,15 +674,15 @@ public sealed class CombatScriptState : StepScriptState
 
     // P1a (3.5.1-6, G8): an escape is the END of this stretch of the fight, not a release — not in charge, not released, the next
     // hook frame observes again (a new take, which judges the leave first); the Released(Escaped) event is sent as before.
-    public void EscapeEnd(float now)
+    public void EscapeEnd(float now, string why = "", int hp = -1, int hits = -1)
     {
         InCharge = false; Released = false; Waiting = false; SafetyHeld = false; HoldNoStrike = false;
-        FleeOrder = false; Fleeing = false; FleeUnwinnable = false; FleeFoeName = ""; FleeRetry = false; LeaveTaken = false; RetreatToEnd = false; BossFlee = false;
+        FleeOrder = false; Fleeing = false; FleeUnwinnable = false; FleeFoeName = ""; FleeEarlyHealth = false; RespawnEvacuate = false; FleeRetry = false; LeaveTaken = false; RetreatToEnd = false; BossFlee = false; RangedKiteOnly = false;
         GuardOnly = false; GuardTarget = CombatEntityKey.Null;
         EngageStartedAt = -1f; EngageClockPending = false; TakeFoes.Clear(); NewFoeOneHitDown = false;
         NoThreatOnly = false; NoThreatPromoting = false; BossFleeStartAt = -1f; BossFleeRetryFails = 0;
         BossAllowed = false; BossAllowGraceUntil = -1f;
-        ObserveOwed = true; LeaveAsk = true; EndedByEscape = true; EscapedAt = now;
+        ObserveOwed = true; LeaveAsk = true; EndedByEscape = true; EscapeWhy = why ?? ""; EscapedAt = now; EscapeHp = hp; EscapeHits = hits;
         Count("escapeEnd");
     }
 
@@ -752,7 +769,9 @@ public sealed class CombatScriptState : StepScriptState
                     EmergencyCooldownUntil = now + P.EmergencyCooldownSeconds;
                 else
                 {
-                    EmergencyStopped = true; EmergencyCooldownUntil = -1f; InCharge = false;
+                    EmergencyStopped = true; HadEmergencyStop = true;
+                    if (!string.IsNullOrEmpty(reason)) EmergencyStopWhy = reason;
+                    EmergencyCooldownUntil = -1f; InCharge = false;
                     fx.HandBack = true; fx.EmergencyReport = true;
                 }
                 break;
@@ -1044,7 +1063,7 @@ public static class AICombatScript
                 }
                 if (!st.BossFlee)
                 {
-                    st.FleeHealth = false; st.FleeUnwinnable = false; st.FleeFoeName = ""; st.FleeWhy = ob.LeaveWhy ?? ""; st.FleeFightOn = false; st.LeaveRule = "boss:leave";
+                    st.FleeHealth = false; st.FleeEarlyHealth = false; st.FleeUnwinnable = false; st.FleeFoeName = ""; st.FleeWhy = ob.LeaveWhy ?? ""; st.FleeFightOn = false; st.LeaveRule = "boss:leave"; st.EngageLeaveRule = "boss:leave";
                     st.LeaveTaken = true; st.BossFlee = true; st.BossAllowed = false; st.BossAllowGraceUntil = -1f; st.BossFlees++; o.LeaveTake = true;
                     st.Category = ob.Category == CombatFightCategory.SlimeBoss ? CombatFightCategory.SlimeBoss : CombatFightCategory.Boss;
                     if (!st.Fleeing && !st.FleeOrder)
@@ -1064,7 +1083,7 @@ public static class AICombatScript
                 {
                     if (ob.Flee)
                     {
-                        st.FleeOrder = true; st.FleeHealth = ob.FleeHealth; st.FleeUnwinnable = !ob.LeaveBoss && ob.FleeUnwinnable; st.FleeFoeName = st.FleeUnwinnable ? (ob.FleeFoeName ?? "") : ""; st.FleeWhy = ob.SafetyWhy ?? ""; st.FleeFightOn = false;
+                        st.FleeOrder = true; st.FleeHealth = ob.FleeHealth; st.FleeEarlyHealth = !ob.LeaveBoss && ob.FleeEarlyHealth; st.FleeUnwinnable = !ob.LeaveBoss && ob.FleeUnwinnable; st.FleeFoeName = st.FleeUnwinnable ? (ob.FleeFoeName ?? "") : ""; st.FleeWhy = ob.SafetyWhy ?? ""; st.FleeFightOn = false;
                     }
                     else
                     {
@@ -1093,13 +1112,13 @@ public static class AICombatScript
             }
             if (leaveTake)
             {
-                st.FleeHealth = !ob.LeaveBoss; st.FleeUnwinnable = !ob.LeaveBoss && ob.FleeUnwinnable; st.FleeFoeName = st.FleeUnwinnable ? (ob.FleeFoeName ?? "") : ""; st.FleeWhy = ob.LeaveWhy ?? ""; st.FleeFightOn = false;
+                st.FleeHealth = !ob.LeaveBoss; st.FleeEarlyHealth = !ob.LeaveBoss && ob.FleeEarlyHealth; st.FleeUnwinnable = !ob.LeaveBoss && ob.FleeUnwinnable; st.FleeFoeName = st.FleeUnwinnable ? (ob.FleeFoeName ?? "") : ""; st.FleeWhy = ob.LeaveWhy ?? ""; st.FleeFightOn = false;
                 if (ob.LeaveAnswer == CombatHandAnswer.Flee) st.FleeOrder = true;
                 else { answered = true; obAnswer = ob.LeaveAnswer; }
             }
             else if (taking && ob.Safety == CombatSafety.Ok && ob.Pass && ob.Flee)
             {
-                st.FleeOrder = true; st.FleeHealth = ob.FleeHealth; st.FleeUnwinnable = !ob.LeaveBoss && ob.FleeUnwinnable; st.FleeFoeName = st.FleeUnwinnable ? (ob.FleeFoeName ?? "") : ""; st.FleeWhy = ob.PassWhy ?? ""; st.FleeFightOn = !ob.FleeHealth && ob.PassAnswer == CombatHandAnswer.FightOn;
+                st.FleeOrder = true; st.FleeHealth = ob.FleeHealth; st.FleeEarlyHealth = !ob.LeaveBoss && ob.FleeEarlyHealth; st.FleeUnwinnable = !ob.LeaveBoss && ob.FleeUnwinnable; st.FleeFoeName = st.FleeUnwinnable ? (ob.FleeFoeName ?? "") : ""; st.FleeWhy = ob.PassWhy ?? ""; st.FleeFightOn = !ob.FleeHealth && ob.PassAnswer == CombatHandAnswer.FightOn;
             }
             else if (taking && ob.Safety == CombatSafety.Ok && ob.NoMelee)
             {

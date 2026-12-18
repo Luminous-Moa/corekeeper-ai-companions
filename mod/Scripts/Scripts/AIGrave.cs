@@ -289,6 +289,7 @@ public static class AIGrave
             var s = S;
             if (s.Found && s.Grave == grave) { s.OpenedGrave = grave; s.BagBeforeHit = beforeHit; s.Lost = lost; s.FullNear = near; if (final) { s.PickupOver = true; s.FinalRec = rec; } }
             AIPlayerSpikeMod.Log($"GRAVE: opened ({tile.x},{tile.y}) — pickup wait {(final ? "over" : "cut")} ({why}); bag sort {(tidy == "" ? "none" : tidy)}{(near != null ? $"; bag full — missing left on the ground near {near}" : "")}; recovered {AIGraveRules.CountText(rec)}; missing {(lost == null ? "모름(쓰러짐 기록 없음)" : AIGraveRules.CountText(miss))}{(l == null ? "; no down record to note it on" : "")}{(s.OpenedGrave == grave ? "; the step's grave" : "")}");
+            if (AIAgent.Cur != null) AIPlanner.OnCoopGraveOpened(AIAgent.Cur.Id, tile.x, tile.y, UnityEngine.Time.realtimeSinceStartup);
         }
         catch (Exception e) { AIPlayerSpikeMod.LogError("grave: opened note failed", e); }
     }

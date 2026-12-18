@@ -834,8 +834,11 @@ public sealed class MaintenanceScriptState : StepScriptState
 
         bool running = !string.IsNullOrEmpty(f.RunningKey);
         bool ownInterrupt = running && f.RunningKey == CommitRunKey && cont >= 0;
-        bool UsableInterrupt(MaintRow r) => !Excluded(r.ExKey, now) && !(running && r.Key == f.RunningKey);
-        bool UsableAction(MaintRow r) => !Excluded(r.ExKey, now) && !RowNearEnemy(r, P) && !(running && r.Key == f.RunningKey);
+        bool UsableInterrupt(MaintRow r) => !Excluded(r.ExKey, now) && !(running && r.Key == f.RunningKey) && (!r.InHotZone || r.Kind == "retreat");
+        bool UsableAction(MaintRow r) => !Excluded(r.ExKey, now) && !RowNearEnemy(r, P) && !r.InHotZone && !(running && r.Key == f.RunningKey);
+        LastDangerSpotId = -1;
+        bool contHot = cont >= 0 && rows[cont].InHotZone;
+        if (contHot && ownInterrupt && CommitCat != CatRetreat && CommitCat != CatEat) { ClearCommit(); ownInterrupt = false; }
 
         string note = "";
         MaintPick Take(int i, string rule, string why, string cat, string tier)
@@ -925,7 +928,7 @@ public sealed class MaintenanceScriptState : StepScriptState
             return BlockPick(f.BlockedKind, "M-미확인초과", f.BlockedWhy, f.MoveBlocked, f.RelatedItems);
 
         // 3. Keep an active maintenance skill or ScrapFetch errand running until it finishes.
-        bool ownMaintRunning = cont >= 0 && (f.RunningMaintWork || (running && f.RunningKey == CommitRunKey && CommitCat == CatMaint));
+        bool ownMaintRunning = cont >= 0 && !contHot && (f.RunningMaintWork || (running && f.RunningKey == CommitRunKey && CommitCat == CatMaint));
         if (ownMaintRunning)
             return Take(cont, "M-진행중계속", "진행 중인 정비 작업 계속", null, CommitTier);
 
@@ -1019,6 +1022,20 @@ public sealed class MaintenanceScriptState : StepScriptState
 
         if (HasEnemyBlockedActionRow(rows, P, now, running, f.RunningKey))
             return StandRetryPick("M-적회피대기", "정비 대상 근처에 위험한 적이 있어 잠시 대기", P.RetrySeconds, countTowardLimit: true);
+
+        int hotMaintSpotId = contHot ? rows[cont].HotZoneSpotId : -1;
+        string hotMaintWhy = contHot ? DangerWhy(rows[cont].HotZoneWhy) : "";
+        if (hotMaintWhy == "")
+            for (int i = 0; i < rows.Count; i++)
+                if (rows[i].InHotZone && rows[i].Role != MaintRole.None)
+                { hotMaintWhy = DangerWhy(rows[i].HotZoneWhy); hotMaintSpotId = rows[i].HotZoneSpotId; break; }
+        if (hotMaintWhy != "")
+        {
+            LastDangerSpotId = hotMaintSpotId;
+            _progressAt = now;
+            ClearCommit();
+            return StandRetryPick(RuleDangerWait, $"정비 작업 위험 구역 대기({hotMaintWhy})", P.RetrySeconds, countTowardLimit: false);
+        }
 
         return BlockPick(
             f.BlockedKind == StepWhy.None ? StepWhy.Stalled : f.BlockedKind,

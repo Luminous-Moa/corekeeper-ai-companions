@@ -38,6 +38,8 @@ public static partial class AIBrain
         public bool DigTrackInit; public int2 DigStartTile; public int DigWallsMined;
         public int ConsecutiveErrors; public bool ErrorReported;
         public bool ApproachNoCloser; public float ApproachElapsed, ApproachBestDist, ApproachDistNow; public string ApproachTargetKey = "";
+        public float NotifiedHostStillSince = -1f;
+        public string ReportedEscortKey = "";
         // (the host doors seen are no longer kept here: HostDoorBook _hostDoors below, per character apart from this run — 호스트 문 채집)
     }
     // per character (member id); not part of the recorded brain state (like the gather script's runs)
@@ -369,6 +371,7 @@ public static partial class AIBrain
         float dt = run.LastFrame < 0f ? 0f : math.min(0.5f, now - run.LastFrame);
         run.LastFrame = now;
         DestApproachFrame(server, player, now);
+        AITeammates.SampleWorldHost(server, player, now);
         if (!MoveScriptInCharge) { if (run.St != null) run.St.AwayAt(now); return; }
         if (run.St == null) return;
         if (!running) run.Standing += dt;
@@ -576,7 +579,7 @@ public static partial class AIBrain
             if (moveStep == GoalKind.Hunt && r.Dest) { r.EnemyDist = -1f; r.OneHitEnemy = false; }
             rows.Add(r);
         }
-        var f = new MoveRunFacts { Step = moveStep, Now = now, X = o.pos.x, Y = o.pos.z, Hp = o.health, MaxHp = o.maxHealth, Hunger = o.hunger, ReplanPending = AIPlanner.ReplanPending, HeadWalk = Math.Max(-1, headWalk), DigMode = IsDigExploreMode };
+        var f = new MoveRunFacts { Step = moveStep, Now = now, X = o.pos.x, Y = o.pos.z, Hp = o.health, MaxHp = o.maxHealth, Hunger = o.hunger, ReplanPending = AIPlanner.ReplanPending, HeadWalk = Math.Max(-1, headWalk), DigMode = IsDigExploreMode, RunningKey = cur?.Key ?? "" };
         f.WorkApproach = DestApproachOn;
         f.DestWalkOnly = DestApproachWalkOnly;
         StepFoodFill(server, player, o, cands, rows, f);   // 체력 먹기 · 배고픔 먹기 순서: R3's heal numbers, R4's order facts
@@ -584,7 +587,6 @@ public static partial class AIBrain
         try { f.SeenCells = AITravel.ProgressBucketCount; } catch { }
         f.BlindPending = S._blindPending; f.BlindNote = S._blindNote ?? "";   // 못 본 곳 파기 (this build's search for the digs into ground not seen yet)
         f.BlindRoundFor = S._blindOpen && S._blindOpenSince >= 0f ? Time.realtimeSinceStartup - S._blindOpenSince : -1f;   // 호스트문채집 검수 2 N2: the round of the blind ends offering nothing yet, for how long
-        f.RunningKey = cur?.Key ?? "";
         // 설계 2-1 (PrevRoom) · 2-3 (나): the room the body stands in, and why the running exploration stands — as values
         try
         {
@@ -603,10 +605,22 @@ public static partial class AIBrain
             f.HostVisible = host.Visible;
             f.HostAlive = host.Alive;
             f.HostNear = host.Near;
+            f.HostIsAi = host.IsAi;
             f.HostKey = host.Key ?? "";
             f.HostLabel = host.Label ?? "";
             f.HostX = host.X;
             f.HostY = host.Y;
+            if (host.Known)
+            {
+                AIApproachRules.RowEnemies(true, new int2((int)math.round(host.X), (int)math.round(host.Y)), o, P.DangerTiles, out _, out bool targetOneHit);
+                f.FollowTargetOneHitEnemy = targetOneHit;
+            }
+            if (host.Known && !host.IsAi)
+            {
+                f.HostStillSeconds = AITeammates.HostStillSeconds(now);
+                f.HostStillSince = AITeammates.HostStillSince;
+                f.NotifiedHostStillSince = run.NotifiedHostStillSince;
+            }
             f.RunningHostWatch = cur is HostWatchSkill hw && host.Known && hw.Target == host.Entity;
             f.RunningIsDig = cur != null && cur.IsDigTunnel;
         }
@@ -629,6 +643,8 @@ public static partial class AIBrain
                     for (int i = 0; i < wp.path.Count; i++) { int dd = math.abs(wp.path[i].x - me.x) + math.abs(wp.path[i].y - me.y); if (dd < nd) { nd = dd; near = i; } }
                     f.WalkLeft = near >= 0 && nd <= 2 ? wp.path.Count - 1 - near : wp.path.Count; f.WalkWallsLeft = wp.walls.Count; f.WallsMined = tw.WallsMined;
                 }
+                AIPlanner.FillEscortJoinFacts(server, player, ref f, now);
+                f.EscortReportedKey = run.ReportedEscortKey ?? "";
             }
             catch (Exception e) { AIPlayerSpikeMod.LogError("move rules: destination facts failed", e); }
         }
@@ -727,6 +743,19 @@ public static partial class AIBrain
                     : AIDestApproachRules.FormatBlockReason(prefix, d.ReplanReason, targetLabel, ax, ay, blocked);
                 string causeLower = cause.ToString().ToLowerInvariant();
                 AIPlayerSpikeMod.Log($"DEST-APPROACH-BLOCKED (decision #{run.Id}): area={areaId} cause={causeLower} elapsed={run.ApproachElapsed:F1}s best={run.ApproachBestDist:F1} target={targetKey}: {blockWhy} area=move");
+                ToolShortSealInfo chestSeal = default;
+                if (cause == DestApproachCause.Nothing && d.Replan && d.NoPathJudged
+                    && targetKey.StartsWith("chest:", StringComparison.Ordinal)
+                    && !AIBase.InWorldBase(new int2(ax, ay)))
+                {
+                    var chestMem = AIChestStock.MemAt(ax, ay);
+                    if (chestMem != null)
+                    {
+                        var chestStands = AIInventory.ChestStands(server, player, chestMem, out _);
+                        if (chestStands.Count > 0)
+                            chestSeal = AITunnel.CheckToolShortSeal(server, player, chestStands);
+                    }
+                }
                 var block = new DestApproachBlock
                 {
                     AreaId = areaId,
@@ -741,6 +770,10 @@ public static partial class AIBrain
                     StationId = stationId,
                     ElapsedSeconds = run.ApproachElapsed,
                     BestDist = run.ApproachBestDist,
+                    ToolShortConfirmed = chestSeal.Confirmed,
+                    ToolShortNeedDamage = chestSeal.NeedDamage,
+                    TestedDamage = chestSeal.TestedDamage,
+                    BlockTiles = chestSeal.BlockTiles,
                 };
                 AIDestApproachRules.MarkExhausted(approachState);
                 DispatchDestApproachBlocked(server, player, now, block);
@@ -756,7 +789,15 @@ public static partial class AIBrain
             try
             {
                 AIPlanner.RequestReplan(server, player, ev);
-                if (run.St != null) run.St.MarkFollowReported(d.FollowReportKey);
+                if (run.St != null)
+                {
+                    run.St.MarkFollowReported(d.FollowReportKey);
+                    run.St.MarkEscortReported(d.EscortReportKey);
+                }
+                if (!string.IsNullOrEmpty(d.EscortReportKey))
+                    run.ReportedEscortKey = d.EscortReportKey;
+                if (d.HostAfkNotify && d.HostAfkStillSince >= 0f)
+                    run.NotifiedHostStillSince = d.HostAfkStillSince;
             }
             catch (Exception e) { AIPlayerSpikeMod.LogError("move rules: re-plan request failed", e); }
         }

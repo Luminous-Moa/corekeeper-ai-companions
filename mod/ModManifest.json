@@ -789,6 +789,10 @@
             "guid": "7be75df467123e84f9d83bcbbf725e66"
         },
         {
+            "path": "Scripts/Scripts/Core/AIFollowSafety.cs",
+            "guid": "a25fe844cac0c0a49acb9a65f81c0f4e"
+        },
+        {
             "path": "Scripts/Scripts/Core/AIFollowFar.cs",
             "guid": "f21592f3ab03411387a2a5de70df1145"
         },
@@ -897,6 +901,10 @@
             "guid": "edfbc8622ccf76a4d887b4d68a06dc4c"
         },
         {
+            "path": "Scripts/Scripts/Core/AIFacilityRules.cs",
+            "guid": "7d4e9a12b6c34f08a51e2c89d0f36b41"
+        },
+        {
             "path": "Scripts/Scripts/Core/AIFacilityAct.cs",
             "guid": "e65485c72144428ab7b0c1bff8a5a59c"
         },
@@ -963,6 +971,10 @@
         {
             "path": "Scripts/Scripts/Core/AICraftAsk.cs",
             "guid": "da8a7594c26da90cc2c48374d68cd1e6"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AICoopBoard.cs",
+            "guid": "666059b7c158f5e4c812024c2b2b7a81"
         },
         {
             "path": "Scripts/Scripts/Core/AICombatScript.cs",
@@ -1195,6 +1207,10 @@
         {
             "path": "Scripts/Scripts/Core/AIBasePlanRules.cs",
             "guid": "ee4133a6ec9f42b3a43ab8404eeb1187"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIBasePlanPrefs.cs",
+            "guid": "4f7c2a91e83b4d059a6e1b2c7d48e301"
         },
         {
             "path": "Scripts/Scripts/Core/AIBasePlanNear.cs",
@@ -1689,6 +1705,10 @@
             "guid": "c433c381f74705fd0cc90bae9369cbb1"
         },
         {
+            "path": "Scripts/Scripts/AIPlanner.Coop.cs",
+            "guid": "0fdb923bc46e7954c9f7dfb36a4738f6"
+        },
+        {
             "path": "Scripts/Scripts/AIPlanner.ChestSort.cs",
             "guid": "fdf6df511d2d32ed1a2e99518cfc3624"
         },
@@ -1821,8 +1841,16 @@
             "guid": "a7c4e19b3f284d609b51c82e4a73f109"
         },
         {
+            "path": "Scripts/Scripts/AIInventory.StockScope.cs",
+            "guid": "ef26036ba1952b14db2924e58e37cc9d"
+        },
+        {
             "path": "Scripts/Scripts/AIInventory.GiveSpot.cs",
             "guid": "cfb521d401ab4b479d1d87ab4a22e527"
+        },
+        {
+            "path": "Scripts/Scripts/AIInventory.ErrandFast.cs",
+            "guid": "7b4e9c21d8f34a6295c1e0a347b2f819"
         },
         {
             "path": "Scripts/Scripts/AIInventory.cs",

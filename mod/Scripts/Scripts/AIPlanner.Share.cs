@@ -46,7 +46,7 @@ public static partial class AIPlanner
     {
         var st = S.Plan.Current; string kind = S.Plan.KindOf(st);
         AIPlayerSpikeMod.Log($"PLAN {AIAgent.Cur.Name}: code step {S.Plan.Index + 1}/{S.Plan.Count} '{st?.Text}' ({kind}) passed over: {r.What}");
-        if (kind == AIPlanShare.Tidy && st != null) { try { AIShare.TidyFailed(S.Plan.Source, st.Item); } catch (Exception e) { AIPlayerSpikeMod.LogError("planner: tidy failed note failed", e); } }
+        if (kind == AIPlanShare.Tidy && st != null) { try { AIShare.TidyFailed(S.Plan.Source, st.Item, r.ErrandFail); } catch (Exception e) { AIPlayerSpikeMod.LogError("planner: tidy failed note failed", e); } }
         if (AITestSwitches.ChestSortActive && kind == AIPlanShare.Tidy && OnlyRefillAfter()) S.BagStash.T1Plan = "";   // (crossfill 재검수 R4: the T1 refill after it does not make it "not the last")   // 안 쓰는 물건 정리 X2 (2-9): a plan ended by passing over its tidy step carries no tidy_ask
         // a deposit that could not go: its owed entries stay in the 공용 ledger (they are taken out only by a confirmed store)
         S._shareWalkDirty = true;
@@ -518,20 +518,33 @@ public static partial class AIPlanner
     private static void ShareWalkTick(World server, Entity player, float now)
     {
         if (S.Plan.IsHeld) return;   // a held plan keeps its walk record (its claims stay; the walk is redone when the plan runs again)
-        if (!S.Plan.Active) { S._shareWalkSig = ""; return; }
+        if (!S.Plan.Active)
+        {
+            if (S._shareWalkSig.Length > 0 || S._shareWalkIndex >= 0)
+            {
+                S._shareWalkSig = "";
+                S._shareWalkSource = "";
+                S._shareWalkIndex = -1;
+                S._shareWalkCount = -1;
+            }
+            return;
+        }
         // G5: alone (no other AI member in the registry) the walk is redone only when the plan changes, not on progress; a member
         // coming in walks once at once
         bool team = false; try { team = AIPlanShare.TeamOn(AIShare.Registry, AIAgent.Cur.Name); } catch { }
         if (team && !S._shareTeam) S._shareWalkDirty = true;
         S._shareTeam = team;
-        string sig = $"{S.Plan.Source}|{S.Plan.Index}|{S.Plan.Count}";
-        bool due = S._shareWalkDirty || sig != S._shareWalkSig;
-        if (due && now - S._shareWalkAt < AIShareRules.RepublishSeconds && S._shareWalkFailed && sig == S._shareWalkSig) due = false;   // G1: after a failure
+        string src = S.Plan.Source ?? "";
+        int idx = S.Plan.Index, cnt = S.Plan.Count;
+        bool sameSig = S._shareWalkIndex == idx && S._shareWalkCount == cnt && string.Equals(S._shareWalkSource, src, StringComparison.Ordinal);
+        bool due = S._shareWalkDirty || !sameSig;
+        if (due && now - S._shareWalkAt < AIShareRules.RepublishSeconds && S._shareWalkFailed && sameSig) due = false;   // retry cooldown after a failed publish
         long prog = S._shareWalkProg;
         if (!due && team && AIPlanShare.DrawsShared(S.Plan.Current) && now - S._shareWalkAt >= AIShareRules.RepublishSeconds) { prog = RunningDone(server, player, S.Plan.Current); due = prog != S._shareWalkProg; if (!due) S._shareWalkAt = now; }
         if (!due) return;
-        if (sig != S._shareWalkSig || S._shareWalkDirty) prog = RunningDone(server, player, S.Plan.Current);
-        S._shareWalkSig = sig; S._shareWalkProg = prog; S._shareWalkAt = now;
+        if (!sameSig || S._shareWalkDirty) prog = RunningDone(server, player, S.Plan.Current);
+        S._shareWalkSource = src; S._shareWalkIndex = idx; S._shareWalkCount = cnt;
+        S._shareWalkSig = $"{src}|{idx}|{cnt}"; S._shareWalkProg = prog; S._shareWalkAt = now;
         using (AIFrameProf.S("share.walk")) PublishShareWalk(server, player);
     }
 

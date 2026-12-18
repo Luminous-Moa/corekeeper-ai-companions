@@ -91,7 +91,7 @@ public sealed partial class CombatScriptSkill
         // OffTarget of a hold / a flight tried again: nobody of the threats has targeted me for HoldOffTargetSeconds
         if ((_st.FleeRetry || _st.HoldNoStrike) && ManyAllOff(now, P))
         {
-            _st.EscapeEnd(now); ManyEnd(now, "offTarget");
+            _st.EscapeEnd(now, "여럿: 아무도 나를 노리지 않음", sense.Hp, sense.Measure.HitsCounted); ManyEnd(now, "offTarget");
             AIPlayerSpikeMod.Log($"COMBAT-SCRIPT many end-stretch fight=#{_st.FightN} why=offTarget — none of the threats targeted me for {P.HoldOffTargetSeconds:F0}s (not a release)");
             return EndSelf(CombatSelfEnd.Released, "여럿: 아무도 나를 노리지 않음");
         }
@@ -122,7 +122,7 @@ public sealed partial class CombatScriptSkill
         // the target (3.7) — PickTarget is the frame's; the held enemy follows it
         // the escape rows with the other threats (3.10)
         EnsureEngageClock(now);
-        if (!_st.GuardOnly && target != null && now - _interimAt >= P.RuleSeconds)
+        if (!_st.GuardOnly && target != null && (_st.RangedKiteOnly || now - _interimAt >= P.RuleSeconds))
         {
             _interimAt = now;
             var others = new List<AICombatSense.Foe>();
@@ -149,7 +149,7 @@ public sealed partial class CombatScriptSkill
             Now = now, MeX = sense.Me.x, MeY = sense.Me.z, WalkEff = P.Walk * sense.MySlow, T = _mT, G = g,
             CanShoot = _st.Ranged && handReady && cdLeft <= 0.02f && recoilOk && !eat.Active, ShootMax = _st.Fire.Max(P),
             InMelee = !_st.Ranged && !noArmHold, MeleeWalking = !_st.Ranged && _mMeleeWalked, HasMelee = _st.MeleeSlot >= 0, ArmOk = ManyArmOk(server, player), SwitchBacks = _st.SwitchBacks, SinceSwap = now - _st.SwapAt,
-            NoStrike = _st.FleeRetry || noArmHold, NoCornerMelee = _st.HoldNoStrike,   // 검수 1 중요 5: the rest's hold shoots (design 3.8), no melee switch
+            NoStrike = _st.FleeRetry || noArmHold, NoCornerMelee = _st.HoldNoStrike || _st.RangedKiteOnly,
         };
         var o = AICombatMany.Frame(fin, _mm, P);
         _st.Dodging = o.Dodging;
@@ -157,7 +157,13 @@ public sealed partial class CombatScriptSkill
         if (o.TargetId >= 0) foreach (var f in _mF) if (f.E.Index == o.TargetId) { tf = f; break; }
         if (tf != null && (target == null || tf.E != target.E)) AIBrain.CombatScriptSetHeld(tf.E);
         // the switches (3.6)
-        if (o.ToMelee && ToMelee(server, player, tf, now, "many-corner")) { _mSwitches++; AIPlayerSpikeMod.Log($"COMBAT-SCRIPT many switch fight=#{_st.FightN} to=melee why=many-corner corner={o.CornerWhy} run={o.Run:F1} backs={_st.SwitchBacks} near={o.NearN} {AICombatMany.WhereText(sense.Me.x, sense.Me.z, _mT, o)} (⑥r 3.6)"); return BodyInput.Idle; }
+        if (o.ToMelee && ToMelee(server, player, tf, now, "many-corner"))
+        {
+            _mSwitches++;
+            if (_st.WeaponSlot >= 0 && _st.WeaponSlot < 10) _slot = _st.WeaponSlot;
+            AIPlayerSpikeMod.Log($"COMBAT-SCRIPT many switch fight=#{_st.FightN} to=melee why=many-corner corner={o.CornerWhy} run={o.Run:F1} backs={_st.SwitchBacks} near={o.NearN} {AICombatMany.WhereText(sense.Me.x, sense.Me.z, _mT, o)} (⑥r 3.6)");
+            if (!o.Dodging) return BodyInput.Idle;
+        }
         if (o.ToRanged && ManyReopen(server, player, now)) { _mSwitches++; AIPlayerSpikeMod.Log($"COMBAT-SCRIPT many switch fight=#{_st.FightN} to=ranged why={(o.NoReach ? "noReach" : "reopen")} run={o.Run:F1} backs={_st.SwitchBacks} {AICombatMany.WhereText(sense.Me.x, sense.Me.z, _mT, o)} (⑥r 3.6)"); return BodyInput.Idle; }
 
         var bi = BodyInput.Idle;
@@ -185,6 +191,7 @@ public sealed partial class CombatScriptSkill
         if (o.Dodging && o.Mode != ManyMode.Melee) bi.primary = false;
         bi.secondary = eat.Active && eat.Secondary;
         EatLock(server, player, new CombatBodyOut { Primary = bi.primary }, handReady, swingLeft, swingLen, now);
+        TrackMeleeSwing(server, player, eat.Active);
         if (_st.Ranged && tf != null)
         {
             var line = FireNow(server, player, sense, tf, now);

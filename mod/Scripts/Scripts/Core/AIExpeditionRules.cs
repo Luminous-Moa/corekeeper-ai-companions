@@ -303,8 +303,9 @@ public sealed class ExpeditionLedger
     private readonly Dictionary<string, long> acquired = new Dictionary<string, long>(StringComparer.Ordinal);
     private readonly Dictionary<string, int> previous = new Dictionary<string, int>(StringComparer.Ordinal);
     private bool observed;
+    public const int MaxReviewed = 256;
     private readonly HashSet<string> reported = new HashSet<string>(StringComparer.Ordinal);
-    private readonly HashSet<string> reviewed = new HashSet<string>(StringComparer.Ordinal);
+    private readonly List<string> reviewed = new List<string>();
     private readonly Dictionary<int, List<string>> reports = new Dictionary<int, List<string>>();
     // 잃은 광석 (2026-11-13): what came into the bag while nothing was being gathered (the own grave opened, a pick-up on the
     // way, a hand-over) — what a down took of a step's gain comes back this way (StepLoss)
@@ -324,16 +325,91 @@ public sealed class ExpeditionLedger
         previous.Clear(); foreach (var kv in inventory) previous[kv.Key] = kv.Value;
         observed = true;
     }
-    public bool ShouldReport(string fact) => !string.IsNullOrEmpty(fact) && !reviewed.Contains(fact) && reported.Add(fact);
-    public bool Reviewed(string fact) => reviewed.Contains(fact);
+    private bool HasReviewed(string fact)
+    {
+        for (int i = 0; i < reviewed.Count; i++)
+            if (string.Equals(reviewed[i], fact, StringComparison.Ordinal)) return true;
+        return false;
+    }
+    public bool ShouldReport(string fact) => !string.IsNullOrEmpty(fact) && !HasReviewed(fact) && reported.Add(fact);
+    public bool Reviewed(string fact) => HasReviewed(fact);
+    public int ReviewedCount => reviewed.Count;
     public void Sent(int id, IEnumerable<string> facts) { reports[id] = new List<string>(facts); }
     public void Accepted(int id)
     {
         if (!reports.TryGetValue(id, out var facts)) return;
-        foreach (var fact in facts) reviewed.Add(fact);
+        foreach (var fact in facts)
+        {
+            if (!HasReviewed(fact))
+            {
+                reviewed.Add(fact);
+                while (reviewed.Count > MaxReviewed) reviewed.RemoveAt(0);
+            }
+        }
         reports.Remove(id);
     }
     public void Lost(int id) { reports.Remove(id); }
+}
+
+// Removes completed goal references and missing order entries from expedition state dictionaries.
+public static class ExpeditionPruning
+{
+    public static void KeepOnlyGoal<TGoal, TVal>(Dictionary<TGoal, TVal> map, TGoal current) where TGoal : class
+    {
+        if (map == null || map.Count == 0) return;
+        if (map.Count == 1 && current != null && map.ContainsKey(current)) return;
+        if (current != null && map.TryGetValue(current, out var keep))
+        {
+            map.Clear();
+            map[current] = keep;
+        }
+        else
+        {
+            map.Clear();
+        }
+    }
+
+    public static void PruneOldWork<TGoal, TVal>(Dictionary<TGoal, TVal> map, Queue<TGoal> order, TGoal current, int maxEntries) where TGoal : class
+    {
+        if (map == null || order == null || maxEntries < 1) return;
+        while (map.Count > maxEntries && order.Count > 0)
+        {
+            var oldest = order.Dequeue();
+            if (ReferenceEquals(oldest, current))
+            {
+                order.Enqueue(oldest);
+                if (map.Count <= 1) break;
+                continue;
+            }
+            map.Remove(oldest);
+        }
+    }
+
+    public static void PruneMissingOrders<TVal>(Dictionary<string, TVal> map, Func<int, bool> orderExists)
+    {
+        if (map == null || map.Count == 0 || orderExists == null) return;
+        bool hasDead = false;
+        foreach (var key in map.Keys)
+        {
+            int bar = key.IndexOf('|');
+            if (bar > 0 && int.TryParse(key.Substring(0, bar), out int id) && !orderExists(id))
+            {
+                hasDead = true;
+                break;
+            }
+        }
+        if (!hasDead) return;
+        var kept = new List<KeyValuePair<string, TVal>>(map.Count);
+        foreach (var kv in map)
+        {
+            int bar = kv.Key.IndexOf('|');
+            if (bar > 0 && int.TryParse(kv.Key.Substring(0, bar), out int id) && !orderExists(id))
+                continue;
+            kept.Add(kv);
+        }
+        map.Clear();
+        for (int i = 0; i < kept.Count; i++) map[kept[i].Key] = kept[i].Value;
+    }
 }
 
 // 잃은 광석 (2026-11-13, 사용자 "잃은 광석은 확보가 아니지. 회수해야 확보한거지"; 실기 6판 live-result-6 찾은 것 5): a gather step's

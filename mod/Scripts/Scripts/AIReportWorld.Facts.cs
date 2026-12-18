@@ -191,12 +191,11 @@ internal static class AIReportWorldGather
                     });
                 }
             }
-            if ((f.PlanStations ?? f.MemoryStations) != null)
+            if (f.SharedStations != null)
             {
-                foreach (var st in f.PlanStations ?? f.MemoryStations)
+                foreach (var st in f.SharedStations)
                 {
                     if (potTiles.Contains(st.tile)) continue;
-                    if (!AIPlaceGoal.IsCraftStation(server, st.id) && !AIMaintenanceRules.IsFacility(st.id.ToString())) continue;
                     snap.Stations.Add(new PlaceStationFact
                     {
                         Id = st.id.ToString(),
@@ -314,7 +313,7 @@ internal static class AIReportWorldGather
             PeerBaseLive = f.PeerBaseLive,
             Finds = f.FindAlertFacts ?? new FindEventFacts(),
             BaseBoundary = f.BoundaryFacts,
-            Host = new HostFacts { InWorld = f.HostInWorld, Distance = hostDist, Name = f.HostName ?? "" },
+            Host = new HostFacts { InWorld = f.HostInWorld, Distance = hostDist, Name = f.HostName ?? "", StillSeconds = f.HostStillSeconds },
             AvoidZones = f.AvoidZones ?? new List<AvoidZone>(),
             Places = places,
             Memory = f.MemoryCounts ?? new MemoryFacts(),

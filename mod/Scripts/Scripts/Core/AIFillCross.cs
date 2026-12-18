@@ -211,15 +211,40 @@ public static class AIFillCross
         if (nl > 0) p.Add("용암 #칸");
         return p.Count == 0 ? "빈 칸" : string.Join("·", p);
     }
+    /// <summary>Formats non-zero unfilled water, pit, and lava counts with their individual reasons.</summary>
+    public static List<string> UnfilledParts(int nw, string waterWhy, int np, string pitWhy, int nl, string lavaWhy, bool prefixGoalSide)
+    {
+        var parts = new List<string>(3);
+        string pfx = prefixGoalSide ? "목표 쪽 " : "";
+        if (nw > 0) parts.Add($"{pfx}메우지 않은 물 {nw}칸{(string.IsNullOrEmpty(waterWhy) ? "" : $"({waterWhy})")}");
+        if (np > 0) parts.Add($"{pfx}메우지 않은 구덩이 {np}칸{(string.IsNullOrEmpty(pitWhy) ? "" : $"({pitWhy})")}");
+        if (nl > 0) parts.Add($"{pfx}메우지 않은 용암 {nl}칸{(string.IsNullOrEmpty(lavaWhy) ? "" : $"({lavaWhy})")}");
+        return parts;
+    }
+    public static List<string> UnfilledPartsShape(int nw, string waterWhy, int np, string pitWhy, int nl, string lavaWhy, bool prefixGoalSide)
+    {
+        var parts = new List<string>(3);
+        string pfx = prefixGoalSide ? "목표 쪽 " : "";
+        if (nw > 0) parts.Add($"{pfx}메우지 않은 물 #칸{(string.IsNullOrEmpty(waterWhy) ? "" : $"({waterWhy})")}");
+        if (np > 0) parts.Add($"{pfx}메우지 않은 구덩이 #칸{(string.IsNullOrEmpty(pitWhy) ? "" : $"({pitWhy})")}");
+        if (nl > 0) parts.Add($"{pfx}메우지 않은 용암 #칸{(string.IsNullOrEmpty(lavaWhy) ? "" : $"({lavaWhy})")}");
+        return parts;
+    }
     /// <summary>5절: why a water / pit tile on the target's side was not a fill tile ("" it was one or it is no such tile).</summary>
     public static string WhyNot(FillCaps caps, FillKind k, bool inBase, bool banned = false)
     {
         if (k == FillKind.None) return "";
-        if (caps != null && caps.KindOff != null && caps.KindOff(k)) return $"전에 {WordObj(k)} 메우지 못해 10분 동안 {Word(k)} 메우기 안 함";   // 재검수 R1
+        if (caps != null && caps.KindOff != null && caps.KindOff(k))
+            return k == FillKind.Pit
+                ? "전에 구덩이를 메우지 못해 10분 동안 구덩이 메우기 안 함(구덩이는 다리가 아닌 블록으로만 메움)"
+                : $"전에 {WordObj(k)} 메우지 못해 10분 동안 {Word(k)} 메우기 안 함";
         if (caps == null || !caps.Any) return "블록 없음";
-        if (inBase) return "기지 안 물";
+        if (inBase) return $"기지 안 {Word(k)}";
         if (banned) return "전에 메우지 못한 칸";
-        if (!caps.Can(k)) return k == FillKind.Lava ? "용암 — 용암에 놓이는 블록 없음" : k == FillKind.Pit ? "구덩이에 놓이는 블록 없음" : "물에 놓이는 블록 없음";
+        if (!caps.Can(k))
+            return k == FillKind.Lava ? "용암 — 용암에 놓이는 블록 없음(다리는 물 전용)"
+                : k == FillKind.Pit ? "구덩이에 놓이는 블록 없음(다리는 물 전용)"
+                : "물에 놓이는 블록 없음";
         return "";
     }
 
@@ -281,5 +306,48 @@ public static class AIFillCross
         public bool Has(int x, int y) => _fails.ContainsKey((x, y));
         /// <summary>Counts a failure; true when this cell failed before (the walk stops).</summary>
         public bool Fail(int x, int y) { _fails.TryGetValue((x, y), out int n); _fails[(x, y)] = n + 1; return n >= 1; }
+    }
+
+    // Deduplicated per-tile target-side water/pit/lava/over-ground tally used by FrontClassify.
+    public sealed class FrontFillTally
+    {
+        private readonly HashSet<(int x, int y)> _seen = new HashSet<(int x, int y)>();
+        public readonly HashSet<(int x, int y)> OverGround = new HashSet<(int x, int y)>();
+        public int WaterN, PitN, LavaN;
+        public Dictionary<string, int> WaterWhy, PitWhy, LavaWhy;
+
+        public void Reset()
+        {
+            _seen.Clear();
+            OverGround.Clear();
+            WaterN = 0; PitN = 0; LavaN = 0;
+            WaterWhy = null; PitWhy = null; LavaWhy = null;
+        }
+
+        public void Note(int x, int y, FillKind k, bool waterOverGround, bool toward, FillCaps caps)
+        {
+            if (!toward) return;
+            if (waterOverGround) { OverGround.Add((x, y)); return; }
+            if (caps == null || k == FillKind.None) return;
+            if (!_seen.Add((x, y))) return;
+            if (k == FillKind.Water) WaterN++;
+            else if (k == FillKind.Pit) PitN++;
+            else if (k == FillKind.Lava) LavaN++;
+            string why = WhyNot(caps, k, caps.InBase != null && caps.InBase(x, y), caps.Banned?.Invoke(x, y) == true);
+            if (why == "") return;
+            var map = k == FillKind.Water ? (WaterWhy ?? (WaterWhy = new Dictionary<string, int>()))
+                : k == FillKind.Pit ? (PitWhy ?? (PitWhy = new Dictionary<string, int>()))
+                : (LavaWhy ?? (LavaWhy = new Dictionary<string, int>()));
+            map.TryGetValue(why, out int n); map[why] = n + 1;
+        }
+
+        public static string TopWhy(Dictionary<string, int> map)
+        {
+            string top = ""; int tn = 0;
+            if (map != null)
+                foreach (var kv in map)
+                    if (kv.Value > tn || (kv.Value == tn && string.CompareOrdinal(kv.Key, top) < 0)) { top = kv.Key; tn = kv.Value; }
+            return top;
+        }
     }
 }

@@ -29,19 +29,23 @@ public sealed class UnusedRoom
     readonly List<SortChest> _chests = new List<SortChest>();
     readonly Dictionary<string, int> _used = new Dictionary<string, int>(StringComparer.Ordinal);
     readonly float _x, _y;
-    public UnusedRoom(IList<SortChest> rows, ChestRoleTable roles, float fromX, float fromY)
+    readonly Func<int, int, int> _wayRank;
+    public bool HasRankSkipped { get; private set; }
+    public UnusedRoom(IList<SortChest> rows, ChestRoleTable roles, float fromX, float fromY, Func<int, int, int> wayRank = null)
     {
-        _x = fromX; _y = fromY;
+        _x = fromX; _y = fromY; _wayRank = wayRank;
         if (rows != null && roles != null) foreach (var c in rows) if (c != null && roles.IsUnused(c.Key)) _chests.Add(c);
     }
     // a gear piece takes one slot; a chest not seen takes one piece (its room is not known — Expand's rule, review-k12 C4)
     public int Left(SortChest c) => Math.Max(0, (c.Opened ? c.Free : 1) - (_used.TryGetValue(c.Key, out int u) ? u : 0));
     public SortChest Next()
     {
+        HasRankSkipped = false;
         SortChest best = null; float bd = 0;
         foreach (var c in _chests)
         {
             if (Left(c) <= 0) continue;
+            if (_wayRank != null && _wayRank(c.X, c.Y) > 0) { HasRankSkipped = true; continue; }
             float d = (c.X - _x) * (c.X - _x) + (c.Y - _y) * (c.Y - _y);
             if (best == null || d < bd || d == bd && string.CompareOrdinal(c.Key, best.Key) < 0) { best = c; bd = d; }
         }
@@ -105,7 +109,7 @@ public static class AIUnusedMove
     }
 
     public static List<GearMove> BagMovesStructured(GearJudged j, IList<GearPiece> pieces, string member, Func<SortChest> unusedTo, Func<GearPiece, string> shareTo,
-        ICollection<string> failed, List<GearMarkClearedNote> ev, out int waiting, List<GearMoveDeferredNote> deferred = null)
+        ICollection<string> failed, List<GearMarkClearedNote> ev, out int waiting, List<GearMoveDeferredNote> deferred = null, Func<bool> unusedRankSkipped = null, Func<bool> shareRankSkipped = null)
     {
         waiting = 0; var res = new List<GearMove>();
         if (j == null || pieces == null) return res;
@@ -123,13 +127,22 @@ public static class AIUnusedMove
             if (e.Value == Judge.Unused)
             {
                 var c = unusedTo?.Invoke();
-                if (c == null) { waiting++; continue; }
+                if (c == null)
+                {
+                    if (unusedRankSkipped == null || !unusedRankSkipped()) waiting++;
+                    continue;
+                }
                 mv.To = Where(c); mv.ToKey = c.Key;
             }
             else
             {
                 string to = shareTo?.Invoke(p);
-                if (string.IsNullOrEmpty(to)) { deferred?.Add(new GearMoveDeferredNote(GearDeferKind.ShareNoRoom, p.Item, p.Slot)); continue; }
+                if (string.IsNullOrEmpty(to))
+                {
+                    if (shareRankSkipped == null || !shareRankSkipped())
+                        deferred?.Add(new GearMoveDeferredNote(GearDeferKind.ShareNoRoom, p.Item, p.Slot));
+                    continue;
+                }
                 mv.To = to;
             }
             res.Add(mv);

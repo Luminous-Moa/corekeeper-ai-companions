@@ -21,7 +21,7 @@ public static class AIActions
         ["travel_turn"] = new AIAction { Stale = (w, p, c) => AITravel.Stale(w, p, c) },
         ["gather_group"] = new AIAction { Make = c => AIGathering.Make(c), Stale = (w, p, c) => AIGathering.Stale(w, p, c) },
         ["follow"] = new AIAction { Make = c => new FollowSkill(c.entity, string.IsNullOrEmpty(c.targetLabel) ? "호스트" : c.targetLabel, c.offScreen, c.lastKnown) },   // N2: off screen
-        ["wait"] = new AIAction { Make = c => c.entity != Unity.Entities.Entity.Null ? (AISkill)new HostWatchSkill(c.entity) : new WaitSkill(AIBrain.Settings().waitSeconds) { Key = string.IsNullOrEmpty(c.key) ? "wait" : c.key } },
+        ["wait"] = new AIAction { Make = c => c.entity != Unity.Entities.Entity.Null ? (AISkill)new HostWatchSkill(c.entity, c.targetLabel) : new WaitSkill(AIBrain.Settings().waitSeconds) { Key = string.IsNullOrEmpty(c.key) ? "wait" : c.key } },
         // Gathering and exploration avoid explosive walls at entry and on every replan.
         ["dig"] = new AIAction { Make = c => new TunnelSkill(c.tile, c.digWall, c.digOpenEnough, c.targetLabel) { CloseWall = c.digFillOnly ? TunnelSkill.WallsClosed : null, EdgeOk = c.digEdgeOk, Arrive = c.digArrive, AvoidExplosive = c.digAvoidExplosive, WalkOnly = c.digWalkOnly, NoExplosive = c.exploreDig != 0 || AIBrain.GatherScriptGoal, MaxFills = c.digMaxFills }, Stale = DigStale },
         // 폭발 벽 2차 C5: the gather script's R6x: one swing at the way's explosive wall
@@ -175,10 +175,16 @@ public static class AIActions
         if (c.digWall && AIVision.CanSee(AIBody.Pos(server, player), c.tile))
         {
             var tr = new AITileReader(server);
-            if (!tr.HasWall(c.tile, out var wall, out _, out _)) return "파 들어갈 대상 벽이 이미 없음";
-            if (AIWallData.TryGet(server, wall.tileset, out _, out _, out ObjectID obj) && AIWayLayer.PlacedWallCloser(server, player)(c.tile, obj))
-                return "기지 안 놓인 벽으로 분류되어 채집 불가";
-            if (AIEdge.IsProtectedWall(c.tile)) return "공용 기지 둘레·문 옆 벽이라 채집 불가";
+            tr.Read(c.tile, out var cell);
+            if (!cell.HasWall && !cell.HasRoot) return "파 들어갈 대상 벽이 이미 없음";
+            bool allowTrappedEdge = AIBrain.MoveTrappedEdgeKey(c.key);
+            bool allowTrappedPlaced = AIBrain.MoveTrappedOpenKey(c.key);
+            bool isPlaced = cell.HasWall && !allowTrappedPlaced
+                && AIWallData.TryGet(server, cell.Wall.tileset, out _, out _, out ObjectID obj)
+                && AIWayLayer.PlacedWallCloser(server, player)(c.tile, obj);
+            bool isProtWall = cell.HasWall && !allowTrappedEdge && AIEdge.IsProtectedWall(c.tile);
+            bool isProtRoot = !cell.HasWall && cell.HasRoot && !allowTrappedEdge && AIEdge.IsProtectedRoot(c.tile);
+            return AIBaseGuard.DigStaleReason(cell.HasWall, cell.HasRoot, isPlaced, isProtWall, isProtRoot, allowTrappedEdge, allowTrappedPlaced);
         }
         return null;
     }

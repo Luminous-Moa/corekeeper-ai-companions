@@ -10,15 +10,27 @@ public static partial class AIBasePlan
 {
     // ------------------------------------------------------------------ /ai base 설계 (HostCommand)
 
-    public const string HostHelp = "/ai base 설계 · /ai base 설계 다시";
+    public const string HostHelp = "/ai base 설계 · /ai base 설계 다시 · /ai base 설계 메모";
+    public const string PrefHelp = "/ai base 설계 메모 [보기 | 추가 <내용> | 수정 <id> <내용> | 삭제 <id> | 비우기]";
 
-    /// <summary>'/ai base 설계 [다시]' (AIBase.Command, only with the switch on — off: the list below, as before).</summary>
+    /// <summary>'/ai base 설계 [다시 | 메모 ...]' (AIBase.Command, only with the switch on — off: the list below, as before).</summary>
     public static void HostCommand(World server, Entity player, string[] parts)
     {
         string sub = parts.Length >= 4 ? parts[3].ToLowerInvariant() : "";
+        if (_load == AIBasePlanStore.Load.Future && _world == AIPlayerSpikeMod.WorldId)
+        {
+            AIPlayerSpikeMod.Reply("기지 설계: base-plan.json이 새 버전이라 읽거나 고치지 않음");
+            return;
+        }
         if (!CurrentWorldLoaded) { AIPlayerSpikeMod.Reply("기지 설계: 아직 읽지 못함(조금 뒤 다시)"); return; }
+        bool basesLoaded = AIBase.BasesLoaded(_world);
         var l = LookNow(); var rec = _set.Find(l.BaseId);
-        if (sub == "" || sub == "보기") { AIPlayerSpikeMod.Reply(Summary(rec, l) + " · " + HostHelp); return; }
+        if (sub == "" || sub == "보기")
+        {
+            if (basesLoaded) SyncPrefsForPoint(l.X, l.Y);
+            AIPlayerSpikeMod.Reply(Summary(rec, l) + " · " + HostHelp);
+            return;
+        }
         if (sub == "다시")
         {
             long now = NowMs;
@@ -28,7 +40,62 @@ public static partial class AIBasePlan
             if (rec != null) Save(null);   // stuck keys released
             return;
         }
+        if (sub == "메모")
+        {
+            PrefHostCommand(basesLoaded, l, parts);
+            return;
+        }
         AIPlayerSpikeMod.Reply("기지 설계: " + HostHelp);
+    }
+
+    static void PrefHostCommand(bool basesLoaded, BasePlanLook l, string[] parts)
+    {
+        string act = parts.Length >= 5 ? parts[4].ToLowerInvariant() : "보기";
+        if (act == "보기")
+        {
+            if (basesLoaded) SyncPrefsForPoint(l.X, l.Y);
+            AIPlayerSpikeMod.Reply($"기지 설계 메모({_set.Prefs.Count}/{AIBasePlanPrefs.MaxItems}): {AIBasePlanPrefs.FormatList(_set.Prefs)} · {PrefHelp}");
+            return;
+        }
+        PlanPrefInput input;
+        if (act == "추가")
+        {
+            if (parts.Length < 6) { AIPlayerSpikeMod.Reply("기지 설계 메모: " + PrefHelp); return; }
+            input = new PlanPrefInput { Add = new List<string> { string.Join(" ", parts, 5, parts.Length - 5) } };
+        }
+        else if (act == "수정")
+        {
+            if (parts.Length < 7) { AIPlayerSpikeMod.Reply("기지 설계 메모: " + PrefHelp); return; }
+            input = new PlanPrefInput { Set = new List<(string, string)> { (parts[5], string.Join(" ", parts, 6, parts.Length - 6)) } };
+        }
+        else if (act == "삭제")
+        {
+            if (parts.Length < 6) { AIPlayerSpikeMod.Reply("기지 설계 메모: " + PrefHelp); return; }
+            input = new PlanPrefInput { Remove = new List<string> { parts[5] } };
+        }
+        else if (act == "비우기")
+        {
+            input = new PlanPrefInput { Clear = true };
+        }
+        else
+        {
+            AIPlayerSpikeMod.Reply("기지 설계 메모: " + PrefHelp);
+            return;
+        }
+        if (!basesLoaded)
+        {
+            AIPlayerSpikeMod.Reply("기지 설계: 아직 읽지 못함(조금 뒤 다시)");
+            return;
+        }
+        SyncPrefsForPoint(l.X, l.Y);
+        var res = AIBasePlanPrefs.Apply(_set, input, l.X, l.Y);
+        if (res.Changed) Save(null);
+        if (res.Errors.Count > 0 && !res.Changed && !res.Tried)
+            AIPlayerSpikeMod.Reply("기지 설계 메모: " + string.Join("; ", res.Errors));
+        else if (res.Errors.Count > 0)
+            AIPlayerSpikeMod.Reply($"기지 설계 메모: {AIBasePlanPrefs.FormatSummary(res, null)} (오류: {string.Join("; ", res.Errors)})");
+        else
+            AIPlayerSpikeMod.Reply($"기지 설계 메모: {AIBasePlanPrefs.FormatSummary(res, null)} (현재 {_set.Prefs.Count}/{AIBasePlanPrefs.MaxItems})");
     }
 
     // TPC R1 (live-2-result-r1 결함 후보 1): the runner's hourly cap (8 calls of every kind) holds a queued judgement — said, not silent
@@ -51,10 +118,11 @@ public static partial class AIBasePlan
     static string Summary(BasePlanRecord rec, BasePlanLook l)
     {
         string area = l.AreaOn ? $"범위 {l.AreaSource ?? "없음"} rev {l.AreaRev}" : "범위 꺼짐(S1 지도)";
-        if (rec == null) return $"기지 설계: 기지 ({l.X},{l.Y}) 설계 없음 · {area}{(_brain.Pending(AIBasePlanFlow.BasePlan, l.BaseId) ? " · 판단 중" : "")}";
+        string prefs = _set != null && _set.Prefs.Count > 0 ? $" · 선호 {_set.Prefs.Count}건" : "";
+        if (rec == null) return $"기지 설계: 기지 ({l.X},{l.Y}) 설계 없음 · {area}{prefs}{(_brain.Pending(AIBasePlanFlow.BasePlan, l.BaseId) ? " · 판단 중" : "")}";
         int placed = rec.Slots.FindAll(s => s.State == BasePlanSlot.Placed).Count, stuck = rec.Signals.FindAll(s => s.Stuck).Count;
         long age = Math.Max(0, UnixSec - rec.Unix);
-        return $"기지 설계: 기지 ({rec.BaseX},{rec.BaseY}){(!rec.AtPoint(l.X, l.Y) ? $"(지금 지점 ({l.X},{l.Y})와 다름)" : "")} · 구역 {string.Join(",", rec.Zones.ConvertAll(z => z.Id + "(" + z.Kind + ")"))} · 자리 {rec.Slots.Count}(놓임 {placed}) · 캐기 일감 {rec.Digs.Count}{WidenShow(rec)} · 신호 {rec.Signals.Count}(막힘 {stuck}) · {age / 60}분 전 · {area}{(_brain.Pending(AIBasePlanFlow.BasePlan, l.BaseId) ? " · 판단 중" : "")}{(DigOn ? "" : " · 벽 캐기 꺼짐")}{(rec.Farm != null ? " · " + AIFarmPlanFacts.Report(rec.Farm) : "")}";
+        return $"기지 설계: 기지 ({rec.BaseX},{rec.BaseY}){(!rec.AtPoint(l.X, l.Y) ? $"(지금 지점 ({l.X},{l.Y})와 다름)" : "")} · 구역 {string.Join(",", rec.Zones.ConvertAll(z => z.Id + "(" + z.Kind + ")"))} · 자리 {rec.Slots.Count}(놓임 {placed}) · 캐기 일감 {rec.Digs.Count}{WidenShow(rec)} · 신호 {rec.Signals.Count}(막힘 {stuck}) · {age / 60}분 전 · {area}{prefs}{(_brain.Pending(AIBasePlanFlow.BasePlan, l.BaseId) ? " · 판단 중" : "")}{(DigOn ? "" : " · 벽 캐기 꺼짐")}{(rec.Farm != null ? " · " + AIFarmPlanFacts.Report(rec.Farm) : "")}";
     }
 
     // ------------------------------------------------------------------ test commands (/ai baseplan …, behind testcmds.on)

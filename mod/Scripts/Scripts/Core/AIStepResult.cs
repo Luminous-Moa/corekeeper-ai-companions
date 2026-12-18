@@ -36,6 +36,7 @@ public struct StepEndIn
     public string BasisCore;                       // unmodified input basis preserved verbatim inside Basis (StepBasis.BaseWords)
     public string BasisReason;                     // the basis failure-memory reason code (StepBasis.Reason)
     public bool MoveBlocked;                       // structured movement/access block signal from execution or refusal
+    public ErrandFailKind ErrandFail;              // structured chest-errand failure kind when ended from a chest errand
     public List<string> RelatedItems;              // structured English ObjectIDs related to this step end
     public int AgainN; public string AgainWords;   // the same step and shortage blocked again within 30 min (BlockRepeat): n and its words
     public long Done;                              // work already done on the ending goal before ClearGoal (take/store/smelt/gather more/craft more)
@@ -94,6 +95,7 @@ public sealed class StepResult
     public StepHandling Handling;
     public long Done;                              // work already done on the ending goal when it ended (carried into PlanHeld)
     public bool MoveBlocked;                       // whether this step ended due to a movement or route access block
+    public ErrandFailKind ErrandFail;              // structured chest-errand failure kind when ended from a chest errand
     public List<string> RelatedItems = new List<string>();   // structured English ObjectIDs related to this end (never null)
     public long FailToken;
     public long DirectFailActId;
@@ -191,6 +193,7 @@ public sealed class StepResult
         copy.Handling = src.Handling;
         copy.Done = src.Done;
         copy.MoveBlocked = src.MoveBlocked;
+        copy.ErrandFail = src.ErrandFail;
         copy.RelatedItems = src.RelatedItems == null ? new List<string>() : new List<string>(src.RelatedItems);
         copy.FailToken = src.FailToken;
         copy.DirectFailActId = src.DirectFailActId;
@@ -403,6 +406,7 @@ public static partial class AIStepResult
             Orders = OrdersOf(x.GoalOrders, x.Carried), Ended = x.Ended, Done = x.Done > 0 ? x.Done : 0, GoalRev = x.GoalRev, StopAnswerReport = x.AnswerReport,
             RelatedItems = CleanRelatedItems(x.RelatedItems),
             FailToken = x.FailToken, DirectFailActId = x.DirectFailActId, HasFacilityAccessBlock = x.HasFacilityAccessBlock, LiveNoPath = x.LiveNoPath,
+            ErrandFail = x.ErrandFail,
         };
         var path = x.Path;
         if (x.Soft && (path == StepPath.ExecBlocked || path == StepPath.CannotStart || path == StepPath.Orphaned || path == StepPath.Unconfirmed)) path = StepPath.SoftFail;

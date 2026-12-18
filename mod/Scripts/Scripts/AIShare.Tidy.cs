@@ -165,14 +165,19 @@ public static partial class AIShare
         if (!string.IsNullOrEmpty(AIItems.HealInfo(server, id, 0))) return n.Contains("Potion") || n.Contains("Salve") || n.Contains("Bandage") ? ShareKind.Healing : ShareKind.Food;
         return ShareKind.Other;
     }
-    // Every tidy path uses the same destination and reports a missing chest once until one is found.
+    // Every tidy path selects healthy chests (maxRank=0) and suppresses StorageTidyNoChest when chests exist but were rank-excluded.
     private static ShareChestSpot TidyChest(World w, Entity p, ShareBase main, TidyPut item)
     {
         if (!Enum.TryParse(item.Item, out ObjectID id)) return null;
         var m = M;
-        var spot = DepositChestIn(w, p, id, m.X, m.Y, main);
+        bool skippedByRank = false;
+        var spot = DepositChestIn(w, p, id, m.X, m.Y, main, maxRank: 0, onRankSkipped: v => skippedByRank = v);
         string key = "tidy-nochest:" + item.Item;
         if (spot != null) m.Said.Remove(key);
+        else if (skippedByRank)
+        {
+            AIPlayerSpikeMod.Log($"SHARE {AIAgent.Cur.Name}: tidy chest for {item.Item} {item.Put} skipped (only failed/blocked chests available)");
+        }
         else if (m.Said.Add(key))
         {
             AIPlanner.AddEventRecord(EventRecord.StorageTidyNoChest(item.Item, item.Put, AIShareBases.WordOf(SharedBases(), main)), force: false);
@@ -181,6 +186,12 @@ public static partial class AIShare
         return spot;
     }
 
-    // M5: a tidy store that failed leaves that item out of this plan's tidy (the member's own gate, M.Tidy)
-    public static void TidyFailed(string planSource, string item) { M.Tidy.Failed(planSource, item); AIPlayerSpikeMod.Log($"SHARE {AIAgent.Cur.Name}: tidy failed for {item} ({planSource}); left out of this plan's tidy"); }
+    // Records a failed tidy store; WalkBlocked retries up to ShareTidyGate.MaxWalkRetries before excluding the item from this plan.
+    public static void TidyFailed(string planSource, string item, ErrandFailKind errandFail = ErrandFailKind.Other)
+    {
+        bool excluded = M.Tidy.Failed(planSource, item, errandFail);
+        AIPlayerSpikeMod.Log(excluded
+            ? $"SHARE {AIAgent.Cur.Name}: tidy failed for {item} ({planSource}); left out of this plan's tidy"
+            : $"SHARE {AIAgent.Cur.Name}: tidy walk blocked for {item} ({planSource}); retry allowed ({M.Tidy.WalkRetriesOf(planSource, item)}/{ShareTidyGate.MaxWalkRetries})");
+    }
 }

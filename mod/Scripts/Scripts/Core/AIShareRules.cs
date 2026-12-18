@@ -448,15 +448,36 @@ public sealed class ShareTidyGate
 {
     private readonly HashSet<PlanStep> _t2 = new HashSet<PlanStep>();
     private readonly HashSet<string> _failed = new HashSet<string>(StringComparer.Ordinal);
+    private readonly Dictionary<string, int> _walkRetries = new Dictionary<string, int>(StringComparer.Ordinal);
     private string _source;
     public const string TidyKind = "tidy", DepositKind = "deposit";
+    public const int MaxWalkRetries = 2;
     // T1: the last step was done, the member is at the shared base and the last step was not itself a tidy
     public bool T1(bool lastDone, bool atBase, string lastKind) => lastDone && atBase && lastKind != TidyKind;
     // T2: before the step that leaves the base, once for that step object
     public bool T2(PlanStep next, bool leaves, bool atBase) => next != null && leaves && atBase && _t2.Add(next);
-    public void Failed(string source, string item) { Source(source); if (!string.IsNullOrEmpty(item)) _failed.Add(item); }
+    public void Failed(string source, string item) => Failed(source, item, ErrandFailKind.Other);
+    // WalkBlocked allows up to MaxWalkRetries retries into healthy chests before excluding the item from this plan's tidy.
+    public bool Failed(string source, string item, ErrandFailKind errandFail)
+    {
+        Source(source);
+        if (string.IsNullOrEmpty(item)) return false;
+        if (errandFail == ErrandFailKind.WalkBlocked)
+        {
+            int tries = (_walkRetries.TryGetValue(item, out int cur) ? cur : 0) + 1;
+            _walkRetries[item] = tries;
+            if (tries <= MaxWalkRetries) return false;
+        }
+        _failed.Add(item);
+        return true;
+    }
+    public int WalkRetriesOf(string source, string item)
+    {
+        Source(source);
+        return !string.IsNullOrEmpty(item) && _walkRetries.TryGetValue(item, out int n) ? n : 0;
+    }
     public ICollection<string> FailedFor(string source) { Source(source); return _failed; }
-    private void Source(string s) { if (s != _source) { _source = s; _failed.Clear(); _t2.Clear(); } }
+    private void Source(string s) { if (s != _source) { _source = s; _failed.Clear(); _walkRetries.Clear(); _t2.Clear(); } }
 }
 
 // §11 여러 기지 (2026-11-13 사용자: "기지는 무조건 공용", "파밍 재료는 본 기지에서"; HEAD: 맡기기는 그 시설이 있는 기지): the world's

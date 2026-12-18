@@ -131,13 +131,22 @@ export function prefillFromMemory(mem) {
   };
 }
 
+const CORE_BOSS_STATUES = new Set(['o:4101', 'o:4102', 'o:4103']);
+
+// Returns true for early core boss statues that only open recipes after activation.
+const isBossStatue = (g, k) => {
+  const base = g.nodes[k]?.facts?.base;
+  if (base) return !!(base.bossStatue || base.crafting?.type?.name === 'BossStatue');
+  return CORE_BOSS_STATUES.has(k);
+};
+
 // The part of the graph open to one character.
 export function openView(g, known) {
   const open = new Set(['o:6000']), stations = new Set(), recipes = new Set();   // the player itself (hand recipes) is always open
   const seen = new Set((known.seenId || []).map((id) => `o:${id}`));   // seen with its own eyes (a monster's numbers open on this)
   for (const id of [...(known.seenId || []), ...(known.heldId || [])]) open.add(`o:${id}`);
   for (const t of known.tiles || []) for (const e of outE(g, `t:${t}`, 'tile_is')) open.add(e[2]);
-  for (const k of open) if (inE(g, k, 'crafted_at').length) stations.add(k);
+  for (const k of open) if (inE(g, k, 'crafted_at').length && !isBossStatue(g, k)) stations.add(k);
   for (const e of inE(g, 'o:6000', 'hand_craft')) recipes.add(e[1]);
   for (const s of stations) for (const e of inE(g, s, 'crafted_at')) recipes.add(e[1]);
   for (const r of recipes) { open.add(r); for (const e of inE(g, r, 'ingredient')) open.add(e[1]); }

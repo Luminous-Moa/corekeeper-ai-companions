@@ -240,6 +240,7 @@ public static class AIApproachRules
     static bool JudgePre(World server, Entity player, AICombatSense.Reads sense, AICombatSense.Foe f, float now, Run run, ApproachParams A)
     {
         if (AIBrain.CombatScriptRecoveryWait) return false;
+        if (AIWayLayer.Memory.InRespawnGrace(now)) return false;
         if (run.Pre.ContainsKey(f.E) || run.SkipUntil.ContainsKey(f.E)) return false;
         if (run.Bans.Banned(f.E, now)) { SaySkip(run, f, "방금 놓음(전투 스크립트가 맡지 않음)"); return false; }
         var em = server.EntityManager;
@@ -282,6 +283,7 @@ public static class AIApproachRules
     static bool JudgeLoop(World server, Entity player, AICombatSense.Reads sense, float now, float range, Run run)
     {
         if (AIBrain.CombatScriptRecoveryWait) return false;
+        if (AIWayLayer.Memory.InRespawnGrace(now)) return false;
         long id = run.Loop.FightAsk;
         AICombatSense.Foe f = null;
         foreach (var x in sense.Foes) if (RetreatLoop.Key(x.E.Index, x.E.Version) == id) { f = x; break; }

@@ -936,6 +936,29 @@ public static class AIBaseGuard
     // self-defence #3 "체력이 줄어듦(-5)" — that one set the health below the max with conditions: AIVitals.ArenaGo).
     public static int HurtAmount(int hp0, int hp1, int max1) => Math.Max(0, Math.Min(hp0, max1) - hp1);
 
+    // Returns true when health dropped solely due to proportional scaling from a lower max health (buff expiry / hunger), with no new game damage tick.
+    public static bool IsMaxHealthScaleDrop(int hp0, int max0, int hp1, int max1, bool damageTickNew)
+    {
+        if (damageTickNew || max0 <= 0 || max1 <= 0 || max1 >= max0 || hp0 <= 0 || hp1 <= 0 || hp1 >= hp0) return false;
+        int expectedFloor = (int)Math.Floor(hp0 * (double)max1 / max0);
+        return hp1 >= expectedFloor - 1;
+    }
+
+    // Rebases prior health samples when a proportional max-HP scale drop is suppressed, preserving real prior hits in the window.
+    public static void RebaseMaxHealthScale(int count, Func<int, int> hpAt, Func<int, int> maxAt, Action<int, int, int> setAt, int oldHp, int oldMax, int newHp, int newMax)
+    {
+        if (count <= 0 || newMax <= 0) return;
+        for (int i = 0; i < count; i++)
+        {
+            int hp = hpAt(i), mx = maxAt(i);
+            if (mx > newMax && hp > 0)
+            {
+                int nh = (hp == oldHp && mx == oldMax) ? newHp : Math.Min(hp, (int)Math.Floor(hp * (double)newMax / mx));
+                setAt(i, nh, newMax);
+            }
+        }
+    }
+
     // 재실기 5 후속 (live-2d1a-5): the looks over the last `seconds` of a health history (AIVitals.HurtRecently / HpChange,
     // samples every 0.5 s, oldest first) — here so the test-set health's rebase (AITestRules.TestHpRebase) is checked
     // against the very look self-defence's '체력이 줄어듦' and the combat checks' hurt make. The sample compared with is the
@@ -1310,6 +1333,22 @@ public static class AIBaseGuard
     {
         if (!isProtected || allowEdge || inEdgeOk) return null;
         return "공용 기지 둘레·문 옆 큰 뿌리를 지나는 길이라 굴착 불가";
+    }
+
+    // Pre-start stale guard for visible dig-wall / dig-root targets; honors trapped-escape allowance matching WalkPolicy.
+    public static string DigStaleReason(bool hasWall, bool hasRoot, bool isPlacedWall, bool isProtectedWall, bool isProtectedRoot, bool allowTrappedEdge, bool allowTrappedPlaced)
+    {
+        if (!hasWall && !hasRoot) return "파 들어갈 대상 벽이 이미 없음";
+        if (hasWall)
+        {
+            if (!allowTrappedPlaced && isPlacedWall) return "기지 안 놓인 벽으로 분류되어 채집 불가";
+            if (!allowTrappedEdge && isProtectedWall) return "공용 기지 둘레·문 옆 벽이라 채집 불가";
+        }
+        else if (!allowTrappedEdge && isProtectedRoot)
+        {
+            return "공용 기지 둘레·문 옆 뿌리라 채집 불가";
+        }
+        return null;
     }
     public static string DoorFallText((int x, int y) d) => $"기지 문 ({d.x},{d.y}) 옆 벽 — 캐면 문이 떨어짐(문은 가방으로 들어감, 단계 3 실측) — 문 칸이 열려 둘레가 열림(적 지나감)";
 

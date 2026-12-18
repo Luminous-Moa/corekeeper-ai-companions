@@ -29,8 +29,17 @@ public readonly struct ChestWay
     public readonly long AtUnix;         // when the walk found none (0: no record)
     public readonly bool HasFrom; public readonly int FromX, FromY;   // where the member stood then (not known for every writer)
     public readonly string Why;          // the walk's own words (game words; "" when not given)
-    public ChestWay(bool noWay, long atUnix, bool hasFrom, int fromX, int fromY, string why)
-    { NoWay = noWay; AtUnix = atUnix; HasFrom = hasFrom; FromX = fromX; FromY = fromY; Why = why ?? ""; }
+    public readonly bool ToolSeal;       // sealed behind confirmed tool-short wall(s)
+    public readonly int NeedDamage;      // minimum damage reduction of the sealing wall(s)
+    public readonly int TestedDamage;    // planned mining damage at check/report time (-1 unknown)
+    public readonly string SealedBy;     // peer name when surfaced from a peer's AIWayMemory ("" for own record)
+    public ChestWay(bool noWay, long atUnix, bool hasFrom, int fromX, int fromY, string why,
+        bool toolSeal = false, int needDamage = 0, int testedDamage = -1, string sealedBy = "")
+    {
+        NoWay = noWay; AtUnix = atUnix; HasFrom = hasFrom; FromX = fromX; FromY = fromY; Why = why ?? "";
+        ToolSeal = toolSeal && needDamage > 0; NeedDamage = ToolSeal ? needDamage : 0;
+        TestedDamage = testedDamage; SealedBy = sealedBy ?? "";
+    }
 }
 
 public sealed class AIWorldBaseSet
@@ -395,19 +404,36 @@ public static class AIWorldBaseRules
     // the latest open host instruction the report carried (id ≤ reqOrderSeq) whose words are about a base and that no base action was
     // applied for yet (applied: OrderKey, the same set Gate reads) — once per instruction and across members as before (Gate).
     public static HostOrder OrderFor(string order, IDictionary<int, string> orders, AIHostOrders list, int reqOrderSeq, ICollection<string> applied = null)
+        => OrderForCore(order, orders, list, reqOrderSeq, applied, requireBaseWord: true, acceptAnswered: false, out _);
+
+    internal static HostOrder OrderForCore(string order, IDictionary<int, string> orders, AIHostOrders list, int reqOrderSeq, ICollection<string> applied, bool requireBaseWord, bool acceptAnswered, out List<HostOrder> directCands)
     {
+        directCands = new List<HostOrder>();
         if (list == null) return null;
-        var cands = new List<HostOrder>();
+        var cands = directCands;
         var latest = list.Latest;
-        bool claims = Accepts(order);
-        if (latest != null && latest.Open && AIPlanRules.OrderApplies(reqOrderSeq, latest.Id) && Accepts(order)) cands.Add(latest);
+        bool orderAccepts = Accepts(order, acceptAnswered);
+        bool claims = orderAccepts;
+        if (latest != null && latest.Open && AIPlanRules.OrderApplies(reqOrderSeq, latest.Id) && orderAccepts)
+        {
+            cands.Add(latest);
+        }
+        else if (!requireBaseWord && orderAccepts && reqOrderSeq > 0)
+        {
+            var orig = list.Find(reqOrderSeq);
+            bool putOff = orders != null && orders.TryGetValue(reqOrderSeq, out string ov) && PutsOff(ov);
+            if (orig != null && orig.Open && orig.State != "미룸" && !putOff)
+                cands.Add(orig);
+        }
         if (orders != null)
             foreach (var kv in orders)
             {
-                if (Accepts(kv.Value)) claims = true;
+                if (requireBaseWord && Accepts(kv.Value, acceptAnswered)) claims = true;
                 var o = list.Find(kv.Key);
-                if (o != null && o != latest && o.Open && AIPlanRules.EarlierOrderApplies(o.Id, reqOrderSeq) && Accepts(kv.Value) && !cands.Contains(o)) cands.Add(o);
+                if (o != null && o != latest && o.Open && AIPlanRules.EarlierOrderApplies(o.Id, reqOrderSeq) && Accepts(kv.Value, acceptAnswered) && !cands.Contains(o)) cands.Add(o);
             }
+        if (!requireBaseWord)
+            return cands.Count > 0 ? cands[0] : null;
         foreach (var o in cands) if (TalksOfBase(o.Text)) return o;
         if (claims)
         {
@@ -418,12 +444,15 @@ public static class AIWorldBaseRules
             if (PutsOff(order) && reqOrderSeq > 0) refused.Add(reqOrderSeq);
             HostOrder best = null;
             foreach (var o in list.OpenAll())
-                if (o != null && o.State != "미룸" && !refused.Contains(o.Id) && AIPlanRules.EarlierOrderApplies(o.Id, reqOrderSeq) && TalksOfBase(o.Text) && (applied == null || !applied.Contains(OrderKey(o))) && (best == null || o.Id > best.Id)) best = o;
+                if (o != null && o.State != "미룸" && !refused.Contains(o.Id) && AIPlanRules.EarlierOrderApplies(o.Id, reqOrderSeq)
+                    && TalksOfBase(o.Text)
+                    && (applied == null || !applied.Contains(OrderKey(o)))
+                    && (best == null || o.Id > best.Id)) best = o;
             if (best != null) return best;
         }
         return cands.Count > 0 ? cands[0] : null;
     }
-    private static bool Accepts(string v) { string st = AIPlanRules.OrderState(v); return st == "따름" || st == "끝남"; }
+    private static bool Accepts(string v, bool acceptAnswered) { string st = AIPlanRules.OrderState(v); return st == "따름" || st == "끝남" || (acceptAnswered && st == "답함"); }
     private static bool PutsOff(string v) { string st = AIPlanRules.OrderState(v); return st == "미룸" || st == "포기"; }   // 검수 G1: defer / drop
 
     // 검수 1 B3 (review-1.md 탐침 D: the same open instruction followed again from another place added a second outpost): the
@@ -505,6 +534,16 @@ public static class AIWorldBaseRules
             }
         }
         return BaseChange.Kept(act, BaseKeepKind.UnknownAction, x, y, before);
+    }
+
+    public static bool EffectiveMainMoved(BaseChange c)
+    {
+        if (c == null || !c.Changed || c.Act != MoveMain || c.Before == null || c.After == null) return false;
+        int bx = c.Before.MainSet ? c.Before.MainX : 0;
+        int by = c.Before.MainSet ? c.Before.MainY : 0;
+        int ax = c.After.MainSet ? c.After.MainX : 0;
+        int ay = c.After.MainSet ? c.After.MainY : 0;
+        return bx != ax || by != ay;
     }
 
     // what changed, as the model and the host read it (null: nothing changed)
