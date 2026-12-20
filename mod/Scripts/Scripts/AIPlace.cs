@@ -295,17 +295,37 @@ public static class AIPlaceSpot
     public static string NoPlaceShape(AITileReader tr, int2 t) =>
         AIPlaceGrid.SpawnPad(t.x, t.y) ? "코어 스폰 받침(#x#)이라 게임이 놓기를 받지 않음(실측)" : IsImmune(tr, t) ? "보호 구역(immune)이라 게임이 놓기를 받지 않음" : null;
 
+    internal static bool IsWallTileItem(ObjectID item)
+    {
+        ObjectInfo info = item != ObjectID.None ? PugDatabase.GetObjectInfo(item, 0) : null;
+        return info != null && info.tileType.IsWallTile();
+    }
+
     public static bool ForTile(World server, Entity player, ObjectID item, int2 anchor, bool allowImmune, HashSet<int2> badStands, int2? preferStand, out Spot spot, out string note, bool standOnly = false)
         => ForTile(server, player, item, anchor, allowImmune, badStands, preferStand, out spot, out note, out _, standOnly);
 
     internal static bool ForTile(World server, Entity player, ObjectID item, int2 anchor, bool allowImmune, HashSet<int2> badStands, int2? preferStand, out Spot spot, out string note, out bool noStand, bool standOnly = false, bool fillMode = false, bool groundFix = false)
-        => ForTile(server, player, item, anchor, allowImmune, badStands, preferStand, out spot, out note, out _, out _, out noStand, standOnly, fillMode, groundFix);
+        => ForTile(server, player, item, anchor, allowImmune, badStands, preferStand, out spot, out note, out _, out _, out noStand, out _, standOnly, fillMode, groundFix);
 
     internal static bool ForTile(World server, Entity player, ObjectID item, int2 anchor, bool allowImmune, HashSet<int2> badStands, int2? preferStand, out Spot spot, out string note, out string noteShape, out string noteTarget, out bool noStand, bool standOnly = false, bool fillMode = false, bool groundFix = false)
+        => ForTile(server, player, item, anchor, allowImmune, badStands, preferStand, out spot, out note, out noteShape, out noteTarget, out noStand, out _, standOnly, fillMode, groundFix);
+
+    internal static bool ForTile(World server, Entity player, ObjectID item, int2 anchor, bool allowImmune, HashSet<int2> badStands, int2? preferStand, out Spot spot, out string note, out string noteShape, out string noteTarget, out bool noStand, out bool targetGone, bool standOnly = false, bool fillMode = false, bool groundFix = false)
     {
-        spot = null; noStand = false; noteShape = null; noteTarget = null;
+        spot = null; noStand = false; targetGone = false; noteShape = null; noteTarget = null;
         var tr = new AITileReader(server);
         int2 size = SizeOf(item);
+        if (fillMode && size.x == 1 && size.y == 1)
+        {
+            string preFw = FillFault(tr, anchor, item, out bool preAlreadyFilled, groundFix);
+            if (preFw != null && preAlreadyFilled)
+            {
+                targetGone = true;
+                note = preFw;
+                noteShape = preFw;
+                return false;
+            }
+        }
         int2 meT = AIEdge.StandTile(server, AIBody.Pos(server, player));   // 재실측 결함 2
         int far = math.max(math.abs(anchor.x - meT.x), math.abs(anchor.y - meT.y));
         var g = Grid(server, player, item, math.max(0, far - SearchR), out var blocked);
@@ -324,9 +344,9 @@ public static class AIPlaceSpot
                 int2 f = anchor + new int2(fx, fy);
                 string np = NoPlaceText(tr, f);
                 if (!allowImmune && np != null) { note = $"{item} 놓을 칸 ({f.x},{f.y})은 {np}"; noteShape = $"{item} 놓을 칸 (#,#)은 {NoPlaceShape(tr, f)}"; noteTarget = $"({f.x},{f.y})"; return false; }
-                if (tr.HasWall(f, out _, out _, out _)) { note = $"{item} 놓을 칸 ({f.x},{f.y})에 이미 벽이 있음"; noteShape = $"{item} 놓을 칸 (#,#)에 이미 벽이 있음"; noteTarget = $"({f.x},{f.y})"; return false; }
+                if (tr.HasWall(f, out _, out _, out _)) { targetGone = !fillMode && size.x == 1 && size.y == 1 && IsWallTileItem(item); note = $"{item} 놓을 칸 ({f.x},{f.y})에 이미 벽이 있음"; noteShape = $"{item} 놓을 칸 (#,#)에 이미 벽이 있음"; noteTarget = $"({f.x},{f.y})"; return false; }
                 if (blocked.Contains(f) || occupiedF.Contains(f)) { note = $"{item} 놓을 칸 ({f.x},{f.y})에 이미 물건이 있음"; noteShape = $"{item} 놓을 칸 (#,#)에 이미 물건이 있음"; noteTarget = $"({f.x},{f.y})"; return false; }
-                if (fillMode) { string fw = FillFault(tr, f, item, groundFix); if (fw != null) { note = fw; noteShape = fw; return false; } }
+                if (fillMode) { string fw = FillFault(tr, f, item, out bool alreadyFilled, groundFix); if (fw != null) { targetGone = alreadyFilled; note = fw; noteShape = fw; return false; } }
                 else {
                 bool water = AIFarm.IsWater(tr, f) && !IsLava(tr, f);
                 if (water && !CanGoOnWater(item)) { note = $"{item}은(는) 물 위에 놓을 수 없음(게임 설정) — ({f.x},{f.y})"; noteShape = $"{item}은(는) 물 위에 놓을 수 없음(게임 설정) — (#,#)"; noteTarget = $"({f.x},{f.y})"; return false; }
@@ -512,11 +532,19 @@ public static class AIPlaceSpot
     /// bridge on water only; a wall block that makes ground; groundFix — the ground fix's fill: a ground tile item takes too
     /// (AIFillCrossGame.GroundFillOf), with the same pit / water flags).</summary>
     public static string FillFault(AITileReader tr, int2 f, ObjectID item, bool groundFix = false)
+        => FillFault(tr, f, item, out _, groundFix);
+
+    internal static string FillFault(AITileReader tr, int2 f, ObjectID item, out bool alreadyFilled, bool groundFix = false)
     {
+        alreadyFilled = false;
         var layers = new List<TileCD>(8); tr.Read(f, out var c, layers);
         var k = FillKindOf(c);
         var pv = AIFillCross.Before(c.Walkable, c.HasWall, GroundOrBridge(layers), k != FillKind.None);
-        if (pv != AIFillCross.Press.Press) return $"{item} 메울 칸 ({f.x},{f.y}): {AIFillCross.PressWords(pv)}";
+        if (pv != AIFillCross.Press.Press)
+        {
+            alreadyFilled = pv == AIFillCross.Press.AlreadyFilled;
+            return $"{item} 메울 칸 ({f.x},{f.y}): {AIFillCross.PressWords(pv)}";
+        }
         bool bridge = AIFillCrossGame.IsBridge(item);
         bool makes = groundFix ? AIFillCrossGame.GroundFillOf(item, out _) : AIFillCrossGame.MakesGround(item);
         bool ok = bridge ? k == FillKind.Water : makes && (k == FillKind.Water ? CanGoOnWater(item) : k == FillKind.Pit ? AIFillCrossGame.CanGoOnPit(item) : AIFillCrossGame.CanGoOnLava(item));
@@ -702,7 +730,14 @@ public class PlaceSkill : AISkill
         _slot = AICraft.HotbarSlotFor(server, player, _item, out string swap);
         if (!string.IsNullOrEmpty(swap)) { Facts.Add(swap); AIPlayerSpikeMod.Log($"SKILL 놓기: {swap}"); }
         if (_slot < 0) { Status = SkillStatus.Failed; Reason = "손 칸으로 옮길 자리가 없음"; return false; }
-        if (!Pick(server, player, out string why, out string whyShape, out string whyTarget)) { Status = SkillStatus.Failed; SetFailure(FailureReasonFact.Fixed(why, whyShape ?? why, whyTarget)); TileFault = true; return false; }
+        if (!Pick(server, player, out string why, out string whyShape, out string whyTarget, out bool targetGone))
+        {
+            Status = SkillStatus.Failed;
+            if (targetGone) End = SkillEnd.TargetGone;
+            SetFailure(FailureReasonFact.Fixed(why, whyShape ?? why, whyTarget));
+            TileFault = true;
+            return false;
+        }
         // 상자분류정리 K3 3-7 2: the store goal's chest-path place line was taken — asked again now; allowed: the base's placing mark begins here
         // (offering the line only checks), skipped meanwhile: not placed
         if (!Judged && AITestSwitches.ChestSortActive && AIBrain.Goal.kind == GoalKind.Store && !AIShare.ChestPrepPlaceTaken(server, player, _item, out string chestWhy)) { Status = SkillStatus.Failed; Reason = chestWhy; return false; }
@@ -718,13 +753,14 @@ public class PlaceSkill : AISkill
         return true;
     }
 
-    private bool Pick(World server, Entity player, out string note, out string noteShape, out string noteTarget)
+    private bool Pick(World server, Entity player, out string note, out string noteShape, out string noteTarget, out bool targetGone)
     {
         ReleaseWallPress();
         _blocksPassage = AIPlaceSpot.BlocksPassage(_item);
         _spots++;
+        targetGone = false;
         bool ok = _target.HasValue
-            ? AIPlaceSpot.ForTile(server, player, _item, _target.Value, _allowImmune, _badStands, _stand, out _spot, out note, out noteShape, out noteTarget, out _, _standOnly, FillMode, GroundFix)
+            ? AIPlaceSpot.ForTile(server, player, _item, _target.Value, _allowImmune, _badStands, _stand, out _spot, out note, out noteShape, out noteTarget, out _, out targetGone, _standOnly, FillMode, GroundFix)
             : AIPlaceSpot.Choose(server, player, _item, _badAnchors, out _spot, out note, out noteShape, out noteTarget);
         AIPlayerSpikeMod.Log($"SKILL 놓기: {note}");
         Facts.Add(note);
@@ -744,8 +780,13 @@ public class PlaceSkill : AISkill
         if (_target.HasValue) _badStands.Add(_spot.stand); else _badAnchors.Add(_spot.anchor);
         _walk.Stop();
         if (_spots >= 3) ObserveOnce("place-spots", _target.HasValue ? $"({_spot.anchor.x},{_spot.anchor.y})에 설 칸 3곳에서 놓지 못함(마지막: {why})" : $"놓을 자리 3곳에 놓지 못함(마지막: {why})");
-        if (!Pick(server, player, out string note, out string noteShape, out string noteTarget))
+        if (!Pick(server, player, out string note, out string noteShape, out string noteTarget, out bool targetGone))
         {
+            if (targetGone)
+            {
+                TileFault = true;
+                return Finish(SkillStatus.Failed, FailureReasonFact.Fixed(note, noteShape ?? note, noteTarget), SkillEnd.TargetGone);
+            }
             if (_lastWalk != null)
             {
                 string finalReason = NoteWalk(WalkFailWords.Of(note + " · ", _lastWalk.Reason, _lastWalk.Key, _lastWalk.Head, "", _lastWalk.NavFail, _lastWalk.NoWay,
@@ -889,8 +930,14 @@ public class PlaceSkill : AISkill
             // ground just made stands a wall: the game allows a wall right after a ground)
             if (GroundFix && WaterTop(server)) { WaterStop = true; ReleaseWallPress(); return Finish(SkillStatus.Failed, FailureReasonFact.Fixed($"({_target.Value.x},{_target.Value.y})에 물이 참 — 메우지 않음", "(#,#)에 물이 참 — 메우지 않음", $"({_target.Value.x},{_target.Value.y})")); }
             var pv = FillNow(server);
-            if (pv == AIFillCross.Press.AlreadyFilled) { ReleaseWallPress(true); return Finish(SkillStatus.Done, AIFillCross.PressWords(pv)); }
+            if (pv == AIFillCross.Press.AlreadyFilled) { ReleaseWallPress(true); return Finish(SkillStatus.Done, AIFillCross.PressWords(pv), SkillEnd.TargetGone); }
             if (pv != AIFillCross.Press.Press) { TileFault = true; ReleaseWallPress(); return Finish(SkillStatus.Failed, AIFillCross.PressWords(pv)); }
+        }
+        if (secondary && !_pressSent && _presses == 0 && !FillMode && _target.HasValue && AIPlaceSpot.IsWallTileItem(_item) && new AITileReader(server).HasWall(_target.Value, out _, out _, out _))
+        {
+            ReleaseWallPress();
+            TileFault = true;
+            return Finish(SkillStatus.Failed, FailureReasonFact.Fixed($"{_item} 놓을 칸 ({_target.Value.x},{_target.Value.y})에 이미 벽이 있음", $"{_item} 놓을 칸 (#,#)에 이미 벽이 있음", $"({_target.Value.x},{_target.Value.y})"), SkillEnd.TargetGone);
         }
         if (secondary && _blocksPassage && _wallPressWorld == null)
         {

@@ -57,7 +57,7 @@ public class MineSkill : AISkill
                 return false;
             }
             tr.Read(_target, out var cell);
-            if (!cell.HasWall) { Status = SkillStatus.Failed; Reason = $"대상 칸에 벽이 없음({cell.Top.tileType})"; return false; }
+            if (!cell.HasWall) { Status = SkillStatus.Failed; End = SkillEnd.TargetGone; Reason = $"대상 칸에 벽이 없음({cell.Top.tileType})"; return false; }
             if (cell.HasImmune) { Status = SkillStatus.Failed; SetFailure(FailureReasonFact.Fixed(AIMapWhy.ImmuneWallReason, AIMapWhy.ImmuneWallReason)); return false; }
             _wallTileset = cell.Wall.tileset;
             _wallOre = cell.HasOre;

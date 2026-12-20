@@ -457,8 +457,10 @@ public sealed class PlanStep
     public int MaxCount; // gather only: explicit user ceiling; -1 is absent (Count remains a target)
     public int MaxOrder; // originating HostOrder id of the explicit ceiling; -1 asks for unambiguous resolution
     public int Keep, Slot; // inventory reserve and exact source slot; -1 when unspecified
-    public int[] Slots; // maintain repair: ordered explicit slots list; null when unspecified
+    public int[] Slots; // maintain repair/salvage: ordered explicit slots list; null when unspecified
     public bool All; // maintain repair: repair all items under auto-repair durability threshold
+    public string From; // maintain salvage: "unused" for main-base [안 씀] chest batch salvage; null when unspecified
+    public bool FromInvalid; // true when raw from input failed string type validation
     public bool SlotsInvalid; // true when raw slots input failed shape validation
     public bool AllInvalid; // true when raw all input failed boolean validation
     public bool AllGiven; // true when raw all key was explicitly given as a boolean
@@ -495,6 +497,8 @@ public sealed class PlanStep
         var c = new PlanStep(src.Do, src.Item, src.Count, src.Where, src.Keep, src.Slot, src.Mode, src.Second, src.MaxCount, src.MaxOrder);
         c.Slots = AIMaintenanceScript.CopySlots(src.Slots);
         c.All = src.All;
+        c.From = src.From;
+        c.FromInvalid = src.FromInvalid;
         c.SlotsInvalid = src.SlotsInvalid;
         c.AllInvalid = src.AllInvalid;
         c.AllGiven = src.AllGiven;
@@ -511,7 +515,7 @@ public sealed class PlanStep
         c.Of = CopyOf(src.Of);
         return c;
     }
-    public string Text => (string.IsNullOrEmpty(Item) || Item == "null" ? Do : Count > 0 ? $"{Do} {Item} {Count}" : $"{Do} {Item}") + (Where != null ? " " + Where : "") + (Keep >= 0 ? $" keep={Keep}" : "") + (Slot >= 0 ? $" slot={Slot}" : "") + (Slots != null && Slots.Length > 0 ? " slots=" + string.Join(",", Slots) : "") + (All ? " all=true" : "") + (Mode != null ? " mode=" + Mode : "") + (Second != null ? " second=" + Second : "") + ((Do == "farm" || Do == "cook") && Count > 0 && AILifeGoalForm.Text(Item) == null ? $" count={Count}" : "") + (MaxCount >= 0 ? $" max_count={MaxCount}(명시 상한)" : "") + (MaxOrder >= 1 ? $" max_order={MaxOrder}" : "") + (CountIs != null ? " count_is=" + CountIs : "") + (MaxSeconds >= 0 ? $" max_s={MaxSeconds}" : "") + (!string.IsNullOrEmpty(By) ? " by=" + By : "") + (FromAbove ? " 위에서정함" : "");
+    public string Text => (string.IsNullOrEmpty(Item) || Item == "null" ? Do : Count > 0 ? $"{Do} {Item} {Count}" : $"{Do} {Item}") + (Where != null ? " " + Where : "") + (Keep >= 0 ? $" keep={Keep}" : "") + (Slot >= 0 ? $" slot={Slot}" : "") + (Slots != null && Slots.Length > 0 ? " slots=" + string.Join(",", Slots) : "") + (All ? " all=true" : "") + (!string.IsNullOrEmpty(From) ? " from=" + From : "") + (Mode != null ? " mode=" + Mode : "") + (Second != null ? " second=" + Second : "") + ((Do == "farm" || Do == "cook" || (Do == "maintain" && Mode == "salvage" && From == "unused")) && Count > 0 && AILifeGoalForm.Text(Item) == null ? $" count={Count}" : "") + (MaxCount >= 0 ? $" max_count={MaxCount}(명시 상한)" : "") + (MaxOrder >= 1 ? $" max_order={MaxOrder}" : "") + (CountIs != null ? " count_is=" + CountIs : "") + (MaxSeconds >= 0 ? $" max_s={MaxSeconds}" : "") + (!string.IsNullOrEmpty(By) ? " by=" + By : "") + (FromAbove ? " 위에서정함" : "");
 }
 
 // A step named in an event: the plan step as it was then (a PlanStep.CopyOf copy) or the goal's values then (GoalRefFact). Text

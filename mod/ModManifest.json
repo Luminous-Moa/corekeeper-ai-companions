@@ -973,6 +973,10 @@
             "guid": "666059b7c158f5e4c812024c2b2b7a81"
         },
         {
+            "path": "Scripts/Scripts/Core/AICookSkillRules.cs",
+            "guid": "7b9e4c1d6a2f48e39d5b81c4f0e2a367"
+        },
+        {
             "path": "Scripts/Scripts/Core/AICombatScript.cs",
             "guid": "3fb15186905cce02fd0f8d7ad6405bd7"
         },

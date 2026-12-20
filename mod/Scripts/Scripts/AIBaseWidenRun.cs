@@ -545,6 +545,14 @@ public class BaseDigSkill : AISkill
                     if (!_mine.Start(server, player, now))
                     {
                         var mine = _mine; _mine = null;
+                        if (mine.End == SkillEnd.TargetGone || !tr.HasWall(new int2(_t.x, _t.y), out _, out _, out _))
+                        {
+                            var c = AIBaseWidenRun.Ctx(server, player, d, now);
+                            if (c != null && Breach(server, tr, c, d, _t, out var at)) Opened(d, _t, at);
+                            DugTile(server, d, _t, "이미 열림", false);
+                            if (!d.Open || d.Phase != AIBaseWiden.PhDig) return FinishTurn(d, "일감 끝");
+                            return Next(server, player, now, out string wGone) ? BodyInput.Idle : FinishTurn(d, wGone);
+                        }
                         string why = mine.Reason; var mf = mine.ResolveFailure();
                         if (mine.Walk != null && mine.Walk.Owns(why))
                         {

@@ -409,7 +409,9 @@ public static partial class AIBrain
     {
         using var section = AIFrameProf.S("cand.compose.inv");   // 모드성능2 R0
         AIBase.SealNeeds();   // what this build's features wanted from chests is said on the chest errand rows
-        ordinary.RemoveAll(c => c.life == null && (c.kind == "inventory" || c.kind == "store" || c.kind == "take" && c.targetLabel != AIChestSort.StoredChestTakeLabel));
+        ordinary.RemoveAll(c =>
+            (c.life == null && (c.kind == "inventory" || c.kind == "store" || c.kind == "take" && c.targetLabel != AIChestSort.StoredChestTakeLabel))
+            || (c.kind == "inventory" && c.inventory != null && (c.inventory.mode == "errand_store" || c.inventory.mode == "errand_take")));
         int2? chestPin = PeekDestApproachChestPin(AIGoals.GoalRevision, out int2 pinTile) ? pinTile : (int2?)null;
         if (chestPin.HasValue) AIInventoryMenu.SetNextPreferredChest(chestPin);
         AICandidate first;

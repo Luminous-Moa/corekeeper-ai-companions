@@ -172,6 +172,22 @@ public sealed partial class CombatScriptSkill
         return true;
     }
 
+    // Switches to an available ranged weapon for a named combat reason (e.g., jump-dry).
+    private bool TrySwitchToRangedFor(World server, Entity player, float now, string why, out int rSlot)
+    {
+        rSlot = AICombatArms.PickRanged(server, player, _st, why, out var rArm);
+        if (rSlot < 0) return false;
+        _st.RangedSlot = rSlot;
+        _st.RangedRecoil = rArm.Recoil;
+        _st.Ranged = true;
+        _st.RangedWhy = why;
+        _st.Wields++;
+        _st.SwitchBacks++;
+        _shSwapAt = now;
+        _st.SwapAt = now;
+        return true;
+    }
+
     // the ranged weapon's own cooldown (SyncedPlayerSharedCooldownTimersCD[RangeWeaponSlot]): seconds left (0 none) and its start tick
     private static float RangedLeft(World server, Entity player, out uint startTick)
     {

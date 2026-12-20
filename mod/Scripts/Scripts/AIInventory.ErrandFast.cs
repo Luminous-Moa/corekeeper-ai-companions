@@ -5,7 +5,60 @@ using Unity.Mathematics;
 
 public sealed partial class InventorySkill
 {
+    public bool IsSalvageTake => _move != null && _move.salvageTake;
+
     private bool GoalTake => _move.mode == "errand_take" && !_move.silentFailure && _errandGoal?.kind == GoalKind.Take;
+
+    // Re-verifies main-base ownership, [안 씀] role, exact chest slot, and exact item stamp right before taking for batch salvage.
+    private string ErrandSalvageVerify(World world)
+    {
+        if (!AITestSwitches.ChestSortActive) return "상자 분류 정리가 꺼져 있어 [안 씀] 상자에서 꺼내지 않음";
+        var roles = AIShare.UnusedMainRoles(world, out string mainId);
+        if (mainId == null || roles == null) return "본 기지 상자 용도 표를 읽을 수 없음([안 씀] 확인 불가)";
+        if (AIBaseStockReader.BaseOf(_move.errandTile.x, _move.errandTile.y) != mainId) return "[안 씀] 상자가 본 기지 소속이 아님";
+        string chestKey = AIPlaces.ObjectId("chest", _move.errandChest.ToString(), _move.errandTile.x, _move.errandTile.y);
+        if (!roles.IsUnused(chestKey)) return "상자의 [안 씀] 용도가 해제되어 꺼내지 않음";
+        var em = world.EntityManager;
+        if (_errandBox == Entity.Null || !em.Exists(_errandBox) || !em.HasBuffer<InventoryBuffer>(_errandBox)) return "열어 본 [안 씀] 상자를 읽을 수 없음";
+        var inv = em.GetBuffer<InventoryBuffer>(_errandBox, true);
+        if (inv.Length == 0 || _move.errandSlot < 0 || _move.errandSlot >= inv[0].size) return "지정한 [안 씀] 상자 칸이 유효하지 않음";
+        int absSlot = inv[0].startIndex + _move.errandSlot;
+        if (!AIInventory.Read(world, _errandBox, absSlot, out var cur) || cur.objectID == ObjectID.None)
+            return $"지정한 [안 씀] 상자 {_move.errandSlot}번 칸이 비어 있음";
+        if (!_move.salvageStamp.Exact(AIInventory.Stamp(cur)))
+            return $"지정한 [안 씀] 상자 {_move.errandSlot}번 칸의 물건이 바뀌어 꺼내지 않음";
+        return null;
+    }
+
+    // Avoids HeldSlot and ChosenSlots (read-only) and prefers non-hotbar main-bag slots when taking [안 씀] items to salvage.
+    private static List<AIInventoryMove> FilterSalvageTakeTargets(World world, Entity player, List<AIInventoryMove> targets)
+    {
+        int held = AIInventory.HeldSlot(world, player);
+        AIInventory.ChosenSlots(out int chosenMine, out int chosenWeapon);
+        var mainBag = new List<AIInventoryMove>();
+        var otherNonHotbar = new List<AIInventoryMove>();
+        var hotbarSafe = new List<AIInventoryMove>();
+        for (int i = 0; i < targets.Count; i++)
+        {
+            var t = targets[i];
+            if (t.to == held || t.to == chosenMine || t.to == chosenWeapon) continue;
+            if (t.to >= 10 && AIInventory.IsMain(world, player, t.to)) mainBag.Add(t);
+            else if (t.to >= 10) otherNonHotbar.Add(t);
+            else hotbarSafe.Add(t);
+        }
+        mainBag.AddRange(otherNonHotbar);
+        mainBag.AddRange(hotbarSafe);
+        return mainBag;
+    }
+
+    private AIInventoryMove ApplySalvageTakeMove(AIInventoryMove exact)
+    {
+        if (exact == null || !_move.salvageTake) return exact;
+        exact.salvageTake = true;
+        exact.salvageGoalRev = _move.salvageGoalRev;
+        exact.salvageStamp = _move.salvageStamp;
+        return exact;
+    }
 
     private bool TakeErrandReplaced()
     {

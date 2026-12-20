@@ -26,22 +26,24 @@ public static partial class AIShare
         var missedBlocks = new List<ChestBlock>();
         Action emitWaiting = null;
         var main = AIShareBases.Main(SharedBases());
+        var reserve = new ChestSlotReserve();
         using (var mp = new AITunnel.MaterialPlans())
         {
             foreach (var t in AIShareRules.TidyPlan(items, failed))
             {
-                var spot = TidyChest(w, p, main, t, out var id, out var miss, mp);
+                var spot = TidyChest(w, p, main, t, out var id, out var miss, mp, reserve);
                 if (spot == null)
                 {
                     missed.Add(EventRecord.StorageTidyNoChest(t.Item, t.Put, AIShareBases.WordOf(SharedBases(), main), reason: miss.Words));
                     missedBlocks.Add(miss);
                     continue;
                 }
+                reserve.Reserve(spot, t.Item, t.Put, StackOf(id));
                 int keep = t.KeepFrom(AIInventory.Available(w, p, id));
                 res.Add(new PlanStep("store", t.Item, 0, spot.Key, keep: keep));
             }
             if (on)
-                res.AddRange(AIPlanner.UnusedSteps(w, p, "store", failed, missedBlocks, missed, out emitWaiting, mp));
+                res.AddRange(AIPlanner.UnusedSteps(w, p, "store", failed, missedBlocks, missed, out emitWaiting, mp, reserve));
         }
         block = ChestBlock.Combine(missedBlocks);
         if (res.Count > 0)
@@ -127,7 +129,7 @@ public static partial class AIShare
         if (!string.IsNullOrEmpty(AIItems.HealInfo(server, id, 0))) return n.Contains("Potion") || n.Contains("Salve") || n.Contains("Bandage") ? ShareKind.Healing : ShareKind.Food;
         return ShareKind.Other;
     }
-    private static ShareChestSpot TidyChest(World w, Entity p, ShareBase main, TidyPut item, out ObjectID id, out ChestBlock block, AITunnel.MaterialPlans materialPlans = null)
+    private static ShareChestSpot TidyChest(World w, Entity p, ShareBase main, TidyPut item, out ObjectID id, out ChestBlock block, AITunnel.MaterialPlans materialPlans, ChestSlotReserve reserve)
     {
         if (!Enum.TryParse(item.Item, out id))
         {
@@ -136,7 +138,7 @@ public static partial class AIShare
         }
         var m = M;
         var blocks = new ChestBlocks();
-        var spot = DepositChestInInternal(w, p, id, m.X, m.Y, main, materialPlans: materialPlans, maxRank: 2, blocks: blocks);
+        var spot = DepositChestInInternal(w, p, id, m.X, m.Y, main, materialPlans: materialPlans, maxRank: 2, blocks: blocks, reserve: reserve);
         block = spot != null ? null : blocks.Summary(true, $"{item.Item} {item.Put}개 정리", DateTimeOffset.UtcNow.ToUnixTimeSeconds());
         if (block != null) AIPlayerSpikeMod.Log($"SHARE {AIAgent.Cur.Name}: {block.Words}");
         return spot;

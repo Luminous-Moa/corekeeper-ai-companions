@@ -324,21 +324,30 @@ public static class AITravelRules
         Func<Cell, bool> allowed, float tolerance, Func<Cell, bool> openToo,
         (int x, int y, int r)[] avoidZones, int maxCells,
         out bool usedFallback, out bool capped, out int dequeued)
+        => KnownPathTowardAvoiding(start, goal, observed, allowed, tolerance, openToo, avoidZones, maxCells, null, out usedFallback, out capped, out dequeued);
+
+    // Two-pass goal-directed A* with optional directional edge filter avoiding active avoid zones.
+    public static List<Cell> KnownPathTowardAvoiding(
+        Cell start, Cell goal, IDictionary<Cell, bool> observed,
+        Func<Cell, bool> allowed, float tolerance, Func<Cell, bool> openToo,
+        (int x, int y, int r)[] avoidZones, int maxCells,
+        Func<Cell, Cell, bool> edgeAllowed,
+        out bool usedFallback, out bool capped, out int dequeued)
     {
         usedFallback = false; capped = false; dequeued = 0;
         if (maxCells <= 0) { capped = true; return null; }
         if (avoidZones == null || avoidZones.Length == 0)
-            return KnownPathToward(start, goal, observed, allowed, tolerance, openToo, maxCells, out capped, out dequeued);
+            return KnownPathToward(start, goal, observed, allowed, tolerance, openToo, maxCells, edgeAllowed, out capped, out dequeued);
         if (!HasReachableApproach(goal, tolerance, observed, allowed, openToo)) return null;
         Func<Cell, bool> allowedAvoiding = n => (allowed == null || allowed(n)) && !AvoidTileBlocked(avoidZones, n.X, n.Y, start.X, start.Y);
         int d1 = 0;
         if (HasReachableApproach(goal, tolerance, observed, allowedAvoiding, openToo))
         {
-            var detour = KnownPathToward(start, goal, observed, allowedAvoiding, tolerance, openToo, maxCells, out bool cap1, out d1);
+            var detour = KnownPathToward(start, goal, observed, allowedAvoiding, tolerance, openToo, maxCells, edgeAllowed, out bool cap1, out d1);
             if (detour != null) { capped = cap1; dequeued = d1; return detour; }
         }
         usedFallback = true;
-        var fallback = KnownPathToward(start, goal, observed, allowed, tolerance, openToo, maxCells, out bool cap2, out int d2);
+        var fallback = KnownPathToward(start, goal, observed, allowed, tolerance, openToo, maxCells, edgeAllowed, out bool cap2, out int d2);
         capped = cap2;
         dequeued = d1 + d2;
         return fallback;
@@ -382,6 +391,10 @@ public static class AITravelRules
 
     // Goal-directed A* over observed cells with thread-local scratch pooling and cell cap.
     public static List<Cell> KnownPathToward(Cell start, Cell goal, IDictionary<Cell, bool> observed, Func<Cell, bool> allowed, float tolerance, Func<Cell, bool> openToo, int maxCells, out bool capped, out int dequeued)
+        => KnownPathToward(start, goal, observed, allowed, tolerance, openToo, maxCells, null, out capped, out dequeued);
+
+    // Goal-directed A* over observed cells with optional directional edge filter, thread-local scratch pooling, and cell cap.
+    public static List<Cell> KnownPathToward(Cell start, Cell goal, IDictionary<Cell, bool> observed, Func<Cell, bool> allowed, float tolerance, Func<Cell, bool> openToo, int maxCells, Func<Cell, Cell, bool> edgeAllowed, out bool capped, out int dequeued)
     {
         capped = false; dequeued = 0;
         if (maxCells <= 0) { capped = true; return null; }
@@ -420,6 +433,7 @@ public static class AITravelRules
                     if ((d.X > 0 && at.X == int.MaxValue) || (d.X < 0 && at.X == int.MinValue) ||
                         (d.Y > 0 && at.Y == int.MaxValue) || (d.Y < 0 && at.Y == int.MinValue)) continue;
                     var n = new Cell(at.X + d.X, at.Y + d.Y);
+                    if (edgeAllowed != null && !edgeAllowed(at, n)) continue;
                     if (g.TryGetValue(n, out int og) && og <= ng) continue;
                     if (!observed.TryGetValue(n, out bool no) || (!no && (openToo == null || !openToo(n)))) continue;
                     if (allowed != null && !allowed(n)) continue;

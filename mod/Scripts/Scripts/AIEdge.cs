@@ -346,7 +346,7 @@ public static partial class AIEdge
             int2 at = new int2(t.x, t.y);
             var dv = server != null ? DoorAt(server, at, float3.zero) : null;
             s.doors[at] = dv != null ? dv.id : ObjectID.WoodDoor;
-            if (!s.door.HasValue || gi == doorGap - 1) { s.door = at; s.doorSidesEW = dv != null ? !AIDoorPass.PassageEastWest(dv.variation) : (bool?)null; }
+            if (!s.door.HasValue || gi == doorGap - 1) { s.door = at; s.doorSidesEW = dv != null ? !AIDoorPass.PassageEastWest(dv.kind, dv.variation) : (bool?)null; }
             adoptNote += $", 틈 {gi + 1}의 ({t.x},{t.y})는 이미 놓은 내 문 — 둘레 문으로 받아들임(그 칸에 문·벽을 더 놓지 않음)";
         }
         // review S7: a chosen door gap that is not where the adopted door is (it is not ignored without a word)

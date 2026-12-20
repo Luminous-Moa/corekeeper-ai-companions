@@ -162,7 +162,7 @@ public static class AIFarmRoots
     public static void Ended(AISkill skill)
     {
         if (!(skill is RootSkill) || AIAgent.Cur == null || !TileOf(skill.Key, out var t)) return;
-        if (skill.Status == SkillStatus.Done)
+        if (skill.Status == SkillStatus.Done || skill.End == SkillEnd.TargetGone)
             AIFarm.ReleaseAccessHoldsAfterRootCut(t);
         int rev = AIGoals.GoalRevision; var b = Book;
         if (!b.WasOffered(rev, t)) return;
@@ -173,6 +173,11 @@ public static class AIFarmRoots
         }
         else if (skill.Status == SkillStatus.Failed)
         {
+            if (skill.End == SkillEnd.TargetGone)
+            {
+                AIPlayerSpikeMod.Log($"FARM: root over plot ({t.x},{t.y}) already gone (TargetGone) — not marked failed");
+                return;
+            }
             b.Fail(rev, t, skill.Reason);
             AIPlayerSpikeMod.Log($"FARM: root over plot ({t.x},{t.y}) not cut: {skill.Reason} — left out of this goal step's counts");
         }

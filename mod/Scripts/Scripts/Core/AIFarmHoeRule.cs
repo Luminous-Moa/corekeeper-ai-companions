@@ -41,13 +41,28 @@ public static class AIFarmHoeRule
     // planted (a seeder's area).
     public struct ByRun { public bool Dug, Watered, Harvested, Planted; }
 
+    // Harvest only depends on the dug plot and ripe crop remaining intact; ground moisture drying or being watered
+    // underneath a ripe crop does not invalidate harvesting it.
+    public static bool SameForMode(Stamp a, Stamp b, string mode)
+    {
+        bool ignoreWater = string.Equals(mode, "harvest", System.StringComparison.Ordinal);
+        return a.Dug == b.Dug
+            && (ignoreWater || a.Watered == b.Watered)
+            && a.HasCrop == b.HasCrop
+            && a.CropIndex == b.CropIndex
+            && a.CropVersion == b.CropVersion
+            && a.CropId == b.CropId
+            && a.Ripe == b.Ripe;
+    }
+
     // A chosen tile at its turn: this run's work when every value that differs from the choice is one a press of this
     // run made (dug 0->1, watered 0->1, a ripe plant gone, a plant come) and at least one
     // is work; anything else is someone else's change.
-    public static Verdict Judge(Stamp before, Stamp now, ByRun by)
+    public static Verdict Judge(Stamp before, Stamp now, ByRun by, string mode = null)
     {
-        if (before.SameAs(now)) return Verdict.Unchanged;
-        bool dugCh = before.Dug != now.Dug, wetCh = before.Watered != now.Watered;
+        if (SameForMode(before, now, mode)) return Verdict.Unchanged;
+        bool ignoreWater = string.Equals(mode, "harvest", System.StringComparison.Ordinal);
+        bool dugCh = before.Dug != now.Dug, wetCh = !ignoreWater && before.Watered != now.Watered;
         bool cropCh = before.HasCrop != now.HasCrop || before.CropIndex != now.CropIndex || before.CropVersion != now.CropVersion || before.CropId != now.CropId || before.Ripe != now.Ripe;
         bool dugOk = !dugCh || !before.Dug && now.Dug && by.Dug;
         bool wetOk = !wetCh || !before.Watered && now.Watered && by.Watered;

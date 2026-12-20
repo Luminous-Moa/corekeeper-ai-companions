@@ -29,18 +29,25 @@ public static partial class AIPlanner
 
     // R1: a deposit / tidy step code put in that cannot start or lost its goal — passed over (never C5, never held): its result (막힘 ·
     // 건너뜀) goes through Settle, which goes on to the next step or ends the plan as done (T1 is never put after a tidy)
-    private static void SoftSkip(World server, Entity player, PlanStep st, string kind, string why)
+    private static void SoftSkip(World server, Entity player, PlanStep st, string kind, string why, StepWhy stepWhy = StepWhy.None)
     {
-        var r = DecideNow(new StepEndIn { Path = StepPath.SoftFail, Step = (st?.Text ?? "") + AIPlanShare.ReportMark(kind), Source = S.Plan.Source, GoalDo = st?.Do, Detail = $"{AIPlanShare.Label(kind)} 건너뜀 — {why}" });
+        var errandFail = stepWhy == StepWhy.NoChestRoom ? ErrandFailKind.ChestFull
+            : stepWhy == StepWhy.ChestNoWay ? ErrandFailKind.WalkBlocked
+            : ErrandFailKind.Other;
+        var r = DecideNow(new StepEndIn { Path = StepPath.SoftFail, Why = stepWhy, ErrandFail = errandFail, Step = (st?.Text ?? "") + AIPlanShare.ReportMark(kind), Source = S.Plan.Source, GoalDo = st?.Do, Detail = $"{AIPlanShare.Label(kind)} 건너뜀 — {why}" });
         Settle(server, player, r);
     }
 
-    // A skipped tidy records its failure and invalidates the share walk.
+    // A skipped tidy records its failure, clears any tracked gear-move step mapping, and invalidates the share walk.
     private static void SoftSide(StepResult r)
     {
         var st = S.Plan.Current; string kind = S.Plan.KindOf(st);
         AIPlayerSpikeMod.Log($"PLAN {AIAgent.Cur.Name}: code step {S.Plan.Index + 1}/{S.Plan.Count} '{st?.Text}' ({kind}) passed over: {r.What}");
-        if (kind == AIPlanShare.Tidy && st != null) { try { AIShare.TidyFailed(S.Plan.Source, st.Item, r.ErrandFail); } catch (Exception e) { AIPlayerSpikeMod.LogError("planner: tidy failed note failed", e); } }
+        if (kind == AIPlanShare.Tidy && st != null)
+        {
+            UMove.Steps.Remove(st);
+            try { AIShare.TidyFailed(S.Plan.Source, st.Item, r.ErrandFail); } catch (Exception e) { AIPlayerSpikeMod.LogError("planner: tidy failed note failed", e); }
+        }
         // a deposit that could not go: its owed entries stay in the 공용 ledger (they are taken out only by a confirmed store)
         S._shareWalkDirty = true;
     }

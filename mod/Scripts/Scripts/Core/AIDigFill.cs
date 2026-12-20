@@ -69,6 +69,9 @@ public static class DigFillRules
     public static bool IsOverlapStale(string why)
         => !string.IsNullOrEmpty(why) && why.IndexOf("몸이 겹침", StringComparison.Ordinal) >= 0;
 
+    // True when a refill skill ended because a wall already stands on the tile.
+    public static bool DebtAlreadyResolved(SkillEnd end) => end == SkillEnd.TargetGone;
+
     // Waits for auto-pickup on a dug placed-wall cell so the broken block can be reused to refill immediately.
     public static bool MineNoPickupWait(bool targetCell, bool fillMine) => !targetCell && !fillMine;
 
@@ -706,6 +709,10 @@ public sealed class DigFillDebt
         }
         return keep;
     }
+    // Removes an owed cell without incrementing Tries when the fill ended with TargetGone.
+    public bool ResolveIfTargetGone(int x, int y, SkillEnd end)
+        => DigFillRules.DebtAlreadyResolved(end) && Remove(x, y);
+
     // 검수 1 중3: a debt row's place ended failed — the tile cannot take it (another object on it, water, no stand: tileFault) or the
     // DebtTries-th failure: the item is dropped (true; the caller tells upward once). Not an owed cell: false
     public bool Failed(int x, int y, bool tileFault)

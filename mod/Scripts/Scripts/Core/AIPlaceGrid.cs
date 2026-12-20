@@ -102,6 +102,11 @@ public static class AIPlaceGrid
     public const int SpawnPadHalf = 1;
     public static bool SpawnPad(int x, int y) => Math.Abs(x) <= SpawnPadHalf && Math.Abs(y) <= SpawnPadHalf;
 
+    // Entities that occupy a tile for placement (OccupiedInView) yet remain walkable for standing and pathing
+    // (PassOccupiedInView / WalkBlockedObjs) unless a solid physics collider blocks the tile via BlockedInView.
+    public static bool PassOccupiedSkipsEntity(bool walkablePseudoTile, bool hasPlantOrGrowing, bool hasRoot)
+        => walkablePseudoTile || (hasPlantOrGrowing && !hasRoot);
+
     // A tile to stand on for placing on (ax, ay, sx x sy): one the AI walks to without crossing the footprint (4-way
     // walk over pass, the footprint taken out), nearest by that walk; side neighbours before diagonal ones at the same
     // walk length. `prefer` (the stand the chosen option stated) wins while it is still reachable that way. -1 when

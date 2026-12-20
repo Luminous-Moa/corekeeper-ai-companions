@@ -150,6 +150,43 @@ function parseWorldV5(raw) {
     }
   }
   if (!isObj(raw.cook) || typeof raw.cook.has_output !== 'boolean') return { why: 'invalid cook' };
+  const cookHasBag = Object.prototype.hasOwnProperty.call(raw.cook, 'bag') && raw.cook.bag !== undefined;
+  const cookHasChest = Object.prototype.hasOwnProperty.call(raw.cook, 'chest') && raw.cook.chest !== undefined;
+  const cookHasBase = Object.prototype.hasOwnProperty.call(raw.cook, 'chest_base') && raw.cook.chest_base !== undefined;
+  const cookFieldCount = (cookHasBag ? 1 : 0) + (cookHasChest ? 1 : 0) + (cookHasBase ? 1 : 0);
+  if (cookFieldCount !== 0 && cookFieldCount !== 3) return { why: 'invalid cook' };
+  let cookIngredientsKnown = false;
+  let cookBag = [];
+  let cookChest = [];
+  let cookChestBase = '';
+  if (cookFieldCount === 3) {
+    const parseCookItems = (arr) => {
+      if (!Array.isArray(arr)) return null;
+      const out = [];
+      const seen = new Set();
+      for (const pair of arr) {
+        if (!Array.isArray(pair) || pair.length !== 2
+          || typeof pair[0] !== 'string' || !pair[0].trim()
+          || !isIntMin(pair[1], 1)
+          || seen.has(pair[0])) return null;
+        seen.add(pair[0]);
+        out.push([pair[0], pair[1]]);
+      }
+      return out;
+    };
+    const bagParsed = parseCookItems(raw.cook.bag);
+    const chestParsed = parseCookItems(raw.cook.chest);
+    if (!bagParsed || !chestParsed || typeof raw.cook.chest_base !== 'string') {
+      return { why: 'invalid cook' };
+    }
+    if (chestParsed.length > 0 && !raw.cook.chest_base.trim()) {
+      return { why: 'invalid cook' };
+    }
+    cookIngredientsKnown = true;
+    cookBag = bagParsed;
+    cookChest = chestParsed;
+    cookChestBase = raw.cook.chest_base;
+  }
   if (!isObj(raw.food) || !isIntMin(raw.food.hunger, -1)) return { why: 'invalid food' };
   if (!isObj(raw.farm) || typeof raw.farm.has_work !== 'boolean') return { why: 'invalid farm' };
   if (!isObj(raw.experience) || !Array.isArray(raw.experience.recent)) return { why: 'invalid experience.recent' };
@@ -179,7 +216,13 @@ function parseWorldV5(raw) {
     value: {
       warning,
       smelt: { hasAlert: sm.has_alert, hasOverlap: sm.has_overlap, hasDeferred: sm.has_deferred, stations, usable, invalidUsable, unknownCount },
-      cook: { hasOutput: raw.cook.has_output },
+      cook: {
+        hasOutput: raw.cook.has_output,
+        ingredientsKnown: cookIngredientsKnown,
+        bag: cookBag,
+        chest: cookChest,
+        chestBase: cookChestBase,
+      },
       food: { hunger: raw.food.hunger },
       farm: { hasWork: raw.farm.has_work },
       experience: { recent },
@@ -200,7 +243,7 @@ export function readWorldFacts(raw) {
       known: false,
       warning: r.warning,
       smelt: { hasAlert: false, hasOverlap: false, hasDeferred: false, stations: [], usable: Object.create(null), invalidUsable: new Set(), unknownCount: 0 },
-      cook: { hasOutput: false },
+      cook: { hasOutput: false, ingredientsKnown: false, bag: [], chest: [], chestBase: '' },
       food: { hunger: -1 },
       farm: { hasWork: false },
       experience: { recent: [] },

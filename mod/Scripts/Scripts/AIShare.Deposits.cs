@@ -100,11 +100,12 @@ public static partial class AIShare
     {
         M.Deposits.MarkStep(items, station, NowMs);
     }
-    public static void NoteTaken(World world, Entity chest, ObjectID item, int n)
+    public static void NoteTaken(World world, Entity chest, ObjectID item, int n, bool skipUnusedMark = false)
     {
         if (n <= 0 || item == ObjectID.None || !ChestKey(world, chest, out string key, out _, out _)) return;
         SortTakenNote(key, item, n);   // 상자분류정리 K7 5-1 · 5-4: the sort's own take becomes a sort carry; every take notes the chest (off: nothing)
-        if (AITestSwitches.ChestSortActive && M.Server != null) AIPlanner.UnusedTakenOut(M.Server, M.Player, key, item, n);   // 안 쓰는 물건 정리 X7b (3-4): taken out of [안 씀] — 씀(꺼내 씀)
+        if (!skipUnusedMark)
+            if (AITestSwitches.ChestSortActive && M.Server != null) AIPlanner.UnusedTakenOut(M.Server, M.Player, key, item, n);   // 안 쓰는 물건 정리 X7b (3-4): taken out of [안 씀] — 씀(꺼내 씀)
         string pst = null, pout = null; bool pick = SmeltOrderOn && PickupNow(item.ToString(), out pst, out pout, false);   // 고침 1 (중2): my own chest take of a moved share too   // 공용 용광로 순서 6-3: a pickup step's take — my order deposits first
         int cut = Registry.TakeConfirmed(AIAgent.Cur.Name, item.ToString(), n, key, pick, out int orderCut);
         if (pick && orderCut > 0) { int up = Order.PickedUp(AIAgent.Cur.Name, pst, pout, orderCut);   // 고침 1 (하3): the order deposits' part only
@@ -143,13 +144,15 @@ public static partial class AIShare
     public static ShareChestSpot DepositChestIn(World server, Entity player, ObjectID item, float fromX, float fromY, ShareBase b, List<ShareChestSpot> order = null, bool fresh = true, int maxRank = 2, Action<bool> onRankSkipped = null)
         => DepositChestInInternal(server, player, item, fromX, fromY, b, order, fresh, null, maxRank, onRankSkipped);
 
-    internal static ShareChestSpot DepositChestInInternal(World server, Entity player, ObjectID item, float fromX, float fromY, ShareBase b, List<ShareChestSpot> order = null, bool fresh = true, AITunnel.MaterialPlans materialPlans = null, int maxRank = 2, Action<bool> onRankSkipped = null, ChestBlocks blocks = null)
+    internal static ShareChestSpot DepositChestInInternal(World server, Entity player, ObjectID item, float fromX, float fromY, ShareBase b, List<ShareChestSpot> order = null, bool fresh = true, AITunnel.MaterialPlans materialPlans = null, int maxRank = 2, Action<bool> onRankSkipped = null, ChestBlocks blocks = null, ChestSlotReserve reserve = null)
     {
         var spots = new List<ShareChestSpot>(); var mem = new Dictionary<ShareChestSpot, AIBase.ChestMem>();
+        string itemName = item == ObjectID.None ? "" : item.ToString();
         foreach (var c in AIBase.KnownChests())   // 기지 자원 동기화 #14: the table's base chests (R2: the executor takes their identifiers, K3)
         {
             var s = new ShareChestSpot { Key = $"chest:{c.tile.x},{c.tile.y}", X = c.tile.x, Y = c.tile.y, Known = true, Route = true, Opened = c.openedUnix != 0, Free = c.free, Slots = c.slots, HasItem = item != ObjectID.None && c.items.TryGetValue(item, out int n) ? n : 0,
                 Remembered = !c.fromTable || AIBase.Remembers(c) };   // #36 (G8): on a tie my memory's chest first (its route record fits)
+            reserve?.Apply(s, itemName);
             spots.Add(s); mem[s] = c;
         }
         Action<ShareChestSpot> full = null;
@@ -199,7 +202,7 @@ public static partial class AIShare
     }
     // 검수 impl-2 L12: how many of item a deposit chest takes as last seen (not opened: AIShareClaims.RoomUnknown)
     public static int DepositRoom(ShareChestSpot spot, ObjectID item) => AIShareClaims.Room(spot, StackOf(item));
-    private static int StackOf(ObjectID item) => item == ObjectID.None || PugDatabase.GetObjectInfo(item, 0)?.isStackable != false ? AIShareClaims.RoomUnknown : 1;
+    internal static int StackOf(ObjectID item) => item == ObjectID.None || PugDatabase.GetObjectInfo(item, 0)?.isStackable != false ? AIShareClaims.RoomUnknown : 1;
     // 검수 impl-2 B-2 (dev-3a: the craft button's press site): a recipe button draws the bag first — true when need units of item would
     // reach into another's share I carry (need > bag − OwedCount(item)); then deposit first (DepositSteps) instead of pressing.
     // bag: what the bag holds of item now (not less the owed).

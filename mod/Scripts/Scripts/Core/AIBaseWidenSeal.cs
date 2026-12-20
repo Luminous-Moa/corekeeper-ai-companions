@@ -607,6 +607,10 @@ public static partial class AIBaseWiden
 // hand-over, the tiles no other placing may take, what the WidenState keeps of the last count
 public static partial class AIBaseWiden
 {
+    /// <summary>Returns true when a seal break or place child already satisfied its postcondition and should not count as a miss.</summary>
+    public static bool SealAlreadyResolved(SkillEnd end, bool hasWallNow, bool isPlace)
+        => end == SkillEnd.TargetGone || (isPlace && hasWallNow);
+
     /// <summary>3.4 꼭2: a PlaceSkill start that failed, as a fail kind — a person standing on it: Mob (not counted); no stand: NoStand; any other
     /// refusal of the mod (an object there, not a walking tile, a body over it): ModRefused.</summary>
     public static SealMiss SealMissOf(string why)

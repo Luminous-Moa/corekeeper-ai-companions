@@ -2,13 +2,25 @@
 using System;
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
+using Unity.Collections;
 using Unity.Entities;
 using Unity.Mathematics;
+using Unity.Physics;
+using Unity.Transforms;
 using UnityEngine;
 
 public sealed class AIWalkStep
 {
     private static readonly ConditionalWeakTable<DoorPassState, AIWalkStep> _stepOwners = new ConditionalWeakTable<DoorPassState, AIWalkStep>();
+    private static readonly int2[] CardinalDirs = { new int2(1, 0), new int2(-1, 0), new int2(0, 1), new int2(0, -1) };
+    private const uint DefaultPlayerCollidesWith = 131329u;
+    private const float PhysicsProbeRadius = 0.18f;
+    private const float PhysicsProbeDist = 1.0f;
+
+    static AIWalkStep()
+    {
+        AIBed.FindStepOffTile = FindStepOffTileFor;
+    }
 
     public bool Active { get; private set; }
     public int2 Target { get; private set; }
@@ -48,21 +60,32 @@ public sealed class AIWalkStep
     private int2 _doorTile;
     private float2 _doorDir;
     private int _doorUse;
+    private bool _doorHasAutoTrigger;
+    private int2 _doorTriggerTile;
+    private float _doorTriggerRadius;
+    private string _doorCircuitNote = "";
     private int2? _segGoal;
     private readonly HashSet<int2> _doorsUsed = new HashSet<int2>();
     private readonly HashSet<int2> _doorsDone = new HashSet<int2>();
     private readonly HashSet<int2> _blockedDoors = new HashSet<int2>();
+    private readonly HashSet<int2> _snapBlocked = new HashSet<int2>();
     private Func<int2, bool> _skipCloseForTile;
-    private bool _failOnUnopenedDoor;
     private int2? _mustPassDoor;
+    private bool IsDoorBlocked(int2 t) => _blockedDoors.Contains(t) || _snapBlocked.Contains(t);
+    private bool HasBlockedDoors => _blockedDoors.Count > 0 || _snapBlocked.Count > 0;
     private bool _restarting;
     private bool _padHop;
     private int _doorsPassed;
+    private int _doorDetourAttempts;
+    private int2? _lastFailedDoorTile;
+    private string _lastFailedDoorNote = "";
     private bool DoorsCapped => !AIDoorPass.MoreDoors(_doorsPassed);
     private bool _noPathRetry;
     private bool _wayDoorTried;
     private float _walkStart;
     private float _walkBudget;
+    private float _lastWalkMoveAt;
+    private float3 _lastWalkMovePos;
     private bool _knownOnly;
     private bool _arrivedLogged;
     private bool _holdArriveLogged;
@@ -82,6 +105,15 @@ public sealed class AIWalkStep
     private readonly Dictionary<int2, bool> _walkCache = new Dictionary<int2, bool>();
     private float _walkCacheAt = -10f;
     private HashSet<int2> _objBlockedNow = new HashSet<int2>();
+    private HashSet<int2> _objBlockedStatic = new HashSet<int2>();
+    private readonly WalkStuckMemory _stuckMem = new WalkStuckMemory();
+    private int _consecutiveStucks;
+    private int _bodyStucks;
+    private float2? _escapeWp;
+    private int2 _escapeTile;
+    private float _escapeUntil;
+    private bool _overlapProbedAtTile;
+    private int2 _overlapProbedTile;
     private const float BodyHalf = 0.3f;
     private const int LookAheadNodes = 8;
 
@@ -89,7 +121,51 @@ public sealed class AIWalkStep
     private readonly HashSet<int2> _ownDoorsNow = new HashSet<int2>();
 
     internal const float DoorNotPassableSeconds = 30f;
+    private const float FailedDoorCacheTtl = 30f;
+    private const float DynamicStallBackstopSeconds = 9f;
+    private struct BlockedDoorSnapshot
+    {
+        public int2 Tile;
+        public int EntityIndex;
+        public int EntityVersion;
+        public DoorFailKind FailKind;
+        public bool WasOpen;
+        public bool WasPowered;
+        public int Variation;
+        public float Until;
+        public string Note;
+    }
     private static readonly Dictionary<(string id, int2 t), float> _doorNotPassableAt = new Dictionary<(string id, int2 t), float>();
+    private static readonly Dictionary<(string id, int2 t), BlockedDoorSnapshot> _failedDoorCache = new Dictionary<(string id, int2 t), BlockedDoorSnapshot>();
+
+    // Clears cached failed-door snapshots across all agents (called on world switch).
+    public static void ClearFailedDoorCache()
+    {
+        _failedDoorCache.Clear();
+        _doorNotPassableAt.Clear();
+    }
+
+    // Clears cached failed-door snapshots for a single agent (called on agent reset).
+    public static void ClearFailedDoorCacheFor(string agentId)
+    {
+        string id = agentId ?? "";
+        RemoveForAgent(_failedDoorCache, id);
+        RemoveForAgent(_doorNotPassableAt, id);
+    }
+
+    private static void RemoveForAgent<T>(Dictionary<(string id, int2 t), T> map, string id)
+    {
+        if (map.Count == 0) return;
+        List<(string id, int2 t)> drop = null;
+        foreach (var k in map.Keys)
+        {
+            if (k.id != id) continue;
+            if (drop == null) drop = new List<(string, int2)>();
+            drop.Add(k);
+        }
+        if (drop != null)
+            for (int i = 0; i < drop.Count; i++) map.Remove(drop[i]);
+    }
     public static Func<(int x, int y, int r)[]> AvoidZonesFor;
     private (int x, int y, int r)[] _avoidZonesNow;
     private long _avoidSig;
@@ -120,7 +196,6 @@ public sealed class AIWalkStep
         int2? mustPassDoor = null)
     {
         _skipCloseForTile = skipCloseForTile;
-        _failOnUnopenedDoor = failOnUnopenedDoor;
         var nextBlocked = new HashSet<int2>();
         if (blockedDoors != null) foreach (var d in blockedDoors) nextBlocked.Add(d);
         bool blockedChanged = nextBlocked.Count != _blockedDoors.Count || !_blockedDoors.SetEquals(nextBlocked);
@@ -163,12 +238,17 @@ public sealed class AIWalkStep
             _observations.Clear();
             _doorsUsed.Clear();
             _doorsDone.Clear();
+            _snapBlocked.Clear();
             FailedDoorTile = null;
+            _lastFailedDoorTile = null;
+            _lastFailedDoorNote = "";
             _doorsPassed = 0;
+            _doorDetourAttempts = 0;
             _padHop = false;
             _segGoal = null;
             _doorsPassable = false;
-            if (_mustPassDoor.HasValue && !_blockedDoors.Contains(_mustPassDoor.Value))
+            RefreshSnapBlocked(server, p, now);
+            if (_mustPassDoor.HasValue && !IsDoorBlocked(_mustPassDoor.Value))
             {
                 _doorsPassable = true;
                 _segGoal = _mustPassDoor.Value;
@@ -186,9 +266,14 @@ public sealed class AIWalkStep
             _noWayReach = null;
             _noWayEst = -1; _noWayTool = "";
             StuckCount = 0;
+            _consecutiveStucks = 0;
+            _bodyStucks = 0;
+            _stuckMem.ClearAll();
             Replans = 0;
             _walkStart = now;
             _walkBudget = _budget + 20f;
+            _lastWalkMoveAt = now;
+            _lastWalkMovePos = p;
             _arrivedLogged = false;
             _holdArriveLogged = false;
         }
@@ -198,6 +283,8 @@ public sealed class AIWalkStep
         _lastProgressT = now;
         _lastProgressPos = p;
         _path = null;
+        _escapeWp = null;
+        _overlapProbedAtTile = false;
         _avoidZonesNow = null;
         _avoidSig = 0L;
         _avoidFallback = false;
@@ -209,7 +296,7 @@ public sealed class AIWalkStep
         _walkedTiles.Clear();
         _unknownSteps = 0;
         _leakLogged = false;
-        try { _objBlockedAtStart = AIObjects.BlockedInView(server, player, out _); } catch { _objBlockedAtStart = new HashSet<int2>(); }
+        try { _objBlockedAtStart = AIObjects.BlockedInView(server, player, out _); _objBlockedStatic = AIObjects.BlockedStaticInView(server, player); } catch { _objBlockedAtStart = new HashSet<int2>(); _objBlockedStatic = new HashSet<int2>(); }
         _startStandTile = AIEdge.StandTile(server, p);
         _knownPathStale = true;
         _knownPathAtStart = false;
@@ -249,6 +336,9 @@ public sealed class AIWalkStep
         }
         Active = false;
         _path = null;
+        _escapeWp = null;
+        _overlapProbedAtTile = false;
+        _stuckMem.ClearAll();
         _avoidZonesNow = null;
         _avoidSig = 0L;
         _avoidFallback = false;
@@ -263,10 +353,11 @@ public sealed class AIWalkStep
         if (_doorStep == null || _doorStep.SkipClose || _hostOwed || server == null || !server.IsCreated) return;
         if (!AIDoorPass.HoldsDoor(_doorStep)) return;
         float3 pos = AIBody.Pos(server, player);
-        var d2 = AIEdge.DoorAt(server, _doorTile, pos);
-        if (d2 == null) return;
-        bool openNow = AIDoorPass.IsOpen(d2.variation);
-        if (AIDoorPass.OwesClose(_doorStep, d2.kind, openNow))
+        var dfOpt = AIDoorFacts.FirstAt(server, _doorTile);
+        if (!dfOpt.HasValue) return;
+        var df = dfOpt.Value;
+        bool openNow = AIDoorPass.IsOpen(df.Kind, df.Variation, df.IsOpen);
+        if (AIDoorPass.OwesClose(_doorStep, df.Kind, openNow))
         {
             _hostOwed = true;
             AIEdge.OweHostDoor(server, pos, _doorTile, _doorFrom);
@@ -379,6 +470,18 @@ public sealed class AIWalkStep
         if (now - _start > _budget) ObserveOnce("nav-duration", $"예상 이동 시간 {_budget:F0}초 경과");
         if (_walkBudget > 0f && now - _walkStart > _walkBudget) ObserveOnce("nav-walk-duration", $"문 지나기 포함 전체 걷기 {_walkBudget:F0}초 경과");
 
+        if (math.distance(pos.xz, _lastWalkMovePos.xz) >= 0.4f)
+        {
+            _lastWalkMovePos = pos;
+            _lastWalkMoveAt = now;
+        }
+        if (!_stall.HasHardTimeout && _walkBudget > 0f && _doorStep == null
+            && now - _walkStart > _walkBudget && now - _lastWalkMoveAt >= DynamicStallBackstopSeconds)
+        {
+            AIPlayerSpikeMod.Log($"nav: dynamic walk backstop ({Target.x},{Target.y}) elapsed={now - _walkStart:F1}s > budget={_walkBudget:F1}s stalled={now - _lastWalkMoveAt:F1}s");
+            return FailTimeout("예산 초과 후 이동 정체");
+        }
+
         // Advance an active door step before any path replanning so it can never be orphaned.
         if (_doorStep != null)
         {
@@ -400,29 +503,110 @@ public sealed class AIWalkStep
         }
 
         // Stuck detection runs outside door steps and direct-step waits.
-        if (math.distance(pos.xz, _lastProgressPos.xz) >= 0.4f)
+        if (AIWalkStepRules.HardTimeoutReached(in _stall, now - _walkStart)) return FailTimeout();
+        float movedSinceProgress = math.distance(pos.xz, _lastProgressPos.xz);
+        if (AIWalkStepRules.ResetStucksOnProgress(movedSinceProgress, ref _consecutiveStucks, ref _bodyStucks))
         {
             _lastProgressPos = pos;
             _lastProgressT = now;
+            _stuckMem.ClearFarFrom(cur.x, cur.y);
         }
-        else if (now - _lastProgressT > 2f)
+        else if ((_path != null || _escapeWp.HasValue) && now - _lastProgressT > 2f)
         {
             StuckCount++;
             _lastProgressT = now;
-            AIPlayerSpikeMod.Log($"nav: stuck #{StuckCount} at ({pos.x:F2},{pos.z:F2}) mode={Mode}; replanning");
-            if (StuckCount >= 3)
+            int2 intendedDir = IntendedCardinalDir(pos, cur);
+            int2 intendedNext = cur + intendedDir;
+            bool bodyNear = false;
+            try { bodyNear = AIObjects.BodyNear(server, player, intendedNext); } catch { }
+            if (bodyNear)
             {
-                int2 at = AIEdge.StandTile(server, pos);
-                ObserveOnce("nav-no-progress", $"({at.x},{at.y})에서 세 번 이동 진전이 없었음");
+                _bodyStucks++;
+                AIPlayerSpikeMod.Log($"nav: stuck #{StuckCount} at ({pos.x:F2},{pos.z:F2}) blocked by nearby body ({_bodyStucks}/{AIWalkStepRules.DefaultMaxBodyStucks}); waiting");
+                if (_bodyStucks >= AIWalkStepRules.DefaultMaxBodyStucks)
+                {
+                    FailReason = $"({cur.x},{cur.y})에서 다른 캐릭터·적에 막혀 이동하지 못함";
+                    FailReasonShape = "(#,#)에서 다른 캐릭터·적에 막혀 이동하지 못함";
+                    FailReasonTarget = $"({cur.x},{cur.y})";
+                    FailCode = SkillEnd.Stuck;
+                    NoWay = null;
+                    NavFail = NavFail.None;
+                    return FinishFailed();
+                }
+                _escapeWp = null;
+                _path = null;
             }
-            _path = null;
+            else
+            {
+                bool failStuck = AIWalkStepRules.ShouldFailStuck(ref _consecutiveStucks, out SkillEnd stuckCode);
+                Entity hitEntity = Entity.Null;
+                float3 hitPos = default;
+                int2? openEscape = ProbeAndLearnEdges(server, player, pos, cur, intendedDir, now, out hitEntity, out hitPos, out bool intendedPassableDoor);
+                if (!intendedPassableDoor)
+                    _stuckMem.BlockEdge(cur.x, cur.y, intendedNext.x, intendedNext.y, now);
+                AIPlayerSpikeMod.Log($"nav: stuck #{StuckCount} (obstacle {_consecutiveStucks}/{AIWalkStepRules.DefaultMaxStucks}) at ({pos.x:F2},{pos.z:F2}) dir=({intendedDir.x},{intendedDir.y}) mode={Mode}; replanning");
+                if (StuckCount >= 3)
+                {
+                    int2 at = AIEdge.StandTile(server, pos);
+                    ObserveOnce("nav-no-progress", $"({at.x},{at.y})에서 세 번 이동 진전이 없었음");
+                }
+                if (failStuck)
+                {
+                    string blocker = DescribeBlocker(server, player, cur, intendedNext, hitEntity, hitPos);
+                    FailReason = $"({cur.x},{cur.y})에서 이동 막힘({_consecutiveStucks}회 탈출 실패: {blocker})";
+                    FailReasonShape = "(#,#)에서 이동 막힘(#회 탈출 실패: #)";
+                    FailReasonTarget = $"({cur.x},{cur.y})";
+                    FailCode = stuckCode;
+                    NoWay = null;
+                    NavFail = NavFail.None;
+                    AIPlayerSpikeMod.Log($"nav: stuck cap reached at ({cur.x},{cur.y}) -> {FailReason}");
+                    return FinishFailed();
+                }
+                if (openEscape.HasValue)
+                {
+                    int2 escTile = openEscape.Value;
+                    int2 ed = escTile - cur;
+                    _escapeTile = escTile;
+                    _escapeWp = ed.x != 0 && ed.y == 0 ? new float2(escTile.x, pos.z)
+                        : ed.y != 0 && ed.x == 0 ? new float2(pos.x, escTile.y)
+                        : (float2)escTile;
+                    _escapeUntil = now + 2f;
+                    AIPlayerSpikeMod.Log($"nav: physics escape waypoint from ({cur.x},{cur.y}) -> ({escTile.x},{escTile.y})");
+                }
+                else
+                {
+                    _escapeWp = null;
+                }
+                _path = null;
+            }
         }
 
-        if (_path != null && _blockedDoors.Count > 0)
+        if (_escapeWp.HasValue)
+        {
+            if (math.all(cur == _escapeTile) || math.distance(pos.xz, _escapeWp.Value) <= 0.35f || now >= _escapeUntil)
+            {
+                _escapeWp = null;
+                _path = null;
+            }
+            else
+            {
+                if (AIWalkStepRules.HardTimeoutReached(in _stall, now - _walkStart)) return FailTimeout();
+                float2 escMv = AIBody.DirTo(pos, _escapeWp.Value);
+                if (directOk != null)
+                {
+                    var smEsc = AIDoorPass.SkillMove(escMv.x, escMv.y, directOk, directDir.x, directDir.y);
+                    escMv = new float2(smEsc.x, smEsc.y);
+                }
+                input = new BodyInput { move = escMv, slot = holdSlot };
+                return WalkStatus.Moving;
+            }
+        }
+
+        if (_path != null && HasBlockedDoors)
         {
             for (int i = math.max(0, _pathIdx - 1); i < _path.Count && i <= _pathIdx + 8; i++)
             {
-                if (_blockedDoors.Contains(_path[i]))
+                if (IsDoorBlocked(_path[i]))
                 {
                     AIPlayerSpikeMod.Log($"nav: blocked door on planned path at ({_path[i].x},{_path[i].y}); replanning");
                     _path = null;
@@ -435,12 +619,13 @@ public sealed class AIWalkStep
         if (_path != null && now - _aheadCheckAt >= 0.5f)
         {
             _aheadCheckAt = now;
+            RefreshSnapBlocked(server, pos, now);
             HashSet<int2> ob = null;
             try { ob = AIObjects.BlockedInView(server, player, out _); } catch { }
             if (ob != null)
                 for (int i = math.max(0, _pathIdx - 1); i < _path.Count && i <= _pathIdx + 8; i++)
                 {
-                    if (_blockedDoors.Contains(_path[i]))
+                    if (IsDoorBlocked(_path[i]))
                     {
                         AIPlayerSpikeMod.Log($"nav: blocked door on planned path at ({_path[i].x},{_path[i].y}); replanning");
                         _path = null;
@@ -480,23 +665,40 @@ public sealed class AIWalkStep
 
         if (_path == null)
         {
-            if (!_doorsPassable && _mustPassDoor.HasValue && !_doorsDone.Contains(_mustPassDoor.Value) && !_blockedDoors.Contains(_mustPassDoor.Value))
+            if (!_doorsPassable && _mustPassDoor.HasValue && !_doorsDone.Contains(_mustPassDoor.Value) && !IsDoorBlocked(_mustPassDoor.Value))
             {
                 _doorsPassable = true;
                 _segGoal = _mustPassDoor.Value;
             }
             var trA = new AITileReader(server);
-            try { _objBlockedNow = AIObjects.BlockedInView(server, player, out _); _walkCache.Clear(); _walkCacheAt = now; } catch { }
+            try { _objBlockedNow = AIObjects.BlockedInView(server, player, out _); _objBlockedStatic = AIObjects.BlockedStaticInView(server, player); _walkCache.Clear(); _walkCacheAt = now; } catch { }
+            _stuckMem.PruneExpired(now);
+            _stuckMem.ClearFarFrom(cur.x, cur.y);
+            if (_objBlockedStatic.Contains(cur) && (!_overlapProbedAtTile || !math.all(_overlapProbedTile == cur)))
+            {
+                _overlapProbedAtTile = true;
+                _overlapProbedTile = cur;
+                PreProbeOverlappedTile(server, player, pos, cur, now);
+            }
             Func<int2, bool> allowed = n => (AITravel.KnownWalkable(n) || _doorsPassable && AIEdge.PassDoorTile(n) && !AIEdge.IsWalkDoorTile(n))
                 && (!_knownOnly || KnownAtStart(n))
                 && (math.all(n == Target) || (_doorsPassable && AIEdge.PassDoorTile(n)) || !_objBlockedNow.Contains(n));
-            if (_blockedDoors.Count > 0)
+            if (HasBlockedDoors)
             {
                 var baseAllowed = allowed;
-                allowed = n => !_blockedDoors.Contains(n) && baseAllowed(n);
+                allowed = n => !IsDoorBlocked(n) && baseAllowed(n);
             }
+            Func<int2, int2, bool> edgeAllowed = _stuckMem.HasAnyActive(now)
+                ? (Func<int2, int2, bool>)((a, b) => !_stuckMem.IsEdgeBlocked(a.x, a.y, b.x, b.y, now))
+                : null;
+            Func<(int x, int y), (int x, int y), bool> edgeAllowedTuple = edgeAllowed == null
+                ? (Func<(int x, int y), (int x, int y), bool>)null
+                : (a, b) => edgeAllowed(new int2(a.x, a.y), new int2(b.x, b.y));
             var shutA = AIEdge.ShutDoorsNear(server, cur, 2);
-            var pfrom = AIBaseGuard.PlanFrom(pos.x, pos.z, u => { var v = new int2(u.x, u.y); return !shutA.Contains(v) && trA.Walkable(v); }, u => allowed(new int2(u.x, u.y)), (Target.x, Target.y));
+            Func<(int x, int y), bool> canStandA = u => { var v = new int2(u.x, u.y); return !shutA.Contains(v) && trA.Walkable(v); };
+            var stTuple = AIBaseGuard.StandTile(pos.x, pos.z, canStandA);
+            int2 standT = new int2(stTuple.x, stTuple.y);
+            var pfrom = AIBaseGuard.PlanFrom(pos.x, pos.z, canStandA, u => allowed(new int2(u.x, u.y)), (Target.x, Target.y), edgeAllowedTuple);
             int2 from = new int2(pfrom.x, pfrom.y);
             if (!math.all(from == cur)) AIPlayerSpikeMod.Log($"nav: own tile {cur} is {(shutA.Contains(cur) ? "a shut door (pressed against it)" : "blocked (pressed against an object / stuck there)")}; planning from {from}");
             if (_doorsPassable) TakeDoorsNow(server, pos);
@@ -505,9 +707,20 @@ public sealed class AIWalkStep
             _avoidOrigin = from;
             _avoidFallback = false;
             if (_avoidZonesNow != null && _avoidZonesNow.Length > 0)
-                _path = AITravel.KnownPathAvoiding(from, _segGoal ?? Target, allowed, _segGoal.HasValue ? 0f : Tolerance, _doorsPassable ? (Func<int2, bool>)DoorOpenToo : null, _avoidZonesNow, out _avoidFallback);
+                _path = AITravel.KnownPathAvoiding(from, _segGoal ?? Target, allowed, _segGoal.HasValue ? 0f : Tolerance, _doorsPassable ? (Func<int2, bool>)DoorOpenToo : null, _avoidZonesNow, edgeAllowed, out _avoidFallback);
             else
-                _path = AITravel.KnownPath(from, _segGoal ?? Target, allowed, _segGoal.HasValue ? 0f : Tolerance, _doorsPassable ? (Func<int2, bool>)DoorOpenToo : null);
+                _path = AITravel.KnownPath(from, _segGoal ?? Target, allowed, _segGoal.HasValue ? 0f : Tolerance, _doorsPassable ? (Func<int2, bool>)DoorOpenToo : null, edgeAllowed);
+            if (_path == null && !math.all(from == standT) && canStandA(stTuple))
+            {
+                var altPath = TryPlanFromTile(standT, _segGoal ?? Target, allowed, _segGoal.HasValue ? 0f : Tolerance, _doorsPassable ? (Func<int2, bool>)DoorOpenToo : null, edgeAllowed, out bool altFallback);
+                if (altPath != null)
+                {
+                    from = standT;
+                    _avoidOrigin = from;
+                    _avoidFallback = altFallback;
+                    _path = altPath;
+                }
+            }
             if (_knownPathStale && !_doorsPassable && !_knownOnly && !_segGoal.HasValue)
             {
                 if (_path != null)
@@ -515,7 +728,7 @@ public sealed class AIWalkStep
                     _knownPathAtStart = true;
                     _knownPathStale = false;
                 }
-                else if (ReferenceEquals(_objBlockedNow, _objBlockedAtStart) && math.all(from == _startStandTile) && _blockedDoors.Count == 0)
+                else if (ReferenceEquals(_objBlockedNow, _objBlockedAtStart) && math.all(from == _startStandTile) && !HasBlockedDoors)
                 {
                     _knownPathAtStart = false;
                     _knownPathStale = false;
@@ -599,31 +812,105 @@ public sealed class AIWalkStep
         return WalkStatus.Moving;
     }
 
+    private void RefreshSnapBlocked(World server, float3 pos, float now)
+    {
+        bool hadSnap = _snapBlocked.Count > 0;
+        _snapBlocked.Clear();
+        if (_failedDoorCache.Count == 0 || server == null || !server.IsCreated)
+        {
+            if (hadSnap) { _walkCache.Clear(); _walkCacheAt = -99f; }
+            return;
+        }
+        string id = AIAgent.Cur?.Id ?? "";
+        List<(string id, int2 t)> drop = null;
+        foreach (var kv in _failedDoorCache)
+        {
+            if (kv.Key.id != id) continue;
+            var snap = kv.Value;
+            if (now >= snap.Until || now < snap.Until - FailedDoorCacheTtl - 1f)
+            {
+                if (drop == null) drop = new List<(string, int2)>();
+                drop.Add(kv.Key);
+                continue;
+            }
+            if (AIVision.CanSee(pos, (float2)snap.Tile))
+            {
+                var dfOpt = AIDoorFacts.FirstAt(server, snap.Tile);
+                if (!dfOpt.HasValue
+                    || dfOpt.Value.IsOpen != snap.WasOpen
+                    || dfOpt.Value.Entity.Index != snap.EntityIndex
+                    || dfOpt.Value.Entity.Version != snap.EntityVersion
+                    || dfOpt.Value.IsPowered != snap.WasPowered
+                    || dfOpt.Value.Variation != snap.Variation)
+                {
+                    if (drop == null) drop = new List<(string, int2)>();
+                    drop.Add(kv.Key);
+                    continue;
+                }
+            }
+            _snapBlocked.Add(snap.Tile);
+        }
+        if (drop != null)
+        {
+            foreach (var k in drop) _failedDoorCache.Remove(k);
+            _walkCache.Clear();
+            _walkCacheAt = -99f;
+        }
+    }
+
+    private static void RecordFailedDoorSnapshot(int2 tile, in DoorFact df, DoorFailKind kind, string note, float now)
+    {
+        string id = AIAgent.Cur?.Id ?? "";
+        if (_failedDoorCache.Count > 128) _failedDoorCache.Clear();
+        _failedDoorCache[(id, tile)] = new BlockedDoorSnapshot
+        {
+            Tile = tile,
+            EntityIndex = df.Entity.Index,
+            EntityVersion = df.Entity.Version,
+            FailKind = kind,
+            WasOpen = df.IsOpen,
+            WasPowered = df.IsPowered,
+            Variation = df.Variation,
+            Until = now + FailedDoorCacheTtl,
+            Note = note ?? "",
+        };
+    }
+
     private bool TryStartDoorStep(World server, float3 pos)
     {
         if (_doorStep != null || _path == null) return _doorStep != null;
+        int2 stand = AIEdge.StandTile(server, pos);
         for (int i = math.max(0, _pathIdx - 1); i < _path.Count && i <= _pathIdx + 2; i++)
         {
             int2 t = _path[i];
             if (!AIEdge.PassDoorTile(t) || math.distance(pos.xz, (float2)t) > 1.6f) continue;
-            if (_blockedDoors.Contains(t)) continue;
-            var dv = AIEdge.DoorAt(server, t, pos);
-            if (dv == null) continue;
-            int2 before = i > 0 ? _path[i - 1] : AIEdge.StandTile(server, pos);
+            if (IsDoorBlocked(t)) continue;
+            var dfOpt = AIDoorFacts.FirstAt(server, t, withCircuit: true, reachFrom: stand);
+            if (!dfOpt.HasValue) continue;
+            var df = dfOpt.Value;
+            int2 before = i > 0 ? _path[i - 1] : stand;
             float2 dir = math.normalizesafe((float2)(t - before));
             if (math.lengthsq(dir) < 1e-4f) dir = math.normalizesafe((float2)t - pos.xz);
-            _doorStep = new DoorPassState();
+            _doorStep = new DoorPassState
+            {
+                SafetyNet = true,
+                FailOnUnopened = true,
+            };
+            _doorHasAutoTrigger = df.HasAutoTrigger;
+            _doorTriggerTile = df.TriggerTile;
+            _doorTriggerRadius = df.TriggerRadius;
+            _doorCircuitNote = df.CircuitNote ?? "";
+            AIDoorFacts.ApplyAutoState(_doorStep, in df);
             _doorTile = t;
             _doorDir = dir;
             _doorUse = 0;
             if (!AIEdge.IsWalkDoorTile(t)) _doorStep.KeepOpen = true;
             if (_skipCloseForTile != null && _skipCloseForTile(t)) _doorStep.SkipClose = true;
-            _doorStep.FailOnUnopened = _failOnUnopenedDoor;
             _hostOwed = false;
             _doorFrom = before;
             _holdArriveLogged = false;
             _stepOwners.Add(_doorStep, this);
-            AIPlayerSpikeMod.Log($"nav: own door {dv.id} ({t.x},{t.y}) variation={dv.variation} on the path: open -> through -> close");
+            AIPlayerSpikeMod.Log($"nav: door {df.Id} ({t.x},{t.y}) kind={df.Kind} variation={df.Variation} open={df.IsOpen} on the path");
             return true;
         }
         return false;
@@ -635,7 +922,7 @@ public sealed class AIWalkStep
     {
         input = new BodyInput { slot = holdSlot };
         status = WalkStatus.Moving;
-        if (_blockedDoors.Contains(_doorTile))
+        if (IsDoorBlocked(_doorTile))
         {
             AIBody.CancelDoorUsePress($"차단된 문 ({_doorTile.x},{_doorTile.y})", now);
             FailedDoorTile = _doorTile;
@@ -648,14 +935,20 @@ public sealed class AIWalkStep
             status = FinishFailed();
             return true;
         }
-        var d2 = AIEdge.DoorAt(server, _doorTile, pos);
-        if (d2 == null)
+        var dfOpt = AIDoorFacts.FirstAt(server, _doorTile, withCircuit: false);
+        if (!dfOpt.HasValue)
         {
             AIBody.ClearDoorObs(_doorStep);
             AIBody.ReleaseSuppressOwnDoorTrack();
             _doorStep = null;
             return false;
         }
+        var df = dfOpt.Value;
+        df.HasAutoTrigger = _doorHasAutoTrigger;
+        df.TriggerTile = _doorTriggerTile;
+        df.TriggerRadius = _doorTriggerRadius;
+        df.CircuitNote = _doorCircuitNote;
+        AIDoorFacts.ApplyAutoState(_doorStep, in df);
         if (_doorStep.SkipClose) AIBody.SetSuppressOwnDoorTrack(_doorTile);
         bool pressDone = _doorUse == 0 || AIBody.UseDone >= _doorUse;
         int pressesBefore = _doorStep.presses;
@@ -667,9 +960,9 @@ public sealed class AIWalkStep
             status = WalkStatus.Arrived;
             return true;
         }
-        bool openNow = AIDoorPass.IsOpen(d2.variation);
-        var o = AIDoorPass.Step(_doorStep, d2.kind, _doorTile.x, _doorTile.y, _doorDir.x, _doorDir.y, pos.x, pos.z, openNow, pressDone, now);
-        if (!_hostOwed && AIDoorPass.OwesClose(_doorStep, d2.kind, openNow))
+        bool openNow = AIDoorPass.IsOpen(df.Kind, df.Variation, df.IsOpen);
+        var o = AIDoorPass.Step(_doorStep, df.Kind, _doorTile.x, _doorTile.y, _doorDir.x, _doorDir.y, pos.x, pos.z, openNow, pressDone, now);
+        if (!_hostOwed && AIDoorPass.OwesClose(_doorStep, df.Kind, openNow))
         {
             _hostOwed = true;
             AIEdge.OweHostDoor(server, pos, _doorTile, _doorFrom);
@@ -680,14 +973,48 @@ public sealed class AIWalkStep
 
         bool running = _doorStep.phase != DoorPhase.Done && _doorStep.phase != DoorPhase.Failed;
         if (!running && (_doorStep.phase == DoorPhase.Failed || now - _doorStep.startAt > 2.5f))
-            AIPlayerSpikeMod.Log($"nav: door step trace ({_doorTile.x},{_doorTile.y}) {now - _doorStep.startAt:F1}s {_doorStep.phase} skill='{AIBody.Current?.Name}' target=({Target.x},{Target.y}) {AIBody.HandNote(server, player)}: {_doorStep.trace}");
+            AIPlayerSpikeMod.Log($"nav: door step trace ({_doorTile.x},{_doorTile.y}) {now - _doorStep.startAt:F1}s {_doorStep.phase} failKind={_doorStep.failKind} skill='{AIBody.Current?.Name}' target=({Target.x},{Target.y}) {AIBody.HandNote(server, player)}: {_doorStep.trace}");
 
         if (_doorStep.phase == DoorPhase.Failed)
         {
             AIBody.CancelDoorUsePress($"문 ({_doorTile.x},{_doorTile.y}) 실패", now);
+            EnsureHostDoorOwed(server, player);
+            AIBody.ClearDoorObs(_doorStep);
+            AIBody.ReleaseSuppressOwnDoorTrack();
+            string failMsg = _doorStep.fail;
+            string failShapeMsg = string.IsNullOrEmpty(_doorStep.failShape) ? _doorStep.fail : _doorStep.failShape;
+            string note = string.IsNullOrEmpty(df.CircuitNote) ? failMsg : $"{failMsg}({df.CircuitNote})";
+            RecordFailedDoorSnapshot(_doorTile, in df, _doorStep.failKind, note, now);
+            _snapBlocked.Add(_doorTile);
+            _doorsUsed.Add(_doorTile);
+            _walkCache.Clear();
+            _walkCacheAt = -99f;
+            _lastFailedDoorTile = _doorTile;
+            _lastFailedDoorNote = note;
+
+            bool mustThisDoor = _mustPassDoor.HasValue && math.all(_mustPassDoor.Value == _doorTile);
+            if (!mustThisDoor && _doorDetourAttempts < AIDoorPass.MaxDoorsPerWalk)
+            {
+                _doorDetourAttempts++;
+                AIPlayerSpikeMod.Log($"nav: door ({_doorTile.x},{_doorTile.y}) failed ({_doorStep.failKind}: {note}); blocked and retrying detour in same walk ({_doorDetourAttempts}/{AIDoorPass.MaxDoorsPerWalk})");
+                _doorStep = null;
+                _path = null;
+                _segGoal = null;
+                _doorsPassable = false;
+                _wayDoorTried = false;
+                _shortHopTried = false;
+                _knownOnly = false;
+                _lastWalkMoveAt = now;
+                _lastWalkMovePos = pos;
+                input = new BodyInput { slot = holdSlot };
+                status = WalkStatus.Moving;
+                return true;
+            }
+
+            _doorStep = null;
             FailedDoorTile = _doorTile;
-            FailReason = $"문 ({_doorTile.x},{_doorTile.y}) 지나가기 실패: {_doorStep.fail}";
-            FailReasonShape = $"문 (#,#) 지나가기 실패: {(string.IsNullOrEmpty(_doorStep.failShape) ? _doorStep.fail : _doorStep.failShape)}";
+            FailReason = $"문 ({_doorTile.x},{_doorTile.y}) 지나가기 실패: {note}";
+            FailReasonShape = $"문 (#,#) 지나가기 실패: {failShapeMsg}";
             FailReasonTarget = $"({_doorTile.x},{_doorTile.y})";
             FailCode = SkillEnd.NoPath;
             NoWay = null;
@@ -709,6 +1036,8 @@ public sealed class AIWalkStep
             _doorsPassed++;
             _wayDoorTried = false;
             _walkBudget += AIDoorPass.DoorStepBudget;
+            _lastWalkMoveAt = now;
+            _lastWalkMovePos = pos;
             _restarting = true;
             try { Start(server, player, target, tol, now, _stall); } finally { _restarting = false; }
             _doorsPassable = false;
@@ -774,13 +1103,27 @@ public sealed class AIWalkStep
         {
             _walkCache.Clear();
             _walkCacheAt = now;
-            try { _objBlockedNow = AIObjects.BlockedInView(server, player, out _); } catch { _objBlockedNow = _objBlockedAtStart; }
+            try { _objBlockedNow = AIObjects.BlockedInView(server, player, out _); _objBlockedStatic = AIObjects.BlockedStaticInView(server, player); } catch { _objBlockedNow = _objBlockedAtStart; }
         }
-        for (int j = math.min(n - 1, k + LookAheadNodes); j > k + 1; j--)
+        int2 curTile = AIBody.TileOf(pos);
+        bool onStaticObj = _objBlockedStatic.Contains(curTile);
+        bool keepExactNext = onStaticObj || _stuckMem.HasActiveFrom(curTile.x, curTile.y, now);
+        if (!keepExactNext)
         {
-            if (Clear(p, pts[j])) return pts[j];
+            for (int j = math.min(n - 1, k + LookAheadNodes); j > k + 1; j--)
+            {
+                if (Clear(p, pts[j], now)) return pts[j];
+            }
         }
-        return pts[math.min(n - 1, k + 1)];
+        float2 nextPt = pts[math.min(n - 1, k + 1)];
+        if (onStaticObj)
+        {
+            int2 nextTile = new int2((int)math.round(nextPt.x), (int)math.round(nextPt.y));
+            int2 stepD = nextTile - curTile;
+            if (stepD.x != 0 && stepD.y == 0) return new float2(nextTile.x, pos.z);
+            if (stepD.y != 0 && stepD.x == 0) return new float2(pos.x, nextTile.y);
+        }
+        return nextPt;
     }
 
     private static float DistToSegment(float2 p, float2 a, float2 b)
@@ -791,20 +1134,31 @@ public sealed class AIWalkStep
         return math.distance(p, a + t * ab);
     }
 
-    private bool Clear(float2 a, float2 b)
+    private bool Clear(float2 a, float2 b, float now)
     {
+        bool checkEdges = _stuckMem.HasAnyActive(now);
         float len = math.distance(a, b);
         int steps = math.max(1, (int)math.ceil(len / 0.2f));
+        int2 prevT = new int2((int)math.round(a.x), (int)math.round(a.y));
         for (int s = 0; s <= steps; s++)
         {
             float2 q = math.lerp(a, b, s / (float)steps);
+            if (checkEdges && s > 0)
+            {
+                int2 qt = new int2((int)math.round(q.x), (int)math.round(q.y));
+                if (!math.all(qt == prevT))
+                {
+                    if (IsSegmentEdgeBlocked(prevT, qt, now)) return false;
+                    prevT = qt;
+                }
+            }
             for (int c = 0; c < 4; c++)
             {
                 float2 corner = q + new float2((c & 1) == 0 ? -BodyHalf : BodyHalf, (c & 2) == 0 ? -BodyHalf : BodyHalf);
                 int2 t = new int2((int)math.round(corner.x), (int)math.round(corner.y));
                 if (!_walkCache.TryGetValue(t, out bool w))
                 {
-                    w = !_blockedDoors.Contains(t) && AITravel.KnownWalkable(t) && !_objBlockedNow.Contains(t);
+                    w = !IsDoorBlocked(t) && AITravel.KnownWalkable(t) && !_objBlockedNow.Contains(t);
                     if (w && !_avoidFallback && AITravelRules.AvoidTileBlocked(_avoidZonesNow, t.x, t.y, _avoidOrigin.x, _avoidOrigin.y)) w = false;
                     _walkCache[t] = w;
                 }
@@ -812,6 +1166,287 @@ public sealed class AIWalkStep
             }
         }
         return true;
+    }
+
+    private bool IsSegmentEdgeBlocked(int2 from, int2 to, float now)
+    {
+        int dx = to.x - from.x, dy = to.y - from.y;
+        if (math.abs(dx) + math.abs(dy) == 1)
+            return _stuckMem.IsEdgeBlocked(from.x, from.y, to.x, to.y, now);
+        int sx = dx > 0 ? 1 : dx < 0 ? -1 : 0;
+        int sy = dy > 0 ? 1 : dy < 0 ? -1 : 0;
+        if (sx != 0 && _stuckMem.IsEdgeBlocked(from.x, from.y, from.x + sx, from.y, now)) return true;
+        if (sy != 0 && _stuckMem.IsEdgeBlocked(from.x, from.y, from.x, from.y + sy, now)) return true;
+        if (sx != 0 && sy != 0)
+        {
+            if (_stuckMem.IsEdgeBlocked(from.x + sx, from.y, from.x + sx, from.y + sy, now)) return true;
+            if (_stuckMem.IsEdgeBlocked(from.x, from.y + sy, from.x + sx, from.y + sy, now)) return true;
+        }
+        return false;
+    }
+
+    private List<int2> TryPlanFromTile(int2 startTile, int2 goalTile, Func<int2, bool> allowed, float tol, Func<int2, bool> openToo, Func<int2, int2, bool> edgeAllowed, out bool usedFallback)
+    {
+        usedFallback = false;
+        if (_avoidZonesNow != null && _avoidZonesNow.Length > 0)
+            return AITravel.KnownPathAvoiding(startTile, goalTile, allowed, tol, openToo, _avoidZonesNow, edgeAllowed, out usedFallback);
+        return AITravel.KnownPath(startTile, goalTile, allowed, tol, openToo, edgeAllowed);
+    }
+
+    private int2 IntendedCardinalDir(float3 pos, int2 cur)
+    {
+        float2 goalPt;
+        if (_escapeWp.HasValue) goalPt = _escapeWp.Value;
+        else if (_path != null && _pathIdx >= 0 && _pathIdx < _path.Count)
+        {
+            int idx = _pathIdx;
+            if (math.all(_path[idx] == cur) && idx + 1 < _path.Count) idx++;
+            goalPt = (float2)_path[idx];
+        }
+        else goalPt = (float2)(_segGoal ?? Target);
+        float2 want = goalPt - pos.xz;
+        if (math.lengthsq(want) < 1e-4f) want = (float2)(_segGoal ?? Target) - (float2)cur;
+        if (math.abs(want.x) >= math.abs(want.y))
+            return new int2(want.x >= 0f ? 1 : -1, 0);
+        return new int2(0, want.y >= 0f ? 1 : -1);
+    }
+
+    private bool IsPassableDoorHit(World server, float3 pos, Entity hitEntity, int2 candTile)
+    {
+        if (hitEntity == Entity.Null || server == null || !server.IsCreated) return false;
+        var em = server.EntityManager;
+        if (!em.Exists(hitEntity) || !AIDoorFacts.IsDoorLike(em, hitEntity) || !em.HasComponent<ObjectDataCD>(hitEntity))
+            return false;
+        int2 doorTile = em.HasComponent<LocalTransform>(hitEntity)
+            ? AIBody.TileOf(em.GetComponentData<LocalTransform>(hitEntity).Position)
+            : candTile;
+        if (IsDoorBlocked(doorTile) || IsDoorBlocked(candTile)) return false;
+        var od = em.GetComponentData<ObjectDataCD>(hitEntity);
+        var df = AIDoorFacts.ReadFact(em, hitEntity, doorTile, od);
+        if (df.Kind == DoorKind.Auto && !df.IsOpen && !df.IsActivating && !df.IsPowered)
+            AIDoorFacts.InspectCircuit(server, ref df, AIEdge.StandTile(server, pos));
+        return AIDoorFacts.IsPassableDoor(in df);
+    }
+
+    private void PreProbeOverlappedTile(World server, Entity player, float3 pos, int2 cur, float now)
+    {
+        int blockedCount = 0;
+        for (int i = 0; i < CardinalDirs.Length; i++)
+        {
+            int2 d = CardinalDirs[i];
+            int2 cand = cur + d;
+            if (ProbeDirectionBlocked(server, player, pos, d, out Entity he, out _) == ProbeResult.Blocked)
+            {
+                if (IsPassableDoorHit(server, pos, he, cand)) continue;
+                _stuckMem.BlockEdge(cur.x, cur.y, cand.x, cand.y, now);
+                blockedCount++;
+            }
+        }
+        if (blockedCount > 0)
+            AIPlayerSpikeMod.Log($"nav: overlap pre-probe at ({cur.x},{cur.y}): {blockedCount}/4 directions physically blocked");
+    }
+
+    private int2? ProbeAndLearnEdges(World server, Entity player, float3 pos, int2 cur, int2 intendedDir, float now,
+        out Entity intendedHit, out float3 intendedHitPos, out bool intendedPassableDoor)
+    {
+        intendedHit = Entity.Null;
+        intendedHitPos = default;
+        intendedPassableDoor = false;
+        var tr = new AITileReader(server);
+        var avoidZones = CurrentAvoidZones();
+        int2 goal = _segGoal ?? Target;
+        int2 bestTile = default;
+        float bestDist = float.MaxValue;
+        for (int i = 0; i < CardinalDirs.Length; i++)
+        {
+            int2 d = CardinalDirs[i];
+            int2 cand = cur + d;
+            var probe = ProbeDirectionBlocked(server, player, pos, d, out Entity he, out float3 hp);
+            if (probe == ProbeResult.Blocked)
+            {
+                bool passableDoor = IsPassableDoorHit(server, pos, he, cand);
+                if (math.all(d == intendedDir))
+                {
+                    intendedHit = he;
+                    intendedHitPos = hp;
+                    intendedPassableDoor = passableDoor;
+                }
+                if (!passableDoor)
+                    _stuckMem.BlockEdge(cur.x, cur.y, cand.x, cand.y, now);
+                continue;
+            }
+            if (probe != ProbeResult.Clear) continue;
+            if (math.all(d == intendedDir)) continue;
+            if (_stuckMem.IsEdgeBlocked(cur.x, cur.y, cand.x, cand.y, now)) continue;
+            if (!tr.Walkable(cand) || AITravel.OverGroundAt(tr, cand) || _objBlockedStatic.Contains(cand) || IsDoorBlocked(cand)) continue;
+            if (AITravelRules.AvoidTileBlocked(avoidZones, cand.x, cand.y, cur.x, cur.y)) continue;
+            float dist = math.distancesq((float2)cand, (float2)goal);
+            if (dist < bestDist)
+            {
+                bestDist = dist;
+                bestTile = cand;
+            }
+        }
+        return bestDist < float.MaxValue ? (int2?)bestTile : null;
+    }
+
+    private string DescribeBlocker(World server, Entity player, int2 cur, int2 intendedNext, Entity hitEntity, float3 hitPos)
+    {
+        try
+        {
+            var em = server.EntityManager;
+            if (hitEntity != Entity.Null && em.Exists(hitEntity) && em.HasComponent<ObjectDataCD>(hitEntity))
+            {
+                var od = em.GetComponentData<ObjectDataCD>(hitEntity);
+                int2 ht = em.HasComponent<LocalTransform>(hitEntity)
+                    ? AIBody.TileOf(em.GetComponentData<LocalTransform>(hitEntity).Position)
+                    : AIBody.TileOf(hitPos);
+                if (od.objectID != ObjectID.None) return $"{od.objectID} ({ht.x},{ht.y})";
+            }
+            if (_objBlockedStatic.Contains(cur) && AIObjects.ObjectAt(player, cur, out ObjectID curObj) && curObj != ObjectID.None)
+                return $"{curObj} ({cur.x},{cur.y})";
+            if (_objBlockedStatic.Contains(intendedNext) && AIObjects.ObjectAt(player, intendedNext, out ObjectID nextObj) && nextObj != ObjectID.None)
+                return $"{nextObj} ({intendedNext.x},{intendedNext.y})";
+        }
+        catch { }
+        return AIObjects.BlockWhat(player, intendedNext, _objBlockedNow);
+    }
+
+    internal static bool TryGetCollisionWorld(World server, out CollisionWorld cw)
+    {
+        cw = default;
+        if (server == null || !server.IsCreated) return false;
+        try
+        {
+            var em = server.EntityManager;
+            using (var q = em.CreateEntityQuery(ComponentType.ReadOnly<PhysicsWorldSingleton>()))
+            {
+                if (q.CalculateEntityCount() != 1) return false;
+                cw = q.GetSingleton<PhysicsWorldSingleton>().CollisionWorld;
+                return true;
+            }
+        }
+        catch { return false; }
+    }
+
+    internal static CollisionFilter PlayerMoveFilter(EntityManager em, Entity player)
+    {
+        try
+        {
+            var leaves = AIObjects.PlayerLeaves(em, player);
+            if (leaves != null)
+            {
+                for (int i = 0; i < leaves.Count; i++)
+                {
+                    if (!leaves[i].Solid) continue;
+                    return new CollisionFilter
+                    {
+                        BelongsTo = leaves[i].BelongsTo,
+                        CollidesWith = leaves[i].CollidesWith,
+                        GroupIndex = leaves[i].Group
+                    };
+                }
+            }
+        }
+        catch { }
+        return new CollisionFilter
+        {
+            BelongsTo = uint.MaxValue,
+            CollidesWith = DefaultPlayerCollidesWith,
+            GroupIndex = 0
+        };
+    }
+
+    internal enum ProbeResult { Clear, Blocked, Unavailable }
+
+    // Casts a player-sized sphere along a cardinal direction to test for solid static obstacles.
+    internal static ProbeResult ProbeDirectionBlocked(
+        World server, Entity player, float3 pos, int2 dir,
+        out Entity hitEntity, out float3 hitPos)
+    {
+        hitEntity = Entity.Null;
+        hitPos = default;
+        if (dir.x == 0 && dir.y == 0) return ProbeResult.Unavailable;
+        if (!TryGetCollisionWorld(server, out CollisionWorld cw)) return ProbeResult.Unavailable;
+        var em = server.EntityManager;
+        var filter = PlayerMoveFilter(em, player);
+        float3 origin = new float3(pos.x, pos.y + 0.5f, pos.z);
+        float3 dir3 = math.normalizesafe(new float3(dir.x, 0f, dir.y));
+        if (math.lengthsq(dir3) < 1e-4f) return ProbeResult.Unavailable;
+        var hits = new NativeList<ColliderCastHit>(Allocator.Temp);
+        try
+        {
+            if (!cw.SphereCastAll(origin, PhysicsProbeRadius, dir3, PhysicsProbeDist, ref hits, filter, QueryInteraction.IgnoreTriggers))
+                return ProbeResult.Clear;
+            bool blocked = false;
+            float bestFrac = float.MaxValue;
+            for (int i = 0; i < hits.Length; i++)
+            {
+                var h = hits[i];
+                var e = h.Entity;
+                if (e == player) continue;
+                if (e != Entity.Null && em.Exists(e))
+                {
+                    if (em.HasComponent<PlayerGhost>(e) || em.HasComponent<EnemyCD>(e) || em.HasComponent<PickUpItemCD>(e)) continue;
+                    if (em.HasComponent<EntityDestroyedCD>(e) && em.IsComponentEnabled<EntityDestroyedCD>(e)) continue;
+                    if (em.HasComponent<PhysicsCollider>(e))
+                    {
+                        var pc = em.GetComponentData<PhysicsCollider>(e);
+                        if (pc.IsValid)
+                        {
+                            try
+                            {
+                                var resp = pc.Value.Value.GetCollisionResponse(h.ColliderKey);
+                                if (resp != CollisionResponsePolicy.Collide && resp != CollisionResponsePolicy.CollideRaiseCollisionEvents)
+                                    continue;
+                            }
+                            catch { }
+                        }
+                    }
+                }
+                if (h.Fraction <= 1e-4f && math.dot(h.SurfaceNormal, dir3) >= -0.05f) continue;
+                if (h.Fraction < bestFrac)
+                {
+                    bestFrac = h.Fraction;
+                    blocked = true;
+                    hitEntity = e;
+                    hitPos = h.Position;
+                }
+            }
+            return blocked ? ProbeResult.Blocked : ProbeResult.Clear;
+        }
+        catch { return ProbeResult.Unavailable; }
+        finally { hits.Dispose(); }
+    }
+
+    internal static int2? FindStepOffTileFor(World server, Entity player, float3 pos)
+    {
+        if (server == null || !server.IsCreated) return null;
+        HashSet<int2> objStatic;
+        try { objStatic = AIObjects.BlockedStaticInView(server, player); } catch { return null; }
+        int2 cur = AIBody.TileOf(pos);
+        if (!objStatic.Contains(cur)) return null;
+        var tr = new AITileReader(server);
+        var avoidZones = CurrentAvoidZones();
+        int2 best = default;
+        float bestDist = float.MaxValue;
+        for (int i = 0; i < CardinalDirs.Length; i++)
+        {
+            int2 d = CardinalDirs[i];
+            int2 cand = cur + d;
+            if (!tr.Walkable(cand) || AITravel.OverGroundAt(tr, cand) || objStatic.Contains(cand)) continue;
+            if (AITravelRules.AvoidTileBlocked(avoidZones, cand.x, cand.y, cur.x, cur.y)) continue;
+            var df = AIDoorFacts.FirstAt(server, cand);
+            if (df.HasValue && !df.Value.IsOpen) continue;
+            if (ProbeDirectionBlocked(server, player, pos, d, out _, out _) != ProbeResult.Clear) continue;
+            float dist = math.distancesq(pos.xz, (float2)cand);
+            if (dist < bestDist)
+            {
+                bestDist = dist;
+                best = cand;
+            }
+        }
+        return bestDist < float.MaxValue ? (int2?)best : null;
     }
 
     private static bool PadExit(float3 pos, int2 target, out int2 exit)
@@ -836,7 +1471,7 @@ public sealed class AIWalkStep
         door = default;
         float best = float.MaxValue;
         float2 a = (float2)at, b = (float2)target;
-        if (AIEdge.AnyPlanActive && AIEdge.SharedCrossDoorToward(at, target, d => _doorsUsed.Contains(d) || _blockedDoors.Contains(d), 30f, out var crossDoor))
+        if (AIEdge.AnyPlanActive && AIEdge.SharedCrossDoorToward(at, target, d => _doorsUsed.Contains(d) || IsDoorBlocked(d), 30f, out var crossDoor))
         {
             door = crossDoor;
             best = 0f;
@@ -845,13 +1480,13 @@ public sealed class AIWalkStep
         {
             HashSet<(int x, int y)> excludedEdge = null;
             var edgeD = AIEdge.AnyPlanActive ? AIEdge.SharedJoiningEdgeDoors(at, target, d => _doorsUsed.Contains(d), out excludedEdge) : new List<(int x, int y)>();
-            if (_blockedDoors.Count > 0) edgeD.RemoveAll(d => _blockedDoors.Contains(new int2(d.x, d.y)));
+            if (HasBlockedDoors) edgeD.RemoveAll(d => IsDoorBlocked(new int2(d.x, d.y)));
             var myD = new List<(int x, int y)>();
-            foreach (var d in AIEdge.MyDoorTiles) if (!_doorsUsed.Contains(d) && !_blockedDoors.Contains(d)) myD.Add((d.x, d.y));
+            foreach (var d in AIEdge.MyDoorTiles) if (!_doorsUsed.Contains(d) && !IsDoorBlocked(d)) myD.Add((d.x, d.y));
             if (AIEdge.ExtraWalkDoorTiles != null)
                 foreach (var d in AIEdge.ExtraWalkDoorTiles())
-                    if (!_doorsUsed.Contains(d) && !_blockedDoors.Contains(d) && !AIEdge.IsWalkDoorTile(d)) myD.Add((d.x, d.y));
-            foreach (var d in AIEdge.TeamDoorTiles()) if (!_doorsUsed.Contains(d) && !_blockedDoors.Contains(d) && !myD.Contains((d.x, d.y))) myD.Add((d.x, d.y));
+                    if (!_doorsUsed.Contains(d) && !IsDoorBlocked(d) && !AIEdge.IsWalkDoorTile(d)) myD.Add((d.x, d.y));
+            foreach (var d in AIEdge.TeamDoorTiles()) if (!_doorsUsed.Contains(d) && !IsDoorBlocked(d) && !myD.Contains((d.x, d.y))) myD.Add((d.x, d.y));
             if (excludedEdge != null && excludedEdge.Count > 0) myD.RemoveAll(d => excludedEdge.Contains(d));
             if (AIPlaces.NearDoor((a.x, a.y), (b.x, b.y), edgeD, myD, out var nd)) { door = new int2(nd.x, nd.y); best = 0f; }
         }
@@ -864,25 +1499,33 @@ public sealed class AIWalkStep
     {
         _doorsNow.Clear();
         _ownDoorsNow.Clear();
+        RefreshSnapBlocked(server, pos, Time.realtimeSinceStartup);
         Dictionary<int2, (Entity e, ObjectID id, int variation)> win = null;
         try { win = AIDoorFacts.InWindowLastByTile(server, AIBody.TileOf(pos), AIDoorPass.WayDoorRange); }
         catch (Exception e) { AIPlayerSpikeMod.LogError("nav: the doors near could not be read (none passable)", e); }
         if (win == null) return;
+        var em = server.EntityManager;
+        int2 stand = AIEdge.StandTile(server, pos);
         var present = new List<(int x, int y)>(win.Count);
         foreach (var t in win.Keys) present.Add((t.x, t.y));
         foreach (var t in AIDoorPass.DoorsNow(present, p => AIEdge.PassDoorTile(new int2(p.x, p.y))))
         {
             var v = new int2(t.x, t.y);
-            if (_blockedDoors.Contains(v)) continue;
+            if (IsDoorBlocked(v)) continue;
+            var raw = win[v];
+            var df = AIDoorFacts.ReadFact(em, raw.e, v, new ObjectDataCD { objectID = raw.id, variation = raw.variation });
+            if (df.Kind == DoorKind.Auto && !df.IsOpen && !df.IsActivating && !df.IsPowered && AIVision.CanSee(pos, (float2)v))
+                AIDoorFacts.InspectCircuit(server, ref df, stand);
+            if (!AIDoorFacts.IsPassableDoor(in df)) continue;
             _doorsNow.Add(v);
             if (AIEdge.IsWalkDoorTile(v)) _ownDoorsNow.Add(v);
         }
         foreach (var kv in win)
         {
-            if (_doorsNow.Contains(kv.Key) || AIDoorPass.IsOpen(kv.Value.variation)) continue;
+            if (_doorsNow.Contains(kv.Key) || AIDoorFacts.IsDoorOpen(em, kv.Value.e)) continue;
             bool seen = AIVision.CanSee(pos, (float2)kv.Key);
             if (!seen && !AIDoorPass.DoorOnTheWay(math.distance(pos.xz, (float2)kv.Key), math.distance((float2)kv.Key, (float2)Target), math.distance(pos.xz, (float2)Target))) continue;
-            DoorNotPassableLine(kv.Key, kv.Value.id, AIEdge.ExtraWalkDoor == null ? "the host door hook is off" : seen ? "in view but not in this character's host door book" : "not seen in view yet (not in this character's host door book)");
+            DoorNotPassableLine(kv.Key, kv.Value.id, AIEdge.ExtraWalkDoor == null ? "the host door hook is off" : seen ? "in view but not passable (locked/unpowered/blocked or not in host door book)" : "not seen in view yet (not in this character's host door book)");
         }
     }
 
@@ -911,10 +1554,10 @@ public sealed class AIWalkStep
             return false;
         }
         Func<int2, bool> allowedDoors = n => AIDoorPass.WalkTile(AITravel.KnownWalkable(n), _doorsNow.Contains(n), _ownDoorsNow.Contains(n), true, true, math.all(n == Target), _objBlockedNow.Contains(n));
-        if (_blockedDoors.Count > 0)
+        if (HasBlockedDoors)
         {
             var baseDoors = allowedDoors;
-            allowedDoors = n => !_blockedDoors.Contains(n) && baseDoors(n);
+            allowedDoors = n => !IsDoorBlocked(n) && baseDoors(n);
         }
         var way = AITravel.KnownPathToward(at, Target, allowedDoors, Tolerance, DoorOpenToo, AIDoorPass.WayDoorMaxCells, out bool capped, out int cells);
         AIPlayerSpikeMod.Log($"nav: way door search to ({Target.x},{Target.y}): {(way != null ? $"a way of {way.Count} tiles" : capped ? "stopped at the cell cap" : "no way")}, {cells} cells, {_doorsNow.Count} passable doors near");
@@ -980,6 +1623,7 @@ public sealed class AIWalkStep
                 InvalidatePath($"{why} from the spawn pad: tile A* off the pad to ({exit.x},{exit.y})");
                 return true;
             case AIDoorPass.NoPathStep.FailAfterDoor:
+                if (_lastFailedDoorTile.HasValue) FailedDoorTile = _lastFailedDoorTile;
                 NoWay = Diagnose(server, player, pos, at, null, 0);
                 FailReason = NoWay.Reason("길 없음", "내 문을 지난 뒤에도 ");
                 FailReasonShape = NoWay.KeyWords;
@@ -988,8 +1632,25 @@ public sealed class AIWalkStep
                 NavFail = NavFail.NoWay;
                 return false;
         }
+        if (_lastFailedDoorTile.HasValue && _doorsPassed == 0 && !string.IsNullOrEmpty(_lastFailedDoorNote))
+        {
+            var dt = _lastFailedDoorTile.Value;
+            FailedDoorTile = dt;
+            FailReason = $"문 ({dt.x},{dt.y}) 지나가기 실패: {_lastFailedDoorNote}";
+            FailReasonShape = "문 (#,#) 지나가기 실패: #";
+            FailReasonTarget = $"({dt.x},{dt.y})";
+            FailCode = SkillEnd.NoPath;
+            NoWay = null;
+            NavFail = NavFail.DoorStep;
+            return false;
+        }
+        if (_lastFailedDoorTile.HasValue) FailedDoorTile = _lastFailedDoorTile;
         NoWay = Diagnose(server, player, pos, at, null, 0);
-        FailReason = NoWay.Reason("길 없음", _doorsPassed > 0 ? $"문 {_doorsPassed}개를 지난 뒤에도 " : "");
+        string doorLead = _doorsPassed > 0 ? $"문 {_doorsPassed}개를 지난 뒤에도 "
+            : (_lastFailedDoorTile.HasValue && !string.IsNullOrEmpty(_lastFailedDoorNote)
+                ? $"문 ({_lastFailedDoorTile.Value.x},{_lastFailedDoorTile.Value.y}) 통과 실패({_lastFailedDoorNote}) 후 우회 "
+                : "");
+        FailReason = NoWay.Reason("길 없음", doorLead);
         FailReasonShape = NoWay.KeyWords;
         FailReasonTarget = null;
         FailCode = SkillEnd.NoPath;
@@ -1031,6 +1692,17 @@ public sealed class AIWalkStep
         }
     }
 
+    private string FormatNoWayDoorNote(World server, float3 pos, int2 n, in DoorFact df)
+    {
+        if (df.Kind == DoorKind.Auto && !df.IsOpen)
+            return string.IsNullOrEmpty(df.CircuitNote) ? "닫힌 전기 문(전원 꺼짐)" : $"닫힌 전기 문({df.CircuitNote})";
+        if (df.Kind == DoorKind.KeyLocked && !df.IsOpen)
+            return string.IsNullOrEmpty(df.CircuitNote) ? "잠긴 문(열쇠·장치 필요)" : $"잠긴 문({df.CircuitNote})";
+        if (_failedDoorCache.TryGetValue((AIAgent.Cur?.Id ?? "", n), out var snap) && !string.IsNullOrEmpty(snap.Note))
+            return $"통과 실패로 차단된 문({snap.Note})";
+        return "보이는 문, 이 걸음이 여닫는 문이 아님";
+    }
+
     private (NoWayBlock kind, string name, string note) NoWayWhat(World server, Entity player, float3 pos, AITileReader tr, int2 n, int est, Func<int2, ObjectID, bool> placed)
     {
         bool seen = AIVision.CanSee(pos, (float2)n);
@@ -1038,8 +1710,23 @@ public sealed class AIWalkStep
         {
             AIObjects.ObjectAt(player, n, out ObjectID id);
             string name = id == ObjectID.None ? "" : id.ToString();
-            if (AIEdge.DoorAt(server, n, pos) != null) return (NoWayBlock.Door, name, "보이는 문, 이 걸음이 여닫는 문이 아님");
+            var dfOpt = AIDoorFacts.FirstAt(server, n, withCircuit: true, reachFrom: AIEdge.StandTile(server, pos));
+            if (dfOpt.HasValue)
+            {
+                var df = dfOpt.Value;
+                string dName = df.Id == ObjectID.None ? name : df.Id.ToString();
+                return (NoWayBlock.Door, dName, FormatNoWayDoorNote(server, pos, n, in df));
+            }
             return (AIObjects.CritterOnly(player, n) ? NoWayBlock.Critter : NoWayBlock.Object, name, "보이는 것");
+        }
+        if (seen)
+        {
+            var dfOpt = AIDoorFacts.FirstAt(server, n, withCircuit: true, reachFrom: AIEdge.StandTile(server, pos));
+            if (dfOpt.HasValue && !dfOpt.Value.IsOpen)
+            {
+                var df = dfOpt.Value;
+                return (NoWayBlock.Door, df.Id == ObjectID.None ? "" : df.Id.ToString(), FormatNoWayDoorNote(server, pos, n, in df));
+            }
         }
         byte state = AITravel.MapState(n);
         if (state == AITravel.MapUnknown) return (NoWayBlock.Unseen, "", "");

@@ -328,6 +328,7 @@ internal static partial class AIWayLayer
             if (e == null || s == null) return;
             if (e.Status == WalkEndStatus.Done) { Done(e, notWalk, now, dest); return; }
             if (e.Status != WalkEndStatus.Failed) return;
+            if (e.End == SkillEnd.TargetGone || s.End == SkillEnd.TargetGone) return;
             int preId = s is TakeSkill ts ? ts.PreRecordedWayId : -1;
             if (AIWayMemory.TakePreRecorded(s is TakeSkill, preId)) { e.WayId = preId; return; }
             bool walk = s.Walk != null && s.Walk.Owns(s.Reason) || s.IsWalkSkill;

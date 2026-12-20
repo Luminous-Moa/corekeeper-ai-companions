@@ -13,10 +13,53 @@ public static partial class AIPlanner
 {
     // the world's ledger and the asking member (one per world; a readonly holder: not a W state, 7-1-1 '저장') — Core GearJudgedSlot (고침 2: its Reset tested by value)
     private static readonly GearJudgedSlot _unusedWorld = new GearJudgedSlot();
+    private static AIReadAhead<GearJudged> _unusedAhead;
+    private sealed class SettleUnusedSlot { public World Server; public Entity Player; public string Me; public GearFacts Facts; public List<string> UnusedChests; }
+    private static SettleUnusedSlot _settleUnused;
+    private static int _settleUnusedDepth;
     private const string UnusedLeaseBase = "main";   // one main base per world
     private static long UnusedNowMs => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
     private static long UnusedUnix => DateTimeOffset.UtcNow.ToUnixTimeSeconds();
     internal static string UnusedJudgedPath(string world) => Path.Combine(UnityEngine.Application.persistentDataPath, "AIPlayers", world, GearJudged.FileName);
+
+    private readonly struct SettleUnusedScope : IDisposable { public void Dispose() => EndSettleUnusedScope(); }
+    private static SettleUnusedScope BeginSettleUnusedScope() { _settleUnusedDepth++; return default; }
+    private static void EndSettleUnusedScope() { if (_settleUnusedDepth > 0 && --_settleUnusedDepth == 0) _settleUnused = null; }
+    private static void StoreSettleUnused(World server, Entity player, GearFacts facts, List<string> unusedChests)
+    {
+        if (_settleUnusedDepth <= 0 || facts == null) return;
+        _settleUnused = new SettleUnusedSlot { Server = server, Player = player, Me = AIAgent.Cur?.Name ?? "", Facts = facts, UnusedChests = unusedChests };
+    }
+    private static bool TryTakeSettleUnused(World server, Entity player, out GearFacts facts, out List<string> unusedChests)
+    {
+        var slot = _settleUnused;
+        _settleUnused = null;
+        if (_settleUnusedDepth <= 0 || slot == null || !ReferenceEquals(slot.Server, server) || slot.Player != player || slot.Me != (AIAgent.Cur?.Name ?? ""))
+        {
+            facts = null; unusedChests = null;
+            return false;
+        }
+        using (AIFrameProf.S("unused.facts.reuse"))
+        {
+            for (int i = 0; i < slot.Facts.Pieces.Count; i++) { slot.Facts.Pieces[i].Guard = false; slot.Facts.Pieces[i].PlanUse = GearPlanUse.None; }
+            AIShare.UnusedGuards(server, player, slot.Facts.Me, slot.Facts.Pieces);
+        }
+        facts = slot.Facts;
+        unusedChests = slot.UnusedChests;
+        return true;
+    }
+
+    private static void UnusedReadAhead(string w)
+    {
+        if (string.IsNullOrEmpty(w) || !AITestSwitches.ChestSortActiveFromFiles()) return;
+        if (_unusedWorld.World == w && _unusedWorld.J != null) return;
+        string path = UnusedJudgedPath(w);
+        if (_unusedAhead != null && _unusedAhead.Key == w && string.Equals(_unusedAhead.Path, path, StringComparison.Ordinal)) return;
+        try { _unusedAhead = AIReadAhead<GearJudged>.StartWork(AIRecords.Writer, w, path, () => ReadUnusedOffMain(path)); }
+        catch (Exception e) { AIPlayerSpikeMod.LogError("unused: read ahead could not be started (first use reads the file)", e); }
+    }
+    internal static GearJudged ReadUnusedOffMain(string path)
+        => GearJudged.Parse(AIReadAheadFiles.ReadPrimaryOrTmp(path, GearJudged.FileName, AICharLoad.LooksWhole, ""));
     private static GearJudged UnusedJudged()
     {
         var u = _unusedWorld; string w = AIPlayerSpikeMod.WorldId;
@@ -29,6 +72,12 @@ public static partial class AIPlanner
         // 고침 1 (검수 하-1): the lease clears itself on another world (UnusedAskLease.World, looked at before the lease is taken)
         u.Reset(w);
         string path = UnusedJudgedPath(w);
+        if (AIReadAheadFiles.TryTakeFor(ref _unusedAhead, AIRecords.Writer, w, path, 0, out var aheadG))
+        {
+            if (aheadG == null) { u.J = new GearJudged(); u.MemoryOnly = true; AIPlayerSpikeMod.Log($"UNUSED: {path} is not a judged-gear file of this form — left as it is (never saved over); kept in memory only"); return u.J; }
+            u.J = aheadG; AIPlayerSpikeMod.Log($"UNUSED: read {path} ({aheadG.Count} pieces)");
+            return aheadG;
+        }
         try
         {
             bool waited = AIRecords.WaitPath(path, "unused-gear.json load");
@@ -94,7 +143,8 @@ public static partial class AIPlanner
     {
         var j = UnusedJudged(); if (j == null) return null;
         long unix = UnusedUnix;
-        var f = AIUnusedGearFacts.Read(server, player, true, out var unusedChests);
+        if (!TryTakeSettleUnused(server, player, out var f, out var unusedChests))
+            f = AIUnusedGearFacts.Read(server, player, true, out unusedChests);
         var ev = j.LookNotes(f.Pieces, f.Me, true, unusedChests, unix, f.NotRead);
         if (ev.Count > 0) { foreach (var e in ev) AddEventRecord(EventRecord.StorageGearMarkCleared(e), force: true); _unusedWorld.Dirty = true; UnusedSave(); }
         var draft = AIReportGear.SelectUnusedGear(f, p => !p.Guard && (p.At == GearAt.Bag && p.Owner == f.Me || asker && p.At == GearAt.Chest) && j.Due(p, AIUnusedGear.KindBest(f.Pieces, p.Kind), unix));

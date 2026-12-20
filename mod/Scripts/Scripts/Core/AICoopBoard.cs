@@ -6,7 +6,7 @@ using System.Collections.Generic;
 public enum CoopKind { Escort, Help }
 public enum CoopState { Open, Active, Done, Cancelled, Expired }
 public enum CoopPeerState { Propose, Ready, Partner, Decline, Left }
-public enum CoopOpKind { Open, Accept, Propose, Decline, Start, Done, Cancel }
+public enum CoopOpKind { Open, Accept, Propose, Decline, Start, Done, Cancel, Notify }
 
 public static class CoopParams
 {
@@ -274,10 +274,8 @@ public sealed class CoopPeerView
 public sealed class CoopProgressView
 {
     public string MemberId = "";
-    public bool Deferred;
     public bool Unknown;
     public bool Down;
-    internal bool FollowUndecided;
     public string GoalVerb = "";
     public string FollowingId = "";
     public string Who = "";
@@ -431,6 +429,7 @@ public sealed class AICoopBoard
         if (s == "start") { op = CoopOpKind.Start; return true; }
         if (s == "done") { op = CoopOpKind.Done; return true; }
         if (s == "cancel") { op = CoopOpKind.Cancel; return true; }
+        if (s == "notify") { op = CoopOpKind.Notify; return true; }
         return false;
     }
 
@@ -493,6 +492,7 @@ public sealed class AICoopBoard
             case CoopOpKind.Start: return ApplyStart(actorId, name, input, onlineMap, now);
             case CoopOpKind.Done: return ApplyDone(actorId, name, input, now, doneSeq);
             case CoopOpKind.Cancel: return ApplyCancel(actorId, name, input, now);
+            case CoopOpKind.Notify: return ApplyNotify(actorId, name, input, onlineMap, now);
             default: return CoopOpResult.Rejected("알 수 없는 coop 동작");
         }
     }
@@ -1024,6 +1024,70 @@ public sealed class AICoopBoard
 
         if (!LeaveParty(req, actorId, actorName, now, disconnected: false, note: note))
             return CoopOpResult.Rejected("참여 또는 조율 중인 협력 요청만 취소할 수 있음", req);
+        return CoopOpResult.Accepted(req);
+    }
+
+    private CoopOpResult ApplyNotify(
+        string actorId,
+        string actorName,
+        CoopOpRequest input,
+        Dictionary<string, CoopMemberInfo> onlineMap,
+        float now)
+    {
+        var req = FindRequest(input.RequestId);
+        if (req == null) return CoopOpResult.Rejected("해당 협력 요청을 찾을 수 없음");
+        if (req.IsClosed) return CoopOpResult.Rejected("이미 닫힌 협력 요청", req);
+        if (req.State != CoopState.Active)
+            return CoopOpResult.Rejected("진행 중(active) 협력 요청에서만 알림(notify)을 보낼 수 있음", req);
+
+        bool isBy = string.Equals(actorId, req.ById, StringComparison.Ordinal);
+        bool isPartner = req.IsPartner(actorId);
+        if (!isBy && !isPartner)
+            return CoopOpResult.Rejected("요청자 또는 확정 파트너만 알림(notify)을 보낼 수 있음", req);
+
+        string note = TrimCap(input.Note, CoopParams.MaxNoteChars);
+        if (string.IsNullOrEmpty(note))
+            return CoopOpResult.Rejected("notify에는 알림 내용(note)이 필요함", req);
+
+        var partners = req.Partners();
+        var participants = new HashSet<string>(StringComparer.Ordinal) { req.ById };
+        for (int i = 0; i < partners.Count; i++) participants.Add(partners[i]);
+
+        var recipients = new List<string>();
+        if (input.ToIds != null && input.ToIds.Count > 0)
+        {
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            for (int i = 0; i < input.ToIds.Count; i++)
+            {
+                string pid = (input.ToIds[i] ?? "").Trim();
+                if (string.IsNullOrEmpty(pid) || !seen.Add(pid)) continue;
+                if (string.Equals(pid, actorId, StringComparison.Ordinal))
+                    return CoopOpResult.Rejected("자기 자신에게는 알림(notify)을 보낼 수 없음", req);
+                if (!participants.Contains(pid))
+                    return CoopOpResult.Rejected("알림 대상이 참여 중인 동료가 아님", req);
+                if (!onlineMap.ContainsKey(pid))
+                    return CoopOpResult.Rejected("알림 대상 동료가 온라인이 아님", req);
+                recipients.Add(pid);
+            }
+        }
+        else
+        {
+            if (!isBy && onlineMap.ContainsKey(req.ById)) recipients.Add(req.ById);
+            for (int i = 0; i < partners.Count; i++)
+            {
+                string pid = partners[i];
+                if (!string.Equals(pid, actorId, StringComparison.Ordinal) && onlineMap.ContainsKey(pid))
+                    recipients.Add(pid);
+            }
+        }
+
+        if (recipients.Count == 0)
+            return CoopOpResult.Rejected("알림을 보낼 온라인 참여자가 없음", req);
+
+        req.UpdatedAt = now;
+        string text = $"[{req.Id}] {actorName}의 알림: {note}";
+        for (int i = 0; i < recipients.Count; i++)
+            EnqueueAlert(recipients[i], req, "notified", actorId, actorName, text, now, now);
         return CoopOpResult.Accepted(req);
     }
 

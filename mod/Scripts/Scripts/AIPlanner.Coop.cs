@@ -137,15 +137,19 @@ public static partial class AIPlanner
         else S.CoopNotices.Clear();
 
         if (S.Delivery == null && (S.CoopAlert.HasPending || batch?.Count > 0))
-            ReplaceCoopProgress(batch?.Notices, now);
+            ReplaceCoopProgress(memberId, batch?.Notices, now);
         return views;
     }
 
-    private static bool SupersededCoopAlert(CoopAlertEvent ev)
+    private static bool SupersededCoopAlert(CoopAlertEvent ev, string memberId)
     {
-        if (ev.EventKind == "opened") return _coopBoard.FindRequest(ev.RequestId)?.State != CoopState.Open;
+        var req = _coopBoard.FindRequest(ev.RequestId);
+        if (ev.EventKind == "opened") return req?.State != CoopState.Open;
+        if (ev.EventKind == "notified")
+            return req == null || req.State != CoopState.Active
+                || (!string.Equals(req.ById, memberId, StringComparison.Ordinal) && !req.IsPartner(memberId));
         return (ev.EventKind == "started" || ev.EventKind == "accepted" || ev.EventKind == "proposed")
-            && _coopBoard.FindRequest(ev.RequestId)?.IsClosed == true;
+            && req?.IsClosed == true;
     }
 
     private static string CoopNoticeReason(CoopNotice notice, string actor)
@@ -153,20 +157,17 @@ public static partial class AIPlanner
         switch (notice.Kind)
         {
             case "down": return actor + " 쓰러짐";
-            case "blocked": return actor + " 진행 불가";
             case "near_arrival": return actor + " 근처 도착";
-            case "progress_change":
-                return string.IsNullOrEmpty(notice.Detail) ? actor + " 행동 변경" : actor + " 행동 변경: " + notice.Detail;
             default: return actor + " 진행 상태 변경";
         }
     }
 
-    private static void ReplaceCoopProgress(List<CoopNotice> notices, float now)
+    private static void ReplaceCoopProgress(string memberId, List<CoopNotice> notices, float now)
     {
         var old = S.CoopAlert.Pending;
         var pending = new List<CoopAlertEvent>();
         foreach (var ev in old)
-            if (ev.EventKind != "progress" && !SupersededCoopAlert(ev)) pending.Add(ev);
+            if (ev.EventKind != "progress" && !SupersededCoopAlert(ev, memberId)) pending.Add(ev);
         if (notices != null)
         {
             foreach (var notice in notices)
@@ -256,10 +257,11 @@ public static partial class AIPlanner
                 if (current == null || !current.Exists(n => n.Change == sent.Change))
                     return false;
         var priority = current != null && current.Count > 0 ? current[0] : null;
+        string memberId = AIAgent.Cur?.Id;
         foreach (var ev in S.CoopAlert.InFlight)
         {
             if (ev.EventKind == "progress" && priority?.RequestId != ev.RequestId) return false;
-            if (SupersededCoopAlert(ev)) return false;
+            if (SupersededCoopAlert(ev, memberId)) return false;
         }
         if (priority == null) return true;
         if (sentNotices == null) return false;

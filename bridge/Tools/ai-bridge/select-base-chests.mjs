@@ -216,11 +216,28 @@ function formatLod1Body(base, scope, allBaseChests, accessible, game, pinnedItem
     const detail = stations.length ? `, 제작대: ${stations.join('·')}` : '';
     segments.push(`[${label}] ${meta.ids.length}종(${qty}점${detail}) — recall 조회`);
   }
+  let validFree = 0, validSlots = 0;
+  for (const c of unusedChests) {
+    if (typeof c.free === 'number' && Number.isFinite(c.free) && c.free >= 0
+      && typeof c.slots === 'number' && Number.isFinite(c.slots) && c.slots > 0) {
+      validFree += c.free;
+      validSlots += c.slots;
+    }
+  }
+  const saturated = validSlots > 0 && (validFree === 0 || (validSlots - validFree) * 100 >= validSlots * 80);
   if (unusedIds.length) {
     const uQty = unusedIds.reduce((a, id) => a + scopeItems[id], 0);
-    segments.push(`[안 씀] ${unusedIds.length}종(${uQty}점) — recall 조회`);
+    if (saturated) {
+      segments.push(`[안 씀] ${unusedIds.length}종(${uQty}점, 빈칸 ${validFree}/${validSlots} · 포화 — 분해 가능한 장비가 있으면 maintain salvage from:"unused"로 일괄 분해 정리 가능) — recall 조회`);
+    } else {
+      segments.push(`[안 씀] ${unusedIds.length}종(${uQty}점) — recall 조회`);
+    }
   } else if (unusedChests.length) {
-    segments.push('[안 씀] 0종');
+    if (saturated) {
+      segments.push(`[안 씀] 빈칸 ${validFree}/${validSlots} · 포화 — 분해 가능한 장비가 있으면 maintain salvage from:"unused"로 일괄 분해 정리 가능`);
+    } else {
+      segments.push('[안 씀] 0종');
+    }
   }
 
   if (pinnedTiles && pinnedTiles.size) {

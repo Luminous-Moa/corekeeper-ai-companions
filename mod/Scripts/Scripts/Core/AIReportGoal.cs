@@ -11,7 +11,7 @@ public sealed class GoalFacts
     public GoalGroundFacts GoalGround;
     public float NowT; public long Unix;
     // the goal running now, its values when the report was gathered
-    public bool Real; public string Source = "", Text = "", Mode = "", Second = "", Where = "", Note, CountIs = "", By = "none";
+    public bool Real; public string Source = "", Text = "", Mode = "", Second = "", Where = "", Note, CountIs = "", By = "none", From = "";
     public int Count, MaxCount = -1, MaxOrder = -1, Slot = -1; public float StartTime;
     public int[] Slots; public bool All; public int[] RepairSlots;
     // the last end (a step or a goal that ended, through Settle or outside it: AIPlanner.State.LastEnd), and the goal of a down
@@ -95,7 +95,7 @@ public sealed class GoalFacts
         {
             GoalGround = GoalGroundFacts.CloneOf(raw.GoalGround),
             NowT = raw.NowT, Unix = raw.Unix,
-            Real = raw.Real, Source = raw.Source, Text = raw.Text, Mode = raw.Mode, Second = raw.Second, Where = raw.Where, Note = raw.Note, CountIs = raw.CountIs,
+            Real = raw.Real, Source = raw.Source, Text = raw.Text, Mode = raw.Mode, Second = raw.Second, Where = raw.Where, Note = raw.Note, CountIs = raw.CountIs, From = raw.From ?? "",
             Count = raw.Count, MaxCount = raw.MaxCount, MaxOrder = raw.MaxOrder, Slot = raw.Slot, StartTime = raw.StartTime, By = raw.By,
             Slots = AIMaintenanceScript.CopySlots(raw.Slots), All = raw.All,
             RepairSlots = AIMaintenanceScript.CopySlots(raw.RepairSlots),
@@ -147,7 +147,7 @@ public sealed class GoalFacts
 // "held" (the held plan's stopped step, plan.stopped.at) or "left" (the steps left of the plan that stopped or is held, plan.stopped.left)
 public sealed class SideStep
 {
-    public string Do = "", Item = "", CountIs = "", Mode = "", At = "";
+    public string Do = "", Item = "", Second = "", CountIs = "", Mode = "", At = "", From = "";
     public int Count, Slot = -1;
     public int[] Slots;
     public bool All;
@@ -160,9 +160,11 @@ public sealed class SideStep
         var copy = new SideStep();
         copy.Do = src.Do;
         copy.Item = src.Item;
+        copy.Second = src.Second;
         copy.CountIs = src.CountIs;
         copy.Mode = src.Mode;
         copy.At = src.At;
+        copy.From = src.From ?? "";
         copy.Count = src.Count;
         copy.Slot = src.Slot;
         copy.Slots = src.Slots != null ? (int[])src.Slots.Clone() : null;
@@ -179,7 +181,7 @@ public sealed partial class EndedGoal
     {
         Do = st.Do ?? "", Item = string.IsNullOrEmpty(st.Item) || st.Item == "null" ? "" : st.Item, Mode = st.Mode ?? "",
         Where = string.IsNullOrEmpty(st.Where) || st.Where == "null" ? "" : st.Where,
-        Slot = st.Slot, Slots = AIMaintenanceScript.CopySlots(st.Slots), All = st.All,
+        Slot = st.Slot, Slots = AIMaintenanceScript.CopySlots(st.Slots), All = st.All, From = st.From ?? "",
     };
 }
 
@@ -309,9 +311,11 @@ public static partial class AIReportGoal
         plan == null ? null : plan.KindOf(st);
     static SideStep Side(PlanStep st, string at) => new SideStep
     {
-        Do = st.Do ?? "", Item = string.IsNullOrEmpty(st.Item) || st.Item == "null" ? "" : st.Item, Count = st.Count,
+        Do = st.Do ?? "", Item = string.IsNullOrEmpty(st.Item) || st.Item == "null" ? "" : st.Item,
+        Second = string.IsNullOrEmpty(st.Second) || st.Second == "null" ? "" : st.Second,
+        Count = st.Count,
         CountIs = st.CountIs ?? "", Mode = st.Mode ?? "", Slot = st.Slot, At = at,
-        Slots = AIMaintenanceScript.CopySlots(st.Slots), All = st.All,
+        Slots = AIMaintenanceScript.CopySlots(st.Slots), All = st.All, From = st.From ?? "",
     };
 
     // the host orders the member holds (the latest and the open earlier ones), oldest first
@@ -386,8 +390,10 @@ public static partial class AIReportGoal
         if (g.Real)
         {
             sb.Append($"{{\"do\":{S(g.Do)},\"item\":{S(g.Item)},\"count\":{N(g.Count)},\"mode\":{S(g.Mode)},\"slot\":{N(g.Slot)}");
+            if (!string.IsNullOrEmpty(g.Second) && g.Second != "null") sb.Append(",\"second\":").Append(S(g.Second));
             if (g.Slots != null && g.Slots.Length > 0) { sb.Append(",\"slots\":"); AppendInts(g.Slots); }
             if (g.All) sb.Append(",\"all\":true");
+            if (!string.IsNullOrEmpty(g.From)) sb.Append($",\"from\":{S(g.From)}");
             if (g.RepairSlots != null && g.RepairSlots.Length > 0) { sb.Append(",\"repair_slots\":"); AppendInts(g.RepairSlots); }
             sb.Append('}');
         }
@@ -406,6 +412,7 @@ public static partial class AIReportGoal
             AppendItems(g.LastEnd.RelatedItems);
             if (e.Slots != null && e.Slots.Length > 0) { sb.Append(",\"slots\":"); AppendInts(e.Slots); }
             if (e.All) sb.Append(",\"all\":true");
+            if (!string.IsNullOrEmpty(e.From)) sb.Append($",\"from\":{S(e.From)}");
             if (lastFailComplete) AppendFailRefs(g.LastEnd.FailRefIds);
             sb.Append('}');
         }
@@ -459,7 +466,10 @@ public static partial class AIReportGoal
         {
             var cur = g.Plan.Current;
             string curItem = string.IsNullOrEmpty(cur.Item) || cur.Item == "null" ? "" : cur.Item;
-            sb.Append($"{{\"do\":{S(cur.Do)},\"item\":{S(curItem)}}}");
+            string curSecond = string.IsNullOrEmpty(cur.Second) || cur.Second == "null" ? "" : cur.Second;
+            sb.Append($"{{\"do\":{S(cur.Do)},\"item\":{S(curItem)}");
+            if (!string.IsNullOrEmpty(curSecond)) sb.Append(",\"second\":").Append(S(curSecond));
+            sb.Append('}');
         }
         else sb.Append("null");
         var recentFirst = exposure.RecentFirstEnded;
@@ -481,8 +491,10 @@ public static partial class AIReportGoal
                 var s = g.Steps[i];
                 if (i > 0) sb.Append(',');
                 sb.Append($"{{\"do\":{S(s.Do)},\"item\":{S(s.Item)},\"count\":{N(s.Count)},\"count_is\":{S(s.CountIs)},\"mode\":{S(s.Mode)},\"slot\":{N(s.Slot)},\"at\":{S(s.At)}");
+                if (!string.IsNullOrEmpty(s.Second) && s.Second != "null") sb.Append(",\"second\":").Append(S(s.Second));
                 if (s.Slots != null && s.Slots.Length > 0) { sb.Append(",\"slots\":"); AppendInts(s.Slots); }
                 if (s.All) sb.Append(",\"all\":true");
+                if (!string.IsNullOrEmpty(s.From)) sb.Append($",\"from\":{S(s.From)}");
                 sb.Append('}');
             }
         }

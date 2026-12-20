@@ -54,6 +54,8 @@ public sealed class AIJournal
     readonly List<KeyValuePair<long, ulong>> _hashAt = new List<KeyValuePair<long, ulong>>();
     public ulong ContentHash => _hash;
     public long HistoryEntries { get; private set; }
+    long _lastPruneRev = -1;
+    List<string> _pruneKeys;
 
     /// <summary>FNV-1a 64 over the UTF-16 code units of key, U+0001, value: the same on every runtime.</summary>
     public static ulong EntryHash(string key, string value)
@@ -99,7 +101,7 @@ public sealed class AIJournal
     /// <summary>Starts again (a new world or a resync): every key is gone from rev on.</summary>
     public void Reset(long rev)
     {
-        if (KeepRevs > 0) { _hist.Clear(); _byField.Clear(); HistoryEntries = 0; }   // F6: the live side never asks before its reset
+        if (KeepRevs > 0) { _hist.Clear(); _byField.Clear(); HistoryEntries = 0; _lastPruneRev = -1; }   // F6: the live side never asks before its reset
         else
         {
             if (Base >= 0)
@@ -117,12 +119,41 @@ public sealed class AIJournal
         _hash = 0; NoteHash(rev);
     }
 
+    void MaybePrune(long rev)
+    {
+        if (_lastPruneRev < 0) { _lastPruneRev = rev; return; }
+        if (rev - _lastPruneRev < KeepRevs) return;
+        _lastPruneRev = rev;
+        if (_hist.Count == 0) return;
+        long cut = rev - KeepRevs;
+        if (_pruneKeys == null) _pruneKeys = new List<string>();
+        foreach (var kv in _hist)
+        {
+            var h = kv.Value;
+            if (h.Count == 0 || h[h.Count - 1].Key <= cut)
+            {
+                _pruneKeys.Add(kv.Key);
+                HistoryEntries -= h.Count;
+                continue;
+            }
+            if (h.Count > 2)
+            {
+                int drop = 0;
+                while (drop + 1 < h.Count && h[drop + 1].Key <= cut) drop++;
+                if (drop > 0) { h.RemoveRange(0, drop); HistoryEntries -= drop; }
+            }
+        }
+        for (int i = 0; i < _pruneKeys.Count; i++) _hist.Remove(_pruneKeys[i]);
+        _pruneKeys.Clear();
+    }
+
     /// <summary>Sets (value) or removes (null) a key at rev (rev ≥ the last one). Returns false when nothing changed.</summary>
     public bool Apply(long rev, string key, string value)
     {
         if (rev < Rev) throw new ArgumentException("journal: revision " + rev + " before " + Rev);
         Rev = rev;
         if (Base < 0) Base = rev;
+        if (KeepRevs > 0) MaybePrune(rev);
         bool hadNow = _now.TryGetValue(key, out var cur);
         string curVal = hadNow ? cur.Val : null;
         if (curVal == value) { NoteHash(rev); return false; }

@@ -105,6 +105,16 @@ public static partial class AIBrain
         return res;
     }
 
+    internal static void DigFillDebtAlreadyWalled(int2 tile)
+    {
+        AIDigFillDebtBook.EnsureWorld(AIPlayerSpikeMod.WorldIdNow, UnityEngine.Time.realtimeSinceStartup);
+        var d = DigFillDebt.Of(MbWho);
+        if (!d.Remove(tile.x, tile.y)) return;
+        AIEdge.NoteSharedEscape(tile, MbWho, refilled: true, detail: "debt-already-wall");
+        InvalidateDebtReady();
+        AIPlayerSpikeMod.Log($"SKILL 파들어가기: base wall debt ({tile.x},{tile.y}) already walled — {d.Count} owed");
+    }
+
     internal static void DigFillDebtStale(int2 tile, string why)
     {
         if (DigFillRules.IsOverlapStale(why)) return;
@@ -133,6 +143,13 @@ public static partial class AIBrain
             AIEdge.NoteSharedEscape(new int2(x, y), MbWho, refilled: true, detail: "debt-filled");
             InvalidateDebtReady();
             AIPlayerSpikeMod.Log($"SKILL 파들어가기: base wall debt ({x},{y}) filled — {d.Count} owed");
+            return;
+        }
+        if (d.ResolveIfTargetGone(x, y, s.End))
+        {
+            AIEdge.NoteSharedEscape(new int2(x, y), MbWho, refilled: true, detail: "debt-already-wall");
+            InvalidateDebtReady();
+            AIPlayerSpikeMod.Log($"SKILL 파들어가기: base wall debt ({x},{y}) already walled — {d.Count} owed");
             return;
         }
         int obj = 0; foreach (var it in d.Items) if (it.X == x && it.Y == y) obj = it.Obj;

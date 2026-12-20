@@ -439,12 +439,12 @@ public static partial class AIInventoryMenu
     internal static AICandidate IdleTakeRow(World world, Entity player, AIObservation observation, ObjectID item, int want, string where, string currentKey, int slot = -1, int variation = -1, int dur = -1)
         => IdleTakeRow(world, player, observation, item, want, where, currentKey, out _, slot, variation, dur);
 
-    internal static AICandidate IdleTakeRow(World world, Entity player, AIObservation observation, ObjectID item, int want, string where, string currentKey, out ChestBlock block, int slot = -1, int variation = -1, int dur = -1, int? allowed = null)
+    internal static AICandidate IdleTakeRow(World world, Entity player, AIObservation observation, ObjectID item, int want, string where, string currentKey, out ChestBlock block, int slot = -1, int variation = -1, int dur = -1, int? allowed = null, bool exactSlot = false, bool ignoreNoWay = false)
     {
         block = ChestBlock.Unknown();
         if (item == ObjectID.None || want <= 0 || !AIPlanCode.TileOf(where, out int cx, out int cy) || !Readable(world, player)) return null;
         var memory = AIShare.SortChestAt(cx, cy); if (memory == null) return null;
-        return TakeRow(world, player, currentKey, memory, item, want, 0, false, null, out block, slot, variation, dur, allowed);
+        return TakeRow(world, player, currentKey, memory, item, want, 0, false, null, out block, slot, variation, dur, allowed, exactSlot: exactSlot, ignoreNoWay: ignoreNoWay);
     }
 
     internal static int TakeStock(World world, Entity player, AIBase.ChestMem memory, ObjectID item, out Entity visible)
@@ -506,7 +506,7 @@ public static partial class AIInventoryMenu
 
     private static AICandidate TakeRow(World world, Entity player, string currentKey, AIBase.ChestMem memory, ObjectID item,
         int want, int moved, bool allowUnopened, ChestBlocks blocks, out ChestBlock block,
-        int slot = -1, int variation = -1, int dur = -1, int? allowed = null, bool exactSlot = false)
+        int slot = -1, int variation = -1, int dur = -1, int? allowed = null, bool exactSlot = false, bool ignoreNoWay = false)
     {
         int seen = TakeStock(world, player, memory, item, out var visible);
         bool confirmed = visible != Entity.Null || AIBaseStockTake.ConfirmedTable(memory.fromTable, memory.tableFresh, memory.openedUnix);
@@ -522,10 +522,10 @@ public static partial class AIInventoryMenu
         else
         {
             int stock = unseen >= 0 ? count : inChest;
-            int cap = allowed ?? AIInventory.ShareTakeCap(memory.tile, item, stock, stock, record: !_probeNoRoute && blocks != null);
+            int cap = allowed ?? AIInventory.ShareTakeCap(memory.tile, item, stock, stock, record: !_probeNoRoute && blocks != null, ignoreNoWay: ignoreNoWay);
             count = math.min(cap, count);
             if (unseen < 0) mine = math.min(cap, seen);
-            if (count <= 0) block = AIChestStock.NoWayAt(memory.tile.x, memory.tile.y) && AIInventory.TakeRouteLimited(item)
+            if (count <= 0) block = !ignoreNoWay && AIChestStock.NoWayAt(memory.tile.x, memory.tile.y) && AIInventory.TakeRouteLimited(item)
                 ? new ChestBlock(StepWhy.ChestNoWay, "가는 길이 막혀 꺼낼 수 없음", true)
                 : new ChestBlock(StepWhy.ShareShort, "꺼낼 내 몫 부족");
             else if (!AIInventory.CarriedHasRoomForTake(world, player, item, visible, variation, slot))

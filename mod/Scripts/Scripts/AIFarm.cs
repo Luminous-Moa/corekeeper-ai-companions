@@ -60,7 +60,53 @@ public static partial class AIFarm
 
     // ------------------------------------------------------------------ memory (memory.json via AIMemory)
 
-    public static void ClearMemory() { var s = S; s.water.Clear(); s.waterNeedsImportCompact = false; s.growthLogged.Clear(); ClearFarmMemory(); }
+    // Live per-member active FarmSkill registry so multiple AIs avoid targeting the same farm tiles simultaneously.
+    private static readonly Dictionary<string, FarmSkill> _activeFarmSkills = new Dictionary<string, FarmSkill>(StringComparer.Ordinal);
+    internal static void RegisterActiveSkill(string memberId, FarmSkill skill)
+    {
+        if (string.IsNullOrEmpty(memberId) || skill == null) return;
+        _activeFarmSkills[memberId] = skill;
+    }
+    internal static void UnregisterActiveSkill(FarmSkill skill)
+    {
+        if (skill == null || _activeFarmSkills.Count == 0) return;
+        string removeKey = null;
+        foreach (var kv in _activeFarmSkills)
+            if (ReferenceEquals(kv.Value, skill)) { removeKey = kv.Key; break; }
+        if (removeKey != null) _activeFarmSkills.Remove(removeKey);
+    }
+    private static List<int2> ExcludePeerClaimedForMe(string act, List<int2> targets, bool allowAllExcluded)
+    {
+        if (targets == null || targets.Count == 0 || string.IsNullOrEmpty(act) || act == "fill" || _activeFarmSkills.Count == 0)
+            return targets;
+        string me = AIAgent.Cur?.Id ?? "";
+        HashSet<int2> claimed = null;
+        List<string> stale = null;
+        foreach (var kv in _activeFarmSkills)
+        {
+            var sk = kv.Value;
+            if (sk == null || sk.Status != SkillStatus.Running)
+            {
+                if (stale == null) stale = new List<string>();
+                stale.Add(kv.Key);
+                continue;
+            }
+            if (string.Equals(kv.Key, me, StringComparison.Ordinal) || !string.Equals(sk.ActMode, act, StringComparison.Ordinal))
+                continue;
+            if (claimed == null) claimed = new HashSet<int2>();
+            sk.CollectRemainingTiles(claimed);
+        }
+        if (stale != null)
+            for (int i = 0; i < stale.Count; i++) _activeFarmSkills.Remove(stale[i]);
+        return AIFarmPlotOrder.ExcludePeerClaimed(targets, claimed, allowAllExcluded);
+    }
+
+    public static void ClearMemory()
+    {
+        var s = S; s.water.Clear(); s.waterNeedsImportCompact = false; s.growthLogged.Clear(); ClearFarmMemory();
+        string me = AIAgent.Cur?.Id;
+        if (!string.IsNullOrEmpty(me)) _activeFarmSkills.Remove(me);
+    }
     // 기억 SQLite B6 W12: what this memory holds now (copies; reads only) for the memory database's attach snapshot
     internal static List<(int2 tile, long seen)> WaterNow() { var l = new List<(int2, long)>(); foreach (var kv in S.water) l.Add((kv.Key, kv.Value)); return l; }
 
@@ -941,7 +987,7 @@ public static partial class AIFarm
         if (crops.TryGetValue(tile, out var crop)) { stamp.HasCrop = true; stamp.CropEntity = crop.e; stamp.CropId = crop.id; stamp.HarvestId = crop.harvest; stamp.Ripe = crop.ripe; }
         return stamp;
     }
-    private static bool SameTile(TileStamp a, TileStamp b) => a.Dug == b.Dug && a.Watered == b.Watered && a.HasCrop == b.HasCrop && a.CropEntity == b.CropEntity && a.CropId == b.CropId && a.Ripe == b.Ripe;
+    private static bool SameTile(TileStamp a, TileStamp b, string mode = null) => AIFarmHoeRule.SameForMode(RuleStamp(a), RuleStamp(b), mode);
     private static bool Coordinates(string text, string prefix, int n, out int[] values)
     {
         values = null; if (text == null || !text.StartsWith(prefix, StringComparison.Ordinal)) return false;
@@ -1207,7 +1253,7 @@ public static partial class AIFarm
         {
             if (!AIVision.CanSee(me, before.Tile)) return FailureReasonFact.Fixed($"선택한 칸 ({before.Tile.x},{before.Tile.y})이 현재 안 보임", "선택한 칸 (#,#)이 현재 안 보임", reasonTarget: $"({before.Tile.x},{before.Tile.y})");
             var nowStamp = ReadTile(w, before.Tile, crops);
-            if (!SameTile(before, nowStamp))
+            if (!SameTile(before, nowStamp, selected.Mode))
             {
                 // farmhoe 3 (review L5): the check at the start logs the two stamps as TileStale does
                 AIPlayerSpikeMod.Log($"FARM: chosen tile ({before.Tile.x},{before.Tile.y}) changed before the start [{selected.Mode} {selected.Before.IndexOf(before) + 1}/{selected.Before.Count}]: at the choice {RuleStamp(before)} / now {RuleStamp(nowStamp)}; the run skips it");
@@ -1243,9 +1289,9 @@ public static partial class AIFarm
         var before = selection.Before[index]; var me = AIBody.Pos(w, p);
         if (!AIVision.CanSee(me, before.Tile)) return StaleUnseenWhy;
         var now = ReadTile(w, before.Tile, CropsInView(w, me));
-        if (SameTile(before, now)) return null;
+        if (SameTile(before, now, selection.Mode)) return null;
         var by = run != null ? run.Of(before.Tile) : default;
-        var verdict = AIFarmHoeRule.Judge(RuleStamp(before), RuleStamp(now), by);
+        var verdict = AIFarmHoeRule.Judge(RuleStamp(before), RuleStamp(now), by, selection.Mode);
         if (verdict == AIFarmHoeRule.Verdict.ThisRun) { thisRun = true; return null; }
         AIPlayerSpikeMod.Log($"FARM: chosen tile ({before.Tile.x},{before.Tile.y}) changed before its turn [{selection.Mode} {index + 1}/{selection.Before.Count}]: "
             + $"at the choice {RuleStamp(before)} / now {RuleStamp(now)}; by a press of this run: dug {(by.Dug ? "yes" : "no")}, watered {(by.Watered ? "yes" : "no")}, harvested {(by.Harvested ? "yes" : "no")}, planted {(by.Planted ? "yes" : "no")}");
@@ -1667,11 +1713,19 @@ public static partial class AIFarm
     }
 
     internal static int EligibleCountForSeed(World w, Entity p, float3 me, LifeSelection baseReq, Snap snap, string seedName)
+        => EligibleCountForSeed(w, p, me, baseReq, snap, seedName, excludePeerAll: false, out _);
+
+    internal static int EligibleCountForSeed(World w, Entity p, float3 me, LifeSelection baseReq, Snap snap, string seedName, bool excludePeerAll, out bool peerClaimedAll)
     {
+        peerClaimedAll = false;
         var q = baseReq.Copy();
         q.Mode = "plant";
         q.Item = seedName ?? "";
-        return Eligible(w, p, me, q, snap).Count;
+        var targets = Eligible(w, p, me, q, snap);
+        if (targets.Count == 0) return 0;
+        var filtered = ExcludePeerClaimedForMe("plant", targets, excludePeerAll);
+        peerClaimedAll = filtered.Count == 0;
+        return filtered.Count;
     }
 
     internal static List<int2> EligibleForScript(World w, Entity p, float3 me, LifeSelection request, Snap snap, out List<int2> avoided)
@@ -1807,15 +1861,19 @@ public static partial class AIFarm
         => WildSeedOptions(w, p, me, curKey, res);
 
     // Materializes in-view plant candidates: always supplies hand plant, and also supplies Seeder when conditions hold so Pick can fall back in the same build.
-    internal static void MakePlantCandidatesForScript(World w, Entity p, AIObservation o, LifeSelection baseReq, Snap snap, string seedName, bool seederBlocked, out AICandidate seederCand, out AICandidate handCand)
+    internal static void MakePlantCandidatesForScript(World w, Entity p, AIObservation o, LifeSelection baseReq, Snap snap, string seedName, bool seederBlocked, out AICandidate seederCand, out AICandidate handCand, out bool peerClaimedAll)
     {
         seederCand = null;
         handCand = null;
+        peerClaimedAll = false;
         var q = baseReq.Copy();
         q.Mode = "plant";
         q.Item = seedName ?? "";
         var targets = Eligible(w, p, o.pos, q, snap, out _);
         if (targets.Count == 0) return;
+        bool designated = IsDesignatedFarm(q, GoalWhere(q));
+        targets = ExcludePeerClaimedForMe("plant", targets, allowAllExcluded: !designated && string.IsNullOrEmpty(AIBrain.Goal?.mode));
+        if (targets.Count == 0) { peerClaimedAll = true; return; }
 
         if (!seederBlocked)
         {
@@ -1836,11 +1894,15 @@ public static partial class AIFarm
     }
 
     // Materializes an in-view hoe/water/fill/harvest candidate without walk/wait fallbacks.
-    internal static AICandidate MakeActCandidateForScript(World w, Entity p, AIObservation o, LifeSelection request, Snap snap, out int eligibleCount, out List<int2> held)
+    internal static AICandidate MakeActCandidateForScript(World w, Entity p, AIObservation o, LifeSelection request, Snap snap, out int eligibleCount, out List<int2> held, out bool peerClaimedAll)
     {
+        peerClaimedAll = false;
         var targets = Eligible(w, p, o.pos, request, snap, out held);
         eligibleCount = targets.Count;
         if (targets.Count == 0) return null;
+        bool designated = IsDesignatedFarm(request, GoalWhere(request));
+        targets = ExcludePeerClaimedForMe(request?.Mode, targets, allowAllExcluded: !designated && string.IsNullOrEmpty(AIBrain.Goal?.mode));
+        if (targets.Count == 0) { peerClaimedAll = true; return null; }
         return MaterializeInViewFarmCandidate(w, p, o, request, snap, targets);
     }
 

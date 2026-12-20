@@ -111,9 +111,11 @@ public static class AILife
         var q = selection.Copy(); var g = q.Goal as AIGoal;
         if (g == null) return q;
         q.Mode = Clean(g.mode);
-        // Batch repair goals track progress per pinned slot and item instead of collapsing all pins onto one quota.
-        bool batchRepair = g.kind == GoalKind.Maintenance && q.Mode == "repair" && ((g.slots != null && g.slots.Length > 0) || g.all);
-        if (batchRepair)
+        // Batch repair and bag-slots salvage goals track progress per pinned slot and item instead of collapsing all pins onto one quota.
+        bool batchMaint = g.kind == GoalKind.Maintenance && (
+            (q.Mode == "repair" && ((g.slots != null && g.slots.Length > 0) || g.all))
+            || (q.Mode == "salvage" && g.slots != null && g.slots.Length > 0));
+        if (batchMaint)
         {
             if (g.item != ObjectID.None && string.IsNullOrEmpty(q.Item)) q.Item = g.item.ToString();
             q.Second = Clean(g.second);

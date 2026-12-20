@@ -761,7 +761,7 @@ public sealed class MoveRunState : MoveScriptState
             _followReportedKey = "";
             return;
         }
-        if (status != 1 || e.End == SkillEnd.Down) return;
+        if (status != 1 || e.End == SkillEnd.Down || e.End == SkillEnd.TargetGone) return;
         if (cat == CatFollow)
         {
             Defer(key, now + P.FollowFailSeconds, DeferKind.FollowFail, "따라가기 실패: " + reason, reason.Trim());

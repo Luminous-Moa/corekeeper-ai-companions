@@ -58,12 +58,14 @@ public static class AIBaseWidenSteps
                 if (em.HasComponent<PickUpItemCD>(e)) { o.Items.Add(k); continue; }
                 if (em.HasComponent<EnemyCD>(e) || em.HasComponent<PlayerGhost>(e) || em.HasComponent<TileCD>(e) || em.HasComponent<CritterCD>(e) || !em.HasComponent<HealthCD>(e)) continue;
                 if (em.HasComponent<EntityDestroyedCD>(e) && em.IsComponentEnabled<EntityDestroyedCD>(e)) continue;
+                if (em.GetComponentData<HealthCD>(e).health <= 0) continue;
                 if (em.HasComponent<DoorCD>(e) || em.HasComponent<GateCD>(e)) { o.Doors.Add(k); continue; }
                 var id = em.GetComponentData<ObjectDataCD>(e).objectID;
                 // X7 (review 하10, Q5 = grass · mushrooms · flowers only): natural only for a wild plant by name, never when the catalogue is a part only
                 string kind = id == ObjectID.TheCore || em.HasComponent<CustomSceneObjectCD>(e) ? "fixed" : craftable != null && craftable.Contains(id) ? "person" : AIObjects.CraftableComplete && WildPlant(id) ? "natural" : "person";
                 if (!o.Objs.ContainsKey(k) || kind != "natural") o.Objs[k] = (kind, e);
-                if (!(em.HasComponent<PseudoTileCD>(e) && em.GetComponentData<PseudoTileCD>(e).tileType.IsWalkableTile()))
+                bool walkablePseudo = em.HasComponent<PseudoTileCD>(e) && em.GetComponentData<PseudoTileCD>(e).tileType.IsWalkableTile();
+                if (!AIPlaceGrid.PassOccupiedSkipsEntity(walkablePseudo, em.HasComponent<PlantCD>(e) || em.HasComponent<GrowingCD>(e), em.HasComponent<RootCD>(e)))
                     o.WalkBlockedObjs.Add(k);
             }
         _objs = o; _objsFrame = Time.frameCount;
@@ -560,6 +562,7 @@ public class BaseSealSkill : BaseStepSkill
         switch (_ph)
         {
             case Ph.Break:
+                if (!ok && AIBaseWiden.SealAlreadyResolved(s.End, false, isPlace: false)) { _broke = true; _ph = Ph.Settle; _subAt = now; return; }
                 if (!ok && !BreakSkill.GoneOther(s)) { Miss(d, _t, SealMiss.ModRefused, "자연 물체를 부수지 못함: " + s.Reason, now, "자연 물체를 부수지 못함: " + s.ResolveFailure().Shape); return; }   // 검수 1 중2 (c) / 하6: an object someone else broke is gone: the seal goes on
                 _broke = true; _ph = Ph.Settle; _subAt = now; return;   // X7 (review 하13): its drop comes and the object goes first, then the tile read again
             case Ph.Pick:
@@ -571,6 +574,12 @@ public class BaseSealSkill : BaseStepSkill
             case Ph.Place:
                 if (!ok)
                 {
+                    if (AIBaseWiden.SealAlreadyResolved(s.End, new AITileReader(server).HasWall(new int2(_t.x, _t.y), out _, out _, out _), isPlace: true))
+                    {
+                        AIBaseWidenSteps.Forget(d.Id);
+                        _ph = Ph.Next;
+                        return;
+                    }
                     var ps = s as PlaceSkill;
                     var why = AIBaseWiden.SealMissOf(s.Reason);
                     if ((ps == null || !ps.TileFault) && why != SealMiss.NoBlocks && why != SealMiss.AccessChanged) why = SealMiss.GameRefused;

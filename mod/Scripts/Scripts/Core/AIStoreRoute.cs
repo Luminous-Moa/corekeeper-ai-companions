@@ -442,3 +442,54 @@ public sealed partial class AIPlanQueue
         foreach (var k in gone) RouteOf.Remove(k);
     }
 }
+
+// Tracks cumulative chest slot usage and added stackable counts across store assignments within one planning pass.
+public sealed class ChestSlotReserve
+{
+    private readonly Dictionary<string, int> _usedSlots = new Dictionary<string, int>(StringComparer.Ordinal);
+    private readonly Dictionary<string, Dictionary<string, int>> _added = new Dictionary<string, Dictionary<string, int>>(StringComparer.Ordinal);
+
+    public int UsedSlots(string chestKey)
+        => !string.IsNullOrEmpty(chestKey) && _usedSlots.TryGetValue(chestKey, out int u) ? u : 0;
+
+    public int AddedItem(string chestKey, string item)
+        => !string.IsNullOrEmpty(chestKey) && !string.IsNullOrEmpty(item)
+           && _added.TryGetValue(chestKey, out var items) && items.TryGetValue(item, out int n) ? n : 0;
+
+    public bool HasReservation(string chestKey)
+        => !string.IsNullOrEmpty(chestKey)
+           && ((_usedSlots.TryGetValue(chestKey, out int u) && u > 0)
+               || (_added.TryGetValue(chestKey, out var items) && items.Count > 0));
+
+    public void Apply(ShareChestSpot spot, string item)
+    {
+        if (spot == null || string.IsNullOrEmpty(spot.Key)) return;
+        if (spot.Opened)
+            spot.Free = Math.Max(0, spot.Free - UsedSlots(spot.Key));
+        int add = AddedItem(spot.Key, item);
+        if (add > 0)
+            spot.HasItem = (int)Math.Min(int.MaxValue, (long)Math.Max(0, spot.HasItem) + add);
+    }
+
+    // Records slot consumption for an assignment made against an Apply-adjusted spot; unopened chests remain unknown-room.
+    public void Reserve(ShareChestSpot spot, string item, int count, int stack)
+    {
+        if (spot == null || string.IsNullOrEmpty(spot.Key) || count <= 0) return;
+        int s = Math.Max(1, stack);
+        if (spot.Opened)
+        {
+            int has = Math.Max(0, spot.HasItem);
+            int onExisting = has > 0 && s > 1 ? (s - has % s) % s : 0;
+            int overflow = Math.Max(0, count - onExisting);
+            int needSlots = overflow > 0 ? (overflow + s - 1) / s : 0;
+            if (needSlots > 0)
+                _usedSlots[spot.Key] = UsedSlots(spot.Key) + needSlots;
+        }
+        if (!string.IsNullOrEmpty(item) && s > 1)
+        {
+            if (!_added.TryGetValue(spot.Key, out var items))
+                _added[spot.Key] = items = new Dictionary<string, int>(StringComparer.Ordinal);
+            items[item] = (int)Math.Min(int.MaxValue, (long)(items.TryGetValue(item, out int cur) ? cur : 0) + count);
+        }
+    }
+}

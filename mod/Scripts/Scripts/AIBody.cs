@@ -336,6 +336,7 @@ public static partial class AIBody
     {
         AIInventory.Reset();
         AIBodyPlans.Reset();
+        AIWalkStep.ClearFailedDoorCacheFor(AIAgent.Cur?.Id);
         DropPress("AI 초기화", Time.realtimeSinceStartup);   // 합치기 전 수정 C2
         ForceClearDoorObs();
         S.suppressOwnDoorTrackTile = null;

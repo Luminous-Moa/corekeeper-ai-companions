@@ -1158,6 +1158,7 @@ public static class AIReportFourZone
             if (!string.IsNullOrEmpty(runningLine)) gn.Append(",\"running\":\"").Append(E(esc, runningLine)).Append('"');
             gn.Append(",\"mode\":\"").Append(E(esc, g.Mode)).Append('"')
               .Append(",\"second\":\"").Append(E(esc, g.Second)).Append('"');
+            if (!string.IsNullOrEmpty(g.From)) gn.Append(",\"from\":\"").Append(E(esc, g.From)).Append('"');
             if (!string.IsNullOrEmpty(g.Where)) gn.Append(",\"where\":\"").Append(E(esc, g.Where)).Append('"');
             gn.Append(",\"count\":").Append(g.Count)
               .Append(",\"max_count\":").Append(g.MaxCount < 0 ? "null" : $"{g.MaxCount}")

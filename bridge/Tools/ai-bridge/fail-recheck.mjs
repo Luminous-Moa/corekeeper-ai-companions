@@ -178,7 +178,7 @@ export function answerSteps(answer) {
       const copy = structuredClone(g);
       if (goalShape(copy)) return [];
       const item = copy.item === 'null' ? '' : itemName(copy.item);
-      const needsItem = copy.do === 'take' || (copy.do === 'maintain' && (copy.mode === 'upgrade' || copy.mode === 'salvage'));
+      const needsItem = copy.do === 'take' || (copy.do === 'maintain' && (copy.mode === 'upgrade' || (copy.mode === 'salvage' && !copy.slots && copy.from !== 'unused')));
       if (needsItem && !item) return [];
       const rawWhere = copy.where == null ? '' : String(copy.where);
       const where = (copy.do === 'store' || copy.do === 'take') ? (normalizeChestWhere(rawWhere) || rawWhere) : rawWhere;

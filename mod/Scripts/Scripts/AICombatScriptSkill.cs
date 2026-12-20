@@ -1170,6 +1170,7 @@ public sealed partial class CombatScriptSkill : AISkill
         {
             if (GuardCurrentWeaponBroken(server, player)) _shKeepAt = -99f;
             string r = KeepRanged(server, player, sense, target, now, out bool rangedWeaponLost);
+            _shLastWeaponLost = rangedWeaponLost;
             if (r != null)
             {
                 if (rangedWeaponLost) return r;
@@ -1234,6 +1235,10 @@ public sealed partial class CombatScriptSkill : AISkill
         // 2) A or B started targeting me -> promote to self-defence (inherit engage clock)
         if (targetingMe != null)
         {
+            var prevGuardTarget = _st.GuardTarget;
+            int onMeCount = 0;
+            foreach (var f in sense.Foes)
+                if (f.Hp > 0 && (f.TargetsMe || AICombatScript.HitTargetsMe(false, f.HitMeAt > -900f ? now - f.HitMeAt : -1f, P))) onMeCount++;
             AbortGuardApproach(server, player, now, "자위전 승격", restoreWeapon: true);
             _st.GuardOnly = false; _st.GuardTarget = CombatEntityKey.Null;
             _st.JumpApproachSlowFails = 0;
@@ -1243,6 +1248,8 @@ public sealed partial class CombatScriptSkill : AISkill
                 AIBrain.CombatScriptSetHeld(targetingMe.E);
                 target = targetingMe;
             }
+            if (target == null || AIBrain.EntityKey(target.E) != prevGuardTarget || onMeCount > 1)
+                _st.RangedKiteOnly = false;
             AIPlayerSpikeMod.Log($"COMBAT-SCRIPT guard promote fight=#{_st.FightN} to=e{target.E.Index} {target.Name}");
             return false;
         }
@@ -1278,12 +1285,33 @@ public sealed partial class CombatScriptSkill : AISkill
             return true;
         }
         // 5) Pure helper low-hits stop after minimum engage duration (no flee, enter recovery wait)
+        if (_st.RangedKiteOnly)
+        {
+            int threatsNow = 1;
+            foreach (var f in sense.Foes)
+            {
+                if (f == null || f.Hp <= 0 || f.Blocked || (target != null && f.E == target.E)) continue;
+                if (f.Dist <= P.ShootMaxTiles + 2f) threatsNow++;
+            }
+            bool foeRanged = target != null && target.Kind != null && (target.Kind.Range || target.Kind.Beam || target.Kind.Mortar || target.Kind.RangeMax > 0f);
+            bool kiteSafe = _st.Ranged && target != null && !target.Blocked
+                && AICombatDecide.RangedOneHitCanKeep(
+                    threats: threatsNow, foeRanged: foeRanged,
+                    isCharger: CommitKind(target),
+                    chargeSafePhase: false, dist: target.Dist, zone: target.Zone > 0f ? target.Zone : P.FoeReachFallback,
+                    lineShutFor: _st.LineShutFor, P: P);
+            if (!kiteSafe)
+            {
+                endOut = HandleGuardApproachFail(server, player, sense, target, "동료 돕기 원거리 안전 거리 이탈", now, allowAltDetour: false);
+                return true;
+            }
+        }
         if (now - _interimAt >= P.RuleSeconds)
         {
             _interimAt = now;
             var facts = AICombatRules.Of(server, player, target, sense, _st, now);
             float elapsed = _st.EngageStartedAt >= 0f ? Math.Max(0f, now - _st.EngageStartedAt) : 0f;
-            if (facts.Ok && AICombatDecide.GuardHelpStop(facts.HitsICanTake, elapsed, P))
+            if (facts.Ok && AICombatDecide.GuardHelpStop(facts.HitsICanTake, elapsed, P, _st.RangedKiteOnly))
             {
                 AbortGuardApproach(server, player, now, "체력 중단", restoreWeapon: false);
                 AIBrain.SetCombatRecoveryWait(true, "guard-help-stop");

@@ -72,6 +72,7 @@ public sealed class CombatFlightPlan
     // 모드성능 검수 3 M4: no leg because the last way (exact) is still searched — a short wait (CombatScriptState.LatchFleePending), not 'cannot flee'
     public bool Pending;
     public bool HasDoor; public (int x, int y) DoorTile;   // first passable door tile on Way, if the planned escape goes through a door
+    public bool FollowWay;                                 // when true, flee walks Way tiles step-by-step instead of enemy-blind A*
 }
 
 // "cannot flee" ④ (AICombatFlee.RangedPursuitCost): a ranged chaser's numbers and what a flight from it costs
@@ -391,15 +392,22 @@ public static class AICombatFlee
             done = c == 0 ? TryRetreat(a, P, r, notes) : c == 1 ? TryToward(a, P, r, notes, reach, parent) : TryAway(a, P, r, notes, reach, parent);
             if (done) break;
         }
+        // 2nd-tier emergency gap escape: only when surrounded by multiple foes and all strict 1st-tier routes failed.
+        if (!done && !a.RetreatOnly && a.Foes != null && a.Foes.Count >= 2)
+            done = TryEmergencyGap(a, P, r, notes);
         r.Tried = string.Join(" · ", notes);
         if (!done) { r.Ok = false; r.Kind = CombatFlightKind.None; r.Why = r.Tried == "" ? "빠질 곳 없음" : r.Tried; return r; }
         r.Ok = true;
-        // B: the back-step — the first tile of the way out of every zone within the contact steps (else the last of them)
-        r.BackIdx = 0;
-        if (r.Contact && r.Way != null && r.Way.Count > 1)
+        // B: the back-step — the first tile of the way out of every zone within the contact steps (else the last of them);
+        // skipped for FollowWay emergency gap plans which walk Way step-by-step.
+        if (!r.FollowWay && r.BackIdx <= 0)
         {
-            int lim = Math.Min(r.ContactSteps, r.Way.Count - 1);
-            for (int k = 1; k <= lim; k++) { r.BackIdx = k; if (!AIKeepAwayPick.InZone(r.Way[k].x, r.Way[k].y, a.Foes)) break; }
+            r.BackIdx = 0;
+            if (r.Contact && r.Way != null && r.Way.Count > 1)
+            {
+                int lim = Math.Min(r.ContactSteps, r.Way.Count - 1);
+                for (int k = 1; k <= lim; k++) { r.BackIdx = k; if (!AIKeepAwayPick.InZone(r.Way[k].x, r.Way[k].y, a.Foes)) break; }
+            }
         }
         return r;
     }
@@ -570,13 +578,165 @@ public static class AICombatFlee
     // D: how a flight ends when its stretch is released (the same mapping as the event's Why: Escaped / Down / the rest Dropped)
     public static CombatFlightEnd FlightEndFor(CombatReleaseWhy why) => why == CombatReleaseWhy.Escaped ? CombatFlightEnd.Escaped : why == CombatReleaseWhy.Down ? CombatFlightEnd.Down : CombatFlightEnd.Dropped;
     public static bool RoundFled(bool taken, CombatEpisode ep, int fightN)
-        => taken && ep != null && ep.FightN == fightN && (ep.Fled || ep.KeptFled);
+        => taken && ep != null && ep.FightN == fightN && (ep.Fled || ep.FightFled);
     public static bool RoundEscaped(bool taken, CombatEpisode ep, int fightN)
-        => taken && ep != null && ep.FightN == fightN && (ep.Escaped || ep.KeptEscaped);
+        => taken && ep != null && ep.FightN == fightN && (ep.Escaped || ep.FightEscaped);
     public static int RoundFlights(CombatEpisode ep, int fightN)
-        => ep != null && ep.FightN == fightN ? ep.Flights + ep.KeptFlights : 0;
+        => ep != null && ep.FightN == fightN ? ep.Flights + ep.FightFlights : 0;
+    public static bool StretchFled(bool taken, CombatEpisode ep, int fightN)
+        => taken && ep != null && ep.FightN == fightN && (ep.Fled || ep.KeptFled);
+    public static bool StretchEscaped(bool taken, CombatEpisode ep, int fightN)
+        => taken && ep != null && ep.FightN == fightN && (ep.Escaped || ep.KeptEscaped);
     public static string FlightEndLine(CombatEpisode ep, CombatFlightEnd end, string why, float now, float x, float y, string from)
         => $"COMBAT-SCRIPT flee end fight=#{ep.FightN} outcome={end} why='{why}' after {(ep.FlightAt >= 0f ? now - ep.FlightAt : 0f):F1}s ran={Dist(x, y, ep.FlightX, ep.FlightY):F1} tiles fromTake={Dist(x, y, ep.TakeX, ep.TakeY):F1} plans={ep.FlightPlans} to='{ep.FlightTo}' from={from}";
+
+    public const float EmergencyBodyClear = 1.5f;
+    public const int EmergencyMaxInZoneStreak = 4;
+    static readonly (int dx, int dy)[] EmergencyDirs = { (1, 0), (-1, 0), (0, 1), (0, -1) };
+
+    // Verifies that every remaining step way[k-1] -> way[k] obeys EmergencyStepOk and consecutive in-zone streak <= 4.
+    public static bool ValidateEmergencyWay(IList<(int x, int y)> way, int startIdx, IList<KeepAwayFoe> foes)
+    {
+        if (way == null || way.Count < 2 || foes == null || foes.Count == 0) return false;
+        int from = Math.Max(1, startIdx);
+        if (from >= way.Count) return true;
+        int streak = 0;
+        for (int k = from; k < way.Count; k++)
+        {
+            var prev = way[k - 1];
+            var cur = way[k];
+            if (!EmergencyStepOk(prev, cur, foes, out _)) return false;
+            if (AIKeepAwayPick.InZone(cur.x, cur.y, foes))
+            {
+                streak++;
+                if (streak > EmergencyMaxInZoneStreak) return false;
+            }
+            else streak = 0;
+        }
+        return true;
+    }
+
+    // 2nd-tier emergency gap escape when strict 1st-tier routes fail:
+    // 1) Never step within 1.5 tiles of any enemy (unless already closer and strictly stepping away).
+    // 2) Never step into the attack zone of an actively winding-up/charging enemy (unless already inside and strictly stepping away).
+    // 3) Destination must exit all enemy zones, gain >= 0.5 tiles from nearest enemy, and have >= 2 open orthogonal neighbors.
+    // 4) Maximize minimum enemy clearance along the gap path, then exit distance.
+    static bool TryEmergencyGap(CombatFlightIn a, CombatScriptParams P, CombatFlightPlan r, List<string> notes)
+    {
+        if (a.Open == null || a.Foes == null || a.Foes.Count < 2) return false;
+        int maxSteps = a.AwayWide ? P.FleeTowardSteps : AIKeepAwayPick.MaxSteps;
+        float nearNow = NearestFoe(a.MeX, a.MeY, a.Foes);
+        float cap = AwayCap(P);
+        if (nearNow >= cap) return false;
+
+        var bestSteps = new Dictionary<(int x, int y), int> { [a.Start] = 0 };
+        var bestMinClear = new Dictionary<(int x, int y), float> { [a.Start] = float.MaxValue };
+        var bestInZoneStreak = new Dictionary<(int x, int y), int> { [a.Start] = 0 };
+        var parent = new Dictionary<(int x, int y), (int x, int y)>();
+        var q = new Queue<(int x, int y)>();
+        q.Enqueue(a.Start);
+
+        while (q.Count > 0)
+        {
+            var p = q.Dequeue();
+            int s = bestSteps[p];
+            if (s >= maxSteps) continue;
+            float curMinClear = bestMinClear[p];
+            int curStreak = bestInZoneStreak[p];
+
+            for (int d = 0; d < EmergencyDirs.Length; d++)
+            {
+                var n = (p.x + EmergencyDirs[d].dx, p.y + EmergencyDirs[d].dy);
+                if (!a.Open(n.Item1, n.Item2)) continue;
+                if (!EmergencyStepOk(p, n, a.Foes, out float stepClear)) continue;
+                bool inZone = AIKeepAwayPick.InZone(n.Item1, n.Item2, a.Foes);
+                int nextStreak = inZone ? curStreak + 1 : 0;
+                if (nextStreak > EmergencyMaxInZoneStreak) continue;
+                float nextMinClear = Math.Min(curMinClear, stepClear);
+                int nextSteps = s + 1;
+
+                // Strictly monotonic lexicographical relaxation (minClear DESC, steps ASC) guarantees an acyclic parent tree.
+                if (bestSteps.TryGetValue(n, out int oldS))
+                {
+                    float oldClear = bestMinClear[n];
+                    bool strictlyBetter = nextMinClear > oldClear + 1e-4f
+                        || (Math.Abs(nextMinClear - oldClear) <= 1e-4f && nextSteps < oldS);
+                    if (!strictlyBetter) continue;
+                }
+                bestSteps[n] = nextSteps;
+                bestMinClear[n] = nextMinClear;
+                bestInZoneStreak[n] = nextStreak;
+                parent[n] = p;
+                q.Enqueue(n);
+            }
+        }
+
+        float bestScore = float.NegativeInfinity;
+        (int x, int y) bestTo = a.Start;
+        List<(int x, int y)> bestWay = null;
+        foreach (var kv in bestSteps)
+        {
+            if (kv.Value <= 0) continue;
+            var t = kv.Key;
+            if (AIKeepAwayPick.InZone(t.x, t.y, a.Foes)) continue;
+            float near = NearestFoe(t.x, t.y, a.Foes);
+            if (near - nearNow <= AIKeepAwayPick.MinGain) continue;
+            if (a.HasAvoid && Dist(t.x, t.y, a.AvoidTile.x, a.AvoidTile.y) < Dist(a.Start.x, a.Start.y, a.AvoidTile.x, a.AvoidTile.y) - 0.5f) continue;
+
+            int openNbrs = 0;
+            for (int d = 0; d < EmergencyDirs.Length; d++)
+                if (a.Open(t.x + EmergencyDirs[d].dx, t.y + EmergencyDirs[d].dy)) openNbrs++;
+            if (openNbrs < 2) continue;
+
+            float minClear = bestMinClear[t];
+            if (minClear == float.MaxValue) minClear = near;
+            float score = minClear * 3.0f + Math.Min(near, cap) - 0.15f * kv.Value;
+            if (score <= bestScore) continue;
+
+            var candWay = AIKeepAwayPick.PathTo(a.Start, t, parent);
+            if (candWay == null || candWay.Count < 2) continue;
+            if (!ValidateEmergencyWay(candWay, 1, a.Foes)) continue;
+            if (a.HasCharger && NearerCharger(a, candWay, P)) continue;
+
+            bestScore = score;
+            bestTo = t;
+            bestWay = candWay;
+        }
+
+        if (bestWay == null) { notes.Add("비상 틈새 탈출로 없음"); return false; }
+
+        r.Kind = CombatFlightKind.Away;
+        r.Way = bestWay;
+        r.Dest = bestTo;
+        r.Final = true;
+        r.FollowWay = true;
+        r.BackIdx = 0;
+        r.Label = "비상 틈새 탈출로";
+        return true;
+    }
+
+    static bool EmergencyStepOk((int x, int y) from, (int x, int y) to, IList<KeepAwayFoe> foes, out float minDist)
+    {
+        minDist = float.MaxValue;
+        for (int i = 0; i < foes.Count; i++)
+        {
+            var f = foes[i];
+            float dFrom = Dist(from.x, from.y, f.x, f.y);
+            float dTo = Dist(to.x, to.y, f.x, f.y);
+            if (dTo < minDist) minDist = dTo;
+            // Safety bound 1: never step within 1.5 tiles of any enemy (unless already inside and moving strictly away).
+            if (dTo < EmergencyBodyClear)
+            {
+                if (!(dFrom < EmergencyBodyClear && dTo >= dFrom + AwayStepMin)) return false;
+            }
+            // Safety bound 2: never enter an actively attacking enemy's zone (unless already inside and moving strictly away).
+            if (f.attacking && dTo < f.r)
+            {
+                if (!(dFrom < f.r && dTo >= dFrom + AwayStepMin)) return false;
+            }
+        }
+        return true;
+    }
 
     static float Dist(float ax, float ay, float bx, float by) =>(float)Math.Sqrt((ax - bx) * (ax - bx) + (ay - by) * (ay - by));
     static float DistToSeg(float px, float py, float ax, float ay, float bx, float by)

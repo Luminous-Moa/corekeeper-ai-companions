@@ -296,6 +296,7 @@ public enum MaintenanceDoneKind
     RepairSkippedChanged = 4,
     ExplicitRequestDone = 5,
     SalvageObservedAfterSkill = 6,
+    BatchSalvageDone = 7,
 }
 
 public sealed class MaintenanceGoalDoneFact
@@ -307,22 +308,26 @@ public sealed class MaintenanceGoalDoneFact
     public (int Slot, string ItemId)[] DoneItems { get; }
     public (int Slot, string ItemId)[] SkippedFull { get; }
     public string ReportNote { get; }
+    public int ScrapGained { get; }
 
     public bool IsDone => Kind == MaintenanceDoneKind.BatchRepairDone
         || Kind == MaintenanceDoneKind.SingleRepairDone
         || Kind == MaintenanceDoneKind.ExplicitRequestDone
-        || Kind == MaintenanceDoneKind.SalvageObservedAfterSkill;
+        || Kind == MaintenanceDoneKind.SalvageObservedAfterSkill
+        || Kind == MaintenanceDoneKind.BatchSalvageDone;
 
     public MaintenanceGoalDoneFact(
         MaintenanceDoneKind kind,
         IReadOnlyList<(int Slot, string ItemId)> doneItems = null,
         IReadOnlyList<(int Slot, string ItemId)> skippedFull = null,
-        string reportNote = "")
+        string reportNote = "",
+        int scrapGained = 0)
     {
         Kind = kind;
         DoneItems = CopySlotItems(doneItems);
         SkippedFull = CopySlotItems(skippedFull);
         ReportNote = reportNote ?? "";
+        ScrapGained = scrapGained;
     }
 
     private static (int Slot, string ItemId)[] CopySlotItems(IReadOnlyList<(int Slot, string ItemId)> src)
@@ -339,6 +344,7 @@ public sealed class MaintenanceGoalDoneFact
         b = b ?? Empty;
         if (ReferenceEquals(a, b)) return true;
         return a.Kind == b.Kind
+            && a.ScrapGained == b.ScrapGained
             && string.Equals(a.ReportNote, b.ReportNote, StringComparison.Ordinal)
             && SlotItemsEquals(a.DoneItems, b.DoneItems)
             && SlotItemsEquals(a.SkippedFull, b.SkippedFull);
@@ -527,6 +533,11 @@ public static class AIMaintenanceFacts
                 return "정확 장비 정비 작업1의 실제 결과 확인. " + note;
             case MaintenanceDoneKind.SalvageObservedAfterSkill:
                 return "분해 요청 뒤 실제 결과 확인(스킬이 끝난 뒤 관측). " + note;
+            case MaintenanceDoneKind.BatchSalvageDone:
+            {
+                string doneWords = f.DoneItems.Length == 0 ? "일괄 분해 완료" : $"{f.DoneItems.Length}개 일괄 분해 완료({FormatSlotItems(f.DoneItems)}), 폐품 +{f.ScrapGained}";
+                return string.IsNullOrEmpty(note) ? doneWords : doneWords + ". " + note;
+            }
             default:
                 return "";
         }

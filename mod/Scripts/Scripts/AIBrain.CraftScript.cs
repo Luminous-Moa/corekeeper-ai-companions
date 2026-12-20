@@ -74,6 +74,27 @@ public static partial class AIBrain
     internal static int CraftScriptPlaceFails()
         => _csRuns.TryGetValue(AIAgent.Cur?.Id ?? "", out var run) && run.St != null && run.GoalRev == AIGoals.GoalRevision ? run.St.PlaceFails : 0;
 
+    // Returns the item and remaining count of an in-flight idle deposit errand (excluding door-closing tails).
+    internal static bool TryRunningIdleDeposit(out ObjectID item, out int count)
+    {
+        item = ObjectID.None;
+        count = 0;
+        if (!_csRuns.TryGetValue(AIAgent.Cur?.Id ?? "", out var run) || string.IsNullOrEmpty(run.IdleDepositKey))
+            return false;
+        var cur = AIBody.Current;
+        if (cur == null || cur.Status != SkillStatus.Running || cur.Key != run.IdleDepositKey || AIBody.TailRunning)
+            return false;
+        if (!(cur is InventorySkill inv) || inv.ErrandMode != "errand_store" || inv.ErrandItem == ObjectID.None)
+            return false;
+        int rem = inv.ErrandRemaining;
+        if (rem <= 0) return false;
+        item = inv.ErrandItem;
+        count = rem;
+        return true;
+    }
+
+    internal static bool IsIdleDepositInFlight() => TryRunningIdleDeposit(out _, out _);
+
     internal static HashSet<string> CraftScriptTeamTried()
         => _csRuns.TryGetValue(AIAgent.Cur?.Id ?? "", out var run) && run.TeamTriedRev == AIGoals.GoalRevision ? run.TeamTried : null;
     internal static bool CraftScriptGoal => Goal.IsReal && CraftStepRules.It.Owns(Goal.kind);
@@ -350,6 +371,13 @@ public static partial class AIBrain
         if (!CraftScriptGoal) return;
         if (IsDirectGoal(Goal.kind) && DirectSkillMatches(s, Goal.kind, AIGoals.GoalRevision))
         {
+            // Reflex sidestep/hazard interruption before item use input does not mark direct goals (Sleep/Use) as Blocked.
+            if (reflexYield && s.Status == SkillStatus.Cancelled && !AIChestPointRules.IsVerb(Goal.kind)
+                && !(s is InventorySkill invSent && invSent.UseInputSent))
+            {
+                AIPlayerSpikeMod.Log($"DIRECT {Goal.kind} skill {s.Key} yielded for reflex — preserving goal");
+                return;
+            }
             var dr = CsRun;
             CsState(dr, now);
             if (dr.DirectEnd == DirectEndKind.None && AIChestPointRules.IsVerb(Goal.kind)) DirectChestEnded(dr, (InventorySkill)s);
@@ -802,6 +830,7 @@ public static partial class AIBrain
         {
             Now = now, X = o.pos.x, Y = o.pos.z, Hp = o.health, MaxHp = o.maxHealth, Hunger = o.hunger, ReplanPending = AIPlanner.ReplanPending,
             Step = Goal.kind, Mode = Goal.mode ?? "", StepKey = $"{AIGoals.GoalRevision}:{Goal.Text}", RunningKey = cur?.Key ?? "",
+            WatchStalled = NoProgressNow.Stalled,
         };
         StepFoodFill(server, player, o, cands, rows, f);   // 체력 먹기 · 배고픔 먹기 순서: R3's heal numbers, R4's order facts
         // 기지 설계 B9 (design 6.1 M2 · H1): the base design's hook said of this build's base item — wait (no pick, not blocked) or stop; its ticks
@@ -822,7 +851,16 @@ public static partial class AIBrain
         if (cur != null)
         {
             if (run.Pick0.Target(cur.Key, o.pos.x, o.pos.z, out float pd)) { f.TargetDist = pd; f.Going = run.Pick0.Walk; }
-            else { var at = cands.Find(c => c.key == cur.Key && c.kind != "continue"); if (at != null) { f.TargetDist = math.distance(o.pos.xz, (float2)at.tile); f.Going = at.kind == "dig"; } }
+            else
+            {
+                var at = cands.Find(c => c.key == cur.Key && c.kind != "continue");
+                if (at != null) { f.TargetDist = math.distance(o.pos.xz, (float2)at.tile); f.Going = at.kind == "dig"; }
+                else if (AIChestPointRules.IsVerb(Goal.kind) && TryDirectChestPinTile(out int2 pinTile))
+                {
+                    f.TargetDist = math.distance(o.pos.xz, (float2)pinTile);
+                    f.Going = true;
+                }
+            }
         }
         f.CraftNoWay = Goal.kind == GoalKind.Craft && S._craftExactNoWay;
         try { CraftMaterialFacts(server, player, o, f); } catch (Exception e) { AIPlayerSpikeMod.LogError("① rules: material facts failed", e); }
@@ -928,7 +966,7 @@ public static partial class AIBrain
                 }
                 catch (Exception e) { AIPlayerSpikeMod.LogError("① rules: tried chest note failed", e); }
             }
-            else if (st.NoUsableProgress(cands.ConvertAll(c => (c.key ?? "", c.progress)), now))
+            else if (st.NoUsableProgress(rows.ConvertAll(r => (r.ExKey, r.Role != "")), now))
             {
                 try
                 {
@@ -1219,18 +1257,21 @@ public static partial class AIBrain
 
     private static void ApplyDirectBlocked(World server, Entity player, float now, CraftScriptRun run, CraftPick d)
     {
-        if (!CraftScriptInCharge || DirectGoalStarted(run, Goal.kind, AIGoals.GoalRevision)
+        bool stalledRunning = d.BlockedKind == StepWhy.Stalled && AIChestPointRules.IsVerb(Goal.kind);
+        if (!CraftScriptInCharge || (!stalledRunning && DirectGoalStarted(run, Goal.kind, AIGoals.GoalRevision))
             || AIPlanner.HasPendingStopFor(Goal)
             || AIPlanner.ReplanPending
-            || (AIBody.Current != null && AIBody.Current.Status == SkillStatus.Running))
+            || (!stalledRunning && AIBody.Current != null && AIBody.Current.Status == SkillStatus.Running))
         {
             AIPlayerSpikeMod.Log($"DECISION #{run.Id} SCRIPT direct blocked set aside (state changed before apply) area=craft");
             return;
         }
+        if (stalledRunning && AIBody.Current != null && AIBody.Current.Status == SkillStatus.Running)
+            AIBody.Stop(server, player, now, "정체로 직접 상자 단계 중단", hard: false);
         string whyDirect = d.BlockedWhy;
         AIPlayerSpikeMod.Log($"SCRIPT-BLOCKED step='{Goal.Text}' why='{whyDirect}' recheck=none area=craft");
         CraftScriptStats(run, now, "end");
-        AIGoals.EndBlocked(server, player, now, whyDirect, StepWhy.None);
+        AIGoals.EndBlocked(server, player, now, whyDirect, stalledRunning ? StepWhy.Stalled : StepWhy.None, moveBlocked: d.MoveBlocked);
     }
 
     private static void SettleDirectEnd(World server, Entity player, float now, CraftScriptRun run, DirectEndKind kind, string reason, int answerReport)

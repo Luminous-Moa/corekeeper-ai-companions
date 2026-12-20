@@ -438,6 +438,11 @@ public sealed partial class GatherScriptState : MoveScriptState
             }
             if (status != 1) return;
         }
+        if (status == 1 && end == SkillEnd.TargetGone)
+        {
+            if (key == HeadKey) HeadKey = "";
+            return;
+        }
         if (status == 1 && cat == CatExplore) DropHead("탐험이 실패함: " + (reason ?? ""), now, true, P);   // 갈래 유지: its new ground is given up for a while
         if (status == 1 && end != SkillEnd.Down && blind) BlindFailed(Round(bx), Round(by), now);
         if (status == 0 && key == HeadKey) HeadKey = "";   // 채집 동선: the trip arrived

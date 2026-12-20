@@ -55,7 +55,7 @@ public struct StepEndIn
 // ("" for none), its mode, its target location and its slot (-1 none). Of a plan step: EndedGoal.Of (Core/AIReportGoal.cs)
 public sealed partial class EndedGoal
 {
-    public string Do = "", Item = "", Mode = "", Where = "";
+    public string Do = "", Item = "", Mode = "", Where = "", From = "";
     public int Slot = -1;
     public int[] Slots;
     public bool All;
@@ -159,6 +159,7 @@ public sealed class StepResult
             ended.Slot = src.Ended.Slot;
             ended.Slots = CopyInts(src.Ended.Slots);
             ended.All = src.Ended.All;
+            ended.From = src.Ended.From ?? "";
             copy.Ended = ended;
         }
         copy.Answer = src.Answer;

@@ -5,21 +5,9 @@ using Unity.Entities;
 
 public static partial class AICook
 {
-    internal static CookFacts CaptureReport(World server, Entity player, Dictionary<ObjectID, int> invAll, int bagFoodCount, int hungerFromObs, long nowUnix)
+    private static bool HasValidMainPair(World server, Entity player)
     {
-        var fullBag = new List<(string id, int count)>();
         var idByName = new Dictionary<string, ObjectID>(StringComparer.Ordinal);
-        if (invAll != null)
-        {
-            foreach (var kv in invAll)
-            {
-                if (kv.Value <= 0 || !IsIngredient(server, kv.Key)) continue;
-                string name = kv.Key.ToString();
-                idByName[name] = kv.Key;
-                fullBag.Add((name, kv.Value));
-            }
-        }
-
         var mainSlots = new List<(string id, int count)>();
         for (int i = AIInventory.MainStart(server, player); i < AIInventory.MainEnd(server, player); i++)
         {
@@ -29,30 +17,37 @@ public static partial class AICook
             mainSlots.Add((name, x.amount));
         }
 
-        var predCache = new Dictionary<(ObjectID, ObjectID), Pair>();
-        CookPairEval PredictEval(string aName, string bName, int capN)
+        var predCache = new Dictionary<(ObjectID, ObjectID), bool>();
+        bool IsValidPair(string aName, string bName)
         {
-            if (!idByName.TryGetValue(aName, out var a) || !idByName.TryGetValue(bName, out var b)) return null;
+            if (!idByName.TryGetValue(aName, out var a) || !idByName.TryGetValue(bName, out var b)) return false;
             var key = (a, b);
-            if (!predCache.TryGetValue(key, out var p))
+            if (!predCache.TryGetValue(key, out bool valid))
             {
-                p = Predict(server, a, b);
-                predCache[key] = p;
+                valid = Predict(server, a, b) != null;
+                predCache[key] = valid;
             }
-            if (p == null) return null;
-            p.n = capN;
-            return new CookPairEval
-            {
-                Better = p.better,
-                CookedHunger = p.cookedHunger,
-                RawA = p.rawA,
-                RawB = p.rawB,
-                Text = p.Text,
-                Why = p.why,
-            };
+            return valid;
         }
 
-        AIReportWorld.SelectCookPairs(fullBag, mainSlots, PredictEval, MaxPairs, out bool hasValidMainPair, out var best);
+        AIReportWorld.SelectCookPairs(mainSlots, IsValidPair, out bool hasValidMainPair);
+        return hasValidMainPair;
+    }
+
+    internal static CookFacts CaptureReport(World server, Entity player, Dictionary<ObjectID, int> invAll, int bagFoodCount, int hungerFromObs, long nowUnix)
+    {
+        var fullBag = new List<(string id, int count)>();
+        if (invAll != null)
+        {
+            foreach (var kv in invAll)
+            {
+                if (kv.Value <= 0 || !IsIngredient(server, kv.Key)) continue;
+                fullBag.Add((kv.Key.ToString(), kv.Value));
+            }
+        }
+
+        fullBag.Sort((a, b) => string.CompareOrdinal(a.id, b.id));
+        bool hasValidMainPair = HasValidMainPair(server, player);
 
         var inView = KnownPotsInView(server, player);
         var inViewFacts = new List<CookInViewPotFact>(inView.Count);
@@ -96,8 +91,6 @@ public static partial class AICook
             Ingredients = fullBag,
             InViewPots = inViewFacts,
             MemPots = memFacts,
-            BestText = best?.Text ?? "",
-            BestWhy = best?.Why ?? "",
             CanCook = canCook,
             HasOutput = hasOutput,
         };
@@ -105,32 +98,7 @@ public static partial class AICook
 
     internal static bool CanCookNow(World server, Entity player)
     {
-        var idByName = new Dictionary<string, ObjectID>(StringComparer.Ordinal);
-        var mainSlots = new List<(string id, int count)>();
-        for (int i = AIInventory.MainStart(server, player); i < AIInventory.MainEnd(server, player); i++)
-        {
-            if (!AIInventory.Read(server, player, i, out var x) || x.amount <= 0 || !IsIngredient(server, x.objectID)) continue;
-            string name = x.objectID.ToString();
-            idByName[name] = x.objectID;
-            mainSlots.Add((name, x.amount));
-        }
-
-        var predCache = new Dictionary<(ObjectID, ObjectID), Pair>();
-        CookPairEval PredictEval(string aName, string bName, int capN)
-        {
-            if (!idByName.TryGetValue(aName, out var a) || !idByName.TryGetValue(bName, out var b)) return null;
-            var key = (a, b);
-            if (!predCache.TryGetValue(key, out var p))
-            {
-                p = Predict(server, a, b);
-                predCache[key] = p;
-            }
-            if (p == null) return null;
-            return new CookPairEval { Better = p.better, CookedHunger = p.cookedHunger, RawA = p.rawA, RawB = p.rawB };
-        }
-
-        AIReportWorld.SelectCookPairs(null, mainSlots, PredictEval, MaxPairs, out bool hasValidMainPair, out _);
-        if (hasValidMainPair) return true;
+        if (HasValidMainPair(server, player)) return true;
 
         var inView = KnownPotsInView(server, player);
         var inViewFacts = new List<CookInViewPotFact>(inView.Count);

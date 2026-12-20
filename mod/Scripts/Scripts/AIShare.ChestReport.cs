@@ -42,8 +42,10 @@ public static partial class AIShare
         try
         {
             if (!AIChestSortBase.BaseAt(x, y, out var b) || ScopeOfBase(b) != ChestSortScope.Full) return ChestRoleFact.None;
-            if (!_roledAt.TryGetValue(b.Id ?? "", out var e) || !e.live || e.roles == null || !e.roles.Assigned || !e.roles.Roled) return ChestRoleFact.None;
-            return AIChestReport.TagRole(e.roles, AIPlaces.ObjectId("chest", kind.ToString(), x, y));
+            if (!_roledAt.TryGetValue(b.Id ?? "", out var e) || !e.live || e.roles == null || !e.roles.Assigned) return ChestRoleFact.None;
+            string key = AIPlaces.ObjectId("chest", kind.ToString(), x, y);
+            if (!e.roles.Roled) return e.roles.IsUnused(key) ? e.roles.RoleOf(key) : ChestRoleFact.None;
+            return AIChestReport.TagRole(e.roles, key);
         }
         catch { return ChestRoleFact.None; }
     }

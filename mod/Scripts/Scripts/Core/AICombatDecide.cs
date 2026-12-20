@@ -111,6 +111,7 @@ public struct CombatEatFacts
 {
     public bool HasFood;             // a healing food in the hotbar or the bag
     public int Missing;              // max health (with conditions) − health
+    public int DotNow;               // remaining expected burn/DoT damage added when picking food
     public int FoodHeal;             // the full heal of the food PickFood chose (0: none fits without waste)
     public int SmallestHeal;         // the smallest full heal among the foods (for the line)
     public string PotionWhy;         // 전투 물약 (2026-11-25): why a potion was drunk or kept (AICombatDecide.PickFoodOrPotion; null / "": no potion on hand fits)
@@ -166,9 +167,11 @@ public static class AICombatDecide
     {
         bool ok = !f.Boss && f.HasWeapon && !f.NoDamage && f.HitsICanTake != int.MaxValue
             && (f.RecoveryWait ? RecoveryAllows(f.HitsICanTake, f.MaxHpHitsICanTake, f.HpRatio, P) : f.HitsICanTake >= P.GuardMinHitsICanTake);
-        return ok
-            ? Fight("guard-help", "호스트·동료를 노리는 적을 도움")
-            : Leave("guard-avoid", f.RecoveryWait ? "회복 대기 중 — 동료 돕기 보류" : "호스트·동료를 노리는 적 — 돕기 조건 미달", false);
+        if (ok) return Fight("guard-help", "호스트·동료를 노리는 적을 도움");
+        if (!f.Boss && f.HasWeapon && !f.NoDamage && !f.RecoveryWait && f.RangedKiteOk
+            && f.HitsICanTake != int.MaxValue && f.HitsICanTake <= P.OneHitDown)
+            return Fight("guard-help-ranged", "호스트·동료를 노리는 적을 원거리 안전 거리에서 도움");
+        return Leave("guard-avoid", f.RecoveryWait ? "회복 대기 중 — 동료 돕기 보류" : "호스트·동료를 노리는 적 — 돕기 조건 미달", false);
     }
 
     // Returns whether safe ranged one-hit kiting can begin against a single avoidable non-ranged, non-boss enemy.
@@ -199,9 +202,13 @@ public static class AICombatDecide
     }
 
     // Returns whether a pure mate-guard helper should stop due to one-hit danger immediately, or low hits-to-down after minimum engage time.
-    public static bool GuardHelpStop(int worstHitsICanTake, float engageElapsed, CombatScriptParams P)
-        => worstHitsICanTake != int.MaxValue
-            && (worstHitsICanTake <= P.OneHitDown || (engageElapsed >= P.MinEngageSeconds && worstHitsICanTake <= P.EscapeMaxHitsToLeave));
+    // Under rangedKiteOnly, only the one-hit exception is governed by RangedOneHitCanKeep; existing 2-hit 10s stop remains enforced.
+    public static bool GuardHelpStop(int worstHitsICanTake, float engageElapsed, CombatScriptParams P, bool rangedKiteOnly = false)
+    {
+        if (worstHitsICanTake == int.MaxValue) return false;
+        if (rangedKiteOnly && worstHitsICanTake <= P.OneHitDown) return false;
+        return worstHitsICanTake <= P.OneHitDown || (engageElapsed >= P.MinEngageSeconds && worstHitsICanTake <= P.EscapeMaxHitsToLeave);
+    }
 
     // Decides whether to engage a threat based on weapon, boss, damage, mate-guard, pursuit, one-hit-down, and recovery wait rules.
     public static CombatCall EngageRule(in CombatEngageFacts f, CombatScriptParams P)
@@ -667,10 +674,11 @@ public static class AICombatDecide
     public static CombatEatCall EatRule(in CombatEatFacts f, CombatScriptParams P)
     {
         if (!f.HasFood) return EatNo("no-food", "회복 음식 없음");
-        if (f.FoodHeal <= 0) return string.IsNullOrEmpty(f.PotionWhy) ? EatNo("waste", $"잃은 체력 {f.Missing} < 가장 작은 음식 회복 {f.SmallestHeal}(먹으면 남음)")
+        string missText = f.DotNow > 0 ? $"잃은 체력 {f.Missing}(+화상 {f.DotNow}={f.Missing + f.DotNow})" : $"잃은 체력 {f.Missing}";
+        if (f.FoodHeal <= 0) return string.IsNullOrEmpty(f.PotionWhy) ? EatNo("waste", $"{missText} < 가장 작은 음식 회복 {f.SmallestHeal}(먹으면 남음)")
             : EatNo("potion-save", $"맞는 음식 없음, {f.PotionWhy}");
         if (f.BuffLeft > P.EatBuffSeconds) return EatNo("buff", $"회복 버프가 {f.BuffLeft:F1}초 남음(> {P.EatBuffSeconds:F0}초)");
-        string fit = $"잃은 체력 {f.Missing} ≥ 음식 회복 {f.FoodHeal}(낭비 없음){(string.IsNullOrEmpty(f.PotionWhy) ? "" : ", " + f.PotionWhy)}";
+        string fit = $"{missText} ≥ 음식 회복 {f.FoodHeal}(낭비 없음){(string.IsNullOrEmpty(f.PotionWhy) ? "" : ", " + f.PotionWhy)}";
         if (f.ChargeDanger) return new CombatEatCall { Decided = true, Eat = false, Wait = true, Rule = "no-waste-wait", Why = fit + ", 돌진 위험 대기(" + (string.IsNullOrEmpty(f.ChargeDangerWhy) ? "돌진 중" : f.ChargeDangerWhy) + ")" };
         if (!f.Attached) return new CombatEatCall { Decided = true, Eat = true, Rule = "no-waste", Why = fit + ", 붙은 위협 없음" };
         if (f.Gap) return new CombatEatCall { Decided = true, Eat = true, Rule = "no-waste-gap", Why = fit + ", 틈(" + f.GapWhy + ")" };

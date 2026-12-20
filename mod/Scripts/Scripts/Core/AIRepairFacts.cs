@@ -86,7 +86,7 @@ public static class AIRepairFacts
         plan.Still = Math.Max(0, shortBy - plan.Total);
         return plan;
     }
-    public static ChestBlock ScrapBlock(ScrapPlan plan, IList<ScrapChest> chests, int firstShortBy, bool routeLimited, ChestBlocks refused, long now)
+    public static ChestBlock ScrapBlock(ScrapPlan plan, IList<ScrapChest> chests, int firstShortBy, bool routeLimited, ChestBlocks refused, long now, bool? basesConfirmed = null)
     {
         bool shortStock = plan.Seen < firstShortBy;
         foreach (var c in chests)
@@ -102,11 +102,17 @@ public static class AIRepairFacts
             sample.Note(refused, fact);
         }
         var summary = refused.Summary(false, "공용 상자", now);
-        if (chests.Count == 0 || plan.Unknown && plan.Seen == 0) return summary;
+        bool unknownBase = basesConfirmed == false;
+        if (chests.Count == 0)
+            return basesConfirmed == true ? new ChestBlock(StepWhy.MaterialShort, "공용 기지 상자 없음 · 폐품 조각 부족") : summary;
+        if ((plan.Unknown || unknownBase) && plan.Seen == 0)
+            return summary.Kind == StepWhy.ChestUnknown ? summary : ChestBlock.Unknown(summary.Words + " · 미확인 공용 기지 있음");
         string words = $"{summary.Words} · 쓸 수 있는 내 몫 합계 {plan.Total}개";
         if (!shortStock) return summary.WithWords(words);
         words += $" · 확인한 재고로는 {firstShortBy - plan.Seen}개 모자람";
-        return plan.Unknown ? ChestBlock.Unknown(words) : new ChestBlock(StepWhy.MaterialShort, words);
+        return (plan.Unknown || unknownBase)
+            ? ChestBlock.Unknown(words + (unknownBase ? " · 미확인 공용 기지 있음" : ""))
+            : new ChestBlock(StepWhy.MaterialShort, words);
     }
     public static bool NeedsMaterials(ChestBlock block) => block == null || block.Kind == StepWhy.MaterialShort;
     public static string FetchWords(int take, string chest, int shortBy) => $"수리에 쓸 폐품 조각 {take}개를 공용 상자 {chest}에서 꺼냄(가방에 {shortBy}개 더 필요)";

@@ -2,8 +2,10 @@
 using System;
 using System.Collections.Generic;
 using Inventory;
+using Unity.Collections;
 using Unity.Entities;
 using Unity.Mathematics;
+using Unity.Transforms;
 
 public static partial class AIMaintenance
 {
@@ -38,16 +40,46 @@ public static partial class AIMaintenance
         public bool Known;     // the goal's item was read in the goal's slot when the goal was set
         public ContainedObjectsBuffer Item;
     }
+    internal static bool IsBatchSalvage(AIGoal g)
+        => g != null && g.kind == GoalKind.Maintenance && g.mode == "salvage"
+            && (g.from == "unused" || (g.slots != null && g.slots.Length > 0));
     private static AIGoal SalvageGoal()
     {
         var g = AIGoals.Goal;
-        return g != null && g.kind == GoalKind.Maintenance && g.mode == "salvage" && g.item != ObjectID.None && g.slot >= 0 ? g : null;
+        if (g == null || g.kind != GoalKind.Maintenance || g.mode != "salvage") return null;
+        if (IsBatchSalvage(g)) return g;
+        return g.item != ObjectID.None && g.slot >= 0 ? g : null;
+    }
+    private static bool ActiveSalvageTarget(
+        State s, AIGoal g,
+        out string itemName, out int slot,
+        out bool pinKnown, out InventoryStamp pinStamp, out ContainedObjectsBuffer singlePinItem)
+    {
+        itemName = ""; slot = -1; pinKnown = false; pinStamp = default; singlePinItem = default;
+        if (g == null) return false;
+        if (IsBatchSalvage(g))
+        {
+            var sg = s.SalvageGoal;
+            if (sg == null || sg.GoalRev != AIGoals.GoalRevision || !sg.HasCurrent) return false;
+            var pin = sg.CurrentPin;
+            itemName = pin.ItemId ?? "";
+            slot = pin.Slot;
+            pinKnown = pin.Stamp.Id != 0;
+            pinStamp = pin.Stamp;
+            return slot >= 0 && !string.IsNullOrEmpty(itemName);
+        }
+        itemName = g.item != ObjectID.None ? g.item.ToString() : "";
+        slot = g.slot;
+        var single = s.SalvagePinned;
+        pinKnown = single != null && ReferenceEquals(single.Goal, g) && single.Known;
+        if (pinKnown) singlePinItem = single.Item;
+        return slot >= 0 && !string.IsNullOrEmpty(itemName);
     }
     private static SalvageEnd EndedFor(State s, AIGoal g) => g != null && s.SalvageEnded != null && ReferenceEquals(s.SalvageEnded.Goal, g) ? s.SalvageEnded : null;
     // AIGoals.SetGoal: the exact item in the goal's slot now is the one this goal salvages (AIMaintenanceRules.SalvagePinned).
     public static void PinSalvage(World world, Entity player, AIGoal g)
     {
-        if (g == null || g.mode != "salvage") return;
+        if (g == null || g.mode != "salvage" || IsBatchSalvage(g)) return;
         var s = Sync(world, player);
         var pin = new SalvagePin { Goal = g };
         pin.Known = g.slot >= 0 && AIInventory.Read(world, player, g.slot, out pin.Item) && pin.Item.objectID != ObjectID.None && pin.Item.objectID == g.item;
@@ -61,6 +93,11 @@ public static partial class AIMaintenance
     }
     private static string PinWhy(State s, AIGoal g, ContainedObjectsBuffer item)
     {
+        if (IsBatchSalvage(g))
+        {
+            bool batchKnown = ActiveSalvageTarget(s, g, out _, out _, out bool pk, out var stamp, out _) && pk;
+            return AIMaintenanceRules.SalvagePinned(batchKnown, batchKnown && stamp.Exact(AIInventory.Stamp(item)));
+        }
         var pin = s.SalvagePinned; bool known = pin != null && g != null && ReferenceEquals(pin.Goal, g) && pin.Known;
         return AIMaintenanceRules.SalvagePinned(known, known && item.EqualsExact(pin.Item));
     }
@@ -210,13 +247,27 @@ public static partial class AIMaintenance
     private static string ResumeWhy(World world, Entity player, State s, Pending p, AIGoal g)
     {
         if (g == null || p == null) return "분해 목표 또는 분해대 투입 기록 없음";
-        var pin = s.SalvagePinned; bool pinned = pin != null && ReferenceEquals(pin.Goal, g) && pin.Known;
+        bool namesPut, pinned, pinMatches;
+        if (IsBatchSalvage(g))
+        {
+            bool hasActive = ActiveSalvageTarget(s, g, out string aItem, out int aSlot, out bool pk, out var aStamp, out _);
+            namesPut = hasActive && aSlot == p.Request.SourceSlot && string.Equals(aItem, p.Request.BeforeItem.objectID.ToString(), StringComparison.Ordinal);
+            pinned = hasActive && pk;
+            pinMatches = pinned && aStamp.Exact(AIInventory.Stamp(p.Request.BeforeItem));
+        }
+        else
+        {
+            var pin = s.SalvagePinned;
+            pinned = pin != null && ReferenceEquals(pin.Goal, g) && pin.Known;
+            namesPut = g.slot == p.Request.SourceSlot && g.item == p.Request.BeforeItem.objectID;
+            pinMatches = pinned && pin.Item.EqualsExact(p.Request.BeforeItem);
+        }
         return AIMaintenanceRules.SalvageResumeWhy(new AIMaintenanceRules.SalvageResumeFacts
         {
             Closed = EndedFor(s, g) != null,
             PutSeenIdle = p.PutConfirmed && p.PostedKind == "put",
-            NamesPutItemAndSlot = g.slot == p.Request.SourceSlot && g.item == p.Request.BeforeItem.objectID,
-            PinKnown = pinned, PinIsThePutItem = pinned && pin.Item.EqualsExact(p.Request.BeforeItem),
+            NamesPutItemAndSlot = namesPut,
+            PinKnown = pinned, PinIsThePutItem = pinMatches,
             LastTool = LastTool(world, player, -1, p.Current),
         });
     }
@@ -246,12 +297,13 @@ public static partial class AIMaintenance
         {
             where = AIMaintenanceRules.ResolveWhere(selection.Where, Facility("salvage").ToString(), KnownWheres(world, player, "salvage"), out string whereWhy);
             if (where == null) { s.LastResult = whereWhy; return null; }
-            string target = SalvageSlot(world, player, selection.Slot, g.item.ToString(), g.slot, out item) ?? PinWhy(s, g, item);
+            if (!ActiveSalvageTarget(s, g, out string activeItem, out int activeSlot, out _, out _, out _)) { s.LastResult = "분해할 대상 슬롯이 정해지지 않음"; return null; }
+            string target = SalvageSlot(world, player, selection.Slot, activeItem, activeSlot, out item) ?? PinWhy(s, g, item);
             if (target != null) { s.LastResult = target; return null; }
         }
         var chosen = selection.Copy(); chosen.Item = item.objectID.ToString(); chosen.Where = where; chosen = AILife.Resolve(chosen);
         if (!chosen.MatchesGoal) { s.LastResult = "고른 분해 선택이 현재 목표의 item·slot·where와 다름; 분해하지 않음"; return null; }
-        if (AILife.RequestSatisfied(chosen)) { s.LastResult = "현재 분해 요청1의 실제 결과가 이미 확인됨"; return null; }
+        if (IsBatchSalvage(g) ? (s.SalvageGoal != null && s.SalvageGoal.IsCompleted) : AILife.RequestSatisfied(chosen)) { s.LastResult = "현재 분해 요청1의 실제 결과가 이미 확인됨"; return null; }
         if (observation == null) observation = AIObservation.Take(world, player, false);
         var hit = KnownStationsFor(world, player, "salvage").Find(x => AIMaintenanceRules.WhereMatches(chosen.Where, x.where));
         if (hit.where == null) { s.LastResult = "선택 시설의 현재 모습 또는 기존 기억 없음"; return null; }
@@ -295,7 +347,15 @@ public static partial class AIMaintenance
     private static bool GoalNames(MaintenanceRequest request)
     {
         var g = SalvageGoal();
-        return g != null && g.item == request.BeforeItem.objectID && g.slot == request.SourceSlot && ReferenceEquals(request.Selection?.Goal, g);
+        if (g == null || !ReferenceEquals(request.Selection?.Goal, g)) return false;
+        if (IsBatchSalvage(g))
+        {
+            var s = Sync(request.World, request.Player);
+            return ActiveSalvageTarget(s, g, out string aItem, out int aSlot, out _, out _, out _)
+                && aSlot == request.SourceSlot
+                && string.Equals(aItem, request.BeforeItem.objectID.ToString(), StringComparison.Ordinal);
+        }
+        return g.item == request.BeforeItem.objectID && g.slot == request.SourceSlot;
     }
     // The checks of a new (not yet put) salvage: the goal still names this item and slot, the slot still holds the exact
     // item fixed when the goal was set, the results fit the bag, the chosen station slot is still empty and takes it.
@@ -304,7 +364,8 @@ public static partial class AIMaintenance
         LastFailShape = null;
         if (!GoalNames(request)) return "분해 목표(item·slot)가 바뀜; 분해하지 않음";
         var g = SalvageGoal();
-        string target = SalvageSlot(world, player, request.SourceSlot, g.item.ToString(), g.slot, out var item) ?? PinWhy(s, g, item); if (target != null) return target;
+        if (!ActiveSalvageTarget(s, g, out string activeItem, out int activeSlot, out _, out _, out _)) return "분해 목표(item·slot)가 바뀜; 분해하지 않음";
+        string target = SalvageSlot(world, player, request.SourceSlot, activeItem, activeSlot, out var item) ?? PinWhy(s, g, item); if (target != null) return target;
         if (!item.EqualsExact(request.BeforeItem)) return "선택 뒤 분해 대상의 variation/aux/상태가 바뀜";
         AIMaintenanceRules.LastRoomShape = null;
         string room = SalvageRoomWhy(world, player, request, true); if (room != null) return room;
@@ -453,7 +514,9 @@ public static partial class AIMaintenance
         // 검수(2026-11-15): whether the request goes out is AIMaintenanceRules.SalvagePostWhy; M2: the last usable pick /
         // weapon is looked at again here (the item sits in the station, so the bag is counted without it), resume or not
         bool names = GoalNames(request);
-        bool exact = g != null && AIInventory.Read(world, request.Station, request.InputSlot, out var inside) && inside.EqualsExact(p.Current) && inside.objectID == g.item;
+        string activeItem = ActiveSalvageTarget(s, g, out string ai, out _, out _, out _, out _) ? ai : "";
+        bool exact = g != null && AIInventory.Read(world, request.Station, request.InputSlot, out var inside) && inside.EqualsExact(p.Current)
+            && !string.IsNullOrEmpty(activeItem) && string.Equals(inside.objectID.ToString(), activeItem, StringComparison.Ordinal);
         why = AIMaintenanceRules.SalvagePostWhy(new AIMaintenanceRules.SalvagePostFacts
         {
             GoalNames = names, Closed = EndedFor(s, g) != null,
@@ -523,18 +586,50 @@ public static partial class AIMaintenance
         string settle = AIMaintenanceRules.SalvageSettle(done, read, gone, exact);
         bool keep = settle == AIMaintenanceRules.SettleKeepPut;
         string result = AIMaintenanceFacts.RenderResult(outcome);
-        if (s.SalvageEnded != null && s.SalvageEnded.Stage == 0) { s.SalvageEnded.Stage = done ? 1 : 2; s.SalvageEnded.Fact = result; }
+        bool forGoalNow = ReferenceEquals(s.SalvageEnded?.Goal, AIGoals.Goal);
+        bool isBatchGoal = forGoalNow && s.SalvageGoal != null && s.SalvageGoal.GoalRev == AIGoals.GoalRevision;
+        bool batchContinue = false;
+        if (s.SalvageEnded != null && s.SalvageEnded.Stage == 0)
+        {
+            if (done && isBatchGoal)
+            {
+                string doneItem = p.Request != null && p.Request.BeforeItem.objectID != ObjectID.None ? p.Request.BeforeItem.objectID.ToString() : "";
+                int doneSlot = p.Request != null ? p.Request.SourceSlot : -1;
+                s.SalvageGoal.RecordConfirmed(p.Run, p.PostedRev, doneSlot, doneItem, Math.Max(0, outcome.ScrapAfter - outcome.ScrapBefore));
+                if (s.SalvageGoal.IsCompleted)
+                {
+                    s.SalvageEnded.Stage = 1;
+                    s.SalvageEnded.Fact = result;
+                }
+                else
+                {
+                    batchContinue = true;
+                }
+            }
+            else if (!done && isBatchGoal)
+            {
+                string partial = s.SalvageGoal.PartialDoneWords();
+                s.SalvageEnded.Stage = 2;
+                s.SalvageEnded.Fact = string.IsNullOrEmpty(partial) ? result : partial + "; " + result;
+            }
+            else
+            {
+                s.SalvageEnded.Stage = done ? 1 : 2;
+                s.SalvageEnded.Fact = result;
+            }
+        }
         if (ReferenceEquals(s.Salvage, p))
         {
             if (keep) p.RetainSalvageInput();
             else s.Salvage = null;
         }
-        if (done && ReferenceEquals(s.SalvageEnded?.Goal, AIGoals.Goal) && p.Request != null && !string.IsNullOrEmpty(p.Request.Where))
+        if (done && forGoalNow && p.Request != null && !string.IsNullOrEmpty(p.Request.Where))
         {
             string itemId = p.Request.BeforeItem.objectID != ObjectID.None ? p.Request.BeforeItem.objectID.ToString() : "";
             AIExperience.FacilityOk(AIGoals.Goal, "salvage", itemId, p.Request.Where);
         }
         SettledResult(s, p, outcome, ReferenceEquals(s.SalvageEnded?.Goal, AIGoals.Goal), runId); fact = result;
+        if (batchContinue) s.SalvageEnded = null;
         return done;
     }
 
@@ -745,5 +840,195 @@ public static partial class AIMaintenance
             SettledResult(s, p, MaintenanceResultFact.TextOutcome($"분해대 {p.Request.Where} 칸 {p.Request.InputSlot}에 넣어 둔 {AIInventory.Text(p.Current)}이(가) 그 칸에 없음(지금 {AIInventory.Text(inside)}; 누가 꺼냈거나 분해했을 수 있음, 직접 확인). 이 분해 기록을 마침"));
             s.Salvage = null;
         }
+    }
+
+    // ---- Batch salvage from main-base [안 씀] chests and maintain_options summary
+    internal sealed class UnusedChestCandidate
+    {
+        public string ChestKey = "";
+        public string Where = "";
+        public int2 Tile;
+        public int Slot = -1;
+        public ContainedObjectsBuffer Item;
+        public InventoryStamp Stamp;
+        public int ExpectedScrap;
+        public float DistSq;
+    }
+
+    private static void ScanUnusedChests(
+        World world, Entity player, ObjectID itemFilter,
+        out bool scanReady, out bool hasUnusedChest, out List<UnusedChestCandidate> candidates, out string why)
+    {
+        scanReady = false;
+        hasUnusedChest = false;
+        candidates = new List<UnusedChestCandidate>();
+        why = "";
+        if (!AITestSwitches.ChestSortActive) { why = "상자 분류 정리가 꺼져 있음"; return; }
+        var roles = AIShare.UnusedMainRoles(world, out string mainId);
+        if (mainId == null || roles == null) { why = "본 기지 [안 씀] 상자 용도 표를 읽을 수 없음"; return; }
+        scanReady = true;
+        var em = world.EntityManager;
+        float2 mePos = AIBody.Pos(world, player).xz;
+        var req = new MaintenanceRequest();
+        var desc = new EntityQueryDesc
+        {
+            All = new[] { ComponentType.ReadOnly<InventoryAutoTransferEnabledCD>(), ComponentType.ReadOnly<LocalTransform>() },
+            Options = EntityQueryOptions.IncludeDisabledEntities,
+        };
+        using (var q = em.CreateEntityQuery(desc))
+        using (var ents = q.ToEntityArray(Allocator.Temp))
+        {
+            for (int ei = 0; ei < ents.Length; ei++)
+            {
+                var e = ents[ei];
+                if (em.HasComponent<EntityDestroyedCD>(e) && em.IsComponentEnabled<EntityDestroyedCD>(e)) continue;
+                var tile = AIBody.TileOf(em.GetComponentData<LocalTransform>(e).Position);
+                if (AIBaseStockReader.BaseOf(tile.x, tile.y) != mainId) continue;
+                var v = AIBase.View(world, e, float3.zero);
+                if (v == null) continue;
+                string chestKey = AIPlaces.ObjectId("chest", v.id.ToString(), tile.x, tile.y);
+                if (!roles.IsUnused(chestKey)) continue;
+                hasUnusedChest = true;
+                if (!em.HasBuffer<ContainedObjectsBuffer>(e)) continue;
+                var buf = em.GetBuffer<ContainedObjectsBuffer>(e, true);
+                float distSq = math.distancesq(mePos, (float2)tile);
+                string where = $"chest:{tile.x},{tile.y}";
+                for (int i = v.start; i < v.start + v.slots && i < buf.Length; i++)
+                {
+                    var it = buf[i];
+                    if (it.objectID == ObjectID.None) continue;
+                    if (itemFilter != ObjectID.None && it.objectID != itemFilter) continue;
+                    if (SalvageKind(world, it) != null) continue;
+                    if (LastTool(world, player, -1, it) != null) continue;
+                    if (!SalvageExpect(world, it, req, out _)) continue;
+                    candidates.Add(new UnusedChestCandidate
+                    {
+                        ChestKey = chestKey,
+                        Where = where,
+                        Tile = tile,
+                        Slot = i - v.start,
+                        Item = it,
+                        Stamp = AIInventory.Stamp(it),
+                        ExpectedScrap = req.ExpectedScrap,
+                        DistSq = distSq,
+                    });
+                }
+            }
+        }
+        candidates.Sort((a, b) =>
+        {
+            int c = a.DistSq.CompareTo(b.DistSq);
+            if (c != 0) return c;
+            c = string.CompareOrdinal(a.ChestKey, b.ChestKey);
+            if (c != 0) return c;
+            return a.Slot.CompareTo(b.Slot);
+        });
+        if (!hasUnusedChest) why = "본 기지에 [안 씀] 상자가 없음";
+        else if (candidates.Count == 0) why = itemFilter != ObjectID.None ? $"[안 씀] 상자에 분해할 {itemFilter} 장비가 없음" : "[안 씀] 상자에 분해할 장비가 없음";
+    }
+
+    private static int CountNonHeldEmptyMainBag(World world, Entity player)
+    {
+        int start = AIInventory.MainStart(world, player), end = AIInventory.MainEnd(world, player);
+        if (end <= start) return 0;
+        int held = AIInventory.HeldSlot(world, player);
+        AIInventory.ChosenSlots(out int chosenMine, out int chosenWeapon);
+        int count = 0;
+        for (int i = start; i < end; i++)
+        {
+            if (i == held || i == chosenMine || i == chosenWeapon) continue;
+            if (AIInventory.Read(world, player, i, out var x) && x.objectID == ObjectID.None) count++;
+        }
+        return count;
+    }
+
+    private static AICandidate UnusedTakeCandidate(
+        World world, Entity player, AIObservation observation, string currentKey,
+        GoalSalvageState sg, List<UnusedChestCandidate> cands,
+        out StepWhy failKind, out string failWhy)
+    {
+        failKind = StepWhy.NoItem;
+        failWhy = "[안 씀] 상자에 분해할 장비가 없음";
+        if (cands == null || cands.Count == 0) return null;
+        bool checkFirstRoom = sg != null && sg.Carried.Count == 0;
+        string bagNoRoomWhy = null;
+        ChestBlock lastBlock = null;
+        for (int i = 0; i < cands.Count; i++)
+        {
+            var c = cands[i];
+            if (checkFirstRoom)
+            {
+                var preReq = new MaintenanceRequest { SourceSlot = -1 };
+                if (SalvageExpect(world, c.Item, preReq, out _))
+                {
+                    string roomWhy = SalvageRoomWhy(world, player, preReq, itemInBag: false);
+                    if (roomWhy != null)
+                    {
+                        if (bagNoRoomWhy == null) bagNoRoomWhy = $"가방 여유 부족으로 분해 결과를 받을 수 없어 꺼내지 않음({roomWhy})";
+                        continue;
+                    }
+                }
+            }
+            var row = AIInventoryMenu.IdleTakeRow(
+                world, player, observation,
+                c.Item.objectID, 1, c.Where, currentKey,
+                out var block,
+                slot: c.Slot, variation: c.Item.variation, dur: c.Item.amount,
+                allowed: null, exactSlot: true, ignoreNoWay: true);
+            if (row == null || row.inventory == null)
+            {
+                if (block != null) lastBlock = block;
+                continue;
+            }
+            row.inventory.salvageTake = true;
+            row.inventory.salvageGoalRev = sg != null ? sg.GoalRev : AIGoals.GoalRevision;
+            row.inventory.salvageStamp = c.Stamp;
+            row.life = new LifeSelection
+            {
+                Branch = "inventory",
+                Mode = "take",
+                Item = c.Item.objectID.ToString(),
+                Where = c.Where,
+                Slot = c.Slot,
+                RequestedCount = 1,
+                OfferedCount = 1,
+                GoalRevision = AIGoals.GoalRevision,
+                Goal = null,
+                MatchesGoal = false,
+            };
+            row.progress = true;
+            failKind = StepWhy.None;
+            failWhy = "";
+            return row;
+        }
+        if (lastBlock != null)
+        {
+            failKind = lastBlock.Kind != StepWhy.None ? lastBlock.Kind : StepWhy.Stalled;
+            failWhy = string.IsNullOrEmpty(lastBlock.Words) ? "[안 씀] 상자에서 분해 대상을 꺼낼 수 없음" : lastBlock.Words;
+        }
+        else if (bagNoRoomWhy != null)
+        {
+            failKind = StepWhy.BagNoRoom;
+            failWhy = bagNoRoomWhy;
+        }
+        return null;
+    }
+
+    static partial void FillUnusedSalvageSummary(World world, Entity player, MaintainOptionsSnapshot snap)
+    {
+        if (snap == null || !AITestSwitches.ChestSortActive) return;
+        ScanUnusedChests(world, player, ObjectID.None, out bool scanReady, out bool hasUnusedChest, out var cands, out _);
+        if (!scanReady || !hasUnusedChest || cands.Count == 0) return;
+        int totalScrap = 0;
+        var seenNames = new HashSet<string>(StringComparer.Ordinal);
+        for (int i = 0; i < cands.Count; i++)
+        {
+            totalScrap += Math.Max(0, cands[i].ExpectedScrap);
+            string name = cands[i].Item.objectID.ToString();
+            if (snap.UnusedSalvageSamples.Count < 3 && seenNames.Add(name))
+                snap.UnusedSalvageSamples.Add(name);
+        }
+        snap.UnusedSalvageCount = cands.Count;
+        snap.UnusedSalvageScrap = totalScrap;
     }
 }

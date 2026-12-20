@@ -1422,54 +1422,102 @@ public static class AICombatBoss
         public float X, Y, PrevX, PrevY, Radius;
     }
 
+    static readonly float[] PassByLatWeights = { 1.0f, 0.92f, 0.78f, 0.72f, 0.65f, 0.60f };
+
+    static float DistPointToSegmentSqClosest(float px, float py, float ax, float ay, float bx, float by, out float cx, out float cy)
+    {
+        float abx = bx - ax, aby = by - ay;
+        float lenSq = abx * abx + aby * aby;
+        if (lenSq <= 1e-6f) { cx = ax; cy = ay; float dx0 = px - ax, dy0 = py - ay; return dx0 * dx0 + dy0 * dy0; }
+        float t = ((px - ax) * abx + (py - ay) * aby) / lenSq;
+        if (t < 0f) t = 0f;
+        else if (t > 1f) t = 1f;
+        cx = ax + t * abx;
+        cy = ay + t * aby;
+        float dx = px - cx, dy = py - cy;
+        return dx * dx + dy * dy;
+    }
+
     // Shared pure lateral dodge for a non-target patrolling multi-segment boss (e.g., Ghorm).
-    // Triggers only when the character intersects the head's travel corridor or a segment sweep circle.
+    // Triggers only when the character intersects the head's travel corridor or a segment sweep circle / tail polyline.
     public static bool EvaluateNonTargetPassBy(
         float meX, float meY,
         float headX, float headY, float dirX, float dirY, bool hasDir,
         float lineLen, float lineHalfW,
         IReadOnlyList<PassBySegment> segs,
         CombatGround g,
-        out float moveX, out float moveY)
+        out float moveX, out float moveY,
+        float backCorridorLen = 1.5f)
     {
         moveX = 0f;
         moveY = 0f;
+        float backLen = Math.Max(1.5f, backCorridorLen);
+        float perp = float.MaxValue;
         bool hitCorridor = false;
         if (hasDir && lineLen > 0f && lineHalfW > 0f)
         {
             float lx = meX - headX, ly = meY - headY;
             float proj = lx * dirX + ly * dirY;
-            if (proj >= -1.5f && proj <= lineLen)
-            {
-                float perp = Math.Abs(lx * (-dirY) + ly * dirX);
-                if (perp <= lineHalfW) hitCorridor = true;
-            }
+            perp = Math.Abs(lx * (-dirY) + ly * dirX);
+            if (proj >= -backLen && proj <= lineLen && perp <= lineHalfW)
+                hitCorridor = true;
         }
 
         bool hitSeg = false;
         float nearestSegX = headX, nearestSegY = headY, nearestSegDistSq = float.MaxValue;
+        float nearestSegRadius = 2.5f;
+        float segTanX = 0f, segTanY = 0f;
+        bool hasSegTan = false;
         if (segs != null)
         {
             for (int i = 0; i < segs.Count; i++)
             {
                 var s = segs[i];
                 float r = Math.Max(0.5f, s.Radius);
-                float dSq = DistPointToSegmentSq(meX, meY, s.PrevX, s.PrevY, s.X, s.Y);
+                float dSq = DistPointToSegmentSqClosest(meX, meY, s.PrevX, s.PrevY, s.X, s.Y, out float cx, out float cy);
                 if (dSq < nearestSegDistSq)
                 {
                     nearestSegDistSq = dSq;
-                    nearestSegX = s.X;
-                    nearestSegY = s.Y;
+                    nearestSegX = cx;
+                    nearestSegY = cy;
+                    nearestSegRadius = r;
+                    float tx = s.X - s.PrevX, ty = s.Y - s.PrevY;
+                    float tl = (float)Math.Sqrt(tx * tx + ty * ty);
+                    if (tl > 1e-4f) { segTanX = tx / tl; segTanY = ty / tl; hasSegTan = true; }
+                    else hasSegTan = false;
                 }
                 if (dSq <= r * r) hitSeg = true;
+                // Continuous tail polyline between adjacent segments closes gaps along the body.
+                if (i > 0)
+                {
+                    var sp = segs[i - 1];
+                    float linkSq = DistPointToSegmentSqClosest(meX, meY, sp.X, sp.Y, s.X, s.Y, out float lcx, out float lcy);
+                    if (linkSq < nearestSegDistSq)
+                    {
+                        nearestSegDistSq = linkSq;
+                        nearestSegX = lcx;
+                        nearestSegY = lcy;
+                        nearestSegRadius = r;
+                        float tx = sp.X - s.X, ty = sp.Y - s.Y;
+                        float tl = (float)Math.Sqrt(tx * tx + ty * ty);
+                        if (tl > 1e-4f) { segTanX = tx / tl; segTanY = ty / tl; hasSegTan = true; }
+                        else hasSegTan = false;
+                    }
+                    if (linkSq <= r * r) hitSeg = true;
+                }
             }
         }
 
         if (!hitCorridor && !hitSeg) return false;
 
-        // Prefer the shorter lateral perpendicular direction off the boss travel line; fall back to radial away from nearest segment.
+        // When only the curved tail overlaps me (!hitCorridor && hitSeg), dodge along the tail's local normal instead of the head's heading.
+        bool useHeadAxis = hitCorridor && hasDir;
+        float axisDirX = useHeadAxis ? dirX : (hasSegTan ? segTanX : 0f);
+        float axisDirY = useHeadAxis ? dirY : (hasSegTan ? segTanY : 0f);
+        bool hasAxisDir = useHeadAxis || hasSegTan;
+
         float p1x, p1y, p2x, p2y;
-        if (hasDir)
+        if (useHeadAxis)
         {
             float lx = meX - headX, ly = meY - headY;
             float side = lx * (-dirY) + ly * dirX;
@@ -1481,34 +1529,43 @@ public static class AICombatBoss
         {
             float rx = meX - nearestSegX, ry = meY - nearestSegY;
             float rl = (float)Math.Sqrt(rx * rx + ry * ry);
-            p1x = rl > 1e-4f ? rx / rl : 1f;
-            p1y = rl > 1e-4f ? ry / rl : 0f;
+            if (rl > 1e-4f) { p1x = rx / rl; p1y = ry / rl; }
+            else if (hasSegTan) { p1x = -segTanY; p1y = segTanX; }
+            else { p1x = 1f; p1y = 0f; }
             p2x = -p1x; p2y = -p1y;
         }
 
-        float[] candsX = { p1x, p2x, (p1x - (hasDir ? dirX : 0f)), (p2x - (hasDir ? dirX : 0f)) };
-        float[] candsY = { p1y, p2y, (p1y - (hasDir ? dirY : 0f)), (p2y - (hasDir ? dirY : 0f)) };
-        float bestRun = -1f;
+        float needClear = useHeadAxis && lineHalfW > 0f && perp < float.MaxValue
+            ? Math.Max(1.8f, Math.Min(6.0f, lineHalfW - perp + 0.9f))
+            : Math.Max(1.8f, Math.Min(6.0f, nearestSegRadius - (float)Math.Sqrt(Math.Max(0f, nearestSegDistSq)) + 1.2f));
+
+        float bestScore = float.NegativeInfinity;
         int bestIdx = -1;
-        for (int k = 0; k < candsX.Length; k++)
+        for (int k = 0; k < 6; k++)
         {
-            float cx = candsX[k], cy = candsY[k];
+            float cx, cy;
+            if (k == 0) { cx = p1x; cy = p1y; }
+            else if (k == 1) { cx = p2x; cy = p2y; }
+            else if (k == 2) { cx = p1x - axisDirX; cy = p1y - axisDirY; }
+            else if (k == 3) { cx = p2x - axisDirX; cy = p2y - axisDirY; }
+            else if (k == 4) { cx = p1x + axisDirX; cy = p1y + axisDirY; }
+            else { cx = p2x + axisDirX; cy = p2y + axisDirY; }
             float cl = (float)Math.Sqrt(cx * cx + cy * cy);
             if (cl <= 1e-4f) continue;
             cx /= cl; cy /= cl;
-            float run = (g != null && g.Built) ? g.FreeRun(meX, meY, cx, cy, 3.0f) : 3.0f;
-            if (run >= 1.2f)
+            float run = (g != null && g.Built) ? g.FreeRun(meX, meY, cx, cy, 6.0f) : 6.0f;
+            float latGain = hasAxisDir ? Math.Abs(cx * (-axisDirY) + cy * axisDirX) * run : Math.Abs(cx * p1x + cy * p1y) * run;
+            bool clears = latGain >= needClear;
+            float score = (clears ? 100f : 0f) + Math.Min(latGain, 6.0f) * 8f + Math.Min(run, 6.0f) * 2f + PassByLatWeights[k] * 4f;
+            if (score > bestScore)
             {
-                moveX = cx; moveY = cy;
-                return true;
-            }
-            if (run > bestRun)
-            {
-                bestRun = run; bestIdx = k;
-                moveX = cx; moveY = cy;
+                bestScore = score;
+                bestIdx = k;
+                moveX = cx;
+                moveY = cy;
             }
         }
-        if (bestIdx >= 0 && bestRun > 0.25f) return true;
+        if (bestIdx >= 0) return true;
         moveX = p1x; moveY = p1y;
         return true;
     }

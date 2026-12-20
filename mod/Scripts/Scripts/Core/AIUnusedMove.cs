@@ -201,14 +201,15 @@ public static class AIUnusedMove
         return false;
     }
 
-    // 3-3: the spare an 안씀 piece makes [안 씀] — seen, empty, no role, not kept; outside the stations' 10 tiles first, then more slots, then key
-    public static SortChest PickSpare(IList<SortChest> rows, ChestRoleTable roles)
+    // 3-3: the spare an 안씀 piece makes [안 씀] — seen, empty, no role, not kept, and not reserved in this tidy pass; outside the stations' 10 tiles first, then more slots, then key
+    public static SortChest PickSpare(IList<SortChest> rows, ChestRoleTable roles, ChestSlotReserve reserve = null)
     {
         SortChest best = null;
         if (rows == null || roles == null) return null;
         foreach (var c in rows)
         {
             if (c == null || !c.Opened || !c.Empty || roles.Keep(c.Key) || !roles.Spare(c.Key)) continue;
+            if (reserve != null && reserve.HasReservation(Where(c))) continue;
             if (best == null || Better(c, best)) best = c;
         }
         return best;
@@ -226,7 +227,17 @@ public static class AIUnusedMove
         foreach (var c in rows) if (c != null && roles.IsUnused(c.Key) && (!c.Opened || c.Free > 0)) return true;
         return false;
     }
+    public static bool HasAnyUnusedChest(IList<SortChest> rows, ChestRoleTable roles)
+    {
+        if (rows == null || roles == null) return false;
+        foreach (var c in rows) if (c != null && roles.IsUnused(c.Key)) return true;
+        return false;
+    }
     public static string WaitEvent(int n) => $"unused: 안 쓰는 장비 상자에 자리 없음(빈 상자 없음) — {n}개 옮기지 못함, 상자 1개 놓기 허용";
+    public static string WaitEvent(int n, bool hasUnusedChest)
+        => hasUnusedChest
+            ? WaitEvent(n) + " 또는 분해 가능한 장비가 있으면 maintain salvage from:\"unused\"로 일괄 분해 정리 가능"
+            : WaitEvent(n);
 
     // 2-7 · 4-4: the chest piece a 나눔 became — in the chest at (x, y), the same item and variation and durability, no record of its own first
     public static GearPiece SharedPiece(IList<GearPiece> pieces, int x, int y, string item, int variation, int dur, GearJudged j)

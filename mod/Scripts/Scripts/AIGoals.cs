@@ -385,7 +385,7 @@ public static class AIGoals
 
     // countIs (목표 수 규칙): a gather / craft step's "total" / "more"; null or anything else = the default of who sets it
     // (AIGoalCount.Resolve: the host's goal more, the upper LLM's total)
-    public static void SetGoal(World server, Entity player, GoalKind kind, ObjectID item, string itemName, int count, string source, string where, int keep, int slot, string mode = null, string second = null, int maxCount = -1, int maxOrder = -1, string countIs = null, bool? explicitWhere = null, int[] slots = null, bool all = false)
+    public static void SetGoal(World server, Entity player, GoalKind kind, ObjectID item, string itemName, int count, string source, string where, int keep, int slot, string mode = null, string second = null, int maxCount = -1, int maxOrder = -1, string countIs = null, bool? explicitWhere = null, int[] slots = null, bool all = false, string from = null)
     {
         float now = Time.realtimeSinceStartup;
         var g = new AIGoal { startTime = now, kind = kind, source = source, mode = AILifeGoalForm.Text(mode) ?? "", second = AILifeGoalForm.Text(second) ?? "" };
@@ -411,7 +411,7 @@ public static class AIGoals
         { g.item = item; g.itemName = itemName; g.count = math.max(0, count); g.where = AILifeGoalForm.Text(where) ?? ""; }
         if (kind == GoalKind.Maintenance)
         {
-            g.item = item; g.itemName = itemName; g.count = AIMaintenanceRules.CountFor(count); g.where = AILifeGoalForm.Text(where) ?? ""; g.slot = slot;
+            g.item = item; g.itemName = itemName; g.from = AILifeGoalForm.Text(from) ?? ""; g.count = AIMaintenanceRules.GoalCountFor(g.mode, g.from, count); g.where = AILifeGoalForm.Text(where) ?? ""; g.slot = slot;
             g.slots = slots != null ? (int[])slots.Clone() : null;
             g.all = all;
             // 검수 1 M1: "station:UpgradeForge" names the one known forge's tile (the goal line and the report say the place); with
@@ -503,7 +503,7 @@ public static class AIGoals
     // the same goal set again: the values its words are made of (AIGoalText) are the same
     private static bool SameAim(AIGoal a, AIGoal b)
         => a.kind == b.kind && a.item == b.item && a.count == b.count && a.where == b.where && a.mode == b.mode && a.second == b.second
-           && a.slot == b.slot && a.all == b.all && AIMaintenanceScript.SameRepairSlots(a.slots, b.slots)
+           && a.slot == b.slot && a.all == b.all && (a.from ?? "") == (b.from ?? "") && AIMaintenanceScript.SameRepairSlots(a.slots, b.slots)
            && a.keep == b.keep && a.maxCount == b.maxCount && a.maxOrder == b.maxOrder && a.groundVisit == b.groundVisit;
 
     // The /ai goal confirmation line (합의 4): the host goal is reported to the upper LLM (host_goal, whatever the mode) and

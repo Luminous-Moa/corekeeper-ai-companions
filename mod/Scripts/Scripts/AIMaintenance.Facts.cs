@@ -95,6 +95,8 @@ public static partial class AIMaintenance
         return rs;
     }
 
+    static partial void FillUnusedSalvageSummary(World world, Entity player, MaintainOptionsSnapshot snap);
+
     internal static MaintainOptionsSnapshot GatherMaintainOptionsData(World world, Entity player, ReportFacts f)
     {
         var snap = new MaintainOptionsSnapshot();
@@ -125,6 +127,15 @@ public static partial class AIMaintenance
                 snap.Cases.Add(c);
             }
             snap.SalvageCandidates = SalvageOptions(world, player);
+            var rs = f.RepairStation;
+            long totalScrapHave = (long)Math.Max(0, rs?.ScrapBag ?? 0) + Math.Max(0, rs?.ScrapShared ?? 0) + Math.Max(0, rs?.ScrapGraves ?? 0);
+            bool anyScrapShort = false;
+            for (int ci = 0; ci < snap.Cases.Count; ci++)
+            {
+                var cc = snap.Cases[ci];
+                if (cc != null && cc.RepairScrap > 0 && cc.RepairScrap > totalScrapHave) { anyScrapShort = true; break; }
+            }
+            if (anyScrapShort) FillUnusedSalvageSummary(world, player, snap);
             var preview = new ReportGearFacts { RepairStation = f.RepairStation, MaintainOptions = snap };
             var lines = AIReportGear.MaintainOptionsLines(preview);
             if (lines.Count > 0)

@@ -19,6 +19,8 @@ public static class AITravel
         public int2 LastObsTile;
         public int ObsStripe;
         public bool Dirty;
+        public bool ExitDirty;
+        public long ExitPendingSeq;
         public int ExitSeq;
         public readonly Dictionary<AITravelRules.Cell, bool> Map = new Dictionary<AITravelRules.Cell, bool>();
         // Runtime observation sequence per newly seen cell; cells loaded via Fill are omitted and treated as seq 0.
@@ -48,6 +50,9 @@ public static class AITravel
     }
     private sealed class JudgeSlot { public AIExploreJudge.Look Look; public int Rev = -1; public int EdgeVer = -1; public int NoNewGen = -1; public AITravelRules.Cell At; }
     public const float AnalyzeSeconds = 0.5f;
+    internal const float SaveIntervalSecs = 60f;
+    private const int SaveScratchCap = 524288;
+    private static char[] _saveWhyBuf, _saveMatBuf;
     // What this character actually found after taking an exit, kept across runs and sessions (keyed by the exit's gate
     // cell and the direction it was taken in). Each exit keeps its observed history.
     private sealed class ExitRecord { public int Visits, Steps, Seq; public string Outcome = ""; public ExitOutcome Kind; }
@@ -82,7 +87,7 @@ public static class AITravel
         var s = S; string world = AIPlayerSpikeMod.WorldId ?? "";
         if (s.World == world) return s;
         Save(s); // retain the last observation before switching worlds, even inside the periodic-save window
-        s.World = world; s.Map.Clear(); s.OverGround.Clear(); s.Why.Clear(); s.Tileset.Clear(); s.FirstSeenSeq.Clear(); s.SeenSeq = 0; s.ResetGen++; s.Grid.Clear(); s.Exits.Clear(); s.ExitSeq = 0; s.NextObserve = s.NextSave = 0; s.HasObsTile = false; s.Dirty = false;
+        s.World = world; s.Map.Clear(); s.OverGround.Clear(); s.Why.Clear(); s.Tileset.Clear(); s.FirstSeenSeq.Clear(); s.SeenSeq = 0; s.ResetGen++; s.Grid.Clear(); s.Exits.Clear(); s.ExitSeq = 0; s.NextObserve = 0; s.NextSave = Time.realtimeSinceStartup + SaveIntervalSecs; s.HasObsTile = false; s.Dirty = false; s.ExitDirty = false; s.ExitPendingSeq = 0;
         RequestTravelHooksFull();
         s.Areas.Reset(); s.Analysis = null; s.Ids.Clear(); s.AnalysisDirty = true; s.NextAnalyze = s.NextOutside = 0; s.MapRev++; s.HomeGen++; s.HomeChanges.Clear(); s.HomeOverflow = false; foreach (var j in s.Judges) j.Look = null;
         s.Path = string.IsNullOrEmpty(world) ? null : System.IO.Path.Combine(AIMemory.CharDir(world), FileName);
@@ -243,7 +248,7 @@ public static class AITravel
         {
             var pos = AIBody.Pos(server, player); var at = AIBody.TileOf(pos); var half = AIVision.HalfExtents();
             AIWayLayer.Memory.BodyAt(at.x, at.y);   // a zero-step start lets go once the AI is on another cell (the failure memory)
-            var tr = new AITileReader(server); var objects = AIObjects.BlockedInView(server, player, out _);
+            var tr = new AITileReader(server); var objects = AIObjects.BlockedStaticInView(server, player);
             var view = AIVision.ViewRect(pos, half);
             bool memSql = AIMemSql.On;
             bool full = force || !s.HasObsTile || !math.all(s.LastObsTile == at);
@@ -288,7 +293,7 @@ public static class AITravel
         }
         if (s.Dirty && s.Path != null && now >= s.NextSave)
         {
-            s.NextSave = now + 10f;
+            s.NextSave = now + SaveIntervalSecs;
             Save(s);
         }
     }
@@ -308,35 +313,53 @@ public static class AITravel
         try { Save(s); }
         catch (Exception e) { if (!_saveErrSaid) { _saveErrSaid = true; AIPlayerSpikeMod.LogError($"TRAVEL: travel-memory.json not saved ({why}; said once)", e); } }
     }
+    private static char[] EnsureSaveBuf(ref char[] buf, int need)
+    {
+        if (need <= 0) return Array.Empty<char>();
+        if (buf != null && buf.Length >= need) return buf;
+        if (need > SaveScratchCap) return new char[need];
+        int cap = buf == null ? need : Math.Min(SaveScratchCap, Math.Max(need, buf.Length * 2));
+        buf = new char[cap];
+        return buf;
+    }
     private static void SaveImpl(State s)
     {
-        var d = new MemoryData { xy = new int[s.Map.Count * 2], walk = new bool[s.Map.Count] };
-        var why = new StringBuilder(s.Map.Count);
-        var mat = new StringBuilder(s.Map.Count);
+        int count = s.Map.Count;
+        var d = new MemoryData { xy = count == 0 ? Array.Empty<int>() : new int[count * 2], walk = count == 0 ? Array.Empty<bool>() : new bool[count] };
+        char[] whyBuf = EnsureSaveBuf(ref _saveWhyBuf, count);
+        char[] matBuf = EnsureSaveBuf(ref _saveMatBuf, count);
         int i = 0;
         foreach (var kv in s.Map)
         {
             d.xy[i * 2] = kv.Key.X;
             d.xy[i * 2 + 1] = kv.Key.Y;
-            d.walk[i++] = kv.Value;
+            d.walk[i] = kv.Value;
             bool og = kv.Value && s.OverGround.Count > 0 && s.OverGround.Contains(kv.Key);
             byte k = kv.Value || !s.Why.TryGetValue(kv.Key, out byte wk) ? AIMapWhy.Unknown : wk;
-            why.Append(AIMapWhy.WriteChar(kv.Value, k, og));
+            whyBuf[i] = AIMapWhy.WriteChar(kv.Value, k, og);
             byte ts = !kv.Value && AIMapWhy.HasTileset(k) && s.Tileset.TryGetValue(kv.Key, out byte tk) ? tk : AIMapWhy.UnknownTileset;
-            mat.Append(AIMapWhy.WriteTilesetChar(kv.Value, k, ts));
+            matBuf[i] = AIMapWhy.WriteTilesetChar(kv.Value, k, ts);
+            i++;
         }
-        d.why = why.ToString();
-        d.mat = mat.ToString();
-        int n = s.Exits.Count; d.exitKeys = new string[n]; d.exitVisits = new int[n]; d.exitSteps = new int[n]; d.exitSeq = new int[n]; d.exitOutcomes = new string[n]; d.exitKinds = new int[n];
+        d.why = count == 0 ? "" : new string(whyBuf, 0, count);
+        d.mat = count == 0 ? "" : new string(matBuf, 0, count);
+        int n = s.Exits.Count; d.exitKeys = n == 0 ? Array.Empty<string>() : new string[n]; d.exitVisits = n == 0 ? Array.Empty<int>() : new int[n]; d.exitSteps = n == 0 ? Array.Empty<int>() : new int[n]; d.exitSeq = n == 0 ? Array.Empty<int>() : new int[n]; d.exitOutcomes = n == 0 ? Array.Empty<string>() : new string[n]; d.exitKinds = n == 0 ? Array.Empty<int>() : new int[n];
         i = 0; foreach (var kv in s.Exits) { d.exitKeys[i] = kv.Key; d.exitVisits[i] = kv.Value.Visits; d.exitSteps[i] = kv.Value.Steps; d.exitSeq[i] = kv.Value.Seq; d.exitOutcomes[i] = kv.Value.Outcome; d.exitKinds[i++] = (int)kv.Value.Kind; }
-        int a = s.Areas.Areas.Count; d.areaIds = new int[a]; d.areaAnchors = new int[a * 2]; d.areaVisits = new int[a]; d.areaSeq = new int[a];
+        int a = s.Areas.Areas.Count; d.areaIds = a == 0 ? Array.Empty<int>() : new int[a]; d.areaAnchors = a == 0 ? Array.Empty<int>() : new int[a * 2]; d.areaVisits = a == 0 ? Array.Empty<int>() : new int[a]; d.areaSeq = a == 0 ? Array.Empty<int>() : new int[a];
         i = 0; foreach (var k in s.Areas.Areas.Values) { d.areaIds[i] = k.Id; d.areaAnchors[i * 2] = k.Anchor.X; d.areaAnchors[i * 2 + 1] = k.Anchor.Y; d.areaVisits[i] = k.Visits; d.areaSeq[i++] = k.Seq; }
         // MemoryData arrays are snapshotted on the main thread; JsonUtility.ToJson runs lazily on the writer thread.
-        try { s.Dirty = false; AIRecords.Writer.Replace(s.Path, SerializeTravel(d), Encoding.UTF8, null, MarkTravelDirty(s)); }
-        catch (Exception e) { s.Dirty = true; AIPlayerSpikeMod.LogError("travel: could not save observed geometry", e); }
+        bool hadExitDirty = s.ExitDirty || (s.ExitPendingSeq > 0 && !AIRecords.Writer.IsDone(s.ExitPendingSeq));
+        int savedGen = s.ResetGen;
+        try
+        {
+            s.Dirty = false; s.ExitDirty = false;
+            long seq = AIRecords.Writer.Replace(s.Path, SerializeTravel(d), Encoding.UTF8, null, MarkTravelDirty(s, savedGen, hadExitDirty));
+            s.ExitPendingSeq = hadExitDirty ? seq : 0;
+        }
+        catch (Exception e) { s.Dirty = true; if (hadExitDirty) s.ExitDirty = true; AIPlayerSpikeMod.LogError("travel: could not save observed geometry", e); }
     }
     private static Func<string> SerializeTravel(MemoryData d) => () => JsonUtility.ToJson(d);
-    private static Action<string> MarkTravelDirty(State s) => p => { if (s.Path == p) s.Dirty = true; };
+    private static Action<string> MarkTravelDirty(State s, int savedGen, bool hadExitDirty) => p => { if (s.Path == p && s.ResetGen == savedGen) { s.Dirty = true; if (hadExitDirty) s.ExitDirty = true; } };
     internal static bool KnownWalkable(int2 p) { var s = Ensure(); return s.Map.TryGetValue(Cell(p), out bool w) && w && !(s.OverGround.Count > 0 && s.OverGround.Contains(Cell(p))); }   // (crossfill2 재검수 S-c: water over ground, read time)
     // 2026-11-09 실기 D4: this character's own per-tile observation of a tile, the one answer to "may it walk there out of
     // view". AIFastWalkRunner and AIWalkStep walk on it (KnownWalkable), and the dig planner (AITunnel PlanBatch) reads the same
@@ -435,18 +458,22 @@ public static class AITravel
         };
     }
 
-    internal static List<int2> KnownPath(int2 start, int2 goal, Func<int2, bool> allowed = null, float tolerance = 0f, Func<int2, bool> openToo = null)
+    internal static List<int2> KnownPath(int2 start, int2 goal, Func<int2, bool> allowed = null, float tolerance = 0f, Func<int2, bool> openToo = null, Func<int2, int2, bool> edgeAllowed = null)
     {
         var s = Ensure();
         Func<AITravelRules.Cell, bool> openTooCell = openToo == null ? (Func<AITravelRules.Cell, bool>)null : p => openToo(Tile(p));
-        var path = AITravelRules.KnownPathToward(Cell(start), Cell(goal), s.Map, WrapPathAllowed(s, allowed, openTooCell), tolerance, openTooCell, AITravelRules.WalkMaxCells, out _, out _);
+        Func<AITravelRules.Cell, AITravelRules.Cell, bool> edgeCell = edgeAllowed == null ? (Func<AITravelRules.Cell, AITravelRules.Cell, bool>)null : (a, b) => edgeAllowed(Tile(a), Tile(b));
+        var path = AITravelRules.KnownPathToward(Cell(start), Cell(goal), s.Map, WrapPathAllowed(s, allowed, openTooCell), tolerance, openTooCell, AITravelRules.WalkMaxCells, edgeCell, out _, out _);
         return path == null ? null : path.ConvertAll(Tile);
     }
     internal static List<int2> KnownPathAvoiding(int2 start, int2 goal, Func<int2, bool> allowed, float tolerance, Func<int2, bool> openToo, (int x, int y, int r)[] avoidZones, out bool usedFallback)
+        => KnownPathAvoiding(start, goal, allowed, tolerance, openToo, avoidZones, null, out usedFallback);
+    internal static List<int2> KnownPathAvoiding(int2 start, int2 goal, Func<int2, bool> allowed, float tolerance, Func<int2, bool> openToo, (int x, int y, int r)[] avoidZones, Func<int2, int2, bool> edgeAllowed, out bool usedFallback)
     {
         var s = Ensure();
         Func<AITravelRules.Cell, bool> openTooCell = openToo == null ? (Func<AITravelRules.Cell, bool>)null : p => openToo(Tile(p));
-        var path = AITravelRules.KnownPathTowardAvoiding(Cell(start), Cell(goal), s.Map, WrapPathAllowed(s, allowed, openTooCell), tolerance, openTooCell, avoidZones, AITravelRules.WalkMaxCells, out usedFallback, out _, out _);
+        Func<AITravelRules.Cell, AITravelRules.Cell, bool> edgeCell = edgeAllowed == null ? (Func<AITravelRules.Cell, AITravelRules.Cell, bool>)null : (a, b) => edgeAllowed(Tile(a), Tile(b));
+        var path = AITravelRules.KnownPathTowardAvoiding(Cell(start), Cell(goal), s.Map, WrapPathAllowed(s, allowed, openTooCell), tolerance, openTooCell, avoidZones, AITravelRules.WalkMaxCells, edgeCell, out usedFallback, out _, out _);
         return path == null ? null : path.ConvertAll(Tile);
     }
     internal static List<int2> KnownPathToward(int2 start, int2 goal, Func<int2, bool> allowed, float tolerance, Func<int2, bool> openToo, int maxCells, out bool capped, out int dequeued)
@@ -502,7 +529,7 @@ public static class AITravel
     {
         var s = Ensure(); string key = ExitKey(gate, dir);
         if (!s.Exits.TryGetValue(key, out var r)) { s.Exits[key] = r = new ExitRecord { Outcome = ExitOutcomes.CutWords, Kind = ExitOutcome.Cut }; TrimExits(s); }
-        r.Visits++; r.Seq = ++s.ExitSeq; s.Dirty = true;   // 검수 S5: the earlier result stays until this visit has one
+        r.Visits++; r.Seq = ++s.ExitSeq; s.Dirty = true; s.ExitDirty = true;   // 검수 S5: the earlier result stays until this visit has one
         if (AIMemSql.On) AIMemSql.ExitTaken(gate.X, gate.Y, dir, key);   // 기억 SQLite B11 (on unless AIPlayers/memsql.off): the take too (the database counts visits as this record)
     }
     // 기억 SQLite B11 (the attach snapshot's part travel, AIMemSql): whether this member's travel memory is the world's (never
@@ -560,18 +587,15 @@ public static class AITravel
         if (!s.Exits.TryGetValue(key, out var r)) return;
         // Leaving a just-taken exit for another action says nothing about it: an earlier real result is kept.
         if (aborted && steps == 0 && r.Kind != ExitOutcome.Cut) return;
-        r.Outcome = outcome; r.Kind = kind; r.Steps = steps; r.Seq = ++s.ExitSeq; s.Dirty = true;   // (2차 검수 반영 중요-2: dirty only — saved by the 10 s period, at the move's end, at Reset)
+        r.Outcome = outcome; r.Kind = kind; r.Steps = steps; r.Seq = ++s.ExitSeq; s.Dirty = true; s.ExitDirty = true;
     }
-    // 2차 검수 반영 (review-2 중요-2, HEAD 2026-11-25; replaces the save at every exit result, which wrote the whole map — up to 620 KB
-    // of JSON on the main thread — about every 7 s while exploring): once when a travel move ends — it stops (Halt: arrived, blocked,
-    // lost …) or the skill ends (Cleanup: done, failed, cancelled) — so the last exit's result is on disk before the window can be
-    // closed (X, Alt+F4: no Reset). The dirty check only (review-3: a 1 s skip after the period's write left the last result out);
-    // a second call right after writes nothing unless something changed. The period starts again from here.
+    // Saves observed travel memory at travel halt/cleanup immediately when exit records changed, otherwise respects SaveIntervalSecs.
     internal static void SaveAtMoveEnd()
     {
         var s = S; float now = Time.realtimeSinceStartup;
         if (!s.Dirty || s.Path == null) return;
-        s.NextSave = now + 10f;
+        if (!s.ExitDirty && now < s.NextSave) return;
+        s.NextSave = now + SaveIntervalSecs;
         SaveSafe(s, "move end");
     }
     // 이동탐험 커밋 4 (설계 4-2): the exit choices carry what the scripts read of an exit as values — the way in, the exit's own

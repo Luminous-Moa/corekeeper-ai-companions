@@ -134,11 +134,8 @@ public static partial class AIPlanner
 
                 bool? followBlocked = goal.kind == GoalKind.Follow ? AIBrain.AppliedFollowBlocked : null;
                 bool blocked = held ? !itemHelp || CoopItemStep(req, plan.HeldStep)
-                    : visibleGoal && (goal.kind == GoalKind.Follow
-                        ? followBlocked == true : !AIGoals.PeekObs().Blocked.IsEmpty);
+                    : visibleGoal && goal.kind == GoalKind.Follow && followBlocked == true;
                 bool following = current?.Do == "follow";
-                result.FollowUndecided = following && !followBlocked.HasValue;
-                result.Deferred = combat;
                 result.GoalVerb = current != null ? current.Do : (!goal.IsReal && state.HeldWatch ? "hold" : "");
                 result.FollowingId = following ? (ResolveMemberId(current.Where) ?? "") : "";
                 result.Now = visibleGoal ? CoopAction(current) : (!goal.IsReal && state.HeldWatch ? "hold" : "");

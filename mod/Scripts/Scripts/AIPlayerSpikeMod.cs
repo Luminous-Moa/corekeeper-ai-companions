@@ -483,6 +483,7 @@ public partial class AIPlayerSpikeMod : IMod
         finally { LeaveGroupEnd(reason); }
         AIWallData.ClearHostPlacementQuery();
         AITunnel.ClearPools();
+        AIPlanner.DropReadAhead();
         AIPlanner.StationBoard.Clear();   // 시설 계획 겹침: the rows of base stations taken go with the world (whatever the switch)
         // the world's talk goes with the world (검수 F5); the line numbers keep counting, so "new" stays right
         AIPlanner.Chat.Clear();
@@ -932,6 +933,7 @@ public partial class AIPlayerSpikeMod : IMod
             AIDigFillDebtBook.FlushForLeaving("playerGuid mismatch", clearAfter: false);
             return;
         }
+        AIPlanner.ReadAhead();
         SetStage(Stage.ThinWorldCreated);
     }
 
@@ -1394,6 +1396,7 @@ public partial class AIPlayerSpikeMod : IMod
         try { AIShare.Withdraw(AIAgent.Cur.Name); } catch (Exception e) { LogError("share: withdraw failed", e); }   // 공용생활 (design.md 1-4): the member leaves, its claims go at once
         try { if (AIAgent.Cur != null) AIPlanner.CoopMemberLeft(AIAgent.Cur.Id, Time.realtimeSinceStartup); } catch (Exception e) { LogError("coop: member left failed", e); }
         AITravel.DropReadAhead();   // travelload: a read ahead of this join not taken goes (a join again starts its own)
+        if (!OtherAgentInWorld()) AIPlanner.DropReadAhead();
         Log($"disposing thin world ({reason})");
         PumpEnabled = false; // the driver disposes ThinIf's queues on world disposal
         var w = _thinWorld;

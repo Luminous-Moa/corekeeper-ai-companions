@@ -133,6 +133,7 @@ public static class AIUnusedGear
     static bool MaintainUsesPiece(PlanStep st, GearPiece p)
     {
         if (!IsMaintainBagUse(st) || p == null) return false;
+        if (string.Equals(st.From ?? "", "unused", StringComparison.Ordinal)) return false;
         bool hasItem = HasNamedItem(st);
         if (st.Slots != null && st.Slots.Length > 0) return Array.IndexOf(st.Slots, p.Slot) >= 0;
         if (st.Slot >= 0) return st.Slot == p.Slot && (!hasItem || SameItem(st.Item, p.Item));
@@ -150,7 +151,7 @@ public static class AIUnusedGear
             foreach (var st in left)
             {
                 if (st == null) continue;
-                if (SameItem(st.Item, item) && (Array.IndexOf(UseDos, st.Do) >= 0 || IsMaintainBagUse(st))) return GearPlanUse.Step(st.Do, item);
+                if (SameItem(st.Item, item) && (Array.IndexOf(UseDos, st.Do) >= 0 || (IsMaintainBagUse(st) && !string.Equals(st.From ?? "", "unused", StringComparison.Ordinal)))) return GearPlanUse.Step(st.Do, item);
             }
         if (taken != null)
             foreach (var kv in taken)

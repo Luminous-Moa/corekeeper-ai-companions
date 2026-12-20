@@ -429,6 +429,15 @@ public static class AIBaseArea
     static double MsSince(long t0) => (System.Diagnostics.Stopwatch.GetTimestamp() - t0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
     public static bool IsInside(string baseId, int x, int y) => Range(baseId)?.IsInside(x, y) ?? false;
     public static bool IsEdge(string baseId, int x, int y) => Range(baseId)?.IsEdge(x, y) ?? false;
+    /// <summary>True when tile lies inside or on the outer wall of any non-disk judged base range.</summary>
+    public static bool IsProtectedGatherWall(int2 tile)
+    {
+        if (_set != null)
+            foreach (var rec in _set.Bases)
+                if (AIBaseAreaRules.IsProtectedGatherWall(Range(rec.Id), tile.x, tile.y)) return true;
+        var share = ShareRangeNow();
+        return share.HasValue && AIBaseAreaRules.IsProtectedGatherWall(share.Value.r, tile.x, tile.y);
+    }
     /// <summary>The zone id at (x, y) of the judged map made again (null: no map, its hash not the record's, no zone there).</summary>
     public static string ZoneAt(string baseId, int x, int y) => Range(baseId) != null && _maps.TryGetValue(baseId ?? Main, out var m) ? m.ZoneAt(x, y)?.id : null;
     // 기지 설계 ②단계 N7 (확인2 · 꼭 N1): called right before this base's questions open (Ask only; the test command's OpenAsks does

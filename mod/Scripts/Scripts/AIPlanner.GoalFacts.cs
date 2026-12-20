@@ -34,7 +34,7 @@ public static partial class AIPlanner
         {
             NowT = f.NowT, Unix = f.Unix,
             GoalGround = AIReportGoalGroundGather.Capture(server, player, f, f.GroundInput),
-            Real = cg.IsReal, Source = cg.source, Text = cg.Text, Mode = cg.mode, Second = cg.second, Where = cg.where, Note = cg.note, CountIs = cg.countIs,
+            Real = cg.IsReal, Source = cg.source, Text = cg.Text, Mode = cg.mode, Second = cg.second, Where = cg.where, Note = cg.note, CountIs = cg.countIs, From = cg.from,
             Count = cg.count, MaxCount = cg.maxCount, MaxOrder = cg.maxOrder, Slot = cg.slot, StartTime = cg.startTime,
             Slots = AIMaintenanceScript.CopySlots(cg.slots), All = cg.all,
             RepairSlots = cg.IsReal && cg.kind == GoalKind.Maintenance && cg.mode == "repair" && (cg.slots != null || cg.all)

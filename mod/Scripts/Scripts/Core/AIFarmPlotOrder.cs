@@ -169,6 +169,16 @@ public static class AIFarmPlotOrder
     // step is empty, the upper LLM hears it once)
     public const float WaitMaxSeconds = 60f;
     public const int WaitStep = 5;
+    public static List<int2> ExcludePeerClaimed(List<int2> tiles, HashSet<int2> peerClaimed, bool allowAllExcluded)
+    {
+        if (tiles == null || tiles.Count == 0 || peerClaimed == null || peerClaimed.Count == 0) return tiles;
+        var unclaimed = new List<int2>(tiles.Count);
+        for (int i = 0; i < tiles.Count; i++)
+            if (!peerClaimed.Contains(tiles[i])) unclaimed.Add(tiles[i]);
+        if (unclaimed.Count > 0 || allowAllExcluded) return unclaimed;
+        return tiles;
+    }
+
     public static int FarmWait(float nextRipe) => nextRipe < 0f || nextRipe > WaitMaxSeconds ? 0 : math.clamp((int)math.ceil(nextRipe), 1, WaitStep);
     // farmdefect 1 (review M1, re-review R2): which empty farm steps say their facts at all — a plant step without an item
     // whose area still has empty plots is none (its seed is chosen in the life list); with no empty plot left it is

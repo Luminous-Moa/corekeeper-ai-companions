@@ -32,7 +32,7 @@ using UnityEngine;
 public static partial class AICook
 {
     public const int MaxPairs = 5;   // dishes per cooking round
-    public const string Rule = "요리 솥 입력 칸 둘에 요리 재료를 하나씩 넣으면 솥이 저절로 요리함(한 접시 약 10초, 접시마다 두 재료를 하나씩 씀). 결과는 솥의 출력 칸에 쌓이고, 꺼내서 먹거나 가방에 둠. 요리한 음식의 효과는 두 재료의 '요리했을 때' 값 중 큰 것";
+    public const string Rule = "요리 솥 입력 칸 둘에 요리 재료를 하나씩 넣으면 솥이 저절로 요리함(한 접시 약 10초, 접시마다 두 재료를 하나씩 씀). 결과는 솥의 출력 칸에 쌓이고, 꺼내서 먹거나 가방에 둠. 서로 다른 효과는 같이 붙고, 같은 효과는 큰 쪽만 적용(영구 최대 체력만 합산)";
 
     // ---- per-character state (multi-AI): AIAgent.Cur's Slots[14]
     public sealed class PotMem
@@ -164,6 +164,103 @@ public static partial class AICook
         catch { return false; }
     }
 
+    private static void ReadIngredientUpgrade(World server, EntityManager em, ObjectID id, out bool isFlower, out bool isRare, out bool isLegendary)
+    {
+        isFlower = false; isRare = false; isLegendary = false;
+        if (id == ObjectID.None) return;
+        Entity ingPrefab = Prefab(server, id, 0);
+        isFlower = ingPrefab != Entity.Null && em.HasComponent<FlowerCD>(ingPrefab);
+        ObjectInfo info = PugDatabase.GetObjectInfo(id);
+        if (info == null) return;
+        isRare = info.rarity == Rarity.Rare;
+        isLegendary = info.rarity == Rarity.Legendary;
+    }
+
+    // Grants SkillID.Cooking XP and rolls bonus normal/rare/epic dishes for confirmed cooked-food output takes.
+    internal static bool AwardCookingTake(World server, Entity player, ObjectID dishId, int variation, int count, out Unity.NetCode.NetworkTick lastBonusTick, out string note)
+    {
+        lastBonusTick = Unity.NetCode.NetworkTick.Invalid;
+        note = "";
+        if (server == null || count <= 0 || dishId == ObjectID.None) return false;
+        var em = server.EntityManager;
+        Entity prefab = Prefab(server, dishId, variation);
+        if (prefab == Entity.Null || !em.HasComponent<CookedFoodCD>(prefab)) return false;
+
+        em.CompleteAllTrackedJobs();
+        Entity skillReq = em.CreateEntity();
+        em.AddComponentData(skillReq, new AddSkillValueCD
+        {
+            entity = player,
+            skillID = SkillID.Cooking,
+            amount = count
+        });
+
+        int extraEffect = 0;
+        if (em.HasBuffer<SummarizedConditionEffectsBuffer>(player))
+        {
+            var effBuf = em.GetBuffer<SummarizedConditionEffectsBuffer>(player, true);
+            int effIdx = (int)ConditionEffect.ChanceToGainExtraCookedFood;
+            if (effIdx >= 0 && effIdx < effBuf.Length) extraEffect = effBuf[effIdx].value;
+        }
+        int rareCond = 0;
+        if (em.HasBuffer<SummarizedConditionsBuffer>(player))
+        {
+            var condBuf = em.GetBuffer<SummarizedConditionsBuffer>(player, true);
+            int condIdx = (int)ConditionID.ChanceForExtraCookedFoodToBeRare;
+            if (condIdx >= 0 && condIdx < condBuf.Length) rareCond = condBuf[condIdx].value;
+        }
+
+        float extraChance = AICookSkillRules.ExtraFoodChance(extraEffect);
+        float rareChance = AICookSkillRules.RareFoodChance(rareCond);
+        int spawnedNormal = 0, spawnedRare = 0, spawnedEpic = 0;
+
+        if (extraChance > 0f)
+        {
+            ObjectID primary = CookedFoodCD.GetPrimaryIngredientFromVariation(variation);
+            ObjectID secondary = CookedFoodCD.GetSecondaryIngredientFromVariation(variation);
+            ReadIngredientUpgrade(server, em, primary, out bool pFlower, out bool pRare, out bool pLeg);
+            ReadIngredientUpgrade(server, em, secondary, out bool sFlower, out bool sRare, out bool sLeg);
+            bool upgraded = AICookSkillRules.IsUpgradedIngredient(pFlower, pRare, pLeg, sFlower, sRare, sLeg);
+
+            bool hasRng = em.HasComponent<RandomCD>(player);
+            RandomCD rng = hasRng ? em.GetComponentData<RandomCD>(player) : default;
+            bool useEntityRng = hasRng && rng.Value.state != 0u;
+            Func<float> nextFloat = useEntityRng ? (Func<float>)(() => rng.Value.NextFloat()) : () => UnityEngine.Random.value;
+            CookBonusCounts bonus = AICookSkillRules.RollExtraFood(count, extraChance, rareChance, upgraded, nextFloat);
+            if (useEntityRng) em.SetComponentData(player, rng);
+
+            if (bonus.Total > 0)
+            {
+                var cookedCd = em.GetComponentData<CookedFoodCD>(prefab);
+                float3 pos = AIBody.Pos(server, player);
+                if (bonus.Normal > 0 && AICraft.QueueInventoryChange(server, player, Create.CreateItem(player, 0, dishId, bonus.Normal, pos, variation), out var normalTick, out _))
+                {
+                    spawnedNormal = bonus.Normal;
+                    if (normalTick.IsValid) lastBonusTick = normalTick;
+                }
+                if (bonus.Rare > 0 && cookedCd.rareVersion != ObjectID.None && IsCookedFood(server, cookedCd.rareVersion, 0)
+                    && AICraft.QueueInventoryChange(server, player, Create.CreateItem(player, 0, cookedCd.rareVersion, bonus.Rare, pos, variation), out var rareTick, out _))
+                {
+                    spawnedRare = bonus.Rare;
+                    if (rareTick.IsValid) lastBonusTick = rareTick;
+                }
+                if (bonus.Epic > 0 && cookedCd.epicVersion != ObjectID.None && IsCookedFood(server, cookedCd.epicVersion, 0)
+                    && AICraft.QueueInventoryChange(server, player, Create.CreateItem(player, 0, cookedCd.epicVersion, bonus.Epic, pos, variation), out var epicTick, out _))
+                {
+                    spawnedEpic = bonus.Epic;
+                    if (epicTick.IsValid) lastBonusTick = epicTick;
+                }
+            }
+        }
+
+        string bonusText = spawnedNormal + spawnedRare + spawnedEpic > 0
+            ? $", 추가 음식 일반 {spawnedNormal}/희귀 {spawnedRare}/영웅 {spawnedEpic}"
+            : "";
+        note = $"요리 숙련도 요청 +{count}{bonusText}";
+        AIPlayerSpikeMod.Log($"COOK: skill req +{count} ({dishId} v{variation}){bonusText}");
+        return true;
+    }
+
     // Matches a base dish ID as well as its Rare/Epic cooked variants (CookedFoodCD.rareVersion/epicVersion).
     public static bool MatchesDishVariant(World server, ObjectID baseDish, ObjectID actual)
     {
@@ -235,7 +332,7 @@ public static partial class AICook
     // A pair of ingredients from the bag and what the dish gives compared with eating the two raw.
     public sealed class Pair
     {
-        public ObjectID a, b, dish; public int variation, n, cookedHunger, rawA, rawB; public string why = ""; public bool better;
+        public ObjectID a, b, dish; public int variation, n, cookedHunger, rawA, rawB, buffCount; public string why = ""; public bool better;
         public Dictionary<ConditionID, int> cooked;
         public string Text => $"{a}+{b} → {dish} 한 접시 배고픔 +{cookedHunger}(날로 둘 먹으면 +{rawA + rawB}), 다른 효과 [{EffectsText(cooked, true)}], {n}접시까지";
     }
@@ -250,25 +347,34 @@ public static partial class AICook
         var p = new Pair { a = a, b = b, dish = dish, variation = variation, cooked = cooked, cookedHunger = ch, rawA = AIFood.HungerAdd(server, a, 0), rawB = AIFood.HungerAdd(server, b, 0) };
         // better: no hunger lost against eating both raw, or as much hunger as the better raw one plus a stronger effect
         var ra = Effects(server, a, 0, false); var rb = Effects(server, b, 0, false);
+        var condTable = ConditionsTable.GetTable();
         bool stronger = false;
+        int buffCount = 0;
         foreach (var kv in cooked)
         {
             if (kv.Key == ConditionID.HungerAddition) continue;
-            ra.TryGetValue(kv.Key, out int x); rb.TryGetValue(kv.Key, out int y);
-            if (kv.Value > math.max(x, y)) { stronger = true; break; }
+            if (kv.Value > 0 && !(condTable != null && condTable.GetConditionInfo(kv.Key).isNegative))
+                buffCount++;
+            if (!stronger)
+            {
+                ra.TryGetValue(kv.Key, out int x); rb.TryGetValue(kv.Key, out int y);
+                if (kv.Value > math.max(x, y)) stronger = true;
+            }
         }
+        p.buffCount = buffCount;
         if (ch >= p.rawA + p.rawB) { p.better = true; p.why = "날로 둘 먹는 것보다 배고픔이 같거나 많음"; }
         else if (ch >= math.max(p.rawA, p.rawB) && stronger) { p.better = true; p.why = "배고픔은 날로 둘보다 적지만 효과가 더 셈"; }
         else p.why = "날로 먹는 편이 나음";
         return p;
     }
 
-    // The best better pair in the bag (null when none): most hunger gained over eating raw, then most hunger.
+    // The best better pair in the bag (null when none), ordered by AIReportWorld.CookPairBefore.
     public static Pair BestPair(World server, Entity player)
     {
         var counts = AIBody.InventoryCounts(server, player);
         var ing = new List<(ObjectID id, int n)>();
         foreach (var kv in counts) if (kv.Value > 0 && IsIngredient(server, kv.Key)) ing.Add((kv.Key, kv.Value));
+        ing.Sort((x, y) => string.CompareOrdinal(x.id.ToString(), y.id.ToString()));
         Pair best = null;
         for (int i = 0; i < ing.Count; i++)
             for (int j = i; j < ing.Count; j++)
@@ -278,8 +384,7 @@ public static partial class AICook
                 var p = Predict(server, ing[i].id, ing[j].id);
                 if (p == null || !p.better) continue;
                 p.n = math.min(n, MaxPairs);
-                if (best == null || (p.cookedHunger - p.rawA - p.rawB) > (best.cookedHunger - best.rawA - best.rawB)
-                    || ((p.cookedHunger - p.rawA - p.rawB) == (best.cookedHunger - best.rawA - best.rawB) && p.cookedHunger > best.cookedHunger)) best = p;
+                if (best == null || PairBefore(p, best)) best = p;
             }
         return best;
     }
@@ -1097,14 +1202,12 @@ public static partial class AICook
             return VisiblePotWalk(w, p, pot, best.life ?? s);
         return best;
     }
-    // a before b: better than raw, more hunger over raw, more hunger, more dishes this time (ties: the first, key order)
+    // Compares two cooking pairs using the shared strict weak ordering (ties keep the first in key order).
     internal static bool PairBefore(Pair a, Pair b)
     {
-        if (a.better != b.better) return a.better;
-        int ga = a.cookedHunger - a.rawA - a.rawB, gb = b.cookedHunger - b.rawA - b.rawB;
-        if (ga != gb) return ga > gb;
-        if (a.cookedHunger != b.cookedHunger) return a.cookedHunger > b.cookedHunger;
-        return a.n > b.n;
+        return AIReportWorld.CookPairBefore(
+            a.better, a.cookedHunger - a.rawA - a.rawB, a.buffCount, a.a != a.b, a.cookedHunger, a.n,
+            b.better, b.cookedHunger - b.rawA - b.rawB, b.buffCount, b.a != b.b, b.cookedHunger, b.n);
     }
 
     // The facts the ① rules read for a cook step (AIBrain.CraftScriptPick): the output count of the step's pots in view it may take
@@ -1313,9 +1416,11 @@ public class CookSkill : AISkill, ILifeResult
     private readonly AICook.Selection _selected;
     private AICook.Selection _request;
     private readonly AIWalkStep _walk = new AIWalkStep();
-    private bool _sentA, _sentB, _sentTake, _sentClear;
+    private bool _sentA, _sentB, _sentTake, _sentClear, _bonusPending;
     private int _beforeA, _beforeB, _beforeReceived, _sentBCount, _removedA;
-    private float _sentAt;
+    private float _sentAt, _bonusAt;
+    private Unity.NetCode.NetworkTick _takeTick, _bonusTick;
+    private string _takeResult;
     private int2 _tile;
     public int ConfirmedWork { get; private set; }
     public int ConfirmedReceived { get; private set; }
@@ -1368,7 +1473,7 @@ public class CookSkill : AISkill, ILifeResult
         if (_request != null) AICook.SettlePutting(w, _request);
         return Finish(SkillStatus.Failed, why, end);
     }
-    private BodyInput EndObserved(World w, Entity p, string stage, int work, int received, string note)
+    private string RecordObserved(World w, Entity p, string stage, int work, int received, string note)
     {
         if (_request != null && stage == "inserted") AICook.NoteInserted(_request);
         if (_request != null && stage == "received") AICook.NoteReceived(w, _request, received, AICook.PotsInView(w, p).Find(v => v.entity == _request.Pot));
@@ -1378,11 +1483,21 @@ public class CookSkill : AISkill, ILifeResult
         if (em.HasComponent<CraftingCD>(p) && AIInventory.Read(w, p, em.GetComponentData<CraftingCD>(p).outputSlotIndex, out var item) && item.objectID != ObjectID.None) cursor = $"; 커서 잔류 {item.objectID} v{item.variation} {item.amount}(가방 확보 아님)";
         string result = $"요청/이번 시도 {_request.Amount} / 확인된 작업 {work} / main inventory 확보 {received} / 이번 미확인 {math.max(0, _request.Amount - (stage == "received" ? received : work))}: {note}{cursor}";
         Facts.Add(result);
-        return Finish(SkillStatus.Done, result);
+        return result;
+    }
+    private BodyInput EndObserved(World w, Entity p, string stage, int work, int received, string note)
+    {
+        return Finish(SkillStatus.Done, RecordObserved(w, p, stage, work, received, note));
     }
     public override BodyInput Tick(World w, Entity p, float now)
     {
         if (_request == null) return Fail(w, "요리 선택 payload 없음");
+        if (_bonusPending)
+        {
+            if (AICraft.UIActionSettled(w, p, _bonusTick) || now - _bonusAt > 1.5f)
+                return Finish(SkillStatus.Done, _takeResult);
+            return BodyInput.Idle;
+        }
         var em = w.EntityManager;
         if (_walk.Active)
         {
@@ -1409,7 +1524,8 @@ public class CookSkill : AISkill, ILifeResult
             else if (_request.Mode == "take")
             {
                 int end = AIInventory.MainEnd(w, p);   // S2
-                if (!AICraft.QueueInventoryChange(w, p, Create.MoveOrDropAmount(_request.Pot, _request.OutputSlot, p, -1, end, _request.Amount, AIBody.Pos(w, p)))) return Fail(w, "수령 UI 요청을 넣지 못함");
+                _beforeReceived = AICook.MainCount(w, p, _request.Output, _request.OutputVariation);
+                if (!AICraft.QueueInventoryChange(w, p, Create.MoveOrDropAmount(_request.Pot, _request.OutputSlot, p, -1, end, _request.Amount, AIBody.Pos(w, p)), out _takeTick, out _)) return Fail(w, "수령 UI 요청을 넣지 못함");
                 _sentTake = true; _sentAt = now;
             }
             else if (_request.Mode == "fill")
@@ -1439,6 +1555,11 @@ public class CookSkill : AISkill, ILifeResult
         }
         if (_sentTake)
         {
+            if (!AICraft.UIActionSettled(w, p, _takeTick))
+            {
+                if (now - _sentAt > 2f) ObserveOnce("take-pending", $"수령 UI 요청 처리 대기: 솥 {pot.Text}; 재요청하지 않음");
+                return new BodyInput { face = face, slot = -1 };
+            }
             int received = AICook.MainCount(w, p, _request.Output, _request.OutputVariation) - _beforeReceived;
             int remaining = pot.outId == _request.Output && pot.outVar == _request.OutputVariation ? pot.outN : pot.outN == 0 ? 0 : _request.BeforeOutput.amount;
             int removed = _request.BeforeOutput.amount - remaining;
@@ -1447,8 +1568,21 @@ public class CookSkill : AISkill, ILifeResult
             if (received > 0)
             {
                 int counted = math.min(received, _request.Amount);
-                return EndObserved(w, p, "received", counted, counted, $"솥 출력 잔류 {pot.outN}; 실제 출력 감소 {removed}, 가방 증가 {received}{(received > _request.Amount ? $"(요청 {_request.Amount}개보다 많음 — 요청량만 수령으로 셈)" : "")}");
+                string note = $"솥 출력 잔류 {pot.outN}; 실제 출력 감소 {removed}, 가방 증가 {received}{(received > _request.Amount ? $"(요청 {_request.Amount}개보다 많음 — 요청량만 수령으로 셈)" : "")}";
+                Unity.NetCode.NetworkTick bonusTick = Unity.NetCode.NetworkTick.Invalid;
+                if (AICook.AwardCookingTake(w, p, _request.Output, _request.OutputVariation, counted, out bonusTick, out string bonusNote) && !string.IsNullOrEmpty(bonusNote))
+                    note += "; " + bonusNote;
+                string result = RecordObserved(w, p, "received", counted, counted, note);
+                if (bonusTick.IsValid)
+                {
+                    _bonusPending = true; _bonusTick = bonusTick; _bonusAt = now; _takeResult = result;
+                    return new BodyInput { face = face, slot = -1 };
+                }
+                return Finish(SkillStatus.Done, result);
             }
+            bool cursorHeld = em.HasComponent<CraftingCD>(p) && AIInventory.Read(w, p, em.GetComponentData<CraftingCD>(p).outputSlotIndex, out var curItem) && curItem.objectID != ObjectID.None;
+            if (!cursorHeld)
+                return Fail(w, $"수령 요청 처리 후 가방 증가 없음(출력 감소 {removed}, 솥 {pot.Text})");
             if (now - _sentAt > 2f) ObserveOnce("take-pending", $"가방 수령 미확인: 증가 {received}, 출력 감소 {removed}, 솥 {pot.Text}; 재요청하지 않음");
             return new BodyInput { face = face, slot = -1 };
         }

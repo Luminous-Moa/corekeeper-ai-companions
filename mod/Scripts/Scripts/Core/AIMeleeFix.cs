@@ -6,7 +6,8 @@ public struct KeepAwayFoe
 {
     public float x, y;   // the enemy's position (tiles)
     public float r;      // its attack zone radius (AIKeepAwayPick.ZoneRadius)
-    public KeepAwayFoe(float x, float y, float r) { this.x = x; this.y = y; this.r = r; }
+    public bool attacking; // true when winding up, striking, jumping, or charging
+    public KeepAwayFoe(float x, float y, float r, bool attacking = false) { this.x = x; this.y = y; this.r = r; this.attacking = attacking; }
 }
 
 public static class AIKeepAwayPick
@@ -67,12 +68,18 @@ public static class AIKeepAwayPick
         return dist;
     }
 
-    // The BFS walk start -> to (start first), null when `to` is not in `parent`'s tree.
+    // The BFS walk start -> to (start first), null when `to` is not in `parent`'s tree or a cycle is encountered.
     public static List<(int x, int y)> PathTo((int x, int y) start, (int x, int y) to, Dictionary<(int x, int y), (int x, int y)> parent)
     {
         var l = new List<(int x, int y)>();
         var c = to;
-        while (!c.Equals(start)) { l.Add(c); if (!parent.TryGetValue(c, out c)) return null; }
+        int maxLen = parent != null ? parent.Count + 1 : 0;
+        while (!c.Equals(start))
+        {
+            if (l.Count > maxLen) return null;
+            l.Add(c);
+            if (parent == null || !parent.TryGetValue(c, out c)) return null;
+        }
         l.Add(start); l.Reverse();
         return l;
     }

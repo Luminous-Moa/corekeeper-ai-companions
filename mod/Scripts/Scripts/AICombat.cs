@@ -607,11 +607,15 @@ public static partial class AIVitals
             string lk = AIDownCause.LethalKind(hit, near.ConvertAll(e => e.id.ToString()));
             if (lk != "" && Enum.TryParse(lk, out ObjectID who))
             {
-                S._lethal.TryGetValue(who, out var was);
-                // re-review 3: with the defense and max health of this moment (a later armor changes what one hit does)
-                if (_prevHp > was.hp) S._lethal[who] = (_prevHp, Defense(server, player), h.maxHealth);
-                AIPlayerSpikeMod.Log($"VITALS: one hit from {who}{(hit != null && hit.Src == "game_attacker" ? " (game damage record)" : "")} took health {_prevHp} -> 0 (remembered: this kind can do at least {_prevHp} in one hit; defense {Defense(server, player)}, max health {h.maxHealth})");
-                AIMemory.MarkDirty();
+                if (!AIDownCause.LethalMayRecord(hit, near.Count))
+                    AIPlayerSpikeMod.Log($"VITALS: skipped lethal one-hit memory for {who} (multi-hit: sameTick={hit?.SameTickAttackers ?? 0} near={near.Count} hp={_prevHp}->0)");
+                else
+                {
+                    S._lethal.TryGetValue(who, out var was);
+                    if (_prevHp > was.hp) S._lethal[who] = (_prevHp, Defense(server, player), h.maxHealth);
+                    AIPlayerSpikeMod.Log($"VITALS: one hit from {who}{(hit != null && hit.Src == "game_attacker" ? " (game damage record)" : "")} took health {_prevHp} -> 0 (remembered: this kind can do at least {_prevHp} in one hit; defense {Defense(server, player)}, max health {h.maxHealth})");
+                    AIMemory.MarkDirty();
+                }
             }
         }
 
@@ -634,13 +638,7 @@ public static partial class AIVitals
             catch (Exception e) { AIPlayerSpikeMod.LogError("vitals: bag sample failed", e); }
         }
         string en = "";
-        try
-        {
-            var o = AIObservation.Take(server, player, false);
-            var parts = new List<string>();
-            for (int i = 0; i < o.enemies.Count && i < 3; i++) parts.Add($"{o.enemies[i].id} {o.enemies[i].dist:F1} hp{o.enemies[i].health}");
-            en = string.Join(", ", parts);
-        }
+        try { en = AIObservation.NearestEnemiesText(server, player, pos); }
         catch { }
         _hist.Add(new Sample { t = now, hp = h.health, maxHp = maxC, hunger = hunger, pos = pos, enemies = en });
         while (_hist.Count > 0 && now - _hist[0].t > 12f) _hist.RemoveAt(0);

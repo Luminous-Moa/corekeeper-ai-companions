@@ -546,6 +546,18 @@ public static partial class AIBrain
                     if (AIBody.Current is HazardStepSkill curPass && curPass.Status == SkillStatus.Running)
                         return true;
                 }
+                // Non-combat nearby enemy attack-tell sidestep (melee AoE, jump landing, or charge lane covering my tile).
+                if (TryReadNonCombatTellSidestep(server, player, curSense, now, out _, out _, out string tellName))
+                {
+                    CancelPendingChoices("비전투 공격 전조 비킴");
+                    StepScriptDropPicks("비전투 공격 전조 비킴");
+                    S._reflexStart = true;
+                    try { AIBody.StartSkill(server, player, new HazardStepSkill(tellName), now); }
+                    catch (Exception e) { AIPlayerSpikeMod.LogError("hazard step: tell-step start failed", e); }
+                    finally { S._reflexStart = false; }
+                    if (AIBody.Current is HazardStepSkill curTell && curTell.Status == SkillStatus.Running)
+                        return true;
+                }
             }
 
             bool goalEligible = Goal.kind == GoalKind.None || StepScriptInCharge() || IdleInCharge;
@@ -595,6 +607,97 @@ public static partial class AIBrain
             AIPlayerSpikeMod.LogError("noncombat hazard tick failed", e);
             return false;
         }
+    }
+
+    // Detects any nearby living non-blocked enemy currently in an active attack wind-up/strike/jump/charge covering my tile.
+    internal static bool TryReadNonCombatTellSidestep(World server, Entity player, AICombatSense.Reads sense, float now, out float2 dodgeMove, out int threatId, out string threatName)
+    {
+        dodgeMove = float2.zero;
+        threatId = -1;
+        threatName = "";
+        if (server == null || !server.IsCreated || sense == null || sense.Foes == null || sense.Foes.Count == 0) return false;
+
+        List<AIHazardStep.NonCombatTellThreat> threats = null;
+        string primaryName = "";
+        int primaryId = -1;
+        for (int i = 0; i < sense.Foes.Count; i++)
+        {
+            var f = sense.Foes[i];
+            if (f == null || f.Hp <= 0 || f.Blocked || f.Dist > 12f) continue;
+
+            bool meleeTell = f.Dist <= 10f && (f.Phase == 1 || f.Phase == 2) && f.Zone > 0.3f && f.Dist <= f.Zone + 0.5f;
+            bool jumpTell = f.Dist <= 6.5f && (f.JumpPhase == CombatJumpPhase.Windup || f.JumpPhase == CombatJumpPhase.Air);
+            ChargeView chargeView = null;
+            bool chargeTell = false;
+            if (CombatScriptSkill.CommitKind(f))
+            {
+                chargeView = CombatScriptSkill.CommitView(f, player, out _);
+                chargeTell = chargeView != null
+                    && (chargeView.phase == ChargePhase.Anticipation || chargeView.phase == ChargePhase.Charging)
+                    && (chargeView.dir.x * chargeView.dir.x + chargeView.dir.y * chargeView.dir.y > 1e-4f);
+            }
+            if (!meleeTell && !jumpTell && !chargeTell) continue;
+
+            if (threats == null) threats = new List<AIHazardStep.NonCombatTellThreat>(4);
+            if (meleeTell)
+            {
+                threats.Add(new AIHazardStep.NonCombatTellThreat
+                {
+                    EntityId = f.E.Index,
+                    X = f.Pos.x,
+                    Y = f.Pos.z,
+                    Radius = f.Zone + 0.5f,
+                });
+            }
+            if (jumpTell)
+            {
+                // Use JumpLand only during active Air phase; Windup may still hold a stale previous landing coordinate.
+                bool useAirLand = f.JumpPhase == CombatJumpPhase.Air && f.JumpHasLand;
+                float lx = useAirLand ? f.JumpLand.x : f.Pos.x;
+                float ly = useAirLand ? f.JumpLand.y : f.Pos.z;
+                float r = (f.Kind != null && f.Kind.JumpP != null ? f.Kind.JumpP.ClearTiles : 2.1f) + 0.6f;
+                threats.Add(new AIHazardStep.NonCombatTellThreat
+                {
+                    EntityId = f.E.Index,
+                    X = lx,
+                    Y = ly,
+                    Radius = r,
+                });
+            }
+            if (chargeTell)
+            {
+                float cdl = (float)Math.Sqrt(chargeView.dir.x * chargeView.dir.x + chargeView.dir.y * chargeView.dir.y);
+                var cp = f.Kind != null ? f.Kind.CommitP : null;
+                float laneLen = (cp != null && cp.MaxRun > 1f ? cp.MaxRun : 8f) + 1.5f;
+                float laneHalfW = (cp != null && cp.HitReach > 0.5f ? cp.HitReach : 1.5f) + 0.6f;
+                threats.Add(new AIHazardStep.NonCombatTellThreat
+                {
+                    EntityId = f.E.Index,
+                    X = chargeView.pos.x,
+                    Y = chargeView.pos.y,
+                    IsLane = true,
+                    DirX = chargeView.dir.x / cdl,
+                    DirY = chargeView.dir.y / cdl,
+                    LaneLen = laneLen,
+                    LaneHalfW = laneHalfW,
+                });
+            }
+            if (primaryId < 0) { primaryId = f.E.Index; primaryName = f.Name ?? f.Id.ToString(); }
+        }
+        if (threats == null || threats.Count == 0) return false;
+
+        CombatGround g = sense.Ground != null && sense.Ground.Built ? sense.Ground : AICombatSense.Ground(server, player, sense, now);
+        if (!AIHazardStep.EvaluateNonCombatTellSidestep(sense.Me.x, sense.Me.z, threats, g, out float mx, out float my, out int chosenId))
+            return false;
+        dodgeMove = new float2(mx, my);
+        threatId = chosenId >= 0 ? chosenId : primaryId;
+        threatName = primaryName;
+        for (int i = 0; i < sense.Foes.Count; i++)
+        {
+            var f = sense.Foes[i];
+            if (f != null && f.E.Index == threatId) { threatName = f.Name ?? f.Id.ToString(); break; }
+        }
+        return true;
     }
 
     // Records ranged hitrec entries and a hit's damage in the active fight's per-enemy max and hit list.
@@ -1222,15 +1325,17 @@ public static partial class AIBrain
         int roundHp = downed ? 0 : sense.Hp;
         bool fled = AICombatFlee.RoundFled(taken, run.Ep, st.FightN);
         bool escaped = AICombatFlee.RoundEscaped(taken, run.Ep, st.FightN);
+        bool stretchFled = AICombatFlee.StretchFled(taken, run.Ep, st.FightN);
+        bool stretchEscaped = AICombatFlee.StretchEscaped(taken, run.Ep, st.FightN);
         bool emergencyStopped = st.EmergencyStopped || st.HadEmergencyStop || run.BurstStopped;
         string emergencyWhy = !string.IsNullOrEmpty(run.EmergencyWhy) ? run.EmergencyWhy : st.EmergencyStopWhy;
-        bool released = AICombatDecide.OutcomeReleased(taken, st.Released, st.ReleaseWhy, st.EndedByEscape, escaped, st.EscapeWhy, emergencyStopped, emergencyWhy, out string releaseWhy);
+        bool released = AICombatDecide.OutcomeReleased(taken, st.Released, st.ReleaseWhy, st.EndedByEscape, stretchEscaped, st.EscapeWhy, emergencyStopped, emergencyWhy, out string releaseWhy);
         AIPlayerSpikeMod.Log($"COMBAT-SCRIPT round fight=#{st.FightN} mode={(AICombatSwitch.Measure ? "measure:" + AICombatSwitch.Plan.Mode : "fight")} how={how} taken={(taken ? 1 : 0)} killed={(killedAt >= 0f ? 1 : 0)} secondsToKill={sec(killedAt, run.FightAt)} secondsToKillAfterTake={(taken ? sec(killedAt, st.TookAt) : "-")}"
             + $" tells={m.Tells} hits={m.HitsCounted} tellsAfterTake={(taken ? (m.Tells - st.Tells0).ToString() : "-")} hitsAfterTake={(taken ? (m.HitsCounted - st.Hits0).ToString() : "-")} smallDropsLeftOut={m.SmallDrops}"
             + $" released={(released ? 1 : 0)}{(released && !string.IsNullOrEmpty(releaseWhy) ? $" why='{releaseWhy}'" : "")}"
             + $" swings={st.Swings} swingsUnderGate={st.SwingsUnderGate} swingsUnderGateOverTick={st.SwingsUnderGateOverTick} maxFromTake={st.MaxFromTake:F1} restarts={st.Restarts} exceptions={st.Exceptions} hp={roundHp} downed={(downed ? 1 : 0)} hitValues=[{string.Join(",", run.HitValues)}] weapon={(st.MeleeSlot >= 0 ? "slot" + st.MeleeSlot : "-")} weaponSwaps={st.WeaponSwaps} eats={st.Eats} hands=[{string.Join(",", run.Hands)}] engageRule={(st.EngageRule == "" ? "-" : st.EngageRule)} retreatRule={(st.RetreatRule == "" ? "-" : st.RetreatRule)} leaveRule={(st.LeaveRule == "" ? "-" : st.LeaveRule)} heldBack={(st.HeldBackSaid ? 1 : 0)} fled={(fled ? 1 : 0)} escaped={(escaped ? 1 : 0)} flights={AICombatFlee.RoundFlights(run.Ep, st.FightN)} reentry={(taken && run.ReentryNow ? 1 : 0)} reentries={run.Reentries}"
             + $" holds={st.SafetyHolds} retakes={st.Retakes} heldAtEnd={(st.SafetyHeld ? 1 : 0)} answers={st.Answers} stuckAnswers={st.StuckAnswers} leaveHeld={st.LeaveHelds} fleeRetry={st.FleeRetries} bossFlee={st.BossFlees} cat={AICombatHandoff.Word(st.Category)}{CombatScriptJumpRound(st)}{CombatScriptRangeRound(st)}{CombatScriptShootRound(st)}{CombatScriptCommitRound(st)} downByBoss={downBoss} downBy={downBy}");
-        AICombatRules.NoteOutcome(st, taken, killedAt, run.FightAt, roundHp, m.HitsCounted, downed, fled, escaped, released, releaseWhy);   // the fight's outcome on its engage record (yes/no record)
+        AICombatRules.NoteOutcome(st, taken, killedAt, run.FightAt, roundHp, m.HitsCounted, downed, stretchFled, stretchEscaped, released, releaseWhy);   // the fight's outcome on its engage record (yes/no record)
         Entity entryFoe = Entity.Null;
         if (run.PrevEntryRangedFoe != Entity.Null && (run.PrevEntryRangedFightN == st.FightN || run.PrevEntryRangedFightN == run.OpenFight))
         {
@@ -1499,10 +1604,12 @@ public static partial class AIBrain
     {
         if (!taking && run.St.InCharge && run.St.GuardOnly && run.MineFoes.Count > 0)
         {
+            var prevGuardTarget = run.St.GuardTarget;
             run.St.GuardOnly = false;
             run.St.GuardTarget = CombatEntityKey.Null;
             run.GuardPlan = null;
             if (!run.MineFoes.Contains(run.Held)) CombatScriptSetHeld(CombatScriptNearestMine(run));
+            if (EntityKey(run.Held) != prevGuardTarget || run.MineFoes.Count > 1) run.St.RangedKiteOnly = false;
             CombatScriptCheckNewThreatsFor(server, player, sense, run, run.MineFoes, now);
             AIPlayerSpikeMod.Log($"COMBAT-SCRIPT guard promote fight=#{run.St.FightN} held=e{run.Held.Index} mine={run.MineFoes.Count}");
         }
@@ -1520,12 +1627,13 @@ public static partial class AIBrain
         run.Held = foe; run.HeldHp = 0; run.St.HeldId = foe.Index;
         run.St.GuardOnly = true; run.St.GuardTarget = EntityKey(foe);
         run.GuardPlan = eval.BreachPlan;
-        run.St.MeleeSlot = -1; run.St.RangedSlot = -1; run.St.Ranged = false; run.St.RangedLast = false; run.St.RangedWhy = ""; run.St.RangedRecoil = 0f; run.St.RangedFirst = false; run.St.SwitchBacks = 0;
+        run.St.MeleeSlot = -1; run.St.RangedSlot = -1; run.St.Ranged = false; run.St.RangedLast = false; run.St.RangedWhy = ""; run.St.RangedRecoil = 0f; run.St.RangedFirst = false; run.St.RangedKiteOnly = false; run.St.SwitchBacks = 0;
         if (eval.UseRanged)
         {
             run.St.RangedSlot = eval.ArmSlot;
             run.St.Ranged = true;
-            run.St.RangedWhy = "guard";
+            run.St.RangedWhy = eval.RangedKiteOnly ? "guard-kite" : "guard";
+            run.St.RangedKiteOnly = eval.RangedKiteOnly;
             var ra = AICombatArms.RangedAt(server, player, eval.ArmSlot);
             run.St.RangedRecoil = ra.Recoil;
             run.WeaponName = ra.Id ?? "";

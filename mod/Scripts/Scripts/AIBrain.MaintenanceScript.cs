@@ -134,7 +134,7 @@ public static partial class AIBrain
 
     private static bool IsMaintWorkSkill(AISkill cur)
         => cur is MaintenanceStationSkill
-            || (cur is InventorySkill inv && inv.ErrandMode == "errand_take" && inv.ErrandItem == ObjectID.ScrapPart);
+            || (cur is InventorySkill inv && ((inv.ErrandMode == "errand_take" && inv.ErrandItem == ObjectID.ScrapPart) || inv.IsSalvageTake));
 
     private static bool IsRunningMaintWorkSkill()
     {
@@ -278,7 +278,7 @@ public static partial class AIBrain
         try { run.St.NoteEnd(s.Key, endStatus, s.Reason, now, MaintenanceScriptParams.For(AIAgent.Cur.Id), walkFailure); }
         catch (Exception e) { AIPlayerSpikeMod.LogError("maintenance script: end note failed", e); }
 
-        if (s is MaintenanceSkill && s.Status == SkillStatus.Done && s is ILifeResult lr && lr.ConfirmedWork > 0)
+        if (s is MaintenanceStationSkill && s.Status == SkillStatus.Done && s is ILifeResult lr && lr.ConfirmedWork > 0)
         {
             string pinned = AIMaintenance.ActivePinnedWhere();
             if (!string.IsNullOrEmpty(pinned)) NotifyDestApproachProgress(pinned);
@@ -401,7 +401,7 @@ public static partial class AIBrain
             Hunger = o.hunger,
             RunningKey = cur?.Key ?? "",
             ReplanPending = AIPlanner.ReplanPending,
-            StepKey = $"maintenance:{AIGoals.GoalRevision}:{Goal.mode}:{Goal.item}:{Goal.slot}:{slotsKey}:{(Goal.all ? "1" : "0")}:{Goal.where}",
+            StepKey = $"maintenance:{AIGoals.GoalRevision}:{Goal.mode}:{Goal.item}:{Goal.slot}:{slotsKey}:{(Goal.all ? "1" : "0")}:{Goal.from}:{Goal.where}",
             Mode = Goal.mode ?? "",
             NamedStationWhere = Goal.whereExplicit && !Goal.byCode ? (Goal.where ?? "") : "",
             Running = cur != null,

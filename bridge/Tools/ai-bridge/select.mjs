@@ -13,6 +13,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { cutReport } from './select-report.mjs';
 import { formatBaseChests } from './select-base-chests.mjs';
+import { formatCook } from './select-cook.mjs';
 import { retrieve, viewForCall, loadTable } from './select-retrieve.mjs';
 import { makeSideBundle, isSideBundle, sideMeta } from './sidefacts.mjs';
 import { readStock } from './stock.mjs';
@@ -93,7 +94,8 @@ export function createSelector({ game = null, briefRaw, cfg = {}, logsDir = null
       const cutEvents = cut.cuts.some((c) => c.id === 'chat') ? sliceEventsFacts(ef, cut.report) : ef;
       const sideForBrief = cutEvents === ef ? S0 : makeSideBundle({ ...S0, events: cutEvents });
       const baseChests = formatBaseChests(cut.report, { side: sideForBrief, game, search: R, sw, canRecall });
-      const out = baseChests.report;
+      const cookFmt = formatCook(baseChests.report, { side: sideForBrief, game, search: R, canRecall });
+      const out = cookFmt.report;
       let hostAdded = false;
       const hostObj = out.state?.world?.host;
       if (host && hostObj && typeof hostObj === 'object' && !Array.isArray(hostObj) && !('name' in hostObj)) {
@@ -119,6 +121,9 @@ export function createSelector({ game = null, briefRaw, cfg = {}, logsDir = null
           base_chest_lod: baseChests.applied ? baseChests.lod : undefined,
           base_chest_changed: baseChests.changed || undefined,
           base_chest_warn: baseChests.warns.length ? baseChests.warns : undefined,
+          cook_lod: cookFmt.applied ? cookFmt.lod : undefined,
+          cook_shown: cookFmt.applied ? cookFmt.shown : undefined,
+          cook_more: cookFmt.applied ? cookFmt.more : undefined,
           sections: B.sections, dropped: B.dropped, field_lines: B.fields ? B.fields.length : null, varying_ids: B.varyingIds || undefined,
           // brief_chars: fixed system prompt + varying turn header; fixed_chars / varying_chars record each part.
           brief_chars: brief.length + B.varying.length, brief_head_chars: brief.length, fixed_chars: brief.length, varying_chars: B.varying.length, brief_note: S.ok ? undefined : S.why,

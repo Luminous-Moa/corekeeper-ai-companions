@@ -292,4 +292,107 @@ public static class AIHazardStep
         if (p.x != cur.x) return p.x < cur.x;
         return p.y < cur.y;
     }
+
+    public struct NonCombatTellThreat
+    {
+        public int EntityId;
+        public float X, Y;
+        public float Radius;
+        public bool IsLane;
+        public float DirX, DirY;
+        public float LaneLen, LaneHalfW;
+    }
+
+    static readonly float[] TellAngles = { 0f, 45f, -45f, 90f, -90f, 135f, -135f, 180f };
+
+    // Evaluates active nearby enemy attack tells (melee AoE, jump landing, charge lane) for non-combat sidestepping.
+    public static bool EvaluateNonCombatTellSidestep(
+        float meX, float meY,
+        IReadOnlyList<NonCombatTellThreat> threats,
+        CombatGround g,
+        out float moveX, out float moveY, out int threatId)
+    {
+        moveX = 0f; moveY = 0f; threatId = -1;
+        if (threats == null || threats.Count == 0) return false;
+
+        int primaryIdx = -1;
+        float worstPen = float.NegativeInfinity;
+        for (int i = 0; i < threats.Count; i++)
+        {
+            var t = threats[i];
+            float pen = ThreatPenetration(meX, meY, t);
+            if (pen >= 0f && pen > worstPen)
+            {
+                worstPen = pen;
+                primaryIdx = i;
+            }
+        }
+        if (primaryIdx < 0) return false;
+
+        var primary = threats[primaryIdx];
+        threatId = primary.EntityId;
+        float baseX, baseY;
+        if (primary.IsLane)
+        {
+            float lx = meX - primary.X, ly = meY - primary.Y;
+            float side = lx * (-primary.DirY) + ly * primary.DirX;
+            float sign = side >= 0f ? 1f : -1f;
+            baseX = -primary.DirY * sign;
+            baseY = primary.DirX * sign;
+        }
+        else
+        {
+            float dx = meX - primary.X, dy = meY - primary.Y;
+            float l = (float)Math.Sqrt(dx * dx + dy * dy);
+            baseX = l > 1e-4f ? dx / l : 1f;
+            baseY = l > 1e-4f ? dy / l : 0f;
+        }
+
+        float bestScore = float.NegativeInfinity;
+        int bestIdx = -1;
+        for (int k = 0; k < TellAngles.Length; k++)
+        {
+            double rad = TellAngles[k] * Math.PI / 180.0;
+            float cs = (float)Math.Cos(rad), sn = (float)Math.Sin(rad);
+            float cx = baseX * cs - baseY * sn;
+            float cy = baseX * sn + baseY * cs;
+            float run = (g != null && g.Built) ? g.FreeRun(meX, meY, cx, cy, 4.0f) : 4.0f;
+            float step = Math.Min(run, Math.Max(1.0f, worstPen + 0.9f));
+            float ex = meX + cx * step, ey = meY + cy * step;
+
+            float maxEndPen = float.NegativeInfinity;
+            for (int j = 0; j < threats.Count; j++)
+            {
+                float pEnd = ThreatPenetration(ex, ey, threats[j]);
+                if (pEnd > maxEndPen) maxEndPen = pEnd;
+            }
+            bool clearsAll = maxEndPen < -0.25f && run >= 0.7f;
+            float score = (clearsAll ? 100f : 0f) - maxEndPen * 12f + Math.Min(run, 3.0f) * 2f - k * 0.25f;
+            if (score > bestScore)
+            {
+                bestScore = score;
+                bestIdx = k;
+                moveX = cx;
+                moveY = cy;
+            }
+        }
+        if (bestIdx >= 0) return true;
+        moveX = baseX; moveY = baseY;
+        return true;
+    }
+
+    static float ThreatPenetration(float px, float py, in NonCombatTellThreat t)
+    {
+        if (t.IsLane)
+        {
+            float lx = px - t.X, ly = py - t.Y;
+            float proj = lx * t.DirX + ly * t.DirY;
+            if (proj < -0.5f || proj > t.LaneLen) return -10f;
+            float perp = Math.Abs(lx * (-t.DirY) + ly * t.DirX);
+            return t.LaneHalfW - perp;
+        }
+        float dx = px - t.X, dy = py - t.Y;
+        float d = (float)Math.Sqrt(dx * dx + dy * dy);
+        return t.Radius - d;
+    }
 }

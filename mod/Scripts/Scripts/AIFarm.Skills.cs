@@ -31,6 +31,11 @@ public partial class FarmSkill : AISkill, ILifeResult, IFarmGame, IFailureFacts
     private Dictionary<string, int> _mainBefore;
     public int ConfirmedWork => _done;
     internal string ActMode => _act;
+    internal void CollectRemainingTiles(HashSet<int2> dst)
+    {
+        if (dst == null || _tiles == null || Status != SkillStatus.Running) return;
+        for (int i = math.max(0, _i); i < _tiles.Count; i++) dst.Add(_tiles[i]);
+    }
     // the tiles this run did its act on, each counted once (ConfirmedWork is their count)
     internal IReadOnlyCollection<int2> CountedTiles => _counted;
     public int RequestedWork => _selection?.Offered ?? _tiles.Count;
@@ -121,6 +126,7 @@ public partial class FarmSkill : AISkill, ILifeResult, IFarmGame, IFailureFacts
         Facts.Add($"{_act} tiles [{string.Join(" ", _tiles.ConvertAll(t => $"({t.x},{t.y})"))}] with {with}{(Attacking ? " (hit to harvest)" : Seeding ? " (seeder)" : "")}");
         _flow.Start(now);
         AIFarm.BumpFarmAttempt();
+        AIFarm.RegisterActiveSkill(AIAgent.Cur?.Id, this);
         return true;
     }
 
@@ -400,12 +406,14 @@ public partial class FarmSkill : AISkill, ILifeResult, IFarmGame, IFailureFacts
         // farmflow C4: a turn asked for the last tile and not sent yet is dropped (else it turns the tool later); the plan is per tile
         if (_sizer != null && _sizer.Turning) AIFarmTurn.Drop("다음 칸으로 감", _now);
         _sizer?.NewTile();
+        _fixedGuard.NewTile();
     }
     // farmflow C4 (2026-11-15, farmrange-design-34.md 2.6 / 3.5 / 7절 C4): the size of each press — Core AIFarmSizer plans
     // the largest size whose area the judge takes (AIFarmRange.Judge on the area's cells with the extras), turns the tool
     // to it (AIToolSize.Turner on the body's rotate reads, AIFarmTurn) and checks the area right before the press
     // (Recheck). A tool whose size does not turn (1x1) is pressed as before (Ready, Press; the hold-back stays).
     private AIFarmSizer _sizer;
+    private readonly AIFarmFixedStartGuard _fixedGuard = new AIFarmFixedStartGuard();
     private AIFarmSizer Sizer => _sizer ?? (_sizer = new AIFarmSizer(AIFarmRange.PurposeOf(_act, Seeding)));
     private float _lastPressAt = -1f;
     private AIFarmRange.Cell[] _preRead;   // the recheck's read of the area, used by the press's BeginRange of the same frame
@@ -500,27 +508,48 @@ public partial class FarmSkill : AISkill, ILifeResult, IFarmGame, IFailureFacts
     FarmCheck IFarmGame.Recheck(float now)
     {
         _preRead = null;
-        if (!RangeAct || _sizer == null || !_sizer.HasPlan) return FarmCheck.Press;
+        if (!RangeAct) return FarmCheck.Press;
         World server = _w; Entity player = _p; int2 t = T;
-        var ht = PressTool(server, player, out _, out var r);
-        var plan = _sizer.Current;
-        AIFarmRange.Cell[] cells = null;
-        // review M-1: the recheck's reads in the HITCH section farm.recheck (only once the size and the game's start are right)
-        Func<AIFarmRange.Cell[]> read = () => { using (AIFrameProf.S("farm.recheck")) return cells = PressRead(server, player, plan.S, plan.K); };
-        var c = _sizer.Recheck(now, ht, read, () => { using (AIFrameProf.S("farm.recheck")) return PressCtx(server, player, t, ht.Max); }, r.GameStartRead, r.GameStart, r.GameCanPlace, out string why);
-        if (c == FarmCheck.Press)
+        FarmCheck c;
+        string why;
+        int2 logStart;
+        int logK;
+        string logKind;
+        if (_sizer == null || !_sizer.HasPlan)
         {
-            if (Seeding && !SeederPrePressCheck(server, player, plan.S, plan.K, cells, r.Read, out string seedWhy))
-            {
-                SeederBlocked = true;
-                _badStop = $"씨앗 뿌리개 누르기 직전 검증 실패({seedWhy}) — 손 심기로 전환";
-                AIPlayerSpikeMod.Log($"FARM SEEDER RECHECK: at ({t.x},{t.y}) [{_i + 1}/{_tiles.Count}] R ({plan.S.x},{plan.S.y}) k{plan.K} {seedWhy} — 0 presses, falling back to hand plant");
-                return FarmCheck.Skip;
-            }
-            _preRead = cells; _preReadAt = now; _preS = plan.S; _preK = plan.K; return c;
+            PressTool(server, player, out _, out var fr);
+            if (!fr.Read || fr.K < 1 || !fr.GameStartRead) return FarmCheck.Press;
+            logStart = AIFarmRange.Start((float2)t, fr.K);
+            logK = fr.K;
+            logKind = "fixed-start";
+            c = _fixedGuard.Check(now, logStart, fr.GameStartRead, fr.GameStart, fr.GameCanPlace, out why);
+            if (c == FarmCheck.Press || c == FarmCheck.Wait) return c;
         }
-        if (c == FarmCheck.Wait) return c;
-        AIPlayerSpikeMod.Log($"FARM PRESS #{_presses + 1} {_act} at ({t.x},{t.y}) [{_i + 1}/{_tiles.Count}] R ({plan.S.x},{plan.S.y}) k{plan.K} hold (recheck: {why}) — not pressed{(c == FarmCheck.Skip ? $", tile skipped after {AIFarmSizer.HoldMax} holds" : ", size planned again")}");
+        else
+        {
+            var ht = PressTool(server, player, out _, out var r);
+            var plan = _sizer.Current;
+            logStart = plan.S;
+            logK = plan.K;
+            logKind = "recheck";
+            AIFarmRange.Cell[] cells = null;
+            // review M-1: the recheck's reads in the HITCH section farm.recheck (only once the size and the game's start are right)
+            Func<AIFarmRange.Cell[]> read = () => { using (AIFrameProf.S("farm.recheck")) return cells = PressRead(server, player, plan.S, plan.K); };
+            c = _sizer.Recheck(now, ht, read, () => { using (AIFrameProf.S("farm.recheck")) return PressCtx(server, player, t, ht.Max); }, r.GameStartRead, r.GameStart, r.GameCanPlace, out why);
+            if (c == FarmCheck.Press)
+            {
+                if (Seeding && !SeederPrePressCheck(server, player, plan.S, plan.K, cells, r.Read, out string seedWhy))
+                {
+                    SeederBlocked = true;
+                    _badStop = $"씨앗 뿌리개 누르기 직전 검증 실패({seedWhy}) — 손 심기로 전환";
+                    AIPlayerSpikeMod.Log($"FARM SEEDER RECHECK: at ({t.x},{t.y}) [{_i + 1}/{_tiles.Count}] R ({plan.S.x},{plan.S.y}) k{plan.K} {seedWhy} — 0 presses, falling back to hand plant");
+                    return FarmCheck.Skip;
+                }
+                _preRead = cells; _preReadAt = now; _preS = plan.S; _preK = plan.K; return c;
+            }
+            if (c == FarmCheck.Wait) return c;
+        }
+        AIPlayerSpikeMod.Log($"FARM PRESS #{_presses + 1} {_act} at ({t.x},{t.y}) [{_i + 1}/{_tiles.Count}] R ({logStart.x},{logStart.y}) k{logK} hold ({logKind}: {why}) — not pressed{(c == FarmCheck.Skip ? $", tile skipped after {AIFarmSizer.HoldMax} holds" : logKind == "fixed-start" ? ", re-aiming" : ", size planned again")}");
         if (c == FarmCheck.Skip)
         {
             if (Seeding)
@@ -769,5 +798,5 @@ public partial class FarmSkill : AISkill, ILifeResult, IFarmGame, IFailureFacts
     public bool PartlyFailed => _detail != null && _fails.Count > 0;
 
     public override string Progress(World server, Entity player) => $"{_i}/{_tiles.Count}칸{(_navOn ? ", 다음 칸으로 가는 중" : "")}";
-    public override void Cleanup(World server) { _walk.Stop(); }
+    public override void Cleanup(World server) { AIFarm.UnregisterActiveSkill(this); _walk.Stop(); }
 }

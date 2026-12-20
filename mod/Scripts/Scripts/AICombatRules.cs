@@ -16,6 +16,7 @@ public struct CombatGuardEval
     public bool Allow;
     public int ArmSlot;
     public bool UseRanged;
+    public bool RangedKiteOnly;
     public int PerSwing;
     public int HitsICanTake;
     public int MaxHpHitsICanTake;
@@ -205,8 +206,8 @@ public static class AICombatRules
     {
         if (st == null || !st.EngageNoted) return;
         bool taken = st.TookAt >= 0f;
-        bool fled = AICombatFlee.RoundFled(taken, ep, st.FightN);
-        bool escaped = AICombatFlee.RoundEscaped(taken, ep, st.FightN);
+        bool fled = AICombatFlee.StretchFled(taken, ep, st.FightN);
+        bool escaped = AICombatFlee.StretchEscaped(taken, ep, st.FightN);
         bool released = AICombatDecide.OutcomeReleased(taken, st.Released, st.ReleaseWhy, st.EndedByEscape, escaped, st.EscapeWhy, st.EmergencyStopped || st.HadEmergencyStop, st.EmergencyStopWhy, out string rwhy);
         int hpNow = sense != null ? sense.Hp : Math.Max(0, st.HpAtFight);
         int hitsNow = sense != null ? sense.Measure.HitsCounted : st.EngageHits0;
@@ -417,6 +418,28 @@ public static class AICombatRules
             int rangedOneHit = 0, rangedHict = 0, rangedMaxHict = int.MaxValue;
             bool meleePreOk = !boss && meleeSlot >= 0;
             bool rangedPreOk = !boss && rangedSlot >= 0;
+            bool rangedKiteOk = false;
+            if (rangedPreOk && !recoveryWait && sf.Kind != null)
+            {
+                float zone = sf.Zone > 0f ? sf.Zone : P.FoeReachFallback;
+                var avoid = AICombatFacts.AvoidableForKind(sf.Kind.Melee, sf.Kind.Reach, zone, sf.Kind.Anticipation, sf.Kind.CooldownMin, P.SwingSeconds, sf.Kind.JumpP, sf.Kind.CommitP, P, out _);
+                bool foeRanged = sf.Kind.Range || sf.Kind.Beam || sf.Kind.Mortar || sf.Kind.RangeMax > 0f;
+                bool isCharger = CombatScriptSkill.CommitKind(sf);
+                int activeThreats = 1;
+                if (sense != null && sense.By != null)
+                {
+                    foreach (var kv in sense.By)
+                    {
+                        var other = kv.Value;
+                        if (other == null || other.E == foe || other.Hp <= 0 || other.Blocked) continue;
+                        if (other.Dist <= P.ShootMaxTiles + 2f) activeThreats++;
+                    }
+                }
+                rangedKiteOk = AICombatDecide.RangedOneHitCanStart(
+                    hasRangedArm: true, rangedNoDamage: false, boss: boss, foeRanged: foeRanged,
+                    avoid: avoid, lineOpen: true, dist: dist, shootMax: P.ShootMaxTiles, zone: zone,
+                    isCharger: isCharger, threatsTargetingMe: activeThreats, recoveryWait: recoveryWait, P: P);
+            }
             string preRejectWhy = boss ? "보스" : "양수 피해 무기 없음";
             if (!recheckWhileGuarding)
             {
@@ -435,7 +458,7 @@ public static class AICombatRules
                 }
                 if (rangedPreOk)
                 {
-                    if (rangedSlot == meleeSlot && meleeSlot >= 0)
+                    if (rangedSlot == meleeSlot && meleeSlot >= 0 && !rangedKiteOk)
                     {
                         rangedOneHit = meleeOneHit; rangedHict = meleeHict; rangedMaxHict = meleeMaxHict;
                         rangedPreOk = meleePreOk;
@@ -450,6 +473,7 @@ public static class AICombatRules
                             HasWeapon = true, Boss = false, NoDamage = false,
                             HitsICanTake = rangedHict, MaxHpHitsICanTake = rangedMaxHict,
                             HpRatio = hpRatio, OnlyOthers = true, RecoveryWait = recoveryWait,
+                            RangedKiteOk = rangedKiteOk,
                         }, P);
                         if (!rCall.Decided || !rCall.Fight) { rangedPreOk = false; if (meleeSlot < 0) preRejectWhy = rCall.Why; }
                     }
@@ -530,10 +554,12 @@ public static class AICombatRules
                 maxHict = myMaxHp > 0 ? AICombatFacts.HitsICanTake(myMaxHp, oneHit) : int.MaxValue;
             }
             bool allow;
+            bool rangedKiteOnly = false;
             string why;
             if (recheckWhileGuarding)
             {
                 allow = !boss && armSlot >= 0 && perSwing > 0 && (useRanged || meleeFastOpen || (breachPlan != null && breachPlan.Kind != GuardWayKind.None));
+                rangedKiteOnly = allow && useRanged && hict != int.MaxValue && hict <= P.OneHitDown;
                 why = allow ? "동료 돕기 재허가 통과" : boss ? "보스" : "근접 진입·원거리 사선 불가";
             }
             else
@@ -548,9 +574,11 @@ public static class AICombatRules
                     HpRatio = hpRatio,
                     OnlyOthers = true,
                     RecoveryWait = recoveryWait,
+                    RangedKiteOk = useRanged && rangedKiteOk,
                 };
                 var call = AICombatDecide.GuardRule(ef, P);
                 allow = call.Decided && call.Fight;
+                rangedKiteOnly = allow && useRanged && call.Rule == "guard-help-ranged";
                 why = allow ? call.Why
                     : boss ? "보스"
                     : armSlot < 0 ? (reach.kind == ReachKind.Open ? "양수 피해 무기 없음" : "근접 닫힘/원거리 사선·무기 없음")
@@ -561,6 +589,7 @@ public static class AICombatRules
                 Allow = allow,
                 ArmSlot = armSlot,
                 UseRanged = useRanged,
+                RangedKiteOnly = rangedKiteOnly,
                 PerSwing = perSwing,
                 HitsICanTake = hict,
                 MaxHpHitsICanTake = maxHict,
@@ -595,11 +624,11 @@ public static class AICombatRules
         var tr = new AITileReader(server);
         HashSet<int2> blocked;
         try { blocked = AIObjects.BlockedInView(server, player, out _); } catch { blocked = new HashSet<int2>(); }
-        var doors = AIDoorFacts.InWindowLastByTile(server, meTile, GP.Radius + 1);
+        var doors = AIDoorFacts.InWindowFactsLastByTile(server, meTile, GP.Radius + 1);
         var liveDoorSides = new HashSet<int2>();
         foreach (var kv in doors)
         {
-            bool ew = !AIDoorPass.PassageEastWest(kv.Value.variation);
+            bool ew = !AIDoorPass.PassageEastWest(kv.Value.Kind, kv.Value.Variation);
             if (ew)
             {
                 liveDoorSides.Add(kv.Key + new int2(1, 0));
@@ -633,7 +662,7 @@ public static class AICombatRules
                     if (doors.TryGetValue(t, out var dv))
                     {
                         inp.HasDoor = true;
-                        inp.DoorOpen = AIDoorPass.IsOpen(dv.variation);
+                        inp.DoorOpen = dv.IsOpen;
                         inp.DoorOnCooldown = cooldowns.IsDoorBlocked((t.x, t.y), now);
                         inp.CanPassDoor = AIEdge.PassDoorTile(t);
                         inp.IsBaseDoor = AIEdge.IsBaseDoor(t);

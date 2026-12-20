@@ -442,3 +442,33 @@ public sealed class AIFarmSizer
         return _holds >= HoldMax ? FarmCheck.Skip : FarmCheck.Hold;
     }
 }
+
+// Waits before pressing a fixed-size (non-resizable) farm tool until PlacementCD.bestPositionToPlaceAt matches the
+// aimed tile formula and can place, preventing 1-tick stale-aim presses from hitting a previous tile (e.g. flattening an empty plot).
+public sealed class AIFarmFixedStartGuard
+{
+    public const int HoldMax = AIFarmSizer.HoldMax;
+    public const float StartWait = AIFarmSizer.StartWait;
+    int _holds;
+    float _waitFrom = -1f;
+
+    public int Holds => _holds;
+    public void NewTile() { _holds = 0; _waitFrom = -1f; }
+
+    public FarmCheck Check(float now, int2 expectedStart, bool startRead, int2 gameStart, bool gameCan, out string why)
+    {
+        why = null;
+        if (!startRead || (gameStart.Equals(expectedStart) && gameCan))
+        {
+            _waitFrom = -1f;
+            return FarmCheck.Press;
+        }
+        string at = $"the game's start ({gameStart.x},{gameStart.y}) can {(gameCan ? 1 : 0)}, the target ({expectedStart.x},{expectedStart.y})";
+        if (_waitFrom < 0f) _waitFrom = now;
+        if (now - _waitFrom < StartWait) { why = at; return FarmCheck.Wait; }
+        _holds++;
+        _waitFrom = -1f;
+        why = at + $" after {AIFmt.F(StartWait, 1)}s";
+        return _holds >= HoldMax ? FarmCheck.Skip : FarmCheck.Hold;
+    }
+}

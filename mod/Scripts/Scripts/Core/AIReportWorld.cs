@@ -470,21 +470,13 @@ public sealed class CookMemPotFact
     public bool Busy;
 }
 
-public sealed class CookPairEval
-{
-    public bool Better;
-    public int CookedHunger, RawA, RawB;
-    public string Text = "";
-    public string Why = "";
-}
-
 public sealed class CookFacts
 {
     public List<(string Id, int Count)> Ingredients = new List<(string, int)>();
+    public List<(string Id, int Count)> BaseChestIngredients = new List<(string, int)>();
+    public string BaseChestScope = "";
     public List<CookInViewPotFact> InViewPots = new List<CookInViewPotFact>();
     public List<CookMemPotFact> MemPots = new List<CookMemPotFact>();
-    public string BestText = "";
-    public string BestWhy = "";
     public bool CanCook;
     public bool HasOutput;
 }
@@ -899,52 +891,46 @@ public static class AIReportWorld
         return f;
     }
 
-    // Evaluates main-slot cookability and full-bag best cooking pair from pre-scanned ingredient counts.
+    // Evaluates whether the main bag slots contain at least one valid cooking ingredient pair.
     public static void SelectCookPairs(
-        IList<(string id, int count)> fullBag,
         IList<(string id, int count)> mainSlots,
-        Func<string, string, int, CookPairEval> predict,
-        int maxPairs,
-        out bool hasValidMainPair,
-        out CookPairEval best)
+        Func<string, string, bool> isValidPair,
+        out bool hasValidMainPair)
     {
         hasValidMainPair = false;
-        best = null;
-        if (predict == null) return;
+        if (mainSlots == null || isValidPair == null) return;
 
-        if (mainSlots != null)
+        for (int i = 0; i < mainSlots.Count; i++)
         {
-            for (int i = 0; i < mainSlots.Count && !hasValidMainPair; i++)
+            if (mainSlots[i].count <= 0) continue;
+            for (int j = i; j < mainSlots.Count; j++)
             {
-                for (int j = i; j < mainSlots.Count; j++)
+                if (mainSlots[j].count <= 0) continue;
+                if ((i != j || mainSlots[i].count >= 2) && isValidPair(mainSlots[i].id, mainSlots[j].id))
                 {
-                    if ((i != j || mainSlots[i].count >= 2) && predict(mainSlots[i].id, mainSlots[j].id, 1) != null)
-                    {
-                        hasValidMainPair = true;
-                        break;
-                    }
+                    hasValidMainPair = true;
+                    return;
                 }
             }
         }
+    }
 
-        if (fullBag == null) return;
-        for (int i = 0; i < fullBag.Count; i++)
-        {
-            for (int j = i; j < fullBag.Count; j++)
-            {
-                int n = i == j ? fullBag[i].count / 2 : Math.Min(fullBag[i].count, fullBag[j].count);
-                if (n <= 0) continue;
-                int capN = maxPairs > 0 ? Math.Min(n, maxPairs) : n;
-                var p = predict(fullBag[i].id, fullBag[j].id, capN);
-                if (p == null || !p.Better) continue;
-                if (best == null
-                    || (p.CookedHunger - p.RawA - p.RawB) > (best.CookedHunger - best.RawA - best.RawB)
-                    || ((p.CookedHunger - p.RawA - p.RawB) == (best.CookedHunger - best.RawA - best.RawB) && p.CookedHunger > best.CookedHunger))
-                {
-                    best = p;
-                }
-            }
-        }
+    // Strict weak ordering for auto-selecting a cooking ingredient pair when ingredients are unspecified.
+    public static bool CookPairBefore(
+        bool aBetter, int aGain, int aBuffs, bool aDistinct, int aHunger, int aCount,
+        bool bBetter, int bGain, int bBuffs, bool bDistinct, int bHunger, int bCount)
+    {
+        if (aBetter != bBetter) return aBetter;
+        bool aNonNeg = aGain >= 0, bNonNeg = bGain >= 0;
+        if (aNonNeg != bNonNeg) return aNonNeg;
+        int aBucket = aNonNeg ? aGain / 5 : aGain;
+        int bBucket = bNonNeg ? bGain / 5 : bGain;
+        if (aBucket != bBucket) return aBucket > bBucket;
+        if (aBuffs != bBuffs) return aBuffs > bBuffs;
+        if (aDistinct != bDistinct) return aDistinct;
+        if (aGain != bGain) return aGain > bGain;
+        if (aHunger != bHunger) return aHunger > bHunger;
+        return aCount > bCount;
     }
 
     // Returns true when cooking may draw from another player's pot output (hungry below eatBelow or no bag food).
@@ -1867,6 +1853,22 @@ public static class AIReportWorld
     public static string InViewPotText(CookInViewPotFact v) =>
         v == null || v.Look == null ? "" : v.Look.Text + (v.Avoid == null ? "" : " — 피함: " + v.Avoid.Why);
 
+    private static List<(string Id, int Count)> PositiveSortedCookItems(IList<(string Id, int Count)> src)
+    {
+        var res = new List<(string Id, int Count)>();
+        if (src == null || src.Count == 0) return res;
+        var merged = new Dictionary<string, int>(StringComparer.Ordinal);
+        for (int i = 0; i < src.Count; i++)
+        {
+            var item = src[i];
+            if (string.IsNullOrEmpty(item.Id) || item.Count <= 0) continue;
+            merged[item.Id] = (merged.TryGetValue(item.Id, out int cur) ? cur : 0) + item.Count;
+        }
+        foreach (var kv in merged) res.Add((kv.Key, kv.Value));
+        res.Sort((a, b) => string.CompareOrdinal(a.Id, b.Id));
+        return res;
+    }
+
     public static string CookField(ReportWorldFacts w, Func<string, string> esc)
     {
         var cook = w?.Cook ?? new CookFacts();
@@ -1885,11 +1887,23 @@ public static class AIReportWorld
             pots = string.Join("; ", cook.MemPots.ConvertAll(m =>
                 $"({m.X},{m.Y}) 화면 밖, {AIReportStock.Ago(m.SeenUnix, nowUnix)}에 봄: {(m.Last == null ? "상태 모름" : m.Last.Text)}{(m.Avoid == null ? "" : " — " + m.Avoid.Why)}"));
         }
-        string ingredients = cook.Ingredients == null || cook.Ingredients.Count == 0
+        var bagItems = PositiveSortedCookItems(cook.Ingredients);
+        var chestItems = PositiveSortedCookItems(cook.BaseChestIngredients);
+        bool hasBag = bagItems.Count > 0;
+        bool hasChest = chestItems.Count > 0;
+        string bagPart = hasBag ? string.Join(", ", bagItems.ConvertAll(x => $"{x.Id} {x.Count}")) : "";
+        string chestLabel = string.IsNullOrEmpty(cook.BaseChestScope) || cook.BaseChestScope == "base"
+            ? "상자"
+            : $"전초기지 {cook.BaseChestScope} 상자";
+        string chestPart = hasChest ? string.Join(", ", chestItems.ConvertAll(x => $"{x.Id} {x.Count}")) : "";
+        string ingredients = !hasBag && !hasChest
             ? "없음"
-            : string.Join(", ", cook.Ingredients.ConvertAll(x => $"{x.Id} {x.Count}"));
-        string best = string.IsNullOrEmpty(cook.BestText) ? "없음" : $"{cook.BestText} — {cook.BestWhy}";
-        return $"\"cook\":{{\"pots\":\"{E(esc, pots)}\",\"ingredients\":\"{E(esc, ingredients)}\",\"best\":\"{E(esc, best)}\"}}";
+            : hasBag && !hasChest
+                ? bagPart
+                : !hasBag
+                    ? $"{chestLabel}: {chestPart}"
+                    : $"가방: {bagPart} / {chestLabel}: {chestPart}";
+        return $"\"cook\":{{\"pots\":\"{E(esc, pots)}\",\"ingredients\":\"{E(esc, ingredients)}\"}}";
     }
 
     public static string BridgeJson(ReportWorldFacts w, Func<string, string> esc, IReadOnlyList<ExpRecentFact> filteredExpRecent = null)
@@ -1959,7 +1973,24 @@ public static class AIReportWorld
             }
         }
         sb.Append("}}");
-        sb.Append(",\"cook\":{\"has_output\":").Append(B(ck.HasOutput)).Append('}');
+        var cookBag = PositiveSortedCookItems(ck.Ingredients);
+        var cookChest = PositiveSortedCookItems(ck.BaseChestIngredients);
+        string chestBase = cookChest.Count > 0
+            ? (string.IsNullOrEmpty(ck.BaseChestScope) ? "base" : ck.BaseChestScope)
+            : "";
+        sb.Append(",\"cook\":{\"has_output\":").Append(B(ck.HasOutput)).Append(",\"bag\":[");
+        for (int i = 0; i < cookBag.Count; i++)
+        {
+            if (i > 0) sb.Append(',');
+            sb.Append('[').Append(S(cookBag[i].Id)).Append(',').Append(N(cookBag[i].Count)).Append(']');
+        }
+        sb.Append("],\"chest\":[");
+        for (int i = 0; i < cookChest.Count; i++)
+        {
+            if (i > 0) sb.Append(',');
+            sb.Append('[').Append(S(cookChest[i].Id)).Append(',').Append(N(cookChest[i].Count)).Append(']');
+        }
+        sb.Append("],\"chest_base\":").Append(S(chestBase)).Append('}');
         sb.Append(",\"food\":{\"hunger\":").Append(N(fd.Hunger)).Append('}');
         sb.Append(",\"farm\":{\"has_work\":").Append(B(FarmHasWork(w.Farm))).Append('}');
         sb.Append(",\"experience\":{\"recent\":[");

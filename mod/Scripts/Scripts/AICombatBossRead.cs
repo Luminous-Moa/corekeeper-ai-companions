@@ -390,9 +390,10 @@ public static class AICombatBossRead
 
             float lineLen = AICombatBoss.GhormPatrolLineLen;
             float lineHalfW = AICombatBoss.GhormLineHalfW;
+            float backCorridorLen = (spec.HasMultiSegments && _passBySegScratch.Count < 2) ? 18f : 2.5f;
             if (AICombatBoss.EvaluateNonTargetPassBy(
                 me.x, me.z, headPos.x, headPos.z, dir.x, dir.y, hasDir, lineLen, lineHalfW,
-                _passBySegScratch, g, out float mx, out float my))
+                _passBySegScratch, g, out float mx, out float my, backCorridorLen))
             {
                 dodgeMove = new float2(mx, my);
                 bossEntity = f.E;
@@ -1727,6 +1728,80 @@ public static class AICombatBossRead
                 AddHazard(hazards, ref count, BossHazard.Line(p.x, p.z, dir.x, dir.y, halfW, 12f));
             }
         }
+    }
+
+    // Collects live hostile projectiles within maxDist into dst using the cached projectile query (zero allocation after warmup).
+    // Returns false when an unexpected ECS read exception occurred so callers do not treat read failures as clear frames.
+    public static bool CollectEnemyProjectiles(World server, float3 me, float maxDist, List<LiveProjectile> dst)
+    {
+        if (dst == null) return false;
+        dst.Clear();
+        if (server == null || !server.IsCreated || !math.all(math.isfinite(me.xz))) return false;
+        try
+        {
+            EnsureCombatQueries(server);
+            if (_projQ.IsEmpty) return true;
+            var em = server.EntityManager;
+            using (var ents = _projQ.ToEntityArray(Allocator.Temp))
+            using (var projs = _projQ.ToComponentDataArray<ProjectileCD>(Allocator.Temp))
+            using (var xfs = _projQ.ToComponentDataArray<LocalTransform>(Allocator.Temp))
+            {
+                int n = math.min(ents.Length, math.min(projs.Length, xfs.Length));
+                for (int i = 0; i < n; i++)
+                {
+                    float3 p = xfs[i].Position;
+                    if (!math.all(math.isfinite(p.xz))) continue;
+                    float dist = math.distance(p.xz, me.xz);
+                    if (dist > maxDist) continue;
+
+                    var e = ents[i];
+                    if (IsEntityDestroyed(em, e)) continue;
+                    if (em.HasComponent<HealthCD>(e) && em.GetComponentData<HealthCD>(e).health <= 0) continue;
+                    if (AIEnemyFilter.IsPlayerOwnedOrFriendly(em, e)) continue;
+                    if (em.HasComponent<HealingProjectileCD>(e) && em.GetComponentData<HealingProjectileCD>(e).sameFactionHealingPercentage > 0f) continue;
+
+                    float2 dir = projs[i].GetDirection();
+                    if ((!math.all(math.isfinite(dir)) || math.lengthsq(dir) < 1e-4f) && em.HasComponent<ProjectileSetupCD>(e))
+                    {
+                        float rad = em.GetComponentData<ProjectileSetupCD>(e).directionRadians;
+                        if (math.isfinite(rad)) dir = new float2(math.cos(rad), math.sin(rad));
+                    }
+                    if (!math.all(math.isfinite(dir)) || math.lengthsq(dir) < 1e-4f) continue;
+                    dir = math.normalize(dir);
+
+                    float spd = 10f;
+                    if (em.HasComponent<MovementSpeedCD>(e))
+                    {
+                        float rawSpd = em.GetComponentData<MovementSpeedCD>(e).speed;
+                        float mod = em.HasComponent<MovementSpeedModifierCD>(e) ? em.GetComponentData<MovementSpeedModifierCD>(e).Value : 1f;
+                        if (math.isfinite(rawSpd) && math.isfinite(mod))
+                        {
+                            float effSpd = rawSpd * mod;
+                            if (effSpd > 0.05f) spd = effSpd;
+                        }
+                    }
+                    float dmgR = math.isfinite(projs[i].damageRadius) && projs[i].damageRadius > 0.05f ? projs[i].damageRadius : 0.5f;
+                    int ownerId = -1;
+                    if (em.HasComponent<OwnerReferenceCD>(e))
+                    {
+                        Entity ow = em.GetComponentData<OwnerReferenceCD>(e).owner;
+                        if (ow != Entity.Null) ownerId = ow.Index;
+                    }
+                    dst.Add(new LiveProjectile
+                    {
+                        OwnerId = ownerId,
+                        X = p.x,
+                        Y = p.z,
+                        DirX = dir.x,
+                        DirY = dir.y,
+                        Speed = spd,
+                        Radius = dmgR,
+                    });
+                }
+            }
+            return true;
+        }
+        catch { return false; }
     }
 
     private static void CollectNearestMinion(

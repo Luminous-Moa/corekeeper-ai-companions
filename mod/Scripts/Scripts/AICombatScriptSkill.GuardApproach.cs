@@ -522,7 +522,7 @@ public sealed partial class CombatScriptSkill
         {
             var dv = AIEdge.DoorAt(server, n4[i], me);
             if (dv == null) continue;
-            bool ew = !AIDoorPass.PassageEastWest(dv.variation);
+            bool ew = !AIDoorPass.PassageEastWest(dv.kind, dv.variation);
             if (AIBaseEdgeCore.IsDoorSide((wallTile.x, wallTile.y), (n4[i].x, n4[i].y), ew)) return true;
         }
         return false;

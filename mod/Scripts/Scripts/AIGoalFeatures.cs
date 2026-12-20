@@ -19,17 +19,8 @@ public static class AIGoalFeatures
             }
             catch (Exception e) { AIPlayerSpikeMod.LogError("brain: base candidates failed", e); }
         }
-        // Concrete inventory operations are selected through AIInventoryMenu at the public choice surface. Keep base
-        // preparation routes here, but do not also publish the old per-item flat inventory list beside that entry.
-        // The approved life consumer may execute a fully specified storage request directly. Other per-item
-        // inventory operations are offered by the category/item menu, rather than restoring the old flat list.
-        var inventoryGoal = AIGoals.Goal;
-        if ((inventoryGoal.kind == GoalKind.Store || inventoryGoal.kind == GoalKind.Take) && inventoryGoal.slot >= 0 &&
-            !string.IsNullOrEmpty(inventoryGoal.where) && inventoryGoal.where != "base")
-        {
-            try { dest.AddRange(AIInventory.Candidates(server, player, o, curKey)); }
-            catch (Exception e) { AIPlayerSpikeMod.LogError("brain: exact life storage candidates failed", e); }
-        }
+        // Concrete inventory and chest errand operations are supplied through AIInventoryMenu at the choice surface.
+        // Keep base preparation routes above without also publishing legacy per-item inventory rows here.
         // the base's cooking pots (먹거리 자급 3; shared): place one when none is known, put a better pair in, wait, take the dishes out
         if (AIGoals.Goal.kind == GoalKind.Cook) { try { dest.AddRange(AICook.Candidates(server, player, o, curKey)); } catch (Exception e) { AIPlayerSpikeMod.LogError("brain: cook candidates failed", e); } }
         // 2026-11-08 자동 가공: walk to the station, put the material in, take this character's results out, wait beside it

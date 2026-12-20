@@ -19,6 +19,7 @@ public sealed class CraftScriptParams : StepScriptParams
 {
     // the progress clocks per step kind (design 2-0): no progress for this long → a self-recovery step
     public float CraftClockSeconds = 30f, SmeltPutClockSeconds = 30f, PlaceClockSeconds = 30f, ChestClockSeconds = 30f, EquipClockSeconds = 10f;
+    public float DirectClockSeconds = 30f, GiveClockSeconds = 30f;
     // a smelt take step has no clock of its own: the stall alert (AIPlanner.TickSmelt) is told once; still stalled this much
     // longer → blocked (design 2-2, 검수 C1: a keep answer does not make it wait for ever)
     public float SmeltStallMoreSeconds = 60f;
@@ -151,6 +152,7 @@ public sealed class CraftFacts : StepFacts
     public int BaseWaitTicks;
     public bool DirectRunning, DirectEnded, DirectStopPending, OtherSkillRunning;
     public string DirectSupplyWhy = "";
+    public bool WatchStalled;
 }
 
 public enum DirectEndKind { None, Succeeded, Unconfirmed, Blocked }
@@ -280,6 +282,7 @@ public sealed class CraftScriptState : StepScriptState
     public float GiveTrackElapsed;
     public int GiveSightLost;
     float _giveTrackLastAt = -1f;
+    int _watchStallRecoveries;
     public string LastBlocked = "";
 
     public override void ClearCommit() { base.ClearCommit(); _giveTrackLastAt = -1f; }
@@ -296,7 +299,9 @@ public sealed class CraftScriptState : StepScriptState
             case GoalKind.Store: case GoalKind.Take: return P.ChestClockSeconds;
             case GoalKind.Equip: case GoalKind.Hold: case GoalKind.Unequip: return P.EquipClockSeconds;
             case GoalKind.Cook: return P.CookClockSeconds;                                 // 요리 스크립트: the pot's own progress counts (Progressed)
-            default: return -1f;                                                           // give / drop: the give skill's limits (2-5)
+            case GoalKind.Look: case GoalKind.SortChest: return P.DirectClockSeconds;
+            case GoalKind.Drop: return P.GiveClockSeconds;
+            default: return -1f;                                                           // Give uses its 45s tracking limit; Sleep / Use are intentional wait goals
         }
     }
 
@@ -313,6 +318,7 @@ public sealed class CraftScriptState : StepScriptState
             case GoalKind.Craft: case GoalKind.Place: return now.Going && nearer;
             case GoalKind.Smelt: return now.Mode == "take" ? now.SmeltOut > before.SmeltOut || now.SmeltLeft >= 0f && before.SmeltLeft >= 0f && now.SmeltLeft < before.SmeltLeft : now.Going && nearer;
             case GoalKind.Store: case GoalKind.Take: case GoalKind.Give: case GoalKind.Drop:
+            case GoalKind.Look: case GoalKind.SortChest:
                 return nearer;
             case GoalKind.Equip: case GoalKind.Hold: case GoalKind.Unequip: return (now.HandState ?? "") != (before.HandState ?? "");
             // 요리 스크립트 (2026-11-14): put / fill / clear — the confirmed pairs (Done) or the walk nearer; take / wait / no mode — also the
@@ -360,14 +366,15 @@ public sealed class CraftScriptState : StepScriptState
         // a new step (or the first look, or back after a fight): the clocks start over
         if (_stepKey != f.StepKey || _away || now - LastDecisionAt > P.AwaySeconds)
         {
-            if (_stepKey != f.StepKey) { StallSteps = 0; PlaceFails = 0; CookLookAgain = 0; GiveOtherTaken = 0; GiveTrackElapsed = 0f; GiveSightLost = 0; _giveTrackLastAt = -1f; LastBlocked = ""; _lastKey = ""; _accessKey = ""; _namedPick = _namedWalk = false; _lastFailRole = ""; _lastFailWhy = ""; if (f.RunningKey != CommitRunKey) ClearCommit(); }
+            if (_stepKey != f.StepKey) { StallSteps = 0; _watchStallRecoveries = 0; PlaceFails = 0; CookLookAgain = 0; GiveOtherTaken = 0; GiveTrackElapsed = 0f; GiveSightLost = 0; _giveTrackLastAt = -1f; LastBlocked = ""; _lastKey = ""; _accessKey = ""; _namedPick = _namedWalk = false; _lastFailRole = ""; _lastFailWhy = ""; if (f.RunningKey != CommitRunKey) ClearCommit(); }
             _stepKey = f.StepKey; _progressAt = now; _done = f.Done; _dist = f.TargetDist; _hand = f.HandState ?? ""; _smeltOut = f.SmeltOut; _smeltLeft = f.SmeltLeft; _baseWait = f.BaseWaitTicks;
         }
         _away = false; LastDecisionAt = now;
         var before = new CraftFacts { Step = f.Step, Mode = f.Mode, Done = _done, TargetDist = _dist, HandState = _hand, SmeltOut = _smeltOut, SmeltLeft = _smeltLeft, BaseWaitTicks = _baseWait };
-        if (Progressed(before, f))
+        bool progressed = Progressed(before, f);
+        if (progressed)
         {
-            _progressAt = now; if (f.Done > _done) StallSteps = 0;
+            _progressAt = now; if (f.Done > _done) StallSteps = 0; _watchStallRecoveries = 0;
             _done = f.Done; _dist = f.TargetDist; _hand = f.HandState ?? ""; _smeltOut = f.SmeltOut; _smeltLeft = f.SmeltLeft; _baseWait = f.BaseWaitTicks;
         }
         else if (f.TargetDist >= 0f && (_dist < 0f || f.TargetDist < _dist)) _dist = f.TargetDist;
@@ -476,21 +483,31 @@ public sealed class CraftScriptState : StepScriptState
         if (interrupt != null) return interrupt;
         note = noRetreat + noFood;
 
-        // ---- the progress clock (2-0): what was picked brought nothing for the step's clock → a self-recovery step
+        // ---- the progress clock and no-progress watch stall guard
         float clock = ClockOf(f, P);
-        string judged = CommitKey != "" ? CommitKey : _lastKey;
-        // review-b9 좋음 12 (H1): the base design's wait stops the clock — the walk picked before it (the slot taken by another member on
-        // arrival) is not judged while the step waits; PlanWait starts the clock over when it ends
-        if (clock > 0f && judged != "" && string.IsNullOrEmpty(f.PlanWait) && !f.ReplanPending && now - _progressAt >= clock && now - LastStepAt >= P.StallStepGapSeconds && (CommitKey == "" || now - CommitAt >= P.MinHoldSeconds))
+        bool watchAllowed = clock > 0f || f.Step == GoalKind.Give;
+        string judged = CommitKey != "" ? CommitKey : (_lastKey != "" ? _lastKey : (f.DirectRunning ? f.RunningKey : ""));
+        bool canJudgeBase = !string.IsNullOrEmpty(judged) && string.IsNullOrEmpty(f.PlanWait) && !f.ReplanPending
+            && now - LastStepAt >= P.StallStepGapSeconds && (CommitKey == "" || now - CommitAt >= P.MinHoldSeconds);
+        bool clockDue = canJudgeBase && clock > 0f && now - _progressAt >= clock;
+        bool watchStallDue = canJudgeBase && watchAllowed && !progressed && f.WatchStalled;
+        if (clockDue || watchStallDue)
         {
             StallSteps++; LastStepAt = now;
+            if (watchStallDue) _watchStallRecoveries++;
             if (now - _progressAt > P.WasteFloorSeconds) WastedSeconds += now - _progressAt;
-            note += $" [자체 복구 {StallSteps}단계: '{judged}'이(가) {now - _progressAt:F0}초 진척 없어 {P.StallExcludeSeconds:F0}초 뺌]";
+            string stallTag = watchStallDue && !clockDue ? "무진척 감시 정체로" : $"{now - _progressAt:F0}초 진척 없어";
+            note += $" [자체 복구 {StallSteps}단계: '{judged}'이(가) {stallTag} {P.StallExcludeSeconds:F0}초 뺌]";
             bool walkStall = _namedWalk && judged == _lastKey;
             _accessKey = "";
             Defer(judged, now + P.StallExcludeSeconds, DeferKind.Stall, StallWhy); _lastKey = "";
             ClearCommit(); _progressAt = now;
             own = false;
+            bool directChest = f.Step == GoalKind.Look || f.Step == GoalKind.SortChest;
+            if (watchStallDue && _watchStallRecoveries >= 2)
+                return Block($"무진척 감시 정체 재발({_watchStallRecoveries}회): '{judged}' 진척 없음", StepWhy.Stalled, moveBlocked: directChest, access: walkStall);
+            if (directChest && StallSteps >= 2)
+                return Block($"상자 작업 정체({clock:F0}초씩 {StallSteps}회 진척 없음): '{judged}'", StepWhy.Stalled, moveBlocked: true);
             if (StallSteps > P.MaxSelfSteps) return Block($"단계 진척(만든·옮긴 수, 다가감)이 {clock:F0}초씩 {StallSteps}번 없음 — 자체 복구 한도", StepWhy.Stalled, access: walkStall);
         }
         // ---- the smelt take stall (2-2): the alert was told and it stalls on SmeltStallMoreSeconds more

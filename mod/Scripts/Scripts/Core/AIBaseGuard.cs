@@ -670,7 +670,7 @@ public static class AIBaseGuard
     // may plan through own doors allowed that tile, so the A* to the door was 0 tiles and the door step never ran. When
     // the plan does not allow the stand tile (an object it is pressed against, a tile the walk got stuck on), the
     // nearest 4-neighbour it allows. canStand: walkable and no shut door; target: the walk's target (always allowed).
-    public static (int x, int y) PlanFrom(float px, float py, Func<(int x, int y), bool> canStand, Func<(int x, int y), bool> allowed, (int x, int y)? target = null)
+    public static (int x, int y) PlanFrom(float px, float py, Func<(int x, int y), bool> canStand, Func<(int x, int y), bool> allowed, (int x, int y)? target = null, Func<(int x, int y), (int x, int y), bool> edgeAllowed = null)
     {
         var st = StandTile(px, py, canStand);
         if (allowed(st) || target.HasValue && target.Value == st) return st;
@@ -679,6 +679,7 @@ public static class AIBaseGuard
         {
             var u = (st.x + Dx[k], st.y + Dy[k]);
             if (!canStand(u) || !allowed(u)) continue;
+            if (edgeAllowed != null && !edgeAllowed(st, u)) continue;
             double d = (u.Item1 - px) * (u.Item1 - px) + (u.Item2 - py) * (u.Item2 - py);
             if (d < bd) { bd = d; best = u; }
         }
@@ -1860,7 +1861,7 @@ public static class AIBaseGuard
         if (Math.Abs(side) < 0.5f && insideSign != 0)
             side = insideStand || !outsideStand ? insideSign : -insideSign;
         o.dirX = side >= 0f ? ax : -ax; o.dirY = side >= 0f ? ay : -ay;   // from the door towards the side it closes from
-        o.st = new DoorPassState { phase = DoorPhase.Close };
+        o.st = new DoorPassState { phase = DoorPhase.Close, SafetyNet = true };
         o.tail = true; o.fact = ""; o.factShape = ""; o.factTarget = null;
     }
 
@@ -1872,8 +1873,21 @@ public static class AIBaseGuard
         done = o.st.phase == DoorPhase.Done || o.st.phase == DoorPhase.Failed;
         if (done)
         {
-            o.fact = o.st.phase == DoorPhase.Done ? $"지난 문 ({d.x},{d.y}) 닫음({o.st.facts})" : $"지난 문 ({d.x},{d.y}) 닫기 실패: {o.st.fail} — 열린 채(적도 지나감)";
-            o.factShape = o.st.phase == DoorPhase.Done ? $"지난 문 (#,#) 닫음({o.st.factsShape})" : $"지난 문 (#,#) 닫기 실패: {o.st.failShape} — 열린 채(적도 지나감)";
+            if (o.st.phase == DoorPhase.Done && o.st.LeftOpen)
+            {
+                o.fact = $"지난 문 ({d.x},{d.y}) 열린 채 종료(닫기 미완료: {o.st.facts})";
+                o.factShape = $"지난 문 (#,#) 열린 채 종료(닫기 미완료: {o.st.factsShape})";
+            }
+            else if (o.st.phase == DoorPhase.Done)
+            {
+                o.fact = $"지난 문 ({d.x},{d.y}) 닫음({o.st.facts})";
+                o.factShape = $"지난 문 (#,#) 닫음({o.st.factsShape})";
+            }
+            else
+            {
+                o.fact = $"지난 문 ({d.x},{d.y}) 닫기 실패: {o.st.fail} — 열린 채(적도 지나감)";
+                o.factShape = $"지난 문 (#,#) 닫기 실패: {o.st.failShape} — 열린 채(적도 지나감)";
+            }
             o.factTarget = $"({d.x},{d.y})";
             if (o.st.phase == DoorPhase.Done) o.door = null;
             o.tail = false;

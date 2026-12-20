@@ -110,7 +110,7 @@ public sealed partial class InventorySkill
 
     // the giver can walk straight from (from) to (x, y): every tile on the line walkable, no object in view on it, no shut door
     // tiles · blocked · doors are read once per GiveSpotTick (code-review-8 재검수 신-하-1)
-    private static bool StraightClear(AITileReader tiles, HashSet<int2> blocked, Dictionary<int2, (Entity e, ObjectID id, int variation)> doors, float3 from, float x, float y)
+    private static bool StraightClear(AITileReader tiles, HashSet<int2> blocked, Dictionary<int2, DoorFact> doors, float3 from, float x, float y)
     {
         int2 own = AIBody.TileOf(from);
         float len = math.distance(from.xz, new float2(x, y)); int n = math.max(1, (int)math.ceil(len / 0.25f));
@@ -119,7 +119,7 @@ public sealed partial class InventorySkill
             float t = i / (float)n; int2 c = AIBody.TileOf(new float3(math.lerp(from.x, x, t), from.y, math.lerp(from.z, y, t)));
             if (math.all(c == own)) continue;
             if (!tiles.Walkable(c) || blocked.Contains(c)) return false;
-            if (doors.TryGetValue(c, out var dv) && !AIDoorPass.IsOpen(dv.variation)) return false;
+            if (doors.TryGetValue(c, out var dv) && !dv.IsOpen) return false;
         }
         return true;
     }
@@ -139,7 +139,7 @@ public sealed partial class InventorySkill
             }
         var memo = SpotMemo;
         var tiles = new AITileReader(world); var blocked = AIObjects.BlockedInView(world, player, out _);
-        var doors = AIDoorFacts.InWindowLastByTile(world, AIBody.TileOf(recipientPosition), 3);
+        var doors = AIDoorFacts.InWindowFactsLastByTile(world, AIBody.TileOf(recipientPosition), 3);
         var st = _spot.Tick(now, self.x, self.z, recipientPosition.x, recipientPosition.z, others, (x, y) => StraightClear(tiles, blocked, doors, self, x, y), memo.Avoid(now), memo);
         if (!string.IsNullOrEmpty(st.Fact)) Facts.Add(st.Fact);
         if (st.Do == AIGiveSpot.Do.Drop) return null;

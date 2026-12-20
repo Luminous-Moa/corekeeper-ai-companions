@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using Pug.Automation;
+using PugTilemap;
 using Unity.Collections;
 using Unity.Entities;
 using Unity.Mathematics;
@@ -12,14 +14,112 @@ public struct DoorFact
     public int2 Tile;
     public int Variation;
     public DoorKind Kind;
+    public bool IsOpen;
+    public bool IsPowered;
+    public bool IsActivating;
+    public bool IsIndestructible;
+    public bool HasAutoTrigger;
+    public bool CircuitInspected;
+    public int2 TriggerTile;
+    public float TriggerRadius;
+    public string CircuitNote;
 }
 
-// Query order is part of each contract: last per tile, first at a tile, or any open door.
+// ECS-based door classification, open/closed truth, passage axis, and circuit inspection.
 public static class AIDoorFacts
 {
     public static bool IsDoorLike(EntityManager em, Entity e) => em.HasComponent<DoorCD>(e) || em.HasComponent<GateCD>(e);
 
-    // doors (any owner) in a window: tile -> (entity, item, variation)
+    public static DoorKind ClassifyKind(EntityManager em, Entity e)
+    {
+        if (em.HasComponent<ActivatedByElectricityStateCD>(e)) return DoorKind.Auto;
+        if (em.HasComponent<ChangeVariationTriggerCD>(e)) return DoorKind.Manual;
+        return DoorKind.KeyLocked;
+    }
+
+    public static bool IsDoorOpen(EntityManager em, Entity e, ObjectDataCD od)
+    {
+        if (em.HasComponent<ActivatedByElectricityStateCD>(e))
+        {
+            var st = em.GetComponentData<ActivatedByElectricityStateCD>(e).internalState;
+            if (st == ActivatedByElectricityStateCD.State.Activating || st == ActivatedByElectricityStateCD.State.Active) return true;
+            return em.HasComponent<SwapColliderCD>(e) && em.GetComponentData<SwapColliderCD>(e).swap;
+        }
+        if (em.HasComponent<ChangeVariationTriggerCD>(e))
+            return AIDoorPass.IsOpen(od.variation);
+        if (em.HasComponent<SwapColliderCD>(e) && em.GetComponentData<SwapColliderCD>(e).swap)
+            return true;
+        if (em.HasComponent<ChangeVariationWhenContainingObjectCD>(e))
+            return od.variation == em.GetComponentData<ChangeVariationWhenContainingObjectCD>(e).variationToChangeTo;
+        return AIDoorPass.IsOpen(od.variation);
+    }
+
+    public static bool IsDoorOpen(EntityManager em, Entity e)
+    {
+        if (e == Entity.Null || !em.Exists(e) || !em.HasComponent<ObjectDataCD>(e)) return false;
+        return IsDoorOpen(em, e, em.GetComponentData<ObjectDataCD>(e));
+    }
+
+    public static bool IsDoorActivating(EntityManager em, Entity e)
+    {
+        if (!em.HasComponent<ActivatedByElectricityStateCD>(e)) return false;
+        var st = em.GetComponentData<ActivatedByElectricityStateCD>(e).internalState;
+        if (st == ActivatedByElectricityStateCD.State.Activating) return true;
+        return st == ActivatedByElectricityStateCD.State.Initializing
+            && em.HasComponent<StateInfoCD>(e)
+            && em.GetComponentData<StateInfoCD>(e).currentState == StateID.ActivatedByElectricity;
+    }
+
+    public static void ApplyAutoState(DoorPassState st, in DoorFact df)
+    {
+        if (st == null) return;
+        st.AutoPowered = df.IsPowered;
+        st.AutoActivating = df.IsActivating;
+        if (df.CircuitInspected || df.HasAutoTrigger)
+        {
+            st.HasAutoTrigger = df.HasAutoTrigger;
+            st.TriggerX = df.TriggerTile.x;
+            st.TriggerY = df.TriggerTile.y;
+            st.TriggerRadius = df.TriggerRadius;
+        }
+    }
+
+    public static bool IsDoorPowered(EntityManager em, Entity e)
+        => em.HasComponent<ElectricityCD>(e) && em.GetComponentData<ElectricityCD>(e).hasEnoughElectricityToPowerStuff;
+
+    public static bool PassageEastWest(DoorKind kind, int variation)
+        => AIDoorPass.PassageEastWest(kind, variation);
+
+    public static bool PassageEastWest(EntityManager em, Entity e, ObjectDataCD od)
+        => AIDoorPass.PassageEastWest(ClassifyKind(em, e), od.variation);
+
+    public static bool IsPassableDoor(in DoorFact d)
+    {
+        if (d.IsOpen) return true;
+        if (d.Kind == DoorKind.Manual) return true;
+        if (d.Kind == DoorKind.Auto && (d.IsActivating || d.IsPowered || d.HasAutoTrigger)) return true;
+        return false;
+    }
+
+    public static DoorFact ReadFact(EntityManager em, Entity e, int2 tile, ObjectDataCD od)
+    {
+        var kind = ClassifyKind(em, e);
+        return new DoorFact
+        {
+            Entity = e,
+            Id = od.objectID,
+            Tile = tile,
+            Variation = od.variation,
+            Kind = kind,
+            IsOpen = IsDoorOpen(em, e, od),
+            IsPowered = IsDoorPowered(em, e),
+            IsActivating = IsDoorActivating(em, e),
+            IsIndestructible = em.HasComponent<IndestructibleCD>(e) && em.IsComponentEnabled<IndestructibleCD>(e),
+            CircuitNote = "",
+        };
+    }
+
+    // Legacy shape preserved for callers outside door passability (tile -> entity, item, raw variation).
     public static Dictionary<int2, (Entity e, ObjectID id, int variation)> InWindowLastByTile(World server, int2 center, int radius)
     {
         var res = new Dictionary<int2, (Entity, ObjectID, int)>();
@@ -37,7 +137,27 @@ public static class AIDoorFacts
         return res;
     }
 
-    public static DoorFact? FirstAt(World server, int2 tile)
+    // Full ECS door facts per tile within Chebyshev radius (last entity per tile).
+    public static Dictionary<int2, DoorFact> InWindowFactsLastByTile(World server, int2 center, int radius)
+    {
+        var res = new Dictionary<int2, DoorFact>();
+        var em = server.EntityManager;
+        foreach (var ct in new[] { ComponentType.ReadOnly<DoorCD>(), ComponentType.ReadOnly<GateCD>() })
+            using (var q = em.CreateEntityQuery(ct, ComponentType.ReadOnly<ObjectDataCD>(), ComponentType.ReadOnly<LocalTransform>()))
+            using (var ents = q.ToEntityArray(Allocator.Temp))
+                foreach (var e in ents)
+                {
+                    int2 t = AIBody.TileOf(em.GetComponentData<LocalTransform>(e).Position);
+                    if (math.abs(t.x - center.x) > radius || math.abs(t.y - center.y) > radius) continue;
+                    var od = em.GetComponentData<ObjectDataCD>(e);
+                    res[t] = ReadFact(em, e, t, od);
+                }
+        return res;
+    }
+
+    public static DoorFact? FirstAt(World server, int2 tile) => FirstAt(server, tile, false, null);
+
+    public static DoorFact? FirstAt(World server, int2 tile, bool withCircuit, int2? reachFrom = null)
     {
         var em = server.EntityManager;
         using (var q = em.CreateEntityQuery(ComponentType.ReadOnly<ObjectDataCD>(), ComponentType.ReadOnly<LocalTransform>()))
@@ -48,7 +168,9 @@ public static class AIDoorFacts
                 float3 p = em.GetComponentData<LocalTransform>(e).Position;
                 if (!math.all(AIBody.TileOf(p) == tile)) continue;
                 var od = em.GetComponentData<ObjectDataCD>(e);
-                return new DoorFact { Entity = e, Id = od.objectID, Tile = tile, Variation = od.variation, Kind = em.HasComponent<ActivatedByElectricityStateCD>(e) ? DoorKind.Auto : DoorKind.Manual };
+                var fact = ReadFact(em, e, tile, od);
+                if (withCircuit) InspectCircuit(server, ref fact, reachFrom);
+                return fact;
             }
         return null;
     }
@@ -64,8 +186,332 @@ public static class AIDoorFacts
                 if (!IsDoorLike(em, e)) continue;
                 int2 dt = AIBody.TileOf(em.GetComponentData<LocalTransform>(e).Position);
                 if (math.abs(dt.x - center.x) > radius || math.abs(dt.y - center.y) > radius || excluded(dt)) continue;
-                if (AIDoorPass.IsOpen(em.GetComponentData<ObjectDataCD>(e).variation)) openDoors.Add(dt);
+                var od = em.GetComponentData<ObjectDataCD>(e);
+                if (IsDoorOpen(em, e, od)) openDoors.Add(dt);
             }
         return openDoors;
+    }
+
+    // Traverses connected circuit tiles/entities (up to ElectricityMaxSpreadLength) to locate proximity auto triggers
+    // and collect factual circuit clues (switches, power sources, protection) without operating any switch.
+    public static void InspectCircuit(World server, ref DoorFact fact, int2? reachFrom = null)
+    {
+        fact.CircuitInspected = true;
+        if (fact.Kind == DoorKind.KeyLocked)
+        {
+            fact.CircuitNote = fact.IsIndestructible ? "열쇠·장치 잠금, 보호 구역" : "열쇠·장치 잠금";
+            return;
+        }
+        if (fact.Kind != DoorKind.Auto)
+        {
+            if (fact.IsIndestructible) fact.CircuitNote = "보호 구역";
+            return;
+        }
+        try
+        {
+            var em = server.EntityManager;
+            int maxDist = ElectricityCD.ElectricityMaxSpreadLength;
+            var elecByTile = new Dictionary<int2, List<Entity>>();
+            using (var eq = em.CreateEntityQuery(
+                ComponentType.ReadOnly<ElectricityCD>(),
+                ComponentType.ReadOnly<ObjectDataCD>(),
+                ComponentType.ReadOnly<LocalTransform>()))
+            using (var ents = eq.ToEntityArray(Allocator.Temp))
+            {
+                for (int i = 0; i < ents.Length; i++)
+                {
+                    var e = ents[i];
+                    if (em.HasComponent<EntityDestroyedCD>(e) && em.IsComponentEnabled<EntityDestroyedCD>(e)) continue;
+                    int2 t = AIBody.TileOf(em.GetComponentData<LocalTransform>(e).Position);
+                    if (math.abs(t.x - fact.Tile.x) > maxDist || math.abs(t.y - fact.Tile.y) > maxDist) continue;
+                    if (!elecByTile.TryGetValue(t, out var list)) elecByTile[t] = list = new List<Entity>(1);
+                    list.Add(e);
+                }
+            }
+
+            var connByTile = new Dictionary<int2, ElectricityConnectionCD>();
+            using (var cq = em.CreateEntityQuery(ComponentType.ReadOnly<ElectricityConnectionCD>()))
+            using (var cents = cq.ToEntityArray(Allocator.Temp))
+            {
+                for (int i = 0; i < cents.Length; i++)
+                {
+                    var e = cents[i];
+                    if (em.HasComponent<EntityDestroyedCD>(e) && em.IsComponentEnabled<EntityDestroyedCD>(e)) continue;
+                    var conn = em.GetComponentData<ElectricityConnectionCD>(e);
+                    if (math.abs(conn.position.x - fact.Tile.x) > maxDist || math.abs(conn.position.y - fact.Tile.y) > maxDist) continue;
+                    if (!connByTile.TryGetValue(conn.position, out var prev) || (conn.prioritize && !prev.prioritize))
+                        connByTile[conn.position] = conn;
+                }
+            }
+
+            var pseudoCircuits = new HashSet<int2>();
+            using (var pq = em.CreateEntityQuery(ComponentType.ReadOnly<PseudoTileCD>(), ComponentType.ReadOnly<LocalTransform>()))
+            using (var pents = pq.ToEntityArray(Allocator.Temp))
+            {
+                for (int i = 0; i < pents.Length; i++)
+                {
+                    var e = pents[i];
+                    if (em.HasComponent<EntityDestroyedCD>(e) && em.IsComponentEnabled<EntityDestroyedCD>(e)) continue;
+                    if (em.GetComponentData<PseudoTileCD>(e).tileType != TileType.circuitPlate) continue;
+                    int2 t = AIBody.TileOf(em.GetComponentData<LocalTransform>(e).Position);
+                    if (math.abs(t.x - fact.Tile.x) <= maxDist && math.abs(t.y - fact.Tile.y) <= maxDist)
+                        pseudoCircuits.Add(t);
+                }
+            }
+
+            var tr = new AITileReader(server);
+            var layerBuf = new List<TileCD>(8);
+            var visited = new HashSet<int2> { fact.Tile };
+            var queue = new Queue<(int2 t, int d)>();
+            queue.Enqueue((fact.Tile, 0));
+
+            bool hasReachTrig = false;
+            int2 bestTrigTile = default;
+            float bestTrigRadius = 0f;
+            float bestTrigScore = float.MaxValue;
+
+            bool hasUnreachTrig = false;
+            int2 unreachTrigTile = default;
+
+            bool hasSwitch = false;
+            int2 switchTile = default;
+            bool switchOff = false;
+            int switchDist = int.MaxValue;
+
+            bool hasSource = false;
+            int2 sourceTile = default;
+
+            HashSet<int2> reachSet = null;
+            List<int2> approachTiles = null;
+            if (reachFrom.HasValue)
+            {
+                reachSet = LocalReachWithoutDoor(tr, server, reachFrom.Value, fact.Tile);
+                approachTiles = CollectApproachTiles(tr, fact.Tile, reachFrom.Value, reachSet);
+            }
+
+            // Direction order matches Pug.Automation.ElectricityDirection: East(0), North(1), South(2), West(3); opposite is 3 - k.
+            int2[] dirs = { new int2(1, 0), new int2(0, 1), new int2(0, -1), new int2(-1, 0) };
+            while (queue.Count > 0)
+            {
+                var cur = queue.Dequeue();
+                bool curBlockedByEntity = false;
+                if (elecByTile.TryGetValue(cur.t, out var list))
+                {
+                    for (int i = 0; i < list.Count; i++)
+                    {
+                        var e = list[i];
+                        if (e == fact.Entity) continue;
+                        var elec = em.GetComponentData<ElectricityCD>(e);
+                        var od = em.GetComponentData<ObjectDataCD>(e);
+                        if (IsEntityBlockingElectricity(in elec, in od))
+                            curBlockedByEntity = true;
+
+                        if (em.HasComponent<ChangeVariationWhenObjectNearbyCD>(e))
+                        {
+                            var nb = em.GetComponentData<ChangeVariationWhenObjectNearbyCD>(e);
+                            if (nb.objectID == ObjectID.None && !nb.ignorePlayerFaction)
+                            {
+                                float3 rawPos = em.GetComponentData<LocalTransform>(e).Position + nb.offset;
+                                int2 rawTile = AIBody.TileOf(rawPos);
+                                float rad = math.max(0.50f, nb.radius);
+                                if (TryPickTriggerStand(tr, rawPos.xz, rawTile, rad, fact.Tile, reachSet, approachTiles, out int2 standTile))
+                                {
+                                    float score = math.distance((float2)standTile, (float2)fact.Tile);
+                                    if (score < bestTrigScore)
+                                    {
+                                        hasReachTrig = true;
+                                        bestTrigScore = score;
+                                        bestTrigTile = standTile;
+                                        bestTrigRadius = math.all(standTile == rawTile)
+                                            ? rad
+                                            : math.clamp(rad - math.distance((float2)standTile, rawPos.xz), 0.40f, 0.65f);
+                                    }
+                                }
+                                else if (!hasUnreachTrig)
+                                {
+                                    hasUnreachTrig = true;
+                                    unreachTrigTile = rawTile;
+                                }
+                            }
+                        }
+
+                        if (!IsDoorLike(em, e) && em.HasComponent<ChangeVariationTriggerCD>(e)
+                            && (elec.blocksElectricity || elec.blocksElectricityOnSpecificVariation || elec.sourceEnergy > 0))
+                        {
+                            bool isOff = elec.blocksElectricityOnSpecificVariation
+                                ? od.variation == elec.blocksElectricityOnSpecificVariationValue
+                                : elec.sourceEnergy > 0 ? od.variation == 0 : elec.blocksElectricity;
+                            if (cur.d < switchDist)
+                            {
+                                hasSwitch = true;
+                                switchDist = cur.d;
+                                switchTile = cur.t;
+                                switchOff = isOff;
+                            }
+                        }
+
+                        if (!IsDoorLike(em, e) && elec.sourceEnergy > 0 && !elec.blocksElectricityOnSpecificVariation
+                            && !em.HasComponent<ChangeVariationTriggerCD>(e))
+                        {
+                            if (!hasSource) { hasSource = true; sourceTile = cur.t; }
+                        }
+                    }
+                }
+
+                if (cur.d >= maxDist) continue;
+                bool hasCurConn = connByTile.TryGetValue(cur.t, out var curConn);
+                if (cur.d > 0 && ((hasCurConn && curConn.mode == CircuitConnectionMode.None) || curBlockedByEntity))
+                    continue;
+                for (int k = 0; k < 4; k++)
+                {
+                    int revDir = 3 - k;
+                    if (cur.d > 0 && hasCurConn && curConn.direction != ElectricityDirectionMask.All
+                        && curConn.direction == (ElectricityDirectionMask)(1 << k))
+                        continue;
+                    int2 nt = cur.t + dirs[k];
+                    if (visited.Contains(nt)) continue;
+                    bool hasNtConn = connByTile.TryGetValue(nt, out var ntConn);
+                    if (hasNtConn && ntConn.direction != ElectricityDirectionMask.All
+                        && ((uint)ntConn.direction & (1u << revDir)) == 0)
+                        continue;
+                    if (!hasNtConn && !elecByTile.ContainsKey(nt) && !pseudoCircuits.Contains(nt) && !HasCircuitPlate(tr, nt, layerBuf))
+                        continue;
+                    visited.Add(nt);
+                    queue.Enqueue((nt, cur.d + 1));
+                }
+            }
+
+            if (hasReachTrig)
+            {
+                fact.HasAutoTrigger = true;
+                fact.TriggerTile = bestTrigTile;
+                fact.TriggerRadius = bestTrigRadius;
+            }
+
+            var parts = new List<string>(4);
+            parts.Add(fact.IsPowered ? "전원 켜짐" : "전원 꺼짐");
+            if (hasReachTrig) parts.Add($"근접 감지기 ({bestTrigTile.x},{bestTrigTile.y})");
+            else if (hasUnreachTrig) parts.Add($"근접 감지기 ({unreachTrigTile.x},{unreachTrigTile.y}) 반대쪽");
+            if (hasSwitch) parts.Add($"연결된 스위치 ({switchTile.x},{switchTile.y}) {(switchOff ? "꺼짐" : "켜짐")}");
+            else if (!fact.IsPowered) parts.Add(hasSource ? $"전원 ({sourceTile.x},{sourceTile.y})" : "연결된 전원 없음");
+            if (fact.IsIndestructible) parts.Add("보호 구역");
+            fact.CircuitNote = string.Join(", ", parts);
+        }
+        catch (Exception e)
+        {
+            AIPlayerSpikeMod.LogError("door facts: circuit inspection failed", e);
+            fact.CircuitNote = fact.IsPowered ? "전원 켜짐" : "전원 꺼짐";
+            if (fact.IsIndestructible) fact.CircuitNote += ", 보호 구역";
+        }
+    }
+
+    private static bool HasCircuitPlate(AITileReader tr, int2 tile, List<TileCD> buf)
+    {
+        buf.Clear();
+        tr.Read(tile, out _, buf);
+        for (int i = 0; i < buf.Count; i++)
+            if (buf[i].tileType == TileType.circuitPlate) return true;
+        return false;
+    }
+
+    private static HashSet<int2> LocalReachWithoutDoor(AITileReader tr, World server, int2 from, int2 doorTile)
+    {
+        var shut = new HashSet<int2> { doorTile };
+        var nearDoors = InWindowFactsLastByTile(server, doorTile, 12);
+        foreach (var kv in nearDoors)
+            if (!kv.Value.IsOpen) shut.Add(kv.Key);
+
+        int minX = math.min(from.x, doorTile.x) - 8;
+        int maxX = math.max(from.x, doorTile.x) + 8;
+        int minY = math.min(from.y, doorTile.y) - 8;
+        int maxY = math.max(from.y, doorTile.y) + 8;
+
+        var reached = new HashSet<int2>();
+        var q = new Queue<int2>();
+        if (!shut.Contains(from)) { reached.Add(from); q.Enqueue(from); }
+        int2[] dirs = { new int2(1, 0), new int2(-1, 0), new int2(0, 1), new int2(0, -1) };
+        int limit = 450;
+        while (q.Count > 0 && reached.Count < limit)
+        {
+            var cur = q.Dequeue();
+            for (int i = 0; i < 4; i++)
+            {
+                int2 nt = cur + dirs[i];
+                if (nt.x < minX || nt.x > maxX || nt.y < minY || nt.y > maxY) continue;
+                if (reached.Contains(nt) || shut.Contains(nt)) continue;
+                if (!tr.Walkable(nt)) continue;
+                reached.Add(nt);
+                q.Enqueue(nt);
+            }
+        }
+        return reached;
+    }
+
+    private static bool IsEntityBlockingElectricity(in ElectricityCD elec, in ObjectDataCD od)
+        => elec.blocksElectricity
+           || (elec.blocksElectricityOnSpecificVariation && od.variation == elec.blocksElectricityOnSpecificVariationValue);
+
+    private static List<int2> CollectApproachTiles(AITileReader tr, int2 doorTile, int2 reachFrom, HashSet<int2> reachSet)
+    {
+        var list = new List<int2>(4);
+        int2[] card = { new int2(1, 0), new int2(-1, 0), new int2(0, 1), new int2(0, -1) };
+        for (int i = 0; i < card.Length; i++)
+        {
+            int2 n = doorTile + card[i];
+            if (tr.Walkable(n) && (reachSet == null || reachSet.Contains(n)))
+                list.Add(n);
+        }
+        if (math.distance((float2)reachFrom, (float2)doorTile) <= 2.2f && !math.all(reachFrom == doorTile) && tr.Walkable(reachFrom) && !list.Contains(reachFrom))
+            list.Add(reachFrom);
+        return list;
+    }
+
+    private static bool LineWalkable(AITileReader tr, int2 from, int2 to, int2 doorTile, HashSet<int2> reachSet)
+    {
+        if (math.all(from == to)) return true;
+        float dist = math.distance((float2)from, (float2)to);
+        int steps = math.max(1, (int)math.ceil(dist / 0.25f));
+        for (int i = 1; i <= steps; i++)
+        {
+            float t = i / (float)steps;
+            int2 c = new int2((int)math.round(math.lerp(from.x, to.x, t)), (int)math.round(math.lerp(from.y, to.y, t)));
+            if (math.all(c == doorTile)) return false;
+            if (!tr.Walkable(c)) return false;
+            if (reachSet != null && !reachSet.Contains(c)) return false;
+        }
+        return true;
+    }
+
+    private static bool TryPickTriggerStand(AITileReader tr, float2 rawPosXZ, int2 rawTile, float radius, int2 doorTile, HashSet<int2> reachSet, List<int2> approachTiles, out int2 standTile)
+    {
+        standTile = rawTile;
+        bool DirectReachable(int2 u)
+        {
+            if (math.all(u == doorTile) || !tr.Walkable(u)) return false;
+            if (reachSet != null && !reachSet.Contains(u)) return false;
+            if (approachTiles != null)
+            {
+                if (approachTiles.Count == 0) return false;
+                for (int i = 0; i < approachTiles.Count; i++)
+                    if (LineWalkable(tr, approachTiles[i], u, doorTile, reachSet)) return true;
+                return false;
+            }
+            return true;
+        }
+        if (math.distance((float2)rawTile, rawPosXZ) <= math.max(0.50f, radius - 0.15f) && DirectReachable(rawTile)) return true;
+        if (radius <= 0.7f) return false;
+        int r = (int)math.floor(math.min(4f, radius - 0.15f));
+        float best = float.MaxValue;
+        bool found = false;
+        for (int dx = -r; dx <= r; dx++)
+            for (int dy = -r; dy <= r; dy++)
+            {
+                int2 u = rawTile + new int2(dx, dy);
+                if (math.distance((float2)u, rawPosXZ) > radius - 0.15f) continue;
+                if (!DirectReachable(u)) continue;
+                float dDoor = math.distance((float2)u, (float2)doorTile);
+                if (dDoor < best) { best = dDoor; standTile = u; found = true; }
+            }
+        return found;
     }
 }

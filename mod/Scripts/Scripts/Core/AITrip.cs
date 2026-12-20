@@ -106,16 +106,19 @@ public sealed class AITrip
     private string GateWords() => HasGate ? $"; 마지막 관문 ({Gate.x},{Gate.y})" : "";
     private string GateShape() => HasGate ? "; 마지막 관문 (#,#)" : "";
 
-    // 검수 3 M2: the rest of a leg walked on without a search (TunnelSkill.ContinueLeg, ≤ one leg's tiles) holds only while each tile
-    // is as planned — an open tile still one the walk accepts, a wall to dig still a wall (a root / an object to break: its own child
-    // reads it). The index of the first tile that is not (the walk plans again from where it stands), -1 when all hold
+    // Checks whether any remaining tile on a walked leg no longer matches its planned state (open, wall, or break obstacle).
     public enum RestTile { Open, Wall, Break }
     public static int RestChanged(int n, Func<int, RestTile> planned, Func<int, bool> walkable, Func<int, bool> wallThere)
+        => RestChanged(n, planned, walkable, wallThere, null);
+
+    public static int RestChanged(int n, Func<int, RestTile> planned, Func<int, bool> walkable, Func<int, bool> wallThere, Func<int, bool> breakThere)
     {
         for (int i = 0; i < n; i++)
         {
             var k = planned(i);
-            if (k == RestTile.Open ? !walkable(i) : k == RestTile.Wall && !wallThere(i)) return i;
+            if (k == RestTile.Open) { if (!walkable(i)) return i; }
+            else if (k == RestTile.Wall) { if (!wallThere(i)) return i; }
+            else if (k == RestTile.Break) { if (breakThere != null && !breakThere(i)) return i; }
         }
         return -1;
     }

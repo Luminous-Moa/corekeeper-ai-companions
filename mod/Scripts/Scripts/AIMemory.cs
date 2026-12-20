@@ -197,7 +197,7 @@ public static class AIMemory
         if (w == _world) return true;
         if (_world != null) Save(true);
         _world = w;
-        _ores.Clear(); _stations.Clear(); _noDamage.Clear(); _bosses.Clear(); S._findBook.Clear(); AIDrops.Clear(); AIObjects.ClearMemory(); AIBlastWatch.Clear(); AIDetonateRules.UnlitWorld(w); AIBase.ClearMemory(); AIFarm.ClearMemory(); AICook.ClearMemory(); AISmelt.ClearMemory(); AIEdge.ClearWorld(); _dirty = false;   // 호스트문채집 검수 2 N3: another world — the edge memory and my doors (ClearWorld; the test command's ClearMemory keeps my doors)
+        _ores.Clear(); _stations.Clear(); _noDamage.Clear(); _bosses.Clear(); S._findBook.Clear(); AIDrops.Clear(); AIObjects.ClearMemory(); AIWalkStep.ClearFailedDoorCache(); AIBlastWatch.Clear(); AIDetonateRules.UnlitWorld(w); AIBase.ClearMemory(); AIFarm.ClearMemory(); AICook.ClearMemory(); AISmelt.ClearMemory(); AIEdge.ClearWorld(); _dirty = false;   // 호스트문채집 검수 2 N3: another world — the edge memory and my doors (ClearWorld; the test command's ClearMemory keeps my doors)
         _path = Path.Combine(CharDir(w, true), "memory.json");
         try
         {

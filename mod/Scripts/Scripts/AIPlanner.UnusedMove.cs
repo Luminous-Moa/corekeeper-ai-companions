@@ -28,7 +28,7 @@ public static partial class AIPlanner
     }
 
     // The marked gear moves in the main base. Failed items of this plan are excluded.
-    internal static List<GearMove> UnusedBagMoves(World server, Entity player, string label, ICollection<string> failed, Action<GearPiece, ChestBlock> blocked, AITunnel.MaterialPlans materialPlans, out int unusedWaiting)
+    internal static List<GearMove> UnusedBagMoves(World server, Entity player, string label, ICollection<string> failed, Action<GearPiece, ChestBlock> blocked, AITunnel.MaterialPlans materialPlans, out int unusedWaiting, ChestSlotReserve reserve)
     {
         unusedWaiting = 0;
         var none = new List<GearMove>();
@@ -52,7 +52,7 @@ public static partial class AIPlanner
             if (unusedOk)
             {
                 unusedRoom = new UnusedRoom(rows, roles, at.x, at.z, (cx, cy) => AIWayLayer.Memory.ChestRank(new int2(cx, cy)));
-                unusedTo = AIUnusedMove.UnusedTo(unusedRoom, () => AIShare.UnusedTakeSpare(mainId, rows, roles));
+                unusedTo = AIUnusedMove.UnusedTo(unusedRoom, () => AIShare.UnusedTakeSpare(mainId, rows, roles, reserve));
             }
             var main = AIShareBases.Main(AIShare.SharedBases());
             bool shareMissReported = false;
@@ -66,12 +66,13 @@ public static partial class AIPlanner
                     return null;
                 }
                 var misses = blocked == null ? null : new ChestBlocks();
-                var spot = AIShare.DepositChestInInternal(server, player, id, at.x, at.z, main, materialPlans: materialPlans, maxRank: 2, onRankSkipped: v => shareMissReported = v, blocks: misses);
+                var spot = AIShare.DepositChestInInternal(server, player, id, at.x, at.z, main, materialPlans: materialPlans, maxRank: 2, onRankSkipped: v => shareMissReported = v, blocks: misses, reserve: reserve);
                 if (spot == null && misses != null)
                 {
                     blocked(p, misses.Summary(true, "나눔", UnixNow));
                     shareMissReported = true;
                 }
+                if (spot != null) reserve?.Reserve(spot, p.Item, 1, AIShare.StackOf(id));
                 return spot?.Key;
             };
             var deferred = new List<GearMoveDeferredNote>();
@@ -103,7 +104,7 @@ public static partial class AIPlanner
         }
     }
 
-    internal static List<PlanStep> UnusedSteps(World server, Entity player, string label, ICollection<string> failed, List<ChestBlock> missedBlocks, List<EventRecord> missedEvents, out Action emitWaiting, AITunnel.MaterialPlans materialPlans = null)
+    internal static List<PlanStep> UnusedSteps(World server, Entity player, string label, ICollection<string> failed, List<ChestBlock> missedBlocks, List<EventRecord> missedEvents, out Action emitWaiting, AITunnel.MaterialPlans materialPlans, ChestSlotReserve reserve)
     {
         emitWaiting = null;
         var res = new List<PlanStep>();
@@ -116,7 +117,7 @@ public static partial class AIPlanner
             missedEvents.Add(EventRecord.StorageTidyNoChest(p?.Item, p == null ? 0 : 1, null, reason: reason.Words));
             missedBlocks.Add(reason);
         }
-        var moves = UnusedBagMoves(server, player, label, failed, ReportMiss, materialPlans, out int waiting);
+        var moves = UnusedBagMoves(server, player, label, failed, ReportMiss, materialPlans, out int waiting, reserve);
         foreach (var mv in moves)
         {
             var st = new PlanStep("store", mv.Item, 1, mv.To, slot: mv.Slot);
@@ -124,12 +125,23 @@ public static partial class AIPlanner
         }
         if (waiting > 0)
         {
+            bool hasUnusedChest = false;
+            try
+            {
+                var roles = AIShare.UnusedMainRoles(server, out string mainId);
+                if (roles != null && mainId != null)
+                {
+                    var rows = AIChestSortBase.Rows(mainId, out bool live);
+                    if (live && rows != null) hasUnusedChest = AIUnusedMove.HasAnyUnusedChest(rows, roles);
+                }
+            }
+            catch { }
             string me = AIAgent.Cur?.Name ?? "";
             emitWaiting = () =>
             {
-                if (run.Said.Add("wait:" + waiting))
+                if (run.Said.Add("wait:" + waiting + ":" + (hasUnusedChest ? "1" : "0")))
                 {
-                    AddEventRecord(EventRecord.StorageUnusedNoRoom(waiting), force: true);
+                    AddEventRecord(EventRecord.StorageUnusedNoRoom(waiting, hasUnusedChest: hasUnusedChest), force: true);
                     AIPlayerSpikeMod.Log($"UNUSED-MOVE {me}: {waiting} 안씀 piece(s) wait — no [안 씀] room, no empty spare (Q5 (a): one chest may be placed)");
                 }
             };
@@ -202,7 +214,8 @@ public static partial class AIPlanner
             }
             else
             {
-                var f = AIUnusedGearFacts.Read(server, player, true, out _);
+                var f = AIUnusedGearFacts.Read(server, player, true, out var unusedChests);
+                StoreSettleUnused(server, player, f, unusedChests);
                 var cp = AIUnusedMove.SharedPiece(f.Pieces, x, y, mv.Item, mv.Variation, mv.Dur, j);
                 if (cp != null) j.SharedInto(mv.Key, cp, AIUnusedGear.KindBest(f.Pieces, cp.Kind), unix); else j.Forget(mv.Key);
                 AddEventRecord(EventRecord.StorageGearMoved(mv.Item, mv.Slot, tile, true), force: true);

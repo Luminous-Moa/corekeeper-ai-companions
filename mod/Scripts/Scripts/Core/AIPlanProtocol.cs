@@ -73,6 +73,8 @@ public sealed class PlanAnswer
     public int GoalKeep = -1, GoalSlot = -1;
     public int[] GoalSlots;
     public bool GoalAll, GoalSlotsInvalid, GoalAllInvalid, GoalAllGiven, GoalCountGiven;
+    public string GoalFrom;
+    public bool GoalFromInvalid;
     public bool GoalOtherField;   // look / sort_chest: the goal carried a field these verbs do not take (ChestPointOtherField)
     public int GoalMaxCount = -1;
     public int GoalMaxOrder = -1;
@@ -162,6 +164,7 @@ public static class AIPlanProtocol
                 p.GoalSlot = GoalOptionalInt(g, "slot");
                 p.GoalSlots = GoalOptionalIntArray(g, "slots", out p.GoalSlotsInvalid);
                 p.GoalAll = GoalOptionalBool(g, "all", out p.GoalAllGiven, out p.GoalAllInvalid);
+                p.GoalFrom = GoalOptionalString(g, "from", out p.GoalFromInvalid);
                 p.GoalCountGiven = g.ContainsKey("count");
                 p.GoalOtherField = ChestPointOtherField(g);
                 p.GoalMaxCount = ExplicitMaxCount(g);
@@ -248,6 +251,7 @@ public static class AIPlanProtocol
                     {
                         step.Slots = GoalOptionalIntArray(st, "slots", out step.SlotsInvalid);
                         step.All = GoalOptionalBool(st, "all", out step.AllGiven, out step.AllInvalid);
+                        step.From = GoalOptionalString(st, "from", out step.FromInvalid);
                         step.CountGiven = st.ContainsKey("count");
                         step.OtherField = ChestPointOtherField(st);
                         if (AIGoalCount.Counted(step.Do)) step.CountIs = AIGoalCount.Normalize(Raw(st, "count_is"));
@@ -410,7 +414,7 @@ public static class AIPlanProtocol
         if (action == "maintain")
         {
             if (!d.TryGetValue("count", out var maintenanceCount)) return -1;
-            return maintenanceCount is double single && single == 1 ? 1 : -2;
+            return maintenanceCount is double mn && mn >= 1 && mn <= int.MaxValue && mn == System.Math.Floor(mn) ? (int)mn : -2;
         }
         if (action != "farm" && action != "cook" && action != "smelt" && !Direct(action)) return Int(d, "count");
         if (!d.TryGetValue("count", out var value) || value == null) return -1;
@@ -482,6 +486,16 @@ public static class AIPlanProtocol
         if (value is bool b) { given = true; return b; }
         invalid = true;
         return false;
+    }
+
+    // Parses an optional string field; omitted or null is valid omission, non-string sets invalid.
+    private static string GoalOptionalString(Dictionary<string, object> d, string key, out bool invalid)
+    {
+        invalid = false;
+        if (d == null || !d.TryGetValue(key, out var value) || value == null) return null;
+        if (value is string text) return text;
+        invalid = true;
+        return null;
     }
 
     public static List<CoopInput> ReadCoop(object value)

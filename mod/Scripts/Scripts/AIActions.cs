@@ -29,7 +29,7 @@ public static class AIActions
         ["eat"] = new AIAction { Make = c => new EatSkill(c.itemId, c.itemVariation) { CombatOwned = c.combatHeal || AIBrain.InCombatNow || AICombatChoices.On }, Stale = EatStale },
         ["craft"] = new AIAction { Make = c => AICraft.Make(c), Stale = (w, p, c) => AICraft.Stale(w, p, c) },
         ["maintain"] = new AIAction { Make = c => AIMaintenance.Make(c), Stale = (w, p, c) => AIMaintenance.Stale(w, p, c) },
-        ["break"] = new AIAction { Make = c => new BreakSkill(c.entity) },
+        ["break"] = new AIAction { Make = c => new BreakSkill(c.entity), Stale = BreakStale },
         ["grave"] = new AIAction { Make = c => c.key != null && c.key.StartsWith(AIGrave.GroundKeyHead, StringComparison.Ordinal) ? (AISkill)new GroundWaitSkill(c.key) : new BreakSkill(c.entity, true), Stale = (w, p, c) => AIGrave.Stale(w, p, c) },
         ["place"] = new AIAction { Make = c => c.placeAt ? MakePlaceAt(c) : new PlaceSkill(c.itemId), Stale = PlaceStale },
         // 코어-안전지대 단계 2: the base edge (AIEdge.cs)
@@ -118,13 +118,20 @@ public static class AIActions
         if (cell.HasImmune) return AIMapWhy.ImmuneWallReason;
         if (AIWallData.TryGet(server, cell.Wall.tileset, out _, out _, out ObjectID obj) && AIWayLayer.PlacedWallCloser(server, player)(c.tile, obj))
             return "기지 안 놓인 벽으로 분류되어 채집 불가";
-        if (AIEdge.IsProtectedWall(c.tile)) return "공용 기지 둘레·문 옆 벽이라 채집 불가";
+        if (AIEdge.IsProtectedGatherWall(c.tile)) return "공용 기지·기지 범위 벽이라 채집 불가";
         return null;
     }
 
     private static string RootStale(World server, Entity player, AICandidate c)
     {
+        if (!RootSkill.IsRoot(new AITileReader(server), c.tile)) return "대상 큰 뿌리가 이미 없음";
         if (AIEdge.IsProtectedRoot(c.tile)) return "공용 기지 둘레·문 옆 큰 뿌리라 채집 불가";
+        return null;
+    }
+
+    private static string BreakStale(World server, Entity player, AICandidate c)
+    {
+        if (!BreakSkill.IsAlive(server.EntityManager, c.entity)) return "대상 물체가 이미 없음";
         return null;
     }
 
@@ -132,9 +139,13 @@ public static class AIActions
     private static string PlaceStale(World server, Entity player, AICandidate c)
     {
         if (!c.placeAt) return null;
-        if (!AIPlaceSpot.ForTile(server, player, c.itemId, c.tile, false, null, c.placeStand, out _, out string why))
+        if (!AIPlaceSpot.ForTile(server, player, c.itemId, c.tile, false, null, c.placeStand, out _, out string why, out _, out _, out _, out bool targetGone))
         {
-            if (c.placeDebtFill) AIBrain.DigFillDebtStale(c.tile, why);
+            if (c.placeDebtFill)
+            {
+                if (targetGone) AIBrain.DigFillDebtAlreadyWalled(c.tile);
+                else AIBrain.DigFillDebtStale(c.tile, why);
+            }
             return why;
         }
         return null;

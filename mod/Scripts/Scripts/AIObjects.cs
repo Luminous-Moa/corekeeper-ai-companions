@@ -24,11 +24,26 @@ public static class AIObjects
     // through it and the walk stuck three times on the same spot, over and over (memory test t=957-1226: (-63,55.55),
     // (-62,67.55), (-61,52.45), every SEND there said "1 under the AI"; the game's own path search said "no path"
     // because the AI's start was inside the object's tile).
-    private const float UnderMargin = 0.35f;   // ~ the player body half width: closer to an edge = pressed against it
-    // one result per character per frame: BuildCandidates asked this once and every tunnel plan again (8-10 times a
-    // build, each a query over every object with a collider)
-    private static readonly Dictionary<Entity, (int frame, int2 me, HashSet<int2> set, string note)> _frame = new Dictionary<Entity, (int, int2, HashSet<int2>, string)>();
+    private const float UnderMargin = 0.35f;
+    private static readonly Dictionary<Entity, (int frame, int2 me, float2 mePos, HashSet<int2> set, string note)> _frame = new Dictionary<Entity, (int, int2, float2, HashSet<int2>, string)>();
+    private static readonly Dictionary<Entity, (int frame, int2 me, HashSet<int2> set)> _staticFrame = new Dictionary<Entity, (int, int2, HashSet<int2>)>();
     private static readonly Dictionary<Entity, (int frame, int2 me, HashSet<int2> set)> _occFrame = new Dictionary<Entity, (int, int2, HashSet<int2>)>();
+
+    private static bool IsDestroyed(EntityManager em, Entity e)
+        => em.HasComponent<EntityDestroyedCD>(e) && em.IsComponentEnabled<EntityDestroyedCD>(e);
+
+    // Computes an object's tile footprint origin and size with DirectionCD rotation applied.
+    private static void FootprintOf(EntityManager em, Entity e, float3 pos, ObjectInfo info, out int2 baseT, out int2 size)
+    {
+        size = info != null ? new int2(math.max(1, info.prefabTileSize.x), math.max(1, info.prefabTileSize.y)) : new int2(1, 1);
+        int2 corner = info != null ? new int2(info.prefabCornerOffset.x, info.prefabCornerOffset.y) : int2.zero;
+        if (em.HasComponent<DirectionCD>(e))
+        {
+            em.GetComponentData<DirectionCD>(e).GetPrefabOffsetAndTileSize(corner, size, out corner, out size);
+            size = new int2(math.max(1, size.x), math.max(1, size.y));
+        }
+        baseT = AIBody.TileOf(pos) + corner;
+    }
 
     // A player or creature body within ~1 tile of t (a walk stopped by a body is not a blocked tile).
     public static bool BodyNear(World server, Entity player, int2 t)
@@ -72,7 +87,7 @@ public static class AIObjects
     private static long EntKey(Entity e) => ((long)e.Index << 32) | (uint)e.Version;
     // 검수 F5: another world (AIMemory.Ensure): the large objects and per-frame results of the last one go
     // (the keys are entities, which a new world numbers again)
-    public static void ClearMemory() { _bigSeen.Clear(); _frame.Clear(); _occFrame.Clear(); _what.Clear(); _critterOnly.Clear(); _craftable = null; CraftableComplete = false; }
+    public static void ClearMemory() { _bigSeen.Clear(); _frame.Clear(); _staticFrame.Clear(); _occFrame.Clear(); _what.Clear(); _critterOnly.Clear(); _objBlocksKind.Clear(); _craftable = null; CraftableComplete = false; }
 
     // 폭발 벽 2차 C1 (detonate2-design 4-2): every object id someone can make — the hand recipes and the recipe list of every
     // station prefab in the game data (all ObjectIDs, like AISmelt.Catalog). Built once per world (ClearMemory).
@@ -126,8 +141,7 @@ public static class AIObjects
         using (var ents = q.ToEntityArray(Allocator.Temp))
             foreach (var e in ents)
             {
-                // first out: people, enemies, things to pick up, tile entities (walls are read apart), critters
-                if (e == player || em.HasComponent<PlayerGhost>(e) || em.HasComponent<EnemyCD>(e) || em.HasComponent<PickUpItemCD>(e) || em.HasComponent<TileCD>(e)) continue;
+                if (e == player || em.HasComponent<PlayerGhost>(e) || em.HasComponent<EnemyCD>(e) || em.HasComponent<PickUpItemCD>(e) || em.HasComponent<TileCD>(e) || IsDestroyed(em, e)) continue;
                 float3 p = em.GetComponentData<LocalTransform>(e).Position;
                 if (!AIVision.CanSee(me, p.xz)) continue;
                 var od = em.GetComponentData<ObjectDataCD>(e);
@@ -137,10 +151,9 @@ public static class AIObjects
                     em.HasComponent<DoorCD>(e) || em.HasComponent<GateCD>(e), craftable.Contains(od.objectID), crop,
                     em.HasComponent<RootCD>(e) || em.HasComponent<DestructibleObjectCD>(e), em.HasComponent<CritterCD>(e));
                 if (!placed) continue;
-                ObjectInfo info = PugDatabase.GetObjectInfo(od.objectID, od.variation);
-                int2 size = info != null ? new int2(math.max(1, info.prefabTileSize.x), math.max(1, info.prefabTileSize.y)) : new int2(1, 1);
-                int2 corner = info != null ? new int2(info.prefabCornerOffset.x, info.prefabCornerOffset.y) : int2.zero;
-                for (int x = 0; x < size.x; x++) for (int y = 0; y < size.y; y++) res[t + new int2(corner.x + x, corner.y + y)] = od.objectID;
+                ObjectInfo info = PugDatabase.GetObjectInfo(od.objectID, od.variation) ?? PugDatabase.GetObjectInfo(od.objectID, 0);
+                FootprintOf(em, e, p, info, out int2 baseT, out int2 size);
+                for (int x = 0; x < size.x; x++) for (int y = 0; y < size.y; y++) res[baseT + new int2(x, y)] = od.objectID;
             }
         return res;
     }
@@ -167,20 +180,20 @@ public static class AIObjects
         using (var ents = q.ToEntityArray(Allocator.Temp))
             foreach (var e in ents)
             {
-                if (e == player || em.HasComponent<PlayerGhost>(e) || em.HasComponent<EnemyCD>(e) || em.HasComponent<PickUpItemCD>(e) || em.HasComponent<TileCD>(e) || em.HasComponent<CritterCD>(e)) continue;
+                if (e == player || em.HasComponent<PlayerGhost>(e) || em.HasComponent<EnemyCD>(e) || em.HasComponent<PickUpItemCD>(e) || em.HasComponent<TileCD>(e) || em.HasComponent<CritterCD>(e) || IsDestroyed(em, e)) continue;
                 float3 p = em.GetComponentData<LocalTransform>(e).Position;
                 if (!AIVision.CanSee(position, p.xz)) continue;
                 var od = em.GetComponentData<ObjectDataCD>(e);
-                ObjectInfo info = PugDatabase.GetObjectInfo(od.objectID, 0);
+                ObjectInfo info = PugDatabase.GetObjectInfo(od.objectID, od.variation) ?? PugDatabase.GetObjectInfo(od.objectID, 0);
                 if (info == null || info.objectType != ObjectType.PlaceablePrefab) continue;
-                int2 t = AIBody.TileOf(p);
-                int2 size = new int2(math.max(1, info.prefabTileSize.x), math.max(1, info.prefabTileSize.y));
-                for (int x = 0; x < size.x; x++) for (int y = 0; y < size.y; y++) res.Add(t + new int2(info.prefabCornerOffset.x + x, info.prefabCornerOffset.y + y));
+                FootprintOf(em, e, p, info, out int2 baseT, out int2 size);
+                for (int x = 0; x < size.x; x++) for (int y = 0; y < size.y; y++) res.Add(baseT + new int2(x, y));
             }
         return res;
     }
 
-    // Tiles occupied for walking and stand reach: same as OccupiedInView, except walkable pseudo-tile entities (e.g. wires) are passable unless another obstacle shares the tile.
+    // Tiles occupied for walking and stand reach: same as OccupiedInView, except walkable pseudo-tile entities (e.g. wires)
+    // and planted crops without a blocking collider are passable unless another obstacle shares the tile.
     public static HashSet<int2> PassOccupiedInView(World server, Entity player)
     {
         var res = new HashSet<int2>(BlockedInView(server, player, out _));
@@ -191,41 +204,59 @@ public static class AIObjects
             foreach (var e in ents)
             {
                 if (e == player || em.HasComponent<PlayerGhost>(e) || em.HasComponent<EnemyCD>(e) || em.HasComponent<PickUpItemCD>(e) || em.HasComponent<TileCD>(e) || em.HasComponent<CritterCD>(e)) continue;
-                if (em.HasComponent<EntityDestroyedCD>(e) && em.IsComponentEnabled<EntityDestroyedCD>(e)) continue;
-                if (em.HasComponent<PseudoTileCD>(e) && em.GetComponentData<PseudoTileCD>(e).tileType.IsWalkableTile()) continue;
+                if (IsDestroyed(em, e)) continue;
+                bool walkablePseudo = em.HasComponent<PseudoTileCD>(e) && em.GetComponentData<PseudoTileCD>(e).tileType.IsWalkableTile();
+                if (AIPlaceGrid.PassOccupiedSkipsEntity(walkablePseudo, em.HasComponent<PlantCD>(e) || em.HasComponent<GrowingCD>(e), em.HasComponent<RootCD>(e))) continue;
                 float3 p = em.GetComponentData<LocalTransform>(e).Position;
                 if (!AIVision.CanSee(me, p.xz)) continue;
                 var od = em.GetComponentData<ObjectDataCD>(e);
-                ObjectInfo info = PugDatabase.GetObjectInfo(od.objectID, 0);
+                ObjectInfo info = PugDatabase.GetObjectInfo(od.objectID, od.variation) ?? PugDatabase.GetObjectInfo(od.objectID, 0);
                 if (info == null || info.objectType != ObjectType.PlaceablePrefab) continue;
-                int2 t = AIBody.TileOf(p);
-                int2 size = new int2(math.max(1, info.prefabTileSize.x), math.max(1, info.prefabTileSize.y));
-                for (int x = 0; x < size.x; x++) for (int y = 0; y < size.y; y++) res.Add(t + new int2(info.prefabCornerOffset.x + x, info.prefabCornerOffset.y + y));
+                FootprintOf(em, e, p, info, out int2 baseT, out int2 size);
+                for (int x = 0; x < size.x; x++) for (int y = 0; y < size.y; y++) res.Add(baseT + new int2(x, y));
             }
         return res;
     }
 
-    public static HashSet<int2> BlockedInView(World server, Entity player, out string note)
+    private static void ComputeForCurrentFrame(World server, Entity player, out HashSet<int2> walkSet, out HashSet<int2> staticSet, out string note)
     {
         int frame = Time.frameCount;
-        int2 meTile = AIBody.TileOf(AIBody.Pos(server, player));
-        if (_frame.TryGetValue(player, out var fc) && fc.frame == frame && math.all(fc.me == meTile)) { note = fc.note; return fc.set; }
+        float3 me = AIBody.Pos(server, player);
+        int2 meTile = AIBody.TileOf(me);
+        if (_frame.TryGetValue(player, out var fc) && fc.frame == frame && math.all(fc.me == meTile) && math.lengthsq(fc.mePos - me.xz) < 1e-4f
+            && _staticFrame.TryGetValue(player, out var sc) && sc.frame == frame && math.all(sc.me == meTile))
+        {
+            walkSet = fc.set;
+            staticSet = sc.set;
+            note = fc.note;
+            return;
+        }
         var brk = new Dictionary<int2, Breakable>();
-        var res = Compute(server, player, AIBody.Pos(server, player), true, out note, brk);
-        _frame[player] = (frame, meTile, res, note);
+        walkSet = Compute(server, player, me, true, out note, brk, out staticSet);
+        _frame[player] = (frame, meTile, me.xz, walkSet, note);
+        _staticFrame[player] = (frame, meTile, staticSet);
         _breakFrame[player] = brk;
-        return res;
+    }
+
+    public static HashSet<int2> BlockedInView(World server, Entity player, out string note)
+    {
+        ComputeForCurrentFrame(server, player, out var walkSet, out _, out note);
+        return walkSet;
+    }
+
+    // Full static solid-object occupancy in view, without exempting the player's current stand tile.
+    public static HashSet<int2> BlockedStaticInView(World server, Entity player)
+    {
+        ComputeForCurrentFrame(server, player, out _, out var staticSet, out _);
+        return staticSet;
     }
 
     // A planning batch owns its original observation position. Always read current colliders in that scope;
     // neither the current-position frame cache nor object-memory side effects belong to this validation read.
     public static HashSet<int2> BlockedInViewAt(World server, Entity player, float3 position) =>
-        Compute(server, player, position, false, out _);
+        Compute(server, player, position, false, out _, null, out _);
 
-    // 2026-11-08 (AIPathBreak): the natural breakable objects among the blocked tiles (a root / destructible with health;
-    // never a PlaceablePrefab, a door, a gate, a station or a critter) — the tunnel planner may plan through them at a
-    // break cost and the route's execution breaks them. Read in the same pass as the blocked tiles.
-    public struct Breakable { public Entity e; public ObjectID id; public int hp, red, span; }   // span: the smaller side in tiles (검수 작은 것 6)
+    public struct Breakable { public Entity e; public ObjectID id; public int hp, red, span; }
     private static readonly Dictionary<Entity, Dictionary<int2, Breakable>> _breakFrame = new Dictionary<Entity, Dictionary<int2, Breakable>>();
     public static Dictionary<int2, Breakable> BreakableInView(World server, Entity player)
     {
@@ -233,7 +264,7 @@ public static class AIObjects
         return _breakFrame.TryGetValue(player, out var b) ? b : new Dictionary<int2, Breakable>();
     }
     public static HashSet<int2> BlockedInViewAt(World server, Entity player, float3 position, Dictionary<int2, Breakable> breakable) =>
-        Compute(server, player, position, false, out _, breakable);
+        Compute(server, player, position, false, out _, breakable, out _);
 
     private static World _blockedQueryWorld;
     private static EntityQuery _blockedQuery;
@@ -253,7 +284,7 @@ public static class AIObjects
         return _blockedQuery;
     }
 
-    private static HashSet<int2> Compute(World server, Entity player, float3 me, bool remember, out string note, Dictionary<int2, Breakable> breakable = null)
+    private static HashSet<int2> Compute(World server, Entity player, float3 me, bool remember, out string note, Dictionary<int2, Breakable> breakable, out HashSet<int2> staticSet)
     {
         var res = new HashSet<int2>();
         var what = new Dictionary<int2, ObjectID>();
@@ -264,6 +295,8 @@ public static class AIObjects
         critters.Clear(); var solid = new HashSet<int2>();
         var unbreakable = breakable != null ? new HashSet<int2>() : null;
         var em = server.EntityManager;
+        int2 meT = AIBody.TileOf(me);
+        var playerLeaves = Leaves(em, player);
         int n = 0, triggers = 0, underMe = 0, pressed = 0;
         var big = new List<string>(); var pressedLog = new List<string>();
         var bigMem = remember ? BigSeen(player) : new BigObjectMemory(); var seenIds = new HashSet<long>();
@@ -274,43 +307,33 @@ public static class AIObjects
             for (int i = 0; i < ents.Length; i++)
             {
                 var e = ents[i];
-                if (e == player) continue;
+                if (e == player || IsDestroyed(em, e)) continue;
                 float3 p = posArr[i].Position;
                 if (!AIVision.CanSee(me, p.xz)) continue;
-                seenIds.Add(EntKey(e));
                 var od = em.GetComponentData<ObjectDataCD>(e);
-                ObjectInfo info = PugDatabase.GetObjectInfo(od.objectID, od.variation);
-                int2 size = info != null ? new int2(math.max(1, info.prefabTileSize.x), math.max(1, info.prefabTileSize.y)) : new int2(1, 1);
-                int2 corner = info != null ? new int2(info.prefabCornerOffset.x, info.prefabCornerOffset.y) : int2.zero;
-                int2 baseT = AIBody.TileOf(p) + corner;
-                if (info != null && info.centerIsAtEntityPosition) baseT = AIBody.TileOf(p) - size / 2;
-                // trigger-only colliders (pads, pickups) do not stop a player
-                try
-                {
-                    var pc = em.GetComponentData<Unity.Physics.PhysicsCollider>(e);
-                    if (pc.IsValid && pc.Value.Value.GetCollisionResponse() != Unity.Physics.CollisionResponsePolicy.Collide && pc.Value.Value.GetCollisionResponse() != Unity.Physics.CollisionResponsePolicy.CollideRaiseCollisionEvents) { triggers++; continue; }
-                }
-                catch { }
-                // the AI stands on it (centre well inside the footprint), so it is passable for the AI (e.g. the core
-                // spawn pad); only pressed against it (rounded tile inside, centre near an edge) it still blocks
-                int2 meT = AIBody.TileOf(me);
+                ObjectInfo info = PugDatabase.GetObjectInfo(od.objectID, od.variation) ?? PugDatabase.GetObjectInfo(od.objectID, 0);
+                FootprintOf(em, e, p, info, out int2 baseT, out int2 size);
+                bool critter = em.HasComponent<CritterCD>(e);
+                if (!critter && !ObjectBlocksPlayer(em, playerLeaves, e, od)) { triggers++; continue; }
                 bool inTile = math.all(meT >= baseT) && math.all(meT < baseT + size);
-                if (inTile)
+                if (inTile && !critter)
                 {
                     float2 lo = (float2)baseT - 0.5f, hi = (float2)(baseT + size) - 0.5f;
                     float margin = math.cmin(math.min(me.xz - lo, hi - me.xz));
-                    if (margin >= UnderMargin) { underMe++; bigMem.Drop(EntKey(e)); continue; }   // 검수 F4: passable for the AI, not remembered closed
-                    pressed++;
-                    if (pressedLog.Count < 2) pressedLog.Add($"{od.objectID} at ({baseT.x},{baseT.y}) {size.x}x{size.y}, AI centre {margin:F2} inside its edge");
+                    if (margin >= UnderMargin) underMe++;
+                    else
+                    {
+                        pressed++;
+                        if (pressedLog.Count < 2) pressedLog.Add($"{od.objectID} at ({baseT.x},{baseT.y}) {size.x}x{size.y}, AI centre {margin:F2} inside its edge");
+                    }
                 }
-                bool critter = em.HasComponent<CritterCD>(e);
-                bool critterOpen = critter && CritterOpen(em, player, e, od.objectID);   // critterpass A: its body does not stop the player's
+                bool critterOpen = critter && CritterOpen(em, player, e, od.objectID);
                 if (breakable != null)
                 {
                     int bhp = em.HasComponent<HealthCD>(e) ? em.GetComponentData<HealthCD>(e).health : 0;
                     bool natural = em.HasComponent<RootCD>(e) || em.HasComponent<DestructibleObjectCD>(e);
                     if (AIPathBreak.NaturalBreakable(info != null && info.objectType == ObjectType.PlaceablePrefab, em.HasComponent<DoorCD>(e), em.HasComponent<GateCD>(e),
-                        em.HasBuffer<CanCraftObjectsBuffer>(e), critter, natural, bhp, em.HasComponent<PlantCD>(e) || em.HasComponent<GrowingCD>(e)))   // 검수 작은 것 9: never a crop
+                        em.HasBuffer<CanCraftObjectsBuffer>(e), critter, natural, bhp, em.HasComponent<PlantCD>(e) || em.HasComponent<GrowingCD>(e)))
                     {
                         int bred = em.HasComponent<DamageReductionCD>(e) ? em.GetComponentData<DamageReductionCD>(e).reduction : 0;
                         int span = math.max(1, math.min(size.x, size.y));
@@ -322,30 +345,70 @@ public static class AIObjects
                         for (int x = 0; x < size.x; x++) for (int y = 0; y < size.y; y++) AIPathBreak.RecordFootprint(baseT + new int2(x, y), critter, false, default(Breakable), breakable, unbreakable);
                     }
                 }
-                AICritterWalk.Footprint(baseT, size, critter, critterOpen, od.objectID, res, critters, solid, what);   // critterpass A: an open critter's tiles named, not blocked
+                AICritterWalk.Footprint(baseT, size, critter, critterOpen, od.objectID, res, critters, solid, what);
                 n++;
                 if (size.x * size.y > 1 && big.Count < 4) big.Add($"{od.objectID} {size.x}x{size.y} at ({baseT.x},{baseT.y})");
                 if (size.x * size.y > 1 && !critter)
                 {
+                    long entKey = EntKey(e);
+                    seenIds.Add(entKey);
                     var ft = new List<(int x, int y)>();
                     for (int x = 0; x < size.x; x++) for (int y = 0; y < size.y; y++) ft.Add((baseT.x + x, baseT.y + y));
-                    bigMem.Seen(EntKey(e), od.objectID.ToString(), p.x, p.z, ft);
+                    bigMem.Seen(entKey, od.objectID.ToString(), p.x, p.z, ft);
                 }
             }
         }
         AIPathBreak.RemoveUnbreakable(breakable, unbreakable);
         bigMem.Forget(seenIds, (x, y) => AIVision.CanSee(me, new float2(x, y)));
         note = $"objects {n} (+{triggers} trigger-only, {underMe} under the AI{(pressed > 0 ? $", {pressed} pressed against: {string.Join("; ", pressedLog)}" : "")}), blocked tiles {res.Count}{(big.Count > 0 ? ", large: " + string.Join("; ", big) : "")}";
+        staticSet = res;
+        if (underMe > 0 && res.Contains(meT))
+        {
+            var walkRes = new HashSet<int2>(res);
+            walkRes.Remove(meT);
+            return walkRes;
+        }
         return res;
     }
 
-    // critterpass A (2026-11-26, Core/AICritterWalk.Decide): per critter kind, whether its tile is open for walking — every leaf of this
-    // player's collider against every leaf of the critter's, with the real CollisionFilter.IsCollisionEnabled. Kept for the game session (the
-    // colliders are the prefabs'), one OBJECTS line a kind. A fallback verdict (a filter not read) is used for FallbackSeconds and read again;
-    // its line is said once a kind.
     private const float FallbackSeconds = 10f;
+    private static readonly Dictionary<(ObjectID id, int variation), (bool blocks, bool fallback, float until)> _objBlocksKind = new Dictionary<(ObjectID, int), (bool, bool, float)>();
     private static readonly Dictionary<ObjectID, (bool open, bool fallback, float until)> _critterOpenKind = new Dictionary<ObjectID, (bool, bool, float)>();
     private static readonly HashSet<ObjectID> _critterFallbackSaid = new HashSet<ObjectID>();
+
+    // Checks whether any solid leaf of an object's collider collides with the player's collider.
+    // Entities with SwapColliderCD are evaluated live because their collider can swap without a variation change.
+    private static bool ObjectBlocksPlayer(EntityManager em, List<AICritterWalk.Leaf> playerLeaves, Entity e, ObjectDataCD od)
+    {
+        var pc = em.GetComponentData<Unity.Physics.PhysicsCollider>(e);
+        if (!pc.IsValid) return false;
+        bool dynamicCollider = em.HasComponent<SwapColliderCD>(e);
+        float now = Time.realtimeSinceStartup;
+        var cacheKey = (od.objectID, od.variation);
+        if (!dynamicCollider && _objBlocksKind.TryGetValue(cacheKey, out var cached) && (!cached.fallback || now < cached.until))
+            return cached.blocks;
+        bool blocks;
+        bool fallback;
+        try
+        {
+            var objLeaves = Leaves(em, e);
+            blocks = AIWalkStepRules.ObjectCollidesWithPlayer(
+                playerLeaves,
+                objLeaves,
+                (a, b) => Unity.Physics.CollisionFilter.IsCollisionEnabled(Filter(a), Filter(b)),
+                out fallback);
+        }
+        catch
+        {
+            blocks = true;
+            fallback = true;
+        }
+        if (!dynamicCollider) _objBlocksKind[cacheKey] = (blocks, fallback, now + FallbackSeconds);
+        return blocks;
+    }
+
+    internal static List<AICritterWalk.Leaf> PlayerLeaves(EntityManager em, Entity player) => Leaves(em, player);
+
     private static bool CritterOpen(EntityManager em, Entity player, Entity e, ObjectID kind)
     {
         float now = Time.realtimeSinceStartup;

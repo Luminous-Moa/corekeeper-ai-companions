@@ -48,6 +48,7 @@ public static partial class AIBrain
         public readonly List<AICandidate> LateDigs = new List<AICandidate>();
         public bool AnyWalking;
         public bool BudgetExhausted;
+        public bool PeerClaimedDeferred;
         public string SelectedPlantSeed = "";
         public int EligibleCount;
         public List<int2> HeldTiles = new List<int2>();
@@ -544,9 +545,12 @@ public static partial class AIBrain
             bool IsExcl(string key) => curRun?.St != null && !string.IsNullOrEmpty(key) && curRun.St.Excluded(key, nowLoad);
             int searchBudget = 8;
 
-            var existingKeys = new HashSet<string>(StringComparer.Ordinal);
+            var existingByKey = new Dictionary<string, AICandidate>(StringComparer.Ordinal);
             for (int i = 0; i < candidates.Count; i++)
-                if (!string.IsNullOrEmpty(candidates[i].key)) existingKeys.Add(candidates[i].key);
+            {
+                string key = candidates[i]?.key;
+                if (!string.IsNullOrEmpty(key) && !existingByKey.ContainsKey(key)) existingByKey[key] = candidates[i];
+            }
 
             void AddCand(AICandidate c, FarmRowMeta meta)
             {
@@ -558,8 +562,13 @@ public static partial class AIBrain
                     box.SuppliedActionCount++;
                     box.SuppliedFarmKeys.Add(c.key);
                 }
-                if (existingKeys.Add(c.key))
+                if (existingByKey.TryGetValue(c.key, out var existing))
                 {
+                    if (c.progress) existing.progress = true;
+                }
+                else
+                {
+                    existingByKey[c.key] = c;
                     candidates.Add(c);
                     if (c.kind == "dig" && c.exploreDig == 0 && !c.digBlind)
                         box.LateDigs.Add(c);
@@ -640,7 +649,8 @@ public static partial class AIBrain
             if (string.IsNullOrEmpty(mode) || mode == "harvest")
             {
                 var hReq = string.IsNullOrEmpty(mode) ? SubReq(request, "harvest") : request;
-                var hc = AIFarm.MakeActCandidateForScript(server, player, o, hReq, snap, out int hElig, out var hHeld);
+                var hc = AIFarm.MakeActCandidateForScript(server, player, o, hReq, snap, out int hElig, out var hHeld, out bool hPeerAll);
+                if (hPeerAll) box.PeerClaimedDeferred = true;
                 if (mode == "harvest") { box.EligibleCount = hElig; box.HeldTiles = hHeld; }
                 if (hc != null)
                 {
@@ -686,11 +696,13 @@ public static partial class AIBrain
                 void EnsureElig(string seed)
                 {
                     if (string.IsNullOrEmpty(seed) || eligibleBySeed.ContainsKey(seed)) return;
-                    int cnt = AIFarm.EligibleCountForSeed(server, player, o.pos, pReq, snap, seed);
+                    bool excludePeerAll = !designated && string.IsNullOrEmpty(mode);
+                    int cnt = AIFarm.EligibleCountForSeed(server, player, o.pos, pReq, snap, seed, excludePeerAll, out bool peerAll);
+                    if (peerAll) box.PeerClaimedDeferred = true;
                     if (snap.plan != null && snap.plan.EmptyOut.Count > 0)
                         cnt += AIFarm.PlanEmptyOutCountForSeed(pReq, snap, seed);
-                    // Preserve mode == "" non-plan chest fetch when bag == 0 and Want > 0.
-                    if (cnt == 0 && string.IsNullOrEmpty(mode) && !box.FarmPlanExists && totalBagSeeds == 0 && snap.Want > 0)
+                    // Preserve mode == "" non-plan chest fetch when bag == 0 and Want > 0, unless remaining empty plots are peer-claimed.
+                    if (cnt == 0 && !peerAll && string.IsNullOrEmpty(mode) && !box.FarmPlanExists && totalBagSeeds == 0 && snap.Want > 0)
                         cnt = 1;
                     eligibleBySeed[seed] = cnt;
                 }
@@ -716,7 +728,8 @@ public static partial class AIBrain
                 {
                     var ch = ranked[i];
                     if (ch.Source != FarmSeedSource.Bag || !seenPlantSeeds.Add(ch.Seed)) continue;
-                    AIFarm.MakePlantCandidatesForScript(server, player, o, pReq, snap, ch.Seed, seederBlocked, out var seederCand, out var handCand);
+                    AIFarm.MakePlantCandidatesForScript(server, player, o, pReq, snap, ch.Seed, seederBlocked, out var seederCand, out var handCand, out bool pPeerAll);
+                    if (pPeerAll) box.PeerClaimedDeferred = true;
                     if (seederCand != null)
                     {
                         AddCand(seederCand, new FarmRowMeta
@@ -801,7 +814,8 @@ public static partial class AIBrain
             if (string.IsNullOrEmpty(mode) || mode == "water")
             {
                 var wReq = string.IsNullOrEmpty(mode) ? SubReq(request, "water") : request;
-                var wc = AIFarm.MakeActCandidateForScript(server, player, o, wReq, snap, out int wElig, out var wHeld);
+                var wc = AIFarm.MakeActCandidateForScript(server, player, o, wReq, snap, out int wElig, out var wHeld, out bool wPeerAll);
+                if (wPeerAll) box.PeerClaimedDeferred = true;
                 if (mode == "water") { box.EligibleCount = wElig; box.HeldTiles = wHeld; }
                 if (wc != null)
                 {
@@ -819,7 +833,7 @@ public static partial class AIBrain
             if (string.IsNullOrEmpty(mode) || mode == "fill")
             {
                 var fReq = string.IsNullOrEmpty(mode) ? SubReq(request, "fill") : request;
-                var fc = AIFarm.MakeActCandidateForScript(server, player, o, fReq, snap, out int fElig, out var fHeld);
+                var fc = AIFarm.MakeActCandidateForScript(server, player, o, fReq, snap, out int fElig, out var fHeld, out _);
                 if (mode == "fill") { box.EligibleCount = fElig; box.HeldTiles = fHeld; }
                 if (fc != null)
                 {
@@ -860,7 +874,8 @@ public static partial class AIBrain
             if (string.IsNullOrEmpty(mode) || mode == "hoe")
             {
                 var hoeReq = string.IsNullOrEmpty(mode) ? SubReq(request, "hoe") : request;
-                var hoec = AIFarm.MakeActCandidateForScript(server, player, o, hoeReq, snap, out int hoeElig, out var hoeHeld);
+                var hoec = AIFarm.MakeActCandidateForScript(server, player, o, hoeReq, snap, out int hoeElig, out var hoeHeld, out bool hoePeerAll);
+                if (hoePeerAll) box.PeerClaimedDeferred = true;
                 if (mode == "hoe") { box.EligibleCount = hoeElig; box.HeldTiles = hoeHeld; }
                 if (hoec != null)
                 {
@@ -1332,7 +1347,7 @@ public static partial class AIBrain
             run.WildSeedBagBefore = -1;
         }
 
-        try { run.St.NoteEnd(s.Key, endStatus, s.Reason, noGain, now, FarmScriptParams.For(AIAgent.Cur.Id)); }
+        try { run.St.NoteEnd(s.Key, endStatus, s.Reason, noGain, now, FarmScriptParams.For(AIAgent.Cur.Id), s.End); }
         catch (Exception e) { AIPlayerSpikeMod.LogError("farm script: end note failed", e); }
 
         if (s is FarmSkill done)
@@ -1544,6 +1559,7 @@ public static partial class AIBrain
             RunningWalkingForward = !runningUnownedTravel && IsFarmWalkingForward(run, cur, now),
             MinimalBuild = minimal,
             FilteredAllFarmRows = box != null && box.SuppliedFarmKeys.Count > 0 && survivingFarmRows == 0,
+            PeerClaimedDeferred = box?.PeerClaimedDeferred ?? false,
             SelectedPlantSeed = settledPlantSeed,
             AutoFillWater = box != null && AIFarmPlotOrder.CanWantsWater(box.HasCan, box.CanWater, box.CanMax),
             BagSeedCount = box?.BagSeedCount ?? 0,

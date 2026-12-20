@@ -118,10 +118,10 @@ public static partial class AIInventory
         return maximum;
     }
 
-    internal static int ShareTakeCap(int2 tile, ObjectID item, int inChest, int count, bool record = false)
+    internal static int ShareTakeCap(int2 tile, ObjectID item, int inChest, int count, bool record = false, bool ignoreNoWay = false)
     {
         if (count > 0 && item != ObjectID.None)
-            try { return math.max(0, AIShare.ChestTakeAllowed(item.ToString(), tile.x, tile.y, inChest, count, out _, record)); }
+            try { return math.max(0, AIShare.ChestTakeAllowed(item.ToString(), tile.x, tile.y, inChest, count, out _, record, ignoreNoWay)); }
             catch (Exception e) { AIPlayerSpikeMod.LogError("inventory: share take cap failed (as before)", e); }
         return count;
     }

@@ -188,16 +188,21 @@ public static partial class AIPlanner
         if (o.Ask == null) o.Ask = ask;
         return RouteAct(server, player, ref st, now, r, o, avoided ? "again (its chest failed earlier in this store)" : "again (its chest is full now)");
     }
-    // Re-picks a code store step's chest when full or way-blocked; returns true when skipped with no healthy alternative.
+    // Re-picks a code store step's chest when full or way-blocked; returns true when skipped with no usable alternative.
     private static bool CodeStoreRecheck(World server, Entity player, PlanStep st, float now)
     {
         string kind = S.Plan.KindOf(st);
-        string key = AIShare.CodeStoreRepick(server, player, st, out int count, out bool skipNoAlt, tidyOnly: kind == AIPlanShare.Tidy);
+        string key = AIShare.CodeStoreRepick(server, player, st, out int count, out bool skipNoAlt, out StepWhy skipWhy, tidyOnly: kind == AIPlanShare.Tidy);
         if (key == null)
         {
             if (skipNoAlt)
             {
-                SoftSkip(server, player, st, kind, $"상자 {st.Where} 접근 실패 기록으로 대체 상자 없음");
+                string why = skipWhy == StepWhy.NoChestRoom
+                    ? $"상자 {st.Where} 자리 부족으로 대체 상자 없음"
+                    : skipWhy == StepWhy.ChestUnknown
+                        ? $"상자 {st.Where}이(가) 기지 상자 목록에 없어 대체 상자 없음"
+                        : $"상자 {st.Where} 접근 실패 기록으로 대체 상자 없음";
+                SoftSkip(server, player, st, kind, why, skipWhy);
                 return true;
             }
             return false;

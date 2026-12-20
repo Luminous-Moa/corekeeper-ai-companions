@@ -542,6 +542,9 @@ public static class AIBaseAreaRules
     /// the one test of a tile in a base's judged range.</summary>
     public static bool Covers(AreaRange r, AreaMoat moat, int x, int y) => r != null && (r.IsInside(x, y) || r.IsEdge(x, y) || moat != null && moat.Contains(x, y));
 
+    /// <summary>True when (x, y) is inside or on the outer wall of a non-disk judged base range.</summary>
+    public static bool IsProtectedGatherWall(AreaRange r, int x, int y) => r != null && !r.IsDisk && (r.IsInside(x, y) || r.IsEdge(x, y));
+
     // 기지범위 C8 12장 7의 ShareUses · WideIds · WideWarn(넓음 미수락 범위는 공용 쪽에서 반경)은 기지범위-판정-통일(2026-11-26, 사용자 결정)
     // 뒤 게임에서 부르는 곳이 없어 지움 — 공용 판정은 넓음 범위도 범위로 씀(AIBaseArea.ShareArea = Covers)
     /// <summary>기지범위 C8 + basestock (12장 알릴 것 3): the bounding box of the tiles Covers answers yes to — inside, edge and (기지범위-판정-통일

@@ -737,13 +737,13 @@ public static class AICombatSense
                     catch { }
                 }
                 var centre = AIBody.TileOf(st.Me);
-                Dictionary<int2, (Entity e, ObjectID id, int variation)> doors = null;
-                try { doors = AIDoorFacts.InWindowLastByTile(server, centre, g.Half); } catch { }
+                Dictionary<int2, DoorFact> doors = null;
+                try { doors = AIDoorFacts.InWindowFactsLastByTile(server, centre, g.Half); } catch { }
                 g.Build(st.Me.x, st.Me.z, now, (x, y) =>
                 {
                     var t = new int2(x, y);
                     if (!tr.Walkable(t)) return CombatGround.Tile;
-                    if (doors != null && doors.TryGetValue(t, out var dv)) return AIDoorPass.IsOpen(dv.variation) ? CombatGround.Open : CombatGround.Door;
+                    if (doors != null && doors.TryGetValue(t, out var dv)) return dv.IsOpen ? CombatGround.Open : CombatGround.Door;
                     if (objects != null && objects.Contains(t)) return CombatGround.Object;
                     return CombatGround.Open;
                 }, (x, y) => SlowCell(tr, new int2(x, y)));   // P2 (3.8): the slime floor and shallow water (not lava)

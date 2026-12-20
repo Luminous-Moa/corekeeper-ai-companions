@@ -284,6 +284,9 @@ public sealed class MaintainOptionsSnapshot
     public bool ShowFull;
     public List<GearCaseFact> Cases = new List<GearCaseFact>();
     public List<SalvageOption> SalvageCandidates = new List<SalvageOption>();
+    public int UnusedSalvageCount;
+    public int UnusedSalvageScrap;
+    public List<string> UnusedSalvageSamples = new List<string>();
 }
 
 public sealed class MaintenanceSlotFact
@@ -781,6 +784,16 @@ public static class AIReportGear
         foreach (var c in cases) lines.Add(AIGearCompare.Line(c, have, cands, build));
         string set = AIGearCompare.SetLine(cases, have, cands);
         if (set != "") lines.Add(set);
+        if (f.MaintainOptions.UnusedSalvageCount > 0)
+        {
+            string samples = "";
+            if (f.MaintainOptions.UnusedSalvageSamples != null && f.MaintainOptions.UnusedSalvageSamples.Count > 0)
+            {
+                samples = ", " + string.Join("·", f.MaintainOptions.UnusedSalvageSamples)
+                    + (f.MaintainOptions.UnusedSalvageCount > f.MaintainOptions.UnusedSalvageSamples.Count ? " 등" : "");
+            }
+            lines.Add($"[안 씀] 상자 분해 후보: {f.MaintainOptions.UnusedSalvageCount}개(예상 ScrapPart +{f.MaintainOptions.UnusedSalvageScrap}{samples}) — maintain salvage from:\"unused\"로 꺼내 분해");
+        }
         return lines;
     }
 

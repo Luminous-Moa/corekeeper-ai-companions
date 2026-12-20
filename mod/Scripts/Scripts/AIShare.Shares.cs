@@ -175,7 +175,7 @@ public static partial class AIShare
     // M4 (1-8, 커밋 7): a take out of a chest at (cx, cy) holding inChest of item — how many of want I may take (others' claims and
     // backed shares left out). A chest outside the shared base or one the board does not know is outside the shares (want);
     // nothing of it held by another: want. why: the words when cut (said in the log once).
-    public static int ChestTakeAllowed(string item, int cx, int cy, int inChest, int want, out string why, bool record = true)
+    public static int ChestTakeAllowed(string item, int cx, int cy, int inChest, int want, out string why, bool record = true, bool ignoreNoWay = false)
     {
         why = null;
         if (want <= 0 || string.IsNullOrEmpty(item)) return want;
@@ -188,7 +188,8 @@ public static partial class AIShare
         int unseen = record ? Registry.UnseenChestTake(AIAgent.Cur.Name, item, bc.Key, boardN, NowMs)
             : Registry.UnseenChestTakeReadOnly(AIAgent.Cur.Name, item, bc.Key, boardN, NowMs);
         int gone = AIShareRules.MineGone(inChest, boardN, unseen);
-        int allowed = AIShareRules.ChestTakeCap(item, want, inChest, boardN, Usable(item), out var s, unseen);
+        var shareCount = ignoreNoWay ? Registry.Count(AIAgent.Cur.Name, item, StockOf(item), NowMs) : Usable(item);
+        int allowed = AIShareRules.ChestTakeCap(item, want, inChest, boardN, shareCount, out var s, unseen);
         if (!record) return allowed;
         M.TakeCut.Note(item, where, s, s == null ? 0 : NowMs);
         if (s == null) return want;

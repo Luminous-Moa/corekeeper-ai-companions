@@ -31,6 +31,9 @@ public sealed class AIInventoryMove
     public int errandSlot = -1, errandDur = -1;   // 안 쓰는 물건 정리 X7b (design 5-2): a take of one marked chest slot (relative to the chest's start) and its durability (-1: by name, as before)
     public bool unconfirmedNamed;                 // true when a direct-named take opened an unconfirmed chest and may clamp down to available count
     public bool silentFailure;                    // background base-plan chest take: failures never overwrite active goal errands or upper recent_failures
+    public bool salvageTake;                      // batch salvage from:"unused": exact-slot recheck, skip UnusedTakenOut, non-hotbar dest, record receipt
+    public int salvageGoalRev;
+    public InventoryStamp salvageStamp;
 
     // Builds the Unity-free classification input from this confirmed inventory move.
     internal InventoryMoveSlotInfo ToSlotInfo(Entity player, bool beforeFromHasDurability, bool beforeToHasDurability)

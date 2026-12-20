@@ -17,12 +17,12 @@ public static partial class AIShare
     }
     // 안 쓰는 물건 정리 X7a (design 3-3, 검수 B4 · B11): an 안씀 piece and no [안 씀] chest with room — an empty spare of the main base becomes
     // [안 씀] (AIUnusedMove.PickSpare's order; by "code"), one per base at a time (UnusedSpareBoard). null: none, or another member holds the base
-    internal static SortChest UnusedTakeSpare(string mainId, List<SortChest> rows, ChestRoleTable roles)
+    internal static SortChest UnusedTakeSpare(string mainId, List<SortChest> rows, ChestRoleTable roles, ChestSlotReserve reserve = null)
     {
         if (!AITestSwitches.ChestSortActive || mainId == null) return null;
         try
         {
-            var c = AIUnusedMove.PickSpare(rows, roles); if (c == null) return null;
+            var c = AIUnusedMove.PickSpare(rows, roles, reserve); if (c == null) return null;
             string me = AIAgent.Cur.Name ?? "";
             if (!UnusedSpareBoard.Shared.Try(mainId, me, NowMs)) { AIPlayerSpikeMod.Log($"UNUSED-MOVE {me}: another member took a spare as [안 씀] within {UnusedSpareBoard.HoldMs / 1000} s — waits"); return null; }
             var st = Roles(); var t = st?.Get(mainId); if (t == null) return null;
@@ -47,8 +47,14 @@ public static partial class AIShare
             int waiting = 0;
             if (marks > 0 && !AIUnusedMove.HasRoom(rows, roles) && UnusedTakeSpare(baseId, rows, roles) == null) waiting = marks;
             UnusedWaitBoard.Shared.Set(baseId, "chest", waiting, NowMs);
-            if (waiting > 0 && waiting != _unusedSortSaid) { AIPlanner.AddEventRecord(EventRecord.StorageUnusedNoRoom(waiting), force: true); AIPlayerSpikeMod.Log($"UNUSED-MOVE {AIAgent.Cur.Name}: {waiting} marked chest piece(s) wait — no [안 씀] room, no empty spare (Q5 (a))"); }
-            _unusedSortSaid = waiting;
+            bool hasUnusedChest = waiting > 0 && AIUnusedMove.HasAnyUnusedChest(rows, roles);
+            int saidKey = waiting > 0 ? waiting * 2 + (hasUnusedChest ? 1 : 0) : 0;
+            if (waiting > 0 && saidKey != _unusedSortSaid)
+            {
+                AIPlanner.AddEventRecord(EventRecord.StorageUnusedNoRoom(waiting, hasUnusedChest: hasUnusedChest), force: true);
+                AIPlayerSpikeMod.Log($"UNUSED-MOVE {AIAgent.Cur.Name}: {waiting} marked chest piece(s) wait — no [안 씀] room, no empty spare (Q5 (a))");
+            }
+            _unusedSortSaid = saidKey;
         }
         catch (Exception e) { AIPlayerSpikeMod.LogError("unused: the sort's [안 씀] room failed", e); }
     }

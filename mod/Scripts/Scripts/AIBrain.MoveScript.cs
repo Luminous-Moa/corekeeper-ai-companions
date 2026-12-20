@@ -316,9 +316,19 @@ public static partial class AIBrain
     private static void MoveLookHostDoors(World server, Entity player, string area)
     {
         var pos = AIBody.Pos(server, player); var me = AIBody.TileOf(pos); string id = AIAgent.Cur.Id, world = AIPlayerSpikeMod.WorldId;
-        var doors = AIDoorFacts.InWindowLastByTile(server, me, 24);
-        foreach (var kv in doors) if (!AIEdge.IsWalkDoorTile(kv.Key) && !AIEdge.TeamDoorTile(kv.Key) && AIVision.CanSee(pos, (float2)kv.Key) && _hostDoors.Note(id, world, kv.Key)) AIPlayerSpikeMod.Log($"EDGE host door: someone else's door {kv.Value.id} at ({kv.Key.x},{kv.Key.y}) seen — every walk may open, pass and close it area={area}");
-        _hostDoors.Forget(id, world, t => !doors.ContainsKey(t) && AIVision.CanSee(pos, (float2)t) || AIEdge.IsWalkDoorTile(t) || AIEdge.TeamDoorTile(t));
+        var doors = AIDoorFacts.InWindowFactsLastByTile(server, me, 24);
+        var passable = new HashSet<int2>();
+        foreach (var kv in doors)
+        {
+            var df = kv.Value;
+            if (df.Kind == DoorKind.Auto && !df.IsOpen && !df.IsActivating && !df.IsPowered && AIVision.CanSee(pos, (float2)kv.Key))
+                AIDoorFacts.InspectCircuit(server, ref df, me);
+            if (!AIDoorFacts.IsPassableDoor(in df)) continue;
+            passable.Add(kv.Key);
+            if (!AIEdge.IsWalkDoorTile(kv.Key) && !AIEdge.TeamDoorTile(kv.Key) && AIVision.CanSee(pos, (float2)kv.Key) && _hostDoors.Note(id, world, kv.Key))
+                AIPlayerSpikeMod.Log($"EDGE host door: someone else's door {df.Id} ({df.Kind}) at ({kv.Key.x},{kv.Key.y}) seen — every walk may open, pass and close it area={area}");
+        }
+        _hostDoors.Forget(id, world, t => !passable.Contains(t) && AIVision.CanSee(pos, (float2)t) || AIEdge.IsWalkDoorTile(t) || AIEdge.TeamDoorTile(t));
     }
     // the first host door a planned way goes through ("" none; 호스트문채집 검수 1 L1: a team door is not one — no host door words for it)
     private static string MoveViaDoor(TunnelPlan way)

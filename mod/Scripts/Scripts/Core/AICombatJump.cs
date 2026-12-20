@@ -46,6 +46,7 @@ public struct CombatJumpOut
     public bool Forced; public string Pick;   // the dodge's candidate (forced: none reached the clear distance)
     public float WalkHere;               // my walk with the cell under me
     public bool CanClear;                // Reach(WalkHere) ≥ 2.1
+    public bool DryBlocked;              // standing on dry ground, forward path enters slow floor and no dry flank exists
 }
 
 public sealed class CombatJumpMemory
@@ -167,14 +168,14 @@ public static class AICombatJump
         return (float)Math.Max(0.1, Math.Min(1.0, m));
     }
 
-    // Generic JumpKind eligibility for one-shot soft-trade when slow ground repeatedly blocks approach.
+    // Generic JumpKind eligibility for one-shot soft-trade when slow ground blocks or slows approach.
     public static bool CanAllowSoftTrade(
         bool guardOnly, bool alreadyUsedInFight, bool singleThreat, bool hasUncertainDot,
         int myHp, int myMaxHp, int dotNow, int oneHitHigh, int hitsToKillLow,
-        int approachSlowFails, CombatScriptParams P)
+        int approachSlowFails, CombatScriptParams P, bool immediateOnSlow = false)
     {
         if (guardOnly || alreadyUsedInFight || !singleThreat || hasUncertainDot) return false;
-        if (approachSlowFails < P.JumpSoftTradeFails) return false;
+        if (!immediateOnSlow && approachSlowFails < P.JumpSoftTradeFails) return false;
         int effHp = myHp - Math.Max(0, dotNow);
         if (effHp <= 0 || myMaxHp <= 0) return false;
         if (oneHitHigh <= 0 || hitsToKillLow <= 0 || hitsToKillLow > P.JumpSoftTradeMaxHits) return false;
@@ -268,6 +269,28 @@ public static class AICombatJump
         bool inReach = dist <= J.SwingReach && AICombatBody.MeleeLineClear(i.Ground, i.Me.x, i.Me.y, i.Foe.x, i.Foe.y);
         o.GateOpen = toAir > J.StopBeforeAir && !i.NoStrike;
         bool holdPlace = i.Now - m.OffSlowAt < J.RelocateHold;   // 결함 3: just off the slow floor — no approach back onto it yet
+        // When standing on dry ground and approaching a tough jumper, avoid stepping blindly into slow ground at the edge.
+        if (!inReach && !i.AllowSoftTrade && !onSlowNow && i.Ground != null && i.Ground.Built
+            && i.Ground.IsSlowAt(i.Me.x + face.x * 0.75f, i.Me.y + face.y * 0.75f))
+        {
+            if (TryDryFlank(i.Ground, i.Me, i.Foe, face, out V2 flank))
+            {
+                o.State = CombatJumpState.Approach;
+                if (!holdPlace) { o.MoveX = flank.x; o.MoveY = flank.y; }
+                m.State = o.State;
+                return o;
+            }
+            // No dry flank around slow ground: hold on the dry edge to bait a jump instead of oscillating on the border.
+            o.DryBlocked = true;
+            o.State = CombatJumpState.KeepAway;
+            if (dist < J.KeepOut * 0.65f && !i.Ground.IsSlowAt(i.Me.x - face.x * 0.6f, i.Me.y - face.y * 0.6f)
+                && i.Ground.StepOk(i.Me.x, i.Me.y, -face.x, -face.y, 0.6f, out _, out _, out _))
+            {
+                o.MoveX = -face.x; o.MoveY = -face.y;
+            }
+            m.State = o.State;
+            return o;
+        }
         if (!holdPlace && (!inReach || dist > J.SwingReach - J.ApproachInside && i.SwingLeft <= 0f))
         {
             o.MoveX = face.x; o.MoveY = face.y;
@@ -276,5 +299,33 @@ public static class AICombatJump
         else o.State = inReach ? CombatJumpState.Strike : CombatJumpState.Approach;
         m.State = o.State;
         return o;
+    }
+
+    // Finds a dry open flank direction (±45°, ±75°) around a finite slow patch ahead (must stay dry on the flank and forward probe).
+    static bool TryDryFlank(CombatGround g, V2 me, V2 foe, V2 face, out V2 dir)
+    {
+        dir = face;
+        float[] turns = { 45f, -45f, 75f, -75f };
+        float curDist = Len(new V2(foe.x - me.x, foe.y - me.y));
+        float bestScore = float.NegativeInfinity;
+        bool found = false;
+        for (int k = 0; k < turns.Length; k++)
+        {
+            var cand = Rot(face, turns[k]);
+            if (!g.StepOk(me.x, me.y, cand.x, cand.y, 0.9f, out _, out _, out _)) continue;
+            float nx = me.x + cand.x * 0.9f, ny = me.y + cand.y * 0.9f;
+            if (g.IsSlowAt(nx, ny)) continue;
+            // Reject directions that only slide sideways along an infinite slow wall without opening a dry path forward.
+            if (g.IsSlowAt(nx + face.x * 0.75f, ny + face.y * 0.75f)) continue;
+            float nDist = Len(new V2(foe.x - nx, foe.y - ny));
+            float score = (curDist - nDist) * 4f - Math.Abs(turns[k]) * 0.01f;
+            if (score > bestScore)
+            {
+                bestScore = score;
+                dir = cand;
+                found = true;
+            }
+        }
+        return found;
     }
 }

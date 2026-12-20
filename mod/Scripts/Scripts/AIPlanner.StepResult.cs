@@ -54,6 +54,7 @@ public static partial class AIPlanner
         bool ended = done || r.GoesOn;   // not a block for the host instruction it carried, nor for the idle work after a plan's end
         bool inPlan = S.Plan.Owns(r.Source);
         float now = Time.realtimeSinceStartup;
+        using var settleUnusedScope = BeginSettleUnusedScope();
         if (inPlan)
         {
             AIShare.OwedStoreEnded(S.Plan.Current, done);   // K5b N3: a store of another's share into a base chest ended — its watch ends
@@ -114,6 +115,7 @@ public static partial class AIPlanner
                     if (S.Plan.Count > 1) AddEventRecord(EventRecord.PlanAllDone(S.Plan.Count, S.Plan.Source, r.Unix, r.GoalRev, causeSeq: r.TimelineSeq), force: true, preserveGoalRev: true);
                     BagTidyPlanDone(S.Plan.Source);   // 안 쓰는 물건 정리 X2: the end report's tidy_ask mark (가), the plan's stash names end
                     S.Plan.Clear();
+                    S._startCurrent = false; S._shareFrontPending = false;
                     break;
                 case SettleStep.IdleStart:
                     if (c.InPlan && r.Holds) IdleStart(server, player, $"{r.Step}: {r.Word}");
@@ -195,6 +197,8 @@ public static partial class AIPlanner
         S.Plan.Hold(r, now);
         UpdateEndedInIntervalAfterHold(r);
         S._planNext = false;
+        S._startCurrent = false;
+        S._shareFrontPending = false;
     }
 
     // Stops idle work, resets C5 usage for the held step, and schedules resume on the next tick.
@@ -333,7 +337,7 @@ public static partial class AIPlanner
 
     // the values of a goal as it ends (StepResult.Ended: AIGoals.EndIn, NoteCleared); the bridge reads them as body goal_facts.last
     internal static EndedGoal EndedOf(AIGoal g)
-        => g == null || !g.IsReal ? null : new EndedGoal { Do = AIGoalKinds.Of(g.kind)?.WireName ?? "", Item = g.item == ObjectID.None ? "" : g.item.ToString(), Mode = g.mode ?? "", Where = g.where ?? "", Slot = g.slot, Slots = g.slots != null ? (int[])g.slots.Clone() : null, All = g.all };
+        => g == null || !g.IsReal ? null : new EndedGoal { Do = AIGoalKinds.Of(g.kind)?.WireName ?? "", Item = g.item == ObjectID.None ? "" : g.item.ToString(), Mode = g.mode ?? "", Where = g.where ?? "", Slot = g.slot, Slots = g.slots != null ? (int[])g.slots.Clone() : null, All = g.all, From = g.from ?? "" };
 
     // a goal source an answer's set gives (the set branch of the answer apply: "llm:<member>#<report>"), of the answer last_decision holds
     internal static bool IsAnswerSource(string source) => LastAnswer != null && source == $"llm:{AIAgent.Cur.Id}#{LastAnswer.Report}";

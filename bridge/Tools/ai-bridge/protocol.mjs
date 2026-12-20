@@ -26,7 +26,7 @@ const INVENTORY_DO = ['equip', 'unequip', 'hold', 'take', 'drop', 'give'];
 export const COUNT_IS = ['total', 'more'];
 export const BASE_ACTIONS = ['move_main', 'add_outpost', 'remove_outpost', 'area_stop', 'area_start', 'area_redo'];   // 제작쪽 실기결함 2: the answer's "base" (Core/AIWorldBases.cs); area_stop · area_start: the base range recognition stopped / started; area_redo: judged again with the host's words (note) (Core/AIBaseAreaStop.cs)
 export const BASE_NOTE_MAX = 120;   // area_redo's note: the gist of the host's words, cut to this
-export const COOP_OPS = ['open', 'accept', 'propose', 'decline', 'start', 'done', 'cancel'];
+export const COOP_OPS = ['open', 'accept', 'propose', 'decline', 'start', 'done', 'cancel', 'notify'];
 export const COOP_KINDS = ['escort', 'help'];
 export const COOP_MAX = 2;
 export const COOP_TEXT_MAX = 100;
@@ -38,6 +38,7 @@ const COOP_KEYS = {
   start: ['op', 'id', 'to'],
   done: ['op', 'id', 'note'],
   cancel: ['op', 'id', 'note'],
+  notify: ['op', 'id', 'note', 'to'],
 };
 export const PLAN_PREF_TEXT_MAX = 100;   // plan_pref entry text: trimmed and cut to this many code points
 const PLAN_PREF_KEYS = ['clear', 'remove', 'set', 'add', 'redesign'];
@@ -82,9 +83,24 @@ export function goalShape(g, warn, at = 'goal') {
       g.where = g.where.trim();
     }
   }
+  if (g.do !== 'maintain' && Object.hasOwn(g, 'from')) {
+    if (g.from === null) delete g.from;
+    else if (g.from !== undefined) return 'from is only for maintain salvage';
+  }
   if (g.do === 'maintain') {
     if (!['repair', 'upgrade', 'recover', 'salvage'].includes(g.mode)) return 'maintain mode must be repair/upgrade/recover/salvage';
-    if (Object.hasOwn(g, 'count') && (!Number.isInteger(g.count) || g.count !== 1)) return 'maintain count must be 1';
+    if (Object.hasOwn(g, 'from') && g.from === null) delete g.from;
+    else if (g.from !== undefined) {
+      if (g.mode !== 'salvage') return 'maintain from is only for salvage';
+      if (typeof g.from !== 'string' || g.from !== 'unused') return 'maintain salvage from must be "unused"';
+    }
+    if (Object.hasOwn(g, 'count')) {
+      if (g.mode === 'salvage' && g.from === 'unused') {
+        if (!Number.isInteger(g.count) || g.count < 1 || g.count > 2147483647) return 'maintain salvage count must be an integer in 1..2147483647';
+      } else if (!Number.isInteger(g.count) || g.count !== 1) {
+        return 'maintain count must be 1';
+      }
+    }
     if (g.keep != null || g.second != null) return 'maintain does not accept keep/second';
     for (const k of ['item', 'where']) if (g[k] != null && typeof g[k] !== 'string') return 'maintain ' + k + ' must be a string';
     if (g.slot != null && (!Number.isInteger(g.slot) || g.slot < 0 || g.slot > 2147483647)) return 'maintain slot must be a nonnegative integer';
@@ -96,7 +112,7 @@ export function goalShape(g, warn, at = 'goal') {
     }
     if (Object.hasOwn(g, 'slots') && g.slots === null) delete g.slots;
     else if (g.slots !== undefined) {
-      if (g.mode !== 'repair') return 'maintain slots is only for repair';
+      if (g.mode !== 'repair' && g.mode !== 'salvage') return 'maintain slots is only for repair/salvage';
       if (!Array.isArray(g.slots) || g.slots.length === 0 || g.slots.length > 64) return 'maintain slots must be an array of 1..64 nonnegative integers';
       const seenSlots = new Set();
       for (const s of g.slots) {
@@ -104,10 +120,13 @@ export function goalShape(g, warn, at = 'goal') {
         if (seenSlots.has(s)) return 'maintain slots must not contain duplicate slots';
         seenSlots.add(s);
       }
-      if (g.slot != null) return 'maintain repair cannot specify both slot and slots';
-      if (g.item != null && g.item !== '' && g.item !== 'null') return 'maintain repair에서 slots와 item은 함께 쓸 수 없음 — slots 또는 item 중 하나만 남기세요';
-      if (Object.hasOwn(g, 'count') && g.count != null) return 'maintain repair cannot specify count with slots';
-      if (g.all === true) return 'maintain repair cannot specify both slots and all';
+      if (g.slot != null) return `maintain ${g.mode} cannot specify both slot and slots`;
+      if (g.item != null && g.item !== '' && g.item !== 'null') {
+        return `maintain ${g.mode}에서 slots와 item은 함께 쓸 수 없음 — slots 또는 item 중 하나만 남기세요`;
+      }
+      if (Object.hasOwn(g, 'count') && g.count != null) return `maintain ${g.mode} cannot specify count with slots`;
+      if (g.all === true) return `maintain ${g.mode} cannot specify both slots and all`;
+      if (g.from != null) return 'maintain salvage cannot specify both slots and from';
     }
     if (g.all === true) {
       if (g.slot != null) return 'maintain repair cannot specify slot with all';
@@ -115,8 +134,17 @@ export function goalShape(g, warn, at = 'goal') {
       if (Object.hasOwn(g, 'count') && g.count != null) return 'maintain repair cannot specify count with all';
     }
     if (g.mode === 'upgrade' && (!g.item || g.item === 'null' || g.slot == null)) return 'maintain upgrade needs both item and slot';
-    // 분해 (2026-11-11): it cannot be undone, so the item and the exact bag slot are both named (AIMaintenanceRules.SalvageForm)
-    if (g.mode === 'salvage' && (!g.item || g.item === 'null' || g.slot == null)) return 'maintain salvage needs both item and slot (the exact bag slot and the name of the item in it)';
+    // 분해: 단건(item + slot), 가방 복수(slots), [안 씀] 상자 일괄(from:"unused" + 선택 item/count)
+    if (g.mode === 'salvage') {
+      if (g.from === 'unused') {
+        if (g.slot != null) return 'maintain salvage cannot specify slot with from';
+        if (g.slots != null) return 'maintain salvage cannot specify both slots and from';
+        if (g.all === true) return 'maintain salvage cannot specify all with from';
+        if (g.item === null || g.item === '' || g.item === 'null') delete g.item;
+      } else if (g.slots == null) {
+        if (!g.item || g.item === 'null' || g.slot == null) return 'maintain salvage needs both item and slot (the exact bag slot and the name of the item in it)';
+      }
+    }
     // unusedfix-8c (사용자 결정 2026-11-20; a live-like reply put the equipment slot there: "where":"legs"): a where that is no station word at all
     // is taken as left out (brief: no where = the one such station known; several: the mod's rule as before) and logged (plan.jsonl
     // maintain_where_dropped); a station word that is malformed is still refused below
@@ -641,8 +669,8 @@ export function shape(a, warn, drops) {
         } else {
           if (typeof e.id !== 'string' || !e.id.trim()) { bad(`${op}에는 비지 않은 id가 필요함`); continue; }
           e.id = e.id.trim();
-          if (op === 'propose') {
-            if (typeof e.note !== 'string' || !e.note.trim()) { bad('propose에는 비지 않은 note가 필요함'); continue; }
+          if (op === 'propose' || op === 'notify') {
+            if (typeof e.note !== 'string' || !e.note.trim()) { bad(`${op}에는 비지 않은 note가 필요함`); continue; }
             e.note = trimCap(e.note, label, 'note');
           } else if (Object.hasOwn(e, 'note')) {
             if (e.note === null) delete e.note;
@@ -653,7 +681,7 @@ export function shape(a, warn, drops) {
               e.note = trimCap(e.note, label, 'note');
             }
           }
-          if (op === 'propose' || op === 'start') {
+          if (op === 'propose' || op === 'start' || op === 'notify') {
             if (e.to === null) delete e.to;
             else if (e.to !== undefined) {
               const to = parseTo(e.to);

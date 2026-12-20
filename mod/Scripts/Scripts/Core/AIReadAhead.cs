@@ -35,6 +35,38 @@ public static class AIReadAheadFiles
             return text;
         }
     }
+
+    // Off-main reader matching WaitPath's primary/.tmp fallback while delegating .old-only recovery back to the main thread.
+    public static string ReadPrimaryOrTmp(string path, string oldName, Func<string, bool> looksWhole, string missingValue = null)
+    {
+        if (!File.Exists(path) && File.Exists(path + ".old")) throw new IOException("only " + oldName + ".old");
+        if (File.Exists(path)) return File.ReadAllText(path, Encoding.UTF8);
+        if (File.Exists(path + ".tmp"))
+        {
+            string tmpText = File.ReadAllText(path + ".tmp", Encoding.UTF8);
+            if (looksWhole == null || looksWhole(tmpText)) return tmpText;
+        }
+        return missingValue;
+    }
+
+    // Consumes a world/path-matched read-ahead handle once (without disturbing a handle for another world/path).
+    public static bool TryTakeFor<T>(ref AIReadAhead<T> slot, AIRecordWriter writer, string world, string path, int waitMs, out T value) where T : class
+    {
+        var ahead = slot;
+        if (ahead == null || ahead.Key != world || !string.Equals(ahead.Path, path, StringComparison.Ordinal))
+        {
+            value = null;
+            return false;
+        }
+        slot = null;
+        if (!ahead.TryTake(writer, waitMs, out _, out _))
+        {
+            value = null;
+            return false;
+        }
+        value = ahead.Value;
+        return true;
+    }
 }
 
 public sealed class AIReadAhead<T> where T : class

@@ -40,8 +40,8 @@ export const LISTS = [
   // Secondary safety caps on top of AIShareBoard.FitTeam budgets.
   { id: 'team.members', path: ['state', 'world', 'team', 'members'], base: (a) => firstN(a, 4) },
   { id: 'team.shared', path: ['state', 'world', 'team', 'shared'], base: (a) => firstN(a, 6) },
-  // Secondary safety cap on maintain_options lines.
-  { id: 'maintain_options', path: ['state', 'body', 'maintain_options'], base: (a) => firstN(a, 4) },
+  // Secondary safety cap on maintain_options lines; preserve [안 씀] salvage candidate summary line.
+  { id: 'maintain_options', path: ['state', 'body', 'maintain_options'], base: (a) => [...firstN(a, 4), ...a.map((x, i) => (typeof x === 'string' && x.startsWith('[안 씀] 상자 분해 후보:') ? i : -1)).filter((i) => i >= 0)] },
   { id: 'exp_field', path: ['state', 'work', 'expedition', 'near'], base: (a) => firstN(a, 10) },
 ];
 

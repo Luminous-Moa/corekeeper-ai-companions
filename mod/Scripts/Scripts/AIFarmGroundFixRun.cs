@@ -397,7 +397,7 @@ public static class AIFarmGroundFixRun
             var s = new GroundFixSkill(new int2(row.X, row.Y), true);
             AIBody.StartSkill(server, player, s, now);
             if (AIBody.Current == s && s.Status == SkillStatus.Running) { Log($"{Me} takes the pit ({row.X},{row.Y}) {row.State}"); return true; }
-            if (s.Status != SkillStatus.Failed) { Log($"{Me} ({row.X},{row.Y}): {s.Reason} — closed at the first look"); return false; }   // done or water: the row closed, no failure
+            if (s.Status != SkillStatus.Failed || s.End == SkillEnd.TargetGone) { Log($"{Me} ({row.X},{row.Y}): {s.Reason} — closed at the first look"); return false; }   // done or water: the row closed, no failure
             // this member leaves it (longer each time the same why); others may take it. The skill's Cleanup notes the failure on a kept row
             // first — then its seconds left are read, else it is noted here
             long secs = book.MemberLeft(Me, row.X, row.Y, unix);
@@ -852,6 +852,14 @@ public partial class GroundFixSkill : AISkill
                     if (!_place.Start(server, player, now))
                     {
                         var place = _place; _place = null;
+                        var lookNow = AIFarmGroundFix.Look(AIFarmGroundFixRun.Read(server, player, tr, _t));
+                        if (place.End == SkillEnd.TargetGone || lookNow != AIFarmGroundFix.Step.Fill)
+                        {
+                            ClearChildWalk();
+                            if (!Settle(server, player, lookNow, out string sw)) return Finish(SkillStatus.Failed, sw);
+                            if (Status != SkillStatus.Running) return Finish(Status, Reason);
+                            _ph = _after; return BodyInput.Idle;
+                        }
                         Facts.Add($"fill {item}: {place.Reason}");
                         KeepChildWalk(place, "구덩이를 메우지 못함: ");
                         return Failed(server, player);
@@ -879,6 +887,14 @@ public partial class GroundFixSkill : AISkill
                     if (!Settle(server, player, AIFarmGroundFix.Step.Wall, out string ww)) return Finish(SkillStatus.Failed, ww);
                     _ph = _after; return BodyInput.Idle;
                 }
+                var lookAfter = AIFarmGroundFix.Look(read);
+                if (endedPlace.End == SkillEnd.TargetGone || lookAfter != AIFarmGroundFix.Step.Fill)
+                {
+                    ClearChildWalk();
+                    if (!Settle(server, player, lookAfter, out string sw)) return Finish(SkillStatus.Failed, sw);
+                    if (Status != SkillStatus.Running) return Finish(Status, Reason);
+                    _ph = _after; return BodyInput.Idle;
+                }
                 Facts.Add($"fill failed: {why2}");
                 _childWalk = pw; _childEnd = pe; _childStop = ps; _childStopFacts = pf;
                 return Failed(server, player);
@@ -891,6 +907,13 @@ public partial class GroundFixSkill : AISkill
                     if (!_mine.Start(server, player, now))
                     {
                         var mine = _mine; _mine = null;
+                        var lookNow = AIFarmGroundFix.Look(AIFarmGroundFixRun.Read(server, player, tr, _t));
+                        if (mine.End == SkillEnd.TargetGone || lookNow != AIFarmGroundFix.Step.Wall)
+                        {
+                            if (!Settle(server, player, lookNow, out string mwNow)) return Finish(SkillStatus.Failed, mwNow);
+                            if (Status != SkillStatus.Running) return Finish(Status, Reason);
+                            _ph = _after; return BodyInput.Idle;
+                        }
                         Saved("a wall — not mined: " + mine.Reason);
                         AIFarmGroundFix.WallStood(row, false);
                         return Finish(SkillStatus.Failed, Carry(mine, "벽을 캐지 못함: "));
@@ -973,7 +996,7 @@ public partial class GroundFixSkill : AISkill
                 Rec?.Grounds.Remove(row);
                 Saved("ended on ground — the row removed");
             }
-            else if (Status == SkillStatus.Failed) Book.MemberFailed(Me, _t.x, _t.y, AIBasePlan.Unix, Reason);   // this member leaves it; others may take it
+            else if (Status == SkillStatus.Failed && End != SkillEnd.TargetGone) Book.MemberFailed(Me, _t.x, _t.y, AIBasePlan.Unix, Reason);   // this member leaves it; others may take it
         }
         catch (Exception e) { AIPlayerSpikeMod.LogError("groundfix: cleanup failed", e); }
     }

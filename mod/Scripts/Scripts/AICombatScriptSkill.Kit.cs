@@ -253,6 +253,7 @@ public sealed partial class CombatScriptSkill
         foreach (var x in list) { parts.Add(x.Id + ":" + x.Heal); if (f.SmallestHeal == 0 || x.Heal < f.SmallestHeal) f.SmallestHeal = x.Heal; }
         foods = string.Join(",", parts);
         int dotNow = sense != null ? Math.Max(0, sense.DotNow) : 0;
+        f.DotNow = dotNow;
         int k = AICombatDecide.PickFoodOrPotion(list, hp, max, f.Missing, P, out f.PotionWhy, () => AICombatArms.HealBuffLeft(server, player, new CombatFood { HealsOverTime = true }, now), oneHit, dotNow);
         if (k >= 0)
         {

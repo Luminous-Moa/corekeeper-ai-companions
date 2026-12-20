@@ -71,7 +71,17 @@ public class EdgeFillSkill : AISkill
             if (closing && !stand.HasValue) return Finish(SkillStatus.Failed, FailureReasonFact.Fixed($"막힘: {What}을(를) 닫는 마지막 칸 ({t.x},{t.y})의 안쪽 설 칸이 없음(이 후보는 안쪽에서 닫음; 바깥에서 닫는 후보는 따로 있음); {_done}칸 메운 뒤", $"막힘: {WhatShape}을(를) 닫는 마지막 칸 (#,#)의 안쪽 설 칸이 없음(이 후보는 안쪽에서 닫음; 바깥에서 닫는 후보는 따로 있음); #칸 메운 뒤", $"({t.x},{t.y})"));
             _cur = new PlaceSkill(pickId, t, false, stand, closing);
             if (closing) Facts.Add($"({t.x},{t.y}) closes gap {_gap + 1}: from {(_closeOutside ? "outside" : "inside")} ({stand.Value.x},{stand.Value.y}) only");
-            if (!_cur.Start(server, player, now)) { var no = _cur; _cur = null; return Finish(SkillStatus.Failed, Carry(no, $"막힘: ({t.x},{t.y}) ", $"; {_done}칸 메운 뒤", "막힘: (#,#) ", "; #칸 메운 뒤", $"({t.x},{t.y})")); }
+            if (!_cur.Start(server, player, now))
+            {
+                var no = _cur; _cur = null;
+                if (no.End == SkillEnd.TargetGone || tr.HasWall(t, out _, out _, out _))
+                {
+                    _i++;
+                    _log.Add($"({t.x},{t.y}) 이미 벽");
+                    continue;
+                }
+                return Finish(SkillStatus.Failed, Carry(no, $"막힘: ({t.x},{t.y}) ", $"; {_done}칸 메운 뒤", "막힘: (#,#) ", "; #칸 메운 뒤", $"({t.x},{t.y})"));
+            }
             _cur.StartTime = now;
         }
         var bi = _cur.Tick(server, player, now);
@@ -80,6 +90,12 @@ public class EdgeFillSkill : AISkill
         int2 tt = _tiles[_i];
         AIPlayerSpikeMod.Log($"SKILL {Name}: ({tt.x},{tt.y}) {r.Status}: {r.Reason}");
         if (r.Status == SkillStatus.Done) { _done++; _i++; _log.Add($"({tt.x},{tt.y})"); return BodyInput.Idle; }
+        if (r.End == SkillEnd.TargetGone || tr.HasWall(tt, out _, out _, out _))
+        {
+            _i++;
+            _log.Add($"({tt.x},{tt.y}) 이미 벽");
+            return BodyInput.Idle;
+        }
         return Finish(SkillStatus.Failed, Carry(r, $"막힘: ({tt.x},{tt.y}) ", $"; {_done}칸 메운 뒤", "막힘: (#,#) ", "; #칸 메운 뒤", $"({tt.x},{tt.y})"));
     }
 
@@ -98,31 +114,53 @@ public class DoorPassSkill : AISkill
     private readonly AIWalkStep _walk = new AIWalkStep();
     private int2 _front;
     public DoorPassSkill(int2 door) { Name = "문 지나가기"; _door = door; SetWorkKey($"doorpass:{door.x},{door.y}", FailureWorkKeyFact.AtTile("doorpass:#,#", door.x, door.y)); }
+    protected virtual bool IsCloseOnly => false;
     protected virtual void Setup(DoorPassState st) { }
 
     public override bool Start(World server, Entity player, float now)
     {
         float3 me = AIBody.Pos(server, player);
-        var dv = AIEdge.DoorAt(server, _door, me);
-        if (dv == null) { Status = SkillStatus.Failed; SetFailure(FailureReasonFact.Fixed($"({_door.x},{_door.y})에 문이 없음", "(#,#)에 문이 없음", $"({_door.x},{_door.y})")); return false; }
-        float2 axis = AIDoorPass.PassageEastWest(dv.variation) ? new float2(1f, 0f) : new float2(0f, 1f);
+        var dfOpt = AIDoorFacts.FirstAt(server, _door, withCircuit: true, reachFrom: AIEdge.StandTile(server, me));
+        if (!dfOpt.HasValue)
+        {
+            Status = SkillStatus.Failed;
+            if (IsCloseOnly) End = SkillEnd.TargetGone;
+            SetFailure(FailureReasonFact.Fixed($"({_door.x},{_door.y})에 문이 없음", "(#,#)에 문이 없음", $"({_door.x},{_door.y})"));
+            return false;
+        }
+        var df = dfOpt.Value;
+        float2 axis = AIDoorFacts.PassageEastWest(df.Kind, df.Variation) ? new float2(1f, 0f) : new float2(0f, 1f);
         float side = math.dot(me.xz - (float2)_door, axis);
         _dir = side <= 0f ? axis : -axis;   // from the AI's side through the door
+        _st.SafetyNet = true;
+        _st.FailOnUnopened = true;
+        AIDoorFacts.ApplyAutoState(_st, in df);
         Setup(_st);
         if (_st.phase == DoorPhase.Close) _dir = -_dir;   // close only: the AI's side is the "far" side
         // the tile in front of the door on the AI's side
         _front = _st.phase == DoorPhase.Close ? _door + new int2((int)math.round(_dir.x), (int)math.round(_dir.y)) : _door - new int2((int)math.round(_dir.x), (int)math.round(_dir.y));
-        if (math.distance(me.xz, (float2)_front) > 0.9f) _walk.Start(server, player, _front, 0.35f, now);
-        Facts.Add($"door {dv.id} ({_door.x},{_door.y}) variation={dv.variation} kind={dv.kind} dir=({_dir.x:F0},{_dir.y:F0})");
+        if (!(IsCloseOnly && !df.IsOpen) && math.distance(me.xz, (float2)_front) > 0.9f) _walk.Start(server, player, _front, 0.35f, now);
+        Facts.Add($"door {df.Id} ({_door.x},{_door.y}) variation={df.Variation} kind={df.Kind} open={df.IsOpen} dir=({_dir.x:F0},{_dir.y:F0})");
         return true;
     }
 
     public override BodyInput Tick(World server, Entity player, float now)
     {
         float3 me = AIBody.Pos(server, player);
-        var dv = AIEdge.DoorAt(server, _door, me);
-        if (dv == null) return Finish(SkillStatus.Failed, FailureReasonFact.Fixed($"({_door.x},{_door.y})의 문이 없어짐", "(#,#)의 문이 없어짐", $"({_door.x},{_door.y})"));
-        bool open = AIDoorPass.IsOpen(dv.variation);
+        var dfOpt = AIDoorFacts.FirstAt(server, _door, withCircuit: false);
+        if (!dfOpt.HasValue)
+        {
+            if (IsCloseOnly) End = SkillEnd.TargetGone;
+            return Finish(SkillStatus.Failed, FailureReasonFact.Fixed($"({_door.x},{_door.y})의 문이 없어짐", "(#,#)의 문이 없어짐", $"({_door.x},{_door.y})"));
+        }
+        var df = dfOpt.Value;
+        bool open = df.IsOpen;
+        if (IsCloseOnly && !open && _st.presses == 0)
+        {
+            End = SkillEnd.TargetGone;
+            return Finish(SkillStatus.Done, $"문 ({_door.x},{_door.y}): 이미 닫혀 있음");
+        }
+        AIDoorFacts.ApplyAutoState(_st, in df);
         if (_walk.Active)
         {
             var ns = _walk.Step(server, player, now, out var walkIn, holdSlot: -1);
@@ -131,11 +169,11 @@ public class DoorPassSkill : AISkill
             _walk.Stop(); _st.stepAt = -1f;
         }
         bool pressDone = _useId == 0 || AIBody.UseDone >= _useId;
-        AIDoorPass.PressDropped(_st, AIBody.UseDroppedWhy(_useId), now, AIBody.UseDroppedWhyShape(_useId));   // 합치기 전 수정 C2
-        var o = AIDoorPass.Step(_st, dv.kind, _door.x, _door.y, _dir.x, _dir.y, me.x, me.z, open, pressDone, now);
+        AIDoorPass.PressDropped(_st, AIBody.UseDroppedWhy(_useId), now, AIBody.UseDroppedWhyShape(_useId));
+        var o = AIDoorPass.Step(_st, df.Kind, _door.x, _door.y, _dir.x, _dir.y, me.x, me.z, open, pressDone, now);
         if (!string.IsNullOrEmpty(o.observation)) ObserveOnce("door-" + _st.phase, o.observation);
         if (o.press) _useId = AIBody.NextUseId;
-        if (now - _lastLog >= 0.5f || o.press) { _lastLog = now; AIPlayerSpikeMod.Log($"SKILL {Name}: phase={_st.phase} door ({_door.x},{_door.y}) variation={dv.variation} me=({me.x:F2},{me.z:F2}){(o.press ? $" press #{_useId}" : "")}"); }
+        if (now - _lastLog >= 0.5f || o.press) { _lastLog = now; AIPlayerSpikeMod.Log($"SKILL {Name}: phase={_st.phase} door ({_door.x},{_door.y}) variation={df.Variation} kind={df.Kind} open={open} me=({me.x:F2},{me.z:F2}){(o.press ? $" press #{_useId}" : "")}"); }
         if (_st.phase == DoorPhase.Done) return Finish(SkillStatus.Done, $"문 ({_door.x},{_door.y}): {_st.facts}");
         if (_st.phase == DoorPhase.Failed)
         {
@@ -156,5 +194,6 @@ public class DoorPassSkill : AISkill
 public class DoorCloseSkill : DoorPassSkill
 {
     public DoorCloseSkill(int2 door) : base(door) { Name = "문 닫기"; SetWorkKey($"doorclose:{door.x},{door.y}", FailureWorkKeyFact.AtTile("doorclose:#,#", door.x, door.y)); }
+    protected override bool IsCloseOnly => true;
     protected override void Setup(DoorPassState st) { st.phase = DoorPhase.Close; }
 }

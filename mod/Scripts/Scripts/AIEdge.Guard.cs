@@ -76,7 +76,7 @@ public static partial class AIEdge
             var dv = DoorAt(server, s.door.Value, float3.zero);
             if (dv != null)
             {
-                bool ew = !AIDoorPass.PassageEastWest(dv.variation);
+                bool ew = !AIDoorFacts.PassageEastWest(dv.kind, dv.variation);
                 if (s.doorSidesEW != ew)
                 {
                     s.doorSidesEW = ew;
@@ -120,6 +120,7 @@ public static partial class AIEdge
     public static EdgeWallFact WallFact(int2 t) => SharedWallFact(t);
     public static bool IsBaseDoor(int2 t) => AIBase.InWorldBase(t) || AnyIsEdgeTile(t) || AnyIsInside(t);
     public static bool IsProtectedWall(int2 t) => AIBaseGuard.IsProtectedWall(WallFact(t));
+    public static bool IsProtectedGatherWall(int2 t) => IsProtectedWall(t) || AIBaseArea.IsProtectedGatherWall(t);
     public static bool OpensEdge(int2 t) => WallFact(t).OpensEdge;
     // Perimeter or door-side refusal for a big root; null when allowed (including base interior).
     public static string RootJoinRefusal(int2 t) => SharedRootJoinRefusal(t);
@@ -238,7 +239,7 @@ public static partial class AIEdge
         {
             // 이동탐험 커밋 5 검수 5: an own door written over a host door's owed close — that host door, still open, is said left open first;
             // the owed door is then the own one (not a host door: no host left-open for it)
-            if (s.owe.host && s.owe.door.HasValue && (s.owe.door.Value.x != t.x || s.owe.door.Value.y != t.y) && !s.owe.tail && DoorAt(server, new int2(s.owe.door.Value.x, s.owe.door.Value.y), pos) is DoorView hv && AIDoorPass.IsOpen(hv.variation))
+            if (s.owe.host && s.owe.door.HasValue && (s.owe.door.Value.x != t.x || s.owe.door.Value.y != t.y) && !s.owe.tail && DoorAt(server, new int2(s.owe.door.Value.x, s.owe.door.Value.y), pos) is DoorView hv && AIDoorFacts.IsDoorOpen(server.EntityManager, hv.e))
                 HostDoorLeftOpen(server, new HostDoorLeftOpenPayload(s.owe.door.Value.x, s.owe.door.Value.y, HostDoorOpenWhyKind.ReplacedOwn, otherX: t.x, otherY: t.y));
             AIBaseGuard.NoteDoorTile(s.owe, (t.x, t.y), true, s.offDoorSet ? (s.offDoor.x, s.offDoor.y) : ((int, int)?)null);
             s.owe.host = false;
@@ -249,7 +250,7 @@ public static partial class AIEdge
             s.oweCheckAt = now;
             var d = s.owe.door.Value;
             var dv = DoorAt(server, new int2(d.x, d.y), pos);
-            AIBaseGuard.NoteDoorState(s.owe, dv != null, dv != null && AIDoorPass.IsOpen(dv.variation));
+            AIBaseGuard.NoteDoorState(s.owe, dv != null, dv != null && AIDoorFacts.IsDoorOpen(server.EntityManager, dv.e));
             if (!s.owe.door.HasValue) s.owe.host = false;   // closed (or gone): nothing owed
         }
     }
@@ -264,7 +265,7 @@ public static partial class AIEdge
         // 호스트 문 모든 걸음 검수 2 중B: a host door still owed and still open is not forgotten in silence when another door's close
         // takes its place (one owed door at a time) — said left open first
         if (s.owe.host && s.owe.door.HasValue && (s.owe.door.Value.x != t.x || s.owe.door.Value.y != t.y)
-            && DoorAt(server, new int2(s.owe.door.Value.x, s.owe.door.Value.y), pos) is DoorView pv && pv.kind != DoorKind.Auto && AIDoorPass.IsOpen(pv.variation))
+            && DoorAt(server, new int2(s.owe.door.Value.x, s.owe.door.Value.y), pos) is DoorView pv && pv.kind == DoorKind.Manual && AIDoorPass.IsOpen(pv.kind, pv.variation, AIDoorFacts.IsDoorOpen(server.EntityManager, pv.e)))
             HostDoorLeftOpen(server, new HostDoorLeftOpenPayload(s.owe.door.Value.x, s.owe.door.Value.y, HostDoorOpenWhyKind.ReplacedHost, otherX: t.x, otherY: t.y));
         s.owe.door = (t.x, t.y); s.owe.host = true;
         s.owe.from = from.HasValue && math.max(math.abs(from.Value.x - t.x), math.abs(from.Value.y - t.y)) == 1 ? (from.Value.x, from.Value.y) : ((int, int)?)null;
@@ -286,13 +287,14 @@ public static partial class AIEdge
         var d = s.owe.door.Value;
         var dv = DoorAt(server, new int2(d.x, d.y), pos);
         if (dv == null) { s.owe.door = null; return false; }
-        if (dv.kind == DoorKind.Auto || !AIBaseGuard.TailNeeded(s.owe, AIDoorPass.IsOpen(dv.variation), math.distance(pos.xz, new float2(d.x, d.y)), down))
+        bool dvOpen = AIDoorFacts.IsDoorOpen(server.EntityManager, dv.e);
+        if (dv.kind != DoorKind.Manual || !AIBaseGuard.TailNeeded(s.owe, dvOpen, math.distance(pos.xz, new float2(d.x, d.y)), down))
         {
             // 이동탐험 커밋 5 재검수 4: a host door still open that cannot be closed now (too far, down): said once
             // 호스트 문 모든 걸음 검수 2 중B: within HostOweKeepTiles (not down) the owe is kept — the close option is offered at the
             // next decisions (DoorCloseCandidates, 8 tiles) and TrackDoor clears it once the door is shut or gone; further, or down: said left open, dropped
             float hd = math.distance(pos.xz, new float2(d.x, d.y));
-            if (s.owe.host && dv.kind != DoorKind.Auto && AIDoorPass.IsOpen(dv.variation))
+            if (s.owe.host && dv.kind == DoorKind.Manual && dvOpen)
             {
                 if (AIBaseGuard.HostOweKept(down, hd)) AIPlayerSpikeMod.Log($"EDGE door owed: someone else's door ({d.x},{d.y}) still open {hd:F1} tiles off after '{sk.Name}' — owe kept, the close is offered (within {AIBaseGuard.HostOweKeepTiles:F0} tiles)");
                 else { HostDoorLeftOpen(server, down ? new HostDoorLeftOpenPayload(d.x, d.y, HostDoorOpenWhyKind.Down) : new HostDoorLeftOpenPayload(d.x, d.y, HostDoorOpenWhyKind.TooFar, dist: hd)); s.owe.door = null; s.owe.host = false; }
@@ -300,7 +302,7 @@ public static partial class AIEdge
             return false;
         }
         // review S1: in the door tile itself it closes from the inside stand (outside only when the inside cannot be stood on)
-        bool ew = AIDoorPass.PassageEastWest(dv.variation);
+        bool ew = AIDoorFacts.PassageEastWest(dv.kind, dv.variation);
         int2 ax = ew ? new int2(1, 0) : new int2(0, 1), dt = new int2(d.x, d.y);
         var trT = new AITileReader(server);
         int inSign; bool inStand, outStand; string sideWhy;
@@ -341,7 +343,7 @@ public static partial class AIEdge
         if (dv == null) { done = true; fact = $"지난 문 ({d.x},{d.y})이 없어짐"; factShape = "지난 문 (#,#)이 없어짐"; factTarget = $"({d.x},{d.y})"; s.owe.tail = false; s.owe.door = null; return BodyInput.Idle; }
         bool pressDone = s.oweUse == 0 || AIBody.UseDone >= s.oweUse;
         if (s.owe.st != null) AIDoorPass.PressDropped(s.owe.st, AIBody.UseDroppedWhy(s.oweUse), now, AIBody.UseDroppedWhyShape(s.oweUse));   // 합치기 전 수정 C2
-        var o = AIBaseGuard.TailStep(s.owe, AIDoorPass.IsOpen(dv.variation), pressDone, pos.x, pos.z, now, out done);
+        var o = AIBaseGuard.TailStep(s.owe, AIDoorFacts.IsDoorOpen(server.EntityManager, dv.e), pressDone, pos.x, pos.z, now, out done);
         if (!string.IsNullOrEmpty(o.observation) && s.owe.st != null && s.owe.st.reportedPhase != s.owe.st.phase)
         {
             s.owe.st.reportedPhase = s.owe.st.phase;
@@ -392,7 +394,7 @@ public static partial class AIEdge
         {
             if (math.distance(me.xz, (float2)t) > 8f) continue;
             var dv = DoorAt(server, t, me);
-            if (dv == null || dv.kind == DoorKind.Auto || !AIDoorPass.IsOpen(dv.variation)) continue;
+            if (dv == null || dv.kind != DoorKind.Manual || !AIDoorFacts.IsDoorOpen(server.EntityManager, dv.e)) continue;
             // 실측결함수정3 N2: the door the running action is passing — its close is that action's last step (the
             // "continue" option carries the door's state); a separate close here was chosen and broke the attack off
             if (AIBody.DoorStepOn(t)) continue;
@@ -410,8 +412,8 @@ public static partial class AIEdge
         float2 d = math.normalize(dir);
         int2 ahead = AIBody.TileOf(new float3(me.x + d.x * 0.7f, me.y, me.z + d.y * 0.7f));
         if (math.all(ahead == AIBody.TileOf(me))) return true;
-        var doors = AIDoorFacts.InWindowLastByTile(server, ahead, 0);
-        if (doors.TryGetValue(ahead, out var dv) && !AIDoorPass.IsOpen(dv.variation)) return false;
+        var doors = AIDoorFacts.InWindowFactsLastByTile(server, ahead, 0);
+        if (doors.TryGetValue(ahead, out var dv) && !dv.IsOpen) return false;
         return new AITileReader(server).Walkable(ahead);
     }
 
@@ -723,7 +725,7 @@ public static partial class AIEdge
         try { placedWall = AIWayLayer.PlacedWallCloser(server, player); } catch { }
         foreach (var w in o.wallTiles)
         {
-            if (IsEdgeTile(w.p) || IsProtectedWall(w.p) || w.ore || w.immune) continue;
+            if (IsEdgeTile(w.p) || IsProtectedGatherWall(w.p) || w.ore || w.immune) continue;
             if (!AIWallData.TryGet(server, w.tileset, out int hp, out _, out ObjectID obj)) continue;
             if (placedWall != null && placedWall(w.p, obj)) continue;
             ObjectInfo info = PugDatabase.GetObjectInfo(obj, 0);

@@ -297,7 +297,7 @@ public static partial class AIBrain
         StepScriptEnded(s, now);   // 실행 스크립트(채집·①): how what it started ended
         bool ignoredSkill = resultUnknown || s is LookSkill || s is InvSkill || s.SuppressFailureReport;
         bool isDown = s.Status == SkillStatus.Failed && SkillRule("skill-down", s, AIOutcomes.DownText(s.Reason), s.End == SkillEnd.Down);
-        bool goneOther = s is BreakSkill && AIBreakStand.IsGoneOther(s.Reason);
+        bool goneOther = s.End == SkillEnd.TargetGone;
         if (s.Status == SkillStatus.Failed && !ignoredSkill && !isDown && !AIOutcomes.DownText(s.Reason) && !goneOther)
         {
             bool oldLife = s is ILifeResult && s.ObservationGoalRevision >= 0 && s.ObservationGoalRevision != AIGoals.GoalRevision;

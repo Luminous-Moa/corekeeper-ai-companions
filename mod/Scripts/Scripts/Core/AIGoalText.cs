@@ -10,16 +10,16 @@ public sealed class GoalRefFact
     private readonly int[] _slots;
     public int[] slots => AIMaintenanceScript.CopySlots(_slots);
     public readonly bool all;
-    public readonly string where, mode, second;
+    public readonly string where, mode, second, from;
     public readonly bool groundVisit;
 
     public GoalRefFact(GoalKind kind, string item, bool hasItem, string itemName, int count, int maxCount, int maxOrder, int keep, int slot,
-        int[] slots, bool all, string where, string mode, string second, bool groundVisit)
+        int[] slots, bool all, string where, string mode, string second, bool groundVisit, string from = null)
     {
         this.kind = kind; this.item = item ?? ""; this.hasItem = hasItem; this.itemName = itemName ?? "";
         this.count = count; this.maxCount = maxCount; this.maxOrder = maxOrder; this.keep = keep; this.slot = slot;
         _slots = AIMaintenanceScript.CopySlots(slots); this.all = all;
-        this.where = where; this.mode = mode; this.second = second; this.groundVisit = groundVisit;
+        this.where = where; this.mode = mode; this.second = second; this.groundVisit = groundVisit; this.from = from ?? "";
     }
     public string Text => AIGoalText.Format(this);
 }
@@ -53,6 +53,8 @@ public static class AIGoalText
         var slots = g.slots;
         string head = slots != null && slots.Length > 0
             ? $"장비 정비 {g.mode} {slots.Length}개 · slots={string.Join(",", slots)}"
+            : g.mode == "salvage" && g.from == "unused"
+            ? $"장비 정비 {g.mode} [안 씀] 상자 {(g.count > 0 ? g.count + "개" : "전부")}"
             : g.all
             ? $"장비 정비 {g.mode} 전체"
             : $"장비 정비 {g.mode} 1회";

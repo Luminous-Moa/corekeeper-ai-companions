@@ -12,9 +12,22 @@
 using System;
 using System.Collections.Generic;
 
-public enum DoorKind { Manual, Auto }
+public enum DoorKind { Manual, Auto, KeyLocked }
 
 public enum DoorPhase { Approach, Open, Pass, Close, Done, Failed }
+
+public enum DoorFailKind
+{
+    None,
+    UnpoweredAuto,
+    KeyLocked,
+    UnopenedAfterPress,
+    ApproachStalled,
+    OpenWindowStalled,
+    PassStalled,
+    DoorGone,
+    HardTimeout
+}
 
 public sealed class DoorPassState : SettleState
 {
@@ -45,6 +58,19 @@ public sealed class DoorPassState : SettleState
     // Combat guard breach options (default false — ordinary walks unchanged).
     public bool SkipClose;
     public bool FailOnUnopened;
+    // Progress-based safety net and electrical/auto trigger state (pure values for Unity-free testing).
+    public DoorFailKind failKind;
+    public bool SafetyNet;
+    public bool AutoPowered;
+    public bool AutoActivating;
+    public bool HasAutoTrigger;
+    public float TriggerX, TriggerY;
+    public float TriggerRadius;
+    public float progressAt = -1f;
+    public float bestDist = float.MaxValue;
+    public float maxAlong = float.NegativeInfinity;
+    public float autoWaitAt = -1f;
+    public int lastPressCount;
 }
 
 // What the body should do this frame.
@@ -92,6 +118,15 @@ public static class AIDoorPass
     public const float StepTimeout = 6f;    // report a slow step without ending it
     // The walk stands still on purpose during interaction. Report the elapsed time for the model to reconsider.
     public const float PassTimeout = 12f;
+    // Safety-net timing thresholds used when DoorPassState.SafetyNet is enabled.
+    public const float AutoOpenWait = 2.5f;
+    public const float ApproachStallSeconds = 3.0f;
+    public const float OpenWindowStallSeconds = 4.0f;
+    public const float PassStallSeconds = 3.0f;
+    public const float CloseWindowStallSeconds = 4.0f;
+    public const float PassHardTimeout = 18f;
+    public const float ApproachProgressDelta = 0.25f;
+    public const float PassProgressDelta = 0.15f;
 
     // in the press window on the side the axis (ax, ay) points to; along / side measured along that axis from the centre
     public static bool InPressWindow(float along, float side, bool wide = false)
@@ -108,20 +143,71 @@ public static class AIDoorPass
         var o = new DoorStepOut();
         if (s.stepAt < 0f) s.stepAt = now;
         if (s.startAt < 0f) s.startAt = now;
+        if (s.progressAt < 0f) s.progressAt = now;
         AISettle.Track(s, meX, meY, now);
         // signed distance of the AI along the passage axis, from the door centre (negative = near side)
         float along = (meX - doorX) * dirX + (meY - doorY) * dirY;
         float side = (meX - doorX) * -dirY + (meY - doorY) * dirX;
+        if (s.SafetyNet && s.phase != DoorPhase.Done && s.phase != DoorPhase.Failed && now - s.startAt >= PassHardTimeout)
+        {
+            if (s.phase == DoorPhase.Close)
+            {
+                s.LeftOpen = true;
+                s.facts += "문 닫기 제한 시간 초과로 열린 채 진행";
+                s.factsShape += "문 닫기 제한 시간 초과로 열린 채 진행";
+                Next(s, DoorPhase.Done, now);
+                return o;
+            }
+            return Fail(s, DoorFailKind.HardTimeout, "문 지나가기 제한 시간 초과", "문 지나가기 제한 시간 초과");
+        }
         if (s.phase != DoorPhase.Done && s.phase != DoorPhase.Failed && now - s.startAt > PassTimeout)
             o.observation = $"문 지나기 전체 {PassTimeout:F0}초 넘음({PhaseName(s.phase)} 단계, {(open ? "문 열림" : "문 닫힘")}{WhereNote(s, s.phase == DoorPhase.Close ? along : -along, s.phase == DoorPhase.Close ? side : -side)})";
         switch (s.phase)
         {
             case DoorPhase.Approach:
-                if (kind == DoorKind.Auto) { Next(s, DoorPhase.Pass, now); goto case DoorPhase.Pass; }
+                if (kind == DoorKind.KeyLocked)
+                {
+                    if (open) { s.facts += "문이 이미 열려 있음; "; s.factsShape += "문이 이미 열려 있음; "; if (s.KeepOpen) s.LeftOpen = true; Next(s, DoorPhase.Pass, now); goto case DoorPhase.Pass; }
+                    return Fail(s, DoorFailKind.KeyLocked, "잠긴 문이라 열 수 없음", "잠긴 문이라 열 수 없음");
+                }
+                if (kind == DoorKind.Auto)
+                {
+                    if (!s.SafetyNet || open) { Next(s, DoorPhase.Pass, now); goto case DoorPhase.Pass; }
+                    if (s.AutoPowered || s.AutoActivating) { Next(s, DoorPhase.Pass, now); s.autoWaitAt = now; goto case DoorPhase.Pass; }
+                    if (s.HasAutoTrigger)
+                    {
+                        float td = Dist(meX, meY, s.TriggerX, s.TriggerY);
+                        float reachR = Math.Max(0.25f, s.TriggerRadius - 0.15f);
+                        if (td <= reachR)
+                        {
+                            if (s.autoWaitAt < 0f) s.autoWaitAt = now;
+                            if (now - s.autoWaitAt >= AutoOpenWait)
+                                return Fail(s, DoorFailKind.UnpoweredAuto, "근접 감지기에 섰으나 전기 문이 열리지 않음", "근접 감지기에 섰으나 전기 문이 열리지 않음");
+                            Face(ref o, meX, meY, doorX, doorY, dirX, dirY);
+                            return o;
+                        }
+                        if (s.bestDist == float.MaxValue) { s.bestDist = td; s.progressAt = now; }
+                        else if (td <= s.bestDist - ApproachProgressDelta) { s.bestDist = td; s.progressAt = now; }
+                        else if (now - s.progressAt >= ApproachStallSeconds)
+                            return Fail(s, DoorFailKind.ApproachStalled, "근접 감지기까지 다가가지 못함", "근접 감지기까지 다가가지 못함");
+                        Go(s, ref o, meX, meY, s.TriggerX, s.TriggerY);
+                        Face(ref o, meX, meY, doorX, doorY, dirX, dirY);
+                        return o;
+                    }
+                    return Fail(s, DoorFailKind.UnpoweredAuto, "전원이 꺼진 전기 문이라 열 수 없음", "전원이 꺼진 전기 문이라 열 수 없음");
+                }
                 if (open) { s.facts += "문이 이미 열려 있음; "; s.factsShape += "문이 이미 열려 있음; "; if (s.KeepOpen) s.LeftOpen = true; Next(s, DoorPhase.Pass, now); goto case DoorPhase.Pass; }
                 {
                     float sx = doorX - dirX * PressAim, sy = doorY - dirY * PressAim;
-                    if (InPressWindow(-along, -side) || Dist(meX, meY, sx, sy) <= NearSpot + 0.15f) { Next(s, DoorPhase.Open, now); goto case DoorPhase.Open; }
+                    float dSpot = Dist(meX, meY, sx, sy);
+                    if (InPressWindow(-along, -side) || dSpot <= NearSpot + 0.15f) { Next(s, DoorPhase.Open, now); goto case DoorPhase.Open; }
+                    if (s.SafetyNet)
+                    {
+                        if (s.bestDist == float.MaxValue) { s.bestDist = dSpot; s.progressAt = now; }
+                        else if (dSpot <= s.bestDist - ApproachProgressDelta) { s.bestDist = dSpot; s.progressAt = now; }
+                        else if (now - s.progressAt >= ApproachStallSeconds)
+                            return Fail(s, DoorFailKind.ApproachStalled, "문 앞까지 다가가지 못함", "문 앞까지 다가가지 못함");
+                    }
                     if (now - s.stepAt > StepTimeout) o.observation = "문 앞까지 6초 동안 가지 못함";
                     Go(s, ref o, meX, meY, sx, sy);   // to the press spot on the near side (braking for the slide)
                     Face(ref o, meX, meY, doorX, doorY, dirX, dirY);
@@ -129,13 +215,24 @@ public static class AIDoorPass
                 }
             case DoorPhase.Open:
                 Face(ref o, meX, meY, doorX, doorY, dirX, dirY);   // look at the door
+                if (kind == DoorKind.KeyLocked && !open) return Fail(s, DoorFailKind.KeyLocked, "잠긴 문이라 열 수 없음", "잠긴 문이라 열 수 없음");
                 if (open) { s.facts += $"열림(누름 {s.presses}번{PressNote(s)}); "; s.factsShape += $"열림(누름 #번{PressNoteShape(s)}); "; Next(s, DoorPhase.Pass, now); goto case DoorPhase.Pass; }
                 if (now - s.stepAt > StepTimeout) o.observation = $"문 열기 {StepTimeout:F0}초 넘음(누름 {s.presses}번{(pressDone ? "" : ", 마지막 누름이 아직 안 보내짐")}{WhereNote(s, -along, -side)})";
+                if (s.SafetyNet && s.presses != s.lastPressCount) { s.lastPressCount = s.presses; s.progressAt = now; s.bestDist = float.MaxValue; }
                 if (Pressing(s, pressDone, now)) return o;   // a press in flight or just made: stand still and watch the door
                 if (s.presses >= MaxPresses)
                 {
                     o.observation = $"{MaxPresses}번 눌러도 문이 열리지 않음(누른 자리 문 중심에서 {s.pressDist:F2}칸)";
-                    if (s.FailOnUnopened && kind == DoorKind.Manual) return Fail(s, "수동문 2회 누름 후에도 열리지 않음", "수동문 #회 누름 후에도 열리지 않음");
+                    if ((s.FailOnUnopened || s.SafetyNet) && kind == DoorKind.Manual)
+                        return Fail(s, DoorFailKind.UnopenedAfterPress, "수동문 2회 누름 후에도 열리지 않음", "수동문 #회 누름 후에도 열리지 않음");
+                }
+                if (s.SafetyNet && !InPressWindow(-along, -side, Wide(s)))
+                {
+                    float dSpot = Dist(meX, meY, doorX - dirX * PressAim, doorY - dirY * PressAim);
+                    if (s.bestDist == float.MaxValue) { s.bestDist = dSpot; s.progressAt = now; }
+                    else if (dSpot <= s.bestDist - 0.20f) { s.bestDist = dSpot; s.progressAt = now; }
+                    if (now - s.progressAt >= OpenWindowStallSeconds)
+                        return Fail(s, DoorFailKind.OpenWindowStalled, "문 열기 자리 진입 정체", "문 열기 자리 진입 정체");
                 }
                 if (!Hold(s, ref o, doorX, doorY, -dirX, -dirY, meX, meY, now)) return o;   // into the press window first (too close: back off)
                 Press(s, ref o, pressDone, now, -along, -side);
@@ -144,11 +241,47 @@ public static class AIDoorPass
                 if (along >= PastDoor && Math.Abs(side) < 0.45f)
                 {
                     if (kind == DoorKind.Auto) { s.facts += "자동문: 지나감; "; s.factsShape += "자동문: 지나감; "; Next(s, DoorPhase.Done, now); return o; }
+                    if (kind == DoorKind.KeyLocked) { s.facts += "잠금문: 지나감; "; s.factsShape += "잠금문: 지나감; "; Next(s, DoorPhase.Done, now); return o; }
                     if (s.LeftOpen) { s.facts += "열려 있던 남의 문이라 그대로 둠; "; s.factsShape += "열려 있던 남의 문이라 그대로 둠; "; Next(s, DoorPhase.Done, now); return o; }
                     if (s.SkipClose) { s.facts += "닫기 생략(기지 밖 전투 진입); "; s.factsShape += "닫기 생략(기지 밖 전투 진입); "; Next(s, DoorPhase.Done, now); return o; }
                     Next(s, DoorPhase.Close, now); goto case DoorPhase.Close;
                 }
-                if (!open && kind == DoorKind.Manual && along < 0f) return Fail(s, "지나가기 전에 문이 닫힘");
+                if (!open)
+                {
+                    if (kind == DoorKind.Manual && along < 0f) return Fail(s, DoorFailKind.UnopenedAfterPress, "지나가기 전에 문이 닫힘");
+                    if (kind == DoorKind.KeyLocked && along < 0f) return Fail(s, DoorFailKind.KeyLocked, "지나가기 전에 잠긴 문이 닫힘");
+                    if (kind == DoorKind.Auto && s.SafetyNet)
+                    {
+                        if (!s.AutoPowered && !s.AutoActivating && !s.HasAutoTrigger)
+                        {
+                            if (along < 0f) return Fail(s, DoorFailKind.UnpoweredAuto, "전원이 꺼진 전기 문이라 열리지 않음", "전원이 꺼진 전기 문이라 열리지 않음");
+                        }
+                        else
+                        {
+                            if (s.autoWaitAt < 0f) s.autoWaitAt = now;
+                            if (now - s.autoWaitAt >= AutoOpenWait)
+                                return Fail(s, DoorFailKind.UnpoweredAuto, "전기 문이 열리길 기다렸으나 열리지 않음", "전기 문이 열리길 기다렸으나 열리지 않음");
+                            if (along < 0f)
+                            {
+                                if (s.HasAutoTrigger && Dist(meX, meY, s.TriggerX, s.TriggerY) > Math.Max(0.25f, s.TriggerRadius - 0.15f))
+                                    Go(s, ref o, meX, meY, s.TriggerX, s.TriggerY);
+                                Face(ref o, meX, meY, doorX, doorY, dirX, dirY);
+                                return o;
+                            }
+                        }
+                    }
+                }
+                else
+                {
+                    s.autoWaitAt = -1f;
+                    if (s.SafetyNet)
+                    {
+                        if (float.IsNegativeInfinity(s.maxAlong)) { s.maxAlong = along; s.progressAt = now; }
+                        else if (along >= s.maxAlong + PassProgressDelta) { s.maxAlong = along; s.progressAt = now; }
+                        else if (now - s.progressAt >= PassStallSeconds)
+                            return Fail(s, DoorFailKind.PassStalled, "열린 문을 지나가지 못함(전진 없음)", "열린 문을 지나가지 못함(전진 없음)");
+                    }
+                }
                 if (now - s.stepAt > StepTimeout) o.observation = "6초 동안 문을 지나가지 못함";
                 // through to the press spot on the far side; the input stops when the slide carries the body there
                 Go(s, ref o, meX, meY, doorX + dirX * PressAim, doorY + dirY * PressAim);
@@ -157,8 +290,34 @@ public static class AIDoorPass
                 Face(ref o, meX, meY, doorX, doorY, -dirX, -dirY);   // look back at the door
                 if (!open) { s.facts += $"닫힘(누름 {s.presses}번{PressNote(s)})"; s.factsShape += $"닫힘(누름 #번{PressNoteShape(s)})"; Next(s, DoorPhase.Done, now); return o; }
                 if (now - s.stepAt > StepTimeout) o.observation = $"문 닫기 {StepTimeout:F0}초 넘음(누름 {s.presses}번{WhereNote(s, along, side)})";
+                if (s.SafetyNet && s.presses != s.lastPressCount) { s.lastPressCount = s.presses; s.progressAt = now; s.bestDist = float.MaxValue; }
                 if (Pressing(s, pressDone, now)) return o;
-                if (s.presses >= MaxPresses) o.observation = $"지나간 뒤 {MaxPresses}번 눌러도 문이 닫히지 않음(열린 채; 누른 자리 문 중심에서 {s.pressDist:F2}칸)";
+                if (s.presses >= MaxPresses)
+                {
+                    o.observation = $"지나간 뒤 {MaxPresses}번 눌러도 문이 닫히지 않음(열린 채; 누른 자리 문 중심에서 {s.pressDist:F2}칸)";
+                    if (s.SafetyNet)
+                    {
+                        s.LeftOpen = true;
+                        s.facts += "지나간 뒤 2번 눌러도 닫히지 않아 열린 채 진행";
+                        s.factsShape += "지나간 뒤 #번 눌러도 닫히지 않아 열린 채 진행";
+                        Next(s, DoorPhase.Done, now);
+                        return o;
+                    }
+                }
+                if (s.SafetyNet && !InPressWindow(along, side, Wide(s)))
+                {
+                    float dSpot = Dist(meX, meY, doorX + dirX * PressAim, doorY + dirY * PressAim);
+                    if (s.bestDist == float.MaxValue) { s.bestDist = dSpot; s.progressAt = now; }
+                    else if (dSpot <= s.bestDist - 0.20f) { s.bestDist = dSpot; s.progressAt = now; }
+                    if (now - s.progressAt >= CloseWindowStallSeconds)
+                    {
+                        s.LeftOpen = true;
+                        s.facts += "닫기 자리 진입 정체로 열린 채 진행";
+                        s.factsShape += "닫기 자리 진입 정체로 열린 채 진행";
+                        Next(s, DoorPhase.Done, now);
+                        return o;
+                    }
+                }
                 // press only from the press window just past the door (out of the door tile, within the interaction radius)
                 if (!Hold(s, ref o, doorX, doorY, dirX, dirY, meX, meY, now)) return o;
                 Press(s, ref o, pressDone, now, along, side);
@@ -237,6 +396,7 @@ public static class AIDoorPass
     {
         s.Note(now, PhaseName(p));
         s.phase = p; s.stepAt = now; s.presses = 0; s.pressAt = -1f; s.pressDist = -1f;
+        s.progressAt = now; s.bestDist = float.MaxValue; s.maxAlong = float.NegativeInfinity; s.autoWaitAt = -1f; s.lastPressCount = 0;
         s.ResetPulses();
     }
     private static string PhaseName(DoorPhase p) => p == DoorPhase.Approach ? "문 앞으로 가기" : p == DoorPhase.Open ? "열기" : p == DoorPhase.Pass ? "지나가기" : p == DoorPhase.Close ? "닫기" : p.ToString();
@@ -279,13 +439,26 @@ public static class AIDoorPass
     }
     public static (float x, float y) BodyMove(bool doorStep, float doorX, float doorY, float skillX, float skillY)
         => doorStep ? (doorX, doorY) : (skillX, skillY);
-    private static DoorStepOut Fail(DoorPassState s, string why, string whyShape = null) { s.phase = DoorPhase.Failed; s.fail = why + (s.dropped != "" ? $" — {s.dropped}" : ""); s.failShape = (whyShape ?? why) + (s.dropped != "" ? $" — {(string.IsNullOrEmpty(s.droppedShape) ? s.dropped : s.droppedShape)}" : ""); s.trace += "failed"; return new DoorStepOut(); }
+    private static DoorStepOut Fail(DoorPassState s, string why, string whyShape = null)
+        => Fail(s, DoorFailKind.None, why, whyShape);
+    private static DoorStepOut Fail(DoorPassState s, DoorFailKind kind, string why, string whyShape = null)
+    {
+        s.phase = DoorPhase.Failed;
+        s.failKind = kind;
+        s.fail = why + (s.dropped != "" ? $" — {s.dropped}" : "");
+        s.failShape = (whyShape ?? why) + (s.dropped != "" ? $" — {(string.IsNullOrEmpty(s.droppedShape) ? s.dropped : s.droppedShape)}" : "");
+        s.trace += "failed";
+        return new DoorStepOut();
+    }
 
-    // open/closed from the door's variation (6-문-여닫기.md 1절)
+    // open/closed from the door's variation (manual doors: 1/3 open, 0/2 closed)
     public static bool IsOpen(int variation) => variation == 1 || variation == 3;
-    // the passage axis of a door: variation 0/1 horizontal (a wall running east-west: passage north-south),
-    // 2/3 vertical (passage east-west)
+    // open/closed unified across door kinds (manual uses variation; electrical/key-locked uses ECS stateOpen)
+    public static bool IsOpen(DoorKind kind, int variation, bool stateOpen) => kind == DoorKind.Manual ? IsOpen(variation) : stateOpen;
+    // the passage axis of a door: manual variation 0/1 horizontal (passage N-S), 2/3 vertical (passage E-W);
+    // electrical door variation 0 horizontal (passage N-S), 1 vertical (passage E-W)
     public static bool PassageEastWest(int variation) => variation == 2 || variation == 3;
+    public static bool PassageEastWest(DoorKind kind, int variation) => kind == DoorKind.Auto ? variation == 1 : PassageEastWest(variation);
 
     // What a walk (AIWalkStep) does when path search finds no path. The own door comes
     // first: the short tile-A* hop treats every door tile as blocked, so with the target 1-3 tiles past an own door

@@ -40,7 +40,7 @@ public static partial class AIEdge
         float3 me = AIBody.Pos(server, player);
         HashSet<int2> blocked;
         try { blocked = AIObjects.BlockedInView(server, player, out _); } catch { blocked = new HashSet<int2>(); }
-        var doors = AIDoorFacts.InWindowLastByTile(server, c, ReachRange);
+        var doors = AIDoorFacts.InWindowFactsLastByTile(server, c, ReachRange);
         // 검수 F3: large objects seen before are the reach map's memory layer (AIBaseGuard.Reach), not read into the tiles here
         int n = 2 * ReachRange + 1;
         var g = GuardGrid.Make(c.x - ReachRange, c.y - ReachRange, n, GuardCell.Unknown);
@@ -60,7 +60,7 @@ public static partial class AIEdge
                 bool doorThere = doors.TryGetValue(t, out var dv);
                 bool own = IsWalkDoorTile(t);
                 // 호스트 문 모든 걸음 (사용자 결정 B): a team door / a host door the AI's walk passes (AIEdge pass judgement) is a door the AI opens (OwnDoor) — enemies still do not
-                var dc = AIBaseGuard.DoorCell(inView, doorThere, doorThere && AIDoorPass.IsOpen(dv.variation), own, S.edgeSeen.Last(t.x, t.y), !own && doorThere && PassDoorTile(t));   // 32-검수 L1: with the last look
+                var dc = AIBaseGuard.DoorCell(inView, doorThere, doorThere && dv.IsOpen, own, S.edgeSeen.Last(t.x, t.y), !own && doorThere && PassDoorTile(t));   // 32-검수 L1: with the last look
                 if (dc.HasValue && dc.Value == GuardCell.OwnDoor && !own) (g.otherDoor ?? (g.otherDoor = new bool[n * n]))[i] = true;   // 검수 1 하2: words only ("문", not "내 문")
                 if (dc.HasValue) { g.cell[i] = dc.Value; continue; }
                 var top = tr.Top(t);
@@ -110,7 +110,7 @@ public static partial class AIEdge
     public static HashSet<int2> ShutDoorsNear(World server, int2 c, int r)
     {
         var res = new HashSet<int2>();
-        foreach (var kv in AIDoorFacts.InWindowLastByTile(server, c, r)) if (!AIDoorPass.IsOpen(kv.Value.variation)) res.Add(kv.Key);
+        foreach (var kv in AIDoorFacts.InWindowFactsLastByTile(server, c, r)) if (!kv.Value.IsOpen) res.Add(kv.Key);
         return res;
     }
 
@@ -132,8 +132,8 @@ public static partial class AIEdge
     public static int2 StandTile(World server, float3 pos)
     {
         int2 t = AIBody.TileOf(pos);
-        var doors = AIDoorFacts.InWindowLastByTile(server, t, 1);
-        bool Shut(int2 u) => doors.TryGetValue(u, out var dv) && !AIDoorPass.IsOpen(dv.variation);
+        var doors = AIDoorFacts.InWindowFactsLastByTile(server, t, 1);
+        bool Shut(int2 u) => doors.TryGetValue(u, out var dv) && !dv.IsOpen;
         if (!Shut(t)) return t;
         var tr = new AITileReader(server);
         var r = AIBaseGuard.StandTile(pos.x, pos.z, u => { var v = new int2(u.x, u.y); return !Shut(v) && tr.Walkable(v); });

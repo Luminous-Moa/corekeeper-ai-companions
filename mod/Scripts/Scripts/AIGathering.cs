@@ -324,13 +324,15 @@ public sealed class AIGatherRuntime : IAIGatherRuntime
     public string Check(World server, Entity player, AIGatherTarget target)
     {
         if (!AIVision.CanSee(AIBody.Pos(server, player), target.Tile)) return "선택한 대상이 현재 시야 밖임";
+        if ((target.Kind == "mine" || target.Kind == "root") && AIBrain.GatherMoreOnActive && !AIBrain.GatherMoreHasWorkingPick(server, player, wall: target.Kind == "mine"))
+            return "이어 캐기 중 사용할 곡괭이가 없어 채집 중단";
         var em = server.EntityManager; var tr = new AITileReader(server);
         if (target.Kind == "mine")
         {
             if (!tr.HasWall(target.Tile, out var wall, out bool ore, out int oreTileset)) return "선택한 벽이 이미 없음";
             if (AIWallData.TryGet(server, wall.tileset, out _, out _, out ObjectID wobj) && AIWayLayer.PlacedWallCloser(server, player)(target.Tile, wobj))
                 return "기지 안 놓인 벽이라 채집 제외";
-            if (AIEdge.IsProtectedWall(target.Tile)) return "공용 기지 둘레·문 옆 벽이라 채집 제외";
+            if (AIEdge.IsProtectedGatherWall(target.Tile)) return "공용 기지·기지 범위 벽이라 채집 제외";
             return wall.tileset != target.Tileset || ore != target.Ore || oreTileset != target.OreTileset ? "선택한 벽/광석 종류가 바뀜" : null;
         }
         if (target.Kind == "root")
@@ -571,6 +573,7 @@ public sealed class AIGatherSkill : AISkill
                 if (!StartChild(server, player, now, nextChild))
                 {
                     var kid = _child; string reason = _child?.Reason ?? "지원되는 채집 실행이 없음"; CloseChild(server);
+                    if (kid != null && kid.End == SkillEnd.TargetGone) { _skipped++; Facts.Add(_targets[_index].Key + ": " + reason); _index++; continue; }
                     if (_allRoots && _joinedKeys.Contains(_targets[_index].Key)) { _skipped++; Facts.Add(_targets[_index].Key + ": 덧붙인 뿌리 시작 못 함 — " + reason); _index++; continue; }   // rootfast
                     return Finish(SkillStatus.Failed, kid != null
                         ? Carry(kid, $"선택 묶음 {_index + 1}번째 시작 불가: ", ". " + Summary(), "선택 묶음 #번째 시작 불가: ", ". " + SummaryShape())
@@ -584,6 +587,7 @@ public sealed class AIGatherSkill : AISkill
             bool goneOther = !success && BreakSkill.GoneOther(_child);   // 검수 1 중2 (c): someone else took the member — the group goes on
             CloseChild(server);
             if (goneOther) { _skipped++; Facts.Add(_targets[_index].Key + ": " + why); _index++; _recovering = false; continue; }
+            if (!success && ended.End == SkillEnd.TargetGone) { _skipped++; Facts.Add(_targets[_index].Key + ": " + why); _index++; _recovering = false; continue; }
             if (_allRoots && !success && _joinedKeys.Contains(_targets[_index].Key)) { _skipped++; Facts.Add(_targets[_index].Key + ": 덧붙인 뿌리 " + (_recovering ? "회수" : "채집") + " 실패 — " + why); _index++; _recovering = false; continue; }   // rootfast
             if (!success) return Finish(SkillStatus.Failed, Carry(ended, $"선택 묶음 {_index + 1}번째 {(_recovering ? "회수" : "채집")} 실패: ", ". " + Summary(), $"선택 묶음 #번째 {(_recovering ? "회수" : "채집")} 실패: ", ". " + SummaryShape()));
             if (!_recovering)

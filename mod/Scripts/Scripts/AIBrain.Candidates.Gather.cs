@@ -30,7 +30,7 @@ public static partial class AIBrain
             {
                 if (!AIWallData.TryGet(server, w.tileset, out int hp, out int red, out ObjectID obj)) continue;
                 if (placedWall != null && placedWall(w.p, obj)) continue;
-                if (AIEdge.IsProtectedWall(w.p)) continue;
+                if (AIEdge.IsProtectedGatherWall(w.p)) continue;
                 ObjectID ore = ObjectID.None;
                 if (w.ore) TryOreObject(server, w.oreTileset, out ore);
                 float d = math.distance(o.pos.xz, (float2)w.p);

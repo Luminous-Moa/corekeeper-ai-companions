@@ -10,7 +10,7 @@
 // How a skill ended, where the brain cares (AIBrain.OnSkillEnded, TunnelSkill). None = nothing special.
 public enum ErrandFailKind { None, WalkBlocked, ChestFull, MissingItem, Other, BagNoRoom, ShareShort, NoItem }
 
-public enum SkillEnd { None, NoPath, Stuck, Timeout, Down, Killed }
+public enum SkillEnd { None, NoPath, Stuck, Timeout, Down, Killed, TargetGone }
 
 // A rejected upper-LLM answer: Stale (asked again later, AIPlanner.Apply) or Other (asked again at once).
 public enum RejectKind { None, Stale, Other }
@@ -199,6 +199,7 @@ public sealed class HurtHit
     public bool Followed;     // 검수 1-3: its cause is the one of the drop before it (Follow), not read at its own frame
     public string By = "";    // 폭발 벽 2차: Src "detonated" — who lit the wall ("" not known, "나" this AI)
     public bool BySure;       // 검수 반영 3: By hit it (sure), or was only next to it when it was lit
+    public int SameTickAttackers; // Number of enemy attacker entries in the drop's damage-tick window.
 }
 
 // An explosive wall that is gone: broken by this AI (Mined) or seen to vanish near it. Used once a drop was put on it.
@@ -289,6 +290,21 @@ public static class AIDownCause
         return best;
     }
 
+    // Counts enemy attacker slots landing within the same 2-tick window as this drop (catches multi-hit lethal frames).
+    public static int SameTickEnemyAttackerCount(HurtEvidence e)
+    {
+        if (!DamageTickNew(e) || e.Attackers == null) return 0;
+        int count = 0;
+        foreach (var a in e.Attackers)
+        {
+            if (a == null || a.Kind != "enemy" || string.IsNullOrEmpty(a.Name)) continue;
+            if (a.Tick > e.DamageTick || e.DamageTick - a.Tick > 2) continue;
+            if (e.PrevDamageTick >= 0 && a.Tick <= e.PrevDamageTick) continue;
+            count++;
+        }
+        return count;
+    }
+
     // The first that fits: the enemy the game's record names (GameAttacker), an explosion (a wall this AI just broke or
     // a wall near that is gone — when nothing at the AI explains the drop — or an explosion entity), an enemy that
     // targets the AI within reach (a ranged one with a shot near that is not a player's), a damage-over-time condition,
@@ -297,6 +313,7 @@ public static class AIDownCause
     {
         var h = new HurtHit { T = t, Dmg = dmg, HpBefore = hpBefore, HpAfter = hpAfter };
         e = e ?? new HurtEvidence();
+        h.SameTickAttackers = SameTickEnemyAttackerCount(e);
         bool wallFree = !ExplainedAtTheAI(e, dmg);
         var ga = GameAttacker(e);
         if (ga != null) { h.Kind = "enemy"; h.Name = ga.Name; h.Src = "game_attacker"; h.Dist = ga.Dist; }
@@ -480,6 +497,10 @@ public static class AIDownCause
     // Does one hit to 0 from this hit count as "this enemy kind can do that much in one hit" (AIVitals._lethal)?
     // Not an explosion, a condition or hunger: the enemy next to the AI did not do it.
     public static bool EnemyMayOwn(HurtHit h) => h == null || h.Kind == "enemy" || h.Kind == "unknown" || h.Kind == "projectile";
+    // Guards against attributing a multi-hit simultaneous fatal drop to a single enemy's one-hit lethal memory.
+    public static bool LethalMayRecord(HurtHit h, int nearCount)
+        => (h == null || h.SameTickAttackers < 2) && nearCount < 2;
+
     // 아군 화살 오인 (2026-11-12): the kind a one-hit down is remembered for — the enemy the game's record named, else the
     // one kind within reach (as before; several kinds or none: ""). nearKinds: every enemy within FoeReach.
     public static string LethalKind(HurtHit h, System.Collections.Generic.IList<string> nearKinds)

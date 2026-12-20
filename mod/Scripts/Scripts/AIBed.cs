@@ -25,6 +25,11 @@ public static class AIBed
     public const float SleepPoint = 0.35f;      // inside the game's 0.4-tile claim/sleep radius
     public const float MaxSleepSeconds = 60f;   // one choice sleeps at most this long; the model can choose again
     public const float QualitySleepSeconds = 2f;   // Sleep: quality-sleep buffs may come only after 2 s asleep (review L10)
+    public const float StepOffTimeoutSeconds = 3f;
+    public const float StepOffArrive = 0.35f;
+
+    // Returns an open adjacent floor tile to step off to when standing on a static solid object, or null if clear or boxed in.
+    public static Func<World, Entity, float3, int2?> FindStepOffTile;
 
     public sealed class BedView
     {
@@ -136,10 +141,13 @@ public class SleepSkill : AISkill, ILifeResult
 {
     private readonly Entity _bed;
     private readonly AIWalkStep _walk = new AIWalkStep();
-    private bool _wasAsleep, _ended;
-    private float _onPointAt = -1f, _asleepAt = -1f, _stepAt = -1f;
+    private bool _wasAsleep, _ended, _steppingOff;
+    private float _onPointAt = -1f, _asleepAt = -1f, _stepAt = -1f, _stepOffAt = -1f;
     private int _hp0 = -1;
     private Entity _player;
+    private string _doneReason;
+    private int2 _stepOffTile;
+    private float2 _stepOffGoal;
     public bool SawSleep => _wasAsleep;
     public int ConfirmedWork { get; private set; }
     public int ConfirmedReceived => 0;
@@ -172,19 +180,63 @@ public class SleepSkill : AISkill, ILifeResult
         return whyFact.AppendBodyTail(" — ", FailureReasonFact.Fixed(tail, tailShape));
     }
 
+    private BodyInput BeginStepOffOrDone(World w, Entity p, float now, string reason)
+    {
+        var finder = AIBed.FindStepOffTile;
+        if (finder != null)
+        {
+            float3 me = AIBody.Pos(w, p);
+            int2? dest = null;
+            try { dest = finder(w, p, me); } catch { }
+            if (dest.HasValue)
+            {
+                int2 cur = AIBody.TileOf(me);
+                int2 t = dest.Value;
+                int2 d = t - cur;
+                _steppingOff = true;
+                _doneReason = reason;
+                _stepOffTile = t;
+                _stepOffGoal = d.x != 0 && d.y == 0 ? new float2(t.x, me.z)
+                    : d.y != 0 && d.x == 0 ? new float2(me.x, t.y)
+                    : (float2)t;
+                _stepOffAt = now;
+                Facts.Add($"기상 후 빈 바닥 ({t.x},{t.y})으로 내려오기 시도");
+                return new BodyInput { move = math.normalizesafe(_stepOffGoal - me.xz), slot = -1 };
+            }
+        }
+        return Finish(SkillStatus.Done, reason);
+    }
+
     public override BodyInput Tick(World w, Entity p, float now)
     {
         var em = w.EntityManager;
         if (!em.Exists(_bed) || !em.HasComponent<LocalTransform>(_bed)) return Finish(_wasAsleep ? SkillStatus.Done : SkillStatus.Failed, "침대가 사라짐");
+        if (_steppingOff)
+        {
+            float3 meOff = AIBody.Pos(w, p);
+            int2 curOff = AIBody.TileOf(meOff);
+            bool arrived = (math.all(curOff == _stepOffTile) && math.distance(meOff.xz, _stepOffGoal) <= AIBed.StepOffArrive)
+                || math.distance(meOff.xz, (float2)_stepOffTile) <= AIBed.StepOffArrive;
+            if (arrived)
+            {
+                Facts.Add($"기상 후 빈 바닥 ({_stepOffTile.x},{_stepOffTile.y})으로 내려옴");
+                return Finish(SkillStatus.Done, _doneReason);
+            }
+            if (now - _stepOffAt >= AIBed.StepOffTimeoutSeconds)
+            {
+                Facts.Add("기상 완료(빈 바닥 내려오기 미확인)");
+                return Finish(SkillStatus.Done, _doneReason);
+            }
+            return new BodyInput { move = math.normalizesafe(_stepOffGoal - meOff.xz), slot = -1 };
+        }
         bool asleep = AIBed.Asleep(w, p);
         if (asleep && !_wasAsleep) { _wasAsleep = true; _asleepAt = now; ConfirmedWork = 1; ResultStage = "asleep"; Facts.Add($"게임 상태 Sleep 확인 ({AIBed.HealthText(w, p)})"); }
         if (_wasAsleep)
         {
             var h = em.HasComponent<HealthCD>(p) ? em.GetComponentData<HealthCD>(p) : default;
-            if (!asleep) return Finish(SkillStatus.Done, "잠에서 깸(게임 상태 Sleep 해제)");
-            // Review L10: the game may give quality-sleep buffs only after 2 s asleep, so a full-health sleep lasts that long.
-            if (h.maxHealth > 0 && h.health >= h.maxHealth && now - _asleepAt >= AIBed.QualitySleepSeconds) return Finish(SkillStatus.Done, "체력 가득(잠든 뒤 " + AIBed.QualitySleepSeconds.ToString("F0") + "초 이상)");
-            if (now - _asleepAt >= AIBed.MaxSleepSeconds) return Finish(SkillStatus.Done, $"{AIBed.MaxSleepSeconds:F0}초 잠");
+            if (!asleep) return BeginStepOffOrDone(w, p, now, "잠에서 깸(게임 상태 Sleep 해제)");
+            if (h.maxHealth > 0 && h.health >= h.maxHealth && now - _asleepAt >= AIBed.QualitySleepSeconds) return BeginStepOffOrDone(w, p, now, "체력 가득(잠든 뒤 " + AIBed.QualitySleepSeconds.ToString("F0") + "초 이상)");
+            if (now - _asleepAt >= AIBed.MaxSleepSeconds) return BeginStepOffOrDone(w, p, now, $"{AIBed.MaxSleepSeconds:F0}초 잠");
             return new BodyInput { slot = -1 };   // stand still: any move would wake
         }
         float3 me = AIBody.Pos(w, p);
@@ -217,7 +269,7 @@ public class SleepSkill : AISkill, ILifeResult
         return new BodyInput { slot = -1 };
     }
 
-    public override string Progress(World server, Entity player) => _wasAsleep ? $"자는 중, {AIBed.HealthText(server, player)}" : _walk.Active ? "침대로 가는 중" : "잠자리에 서는 중";
+    public override string Progress(World server, Entity player) => _steppingOff ? "침대에서 내려오는 중" : _wasAsleep ? $"자는 중, {AIBed.HealthText(server, player)}" : _walk.Active ? "침대로 가는 중" : "잠자리에 서는 중";
     public override void Cleanup(World server)
     {
         _walk.Stop();

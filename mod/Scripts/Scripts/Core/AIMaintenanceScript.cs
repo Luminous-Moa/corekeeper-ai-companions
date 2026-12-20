@@ -23,6 +23,7 @@ public enum MaintRole
     Repair,
     Upgrade,
     Salvage,
+    UnusedTake,
     ScrapFetch,
     StationWalk,
 }
@@ -280,6 +281,166 @@ public sealed class GoalRepairState
         for (int i = 0; i < SkippedFull.Count; i++)
             parts.Add($"슬롯 {SkippedFull[i].Slot} {SkippedFull[i].ItemId}");
         return $"이미 최대 내구도 건너뜀({string.Join(", ", parts)})";
+    }
+}
+
+public enum UnusedSalvagePhase
+{
+    Loading = 0,
+    Salvaging = 1,
+}
+
+public enum UnusedSalvageStep
+{
+    TakeNext = 0,
+    SalvageCarried = 1,
+    Done = 2,
+    Block = 3,
+}
+
+public struct SalvageBatchPin
+{
+    public int Slot;
+    public string ItemId;
+    public InventoryStamp Stamp;
+
+    public SalvageBatchPin(int slot, string itemId, InventoryStamp stamp)
+    {
+        Slot = slot;
+        ItemId = itemId ?? "";
+        Stamp = stamp;
+    }
+}
+
+// Single progress source of truth for batch salvage goals (bag slots:[...] and main-base [안 씀] from:"unused").
+public sealed class GoalSalvageState
+{
+    public const int MaxCarryBatch = 6;
+    public const int BagReserveEmpty = 2;
+
+    public int GoalRev = -1;
+    public bool FromUnused;
+    public int TargetCount = -1;
+    public string PinnedWhere = "";
+
+    public readonly List<SalvageBatchPin> Queue = new List<SalvageBatchPin>();
+    public int Cursor;
+
+    public UnusedSalvagePhase Phase = UnusedSalvagePhase.Loading;
+    public readonly List<SalvageBatchPin> Carried = new List<SalvageBatchPin>();
+    public bool UnusedExhausted;
+
+    public readonly List<(int Slot, string ItemId, int Scrap)> DoneItems = new List<(int, string, int)>();
+    public int TotalScrapGained;
+    public readonly HashSet<long> ConfirmedRuns = new HashSet<long>();
+
+    public bool HasCurrent => FromUnused
+        ? (Phase == UnusedSalvagePhase.Salvaging && Carried.Count > 0)
+        : (Cursor >= 0 && Cursor < Queue.Count);
+
+    public SalvageBatchPin CurrentPin => FromUnused
+        ? (Carried.Count > 0 ? Carried[0] : new SalvageBatchPin(-1, "", default(InventoryStamp)))
+        : (Cursor >= 0 && Cursor < Queue.Count ? Queue[Cursor] : new SalvageBatchPin(-1, "", default(InventoryStamp)));
+
+    public bool TargetReached => TargetCount > 0 && DoneItems.Count >= TargetCount;
+
+    public bool IsCompleted => FromUnused
+        ? (DoneItems.Count >= 1 && (TargetReached || (UnusedExhausted && Carried.Count == 0)))
+        : (Queue.Count > 0 && Cursor >= Queue.Count && DoneItems.Count >= 1);
+
+    public bool RecordConfirmed(long runId, int postedRev, int slot, string itemId, int scrapDelta)
+    {
+        if (postedRev != GoalRev || runId <= 0 || !ConfirmedRuns.Add(runId))
+            return false;
+        int gained = Math.Max(0, scrapDelta);
+        string id = itemId ?? "";
+        if (FromUnused)
+        {
+            if (Carried.Count > 0 && (slot < 0 || Carried[0].Slot == slot))
+            {
+                if (string.IsNullOrEmpty(id)) id = Carried[0].ItemId;
+                if (slot < 0) slot = Carried[0].Slot;
+                Carried.RemoveAt(0);
+            }
+            if (Carried.Count == 0 && !TargetReached)
+                Phase = UnusedSalvagePhase.Loading;
+        }
+        else
+        {
+            if (Cursor >= 0 && Cursor < Queue.Count && (slot < 0 || Queue[Cursor].Slot == slot))
+            {
+                if (string.IsNullOrEmpty(id)) id = Queue[Cursor].ItemId;
+                if (slot < 0) slot = Queue[Cursor].Slot;
+                Cursor++;
+            }
+        }
+        DoneItems.Add((slot, id, gained));
+        TotalScrapGained += gained;
+        return true;
+    }
+
+    public void RecordTaken(int slot, string itemId, InventoryStamp stamp)
+    {
+        if (!FromUnused || slot < 0 || stamp.Id == 0) return;
+        for (int i = 0; i < Carried.Count; i++)
+            if (Carried[i].Slot == slot) { Carried[i] = new SalvageBatchPin(slot, itemId, stamp); return; }
+        Carried.Add(new SalvageBatchPin(slot, itemId, stamp));
+    }
+
+    public UnusedSalvageStep AdvanceUnusedPhase(int nonHeldEmpty, bool hasUnusedCandidate, StepWhy noCandidateWhy, out StepWhy blockWhy)
+    {
+        blockWhy = StepWhy.None;
+        if (!FromUnused) { blockWhy = StepWhy.Stalled; return UnusedSalvageStep.Block; }
+        if (TargetReached) return UnusedSalvageStep.Done;
+
+        if (Phase == UnusedSalvagePhase.Salvaging)
+        {
+            if (Carried.Count > 0) return UnusedSalvageStep.SalvageCarried;
+            Phase = UnusedSalvagePhase.Loading;
+        }
+
+        bool underTarget = TargetCount < 0 || DoneItems.Count + Carried.Count < TargetCount;
+        bool roomForNext = Carried.Count == 0 ? nonHeldEmpty >= 1 : nonHeldEmpty >= BagReserveEmpty + 1;
+        if (Carried.Count < MaxCarryBatch && underTarget && roomForNext && hasUnusedCandidate)
+            return UnusedSalvageStep.TakeNext;
+
+        if (Carried.Count > 0)
+        {
+            Phase = UnusedSalvagePhase.Salvaging;
+            return UnusedSalvageStep.SalvageCarried;
+        }
+
+        if (!hasUnusedCandidate && noCandidateWhy == StepWhy.NoItem)
+        {
+            UnusedExhausted = true;
+            if (DoneItems.Count >= 1) return UnusedSalvageStep.Done;
+            blockWhy = StepWhy.NoItem;
+            return UnusedSalvageStep.Block;
+        }
+        if (!roomForNext)
+        {
+            blockWhy = StepWhy.BagNoRoom;
+            return UnusedSalvageStep.Block;
+        }
+        blockWhy = noCandidateWhy != StepWhy.None ? noCandidateWhy : StepWhy.Stalled;
+        return UnusedSalvageStep.Block;
+    }
+
+    public (int Slot, string ItemId)[] DoneSlotItems()
+    {
+        if (DoneItems.Count == 0) return Array.Empty<(int, string)>();
+        var arr = new (int, string)[DoneItems.Count];
+        for (int i = 0; i < DoneItems.Count; i++) arr[i] = (DoneItems[i].Slot, DoneItems[i].ItemId ?? "");
+        return arr;
+    }
+
+    public string PartialDoneWords()
+    {
+        if (DoneItems.Count == 0) return "";
+        var parts = new List<string>(DoneItems.Count);
+        for (int i = 0; i < DoneItems.Count; i++)
+            parts.Add(DoneItems[i].Slot >= 0 ? $"슬롯 {DoneItems[i].Slot} {DoneItems[i].ItemId}" : DoneItems[i].ItemId);
+        return $"{DoneItems.Count}개 분해 완료({string.Join(", ", parts)}), 폐품 +{TotalScrapGained}";
     }
 }
 
@@ -1083,6 +1244,7 @@ public sealed class MaintenanceScriptState : StepScriptState
             || PickRole(MaintRole.Repair, "M-수리", "장비 일반 수리 실행")
             || PickRole(MaintRole.Upgrade, "M-강화", "장비 단일 레벨 업그레이드 실행")
             || PickRole(MaintRole.Salvage, "M-분해", "장비 분해 실행")
+            || PickRole(MaintRole.UnusedTake, "M-안씀꺼내기", "[안 씀] 상자에서 분해할 장비 꺼냄")
             || PickRole(MaintRole.ScrapFetch, "M-폐품꺼내기", "수리에 부족한 폐품 조각을 상자에서 꺼냄")
             || PickRole(MaintRole.StationWalk, "M-시설이동", "기억한 정비 시설로 이동");
         index = foundIndex;

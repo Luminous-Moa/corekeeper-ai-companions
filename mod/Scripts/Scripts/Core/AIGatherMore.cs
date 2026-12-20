@@ -26,16 +26,22 @@ public static class AIGatherMore
     public const float NoTargetWait = 10f;         // no target, but some left out for a while: wait this long for them
     public const float YieldTiles = 4f;            // a target this near another member still short of the same item is left to it
     public const float MarkSeconds = 10f;          // a member's mark (item, short, place) is read this long after it was written
+    public const int MinOverCap = 20;
+    public const int MaxOverCap = 100;
 
     public const string Bag = "bag", Heal = "heal", Hunger = "hunger", Down = "down", Slow = "slow", Fight = "fight", OneHit = "onehit",
-        Retreat = "retreat", None = "none", Hits = "hits", Upper = "upper", MaxS = "maxs", Met = "met";   // met: reached with nothing gathered in the step (not gone on)
+        Retreat = "retreat", None = "none", Hits = "hits", Upper = "upper", MaxS = "maxs", Met = "met",   // met: reached with nothing gathered in the step (not gone on)
+        WallBlock = "wall_block", OverCap = "over_cap", Offline = "offline";
 
-    // The report uses the reason when a measured gather step has a ceiling or a hand-rule end.
-    public static string OffWhy(bool gather, bool measured, int maxCount, int limits, string endWhy)
+    public static long OverCapFor(int count) => Math.Min(MaxOverCap, Math.Max(MinOverCap, count));
+
+    // The report uses the reason when a measured gather step has a ceiling, a hand-rule end, or a wall block item.
+    public static string OffWhy(bool gather, bool measured, int maxCount, int limits, string endWhy, bool wallBlock = false)
     {
         if (!gather || !measured) return "kind";
         if (maxCount >= 0 || limits > 0) return "max_count";
         if (!string.IsNullOrEmpty(endWhy)) return "hand_end";
+        if (wallBlock) return WallBlock;
         return null;
     }
     // the report's step.more: on (going on past the count), ready (armed, the count not reached), off:<why>
@@ -47,7 +53,8 @@ public static class AIGatherMore
         public int BagEmpty = -1;          // empty slots 0 .. MainEnd (-1 not read)
         public bool RoomNone;              // the step's item and every extra item: no room left (RootPull.RoomUnits 0)
         public int HealFood = -1, Hp, MaxHp, Hunger = -1, HungerFood = -1;   // -1 not read
-        public bool Down, Fight, OneHit, Retreated, MaxS, Upper;
+        public bool Down, Fight, OneHit, Retreated, MaxS, Upper, UpperDown;
+        public long Over, OverCap;
         public float SinceGain;            // seconds since the step's item or an extra item rose in the bag (a fight's time not counted)
         public string Done = "";           // the script's own verdict (none / hits / bag / slow)
     }
@@ -55,6 +62,7 @@ public static class AIGatherMore
     {
         if (f == null) return null;
         if (f.Upper) return Upper;
+        if (f.UpperDown) return Offline;
         if (f.Down) return Down;
         if (f.Fight) return Fight;
         if (f.Retreated) return Retreat;
@@ -62,6 +70,7 @@ public static class AIGatherMore
         if (f.HealFood == 0 && f.MaxHp > 0 && f.Hp < HpLow * f.MaxHp) return Heal;
         if (f.Hunger >= 0 && f.Hunger < HungerLow && f.HungerFood == 0) return Hunger;
         if (f.BagEmpty >= 0 && f.BagEmpty <= BagKeep || f.RoomNone) return Bag;
+        if (f.OverCap > 0 && f.Over >= f.OverCap) return OverCap;
         if (f.MaxS) return MaxS;
         if (f.SinceGain >= SlowSeconds) return Slow;
         if (!string.IsNullOrEmpty(f.Done)) return f.Done;
@@ -84,6 +93,8 @@ public static class AIGatherMore
             case Hits: return $"남은 대상이 타격 {MaxHits}번을 넘거나 캐는 도구 내구가 모자라 뺌";
             case Upper: return "위쪽이 수량을 진행 이하로 줌";
             case MaxS: return "제작이 기다리는 단계의 시간 상한(max_s)";
+            case OverCap: return $"목표 초과 상한({f.OverCap}개)에 닿음";
+            case Offline: return "위쪽 LLM(브리지) 연결이 끊겨 이어 캐기를 멈춤";
         }
         return code ?? "";
     }
@@ -94,14 +105,14 @@ public static class AIGatherMore
 
     // One target left out of the keep-going (null: taken): no room for its item, inside a shared base / this member's base,
     // left to another member still short of it, more than MaxHits hits with its tool (hits -1: not read — not left out), or
-    // a pick swung more times than its durability (usesPick: mine · dig · root; pickDur -1: bare hands / not read)
+    // a pick with no remaining durability (pickDur == 0) or swung more times than its durability (usesPick: mine · dig · root; pickDur -1: not read)
     public static string TargetOut(int hits, int pickDur, bool usesPick, bool inBase, bool yields, bool noRoom)
     {
         if (noRoom) return "room";
         if (inBase) return "base";
         if (yields) return "yield";
         if (hits > MaxHits) return "hits";
-        if (usesPick && pickDur >= 0 && hits > pickDur) return "pick";
+        if (usesPick && pickDur >= 0 && (pickDur == 0 || hits > pickDur)) return "pick";
         return null;
     }
 

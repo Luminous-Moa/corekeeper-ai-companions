@@ -35,7 +35,7 @@ public class RootSkill : AISkill
 
     public override bool Start(World server, Entity player, float now)
     {
-        if (!IsRoot(new AITileReader(server), _t)) { Status = SkillStatus.Failed; Reason = "그 칸에 큰 뿌리가 없음"; return false; }
+        if (!IsRoot(new AITileReader(server), _t)) { Status = SkillStatus.Failed; End = SkillEnd.TargetGone; Reason = "그 칸에 큰 뿌리가 없음"; return false; }
         var limit = AIGathering.RootLimitFact(server, player, _t, "RootSkill.Start");
         if (limit.HasValue) { ObserveOnce("explicit-max", limit.Value.Text); Status = SkillStatus.Failed; SetFailure(limit.Value); return false; }
         // 가방상자 실기결함 1: a root is cut with a mining tool — a chosen beam weapon passes over it (wall: false)
@@ -448,11 +448,17 @@ public class BreakSkill : AISkill
     private int2 _findTile; private bool _findTileSet;   // 검수 사소 3: a TellOnly target's base tile (the tile its first sighting named)
     public BreakSkill(Entity target, bool grave = false) { _grave = grave; _fromRecoverGrave = grave; Name = grave ? "내 무덤 열기" : "부수기"; _target = target; string pfx = grave ? "grave:" : "break:"; string rawKey = pfx + target.Index; SetWorkKey(rawKey, FailureWorkKeyFact.Named(rawKey, pfx + "#")); }
 
+    internal static bool IsAlive(EntityManager em, Entity target)
+    {
+        if (target == Entity.Null || !em.Exists(target) || em.HasComponent<Disabled>(target) || !em.HasComponent<HealthCD>(target)) return false;
+        if (em.HasComponent<EntityDestroyedCD>(target) && em.IsComponentEnabled<EntityDestroyedCD>(target)) return false;
+        return em.GetComponentData<HealthCD>(target).health > 0;
+    }
+
     private bool Alive(EntityManager em, out float3 p, out int hp)
     {
         p = float3.zero; hp = 0;
-        if (!em.Exists(_target) || em.HasComponent<Disabled>(_target) || !em.HasComponent<HealthCD>(_target)) return false;
-        if (em.HasComponent<EntityDestroyedCD>(_target) && em.IsComponentEnabled<EntityDestroyedCD>(_target)) return false;
+        if (!IsAlive(em, _target)) return false;
         hp = em.GetComponentData<HealthCD>(_target).health;
         p = em.GetComponentData<LocalTransform>(_target).Position;
         return hp > 0;
@@ -461,7 +467,7 @@ public class BreakSkill : AISkill
     public override bool Start(World server, Entity player, float now)
     {
         var em = server.EntityManager;
-        if (!Alive(em, out float3 p, out _hp0)) { Status = SkillStatus.Failed; Reason = "대상 물체가 없음"; return false; }
+        if (!Alive(em, out float3 p, out _hp0)) { Status = SkillStatus.Failed; End = SkillEnd.TargetGone; Reason = "대상 물체가 없음"; return false; }
         var limit = _fromRecoverGrave ? (FailureReasonFact?)null : AIGathering.ObjectLimitFact(server, player, _target, "BreakSkill.Start");
         if (limit.HasValue) { ObserveOnce("explicit-max", limit.Value.Text); Status = SkillStatus.Failed; SetFailure(limit.Value); return false; }
         _id = em.HasComponent<ObjectDataCD>(_target) ? em.GetComponentData<ObjectDataCD>(_target).objectID : ObjectID.None;
@@ -567,7 +573,7 @@ public class BreakSkill : AISkill
                 if (AIBreakStand.WhoseBreak(_clock.Damaged, diff != "변화 없음", dropMine, dropOther, _goneStalled) == AIBreakStand.Gone.Other)
                 {
                     GoneByOther = true;
-                    return Finish(SkillStatus.Failed, FailureReasonFact.Fixed(AIBreakStand.GoneNotMineText(_id.ToString(), _hp0, _clock.LowestHp, _goneStalled, dropOther), AIBreakStand.GoneNotMineShape(_id.ToString(), dropOther)));
+                    return Finish(SkillStatus.Failed, FailureReasonFact.Fixed(AIBreakStand.GoneNotMineText(_id.ToString(), _hp0, _clock.LowestHp, _goneStalled, dropOther), AIBreakStand.GoneNotMineShape(_id.ToString(), dropOther)), SkillEnd.TargetGone);
                 }
                 if (dropMine && diff == "변화 없음") Facts.Add("가방 변화 없이 대상 자리 근처에 새로 떨어진 것이 있음(가방이 가득 찼을 수 있음)");
             }

@@ -332,10 +332,12 @@ public sealed class UnusedCarryStoredPayload : IEventPayload
 public sealed class UnusedNoRoomPayload : IEventPayload
 {
     public int WaitingCount { get; }
+    public bool HasUnusedChest { get; }
 
-    public UnusedNoRoomPayload(int waitingCount)
+    public UnusedNoRoomPayload(int waitingCount, bool hasUnusedChest = false)
     {
         WaitingCount = waitingCount;
+        HasUnusedChest = hasUnusedChest;
     }
 }
 
@@ -609,8 +611,8 @@ public sealed partial class EventRecord
     public static EventRecord StorageGearMoveDeferred(GearMoveDeferredNote note, long unix = 0, int goalRev = 0)
         => new EventRecord(EventKind.StorageEvent, unix: unix, goalRev: goalRev, subKind: (int)StorageEventKind.GearMoveDeferred, payload: note ?? new GearMoveDeferredNote(GearDeferKind.ShareNoRoom, "", -1));
 
-    public static EventRecord StorageUnusedNoRoom(int waitingCount, long unix = 0, int goalRev = 0)
-        => new EventRecord(EventKind.StorageEvent, unix: unix, goalRev: goalRev, subKind: (int)StorageEventKind.UnusedNoRoom, payload: new UnusedNoRoomPayload(waitingCount));
+    public static EventRecord StorageUnusedNoRoom(int waitingCount, long unix = 0, int goalRev = 0, bool hasUnusedChest = false)
+        => new EventRecord(EventKind.StorageEvent, unix: unix, goalRev: goalRev, subKind: (int)StorageEventKind.UnusedNoRoom, payload: new UnusedNoRoomPayload(waitingCount, hasUnusedChest));
 
     public static EventRecord StorageGearStepSkipped(string item, int slot, AIUnusedMove.StepWhy stepWhy, bool bagRead, long unix = 0, int goalRev = 0)
         => new EventRecord(EventKind.StorageEvent, unix: unix, goalRev: goalRev, subKind: (int)StorageEventKind.GearStepSkipped, payload: new GearStepSkippedPayload(item, slot, stepWhy, bagRead));
@@ -777,7 +779,7 @@ public static partial class AIReportEvents
             case StorageEventKind.UnusedNoRoom:
             {
                 var p = ev.Payload as UnusedNoRoomPayload;
-                return p == null ? "" : AIUnusedMove.WaitEvent(p.WaitingCount);
+                return p == null ? "" : AIUnusedMove.WaitEvent(p.WaitingCount, p.HasUnusedChest);
             }
             case StorageEventKind.GearStepSkipped:
             {

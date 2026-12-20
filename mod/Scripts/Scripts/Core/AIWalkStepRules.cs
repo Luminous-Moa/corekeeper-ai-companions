@@ -1,7 +1,109 @@
-// Pure walk-step rules: walk status, hard timeout policy, door-aware arrival, and BaseDig end classification.
+// Pure walk-step rules: walk status, hard timeout policy, directional stuck memory, default stuck cap, leaf collision check, door-aware arrival, and BaseDig end classification.
 using System;
+using System.Collections.Generic;
 
 public enum WalkStatus { Moving, Arrived, Failed }
+
+public readonly struct WalkStuckEdge : IEquatable<WalkStuckEdge>
+{
+    public readonly int FromX, FromY, ToX, ToY;
+
+    public WalkStuckEdge(int fromX, int fromY, int toX, int toY)
+    {
+        FromX = fromX;
+        FromY = fromY;
+        ToX = toX;
+        ToY = toY;
+    }
+
+    public bool Equals(WalkStuckEdge other)
+        => FromX == other.FromX && FromY == other.FromY && ToX == other.ToX && ToY == other.ToY;
+
+    public override bool Equals(object obj) => obj is WalkStuckEdge e && Equals(e);
+    public override int GetHashCode() => unchecked((((FromX * 397 ^ FromY) * 397 ^ ToX) * 397) ^ ToY);
+}
+
+// Short-lived directional blocked-edge memory for local obstacle detours.
+public sealed class WalkStuckMemory
+{
+    public const float DefaultTtlSeconds = 12f;
+    public const int DefaultClearDist = 2;
+
+    private readonly Dictionary<WalkStuckEdge, float> _blocked = new Dictionary<WalkStuckEdge, float>();
+
+    public int Count => _blocked.Count;
+
+    public void BlockEdge(int fromX, int fromY, int toX, int toY, float now, float ttlSeconds = DefaultTtlSeconds)
+    {
+        if (fromX == toX && fromY == toY) return;
+        float ttl = ttlSeconds > 0f ? ttlSeconds : DefaultTtlSeconds;
+        float until = now + ttl;
+        var key = new WalkStuckEdge(fromX, fromY, toX, toY);
+        if (_blocked.TryGetValue(key, out float prev) && prev >= until) return;
+        _blocked[key] = until;
+    }
+
+    public bool IsEdgeBlocked(int fromX, int fromY, int toX, int toY, float now)
+    {
+        var key = new WalkStuckEdge(fromX, fromY, toX, toY);
+        if (!_blocked.TryGetValue(key, out float until)) return false;
+        if (now >= until)
+        {
+            _blocked.Remove(key);
+            return false;
+        }
+        return true;
+    }
+
+    public bool HasActiveFrom(int fromX, int fromY, float now)
+    {
+        PruneExpired(now);
+        foreach (var kv in _blocked)
+            if (kv.Key.FromX == fromX && kv.Key.FromY == fromY) return true;
+        return false;
+    }
+
+    public bool HasAnyActive(float now)
+    {
+        PruneExpired(now);
+        return _blocked.Count > 0;
+    }
+
+    public void ClearFarFrom(int curX, int curY, int maxDist = DefaultClearDist)
+    {
+        if (_blocked.Count == 0) return;
+        List<WalkStuckEdge> drop = null;
+        foreach (var kv in _blocked)
+        {
+            int dist = Math.Max(Math.Abs(kv.Key.FromX - curX), Math.Abs(kv.Key.FromY - curY));
+            if (dist >= maxDist)
+            {
+                if (drop == null) drop = new List<WalkStuckEdge>();
+                drop.Add(kv.Key);
+            }
+        }
+        if (drop != null)
+            for (int i = 0; i < drop.Count; i++) _blocked.Remove(drop[i]);
+    }
+
+    public void PruneExpired(float now)
+    {
+        if (_blocked.Count == 0) return;
+        List<WalkStuckEdge> drop = null;
+        foreach (var kv in _blocked)
+        {
+            if (now >= kv.Value)
+            {
+                if (drop == null) drop = new List<WalkStuckEdge>();
+                drop.Add(kv.Key);
+            }
+        }
+        if (drop != null)
+            for (int i = 0; i < drop.Count; i++) _blocked.Remove(drop[i]);
+    }
+
+    public void ClearAll() => _blocked.Clear();
+}
 
 public readonly struct StallPolicy
 {
@@ -45,6 +147,70 @@ public readonly struct BaseDigResult
 
 public static class AIWalkStepRules
 {
+    public const int DefaultMaxStucks = 5;
+    public const int DefaultMaxBodyStucks = 10;
+    public const float StuckProgressDistance = 0.4f;
+
+    // Resets obstacle and body stuck counters when movement reaches StuckProgressDistance.
+    public static bool ResetStucksOnProgress(float movedDist, ref int consecutiveStucks, ref int bodyStucks)
+    {
+        if (movedDist < StuckProgressDistance) return false;
+        consecutiveStucks = 0;
+        bodyStucks = 0;
+        return true;
+    }
+
+    // Records a consecutive obstacle stuck and fails with SkillEnd.Stuck once maxStucks is reached.
+    public static bool ShouldFailStuck(
+        ref int consecutiveStucks,
+        out SkillEnd failCode,
+        int maxStucks = DefaultMaxStucks)
+    {
+        consecutiveStucks++;
+        if (consecutiveStucks >= maxStucks)
+        {
+            failCode = SkillEnd.Stuck;
+            return true;
+        }
+        failCode = SkillEnd.None;
+        return false;
+    }
+
+    // Determines whether any solid leaf of an object's collider collides with any solid leaf of the player's collider.
+    public static bool ObjectCollidesWithPlayer(
+        IList<AICritterWalk.Leaf> playerLeaves,
+        IList<AICritterWalk.Leaf> objLeaves,
+        Func<AICritterWalk.Leaf, AICritterWalk.Leaf, bool> enabled,
+        out bool fallback)
+    {
+        fallback = false;
+        if (objLeaves == null || objLeaves.Count == 0)
+        {
+            fallback = true;
+            return true;
+        }
+        bool anyObjSolid = false;
+        for (int i = 0; i < objLeaves.Count; i++)
+        {
+            if (objLeaves[i].Solid) { anyObjSolid = true; break; }
+        }
+        if (!anyObjSolid) return false;
+        bool anyPlayerSolid = false;
+        if (playerLeaves != null)
+        {
+            for (int i = 0; i < playerLeaves.Count; i++)
+            {
+                if (playerLeaves[i].Solid) { anyPlayerSolid = true; break; }
+            }
+        }
+        if (!anyPlayerSolid)
+        {
+            fallback = true;
+            return true;
+        }
+        return AICritterWalk.Blocks(playerLeaves, objLeaves, enabled);
+    }
+
     // Arrival is allowed once reached, unless an active door step holds the door open without bypass.
     public static bool CanArrive(bool reached, bool holdsDoor, bool bypassDoorWait = false)
         => reached && (!holdsDoor || bypassDoorWait);

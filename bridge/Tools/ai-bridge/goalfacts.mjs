@@ -48,6 +48,10 @@ function readOptionalMaintFields(src, dst, allowRepairSlots) {
     if (!isBool(src.all)) return false;
     dst.all = src.all;
   }
+  if ('from' in src && src.from !== undefined) {
+    if (!isStr(src.from) || src.from.length === 0) return false;
+    dst.from = src.from;
+  }
   if (allowRepairSlots && 'repair_slots' in src && src.repair_slots !== undefined) {
     if (!isNonNegIntList(src.repair_slots)) return false;
     dst.repair_slots = [...src.repair_slots];
@@ -72,7 +76,7 @@ export function readGoalFacts(goalFacts) {
       if (!Array.isArray(x.shown_fail_refs) || !x.shown_fail_refs.every((item) => isObj(item) && Number.isSafeInteger(item.id) && item.id > 0)) {
         return { why: 'has invalid shown_fail_refs' };
       }
-      if (!('plan_now' in x) || (x.plan_now !== null && (!isObj(x.plan_now) || !isStr(x.plan_now.do) || !isStr(x.plan_now.item)))) {
+      if (!('plan_now' in x) || (x.plan_now !== null && (!isObj(x.plan_now) || !isStr(x.plan_now.do) || !isStr(x.plan_now.item) || ('second' in x.plan_now && x.plan_now.second !== undefined && !isStr(x.plan_now.second))))) {
         return { why: 'has invalid plan_now' };
       }
       if (!('recent_first' in x) || (x.recent_first !== null && (!isObj(x.recent_first) || !isStr(x.recent_first.do) || !isStr(x.recent_first.item)))) {
@@ -86,8 +90,12 @@ export function readGoalFacts(goalFacts) {
       if (!Array.isArray(x.orders)) return { why: 'has no orders list' };
 
       const now = x.now
-        ? { do: x.now.do, item: x.now.item, count: x.now.count, mode: x.now.mode, slot: x.now.slot }
+        ? { do: x.now.do, item: x.now.item, count: x.now.count, mode: x.now.mode, slot: x.now.slot, second: '' }
         : null;
+      if (now && 'second' in x.now && x.now.second !== undefined) {
+        if (!isStr(x.now.second)) return { why: 'has no now' };
+        now.second = x.now.second;
+      }
       if (now && !readOptionalMaintFields(x.now, now, true)) return { why: 'has no now' };
       const lastFailRefs = x.last ? parseFailRefs(x.last.fail_refs) : [];
       const last = x.last
@@ -119,7 +127,7 @@ export function readGoalFacts(goalFacts) {
         : null;
       const shown_fail_refs = parseFailRefs(x.shown_fail_refs);
       const plan_now = x.plan_now
-        ? { do: x.plan_now.do, item: x.plan_now.item }
+        ? { do: x.plan_now.do, item: x.plan_now.item, second: x.plan_now.second ?? '' }
         : null;
       const recent_first = x.recent_first
         ? { do: x.recent_first.do, item: x.recent_first.item }
@@ -145,7 +153,12 @@ export function readGoalFacts(goalFacts) {
           mode: s.mode,
           slot: s.slot,
           at: s.at,
+          second: '',
         };
+        if ('second' in s && s.second !== undefined) {
+          if (!isStr(s.second)) return { why: 'has invalid plan step' };
+          entry.second = s.second;
+        }
         if (!readOptionalMaintFields(s, entry, false)) return { why: 'has invalid plan step' };
         plan.push(entry);
       }

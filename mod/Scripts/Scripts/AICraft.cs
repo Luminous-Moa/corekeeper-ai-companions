@@ -931,6 +931,22 @@ public static class AICraft
         }
     }
 
+    // True once the server has processed postedTick through TriggerUIActionsSystem and InventoryUpdateSystem.
+    public static bool UIActionSettled(World server, Entity player, Unity.NetCode.NetworkTick postedTick)
+    {
+        if (!postedTick.IsValid || server == null || !server.IsCreated) return true;
+        var em = server.EntityManager;
+        if (!em.Exists(player) || !em.HasComponent<UIActionsCD>(player)) return true;
+        em.CompleteDependencyBeforeRO<UIActionsCD>();
+        using (var query = em.CreateEntityQuery(ComponentType.ReadOnly<Unity.NetCode.NetworkTime>()))
+        {
+            if (query.CalculateEntityCount() != 1) return true;
+            var current = query.GetSingleton<Unity.NetCode.NetworkTime>().ServerTick;
+            var applied = em.GetComponentData<UIActionsCD>(player).lastActionTick;
+            return current.IsValid && current.IsNewerThan(postedTick) && applied.IsValid && !postedTick.IsNewerThan(applied);
+        }
+    }
+
     // The crafting output slot of the player's inventory is the "item held on the cursor": a hand or station craft
     // puts the made item there (InventoryUtility.Craft :1715-1760 writes craftingCD.outputSlotIndex), and while
     // something is there the equipment cannot be used (EquipmentUpdateSystem.Execute: hasItemInMouse) and a different

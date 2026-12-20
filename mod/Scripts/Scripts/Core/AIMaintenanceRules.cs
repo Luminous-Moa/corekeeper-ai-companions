@@ -10,8 +10,11 @@ public static class AIMaintenanceRules
     // but a base facility the members use — the shared board carries it (AIShare.UploadMemory → team.base; s015-check 2026-11-15)
     public static bool IsFacility(string kind) => kind == FacilityName("repair") || kind == FacilityName("upgrade");
     public static int CountFor(int count) => count == -1 ? 1 : count;
+    public static bool IsUnusedSalvage(string mode, string from) => mode == "salvage" && from == "unused";
+    public static int GoalCountFor(string mode, string from, int count) => IsUnusedSalvage(mode, from) ? (count > 0 ? count : -1) : CountFor(count);
 
     public const string SlotsItemExclusiveWhy = "maintain repair에서 slots와 item은 함께 쓸 수 없음 — slots 또는 item 중 하나만 남기세요";
+    public const string SalvageSlotsItemExclusiveWhy = "maintain salvage에서 slots와 item은 함께 쓸 수 없음 — slots 또는 item 중 하나만 남기세요";
     public const string AutoRepairThresholdHint = "(내구도 60% 이상 장비는 slot 또는 slots로 직접 지정)";
     public static string NoAutoRepairTargetWords => "수리 대상 장비가 없음" + AutoRepairThresholdHint;
     public static string UpgradeForm(string item, int slot)
@@ -24,7 +27,22 @@ public static class AIMaintenanceRules
         if (step == null || step.Do != "maintain") return "장비 정비 목표가 아님";
         string mode = AILifeGoalForm.Text(step.Mode), item = AILifeGoalForm.Text(step.Item), where = AILifeGoalForm.Text(step.Where);
         if (!Mode(mode)) return "정비 mode는 " + Modes + "만 가능";
-        if (step.Count != -1 && step.Count != 1) return "정비 count는 한 번에 1만 가능";
+        if (step.FromInvalid) return "정비 from은 문자열이어야 함";
+        if (step.From != null)
+        {
+            if (mode != "salvage") return "정비 from은 salvage 모드에서만 가능";
+            if (step.From != "unused") return "정비 salvage의 from은 \"unused\"만 가능";
+        }
+        bool fromUnused = IsUnusedSalvage(mode, step.From);
+        if (fromUnused)
+        {
+            if (step.Count < -1 || step.Count == 0 || (step.CountGiven && step.Count < 1))
+                return "정비 salvage from:\"unused\"의 count는 1 이상 정수만 가능";
+        }
+        else
+        {
+            if (step.Count != -1 && step.Count != 1) return "정비 count는 한 번에 1만 가능";
+        }
         if (step.Keep != -1 || AILifeGoalForm.Text(step.Second) != null) return "정비는 keep/second를 받지 않음";
         if (step.Slot < -1) return "정비 slot은 정확 절대 슬롯의 0 이상 정수";
         if (item == AILifeGoalForm.InvalidSelector || where == AILifeGoalForm.InvalidSelector) return "정비 item/where는 문자열이어야 함";
@@ -32,35 +50,38 @@ public static class AIMaintenanceRules
         if (step.AllInvalid) return "정비 all은 true/false 불리언이어야 함";
         if (mode != "repair")
         {
-            if (step.Slots != null) return "정비 slots는 repair 모드에서만 가능";
             if (step.All || step.AllGiven) return "정비 all은 repair 모드에서만 가능";
+            if (mode != "salvage" && step.Slots != null) return "정비 slots는 repair/salvage 모드에서만 가능";
         }
-        else
+        if (step.Slots != null)
         {
-            if (step.Slots != null)
+            if (step.Slots.Length == 0 || step.Slots.Length > 64) return "정비 slots는 1..64개의 중복 없는 0 이상 정수 배열이어야 함";
+            var seen = new System.Collections.Generic.HashSet<int>();
+            for (int i = 0; i < step.Slots.Length; i++)
             {
-                if (step.Slots.Length == 0 || step.Slots.Length > 64) return "정비 slots는 1..64개의 중복 없는 0 이상 정수 배열이어야 함";
-                var seen = new System.Collections.Generic.HashSet<int>();
-                for (int i = 0; i < step.Slots.Length; i++)
-                {
-                    if (step.Slots[i] < 0 || !seen.Add(step.Slots[i]))
-                        return "정비 slots는 1..64개의 중복 없는 0 이상 정수 배열이어야 함";
-                }
-                if (step.Slot >= 0) return "maintain repair에서 slot과 slots는 함께 쓸 수 없음";
-                if (item != null) return SlotsItemExclusiveWhy;
-                if (step.All) return "maintain repair에서 slots와 all은 함께 쓸 수 없음";
-                if (step.CountGiven || step.Count != -1) return "maintain repair에서 slots와 count는 함께 쓸 수 없음";
+                if (step.Slots[i] < 0 || !seen.Add(step.Slots[i]))
+                    return "정비 slots는 1..64개의 중복 없는 0 이상 정수 배열이어야 함";
             }
-            if (step.All)
-            {
-                if (step.Slot >= 0) return "maintain repair에서 slot과 all은 함께 쓸 수 없음";
-                if (step.Slots != null) return "maintain repair에서 slots와 all은 함께 쓸 수 없음";
-                if (step.CountGiven || step.Count != -1) return "maintain repair에서 all과 count는 함께 쓸 수 없음";
-            }
+            if (step.Slot >= 0) return $"maintain {mode}에서 slot과 slots는 함께 쓸 수 없음";
+            if (item != null) return mode == "repair" ? SlotsItemExclusiveWhy : SalvageSlotsItemExclusiveWhy;
+            if (step.All) return $"maintain {mode}에서 slots와 all은 함께 쓸 수 없음";
+            if (step.CountGiven || step.Count != -1) return $"maintain {mode}에서 slots와 count는 함께 쓸 수 없음";
+            if (step.From != null) return "maintain salvage에서 slots와 from은 함께 쓸 수 없음";
+        }
+        if (mode == "repair" && step.All)
+        {
+            if (step.Slot >= 0) return "maintain repair에서 slot과 all은 함께 쓸 수 없음";
+            if (step.Slots != null) return "maintain repair에서 slots와 all은 함께 쓸 수 없음";
+            if (step.CountGiven || step.Count != -1) return "maintain repair에서 all과 count는 함께 쓸 수 없음";
+        }
+        if (fromUnused)
+        {
+            if (step.Slot >= 0) return "maintain salvage에서 from과 slot은 함께 쓸 수 없음";
+            if (step.Slots != null) return "maintain salvage에서 slots와 from은 함께 쓸 수 없음";
         }
         if (where != null && !AILifeGoalForm.Facility(where, "station") && !BareStation(where)) return "정비 where는 station:<ObjectID>@x,y(아는 시설이 하나면 station:<ObjectID>)";
         if (mode == "upgrade") return UpgradeForm(item, step.Slot);
-        if (mode == "salvage") return SalvageForm(item, step.Slot);
+        if (mode == "salvage" && !fromUnused && step.Slots == null) return SalvageForm(item, step.Slot);
         return null;
     }
 

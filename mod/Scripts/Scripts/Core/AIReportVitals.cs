@@ -203,11 +203,11 @@ public static class AIReportVitals
         return hp == null ? "0/0" : $"{hp.Hp}/{hp.MaxHp}";
     }
 
-    // Aggregates confirmed base-chest healing foods while deducting each item's shared quota budget once across chests.
-    public static List<BaseChestHealFood> SumBaseChestHealingFoods(IList<BaseChestHealInput> entries, int maxItems = 6)
+    // Aggregates confirmed base-chest item counts while deducting each item's shared quota budget once across chests.
+    public static Dictionary<string, int> SumConfirmedBaseChestItems(IList<BaseChestHealInput> entries)
     {
-        if (entries == null || entries.Count == 0) return null;
         var totals = new Dictionary<string, int>(StringComparer.Ordinal);
+        if (entries == null || entries.Count == 0) return totals;
         var remBudget = new Dictionary<string, int>(StringComparer.Ordinal);
         for (int i = 0; i < entries.Count; i++)
         {
@@ -235,6 +235,13 @@ public static class AIReportVitals
             if (allowed <= 0) continue;
             totals[e.ItemId] = (totals.TryGetValue(e.ItemId, out int cur) ? cur : 0) + allowed;
         }
+        return totals;
+    }
+
+    // Aggregates confirmed base-chest healing foods while deducting each item's shared quota budget once across chests.
+    public static List<BaseChestHealFood> SumBaseChestHealingFoods(IList<BaseChestHealInput> entries, int maxItems = 6)
+    {
+        var totals = SumConfirmedBaseChestItems(entries);
         if (totals.Count == 0) return null;
         var res = new List<BaseChestHealFood>(totals.Count);
         foreach (var kv in totals) res.Add(new BaseChestHealFood { ItemId = kv.Key, Count = kv.Value });

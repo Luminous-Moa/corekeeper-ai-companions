@@ -372,6 +372,7 @@ internal static class AIReportGather
         catch (Exception e) { AIPlayerSpikeMod.LogError("report: planned mining damage unavailable", e); F.MyPlannedDamage = -1; }
         F.ChestPeerSeals = CaptureChestPeerSeals(F, F.MyPlannedDamage);
         CaptureBaseChestFoods(server, player, F);
+        CaptureBaseChestCookIngredients(server, F);
         F.FailRefs = CaptureFailRefs(F);
         Lap.Mark("rg.nopath");
         F.PlacesSnap = AIReportWorldGather.CapturePlaces(server, F);
@@ -763,6 +764,113 @@ internal static class AIReportGather
             f.BaseChestHealingFoods = null;
             f.BaseChestEdibleFoods = null;
             f.BaseChestEdibleChecked = false;
+        }
+    }
+
+    // Captures available cooking ingredients from confirmed base chests (standing base first, then main base fallback).
+    private static void CaptureBaseChestCookIngredients(World server, ReportFacts f)
+    {
+        if (f?.CookSnap == null) return;
+        f.CookSnap.BaseChestIngredients = new List<(string Id, int Count)>();
+        f.CookSnap.BaseChestScope = "";
+        try
+        {
+            var mems = f.StockSnap?.Mems;
+            var stockChests = f.StockSnap?.Chests;
+            var bases = f.SharedBases;
+            if (server == null || mems == null || mems.Count == 0 || bases == null || bases.Count == 0) return;
+
+            var ingCache = new Dictionary<ObjectID, bool>();
+            var entriesByBase = new Dictionary<string, List<BaseChestHealInput>>(StringComparer.Ordinal);
+            for (int i = 0; i < mems.Count; i++)
+            {
+                var m = mems[i];
+                if (m == null) continue;
+                var chest = stockChests != null && i < stockChests.Count ? stockChests[i] : null;
+                if (chest != null && chest.Way.NoWay) continue;
+                if (!AIBaseStockTake.ConfirmedTable(m.fromTable, m.tableFresh, m.openedUnix)) continue;
+                int baseIndex = AIShareBases.IndexAt(bases, m.tile.x, m.tile.y, AIShareBases.R, f.BaseAreaHook);
+                if (baseIndex < 0) continue;
+                if (m.items == null || m.items.Count == 0) continue;
+
+                string baseId = bases[baseIndex].Id ?? "";
+                if (string.IsNullOrEmpty(baseId)) continue;
+
+                foreach (var kv in m.items)
+                {
+                    if (kv.Value <= 0) continue;
+                    var id = kv.Key;
+                    if (!ingCache.TryGetValue(id, out bool isIng))
+                    {
+                        isIng = AICook.IsIngredient(server, id);
+                        ingCache[id] = isIng;
+                    }
+                    if (!isIng) continue;
+
+                    string itemName = id.ToString();
+                    var input = new BaseChestHealInput { ItemId = itemName, InChest = kv.Value, OpenedUnix = m.openedUnix };
+                    try
+                    {
+                        AIShare.ChestShareInfoReadOnly(itemName, m.tile.x, m.tile.y, out input.Shared, out input.BoardN, out input.MineUnseen, out input.SharedBudget);
+                    }
+                    catch (Exception e)
+                    {
+                        AIPlayerSpikeMod.LogError("report: chest cook share unavailable", e);
+                        continue;
+                    }
+                    if (!entriesByBase.TryGetValue(baseId, out var list))
+                        entriesByBase[baseId] = list = new List<BaseChestHealInput>();
+                    list.Add(input);
+                }
+            }
+
+            if (entriesByBase.Count == 0) return;
+
+            Dictionary<string, int> picked = null;
+            string pickedScope = "";
+            if (!string.IsNullOrEmpty(f.StandingBaseId) && entriesByBase.TryGetValue(f.StandingBaseId, out var standingEntries))
+            {
+                var summed = AIReportVitals.SumConfirmedBaseChestItems(standingEntries);
+                if (summed.Count > 0)
+                {
+                    picked = summed;
+                    pickedScope = f.StandingBaseId;
+                }
+            }
+
+            if (picked == null)
+            {
+                string mainId = entriesByBase.ContainsKey(AIWorldBaseSet.MainId)
+                    ? AIWorldBaseSet.MainId
+                    : AIShareBases.Main(bases).Id;
+                if (!string.IsNullOrEmpty(mainId) && mainId != f.StandingBaseId && entriesByBase.TryGetValue(mainId, out var mainEntries))
+                {
+                    var summed = AIReportVitals.SumConfirmedBaseChestItems(mainEntries);
+                    if (summed.Count > 0)
+                    {
+                        picked = summed;
+                        pickedScope = mainId;
+                    }
+                }
+            }
+
+            if (picked == null || picked.Count == 0) return;
+
+            var items = new List<(string Id, int Count)>(picked.Count);
+            foreach (var kv in picked)
+                if (kv.Value > 0) items.Add((kv.Key, kv.Value));
+            if (items.Count > 0)
+            {
+                items.Sort((a, b) => string.CompareOrdinal(a.Id, b.Id));
+                f.CookSnap.BaseChestIngredients = items;
+                f.CookSnap.BaseChestScope = pickedScope;
+            }
+        }
+        catch (Exception e)
+        {
+            AIPlayerSpikeMod.LogError("report: base chest cook ingredients capture failed", e);
+            f.CookSnap.BaseChestIngredients = new List<(string Id, int Count)>();
+            f.CookSnap.BaseChestScope = "";
         }
     }
 }

@@ -190,10 +190,11 @@ public static partial class AIShare
         catch (Exception e) { AIPlayerSpikeMod.LogError("chestsort: route step room check failed (as planned)", e); return true; }
     }
     // Re-picks a code store step's chest when full or when its current chest has a failure-memory rank > 0.
-    internal static string CodeStoreRepick(World server, Entity player, PlanStep st, out int count, out bool skipNoAlt, bool tidyOnly = false)
+    internal static string CodeStoreRepick(World server, Entity player, PlanStep st, out int count, out bool skipNoAlt, out StepWhy skipWhy, bool tidyOnly = false)
     {
         count = st?.Count ?? 0;
         skipNoAlt = false;
+        skipWhy = StepWhy.None;
         if (!AITestSwitches.ChestSortActive || st == null || st.Do != "store" || !AIPlanCode.TileOf(st.Where, out int x, out int y) || !Enum.TryParse(st.Item ?? "", out ObjectID id)) return null;
         try
         {
@@ -206,14 +207,17 @@ public static partial class AIShare
             else if (!AIChestSortBase.BaseAt(x, y, out b)) return null;
             bool wayBlocked = AIWayLayer.Memory.ChestRank(new int2(x, y)) > 0;
             bool roledOn = RoledOn(server, b, out var rows, out _, fresh: true);
-            bool roomOk = !roledOn || AIStoreRoute.RoomFor(rows, st.Where, st.Item, AIChestSortFacts.Read(server, id).Stack, 1);
+            bool chestMissing = roledOn && AIStoreRoute.RowAt(rows, x, y) == null;
+            bool roomOk = !roledOn || (!chestMissing && AIStoreRoute.RoomFor(rows, st.Where, st.Item, AIChestSortFacts.Read(server, id).Stack, 1));
             if (!wayBlocked && roomOk) return null;
             float3 p = AIBody.Pos(server, player);
             int maxRank = wayBlocked && (!tidyOnly || roomOk) ? 0 : 2;
             var spot = DepositChestIn(server, player, id, p.x, p.z, b, maxRank: maxRank);
             if (spot == null || spot.Key == st.Where)
             {
-                if (wayBlocked && !tidyOnly) skipNoAlt = true;
+                if (!roomOk) { skipNoAlt = true; skipWhy = chestMissing ? StepWhy.ChestUnknown : StepWhy.NoChestRoom; }
+                else if (wayBlocked && !tidyOnly) skipNoAlt = true;
+                if (skipNoAlt && skipWhy == StepWhy.None) skipWhy = StepWhy.ChestNoWay;
                 return null;
             }
             if (count > 0) count = Math.Max(1, Math.Min(count, DepositRoom(spot, id)));
