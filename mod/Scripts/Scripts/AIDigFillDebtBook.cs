@@ -237,11 +237,6 @@ public static class AIDigFillDebtBook
         }
     }
 
-    // Whether the confirmed world's book is the one loaded now. A read only: nothing is loaded, flushed, retried, synced or
-    // applied here (EnsureWorld does those) — a reader that may change nothing takes 'false' as 'not confirmed yet'.
-    public static bool LoadedNow(string worldIdNow)
-        => !string.IsNullOrEmpty(worldIdNow) && _store != null && _activeWorld == worldIdNow && _store.IsWritable(worldIdNow);
-
     public static bool CanWriteFor(string worldIdNow)
         => !string.IsNullOrEmpty(worldIdNow) && EnsureWorld(worldIdNow, Time.realtimeSinceStartup) && Store().IsWritable(worldIdNow);
 

@@ -73,6 +73,7 @@ const protectedFields = new Set([
   'state.world.team.coop[].by', 'state.world.team.coop[].what', 'state.world.team.coop[].where',
   'state.world.team.coop[].to', 'state.world.team.coop[].partners',
   'state.world.team.coop[].responses[].who', 'state.world.team.coop[].responses[].note',
+  'state.world.team.coop[].progress[].who',
   'recent.chat[].who', 'recent.chat[].text', 'recent.chat[].to',
   'state.work.host_orders[].text', 'state.work.host_orders[].note', 'state.body.open_requests[].reply',
   'state.work.avoid[].why', 'state.work.extra[].why', 'state.world.base.plan_prefs[].text',
@@ -272,7 +273,7 @@ export function createItemNames(game) {
 
   function decodeAnswer(a, maxQ = 3) {
     const raw = a && typeof a === 'object' ? { ...a } : a;
-    if (raw && typeof raw === 'object') { delete raw.recall; delete raw.prefetch; }
+    if (raw && typeof raw === 'object') { delete raw.recall; delete raw.prefetch; delete raw.recall_keep; }
     const answer = structuredClone(raw);
     const prefetch = Array.isArray(a?.prefetch) ? normalizeRecall(a.prefetch.slice(0, maxQ)) : null;
     const drops = [];

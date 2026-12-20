@@ -18,7 +18,7 @@ public static partial class AIBrain
         public int _heldId, _heldRev;
         public float _heldAt;
         public string _heldOwner;
-        public bool _heldIdle, _heldTidyWait;
+        public bool _heldIdle;
         public int Switches, SwitchBoundary, SwitchEmergency, SwitchMid, SwitchShort, SwitchIdle, Held, HeldDropped, ContinueChosen, Reversals;
         public readonly List<(string key, float t)> _left = new List<(string, float)>();
         public readonly List<(float t, string from, string how, string toKind)> _switches = new List<(float, string, string, string)>();
@@ -68,7 +68,7 @@ public static partial class AIBrain
     {
         _held = null;
         S._heldOwner = null;
-        S._heldFromNone = S._heldReflexPreempt = S._heldIdle = S._heldTidyWait = false;
+        S._heldFromNone = S._heldReflexPreempt = S._heldIdle = false;
         S._heldNoneObsSeq = S._heldNoneRev = 0;
     }
 
@@ -106,7 +106,6 @@ public static partial class AIBrain
             _held = c; _heldId = _reqId; _heldAt = now; S._heldRev = _reqRev;
             S._heldOwner = StepScriptOwner()?.Name;
             S._heldIdle = IdleInCharge;
-            S._heldTidyWait = TidyWaitInCharge;
             Held++;
             AIPlayerSpikeMod.Log($"{head} HOLD until the motion boundary ({AIMotion.Mid})");
             return outc;
@@ -122,7 +121,7 @@ public static partial class AIBrain
         if (c == null || AIDetonate.Waiting) return;
         string stale = S._heldRev != Revision ? $"목표가 바뀜(rev {S._heldRev}→{Revision})"
             : StepScriptBlockedByCombat || S._heldOwner == null || S._heldOwner != StepScriptOwner()?.Name
-                || S._heldIdle != IdleInCharge || S._heldTidyWait != TidyWaitInCharge ? "스크립트 소유권 변경"
+                || S._heldIdle != IdleInCharge ? "스크립트 소유권 변경"
             : StaleReason(server, player, c, S._heldRev);
         if (stale != null)
         {
@@ -135,7 +134,7 @@ public static partial class AIBrain
         if (how == null) return;
         bool fromNone = S._heldFromNone; int obsSeq = S._heldNoneObsSeq, hRev = S._heldNoneRev;
         bool reflexPreempt = S._heldReflexPreempt;
-        bool idleWork = S._heldIdle || S._heldTidyWait;
+        bool idleWork = S._heldIdle;
         ClearHeld();
         AIPlayerSpikeMod.Log($"DECISION #{_heldId} held switch APPLY ({how}) {now - _heldAt:F2}s after the pick: {Trim(Summary(c), 80)}");
         int prevRun = cur?.Run ?? 0;

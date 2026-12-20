@@ -242,6 +242,7 @@ public sealed class AIMemSnapshot : AIMemRec
     public bool FindsKept;
     public readonly List<NoDamageSnap> NoDamage = new List<NoDamageSnap>();
     public readonly List<int> Seen = new List<int>();   // observed tile coordinates x0, y0, x1, y1 … (Part travel)
+    public readonly List<int> ImmuneOresGone = new List<int>();   // immune wall tile coordinates x0, y0 … (Part memory; clears stale SQLite present ores)
     public int CellSize = 1;
     public readonly List<ExitSnap> Exits = new List<ExitSnap>();
     public int ExitSeq;
@@ -265,6 +266,7 @@ public sealed class AIMemSnapshot : AIMemRec
         F(sb, CellSize);
         F(sb, Exits.Count); foreach (var x in Exits) { F(sb, x.Key); F(sb, x.Outcome); F(sb, x.Steps); F(sb, x.Visits); F(sb, x.Seq); }
         F(sb, ExitSeq);
+        if (ImmuneOresGone.Count > 0) { F(sb, ImmuneOresGone.Count); foreach (var c in ImmuneOresGone) F(sb, c); }
     }
 }
 

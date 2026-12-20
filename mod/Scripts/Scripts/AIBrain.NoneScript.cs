@@ -50,7 +50,7 @@ public static partial class AIBrain
         string id = AIAgent.Cur?.Id ?? "";
         if (_csRuns.TryGetValue(id, out var wait))
         {
-            wait.IdleRetryAt = wait.TidyRetryAt = -1f;
+            wait.IdleRetryAt = -1f;
             wait.IdleReflexRun = 0;
             wait.ReflexSt?.ClearCommit();
         }
@@ -72,7 +72,7 @@ public static partial class AIBrain
         if (Goal.kind == GoalKind.None) NsRun.ReobserveAfterCombat = true;
     }
 
-    internal static bool NoneIssueInCharge => Goal.kind == GoalKind.None && !IdleInCharge && !TidyWaitInCharge
+    internal static bool NoneIssueInCharge => Goal.kind == GoalKind.None && !IdleInCharge
         && !AICombatChoices.On && !S._inCombat
         && !AITestControl.Held;
 
@@ -344,7 +344,7 @@ public static partial class AIBrain
             run.ReobserveAfterCombat = true;
             return;
         }
-        if (!IdleInCharge && !TidyWaitInCharge && !AITestControl.Held)
+        if (!IdleInCharge && !AITestControl.Held)
         {
             if (!_issuePending) _needReason = "무목표: 반응 뒤 남은 할 일 확인";
             WakeNoneIssue();
@@ -365,9 +365,8 @@ public static partial class AIBrain
     }
 
     private static bool TryBuildIdleReflex(World server, Entity player, float now, Preparation prepared, AIObservation o,
-        List<AICandidate> cands, bool tidyWait)
+        List<AICandidate> cands)
     {
-        if (AIQuickStack.HoldsReflex) return false;   // a quick stack round is locking or pressing: no reflex swaps the bag under it
         try
         {
             var run = CsRun;
@@ -384,12 +383,11 @@ public static partial class AIBrain
             run.Pick = cands[pick.Index];
             run.Row = null;
             run.Decision = null;
-            run.IdleD = tidyWait ? null : d;
-            run.TidyD = tidyWait ? d : null;
+            run.IdleD = d;
             run.Pending = true;
             run.Id = _reqId;
             run.Rev = prepared.GoalRevision;
-            AIPlayerSpikeMod.Log($"DECISION #{_reqId} SCRIPT rule={pick.Rule} pick=[{run.Pick.kind} {run.Pick.key}] why='{pick.Why}' area={(tidyWait ? "tidywait" : "idle")}-reflex");
+            AIPlayerSpikeMod.Log($"DECISION #{_reqId} SCRIPT rule={pick.Rule} pick=[{run.Pick.kind} {run.Pick.key}] why='{pick.Why}' area=idle-reflex");
             return true;
         }
         catch (Exception e)
@@ -397,7 +395,7 @@ public static partial class AIBrain
             var run = CsRun;
             if (run.Pending || run.Pick != null) ClearCraftPick(run);
             else ClearUnappliedCommit(run.ReflexSt, null, pending: false);
-            AIPlayerSpikeMod.LogError("SCRIPT idle reflex failed; continuing idle/tidy work", e);
+            AIPlayerSpikeMod.LogError("SCRIPT idle reflex failed; continuing idle work", e);
             return false;
         }
     }

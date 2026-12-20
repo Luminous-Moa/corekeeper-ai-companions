@@ -164,9 +164,11 @@ public static class AICombatBody
 
         if (open)
         {
-            // approach to a little inside swing reach, then strike; while striking keep StrikeMin..SwingReach from it
-            if (d > P.SwingReach) m.Approaching = true; else if (d <= P.SwingReach - P.ApproachInside) m.Approaching = false;
-            if (d > P.SwingReach)
+            // approach to a little inside swing reach, then strike; require unobstructed melee line (blocks diagonal wall-corner whiffs)
+            bool lineClear = MeleeLineClear(i.Ground, i.MeX, i.MeY, i.FoeX, i.FoeY);
+            bool inReach = d <= P.SwingReach && lineClear;
+            if (!inReach) m.Approaching = true; else if (d <= P.SwingReach - P.ApproachInside) m.Approaching = false;
+            if (!inReach)
             {
                 Set(m, CombatBodyState.Approach, i.Now);
                 o.MoveX = ux; o.MoveY = uy; o.Primary = false;
@@ -258,6 +260,115 @@ public static class AICombatBody
             if (best < 0 || hotbar[k].Damage > hotbar[best].Damage) best = k;
         }
         return best;
+    }
+
+    // Checks whether a melee strike from (meX, meY) to (foeX, foeY) is unobstructed on the local combat grid.
+    // Rejects solid walls/objects along the segment (including tile-corner grazing) and diagonal corner pinches.
+    public static bool MeleeLineClear(CombatGround g, float meX, float meY, float foeX, float foeY)
+    {
+        if (g == null || !g.Built) return true;
+        int mx = CombatGround.TileOf(meX), my = CombatGround.TileOf(meY);
+        int fx = CombatGround.TileOf(foeX), fy = CombatGround.TileOf(foeY);
+        if (mx == fx && my == fy) return true;
+        if (Math.Abs(fx - mx) == 1 && Math.Abs(fy - my) == 1)
+        {
+            if (!g.IsOpen(fx, my) && !g.IsOpen(mx, fy)) return false;
+        }
+        float dx = foeX - meX, dy = foeY - meY;
+        float dist = (float)Math.Sqrt(dx * dx + dy * dy);
+        if (dist <= 1e-4f) return true;
+        int steps = Math.Max(4, (int)Math.Ceiling(dist / 0.125f));
+        int prevX = mx, prevY = my;
+        for (int s = 1; s < steps; s++)
+        {
+            float t = s / (float)steps;
+            int tx = CombatGround.TileOf(meX + dx * t);
+            int ty = CombatGround.TileOf(meY + dy * t);
+            if (tx == prevX && ty == prevY) continue;
+            if (Math.Abs(tx - prevX) == 1 && Math.Abs(ty - prevY) == 1)
+            {
+                if (!g.IsOpen(tx, prevY) && !g.IsOpen(prevX, ty)) return false;
+            }
+            if ((tx != mx || ty != my) && (tx != fx || ty != fy) && !g.IsOpen(tx, ty)) return false;
+            prevX = tx; prevY = ty;
+        }
+        return true;
+    }
+
+    public sealed class LocalAttackPathScratch
+    {
+        internal readonly System.Collections.Generic.Queue<(int x, int y)> Queue = new System.Collections.Generic.Queue<(int x, int y)>(64);
+        internal readonly System.Collections.Generic.Dictionary<(int x, int y), (int x, int y)> From = new System.Collections.Generic.Dictionary<(int x, int y), (int x, int y)>(64);
+        internal readonly System.Collections.Generic.Dictionary<(int x, int y), int> DistMap = new System.Collections.Generic.Dictionary<(int x, int y), int>(64);
+    }
+
+    // Finds a shortest 4-neighbor (cardinal, no diagonal corner cutting) local detour on the 15x15 CombatGround
+    // from (meX, meY) to an open attack tile within swingReach of (foeX, foeY) with a clear melee line.
+    public static bool FindLocalAttackPath(
+        CombatGround g, float meX, float meY, float foeX, float foeY, float swingReach,
+        System.Collections.Generic.HashSet<(int x, int y)> excludedFirstSteps,
+        System.Collections.Generic.List<(int x, int y)> outPath,
+        LocalAttackPathScratch scratch = null,
+        bool excludeOriginGoal = false)
+    {
+        outPath.Clear();
+        if (g == null || !g.Built) return false;
+        int sx = CombatGround.TileOf(meX), sy = CombatGround.TileOf(meY);
+        int fx = CombatGround.TileOf(foeX), fy = CombatGround.TileOf(foeY);
+        int maxReachTiles = (int)Math.Ceiling(Math.Max(1f, swingReach)) + 1;
+        if (Math.Abs(fx - g.Cx) > g.Half + maxReachTiles || Math.Abs(fy - g.Cy) > g.Half + maxReachTiles)
+            return false;
+
+        var sc = scratch ?? new LocalAttackPathScratch();
+        var q = sc.Queue; q.Clear();
+        var from = sc.From; from.Clear();
+        var distMap = sc.DistMap; distMap.Clear();
+        q.Enqueue((sx, sy));
+        from[(sx, sy)] = (sx, sy);
+        distMap[(sx, sy)] = 0;
+
+        int[] dxs = { 1, -1, 0, 0 };
+        int[] dys = { 0, 0, 1, -1 };
+        (int x, int y) best = default;
+        bool found = false;
+        int bestSteps = int.MaxValue;
+        float bestFoeDist = float.MaxValue;
+
+        while (q.Count > 0)
+        {
+            var cur = q.Dequeue();
+            int steps = distMap[cur];
+            if (found && steps > bestSteps) break;
+            if (steps > 0 && (!excludeOriginGoal || cur.x != sx || cur.y != sy))
+            {
+                float ddx = cur.x - foeX, ddy = cur.y - foeY;
+                float fd = (float)Math.Sqrt(ddx * ddx + ddy * ddy);
+                if (fd <= swingReach && MeleeLineClear(g, cur.x, cur.y, foeX, foeY))
+                {
+                    if (!found || steps < bestSteps || (steps == bestSteps && fd < bestFoeDist))
+                    {
+                        found = true; best = cur; bestSteps = steps; bestFoeDist = fd;
+                    }
+                    continue;
+                }
+            }
+            if (steps >= 16) continue;
+            for (int k = 0; k < 4; k++)
+            {
+                int nx = cur.x + dxs[k], ny = cur.y + dys[k];
+                if (steps == 0 && excludedFirstSteps != null && excludedFirstSteps.Contains((nx, ny))) continue;
+                if (!g.IsOpen(nx, ny)) continue;
+                var nk = (nx, ny);
+                if (distMap.ContainsKey(nk)) continue;
+                distMap[nk] = steps + 1;
+                from[nk] = cur;
+                q.Enqueue(nk);
+            }
+        }
+        if (!found) return false;
+        for (var c = best; c != (sx, sy); c = from[c]) outPath.Add(c);
+        outPath.Reverse();
+        return outPath.Count > 0;
     }
 
     // ---- the interim rule (design 3.2) and the rules the code decides first (3.1): Core/AICombatDecide.cs (2a-1: one place

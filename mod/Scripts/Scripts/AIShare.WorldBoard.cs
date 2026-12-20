@@ -209,19 +209,19 @@ public static partial class AIShare
 
     // ------------------------------------------------------------------ the report's team field (4-3 · 4-4, 커밋 5)
     // Builds the report's team facts snapshot or returns null when nothing needs reporting.
-    public static TeamFacts TeamGather(
+    internal static TeamFacts TeamGather(
         int reportId,
         out HashSet<string> shown,
         out HashSet<string> members,
-        IReadOnlyDictionary<string, BaseFurnaceReportState> baseFurnaces = null,
-        long nowMs = 0,
-        IReadOnlyDictionary<string, ReportItemShare> reportShareEvals = null)
+        IReadOnlyDictionary<string, BaseFurnaceReportState> baseFurnaces,
+        long nowMs,
+        IReadOnlyDictionary<string, ReportItemShare> reportShareEvals,
+        IList<CoopView> coop)
     {
         shown = new HashSet<string>(StringComparer.Ordinal); members = new HashSet<string>(StringComparer.Ordinal);
         long ms = nowMs > 0 ? nowMs : NowMs;
         var a = AIAgent.Cur; var me0 = M; var (bx, by, _) = SharedBase();
         float fx = me0.Placed ? me0.X : bx, fy = me0.Placed ? me0.Y : by;
-        var coop = AIPlanner.CoopSnapshotFor(a.Id, Time.realtimeSinceStartup);
         var t = AIShareBoard.BuildTeam(Board, a.Name, MyKeys(), SharedBases(), fx, fy, SharedRows(a.Name, baseFurnaces, ms, reportShareEvals), MineOwedFacts(a.Name), ms0 => AIMemory.Ago(ms0 / 1000), out TeamBudgetMetrics metrics, ms, AIBaseStockReader.State, AIPlanner.StationBuildsFor, AIChestStock.Parts(), baseFurnaces, coop);
         if (!AIShareBoard.HasTeam(t)) return null;
         NoteShown(reportId, t.CopyShownByKind());

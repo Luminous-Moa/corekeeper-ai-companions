@@ -74,6 +74,7 @@ public sealed class AIWalkStep
     private bool _knownPathAtStart;
     private bool _leakLogged;
     private bool _knownPathStale;
+    private int2 _startStandTile;
     private HashSet<int2> _objBlockedAtStart = new HashSet<int2>();
 
     private float _aheadCheckAt;
@@ -209,8 +210,9 @@ public sealed class AIWalkStep
         _unknownSteps = 0;
         _leakLogged = false;
         try { _objBlockedAtStart = AIObjects.BlockedInView(server, player, out _); } catch { _objBlockedAtStart = new HashSet<int2>(); }
-        _knownPathStale = false;
-        _knownPathAtStart = KnownPathExists(AIEdge.StandTile(server, p), target);
+        _startStandTile = AIEdge.StandTile(server, p);
+        _knownPathStale = true;
+        _knownPathAtStart = false;
     }
 
     // Updates the walk target while keeping walk timers and stuck counters.
@@ -292,6 +294,11 @@ public sealed class AIWalkStep
     {
         if (_leakLogged) return;
         _leakLogged = true;
+        if (_knownPathStale)
+        {
+            _knownPathStale = false;
+            try { _knownPathAtStart = KnownPathExists(_startStandTile, Target); } catch { _knownPathAtStart = false; }
+        }
         AIPlayerSpikeMod.Log($"LEAK-CHECK walk to ({Target.x},{Target.y}) {st} mode={Mode}: {LeakFacts}");
     }
 
@@ -501,6 +508,19 @@ public sealed class AIWalkStep
                 _path = AITravel.KnownPathAvoiding(from, _segGoal ?? Target, allowed, _segGoal.HasValue ? 0f : Tolerance, _doorsPassable ? (Func<int2, bool>)DoorOpenToo : null, _avoidZonesNow, out _avoidFallback);
             else
                 _path = AITravel.KnownPath(from, _segGoal ?? Target, allowed, _segGoal.HasValue ? 0f : Tolerance, _doorsPassable ? (Func<int2, bool>)DoorOpenToo : null);
+            if (_knownPathStale && !_doorsPassable && !_knownOnly && !_segGoal.HasValue)
+            {
+                if (_path != null)
+                {
+                    _knownPathAtStart = true;
+                    _knownPathStale = false;
+                }
+                else if (ReferenceEquals(_objBlockedNow, _objBlockedAtStart) && math.all(from == _startStandTile) && _blockedDoors.Count == 0)
+                {
+                    _knownPathAtStart = false;
+                    _knownPathStale = false;
+                }
+            }
             if (_path != null && !math.all(from == cur)) _path.Insert(0, from);
             _pathIdx = 0;
             Replans++;
@@ -1031,6 +1051,7 @@ public sealed class AIWalkStep
             {
                 bool hasMeta = AIWallData.TryGet(server, c.Wall.tileset, out int hp, out int red, out ObjectID obj);
                 try { baseWall = placed != null && placed(n, hasMeta ? obj : ObjectID.None); } catch { }
+                if (c.HasImmune) return (baseWall ? NoWayBlock.BaseWall : NoWayBlock.Wall, hasMeta ? obj.ToString() : "", "보이는 피해 면역(보호) 벽, 채굴 불가");
                 if (!hasMeta) return (baseWall ? NoWayBlock.BaseWall : NoWayBlock.Wall, "", "보이는 벽, 체력 모름");
                 string withTool = _noWayTool == "맨손" ? "맨손으로" : $"{(string.IsNullOrEmpty(_noWayTool) ? "쥘 도구" : _noWayTool)}(으)로";
                 string hits = est < 0 ? $"지금 {withTool} 몇 번 쳐야 하는지 모름"
@@ -1048,6 +1069,9 @@ public sealed class AIWalkStep
             case AIMapWhy.Wall:
                 try { baseWall = placed != null && placed(n, ObjectID.None); } catch { }
                 return (baseWall ? NoWayBlock.BaseWall : NoWayBlock.Wall, "", "기억, 종류 모름");
+            case AIMapWhy.ImmuneWall:
+                try { baseWall = placed != null && placed(n, ObjectID.None); } catch { }
+                return (baseWall ? NoWayBlock.BaseWall : NoWayBlock.Wall, "", "기억, 피해 면역(보호) 벽");
             case AIMapWhy.Root: return (NoWayBlock.Root, "", "기억");
             case AIMapWhy.Water: return (NoWayBlock.Water, "", "기억");
             case AIMapWhy.Lava: return (NoWayBlock.Lava, "", "기억");

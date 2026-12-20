@@ -79,106 +79,11 @@ public sealed class FarmRootConfirmGate
         return found;
     }
 
-    public static bool SeedRequestedInText(string text, string seed, string koreanName = null)
-    {
-        if (string.IsNullOrWhiteSpace(text) || string.IsNullOrWhiteSpace(seed)) return false;
-        if (text.IndexOf("뿌리", StringComparison.Ordinal) >= 0) return true;
-        if (text.IndexOf("root", StringComparison.OrdinalIgnoreCase) >= 0) return true;
-        if (text.IndexOf(seed, StringComparison.OrdinalIgnoreCase) >= 0) return true;
-        if (!string.IsNullOrWhiteSpace(koreanName))
-        {
-            if (text.IndexOf(koreanName, StringComparison.OrdinalIgnoreCase) >= 0) return true;
-            string normText = AIHostItemNames.NormalizeKoreanKey(text);
-            string normKo = AIHostItemNames.NormalizeKoreanKey(koreanName);
-            if (normKo.Length > 0 && normText.IndexOf(normKo, StringComparison.OrdinalIgnoreCase) >= 0) return true;
-        }
-        return false;
-    }
-
-    public static List<string> PreviewFollowedOrderTexts(
-        AIHostOrders list,
-        int reqOrderSeq,
-        string order,
-        IDictionary<int, string> earlier)
-    {
-        var texts = new List<string>();
-        if (list == null) return texts;
-        var latest = list.Latest;
-        if (latest != null && latest.Open)
-        {
-            bool followLatest;
-            if (AIPlanRules.OrderApplies(reqOrderSeq, latest.Id))
-            {
-                string st = AIPlanRules.OrderState(order);
-                followLatest = st == "따름" || (st == null && latest.State == "따름");
-            }
-            else
-            {
-                followLatest = latest.State == "따름";
-            }
-            if (followLatest && !string.IsNullOrWhiteSpace(latest.Text)) texts.Add(latest.Text);
-        }
-
-        foreach (var o in list.OpenAll())
-        {
-            if (o == null || ReferenceEquals(o, latest)) continue;
-            bool follow;
-            if (earlier != null && earlier.TryGetValue(o.Id, out string ev) && AIPlanRules.EarlierOrderApplies(o.Id, reqOrderSeq))
-            {
-                string st = AIPlanRules.OrderState(ev);
-                follow = st == "따름" || (st == null && o.State == "따름");
-            }
-            else
-            {
-                follow = o.State == "따름";
-            }
-            if (follow && !string.IsNullOrWhiteSpace(o.Text)) texts.Add(o.Text);
-        }
-        return texts;
-    }
-
-    public static List<FarmRootPlantRequest> FilterUnrequestedRequests(
-        IList<FarmRootPlantRequest> requests,
-        IEnumerable<string> hostOrderTexts,
-        Func<string, string> koreanNameOf = null)
-    {
-        var res = new List<FarmRootPlantRequest>();
-        if (requests == null || requests.Count == 0) return res;
-        List<string> texts = null;
-        if (hostOrderTexts != null)
-        {
-            foreach (var t in hostOrderTexts)
-            {
-                if (string.IsNullOrWhiteSpace(t)) continue;
-                if (texts == null) texts = new List<string>();
-                texts.Add(t);
-            }
-        }
-        for (int i = 0; i < requests.Count; i++)
-        {
-            var req = requests[i];
-            if (string.IsNullOrWhiteSpace(req.Seed)) continue;
-            bool requested = false;
-            if (texts != null)
-            {
-                string ko = koreanNameOf != null ? koreanNameOf(req.Seed) : null;
-                for (int j = 0; j < texts.Count; j++)
-                {
-                    if (SeedRequestedInText(texts[j], req.Seed, ko)) { requested = true; break; }
-                }
-            }
-            if (!requested) res.Add(req);
-        }
-        return res;
-    }
-
     public FarmRootConfirmDecision Evaluate(
         IList<PlanStep> steps,
         int maxCount,
         Func<string, string> resolveRootSeed,
-        BasePlanFarm farmPlan,
-        IEnumerable<string> hostOrderTexts,
-        Func<string, string> koreanNameOf = null)
+        BasePlanFarm farmPlan)
     {
         HashSet<string> planCrops = null;
         if (farmPlan != null && farmPlan.Crops != null && farmPlan.Crops.Count > 0)
@@ -194,15 +99,12 @@ public sealed class FarmRootConfirmGate
         var rootReqs = CollectRootPlantRequests(steps, maxCount, resolveRootSeed, planCrops);
         if (rootReqs.Count == 0) return FarmRootConfirmDecision.Allow;
 
-        var unrequested = FilterUnrequestedRequests(rootReqs, hostOrderTexts, koreanNameOf);
-        if (unrequested.Count == 0) return FarmRootConfirmDecision.Allow;
-
         bool allWarned = _warnedSeeds.Count > 0;
         if (allWarned)
         {
-            for (int i = 0; i < unrequested.Count; i++)
+            for (int i = 0; i < rootReqs.Count; i++)
             {
-                if (!_warnedSeeds.Contains(unrequested[i].Seed)) { allWarned = false; break; }
+                if (!_warnedSeeds.Contains(rootReqs[i].Seed)) { allWarned = false; break; }
             }
         }
 
@@ -212,14 +114,14 @@ public sealed class FarmRootConfirmGate
             return FarmRootConfirmDecision.Allow;
         }
 
-        var seeds = new List<string>(unrequested.Count);
-        for (int i = 0; i < unrequested.Count; i++)
+        var seeds = new List<string>(rootReqs.Count);
+        for (int i = 0; i < rootReqs.Count; i++)
         {
-            _warnedSeeds.Add(unrequested[i].Seed);
-            seeds.Add(unrequested[i].Seed);
+            _warnedSeeds.Add(rootReqs[i].Seed);
+            seeds.Add(rootReqs[i].Seed);
         }
         _roundReasks++;
-        return new FarmRootConfirmDecision(true, BuildReason(unrequested, farmPlan), seeds);
+        return new FarmRootConfirmDecision(true, BuildReason(rootReqs, farmPlan), seeds);
     }
 
     public static string BuildReason(IList<FarmRootPlantRequest> requests, BasePlanFarm farmPlan)
@@ -276,7 +178,7 @@ public sealed class FarmRootConfirmGate
         }
 
         sb.Append(" 평소 기지 밭에는 심지 말고 상자에 보관하거나 현재 밭 계획 작물을 심어 주세요. ");
-        sb.Append("만약 막혀도 괜찮은 별도 구역(기지·전초기지 농사 가능 범위 안)에 뿌리를 심어 수확할 목적 등으로 의도적으로 심으려는 것이라면, 다음 답에서 같은 씨앗 심기를 다시 내면(기지·전초기지 농사 가능 범위 안으로 위치·수량 조정 포함) 이번에는 그대로 실행합니다.");
+        sb.Append("만약 호스트 요청이나 막혀도 괜찮은 별도 구역(기지·전초기지 농사 가능 범위 안)에 뿌리를 심어 수확할 목적 등으로 의도적으로 심으려는 것이라면, 다음 답에서 같은 씨앗 심기를 다시 내면(기지·전초기지 농사 가능 범위 안으로 위치·수량 조정 포함) 이번에는 그대로 실행합니다.");
         return sb.ToString();
     }
 }

@@ -663,7 +663,9 @@ public static class ExpReport
 
     // Result words of every report field (cancelled resolved by stored EndBy value); an unknown outcome: 결과 모름.
     public static string OutcomeKo(string o, EndBy by = EndBy.None) { string w = AIStepResult.OutcomeWord(o, by); return w == "" || w == o ? "결과 모름" : w; }
-    public static string ClsKo(string c) => c == "tool_weak" ? "도구 부족" : c == "no_source" ? "모을 곳 못 찾음" : c == "cannot_craft" ? "만들 방법 없음" : c == "only_wait" ? "할 행동 없음" : c == "no_place" ? "기지·상자에 갈 곳/넣을 곳 없음" : c == "exhausted" ? "탐험할 곳 없음"
+    public static string ClsKo(string c) => c == "bag_no_room" ? "가방·파우치 공간 부족" : c == "share_short" ? "내 몫 부족"
+        : c == "chest_no_way" ? "상자에 가는 길 막힘" : c == "chest_unknown" ? "상자 조작 원인 미확인"
+        : c == "tool_weak" ? "도구 부족" : c == "no_source" ? "모을 곳 못 찾음" : c == "cannot_craft" ? "만들 방법 없음" : c == "only_wait" ? "할 행동 없음" : c == "no_place" ? "기지·상자에 갈 곳/넣을 곳 없음" : c == "exhausted" ? "탐험할 곳 없음"
         : c == "no_target" ? "받는 사람 없음" : c == "no_spot" ? "놓을 칸 없음" : c == "no_item" ? "가방에 없음" : c == "stalled" ? "진척 없음"
         : c == "ground_mismatch" ? "땅이 씨앗과 안 맞음" : c == "held_tiles" ? "실패해 잠시 빼 둔 칸" : c == "wrong_where" ? "where 자리가 맞지 않음" : c == "root_covered" ? "큰 뿌리가 덮여 있음" : "";
     // a run's time: by the real clock (AIClockWords, the memory block's form) when the report's real now and the run's end are known,
@@ -754,13 +756,14 @@ public static class ExpReport
         return -1;
     }
 
-    // The key's blocks after its last completion, in end order. A block bound to its place (the ground of a range does not fit the
-    // seed, tiles held out after a failure) is that place's fact, not the goal's: left out of the verdict (PlaceBound).
+    // The key's blocks after its last completion, in end order. Place-bound and transient-state blocks are excluded from the goal verdict.
     public static List<ExpRun> BlocksSinceDone(List<ExpRun> all)
     {
         int lastDone = LastCompletedIndex(all);
         var l = new List<ExpRun>();
-        for (int i = lastDone + 1; i < all.Count; i++) if (ExpResolve.IsBlock(all[i]) && !AIStepResult.PlaceBoundCls(all[i].cls)) l.Add(all[i]);
+        for (int i = lastDone + 1; i < all.Count; i++)
+            if (ExpResolve.IsBlock(all[i]) && !AIStepResult.PlaceBoundCls(all[i].cls) && !AIStepResult.TransientStateCls(all[i].cls))
+                l.Add(all[i]);
         return l;
     }
     public static List<ExpRun> PlaceBound(List<ExpRun> all)
@@ -768,6 +771,13 @@ public static class ExpReport
         int lastDone = LastCompletedIndex(all);
         var l = new List<ExpRun>();
         for (int i = lastDone + 1; i < all.Count; i++) if (all[i].outcome == "blocked" && AIStepResult.PlaceBoundCls(all[i].cls)) l.Add(all[i]);
+        return l;
+    }
+    public static List<ExpRun> TransientState(List<ExpRun> all)
+    {
+        int lastDone = LastCompletedIndex(all);
+        var l = new List<ExpRun>();
+        for (int i = lastDone + 1; i < all.Count; i++) if (all[i].outcome == "blocked" && AIStepResult.TransientStateCls(all[i].cls)) l.Add(all[i]);
         return l;
     }
 
@@ -828,6 +838,8 @@ public static class ExpReport
         }
         var pb = PlaceBound(all);
         if (pb.Count > 0) parts.Add($"자리에 묶인 막힘 {pb.Count}번({ClsKo(pb[pb.Count - 1].cls)}) — 그 자리만의 사실(판정 밖)");
+        var ts = TransientState(all);
+        if (ts.Count > 0) parts.Add($"당시 상태 막힘 {ts.Count}번({ClsKo(ts[ts.Count - 1].cls)}) — 현재 상태는 이번 보고 참조(판정 밖)");
         if (superseded > 0) parts.Add($"막힘 {superseded}번 뒤에 완료함");
         int downs = 0; ExpRun lastD = null;
         for (int i = 0; i < all.Count; i++)
@@ -1513,11 +1525,11 @@ public sealed class ExpRecorder
     }
 
     // Ends the open goal run for token using explicit outcome and class values.
-    public bool GoalEnd(object token, string why, string outcome, string cls, int got, ExpCond c, string workArea = null, ExpEndExtra extra = null)
+    public bool GoalEnd(object token, string why, string outcome, string cls, int got, ExpCond c, string workArea = null, ExpEndExtra extra = null, bool keepCauseOnComplete = false)
     {
         if (Open == null || (token != null && OpenToken != null && !ReferenceEquals(token, OpenToken))) return false;
         string o = string.IsNullOrEmpty(outcome) ? "unknown" : outcome;
-        string cause = (o == "completed" || o == "exhausted") ? "" : (why ?? "");
+        string cause = (o == "completed" && !keepCauseOnComplete || o == "exhausted") ? "" : (why ?? "");
         End(o, cls ?? "", cause, got, c, workArea, extra);
         return true;
     }

@@ -39,6 +39,7 @@ public static partial class AIBrain
         public string BlockedWhy = "";
         public StepWhy BlockedKind;
         public bool MoveBlocked;
+        public ChestBlock ScrapFailure;
         public List<string> RelatedItems;
     }
 
@@ -131,16 +132,9 @@ public static partial class AIBrain
         AIPlayerSpikeMod.Log($"SCRIPT-STATS ({why}) goal rev {run.GoalRev}: {run.St.StatsText(run.Standing, 0)}; excluded now {run.St.ExcludedCount(now)} area=maintenance");
     }
 
-    private static bool IsMaintScrapFetchSkill(AISkill cur)
-    {
-        if (cur == null) return false;
-        string key = cur.Key ?? "";
-        return key.StartsWith("inventory:errand_take:", StringComparison.Ordinal)
-            && key.Contains(":" + (int)ObjectID.ScrapPart + ":");
-    }
-
     private static bool IsMaintWorkSkill(AISkill cur)
-        => cur != null && (cur is MaintenanceStationSkill || IsMaintScrapFetchSkill(cur));
+        => cur is MaintenanceStationSkill
+            || (cur is InventorySkill inv && inv.ErrandMode == "errand_take" && inv.ErrandItem == ObjectID.ScrapPart);
 
     private static bool IsRunningMaintWorkSkill()
     {
@@ -222,6 +216,17 @@ public static partial class AIBrain
         }
         AIGoals.EndBlocked(server, player, now, fullWhy, StepWhy.Stalled, againN, again, moveBlocked: true, relatedItems: rel,
             hasFacilityAccessBlock: facilityAccess, directFailActId: directActId, liveNoPath: liveNoPath);
+    }
+
+    internal static ChestBlock LastScrapFailure()
+    {
+        var run = MtsRun;
+        if (run.GoalRev != AIGoals.GoalRevision || !AIBase.ErrandFailedFor(Goal)
+            || AIBase.ErrandFailKey != run.St?.LastDiscardOrFailKey
+            || AIBase.ErrandFailMode != "errand_take" || AIBase.ErrandFailItem != ObjectID.ScrapPart) return null;
+        var t = AIBase.ErrandFailTile;
+        return ChestBlock.FromErrand(AIBase.ErrandFailKind,
+            AIStockWords.TriedChestWords(t.x, t.y, ObjectID.ScrapPart.ToString(), false, AIBase.ErrandFailWords, AIBase.ErrandFailKind));
     }
 
     // StepArea("maintenance").Load: runs after InventoryChoiceSurface; seals Load exceptions into MaintBuildBox.
@@ -414,6 +419,7 @@ public static partial class AIBrain
             BlockedWhy = box?.BlockedWhy ?? "",
             BlockedKind = box != null ? box.BlockedKind : StepWhy.None,
             MoveBlocked = box != null && box.MoveBlocked,
+            ScrapFailure = box?.ScrapFailure,
             RelatedItems = box?.RelatedItems,
             CheckDoneDeferred = IsCheckDoneDeferred(server, player, o.health),
             FilteredAllRows = box != null && box.SuppliedMaintKeys.Count > 0 && survivingMaintRows == 0,

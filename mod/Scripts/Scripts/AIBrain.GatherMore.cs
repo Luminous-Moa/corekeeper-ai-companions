@@ -26,9 +26,13 @@ public static partial class AIBrain
     private static GatherMoreRun MoreRunNow() => _moreRuns.TryGetValue(AIAgent.Cur.Id ?? "", out var r) && r.Rev == AIGoals.GoalRevision ? r : null;
 
     // why the step now is not armed (null: armed)
-    internal static string GatherMoreOffWhy()
+    internal static string GatherMoreOffWhy(World server = null)
     {
         var g = Goal;
+        bool nonExplore = server != null
+            ? IsNonExploreGatherGoal(server, g)
+            : (g.IsReal && g.kind == GoalKind.Gather && _nonExploreGoalRev == AIGoals.GoalRevision && _nonExploreGoal);
+        if (nonExplore) return "비탐험 대상(무덤)";
         int limits = 0; try { limits = AIExpedition.ActiveLimits().Count; } catch { }
         return AIGatherMore.OffWhy(g.IsReal && g.kind == GoalKind.Gather, AIGoals.MeasuredStep(g), g.maxCount, limits, g.endWhy);
     }
@@ -37,7 +41,7 @@ public static partial class AIBrain
     private static bool GatherMoreOnNow(World server, Entity player, out long progress)
     {
         progress = 0;
-        if (GatherMoreOffWhy() != null || MoreRunNow()?.StopCode != null) return false;
+        if (GatherMoreOffWhy(server) != null || MoreRunNow()?.StopCode != null) return false;
         // a step met with nothing gathered in it is not gone on (GatherMoreHold: met)
         return AIGoals.StepProgress(server, player, out _, out long acquired, out _, out progress) && progress >= Goal.count && (MoreRunNow()?.On == true || acquired > 0);
     }
@@ -47,7 +51,7 @@ public static partial class AIBrain
     {
         var g = Goal;
         if (!g.IsReal || g.kind != GoalKind.Gather) return null;
-        string off = GatherMoreOffWhy();
+        string off = GatherMoreOffWhy(server);
         return AIGatherMore.Word(off, off == null && GatherMoreOnNow(server, player, out _));
     }
 
@@ -73,8 +77,9 @@ public static partial class AIBrain
     {
         var g = Goal;
         if (!g.IsReal || g.kind != GoalKind.Gather) return false;
+        if (IsNonExploreGatherGoal(server, g)) return false;
         if (!AIGoals.StepProgress(server, player, out _, out long acquired, out _, out long progress) || progress < g.count) return false;   // ended by max_s / the hand rules: as before
-        if (GatherMoreOffWhy() != null) return false;
+        if (GatherMoreOffWhy(server) != null) return false;
         var run = MoreRun();
         if (run.StopCode != null) return false;
         // a step met with nothing gathered in it (a total already in the bag at its start, or brought by others): completed as
@@ -169,7 +174,7 @@ public static partial class AIBrain
     // 진행 이하로 주면 바로 끝난다'), over it the step is an ordinary one again until it reaches the new count
     internal static void GatherMoreCount(World server, Entity player, int count)
     {
-        if (Goal.kind != GoalKind.Gather || GatherMoreOffWhy() != null) return;
+        if (Goal.kind != GoalKind.Gather || GatherMoreOffWhy(server) != null) return;
         if (!AIGoals.StepProgress(server, player, out _, out _, out _, out long progress)) return;
         var run = MoreRun();
         if (count <= progress) { run.Upper = true; AIGoals.CheckSoon(); }

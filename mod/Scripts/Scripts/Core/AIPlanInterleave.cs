@@ -170,15 +170,33 @@ public static class K1Order
 public sealed class K1State
 {
     public string TakeKey;
-    public int Round;                                   // +1 every time the take is the step again after a step done first
-    public readonly HashSet<PlanStep> Refused = new HashSet<PlanStep>();   // 검수 G2: steps the queue would not move (not tried again at this take)
+    public int Round;                                   // +1 every time the take is the step again after a step done first or a closed wait
+    readonly Dictionary<string, int> _rounds = new Dictionary<string, int>(StringComparer.Ordinal);
+    readonly Queue<string> _roundOrder = new Queue<string>();
+    public readonly HashSet<PlanStep> Refused = new HashSet<PlanStep>();   // steps the queue would not move (not tried again at this take)
     public string CodeKey; public bool CodeAnswer;      // the last code decision noted (NoteCode once per decision)
     public string WaitKey; public float WaitSince = -1f; // the decision to wait that is open (its note when the take goes on)
     public float WaitLeftAt = -1f;
 
     public void Reset(string takeKey)
     {
-        TakeKey = takeKey; Round = 0; Refused.Clear(); CodeKey = null; WaitKey = null; WaitSince = -1f;
+        TakeKey = takeKey;
+        Round = !string.IsNullOrEmpty(takeKey) && _rounds.TryGetValue(takeKey, out int nextRound) ? nextRound : 0;
+        Refused.Clear(); CodeKey = null; WaitKey = null; WaitSince = -1f;
+    }
+
+    public void AdvanceRound()
+    {
+        Round++;
+        if (!string.IsNullOrEmpty(TakeKey))
+        {
+            if (!_rounds.ContainsKey(TakeKey))
+            {
+                while (_rounds.Count >= 256 && _roundOrder.Count > 0) _rounds.Remove(_roundOrder.Dequeue());
+                _roundOrder.Enqueue(TakeKey);
+            }
+            _rounds[TakeKey] = Round;
+        }
     }
 
     // the open wait ends (the take went on, a step was moved first, the decision changed): its key and seconds, or null
@@ -187,6 +205,7 @@ public sealed class K1State
         waited = 0f; string k = WaitKey;
         if (k == null) return null;
         waited = now - WaitSince; WaitKey = null; WaitSince = -1f; CodeKey = null;
+        AdvanceRound();
         return k;
     }
 }
@@ -201,7 +220,13 @@ public static class K1Flow
     public static K1Row Candidate(K1Facts f, AIPlanQueue q, PlanStep take, K1State st, Func<PlanStep, bool> orderOk)
         => K1Rule.Pick(f, r => r.Ref != null && !q.ByCode.Contains(r.Ref) && !q.WasPutBack(take, r.Ref) && !st.Refused.Contains(r.Ref) && (orderOk == null || orderOk(r.Ref)));
 
-    // One tick standing at the take. sc: the screen of this tick's facts (손 규칙: wait or do, never asked); key: K1Rule.Key of it;
+    public static bool EffectiveYes(K1Screen sc, int interleaves)
+        => sc != null && sc.Verdict == K1Verdict.Do && interleaves < K1Params.MaxInterleavesPerTake;
+
+    public static bool ShouldCloseWait(K1State st, string key, K1Screen sc, int interleaves)
+        => st != null && st.WaitKey != null && (st.WaitKey != key || EffectiveYes(sc, interleaves));
+
+    // One tick standing at the take. sc: the screen of this tick's facts; key: K1Rule.Key of it;
     // interleaves: steps done first at this take already. noteCode(answer, why): the decision, recorded once (key + answer).
     // closedWait(key, waited): an open wait that this tick ends.
     public static K1Act Next(K1State st, string takeKey, K1Screen sc, string key, int interleaves, float now,
@@ -212,12 +237,13 @@ public static class K1Flow
             if (st.WaitKey != null) { string k0 = st.CloseWait(now, out float w0); closedWait?.Invoke(k0, w0); }
             st.Reset(takeKey);
         }
-        if (st.WaitKey != null && st.WaitKey != key) { string k1 = st.CloseWait(now, out float w1); closedWait?.Invoke(k1, w1); }
-        var v = sc.Verdict; why = sc.Why;
+        var v = sc != null ? sc.Verdict : K1Verdict.Wait;
+        why = sc != null ? sc.Why : "";
         if (v != K1Verdict.Wait && interleaves >= K1Params.MaxInterleavesPerTake) { v = K1Verdict.Wait; why = $"이 꺼내기에서 먼저 한 단계 {interleaves}번(상한)"; }
-        bool yes = v == K1Verdict.Do;
+        bool yes = EffectiveYes(sc, interleaves);
+        if (ShouldCloseWait(st, key, sc, interleaves)) { string k1 = st.CloseWait(now, out float w1); closedWait?.Invoke(k1, w1); }
         if (st.CodeKey != key || st.CodeAnswer != yes) { noteCode?.Invoke(yes, why); st.CodeKey = key; st.CodeAnswer = yes; }
-        return yes ? Doing(st, key) : Waiting(st, key, now);
+        return yes ? K1Act.Do : Waiting(st, key, now);
     }
     // K1 실기 결함 8 (k1a · k1-putback · k1d: the take ended well, the plan moved on or ended, and the next 2 s tick closed the wait as
     // '단계 바뀜'): the take step itself ended done — its processing is out — so the open wait ends now as '가공 끝'. The key and
@@ -227,8 +253,6 @@ public static class K1Flow
         waited = 0f;
         return st != null && takeStepDone ? st.CloseWait(now, out waited) : null;
     }
-    // an open wait of this key ends without a note (the yes is the decision)
-    static K1Act Doing(K1State st, string key) { if (st.WaitKey == key) { st.WaitKey = null; st.WaitSince = -1f; } return K1Act.Do; }
     static K1Act Waiting(K1State st, string key, float now)
     {
         if (st.WaitKey == null) { st.WaitKey = key; st.WaitSince = now; }

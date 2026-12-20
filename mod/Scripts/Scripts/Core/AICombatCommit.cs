@@ -591,7 +591,7 @@ public static class AICombatCommit
         // ---- the window (제안 3: strike only in it; 제안 6: in the rest only within RestCloseMax)
         if (Window(i, P))
         {
-            bool inReach = d <= P.SwingReach;
+            bool inReach = d <= P.SwingReach && AICombatBody.MeleeLineClear(i.Ground, i.Me.x, i.Me.y, i.Foe.x, i.Foe.y);
             if (P.NeedsCapOff)
             {
                 bool going = m.State == CommitBodyState.Close || m.State == CommitBodyState.Punish;

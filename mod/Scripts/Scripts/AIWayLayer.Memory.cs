@@ -41,6 +41,17 @@ internal static partial class AIWayLayer
         static readonly Dictionary<string, bool> _recoveryWait = new Dictionary<string, bool>(StringComparer.Ordinal);
         static readonly Dictionary<string, float> _respawnGraceUntil = new Dictionary<string, float>(StringComparer.Ordinal);
 
+        static Memory() { AITravel.OnImmuneCleared = ReleaseImmuneCleared; }
+
+        internal static void ReleaseImmuneCleared(int2 p)
+        {
+            var h = HeldOf(AIAgent.InScope?.Id);
+            if (h == null) return;
+            float now = Time.realtimeSinceStartup;
+            long unix = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            if (h.Mem.ReleaseImmuneCleared(p.x, p.y, now, unix) > 0) Save(h, "immune_cleared");
+        }
+
         internal static void SetRecoveryWait(string member, bool value)
         {
             if (string.IsNullOrEmpty(member)) return;

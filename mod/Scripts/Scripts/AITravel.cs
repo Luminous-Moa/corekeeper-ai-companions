@@ -261,11 +261,13 @@ public static class AITravel
                     var key = Cell(p);
                     bool og = walk && cell.HasWater && !cell.HasBridge;
                     bool ogChanged = og ? s.OverGround.Add(key) : s.OverGround.Remove(key);
-                    byte why = walk ? AIMapWhy.Walk : AIMapWhy.Classify(blockedObj, cell.HasWall, cell.HasRoot, cell.Top.tileType == PugTilemap.TileType.water, cell.Top.tileset, cell.Top.tileType == PugTilemap.TileType.pit);
-                    byte ts = why == AIMapWhy.Wall ? AIMapWhy.ClampTileset(cell.Wall.tileset)
+                    byte why = walk ? AIMapWhy.Walk : AIMapWhy.Classify(blockedObj, cell.HasWall, cell.HasRoot, cell.Top.tileType == PugTilemap.TileType.water, cell.Top.tileset, cell.Top.tileType == PugTilemap.TileType.pit, cell.HasImmune);
+                    byte ts = (why == AIMapWhy.Wall || why == AIMapWhy.ImmuneWall) ? AIMapWhy.ClampTileset(cell.Wall.tileset)
                         : why == AIMapWhy.Root ? AIMapWhy.ClampTileset(cell.Root.tileset)
                         : AIMapWhy.UnknownTileset;
+                    bool hadOldWhy = s.Why.TryGetValue(key, out byte oldWhy);
                     bool whyChanged = AIMapWhy.Note(s.Why, key, walk, why);
+                    if (hadOldWhy && oldWhy == AIMapWhy.ImmuneWall && (walk || why != AIMapWhy.ImmuneWall)) OnImmuneCleared?.Invoke(p);
                     bool tsChanged = AIMapWhy.NoteTileset(s.Tileset, key, walk, why, ts);
                     bool hadKey = s.Map.TryGetValue(key, out bool old);
                     bool mapChanged = !hadKey || old != walk;
@@ -367,7 +369,15 @@ public static class AITravel
         var rect = AIViewRect.NoveltyRect(new float2(t.x, t.y), AIVision.HalfExtents());
         return Ensure().Grid.ForwardAndTotalNovelty(t.x, t.y, dir.x, dir.y, rect.X0, rect.Y0, rect.X1, rect.Y1);
     }
+    internal static Action<int2> OnImmuneCleared;
     internal static byte MapWhy(int2 p) { var s = Ensure(); return s.Why.Count > 0 && s.Why.TryGetValue(Cell(p), out byte k) ? k : AIMapWhy.Unknown; }
+    internal static List<int2> ImmuneWallTiles()
+    {
+        var s = Ensure();
+        var list = new List<int2>();
+        foreach (var kv in s.Why) if (kv.Value == AIMapWhy.ImmuneWall) list.Add(Tile(kv.Key));
+        return list;
+    }
     internal readonly struct ObservedTile
     {
         public readonly byte State;
@@ -413,21 +423,37 @@ public static class AITravel
         var s = Ensure();
         return AITravelRules.WasKnownAt(resetGen, s.ResetGen, seenSeq, s.Map, s.FirstSeenSeq, Cell(t));
     }
-    // 이동 문 고침 M1: openToo — a door the walk may pass that the stored map holds blocked (K6: not written walkable), null: as before
+    // Blocks unbridged water-over-ground tiles unless openToo explicitly admits the tile.
+    private static Func<AITravelRules.Cell, bool> WrapPathAllowed(State s, Func<int2, bool> allowed, Func<AITravelRules.Cell, bool> openToo)
+    {
+        bool hasOverGround = s.OverGround.Count > 0;
+        if (!hasOverGround && allowed == null) return null;
+        return p =>
+        {
+            if (hasOverGround && s.OverGround.Contains(p) && (openToo == null || !openToo(p))) return false;
+            return allowed == null || allowed(Tile(p));
+        };
+    }
+
     internal static List<int2> KnownPath(int2 start, int2 goal, Func<int2, bool> allowed = null, float tolerance = 0f, Func<int2, bool> openToo = null)
     {
-        var path = AITravelRules.KnownPath(Cell(start), Cell(goal), Ensure().Map, p => allowed == null || allowed(Tile(p)), tolerance, openToo == null ? (Func<AITravelRules.Cell, bool>)null : p => openToo(Tile(p)));
+        var s = Ensure();
+        Func<AITravelRules.Cell, bool> openTooCell = openToo == null ? (Func<AITravelRules.Cell, bool>)null : p => openToo(Tile(p));
+        var path = AITravelRules.KnownPathToward(Cell(start), Cell(goal), s.Map, WrapPathAllowed(s, allowed, openTooCell), tolerance, openTooCell, AITravelRules.WalkMaxCells, out _, out _);
         return path == null ? null : path.ConvertAll(Tile);
     }
     internal static List<int2> KnownPathAvoiding(int2 start, int2 goal, Func<int2, bool> allowed, float tolerance, Func<int2, bool> openToo, (int x, int y, int r)[] avoidZones, out bool usedFallback)
     {
-        var path = AITravelRules.KnownPathAvoiding(Cell(start), Cell(goal), Ensure().Map, p => allowed == null || allowed(Tile(p)), tolerance, openToo == null ? (Func<AITravelRules.Cell, bool>)null : p => openToo(Tile(p)), avoidZones, out usedFallback);
+        var s = Ensure();
+        Func<AITravelRules.Cell, bool> openTooCell = openToo == null ? (Func<AITravelRules.Cell, bool>)null : p => openToo(Tile(p));
+        var path = AITravelRules.KnownPathTowardAvoiding(Cell(start), Cell(goal), s.Map, WrapPathAllowed(s, allowed, openTooCell), tolerance, openTooCell, avoidZones, AITravelRules.WalkMaxCells, out usedFallback, out _, out _);
         return path == null ? null : path.ConvertAll(Tile);
     }
-    // 이동 문 고침 review-2 N2: toward the goal (AITravelRules.KnownPathToward), the same ceiling
     internal static List<int2> KnownPathToward(int2 start, int2 goal, Func<int2, bool> allowed, float tolerance, Func<int2, bool> openToo, int maxCells, out bool capped, out int dequeued)
     {
-        var path = AITravelRules.KnownPathToward(Cell(start), Cell(goal), Ensure().Map, p => allowed == null || allowed(Tile(p)), tolerance, openToo == null ? (Func<AITravelRules.Cell, bool>)null : p => openToo(Tile(p)), maxCells, out capped, out dequeued);
+        var s = Ensure();
+        Func<AITravelRules.Cell, bool> openTooCell = openToo == null ? (Func<AITravelRules.Cell, bool>)null : p => openToo(Tile(p));
+        var path = AITravelRules.KnownPathToward(Cell(start), Cell(goal), s.Map, WrapPathAllowed(s, allowed, openTooCell), tolerance, openTooCell, maxCells, out capped, out dequeued);
         return path == null ? null : path.ConvertAll(Tile);
     }
     internal static bool CanApproach(int2 at, int2 goal, float tolerance)

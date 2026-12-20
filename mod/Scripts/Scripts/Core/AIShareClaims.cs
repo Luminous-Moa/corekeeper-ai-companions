@@ -948,14 +948,14 @@ public static class AIShareClaims
     // stack: the item's stack size (1 for an item that does not stack).
     // 기지 자원 동기화 K2a (R7): inBase — the base's own judgement (AIShareBases.InBase of that base; 기지범위-판정-통일 2026-11-26: the radius
     // overload, called by tests only, is gone)
-    public static ShareChestSpot DepositChest(IList<ShareChestSpot> chests, Func<int, int, bool> inBase, float fromX, float fromY, int stack = RoomUnknown)
+    public static ShareChestSpot DepositChest(IList<ShareChestSpot> chests, Func<int, int, bool> inBase, float fromX, float fromY, int stack = RoomUnknown, Action<ShareChestSpot> onFull = null)
     {
         ShareChestSpot best = null; int bestRank = 0; float bestD = 0f;
         if (chests == null || inBase == null) return null;
         foreach (var c in chests)
         {
             if (c == null || !c.Known || !c.Route || !inBase(c.X, c.Y)) continue;
-            if (Room(c, stack) <= 0) continue;   // seen full: no free slot and no stack of it with room
+            if (Room(c, stack) <= 0) { onFull?.Invoke(c); continue; }
             int rank = c.HasItem > 0 ? 0 : c.Opened ? 1 : 2;
             float d = (c.X - fromX) * (c.X - fromX) + (c.Y - fromY) * (c.Y - fromY);
             if (best == null || rank < bestRank || rank == bestRank && (d < bestD || d == bestD && (c.Remembered && !best.Remembered || c.Remembered == best.Remembered && (c.Free > best.Free || c.Free == best.Free && string.CompareOrdinal(c.Key, best.Key) < 0))))

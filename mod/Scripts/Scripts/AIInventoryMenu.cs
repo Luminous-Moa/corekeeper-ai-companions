@@ -6,7 +6,7 @@ using Unity.Mathematics;
 
 internal sealed class AIInventoryMenuFrame
 {
-    internal bool hasChest, unconfirmedNamed;
+    internal bool hasChest, unconfirmedNamed, errandExactSlot;
     internal int errandSlot = -1, errandVariation = -1, errandDur = -1;   // 안 쓰는 물건 정리 X7b (5-2): a take of one marked chest slot (-1: by name)
     internal ObjectID chestId;
     internal int2 chestTile;
@@ -76,9 +76,6 @@ public static partial class AIInventoryMenu
     [ThreadStatic] private static int2? _nextPreferredChestTile;
     internal static void SetNextPreferredChest(int2? tile) => _nextPreferredChestTile = tile;
 
-    private static bool TakeBagHasRoom(World world, Entity player, ObjectID item, Entity visibleChest = default)
-        => CarriedHasRoomForTake(world, player, item, visibleChest);
-
     // Checks whether a directly named store/take goal passes the exact ChestErrand eligibility rules without requiring a cached route.
     internal static bool CanNamedChestErrandExceptRoute(World world, Entity player, AIObservation observation, AIGoal g, out AIBase.ChestMem memory)
     {
@@ -93,7 +90,6 @@ public static partial class AIInventoryMenu
         if (g.item != ObjectID.None) items.Add(g.item);
         else if (store) foreach (var x in AIBase.Storable(world, player, ObjectID.None)) if (!items.Contains(x.id)) items.Add(x.id);
         if (items.Count == 0) return false;
-        if (!store && !TakeBagHasRoom(world, player, items[0], AIInventory.MenuVisibleChest(world, player, memory))) return false;
         var obs = observation ?? AIObservation.Take(world, player, false);
         _probeNoRoute = true;
         try
@@ -105,24 +101,26 @@ public static partial class AIInventoryMenu
         finally { _probeNoRoute = false; }
     }
 
-    private static AICandidate ErrandLeaf(World world, Entity player, AIInventoryMenuFrame frame, string mode, ObjectID item, int count)
+    private static AICandidate ErrandLeaf(World world, Entity player, AIInventoryMenuFrame frame, string mode, ObjectID item, int count, out ChestBlock block)
     {
+        block = ChestBlock.Unknown();
         var memory = Memory(frame); if (memory == null) return null;
         string at = Where(frame);
         int routeSteps = 0;
         string route = "";
         if (!_probeNoRoute)
         {
-            ChestApproachRoute(world, player, memory, out int approachSteps);
-            if (approachSteps < 0) return null;
-            route = AIInventory.ErrandRoute(world, player, memory, out routeSteps);
-            if (routeSteps < 0) return null;
+            route = ChestApproachRoute(world, player, memory, out routeSteps);
+            if (routeSteps >= 0) route = AIInventory.ErrandRoute(world, player, memory, out routeSteps);
+            if (routeSteps < 0) { block = new ChestBlock(StepWhy.ChestNoWay, route, true); return null; }
         }
         string label; int from = -1; ContainedObjectsBuffer source = default; int variation = -1;
         switch (mode)
         {
             case "errand_take":
-                label = memory.openedUnix == 0
+                label = frame.errandExactSlot
+                    ? $"상자 {at}의 {frame.errandSlot}번 칸에서 {item} 최대 {count}개 꺼내기 — 다른 칸은 꺼내지 않음. {route}"
+                    : memory.openedUnix == 0
                     ? $"상자 {at}에서 {item} {count}개 꺼내기 — 고르면 그 상자로 걸어가 열고 꺼내 가방에 넣음. {AIStockScope.UnseenMark}, {route}. 도착해 열어 보고 {count}개보다 적으면 꺼내지 않고 지금 내용을 알림{NeedText(world, player, memory, item)}"
                     : $"상자 {at}에서 {item} {count}개 꺼내기 — 고르면 그 상자로 걸어가 열고 꺼내 가방에 넣음. {MemoryWord(memory)}{item} {Remembered(memory, item)}개({AIBase.ContentsWhen(memory)}), {route}. 도착해 {ThanWord(memory)} 적으면 꺼내지 않고 지금 내용을 알림{NeedText(world, player, memory, item)}";
                 break;
@@ -141,9 +139,13 @@ public static partial class AIInventoryMenu
         if (goalKind && !inWhere)
             label += $" · 목표의 장소({g.where}) 밖 상자라 목표 진척에 안 셈";
         var move = AIInventory.ErrandMove(mode, memory, item, variation, count, from, source, label);
+        if (mode == "errand_take" && goalKind && inWhere) move.goal = g;
         move.unconfirmedNamed = frame.unconfirmedNamed;
+        move.errandExactSlot = frame.errandExactSlot;
         if (frame.errandSlot >= 0) { move.errandSlot = frame.errandSlot; move.errandVariation = frame.errandVariation; move.errandDur = frame.errandDur; move.key += ":s" + frame.errandSlot; }   // X7b: that very slot
-        if (AIInventory.Stale(world, player, move) != null) return null;
+        var stale = AIInventory.StaleFact(world, player, move, out var kind);
+        if (stale.HasValue) { block = ChestBlock.FromErrand(kind, stale.Value.Text); return null; }
+        block = null;
         bool progress = goalKind && inWhere;
         var candidate = AIInventory.MenuCandidate(move); candidate.progress = progress;
         return candidate;
@@ -152,10 +154,10 @@ public static partial class AIInventoryMenu
     // The store / take goal's chest errand offered first: the named chest's errand, else the chest the rules choose
     // (ScriptChestErrand). Every errand it gives is marked goalChestDirect, named or not. null: no such errand, or the
     // bag cannot be read.
-    internal static AICandidate GoalChestFirst(World world, Entity player, AIObservation observation, string currentKey)
+    internal static AICandidate GoalChestFirst(World world, Entity player, AIObservation observation, string currentKey, ChestBlocks blocks = null)
     {
         if (!Readable(world, player)) return null;
-        var direct = GoalChestDirect(world, player, observation, currentKey);
+        var direct = GoalChestDirect(world, player, observation, currentKey, blocks);
         if (direct != null) direct.goalChestDirect = true;
         return direct;
     }
@@ -166,12 +168,12 @@ public static partial class AIInventoryMenu
         return goal != null && AIInventory.OwnsGoal(goal) ? goal.item : ObjectID.None;
     }
     // The store / take goal's chest errand: the named chest errand first, or ScriptChestErrand when no chest is named.
-    private static AICandidate GoalChestDirect(World world, Entity player, AIObservation observation, string currentKey)
+    private static AICandidate GoalChestDirect(World world, Entity player, AIObservation observation, string currentKey, ChestBlocks blocks = null)
     {
         var g = AIGoals.Goal;
         if (!AIInventory.OwnsGoal(g) || g.kind != GoalKind.Store && g.kind != GoalKind.Take) return null;
-        var direct = g.item == ObjectID.None ? null : GoalChestErrand(world, player, observation, currentKey, g);
-        if (direct == null) direct = ScriptChestErrand(world, player, observation, currentKey);
+        var direct = g.item == ObjectID.None ? null : GoalChestErrand(world, player, observation, currentKey, g, blocks);
+        if (direct == null) direct = ScriptChestErrand(world, player, observation, currentKey, blocks: blocks);
         return direct;
     }
     public static bool IsGoalChestDirect(AICandidate c) => c != null && c.goalChestDirect && c.inventory != null && AIInventory.Errand(c.inventory.mode);
@@ -221,12 +223,12 @@ public static partial class AIInventoryMenu
     // naming its chest (where chest:x,y) gets that chest's errand beside the kept entry — the goal's remainder (a store: what
     // the first carried slot of the item can give, keep honoured; a take: up to what the chest was seen holding). The chest
     // step's own errand leaf (ErrandLeaf: its known way, the goal progress); none when that leaf would not be goal progress.
-    private static AICandidate GoalChestErrand(World world, Entity player, AIObservation observation, string currentKey, AIGoal g)
+    private static AICandidate GoalChestErrand(World world, Entity player, AIObservation observation, string currentKey, AIGoal g, ChestBlocks blocks)
     {
         bool store = g.kind == GoalKind.Store;
         string where = AIInventory.GoalChestWhere(store ? "store" : "take", out int2 tile); if (where == null) return null;
         var memory = AIBase.KnownChests().Find(m => math.all(m.tile == tile)); if (memory == null) return null;
-        return ChestErrand(world, player, observation, currentKey, g, memory);
+        return ChestErrand(world, player, observation, currentKey, g, memory, blocks: blocks);
     }
     // 실행층 정비 ① 커밋 3 (design 2-4 · 2-6): the ① rules' rows of the current goal — loaded only while they are in charge
     // (AIBrain.CraftScriptLoad). Equip / hold: the direct leaf whatever the menu's hold. A store / take naming no chest: the
@@ -240,7 +242,7 @@ public static partial class AIInventoryMenu
         return GoalDirectLeaf(world, player, observation, currentKey);
     }
     // Builds a chest errand candidate for a store/take goal. A named chest (where chest:x,y) stays pinned to that chest only.
-    internal static AICandidate ScriptChestErrand(World world, Entity player, AIObservation observation, string currentKey, int2? preferredTile = null)
+    internal static AICandidate ScriptChestErrand(World world, Entity player, AIObservation observation, string currentKey, int2? preferredTile = null, ChestBlocks blocks = null)
     {
         if (!preferredTile.HasValue && _nextPreferredChestTile.HasValue) { preferredTile = _nextPreferredChestTile; _nextPreferredChestTile = null; }
         var g = AIGoals.Goal;
@@ -251,62 +253,36 @@ public static partial class AIInventoryMenu
         var items = new List<ObjectID>();
         if (g.item != ObjectID.None) items.Add(g.item);
         else foreach (var x in AIBase.Storable(world, player, ObjectID.None)) if (!items.Contains(x.id)) items.Add(x.id);
-        if (items.Count == 0) return null;
-        if (AIBasePick.Is(g.where)) return PickedBaseErrand(world, player, observation, currentKey, g, items, preferredTile);   // 기지 선택: that base only
-        bool baseWord = g.kind == GoalKind.Store && !named && AIInventory.IsBaseWhere(g.where);
-        if (g.kind == GoalKind.Store && !named && (baseWord ? AIShare.StoreRoledChestsMain(world, player, items, out var roled) : AIShare.StoreRoledChests(world, player, items, out roled)))
+        if (items.Count == 0)
         {
+            if (blocks != null) blocks.Scope = new ChestBlock(StepWhy.NoItem, "보관할 물품이 가방에 없음");
+            return null;
+        }
+        if (AIBasePick.Is(g.where)) return PickedBaseErrand(world, player, observation, currentKey, g, items, preferredTile, blocks);   // 기지 선택: that base only
+        bool baseWord = g.kind == GoalKind.Store && !named && AIInventory.IsBaseWhere(g.where);
+        if (g.kind == GoalKind.Store && !named && (baseWord ? AIShare.StoreRoledChestsMain(world, player, items, out var roled, blocks) : AIShare.StoreRoledChests(world, player, items, out roled, blocks)))
+        {
+            if (blocks != null && roled.Count == 0) blocks.RoleMiss = true;
             if (preferredTile.HasValue)
             {
                 for (int pass = 0; pass < 2; pass++)
                     foreach (var (rm, rit) in roled)
                     {
                         if (!math.all(rm.tile == preferredTile.Value)) continue;
-                        var rl = ChestErrandCore(world, player, observation, currentKey, g, rm, rit, pass == 1);
+                        var rl = ChestErrandCore(world, player, observation, currentKey, g, rm, rit, pass == 1, blocks);
                         if (rl != null) return rl;
                     }
             }
             for (int pass = 0; pass < 2; pass++)
                 foreach (var (rm, rit) in roled)
                 {
-                    var rl = ChestErrandCore(world, player, observation, currentKey, g, rm, rit, pass == 1);
+                    var rl = ChestErrandCore(world, player, observation, currentKey, g, rm, rit, pass == 1, blocks);
                     if (rl != null) return rl;
                 }
             return null;
         }
         var chests = ScriptChestOrder(world, player, observation.pos.xz, g, named, tile, baseWord, out bool mainNext);
-        if (g.kind == GoalKind.Take)
-        {
-            if (preferredTile.HasValue)
-            {
-                var pref = chests.Find(m => math.all(m.tile == preferredTile.Value));
-                if (pref != null)
-                {
-                    for (int pass = 0; pass < 2; pass++)
-                        foreach (var it in items)
-                        {
-                            var vis = AIInventory.MenuVisibleChest(world, player, pref);
-                            bool holds = vis != Entity.Null ? AIInventory.ChestCount(world, vis, it, -1) > 0 : Remembered(pref, it) > 0;
-                            bool unopened = vis == Entity.Null && pref.openedUnix == 0;
-                            if (pass == 0 ? !holds : !unopened) continue;
-                            var leaf = ChestErrand(world, player, observation, currentKey, g, pref, it);
-                            if (leaf != null) return leaf;
-                        }
-                }
-            }
-            for (int pass = 0; pass < 2; pass++)
-                foreach (var memory in chests)
-                    foreach (var it in items)
-                    {
-                        var vis = AIInventory.MenuVisibleChest(world, player, memory);
-                        bool holds = vis != Entity.Null ? AIInventory.ChestCount(world, vis, it, -1) > 0 : Remembered(memory, it) > 0;
-                        bool unopened = vis == Entity.Null && memory.openedUnix == 0;
-                        if (pass == 0 ? !holds : !unopened) continue;
-                        var leaf = ChestErrand(world, player, observation, currentKey, g, memory, it);
-                        if (leaf != null) return leaf;
-                    }
-            return null;
-        }
+        if (g.kind == GoalKind.Take) return TakeFirst(world, player, observation, currentKey, g, chests, items, preferredTile, blocks);
         if (preferredTile.HasValue)
         {
             var pref = chests.Find(m => math.all(m.tile == preferredTile.Value));
@@ -315,17 +291,17 @@ public static partial class AIInventoryMenu
                 for (int pass = 0; pass < 2; pass++)
                     foreach (var it in items)
                     {
-                        var leaf = ChestErrandCore(world, player, observation, currentKey, g, pref, it, pass == 1);
+                        var leaf = ChestErrandCore(world, player, observation, currentKey, g, pref, it, pass == 1, blocks);
                         if (leaf != null) return leaf;
                     }
             }
-            if (mainNext && AIShare.StoreRoledChestsMain(world, player, items, out var prefMain))
+            if (mainNext && AIShare.StoreRoledChestsMain(world, player, items, out var prefMain, blocks))
             {
                 for (int pass = 0; pass < 2; pass++)
                     foreach (var (mm, mit) in prefMain)
                     {
                         if (!math.all(mm.tile == preferredTile.Value)) continue;
-                        var ml = ChestErrandCore(world, player, observation, currentKey, g, mm, mit, pass == 1);
+                        var ml = ChestErrandCore(world, player, observation, currentKey, g, mm, mit, pass == 1, blocks);
                         if (ml != null) return ml;
                     }
             }
@@ -335,14 +311,34 @@ public static partial class AIInventoryMenu
             foreach (var memory in chests)
                 foreach (var it in items)
                 {
-                    var leaf = ChestErrandCore(world, player, observation, currentKey, g, memory, it, pass == 1);
+                    var leaf = ChestErrandCore(world, player, observation, currentKey, g, memory, it, pass == 1, blocks);
                     if (leaf != null) return leaf;
                 }
-            if (mainNext && AIShare.StoreRoledChestsMain(world, player, items, out var mainPicks))
-                foreach (var (mm, mit) in mainPicks) { var ml = ChestErrandCore(world, player, observation, currentKey, g, mm, mit, pass == 1); if (ml != null) return ml; }
+            if (mainNext && AIShare.StoreRoledChestsMain(world, player, items, out var mainPicks, blocks))
+                foreach (var (mm, mit) in mainPicks) { var ml = ChestErrandCore(world, player, observation, currentKey, g, mm, mit, pass == 1, blocks); if (ml != null) return ml; }
         }
         return null;
     }
+    private static AICandidate TakeFirst(World world, Entity player, AIObservation observation, string currentKey, AIGoal g,
+        List<AIBase.ChestMem> chests, List<ObjectID> items, int2? preferredTile, ChestBlocks blocks)
+    {
+        var pref = preferredTile.HasValue ? chests.Find(m => math.all(m.tile == preferredTile.Value)) : null;
+        for (int group = pref == null ? 1 : 0; group < 2; group++)
+            for (int pass = 0; pass < 2; pass++)
+                foreach (var memory in chests)
+                {
+                    if ((group == 0) != ReferenceEquals(pref, memory)) continue;
+                    foreach (var it in items)
+                    {
+                        bool unopened = memory.openedUnix == 0 && AIInventory.MenuVisibleChest(world, player, memory) == Entity.Null;
+                        if ((pass == 1) != unopened) continue;
+                        var leaf = ChestErrand(world, player, observation, currentKey, g, memory, it, blocks);
+                        if (leaf != null) return leaf;
+                    }
+                }
+        return null;
+    }
+
     // the chests a store / take naming no chest (or an area, the base words) may go to, in the order they are tried: the failure memory's
     // order first (WayChestOrder: a chest a walk failed at lately, then one with no way found, after the others — a past failure never leaves
     // a chest out), then the nearest. mainNext: the main base's role chests come after them (상자-후보-기지밖 ⑥). The ① rules' blocked words
@@ -377,23 +373,24 @@ public static partial class AIInventoryMenu
     // and its roles deciding: each item's role chest (AIShare.StoreRoledChestsMain), nothing else; otherwise (an outpost — not sorted —,
     // sorting off, the roles not deciding) the base's known chests nearest first. A take: the base's chests remembered holding the item.
     // null: no row — the step ends blocked with the reason (AIBrain.CraftScript, AIBasePick.StoreWhy / TakeWhy)
-    internal static AICandidate PickedBaseErrand(World world, Entity player, AIObservation observation, string currentKey, AIGoal g, List<ObjectID> items, int2? preferredTile = null)
+    internal static AICandidate PickedBaseErrand(World world, Entity player, AIObservation observation, string currentKey, AIGoal g, List<ObjectID> items, int2? preferredTile = null, ChestBlocks blocks = null)
     {
         if (!AIBasePick.Parse(g.where, out bool main, out _, out _)) return null;
-        if (g.kind == GoalKind.Store && main && AITestSwitches.ChestSortActive && AIShare.StoreRoledChestsMain(world, player, items, out var picks))
+        if (g.kind == GoalKind.Store && main && AITestSwitches.ChestSortActive && AIShare.StoreRoledChestsMain(world, player, items, out var picks, blocks))
         {
+            if (blocks != null && picks.Count == 0) blocks.RoleMiss = true;
             if (preferredTile.HasValue)
             {
                 for (int pass = 0; pass < 2; pass++)
                     foreach (var (pm, pit) in picks)
                     {
                         if (!math.all(pm.tile == preferredTile.Value)) continue;
-                        var pl = ChestErrandCore(world, player, observation, currentKey, g, pm, pit, pass == 1);
+                        var pl = ChestErrandCore(world, player, observation, currentKey, g, pm, pit, pass == 1, blocks);
                         if (pl != null) return pl;
                     }
             }
             for (int pass = 0; pass < 2; pass++)
-                foreach (var (pm, pit) in picks) { var pl = ChestErrandCore(world, player, observation, currentKey, g, pm, pit, pass == 1); if (pl != null) return pl; }
+                foreach (var (pm, pit) in picks) { var pl = ChestErrandCore(world, player, observation, currentKey, g, pm, pit, pass == 1, blocks); if (pl != null) return pl; }
             return null;
         }
         var here = observation.pos.xz;
@@ -401,38 +398,7 @@ public static partial class AIInventoryMenu
         // whose range overlaps the main base's does not put things into the main base's chests past its roles (off: always true)
         var chests = AIBase.KnownChests().FindAll(m => AIBase.InPickedBase(g.where, m.tile) && (g.kind != GoalKind.Store || AIShare.PrepStoreOk(world, m.tile.x, m.tile.y)));
         chests.Sort((a, b) => math.distance((float2)a.tile, here).CompareTo(math.distance((float2)b.tile, here)));
-        if (g.kind == GoalKind.Take)
-        {
-            if (preferredTile.HasValue)
-            {
-                var pref = chests.Find(m => math.all(m.tile == preferredTile.Value));
-                if (pref != null)
-                {
-                    for (int pass = 0; pass < 2; pass++)
-                        foreach (var it in items)
-                        {
-                            var vis = AIInventory.MenuVisibleChest(world, player, pref);
-                            bool holds = vis != Entity.Null ? AIInventory.ChestCount(world, vis, it, -1) > 0 : Remembered(pref, it) > 0;
-                            bool unopened = vis == Entity.Null && pref.openedUnix == 0;
-                            if (pass == 0 ? !holds : !unopened) continue;
-                            var leaf = ChestErrand(world, player, observation, currentKey, g, pref, it);
-                            if (leaf != null) return leaf;
-                        }
-                }
-            }
-            for (int pass = 0; pass < 2; pass++)
-                foreach (var memory in chests)
-                    foreach (var it in items)
-                    {
-                        var vis = AIInventory.MenuVisibleChest(world, player, memory);
-                        bool holds = vis != Entity.Null ? AIInventory.ChestCount(world, vis, it, -1) > 0 : Remembered(memory, it) > 0;
-                        bool unopened = vis == Entity.Null && memory.openedUnix == 0;
-                        if (pass == 0 ? !holds : !unopened) continue;
-                        var leaf = ChestErrand(world, player, observation, currentKey, g, memory, it);
-                        if (leaf != null) return leaf;
-                    }
-            return null;
-        }
+        if (g.kind == GoalKind.Take) return TakeFirst(world, player, observation, currentKey, g, chests, items, preferredTile, blocks);
         if (preferredTile.HasValue)
         {
             var pref = chests.Find(m => math.all(m.tile == preferredTile.Value));
@@ -441,7 +407,7 @@ public static partial class AIInventoryMenu
                 for (int pass = 0; pass < 2; pass++)
                     foreach (var it in items)
                     {
-                        var leaf = ChestErrandCore(world, player, observation, currentKey, g, pref, it, pass == 1);
+                        var leaf = ChestErrandCore(world, player, observation, currentKey, g, pref, it, pass == 1, blocks);
                         if (leaf != null) return leaf;
                     }
             }
@@ -450,7 +416,7 @@ public static partial class AIInventoryMenu
             foreach (var memory in chests)
                 foreach (var it in items)
                 {
-                    var leaf = ChestErrandCore(world, player, observation, currentKey, g, memory, it, pass == 1);
+                    var leaf = ChestErrandCore(world, player, observation, currentKey, g, memory, it, pass == 1, blocks);
                     if (leaf != null) return leaf;
                 }
         return null;
@@ -460,37 +426,34 @@ public static partial class AIInventoryMenu
     // AIBase.KnownChests — my memory; with basestock.on a base chest is the table's, K5 결함 1a). null: no such chest, no way,
     // nothing carried, or no room seen. 안 쓰는 물건 정리 X7a · X7b (design 5-1 · 5-2): slot — a marked gear piece's very slot (default -1: as before)
     internal static AICandidate IdleStoreRow(World world, Entity player, AIObservation observation, ObjectID item, int want, string where, string currentKey, int slot = -1)
+        => IdleStoreRow(world, player, observation, item, want, where, currentKey, out _, slot);
+
+    internal static AICandidate IdleStoreRow(World world, Entity player, AIObservation observation, ObjectID item, int want, string where, string currentKey, out ChestBlock block, int slot = -1)
     {
-        if (item == ObjectID.None || want <= 0 || !AIPlanCode.TileOf(where, out int cx, out int cy)) return null;
-        if (!Readable(world, player)) return null;
+        block = ChestBlock.Unknown();
+        if (item == ObjectID.None || want <= 0 || !AIPlanCode.TileOf(where, out int cx, out int cy) || !Readable(world, player)) return null;
         var memory = AIBase.KnownChests().Find(m => m.tile.x == cx && m.tile.y == cy); if (memory == null) return null;
-        var carried = Items(world, player).Find(i => i.value.objectID == item && AIInventory.IsCarried(world, player, i.slot) && (slot == -1 || i.slot == slot));   // 안 쓰는 물건 정리 X7a · X7b: slot ≥ 0 that very slot; -2 none (a gear row whose piece is gone); -1 the first, as before
-        if (carried == null) return null;
-        int count = math.min(want, AIInventory.Quantity(carried.value)); if (count <= 0) return null;
-        var visible = AIInventory.MenuVisibleChest(world, player, memory);
-        bool stackableIdle = AIInventory.Info(carried.value)?.isStackable == true;
-        if (visible != Entity.Null ? AIInventory.ChestRoom(world, visible, carried.value) < count : OutOfViewStoreFull(memory, item, stackableIdle, confirmedOnly: true)) return null;
-        var frame = new AIInventoryMenuFrame { hasChest = true, chestId = memory.id, chestTile = memory.tile, slot = carried.slot, before = carried.value };
-        var leaf = ErrandLeaf(world, player, frame, "errand_store", item, count);
-        if (leaf == null || leaf.key == currentKey) return null;
-        return leaf;
+        return StoreRow(world, player, currentKey, memory, item, slot, want, -1, true, null, out block);
     }
-    // 상자분류정리 K7 (design 5-1): the sort's take — IdleStoreRow's take form, the chest's take errand with no goal (a goal would raise the goal
-    // revision, 4-0), out of a base chest I know (AIBase.KnownChests: the table's), no more than it was seen holding and than I may take
-    // (ShareTakeCap: others' plan shares stay where they are). null: no such chest, no way, none there, none I may take. 안 쓰는 물건 정리 X7b (5-2):
-    // slot · variation · dur — a marked piece's chest slot and the three (default -1: by name, as before)
+
     internal static AICandidate IdleTakeRow(World world, Entity player, AIObservation observation, ObjectID item, int want, string where, string currentKey, int slot = -1, int variation = -1, int dur = -1)
+        => IdleTakeRow(world, player, observation, item, want, where, currentKey, out _, slot, variation, dur);
+
+    internal static AICandidate IdleTakeRow(World world, Entity player, AIObservation observation, ObjectID item, int want, string where, string currentKey, out ChestBlock block, int slot = -1, int variation = -1, int dur = -1, int? allowed = null)
     {
-        if (item == ObjectID.None || want <= 0 || !AIPlanCode.TileOf(where, out int cx, out int cy)) return null;
-        if (!Readable(world, player)) return null;
-        var memory = AIShare.SortChestAt(cx, cy); if (memory == null) return null;   // the table's chest (KnownChests, through the sort's one place)
-        int seen = Remembered(memory, item); if (seen <= 0) return null;
-        int count = AIInventory.ShareTakeCap(memory.tile, item, seen, math.min(want, seen)); if (count <= 0) return null;
-        var frame = new AIInventoryMenuFrame { hasChest = true, chestId = memory.id, chestTile = memory.tile, errandSlot = slot, errandVariation = variation, errandDur = dur };
-        var leaf = ErrandLeaf(world, player, frame, "errand_take", item, count);
-        if (leaf == null || leaf.key == currentKey) return null;
-        return leaf;
+        block = ChestBlock.Unknown();
+        if (item == ObjectID.None || want <= 0 || !AIPlanCode.TileOf(where, out int cx, out int cy) || !Readable(world, player)) return null;
+        var memory = AIShare.SortChestAt(cx, cy); if (memory == null) return null;
+        return TakeRow(world, player, currentKey, memory, item, want, 0, false, null, out block, slot, variation, dur, allowed);
     }
+
+    internal static int TakeStock(World world, Entity player, AIBase.ChestMem memory, ObjectID item, out Entity visible)
+    {
+        visible = memory == null ? Entity.Null : AIInventory.MenuVisibleChest(world, player, memory);
+        if (visible != Entity.Null) return AIInventory.TryChestCount(world, visible, item, -1, out int n) ? n : -1;
+        return memory == null || memory.openedUnix == 0 || memory.items == null ? -1 : Remembered(memory, item);
+    }
+
     // Checks whether an out-of-view chest memory confirms no room for storing an item (respecting stack merges and confirmed tables).
     internal static bool OutOfViewStoreFull(AIBase.ChestMem memory, ObjectID item, bool stackable, bool confirmedOnly)
     {
@@ -503,76 +466,87 @@ public static partial class AIInventoryMenu
         return !canMergeRemembered;
     }
 
-    // Evaluates whether a chest can still accept at least one of the storable items under the same visibility, stack-merge, and confirmed-table rules as store errands.
-    internal static bool ChestMayAcceptStore(World world, Entity player, AIBase.ChestMem memory, IReadOnlyList<ObjectID> items, int goalSlot = -1)
-    {
-        if (memory == null) return false;
-        var visible = AIInventory.MenuVisibleChest(world, player, memory);
-        if (items == null || items.Count == 0)
-            return visible != Entity.Null ? memory.free > 0 : !OutOfViewStoreFull(memory, ObjectID.None, false, confirmedOnly: true);
-        var carriedAll = Readable(world, player) ? Items(world, player) : null;
-        if (visible != Entity.Null)
-        {
-            foreach (var it in items)
-            {
-                if (it == ObjectID.None) continue;
-                var carried = carriedAll?.Find(i => i.value.objectID == it && AIInventory.IsCarried(world, player, i.slot) && (goalSlot < 0 || i.slot == goalSlot));
-                var sample = carried != null ? carried.value : new ContainedObjectsBuffer { objectData = new ObjectDataCD { objectID = it, amount = 1 } };
-                if (AIInventory.ChestRoom(world, visible, sample) > 0) return true;
-            }
-            return false;
-        }
-        foreach (var it in items)
-        {
-            if (it == ObjectID.None) continue;
-            var carried = carriedAll?.Find(i => i.value.objectID == it && AIInventory.IsCarried(world, player, i.slot) && (goalSlot < 0 || i.slot == goalSlot));
-            bool stackable = carried != null
-                ? AIInventory.Info(carried.value)?.isStackable == true
-                : PugDatabase.GetObjectInfo(it, 0)?.isStackable == true;
-            if (!OutOfViewStoreFull(memory, it, stackable, confirmedOnly: true)) return true;
-        }
-        return false;
-    }
+    private static AICandidate ChestErrand(World world, Entity player, AIObservation observation, string currentKey, AIGoal g, AIBase.ChestMem memory, ObjectID item = ObjectID.None, ChestBlocks blocks = null)
+        => ChestErrandCore(world, player, observation, currentKey, g, memory, item, false, blocks);
 
-    // 제작쪽 실기결함 5: item — the item of the errand (a store naming no item: one storable item of the bag); None: the goal's item
-    private static AICandidate ChestErrand(World world, Entity player, AIObservation observation, string currentKey, AIGoal g, AIBase.ChestMem memory, ObjectID item = ObjectID.None)
-        => ChestErrandCore(world, player, observation, currentKey, g, memory, item, false);
-
-    private static AICandidate ChestErrandCore(World world, Entity player, AIObservation observation, string currentKey, AIGoal g, AIBase.ChestMem memory, ObjectID item, bool allowStaleOutOfViewFull)
+    private static AICandidate ChestErrandCore(World world, Entity player, AIObservation observation, string currentKey, AIGoal g, AIBase.ChestMem memory, ObjectID item, bool allowStaleOutOfViewFull, ChestBlocks blocks = null)
     {
         var it = item != ObjectID.None ? item : g.item;
         bool store = g.kind == GoalKind.Store;
-        int left = g.count > 0 ? math.max(0, g.count - AIInventory.MovedForGoal(g)) : 0;
-        var visible = AIInventory.MenuVisibleChest(world, player, memory);
+        if (!AIInventory.ChestWhere(world, player, g.where, memory, store ? ObjectID.None : it, store)) return null;
+        int moved = AIInventory.MovedForGoal(g);
         bool directNamed = !g.byCode && AIInventory.GoalChestWhere(store ? "store" : "take", out int2 goalTile) != null && math.all(goalTile == memory.tile);
-        var frame = new AIInventoryMenuFrame { hasChest = true, chestId = memory.id, chestTile = memory.tile };
-        AICandidate leaf;
         if (!store)
-        {
-            if (!TakeBagHasRoom(world, player, it, visible)) return null;
-            int seen = visible != Entity.Null ? AIInventory.ChestCount(world, visible, it, -1) : Remembered(memory, it);
-            bool confirmed = visible != Entity.Null || AIBaseStockTake.ConfirmedTable(memory.fromTable, memory.tableFresh, memory.openedUnix);
-            bool allowUnopened = directNamed || (visible == Entity.Null && memory.openedUnix == 0);
-            int unseen = seen <= 0 ? AIBaseStockTake.UnseenNamedTakeCount(allowUnopened, confirmed, g.count, AIInventory.MovedForGoal(g)) : -1;
-            if (seen <= 0 && unseen < 0) return null;
-            int count = unseen >= 0 ? unseen : AIBaseStockTake.ErrandTakeCount(true, g.count, AIInventory.MovedForGoal(g), seen); if (count <= 0) return null;
-            count = AIInventory.ShareTakeCap(memory.tile, it, unseen >= 0 ? count : seen, count); if (count <= 0) return null;
-            frame.unconfirmedNamed = !confirmed && allowUnopened;
-            leaf = ErrandLeaf(world, player, frame, "errand_take", it, count);
-        }
+            return TakeRow(world, player, currentKey, memory, it, g.count, moved, directNamed || memory.openedUnix == 0, blocks, out _, g.slot, exactSlot: g.slot >= 0);
+        int left = AIBaseStockTake.ErrandStoreLeft(g.count, moved);
+        if (left == 0) return null;
+        return StoreRow(world, player, currentKey, memory, it, g.slot < 0 ? -1 : g.slot, math.max(0, left), g.keep, directNamed || allowStaleOutOfViewFull, blocks, out _);
+    }
+
+    private static AICandidate StoreRow(World world, Entity player, string currentKey, AIBase.ChestMem memory, ObjectID item, int slot,
+        int left, int keep, bool confirmedOnly, ChestBlocks blocks, out ChestBlock block)
+    {
+        var carried = Items(world, player).Find(i => i.value.objectID == item && AIInventory.IsCarried(world, player, i.slot) && (slot == -1 || i.slot == slot));
+        int quantity = carried == null ? 0 : AIInventory.Quantity(carried.value);
+        int count = AIInventoryRules.MoveCount(keep < 0 ? quantity : AIInventory.Available(world, player, item), quantity, left, keep);
+        var visible = AIInventory.MenuVisibleChest(world, player, memory);
+        int room = 0;
+        AICandidate leaf = null;
+        if (carried == null || count <= 0) block = new ChestBlock(StepWhy.NoItem, carried == null ? "보관할 물품이 가방에 없음" : "남길 수량을 빼면 보관할 물품 없음");
+        else if (visible != Entity.Null && !AIInventory.TryChestRoom(world, visible, carried.value, out room)) block = ChestBlock.Unknown("상자 칸을 읽지 못함");
+        else if (visible != Entity.Null ? room < count : OutOfViewStoreFull(memory, item, AIInventory.Info(carried.value)?.isStackable == true, confirmedOnly))
+            block = new ChestBlock(StepWhy.NoChestRoom, $"{count}개를 넣을 상자 공간 부족");
         else
         {
-            var carried = Items(world, player).Find(i => i.value.objectID == it && AIInventory.IsCarried(world, player, i.slot) && (g.slot < 0 || i.slot == g.slot));
-            if (carried == null) return null;
-            int storeLeft = AIBaseStockTake.ErrandStoreLeft(g.count, AIInventory.MovedForGoal(g)); if (storeLeft == 0) return null;
-            int count = AIInventoryRules.MoveCount(AIInventory.Available(world, player, it), AIInventory.Quantity(carried.value), left, g.keep); if (count <= 0) return null;
-            bool stackable = AIInventory.Info(carried.value)?.isStackable == true;
-            bool outOfViewFull = OutOfViewStoreFull(memory, it, stackable, directNamed || allowStaleOutOfViewFull);
-            if (visible != Entity.Null ? AIInventory.ChestRoom(world, visible, carried.value) < count : outOfViewFull) return null;
-            frame.slot = carried.slot; frame.before = carried.value;
-            leaf = ErrandLeaf(world, player, frame, "errand_store", it, count);
+            var frame = new AIInventoryMenuFrame { hasChest = true, chestId = memory.id, chestTile = memory.tile, slot = carried.slot, before = carried.value };
+            leaf = ErrandLeaf(world, player, frame, "errand_store", item, count, out block);
         }
-        if (leaf == null || leaf.key == currentKey || !leaf.progress) return null;
+        return FinishRow(leaf, currentKey, memory, item, visible, -1, -1, blocks, ref block);
+    }
+
+    private static AICandidate TakeRow(World world, Entity player, string currentKey, AIBase.ChestMem memory, ObjectID item,
+        int want, int moved, bool allowUnopened, ChestBlocks blocks, out ChestBlock block,
+        int slot = -1, int variation = -1, int dur = -1, int? allowed = null, bool exactSlot = false)
+    {
+        int seen = TakeStock(world, player, memory, item, out var visible);
+        bool confirmed = visible != Entity.Null || AIBaseStockTake.ConfirmedTable(memory.fromTable, memory.tableFresh, memory.openedUnix);
+        int inChest = seen;
+        if (exactSlot && visible != Entity.Null && (inChest < 0 || !AIInventory.TryTakeSlot(world, visible, slot, item, out seen))) seen = -1;
+        int unseen = seen <= 0 ? AIBaseStockTake.UnseenNamedTakeCount(allowUnopened, confirmed, want, moved) : -1;
+        int count = unseen >= 0 ? unseen : AIBaseStockTake.ErrandTakeCount(true, want, moved, seen);
+        int mine = -1;
+        AICandidate leaf = null;
+        if (seen < 0 && unseen < 0) block = ChestBlock.Unknown(visible == Entity.Null ? "상자 내용 미확인" : "상자 내용을 읽지 못함");
+        else if (seen == 0 && unseen < 0) block = new ChestBlock(StepWhy.NotInChest, exactSlot ? $"지정한 상자 {slot}번 칸에 {item} 없음" : "꺼낼 품목 없음");
+        else if (count <= 0) block = ChestBlock.Unknown("요청 잔량 없음");
+        else
+        {
+            int stock = unseen >= 0 ? count : inChest;
+            int cap = allowed ?? AIInventory.ShareTakeCap(memory.tile, item, stock, stock, record: !_probeNoRoute && blocks != null);
+            count = math.min(cap, count);
+            if (unseen < 0) mine = math.min(cap, seen);
+            if (count <= 0) block = AIChestStock.NoWayAt(memory.tile.x, memory.tile.y) && AIInventory.TakeRouteLimited(item)
+                ? new ChestBlock(StepWhy.ChestNoWay, "가는 길이 막혀 꺼낼 수 없음", true)
+                : new ChestBlock(StepWhy.ShareShort, "꺼낼 내 몫 부족");
+            else if (!AIInventory.CarriedHasRoomForTake(world, player, item, visible, variation, slot))
+                block = new ChestBlock(StepWhy.BagNoRoom, AIInventory.BagRoomWords);
+            else
+            {
+                var frame = new AIInventoryMenuFrame { hasChest = true, chestId = memory.id, chestTile = memory.tile, errandSlot = slot,
+                    errandVariation = variation, errandDur = dur, errandExactSlot = exactSlot,
+                    unconfirmedNamed = !confirmed && allowUnopened || exactSlot && visible == Entity.Null };
+                leaf = ErrandLeaf(world, player, frame, "errand_take", item, count, out block);
+                if (exactSlot && leaf != null) leaf.inventory.errandRemembered = visible == Entity.Null ? -1 : seen;
+            }
+        }
+        return FinishRow(leaf, currentKey, memory, item, visible, unseen >= 0 || exactSlot && visible == Entity.Null ? -1 : seen, mine, blocks, ref block);
+    }
+
+    private static AICandidate FinishRow(AICandidate leaf, string currentKey, AIBase.ChestMem memory, ObjectID item, Entity visible,
+        int seen, int mine, ChestBlocks blocks, ref ChestBlock block)
+    {
+        if (leaf != null && (leaf.key == currentKey || blocks != null && !leaf.progress)) { leaf = null; block = ChestBlock.Unknown(); }
+        blocks?.Note(memory.tile.x, memory.tile.y, item.ToString(), seen, mine, memory.openedUnix, visible != Entity.Null, block, memory.fromTable && memory.tableFresh);
         return leaf;
     }
 }

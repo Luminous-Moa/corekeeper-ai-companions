@@ -106,8 +106,9 @@ public static partial class AITunnel
         private readonly TunnelPlan plan = new TunnelPlan();
         private readonly HashSet<int2> visited = new HashSet<int2>();
         private readonly HashSet<int2> toolShort = new HashSet<int2>();
+        private readonly HashSet<int2> immuneWalls = new HashSet<int2>();
         private readonly System.Diagnostics.Stopwatch searchTime = new System.Diagnostics.Stopwatch();
-        private int unknown, toolShortN, phase, fillIndex;
+        private int unknown, toolShortN, immuneWallN, phase, fillIndex;
         private string reason = "", reasonShape = "", fillRisk = "";
         private bool batchReleased, finishedChanged, finishedValidationCompleted;
         private string finishedBatchReason = "";
@@ -155,6 +156,7 @@ public static partial class AITunnel
         public bool UnseenBlocked { get; private set; }
         public bool ConfirmedToolShort { get; private set; }
         public int ConfirmedToolShortRed { get; private set; }
+        public int ImmuneWallCount => immuneWallN;
         public int PlannedDamageUsed => plan.damage;
         public (int x, int y)[] ConfirmedToolShortTiles { get; private set; }
 
@@ -588,6 +590,7 @@ public static partial class AITunnel
             if (!batch.TryFact(new int2(x, y), out var f) || !f.Known) return AIWindowLeg.Block.Unknown;
             if (f.Wall || f.Break == PathBreak.RootTile)
             {
+                if (f.Immune) return AIWindowLeg.Block.Immune;
                 if (f.Tileset == AIMapWhy.UnknownTileset) return AIWindowLeg.Block.Unknown;
                 if (batch.CostOf(f, plan.damage) >= 0) return AIWindowLeg.Block.Other;   // a wall closed for this plan (walk only, explosive, edge, someone else's)
                 if (frontToolShortExample == ObjectID.None) frontToolShortExample = f.Object;
@@ -643,7 +646,9 @@ public static partial class AITunnel
             if (closeWall != null && f.Wall && cost >= 0 && closeWall(t, f.Object)) { visited.Add(t); return -1; }
             if (visited.Add(t))
             {
-                if (!f.Known || ((f.Wall || f.Break == PathBreak.RootTile) && f.Tileset == AIMapWhy.UnknownTileset)) unknown++;
+                if (!f.Known) unknown++;
+                else if (f.Immune) immuneWalls.Add(t);
+                else if ((f.Wall || f.Break == PathBreak.RootTile) && f.Tileset == AIMapWhy.UnknownTileset) unknown++;
                 else if (f.Wall && cost < 0)
                 {
                     toolShort.Add(t);
@@ -689,6 +694,7 @@ public static partial class AITunnel
                 plan.toolShortRed = sharedSearch.Trees.ToolShortRed;
                 plan.toolShortExample = sharedSearch.Trees.ToolShortExample;
                 unknown = sharedSearch.Trees.Unknown;
+                immuneWallN = sharedSearch.Trees.ImmuneWalls;
             }
             else if (merged != null)
             {
@@ -698,7 +704,7 @@ public static partial class AITunnel
                 allCapped = merged.AllCapped;
                 ms1 = merged.Ms1; ms2 = merged.Ms2;
                 var facts = merged.Facts;
-                unknown = facts.Unknown; toolShortN = facts.ToolShort;
+                unknown = facts.Unknown; toolShortN = facts.ToolShort; immuneWallN = facts.Immune;
                 if (!walkOnly)
                 {
                     plan.toolShortRed = facts.Red;
@@ -717,6 +723,7 @@ public static partial class AITunnel
                 allCapped = search.AllCapped;
                 ms1 = search.Ms1; ms2 = search.Ms2;
                 toolShortN = toolShort.Count;
+                immuneWallN = immuneWalls.Count;
                 plan.toolShortSeen = toolShortN;
             }
         }
@@ -735,6 +742,12 @@ public static partial class AITunnel
             }
             // a search stopped at its cap: the tool-short walls it saw are not known to be on the target's way (no reduction from them)
             if (found == null && allCapped) plan.toolShortRed = 0;
+            if (found == null && !allCapped)
+            {
+                bool front = plan.frontRun && plan.front.Settled > 0;
+                bool clearRed = front ? !(plan.frontFacts.ToolShort > 0 && plan.frontFacts.Immune == 0) : immuneWallN > 0;
+                plan.toolShortRed = clearRed ? 0 : (front ? frontToolShortRed : plan.toolShortRed);
+            }
             LastToolShortRed = plan.toolShortRed;
             if (found == null)
             {
@@ -757,7 +770,7 @@ public static partial class AITunnel
                     UnseenBlocked = plan.frontFacts.Unknown > 0;
                     bool unknownWalls = plan.sharedSearch && sharedSearch.Trees.UnknownWalls > 0;
                     if (!walkOnly && !UnseenBlocked && BlockKind == AITunnelSearch.PlanBlockKind.Other
-                        && plan.frontFacts.ToolShort > 0 && plan.frontFacts.Water == 0 && !unknownWalls && frontToolShortRed > 0)
+                        && plan.frontFacts.ToolShort > 0 && plan.frontFacts.Immune == 0 && plan.frontFacts.Water == 0 && !unknownWalls && frontToolShortRed > 0)
                     {
                         ConfirmedToolShort = true;
                         ConfirmedToolShortRed = frontToolShortRed;
@@ -777,7 +790,7 @@ public static partial class AITunnel
                 {
                     UnseenBlocked = unknown > 0;
                     if (!walkOnly && !allCapped && !UnseenBlocked && BlockKind == AITunnelSearch.PlanBlockKind.Other
-                        && plan.toolShortSeen > 0 && unknown == 0 && sharedSearch.Trees.UnknownWalls == 0 && plan.toolShortRed > 0)
+                        && plan.toolShortSeen > 0 && immuneWallN == 0 && unknown == 0 && sharedSearch.Trees.UnknownWalls == 0 && plan.toolShortRed > 0)
                     {
                         ConfirmedToolShort = true;
                         ConfirmedToolShortRed = plan.toolShortRed;
@@ -790,6 +803,7 @@ public static partial class AITunnel
                         reason += $"; 도구 부족 벽 {plan.toolShortSeen}개 관측({plan.toolShortExample}, 추정 피해 {plan.damage})";
                         reasonShape += $"; 도구 부족 벽 #개 관측({plan.toolShortExample}, 추정 피해 #)";
                     }
+                    if (immuneWallN > 0) { reason += $"; 피해 면역(보호) 벽 {immuneWallN}개 관측"; reasonShape += "; 피해 면역(보호) 벽 #개 관측"; }
                     if (unknown > 0) { reason += $"; 미관측 경계 {unknown}칸"; reasonShape += "; 미관측 경계 #칸"; }
                     if (sharedSearch.Trees.UnknownWalls > 0) { reason += $"; 벽 정보 미확인 {sharedSearch.Trees.UnknownWalls}칸"; reasonShape += "; 벽 정보 미확인 #칸"; }
                     return;
@@ -828,8 +842,9 @@ public static partial class AITunnel
                     partShapes.AddRange(AIFillCross.UnfilledPartsShape(nw, waterWhy, np, pitWhy, nl, lavaWhy, false));
                     if (overGround > 0) { parts.Add($"바닥 위 물 {overGround}칸(지나갈 수 없고 메우면 벽이 섬)"); partShapes.Add("바닥 위 물 #칸(지나갈 수 없고 메우면 벽이 섬)"); }   // crossfill2 C3
                     if (toolShortN > 0) { parts.Add($"도구 부족 벽 {toolShortN}개({plan.toolShortExample}, 추정 피해 {plan.damage})"); partShapes.Add($"도구 부족 벽 #개({plan.toolShortExample}, 추정 피해 #)"); }
+                    if (immuneWallN > 0) { parts.Add($"피해 면역(보호) 벽 {immuneWallN}개"); partShapes.Add("피해 면역(보호) 벽 #개"); }
                     if (!walkOnly && !UnseenBlocked && BlockKind == AITunnelSearch.PlanBlockKind.Other
-                        && toolShortN > 0 && unknown == 0 && nw == 0 && np == 0 && nl == 0 && overGround == 0 && plan.toolShortRed > 0)
+                        && toolShortN > 0 && immuneWallN == 0 && unknown == 0 && nw == 0 && np == 0 && nl == 0 && overGround == 0 && plan.toolShortRed > 0)
                     {
                         ConfirmedToolShort = true;
                         ConfirmedToolShortRed = plan.toolShortRed;
@@ -841,17 +856,21 @@ public static partial class AITunnel
                 }
                 UnseenBlocked = !allCapped && unknown > 0;
                 if (!walkOnly && !allCapped && !UnseenBlocked && BlockKind == AITunnelSearch.PlanBlockKind.Other
-                    && toolShortN > 0 && unknown == 0 && plan.toolShortRed > 0)
+                    && toolShortN > 0 && immuneWallN == 0 && unknown == 0 && plan.toolShortRed > 0)
                 {
                     ConfirmedToolShort = true;
                     ConfirmedToolShortRed = plan.toolShortRed;
                     ConfirmedToolShortTiles = CopyToolShortTiles(toolShort);
                 }
                 reason = allCapped ? $"이번 검색 예산 안에 경로를 찾지 못함(탐색 상한, 길 없음은 미확정); 관측한 도구 부족 벽 {toolShortN}개"
+                    : toolShortN > 0 && immuneWallN > 0 ? $"뚫을 수 있는 길 없음: 도구 부족 벽 {toolShortN}개({plan.toolShortExample}, 추정 피해 {plan.damage}); 피해 면역(보호) 벽 {immuneWallN}개로 막힘"
                     : toolShortN > 0 ? $"뚫을 수 있는 길 없음: 도구 부족 벽 {toolShortN}개({plan.toolShortExample}, 추정 피해 {plan.damage})로 막힘"
+                    : immuneWallN > 0 ? $"뚫을 수 있는 길 없음: 피해 면역(보호) 벽 {immuneWallN}개로 막힘"
                     : unknown > 0 ? "뚫을 수 있는 길 없음: 아직 못 본 곳을 지나야 함" : "뚫을 수 있는 길 없음";
                 reasonShape = allCapped ? "이번 검색 예산 안에 경로를 찾지 못함(탐색 상한, 길 없음은 미확정); 관측한 도구 부족 벽 #개"
+                    : toolShortN > 0 && immuneWallN > 0 ? $"뚫을 수 있는 길 없음: 도구 부족 벽 #개({plan.toolShortExample}, 추정 피해 #); 피해 면역(보호) 벽 #개로 막힘"
                     : toolShortN > 0 ? $"뚫을 수 있는 길 없음: 도구 부족 벽 #개({plan.toolShortExample}, 추정 피해 #)로 막힘"
+                    : immuneWallN > 0 ? "뚫을 수 있는 길 없음: 피해 면역(보호) 벽 #개로 막힘"
                     : unknown > 0 ? "뚫을 수 있는 길 없음: 아직 못 본 곳을 지나야 함" : "뚫을 수 있는 길 없음";
                 return;
             }

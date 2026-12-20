@@ -1,7 +1,9 @@
 // Unequip target matching, carried destination slots (excluding the unequipped pouch's own slots),
 // already-unequipped check, and block-cause classification for the craft step script.
+using System;
 using System.Collections.Generic;
 using Unity.Entities;
+using Unity.Mathematics;
 
 public static partial class AIInventory
 {
@@ -88,26 +90,181 @@ public static partial class AIInventory
         kind = UnequipBlockKind.NoRoom;
     }
 
-    internal static bool CarriedHasRoomFor(World world, Entity player, ContainedObjectsBuffer item)
+    internal static int Destination(World world, Entity entity, ContainedObjectsBuffer item, bool mainOnly, out int room)
     {
-        if (item.objectID == ObjectID.None) return false;
-        var em = world.EntityManager;
-        if (!em.Exists(player) || !em.HasBuffer<InventoryBuffer>(player) || !em.HasBuffer<ContainedObjectsBuffer>(player)) return false;
-        var inventories = em.GetBuffer<InventoryBuffer>(player, true);
-        var info = Info(item);
-        foreach (int i in CarriedSlots(world, player))
+        room = 0; var em = world.EntityManager;
+        if (!em.Exists(entity) || !em.HasBuffer<InventoryBuffer>(entity) || !em.HasBuffer<ContainedObjectsBuffer>(entity)) return -1;
+        var inventories = em.GetBuffer<InventoryBuffer>(entity, true); int start = mainOnly ? MainStart(world, entity) : inventories.Length > 0 ? inventories[0].startIndex : 0;
+        int end = mainOnly ? MainEnd(world, entity) : inventories.Length > 0 ? inventories[0].startIndex + inventories[0].size : 0;
+        for (int i = start; i < end; i++)
         {
-            if (!Read(world, player, i, out var existing) || SlotAllows(world, player, i, item) != null) continue;
-            int invIdx = -1;
-            for (int j = 0; j < inventories.Length; j++)
-                if (i >= inventories[j].startIndex && i < inventories[j].startIndex + inventories[j].size) { invIdx = j; break; }
-            if (invIdx < 0 || inventories[invIdx].objectsGetLockedInPlace || inventories[invIdx].cantAddObjectsToInventory) continue;
-            if (existing.objectID == ObjectID.None) return true;
-            if (!inventories[invIdx].canOnlyContainOneItemPerSlot && info?.isStackable == true && Identity(existing, item) && existing.amount < 9999)
-                return true;
+            if (Read(world, entity, i, out var existing) && (room = SlotRoom(world, entity, i, item, existing)) > 0) return i;
         }
+        return -1;
+    }
+    internal static bool HasStoreRoom(World world, Entity chest, ContainedObjectsBuffer item) =>
+        item.objectID != ObjectID.None && Destination(world, chest, item, false, out int room) >= 0 && room > 0;
+
+    internal static int MenuMaximum(World world, Entity player, AIInventoryMove move)
+    {
+        int maximum = Quantity(move.beforeFrom);
+        if (move.UsesSingleSlotQuantity) return 1;
+        if (move.IsBagAmountMove)
+        {
+            maximum = math.min(maximum, SlotRoom(world, move.toEntity, move.to, move.beforeFrom, move.beforeTo));
+        }
+        var goal = MenuGoal(world, player, move);
+        if (move.mode == "store" && goal != null && goal.keep >= 0) maximum = math.min(maximum, math.max(0, Available(world, player, move.beforeFrom.objectID) - goal.keep));
+        return maximum;
+    }
+
+    internal static int ShareTakeCap(int2 tile, ObjectID item, int inChest, int count, bool record = false)
+    {
+        if (count > 0 && item != ObjectID.None)
+            try { return math.max(0, AIShare.ChestTakeAllowed(item.ToString(), tile.x, tile.y, inChest, count, out _, record)); }
+            catch (Exception e) { AIPlayerSpikeMod.LogError("inventory: share take cap failed (as before)", e); }
+        return count;
+    }
+
+    internal static bool TakeRouteLimited(ObjectID item, int? reachable = null) =>
+        AIShare.UsableNear(item.ToString()).MineChestNow > (reachable ?? AIShare.Usable(item.ToString()).MineChestNow);
+
+    internal static bool CurrentTake(World world, Entity player, AIInventoryMove move, AIGoal original)
+        => original != null && ReferenceEquals(move.goal, original) && ReferenceEquals(MenuGoal(world, player, move), original)
+           && (original.count <= 0 || move.count <= MenuRequestedCount(original));
+
+    private static int GoalSourceSlot(World world, AIInventoryMove move)
+    {
+        if (move.mode != "take" || move.from < 0) return move.from;
+        var em = world.EntityManager;
+        if (!em.Exists(move.fromEntity) || !em.HasBuffer<InventoryBuffer>(move.fromEntity)) return -1;
+        var inv = em.GetBuffer<InventoryBuffer>(move.fromEntity, true);
+        return inv.Length > 0 ? move.from - inv[0].startIndex : -1;
+    }
+
+    internal static bool TryTakeSlot(World world, Entity chest, int slot, ObjectID item, out int count)
+    {
+        count = 0;
+        var em = world.EntityManager;
+        if (!em.Exists(chest) || !em.HasBuffer<InventoryBuffer>(chest)) return false;
+        var inv = em.GetBuffer<InventoryBuffer>(chest, true);
+        if (inv.Length == 0) return false;
+        if (slot < 0 || slot >= inv[0].size) return true;
+        if (!Read(world, chest, inv[0].startIndex + slot, out var source)) return false;
+        if (source.objectID == item) count = Quantity(source);
+        return true;
+    }
+
+    internal static bool TryErrandCount(World world, Entity chest, AIInventoryMove move, out int count)
+        => move.errandExactSlot ? TryTakeSlot(world, chest, move.errandSlot, move.errandItem, out count)
+            : TryChestCount(world, chest, move.errandItem, move.errandVariation, out count);
+
+    internal static int ChestCount(World world, Entity chest, ObjectID id, int variation)
+        => TryChestCount(world, chest, id, variation, out int count) ? count : 0;
+
+    internal static bool TryChestCount(World world, Entity chest, ObjectID id, int variation, out int count)
+    {
+        count = 0;
+        var em = world.EntityManager; if (!em.Exists(chest) || !em.HasBuffer<InventoryBuffer>(chest)) return false;
+        var inv = em.GetBuffer<InventoryBuffer>(chest, true); if (inv.Length == 0) return false;
+        for (int i = inv[0].startIndex; i < inv[0].startIndex + inv[0].size; i++)
+        {
+            if (!Read(world, chest, i, out var x)) return false;
+            if (x.objectID == id && (variation < 0 || x.variation == variation)) count += Quantity(x);
+        }
+        return true;
+    }
+
+    internal static int ChestRoom(World world, Entity chest, ContainedObjectsBuffer item)
+        => TryChestRoom(world, chest, item, out int room) ? room : 0;
+
+    internal static bool TryChestRoom(World world, Entity chest, ContainedObjectsBuffer item, out int room)
+    {
+        room = 0;
+        var em = world.EntityManager;
+        if (item.objectID == ObjectID.None || !em.Exists(chest) || !em.HasBuffer<InventoryBuffer>(chest)) return false;
+        var inv = em.GetBuffer<InventoryBuffer>(chest, true); if (inv.Length == 0) return false;
+        long total = 0;
+        for (int i = inv[0].startIndex; i < inv[0].startIndex + inv[0].size; i++)
+        {
+            if (!Read(world, chest, i, out var x)) return false;
+            total += SlotRoom(world, chest, i, item, x);
+        }
+        room = (int)math.min(total, int.MaxValue);
+        return true;
+    }
+
+    internal const string BagRoomWords = "가방·파우치에 꺼낸 물품을 받을 자리가 없음";
+    private static FailureReasonFact? ErrandStaleFact(World world, Entity player, AIInventoryMove m, out ErrandFailKind kind)
+    {
+        kind = ErrandFailKind.Other;
+        var mem = ErrandMemory(m);
+        if (mem == null) return FailureReasonFact.Fixed("고른 상자의 기억이 사라짐(부서졌거나 다른 것으로 바뀜)");
+        string gate = Gate(world, player); if (gate != null) return FailureReasonFact.Fixed(gate);
+        if (m.mode == "errand_store")
+        {
+            if (!Read(world, player, m.from, out var now)) return FailureReasonFact.Fixed("넣을 물품의 칸을 읽지 못함");
+            if (now.objectID != m.beforeFrom.objectID || Quantity(now) < m.count)
+            { kind = ErrandFailKind.NoItem; return FailureReasonFact.Fixed("넣을 수량보다 가방 물품이 적음"); }
+            if (!now.EqualsExact(m.beforeFrom) || !(IsCarried(world, player, m.from) || IsGear(world, player, m.from)))
+                return FailureReasonFact.Fixed("넣을 물품의 칸/상태가 바뀜");
+            if (IsGear(world, player, m.from)) { var capacity = CapacityAfterRemovalFact(world, player, m.from); if (capacity.HasValue) return capacity; }
+        }
+        if (m.mode == "errand_equip" && !GearSlots(world, player).Exists(x => x.name == m.destination)) return FailureReasonFact.Fixed("고른 착용 칸이 지금 활성 장비에 없음");
+        // 가방상자 검수 2 s7: the hotbar room is known before the walk (the bag now), so it is not found only at the chest
+        if (m.mode == "errand_hold" && ChestHoldSlot(world, player, m.errandItem) < 0) return FailureReasonFact.Fixed("핫바에 빈 칸이 없고 남은 칸이 손에 든 물품·장비·도구뿐이라 맞바꾸지 않음(핫바 칸 하나를 비우면 됨)");
+        if (m.mode == "errand_take")
+        {
+            var visible = MenuVisibleChest(world, player, mem);
+            if (m.errandExactSlot && visible != Entity.Null)
+            {
+                if (!TryErrandCount(world, visible, m, out int has)) return FailureReasonFact.Fixed("지정한 상자 칸을 읽지 못함");
+                if (has <= 0) { kind = ErrandFailKind.MissingItem; return FailureReasonFact.Fixed("지정한 상자 칸에 꺼낼 물품이 없음"); }
+            }
+            if (!CarriedHasRoomForTake(world, player, m.errandItem, visible, m.errandVariation, m.errandSlot))
+            { kind = ErrandFailKind.BagNoRoom; return FailureReasonFact.Fixed(BagRoomWords); }
+        }
+        return null;
+    }
+
+    private const int MaxStackAmount = 9999;
+
+    private static bool TryFindWritableInventory(DynamicBuffer<InventoryBuffer> inventories, int slot, out int invIdx)
+    {
+        for (int j = 0; j < inventories.Length; j++)
+        {
+            var inv = inventories[j];
+            if (slot < inv.startIndex || slot >= inv.startIndex + inv.size) continue;
+            invIdx = j;
+            return !inv.objectsGetLockedInPlace && !inv.cantAddObjectsToInventory;
+        }
+        invIdx = -1;
         return false;
     }
+
+    private static int SlotRoom(World world, Entity target, int slot, ContainedObjectsBuffer item, ContainedObjectsBuffer existing)
+    {
+        var em = world.EntityManager;
+        if (item.objectID == ObjectID.None || !em.HasBuffer<InventoryBuffer>(target) || SlotAllows(world, target, slot, item) != null) return 0;
+        var inventories = em.GetBuffer<InventoryBuffer>(target, true);
+        if (!TryFindWritableInventory(inventories, slot, out int invIdx)) return 0;
+        bool stack = !inventories[invIdx].canOnlyContainOneItemPerSlot && Info(item)?.isStackable == true;
+        if (existing.objectID == ObjectID.None) return stack ? MaxStackAmount : 1;
+        return stack && Identity(existing, item) ? System.Math.Max(0, MaxStackAmount - existing.amount) : 0;
+    }
+
+    private static int CarriedDestination(World world, Entity player, ContainedObjectsBuffer item, out int room)
+    {
+        room = 0;
+        var em = world.EntityManager;
+        if (!em.Exists(player) || !em.HasBuffer<InventoryBuffer>(player) || !em.HasBuffer<ContainedObjectsBuffer>(player)) return -1;
+        foreach (int i in CarriedSlots(world, player))
+            if (Read(world, player, i, out var existing) && (room = SlotRoom(world, player, i, item, existing)) > 0) return i;
+        return -1;
+    }
+
+    internal static bool CarriedHasRoomFor(World world, Entity player, ContainedObjectsBuffer item)
+        => CarriedDestination(world, player, item, out _) >= 0;
 
     internal static bool CarriedHasRoomForTake(World world, Entity player, ObjectID item, Entity visibleChest)
         => CarriedHasRoomForTake(world, player, item, visibleChest, -1, -1);
@@ -148,23 +305,20 @@ public static partial class AIInventory
         var probe = new ContainedObjectsBuffer { objectData = new ObjectDataCD { objectID = item, amount = 1, variation = probeVar } };
         bool stackable = Info(probe)?.isStackable == true;
         foreach (int i in CarriedSlots(world, player))
-        {
-            if (!Read(world, player, i, out var existing)) continue;
-            int invIdx = -1;
-            for (int j = 0; j < inventories.Length; j++)
-                if (i >= inventories[j].startIndex && i < inventories[j].startIndex + inventories[j].size) { invIdx = j; break; }
-            if (invIdx < 0 || inventories[invIdx].objectsGetLockedInPlace || inventories[invIdx].cantAddObjectsToInventory) continue;
-            if (existing.objectID == ObjectID.None)
-            {
-                if (variation >= 0 ? SlotAllows(world, player, i, probe) == null : SlotAllowsUnknownVariation(world, player, inventories, invIdx, i, item))
-                    return true;
-                continue;
-            }
-            if (stackable && !inventories[invIdx].canOnlyContainOneItemPerSlot && existing.objectID == item && existing.amount < 9999
-                && (variation < 0 || existing.variation == variation))
+            if (Read(world, player, i, out var existing)
+                && CarriedSlotCanTakeOffscreen(world, player, inventories, i, existing, probe, item, variation, stackable))
                 return true;
-        }
         return false;
+    }
+
+    private static bool CarriedSlotCanTakeOffscreen(World world, Entity player, DynamicBuffer<InventoryBuffer> inventories, int slot, ContainedObjectsBuffer existing, ContainedObjectsBuffer probe, ObjectID item, int variation, bool stackable)
+    {
+        if (!TryFindWritableInventory(inventories, slot, out int invIdx)) return false;
+        if (existing.objectID == ObjectID.None)
+            return variation >= 0 ? SlotAllows(world, player, slot, probe) == null : SlotAllowsUnknownVariation(world, player, inventories, invIdx, slot, item);
+        return stackable && !inventories[invIdx].canOnlyContainOneItemPerSlot && existing.objectID == item
+            && existing.amount < MaxStackAmount && (variation < 0 || existing.variation == variation)
+            && SlotAllows(world, player, slot, existing) == null;
     }
 
     private static bool SlotAllowsUnknownVariation(World world, Entity player, DynamicBuffer<InventoryBuffer> inventories, int invIdx, int slot, ObjectID item)

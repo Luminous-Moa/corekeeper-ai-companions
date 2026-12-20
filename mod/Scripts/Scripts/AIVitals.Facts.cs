@@ -11,23 +11,31 @@ public static partial class AIVitals
     internal static int BurnDotNow => AIAgent.Cur != null ? S.BurnDotNow : 0;
     internal static void SetBurnDotNow(int dot) { if (AIAgent.Cur != null) S.BurnDotNow = dot > 0 ? dot : 0; }
 
-    internal static bool HasActiveDotCondition(World server, Entity player)
+    internal static int MaxActiveDotValue(EntityManager em, Entity player)
     {
-        if (server == null || player == Entity.Null) return false;
+        if (player == Entity.Null) return 0;
+        int max = 0;
         try
         {
-            var em = server.EntityManager;
-            if (!em.Exists(player) || !em.HasBuffer<ConditionsBuffer>(player)) return false;
+            if (!em.Exists(player) || !em.HasBuffer<ConditionsBuffer>(player)) return 0;
             var cb = em.GetBuffer<ConditionsBuffer>(player, true);
             for (int i = 0; i < cb.Length; i++)
             {
                 var c = cb[i].condition;
                 if (c.toBeRemoved || c.conditionData.value <= 0) continue;
-                if (IsDot(c.conditionData.conditionID.ToString())) return true;
+                if (IsDot(c.conditionData.conditionID.ToString()) && c.conditionData.value > max)
+                    max = c.conditionData.value;
             }
         }
         catch { }
-        return false;
+        return max;
+    }
+
+    internal static bool HasActiveDotCondition(World server, Entity player)
+    {
+        if (server == null || player == Entity.Null) return false;
+        try { return MaxActiveDotValue(server.EntityManager, player) > 0; }
+        catch { return false; }
     }
 
     public static List<DownEntry> RecentDownEntries(int n)
@@ -76,8 +84,27 @@ public static partial class AIVitals
         }
         catch (Exception e) { AIPlayerSpikeMod.LogError("hp note: the steady regeneration failed", e); }
 
-        foreach (var h in AIItems.HealingInInventory(server, player))
+        var bagHeals = AIItems.HealingInInventory(server, player);
+        foreach (var h in bagHeals)
             hp.BagHeals.Add(new BagHealFood { ItemId = h.id.ToString(), Count = h.count, HealInfo = h.info });
+
+        var supply = f.Supply;
+        if (supply != null)
+        {
+            try
+            {
+                var table = ConditionsTable.GetTable();
+                if (table != null && em.HasBuffer<ContainedObjectsBuffer>(player))
+                {
+                    var candidates = new HashSet<(string, int)>();
+                    foreach (var h in bagHeals) candidates.Add((h.id.ToString(), h.variation));
+                    supply = AIReportVitals.CaptureBagSupply(supply, f.Stock?.Inventory?.BagSlots,
+                        (item, variant) => AIBase.InspectBagSupply(server, table, item, variant, candidates.Contains((item, variant))),
+                        AIShare.OwedCount);
+                }
+            }
+            catch (Exception e) { AIPlayerSpikeMod.LogError("report: bag recovery supply incomplete", e); }
+        }
 
         if (f.BaseChestHealingFoods != null)
         {
@@ -98,6 +125,7 @@ public static partial class AIVitals
             NowT = f.NowT,
             FightsNowT = f.FightsNowT,
             Hp = hp,
+            Supply = supply,
             CanRecoverGrave = f.CanRecoverGrave,
         };
 

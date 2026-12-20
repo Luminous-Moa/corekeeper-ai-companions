@@ -1,5 +1,6 @@
 // AIPlanner.Delivery — single InFlightReport delivery capsule, hold/barrier dispatch, and unified settlement lifecycle.
 using System;
+using System.Collections.Generic;
 using System.Text;
 using Unity.Entities;
 using Unity.Mathematics;
@@ -20,6 +21,8 @@ internal sealed class InFlightReport
     public bool IsBackoff;
     public AIGoal Goal;
     public float StartAt;
+    public CoopNoticeBatch CoopShown;
+    public World CoopServer;
     public bool ThinkTold;
     public bool Dispatched;               // true only immediately after SendWebRequest() succeeds
     // 보류 창 (AIRecords.Writer.Barrier)
@@ -273,6 +276,8 @@ public static partial class AIPlanner
                 PlanSource = planSource,
                 Goal = AIGoals.Goal,
                 StartAt = Time.realtimeSinceStartup,
+                CoopShown = built.CoopShown,
+                CoopServer = server,
                 ThinkTold = false,
                 Dispatched = false,
                 Held = held,
@@ -441,6 +446,17 @@ public static partial class AIPlanner
         var go = AIRecordGate.Report(AIRecords.Writer.Done, d.NeedBarrier, held);
         if (go == AIRecordGate.Go.Hold) return;
         AIRecords.Writer.CountHold(held * 1000.0);
+        if (d.Trigger == CoopTrigger && !CoopHeldCurrent(d, now))
+        {
+            SettleDelivery(SettleMode.Lost, now);
+            RefreshCoop(d.CoopServer, AIAgent.Cur?.Id, now, false, out _);
+            if (Watching && S.CoopAlert.HasPending)
+            {
+                RestoreTrigger(CoopTrigger, d.IsReask, d.IsBackoff);
+                if (_pendingTrigger == CoopTrigger) _retryAt = AIBrain.InCombatNow ? now + 2f : now;
+            }
+            return;
+        }
         SendHeldRequest(now, go == AIRecordGate.Go.SendLate, held);
     }
 
@@ -540,6 +556,7 @@ public static partial class AIPlanner
 
         if (eventsAccepted)
         {
+            CoopNoticeTracker.Accept(d.CoopShown);
             // Advance interval boundary monotonically even if all in-flight observations were removed; empty batch never rewinds.
             long maxEv = S.Events.Answered();
             if (maxEv > 0) S.LastAnsweredEventSeq = Math.Max(S.LastAnsweredEventSeq, maxEv);

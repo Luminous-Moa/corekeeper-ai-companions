@@ -151,12 +151,12 @@ public static class AIWindowLeg
     // What stops the settled ground on the target's side: an unsettled tile closer to the target than the start (straight line) next to a
     // settled one, counted once. Water is kept apart (D2: crossing it by placing blocks is its own later feature — such a tile can
     // become a crossing cost then; nothing crosses it now).
-    public enum Block { Unknown, ToolShort, Water, Other }
+    public enum Block { Unknown, ToolShort, Water, Other, Immune }
     public delegate Block Classify(int x, int y);
     public struct Facts
     {
-        public int Unknown, ToolShort, Water, Other;
-        public bool Any => Unknown + ToolShort + Water + Other > 0;
+        public int Unknown, ToolShort, Water, Other, Immune;
+        public bool Any => Unknown + ToolShort + Water + Other + Immune > 0;
     }
 
     // the route's largest straight-line distance past best (the start is not on it)
@@ -306,6 +306,7 @@ public static class AIWindowLeg
                 case Block.Unknown: Facts.Unknown++; break;
                 case Block.ToolShort: Facts.ToolShort++; break;
                 case Block.Water: Facts.Water++; break;
+                case Block.Immune: Facts.Immune++; break;
                 default: Facts.Other++; break;
             }
         }
@@ -398,6 +399,7 @@ public static class AIWindowLeg
         if (f.Unknown > 0) parts.Add($"목표 쪽은 아직 못 본 땅(경계 {f.Unknown}칸)");
         string dmg = damage >= 0 ? $"추정 피해 {damage}" : "";
         if (f.ToolShort > 0) parts.Add($"목표 쪽 도구 부족 벽 {f.ToolShort}개{Paren(example, dmg)}");
+        if (f.Immune > 0) parts.Add($"목표 쪽 피해 면역(보호) 벽 {f.Immune}개");
         if (f.Water > 0) parts.Add($"목표 쪽 물·구덩이 {f.Water}칸");
         if (f.Other > 0) parts.Add($"목표 쪽 막힌 칸(물체·문·닫은 벽) {f.Other}칸");
         if (parts.Count == 0) parts.Add("목표 쪽으로 이어진 아는 칸 없음");
@@ -411,6 +413,7 @@ public static class AIWindowLeg
         if (f.Unknown > 0) parts.Add("목표 쪽은 아직 못 본 땅(경계 #칸)");
         string dmg = damage >= 0 ? "추정 피해 #" : "";
         if (f.ToolShort > 0) parts.Add($"목표 쪽 도구 부족 벽 #개{Paren(example, dmg)}");
+        if (f.Immune > 0) parts.Add("목표 쪽 피해 면역(보호) 벽 #개");
         if (f.Water > 0) parts.Add("목표 쪽 물·구덩이 #칸");
         if (f.Other > 0) parts.Add("목표 쪽 막힌 칸(물체·문·닫은 벽) #칸");
         if (parts.Count == 0) parts.Add("목표 쪽으로 이어진 아는 칸 없음");

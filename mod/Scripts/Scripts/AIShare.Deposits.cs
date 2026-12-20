@@ -143,7 +143,7 @@ public static partial class AIShare
     public static ShareChestSpot DepositChestIn(World server, Entity player, ObjectID item, float fromX, float fromY, ShareBase b, List<ShareChestSpot> order = null, bool fresh = true, int maxRank = 2, Action<bool> onRankSkipped = null)
         => DepositChestInInternal(server, player, item, fromX, fromY, b, order, fresh, null, maxRank, onRankSkipped);
 
-    internal static ShareChestSpot DepositChestInInternal(World server, Entity player, ObjectID item, float fromX, float fromY, ShareBase b, List<ShareChestSpot> order = null, bool fresh = true, AITunnel.MaterialPlans materialPlans = null, int maxRank = 2, Action<bool> onRankSkipped = null)
+    internal static ShareChestSpot DepositChestInInternal(World server, Entity player, ObjectID item, float fromX, float fromY, ShareBase b, List<ShareChestSpot> order = null, bool fresh = true, AITunnel.MaterialPlans materialPlans = null, int maxRank = 2, Action<bool> onRankSkipped = null, ChestBlocks blocks = null)
     {
         var spots = new List<ShareChestSpot>(); var mem = new Dictionary<ShareChestSpot, AIBase.ChestMem>();
         foreach (var c in AIBase.KnownChests())   // 기지 자원 동기화 #14: the table's base chests (R2: the executor takes their identifiers, K3)
@@ -152,12 +152,21 @@ public static partial class AIShare
                 Remembered = !c.fromTable || AIBase.Remembers(c) };   // #36 (G8): on a tie my memory's chest first (its route record fits)
             spots.Add(s); mem[s] = c;
         }
-        if (RoledDepositIn(server, player, item, fromX, fromY, b, spots, mem, out var roled, order, fresh, materialPlans, maxRank, onRankSkipped)) return roled;   // sorted base picks by roles (off / not Full / table not Live falls through below)
-        return PickByWay(server, player, spots, mem, spots => AIShareClaims.DepositChest(spots, (x, y) => AIShareBases.InBase(b, x, y), fromX, fromY, StackOf(item)), order, materialPlans, maxRank, onRankSkipped);   // fallback: base b's own judgement
+        Action<ShareChestSpot> full = null;
+        Action<ShareChestSpot, string> noWay = null;
+        if (blocks != null)
+        {
+            full = s => blocks.Note(s.X, s.Y, item.ToString(), s.HasItem, -1, mem[s].openedUnix, false,
+                ChestBlock.FromErrand(ErrandFailKind.ChestFull, "마지막으로 확인한 상자에 넣을 자리 없음"));
+            noWay = (s, why) => blocks.Note(s.X, s.Y, item.ToString(), s.HasItem, -1, mem[s].openedUnix, false,
+                ChestBlock.FromErrand(ErrandFailKind.WalkBlocked, why));
+        }
+        if (RoledDepositIn(server, player, item, fromX, fromY, b, spots, mem, out var roled, order, fresh, materialPlans, maxRank, onRankSkipped, full, noWay)) return roled;
+        return PickByWay(server, player, spots, mem, spots => AIShareClaims.DepositChest(spots, (x, y) => AIShareBases.InBase(b, x, y), fromX, fromY, StackOf(item), full), order, materialPlans, maxRank, onRankSkipped, noWay);
     }
     // Orders base chests by failure memory rank (0 healthy, 1 walk failed, 2 no way) up to maxRank; reports when higher-rank candidates exist.
     public const int MaxPlans = 4;
-    internal static ShareChestSpot PickByWay(World server, Entity player, List<ShareChestSpot> spots, Dictionary<ShareChestSpot, AIBase.ChestMem> mem, Func<List<ShareChestSpot>, ShareChestSpot> pick, List<ShareChestSpot> order = null, AITunnel.MaterialPlans materialPlans = null, int maxRank = 2, Action<bool> onRankSkipped = null)
+    internal static ShareChestSpot PickByWay(World server, Entity player, List<ShareChestSpot> spots, Dictionary<ShareChestSpot, AIBase.ChestMem> mem, Func<List<ShareChestSpot>, ShareChestSpot> pick, List<ShareChestSpot> order = null, AITunnel.MaterialPlans materialPlans = null, int maxRank = 2, Action<bool> onRankSkipped = null, Action<ShareChestSpot, string> noWay = null)
     {
         var route = new Dictionary<ShareChestSpot, bool>(); var rank = new Dictionary<ShareChestSpot, int>();
         foreach (var s in spots) { route[s] = s.Route; rank[s] = AIWayLayer.Memory.ChestRank(new Unity.Mathematics.int2(s.X, s.Y)); }
@@ -172,15 +181,18 @@ public static partial class AIShare
                 var best = pick(spots); if (best == null) break;
                 plans++;
                 if (order != null) { order.Add(best); noPlan.Add(best); best.Route = false; continue; }
-                AIInventory.ErrandRoute(server, player, mem[best], out int steps, out _, materialPlans: materialPlans);
+                string routeWords = AIInventory.ErrandRoute(server, player, mem[best], out int steps, out _, materialPlans: materialPlans);
                 if (steps >= 0) { got = best; break; }
+                noWay?.Invoke(best, routeWords);
                 noPlan.Add(best); best.Route = false;
             }
         }
-        if (got == null && order == null && rankCap < 2 && onRankSkipped != null)
+        if (got == null && order == null && rankCap < 2 && (onRankSkipped != null || noWay != null))
         {
             foreach (var s in spots) s.Route = route[s] && rank[s] > rankCap && !noPlan.Contains(s);
-            onRankSkipped(pick(spots) != null);
+            var skipped = pick(spots);
+            onRankSkipped?.Invoke(skipped != null);
+            if (skipped != null) noWay?.Invoke(skipped, "상자 접근 실패 기록으로 보류");
         }
         foreach (var s in spots) s.Route = route[s] && !noPlan.Contains(s);
         return got;
@@ -258,13 +270,14 @@ public static partial class AIShare
         foreach (var o in owed) sum[o.Item] = (sum.TryGetValue(o.Item, out int n) ? n : 0) + o.Count;
         if (defer != null) foreach (var (dit, dn) in defer) sum[dit] = AIChestSortDefer.DepositSum(sum.TryGetValue(dit, out int dv) ? dv : 0, dn);   // D-S1 (review-ds1 F1): max(the ledger's share, the carried count) — the carried count holds the ledger's part already
         if (only != null) foreach (var it in new List<string>(sum.Keys)) sum[it] = only.TryGetValue(it, out int n2) ? Math.Min(sum[it], n2) : 0;
+        using (var mp = new AITunnel.MaterialPlans())
         foreach (var kv in sum)
         {
             if (!Enum.TryParse(kv.Key, out ObjectID id)) continue;
             int bag = AIInventory.Available(m.Server, m.Player, id), n = Math.Min(kv.Value, bag);
             n = Math.Min(n, Math.Max(0, bag - AIBasePlan.Carried(me, kv.Key)));   // 기지 설계 ②단계 N8 (4.6): a station carried for a move is not deposited
             if (n <= 0) continue;
-            var spot = DepositChestIn(m.Server, m.Player, id, m.X, m.Y, dbase);
+            var spot = DepositChestInInternal(m.Server, m.Player, id, m.X, m.Y, dbase, materialPlans: mp);
             if (spot == null)
             {
                 if (m.Said.Add("nochest:" + kv.Key)) { AIPlanner.AddEventRecord(EventRecord.StorageDepositNoChest(DeferCarriedOnly(kv.Key, owed.Exists(o => o.Item == kv.Key)), kv.Key, n, AIShareBases.WordOf(SharedBases(), dbase)), force: false); AIPlayerSpikeMod.Log($"SHARE {me}: no deposit chest for {kv.Key} {n}"); }

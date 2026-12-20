@@ -72,6 +72,7 @@ public static class AICombatSense
         public float HitMeAt = -999f;     // realtime of its last hit on me (my health dropped on its attack, or the game's damage record named it)
         public double TellEndAt = double.NaN; public float3 TellEndPos; int _lastPhase;   // the game time its last wind-up ended, and where it stood then
         public long RecTick = -1;         // the tick of the game's latest damage record on me by it
+        public bool RecIsShot;            // whether the latest damage record on me came from a projectile owned by this foe
         public float Zone;
         public int SeenFrame;
         public int Level = -1;            // P1a (3.5.1-2 ④): this entity's LevelCD.level (-1 not read), read when it came into the sense
@@ -104,6 +105,9 @@ public static class AICombatSense
         public float MySlow = 1f, MySlowAt = -99f, MySlowCell = 1f; public string MySlowText = "";
         public int DotSeen;               // largest burn seen in current fight (value × ticks) for one-hit estimation
         public int DotNow;                // currently active burning remaining damage (0 when no burn is active)
+        public int DotPerTick;            // live per-tick burn damage sum for short-window checks
+        public bool DotUncertain;         // true when the latest burn condition read failed
+        public int ActiveDotTick;         // largest active DoT condition value read on a hurt frame (0 none)
         public float FirstFoeAt = -1f;    // realtime an enemy was first within the sense range (since none was)
         public string Event = "";         // what changed this frame ("" nothing): the hook's heavy observation runs on it
         public CombatMeasure Measure = new CombatMeasure();
@@ -420,6 +424,7 @@ public static class AICombatSense
         // 검수 중-B: with the last read's max — a changed max scaled the health first (the game's UpdateHealthByMaxHealthSystem)
         st.Drop = AICombatDecide.HitDrop(st.PrevHp, hp, maxNow, AIVitals.LostSince(st.PrevHp, hp), testTo, testAge, st.PrevMax);
         st.HurtNow = st.Drop > 0;
+        st.ActiveDotTick = st.HurtNow ? AIVitals.MaxActiveDotValue(em, player) : 0;
         st.PrevHp = hp; st.Hp = hp; st.PrevMax = maxNow;
         if (st.HurtNow) { st.LastHurtAt = now; st.AddEvent("hurt"); }
         st.Measure.HitDelay = P.VictimHitDelay; st.Measure.MinHitDrop = P.MinHitDrop;
@@ -511,10 +516,22 @@ public static class AICombatSense
                 if (hasRec)
                 {
                     long latest = -1;
+                    bool latestShot = false;
                     long ke = EntityKey(e);
-                    for (int r = 0; r < rec.Length; r++) if (rec[r].Tick.IsValid && rec[r].Tick.TickIndexForValidTick > latest && st.ShotOwners.Names(rec[r].Tick.TickIndexForValidTick, EntityKey(rec[r].attacker), ke)) latest = rec[r].Tick.TickIndexForValidTick;
+                    for (int r = 0; r < rec.Length; r++)
+                    {
+                        if (!rec[r].Tick.IsValid) continue;
+                        long tick = rec[r].Tick.TickIndexForValidTick;
+                        if (tick <= latest) continue;
+                        long att = EntityKey(rec[r].attacker);
+                        if (!st.ShotOwners.Names(tick, att, ke)) continue;
+                        latest = tick;
+                        latestShot = st.ShotOwners.Owner(tick, att) == ke;
+                    }
                     f.RecTick = latest;
+                    f.RecIsShot = latestShot;
                 }
+                else f.RecIsShot = false;
                 if (f.TargetsMe) f.TargetsMeAt = now;
                 f.Zone = AICombatScript.ZoneRadius(k.Centre, k.Radius, AICombatScript.LungeTiles(k.LungeMax, k.LungeSpeed, P), k.Reach, st.BodyRadius, P);
                 f.TellStarts = f.Phase == 1 && f.PrevPhase != 1; f.PrevPhase = f.Phase;
@@ -535,7 +552,7 @@ public static class AICombatSense
         {
             st.Samples.Add(new CombatFoeSample { Id = f.E.Index, Name = f.Name, Phase = f.Phase, PhaseLeft = f.PhaseLeft, Anticipation = f.Kind.Anticipation, AttackLen = f.Kind.AttackLen, HitDone = f.HitDone, State0 = f.State0, X = f.Pos.x, Y = f.Pos.z, Zone = f.Zone, ZoneOf = f.TellStarts ? ZoneOf(f, st) : null, RecTick = f.RecTick });   // the zone's text only on the frame its tell line is made
         }
-        st.Measure.Frame(new CombatMeSample { T = st.T, Tick = st.Tick, TickRate = st.TickRate, Hp = hp, HpIsHit = st.HurtNow && !suppressDropHeuristic, X = st.Me.x, Y = st.Me.z }, st.Samples);
+        st.Measure.Frame(new CombatMeSample { T = st.T, Tick = st.Tick, TickRate = st.TickRate, Hp = hp, HpIsHit = st.HurtNow && !suppressDropHeuristic, X = st.Me.x, Y = st.Me.z, DotTick = st.ActiveDotTick }, st.Samples);
         if (st.Measure.LastHitFoe >= 0)
         {
             foreach (var f in st.Foes) if (f.E.Index == st.Measure.LastHitFoe) { f.HitMeAt = now; AIApproachRules.CheckStuckPassHitRelease(f.E, now); }
@@ -590,6 +607,13 @@ public static class AICombatSense
         catch { return false; }
     }
 
+    // Immediately refreshes active burn DoT before a post-hit eat decision.
+    public static void RefreshBurnNow(World server, Entity player, Reads st)
+    {
+        if (st == null) return;
+        BurnRead(server, player, st);
+    }
+
     // ace247e3 실기 결함 1: a burn on me (Burning, condition 16 — its value is the damage of a tick) × the ticks its time left gives: the
     // largest seen is the one hit's damage over time when it is above the measured default (AICombatFacts.Taken)
     private static void BurnRead(World server, Entity player, Reads st)
@@ -598,11 +622,16 @@ public static class AICombatSense
         // ConditionID is 29 (AIGameFacts conditions / AIGearKgData) — and a burn on me may be no timed condition of RunningConditions.
         // Read now as the damage probe does (DMGPROBE 'dot:Burning(condition)', AIVitals.HurtWhy): every ConditionsBuffer entry, by id
         // 29 or the name Burning; the ticks from its time left when RunningConditions has it, else the default ticks
-        int curDot = 0;
+        int curDot = 0, curPerTick = 0;
         try
         {
             var em = server.EntityManager;
-            if (!em.HasBuffer<ConditionsBuffer>(player)) { st.DotNow = 0; AIVitals.SetBurnDotNow(0); return; }
+            if (!em.HasBuffer<ConditionsBuffer>(player))
+            {
+                st.DotNow = 0; st.DotPerTick = 0; st.DotUncertain = false;
+                AIVitals.SetBurnDotNow(0);
+                return;
+            }
             var b = em.GetBuffer<ConditionsBuffer>(player, true);
             float left = -1f;
             for (int i = 0; i < b.Length; i++)
@@ -613,12 +642,19 @@ public static class AICombatSense
                 int ticks = AICombatFacts.SeenBurnTicks(left, CombatScriptParams.Default);
                 int dot = c.conditionData.value * ticks;
                 curDot += dot;
+                curPerTick += c.conditionData.value;
                 if (dot > st.DotSeen) { AIPlayerSpikeMod.Log($"COMBAT-SCRIPT dot seen {c.conditionData.conditionID} id={(int)c.conditionData.conditionID} value={c.conditionData.value} left={(left >= 0f ? left.ToString("F1") + "s" : "not timed")} ticks={ticks} → {dot} (was {st.DotSeen}; the default {CombatScriptParams.Default.RangedDotTick}×{CombatScriptParams.Default.RangedDotTicks})"); st.DotSeen = dot; }
             }
+            st.DotNow = curDot;
+            st.DotPerTick = curPerTick;
+            st.DotUncertain = false;
+            AIVitals.SetBurnDotNow(curDot);
         }
-        catch { }
-        st.DotNow = curDot;
-        AIVitals.SetBurnDotNow(curDot);
+        catch
+        {
+            // Keep the last valid DotNow / DotPerTick when reading conditions fails.
+            st.DotUncertain = true;
+        }
     }
 
     private static void MySlowRead(EntityManager em, Entity player, float now, Reads st)

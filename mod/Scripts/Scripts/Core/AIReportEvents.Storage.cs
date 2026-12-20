@@ -472,12 +472,14 @@ public sealed class TidyNoChestPayload : IEventPayload
     public string Item { get; }
     public int Count { get; }
     public ShareBaseWord BaseWord { get; }
+    public string Reason { get; }
 
-    public TidyNoChestPayload(string item, int count, ShareBaseWord baseWord)
+    public TidyNoChestPayload(string item, int count, ShareBaseWord baseWord, string reason = "")
     {
         Item = item ?? "";
         Count = count;
         BaseWord = baseWord;   // null: no base words
+        Reason = reason ?? "";
     }
 }
 
@@ -640,8 +642,8 @@ public sealed partial class EventRecord
     public static EventRecord StorageStoreNoRoom(StoreNoRoomSnap snap, string causeId = "", long unix = 0, int goalRev = 0)
         => new EventRecord(EventKind.StorageEvent, unix: unix, goalRev: goalRev, causeId: causeId ?? "", subKind: (int)StorageEventKind.StoreNoRoom, payload: snap ?? new StoreNoRoomSnap(false, null, 0, ChestTableAge.None, StoreFullChests.None));
 
-    public static EventRecord StorageTidyNoChest(string item, int count, ShareBaseWord baseWord, long unix = 0, int goalRev = 0)
-        => new EventRecord(EventKind.StorageEvent, unix: unix, goalRev: goalRev, subKind: (int)StorageEventKind.TidyNoChest, payload: new TidyNoChestPayload(item, count, baseWord));
+    public static EventRecord StorageTidyNoChest(string item, int count, ShareBaseWord baseWord, long unix = 0, int goalRev = 0, string reason = "")
+        => new EventRecord(EventKind.StorageEvent, unix: unix, goalRev: goalRev, subKind: (int)StorageEventKind.TidyNoChest, payload: new TidyNoChestPayload(item, count, baseWord, reason));
 
     public static EventRecord StorageUnusedChestAssigned(int x, int y, ChestRoleFact role, long unix = 0, int goalRev = 0)
         => new EventRecord(EventKind.StorageEvent, unix: unix, goalRev: goalRev, subKind: (int)StorageEventKind.UnusedChestAssigned, payload: new UnusedChestAssignedPayload(x, y, role));
@@ -801,8 +803,8 @@ public static partial class AIReportEvents
             {
                 var p = ev.Payload as TidyFailedPayload;
                 if (p == null) return "";
-                string why = p.Kind == TidyFailKind.NoChestRoute ? "넣을 상자 줄을 만들지 못함(길·자리)" : p.SkillReason;
-                return $"tidy: {p.Item} 넣기 못 함 — {why}(이번 대기에서는 다시 넣지 않음)";
+                string why = string.IsNullOrEmpty(p.SkillReason) && p.Kind == TidyFailKind.NoChestRoute ? "넣을 상자 줄을 만들지 못함(길·자리)" : p.SkillReason;
+                return $"tidy: {p.Item} 넣기 못 함 — {why}";
             }
             case StorageEventKind.TidySpecialMissing:
             {
@@ -837,6 +839,7 @@ public static partial class AIReportEvents
             case StorageEventKind.TidyNoChest:
             {
                 var p = ev.Payload as TidyNoChestPayload;
+                if (!string.IsNullOrEmpty(p?.Reason)) return $"tidy: {p.Reason} — 가방에 둠";
                 return p == null ? "" : $"tidy: 정리할 공용 상자 없음 — {p.Item} {p.Count}개는 가방에 둠(내 기억에 있고 길을 아는 {p.BaseWord?.Text ?? ""} 상자 없음)";
             }
             case StorageEventKind.UnusedChestAssigned:

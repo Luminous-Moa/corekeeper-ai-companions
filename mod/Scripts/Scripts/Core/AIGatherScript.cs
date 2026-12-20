@@ -147,6 +147,8 @@ public sealed class GatherFacts : MoveFacts
     public List<(string key, int x, int y)> LeftTargets;
     // the main goal item's targets or their ways that the tool now cannot break were found (the build's tool-short reduction > 0)
     public bool ToolShort;
+    // non-explorable gather target (e.g. PlayerGrave): never wanders caves or known exits; ends blocked when absent in view.
+    public bool NoExplore, NoExploreVisible;
 }
 
 // 채집 얻음 셈 (have-fix, 2026-11-13): the goal items' counts at one look, item by item. A gain is the rise of an item over
@@ -229,6 +231,7 @@ public sealed class GatherPick : MovePick
     // what this look had (for the request upward and the tests; NKnown, WalkNew, DigNew, Notes: MovePick); NVisible -1: an
     // earlier rule decided before they were counted
     public int NVisible = -1, NRemembered; public bool Nothing;
+    public StepWhy BlockWhy;
     public int NExplosive;             // 사용자 플레이 2: goal targets of this look not picked for an explosive wall on their way / as their wall
     public int NDetonate;              // 폭발 벽 2차: of those, the ones that may be lit open (Detonate)
     public bool Detonate; public string DetonateNote = "";   // 폭발 벽 2차 C5: the pick lights its way's explosive wall (R6x)
@@ -511,10 +514,16 @@ public sealed partial class GatherScriptState : MoveScriptState
         {
             pick.HasPendingReplan = true; pick.PrevReplanAt = LastReplanAt; pick.PrevReplans = Replans;
             pick.Replan = true; LastReplanAt = now; Replans++;
-            string had = pick.NVisible < 0 ? "" : $" 지금 보이는 목표 대상 {pick.NVisible}개, 기억한 대상 {pick.NRemembered}개, 걸어서 갈 새 곳 {(pick.WalkNew ? "있음" : "없음")}, 파서 갈 새 곳 {(pick.DigNew ? "있음" : "없음")}, 가 본 출구 {pick.NKnown}개(이미 {KnownExitPicks}번 다녀옴).";
+            string had = pick.NVisible < 0 ? ""
+                : f.NoExplore
+                    ? (f.NoExploreVisible && pick.NVisible == 0
+                        ? " 시야 안에 목표 대상은 보이나 지금 접근할 수 있는 후보가 0개(비탐험 대상이라 탐험 생략)."
+                        : $" 지금 접근 가능한 보이는 목표 대상 {pick.NVisible}개(비탐험 대상이라 탐험 생략).")
+                    : $" 지금 보이는 목표 대상 {pick.NVisible}개, 기억한 대상 {pick.NRemembered}개, 걸어서 갈 새 곳 {(pick.WalkNew ? "있음" : "없음")}, 파서 갈 새 곳 {(pick.DigNew ? "있음" : "없음")}, 가 본 출구 {pick.NKnown}개(이미 {KnownExitPicks}번 다녀옴).";
             TargetsLeftOut(f, pick, now);
             int leftN = ExcludedCount(now) + pick.MemSkips.Count + pick.TargetSkips.Count;
-            pick.ReplanReasonHead = $"채집 스크립트가 스스로 풀지 못함: {(f.BagFull ? "가방이 가득 차 더 캘 수 없음" : pick.Nothing ? "지금 할 수 있는 채집·탐험이 없음" : $"목표 물건도 새로 본 칸도 없이 {now - _gainAt:F0}초")}.{had}";
+            string whyNothing = f.NoExplore && f.NoExploreVisible ? "시야 안에 대상은 보이나 지금 접근할 수 있는 후보가 없음" : "지금 할 수 있는 채집·탐험이 없음";
+            pick.ReplanReasonHead = $"채집 스크립트가 스스로 풀지 못함: {(f.BagFull ? "가방이 가득 차 더 캘 수 없음" : pick.Nothing ? whyNothing : $"목표 물건도 새로 본 칸도 없이 {now - _gainAt:F0}초")}.{had}";
             pick.ReplanReasonTail = $" 스스로 바꿔 본 횟수 {StallSteps}(한도 {P.MaxSelfSteps}), 잠시 뺀 것 {leftN}개{(leftN > 0 ? ": " + LeftOutWords(now, pick, leftN) : "")}.{(now >= SkipTargetsUntil ? "" : " 대상은 잇달아 실패해 쉬는 중.")}{(pick.NExplosive > 0 ? $" 목표 대상 {pick.NExplosive}개는 가는 길이나 그 벽에 폭발성 벽이 있어 고르지 않음{(pick.NDetonate > 0 ? $"(그중 {pick.NDetonate}개는 터뜨려 열 수 있음)" : "")}." : "")}{pick.Notes} 스크립트는 답을 기다리는 동안 {(pick.Index >= 0 ? "'" + pick.Rule + "'(으)로 계속 움직임" : "서 있음")}.";
             pick.ReplanReason = pick.ReplanReasonHead + pick.ReplanReasonTail;
         }
@@ -753,10 +762,11 @@ public sealed partial class GatherScriptState : MoveScriptState
 
         if (avoided > 0) noFood += $" 위급 상태라 적 근처 {avoided}곳은 {P.AvoidSeconds:F0}초 뺌(방금 싸운 자리 근처 포함).";
         // ---- 검수 1-5: the bag takes no more of the goal item — mining on gains nothing: said upward as a fact, the body stops
-        if (f.BagFull)
+        // (For non-explorable targets absent in view, prefer reporting absence over bag-full.)
+        if (f.BagFull && !(f.NoExplore && !f.NoExploreVisible && !f.More))
         {
             if (f.More) return MoreBagFull(wait, pick, Take, stepNote);   // gathermore
-            pick.Nothing = true; pick.Notes = " 가방이 가득 차 목표 물건이 더 들어오지 않음(가방을 비우거나 보관하는 단계가 필요)." + noRetreat + noFood;
+            pick.Nothing = true; pick.Notes = " 가방이 가득 차 목표 물건이 더 들어오지 않음." + noRetreat + noFood;
             string bwhy = "가방이 가득 차 목표 물건이 더 들어오지 않음 — 캐기를 멈추고 위쪽 재계획을 기다림";
             ResetCommit();
             if (wait >= 0) return Take(wait, "R5-가방가득", bwhy, null, "");
@@ -862,20 +872,31 @@ public sealed partial class GatherScriptState : MoveScriptState
         // ---- R5t: no goal target to take nor a goal step to prepare, and the main goal's targets left are ones the tool now cannot break
         if (f.ToolShort && !f.More && progressTargets == 0 && step < 0)
         {
-            pick.Blocked = true; pick.Rule = "R5t-도구부족막힘"; pick.Why = "캘 수 있는 목표 대상이 없고 남은 목표 대상은 지금 가진 캐는 도구로 못 캠" + stepNote; Count(pick.Rule);
+            pick.Blocked = true; pick.BlockWhy = StepWhy.ToolWeak; pick.Rule = "R5t-도구부족막힘"; pick.Why = "캘 수 있는 목표 대상이 없고 남은 목표 대상은 지금 가진 캐는 도구로 못 캠" + stepNote; Count(pick.Rule);
+            return pick;
+        }
+        // ---- R5g: non-explorable target (e.g. PlayerGrave) is absent in view — end blocked instead of exploring caves
+        if (f.NoExplore && !f.More && !f.NoExploreVisible && progressTargets == 0 && step < 0)
+        {
+            pick.Blocked = true; pick.BlockWhy = StepWhy.NothingToDo; pick.Rule = "R5g-시야내대상없음"; pick.Why = "시야 안에 치울 무덤이나 떨어진 묘비석이 없음 — 탐험으로 찾을 수 없는 대상이라 중단" + stepNote; Count(pick.Rule);
             return pick;
         }
 
         // ---- R6c~f looking for new ground: the move side's rules (MoveScriptState.ExploreStep) with this script's own
         // Usable (the explosive-wall condition), Take, words, and the nearest remembered goal target as the pull
         pick.NVisible = visible.Count; pick.NRemembered = nRemembered; pick.Notes = noRetreat + noFood;
-        var ask = new ExploreAsk
+        List<int> knownExits = null;
+        if (!f.NoExplore)
         {
-            Hint = PullCell(rows, f, pullOut), Asks = asks, Usable = mr => Usable((GatherRow)mr), Take = Take,
-            Words = targetsOk ? "캘 대상이 없어" : $"대상이 잇달아 실패해 {SkipTargetsUntil - now:F0}초 쉬는 동안",
-        };
-        var explored = ExploreStep(rows, f, P, ask, pick, out List<int> known);
-        if (explored != null) return (GatherPick)explored;
+            var ask = new ExploreAsk
+            {
+                Hint = PullCell(rows, f, pullOut), Asks = asks, Usable = mr => Usable((GatherRow)mr), Take = Take,
+                Words = targetsOk ? "캘 대상이 없어" : $"대상이 잇달아 실패해 {SkipTargetsUntil - now:F0}초 쉬는 동안",
+            };
+            var explored = ExploreStep(rows, f, P, ask, pick, out List<int> known);
+            if (explored != null) return (GatherPick)explored;
+            knownExits = known;
+        }
 
         // ---- R5 nothing the script can do by itself (Decide asks upward, once per gap). Meanwhile the body does not stand
         // when something safe is left: a known exit (the view may change on the way), the running action, a wait.
@@ -885,9 +906,9 @@ public sealed partial class GatherScriptState : MoveScriptState
         if (!targetsOk) foreach (var r in rows) if (r.Progress && TargetKind(r.Kind) && !Excluded(r.ExKey, now)) resting++;
         pick.Nothing = resting == 0;
         string wwhy = (resting == 0 ? "스스로 할 수 있는 채집·새 곳 탐험이 없음(위쪽 재계획 대상)" : $"지금 고를 것은 없고 잠시 뺀 것 {resting}개가 풀리기를 기다림") + noRetreat + noFood;
-        if (known.Count > 0 && noRetreat == "")
+        if (!f.NoExplore && knownExits != null && knownExits.Count > 0 && noRetreat == "")
         {
-            int k = KnownExitDraw(known, pick);
+            int k = KnownExitDraw(knownExits, pick);
             return Take(k, "R5-기다리며탐험", wwhy + " — 그동안 가 본 출구로 걸으며 살핌", CatExplore, "known-exit");
         }
         int hotGatherSpotId = contInHot ? rows[cont].HotZoneSpotId : -1;

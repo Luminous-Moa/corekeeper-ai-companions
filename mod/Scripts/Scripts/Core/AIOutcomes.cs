@@ -8,7 +8,7 @@
 // (If Scripts/Core is ever flattened, this file becomes Scripts/AICoreOutcomes.cs: a rename only.)
 
 // How a skill ended, where the brain cares (AIBrain.OnSkillEnded, TunnelSkill). None = nothing special.
-public enum ErrandFailKind { None, WalkBlocked, ChestFull, MissingItem, Other }
+public enum ErrandFailKind { None, WalkBlocked, ChestFull, MissingItem, Other, BagNoRoom, ShareShort, NoItem }
 
 public enum SkillEnd { None, NoPath, Stuck, Timeout, Down, Killed }
 
@@ -32,10 +32,11 @@ public struct GoalEnd
     public EndBy By;
     public int[] Orders;
     public bool ByAnswer;
+    public bool KeepCauseOnComplete;
     public long CauseSeq;
     public long EndSeq;
     public long TimelineSeq;
-    public GoalEnd(string why, string outcome, string cls = null) { Why = why; Outcome = outcome; Cls = cls; Result = null; By = EndBy.None; Said = null; Orders = null; ByAnswer = false; CauseSeq = 0; EndSeq = 0; TimelineSeq = 0; }
+    public GoalEnd(string why, string outcome, string cls = null) { Why = why; Outcome = outcome; Cls = cls; Result = null; By = EndBy.None; Said = null; Orders = null; ByAnswer = false; KeepCauseOnComplete = false; CauseSeq = 0; EndSeq = 0; TimelineSeq = 0; }
 }
 
 // Who ended a goal outside a step result: Host (/ai stop, /ai goal 없음), Hold (the upper LLM's hold), Code (the code set the
@@ -235,6 +236,24 @@ public static class AIDownCause
     public const float FoeBigFactor = 2f, FoeBigOver = 15f, DotBigFloor = 15f, DotBigFactor = 3f;
     public static bool TooBigForFoe(int dmg, float usual, int n) => n >= 1 && usual > 0f && dmg > usual * FoeBigFactor && dmg - usual >= FoeBigOver;
     public static bool TooBigForDot(int dmg, float value) => dmg > System.Math.Max(DotBigFloor, DotBigFactor * value);
+
+    // Checks whether a health drop matches 1–2 ticks of an active damage-over-time condition (±1 rounding tolerance).
+    public static bool MatchesDotTick(int drop, float dotValue)
+    {
+        if (dotValue <= 0f || drop <= 0) return false;
+        int tick = (int)System.Math.Round(dotValue);
+        if (tick <= 0) return false;
+        return drop >= tick - 1 && drop <= 2 * tick + 1 && System.Math.Min(drop % tick, tick - drop % tick) <= 1;
+    }
+
+    // Checks whether a health drop is attributable to an active DoT condition before falling back to nearby-enemy heuristics.
+    public static bool IsDotDrop(HurtEvidence e, int dmg)
+    {
+        if (e == null || e.Dots == null || e.Dots.Count == 0 || dmg <= 0) return false;
+        if (MatchesDotTick(dmg, e.DotValue)) return true;
+        bool hasNearFoe = !string.IsNullOrEmpty(e.FoeName) && e.FoeDist <= FoeReach;
+        return !hasNearFoe && e.DamageTick >= 0 && !DamageTickNew(e) && !TooBigForDot(dmg, e.DotValue);
+    }
     // Does something at the AI explain this drop, so that a wall's mark is left for a later one?
     public static bool ExplainedAtTheAI(HurtEvidence e, int dmg)
     {
@@ -284,6 +303,7 @@ public static class AIDownCause
         else if (wallFree && e.MinedName != "" && e.MinedAgo <= BlastWindow && e.MinedDist <= BlastReach) { h.Kind = "explosion"; h.Name = e.MinedName; h.Src = "mined"; h.Dist = e.MinedDist; }
         else if (wallFree && e.GoneName != "" && e.GoneAgo <= BlastWindow && e.GoneDist <= BlastReach) { h.Kind = "explosion"; h.Name = e.GoneName; h.Src = e.GoneBy != null ? "detonated" : "wall_gone"; h.By = e.GoneBy ?? ""; h.BySure = e.GoneBySure; h.Dist = e.GoneDist; }
         else if (e.BlastName != "") { h.Kind = "explosion"; h.Name = e.BlastName; h.Src = e.BlastBy != null ? "detonated" : "explosion_near"; h.By = e.BlastBy ?? ""; h.BySure = e.BlastBySure; h.Dist = e.BlastDist; }
+        else if (IsDotDrop(e, dmg)) { h.Kind = "dot"; h.Name = Bare(e.Dots[0]); h.Src = "condition"; }
         else if (e.FoeName != "" && e.FoeDist <= FoeReach) { h.Kind = "enemy"; h.Name = e.FoeName; h.Src = "targets_me"; h.Dist = e.FoeDist; }
         else if (e.RangedName != "" && e.Shots.Count > e.PlayerShots) { h.Kind = "enemy"; h.Name = e.RangedName; h.Src = "ranged_shot"; h.Dist = e.RangedDist; }
         else if (e.Dots.Count > 0) { h.Kind = "dot"; h.Name = Bare(e.Dots[0]); h.Src = "condition"; }

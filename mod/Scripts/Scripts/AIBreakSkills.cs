@@ -117,6 +117,15 @@ public class RootSkill : AISkill
         return walkIn;
     }
 
+    private static bool BagChanged(Dictionary<ObjectID, int> before, Dictionary<ObjectID, int> after)
+    {
+        if (before == null || after == null) return before != after;
+        if (before.Count != after.Count) return true;
+        foreach (var kv in before)
+            if (!after.TryGetValue(kv.Key, out int n) || n != kv.Value) return true;
+        return false;
+    }
+
     public override void Cleanup(World server) { _walk.Stop(); RootPull.Cut(_rec); }   // rootfast
 
     // Finds the nearest walkable cardinal tile adjacent to rootTile with no blocking object or shut door.
@@ -407,7 +416,8 @@ public class BreakSkill : AISkill
     // 실기 D9: the own grave (AIGrave). The same walk and swing; a hit of its owner opens it (EntityUtility.PickupGrave sets
     // its health to 0 and moves its items into the bag), so no gather limit, no drop record, and a stop when swinging in
     // reach does not open it (GraveOpenSeconds).
-    private readonly bool _grave;
+    private bool _grave;
+    private readonly bool _fromRecoverGrave;
     public const float GraveOpenSeconds = 10f;
     // 무덤 회수 착각 ①② (사용자 결정 2026-11-23): the grave's items reach the bag a few seconds after it goes (they drop and
     // are picked up) — the skill ends only when AIGraveRules.PickupWaitOver says so (every lost item back, no rise for
@@ -422,18 +432,21 @@ public class BreakSkill : AISkill
     private bool _tidied;
     private string _tidyEnd = "";
     private float _waitFrom = -1f;
-    public bool PickupWaitOf(Entity grave) => _grave && _target == grave;
-    public bool IsGrave => _grave;   // 합본실기 결함 4: AIGrave.GroundTick credits nothing while a grave's opening waits
     private Entity _player = Entity.Null;   // 검수1 중요1: for the cut note in Cleanup
     private Dictionary<ObjectID, int> _lastAfter;   // 검수2 중요A: the bag at the wait's last look (a down's cut counts up to it)
+    private bool _isPlayerGrave;
     private bool _opened;
     private bool _noRoom;   // 실기 c972ecc8 결함 3: the wait's last look found no room for a missing item
     private bool _beforeFrozen;   // 실기 c4787e5b 결함 1: _before stops at the first swing input (the bag before any hit)                   // the opening was noted (AIGrave.Opened) — a cut after the grave went notes it in Cleanup
+    public bool PickupWaitOf(Entity grave) => _grave && _target == grave;
+    public bool IsGrave => _grave;   // 합본실기 결함 4: AIGrave.GroundTick credits nothing while a grave's opening waits
+    public bool IsPlayerGrave => _isPlayerGrave;
+    public bool GraveRecoveryPending => Status == SkillStatus.Running && _grave && !_opened;
     // 첫채집 2-2 (2026-11-27): started by a dug way (AITunnel: a natural object on the path) — a rare find the host keeps to
     // break himself (AIRareFinds.TellOnly) broken this way is told with what it gave (AIPlanner.FindGot)
     public bool OnRoute;
     private int2 _findTile; private bool _findTileSet;   // 검수 사소 3: a TellOnly target's base tile (the tile its first sighting named)
-    public BreakSkill(Entity target, bool grave = false) { _grave = grave; Name = grave ? "내 무덤 열기" : "부수기"; _target = target; string pfx = grave ? "grave:" : "break:"; string rawKey = pfx + target.Index; SetWorkKey(rawKey, FailureWorkKeyFact.Named(rawKey, pfx + "#")); }
+    public BreakSkill(Entity target, bool grave = false) { _grave = grave; _fromRecoverGrave = grave; Name = grave ? "내 무덤 열기" : "부수기"; _target = target; string pfx = grave ? "grave:" : "break:"; string rawKey = pfx + target.Index; SetWorkKey(rawKey, FailureWorkKeyFact.Named(rawKey, pfx + "#")); }
 
     private bool Alive(EntityManager em, out float3 p, out int hp)
     {
@@ -449,9 +462,11 @@ public class BreakSkill : AISkill
     {
         var em = server.EntityManager;
         if (!Alive(em, out float3 p, out _hp0)) { Status = SkillStatus.Failed; Reason = "대상 물체가 없음"; return false; }
-        var limit = _grave ? (FailureReasonFact?)null : AIGathering.ObjectLimitFact(server, player, _target, "BreakSkill.Start");
+        var limit = _fromRecoverGrave ? (FailureReasonFact?)null : AIGathering.ObjectLimitFact(server, player, _target, "BreakSkill.Start");
         if (limit.HasValue) { ObserveOnce("explicit-max", limit.Value.Text); Status = SkillStatus.Failed; SetFailure(limit.Value); return false; }
         _id = em.HasComponent<ObjectDataCD>(_target) ? em.GetComponentData<ObjectDataCD>(_target).objectID : ObjectID.None;
+        _isPlayerGrave = em.HasComponent<PlayerGraveCD>(_target);
+        if (!_grave && _isPlayerGrave && AIGrave.IsOwnGrave(em, player, _target)) _grave = true;
         if (!_grave && OnRoute && AIRareKinds.TellOnly(_id))
         {
             // 첫채집 검수 사소 3: the base tile as AIMemory.ScanFinds names it (prefab size and corner, or the centre at the entity)
@@ -514,25 +529,30 @@ public class BreakSkill : AISkill
             if (_grave)
             {
                 var rec = AIGrave.RecoveredOf(_lost, _before, after);
-                int units = AIGraveRules.Units(rec);
-                if (_riseAt < 0f || units > _recUnits) { _recUnits = units; _riseAt = now; }
-                bool room = AIGrave.RoomForMissing(server, player, _lost, rec);
-                _noRoom = !room;
-                var step = AIGraveRules.PickupNext(_lost, rec, room, _tidied, now - _waitFrom, now - _riseAt, out string waitWhy);
-                if (step == AIGraveRules.PickupStep.Wait) return BodyInput.Idle;   // the grave's items still coming
-                if (step == AIGraveRules.PickupStep.Tidy)
+                if (!_opened)
                 {
-                    _tidied = true;
-                    AIPlayerSpikeMod.Log($"SKILL {Name}: missing {AIGraveRules.CountText(AIGraveRules.Missing(_lost, rec))} and no room in the bag — one bag sort before waiting again");
-                    _tidy = new BagTidySkill(AIGoals.GoalRevision);
-                    if (!_tidy.Start(server, player, now)) { _tidyEnd = $"{_tidy.Status}: {_tidy.Reason}"; _tidy = null; _waitFrom = now; _riseAt = -1f; }
-                    return BodyInput.Idle;
+                    int units = AIGraveRules.Units(rec);
+                    if (_riseAt < 0f || units > _recUnits) { _recUnits = units; _riseAt = now; }
+                    bool room = AIGrave.RoomForMissing(server, player, _lost, rec);
+                    _noRoom = !room;
+                    var step = AIGraveRules.PickupNext(_lost, rec, room, _tidied, now - _waitFrom, now - _riseAt, out string waitWhy);
+                    if (step == AIGraveRules.PickupStep.Wait) return BodyInput.Idle;   // the grave's items still coming
+                    if (step == AIGraveRules.PickupStep.Tidy)
+                    {
+                        _tidied = true;
+                        AIPlayerSpikeMod.Log($"SKILL {Name}: missing {AIGraveRules.CountText(AIGraveRules.Missing(_lost, rec))} and no room in the bag — one bag sort before waiting again");
+                        _tidy = new BagTidySkill(AIGoals.GoalRevision);
+                        if (!_tidy.Start(server, player, now)) { _tidyEnd = $"{_tidy.Status}: {_tidy.Reason}"; _tidy = null; _waitFrom = now; _riseAt = -1f; }
+                        return BodyInput.Idle;
+                    }
+                    bool full = waitWhy == AIGraveRules.BagFullWhy;
+                    if (full) Facts.Add($"{AIGraveRules.BagFullWhy}: 못 들어온 잃은 물건은 무덤 칸 근처 바닥에 있음");
+                    _opened = true;
+                    AIGrave.SetWorld(server);
+                    AIGrave.Opened(_target, _lastTp, _lost, _before, after, waitWhy, full, _tidyEnd, _goneAt);
                 }
-                bool full = waitWhy == AIGraveRules.BagFullWhy;
-                if (full) Facts.Add($"{AIGraveRules.BagFullWhy}: 못 들어온 잃은 물건은 무덤 칸 근처 바닥에 있음");
-                _opened = true;
-                AIGrave.SetWorld(server);
-                AIGrave.Opened(_target, _lastTp, _lost, _before, after, waitWhy, full, _tidyEnd, _goneAt);
+                if (!_fromRecoverGrave && !_noRoom && !AIGraveRules.LostKnown(_lost) && !BagChanged(_before, after) && now - _goneAt < 3f)
+                    return BodyInput.Idle;
                 string back = AIGraveRules.CountText(rec);
                 return Finish(SkillStatus.Done, _lost == null ? $"내 무덤 열림 · 가방 {diff}"
                     : $"내 무덤 열림 · 가방 {diff} · 잃은 물건 돌아옴 {back} / 안 돌아옴 {AIGraveRules.CountText(AIGraveRules.Missing(_lost, rec))}");
@@ -552,8 +572,8 @@ public class BreakSkill : AISkill
                 if (dropMine && diff == "변화 없음") Facts.Add("가방 변화 없이 대상 자리 근처에 새로 떨어진 것이 있음(가방이 가득 찼을 수 있음)");
             }
             // drops vary per break (Wood, ScrapPart, MechanicalPart from the same crate kind): count every result seen,
-            // per world across restarts (AIDrops in memory.json)
-            AIDrops.Note((int)_id, _before, after);
+            // per world across restarts (AIDrops in memory.json); never pollute AIDrops with grave contents.
+            if (!_isPlayerGrave) AIDrops.Note((int)_id, _before, after);
             if (OnRoute && AIRareKinds.TellOnly(_id))
             {
                 var gains = new List<(ObjectID id, int count)>();
@@ -566,7 +586,7 @@ public class BreakSkill : AISkill
             }
             return Finish(SkillStatus.Done, $"{_id} 부숨 · 가방 {diff}");
         }
-        var limit = _grave ? (FailureReasonFact?)null : AIGathering.ObjectLimitFact(server, player, _target, "BreakSkill.Tick 파괴 입력 전");
+        var limit = _fromRecoverGrave ? (FailureReasonFact?)null : AIGathering.ObjectLimitFact(server, player, _target, "BreakSkill.Tick 파괴 입력 전");
         if (limit.HasValue) { ObserveOnce("explicit-max", limit.Value.Text); return Finish(SkillStatus.Failed, limit.Value); }
         if (now - StartTime > 30f) ObserveOnce("break-duration", $"부수기 30초 경과(체력 {_hp0}→{hp})");
         _lastTp = tp;
@@ -700,6 +720,15 @@ public class BreakSkill : AISkill
                 if (pulled && pu.targetEntity != player && pu.targetEntity != Entity.Null) newOther = true; else newMine = true;
             }
         return res;
+    }
+
+    private static bool BagChanged(Dictionary<ObjectID, int> before, Dictionary<ObjectID, int> after)
+    {
+        if (before == null || after == null) return before != after;
+        if (before.Count != after.Count) return true;
+        foreach (var kv in before)
+            if (!after.TryGetValue(kv.Key, out int n) || n != kv.Value) return true;
+        return false;
     }
 
     public override void Cleanup(World server)

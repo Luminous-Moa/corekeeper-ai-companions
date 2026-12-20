@@ -388,16 +388,6 @@ public static class NoneReflexFlow
         onNormalEnd?.Invoke();
     }
 
-    public static void HandleIdleTidyEnd(bool reflexYield, Action onYield, Action onNormalEnd)
-    {
-        if (reflexYield)
-        {
-            onYield?.Invoke();
-            return;
-        }
-        onNormalEnd?.Invoke();
-    }
-
     public static void HandleIdleSortEnd(bool reflexYield, SortIdleRun sortRun, Action onYield, Action onNormalEnd)
     {
         if (reflexYield)

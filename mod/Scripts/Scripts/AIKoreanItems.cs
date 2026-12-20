@@ -16,17 +16,6 @@ public static class AIKoreanItems
         return AIHostItemNames.LookupKoreanMap(query, _exact, _compact);
     }
 
-    public static string DisplayName(string idName)
-    {
-        if (string.IsNullOrWhiteSpace(idName)) return "";
-        try
-        {
-            string ko = I2.Loc.LocalizationManager.GetTranslation("Items/" + idName, overrideLanguage: "Korean");
-            return string.IsNullOrWhiteSpace(ko) ? "" : ko.Trim();
-        }
-        catch { return ""; }
-    }
-
     private static void AddEntry(Dictionary<string, List<(string idName, string displayName)>> map, string key, string idName, string displayName)
     {
         if (!map.TryGetValue(key, out var list))

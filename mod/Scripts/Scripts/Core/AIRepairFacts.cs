@@ -25,6 +25,7 @@ public sealed class RepairCtx
 public static class AIRepairFacts
 {
     public const string Head = "수리: ";
+    public const string ScrapItemName = "ScrapPart";
     public static string StationKey(int x, int y) => $"station:SalvageAndRepairStation@{x},{y}";
     public const string InBagWords = "가방에 있음(놓고 수리)";   // unusedfix-8d: the same words in maintain_options (12-6)
 
@@ -49,24 +50,65 @@ public static class AIRepairFacts
     // first (as smelt put pulls its material). The chests: (key, tile, ScrapPart seen there, what it may take — AIInventory.ShareTakeCap: another
     // member's share and a reserved one stay), nearest the station first, then nearest the member. Take: the first chest it may take from and how
     // many (no more than the shortfall); Total: what all those chests give; Still: what stays short after them (0: enough)
-    public struct ScrapChest { public string Key; public int X, Y, Seen, May; }
-    public struct ScrapPlan { public string TakeKey; public int TakeX, TakeY, Take, Total, Still; public List<ScrapChest> Order; }   // Order: the chests it may take from, in that order (재검수 하-a2)
+    public struct ScrapChest
+    {
+        public string Key;
+        public int X, Y, Seen, May;
+        public long OpenedUnix;
+        public bool Live, NoWay;
+        public void Note(ChestBlocks blocks, ChestBlock block) =>
+            blocks.Note(X, Y, ScrapItemName, Seen, Seen > 0 ? May : -1, OpenedUnix, Live, block);
+    }
+    public struct ScrapPlan
+    {
+        public string TakeKey;
+        public int TakeX, TakeY, Take, Total, Still, Seen;
+        public bool Unknown;
+        public List<ScrapChest> Order;
+    }
     // usableCap (unusedfix-8d): what it may use of the shared stock (maintain_options' 공용; -1 no cap) — Total and each take no more than that
     public static ScrapPlan PlanScrap(IList<ScrapChest> chests, int shortBy, int stationX, int stationY, int meX, int meY, int usableCap = -1)
     {
         var plan = new ScrapPlan { TakeKey = "", Still = Math.Max(0, shortBy), Order = new List<ScrapChest>() };
         if (chests == null || shortBy <= 0) return plan;
-        var l = new List<ScrapChest>(); foreach (var c in chests) if (c.May > 0 && c.Seen > 0) l.Add(c);
+        var l = plan.Order;
+        foreach (var c in chests)
+        {
+            if (c.Seen < 0) { plan.Unknown = true; continue; }
+            plan.Seen += c.Seen;
+            if (c.May > 0 && c.Seen > 0) l.Add(c);
+        }
         long D(int ax, int ay, int bx, int by) => (long)(ax - bx) * (ax - bx) + (long)(ay - by) * (ay - by);
         l.Sort((a, b) => { int d = D(a.X, a.Y, stationX, stationY).CompareTo(D(b.X, b.Y, stationX, stationY)); return d != 0 ? d : D(a.X, a.Y, meX, meY).CompareTo(D(b.X, b.Y, meX, meY)); });
         foreach (var c in l) plan.Total += Math.Min(c.May, c.Seen);
         if (usableCap >= 0) { plan.Total = Math.Min(plan.Total, usableCap); for (int i = 0; i < l.Count; i++) { var c = l[i]; c.May = Math.Min(c.May, usableCap); l[i] = c; } l.RemoveAll(c => c.May <= 0); }
-        plan.Order = l;
         if (l.Count > 0) { plan.TakeKey = l[0].Key; plan.TakeX = l[0].X; plan.TakeY = l[0].Y; plan.Take = Math.Min(shortBy, Math.Min(l[0].May, l[0].Seen)); }
         plan.Still = Math.Max(0, shortBy - plan.Total);
         return plan;
     }
-    public static string StillShortWords(int shortBy, int total) => $"공용 상자에서 꺼낼 수 있는 폐품 조각 {Math.Max(0, total)}개, 그 뒤에도 {Math.Max(0, shortBy - total)}개 모자람";
+    public static ChestBlock ScrapBlock(ScrapPlan plan, IList<ScrapChest> chests, int firstShortBy, bool routeLimited, ChestBlocks refused, long now)
+    {
+        bool shortStock = plan.Seen < firstShortBy;
+        foreach (var c in chests)
+        {
+            if (plan.Total >= firstShortBy && c.May > 0) continue;
+            var fact = c.Seen < 0 ? ChestBlock.Unknown("내용 미확인")
+                : c.Seen == 0 ? new ChestBlock(StepWhy.NotInChest, $"{ScrapItemName} 없음")
+                : routeLimited && c.NoWay ? new ChestBlock(StepWhy.ChestNoWay, "가는 길이 없어 사용 가능량에서 제외", true)
+                : shortStock ? new ChestBlock(StepWhy.MaterialShort, "확인한 수량 부족")
+                : new ChestBlock(StepWhy.ShareShort, c.May <= 0 ? "내 몫 없음" : "상자에서 쓸 수 있는 총량 부족");
+            var sample = c;
+            sample.May = Math.Min(c.May, plan.Total);
+            sample.Note(refused, fact);
+        }
+        var summary = refused.Summary(false, "공용 상자", now);
+        if (chests.Count == 0 || plan.Unknown && plan.Seen == 0) return summary;
+        string words = $"{summary.Words} · 쓸 수 있는 내 몫 합계 {plan.Total}개";
+        if (!shortStock) return summary.WithWords(words);
+        words += $" · 확인한 재고로는 {firstShortBy - plan.Seen}개 모자람";
+        return plan.Unknown ? ChestBlock.Unknown(words) : new ChestBlock(StepWhy.MaterialShort, words);
+    }
+    public static bool NeedsMaterials(ChestBlock block) => block == null || block.Kind == StepWhy.MaterialShort;
     public static string FetchWords(int take, string chest, int shortBy) => $"수리에 쓸 폐품 조각 {take}개를 공용 상자 {chest}에서 꺼냄(가방에 {shortBy}개 더 필요)";
     // Computes first-item and combined-queue ScrapPart shortfalls against current bag stock.
     public static void BatchScrapNeed(IList<int> remainingCosts, int bagScrap, out int firstNeeded, out int totalNeeded, out int firstShortBy, out int totalShortBy)

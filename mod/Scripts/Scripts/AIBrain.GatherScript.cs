@@ -206,6 +206,8 @@ public static partial class AIBrain
         var f = new GatherFacts { Now = now, X = o.pos.x, Y = o.pos.z, Hp = o.health, MaxHp = o.maxHealth, Hunger = o.hunger, ReplanPending = AIPlanner.ReplanPending, HeadWalk = Math.Max(-1, headWalk) };
         f.RunningKey = cur?.Key ?? "";
         f.ToolShort = Goal.kind == GoalKind.Gather && _toolShortRed > 0;   // the build found main goal targets or ways the tool cannot break
+        f.NoExplore = Goal.kind == GoalKind.Gather && _nonExploreGoal;
+        f.NoExploreVisible = f.NoExplore && _nonExploreVisible;
         StepFoodFill(server, player, o, cands, rows, f);   // 체력 먹기 · 배고픔 먹기 순서: R3's heal numbers, R4's order facts
         AIApproachRules.FillStepEnemies(o, f, P);   // EnemyDist / OneHitNear as before, EnemyDistWay (R1 while careful), EnemyDistAware (R3)
         // 검수 1-5: progress is what the build wants gathered — the step's item and its missing materials (S._wantedNow); the
@@ -271,7 +273,7 @@ public static partial class AIBrain
             if (!StepScriptBlockedByCombat && !S._inCombat) { _needCall = true; _needReason = "채집 스크립트 선택 버림(상태가 바뀜)"; }
             return;
         }
-        if (d.Blocked) { GatherToolBlocked(server, player, now); return; }
+        if (d.Blocked) { GatherScriptBlocked(server, player, now, d); return; }
         if (d.Replan)
         {
             run.UpperCalls++;
@@ -290,23 +292,34 @@ public static partial class AIBrain
         run.ApplyPick(server, player, now, c, row, d.Rule);
     }
 
-    // R5t: the gather step ends blocked with the tool facts (the goal checked first: a step just done is not ended blocked).
-    private static void GatherToolBlocked(World server, Entity player, float now)
+    // R5t / R5g: the gather step ends blocked (the goal checked first: a step just done is not ended blocked).
+    private static void GatherScriptBlocked(World server, Entity player, float now, GatherPick d)
     {
         AIGoals.CheckSoon();
         if (AIGoals.CheckDone(server, player, now)) return;
-        string why = AIToolFacts.MiningShort(server, player, _toolShortRed, out var rel, out int haveGross);
-        if (haveGross > _toolShortRed)
+        StepWhy kind = d.BlockWhy == StepWhy.NothingToDo ? StepWhy.NothingToDo : StepWhy.ToolWeak;
+        string why;
+        List<string> rel;
+        if (kind == StepWhy.NothingToDo)
         {
-            // the tool now breaks the wall the build counted (a tool taken or mended since): no block, look again
-            AIPlayerSpikeMod.Log($"SCRIPT-BLOCKED skipped: planned damage {haveGross} > reduction {_toolShortRed} now area=gather");
-            _needCall = true; _needReason = "채집 스크립트: 지금 도구로 캘 수 있어 다시 살핌";
-            return;
+            why = string.IsNullOrEmpty(d.Why) ? "시야 안에 치울 무덤이나 떨어진 묘비석이 없음 — 탐험으로 찾을 수 없는 대상이라 중단" : d.Why;
+            rel = Goal.item != ObjectID.None ? new List<string> { Goal.item.ToString() } : new List<string>();
+        }
+        else
+        {
+            why = AIToolFacts.MiningShort(server, player, _toolShortRed, out rel, out int haveGross);
+            if (haveGross > _toolShortRed)
+            {
+                // the tool now breaks the wall the build counted (a tool taken or mended since): no block, look again
+                AIPlayerSpikeMod.Log($"SCRIPT-BLOCKED skipped: planned damage {haveGross} > reduction {_toolShortRed} now area=gather");
+                _needCall = true; _needReason = "채집 스크립트: 지금 도구로 캘 수 있어 다시 살핌";
+                return;
+            }
         }
         string shortItem = rel.Count > 0 ? rel[0] : Goal.item.ToString();
         int againN = AIPlanner.BlockedAgain(shortItem, now);
         string again = BlockRepeat.Phrase(againN);
         AIPlayerSpikeMod.Log($"SCRIPT-BLOCKED step='{Goal.Text}' why='{why}{(again != null ? " · " + again : "")}' recheck=none area=gather");
-        AIGoals.EndBlocked(server, player, now, why, StepWhy.ToolWeak, againN, again, false, rel);
+        AIGoals.EndBlocked(server, player, now, why, kind, againN, again, false, rel);
     }
 }

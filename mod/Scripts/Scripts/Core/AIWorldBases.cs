@@ -259,16 +259,7 @@ public static class AIBasePick
     // the inventory_actions.chest_ids desc of a pick: the base and its distance (dist: tiles from the member); what a base where does
     // is in the brief's inventory_actions line
     public static string Desc(bool main, int x, int y, int dist) => $"{Name(main, x, y)} {dist}칸";
-    // 검수 사소 4: why a store picking a base got no chest row, as far as the code knows (AIBrain.CraftScript reads the facts, StoreBlockOf
-    // picks the words): the base gone, no chest known there, no role chest for the bag (the main base sorted), room but no known way, no room
     public enum StoreBlock { NoRoom, NoWay, NoChest, Gone, NoRole }
-    // known: the pick is a world base now; chests: known chests in it; rolesDecide · rolePicks: the main base's roles decide (sorting on) and
-    // the role chests they give for the bag; roomNoWay: a chest there that may have room (not seen full) has no known way
-    // 재검수 사소 D: roleWhy — why the roles gave no chest (AIStoreRoute.RoleMissWhy: no role chest / seen full / no way), said instead of a
-    // plain 'no role chest'
-    public static StoreBlock StoreBlockOf(bool known, int chests, bool rolesDecide, int rolePicks, bool roomNoWay, StoreBlock roleWhy = StoreBlock.NoRole)
-        => !known ? StoreBlock.Gone : chests == 0 ? StoreBlock.NoChest : rolesDecide && rolePicks == 0 ? roleWhy : roomNoWay ? StoreBlock.NoWay : StoreBlock.NoRoom;
-    // the blocked step's words (AICraftScript: '넣을 상자 없음 — …' / '꺼낼 상자 없음 — …')
     public static string StoreWhy(bool main, int x, int y, StoreBlock why = StoreBlock.NoRoom)
     {
         string n = Name(main, x, y);

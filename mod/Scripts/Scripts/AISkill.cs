@@ -59,6 +59,7 @@ public abstract class AISkill
     public FailureWorkKeyFact WorkKey;
     public string Tag = "";   // candidate group set at skill start (e.g. "explore:동" for an explore walk)
     public virtual bool SuppressFailureReport => false;
+    public virtual bool SuppressEndDeciderCall => false;
     public SkillStatus Status = SkillStatus.Running;
     public string Reason = "";
     public FailureReasonFact Failure;

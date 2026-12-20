@@ -16,8 +16,6 @@ public static partial class AIPlanner
     private static readonly Dictionary<string, long> _unusedTakeFail = new Dictionary<string, long>(StringComparer.Ordinal);
     internal static void UnusedTakeFailed(string key) { if (!AITestSwitches.ChestSortActive || string.IsNullOrEmpty(key)) return; if (_unusedTakeFail.Count > 256) _unusedTakeFail.Clear(); _unusedTakeFail[key] = UnusedNowMs; }
     private static List<GearMark> UCarry { get { string n = AIAgent.Cur?.Name ?? ""; if (!_unusedCarry.TryGetValue(n, out var l)) _unusedCarry[n] = l = new List<GearMark>(); return l; } }
-    // whether a marked piece of this item is being carried — a read only (UnusedCarrySlot drops a carry whose slot is gone)
-    internal static bool UnusedCarryHas(string item) => _unusedCarry.TryGetValue(AIAgent.Cur?.Name ?? "", out var l) && l.Exists(x => x.Item == item);
 
     // the sort's facts (SortPlanFactsOf): the chest pieces marked 안씀 in the base's rows (not [안 씀] chests)
     internal static void UnusedChestMarks(List<SortChest> rows, List<GearMark> into)

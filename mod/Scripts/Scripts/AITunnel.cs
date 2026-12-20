@@ -332,14 +332,15 @@ public static partial class AITunnel
 
     public readonly struct FrontierBlockedCounts
     {
-        public readonly int Explosive, BaseEdge, Placed, FillLimit, FillShort;
-        public FrontierBlockedCounts(int explosive, int baseEdge, int placed, int fillLimit, int fillShort)
+        public readonly int Explosive, BaseEdge, Placed, FillLimit, FillShort, RangeCap;
+        public FrontierBlockedCounts(int explosive, int baseEdge, int placed, int fillLimit, int fillShort, int rangeCap = 0)
         {
             Explosive = explosive;
             BaseEdge = baseEdge;
             Placed = placed;
             FillLimit = fillLimit;
             FillShort = fillShort;
+            RangeCap = rangeCap;
         }
     }
 
@@ -374,10 +375,11 @@ public static partial class AITunnel
             internal readonly HashSet<int2> PlacedBlocked = new HashSet<int2>();
             internal readonly HashSet<(int, int)> FillLimitClusters = new HashSet<(int, int)>();
             internal readonly HashSet<(int, int)> FillShortClusters = new HashSet<(int, int)>();
+            internal readonly HashSet<(int, int)> RangeCapClusters = new HashSet<(int, int)>();
             internal readonly Heap Heap = new Heap();
             internal readonly Queue<int2> WalkQueue = new Queue<int2>();
 
-            internal const int PoolMax = 2, KeepMaxNodes = 1 << 17;
+            internal const int PoolMax = 4, KeepMaxNodes = 1 << 17;
             static readonly Stack<FrontierScratch> _pool = new Stack<FrontierScratch>();
             internal static int Pooled => _pool.Count;
             internal static long Taken, Reused;
@@ -400,6 +402,7 @@ public static partial class AITunnel
                 s.PlacedBlocked.Clear();
                 s.FillLimitClusters.Clear();
                 s.FillShortClusters.Clear();
+                s.RangeCapClusters.Clear();
                 s.Heap.Clear();
                 s.WalkQueue.Clear();
                 if (n > KeepMaxNodes || _pool.Count >= PoolMax || _pool.Contains(s)) return;
@@ -409,7 +412,6 @@ public static partial class AITunnel
             internal static void ClearPool() => _pool.Clear();
         }
 
-        private readonly World _server;
         private readonly PlanBatch _batch;
         public readonly int2 Start;
         public readonly int FillSig;
@@ -425,6 +427,7 @@ public static partial class AITunnel
         private HashSet<int2> _placedBlocked;
         private HashSet<(int, int)> _fillLimitClusters;
         private HashSet<(int, int)> _fillShortClusters;
+        private HashSet<(int, int)> _rangeCapClusters;
         private Heap _heap;
         private Queue<int2> _walkQueue;
         private bool _walkDone;
@@ -449,7 +452,7 @@ public static partial class AITunnel
 
         public FrontierJob(World server, Entity player, Func<int2, ObjectID, bool> closeWall, bool allowEdge, int maxFills = MoveRunParams.DefaultDigBlindMaxFills, int fillSig = 0, FillCaps existingFillCaps = null, bool unlimitedWalls = false)
         {
-            _server = server; _closeWall = closeWall; _allowEdge = allowEdge;
+            _closeWall = closeWall; _allowEdge = allowEdge;
             _maxFills = Math.Max(0, maxFills);
             FillSig = fillSig;
             UnlimitedWalls = unlimitedWalls;
@@ -463,6 +466,7 @@ public static partial class AITunnel
             _placedBlocked = _scratch.PlacedBlocked;
             _fillLimitClusters = _scratch.FillLimitClusters;
             _fillShortClusters = _scratch.FillShortClusters;
+            _rangeCapClusters = _scratch.RangeCapClusters;
             _heap = _scratch.Heap;
             _walkQueue = _scratch.WalkQueue;
             Start = _batch.Start;
@@ -482,7 +486,7 @@ public static partial class AITunnel
                 _scratch = null;
                 _best = null; _deepBest = null; _nodes = null;
                 _explosiveBlocked = null; _edgeBlocked = null; _placedBlocked = null;
-                _fillLimitClusters = null; _fillShortClusters = null;
+                _fillLimitClusters = null; _fillShortClusters = null; _rangeCapClusters = null;
                 _heap = null; _walkQueue = null;
                 FrontierScratch.Give(s);
             }
@@ -517,7 +521,7 @@ public static partial class AITunnel
                 _nodes[t] = node;
                 return -1;
             }
-            if (f.Wall && AIWallData.IsExplosive(_server, f.Object))
+            if (f.Wall && f.Explosive)
             {
                 _explosiveBlocked.Add(t);
                 node.EvalCost = -1;
@@ -612,6 +616,7 @@ public static partial class AITunnel
                     {
                         if ((d.x > 0 && c.x == int.MaxValue) || (d.x < 0 && c.x == int.MinValue) || (d.y > 0 && c.y == int.MaxValue) || (d.y < 0 && c.y == int.MinValue)) continue;
                         int2 nb = c + d;
+                        if (!MoveBlindRules.FrontierInRange(Start.x, Start.y, nb.x, nb.y)) continue;
                         if (_nodes.TryGetValue(nb, out var nbn) && (nbn.Flags & FlagWalkReach) != 0) continue;
                         int k = EvalCost(nb, out bool breaks, out _, out _);
                         if (k < 0 || breaks) continue;
@@ -621,11 +626,12 @@ public static partial class AITunnel
                         _walkQueue.Enqueue(nb);
                     }
                 }
+                int pops = 0;
                 while (_walkDone && _heap.Count > 0 && work < n)
                 {
-                    if (work > 0 && maxTicks > 0 && System.Diagnostics.Stopwatch.GetTimestamp() - stepT0 >= maxTicks) break;
+                    if ((work > 0 || (pops & 63) == 63) && maxTicks > 0 && System.Diagnostics.Stopwatch.GetTimestamp() - stepT0 >= maxTicks) break;
                     var (f, c) = _heap.Pop();
-                    if (!_nodes.TryGetValue(c, out var cNode) || (cNode.Flags & FlagHasCost) == 0 || f > cNode.Cost) continue;
+                    if (!_nodes.TryGetValue(c, out var cNode) || (cNode.Flags & FlagHasCost) == 0 || f > cNode.Cost) { pops++; continue; }
                     Expanded++;
                     work++;
                     int2 v = c - Start;
@@ -649,6 +655,11 @@ public static partial class AITunnel
                     {
                         if ((d.x > 0 && c.x == int.MaxValue) || (d.x < 0 && c.x == int.MinValue) || (d.y > 0 && c.y == int.MaxValue) || (d.y < 0 && c.y == int.MinValue)) continue;
                         int2 nb = c + d;
+                        if (!MoveBlindRules.FrontierInRange(Start.x, Start.y, nb.x, nb.y))
+                        {
+                            if (AITravel.Known(nb)) _rangeCapClusters.Add(ClusterKey(nb));
+                            continue;
+                        }
                         int k = EvalCost(nb, out _, out bool isWall, out FillKind fillKind);
                         if (k < 0) continue;
                         int ng = f + k;
@@ -678,7 +689,7 @@ public static partial class AITunnel
             finally { Time.Stop(); }
             if (!_walkDone || _heap.Count > 0) return false;
             Done = true;
-            Blocked = new FrontierBlockedCounts(_explosiveBlocked.Count, _edgeBlocked.Count, _placedBlocked.Count, _fillLimitClusters.Count, _fillShortClusters.Count);
+            Blocked = new FrontierBlockedCounts(_explosiveBlocked.Count, _edgeBlocked.Count, _placedBlocked.Count, _fillLimitClusters.Count, _fillShortClusters.Count, _rangeCapClusters.Count);
             var direct = new List<(int2 t, string dir, int novelty, int cost, bool deep, bool walkReachable)>(_best.Count);
             foreach (var kv in _best)
             {

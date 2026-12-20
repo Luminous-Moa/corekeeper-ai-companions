@@ -1,5 +1,5 @@
 // AIPlanner — 안 쓰는 물건 정리 X6 (2026-11-17-안쓰는물건정리 design.md 개정 3.4, 4-2 · 4-3 · 4-4; 묶음 ②): the planner's side of the gear judgment —
-// tidy_ask.gear for the report being built (the same two triggers and retry as the bag lines, AIPlanner.BagTidy.cs BagTidyReport), the asking
+// tidy_ask.gear for the report being built (plan end, standing periodic report or retry, AIPlanner.BagTidy.cs BagTidyGather), the asking
 // member of the main base (Q6 (a) UnusedAskLease), the answer's "gear" held from Apply to the answer's end and taken there (or put back with
 // the lines: a dropped answer, a stale-twice one, an answer not taken), and the world's judged ledger (AIPlayers/<world>/unused-gear.json; a
 // file of another form is left unread and never saved over). The rules are Core (AIUnusedGear, AIGearJudged, AIUnusedAsk); everything here
@@ -113,7 +113,7 @@ public static partial class AIPlanner
         asked.Pending = an?.Gear; asked.PendingBad = an?.GearBad; asked.PendingTalkOnly = talkOnly; asked.PendingReport = _reqReport;
     }
     // ---- the answer's end (BagTidyAnswerEnd): taken → the gear judged (this report's numbers, the pieces still the same, 2-7's guards; the
-    // shown pieces with no value: no answer); not taken or stale twice → the lines and their signature back (4-3, the retry once with the bag)
+    // shown pieces with no value: no answer); not taken or stale twice → the lines and their signature back (4-3, one retry)
     // 고침 1 (검수 중-2): what to do is Core's decision (AITidyAskEnd.Decide); here only its doing
     private static void UnusedAnswerEnd(int report, bool taken)
     {
@@ -155,7 +155,7 @@ public static partial class AIPlanner
         }
         catch (Exception e) { AIPlayerSpikeMod.LogError("planner: the answer's gear failed (its lines put back)", e); if (mine) asked.Dropped(); }
     }
-    // X6 9 (Q4 판정, 7-3): one line per report that carried gear lines — whether a gear answer came (the bag lines have BAGTIDY-ASK)
+    // X6 9 (Q4 판정, 7-3): one line per report that carried gear lines — whether a gear answer came
     private static void UnusedAskLog(int report, int pieces, string answered) => AIPlayerSpikeMod.Log($"UNUSED-ASK #{report} gear={pieces} answered={answered}");
 
 }

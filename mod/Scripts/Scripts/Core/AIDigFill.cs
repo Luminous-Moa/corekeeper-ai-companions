@@ -479,8 +479,6 @@ public sealed class DigFillDebt
     }
 
     public static DigFillDebt Of(string who) { who = who ?? ""; if (!_of.TryGetValue(who, out var d)) _of[who] = d = new DigFillDebt(); return d; }
-    // the member's book as it is (null: none yet) — Of makes an empty one
-    public static DigFillDebt Peek(string who) => _of.TryGetValue(who ?? "", out var d) ? d : null;
     public static void ClearAll() { _of.Clear(); _world = ""; }
     public static void SyncWorld(string world)
     {

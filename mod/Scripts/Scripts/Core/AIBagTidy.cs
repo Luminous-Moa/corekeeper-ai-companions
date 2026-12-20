@@ -1,13 +1,10 @@
-// AIBagTidy — 안 쓰는 물건 정리 (2026-11-17-안쓰는물건정리 design.md 개정 3.4; session 코어키퍼-AI-캐릭터): the
-// rules of the bag tidy the LLM names (묶음 ① X0~X2b). Unity-free (core-tests BAGTIDY). The game side is AIShare.cs (the bag rows,
-// the tidy steps), AIPlanner*.cs (when they go in, the answer's "stash", the 정리 전용 대기 ⑥) and AIPlanReport.cs (tidy_ask).
+// Kept settings and confirmed storage results for the upper AI.
 using System;
 using System.Collections.Generic;
 
 public static partial class AIBagTidy
 {
-    public const int BagChars = 400, SoonChars = 200, StoredChars = 150;
-    public const int PutChars = 200;
+    public const int StoredChars = 150;
     public const int KeptChars = 200;
     public sealed class KeptRow { public string Item = ""; public int Keep; public int LeftMinutes; }
     public static string KeptRowText(KeptRow r) => $"{r.Item} {AIBagStash.ShortWords(r.Keep)}({Math.Max(1, r.LeftMinutes)}분)";
@@ -24,61 +21,8 @@ public static partial class AIBagTidy
         return string.Join(" · ", parts);
     }
     public static string KeptJson(string line, Func<string, string> esc) => string.IsNullOrEmpty(line) ? "" : $"\"stash_kept\":\"{(esc == null ? line : esc(line))}\",";
-    public static string PutPart(IReadOnlyList<Row> put, Func<string, string> esc)
-    {
-        if (put == null || put.Count == 0) return "";
-        string text = Line(put, PutChars);
-        return $"\"put\":\"{(esc == null ? text : esc(text))}\"";
-    }
-    public static string PutTopJson(IReadOnlyList<Row> put, Func<string, string> esc)
-    {
-        if (put == null || put.Count == 0) return "";
-        string text = Line(put, PutChars);
-        return $"\"tidy_put\":\"{(esc == null ? text : esc(text))}\",";
-    }
     public const float SigSeconds = 1800f;
 
-    // one row of the bag / soon line: "<item> <n>→<chest> (<word>)" and " (남은 단계가 씀)" when the rest of the plan uses it
-    public sealed class Row { public string Item = "", To = "", Word = ""; public int N; public bool Rest; }
-    public static string RowText(Row r) => $"{r.Item} {r.N}→{(r.To == "" ? "상자 없음" : r.To)}{(r.Word == "" ? "" : $" ({r.Word})")}{(r.Rest ? " (남은 단계가 씀)" : "")}";
-    // the rows joined by " · " within cap; the rest said as " 외 n가지"
-    public static string Line(IReadOnlyList<Row> rows, int cap)
-    {
-        if (rows == null || rows.Count == 0) return "";
-        var parts = new List<string>(); int len = 0;
-        for (int i = 0; i < rows.Count; i++)
-        {
-            string t = RowText(rows[i]); int add = (parts.Count > 0 ? 3 : 0) + t.Length;
-            if (parts.Count > 0 && len + add + (i < rows.Count - 1 ? 8 : 0) > cap) return string.Join(" · ", parts) + $" 외 {rows.Count - i}가지";
-            parts.Add(t); len += add;
-        }
-        return string.Join(" · ", parts);
-    }
-    // the bag line's signature: the items and counts (not the chests: a chest's role changing alone does not ask again)
-    public static string Sig(IList<Row> rows)
-    {
-        var l = new List<string>(); if (rows != null) foreach (var r in rows) l.Add(r.Item + ":" + r.N);
-        l.Sort(string.CompareOrdinal); return string.Join(",", l);
-    }
-    // the word of a kind in the lines and events (2-1: objectType, a station, a bomb …)
-    public static string KindWord(ShareKind k, string item, string objectType)
-    {
-        switch (k)
-        {
-            case ShareKind.Food: return "음식";
-            case ShareKind.Healing: return "회복약";
-            case ShareKind.Seed: return "씨앗";
-            case ShareKind.Station: return "시설";
-            case ShareKind.Chest: return "상자";
-            case ShareKind.Explosive: return "폭탄";
-            case ShareKind.Torch: return "횃불";
-            case ShareKind.Special:
-                if (item == AIGraveRules.GraveItem) return "묘비석";
-                return objectType == "KeyItem" ? "열쇠" : objectType == "Pet" ? "펫" : "고유 부품";
-            case ShareKind.Other: return item != null && item.Contains("Potion") ? "효과 물약" : "";
-            default: return "";
-        }
-    }
     // stored_special: "상자에 넣은 귀한 물건: <item> <n> → chest:<ID>@x,y · … (꺼내려면 take)", 150 chars at most ("" none)
     public static string StoredLine(IList<(string item, int n, string where)> found)
     {

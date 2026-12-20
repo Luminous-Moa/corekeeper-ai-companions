@@ -110,8 +110,13 @@ public static class AIPlanSmeltWait
     public static string FormatEvent(int takeIndex, string output, float waitSec, int count, float perSec, int bagOut, bool canDoReadOk, IReadOnlyList<SmeltWaitCanDoItem> canDo)
         => FormatEvent(takeIndex, output, waitSec, count, perSec, FormatCanDo(output, bagOut, canDoReadOk, canDo));
 
-    // the take's put batch (station + result + put): K1's take key (제작 Celeris; the upper LLM call TakeText that used it is gone)
+    // Key identifying one take batch (station + result + put timestamp, scoped by fallback when putUnix is 0).
     public static string TakeKey(string station, string output, long putUnix) => $"{station}|{output}|{putUnix}";
+
+    public static string TakeKey(string station, string output, long putUnix, string fallbackScope)
+        => putUnix > 0 || string.IsNullOrEmpty(fallbackScope)
+            ? TakeKey(station, output, putUnix)
+            : $"{station}|{output}|0:{fallbackScope}";
 
     // Later craft steps evaluated in order on a single bag snapshot; each doable step deducts its materials before the next.
     public static List<SmeltWaitCanDoItem> ComputeCanDo(IList<(string doName, string item, int count, IList<(string item, int need)> costs)> crafts, IDictionary<string, int> bag)

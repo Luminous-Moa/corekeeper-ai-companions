@@ -5,8 +5,7 @@
 // - The board merges what members remember (AIBase.cs:22 '본 것만 앎'): per key the latest observation wins; a key
 //   seen gone stays out until a newer observation. It is the facts' source of the report, the place check and the station
 //   ranking. The executor's chest picks read AIBase.KnownChests() too (with basestock.on a base chest is the base stock table's,
-//   outside the bases the member's memory); one path still reads the member's memory: the fill blocks taken when leaving a base
-//   (AIFillCrossGame.ChestRows).
+//   outside the bases the member's memory).
 // - team.base (§11 N-3): a line head identifier (station:… / chest:…) only for what is in this member's own memory (basestock.on: every
 //   table chest of a base, K4);
 //   what only the board knows is said without an identifier ("Furnace 1개 @2,1 (Gemini가 봄, 내 기억엔 없음 — 가서 보면
@@ -1027,8 +1026,11 @@ public static partial class AIShareBoard
 
     // Renders TeamFacts into the report's team JSON object without a leading comma.
     public static string RenderTeamJson(TeamFacts t, Func<string, string> esc)
+        => RenderTeamWithIds(t, esc).Json;
+
+    internal static (string Json, List<string> Ids) RenderTeamWithIds(TeamFacts t, Func<string, string> esc)
     {
-        if (t == null) return "";
+        if (t == null) return ("", null);
         string E(string s) => esc == null ? (s ?? "") : esc(s ?? "");
         var sb = new StringBuilder();
         sb.Append("\"team\":{\"members\":[");
@@ -1062,12 +1064,9 @@ public static partial class AIShareBoard
         sb.Append(']');
         string mineOwed = MineOwedText(t.MineOwed);
         if (mineOwed != "") sb.Append($",\"mine_owed\":\"{E(mineOwed)}\"");
-        if (t.Coop != null && t.Coop.Count > 0)
-        {
-            string coopJson = AIReportStock.RenderCoopArrayJson(t.Coop, esc);
-            if (!string.IsNullOrEmpty(coopJson)) sb.Append(",\"coop\":").Append(coopJson);
-        }
+        var (coopJson, shown) = AIReportStock.RenderCoopWithIds(t.Coop, esc);
+        if (!string.IsNullOrEmpty(coopJson)) sb.Append(",\"coop\":").Append(coopJson);
         sb.Append('}');
-        return sb.ToString();
+        return (sb.ToString(), shown);
     }
 }

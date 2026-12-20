@@ -175,18 +175,21 @@ public static partial class AIShare
     // M4 (1-8, 커밋 7): a take out of a chest at (cx, cy) holding inChest of item — how many of want I may take (others' claims and
     // backed shares left out). A chest outside the shared base or one the board does not know is outside the shares (want);
     // nothing of it held by another: want. why: the words when cut (said in the log once).
-    public static int ChestTakeAllowed(string item, int cx, int cy, int inChest, int want, out string why)
+    public static int ChestTakeAllowed(string item, int cx, int cy, int inChest, int want, out string why, bool record = true)
     {
         why = null;
         if (want <= 0 || string.IsNullOrEmpty(item)) return want;
         string where = $"chest:{cx},{cy}";
         var bc = InSharedBase(cx, cy) && HeldByOthers(item) ? Board.OpenedAt(cx, cy) : null;
-        if (bc == null) { M.TakeCut.Note(item, where, null, 0); return want; }
+        if (bc == null) { if (record) M.TakeCut.Note(item, where, null, 0); return want; }
         // 검수 impl-2 B-3: what the chest holds beyond the board's count of it there is outside the shares (always mine)
         int boardN = bc.Items.TryGetValue(item, out int bn) ? bn : 0;
         // 실기 1판 D1: what I took out of it myself that the board does not show yet is no more mine to take (it was counted once)
-        int unseen = Registry.UnseenChestTake(AIAgent.Cur.Name, item, bc.Key, boardN, NowMs), gone = AIShareRules.MineGone(inChest, boardN, unseen);
+        int unseen = record ? Registry.UnseenChestTake(AIAgent.Cur.Name, item, bc.Key, boardN, NowMs)
+            : Registry.UnseenChestTakeReadOnly(AIAgent.Cur.Name, item, bc.Key, boardN, NowMs);
+        int gone = AIShareRules.MineGone(inChest, boardN, unseen);
         int allowed = AIShareRules.ChestTakeCap(item, want, inChest, boardN, Usable(item), out var s, unseen);
+        if (!record) return allowed;
         M.TakeCut.Note(item, where, s, s == null ? 0 : NowMs);
         if (s == null) return want;
         why = $"공용: 남의 계획 몫이라 꺼내지 않음 — chest:{cx},{cy}의 {item} {want}개 중 {s.Short}개(남의 계획 몫 {s.OthersHeld}), 꺼낼 수 있는 수 {allowed}{(gone > 0 ? $" — 방금 내가 꺼낸 {gone}개는 게시판에 아직 없어 내 몫에서 뺌" : "")}";

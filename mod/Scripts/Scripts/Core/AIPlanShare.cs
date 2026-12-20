@@ -8,17 +8,14 @@
 // - deposit / tidy fail softly (R1): one event line, that step only is passed over, never C5; a tidy
 //   that was the plan's last step ends the plan as done (plan_done). Whatever the switches (G8: the queue's own rule).
 // - The deposit steps go right after a step that ended well (G1, OnGoalEnded before 'done && HasNext'), at the front of a
-//   new plan at the base (R3 2a), before a step that leaves the base and in the idle work at the base (R3 2b); the tidy
-//   steps at the plan's end (T1) and before a step that leaves the base (T2), never after a tidy step.
-// - T2 only on a long leave (5-2, 사용자 결정 2026-11-13 '그럼 규칙 넓혀'): a short trip (a base step left after it and the trip's
-//   guess ≤ ShortLeaveSeconds) gets the deposit only. Two facts, counted in code (Leave); no Celeris, no LLM.
+//   new plan, when leaving a base and in idle work. Only an explicit store generates tidy rows.
 using System;
 using System.Collections.Generic;
 using System.Globalization;
 
 public static class AIPlanShare
 {
-    public const string Prep = AIPlanCode.Prep, Deposit = AIPlanCode.Deposit, Tidy = AIPlanCode.Tidy, Pickup = AIPlanCode.Pickup, Refill = AIPlanCode.Refill;   // Refill: crossfill 검수
+    public const string Prep = AIPlanCode.Prep, Deposit = AIPlanCode.Deposit, Tidy = AIPlanCode.Tidy, Pickup = AIPlanCode.Pickup;
 
     // deposit / tidy: a failure passes over that step only (R1)
     public static bool Soft(string kind) => AIPlanCode.Soft(kind);
@@ -33,128 +30,15 @@ public static class AIPlanShare
     // G1: the deposit steps after a step that ended well — not after a deposit / tidy step itself (a deposit that could not
     // put everything in would be put in again and again; the ledger keeps the rest for the next place)
     public static bool DepositAfter(bool done, string kind) => done && !Soft(kind);
-    // T1 (5-2): the plan's last step ended well, at the shared base, and it was not a tidy step (never twice, M5)
-    public static bool T1(bool done, bool hasNext, bool atBase, string lastKind) => done && !hasNext && atBase && lastKind != Tidy && lastKind != Refill;   // (crossfill 검수: nor after the T1 refill)
+    // Gear review at the end of the plan.
+    public static bool T1(bool done, bool hasNext, bool atBase, string lastKind) => done && !hasNext && atBase;
     // T2 · R3 2a (5-2, G5): before the step that starts now — not before a code deposit / tidy, a follow, nor in a plan that
     // answers the host's own words (the host waits for it); once per step object (seen)
     public static bool BeforeStep(PlanStep next, string nextKind, bool hostTrigger, ISet<PlanStep> seen)
         => next != null && !Soft(nextKind) && next.Do != "follow" && !hostTrigger && (seen == null || seen.Add(next));
-    // 5-2: before a step the member leaves the base for — the owed deposit (leaving this base or the main one) and the T2 tidy
-    // (leaving the main base on a long leave). shortLeave (사용자 결정 2026-11-13 '그럼 규칙 넓혀', Leave below): the member comes back
-    // soon to a later step at the base — the deposit only. A K1 step done first or a K3 gather is no case of its own any more: the
-    // two facts decide for them as for any step.
-    public static (bool deposit, bool tidy) Before(bool leavesHere, bool leavesMain, bool shortLeave) => (leavesHere || leavesMain, leavesMain && !shortLeave);
     // once per step object: a K1 step done first is looked at once as such (seenFirst) and once more in its own later turn if it
-    // is put back (seen); whether the tidy goes in is the facts' (Leave), not this set's
+    // is put back (seen).
     public static ISet<PlanStep> SeenFor(bool doneFirst, ISet<PlanStep> seen, ISet<PlanStep> seenFirst) => doneFirst ? seenFirst : seen;
-
-    // ---- 잠깐 나감 (5-2 T2, 사용자 결정 2026-11-13 '그럼 규칙 넓혀'; the Celeris test's '손 규칙 넓힘' less its K1 · K3 line)
-    // Short ⇔ a step to do in the base is left after the trip, and the trip's guess is ShortLeaveSeconds or less. All else is a
-    // long leave (explore, a guess not known, no base step after it): the deposit and the T2 tidy as before.
-    public const float ShortLeaveSeconds = 300f;   // 사용자가 나중에 바꿈 — the one place of the number
-    public static bool ShortLeave(double? tripSeconds, int baseStepsAfter) => baseStepsAfter > 0 && tripSeconds.HasValue && tripSeconds.Value <= ShortLeaveSeconds;
-
-    // a later step done in the base (r around (bx, by), the LeavesBase measure): never one that leaves it; one whose where names a
-    // tile — that tile inside; one with none — a take, a craft, a store, a smelt, a place, a cook (the station / chest / spot near
-    // is the base's as a rule: the Celeris test's steps.mjs placeOf 'base?'). Others (equip, give, drop, follow, home, farm …) count nowhere.
-    static readonly HashSet<string> BaseKinds = new HashSet<string>(StringComparer.Ordinal) { "take", "craft", "store", "smelt", "place", "cook" };
-    public static bool InBaseStep(PlanStep s, float bx, float by, float r)
-    {
-        if (s == null || LeavesBase(s, bx, by, r)) return false;
-        if (TileOf(s.Where, out int x, out int y)) return AIShareBases.InBaseAt(bx, by, x, y, r);   // 기지범위 C8: the base's range when it has one
-        return BaseKinds.Contains(s.Do ?? "");
-    }
-
-    // 개당 시간 (HEAD 결정 2026-11-13; the Celeris test plan.md's numbers): the 공용 trip guess adds the items still to gather × these.
-    // The 공용 side's own — K1's guess (K1Guess · K1Later, GatherSecondsPerItem) is the craft side's and stays as it is
-    public const float OreSecondsPerItem = 10f;     // an item named …Ore
-    public const float OtherSecondsPerItem = 4f;    // any other gather item (Wood, Mushroom, HeartBerry …)
-    public static float SecondsPerItem(string item) => item != null && item.EndsWith("Ore", StringComparison.Ordinal) ? OreSecondsPerItem : OtherSecondsPerItem;
-    // the items a gather step still has to get: a total — its count less what the bag holds (bag not known: the count); a more /
-    // the default — its count
-    public static int StillToGather(PlanStep s, K1LaterWorld w)
-    {
-        int n = Math.Max(0, s?.Count ?? 0);
-        if (s == null || w?.Bag == null || w.Total == null || !w.Total(s)) return n;
-        return Math.Max(0, n - (s.Item != null && w.Bag.TryGetValue(s.Item, out int h) ? h : 0));
-    }
-
-    // one step's trip guess in seconds — the walk as the craft side's K1 round trip (K1Params: 2 × tiles ÷ WalkTilesPerSecond +
-    // ShortStepSeconds, from where the member stands): a goto / recover_grave to the tile its where names; a gather to the tile its
-    // where names, or (none) the nearest source the planner knows of (w.NearestSource: ShareLeave's — remembered ores, sources in
-    // view), plus StillToGather × SecondsPerItem; a total already held: 0 s. explore, a goto / grave with no tile, a gather with
-    // no source known, any other kind: null (모름 → long leave; no default walk).
-    public static double? TripGuess(PlanStep s, K1LaterWorld w)
-    {
-        if (s == null || w == null || !w.MeX.HasValue || !w.MeY.HasValue) return null;
-        bool known = TileOf(s.Where, out int x, out int y);
-        double? d = known ? K1Later.R1(Math.Sqrt((x - w.MeX.Value) * (x - w.MeX.Value) + (y - w.MeY.Value) * (y - w.MeY.Value))) : (double?)null;
-        double Walk(double t) => 2 * t / K1Params.WalkTilesPerSecond + K1Params.ShortStepSeconds;
-        switch (s.Do)
-        {
-            case "goto":
-            case "recover_grave": return d.HasValue ? K1Later.R1(Walk(d.Value)) : (double?)null;
-            case "gather":
-                int need = StillToGather(s, w);
-                if (need == 0 && s.Count > 0) return 0;   // a total already held: nothing to go for
-                if (!d.HasValue && !string.IsNullOrEmpty(s.Item)) { var near = w.NearestSource?.Invoke(s.Item); if (near.HasValue) d = K1Later.R1(near.Value.dist); }
-                return d.HasValue ? K1Later.R1(Walk(d.Value) + need * SecondsPerItem(s.Item)) : (double?)null;
-            default: return null;
-        }
-    }
-
-    public sealed class LeaveFacts
-    {
-        public double? Seconds;          // the trip's guess (null: 모름)
-        public int TripSteps;            // the step that leaves and the steps right after it that leave too
-        public int BaseAfter;            // later steps done in the base (InBaseStep)
-        public string Why = "";          // why the guess is not known
-        public string Source = "";       // the gather sources the guess used (the planner's words), "" none
-        public bool Short => ShortLeave(Seconds, BaseAfter);
-        // SHARE-LEAVE: the log line of the decision (the live run reads it)
-        public string Line(string who, string stepText, bool doneFirst)
-            => $"SHARE-LEAVE {who}: '{stepText}'{(doneFirst ? " (done first)" : "")} trip={(Seconds.HasValue ? K1Fmt.Num(Seconds.Value) + "s" : "?")}"
-             + $"{(TripSteps > 1 ? $" over {TripSteps} steps" : "")}{(Why.Length > 0 ? $" ({Why})" : "")}{(!string.IsNullOrEmpty(Source) ? $" [source {Source}]" : "")} base_after={BaseAfter} → "
-             + (Short ? $"short (≤{ShortLeaveSeconds:F0}s, a base step after): deposit only, no T2 tidy"
-                      : $"long ({(BaseAfter == 0 ? "no base step after" : Seconds.HasValue ? $">{ShortLeaveSeconds:F0}s" : "trip not known")}): deposit + T2 tidy");
-    }
-
-    // the two facts of the step st about to start (after: the plan's steps after it; kindOf: the code's deposit / tidy steps are not
-    // the plan's work and are passed over). The trip: st and the steps after it that leave the base too, up to the first base step
-    // (InBaseStep); a step that counts nowhere (equip, give, drop, a goto with no tile …) is passed over and does not end it (검수
-    // review-1: an explore or a gather not known behind an equip / give is still the same trip). Each guessed (guess: TripGuess) and
-    // summed — one not known (an explore among them) makes it not known.
-    public static LeaveFacts Leave(PlanStep st, IList<PlanStep> after, Func<PlanStep, string> kindOf, float bx, float by, float r, Func<PlanStep, double?> guess)
-    {
-        var f = new LeaveFacts();
-        var trip = new List<PlanStep> { st };
-        bool tripOpen = true;
-        if (after != null)
-            foreach (var s in after)
-            {
-                if (s == null || Soft(kindOf?.Invoke(s))) continue;
-                if (InBaseStep(s, bx, by, r)) { tripOpen = false; f.BaseAfter++; continue; }
-                if (tripOpen && LeavesBase(s, bx, by, r)) trip.Add(s);
-                // a later trip (after a base step) and the steps that count nowhere: neither the trip nor a base step
-            }
-        f.TripSteps = trip.Count;
-        double sum = 0;
-        foreach (var s in trip)
-        {
-            double? g = s == null || s.Do == "explore" ? null : guess?.Invoke(s);
-            if (!g.HasValue) { f.Why = s?.Do == "explore" ? (ReferenceEquals(s, st) ? "explore: no end" : "an explore after it: no end") : $"'{s?.Text}' not guessed"; return f; }
-            sum += g.Value;
-        }
-        f.Seconds = K1Later.R1(sum);
-        return f;
-    }
-
-    // 검수 review-1 (2): counting the facts failed → a long leave (the deposit and the T2 tidy, as before the rule), never no deposit
-    public static bool ShortOrLong(Func<LeaveFacts> facts, Action<Exception> failed)
-    {
-        try { return facts?.Invoke()?.Short ?? false; }
-        catch (Exception e) { failed?.Invoke(e); return false; }
-    }
 
     // T2: a step that takes the character out of the shared base — explore; a gather (its ore is not in the base) unless its
     // where names a tile inside; a goto / recover_grave whose where names a tile outside (recover_grave with none: the grave

@@ -251,7 +251,11 @@ public static class AIMemory
         {
             var d = new Data();
             var oxy = new List<int>(); var oid = new List<int>(); var ots = new List<int>(); var osn = new List<long>();
-            foreach (var kv in _ores) { oxy.Add(kv.Key.x); oxy.Add(kv.Key.y); oid.Add((int)kv.Value.ore); ots.Add(kv.Value.tileset); osn.Add(kv.Value.seenUnix); }
+            foreach (var kv in _ores)
+            {
+                if (AITravel.MapWhy(kv.Key) == AIMapWhy.ImmuneWall) continue;
+                oxy.Add(kv.Key.x); oxy.Add(kv.Key.y); oid.Add((int)kv.Value.ore); ots.Add(kv.Value.tileset); osn.Add(kv.Value.seenUnix);
+            }
             var ti = new List<int>(); var tb = new List<int>();
             foreach (var kv in AITunnel.ToolBonus) { ti.Add((int)kv.Key); tb.Add(kv.Value); }
             d.toolId = ti.ToArray(); d.toolBonus = tb.ToArray();
@@ -311,9 +315,10 @@ public static class AIMemory
             for (int z = view.Y0; z <= view.Y1; z++)
             {
                 var p = new int2(x, z);
-                bool wall = tr.HasWall(p, out TileCD w, out bool ore, out int oreTs);
-                if (wall && ore)
+                tr.Read(p, out var cell);
+                if (cell.HasWall && cell.HasOre && !cell.HasImmune)
                 {
+                    int oreTs = cell.OreTileset;
                     AIBrain.TryOreObject(server, oreTs, out ObjectID obj);
                     bool known = _ores.TryGetValue(p, out var old);
                     if (!known || old.ore != obj || unix - old.seenUnix >= 30) _dirty = true;
@@ -327,7 +332,12 @@ public static class AIMemory
                     changes?.Ores.Add((p, gone.ore, null));
                     if (AISceneLog.On) AIWState.Note("AIMemory.State._ores", p, null);
                     _dirty = true;
-                    AIPlayerSpikeMod.Log($"MEMORY: ore at ({p.x},{p.y}) seen gone; forgotten (body {pos.x:F2},{pos.z:F2})");
+                    AIPlayerSpikeMod.Log($"MEMORY: ore at ({p.x},{p.y}) {(cell.HasWall && cell.HasOre && cell.HasImmune ? "seen immune" : "seen gone")}; forgotten (body {pos.x:F2},{pos.z:F2})");
+                }
+                else if (cell.HasWall && cell.HasOre && cell.HasImmune && changes != null)
+                {
+                    AIBrain.TryOreObject(server, cell.OreTileset, out ObjectID immObj);
+                    changes.ImmuneOres.Add((p, immObj));
                 }
             }
         ObserveStations(server, player, pos, unix, changes);
@@ -404,8 +414,23 @@ public static class AIMemory
     // 제작대-놓기 (places, AIPlaceGoal): every remembered station (in view too), one at a tile, and remembered ores
     public static List<Station> AllStations() { Ensure(); return new List<Station>(_stations.Values); }
     public static bool StationAt(int2 t, out Station s) { Ensure(); return _stations.TryGetValue(t, out s); }
-    public static bool OreAt(int2 t, out Ore o) { Ensure(); return _ores.TryGetValue(t, out o); }
-    public static List<(int2 p, Ore o)> AllOres() { Ensure(); var l = new List<(int2, Ore)>(); foreach (var kv in _ores) l.Add((kv.Key, kv.Value)); return l; }
+    public static bool OreAt(int2 t, out Ore o)
+    {
+        Ensure();
+        if (AITravel.MapWhy(t) == AIMapWhy.ImmuneWall) { o = default; return false; }
+        return _ores.TryGetValue(t, out o);
+    }
+    public static List<(int2 p, Ore o)> AllOres()
+    {
+        Ensure();
+        var l = new List<(int2, Ore)>();
+        foreach (var kv in _ores)
+        {
+            if (AITravel.MapWhy(kv.Key) == AIMapWhy.ImmuneWall) continue;
+            l.Add((kv.Key, kv.Value));
+        }
+        return l;
+    }
 
     private static bool IsValidBossId(int rawId)
     {
@@ -733,7 +758,7 @@ public static class AIMemory
 
     public static bool NoDamageAt(ObjectID id, float3 p, out long when) { Ensure(); return _noDamage.TryGetValue(((int)id, AIBody.TileOf(p)), out when); }
 
-    // Remembered ores of a given object (None = any), nearest first, excluding tiles the AI can see right now.
+    // Remembered ores of a given object (None = any), nearest first, excluding tiles the AI can see right now or observed as immune walls.
     public static List<(int2 p, Ore o)> RememberedOres(float3 aiPos, ObjectID want, int max)
     {
         Ensure();
@@ -741,6 +766,7 @@ public static class AIMemory
         foreach (var kv in _ores)
         {
             if (want != ObjectID.None && kv.Value.ore != want) continue;
+            if (AITravel.MapWhy(kv.Key) == AIMapWhy.ImmuneWall) continue;
             if (AIVision.CanSee(aiPos, kv.Key)) continue;
             l.Add((math.distance(aiPos.xz, (float2)kv.Key), kv.Key, kv.Value));
         }
@@ -757,7 +783,11 @@ public static class AIMemory
     {
         Ensure();
         int n = 0;
-        foreach (var kv in _ores) if (want == ObjectID.None || kv.Value.ore == want) n++;
+        foreach (var kv in _ores)
+        {
+            if (AITravel.MapWhy(kv.Key) == AIMapWhy.ImmuneWall) continue;
+            if (want == ObjectID.None || kv.Value.ore == want) n++;
+        }
         return n;
     }
 
@@ -776,7 +806,7 @@ public static class AIMemory
     public static string Summary()
     {
         Ensure();
-        return AIReportWorld.MemorySummaryText(AITravel.ObservedCount, _ores.Count, _stations.Count);
+        return AIReportWorld.MemorySummaryText(AITravel.ObservedCount, CountOres(ObjectID.None), _stations.Count);
     }
 
     // Captures memory counts in a single Ensure() pass for the report's memory field.
@@ -784,15 +814,17 @@ public static class AIMemory
     {
         Ensure();
         var counts = new Dictionary<string, int>(StringComparer.Ordinal);
-        int unknownOres = 0;
+        int unknownOres = 0, activeOres = 0;
         foreach (var kv in _ores)
         {
+            if (AITravel.MapWhy(kv.Key) == AIMapWhy.ImmuneWall) continue;
+            activeOres++;
             if (kv.Value.ore == ObjectID.None) { unknownOres++; continue; }
             string id = kv.Value.ore.ToString();
             counts.TryGetValue(id, out int count);
             counts[id] = count + 1;
         }
-        var facts = new MemoryFacts { Seen = AITravel.ObservedCount, Ores = _ores.Count, Stations = _stations.Count };
+        var facts = new MemoryFacts { Seen = AITravel.ObservedCount, Ores = activeOres, Stations = _stations.Count };
         foreach (var pair in counts) facts.OreCounts.Add((pair.Key, pair.Value));
         facts.OreCounts.Sort((a, b) => a.Count != b.Count
             ? b.Count.CompareTo(a.Count) : StringComparer.Ordinal.Compare(a.Id, b.Id));

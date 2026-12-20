@@ -337,13 +337,23 @@ public static partial class AIBrain
             try
             {
                 int fc = Time.frameCount;
-                if (fc != _frontierFrameNo) { _frontierFrameNo = fc; _frontierFrameBudgetUsed = 0; }
+                if (fc != _frontierFrameNo) { _frontierFrameNo = fc; _frontierFrameBudgetUsed = 0; _frontierFrameMsUsed = 0.0; }
                 int budget = MoveBlindRules.FrontierStepBudget(_frontierFrameBudgetUsed, S._fPending, FrontierTilesPerFrame);
-                if (budget > 0)
+                double msBudget = MoveBlindRules.FrontierStepTimeBudgetMs(_frontierFrameMsUsed, S._fPending);
+                if (budget > 0 && msBudget > 0.0)
                 {
                     S._fJobFrames++;
                     _frontierFrameBudgetUsed += budget;
-                    bool fDone; using (AIFrameProf.S("frontier.job")) fDone = S._fJob.Step(budget, maxMs: 2.0);
+                    bool fDone;
+                    long ft0 = System.Diagnostics.Stopwatch.GetTimestamp();
+                    try
+                    {
+                        using (AIFrameProf.S("frontier.job")) fDone = S._fJob.Step(budget, maxMs: msBudget);
+                    }
+                    finally
+                    {
+                        _frontierFrameMsUsed += (System.Diagnostics.Stopwatch.GetTimestamp() - ft0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+                    }
                     if (fDone)
                     {
                         FrontierJobDone(S, now, $"in the background over {S._fJobFrames} frames");
@@ -377,6 +387,7 @@ public static partial class AIBrain
             if (!_wasDown)
             {
                 _wasDown = true;
+                AIPlanner.OnCoopDown(AIAgent.Cur?.Id, now);
                 S._seenGraves.Clear();
                 S._reflexStart = false;
                 AIPlayerSpikeMod.Log("BRAIN: AI is down (health 0); waiting for recovery");
@@ -543,14 +554,14 @@ public static partial class AIBrain
     private static bool IdleHold(bool running)
         => AIRunGate.IdleHold(running, Goal.kind == GoalKind.None, _inCombat,
             S._needEmergency || S.Preparation?.Emergency == true, _issuePending,
-            IdleInCharge || TidyWaitInCharge, !running && Goal.kind == GoalKind.None && DebtWorkReady());
+            IdleInCharge, !running && Goal.kind == GoalKind.None && DebtWorkReady());
 
     private static void TryBeginPreparation(World server, Entity player, float now, bool running, bool blastWait)
     {
         if (!_needCall || blastWait || now < _retryAt) return;
         if (IdleHold(running))
         { _needCall = false; S.AskedExecutionRevision = S.ExecutionRevision; return; }
-        if (!S._needEmergency && (IdleRetryHold(now) || TidyWaitRetryHold(now))) return;
+        if (!S._needEmergency && IdleRetryHold(now)) return;
         // 검수 S3: a run standing at a block, an end or a branch is a resting body (idle floor), not a moving one.
         bool standing = AIBody.Current is TravelSkill run && !run.Moving;
         float gap = _inCombat || _treeStepNext ? 0f : running && !standing ? Settings().minGapSeconds : Settings().idleGapSeconds;
@@ -617,6 +628,7 @@ public static partial class AIBrain
         var visible = new List<(string item, int x, int y)>();
         foreach (var w in o.wallTiles)
         {
+            if (w.immune) continue;
             ObjectID id = ObjectID.None;
             if (w.ore) TryOreObject(server, w.oreTileset, out id);
             if (id == ObjectID.None && AIWallData.TryGet(server, w.tileset, out _, out _, out ObjectID wallItem)) id = wallItem;
@@ -671,6 +683,7 @@ public static partial class AIBrain
 
     private const int FrontierTilesPerFrame = 400;
     private static int _frontierFrameNo = -1, _frontierFrameBudgetUsed;
+    private static double _frontierFrameMsUsed;
     private static void FrontierJobDone(State st, float now, string how)
     {
         var j = st._fJob; st._fJob = null;

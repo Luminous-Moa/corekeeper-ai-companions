@@ -177,14 +177,6 @@
             "guid": "4f9a2c8e1b6d4703a5e8c2d9f1b4e73a"
         },
         {
-            "path": "Scripts/Scripts/Core/AITidyWait.cs",
-            "guid": "1f48d859c7a32028c93818b8816fded5"
-        },
-        {
-            "path": "Scripts/Scripts/Core/AITidyGoalKept.cs",
-            "guid": "ab8d506b9f3f4a7ab14448d935c87334"
-        },
-        {
             "path": "Scripts/Scripts/Core/AIThreatHistory.cs",
             "guid": "627dfc468deb4a5b8947ecfb5c654585"
         },
@@ -973,6 +965,10 @@
             "guid": "da8a7594c26da90cc2c48374d68cd1e6"
         },
         {
+            "path": "Scripts/Scripts/Core/AICoopNotices.cs",
+            "guid": "2168ebce1c3e4d058be61e45a93f9c64"
+        },
+        {
             "path": "Scripts/Scripts/Core/AICoopBoard.cs",
             "guid": "666059b7c158f5e4c812024c2b2b7a81"
         },
@@ -1505,10 +1501,6 @@
             "guid": "3cdd03453b1f471e97be4a3aa414aa2d"
         },
         {
-            "path": "Scripts/Scripts/AIShare.QuickStack.cs",
-            "guid": "7f3b2d8e41a6490c9d5e0b7a6c8f2e13"
-        },
-        {
             "path": "Scripts/Scripts/AIShare.OwedStore.cs",
             "guid": "b5b2e63828454fd19d96f03e6fdaba26"
         },
@@ -1583,14 +1575,6 @@
         {
             "path": "Scripts/Scripts/AIQuickStack.Probe.cs",
             "guid": "9a4f61c2e8b347d5910b72f4c83e1a90"
-        },
-        {
-            "path": "Scripts/Scripts/AIQuickStack.Physics.cs",
-            "guid": "e2a94c6b5d7f4381b0c5a9e7d3f12b60"
-        },
-        {
-            "path": "Scripts/Scripts/AIQuickStack.Locks.cs",
-            "guid": "7b3e1d94c6a84f02b5d19e7a3c68f1d2"
         },
         {
             "path": "Scripts/Scripts/AIQuickStack.cs",
@@ -1699,6 +1683,10 @@
         {
             "path": "Scripts/Scripts/AIPlanner.CraftAsk.cs",
             "guid": "c433c381f74705fd0cc90bae9369cbb1"
+        },
+        {
+            "path": "Scripts/Scripts/AIPlanner.CoopProgress.cs",
+            "guid": "28c11c53397b4b98a4e91ecf89c514ac"
         },
         {
             "path": "Scripts/Scripts/AIPlanner.Coop.cs",

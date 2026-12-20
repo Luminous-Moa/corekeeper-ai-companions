@@ -9,6 +9,97 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.Text;
 
+public sealed class ChestBlock
+{
+    public readonly StepWhy Kind;
+    public readonly string Words;
+    public readonly bool MoveBlocked;
+    public ChestBlock(StepWhy why, string words, bool moveBlocked = false)
+    {
+        Kind = why; Words = words ?? ""; MoveBlocked = moveBlocked;
+    }
+    public ChestBlock WithWords(string words) => new ChestBlock(Kind, words, MoveBlocked);
+    public static ChestBlock Unknown(string words = "상자 조작이 막힌 원인 미확인") => new ChestBlock(StepWhy.ChestUnknown, words);
+    public static ChestBlock FromErrand(ErrandFailKind kind, string words)
+    {
+        switch (kind)
+        {
+            case ErrandFailKind.ChestFull: return new ChestBlock(StepWhy.NoChestRoom, words);
+            case ErrandFailKind.MissingItem: return new ChestBlock(StepWhy.NotInChest, words);
+            case ErrandFailKind.WalkBlocked: return new ChestBlock(StepWhy.ChestNoWay, words, true);
+            case ErrandFailKind.BagNoRoom: return new ChestBlock(StepWhy.BagNoRoom, words);
+            case ErrandFailKind.ShareShort: return new ChestBlock(StepWhy.ShareShort, words);
+            case ErrandFailKind.NoItem: return new ChestBlock(StepWhy.NoItem, words);
+            default: return Unknown(words);
+        }
+    }
+
+    private static int Stage(StepWhy why) => why == StepWhy.ChestNoWay ? 4
+        : why == StepWhy.BagNoRoom || why == StepWhy.NoChestRoom ? 3
+        : why == StepWhy.ShareShort ? 2 : why == StepWhy.ChestUnknown ? 1 : 0;
+    public static ChestBlock Prefer(ChestBlock current, ChestBlock next) =>
+        current == null || next != null && Stage(next.Kind) > Stage(current.Kind) ? next : current;
+
+    public static ChestBlock Combine(IList<ChestBlock> blocks)
+    {
+        if (blocks == null || blocks.Count == 0) return null;
+        ChestBlock best = null;
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        var parts = new List<string>(blocks.Count);
+        for (int i = 0; i < blocks.Count; i++)
+        {
+            var b = blocks[i];
+            if (b == null) continue;
+            best = Prefer(best, b);
+            if (!string.IsNullOrEmpty(b.Words) && seen.Add(b.Words)) parts.Add(b.Words);
+        }
+        if (best == null) return null;
+        return parts.Count <= 1 ? best : best.WithWords(string.Join("; ", parts));
+    }
+}
+
+public sealed class ChestBlocks
+{
+    private readonly List<(int x, int y, string item, int seen, int mine, long at, bool live, ChestBlock block, bool table)> facts =
+        new List<(int, int, string, int, int, long, bool, ChestBlock, bool)>();
+    public ChestBlock Scope;
+    public bool RoleMiss;
+    public void Note(int x, int y, string item, int seen, int mine, long at, bool live, ChestBlock block, bool table = false)
+    {
+        int i = facts.FindIndex(f => f.x == x && f.y == y && f.item == item);
+        var fact = (x, y, item, seen, mine, at, live, block ?? ChestBlock.Unknown(), table);
+        if (i < 0) facts.Add(fact);
+        else if (live || !facts[i].live && at >= facts[i].at) facts[i] = fact;
+    }
+    public ChestBlock Summary(bool store, string label, long now)
+    {
+        if (facts.Count == 0) return Scope ?? ChestBlock.Unknown($"{label} — 확인 가능한 대상 상자 없음");
+        ChestBlock best = null;
+        var examples = new List<(StepWhy why, string words)>();
+        int total = 0, unknown = 0;
+        foreach (var f in facts)
+        {
+            best = ChestBlock.Prefer(best, f.block);
+            if (f.seen >= 0) total += f.seen;
+            else unknown++;
+            if (examples.Exists(e => e.why == f.block.Kind) && (f.block.Kind != StepWhy.NotInChest || examples.Count >= AIStockWords.ListMax)) continue;
+            string count = store ? "" : f.seen < 0 ? " 수량 미확인" : $" {f.seen}개" + (f.mine >= 0 ? $"(내 몫 {f.mine}개)" : "");
+            string when = f.live ? "지금 확인" : f.at <= 0 ? "" : (f.table ? "기지 표 · " : "기억 · ") + AIStockWords.SeenAgo(f.at, now, "막힘");
+            examples.Add((f.block.Kind, $"({f.x},{f.y}) {f.item}{count}{(when == "" ? "" : " " + when)} — {f.block.Words}"));
+        }
+        string stock = store ? "" : (unknown < facts.Count ? $" 확인한 재고 {total}개" : "") + (unknown > 0 ? $" · 수량 미확인 {unknown}곳" : "");
+        var parts = new List<string> { examples.Find(e => e.why == best.Kind).words };
+        foreach (var e in examples)
+            if (e.why != best.Kind && parts.Count < AIStockWords.ListMax) parts.Add(e.words);
+        if (best.Kind == StepWhy.NotInChest)
+        {
+            parts = examples.ConvertAll(e => e.words);
+            if (facts.Count > parts.Count) parts.Add($"외 {facts.Count - parts.Count}곳");
+        }
+        return best.WithWords($"{label}{stock} — {string.Join(" · ", parts)}");
+    }
+}
+
 public static class AIStockWords
 {
     public static string Name(string item, Func<string, string> nameOf) => nameOf == null ? item : nameOf(item) ?? item;
@@ -62,36 +153,6 @@ public static class AIStockWords
         string inner = ago != "" && from != "" ? ago + " " + from : ago + from;
         return $" — 가는 길 없음{(inner != "" ? $"({inner})" : "")}";
     }
-    // a take's block note (why_ended: no relative time): "꺼낼 상자(where base:main) 7개에 CopperBar 없음(다른 기지에서 찾지 않음); 그 범위의
-    // 가는 길 없는 상자 (31,16)에 CopperBar 5; 안을 모르는 상자 1개((-32,-1))". reach: the scope's chests with a way; heldAny: one of them
-    // holds the item and gives none (held says why); picked: a take naming a base (its chests only)
-    // unseenWay: the take's named chest no one read inside, found with no way (by its key) — said after its place with the walk's
-    // reason: "안을 모르는 상자 1개((42,2) 가는 길 없음 — (0,-3)에서 길 못 찾음(…))"
-    // seen: the chests last opened (where and when, nearest first) — a take that found none of the item in what it saw says so, what it saw
-    // and when (before the block: '막힘 N분 전'), and what would let it take
-    public static string TakeBlockNote(string label, int reach, string item, bool heldAny, bool picked, IList<StockChest> noWay, IList<string> held, IReadOnlyList<StockChest> unseen, Func<string, string> nameOf = null, IReadOnlyDictionary<string, ChestWay> unseenWay = null,
-        IList<(int x, int y, long seenUnix)> seen = null, long nowUnix = 0)
-    {
-        string name = Name(item, nameOf);
-        string saw = "";
-        if (seen != null && seen.Count > 0)
-        {
-            var l = new List<string>();
-            for (int i = 0; i < seen.Count && i < ListMax; i++) l.Add($"상자 ({seen[i].x},{seen[i].y}) {SeenAgo(seen[i].seenUnix, nowUnix, "막힘", "열어 봄")}");
-            saw = $" — {(noWay != null && noWay.Count > 0 ? "가는 길 있는 상자" : "아는 상자")} 가운데 {name}이(가) 있다고 본 곳 없음. 마지막으로 본 내용: {string.Join(" · ", l)}{More(seen.Count)}";
-        }
-        var parts = new List<string> { $"{label} {Math.Max(0, reach)}개에 {(heldAny ? "꺼낼 수 있는 " : "")}{name} 없음{(picked ? "(다른 기지에서 찾지 않음)" : "")}{saw}" };
-        if (noWay != null && noWay.Count > 0)
-        {
-            var at = new List<string>();
-            foreach (var c in noWay) at.Add($"{AIStockScope.At(c)}에 {name} {(c.Items.TryGetValue(item ?? "", out int n) ? n : 0)}");
-            parts.Add($"그 범위의 {AIStockScope.NoWayMark} {string.Join("·", at)}");
-        }
-        if (held != null) parts.AddRange(held);
-        string u = AIStockScope.UnseenWords(unseen, c => unseenWay != null && unseenWay.TryGetValue(c.Key, out var w) ? UnseenNoWay(w) : "");
-        if (u != "") parts.Add(u);
-        return string.Join("; ", parts) + (saw != "" ? $". 상자를 새로 열어 보거나 {name}이(가) 상자에 들어오거나 {name}을(를) 구하면 꺼낼 수 있음" : "");
-    }
     // Formats up to ListMax inactive far remembered chests holding item for default take block hints.
     public static string FarMemoryTakeHint(string item, IList<(int x, int y, int count, long openedUnix)> farChests, long nowUnix, bool anyInActive = false)
     {
@@ -125,6 +186,7 @@ public static class AIStockWords
             return head + $"가는 길에서 막힘({why}) — 길이 열리면(막은 것이 비키거나 파이면) {verb} 수 있음";
         if (kind == ErrandFailKind.MissingItem) return head + $"{why} — 그 상자에 {item}이(가) 들어오면 꺼낼 수 있음";
         if (kind == ErrandFailKind.ChestFull) return head + $"{why} — 그 상자에 빈 칸이 생기면 넣을 수 있음";
+        if (kind == ErrandFailKind.BagNoRoom || kind == ErrandFailKind.ShareShort || kind == ErrandFailKind.NoItem) return head + why;
         return head + $"{why} — 그 상자 상태가 바뀌면 {verb} 수 있음";
     }
     // "아직 안 가 본 상자: (8,-4)(Wood 3 있다고 봄, 막힘 5분 전 봄) · (1,1)(안을 모름) · 외 2곳" ("" none)
@@ -159,15 +221,6 @@ public static class AIStockWords
         string when = SeenAgo(openedUnix, nowUnix, anchor);
         return when == "" ? what : what + ", " + when;
     }
-    // a fact known before any walk: "아는 상자 3곳 모두 빈 칸 없다고 봄 — (2,-12) 막힘 12분 전 봄 · …. 빈 칸이 생기거나 새 상자를 놓으면 넣을 수 있음"
-    public static string KnownFactWords(string head, IList<(int x, int y, string seen)> chests, string release)
-    {
-        var l = new List<string>();
-        if (chests != null) for (int i = 0; i < chests.Count && i < ListMax; i++) l.Add($"({chests[i].x},{chests[i].y}){(string.IsNullOrEmpty(chests[i].seen) ? "" : " " + chests[i].seen)}");
-        return $"{head}{(l.Count > 0 ? " — " + string.Join(" · ", l) + More(chests.Count) : "")}. {release}";
-    }
-    // " 가는 길 없음 — (0,-3)에서 길 못 찾음(…)" after an unseen chest's place (no relative time: why_ended); "" with a way
-    public static string UnseenNoWay(ChestWay w) => w.NoWay ? " 가는 길 없음 — " + WayWords(new ChestWay(true, 0, w.HasFrom, w.FromX, w.FromY, w.Why), 0, true) : "";
     // team.shared's walking share: what the no-way chests hold of the item, left out
     public static string SharedNoWay(int noWayN) => noWayN > 0 ? $"({AIStockScope.NoWayMark} 몫 {noWayN}{Topic(noWayN)} 뺌)" : "";
     // the topic particle after a number read in Korean (5는, 8은)

@@ -100,7 +100,7 @@ public static class AIGathering
                 { target = new AIGatherTarget("root", candidate.key, "root:" + layer.tileset, candidate.tile,
                     Entity.Null, ObjectID.Wood, 0, layer.tileset, false, 0, candidate.progress); break; }
             }
-            else if (candidate.kind == "break" && em.Exists(candidate.entity) && em.HasComponent<ObjectDataCD>(candidate.entity))
+            else if (candidate.kind == "break" && em.Exists(candidate.entity) && em.HasComponent<ObjectDataCD>(candidate.entity) && !em.HasComponent<PlayerGraveCD>(candidate.entity))
             {
                 var data = em.GetComponentData<ObjectDataCD>(candidate.entity);
                 target = new AIGatherTarget("break", candidate.key + ":" + candidate.entity.Version,
@@ -494,7 +494,7 @@ public sealed class AIGatherSkill : AISkill
             Notice("root:" + root.p.x + "," + root.p.y + ":" + root.tileset,
                 "새로 보이는 뿌리 " + root.p.x + "," + root.p.y, report, fresh);
         foreach (var wall in observation.wallTiles)
-            if (wall.ore) Notice("ore:" + wall.p.x + "," + wall.p.y + ":" + wall.oreTileset,
+            if (wall.ore && !wall.immune) Notice("ore:" + wall.p.x + "," + wall.p.y + ":" + wall.oreTileset,
                 "새로 보이는 광맥 " + wall.p.x + "," + wall.p.y, report, fresh);
         foreach (var item in observation.items)
         {

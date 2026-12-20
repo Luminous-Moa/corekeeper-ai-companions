@@ -61,7 +61,7 @@ public static partial class AIBrain
                 ClearCraftPick(c);
                 AIPlayerSpikeMod.Log($"SCRIPT ① pick dropped ({why})"); return true;
             },
-            InCharge = () => CraftScriptInCharge || IdleInCharge || TidyWaitInCharge,   // 실기 6 K9: the idle work decides too   // 안 쓰는 물건 정리 X2 ⑥ (false off)
+            InCharge = () => CraftScriptInCharge || IdleInCharge,
             SuppressAfterBuildCheck = () => (CraftScriptInCharge && Goal.kind == GoalKind.Cook
                 && _csRuns.TryGetValue(MbWho, out var c) && c.Pending && c.Decision != null && !c.Decision.Blocked)
                 || (CraftScriptInCharge && (Goal.kind == GoalKind.Sleep || Goal.kind == GoalKind.Look || Goal.kind == GoalKind.SortChest)),

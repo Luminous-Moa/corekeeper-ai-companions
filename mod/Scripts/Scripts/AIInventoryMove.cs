@@ -27,6 +27,7 @@ public sealed class AIInventoryMove
     public int2 errandTile;
     public ObjectID errandChest = ObjectID.None, errandItem = ObjectID.None;
     public int errandVariation = -1, errandRemembered = -1;
+    public bool errandExactSlot;
     public int errandSlot = -1, errandDur = -1;   // 안 쓰는 물건 정리 X7b (design 5-2): a take of one marked chest slot (relative to the chest's start) and its durability (-1: by name, as before)
     public bool unconfirmedNamed;                 // true when a direct-named take opened an unconfirmed chest and may clamp down to available count
     public bool silentFailure;                    // background base-plan chest take: failures never overwrite active goal errands or upper recent_failures

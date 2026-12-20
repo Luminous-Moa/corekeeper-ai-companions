@@ -22,10 +22,29 @@ public sealed class BaseChestHealInput
 {
     public string ItemId = "";
     public int InChest;
+    public long OpenedUnix;
+    public bool Food;
     public bool Shared;
     public int BoardN;
     public int MineUnseen;
     public int SharedBudget;
+}
+
+public sealed class RecoverySupplyItem
+{
+    public string ItemId;
+    public int Total, Variation;
+    public int? Available;
+    public long OpenedUnix;
+    public bool Food;
+}
+
+public sealed class RecoverySupplyFact
+{
+    public string BaseId;
+    public bool BagComplete;
+    public List<RecoverySupplyItem> Bag = new List<RecoverySupplyItem>();
+    public List<RecoverySupplyItem> Chests = new List<RecoverySupplyItem>();
 }
 
 public sealed class HpFact
@@ -152,6 +171,7 @@ public sealed class ReportVitalsFacts
     public long Unix;
     public float NowT, FightsNowT;
     public HpFact Hp = new HpFact();
+    public RecoverySupplyFact Supply;
     public bool CanRecoverGrave;
     public List<FightFact> Fights = new List<FightFact>();
     public int FightsMore, LastFightMyDowns;
@@ -225,6 +245,62 @@ public static class AIReportVitals
         });
         if (maxItems > 0 && res.Count > maxItems) res.RemoveRange(maxItems, res.Count - maxItems);
         return res;
+    }
+
+    public static List<RecoverySupplyItem> ChestSupply(List<BaseChestHealInput> entries)
+    {
+        var rows = new Dictionary<string, RecoverySupplyItem>(StringComparer.Ordinal);
+        foreach (var e in entries)
+        {
+            if (!rows.TryGetValue(e.ItemId, out var row))
+                rows[e.ItemId] = row = new RecoverySupplyItem
+                {
+                    ItemId = e.ItemId, Available = 0, Food = e.Food, OpenedUnix = e.OpenedUnix
+                };
+            row.Total += e.InChest;
+            row.OpenedUnix = Math.Min(row.OpenedUnix, e.OpenedUnix);
+        }
+        var allowed = SumBaseChestHealingFoods(entries, maxItems: 0);
+        if (allowed != null)
+            foreach (var a in allowed) rows[a.ItemId].Available = a.Count;
+        return new List<RecoverySupplyItem>(rows.Values);
+    }
+
+    public static RecoverySupplyFact CaptureBagSupply(RecoverySupplyFact source, IList<StockBagSlotFact> slots,
+        Func<string, int, (bool known, bool safeHeal, bool food)> inspect, Func<string, int> owedCount)
+    {
+        if (slots == null) return source;
+        var supply = new RecoverySupplyFact { BaseId = source.BaseId, Chests = source.Chests };
+        var items = new Dictionary<string, Dictionary<int, int>>(StringComparer.Ordinal);
+        foreach (var slot in slots)
+        {
+            if (!items.TryGetValue(slot.Item, out var variants))
+                items[slot.Item] = variants = new Dictionary<int, int>();
+            variants.TryGetValue(slot.Variation, out int n);
+            variants[slot.Variation] = n + slot.Count;
+        }
+        bool complete = true;
+        foreach (var item in items)
+        {
+            int? owed = null;
+            int total = 0;
+            foreach (int n in item.Value.Values) total += n;
+            foreach (var variant in item.Value)
+            {
+                var effect = inspect(item.Key, variant.Key);
+                if (!effect.known) { complete = false; continue; }
+                if (!effect.safeHeal || variant.Value <= 0) continue;
+                if (!owed.HasValue) owed = Math.Max(0, owedCount(item.Key));
+                int? available = Math.Max(0, variant.Value - owed.Value);
+                if (owed > 0 && owed < total && item.Value.Count > 1) available = null;
+                supply.Bag.Add(new RecoverySupplyItem
+                {
+                    ItemId = item.Key, Variation = variant.Key, Total = variant.Value, Available = available, Food = effect.food
+                });
+            }
+        }
+        supply.BagComplete = complete;
+        return supply;
     }
 
     public static string MeTile(ReportVitalsFacts f)
@@ -342,6 +418,23 @@ public static class AIReportVitals
 
         var hp = f.Hp ?? new HpFact();
         var sb = new StringBuilder();
+        void AppendSupplyItems(List<RecoverySupplyItem> items, bool bag)
+        {
+            sb.Append('[');
+            for (int i = 0; i < items.Count; i++)
+            {
+                if (i > 0) sb.Append(',');
+                var row = items[i];
+                sb.Append("{\"item\":").Append(S(row.ItemId))
+                  .Append(",\"total\":").Append(N(row.Total))
+                  .Append(",\"available\":").Append(row.Available.HasValue ? N(row.Available.Value) : "null")
+                  .Append(",\"food\":").Append(B(row.Food));
+                if (bag) sb.Append(",\"variation\":").Append(N(row.Variation));
+                else sb.Append(",\"opened_unix\":").Append(L(row.OpenedUnix));
+                sb.Append('}');
+            }
+            sb.Append(']');
+        }
         sb.Append("{\"v\":").Append(N(SideV));
         sb.Append(",\"unix\":").Append(L(f.Unix));
         sb.Append(",\"hp\":{\"now\":").Append(N(hp.Hp))
@@ -434,7 +527,19 @@ public static class AIReportVitals
                   .Append(",\"heard\":").Append(B(r.Heard)).Append('}');
             }
         }
-        sb.Append("]}");
+        sb.Append(']');
+        var supply = f.Supply;
+        if (!string.IsNullOrEmpty(supply?.BaseId))
+        {
+            sb.Append(",\"supply\":{\"base\":").Append(S(supply.BaseId))
+              .Append(",\"bag_complete\":").Append(B(supply.BagComplete))
+              .Append(",\"bag\":");
+            AppendSupplyItems(supply.Bag, true);
+            sb.Append(",\"chests_complete\":false,\"chests\":");
+            AppendSupplyItems(supply.Chests, false);
+            sb.Append('}');
+        }
+        sb.Append('}');
         return sb.ToString();
     }
 }

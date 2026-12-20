@@ -6,7 +6,7 @@ using Unity.Entities;
 using Unity.NetCode;
 
 // Test-only probe (/ai <member> qsprobe ...) gated by AIPlayers/testcmds.on: a slot's lock toggled, dropped, swapped and the
-// press, each read back in live play. (What a save writes of a round's locks is the product's own: AIQuickStack.ShouldMaskCarriedLocks.)
+// press, each read back in live play.
 public static class AIQuickStackProbe
 {
     public static void Command(World server, Entity player, string[] parts, float now)

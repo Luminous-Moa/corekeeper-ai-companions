@@ -277,13 +277,13 @@ public static class WayRing
     public static byte[] EndWhy(IWayNow me, (int x, int y)[] corridor)
     {
         if (corridor == null || corridor.Length == 0) return null;
-        var cells = new HashSet<(int x, int y)>(corridor); var seen = new HashSet<(int x, int y)>(); var n = new byte[AIMapWhy.Walk + 1];
+        var cells = new HashSet<(int x, int y)>(corridor); var seen = new HashSet<(int x, int y)>(); var n = new byte[AIMapWhy.MaxCode + 1];
         foreach (var c in corridor)
             for (int dy = -1; dy <= 1; dy++) for (int dx = -1; dx <= 1; dx++)
             {
                 var p = (c.x + dx, c.y + dy);
                 if (cells.Contains(p) || !seen.Add(p) || me.MapCell(p.Item1, p.Item2) != Blocked) continue;
-                byte w = me.MapWhy(p.Item1, p.Item2); if (w > AIMapWhy.Walk) w = AIMapWhy.Unknown;
+                byte w = me.MapWhy(p.Item1, p.Item2); if (w > AIMapWhy.MaxCode) w = AIMapWhy.Unknown;
                 if (n[w] < 255) n[w]++;
             }
         return n;
@@ -296,8 +296,8 @@ public static class WayRing
     public static string WhyText(byte[] endWhy)
     {
         if (endWhy == null) return "-";
-        const string L = "?OCXRLWPG."; var sb = new System.Text.StringBuilder();
-        for (int i = 0; i < endWhy.Length && i < L.Length; i++) if (endWhy[i] > 0) sb.Append(L[i]).Append(endWhy[i]);
+        var sb = new System.Text.StringBuilder();
+        for (int i = 0; i < endWhy.Length && i <= AIMapWhy.MaxCode; i++) if (endWhy[i] > 0) sb.Append(AIMapWhy.Letter((byte)i)).Append(endWhy[i]);
         return sb.Length == 0 ? "0" : sb.ToString();
     }
 }

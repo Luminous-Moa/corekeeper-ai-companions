@@ -25,6 +25,7 @@ internal static class AIBodyPlans
         public int2 Start, Target;
         public bool Combat;          // the combat lane whatever the member's state
         public int BeganFrame, Frames;
+        public int FightN = -1;
         public float BeganAt;        // 검수 3 M3: its age (a named job not taken goes after NamedMaxSeconds)
         public double Ms;
         public bool Failed, Cancelled;

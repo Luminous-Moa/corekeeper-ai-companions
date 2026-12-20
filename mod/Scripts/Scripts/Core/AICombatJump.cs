@@ -32,6 +32,7 @@ public struct CombatJumpIn
     public bool HandReady; public float SwingLeft;
     public bool NoStrike;                                    // the hold (the health flight's rest, no melee weapon)
     public bool DodgeOnly;                                   // the flight asks only for the dodge
+    public bool AllowSoftTrade;                              // one-shot relaxation of slow-floor pre-retreat for eligible JumpKind fights
 }
 
 public struct CombatJumpOut
@@ -166,6 +167,22 @@ public static class AICombatJump
         return (float)Math.Max(0.1, Math.Min(1.0, m));
     }
 
+    // Generic JumpKind eligibility for one-shot soft-trade when slow ground repeatedly blocks approach.
+    public static bool CanAllowSoftTrade(
+        bool guardOnly, bool alreadyUsedInFight, bool singleThreat, bool hasUncertainDot,
+        int myHp, int myMaxHp, int dotNow, int oneHitHigh, int hitsToKillLow,
+        int approachSlowFails, CombatScriptParams P)
+    {
+        if (guardOnly || alreadyUsedInFight || !singleThreat || hasUncertainDot) return false;
+        if (approachSlowFails < P.JumpSoftTradeFails) return false;
+        int effHp = myHp - Math.Max(0, dotNow);
+        if (effHp <= 0 || myMaxHp <= 0) return false;
+        if (oneHitHigh <= 0 || hitsToKillLow <= 0 || hitsToKillLow > P.JumpSoftTradeMaxHits) return false;
+        if (oneHitHigh > effHp * P.JumpSoftTradeMaxHpFrac + 1e-4f) return false;
+        if (myHp - oneHitHigh < myMaxHp * P.JumpSoftTradeMinAfterMaxFrac - 1e-4f) return false;
+        return true;
+    }
+
     public static CombatJumpOut Step(in CombatJumpIn i, CombatJumpMemory m, JumpProfile J)
     {
         var o = new CombatJumpOut { State = CombatJumpState.Idle, Pick = "" };
@@ -215,7 +232,7 @@ public static class AICombatJump
         if (!canClear) { if (!m.InKeepAway) { m.InKeepAway = true; m.KeepAways++; } } else m.InKeepAway = false;
 
         // ---- KeepAway (R2-I5): the walk cannot make the dodge — keep out of a wind-up's reach before one starts
-        if (!canClear)
+        if (!canClear && !i.AllowSoftTrade)
         {
             o.State = CombatJumpState.KeepAway;
             if (onSlow && OffSlow(i.Ground, i.Me, J, out V2 off0) && i.Phase != CombatJumpPhase.Windup) { var w0 = Norm(new V2(off0.x - i.Me.x, off0.y - i.Me.y), face); o.MoveX = w0.x; o.MoveY = w0.y; o.State = CombatJumpState.Relocate; if (m.State != CombatJumpState.Relocate) m.Relocations++; }
@@ -224,7 +241,7 @@ public static class AICombatJump
             return o;
         }
         // ---- Relocate (3.3 J): off the slow floor at the pause, never waiting for a new wind-up on it
-        if (onSlow && i.Phase != CombatJumpPhase.Windup && OffSlow(i.Ground, i.Me, J, out V2 off))
+        if (!i.AllowSoftTrade && onSlow && i.Phase != CombatJumpPhase.Windup && OffSlow(i.Ground, i.Me, J, out V2 off))
         {
             var w = Norm(new V2(off.x - i.Me.x, off.y - i.Me.y), face);
             o.State = CombatJumpState.Relocate; o.MoveX = w.x; o.MoveY = w.y;
@@ -248,7 +265,7 @@ public static class AICombatJump
             return o;
         }
         // ---- Strike / Approach
-        bool inReach = dist <= J.SwingReach;
+        bool inReach = dist <= J.SwingReach && AICombatBody.MeleeLineClear(i.Ground, i.Me.x, i.Me.y, i.Foe.x, i.Foe.y);
         o.GateOpen = toAir > J.StopBeforeAir && !i.NoStrike;
         bool holdPlace = i.Now - m.OffSlowAt < J.RelocateHold;   // 결함 3: just off the slow floor — no approach back onto it yet
         if (!holdPlace && (!inReach || dist > J.SwingReach - J.ApproachInside && i.SwingLeft <= 0f))

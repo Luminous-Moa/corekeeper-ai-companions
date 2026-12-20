@@ -14,7 +14,7 @@ using Unity.Mathematics;
 
 public sealed partial class CombatScriptSkill
 {
-    private const float RangeHitWatch = 0.45f;   // the hit shows on my health within ~0.2 s of the shot reaching me (the hit delay) + a tick or two
+    private const float RangeHitWatch = 0.65f;   // the hit shows on my health within ~0.2 s of the shot reaching me (the hit delay) + margin
     private const int RangeHitDrop = 20;         // a drop this large in the watch is the shot's (a burn tick is 13 [측정])
     private readonly RangeDodgeMemory _rm = new RangeDodgeMemory();
     private Entity _rShooter = Entity.Null; private int _rShotSeen = -1;
@@ -50,13 +50,30 @@ public sealed partial class CombatScriptSkill
         {
             var meV = new V2(sense.Me.x, sense.Me.z);
             int k = _rGapN++ % _rGapT.Length; _rGapT[k] = now; _rGapV[k] = Math.Abs(AICombatRange.LineGap(_rFrom, _rDir, meV, out _));
-            if (dropSeen > 0 && now >= _rShotAt - 0.05f && !_rHit)
+            if (!_rHit)
             {
-                bool realHurt = sense.LastHurtAt >= _rLastCallAt - 1e-4f;
-                bool otherMelee = false;
-                foreach (var of in sense.Foes) if (of.E.Index != _rE && of.Dist <= of.Zone + 0.5f && (of.Phase == 2 || of.Phase == 1 && of.PhaseLeft >= 0f && of.PhaseLeft < 0.3f)) otherMelee = true;
-                if (AICombatRange.ShotHit(dropSeen, realHurt, now - _rShotAt, _rEarliest, otherMelee, sense.DotSeen > 0, P.RangedDotTick, RangeHitDrop, out string skip)) { _rHit = true; _rDrop = dropSeen; _rHitAt = now - _rShotAt; _rHitGap = GapAt(now - P.VictimHitDelay); }
-                else if (dropSeen >= RangeHitDrop && _rSkip == "") _rSkip = skip + dropSeen;   // a large drop left out: why (on the end line)
+                bool confirmedRec = _st.ClaimRangeRecHit(_rE, _rShotAt - 0.05f, out _);
+                if (confirmedRec || (dropSeen > 0 && now >= _rShotAt - 0.05f))
+                {
+                    int dropForShot = dropSeen > 0 ? dropSeen : Math.Max(0, sense.Drop);
+                    bool realHurt = confirmedRec || sense.LastHurtAt >= _rLastCallAt - 1e-4f;
+                    bool otherMelee = false;
+                    bool otherRecHit = false;
+                    if (!confirmedRec)
+                    {
+                        for (int ri = 0; ri < sense.Measure.FrameRecHits.Count; ri++)
+                            if (sense.Measure.FrameRecHits[ri].foeId != _rE) { otherRecHit = true; break; }
+                        if (!otherRecHit && sense.Measure.LastHitFoe >= 0 && sense.Measure.LastHitFoe != _rE)
+                            otherRecHit = true;
+                        foreach (var of in sense.Foes) if (of.E.Index != _rE && of.Dist <= of.Zone + 0.5f && (of.Phase == 2 || of.Phase == 1 && of.PhaseLeft >= 0f && of.PhaseLeft < 0.3f)) otherMelee = true;
+                    }
+                    int dotTick = sense.ActiveDotTick > 0 ? sense.ActiveDotTick : P.RangedDotTick;
+                    if (AICombatRange.ShotHit(dropForShot, realHurt, now - _rShotAt, _rEarliest, otherMelee, sense.DotSeen > 0 || sense.ActiveDotTick > 0, dotTick, RangeHitDrop, out string skip, confirmedShooter: confirmedRec, otherAttacker: otherRecHit))
+                    {
+                        _rHit = true; _rDrop = dropForShot; _rHitAt = now - _rShotAt; _rHitGap = GapAt(now - P.VictimHitDelay);
+                    }
+                    else if (dropForShot >= RangeHitDrop && _rSkip == "") _rSkip = skip + dropForShot;   // a large drop left out: why (on the end line)
+                }
             }
         }
         _rLastCallAt = now;
@@ -143,13 +160,26 @@ public sealed partial class CombatScriptSkill
     private static float MeleeIn(AICombatSense.Foe t) => t != null && t.Phase == 1 && t.PhaseLeft >= 0f ? t.PhaseLeft + CombatScriptParams.Default.VictimHitDelay : -1f;
 
     private void RangeOwe(float now, float passGap) { _rOwed = true; _rOwedUntil = now + RangeHitWatch; _rPassGap = passGap; }
+    internal void FlushRangeNow(float now) => RangeFlush(now);
+
     // the skill ends: a shot still tracked (or its hit watch) writes its end line now
     private void RangeFlush(float now)
     {
-        if (!_rTrack && !_rOwed) return;
-        if (!_rOwed) { _rOwed = true; _rPassGap = -1f; }
-        _rOwedUntil = now;
-        RangeEndLine(now, AICombatSense.Cur);
+        if (_rTrack || _rOwed)
+        {
+            var sense = AICombatSense.Cur;
+            if (!_rHit && _st.ClaimRangeRecHit(_rE, _rShotAt - 0.05f, out _))
+            {
+                _rHit = true;
+                _rDrop = sense != null ? Math.Max(0, sense.Drop) : 0;
+                _rHitAt = now - _rShotAt;
+                _rHitGap = GapAt(now - CombatScriptParams.Default.VictimHitDelay);
+            }
+            if (!_rOwed) { _rOwed = true; _rPassGap = -1f; }
+            _rOwedUntil = now;
+            RangeEndLine(now, sense);
+        }
+        _st.FlushPendingRangeRecHits();
     }
 
     // the end line once the hit watch after the pass is over (a hit in the watch is counted on the way)

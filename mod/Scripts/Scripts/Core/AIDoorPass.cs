@@ -341,7 +341,7 @@ public static class AIDoorPass
     // now (WaySearchWanted); its doors are a set taken once (DoorsNow: the doors present now — a door object at the tile — within
     // WayDoorRange of the AI that PassDoorTile accepts; a door only remembered, gone since, is none); it takes at most
     // WayDoorMaxCells cells off its queue (AIWalkStep's guard; ~ the open cells within WayDoorRange)
-    public const int WayDoorMaxCells = 20000;
+    public const int WayDoorMaxCells = 6000;
     public const int WayDoorRange = 80;
     public static HashSet<(int x, int y)> DoorsNow(IEnumerable<(int x, int y)> present, Func<(int x, int y), bool> pass)
     {

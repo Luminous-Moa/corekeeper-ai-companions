@@ -4,11 +4,7 @@
 //  - deposit / tidy steps (kind marked by the queue, AIPlanQueue.InsertBefore(…, kind)): one that cannot start or ends not
 //    done is passed over with one event line (R1) — never C5; a tidy that was the last step ends the
 //    plan as done (plan_done). Whatever the switches (G8).
-//  - where they go in: after a step that ended well (deposit, G1), the plan's end (T1 tidy), before a step that leaves the
-//    base (owed deposit first, then T2 tidy, G5), at the front of a new plan at the base (deposit, R3 2a), in the idle work at
-//    the base (deposit, R3 2b — AIBrain's idle pick). The 공용 side's lists are empty until its commits 6 · 9.
-//  - §11 여러 기지 (2026-11-13): the deposits go in at any base (the one the member is in; AtAnyBase), the tidy (T1 · T2) only
-//    at the main base (AtMainBase: "파밍 재료는 본 기지에서" — at an outpost the surplus is carried home).
+//  - The plan may gain owed deposits at any base. Bag tidy steps come from an explicit store.
 //  - the public AIShare API does not catch inside (검수 impl-1): every call here is wrapped.
 using System;
 using System.Collections.Generic;
@@ -24,15 +20,13 @@ public static partial class AIPlanner
         try { float3 p = AIBody.Pos(server, player); return AIShare.BaseAt(p.x, p.z, out _); }
         catch (Exception e) { AIPlayerSpikeMod.LogError("planner: shared base check failed", e); return false; }
     }
-    // in the main base (AIShare.SharedBase: the host's base, else the core) — the tidy (T1 · T2)
+    // in the main base (AIShare.SharedBase: the host's base, else the core) — explicit tidy and gear reports
     private static bool AtMainBase(World server, Entity player)
     {
         try { float3 p = AIBody.Pos(server, player); return AIShare.InMainBase(p.x, p.z); }
         catch (Exception e) { AIPlayerSpikeMod.LogError("planner: main base check failed", e); return false; }
     }
 
-    // crossfill 재검수 R4: nothing after the current step but the code's block refill (T1 puts it after the tidy) — no later step as before
-    private static bool OnlyRefillAfter() { var all = S.Plan.Steps(); for (int i = S.Plan.Index + 1; i < all.Count; i++) if (S.Plan.KindOf(all[i]) != AIPlanShare.Refill) return false; return true; }
     // R1: a deposit / tidy step code put in that cannot start or lost its goal — passed over (never C5, never held): its result (막힘 ·
     // 건너뜀) goes through Settle, which goes on to the next step or ends the plan as done (T1 is never put after a tidy)
     private static void SoftSkip(World server, Entity player, PlanStep st, string kind, string why)
@@ -41,28 +35,24 @@ public static partial class AIPlanner
         Settle(server, player, r);
     }
 
-    // Settle's part of a soft step passed over: the tidy's failure noted, a plan ended by its tidy carries no tidy_ask, the share walk again
+    // A skipped tidy records its failure and invalidates the share walk.
     private static void SoftSide(StepResult r)
     {
         var st = S.Plan.Current; string kind = S.Plan.KindOf(st);
         AIPlayerSpikeMod.Log($"PLAN {AIAgent.Cur.Name}: code step {S.Plan.Index + 1}/{S.Plan.Count} '{st?.Text}' ({kind}) passed over: {r.What}");
         if (kind == AIPlanShare.Tidy && st != null) { try { AIShare.TidyFailed(S.Plan.Source, st.Item, r.ErrandFail); } catch (Exception e) { AIPlayerSpikeMod.LogError("planner: tidy failed note failed", e); } }
-        if (AITestSwitches.ChestSortActive && kind == AIPlanShare.Tidy && OnlyRefillAfter()) S.BagStash.T1Plan = "";   // (crossfill 재검수 R4: the T1 refill after it does not make it "not the last")   // 안 쓰는 물건 정리 X2 (2-9): a plan ended by passing over its tidy step carries no tidy_ask
         // a deposit that could not go: its owed entries stay in the 공용 ledger (they are taken out only by a confirmed store)
         S._shareWalkDirty = true;
     }
 
-    // G1 · T1 (OnGoalEnded, a step that ended well, before 'done && HasNext'): the deposit steps right after it, the tidy at the plan's end
-    // K2 (the contract, 공용 impl-2 6): DepositSteps(false) gives only what this very step moved out beyond my share, and only at the
-    // shared base is it put in (outside the base the ledger keeps it for Set's front, T2 and the idle work — DepositSteps(true)).
+    // DepositSteps(false) returns the excess taken in this step. Away from a base the ledger holds it.
     // R6 (G1): what the step moved out beyond my share is said with the step's end (AISmelt.OwedAfterStep, read once).
-    private static void ShareAfterDone(World server, Entity player, string goalText, string source)
+    private static void ShareAfterDone(World server, Entity player, string goalText, string source, bool confirmedMove)
     {
         try
         {
             var cur = S.Plan.Current; string kind = S.Plan.KindOf(cur);
-            bool hadNext = S.Plan.HasNext;   // 안 쓰는 물건 정리 X2 ②: the plan's own next step (before a deposit is put in)
-            if (AITestSwitches.ChestSortActive && kind == AIPlanShare.Tidy && cur != null)
+            if (confirmedMove && AITestSwitches.ChestSortActive && kind == AIPlanShare.Tidy && cur != null)
             {
                 AIShare.TidyPut(cur.Item, cur.Where);
                 if (cur.Slot >= 0) UnusedStepDone(server, player, cur);
@@ -79,52 +69,14 @@ public static partial class AIPlanner
                     AIPlayerSpikeMod.Log($"PLAN {AIAgent.Cur.Name}: inserted by=code:deposit after '{cur?.Text}': {string.Join(" → ", dep.ConvertAll(x => x.Text))}");
                 }
             }
-            PickupAfterDone(server, player, goalText, source);   // 공용 용광로 순서 6-2 (#12): a take ended Done(옮겨짐) — its pickup steps now, before T1 (off: none)
-            // 합본 ⑧ (smeltorder + bagtidy): the pickup is inserted first (its bag part looks only at the plan's own later
-            // steps, never at a ② store), then ② goes in right after the deposits — deposit → ② tidy → pickup → … → T1. ② sees the pickup
-            // takes among the later steps: PlanNeed counts no take; with no walk record a named item (the pickup's result) is kept
-            // 안 쓰는 물건 정리 X2 ② (design 2-3 · 2-9, 검수 H3): a step that ended at the main base with a step after it — the LLM's stash
-            // only, right after it (after the deposit); the last step has none (T1 puts the stash too); a report on the way: none now (the
-            // next tidy does it).
-            if (AITestSwitches.ChestSortActive && hadNext && !AIPlanShare.Soft(kind) && !ReportBusy && AtMainBase(server, player))
-            {
-                var named = AIShare.StepEndTidySteps(server, player);
-                if (named != null && named.Count > 0)
-                {
-                    int at = S.Plan.Index + 1; while (at < S.Plan.Count && S.Plan.KindOf(S.Plan.Steps()[at]) == AIPlanShare.Deposit) at++;
-                    S.Plan.InsertBefore(at, named, AIPlanShare.Tidy); S._shareWalkDirty = true;
-                    AIPlayerSpikeMod.Log($"PLAN {AIAgent.Cur.Name}: inserted by=code:tidy (②) after '{cur?.Text}': {string.Join(" → ", named.ConvertAll(x => x.Text))}");
-                }
-            }
+            PickupAfterDone(server, player, goalText, source);
             if (AIPlanShare.T1(true, S.Plan.HasNext, AtMainBase(server, player), kind))
-            {
-                BagTidyT1Held();   // 안 쓰는 물건 정리 X2 (2-9 계기 (가), 검수 M1): T1's condition held — put or not
-                var tidy = AIShare.TidySteps(new List<PlanStep>(), "T1");
-                List<PlanStep> refill = null;
-                try { var mainB = AIShare.SharedBase(); refill = BlockRefill(server, player, null, mainB.x, mainB.y, AIBody.Pos(server, player), "T1"); } catch (Exception e) { AIPlayerSpikeMod.LogError("planner: block refill at T1 failed", e); }   // crossfill X7 (4-3): the plan's end at the main base too (a leave that is no plan step)
-                if (tidy != null && tidy.Count > 0)
-                {
-                    S.Plan.InsertBefore(S.Plan.Count, tidy, AIPlanShare.Tidy); S._shareWalkDirty = true;   // N5: Index stays (index > Index)
-                    AIPlayerSpikeMod.Log($"PLAN {AIAgent.Cur.Name}: inserted by=code:tidy (T1) at the plan's end: {string.Join(" → ", tidy.ConvertAll(x => x.Text))}");
-                }
-                if (refill != null && refill.Count > 0)   // crossfill 검수: its own code kind (Refill: no tidy failure mark, no tidy_ask cut, no '넣음', not counted as the plan's take)
-                {
-                    S.Plan.InsertBefore(S.Plan.Count, refill, AIPlanShare.Refill); S._shareWalkDirty = true;
-                    AIPlayerSpikeMod.Log($"PLAN {AIAgent.Cur.Name}: inserted by=code:refill (T1) at the plan's end: {string.Join(" → ", refill.ConvertAll(x => x.Text))}");
-                }
-            }
+                BagTidyT1Held();
         }
         catch (Exception e) { AIPlayerSpikeMod.LogError("planner: deposit / tidy after a step failed", e); }
     }
 
-    // G5 · R3 2a (StartNextStep after Advance, after the lock, before C5): before a step that leaves the base, at the base — the
-    // owed deposit first, then the T2 tidy; once per step object. Returns the step that starts now (Plan.Current).
-    // §11 여러 기지: the base is the one the member is in (an outpost too: its owed goes into that outpost's chests); the T2 tidy
-    // only when that is the main base.
-    // The T2 tidy only on a long leave (5-2, 사용자 결정 2026-11-13 '그럼 규칙 넓혀'): leaving the main base, the two facts — the trip's
-    // guess and the later steps in the base (AIPlanShare.Leave, one SHARE-LEAVE line) — make it short (the deposit only) or long.
-    // doneFirst (제작 K1): which once-per-step set looks at it (a step done first once as such, its own later turn again); the
-    // facts decide its tidy as for any step.
+    // Before leaving a base, return owed items once per step (separate turns for done-first steps).
     private static PlanStep ShareBeforeStep(World server, Entity player, PlanStep st, bool doneFirst = false)
     {
         try
@@ -134,17 +86,9 @@ public static partial class AIPlanner
             float3 me = AIBody.Pos(server, player); var (mx, my, _) = AIShare.SharedBase();
             bool leavesHere = AIShare.BaseAt(me.x, me.z, out var sb) && AIPlanShare.LeavesBase(st, sb.X, sb.Y, AIShareRules.TidyRadius);
             bool leavesMain = AIShare.InMainBase(me.x, me.z) && AIPlanShare.LeavesBase(st, mx, my, AIShareRules.TidyRadius);
-            bool shortLeave = leavesMain && AIPlanShare.ShortOrLong(() => ShareLeave(server, player, st, me, mx, my, doneFirst),
-                e => AIPlayerSpikeMod.LogError($"planner: the share leave facts of '{st.Text}' failed — a long leave (deposit + T2 tidy)", e));
-            var put = AIPlanShare.Before(leavesHere, leavesMain, shortLeave);
-            if (!put.deposit) return st;
-            var all = S.Plan.Steps(); var rest = all.GetRange(S.Plan.Index, all.Count - S.Plan.Index);
+            if (!leavesHere && !leavesMain) return st;
             var dep = AIShare.DepositSteps(true, true);   // 상자분류정리 D-S1 (review-ds1 C3): leaving the base — the carried items too
-            var tidy = put.tidy ? AIShare.TidySteps(rest, "T2") : null;
             if (dep != null && dep.Count > 0) S.Plan.InsertBefore(S.Plan.Index, dep, AIPlanShare.Deposit);
-            if (tidy != null && tidy.Count > 0) S.Plan.InsertBefore(S.Plan.IndexOf(st), tidy, AIPlanShare.Tidy);
-            var refill = BlockRefill(server, player, st, leavesHere ? sb.X : mx, leavesHere ? sb.Y : my, me, "leave");   // crossfill X7 (4-3): below 150 fill blocks — taken up to 200 before leaving
-            if (refill.Count > 0) S.Plan.InsertBefore(S.Plan.IndexOf(st), refill, AIPlanShare.Refill);   // crossfill 검수: its own code kind
             if (!ReferenceEquals(S.Plan.Current, st))
             {
                 S._shareWalkDirty = true;
@@ -152,101 +96,7 @@ public static partial class AIPlanner
             }
             return S.Plan.Current;
         }
-        catch (Exception e) { AIPlayerSpikeMod.LogError("planner: deposit / tidy before a step failed", e); return S.Plan.Current ?? st; }
-    }
-
-    // crossfill X7 (2026-11-24 물건너기 설계 4-3 · 4-4 · 12절): fewer than 150 fill blocks in the bag — take steps from the base's
-    // chests (the one being left; at T1 the main base) up to 200: the kind of the walls seen round the destination when a chest holds it, else the
-    // most in the chests (more kinds when one is short); never mined on purpose — no chest holds one: a fact (once a plan). Not when this plan
-    // put fill blocks away (a stash true / a number, a store / drop step: 12절 3 — no in-and-out; the next plan keeps 200 again)
-    private static List<PlanStep> BlockRefill(World server, Entity player, PlanStep leaving, float bx, float by, float3 me, string trigger)
-    {
-        var res = new List<PlanStep>();
-        int have = AIFillCrossGame.BlocksInBag(server, player);
-        int want = AIBlockCarry.Want(have);
-        if (want <= 0) return res;
-        string src = S.Plan.Source ?? ""; float now = UnityEngine.Time.realtimeSinceStartup; var led = AIPlanner.Cur.BagStash;
-        var stash = new List<(string item, int stash)>(); foreach (var kv in led.Names) stash.Add((kv.Key, led.KeepFor(kv.Key, src, now)));
-        Func<string, bool> isFill = n => AIBrain.TryItemPublic(n, out ObjectID id, out _) && AIFillCrossGame.IsFillBlock(id);   // 검수 S2: the item words as the plan reads them
-        var own = S.Plan.Steps().FindAll(x => { var k = S.Plan.KindOf(x); return k != AIPlanShare.Deposit && k != AIPlanShare.Tidy && k != AIPlanShare.Refill; });   // 검수 S3: the code's deposit / tidy stores are no put of the plan
-        if (AIBlockCarry.PlanPutsBlocks(own.ConvertAll(x => (x.Do, x.Item)), stash, isFill)) { AIPlayerSpikeMod.Log($"BLOCKKEEP {AIAgent.Cur.Name}: {trigger} fill blocks {have} < {AIBlockCarry.RefillBelow} — not taken: this plan put fill blocks away (stash / store / drop)"); return res; }
-        var rows = AIFillCrossGame.ChestRows(server, player, bx, by, me.x, me.z);
-        var stock = new Dictionary<string, int>(StringComparer.Ordinal); foreach (var r in rows) { stock.TryGetValue(r.item, out int k); stock[r.item] = k + r.may; }
-        var near = new Dictionary<string, int>(StringComparer.Ordinal);
-        if (leaving != null && AIBlockCarry.DestTile(leaving.Where, out int dx, out int dy))
-        {
-            try { AITravel.ObserveView(server, player, true); } catch (Exception e) { AIPlayerSpikeMod.LogError("planner: view observation before destination walls failed", e); }
-            try { near = AIFillCrossGame.NearWalls(dx, dy); } catch (Exception e) { AIPlayerSpikeMod.LogError("planner: the walls round the destination failed (the chests' most then)", e); }
-        }
-        var said = new List<string>(); var takeEntries = new List<BlockRefillTakeEntry>(); int taken = 0;
-        while (want > 0)
-        {
-            string kind = AIBlockCarry.PickKind(near, stock);
-            if (kind == "") break;
-            foreach (var t in AIBlockCarry.Takes(rows, kind, want)) { res.Add(new PlanStep("take", kind, t.n, $"chest:{t.x},{t.y}")); takeEntries.Add(new BlockRefillTakeEntry(kind, have + taken, t.n, t.x, t.y)); said.Add(AIBlockCarry.TakeWords(kind, have + taken, t.n, t.x, t.y)); want -= t.n; taken += t.n; }
-            stock.Remove(kind); near.Remove(kind);
-        }
-        if (res.Count == 0) { if (S._blockNone != src) { S._blockNone = src; AIPlanner.AddEventRecord(EventRecord.StorageBlockRefillNone(have), force: false); } AIPlayerSpikeMod.Log($"BLOCKKEEP {AIAgent.Cur.Name}: {trigger} {AIBlockCarry.NoneWords(have)}"); return res; }
-        AIPlayerSpikeMod.Log($"BLOCKKEEP {AIAgent.Cur.Name}: {trigger} {string.Join("; ", said)}{(near.Count > 0 || leaving != null ? $" (destination walls: {(leaving?.Where ?? "-")})" : "")}");
-        AIPlanner.AddEventRecord(EventRecord.StorageBlockRefillTaken(takeEntries), force: false);
-        return res;
-    }
-
-    // 잠깐 나감 (5-2 T2): the two facts of st about to leave the main base — the plan's steps after it (the code's deposit / tidy passed
-    // over) and the trip's guess (AIPlanShare.TripGuess: the bag, where I stand, the nearest source the code knows of — ShareSource).
-    // Counted in code only: no outside judgment, no LLM. One SHARE-LEAVE line (with the sources used).
-    private static AIPlanShare.LeaveFacts ShareLeave(World server, Entity player, PlanStep st, float3 me, float bx, float by, bool doneFirst)
-    {
-        var all = S.Plan.Steps(); int at = all.IndexOf(st);
-        var after = at < 0 ? new List<PlanStep>() : all.GetRange(at + 1, all.Count - at - 1);
-        var bag = new Dictionary<string, int>(StringComparer.Ordinal);
-        foreach (var kv in AIBody.InventoryCounts(server, player)) { if (kv.Key == ObjectID.None) continue; string n = kv.Key.ToString(); bag[n] = (bag.TryGetValue(n, out int b) ? b : 0) + kv.Value; }
-        var view = new Dictionary<ObjectID, (double dist, string label)>[1]; var used = new List<string>();
-        var w = new K1LaterWorld
-        {
-            Bag = bag, MeX = me.x, MeY = me.z,
-            Mines = id => Enum.TryParse(id, out ObjectID o) && AIMiningData.IsMiningItem(o),
-            NearestSource = item =>
-            {
-                var r = ShareSource(server, player, me, item, view);
-                if (r.HasValue) used.Add($"{item}: {r.Value.label} {r.Value.dist.ToString("F1", System.Globalization.CultureInfo.InvariantCulture)}칸");
-                return r;
-            },
-            Total = x => AIGoalCount.Resolve(x.CountIs, false) == AIGoalCount.Total,
-        };
-        var f = AIPlanShare.Leave(st, after, S.Plan.KindOf, bx, by, AIShareRules.TidyRadius, x => AIPlanShare.TripGuess(x, w));
-        f.Source = string.Join("; ", used);
-        AIPlayerSpikeMod.Log(f.Line(AIAgent.Cur.Name, st.Text, doneFirst));
-        return f;
-    }
-
-    // the nearest source of a gather item the code knows of, from where I stand (HEAD 결정 2026-11-13: places already known only;
-    // none → null, no default walk): a remembered ore (AIMemory, as K1's K1NearestSource) and, in view now, a big root (Wood, or what
-    // roots gave: AIDrops), an object that gave the item often enough (AIDrops.GivesLikely — the field choices' D10 measure), a ripe
-    // plant / ground food that drops it (AIFoodSource.Visible), the item lying on the ground. An ore: the memory only (it keeps the ores
-    // seen). view[0]: the nearest source in view per item, from one look per decision (검수 review-1 (3): built once, then read).
-    private static (double dist, string label)? ShareSource(World server, Entity player, float3 me, string item, Dictionary<ObjectID, (double dist, string label)>[] view)
-    {
-        if (!Enum.TryParse(item, out ObjectID id) || id == ObjectID.None) return null;
-        if (item.EndsWith("Ore", StringComparison.Ordinal)) return K1NearestSource(me, item);
-        if (view[0] == null) view[0] = ShareSourcesInView(server, player, me);
-        return view[0].TryGetValue(id, out var v) ? v : ((double dist, string label)?)null;
-    }
-    private static Dictionary<ObjectID, (double dist, string label)> ShareSourcesInView(World server, Entity player, float3 me)
-    {
-        var near = new Dictionary<ObjectID, (double dist, string label)>();
-        void Near(ObjectID id, double d, string label) { if (id != ObjectID.None && (!near.TryGetValue(id, out var b) || d < b.dist)) near[id] = (d, label); }
-        try
-        {
-            var o = AIObservation.Take(server, player, true);
-            var rootGives = AIDrops.Known(AIDrops.RootSource) ? AIDrops.Likely(AIDrops.RootSource) : new List<ObjectID> { ObjectID.Wood };
-            foreach (var r in o.rootTiles) { double d = math.distance(me.xz, (float2)r.p); foreach (var g in rootGives) Near(g, d, $"보이는 큰 뿌리({r.p.x},{r.p.y})"); }
-            foreach (var ob in o.objects) if (ob.breakable) foreach (var g in AIDrops.Likely((int)ob.id)) Near(g, ob.dist, $"보이는 {ob.id}");
-            foreach (var it in o.items) Near(it.id, it.dist, $"땅에 떨어진 {it.id}");
-            foreach (var fs in AIFoodSource.Visible(server, player, me, 32)) Near(fs.info.food, fs.dist, $"보이는 {fs.id}");
-        }
-        catch (Exception e) { AIPlayerSpikeMod.LogError("planner: the share trip's sources in view failed", e); }
-        return near;
+        catch (Exception e) { AIPlayerSpikeMod.LogError("planner: deposit before a step failed", e); return S.Plan.Current ?? st; }
     }
 
     // R3 2a (Apply, right after Set and P1 · P2): a new plan at the base starts with the owed deposit — only the steps that
@@ -259,35 +109,13 @@ public static partial class AIPlanner
             if (IsInvalidUseStep(S.Plan.Current)) return;
             if (AIPlanRules.IsHostTrigger(S.PlanTrigger) || !AtAnyBase(server, player)) return;
             var dep = AIShare.DepositSteps(true);
-            if (dep == null || dep.Count == 0) { ShareFrontTidy(server, player, 0); return; }
+            if (dep == null || dep.Count == 0) return;
             var ok = dep.FindAll(x => CheckGoal(server, player, x, x.Count) == null);
-            if (ok.Count == 0) { AIPlayerSpikeMod.Log($"PLAN {AIAgent.Cur.Name}: owed deposit not put at the plan's front: none can start now"); ShareFrontTidy(server, player, 0); return; }
+            if (ok.Count == 0) { AIPlayerSpikeMod.Log($"PLAN {AIAgent.Cur.Name}: owed deposit not put at the plan's front: none can start now"); return; }
             S.Plan.InsertBefore(0, ok, AIPlanShare.Deposit); S._shareWalkDirty = true;
             AIPlayerSpikeMod.Log($"PLAN {AIAgent.Cur.Name}: inserted by=code:deposit at the plan's front: {string.Join(" → ", ok.ConvertAll(x => x.Text))}");
-            ShareFrontTidy(server, player, ok.Count);
         }
         catch (Exception e) { AIPlayerSpikeMod.LogError("planner: deposit at the plan's front failed", e); }
-    }
-    // 안 쓰는 물건 정리 X2 ① (design 2-3, 검수 M3 · 재검수 L3-3 · L3-4): a new LLM plan at the main base — after the owed deposit, the stash and the
-    // foretold torch / Special go into their role chests (FrontTidySteps reads the new plan's walk record, ReceiveFill's); only the steps
-    // that can start now. The foretold defaults go once ① used them (BagTidyAnswerEnd clears them when ① did not run).
-    private static void ShareFrontTidy(World server, Entity player, int at)
-    {
-        if (!AITestSwitches.ChestSortActive) return;
-        try
-        {
-            if (!AtMainBase(server, player)) return;
-            var tidy = AIShare.FrontTidySteps(server, player);
-            var ok = tidy.FindAll(x => CheckGoal(server, player, x, x.Count) == null);
-            if (ok.Count > 0)
-            {
-                S.Plan.InsertBefore(at, ok, AIPlanShare.Tidy); S._shareWalkDirty = true;
-                AIPlayerSpikeMod.Log($"PLAN {AIAgent.Cur.Name}: inserted by=code:tidy (①) at the plan's front: {string.Join(" → ", ok.ConvertAll(x => x.Text))}");
-            }
-            else if (tidy.Count > 0) AIPlayerSpikeMod.Log($"PLAN {AIAgent.Cur.Name}: tidy (①) not put at the plan's front: none can start now");
-        }
-        catch (Exception e) { AIPlayerSpikeMod.LogError("planner: the tidy at the plan's front failed", e); }
-        finally { S.BagStash.ClearForetold(); S.BagStash.FrontPending = false; }
     }
 
     // 공용 검수 impl-2 B-2 (impl-3 'dev-3a가 할 것' 2, impl-6): a press site (the craft button AICraft.DepositFirstCalls, the smelt put

@@ -25,7 +25,9 @@ public static partial class AIInventory
         // 7-실기2분석 B5/R10: the weapon chosen in combat (a combat wield, or the hand weapon taken at a combat build) is kept apart
         // from `weapon` (a bag-menu hold, the rule before this branch); TryChosenHand reads it only while the combat mode is on
         public Hand combatWeapon; public bool combatOn;
-        public int moved;
+        public InventoryDropProgress drop;
+        public int movedOther;
+        public int moved => goal?.kind == GoalKind.Drop ? drop.Confirmed : movedOther;
         public long goalSetMs; public bool shareShortOk;   // 공용생활 실기 1판 D2: when this goal was set (unix ms); the ① rules found nothing more for it (AllowShareShort)
         public Entity openChest;
         public readonly HashSet<string> areaRepWalks = new HashSet<string>();   // area representative walks of this character's current build (merge review L-6)
@@ -39,7 +41,20 @@ public static partial class AIInventory
     public static void Reset() { States.Remove(AIAgent.Cur); InventorySkill.ClearSpotMemo(); }   // the give's failed spots go with the world
 
     public static bool OwnsGoal(AIGoal g) => g != null && (g.kind == GoalKind.Equip || g.kind == GoalKind.Unequip || g.kind == GoalKind.Hold || g.kind == GoalKind.Take || g.kind == GoalKind.Drop || g.kind == GoalKind.Give || g.kind == GoalKind.Use || g.kind == GoalKind.Store && (g.item != ObjectID.None || g.count > 0 || g.keep >= 0 || g.slot >= 0 || !string.IsNullOrEmpty(g.where)));
-    public static void GoalSet(World world, Entity player, AIGoal g) { S.goal = g; S.done = false; S.result = ""; S.moved = 0; S.goalSetMs = AIShare.NowUnixMs; S.shareShortOk = false; S.floorGoal = null; S.floorWords = null; S.floorPut = 0; S.floorBagAfter = -1; }
+    public static void GoalSet(World world, Entity player, AIGoal g)
+    {
+        var s = S;
+        s.goal = g; s.done = false; s.result = ""; s.movedOther = 0; s.goalSetMs = AIShare.NowUnixMs; s.shareShortOk = false;
+        s.floorGoal = null; s.floorWords = null; s.floorPut = 0; s.floorBagAfter = -1;
+        if (g?.kind != GoalKind.Drop) return;
+        object owner = AIPlanner.PlanOwns(g.source) ? (object)AIPlanner.Cur.Plan.Current ?? g : g;
+        if (s.drop == null || !s.drop.Owns(owner)) s.drop = new InventoryDropProgress(owner, g.count);
+        s.done = s.drop.Complete;
+        if (s.done || s.drop.Unconfirmed) s.result = s.drop.Summary();
+    }
+    internal static bool DropUnconfirmed(PlanStep step) => S.drop?.Owns(step) == true && S.drop.Unconfirmed;
+    internal static InventoryDropProgress DropFor(AIGoal g)
+        => g?.kind == GoalKind.Drop && ReferenceEquals(g, S.goal) && ReferenceEquals(g, AIGoals.Goal) ? S.drop : null;
     // 실행층 정비 ①: the give skill noted that this goal's give lies on the floor unreceived; the planner's
     // give step's ① rules end that give then instead of waiting for its time limit
     internal const string IdleFloorSource = "idle";   // 사용자 플레이 3 G: the idle work's give (no goal) in the floor records
@@ -444,7 +459,7 @@ public static partial class AIInventory
             foreach (var candidate in result)
             {
                 var binding = AILife.ForGoal(bound);
-                binding.Mode = requestGoal.kind == GoalKind.Store ? "store" : "take"; binding.Where = requestGoal.where; binding.Slot = candidate.inventory?.from ?? -1;
+                binding.Mode = requestGoal.kind == GoalKind.Store ? "store" : "take"; binding.Where = requestGoal.where; binding.Slot = candidate.inventory == null ? -1 : GoalSourceSlot(world, candidate.inventory);
                 if (candidate.inventory != null && candidate.inventory.beforeFrom.objectID != ObjectID.None) binding.Item = candidate.inventory.beforeFrom.objectID + "#v" + candidate.inventory.beforeFrom.variation;
                 binding.RequestedCount = requestGoal.count > 0 ? math.max(0, requestGoal.count - (ReferenceEquals(requestGoal, bound) ? MovedForGoal(bound) : 0)) : 0; binding.OfferedCount = candidate.itemCount;
                 candidate.life = binding;
@@ -475,6 +490,10 @@ public static partial class AIInventory
         if (wanted == ObjectID.None && selection.Mode == "store" && selection.MatchesGoal && selection.Goal is AIGoal named && named.kind == GoalKind.Store && named.item != ObjectID.None) wanted = named.item;
         void Add(AIInventoryMove move, ObjectID item)
         {
+            if (move?.mode == "errand_take" && selection.Slot >= 0)
+            {
+                move.errandSlot = selection.Slot; move.errandExactSlot = true; move.unconfirmedNamed = true; move.key += ":s" + selection.Slot;
+            }
             if (move == null || move.key == currentKey || Stale(world, player, move) != null) return;
             var life = selection.Copy(); if (item != ObjectID.None) life.Item = item.ToString(); if (move.from >= 0) life.Slot = move.from; life = AILife.Resolve(life);
             if (AILife.RequestSatisfied(life)) return;
@@ -515,8 +534,6 @@ public static partial class AIInventory
         var memory = AIBase.KnownChests().Find(c => selection.Where == $"chest:{c.tile.x},{c.tile.y}");   // 기지 자원 동기화 #22
         if (memory == null) return null;
         var chest = AIChestPair.Visible(world, player, memory);
-        // 상자 트리 재설계: a chest that is not open now gets the errand (a store keeps its exact bag slot; a take names the
-        // item, since a remote chest's slots are not known)
         if (chest == null || S.openChest != chest.entity || chest.dist > AIBase.ChestReach)
         {
             var errands = LifeErrands(world, player, observation, currentKey, selection, memory, out _);
@@ -527,11 +544,13 @@ public static partial class AIInventory
         var inventory = world.EntityManager.GetBuffer<InventoryBuffer>(chest.entity, true); if (inventory.Length == 0) return null;
         int start = store ? MainStart(world, player) : inventory[0].startIndex;
         int end = store ? MainEnd(world, player) : start + inventory[0].size;
-        if (selection.Slot < start || selection.Slot >= end || !Read(world, source, selection.Slot, out var sourceItem) || sourceItem.objectID == ObjectID.None) return null;
+        int sourceSlot = store ? selection.Slot : start + selection.Slot;
+        if (sourceSlot < start || sourceSlot >= end || !Read(world, source, sourceSlot, out var sourceItem) || sourceItem.objectID == ObjectID.None) return null;
+        if (!store && !LifeGoalPath.Selector(selection.Item, sourceItem.objectID.ToString())) return null;
         var resolved = selection.Copy(); resolved.Item = sourceItem.objectID + "#v" + sourceItem.variation; resolved = AILife.Resolve(resolved);
         if (AILife.RequestSatisfied(resolved)) return null;
         var result = CandidatesFor(world, player, observation, currentKey, LifeQuery(resolved), resolved.MatchesGoal ? resolved.Goal as AIGoal : null);
-        var candidate = result.Find(c => c.inventory != null && c.inventory.mode == selection.Mode && c.inventory.from == selection.Slot);
+        var candidate = result.Find(c => c.inventory != null && c.inventory.mode == selection.Mode && c.inventory.from == sourceSlot);
         if (candidate != null) { candidate.life = resolved.Copy(); candidate.life.OfferedCount = candidate.itemCount; }
         return candidate;
     }
@@ -614,13 +633,6 @@ public static partial class AIInventory
         if (AIChestAreas.IsArea(where)) return InArea(where, chest);
         return where == $"chest:{chest.tile.x},{chest.tile.y}";
     }
-    // ③-2 '막힘 글을 사실대로': why a base table chest with the item and a known way gives take goal g no row (null: it may give one)
-    internal static string TakeUnusedWhy(World world, Entity player, AIGoal g, AIBase.ChestMem m, int has)
-    {
-        if (!ChestWhere(world, player, g.where, m, TakeItem(g))) return $"목표 장소({g.where}) 밖";
-        if (ShareTakeCap(m.tile, g.item, has, has) <= 0) return "다른 멤버의 몫이라 꺼낼 몫 없음";
-        return null;
-    }
     // ③-1: a main-base chest of the table, for a take
     private static bool BaseTableTake(AIBase.ChestMem chest, ObjectID takeItem) => chest != null && takeItem != ObjectID.None && AIBaseStockTake.BaseTableTake(true, true, chest.fromTable, AIShare.SharedBases(), chest.tile.x, chest.tile.y);
     // the take item ChestWhere is asked with for goal g (None: not a take)
@@ -674,27 +686,6 @@ public static partial class AIInventory
         }
         return l;
     }
-    internal static int Destination(World world, Entity entity, ContainedObjectsBuffer item, bool mainOnly, out int room)
-    {
-        room = 0; var em = world.EntityManager;
-        if (!em.Exists(entity) || !em.HasBuffer<InventoryBuffer>(entity) || !em.HasBuffer<ContainedObjectsBuffer>(entity)) return -1;
-        var inventories = em.GetBuffer<InventoryBuffer>(entity, true); int start = mainOnly ? MainStart(world, entity) : inventories.Length > 0 ? inventories[0].startIndex : 0;
-        int end = mainOnly ? MainEnd(world, entity) : inventories.Length > 0 ? inventories[0].startIndex + inventories[0].size : 0;
-        for (int i = start; i < end; i++)
-        {
-            if (!Read(world, entity, i, out var existing) || SlotAllows(world, entity, i, item) != null) continue;
-            int inventory = -1; for (int j = 0; j < inventories.Length; j++) if (i >= inventories[j].startIndex && i < inventories[j].startIndex + inventories[j].size) { inventory = j; break; }
-            if (inventory < 0 || inventories[inventory].objectsGetLockedInPlace) continue;
-            bool one = inventories[inventory].canOnlyContainOneItemPerSlot;
-            var info = Info(item);
-            if (existing.objectID == ObjectID.None) { room = info?.isStackable == true ? (one ? 1 : 9999) : 1; return i; }
-            if (!one && info?.isStackable == true && Identity(existing, item) && existing.amount < 9999) { room = 9999 - existing.amount; return i; }
-        }
-        return -1;
-    }
-    internal static bool HasStoreRoom(World world, Entity chest, ContainedObjectsBuffer item) =>
-        item.objectID != ObjectID.None && Destination(world, chest, item, false, out int room) >= 0 && room > 0;
-
     // Menu data is made from actual slots, not the goal-filtered flat choices above. Each valid destination remains
     // a separate target; the first-fit helper is retained only for the legacy preparation path.
     internal static bool MenuChestOpened(World world, Entity player, Entity chest)
@@ -732,7 +723,7 @@ public static partial class AIInventory
     private static AIGoal MenuGoalNow(World world, Entity player, AIInventoryMove move)
     {
         var g = AIGoals.Goal;
-        if (!OwnsGoal(g) || !ReferenceEquals(S.goal, g) || S.done || g.slot >= 0 && g.slot != move.from || g.item != ObjectID.None && g.item != move.beforeFrom.objectID) return null;
+        if (!OwnsGoal(g) || !ReferenceEquals(S.goal, g) || S.done || g.slot >= 0 && g.slot != GoalSourceSlot(world, move) || g.item != ObjectID.None && g.item != move.beforeFrom.objectID) return null;
         bool mode = g.kind == GoalKind.Equip && move.mode == "equip" || g.kind == GoalKind.Unequip && move.mode == "unequip" ||
             g.kind == GoalKind.Hold && move.mode == "hold" || g.kind == GoalKind.Store && move.mode == "store" ||
             g.kind == GoalKind.Take && move.mode == "take" || g.kind == GoalKind.Drop && move.mode == "drop" || g.kind == GoalKind.Give && move.mode == "give" ||
@@ -754,27 +745,6 @@ public static partial class AIInventory
         return g;
     }
     internal static int MenuRequestedCount(AIGoal goal) => goal != null && goal.count > 0 ? math.max(0, goal.count - S.moved) : 0;
-    internal static int MenuMaximum(World world, Entity player, AIInventoryMove move)
-    {
-        int maximum = Quantity(move.beforeFrom);
-        if (move.UsesSingleSlotQuantity) return 1;
-        if (move.IsBagAmountMove)
-        {
-            var em = world.EntityManager;
-            if (!em.HasBuffer<InventoryBuffer>(move.toEntity)) return 0;
-            int inventory = -1; var inventories = em.GetBuffer<InventoryBuffer>(move.toEntity, true);
-            for (int i = 0; i < inventories.Length; i++) if (move.to >= inventories[i].startIndex && move.to < inventories[i].startIndex + inventories[i].size) { inventory = i; break; }
-            if (inventory < 0) return 0;
-            if (inventories[inventory].objectsGetLockedInPlace) return 0;
-            bool stack = Info(move.beforeFrom)?.isStackable == true;
-            int room = move.beforeTo.objectID == ObjectID.None ? stack && !inventories[inventory].canOnlyContainOneItemPerSlot ? 9999 : 1 :
-                stack && !inventories[inventory].canOnlyContainOneItemPerSlot && Identity(move.beforeFrom, move.beforeTo) ? math.max(0, 9999 - move.beforeTo.amount) : 0;
-            maximum = math.min(maximum, room);
-        }
-        var goal = MenuGoal(world, player, move);
-        if (move.mode == "store" && goal != null && goal.keep >= 0) maximum = math.min(maximum, math.max(0, Available(world, player, move.beforeFrom.objectID) - goal.keep));
-        return maximum;
-    }
     // 2026-11-08 빈 선택지 B4: items whose own game use is the held secondary (eat / cast) or an instrument note.
     // ---- 상자 심부름 (상자 트리 재설계, 사용자 결정 2026-11-10): chest work chosen to the end from afar
     internal static bool Errand(string mode) => mode != null && mode.StartsWith("errand_", StringComparison.Ordinal);
@@ -833,51 +803,11 @@ public static partial class AIInventory
     internal static string ErrandNoWayText(string where, string route) => $"상자 {where}로 가는 {route} — 이 상자 심부름은 지금 실행 선택지 없음";
     internal static AIBase.ChestMem ErrandMemory(AIInventoryMove m) => AIBase.KnownChests().Find(c => c.id == m.errandChest && math.all(c.tile == m.errandTile));
     // Units of an item kind in a chest now (variation -1 = any variation).
-    internal static int ChestCount(World world, Entity chest, ObjectID id, int variation)
-    {
-        var em = world.EntityManager; if (!em.HasBuffer<InventoryBuffer>(chest)) return 0;
-        var inv = em.GetBuffer<InventoryBuffer>(chest, true); if (inv.Length == 0) return 0; int n = 0;
-        for (int i = inv[0].startIndex; i < inv[0].startIndex + inv[0].size; i++)
-            if (Read(world, chest, i, out var x) && x.objectID == id && (variation < 0 || x.variation == variation)) n += Quantity(x);
-        return n;
-    }
-    // Units of this item the chest can still take (empty slots and same stacks), as the game's slot rules allow.
-    internal static int ChestRoom(World world, Entity chest, ContainedObjectsBuffer item)
-    {
-        var em = world.EntityManager; if (item.objectID == ObjectID.None || !em.HasBuffer<InventoryBuffer>(chest)) return 0;
-        var inv = em.GetBuffer<InventoryBuffer>(chest, true); if (inv.Length == 0 || inv[0].objectsGetLockedInPlace || inv[0].cantAddObjectsToInventory) return 0;
-        bool stack = Info(item)?.isStackable == true && !inv[0].canOnlyContainOneItemPerSlot; long room = 0;
-        for (int i = inv[0].startIndex; i < inv[0].startIndex + inv[0].size; i++)
-        {
-            if (!Read(world, chest, i, out var x) || SlotAllows(world, chest, i, item) != null) continue;
-            if (x.objectID == ObjectID.None) room += stack ? 9999 : 1;
-            else if (stack && Identity(x, item)) room += math.max(0, 9999 - x.amount);
-        }
-        return (int)math.min(room, int.MaxValue);
-    }
     internal static AIInventoryMove ErrandMove(string mode, AIBase.ChestMem memory, ObjectID item, int variation, int count, int from, ContainedObjectsBuffer source, string label)
     {
         int remembered = memory != null && item != ObjectID.None && memory.items != null && memory.items.TryGetValue(item, out int r) ? r : -1;
         return new AIInventoryMove { mode = mode, label = label, errandTile = memory.tile, errandChest = memory.id, errandItem = item, errandVariation = variation, errandRemembered = remembered,
             count = math.max(1, count), from = from, beforeFrom = source, key = $"inventory:{mode}:{memory.tile.x},{memory.tile.y}:{(int)item}:{variation}:{from}:{count}", normalizedKey = $"inventory:{mode}:#,#:#:#:#:#" };
-    }
-    private static FailureReasonFact? ErrandStaleFact(World world, Entity player, AIInventoryMove m)
-    {
-        var mem = ErrandMemory(m);
-        if (mem == null) return FailureReasonFact.Fixed("고른 상자의 기억이 사라짐(부서졌거나 다른 것으로 바뀜)");
-        string gate = Gate(world, player); if (gate != null) return FailureReasonFact.Fixed(gate);
-        if (m.mode == "errand_store")
-        {
-            if (!Read(world, player, m.from, out var now) || !now.EqualsExact(m.beforeFrom) || !(IsCarried(world, player, m.from) || IsGear(world, player, m.from))) return FailureReasonFact.Fixed("넣을 물품의 칸/상태가 바뀜");
-            if (Quantity(now) < m.count) return FailureReasonFact.Fixed("넣을 수량보다 가방 물품이 적음");
-            if (IsGear(world, player, m.from)) { var capacity = CapacityAfterRemovalFact(world, player, m.from); if (capacity.HasValue) return capacity; }
-        }
-        if (m.mode == "errand_equip" && !GearSlots(world, player).Exists(x => x.name == m.destination)) return FailureReasonFact.Fixed("고른 착용 칸이 지금 활성 장비에 없음");
-        // 가방상자 검수 2 s7: the hotbar room is known before the walk (the bag now), so it is not found only at the chest
-        if (m.mode == "errand_hold" && ChestHoldSlot(world, player, m.errandItem) < 0) return FailureReasonFact.Fixed("핫바에 빈 칸이 없고 남은 칸이 손에 든 물품·장비·도구뿐이라 맞바꾸지 않음(핫바 칸 하나를 비우면 됨)");
-        if (m.mode == "errand_take" && !CarriedHasRoomForTake(world, player, m.errandItem, MenuVisibleChest(world, player, mem), m.errandVariation, m.errandSlot))
-            return FailureReasonFact.Fixed("가방·파우치에 꺼낸 물품을 받을 자리가 없음");
-        return null;
     }
     // D7, 검수 1 F1 정정 (2026-11-10): only the leash is cast without being consumed (Casting.cs ThrowLeash). A scanner and a
     // summoning idol (ScannerCD) are consumed when they work (Casting.cs Scan / SummonEntity make ScanRequestCD
@@ -1074,13 +1004,13 @@ public static partial class AIInventory
             int end = storing ? MainEnd(world, player) : ci[0].startIndex + ci[0].size;
             for (int i = start; i < end; i++)
             {
-                if ((g.slot >= 0 && g.slot != i) || !Read(world, source, i, out var item) || item.objectID == ObjectID.None || (g.item != ObjectID.None && item.objectID != g.item)) continue;
+                if ((g.slot >= 0 && g.slot != (storing ? i : i - start)) || !Read(world, source, i, out var item) || item.objectID == ObjectID.None || (g.item != ObjectID.None && item.objectID != g.item)) continue;
                 if (storing && g.item == ObjectID.None && g.slot < 0 && !AIBase.StorableKind(world, item.objectID, item.variation)) continue;
                 int remaining = g.count > 0 ? g.count - (progress && ReferenceEquals(g, progressGoal) ? S.moved : 0) : 0; if (g.count > 0 && remaining <= 0) continue;
                 int total = storing ? Available(world, player, item.objectID) : Quantity(item);
                 int count = AIInventoryRules.MoveCount(total, Quantity(item), remaining, storing ? g.keep : 0);
-                int dest = Destination(world, target, item, !storing, out int room); count = math.min(count, room);
-                if (!storing) count = ShareTakeCap(world, chest.entity, item.objectID, count);   // 공용생활 M4 (커밋 7)
+                int dest = storing ? Destination(world, target, item, false, out int room) : CarriedDestination(world, player, item, out room); count = math.min(count, room);
+                if (!storing) count = ShareTakeCap(world, chest.entity, item.objectID, count, record: false);   // 공용생활 M4 (커밋 7)
                 if (dest < 0 || count <= 0 || !Read(world, target, dest, out var beforeTo)) continue;
                 var move = new AIInventoryMove { mode = storing ? "store" : "take", key = $"inventory:{(storing ? "store" : "take")}:{chest.entity.Index}.{chest.entity.Version}:{i}:{item.objectID}:v{item.variation}:{item.auxDataIndex}:{item.variationUpdateCount}:{dest}:{count}", normalizedKey = $"inventory:{(storing ? "store" : "take")}:#:#:{item.objectID}:v#:#:#:#:#", label = $"{(storing ? "보관" : "꺼내기")} {Text(item)} {count}개, 출발 슬롯 {i} → 목적 슬롯 {dest}, 상자 chest:{memory.tile.x},{memory.tile.y}{(storing && g.keep >= 0 ? $", 가방에 {g.keep}개 남김" : "")}", fromEntity = source, toEntity = target, from = i, to = dest, beforeFrom = item, beforeTo = beforeTo, count = count, goal = progressGoal, chest = chest.entity };
                 if (move.key != key && Stale(world, player, move) == null) result.Add(Candidate(move, progress));
@@ -1211,11 +1141,15 @@ public static partial class AIInventory
     }
 
     public static string Stale(World world, Entity player, AIInventoryMove m) => StaleFact(world, player, m)?.Text;
-    public static FailureReasonFact? StaleFact(World world, Entity player, AIInventoryMove m)
+    public static FailureReasonFact? StaleFact(World world, Entity player, AIInventoryMove m) => StaleFact(world, player, m, out _);
+    internal static FailureReasonFact? StaleFact(World world, Entity player, AIInventoryMove m, out ErrandFailKind kind)
     {
+        kind = ErrandFailKind.Other;
         if (m == null) return FailureReasonFact.Fixed("물품 선택 없음");
         if (m.goal != null && !ReferenceEquals(m.goal, AIGoals.Goal)) return FailureReasonFact.Fixed("이 물품 선택의 원래 목표가 이미 바뀜");
-        if (Errand(m.mode)) return ErrandStaleFact(world, player, m);
+        if (Errand(m.mode)) return ErrandStaleFact(world, player, m, out kind);
+        if (m.mode == "take" && m.goal?.kind == GoalKind.Take && !CurrentTake(world, player, m, m.goal))
+            return FailureReasonFact.Fixed("꺼내기 목표의 출발 칸 또는 요청 잔량이 바뀜");
         if (!BaseTableTakeMove(world, player, m))   // 기지 자원 원칙 ③-1: a take's base where also holds a main-base table chest
             if (IsBaseWhere(m.goal?.where) && (m.mode == "inspect" || m.IsChestTransfer) && world.EntityManager.Exists(m.chest) && world.EntityManager.HasComponent<LocalTransform>(m.chest) && !BaseWhereChest(world, player, m.goal, AIBody.TileOf(world.EntityManager.GetComponentData<LocalTransform>(m.chest).Position))) return FailureReasonFact.Fixed("명시한 기지에서 현재 관측·조작할 상자 선택이 아님");
         string gate = Gate(world, player); if (gate != null) return FailureReasonFact.Fixed(gate);
@@ -1246,8 +1180,21 @@ public static partial class AIInventory
                 m.mode == "take" && fromChest && IsCarried(world, player, m.to) ||
                 (m.mode == "equip" || m.mode == "hold") && m.swap && fromChest;
             if (!ok) return FailureReasonFact.Fixed("허용된 가방/상자 이동과 선택이 다름");
+            if (m.IsChestTransfer && Read(world, m.fromEntity, m.from, out var source)
+                && (source.objectID != m.beforeFrom.objectID || Quantity(source) < m.count))
+            {
+                kind = fromChest ? ErrandFailKind.MissingItem : ErrandFailKind.NoItem;
+                return FailureReasonFact.Fixed(fromChest ? "꺼내려던 상자 칸의 물품 수량 부족" : "보관하려던 가방 칸의 물품 수량 부족");
+            }
             // 공용생활 M4 (1-8, 커밋 7): a take out of a base chest takes no more than I may use (others' claims and backed shares left out)
-            if (m.mode == "take" && fromChest && ShareTakeCap(world, m.chest, m.beforeFrom.objectID, m.count) < m.count) return FailureReasonFact.Fixed("공용: 남의 계획 몫이라 꺼내지 않음(그 상자의 이 수는 다른 멤버 계획이 잡음)");
+            if (m.mode == "take" && fromChest && ShareTakeCap(world, m.chest, m.beforeFrom.objectID, m.count, record: false) < m.count)
+            { kind = ErrandFailKind.ShareShort; return FailureReasonFact.Fixed("공용: 꺼낼 내 몫 부족"); }
+            if (m.IsChestTransfer && Read(world, m.toEntity, m.to, out var destination)
+                && SlotRoom(world, m.toEntity, m.to, m.beforeFrom, destination) < m.count)
+            {
+                kind = fromChest ? ErrandFailKind.BagNoRoom : ErrandFailKind.ChestFull;
+                return FailureReasonFact.Fixed(fromChest ? "가방·파우치의 선택한 칸에 받을 공간 부족" : "상자의 선택한 칸에 넣을 공간 부족");
+            }
         }
         if (m.IsAmountMove)
         {
@@ -1259,7 +1206,7 @@ public static partial class AIInventory
             string allows = SlotAllows(world, m.toEntity, m.to, from); if (allows != null) return FailureReasonFact.Fixed(allows);
             if (maintenance && to.objectID != ObjectID.None) return FailureReasonFact.Fixed("정비 투입/회수의 선택 목적 슬롯이 더는 비어 있지 않음");
             if (m.mode == AIInventoryMove.ForgePut) { var capacity = CapacityAfterRemovalFact(world, player, m.from); if (capacity.HasValue) return capacity; }
-            if (m.goal != null && m.mode == "store" && Available(world, player, from.objectID) - m.count < math.max(0, m.goal.keep)) return FailureReasonFact.Fixed("남길 수량보다 가방 물품이 줄어듦");
+            if (m.goal != null && m.mode == "store" && Available(world, player, from.objectID) - m.count < math.max(0, m.goal.keep)) { kind = ErrandFailKind.NoItem; return FailureReasonFact.Fixed("남길 수량보다 가방 물품이 줄어듦"); }
             return null;
         }
         if (!chestSide && (m.fromEntity != player || m.toEntity != player)) return FailureReasonFact.Fixed("아직 연결되지 않은 외부 인벤토리 동작");
@@ -1268,6 +1215,8 @@ public static partial class AIInventory
         if (a.objectID == ObjectID.None) return FailureReasonFact.Fixed("출발 슬롯이 비어 있음");
         if (m.IsFloorMove)
         {
+            if (m.mode == "drop" && (m.goal != null ? DropFor(m.goal)?.CanSend(m.count) != true : AIGoals.Goal?.kind == GoalKind.Drop))
+                return FailureReasonFact.Fixed("내려놓기 목표의 남은 수량 또는 전송 상태가 바뀜");
             bool gearSource = IsGear(world, player, m.from);
             if (!(IsCarried(world, player, m.from) || gearSource) || m.count <= 0 || Quantity(a) < m.count || gearSource && m.count != 1) return FailureReasonFact.Fixed("내려놓을 가방·파우치·착용 물품/수량이 바뀜");
             if (gearSource) { var capacity = CapacityAfterRemovalFact(world, player, m.from); if (capacity.HasValue) return capacity; }
@@ -1435,25 +1384,18 @@ public static partial class AIInventory
     }
     // 공용생활 M4 (1-8, 커밋 7): of count of item to take out of this chest, what I may take (AIShare.ChestTakeAllowed: a base chest the
     // board knows, others' claims and backed shares left out). On error the requested count is kept.
-    internal static int ShareTakeCap(World world, Entity chest, ObjectID item, int count)
+    internal static int ShareTakeCap(World world, Entity chest, ObjectID item, int count, bool record = true)
     {
         if (count > 0 && item != ObjectID.None && chest != Entity.Null)
             try
             {
                 var em = world.EntityManager; if (!em.Exists(chest) || !em.HasComponent<LocalTransform>(chest)) return count;
                 var t = AIBody.TileOf(em.GetComponentData<LocalTransform>(chest).Position);
-                AIBaseStockReader.ReadOne(world, chest, "take cap");
+                if (record) AIBaseStockReader.ReadOne(world, chest, "take cap");
                 int inChest = 0;
                 if (em.HasBuffer<InventoryBuffer>(chest)) { var inv = em.GetBuffer<InventoryBuffer>(chest, true); if (inv.Length > 0) for (int i = inv[0].startIndex; i < inv[0].startIndex + inv[0].size; i++) if (Read(world, chest, i, out var x) && x.objectID == item) inChest += Quantity(x); }
-                return math.max(0, AIShare.ChestTakeAllowed(item.ToString(), t.x, t.y, inChest, count, out _));
+                return math.max(0, AIShare.ChestTakeAllowed(item.ToString(), t.x, t.y, inChest, count, out _, record));
             }
-            catch (Exception e) { AIPlayerSpikeMod.LogError("inventory: share take cap failed (as before)", e); }
-        return count;
-    }
-    internal static int ShareTakeCap(int2 tile, ObjectID item, int inChest, int count)
-    {
-        if (count > 0 && item != ObjectID.None)
-            try { return math.max(0, AIShare.ChestTakeAllowed(item.ToString(), tile.x, tile.y, inChest, count, out _)); }
             catch (Exception e) { AIPlayerSpikeMod.LogError("inventory: share take cap failed (as before)", e); }
         return count;
     }
@@ -1490,9 +1432,9 @@ public static partial class AIInventory
         if (move.goal != null && ReferenceEquals(move.goal, AIGoals.Goal) && ReferenceEquals(S.goal, move.goal))
         {
             bool transfer = move.IsChestTransfer || move.IsFloorMove;
-            if (transfer) S.moved += math.max(0, moved);
+            if (transfer && move.mode != "drop") S.movedOther += math.max(0, moved);
             S.done = !transfer || move.goal.count > 0 && S.moved >= move.goal.count || move.mode == "store" && move.goal.count <= 0 && StoreRemaining(world, player, move.goal) == 0;
-            S.result = result + (transfer ? $" · 이 목표의 확인된 이동 {S.moved}/{(move.goal.count > 0 ? move.goal.count.ToString() : "대상 전량(남길 수량 제외)")}" : "");
+            S.result = result + (transfer && move.mode != "drop" ? $" · 이 목표의 확인된 이동 {S.moved}/{(move.goal.count > 0 ? move.goal.count.ToString() : "대상 전량(남길 수량 제외)")}" : "");
         }
     }
     // wall (가방상자 실기결함 1): false for a big root or an object — a chosen beam weapon does not serve it (its ray passes
@@ -1559,9 +1501,10 @@ public sealed partial class InventorySkill : AISkill, ILifeResult
     public int ConfirmedReceived { get; private set; }
     public int RequestedWork => _move?.count ?? 0;
     public string ResultStage { get; private set; } = "미실행";
-    public override bool SuppressFailureReport => _move != null && _move.silentFailure;
+    public override bool SuppressFailureReport => _move != null && _move.silentFailure || _drop?.Unconfirmed == true;
     // Chest errand facts preserved past completion/cancel (mode, goal kind, failure kind/unseen, sort request/timeout).
     public string ErrandMode => _move != null && AIInventory.Errand(_move.mode) ? _move.mode : "";
+    public ObjectID ErrandItem => _move != null && AIInventory.Errand(_move.mode) ? _move.errandItem : ObjectID.None;
     public GoalKind MoveGoalKind => _move?.goal?.kind ?? GoalKind.None;
     public ErrandFailKind ErrandFail { get; private set; }
     public bool ErrandUnseen { get; private set; }
@@ -1590,11 +1533,15 @@ public sealed partial class InventorySkill : AISkill, ILifeResult
     private string _deliveryObservation = "";
     private string _deliveryObservationShape = "";
     private const float SortTimeoutSeconds = 8f;
-    private readonly bool _tidyRestore;
+    private const float AutoBagSortTimeoutSeconds = 1f;
+    private readonly bool _tidyRestore, _autoBagSort;
+    private InventoryDropProgress _drop;
+    private string _pickupTarget;
     private bool _ambiguousFloor;
     private bool _otherRecipient;
-    public InventorySkill(AIInventoryMove move, bool tidyRestore = false)
+    public InventorySkill(AIInventoryMove move, bool tidyRestore = false, bool autoBagSort = false)
     {
+        _autoBagSort = autoBagSort && move?.mode == "sort_bag";
         _move = move; _tidyRestore = tidyRestore; _exchange = move == null ? null : new InventorySwapProgress(AIInventory.Stamp(move.beforeFrom), AIInventory.Stamp(move.beforeTo));
         Name = "가방 조작";
         string rawKey = move?.key ?? "inventory:missing";
@@ -1602,8 +1549,12 @@ public sealed partial class InventorySkill : AISkill, ILifeResult
     }
     public override bool Start(World world, Entity player, float now)
     {
-        var stale = AIInventory.StaleFact(world, player, _move);
-        if (stale.HasValue) { Status = SkillStatus.Failed; SetFailure(stale.Value); return false; }
+        var stale = AIInventory.StaleFact(world, player, _move, out var kind);
+        if (stale.HasValue)
+        {
+            ErrandFail = kind;
+            Status = SkillStatus.Failed; SetFailure(stale.Value); return false;
+        }
         if (AIInventory.Errand(_move.mode) && !_move.silentFailure) _errandGoal = AIGoals.Goal;
         if (_move.mode == "inspect" || _move.IsAmountMove || _move.IsFloorMove || AIInventoryBulk.Owns(_move.mode) || AIInventory.Errand(_move.mode)) { Facts.Add(_move.label); return true; }
         if (!AIInventory.Read(world, _move.fromEntity, _move.from, out var from) || !AIInventory.Read(world, _move.toEntity, _move.to, out var to) || !_exchange.MayRequest(AIInventory.Stamp(from), AIInventory.Stamp(to))) { Status = SkillStatus.Failed; SetFailure(FailureReasonFact.Fixed("교환할 슬롯 상태가 이미 바뀜")); return false; }
@@ -1612,6 +1563,8 @@ public sealed partial class InventorySkill : AISkill, ILifeResult
     public override BodyInput Tick(World world, Entity player, float now)
     {
         _pressSlot = -1;
+        if (!_sent && _move.mode == "take" && _move.goal?.kind == GoalKind.Take && !AIInventory.CurrentTake(world, player, _move, _move.goal))
+            return Finish(SkillStatus.Cancelled, "꺼내기 목표가 바뀌어 전송 중단");
         if (_move.mode == "inspect") return InspectTick(world, player, now);
         if (AIInventory.Errand(_move.mode)) return ErrandTick(world, player, now);
         if (AIInventoryBulk.Owns(_move.mode)) return BulkTick(world, player, now);
@@ -1619,7 +1572,8 @@ public sealed partial class InventorySkill : AISkill, ILifeResult
         if (_move.IsFloorMove) return DropTick(world, player, now);
         if (!_sent)
         {
-            var stale = AIInventory.StaleFact(world, player, _move); if (stale.HasValue) return Finish(SkillStatus.Failed, stale.Value);
+            var stale = AIInventory.StaleFact(world, player, _move, out var kind);
+            if (stale.HasValue) { ErrandFail = kind; return Finish(SkillStatus.Failed, stale.Value); }
             _sent = true; _sentAt = now;
             if (_move.IsChestTransfer) _postedRun = AIExperience.CurrentOpenRunId();
             if (_move.from != _move.to || _move.fromEntity != _move.toEntity)
@@ -1819,6 +1773,11 @@ public sealed partial class InventorySkill : AISkill, ILifeResult
             if (_move.chest != Entity.Null) { AIBase.NoteOpened(world, _move.chest); }
             AIInventory.Completed(world, player, _move, changed, moved); return Finish(SkillStatus.Done, changed);
         }
+        if (_autoBagSort && now - _sentAt >= AutoBagSortTimeoutSeconds)
+        {
+            BulkTimedOut = true;
+            return Finish(SkillStatus.Failed, FailureReasonFact.Fixed($"자동 가방 정렬 요청 후 {(int)AutoBagSortTimeoutSeconds}초 동안 정렬만의 칸 변화 미확인(재요청 없음)", "자동 가방 정렬 요청 후 #초 동안 정렬만의 칸 변화 미확인(재요청 없음)"));
+        }
         if (now - _sentAt > SortTimeoutSeconds) { BulkTimedOut = true; return Finish(SkillStatus.Failed, FailureReasonFact.Fixed("정리 요청 후 8초 동안 정리 결과를 확인하지 못함 — 이미 정렬됐거나 옮길 같은 물품·빈 자리가 없었을 수 있음, 또는 줍기 등 다른 칸 변화가 섞여 정렬만의 결과를 가려내지 못함(재요청 없음)", "정리 요청 후 #초 동안 정리 결과를 확인하지 못함 — 이미 정렬됐거나 옮길 같은 물품·빈 자리가 없었을 수 있음, 또는 줍기 등 다른 칸 변화가 섞여 정렬만의 결과를 가려내지 못함(재요청 없음)")); }
         if (now - _sentAt > 3f) ObserveOnce("inventory-bulk-pending", "정리 요청 후 칸 변화를 아직 확인하지 못함");
         return BodyInput.Idle;
@@ -1853,7 +1812,7 @@ public sealed partial class InventorySkill : AISkill, ILifeResult
         if (status == SkillStatus.Failed) { ErrandFail = kind; ErrandUnseen = kind == ErrandFailKind.WalkBlocked && unseen; }
         // Records failed errand metadata bound to its goal, chest tile, errand key, and structured unseen-terrain flag.
         if (_move == null || !_move.silentFailure)
-            if (record && status == SkillStatus.Failed && _move != null) AIBase.ErrandEnded(_move.errandTile, reason, _errandGoal, true, kind, Key ?? _move.key ?? "", unseen);
+            if (record && status == SkillStatus.Failed && _move != null) AIBase.ErrandEnded(_move.errandTile, reason, _errandGoal, true, kind, Key ?? _move.key ?? "", unseen, _move.mode, _move.errandItem);
         if (end.HasValue) End = end.Value;
         return Finish(status, reason);
     }
@@ -1864,7 +1823,7 @@ public sealed partial class InventorySkill : AISkill, ILifeResult
         AIInventory.CloseChest();
         if (status == SkillStatus.Failed) { ErrandFail = kind; ErrandUnseen = kind == ErrandFailKind.WalkBlocked && unseen; }
         if (_move == null || !_move.silentFailure)
-            if (status == SkillStatus.Failed && _move != null) AIBase.ErrandEnded(_move.errandTile, failure.Text, _errandGoal, true, kind, Key ?? _move.key ?? "", unseen);
+            if (status == SkillStatus.Failed && _move != null) AIBase.ErrandEnded(_move.errandTile, failure.Text, _errandGoal, true, kind, Key ?? _move.key ?? "", unseen, _move.mode, _move.errandItem);
         if (end.HasValue) End = end.Value;
         return Finish(status, failure);
     }
@@ -1897,6 +1856,7 @@ public sealed partial class InventorySkill : AISkill, ILifeResult
 
     private BodyInput ErrandTick(World world, Entity player, float now)
     {
+        if (TakeErrandReplaced()) return CancelTakeErrand(world, player, now);
         var memory = AIInventory.ErrandMemory(_move);
         string where = $"chest:{_move.errandTile.x},{_move.errandTile.y}";
         const string whereShape = "chest:#,#";
@@ -2031,16 +1991,20 @@ public sealed partial class InventorySkill : AISkill, ILifeResult
             if (_move.mode == "errand_take" || _move.mode == "errand_equip" || _move.mode == "errand_hold")
             {
                 PrepareFailure($"{AIUnusedMove.SlotGone}: {_move.errandItem} 칸 #(내구 #) — 꺼내지 않음. 지금 상자 {nowShape}", chestTarget);
-                if (_move.errandSlot >= 0 && _move.mode == "errand_take" && !ErrandGearSlot(world)) return ErrandEnd(world, SkillStatus.Failed, $"{AIUnusedMove.SlotGone}: {_move.errandItem} 칸 {_move.errandSlot}(내구 {_move.errandDur}) — 꺼내지 않음. 지금 상자 {nowText}", ErrandFailKind.Other);   // X7b: that very slot, else the same three in the chest
+                if (_move.errandSlot >= 0 && !_move.errandExactSlot && _move.mode == "errand_take" && !ErrandGearSlot(world)) return ErrandEnd(world, SkillStatus.Failed, $"{AIUnusedMove.SlotGone}: {_move.errandItem} 칸 {_move.errandSlot}(내구 {_move.errandDur}) — 꺼내지 않음. 지금 상자 {nowText}", ErrandFailKind.Other);   // X7b: that very slot, else the same three in the chest
                 PrepareFailure(null);
-                int has = AIInventory.ChestCount(world, _errandBox, _move.errandItem, _move.errandVariation);
+                if (!AIInventory.TryErrandCount(world, _errandBox, _move, out int has))
+                    return ErrandEndFact(world, SkillStatus.Failed, FailureReasonFact.Fixed("열어 본 상자의 내용을 읽지 못함"));
+                if (_move.errandExactSlot && has == 0)
+                    return ErrandEndFact(world, SkillStatus.Failed, FailureReasonFact.Fixed($"지정한 상자 {_move.errandSlot}번 칸에 {_move.errandItem} 없음", "지정한 상자 #번 칸에 물품 없음", reasonTarget: chestTarget), ErrandFailKind.MissingItem);
                 if (_move.unconfirmedNamed && has > 0 && has < _move.count) _move.count = has;
                 if (has < _move.count)
                     return ErrandEndFact(world, SkillStatus.Failed, FailureReasonFact.Fixed($"열어 보니 기억과 다름: {_move.errandItem} 기억 {(_move.errandRemembered >= 0 ? _move.errandRemembered + "개" : "모름")} → 지금 {has}개(꺼내려던 {_move.count}개). 꺼내지 않음 — 지금 상자 {nowText}", $"열어 보니 기억과 다름: {_move.errandItem} 기억 {(_move.errandRemembered >= 0 ? "#개" : "모름")} → 지금 #개(꺼내려던 #개). 꺼내지 않음 — 지금 상자 {nowShape}", reasonTarget: chestTarget), ErrandFailKind.MissingItem);
             }
             else if (_move.mode == "errand_store")
             {
-                int room = AIInventory.ChestRoom(world, _errandBox, _move.beforeFrom);
+                if (!AIInventory.TryChestRoom(world, _errandBox, _move.beforeFrom, out int room))
+                    return ErrandEndFact(world, SkillStatus.Failed, FailureReasonFact.Fixed("열어 본 상자의 칸을 읽지 못함"));
                 if (room < _move.count)
                     return ErrandEndFact(world, SkillStatus.Failed, FailureReasonFact.Fixed($"열어 보니 {_move.beforeFrom.objectID} {_move.count}개가 다 들어가지 않음(지금 넣을 수 있는 양 {room}개). 넣지 않음 — 지금 상자 {nowText}", $"열어 보니 {_move.beforeFrom.objectID} #개가 다 들어가지 않음(지금 넣을 수 있는 양 #개). 넣지 않음 — 지금 상자 {nowShape}", reasonTarget: chestTarget), ErrandFailKind.ChestFull);
             }
@@ -2069,15 +2033,25 @@ public sealed partial class InventorySkill : AISkill, ILifeResult
         {
             if (_errandSub == null)
             {
-                if (_errandLeft <= 0) return ErrandFinish(world, player);
-                var next = ErrandNextMove(world, player);
+                if (GoalTake && _errandGoal.count > 0) _errandLeft = math.min(_errandLeft, AIInventory.MenuRequestedCount(_errandGoal));
+                if (_errandLeft <= 0) return _errandMoved > 0 ? ErrandFinish(world, player) : CancelTakeErrand(world, player, now);
+                var next = ErrandNextMove(world, player, out var rejected);
+                if (next == null && _errandMoved == 0 && rejected != ErrandFailKind.Other)
+                {
+                    string why = rejected == ErrandFailKind.BagNoRoom ? AIInventory.BagRoomWords
+                        : rejected == ErrandFailKind.ChestFull ? "상자에 넣을 공간 부족"
+                        : rejected == ErrandFailKind.ShareShort ? "공용: 꺼낼 내 몫 부족"
+                        : rejected == ErrandFailKind.NoItem ? "가방에 보관할 물품 없음" : "상자에 꺼낼 품목 없음";
+                    return ErrandEndFact(world, SkillStatus.Failed, FailureReasonFact.Fixed(why), rejected);
+                }
                 if (next == null) return _errandMoved > 0 ? ErrandFinish(world, player) : ErrandEndFact(world, SkillStatus.Failed, _move.mode == "errand_hold"
                     ? FailureReasonFact.Fixed($"상자 {where}를 열었지만 {_move.errandItem}을(를) 넣을 핫바 칸이 없음 — 빈 칸이 없고 남은 칸이 손에 든 물품·장비·도구뿐이라 맞바꾸지 않음", $"상자 {whereShape}를 열었지만 {_move.errandItem}을(를) 넣을 핫바 칸이 없음 — 빈 칸이 없고 남은 칸이 손에 든 물품·장비·도구뿐이라 맞바꾸지 않음")
                     : _move.mode == "errand_equip"
                         ? FailureReasonFact.Fixed($"상자 {where}를 열었지만 {_move.errandItem}을(를) {_move.destination}에 착용할 수 없음(칸·물품 조건)", $"상자 {whereShape}를 열었지만 {_move.errandItem}을(를) {_move.destination}에 착용할 수 없음(칸·물품 조건)")
                         : FailureReasonFact.Fixed($"상자 {where}를 열었지만 옮길 칸을 찾지 못함(옮긴 {_errandMoved}/{_move.count}개)", $"상자 {whereShape}를 열었지만 옮길 칸을 찾지 못함(옮긴 #/#개)"), ErrandFailKind.Other);
+                if (GoalTake && !AIInventory.CurrentTake(world, player, next, _errandGoal)) return CancelTakeErrand(world, player, now);
                 _errandSub = new InventorySkill(next);
-                if (!_errandSub.Start(world, player, now)) { var no = _errandSub; _errandSub = null; return _errandMoved > 0 ? ErrandFinish(world, player) : ErrandEnd(world, SkillStatus.Failed, Carry(no, ""), ErrandFailKind.Other); }
+                if (!_errandSub.Start(world, player, now)) { var no = _errandSub; _errandSub = null; return _errandMoved > 0 ? ErrandFinish(world, player) : ErrandEnd(world, SkillStatus.Failed, Carry(no, ""), no.ErrandFail == ErrandFailKind.None ? ErrandFailKind.Other : no.ErrandFail); }
             }
             var input = _errandSub.Tick(world, player, now);
             if (_errandSub.Status == SkillStatus.Running) { ResultStage = $"상자 {where} {ErrandWhat} 중 ({_errandMoved}/{_move.count}개 확인)"; return input; }
@@ -2088,34 +2062,22 @@ public sealed partial class InventorySkill : AISkill, ILifeResult
                 return ErrandEnd(world, SkillStatus.Done, $"상자 chest:{_move.errandTile.x},{_move.errandTile.y}에서 {_move.errandItem}을(를) 꺼내 {(_move.mode == "errand_equip" ? _move.destination + "에 착용함" : "손에 듦")}: {sub.Reason}", ErrandFailKind.None);
             }
             if (sub.Status == SkillStatus.Failed || sub.ConfirmedWork <= 0)
-                return _errandMoved > 0 ? ErrandFinish(world, player) : ErrandEnd(world, SkillStatus.Failed, Carry(sub, $"상자 {where} {ErrandWhat} 실패: ", "", $"상자 {whereShape} {ErrandWhat} 실패: ", ""), ErrandFailKind.Other);
+                return _errandMoved > 0 ? ErrandFinish(world, player) : ErrandEnd(world, SkillStatus.Failed, Carry(sub, $"상자 {where} {ErrandWhat} 실패: ", "", $"상자 {whereShape} {ErrandWhat} 실패: ", ""), sub.ErrandFail == ErrandFailKind.None ? ErrandFailKind.Other : sub.ErrandFail);
             _errandMoved += sub.ConfirmedWork; _errandLeft -= sub.ConfirmedWork;
             return BodyInput.Idle;
         }
         return BodyInput.Idle;
     }
-    // 안 쓰는 물건 정리 X7b (design 5-2): the opened chest's slot of the marked piece — that very slot when the three (item · variation ·
-    // durability) are there, else another slot of this chest with the three (the take moves to it); false: none (the take fails, the mark goes)
-    private bool ErrandGearSlot(World world)
-    {
-        var inv = world.EntityManager.GetBuffer<InventoryBuffer>(_errandBox, true); if (inv.Length == 0) return false;
-        var slots = new List<(int slot, string item, int variation, int amount)>();
-        for (int i = inv[0].startIndex; i < inv[0].startIndex + inv[0].size; i++)
-            if (AIInventory.Read(world, _errandBox, i, out var x) && x.objectID != ObjectID.None) slots.Add((i - inv[0].startIndex, x.objectID.ToString(), x.variation, x.amount));
-        int at = AIUnusedMove.TakeSlot(slots, _move.errandSlot, _move.errandItem.ToString(), math.max(0, _move.errandVariation), _move.errandDur);
-        if (at < 0) return false;
-        if (at != _move.errandSlot) Facts.Add($"표시한 칸 {_move.errandSlot}이 바뀜 — 같은 상자 칸 {at}의 같은 조각을 꺼냄");
-        _move.errandSlot = at; return true;
-    }
     // The next one-slot move with the exact menu rules (MenuMoves: actual slots, the goal binding, the stale checks).
     static int _errandPickId = -1;
-    private AIInventoryMove ErrandNextMove(World world, Entity player)
+    private AIInventoryMove ErrandNextMove(World world, Entity player, out ErrandFailKind rejected)
     {
         if (_errandPickId < 0) _errandPickId = AIFrameProf.Id("inv.errandpick");
-        using (new AIFrameProf.Scope(_errandPickId)) using (AIChestPair.Pick(world, player)) return ErrandNextMoveNow(world, player);
+        using (new AIFrameProf.Scope(_errandPickId)) using (AIChestPair.Pick(world, player)) return ErrandNextMoveNow(world, player, out rejected);
     }
-    private AIInventoryMove ErrandNextMoveNow(World world, Entity player)
+    private AIInventoryMove ErrandNextMoveNow(World world, Entity player, out ErrandFailKind rejected)
     {
+        rejected = ErrandFailKind.Other;
         bool take = _move.mode == "errand_take";
         var em = world.EntityManager; var inv = em.GetBuffer<InventoryBuffer>(_errandBox, true); if (inv.Length == 0) return null;
         if (_move.mode == "errand_equip" || _move.mode == "errand_hold")
@@ -2136,16 +2098,31 @@ public sealed partial class InventorySkill : AISkill, ILifeResult
         var sources = new List<int>();
         if (take) { for (int i = inv[0].startIndex; i < inv[0].startIndex + inv[0].size; i++) if (AIInventory.Read(world, _errandBox, i, out var x) && x.objectID == _move.errandItem && (_move.errandVariation < 0 || x.variation == _move.errandVariation) && (_move.errandSlot < 0 || i - inv[0].startIndex == _move.errandSlot)) sources.Add(i); }
         else sources.Add(_move.from);
+        if (take && sources.Count == 0)
+        {
+            if (AIInventory.TryErrandCount(world, _errandBox, _move, out int n) && n == 0) rejected = ErrandFailKind.MissingItem;
+            return null;
+        }
+        int limit = take ? AIInventory.ShareTakeCap(world, _errandBox, _move.errandItem, _errandLeft) : _errandLeft;
+        if (limit <= 0) { rejected = ErrandFailKind.ShareShort; return null; }
+        bool fits = false;
         foreach (int slot in sources)
         {
             var source = take ? _errandBox : player;
-            if (!AIInventory.Read(world, source, slot, out var item) || item.objectID == ObjectID.None) continue;
+            if (!AIInventory.Read(world, source, slot, out var item)) continue;
+            if (item.objectID != _move.errandItem) { rejected = take ? ErrandFailKind.MissingItem : ErrandFailKind.NoItem; continue; }
+            if (take ? !AIInventory.CarriedHasRoomFor(world, player, item) : AIInventory.ChestRoom(world, _errandBox, item) <= 0)
+            {
+                if (!fits) rejected = take ? ErrandFailKind.BagNoRoom : ErrandFailKind.ChestFull;
+                continue;
+            }
+            fits = true; rejected = ErrandFailKind.Other;
             var targets = AIInventory.MenuMoves(world, player, source, slot, take ? "take" : "store", _errandBox, Entity.Null, "", 1);
             // 검수 1 S4: the same stack first; 검수 2 s9: the rest keep their order (hotbar → bag → pouch, as the game's quick move)
             var sameFirst = targets.FindAll(x => x.beforeTo.objectID == item.objectID); sameFirst.AddRange(targets.FindAll(x => x.beforeTo.objectID != item.objectID)); targets = sameFirst;
             foreach (var target in targets)
             {
-                int n = math.min(_errandLeft, math.min(AIInventory.Quantity(item), AIInventory.MenuMaximum(world, player, target)));
+                int n = math.min(limit, math.min(AIInventory.Quantity(item), AIInventory.MenuMaximum(world, player, target)));
                 if (n <= 0) continue;
                 var exact = AIInventory.MenuMoves(world, player, source, slot, take ? "take" : "store", _errandBox, Entity.Null, "", n).Find(x => x.toEntity == target.toEntity && x.to == target.to);
                 if (exact != null) return exact;
@@ -2181,7 +2158,8 @@ public sealed partial class InventorySkill : AISkill, ILifeResult
         }
         if (!_sent)
         {
-            var stale = AIInventory.StaleFact(world, player, _move); if (stale.HasValue) return Finish(SkillStatus.Failed, stale.Value);
+            var stale = AIInventory.StaleFact(world, player, _move, out var kind);
+            if (stale.HasValue) { ErrandFail = kind; return Finish(SkillStatus.Failed, stale.Value); }
             var em = world.EntityManager; var inventory = em.GetBuffer<InventoryBuffer>(_move.toEntity, true);
             if (inventory.Length == 0) return Finish(SkillStatus.Failed, "목적 인벤토리 설정 없음");
             int end = _move.toEntity == player ? AIInventory.InventoryEnd(world, player, _move.to) : inventory[0].startIndex + inventory[0].size;
@@ -2249,6 +2227,11 @@ public sealed partial class InventorySkill : AISkill, ILifeResult
                 if (_recipientBefore < 0) return Finish(SkillStatus.Failed, "수령자 가방의 전달 전 수량을 관측할 수 없어 내려놓지 않음");
                 try { _bagBefore = AIInventory.Available(world, player, _move.beforeFrom.objectID); } catch { _bagBefore = -1; }
             }
+            else
+            {
+                _bagBefore = AIInventory.MatchingCount(world, player, _move.beforeFrom);
+                if (_bagBefore < _move.count) return Finish(SkillStatus.Failed, FailureReasonFact.Fixed("내려놓기 전 같은 물품의 전체 수량을 확인하지 못해 전송하지 않음"));
+            }
             _dropPosition = AIBody.Pos(world, player);
             _floorBefore = new HashSet<Entity>();
             // Exclude every pre-existing drop identity, including an old sender drop that
@@ -2256,44 +2239,55 @@ public sealed partial class InventorySkill : AISkill, ILifeResult
             using (var query = em.CreateEntityQuery(ComponentType.ReadOnly<PickUpItemCD>()))
             using (var existing = query.ToEntityArray(Allocator.Temp))
                 foreach (var entity in existing) _floorBefore.Add(entity);
-            if (_move.mode == "give")
-            {
-                // Observe inside the server inventory group, before its consumer removes the
-                // transient pickup entity. A render-frame Tick can run after that entity is gone.
-                _sender = player;
-                _sourceObserver = world.GetOrCreateSystemManaged<InventoryDeliverySourceObservationSystem>();
-                var simulation = world.GetOrCreateSystemManaged<Unity.NetCode.PredictedSimulationSystemGroup>();
-                simulation.AddSystemToUpdateList(_sourceObserver);
-                simulation.SortSystems();
-                _sourceObserver.Watch(this);
-                _deliveryObserver = world.GetOrCreateSystemManaged<InventoryDeliveryObservationSystem>();
-                var group = world.GetOrCreateSystemManaged<InventorySystemGroup>();
-                group.AddSystemToUpdateList(_deliveryObserver);
-                group.SortSystems();
-                _deliveryObserver.Watch(this);
-            }
+            // A render-frame Tick can run after the server inventory consumer removes the pickup.
+            _sender = player;
+            _sourceObserver = world.GetOrCreateSystemManaged<InventoryDeliverySourceObservationSystem>();
+            var simulation = world.GetOrCreateSystemManaged<Unity.NetCode.PredictedSimulationSystemGroup>();
+            simulation.AddSystemToUpdateList(_sourceObserver);
+            simulation.SortSystems();
+            _sourceObserver.Watch(this);
+            _deliveryObserver = world.GetOrCreateSystemManaged<InventoryDeliveryObservationSystem>();
+            var group = world.GetOrCreateSystemManaged<InventorySystemGroup>();
+            group.AddSystemToUpdateList(_deliveryObserver);
+            group.SortSystems();
+            _deliveryObserver.Watch(this);
             if (!AICraft.QueueInventoryChange(world, player, Create.DropItem(player, _move.from, _move.count, _dropPosition, player))) return Finish(SkillStatus.Failed, "내려놓기 요청 큐에 넣지 못함");
             _sent = true; _sentAt = now;
             Facts.Add($"DropItem queued at self position, dropper pickup blocked; source {_move.from}, units {_move.count}; recipient inventory never written");
+            if (_move.mode == "drop")
+            {
+                _drop = AIInventory.DropFor(_move.goal) ?? new InventoryDropProgress(_move, _move.count);
+                _drop.Sent(_move.count, _bagBefore, now);
+                _deliveryObservation = $"내려놓기 {_move.count}개 요청 전송, 같은 물품 전체 {_bagBefore}개에서 감소 확인 중";
+                return BodyInput.Idle;
+            }
+        }
+        if (_drop != null)
+        {
+            if (!_drop.Pending || Status != SkillStatus.Running) return BodyInput.Idle;
+            CaptureDelivery(world, true);
+            _drop.Observe(AIInventory.MatchingCount(world, player, _move.beforeFrom), now, _floor != Entity.Null, _pickupTarget, _pickupReceipt);
+            if (_drop.Pending) return BodyInput.Idle;
+            string summary = _drop.Summary();
+            ResultStage = summary;
+            if (_drop.Unconfirmed) return Finish(SkillStatus.Failed, FailureReasonFact.Fixed(summary));
+            ConfirmedWork = _move.count;
+            AIInventory.Completed(world, player, _move, summary, ConfirmedWork);
+            return Finish(SkillStatus.Done, summary);
         }
         int removed = -1, floorRemoved = -1;
-        int recipientNow = _move.mode == "give" ? AIInventory.MatchingCount(world, _move.recipient, _move.beforeFrom) : -1;
+        int recipientNow = AIInventory.MatchingCount(world, _move.recipient, _move.beforeFrom);
         int gained = _recipientBefore >= 0 && recipientNow >= 0 ? recipientNow - _recipientBefore : -1;
         if (AIInventory.Read(world, player, _move.from, out var from))
         {
             int left = from.objectID == ObjectID.None ? 0 : AIInventory.Identity(from, _move.beforeFrom) ? AIInventory.Quantity(from) : -1;
             if (left >= 0) removed = AIInventory.Quantity(_move.beforeFrom) - left;
         }
-        CaptureDelivery(world, _move.mode == "drop");
+        CaptureDelivery(world);
         if (_ambiguousFloor) return Finish(SkillStatus.Failed, "동시에 같은 바닥 물품이 여러 개 생겨 이번 내려놓기에 귀속하지 못함(재전송 없음)");
         if (_otherRecipient) return Finish(SkillStatus.Failed, AIGiveSpot.OtherTakenWords + "(재전송 없음)" + OtherTakenTail(world, now));   // unusedfix-8 결함 A3: who took it; its spot failed for the retry
         if (_floor != Entity.Null && removed == _move.count)
         {
-            if (_move.mode == "drop")
-            {
-                string result = $"출발 슬롯 {_move.from} 감소와 새 바닥 물품 {_floor} {_move.count}개 생성 확인";
-                AIInventory.Completed(world, player, _move, result, _move.count); return Finish(SkillStatus.Done, result);
-            }
             if (!em.Exists(_floor)) floorRemoved = AIInventory.Quantity(_floorInitial);
             else if (AIInventory.Read(world, _floor, 0, out var remainingFloor))
             {
@@ -2335,7 +2329,7 @@ public sealed partial class InventorySkill : AISkill, ILifeResult
     // This method records facts only. Completion and model notifications stay in the owning AI scope.
     internal void CaptureDelivery(World world, bool sourcePhase = false)
     {
-        if (!_sent || Status != SkillStatus.Running || _floorBefore == null) return;
+        if (!_sent || Status != SkillStatus.Running || _floorBefore == null || _ambiguousFloor) return;
         var em = world.EntityManager;
         if (_floor == Entity.Null && sourcePhase)
         {
@@ -2346,12 +2340,11 @@ public sealed partial class InventorySkill : AISkill, ILifeResult
                     AIInventory.Quantity(floor.Value) == _move.count &&
                     (AIInventory.Info(_move.beforeFrom)?.isStackable == true || floor.Value.amount == _move.beforeFrom.amount))
                 {
+                    // DropItem marks its dropper before auto-pickup changes targetEntity.
+                    var source = em.GetComponentData<PickUpItemCD>(floor.Key);
+                    if (source.targetEntity != _sender || source.state != PickUpItemState.BlockPickupUntilReEnterStart) continue;
                     if (_move.mode == "give")
                     {
-                        // DropItem marks its dropper before auto-pickup changes targetEntity.
-                        // A same-looking object dropped by somebody else is never ours.
-                        var source = em.GetComponentData<PickUpItemCD>(floor.Key);
-                        if (source.targetEntity != _sender || source.state != PickUpItemState.BlockPickupUntilReEnterStart) continue;
                         if (!AIInventory.Read(world, _sender, _move.from, out var current)) continue;
                         int left = current.objectID == ObjectID.None ? 0 : AIInventory.Identity(current, _move.beforeFrom) ? AIInventory.Quantity(current) : -1;
                         if (left < 0 || AIInventory.Quantity(_move.beforeFrom) - left != _move.count) continue;
@@ -2362,9 +2355,18 @@ public sealed partial class InventorySkill : AISkill, ILifeResult
             if (matches == 1 && AIInventory.Read(world, match, 0, out var initial))
             { _floor = match; _floorInitial = initial; Facts.Add("new floor entity observed " + match); }
         }
-        if (_move.mode != "give" || _floor == Entity.Null || !em.Exists(_floor) || !em.HasComponent<PickUpItemCD>(_floor)) return;
+        if (_floor == Entity.Null || !em.Exists(_floor) || !em.HasComponent<PickUpItemCD>(_floor)) return;
         var pickup = em.GetComponentData<PickUpItemCD>(_floor);
         bool pulling = pickup.state == PickUpItemState.IsBeingPickedUp || pickup.state == PickUpItemState.ForcePickUp || pickup.state == PickUpItemState.HasBeenPickedUp;
+        if (_move.mode == "drop")
+        {
+            if (pulling && pickup.targetEntity != Entity.Null && !_pickupReceipt)
+            {
+                _pickupTarget = AITeammates.PlayerName(em, pickup.targetEntity);
+                _pickupReceipt = pickup.state == PickUpItemState.HasBeenPickedUp;
+            }
+            return;
+        }
         if (pickup.targetEntity == _move.recipient && pulling) _sawRecipient = true;
         if (pickup.targetEntity == _move.recipient && pickup.state == PickUpItemState.HasBeenPickedUp) _pickupReceipt = true;
         if (pickup.targetEntity != Entity.Null && pickup.targetEntity != _move.recipient && pulling) { _otherRecipient = true; _otherTaker = pickup.targetEntity; }   // unusedfix-8 결함 A3: the taker kept
@@ -2376,6 +2378,11 @@ public sealed partial class InventorySkill : AISkill, ILifeResult
         _sourceObserver = null;
         _deliveryObserver?.Forget(this);
         _deliveryObserver = null;
+        if (_drop?.Pending == true && Status != SkillStatus.Done)
+        {
+            _drop.Interrupt(_floor != Entity.Null, _pickupTarget, _pickupReceipt);
+            Reason += " · " + _drop.Summary();
+        }
         _walk.Stop();
         if (_errandSub != null) { _errandSub.Cleanup(world); _errandSub = null; }
         if (_errandWalk != null) { _errandWalk.Cleanup(world); _errandWalk = null; }

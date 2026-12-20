@@ -427,8 +427,6 @@ public static partial class AIBody
         try { AIMemory.Observe(server, player, now); } catch (Exception e) { AIPlayerSpikeMod.LogError("memory: observe failed", e); }
         try { RootPull.Frame(server, player, now); } catch (Exception e) { AIPlayerSpikeMod.LogError("root pull: frame failed", e); }   // rootfast: the cut roots' drops landing, their late note and timing lines
         try { using (AIFrameProf.S("vitals")) AIVitals.Tick(server, player, now); } catch (Exception e) { AIPlayerSpikeMod.LogError("vitals: tick failed", e); }
-        // the base quick stack's own tick: whatever the planner, a fight or a new goal does, its landing is read and its locks come off
-        try { using (AIFrameProf.S("quickstack")) AIQuickStack.Tick(server, player, now); } catch (Exception e) { AIPlayerSpikeMod.LogError("quickstack: tick failed", e); }
         try { using (AIFrameProf.S("planner")) AIPlanner.Tick(server, player, now); } catch (Exception e) { AIPlayerSpikeMod.LogError("planner: tick failed", e); }
         try { using (AIFrameProf.S("share")) AIShare.Tick(server, player, now); } catch (Exception e) { AIPlayerSpikeMod.LogError("share: tick failed", e); }   // 공용생활 (design.md 1-6, M6): publish right after the planner
 
@@ -448,7 +446,6 @@ public static partial class AIBody
         try { AITravel.ObserveView(server, player); } catch (Exception e) { AIPlayerSpikeMod.LogError("travel: observe failed", e); }
         try { AIMemory.Observe(server, player, now); } catch (Exception e) { AIPlayerSpikeMod.LogError("memory: observe failed", e); }
         try { AIVitals.Tick(server, player, now); } catch (Exception e) { AIPlayerSpikeMod.LogError("vitals: tick failed", e); }
-        try { using (AIFrameProf.S("quickstack")) AIQuickStack.Tick(server, player, now); } catch (Exception e) { AIPlayerSpikeMod.LogError("quickstack: tick failed", e); }   // a round under way still takes its locks off
         try { AIShare.Tick(server, player, now); } catch (Exception e) { AIPlayerSpikeMod.LogError("share: tick failed", e); }   // 공용생활 M6: a held member keeps publishing (no TTL)
         // TEST ONLY (원거리 R0 측정): a held member's body driven by /ai <m> rprobe (testcmds.on; idle unless started)
         if (AIRangeProbe.Active) return Emit(server, player, AIRangeProbe.Tick(server, player, now), now);

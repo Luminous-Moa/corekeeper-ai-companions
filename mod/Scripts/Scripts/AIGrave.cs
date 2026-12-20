@@ -88,6 +88,12 @@ public static class AIGrave
         && !(em.HasComponent<HealthCD>(e) && em.GetComponentData<HealthCD>(e).health <= 0)
         && !(em.HasComponent<EntityDestroyedCD>(e) && em.IsComponentEnabled<EntityDestroyedCD>(e));
 
+    internal static bool IsOwnGrave(EntityManager em, Entity player, Entity e)
+        => e != Entity.Null && em.Exists(e) && em.HasComponent<PlayerGraveCD>(e)
+            && MyGuid(em, player, out var guid)
+            && em.HasComponent<ClaimedByPlayerGuidCD>(e)
+            && em.GetComponentData<ClaimedByPlayerGuidCD>(e).playerGuid == guid;
+
     // Graves on this member's screen (own and others'), nearest first.
     public static List<Seen> InView(World server, Entity player, float3 pos)
     {
@@ -313,6 +319,7 @@ public static class AIGrave
         // 검수4 중요2: held back (the opening's; what it leaves goes to this place's records at the opening's end) only while a
         // grave skill waits or the grave step's handed-over wait runs — not under another goal (a cut wait left behind)
         if (AIGroundPool.CreditHeld(AIBody.Current is BreakSkill bk && bk.Status == SkillStatus.Running && bk.IsGrave, AIGoals.Goal?.kind == GoalKind.Grave, s.GoneAt >= 0f && !s.PickupOver)) return;
+        if (AIBody.Current is BreakSkill bk2 && bk2.Status == SkillStatus.Running && bk2.IsPlayerGrave) return;
         var gain = AIGraveRules.Recovered(null, prev, bag);
         if (gain.Count == 0) return;
         float3 mp = AIBody.Pos(server, player); int2 me = AIBody.TileOf(mp);

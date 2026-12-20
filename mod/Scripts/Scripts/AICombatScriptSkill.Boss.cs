@@ -119,8 +119,6 @@ public sealed partial class CombatScriptSkill
 
         bool hurt = sense.HurtNow || sense.LastHurtAt == now;
         _st.Progress(boss.E.Index, boss.Hp, hurt, now);
-        float fromTake = math.distance(sense.Me.xz, new float2(_st.TakeX, _st.TakeY));
-        if (fromTake > _st.MaxFromTake) _st.MaxFromTake = fromTake;
 
         MaintainBossWeapons(server, player, sense, boss, now);
 

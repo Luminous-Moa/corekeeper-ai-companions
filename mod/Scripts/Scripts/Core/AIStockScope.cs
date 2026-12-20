@@ -145,15 +145,6 @@ public static class AIStockScope
         var noWay = p.NoWay.FindAll(c => c.Items.TryGetValue(item ?? "", out int n) && n > 0);
         return new StockCount(p.Count(item), noWay, p.Unseen, p.Label);
     }
-    // the chests of a part holding the item: the counted ones, then those left out for no way
-    public static List<StockChest> Holding(StockPart p, string item)
-    {
-        var l = new List<StockChest>();
-        if (p == null || item == null) return l;
-        foreach (var c in p.In) if (c.Items.TryGetValue(item, out int n) && n > 0) l.Add(c);
-        foreach (var c in p.NoWay) if (c.Items.TryGetValue(item, out int n) && n > 0) l.Add(c);
-        return l;
-    }
     // The no-way chests' total of one item
     public static int NoWayCount(StockCount c, string item)
     {
@@ -171,12 +162,11 @@ public static class AIStockScope
         return res;
     }
     // "안을 모르는 상자 2개((8,-6) (-32,-1))" — at most UnseenShown places, the rest counted ("… 외 2개")
-    // tail: words after a place (a named chest found with no way: AIStockWords.UnseenNoWay)
-    public static string UnseenWords(IReadOnlyList<StockChest> unseen, Func<StockChest, string> tail = null)
+    public static string UnseenWords(IReadOnlyList<StockChest> unseen)
     {
         if (unseen == null || unseen.Count == 0) return "";
         var at = new List<string>();
-        for (int i = 0; i < unseen.Count && i < UnseenShown; i++) at.Add(At(unseen[i]) + (tail?.Invoke(unseen[i]) ?? ""));
+        for (int i = 0; i < unseen.Count && i < UnseenShown; i++) at.Add(At(unseen[i]));
         return $"{UnseenMark} {unseen.Count}개({string.Join(" ", at)}{(unseen.Count > UnseenShown ? $" 외 {unseen.Count - UnseenShown}개" : "")})";
     }
     // "가는 길 없는 상자 (31,16)에 5" / two: "(31,16)에 5·(2,3)에 1"

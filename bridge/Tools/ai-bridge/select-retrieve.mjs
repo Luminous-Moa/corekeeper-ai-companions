@@ -523,8 +523,33 @@ export function lostAfterMade(r, nm, made, nowSec) {
 // 470): past it the other runs go first, then the later ones, then the earlier of two plans, then the plan's text is
 // cut. Whatever is left out is marked "이번 입력에서 생략됨"; must is never left out.
 export const WORDS_CAP = 600, SHOW_PLANS = 2;
-function graphWords(mem, G, nm, must = []) {
-  const run = (u) => `${atTime(mem, u.t1, u.play1)} ${runLine(mem, u, true)}`;   // 기억고침묶음 1: memTime on — the end's real time once (off: the play time, as before)
+const TIMELINE_END_SLACK_SEC = 5;
+function timelineStepEnds(r, nowSec) {
+  const list = Array.isArray(r?.timeline) ? r.timeline : [];
+  const out = [];
+  for (const e of list) {
+    if (!e || e.kind !== 'step_end' || (!e.what && !e.basis)) continue;
+    const endUnix = Number.isFinite(nowSec) && typeof e.ago_s === 'number' ? nowSec - e.ago_s : null;
+    out.push({
+      source: typeof e.source === 'string' ? e.source : '',
+      outcome: typeof e.outcome === 'string' ? e.outcome : '',
+      step: typeof e.step === 'string' ? e.step : '',
+      goal: typeof e.goal === 'string' ? e.goal : '',
+      endUnix,
+    });
+  }
+  return out;
+}
+function sameReportStepEnd(u, ends) {
+  if (!u || !ends?.length || !u.srcRaw) return false;
+  return ends.some((e) => e.source === u.srcRaw
+    && e.outcome === u.outcome
+    && e.endUnix != null && u.t1 > 0 && Math.abs(e.endUnix - u.t1) <= TIMELINE_END_SLACK_SEC
+    && (!u.item || e.step.includes(u.item) || e.goal.includes(u.item)));
+}
+function graphWords(mem, G, nm, must = [], reportEnds = null) {
+  const runOpts = reportEnds?.length ? { suppressDropCause: (u) => sameReportStepEnd(u, reportEnds) } : null;
+  const run = (u) => `${atTime(mem, u.t1, u.play1)} ${runLine(mem, u, true, null, runOpts)}`;   // 기억고침묶음 1: memTime on — the end's real time once (off: the play time, as before)
   const others = G.rs.filter((u) => !must.includes(u)).sort((a, b) => b.play1 - a.play1);
   const lastEnd = G.rs.length ? G.rs[G.rs.length - 1].play1 : Infinity;
   const later = nm ? G.runs.filter((u) => u.sess === G.sess && u.item === nm && u.play1 > lastEnd && !G.rs.includes(u)).sort((a, b) => b.play1 - a.play1) : [];
@@ -638,6 +663,7 @@ export function retrieve(r, { game, view, table, lastKinds = [], conditions = tr
     for (const m of rc.mats) node.make.all.push(expand(m.k, m.n * times, d + 1));
     return node;
   };
+  const reportEnds = timelineStepEnds(r, nowSec);
   const graphs = new Map(), told = new Set(), musts = new Map();   // order id -> what the memory graph holds of it (null: it cannot say)
   const graphOf = (o) => { if (!graphs.has(o.id)) { const G = orderInGraph(o, mem, nowSec); graphs.set(o.id, G); R.orderGraph.asked++; if (G) R.orderGraph.found++; } return graphs.get(o.id); };
   for (const w of W.list) {
@@ -653,12 +679,12 @@ export function retrieve(r, { game, view, table, lastKinds = [], conditions = tr
     const made = tree.state === 'make' && G ? madeInGraph(G, n.name, actsOf(game, view, w.k, 'make'), w.n ?? 1) : null;
     // made, and the report does not show it lost at a down since: no recipe. Lost: the recipe line stays, and the line of
     // the order's goals below names the makes
-    if (made && !lostAfterMade(r, n.name, made, nowSec)) { tree.carried = graphWords(mem, G, n.name, made); told.add(w.order.id); }
+    if (made && !lostAfterMade(r, n.name, made, nowSec)) { tree.carried = graphWords(mem, G, n.name, made, reportEnds); told.add(w.order.id); }
     else if (made) musts.set(w.order.id, [...(musts.get(w.order.id) || []), ...made]);
     R.trees.push(tree);
   }
   // an order with a wanted thing whose answers' goals have ended in the graph, and no line above says them: one line of them
-  for (const [id, G] of graphs) if (G && !told.has(id) && G.rs.length) R.orderNotes.push(`지시 ${id} — ${graphWords(mem, G, null, musts.get(id) || [])}`);
+  for (const [id, G] of graphs) if (G && !told.has(id) && G.rs.length) R.orderNotes.push(`지시 ${id} — ${graphWords(mem, G, null, musts.get(id) || [], reportEnds)}`);
   R.orderRecords = linkOrderRecords(r, game, W.orders, null, S0);
   // list lines to keep when the list is cut
   const names = [...R.names];

@@ -6,6 +6,36 @@ export const VITALS_FACTS_V = 1;
 
 const isPair = (a) => Array.isArray(a) && a.length === 2 && Number.isFinite(a[0]) && Number.isFinite(a[1]);
 const isIntPair = (a) => Array.isArray(a) && a.length === 2 && Number.isInteger(a[0]) && Number.isInteger(a[1]);
+const int32 = (n) => Number.isInteger(n) && n >= -2147483648 && n <= 2147483647;
+
+function supplyList(rows, complete, bag) {
+  if (!Array.isArray(rows)) return { rows: [], complete: false };
+  const byItem = new Map();
+  for (const row of rows) {
+    if (typeof row?.item !== 'string' || !row.item || (bag && !int32(row.variation))) continue;
+    const { item, variation, total, available, food, opened_unix } = row;
+    const key = bag ? `${item}:${variation}` : item;
+    if (byItem.has(key) || !int32(total) || total <= 0 || typeof food !== 'boolean'
+      || (available !== null && (!int32(available) || available < 0 || available > total))
+      || (!bag && (!Number.isSafeInteger(opened_unix) || opened_unix <= 0))) {
+      byItem.set(key, null);
+      continue;
+    }
+    byItem.set(key, { item, total, available, food, ...(bag ? { variation } : { openedUnix: opened_unix }) });
+  }
+  const valid = [...byItem.values()].filter(Boolean);
+  return { rows: valid, complete: complete === true && valid.length === rows.length };
+}
+
+function parseSupply(s) {
+  if (typeof s?.base !== 'string' || !/^(?:base|tile:-?\d+,-?\d+)$/.test(s.base)) return null;
+  if (!Array.isArray(s.bag) && !Array.isArray(s.chests)) return null;
+  return {
+    base: s.base,
+    bag: supplyList(s.bag, s.bag_complete, true),
+    chests: supplyList(s.chests, s.chests_complete, false),
+  };
+}
 
 function parseVitalsV1(raw) {
   if (!raw.hp || typeof raw.hp !== 'object' || Array.isArray(raw.hp) || !Number.isFinite(raw.hp.now) || !Number.isFinite(raw.hp.max)) {
@@ -17,6 +47,7 @@ function parseVitalsV1(raw) {
   if (!Array.isArray(raw.losses)) return { why: 'invalid losses' };
   if (!Array.isArray(raw.open_requests)) return { why: 'invalid open_requests' };
   const tile = raw.hp.tile == null ? null : (isPair(raw.hp.tile) ? [raw.hp.tile[0], raw.hp.tile[1]] : null);
+  const supply = parseSupply(raw.supply);
   return {
     value: {
       hp: { now: raw.hp.now, max: raw.hp.max },
@@ -27,6 +58,7 @@ function parseVitalsV1(raw) {
       downs: raw.downs,
       losses: raw.losses,
       openRequests: raw.open_requests,
+      ...(supply ? { supply } : {}),
     },
   };
 }

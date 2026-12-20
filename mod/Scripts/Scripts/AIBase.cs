@@ -70,12 +70,12 @@ public static partial class AIBase
         public string homeBlocked = "";                         // 선택지 사실 결함 ⑦: why this build offers no walk home ("" = offered / not asked)
         public int chestVer = AIStamp.Next();                   // 기지 자원 동기화 (review-indep 2, G-6a-1): a new stamp at every change of this member's chest memory and for every new state (KnownChests' cache key; never reused)
         // the last chest errand that did not end done: its chest, its words, the goal it started under, whether it ended failed (not only cut)
-        public bool errandFailHas, errandFailed, errandFailUnseen; public int2 errandFailTile; public string errandFailWhy = "", errandFailKey = ""; public AIGoal errandFailGoal; public ErrandFailKind errandFailKind;
+        public bool errandFailHas, errandFailed, errandFailUnseen; public int2 errandFailTile; public string errandFailWhy = "", errandFailKey = "", errandFailMode = ""; public ObjectID errandFailItem = ObjectID.None; public AIGoal errandFailGoal; public ErrandFailKind errandFailKind;
         public int2 lookedTile; public long lookedUnix;   // the chest this member's last look goal opened and when (0: none)
         public readonly PrepChestMark prepChest = new PrepChestMark();   // the chest the store goal's chest preparation took out
     }
-    // Records the last failed or interrupted chest errand bound to the goal, chest tile, errand key, and structured unseen-terrain flag.
-    internal static void ErrandEnded(int2 tile, string why, AIGoal startedUnder, bool failed, ErrandFailKind kind = ErrandFailKind.Other, string errandKey = "", bool unseen = false)
+    // Records the last failed or interrupted chest errand bound to the goal, chest tile, errand key, mode, item, and structured unseen-terrain flag.
+    internal static void ErrandEnded(int2 tile, string why, AIGoal startedUnder, bool failed, ErrandFailKind kind = ErrandFailKind.Other, string errandKey = "", bool unseen = false, string errandMode = "", ObjectID errandItem = ObjectID.None)
     {
         S.errandFailHas = true;
         S.errandFailTile = tile;
@@ -84,6 +84,8 @@ public static partial class AIBase
         S.errandFailed = failed;
         S.errandFailKind = failed ? kind : ErrandFailKind.None;
         S.errandFailKey = failed ? (errandKey ?? "") : "";
+        S.errandFailMode = failed ? (errandMode ?? "") : "";
+        S.errandFailItem = failed ? errandItem : ObjectID.None;
         S.errandFailUnseen = failed && kind == ErrandFailKind.WalkBlocked && unseen;
     }
     internal static bool ErrandFailedFor(AIGoal g) => S.errandFailHas && S.errandFailed && g != null && ReferenceEquals(S.errandFailGoal, g);
@@ -91,6 +93,8 @@ public static partial class AIBase
     internal static string ErrandFailWords => S.errandFailWhy;
     internal static ErrandFailKind ErrandFailKind => S.errandFailKind;
     internal static string ErrandFailKey => S.errandFailKey;
+    internal static string ErrandFailMode => S.errandFailMode;
+    internal static ObjectID ErrandFailItem => S.errandFailItem;
     internal static bool ErrandFailUnseen => S.errandFailUnseen;
     internal static bool TryMatchErrandUnseenFail(AIGoal g, int2 tile, out string failKey)
     {
@@ -110,6 +114,8 @@ public static partial class AIBase
         S.errandFailUnseen = false;
         S.errandFailWhy = "";
         S.errandFailKey = "";
+        S.errandFailMode = "";
+        S.errandFailItem = ObjectID.None;
         S.errandFailGoal = null;
         S.errandFailKind = ErrandFailKind.None;
         return true;
@@ -1226,8 +1232,6 @@ public static partial class AIBase
                 // 보관base-통합 (A10): the chest is placed round where I stand (AIPlaceSpot) — a base-words store places it only inside the main
                 // base's range (outside it the home walk above comes first): a chest placed elsewhere would be no chest of its goal (no progress)
                 bool placeHere = !StoreAwayFromBase(g, pos);
-                // bu02 결함 1a: a store naming one chest places / takes out no chest for it (a new chest is no chest of the goal: the step
-                // ends blocked with the named chest's why, AIBrain.CraftScript → AICraftScript.NamedStoreNote)
                 if (AIChestAreas.GoalChest(g.where, out _)) placeHere = false;
                 if (n == 0 && ci != ObjectID.None && haveChest > 0 && placeHere && !BaseRoom())   // 검수 review-3 H3
                     if (AIShare.ChestPrepPlaceOk(server, player, ci))   // 상자분류정리 K3 3-7 2: one more chest here or not (always true off; the line above as it was)
@@ -1402,20 +1406,55 @@ public static partial class AIBase
 
     // Evaluates whether an edible item's consumed conditions are free of negative debuffs and HP harm.
     internal static bool IsSafeEdibleConditions(World server, ObjectID id, int variation, ConditionsTable condTable, out bool heals)
+        => CheckEdibleEffects(server, id, variation, condTable, false, out heals, out _, out _);
+
+    private static bool CheckEdibleEffects(World server, ObjectID id, int variation, ConditionsTable condTable,
+        bool cooked, out bool heals, out bool known, out int hunger)
     {
         heals = false;
+        known = false;
+        hunger = 0;
         if (server == null || condTable == null) return false;
-        var raw = AIItems.ConsumedConditions(server, id, variation);
+        var raw = cooked
+            ? new List<(ConditionID id, int value, float duration)>()
+            : AIItems.ConsumedConditions(server, id, variation);
+        if (cooked)
+            foreach (var effect in AICook.Effects(server, id, variation, true))
+                raw.Add((effect.Key, effect.Value, 0f));
         if (raw == null || raw.Count == 0) return true;
+        known = true;
         var conds = new List<(string id, int value, float duration)>(raw.Count);
         for (int ci = 0; ci < raw.Count; ci++)
         {
-            var r = raw[ci];
-            if (condTable.GetConditionInfo(r.id).isNegative) return false;
-            conds.Add((r.id.ToString(), r.value, r.duration));
+            var (condition, value, duration) = raw[ci];
+            if (condTable.GetConditionInfo(condition).isNegative) return false;
+            if (condition == ConditionID.HungerAddition) hunger += value;
+            conds.Add((condition.ToString(), value, duration));
         }
         StepFeedRule.Effects(conds, out _, out _, out heals, out bool hurts);
         return !hurts;
+    }
+
+    internal static (bool known, bool safeHeal, bool food) InspectBagSupply(World server, ConditionsTable table,
+        string item, int variation, bool healCandidate)
+    {
+        if (!IdOf(item, out var id)) return default;
+        var info = PugDatabase.GetObjectInfo(id, variation);
+        bool cooked = (info == null || info.objectType == ObjectType.Eatable) && AICook.IsCookedFood(server, id, variation);
+        if (info == null && cooked) info = PugDatabase.GetObjectInfo(id);
+        if (info == null) return default;
+        if (info.objectType != ObjectType.Eatable) return (true, false, false);
+        if (cooked)
+        {
+            var primary = CookedFoodCD.GetPrimaryIngredientFromVariation(variation);
+            var secondary = CookedFoodCD.GetSecondaryIngredientFromVariation(variation);
+            if (!AICook.IsIngredient(server, primary, out var dish) || !AICook.MatchesDishVariant(server, dish, id)
+                || !AICook.IsIngredient(server, secondary)) return default;
+        }
+        if (!CheckEdibleEffects(server, id, variation, table, cooked, out bool heals, out bool known, out int hunger) || !heals)
+            return (known, false, false);
+        if (!cooked && !healCandidate) return default;
+        return (true, true, hunger > 0);
     }
 
     // Counts carried edible items that are safe to eat (excludes harmful or negative-condition foods).
@@ -1448,6 +1487,7 @@ public static partial class AIBase
         Func<ShareBase, float, float, bool?> baseAreaHook,
         bool wantHeal,
         bool wantEdible,
+        RecoverySupplyFact supply,
         out List<BaseChestHealFood> healFoods,
         out List<BaseChestHealFood> edibleFoods,
         out bool baseChestEdibleChecked)
@@ -1455,13 +1495,14 @@ public static partial class AIBase
         healFoods = null;
         edibleFoods = null;
         baseChestEdibleChecked = false;
-        if (server == null || (!wantHeal && !wantEdible)) return;
+        if (server == null || (!wantHeal && !wantEdible && supply == null)) return;
         if (mems == null || mems.Count == 0 || bases == null || bases.Count == 0) return;
 
         var condTable = ConditionsTable.GetTable();
         var itemCache = new Dictionary<ObjectID, (bool safeHeal, bool safeEdible, bool isCooked)>();
         var healEntries = wantHeal ? new List<BaseChestHealInput>() : null;
         var edibleEntries = wantEdible ? new List<BaseChestHealInput>() : null;
+        var supplyEntries = supply != null ? new List<BaseChestHealInput>() : null;
         bool anyConfirmedChest = false;
         bool hasUncheckedEdible = condTable == null;
 
@@ -1469,9 +1510,14 @@ public static partial class AIBase
         {
             var m = mems[i];
             if (m == null) continue;
-            if (stockChests != null && i < stockChests.Count && stockChests[i] != null && stockChests[i].Way.NoWay) continue;
+            var chest = stockChests != null && i < stockChests.Count ? stockChests[i] : null;
+            if (chest != null && chest.Way.NoWay) continue;
             if (!AIBaseStockTake.ConfirmedTable(m.fromTable, m.tableFresh, m.openedUnix)) continue;
-            if (AIShareBases.IndexAt(bases, m.tile.x, m.tile.y, AIShareBases.R, baseAreaHook) < 0) continue;
+            int baseIndex = AIShareBases.IndexAt(bases, m.tile.x, m.tile.y, AIShareBases.R, baseAreaHook);
+            if (baseIndex < 0) continue;
+            bool supplyHere = supply != null && chest != null && chest.BaseId == supply.BaseId
+                && bases[baseIndex].Id == supply.BaseId && chest.X == m.tile.x && chest.Y == m.tile.y;
+            if (!wantHeal && !wantEdible && !supplyHere) continue;
             anyConfirmedChest = true;
             if (condTable == null || m.items == null || m.items.Count == 0) continue;
 
@@ -1486,10 +1532,10 @@ public static partial class AIBase
                     if (info != null && info.objectType == ObjectType.Eatable)
                     {
                         isCooked = AICook.IsCookedFood(server, id, 0);
-                        if (!isCooked && IsSafeEdibleConditions(server, id, 0, condTable, out bool heals))
+                        if (!isCooked && CheckEdibleEffects(server, id, 0, condTable, false, out bool heals, out _, out int hunger))
                         {
                             safeHeal = heals;
-                            safeEdible = AIFood.HungerAdd(server, id, 0) > 0;
+                            safeEdible = hunger > 0;
                         }
                     }
                     eval = (safeHeal, safeEdible, isCooked);
@@ -1498,22 +1544,25 @@ public static partial class AIBase
                 if (eval.isCooked) { hasUncheckedEdible = true; continue; }
                 bool addHeal = wantHeal && eval.safeHeal;
                 bool addEdible = wantEdible && eval.safeEdible;
-                if (!addHeal && !addEdible) continue;
+                bool addSupply = supplyHere && eval.safeHeal;
+                if (!addHeal && !addEdible && !addSupply) continue;
                 string itemName = id.ToString();
-                AIShare.ChestShareInfoReadOnly(itemName, m.tile.x, m.tile.y, out bool shared, out int boardN, out int mineUnseen, out int mineChestNow);
-                var input = new BaseChestHealInput
+                var input = new BaseChestHealInput { ItemId = itemName, InChest = kv.Value, OpenedUnix = m.openedUnix, Food = eval.safeEdible };
+                try
                 {
-                    ItemId = itemName,
-                    InChest = kv.Value,
-                    Shared = shared,
-                    BoardN = boardN,
-                    MineUnseen = mineUnseen,
-                    SharedBudget = mineChestNow,
-                };
+                    AIShare.ChestShareInfoReadOnly(itemName, m.tile.x, m.tile.y, out input.Shared, out input.BoardN, out input.MineUnseen, out input.SharedBudget);
+                }
+                catch (Exception e) when (!addHeal && !addEdible)
+                {
+                    AIPlayerSpikeMod.LogError("report: chest recovery share unavailable", e);
+                    continue;
+                }
                 if (addHeal) healEntries.Add(input);
                 if (addEdible) edibleEntries.Add(input);
+                if (addSupply) supplyEntries.Add(input);
             }
         }
+        if (supply != null) supply.Chests = AIReportVitals.ChestSupply(supplyEntries);
         if (wantHeal) healFoods = AIReportVitals.SumBaseChestHealingFoods(healEntries, maxItems: 6);
         if (wantEdible) edibleFoods = AIReportVitals.SumBaseChestHealingFoods(edibleEntries, maxItems: 6);
         baseChestEdibleChecked = wantEdible && anyConfirmedChest && !hasUncheckedEdible;

@@ -128,11 +128,7 @@ public sealed class CraftFacts : StepFacts
     public string HandState = "";     // what is equipped / held (a change is progress)
     public UnequipBlockKind UnequipBlock;
     public string UnequipBlockWhy = "";
-    // a take — its scope's facts (AIStockWords.TakeBlockNote: "꺼낼 상자(where base:main) 7개에 Wood 없음; 그 범위의 가는 길 없는 상자 (-32,30)에 Wood 4");
-    // 기지 선택: a store picking a base — that base named first (AIBasePick.StoreWhy); a take's note names its where's scope (AIStockWords.TakeBlockNote)
-    public string ChestNote = "";
-    // a store / take: a chest errand this goal started ended failed (AIBase.ErrandFailedFor: the goal it started under) — the step tried once
-    // and ends blocked with that chest, why and the chests not gone to yet (ChestNote); a goal set again tries anew
+    public ChestBlock ChestFailure;
     public bool ErrandFailed;
     // base14 실기 L3b try1 (t=1627.9 → 1628.7): what this take step already moved into the bag (AIInventory.MovedForGoal) and its count —
     // a take that got some and then found no chest says so (the upper LLM read '꺼낼 상자 없음' as nothing taken: '상자에 주괴가 없어')
@@ -245,19 +241,12 @@ public sealed class CraftScriptState : StepScriptState
             + (back > 0 ? $"(그 가운데 가방에 돌아온 수 {back})" : back < 0 ? "(가방에 돌아왔는지 모름)" : "")
             + (bagNow >= 0 ? $", 지금 가방 수 {bagNow}" : "") + "; 같은 단계에서 다시 내려놓지 않음";
     }
-    // A take with no chest to go to (no row, none to open). base14 실기 L3b try1 (t=1627.9 → 1628.7): the chest held 2 of the 6
-    // remembered; the step took those 2 and then ended '꺼낼 상자 없음(…)' — the upper LLM answered '상자에 주괴가 없어' with the 2 in its bag.
-    // moved > 0: the words say what this step already took (the end stays blocked: the step is not done, the upper LLM decides).
-    public const string TakeNoChestHead = "꺼낼 상자 없음";
     // the clock's why of a pick it left out (검수 L2: a cook row left out for it is a stall; left out for another why it comes back)
     public const string StallWhy = "진척 없음";
     public const string CookWaitRule = "C9-솥곁에서기다림";   // 검수 M1: a wait step that waited (ByRule) ends done when nothing cooks
     public const string CookLookAgainRule = "C9-요리중다시봄";   // fix-1: a dish cooks, this build has no wait row — looked at again (CookLookAgainMax)
     public const string CookTakenRule = "C9-남이가져감";   // another member took what I put into its bag → blocked with who (no chest take)
     public const string CookChestRule = "C9-상자에서찾기";   // what I put went to a shared chest (or soon) or nobody known took it, nothing else to do → blocked, where to look
-    // 기지 선택: a store with no chest to go to — '넣을 상자 없음', and when the step picked a base, which one and that no other was tried
-    // bu02 결함 1b (2026-11-27): the blocked words of a store naming one chest — why that chest gave no row: not remembered, the last
-    // errand to it failing (its own words, whole), else no known way to it; "" when none of these (no note — full or else)
     // review-bu02fix 중요 1: 'no row toward the goal' counts the rows the rules may take now — a failed errand row is only left out
     // (FailExcludeSeconds) and stays in the build, and with it counted the named chest's why was never said
     public bool NoUsableProgress(IEnumerable<(string key, bool progress)> rows, float now)
@@ -265,27 +254,9 @@ public sealed class CraftScriptState : StepScriptState
         foreach (var r in rows) if (r.progress && !Excluded(r.key, now)) return false;
         return true;
     }
-    // seenFull: the named chest was opened and seen with no room ("막힘 12분 전" — the time counted to the block; "" not so): a fact known
-    // before any walk, so no errand was made
-    public static string NamedStoreNote(string where, bool known, string failWhy, string routeWhy, string seenFull = "")
-    {
-        if (!known) return $"지목한 상자 {where}를 기억하지 못함 — 다른 상자로 넘기지 않음";
-        if (!string.IsNullOrEmpty(seenFull)) return $"지목한 상자 {where}는 {seenFull} 열어 봤을 때 빈 칸 없음 — 그 상자에 빈 칸이 생기거나 다시 열어 보면 넣을 수 있음";
-        if (!string.IsNullOrEmpty(failWhy)) return failWhy + " — 다른 상자로 넘기지 않음";
-        if (!string.IsNullOrEmpty(routeWhy)) return $"지목한 상자 {where}로 가는 {routeWhy} — 다른 상자로 넘기지 않음";
-        return "";
-    }
-    public static string StoreNoChestWhy(string chestNote) => string.IsNullOrEmpty(chestNote) ? "넣을 상자 없음" : "넣을 상자 없음 — " + chestNote;
     // a store step's chest preparation row (CraftRole.ChestPrep): a row toward the goal that is no bag row, continue or wait — a walk
     // to a remembered chest, a chest placed, a stored chest taken out (AIChestSort.StoredChestTakeLabel)
     public static bool StorePrepRow(string kind, bool progress) => progress && kind != "inventory" && kind != "continue" && kind != "wait";
-    public static string TakeNoChestWhy(int moved, int count, string chestNote)
-    {
-        if (moved <= 0) return string.IsNullOrEmpty(chestNote) ? TakeNoChestHead + "(꺼낼 상자에 그 품목이 없음)" : TakeNoChestHead + " — " + chestNote;
-        string got = $"이번 단계에 {moved}{(count > 0 ? "/" + count : "")}개는 꺼내 가방에 있음";
-        string rest = count > moved ? $"나머지 {count - moved}개" : "나머지";   // 검수 R5: '더는' read as 'no longer'
-        return TakeNoChestHead + " — " + got + ", " + (string.IsNullOrEmpty(chestNote) ? $"{rest}는 꺼낼 상자에 없음" : $"{rest}: " + chestNote);
-    }
     // 기지 설계 B9: the wait pick (a base item with no slot now) — no row, not blocked; the step's clock stops while it waits
     public const string PlanWaitRule = "C-기지자리기다림";
     // a direct step's one row: its rule name, its words, and the words when no row is offered
@@ -655,7 +626,18 @@ public sealed class CraftScriptState : StepScriptState
             case GoalKind.Store: case GoalKind.Take:
             {
                 // a chest errand of this goal failed: tried once — the step ends blocked, not on to another chest (the upper model decides)
-                if (f.ErrandFailed) return Block(string.IsNullOrEmpty(f.ChestNote) ? (f.Step == GoalKind.Take ? TakeNoChestHead : "넣을 상자 없음") : f.ChestNote, f.Step == GoalKind.Take ? StepWhy.NotInChest : StepWhy.NoChestRoom, moveBlocked: f.ChestNoWay, access: f.ChestNoWay);
+                CraftPick ChestBlocked()
+                {
+                    var failure = f.ChestFailure ?? ChestBlock.Unknown();
+                    string words = failure.Words;
+                    if (f.Step == GoalKind.Take && f.TakeMoved > 0)
+                    {
+                        string rest = f.TakeCount > f.TakeMoved ? $"나머지 {f.TakeCount - f.TakeMoved}개" : "나머지";
+                        words = $"이번 단계에 {f.TakeMoved}{(f.TakeCount > 0 ? "/" + f.TakeCount : "")}개는 꺼내 가방에 있음, {rest}: {words}";
+                    }
+                    return Block(words, failure.Kind, moveBlocked: failure.MoveBlocked, access: f.ChestNoWay && failure.MoveBlocked);
+                }
+                if (f.ErrandFailed) return ChestBlocked();
                 int i = Find(CraftRole.Chest);
                 if (i >= 0) return Step(i, "C6-상자심부름", rows[i].Loaded ? "상자를 지목하지 않아 코드가 고른 상자의 심부름 줄" : "지목한 상자의 바로 심부름 줄");
                 if (f.Step == GoalKind.Store)
@@ -665,7 +647,7 @@ public sealed class CraftScriptState : StepScriptState
                     i = Find(CraftRole.PlanSlotWalk); if (i >= 0) return Step(i, "C6-계획자리로", "넣을 상자가 없어 가방의 상자를 기지 설계의 상자 자리에 놓으러 감");
                     var ns = PlanNoSlot(); if (ns != null) return ns;
                 }
-                return Block(f.Step == GoalKind.Take ? TakeNoChestWhy(f.TakeMoved, f.TakeCount, f.ChestNote) : StoreNoChestWhy(f.ChestNote), f.Step == GoalKind.Take ? StepWhy.NotInChest : StepWhy.NoChestRoom, moveBlocked: f.ChestNoWay, access: f.ChestNoWay);
+                return ChestBlocked();
             }
             case GoalKind.Give: case GoalKind.Drop:
             {

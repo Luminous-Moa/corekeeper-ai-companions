@@ -24,7 +24,7 @@ public static class AITunnelMerge
     // the tool cannot mine (its reduction when the wall data is known, and its object as the example).
     public struct AskFact
     {
-        public bool Unknown, ToolShort, RedOk, ExampleIsNone;
+        public bool Unknown, Immune, ToolShort, RedOk, ExampleIsNone;
         public int Red, Example;
     }
     public delegate int CostFn(int x, int y, out AskFact fact);
@@ -32,12 +32,13 @@ public static class AITunnelMerge
     // The plan's facts folded in ask order: the same steps PlanJob.Cost takes on a first visit, plus closed edge walls.
     public struct Fold
     {
-        public int Unknown, ToolShort, Red, Example, Closed;
+        public int Unknown, Immune, ToolShort, Red, Example, Closed;
         public bool HasExample;
         public void Add(in AskFact f, bool closed)
         {
             if (closed) Closed++;
             if (f.Unknown) { Unknown++; return; }
+            if (f.Immune) { Immune++; return; }
             if (!f.ToolShort) return;
             ToolShort++;
             if (!HasExample) { Example = f.Example; HasExample = !f.ExampleIsNone; }

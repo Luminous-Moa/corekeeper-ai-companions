@@ -139,12 +139,41 @@ public sealed class GuardBreachCooldowns
     public readonly Dictionary<(int x, int y), float> DoorsUntil = new Dictionary<(int x, int y), float>();
     public readonly Dictionary<(int x, int y), float> WallsUntil = new Dictionary<(int x, int y), float>();
     public readonly Dictionary<CombatEntityKey, FoeAttempt> Foes = new Dictionary<CombatEntityKey, FoeAttempt>();
+    public readonly Dictionary<CombatEntityKey, float> ApproachHoldsUntil = new Dictionary<CombatEntityKey, float>();
 
     public void Clear()
     {
         DoorsUntil.Clear();
         WallsUntil.Clear();
         Foes.Clear();
+        ApproachHoldsUntil.Clear();
+    }
+
+    // Registers a temporary hold for voluntary mate-guard against a foe whose detour alternatives were exhausted.
+    public void NoteApproachHold(CombatEntityKey foe, float now, float seconds)
+    {
+        if (foe.IsNull || seconds <= 0f) return;
+        PruneExpiredHolds(now);
+        ApproachHoldsUntil[foe] = now + seconds;
+    }
+
+    // Returns true while voluntary mate-guard against this foe is held without extending expiry.
+    public bool IsApproachHeld(CombatEntityKey foe, float now)
+        => !foe.IsNull && ApproachHoldsUntil.TryGetValue(foe, out float until) && now < until;
+
+    void PruneExpiredHolds(float now)
+    {
+        if (ApproachHoldsUntil.Count == 0) return;
+        List<CombatEntityKey> drop = null;
+        foreach (var kv in ApproachHoldsUntil)
+        {
+            if (now >= kv.Value)
+            {
+                if (drop == null) drop = new List<CombatEntityKey>();
+                drop.Add(kv.Key);
+            }
+        }
+        if (drop != null) foreach (var k in drop) ApproachHoldsUntil.Remove(k);
     }
 
     public void MarkDoor((int x, int y) tile, float now, GuardBreachParams P = null)
@@ -209,8 +238,8 @@ public sealed class GuardBreachCooldowns
     public void RecordFoeFailure(int foeId, float now, GuardBreachParams P, out bool shouldReport)
         => RecordFoeFailure(new CombatEntityKey(foeId, 0), now, P, out shouldReport);
 
-    public void ClearFoe(CombatEntityKey foe) => Foes.Remove(foe);
-    public void ClearFoe(int foeId) => Foes.Remove(new CombatEntityKey(foeId, 0));
+    public void ClearFoe(CombatEntityKey foe) { Foes.Remove(foe); ApproachHoldsUntil.Remove(foe); }
+    public void ClearFoe(int foeId) { var k = new CombatEntityKey(foeId, 0); Foes.Remove(k); ApproachHoldsUntil.Remove(k); }
 
     static void PruneExpiredTiles(Dictionary<(int x, int y), float> map, float now)
     {

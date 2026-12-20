@@ -1,5 +1,6 @@
 // Inventory observations as values. The adapter reads the game; these rules never create inventory state.
 using System;
+using System.Collections.Generic;
 
 public readonly struct InventoryStamp
 {
@@ -24,6 +25,70 @@ public sealed class InventorySwapProgress
     {
         Observed = Requested && from.Exact(BeforeTo) && to.Exact(BeforeFrom);
         return Observed;
+    }
+}
+
+public sealed class InventoryDropProgress
+{
+    public const float DropConfirmTimeoutSeconds = 6f;
+    private readonly object _step;
+    private readonly int _requested;
+    private int _pending, _before, _floor, _unbound;
+    private float _sentAt;
+    private string _unknown;
+    private readonly Dictionary<string, int> _pickups = new Dictionary<string, int>();
+    public int Confirmed { get; private set; }
+    public bool Pending => _pending > 0;
+    public bool Unconfirmed => _unknown != null;
+    public bool Complete => Confirmed == _requested;
+    public InventoryDropProgress(object step, int requested) { _step = step; _requested = requested; }
+    public bool Owns(object step) => ReferenceEquals(_step, step);
+    public bool CanSend(int amount) => !Pending && !Unconfirmed && amount > 0 && amount <= _requested - Confirmed;
+    public void Sent(int amount, int before, float now)
+    {
+        _pending = amount;
+        _before = before;
+        _sentAt = now;
+    }
+    public void Observe(int current, float now, bool floor, string target, bool pickupRequested)
+    {
+        if (!Pending) return;
+        if (current >= 0 && _before - current == _pending)
+        {
+            Confirmed += _pending;
+            Record(floor, target, pickupRequested);
+        }
+        else if (now - _sentAt >= DropConfirmTimeoutSeconds) Interrupt(floor, target, pickupRequested, $"{(int)DropConfirmTimeoutSeconds}초 내 감소 미확인");
+    }
+    public void Interrupt(bool floor, string target, bool pickupRequested, string why = "확인 전 중단")
+    {
+        if (!Pending) return;
+        _unknown = why;
+        Record(floor, target, pickupRequested);
+    }
+    private void Record(bool floor, string target, bool pickupRequested)
+    {
+        if (!floor) _unbound += _pending;
+        else
+        {
+            _floor += _pending;
+            if (!string.IsNullOrEmpty(target))
+            {
+                string key = target + (pickupRequested ? " 습득 요청 관측" : " 습득 시도 관측");
+                _pickups.TryGetValue(key, out int n);
+                _pickups[key] = n + _pending;
+            }
+        }
+        _pending = 0;
+    }
+    public string Summary()
+    {
+        string text = $"내려놓기 관측 · 요청 {_requested}개, 인벤토리 감소 확인 {Confirmed}개";
+        if (Unconfirmed) text += $" ({_unknown}, 재전송 없음)";
+        if (_floor > 0) text += $", 바닥 생성 관측 {_floor}개";
+        if (_unbound > 0) text += $", 바닥 귀속 미확인 {_unbound}개";
+        foreach (var pair in _pickups) text += $", {pair.Key} {pair.Value}개";
+        return text;
     }
 }
 
@@ -73,9 +138,6 @@ public static class AIInventoryRules
     public static bool ErrandOpenNow(float dist, float reach, bool fillPending) => !fillPending && dist <= reach;
 
     public const string InvalidUseCorePhrase = "이 모드의 use로 먹거나 사용할 수 없음";
-
-    public static bool IsInvalidUseDetail(string detail)
-        => !string.IsNullOrEmpty(detail) && detail.Contains(InvalidUseCorePhrase);
 
     // Maps non-usable game object types to plain Korean labels, reusing AIHandCapabilities for gear and tools/weapons.
     public static string NonUsableKindLabel(string objectTypeName, string itemName = "")

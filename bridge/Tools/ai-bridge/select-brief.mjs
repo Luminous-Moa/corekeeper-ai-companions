@@ -53,11 +53,13 @@ export function splitBrief(tpl, map = readJson(path.join(HERE, 'brief-sections.j
     if (c.lines && body.length !== c.lines && kind !== 'always') { kind = 'always'; notes.push(`${c.id}: ${body.length} lines, expected ${c.lines} — carried always`); }
     const raw = body.join('\n');   // with its blank lines, for the fixed part (brief.md's own spacing)
     while (body.length && !body[body.length - 1].trim()) body.pop();   // the blank lines between blocks of the varying part are set when composing
-    return { id: c.id, kind, fixed: kind !== 'always' && !!c.fixed, group: c.group || '', lead: c.lead || '', follows: c.follows || [], with: c.with || [], text: body.join('\n'), raw };
+    return { id: c.id, kind, fixed: kind !== 'always' && !!c.fixed, whenTeam: !!c.whenTeam, group: c.group || '', lead: c.lead || '', follows: c.follows || [], with: c.with || [], text: body.join('\n'), raw };
   });
   // the fixed part: the always and the fixed chunks in brief.md's order, spaced as brief.md is
   const always = chunks.filter((c) => c.kind === 'always' || c.fixed).map((c) => c.raw).join('\n').trimEnd();
-  return { ...base, ok: true, chunks, always, selIds: chunks.filter((c) => c.kind === 'sel').map((c) => c.id), fixedIds: chunks.filter((c) => c.fixed).map((c) => c.id) };
+  const alwaysSolo = chunks.filter((c) => (c.kind === 'always' || c.fixed) && !c.whenTeam).map((c) => c.raw).join('\n').trimEnd();
+  const wholeSolo = chunks.filter((c) => !c.whenTeam).map((c) => c.raw).join('\n').trimEnd();
+  return { ...base, ok: true, chunks, always, alwaysSolo, wholeSolo, selIds: chunks.filter((c) => c.kind === 'sel').map((c) => c.id), fixedIds: chunks.filter((c) => c.fixed).map((c) => c.id) };
 }
 
 // A slim report ("wake": {"slim": true}) adds brief-slim.md to the memory section right before "set/keep/hold/ask 답에"
@@ -151,6 +153,19 @@ export function dropRules(r, { prefetched = false, recall = true, gearFacts = nu
   return drop;
 }
 
+export function hasCoopTeam(report) {
+  if (!report || typeof report !== 'object' || Array.isArray(report)) return true;
+  return filled(report?.state?.world?.team?.members)
+    || filled(report?.state?.world?.team?.coop)
+    || filled(at(report, 'timeline:coop_event'));
+}
+
+// Removes the team-only coop block from an unselected or fallback brief when the report has no teammates or coop state.
+export function stripSoloCoop(brief, report) {
+  if (typeof brief !== 'string' || !brief || hasCoopTeam(report)) return brief;
+  return brief.replace(/(^|\r?\n)- state\.world\.team\.coop [^\r\n]*(?:\r?\n  - [^\r\n]*){0,3}(?=\r?\n|$)/, '');
+}
+
 // report: the report as it will be sent (after the lists are cut). ask: section ids the search and the last answers
 // asked for. sw: the switches {cut, facts, brief}. Returns brief (system prompt), varying (front of the turn; '' when
 // absent or whole), split, sections, fields, varyingIds, and dropped.
@@ -158,18 +173,21 @@ export function composeBrief(S, { report, name, ask = [], prefetched = false, re
   const sub = (t) => t.split('{{name}}').join(name);
   const whole = !S.ok || sw.brief === false;
   const extra = addonText(S.extra, { ...sw, brief: !whole });
+  const hasTeam = hasCoopTeam(report);
   if (whole) {   // the whole brief, then the new text
-    const brief = sub(`${S.whole}\n\n${extra}`);
+    const baseText = hasTeam ? S.whole : (S.ok ? S.wholeSolo : stripSoloCoop(S.whole, report));
+    const brief = sub(`${baseText}\n\n${extra}`);
     return { brief, varying: '', split: false, headChars: brief.length, sections: null, dropped: null, fields: null, varyingIds: null };
   }
   const drop = dropRules(report, { prefetched, recall, gearFacts, goalFacts, eventsFacts, vitalsFacts, worldFacts, side, hints });
   for (const id of ask) drop.delete(id);
-  const carried = new Set(S.chunks.filter((c) => c.kind === 'sel' && (c.fixed || (!c.with.length && !drop.has(c.id)))).map((c) => c.id));
+  const carried = new Set(S.chunks.filter((c) => c.kind === 'sel' && ((c.fixed && (!c.whenTeam || hasTeam)) || (!c.with.length && !drop.has(c.id)))).map((c) => c.id));
   for (const c of S.chunks) if (c.kind === 'sel' && c.with.length && c.with.some((id) => carried.has(id))) carried.add(c.id);   // a rule shared by several sections goes with any of them
   const out = [], sections = [], fields = [], varyingIds = [], seenLead = new Set();
   let group = null;
   for (const c of S.chunks) {
     if (c.kind === 'always') continue;
+    if (c.whenTeam && !hasTeam) continue;
     if (!c.fixed && (c.kind === 'field' ? !c.follows.some((p) => filled(at(report, p))) : !carried.has(c.id))) continue;
     (c.kind === 'field' ? fields : sections).push(c.id);
     if (c.fixed) continue;   // already in the fixed part
@@ -178,7 +196,7 @@ export function composeBrief(S, { report, name, ask = [], prefetched = false, re
     if (c.lead && !seenLead.has(c.lead)) { seenLead.add(c.lead); out.push(c.lead); }
     out.push(c.text);
   }
-  const brief = sub(`${S.always}\n\n${extra}`);
+  const brief = sub(`${hasTeam ? S.always : S.alwaysSolo}\n\n${extra}`);
   const varying = out.length ? sub(`## 이번 보고에 맞춰 붙인 부분\n${out.join('\n')}`) : '';
   return { brief, varying, split: true, headChars: brief.length, sections, dropped: S.selIds.filter((id) => !sections.includes(id)), fields, varyingIds };
 }

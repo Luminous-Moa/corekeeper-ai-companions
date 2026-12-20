@@ -378,7 +378,9 @@ public static class AIDetonate
         if (!found) { why = "길에 폭발 벽 없음"; return false; }
         if (AIBrain.CombatModeOn || AIBrain.InCombatNow) { why = "전투 중"; return false; }
         if (o != null && o.maxHealth > 0 && (float)o.health / o.maxHealth < AIDetonateRules.HpMin) { why = "체력"; return false; }
-        if (!tr.HasWall(e, out TileCD tc, out _, out _) || !AIWallData.TryGet(server, tc.tileset, out int maxHp, out int red, out int maxPerHit, out int minPerHit, out ObjectID wallObj)) { why = "벽 자료 못 읽음"; return false; }
+        tr.Read(e, out var eCell);
+        if (eCell.HasWall && eCell.HasImmune) { why = AIMapWhy.ImmuneWallReason; return false; }
+        if (!eCell.HasWall || !AIWallData.TryGet(server, eCell.Wall.tileset, out int maxHp, out int red, out int maxPerHit, out int minPerHit, out ObjectID wallObj)) { why = "벽 자료 못 읽음"; return false; }
         int th = AIWallData.TileEntityHealth(server, e);
         int hp = th >= 0 ? th : maxHp;
         bool has = PickTool(server, player, red, wallObj.ToString(), out int tslot, out ObjectID tid, out int tb);
@@ -402,7 +404,13 @@ public static class AIDetonate
 
     internal static string ScriptStale(World server, AICandidate c)
     {
-        try { return ExplosiveAt(server, new AITileReader(server), (c.tile.x, c.tile.y), Time.realtimeSinceStartup) ? null : $"({c.tile.x},{c.tile.y})에 폭발 벽이 이미 없음"; }
+        try
+        {
+            var tr = new AITileReader(server);
+            tr.Read(c.tile, out var cell);
+            if (cell.HasWall && cell.HasImmune) return AIMapWhy.ImmuneWallReason;
+            return ExplosiveAt(server, tr, (c.tile.x, c.tile.y), Time.realtimeSinceStartup) ? null : $"({c.tile.x},{c.tile.y})에 폭발 벽이 이미 없음";
+        }
         catch { return null; }
     }
 
@@ -497,7 +505,14 @@ public static class AIDetonate
         // the wall
         f.Explosive = false; f.IgnoreExploding = false;
         int wallRed = 0, wallMax = 0, wallMin = 0;
-        if (tr.HasWall(e, out TileCD w, out _, out _) && AIWallData.TryGet(server, w.tileset, out int maxHp, out wallRed, out wallMax, out wallMin, out ObjectID obj))
+        if (!AIVision.CanSee(pos, e) && AITravel.MapWhy(e) == AIMapWhy.ImmuneWall)
+        {
+            why = "마지막 관측에서 게임 보호(피해 면역) 벽으로 기록됨(시야 밖 현재 상태 미확인 — 인근 열린 칸으로 이동해 재확인 필요)";
+            return false;
+        }
+        tr.Read(e, out var wallCell);
+        if (AIVision.CanSee(pos, e) && wallCell.HasWall && wallCell.HasImmune) { why = AIMapWhy.ImmuneWallReason; return false; }
+        if (wallCell.HasWall && AIWallData.TryGet(server, wallCell.Wall.tileset, out int maxHp, out wallRed, out wallMax, out wallMin, out ObjectID obj))
         {
             plan.Wall = obj.ToString();
             var prefab = AIGameData.PrimaryPrefab(em, obj, 0);
@@ -1220,7 +1235,9 @@ public class DetProbeSkill : AISkill
     public override bool Start(World server, Entity player, float now)
     {
         var tr = new AITileReader(server);
-        if (!tr.HasWall(_t, out TileCD w, out _, out _) || !AIWallData.TryGet(server, w.tileset, out _, out int red, out int maxPerHit, out int minPerHit, out _)) { Status = SkillStatus.Failed; Reason = "벽 자료 못 읽음"; return false; }
+        tr.Read(_t, out var cell);
+        if (cell.HasWall && cell.HasImmune) { Status = SkillStatus.Failed; SetFailure(FailureReasonFact.Fixed(AIMapWhy.ImmuneWallReason, AIMapWhy.ImmuneWallReason)); return false; }
+        if (!cell.HasWall || !AIWallData.TryGet(server, cell.Wall.tileset, out _, out int red, out int maxPerHit, out int minPerHit, out _)) { Status = SkillStatus.Failed; Reason = "벽 자료 못 읽음"; return false; }
         if (!AIBody.BestMiningFor(server, player, red, out int bestSlot, out ObjectID id, out int b)) { Status = SkillStatus.Failed; Reason = "가진 캐는 도구가 없음"; return false; }
         int variation = AIInventory.Read(server, player, bestSlot, out var best) ? best.variation : 0;
         _slot = AIBody.HandSlot(server, player, true, out _, out string swap, wall: true, wallReduction: red);
@@ -1246,6 +1263,10 @@ public class DetProbeSkill : AISkill
             string ch = _hand.Check(server, player, out bool ready);
             if (ch != null) return Finish(SkillStatus.Failed, ch);
             if (!ready || now - _slotSince < 0.6f) return new BodyInput { face = _face, slot = _slot };
+            var trTick = new AITileReader(server);
+            trTick.Read(_t, out var tickCell);
+            if (tickCell.HasWall && tickCell.HasImmune)
+                return Finish(SkillStatus.Failed, FailureReasonFact.Fixed(AIMapWhy.ImmuneWallReason, AIMapWhy.ImmuneWallReason));
             _swingAt = now; AIDetonate.NoteProbeSwing(now);
             AIBlastWatch.NoteHitter((_t.x, _t.y), AIAgent.Cur.Name, server);   // 2차: the lit wall is this AI's
             return new BodyInput { face = _face, slot = _slot, primary = true };

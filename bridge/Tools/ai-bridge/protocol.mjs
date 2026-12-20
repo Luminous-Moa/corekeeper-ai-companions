@@ -29,7 +29,6 @@ export const BASE_NOTE_MAX = 120;   // area_redo's note: the gist of the host's 
 export const COOP_OPS = ['open', 'accept', 'propose', 'decline', 'start', 'done', 'cancel'];
 export const COOP_KINDS = ['escort', 'help'];
 export const COOP_MAX = 2;
-export const COOP_NEED_MAX = 3;
 export const COOP_TEXT_MAX = 100;
 const COOP_KEYS = {
   open: ['op', 'kind', 'what', 'to', 'need', 'where', 'item', 'count'],
@@ -621,7 +620,7 @@ export function shape(a, warn, drops) {
           if (typeof e.what !== 'string' || !e.what.trim()) { bad('open에는 비지 않은 what이 필요함'); continue; }
           e.what = trimCap(e.what, label, 'what');
           if (e.need === null) delete e.need;
-          else if (e.need !== undefined && (!Number.isInteger(e.need) || e.need < 1 || e.need > COOP_NEED_MAX)) { bad(`need는 1~${COOP_NEED_MAX} 정수`); continue; }
+          else if (e.need !== undefined && !posInt(e.need)) { bad('need는 1 이상의 정수'); continue; }
           if (e.where === null) delete e.where;
           else if (e.where !== undefined) {
             if (typeof e.where !== 'string' || !e.where.trim()) { bad('where는 비지 않은 문자열'); continue; }

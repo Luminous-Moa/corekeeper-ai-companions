@@ -1351,6 +1351,8 @@ public static class AICraft
         if (info != null && info.centerIsAtEntityPosition) b = s.tile - size / 2;
         var tr = new AITileReader(server);
         float3 me = AIBody.Pos(server, player);
+        HashSet<int2> blocked = null;
+        if (!walls) { try { blocked = AIObjects.BlockedInView(server, player, out _); } catch { } }
         for (int x = b.x - 1; x <= b.x + size.x; x++)
             for (int y = b.y - 1; y <= b.y + size.y; y++)
             {
@@ -1361,7 +1363,21 @@ public static class AICraft
                 res.Add(t);
             }
         bool Corner(int2 t) => (t.x < b.x || t.x >= b.x + size.x) && (t.y < b.y || t.y >= b.y + size.y);
-        res.Sort((p, q) => walls && Corner(p) != Corner(q) ? Corner(p).CompareTo(Corner(q)) : math.distance(me.xz, (float2)p).CompareTo(math.distance(me.xz, (float2)q)));
+        bool ObjBlocked(int2 t) => blocked != null && AIVision.CanSee(me, t) && blocked.Contains(t) && !AIEdge.PassDoorTile(t);
+        res.Sort((p, q) =>
+        {
+            if (walls)
+            {
+                bool cp = Corner(p), cq = Corner(q);
+                if (cp != cq) return cp.CompareTo(cq);
+            }
+            else
+            {
+                bool bp = ObjBlocked(p), bq = ObjBlocked(q);
+                if (bp != bq) return bp.CompareTo(bq);
+            }
+            return math.distance(me.xz, (float2)p).CompareTo(math.distance(me.xz, (float2)q));
+        });
         return res;
     }
 
@@ -1601,7 +1617,7 @@ public class CraftSkill : AISkill, ILifeResult
         _before = AICraft.MainCount(server, player, _item);
         // S1: the output first lands on the cursor and is then moved into the main bag; without room the game drops it
         var output = new ContainedObjectsBuffer { objectData = new ObjectDataCD { objectID = _item, amount = 1 } };
-        if (AIInventory.Destination(server, player, output, true, out int room) < 0 || room < 1) { Status = SkillStatus.Failed; SetFailure(FailureReasonFact.Fixed($"가방에 제작 결과 {_item}을(를) 받을 빈 칸·같은 물품 자리가 없음(가방이 참) — 먼저 비우거나 보관")); return false; }
+        if (AIInventory.Destination(server, player, output, true, out int room) < 0 || room < 1) { Status = SkillStatus.Failed; SetFailure(FailureReasonFact.Fixed($"가방에 제작 결과 {_item}을(를) 받을 빈 칸·같은 물품 자리가 없음(가방이 참)")); return false; }
         Facts.Add($"requested {_recipe.Calls} craft calls; game amount {_recipe.CraftAmount}, base output {_recipe.BaseOutput}; main bag before {_before}; station {_recipe.Station}");
         ResultStage = "실행 전 검증";
         if (_station != Entity.Null)

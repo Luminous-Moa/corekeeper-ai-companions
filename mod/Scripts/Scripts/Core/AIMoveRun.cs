@@ -155,17 +155,6 @@ public sealed class MoveRunFacts : MoveFacts
     public float NotifiedHostStillSince = -1f;
     public bool WorkApproach;
     public bool DestWalkOnly;
-    // Escort departure join wait facts (populated for active Escort requester dest steps).
-    public bool EscortWaitActive;
-    public bool EscortAllPartnersFollowing;
-    public bool EscortAllPartnersJoined;
-    public float EscortMaxPartnerDist;
-    public bool EscortAnyPartnerBusy;
-    public string EscortPartnerSummary = "";
-    public string EscortRequestId = "";
-    public bool EscortPartnerLost;
-    public float EscortJoinStartedAt;
-    public string EscortReportedKey = "";
 }
 
 // 검수 4 K1: a row of the move rules' own. Explosive: a dig (not the map verdict's) whose planned way breaks an explosive wall —
@@ -300,9 +289,6 @@ public sealed class MoveRunPick : MovePick
     public bool FollowDangerWait;
     public int FollowDangerSpotId;
     public string FollowDangerWhy = "";
-    public bool EscortWait;
-    public string EscortReportKey = "";
-    public string EscortTimeoutReason = "";
     public bool HostAfkNotify;
     public float HostAfkStillSince = -1f;
     public DestApproachCause WorkCause;
@@ -465,11 +451,6 @@ public sealed class MoveRunState : MoveScriptState
     bool _followDangerWaiting;
     int _followDangerSpotId;
     bool _followDangerOneHit;
-    string _escortReqId = "";
-    float _escortWaitStartAt = -1f;
-    float _escortBestDist = float.MaxValue;
-    float _escortBestDistAt = -1f;
-    string _escortReportedKey = "";
     float _replanPrevAt = -999f;
     bool _replanPendingApply;
     public float NewProgressAt => _newAt;
@@ -477,12 +458,6 @@ public sealed class MoveRunState : MoveScriptState
     public void MarkFollowReported(string key)
     {
         if (!string.IsNullOrEmpty(key)) _followReportedKey = key;
-        _replanPendingApply = false;
-    }
-
-    public void MarkEscortReported(string key)
-    {
-        if (!string.IsNullOrEmpty(key)) _escortReportedKey = key;
         _replanPendingApply = false;
     }
 
@@ -1063,9 +1038,6 @@ public sealed class MoveRunState : MoveScriptState
         bool deferSay = Way.HasSay;
         bool driftSay = _driftSay && dest;
         bool destRestSay = dest && pick.DestRestWait && _destRestGate.ShouldNotify(pick.DestRestKey, pick.DestRestUntil);
-        bool escortAlready = _escortReportedKey == pick.EscortReportKey
-            || (!string.IsNullOrEmpty(f.EscortReportedKey) && f.EscortReportedKey == pick.EscortReportKey);
-        bool escortSay = dest && pick.EscortWait && !string.IsNullOrEmpty(pick.EscortReportKey) && !escortAlready;
         bool hostAfkAlready = f.NotifiedHostStillSince >= 0f && Math.Abs(f.NotifiedHostStillSince - f.HostStillSince) <= 0.01f;
         bool hostAfkSay = follow && f.HostKnown && !f.HostIsAi && f.HostNear && !pick.FollowDangerWait
             && f.HostStillSince >= 0f && f.HostStillSeconds >= HostStillTracker.FollowNotifySeconds
@@ -1121,7 +1093,7 @@ public sealed class MoveRunState : MoveScriptState
         }
         string followReportKey = follow && followReasonKind != "" ? $"{f.HostKey}|{followReasonKind}" : "";
         bool followSuppressed = follow && !deferSay && !hostAfkSay && followReportKey != "" && _followReportedKey == followReportKey;
-        if (!followSuppressed && (escortSay || hostAfkSay || pick.FollowDangerWait || pick.FollowFarNoDig || pick.Nothing || usedUp || chain || deferSay || driftSay || destRestSay) && MayAskUpward(f, P))
+        if (!followSuppressed && (hostAfkSay || pick.FollowDangerWait || pick.FollowFarNoDig || pick.Nothing || usedUp || chain || deferSay || driftSay || destRestSay) && MayAskUpward(f, P))
         {
             int chainN = _chainN; float chainFor = now - _chainFirst;
             _replanPrevAt = LastReplanAt; _replanPendingApply = true;
@@ -1132,13 +1104,12 @@ public sealed class MoveRunState : MoveScriptState
             string where = f.DestLabel != "" ? f.DestLabel : f.HasDest ? $"({f.DestX:F0},{f.DestY:F0})" : "목적지";
             string far = f.HasDest ? $" 지금 목적지에서 {Tiles(f.X, f.Y, f.DestX, f.DestY):F0}칸." : "";
             string rest = pick.DestRest != "" ? $" 아는 길 {pick.DestRest}은(는) 잠시 뺀 것." : "";
-            bool destRestHead = dest && destRestSay && !deferSay && !escortSay && !driftSay && !pick.Nothing && !usedUp && !chain;
+            bool destRestHead = dest && destRestSay && !deferSay && !driftSay && !pick.Nothing && !usedUp && !chain;
             string restPlace = destRestHead ? WayNotes.PlaceSay(pick.DestRestKey, null) : "";
             string restDetail = destRestHead && TryGetDefer(pick.DestRestKey, now, out var rex) ? $"{rex.Why}, {Math.Max(0f, rex.Until - now):F0}초 남음" : pick.DestRest;
-            bool destRestInBody = destRestHead || (dest && usedUp && !deferSay && !escortSay && !driftSay && !pick.Nothing && rest != "");
+            bool destRestInBody = destRestHead || (dest && usedUp && !deferSay && !driftSay && !pick.Nothing && rest != "");
             if (destRestSay && destRestInBody) _destRestGate.MarkNotified(pick.DestRestKey, pick.DestRestUntil);
             string head = deferSay ? $"{sw}: {Way.TakeSay()}.{far}"
-                : escortSay ? $"{sw}: {pick.EscortTimeoutReason}.{far}"
                 : hostAfkSay ? $"따라가기: 호스트{(f.HostLabel != "" ? " " + f.HostLabel : "")}이(가) 약 {(int)Math.Floor(f.HostStillSeconds)}초째 움직이지 않고 멈춰 있음(자리 비움 가능성) — 따라가기를 이어 갈지 다른 일로 전환할지 스스로 판단 가능."
                 : follow && followHead != "" ? followHead
                 : driftSay && !pick.Nothing && !usedUp && !chain ? $"{sw}: {where}에서 멀어짐 — 가장 가까웠던 {_nearLine:F0}칸에서 지금 {_lineNow:F0}칸(상한 +{P.DriftTiles:F0}). 목적지 쪽 탐험 {DestExplores}번, 파기 {DestDigs}번 해 봄."
@@ -1217,13 +1188,6 @@ public sealed class MoveRunState : MoveScriptState
         _lastX = f.X; _lastY = f.Y; _lastRoom = f.Room; _hasLast = true;
         NoteRoom(f.Room);
 
-        if (!dest || f.WorkApproach || !f.EscortWaitActive || f.EscortAllPartnersJoined)
-        {
-            _escortReqId = "";
-            _escortWaitStartAt = -1f;
-            _escortBestDist = float.MaxValue;
-            _escortBestDistAt = -1f;
-        }
         if (follow)
         {
             if (f.HostKnown && !string.IsNullOrEmpty(f.HostKey) && _lastHostKey != "" && _lastHostKey != f.HostKey)
@@ -1719,80 +1683,6 @@ public sealed class MoveRunState : MoveScriptState
                 if (running && f.RunningKey.StartsWith(TidyKeyHead, StringComparison.Ordinal) && cont >= 0) return Take(cont, "M-무덤뒤정리", $"{sw}: 무덤 회수 뒤 가방 정렬·핫바 되돌리기를 이어 감", null, "");
                 ClearCommit();
                 pick.Tidy = true; pick.Rule = "M-무덤뒤정리"; pick.Why = $"{sw}: 무덤이 사라지고 가방이 늘어 회수가 끝남 — 가방 정렬을 한 번 하고 핫바에서 빠진 것을 되돌림" + stepNote; Count(pick.Rule);
-                return pick;
-            }
-            // Hold departure until confirmed Escort partners start following and gather within join radius.
-            if (!f.WorkApproach && f.EscortWaitActive && !f.EscortAllPartnersJoined)
-            {
-                string reqKey = f.EscortRequestId ?? "";
-                if (_escortWaitStartAt < 0f || _escortReqId != reqKey)
-                {
-                    _escortReqId = reqKey;
-                    _escortWaitStartAt = f.EscortJoinStartedAt > 0f ? f.EscortJoinStartedAt : now;
-                    _escortBestDist = float.MaxValue;
-                    _escortBestDistAt = now;
-                    if (_escortReportedKey != "" && !_escortReportedKey.StartsWith(reqKey + "|", StringComparison.Ordinal))
-                        _escortReportedKey = "";
-                }
-                float waitStart = f.EscortJoinStartedAt > 0f ? f.EscortJoinStartedAt : _escortWaitStartAt;
-                _progressAt = now; _newAt = now; StallSteps = 0;
-                string escortTimeoutKind = "";
-                string escortTimeoutMsg = "";
-                string partnerNote = string.IsNullOrEmpty(f.EscortPartnerSummary) ? "" : $" ({f.EscortPartnerSummary})";
-                if (f.EscortPartnerLost)
-                {
-                    escortTimeoutKind = "lost";
-                    escortTimeoutMsg = $"호위 동료가 이탈·취소해 출발을 보류함{partnerNote}";
-                }
-                else if (!f.EscortAllPartnersFollowing)
-                {
-                    float unstartedGrace = f.EscortAnyPartnerBusy
-                        ? FollowSafetyRules.EscortUnstartedBusyGraceSeconds
-                        : FollowSafetyRules.EscortUnstartedGraceSeconds;
-                    if (now - waitStart > unstartedGrace)
-                    {
-                        escortTimeoutKind = "unstarted";
-                        escortTimeoutMsg = $"호위 동료가 아직 따라가기를 시작하지 못해 출발을 보류함({now - waitStart:F0}초 경과{partnerNote})";
-                    }
-                }
-                else
-                {
-                    if (_escortBestDist == float.MaxValue)
-                    {
-                        _escortBestDist = f.EscortMaxPartnerDist;
-                        _escortBestDistAt = now;
-                    }
-                    else if (f.EscortMaxPartnerDist <= _escortBestDist - FollowSafetyRules.EscortProgressMinTiles)
-                    {
-                        _escortBestDist = f.EscortMaxPartnerDist;
-                        _escortBestDistAt = now;
-                    }
-                    if (now - waitStart > FollowSafetyRules.EscortJoinMaxSeconds
-                        || now - _escortBestDistAt > FollowSafetyRules.EscortProgressWindowSeconds)
-                    {
-                        escortTimeoutKind = "timeout";
-                        escortTimeoutMsg = $"호위 동료 합류가 지연되어 출발을 보류함(가장 먼 동료 {f.EscortMaxPartnerDist:F1}칸, 대기 {now - waitStart:F0}초{partnerNote})";
-                    }
-                }
-                pick.EscortWait = true;
-                if (escortTimeoutKind != "")
-                {
-                    pick.EscortReportKey = $"{reqKey}|{escortTimeoutKind}";
-                    pick.EscortTimeoutReason = escortTimeoutMsg;
-                }
-                ClearCommit();
-                if (running && cont >= 0 && stop >= 0 && !f.RunningKey.StartsWith("wait", StringComparison.Ordinal))
-                {
-                    string stopWhy = escortTimeoutMsg != ""
-                        ? $"{sw}: {escortTimeoutMsg} — 이동 멈춤"
-                        : $"{sw}: 호위 동료 합류 대기({f.EscortMaxPartnerDist:F1}칸{partnerNote}) — 이동 멈춤";
-                    return Take(stop, "M-호위합류대기", stopWhy, null, "");
-                }
-                string escortWhy = escortTimeoutMsg != ""
-                    ? $"{sw}: {escortTimeoutMsg}"
-                    : $"{sw}: 호위 동료 합류 대기 중({(f.EscortAllPartnersFollowing ? $"가장 먼 동료 {f.EscortMaxPartnerDist:F1}칸" : "따라가기 시작 대기")}{partnerNote})";
-                if (wait >= 0) return Take(wait, "M-호위합류대기", escortWhy, null, "");
-                pick.Rule = "M-호위합류대기"; pick.Why = escortWhy + stepNote; Count(pick.Rule);
                 return pick;
             }
             // 3 M-가던길계속: the destination walk the script started goes on (unless a hunt target shifted enough to switch immediately)

@@ -343,6 +343,17 @@ public static class MoveBlindRules
         return Math.Min(bgCap, remain);
     }
 
+    public const int FrontierMaxManhattan = 160;
+    public static bool FrontierInRange(int sx, int sy, int tx, int ty, int maxManhattan = FrontierMaxManhattan)
+        => Math.Abs((long)tx - sx) + Math.Abs((long)ty - sy) <= maxManhattan;
+
+    // Per-frame shared wall-clock ms budget across members for background frontier jobs.
+    public static double FrontierStepTimeBudgetMs(double frameMsUsed, bool urgent, double frameMsCap = 2.0, double urgentMinMs = 0.5)
+    {
+        double remain = frameMsCap - Math.Max(0.0, frameMsUsed);
+        return urgent ? Math.Max(urgentMinMs, remain) : Math.Max(0.0, remain);
+    }
+
     public enum BlindRejectKind : byte { None = 0, WallLimit = 1, WalkLimit = 2, Explosive = 3, BaseEdge = 4, PlacedWall = 5, OutOfRange = 6, Fenced = 7, ZeroWalls = 8, NoPath = 9, FillLimit = 10, FillShort = 11, FledZone = 12 }
 
     public static BlindRejectKind FromPlanBlock(AITunnelSearch.PlanBlockKind block)

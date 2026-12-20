@@ -6,6 +6,7 @@ import crypto from 'node:crypto';
 import { createMemoryOpener, memoryIndex, runQueries, freezeQueries, linksFollow, isSpatialOn } from './memory.mjs';
 import { wantTilesFor } from './front.mjs';
 import { recallLoop, PrefetchStore, usageSum, CAP_WORDS } from './recall-loop.mjs';
+import { RecentGameStore } from './recent-game.mjs';
 import { assemble } from './assemble.mjs';
 import { createItemNames } from './item-names.mjs';
 import { collectShown } from './fail-recheck.mjs';
@@ -36,6 +37,7 @@ export function createPlan({ MEMBERS, cfg, call, game, briefFor, busy, preflight
   const memberNames = Object.fromEntries(Object.entries(MEMBERS).map(([id, m]) => [id, m.name]));
   let lastJoinMod = null;      // lastjoin.mjs, imported the first time the switch is on
   const prefetches = new PrefetchStore(cfg.prefetchTtlMin * 60000);   // (world/member) -> {queries (frozen), atMs}
+  const recentGame = new RecentGameStore();
   const capHitLast = new Set();          // (world/member) whose last decision ended on the search cap (the next one: no searches)
 
   return async function plan(body, recvAt = Date.now(), aborted = () => false, signal = null) {
@@ -43,6 +45,7 @@ export function createPlan({ MEMBERS, cfg, call, game, briefFor, busy, preflight
     if (!Object.hasOwn(MEMBERS, member)) return errUnknownMember(MEMBERS);
     if (busy.has(member)) return errBusy();
     busy.add(member);   // reserved before the checks, so a second report of the same member waits (409)
+    let restorePrefetch;
     try {
       // ---- preflight (preflight.mjs): login, subscription, usage
       const m = await preflight.check(member);
@@ -74,15 +77,6 @@ export function createPlan({ MEMBERS, cfg, call, game, briefFor, busy, preflight
           if (cfg.memoryIndex) index = memoryIndex(ctx);
         } catch (e) { ctx = null; memNote = `memory: ${String(e.message || e).slice(0, 120)}`; }
       } else memNote = 'memory: world id not usable';
-      // Prior decision's prefetch: consumed once and returned if no CLI call runs.
-      const pf = ctx && cfg.recall ? prefetches.take(pk) : null;
-      let pfFailRefs = [];
-      if (pf) {
-        const r = runQueries(ctx, pf.queries);
-        blk.pf = `prefetched (지난 판단 ${Math.round((Date.now() - pf.atMs) / 60000)}분 전에 미리 찾음: ${pf.queries.map((q) => q?.q).join(', ')}, 그 답은 적용 여부 모름)\n${r.text}`;
-        pfFailRefs = Array.isArray(r.failRefs) ? r.failRefs : [];
-        pfUsed = { queries: pf.queries, log: r.log };
-      }
       // ---- share the decision's search limits with the front, including its cut-entry hints
       const trig = report.wake?.trigger;
       const tl = Array.isArray(report.timeline) ? report.timeline : [];
@@ -98,6 +92,21 @@ export function createPlan({ MEMBERS, cfg, call, game, briefFor, busy, preflight
       const overlap = trig === 'smelt_overlap';
       const noSearch = !cfg.recall || !ctx || capRetry || overlap;
       const budget = cfg.recall ? (cfg.recallBudget?.[member] ?? 2) : 0;
+      // A retry must not take the reservation just made for the following decision.
+      const searchable = !noSearch && budget > 0;
+      const numbered = Number.isSafeInteger(body.report_id) && Number.isSafeInteger(body.goal_rev);
+      const recent = numbered && worldValid ? recentGame.begin(pk, body, searchable ? ctx : null) : null;
+      if (recent?.restart) prefetches.take(pk);
+      const pf = searchable && !recent?.retry ? prefetches.take(pk) : null;
+      let pfFailRefs = [];
+      if (pf) {
+        restorePrefetch = () => prefetches.giveBack(pk, pf);
+        const r = runQueries(ctx, pf.queries, recent?.queryOptions);
+        blk.pf = `prefetched (지난 판단 ${Math.round((Date.now() - pf.atMs) / 60000)}분 전에 미리 찾음: ${pf.queries.map((q) => q?.q).join(', ')}, 그 답은 적용 여부 모름)\n${r.text}`;
+        pfFailRefs = Array.isArray(r.failRefs) ? r.failRefs : [];
+        pfUsed = { queries: pf.queries, log: r.log };
+      }
+      blk.recentGame = recent?.display() || '';
       // ---- memory front (front.mjs): builds optional prefetched memory block after pf.
       let frontLog = null, frontFailRefs = [];
       if (front?.on()) {
@@ -161,7 +170,7 @@ export function createPlan({ MEMBERS, cfg, call, game, briefFor, busy, preflight
         : '';
       // ---- prompt selection and first turn assembly (assemble.mjs): keeps brief fixed as system prompt and puts varying parts at the turn head.
       const canRecall = !noSearch && budget > 0 && isSpatialOn();
-      const A = assemble({ selector, body, itemNames, brief: briefOf(), index, searchNote, lasting: lastingIn?.block || '', resultChain, blocks: { pf: blk.pf, front: blk.front, lastjoin: blk.lastjoin, failCarried: blk.failCarried } },
+      const A = assemble({ selector, body, itemNames, brief: briefOf(), index, searchNote, lasting: lastingIn?.block || '', resultChain, blocks: blk },
         { pk, report, view: ctx?.view || null, name: MEMBERS[member].name, hostName: ctx?.store.meta().hostName || '', recall: !!index || !noSearch, canRecall, mem: ctx, nowSec: asOfSec(body, recvAt), side });
       const { brief, sel, selErr, turnBody, facts, prefetched, turn: baseTurn } = A;
       if (onSideWarnings) {
@@ -189,12 +198,17 @@ export function createPlan({ MEMBERS, cfg, call, game, briefFor, busy, preflight
         try {
           sceneRecord.write({ body, recvAt, member, name: MEMBERS[member].name, ctx, joinEnd, memTime: memTime === true, memoryIndex: !!cfg.memoryIndex,
             select: { on: !!sel, error: selErr || undefined, switches: sel ? sel.log.switches : selector?.switches() || null, recall: !!index || !noSearch, canRecall, hostName: ctx?.store.meta().hostName || '', log: sel ? sel.log : null },
-            blocks: { index, pf: blk.pf, front: blk.front, lastjoin: blk.lastjoin, lastjoinIn: blk.lastjoinIn, failCarried: blk.failCarried, searchNote, lasting: lastingIn?.block || '', resultChain },
+            blocks: { index, ...blk, searchNote, lasting: lastingIn?.block || '', resultChain },
             out: { brief, turn: baseTurn, sys_hash: sysHash } });
         } catch (e) { console.error(`scene-record: ${String(e?.message || e).slice(0, 200)}`); }   // the record never stops a decision
       }
       // ---- the LLM calls (recall-loop.mjs)
-      const chat = (turn, sec) => call(member, brief, turn, sec, signal ? { signal } : {});
+      const chat = async (turn, sec) => {
+        restorePrefetch = null;   // consumed at the first CLI attempt, including a failed one
+        const reply = await call(member, brief, turn, sec, signal ? { signal } : {});
+        if (reply.ok) recent?.delivered();
+        return reply;
+      };
       const protectedNames = [...itemNames.protectedNames(report), ...Object.values(memberNames), ctx?.store.meta().hostName || ''];
       const loop = await recallLoop({
         chat, itemNames, protectedNames,
@@ -202,7 +216,7 @@ export function createPlan({ MEMBERS, cfg, call, game, briefFor, busy, preflight
           const prevMode = ctx?.baseChestRecallMode;
           if (ctx) ctx.baseChestRecallMode = 'full';
           try {
-            return runQueries(ctx, qs, { ...o,
+            return runQueries(ctx, qs, { ...o, ...recent?.queryOptions,
               wantTiles: !aborted() && wantTilesFor(report, member, MEMBERS, { side, signal, game: ctx?.game }) });
           } finally {
             if (ctx) ctx.baseChestRecallMode = prevMode;
@@ -230,7 +244,6 @@ ${fail.facts}` : baseTurn, budget, recvAt, deadlineMs: DEADLINE_SEC * 1000, p90S
         member, name: MEMBERS[member].name, world: body.world, key: pk, report, side, reportId: body.report_id, hostName: ctx?.store.meta().hostName || '' }) : null;
       // ---- after the loop: latency, prefetch, answer validation (protocol.mjs shape/cliErr)
       for (const c of loop.calls) if (c.ok && c.ms) lat[member].push(c.ms);
-      if (pf && !loop.calls.length) prefetches.giveBack(pk, pf);   // ended before any CLI call: kept for the next one
       const r = loop.last || { ok: false, text: '', ms: 0, detail: loop.detail || '' };
       const answer = loop.answer || null;
       const lastingFields = lasting && answer ? lasting.take(answer) : null;   // before shape() and the envelope: never to the mod
@@ -241,8 +254,12 @@ ${fail.facts}` : baseTurn, budget, recvAt, deadlineMs: DEADLINE_SEC * 1000, p90S
       const error = loop.error === 'cli' ? cliErr(r.detail || '', r.error) : loop.error ? loop.error : bad ? 'parse' : null;
       if (loop.capHit && error === 'parse') capHitLast.add(pk);
       const usage = usageSum(loop.calls) || r.usage;   // all calls of this decision (each sends the whole prompt again)
+      // A reservation or extension belongs to the same numbered answer the game expects.
+      const matches = (n, expected) => Number.isInteger(expected) && (n === expected || (typeof n === 'string' && /^[-+]?\d+$/.test(n.trim()) && Number(n) === expected));
+      const accepted = !error && !aborted() && matches(answer?.for?.report, body.report_id) && matches(answer?.for?.goal_rev, body.goal_rev);
+      recent?.finish(accepted ? loop.recallKeep : []);
       // Freeze prefetch queries to current tile, play time, and wall clock (when memTime is enabled) for the next decision.
-      if (!error && loop.prefetch?.length && ctx && cfg.recall && !aborted()) prefetches.put(pk, freezeQueries(loop.prefetch, { tile: ctx.tile, play: ctx.play, ...(ctx.memTime === true ? { realNow: (ctx.recvAt > 0 ? ctx.recvAt : Date.now()) / 1000 } : {}) }));
+      if (accepted && cfg.recall && ctx && !recent?.retry && loop.prefetch?.length) prefetches.put(pk, freezeQueries(loop.prefetch, { tile: ctx.tile, play: ctx.play, ...(ctx.memTime === true ? { realNow: (ctx.recvAt > 0 ? ctx.recvAt : Date.now()) / 1000 } : {}) }));
       // Apply lasting fields on accepted replies and mark shown lasting notes once any CLI call succeeded.
       let lastingLog, lastingApplied = null;
       if (lastingOn) {
@@ -260,6 +277,8 @@ ${fail.facts}` : baseTurn, budget, recvAt, deadlineMs: DEADLINE_SEC * 1000, p90S
       const memdbNote = ctx?.memdbNote ? `[기억] ${MEMBERS[member].name}: ${ctx.memdbNote}` : undefined;   // memSqlRead state-change notice (on mode only)
       const shapeDropped = !error ? dropsText(shapeDrops) : undefined;   // capped at 8 lines + '외 n개' by dropsText()
       const out = envelope({ error, member, cli, r, totalMs, body, answer, bad, loop, brief, lastTurnChars, usage, index, pfUsed, memdbNote, shapeDropped });
+      // The envelope normally echoes the CLI's original text, even on a parse error.
+      if (loop.recallKeep != null || String(r.text || '').includes('recall_keep')) out.raw = loop.raw ? JSON.stringify(loop.raw).slice(0, 1500) : '';
       if (memdbNote) ctx.memdbSent?.(!aborted());   // keep the notice for the next decision if the mod closed the connection
       log({ member, cli, model: r.model, ms: totalMs, ok: out.ok, error, world: body.world, report_id: body.report_id, goal_rev: body.goal_rev, trigger: trig,
         turn_chars: out.turn_chars, prompt_chars: out.prompt_chars, answer_chars: out.answer_chars, sys_chars: brief.length, sys_hash: sysHash, usage,
@@ -273,6 +292,7 @@ ${fail.facts}` : baseTurn, budget, recvAt, deadlineMs: DEADLINE_SEC * 1000, p90S
         rounds: loop.rounds.map((x) => ({ request: x.request, why: x.why, result: x.result })), prefetch: loop.prefetch || undefined });
       return { status: 200, out };
     } finally {
+      restorePrefetch?.();   // ended before any CLI attempt, preserving the original reservation timestamp
       busy.delete(member);
     }
   };

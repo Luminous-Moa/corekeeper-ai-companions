@@ -114,6 +114,9 @@ public sealed partial class AIWayMemory
     public int ReleaseChestToolSeal(int x, int y, string by, float now, long unix)
         => Release(WayPlace.Tile(x, y), r => r.Reason == WayReason.NoPath && r.Ev.ChestToolSeal && r.Place.R <= 0f, by, now, unix);
 
+    public int ReleaseImmuneCleared(int x, int y, float now, long unix)
+        => Release(WayPlace.Tile(x, y), r => (r.Reason == WayReason.Failed || r.Reason == WayReason.ActFailed || r.Reason == WayReason.PlanNone) && r.Place.R <= 0f, "immune_cleared", now, unix);
+
     public HashSet<(int x, int y)> PlanNoneTiles(IWayNow me, bool alsoTrip)
     {
         var set = new HashSet<(int x, int y)>(); var ask = new WayAskFor { Reasons = alsoTrip ? PlanNoneOrTrip : OnlyPlanNone };

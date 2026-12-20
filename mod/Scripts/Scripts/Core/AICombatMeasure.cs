@@ -37,6 +37,7 @@ public struct CombatMeSample
     public int Hp;
     public bool HpIsHit;              // the drop of this frame is a hit (not a lower max health)
     public float X, Y;
+    public int DotTick;               // largest active DoT condition value on this hurt frame (0 none)
 }
 
 public sealed class CombatMeasure
@@ -54,6 +55,7 @@ public sealed class CombatMeasure
     readonly Dictionary<int, Track> _tracks = new Dictionary<int, Track>();
     readonly List<int> _gone = new List<int>();
     public readonly List<string> Lines = new List<string>();
+    public readonly List<(int foeId, long tick)> FrameRecHits = new List<(int, long)>();
     int _hp = -1, _frame;
     public float HitDelay = 0.2f;     // CombatScriptParams.VictimHitDelay: distAtHit is my distance this long after the wind-up's end
     public float MinHitDrop = 5f;     // CombatScriptParams.MinHitDrop: a smaller health drop is this enemy's hit only with a damage record of it (1b-2)
@@ -89,7 +91,7 @@ public sealed class CombatMeasure
     // One frame: me and every enemy read this frame (an enemy missing from `foes` is gone).
     public void Frame(in CombatMeSample me, IReadOnlyList<CombatFoeSample> foes)
     {
-        LastHitFoe = -1; _frame++;
+        LastHitFoe = -1; FrameRecHits.Clear(); _frame++;
         int n = foes == null ? 0 : foes.Count;
         for (int k = 0; k < n; k++)
         {
@@ -141,6 +143,7 @@ public sealed class CombatMeasure
             else if (f.RecTick > t.RecTick)
             {
                 t.RecTick = f.RecTick; t.RecFrame = _frame;
+                FrameRecHits.Add((f.Id, f.RecTick));
                 bool placed = t.Open && t.StrikeTick >= 0;
                 long after = placed ? f.RecTick - t.StrikeTick : 0;
                 if (t.Open) { t.RecHits++; if (t.RecHits > t.Counted) { t.Counted = t.RecHits; HitsCounted++; } }
@@ -170,6 +173,11 @@ public sealed class CombatMeasure
             if (recNow >= 0 && best != recNow)
             {
                 Lines.Add($"hit hp={_hp}->{me.Hp} e={recNow} id={_tracks[recNow].Name} src=rec at=@{F(me.T)} tick={me.Tick} (the damage record of this frame names it: counted by the record)");
+                best = -2;
+            }
+            if (recNow < 0 && me.DotTick > 0 && AIDownCause.MatchesDotTick(_hp - me.Hp, me.DotTick))
+            {
+                Lines.Add($"hit hp={_hp}->{me.Hp} src=dot dotTick={me.DotTick} at=@{F(me.T)} tick={me.Tick} (matches active DoT tick with no damage record: not counted as an enemy hit)");
                 best = -2;
             }
             // 1b-2: a small drop (the stray -1 ~ -2 the measure saw: 4 of them were put on the attack before) is this enemy's hit

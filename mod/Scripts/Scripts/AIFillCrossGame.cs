@@ -75,9 +75,6 @@ public static class AIFillCrossGame
         l.Sort((a, b) => a.Id.CompareTo(b.Id));   // one order (the dictionary's is not)
         return l;
     }
-    /// <summary>The fill blocks in the bag (bridges not counted: design 4-1, the blocks carried).</summary>
-    public static int BlocksInBag(World server, Entity player) { int n = 0; foreach (var it in Bag(server, player)) if (!it.Bridge) n += it.N; return n; }
-
     /// <summary>Design 3-1 (M9): a tile in a base — the shared base judgement (AIShareBases.IndexAt: the main base's range with its moat,
     /// a base with none by the share radius); the bases read once here, the planner asks the returned test per tile (the range hook reads
     /// one snapshot: no path string or lock per call). 기지범위-판정-통일 (2026-11-26): AIBaseArea.CoverTest — the range read a second way —
@@ -128,48 +125,5 @@ public static class AIFillCrossGame
             AIPlayerSpikeMod.Log($"CROSSFILL-ITEMS total {n} (wall-tile items and bridges)");
         }
         catch (Exception e) { AIPlayerSpikeMod.LogError("crossfill: the item list log failed", e); }
-    }
-
-    // ---- crossfill X7 (2026-11-24 물건너기 설계 4-3 · 4-4, S6): the base chests' fill blocks and the walls round a destination
-    /// <summary>The fill blocks this member may take now from the chests of the base at (bx, by) — main base or outpost (S6: BlockRows takes the
-    /// main base's and every wall item; here the leaving base's and fill blocks only), the widen take's filters (BlocksTakeable: the chest
-    /// stands, not the host's open one, the share lets it take); nearest to (fromX, fromY) first.</summary>
-    public static List<(int x, int y, string item, int may)> ChestRows(World server, Entity player, float bx, float by, float fromX, float fromY)
-    {
-        var mem = new List<(int x, int y, string item, int n)>();
-        foreach (var c in AIBase.OwnChests())
-        {
-            if (!AIShareBases.InBaseAt(bx, by, c.tile.x, c.tile.y, AIShareRules.TidyRadius)) continue;
-            foreach (var kv in c.items) if (kv.Value > 0 && IsFillBlock(kv.Key)) mem.Add((c.tile.x, c.tile.y, kv.Key.ToString(), kv.Value));
-        }
-        if (mem.Count == 0) return new List<(int x, int y, string item, int may)>();
-        mem.Sort((a, b) => ((a.x - fromX) * (a.x - fromX) + (a.y - fromY) * (a.y - fromY)).CompareTo((b.x - fromX) * (b.x - fromX) + (b.y - fromY) * (b.y - fromY)));
-        var there = new HashSet<(int x, int y)>();
-        foreach (var c in AIBase.ChestsWhere(server, player, t => AIShareBases.InBaseAt(bx, by, t.x, t.y, AIShareRules.TidyRadius))) { var t = AIBody.TileOf(c.pos); there.Add((t.x, t.y)); }
-        var use = AIBaseTidyRun.HostUse();
-        return AIBaseWiden.BlocksTakeable(mem, t => there.Contains(t), t => AIHostUse.Using(use, t.x, t.y, 1, 1), (item, x, y, n) => AIShare.ChestTakeAllowed(item, x, y, n, n, out _));
-    }
-    /// <summary>Counts remembered fill-block wall tiles within AroundR of (x, y) using observed travel memory.</summary>
-    public static Dictionary<string, int> NearWalls(int x, int y)
-    {
-        var d = new Dictionary<string, int>(StringComparer.Ordinal);
-        var names = new Dictionary<int, string>();
-        int r = AIBlockCarry.AroundR;
-        for (int dx = -r; dx <= r; dx++)
-            for (int dy = -r; dy <= r; dy++)
-            {
-                var t = new int2(x + dx, y + dy);
-                if (!AITravel.TryGetObservedTile(t, out var obs)) continue;
-                if (obs.Why != AIMapWhy.Wall || obs.Tileset == AIMapWhy.UnknownTileset) continue;
-                if (!names.TryGetValue(obs.Tileset, out string n))
-                {
-                    n = "";
-                    try { var info = PugDatabase.TryGetTileItemInfo(TileType.wall, obs.Tileset); if (info != null && IsFillBlock(info.objectID)) n = info.objectID.ToString(); } catch { }
-                    names[obs.Tileset] = n;
-                }
-                if (n == "") continue;
-                d.TryGetValue(n, out int k); d[n] = k + 1;
-            }
-        return d;
     }
 }

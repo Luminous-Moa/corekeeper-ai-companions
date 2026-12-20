@@ -1435,15 +1435,15 @@ public static partial class AIFarm
 
     internal static bool WalkOption(World w, Entity p, float3 me, int2 at, string what, string why, string curKey, out AICandidate c, out bool running) => GoOption(w, p, me, at, what, why, curKey, out c, out running);
     // 4-way GoOption wrapper: checks running before search, respects the outer search budget, and records failure only on confirmed NoRoute.
-    internal static bool GoOptionEx(World server, Entity player, float3 me, int2 at, string what, string why, string curKey, ref int searchBudgetLeft, out AICandidate c, out bool running, out bool budgetExhausted, bool designated = false)
+    internal static bool GoOptionEx(World server, Entity player, float3 me, int2 at, string what, string why, string curKey, ref int searchBudgetLeft, out AICandidate c, out bool running, out bool budgetExhausted, bool designated = false, bool bypassPlanNone = false)
     {
         c = null; running = false; budgetExhausted = false; _lastGoBudgetExhausted = false; NoteGoFail("");
-        if (!designated && AIWayLayer.Memory.PlanNoneOut(at, false)) return false;
+        if (!designated && !bypassPlanNone && AIWayLayer.Memory.PlanNoneOut(at, false)) return false;
         var stands = CollectGoStands(server, player, me, at);
         if (IsWalkingToGoTarget(curKey, at, stands)) { running = true; return false; }
         if (searchBudgetLeft <= 0) { budgetExhausted = true; _lastGoBudgetExhausted = true; return false; }
         searchBudgetLeft--;
-        bool ok = GoOption(server, player, me, at, what, why, curKey, out c, out running, designated);
+        bool ok = GoOption(server, player, me, at, what, why, curKey, out c, out running, designated || bypassPlanNone);
         budgetExhausted = _lastGoBudgetExhausted;
         return ok;
     }

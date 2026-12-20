@@ -353,7 +353,8 @@ export function outWord(outcome, cause, by = undefined) {
   if (by !== undefined) return CANCEL_BY_KO[by] || CANCEL_BY_KO.code;
   return legacyCancelledWord(cause);
 }
-const CLS_KO = { tool_weak: '도구 부족', no_source: '모을 곳 못 찾음', cannot_craft: '만들 방법 없음', only_wait: '할 행동 없음', no_place: '기지·상자에 갈 곳/넣을 곳 없음',
+const CLS_KO = { bag_no_room: '가방·파우치 공간 부족', share_short: '내 몫 부족', chest_no_way: '상자에 가는 길 막힘', chest_unknown: '상자 조작 원인 미확인',
+  tool_weak: '도구 부족', no_source: '모을 곳 못 찾음', cannot_craft: '만들 방법 없음', only_wait: '할 행동 없음', no_place: '기지·상자에 갈 곳/넣을 곳 없음',
   no_target: '받는 사람 없음', no_spot: '놓을 칸 없음', no_item: '가방에 없음', stalled: '진척 없음', ground_mismatch: '땅이 씨앗과 안 맞음', held_tiles: '실패해 잠시 빼 둔 칸',
   wrong_where: 'where 자리가 맞지 않음', root_covered: '큰 뿌리가 덮여 있음' };
 // noEndTime (기억고침묶음 1, memTime on only): a row whose head is already the attempt's end time ("- 3시간 전 [r:…]") — the end place
@@ -496,9 +497,17 @@ function storeLimit(key, read) {
   return /^store(:|$)/.test(key) && read?.firstStore?.() ? progressText(read, ' (단계 기준, 전량·현재 잔량 미확인)') : '';
 }
 
-function runProgress(u, read) {
-  if (!read) return u.doneM >= 0 ? ` ${u.doneN}/${u.doneM}` : u.got >= 0 ? ` ${u.got}/${u.count}` : '';
-  if (u.start === -1) return ' · 시작량 미확인';
+function showDropCause(u, opts) {
+  if (!/^drop:/.test(u.key) || !u.cause || opts?.suppressDropCause?.(u)) return '';
+  if (u.outcome === 'completed' || u.outcome === 'unknown') return ' · ' + u.cause;
+  if (u.outcome === 'blocked' && observedCount(u.moved) && u.moved > 0) return ' · ' + u.cause;
+  return '';
+}
+
+function runProgress(u, read, opts = null) {
+  const drop = showDropCause(u, opts);
+  if (!read) return (u.doneM >= 0 ? ` ${u.doneN}/${u.doneM}` : u.got >= 0 ? ` ${u.got}/${u.count}` : '') + drop;
+  if (u.start === -1) return ' · 시작량 미확인' + drop;
   const got = measuredGot(u);
   const range = observedCount(u.doneN) && observedCount(u.doneM) && u.doneN <= u.doneM;
   let out = u.invalidRange ? ` · 범위 값 오류 ${observedCount(u.doneN) ? u.doneN : '?'}/${observedCount(u.doneM) ? u.doneM : '?'}`
@@ -510,15 +519,15 @@ function runProgress(u, read) {
   if (/^smelt:/.test(u.key) && observedCount(u.took)) out += ` · 꺼낸 수 ${u.took}`;
   if (/^(give|take|drop):/.test(u.key) && observedCount(u.moved)) out += ` · 옮긴 수 ${u.moved}`;
   if (u.outcome === 'completed') out += storeLimit(u.key, read);
-  return out + progressText(read, farmResults(u, read));
+  return out + drop + progressText(read, farmResults(u, read));
 }
 
-export function runLine(ctx, u, noEndTime = false, read = null) { const t = runLine0(ctx, u, noEndTime, read); if (ctx._lines && u) ctx._lines.push({ text: read?.unmarkFarm?.(t) ?? t, kind: 'run', run: u.run, t: u.t1 ?? null, play: u.play1 ?? null }); return t; }
-function runLine0(ctx, u, noEndTime = false, read = null) {
+export function runLine(ctx, u, noEndTime = false, read = null, opts = null) { const t = runLine0(ctx, u, noEndTime, read, opts); if (ctx._lines && u) ctx._lines.push({ text: read?.unmarkFarm?.(t) ?? t, kind: 'run', run: u.run, t: u.t1 ?? null, play: u.play1 ?? null }); return t; }
+function runLine0(ctx, u, noEndTime = false, read = null, opts = null) {
   if (!u) return '(목표 기록 없음)';
   const out = outWord(u.outcome, u.cause, u.by);
   const tool = u.c && u.c.t != null ? ` · 그때 캐는 도구 Lv${u.c.t}${ctx.cond?.t != null && ctx.cond.t !== u.c.t ? `(지금 ${ctx.cond.t})` : ''}` : '';
-  return `[r:${u.run}] ${u.key}${u.count ? `×${u.count}` : ''} → ${out}${u.cls ? `(${CLS_KO[u.cls] || u.cls})` : ''}${runProgress(u, read)}, ${Math.round(u.secs / 60)}분${u.downs ? `, 쓰러짐 ${u.downs}(${u.downBy.map((k) => keyName(ctx, k)).join('·')})` : ''}${u.area ? `, ${u.area}` : ''}${u.source ? `, ${u.source}` : ''}${tool}${timeOn(ctx) ? runEnd(ctx, u, noEndTime) : ''}`;
+  return `[r:${u.run}] ${u.key}${u.count ? `×${u.count}` : ''} → ${out}${u.cls ? `(${CLS_KO[u.cls] || u.cls})` : ''}${runProgress(u, read, opts)}, ${Math.round(u.secs / 60)}분${u.downs ? `, 쓰러짐 ${u.downs}(${u.downBy.map((k) => keyName(ctx, k)).join('·')})` : ''}${u.area ? `, ${u.area}` : ''}${u.source ? `, ${u.source}` : ''}${tool}${timeOn(ctx) ? runEnd(ctx, u, noEndTime) : ''}`;
 }
 // B12 C6 (memTime on; v1 11.2): where the attempt ended — its end event's place, as placedNote finds it (an exact tile; a
 // cell's centre "(16칸 묶음 가운데)"; a guessed one "(장소 추정)"), nothing when unknown — then ", 끝 3시간 전" (t1, else t0; 기억고침묶음 1: clockRel)

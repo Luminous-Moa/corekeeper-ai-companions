@@ -53,37 +53,44 @@ public sealed class TidyItem
     public string Item = ""; public ShareKind Kind;
     public int Bag, PlanNeed, Owed;
     public bool NeedUnknown;     // a later step of unknown cost may use it (maintain upgrade, repair of unknown cost, cook): stays in the bag (I5)
-    // 안 쓰는 물건 정리 X1 (design.md 2-1 · 2-2 · 2-9; while chest sorting is active — On false: the table of before, nothing below is read).
-    // On: the keep comes from AIShareRules.KeepOf (the on table, the LLM's stash, where the tidy runs); Stash: the LLM's keep for this
-    // item in this plan (AIBagStash.NoStash: none named, AIBagStash.AllStay: false — none put); Foretold: a deferred default (a torch,
-    // a Special item) was shown in a report whose answer was taken (예고)
-    public bool On; public int Stash = AIBagStash.NoStash; public bool Foretold;
+    public bool On; public int Stash = AIBagStash.NoStash;
     // crossfill X6 (2026-11-24 물건너기 설계 4-2 · 12절): the fill blocks' share of the 200 carried (0: none) — a keep the default
     // gives way to: the LLM's stash wins over it (12절 3), the plan's need and the widen keep come on top
     public int FillKeep;
     // Wall blocks reserved for pending dig-fill debt rows.
     public int DebtKeep;
 }
-// What this plan protects from a tidy. The caller supplies its remaining steps and the
-// matching walk, or the names it can protect directly when no walk is available.
+// What the remaining steps and earlier takes protect during explicit storage.
 public readonly struct TidyBagNeeds
 {
     private readonly IList<PlanStep> _rest;
     private readonly ShareWalk _walk;
     private readonly IDictionary<string, int> _taken;
-    private readonly ISet<string> _namedWithoutWalk;
 
-    public TidyBagNeeds(IList<PlanStep> rest, ShareWalk walk, IDictionary<string, int> taken, ISet<string> namedWithoutWalk = null)
+    public TidyBagNeeds(IList<PlanStep> rest, ShareWalk walk, IDictionary<string, int> taken)
     {
-        _rest = rest; _walk = walk; _taken = taken; _namedWithoutWalk = namedWithoutWalk;
+        _rest = rest; _walk = walk; _taken = taken;
     }
 
     public static Dictionary<string, int> Taken(AIPlanQueue plan, bool includeCurrent)
     {
         var ended = plan.Done();
-        ended.RemoveAll(s => plan.KindOf(s) == AIPlanCode.Refill);   // crossfill 검수: the code's block refill is no take the plan meant (no taken + 200 kept)
-        if (includeCurrent && plan.Current != null && plan.KindOf(plan.Current) != AIPlanCode.Refill) ended.Add(plan.Current);
+        if (includeCurrent && plan.Current != null) ended.Add(plan.Current);
         return AIShareRules.PlanTaken(ended);
+    }
+
+    // Only the private walk calculated for this tidy may be adjusted here.
+    public static void ProtectLater(IList<PlanStep> rest, ShareWalk walk, Func<PlanStep, string> itemId)
+    {
+        foreach (var step in rest)
+        {
+            if (step == null || (step.Do != "use" && step.Do != "store") || AIInventoryGoalForm.NoItem(step.Item)) continue;
+            if (step.Do == "use" && AIInventoryGoalForm.Check(step) != null) continue;
+            string item = itemId(step);
+            if (string.IsNullOrEmpty(item)) continue;
+            if (step.Do == "store" || step.Slot >= 0) walk.UnknownNeed.Add(item);
+            else walk.LaterBagUse[item] = (walk.LaterBagUse.TryGetValue(item, out int n) ? n : 0) + 1;
+        }
     }
 
     public TidyItem Row(string item, ShareKind kind, int bag, int owed, out int took)
@@ -93,12 +100,17 @@ public readonly struct TidyBagNeeds
         return new TidyItem {
             Item = item, Kind = kind, Bag = bag, Owed = owed,
             PlanNeed = AIShareRules.PlanNeed(item, later, _rest, took),
-            NeedUnknown = _walk != null ? _walk.UnknownNeed.Contains(item) : _namedWithoutWalk?.Contains(item) == true
+            NeedUnknown = _walk != null && _walk.UnknownNeed.Contains(item)
         };
     }
 }
 
-public sealed class TidyPut { public string Item = ""; public int Keep, Put; }
+public sealed class TidyPut
+{
+    public string Item = "";
+    public int Keep, Put;
+    public int KeepFrom(int total) => Math.Max(Keep, total - Put);
+}
 
 // 공용 게시 틈 (2026-11-14, work/2026-11/2026-11-14-공용게시틈; 꺼내기 이른 끝 fix.md '공용 쪽에 넘길 것' 1): when one member publishes
 // (AIShare.Tick). Before, only a plan change (source, step, count, goal revision, hold) or RepublishSeconds did — what the member saw of
@@ -180,47 +192,25 @@ public static class AIShareRules
     public static int KeepOn(ShareKind k) => KeepInBagOn.TryGetValue(k, out int v) ? v : -1;
     // gear is judged by the gear answer (묶음 ②, N3), never by stash: it stays in the bag here whatever the stash says
     public static bool IsGearKind(ShareKind k) => k == ShareKind.Tool || k == ShareKind.Weapon || k == ShareKind.Armor || k == ShareKind.Accessory;
-    // the defaults an LLM plan's T1 does not put but foretells in its plan_done report (2-9, 검수 H1): torches and Special
-    public static bool Deferred(ShareKind k) => k == ShareKind.Torch || k == ShareKind.Special;
-    // what the bag line of tidy_ask asks about (2-1 '물을 물건'): a kind that stays unless named; gear left out (its own line, 묶음 ②)
-    public static bool AskKind(ShareKind k) => KeepOn(k) < 0 && !IsGearKind(k);
-    // 가방 남김 실기 D1 (live-result.md): the four kinds the on table now puts by default that stayed before (seeds, chests, bombs, Other) —
-    // told in the report (a "put" row) so the LLM can keep them with stash (materials and blocks are not listed: always put, many)
-    public static bool PutTellKind(ShareKind k) => k == ShareKind.Seed || k == ShareKind.Chest || k == ShareKind.Explosive || k == ShareKind.Other;
     // N4 · N5: the grave item and unique crafting parts (the old KeepAlways), key items (ObjectType KeyItem) and pets (Pet)
     public static bool IsSpecial(string item, string objectType) => KeepAlways(item, objectType) || objectType == "KeyItem" || objectType == "Pet";
 
-    // 2-3 · 2-9: where a tidy runs (chest sorting active) — which defaults it puts
-    //   T1      the plan's end, an LLM plan: every default but the deferred ones (torch, Special: foretold in plan_done instead)
-    //   T1Host  the end of a plan the host asked for (R3-1): every default (its end report has no tidy_ask to foretell them in)
-    //   T2      before a long leave of the main base: every default, foretold or not
-    //   Idle    the idle work's tidy T3 and the 정리 전용 대기 ⑥: every default, the deferred ones only once foretold
-    //   Front   ① the new plan's front: the stash and the foretold deferred defaults only (no other default)
-    //   StepEnd ② a step's end in the main base with a step after it: the stash only
-    public enum TidyAt { T1, T1Host, T2, Idle, Front, StepEnd }
     // what of one item stays in the bag there, before the plan's need and what is owed (-1: all of it). Not On: the old table. The
     // LLM's stash wins over every default (n kept, true = 0, false = all stay) — never over the plan's need, what is owed or what is
     // carried (taken out before: SurplusOf, the bag count)
-    public static int KeepOf(TidyItem t, TidyAt at)
+    public static int KeepOf(TidyItem t)
     {
         if (t == null) return -1;
         if (!t.On) return WithFill(Keep(t.Kind), t);
         if (IsGearKind(t.Kind)) return -1;
         if (t.Stash != AIBagStash.NoStash) return t.Stash < 0 ? -1 : t.Stash;
-        switch (at)
-        {
-            case TidyAt.StepEnd: return -1;
-            case TidyAt.Front: return Deferred(t.Kind) && t.Foretold ? KeepOn(t.Kind) : -1;
-            case TidyAt.T1: return Deferred(t.Kind) ? -1 : WithFill(KeepOn(t.Kind), t);
-            case TidyAt.Idle: return Deferred(t.Kind) && !t.Foretold ? -1 : WithFill(KeepOn(t.Kind), t);
-            default: return WithFill(KeepOn(t.Kind), t);
-        }
+        return WithFill(KeepOn(t.Kind), t);
     }
     // crossfill X6: a kept kind keeps at least the fill blocks' share (none: the keep as before; -1 all stay stays)
     static int WithFill(int keep, TidyItem t) => keep < 0 || t.FillKeep <= 0 ? keep : Math.Max(keep, t.FillKeep);
-    public static int SurplusOf(TidyItem t, TidyAt at)
+    public static int SurplusOf(TidyItem t)
     {
-        int keep = KeepOf(t, at);
+        int keep = KeepOf(t);
         return t.NeedUnknown || keep < 0 ? 0 : Math.Max(0, t.Bag - Math.Max(0, t.Owed) - Math.Max(0, t.PlanNeed) - keep - Math.Max(0, t.DebtKeep));
     }
     // 실기 1판 D5 (seg-k-sp-l1-try2 t=1795.7: the T1 tidy put PlayerGrave 1 into the shared chest): what is never surplus whatever
@@ -248,15 +238,6 @@ public static class AIShareRules
                     n = Math.Max(n, s.Count);
         return n + Math.Max(0, taken);
     }
-    // 가방 남김 실기 D3 (live-result.md P:1918 → 1928): T3 keeps what the plan's T1 just kept (its takes) too — the larger count per item
-    // 재검수 3 사소-1: T1's takes count at the next T3 only when no other plan was set since that T1 (its source is still the last plan's)
-    public static bool T1KeptFor(string keptSource, string lastPlanSource) => !string.IsNullOrEmpty(keptSource) && keptSource == lastPlanSource;
-    public static Dictionary<string, int> MergeTaken(IDictionary<string, int> a, IDictionary<string, int> b)
-    {
-        var res = new Dictionary<string, int>(StringComparer.Ordinal);
-        foreach (var d in new[] { a, b }) if (d != null) foreach (var kv in d) if (kv.Value > 0) res[kv.Key] = Math.Max(res.TryGetValue(kv.Key, out int n) ? n : 0, kv.Value);
-        return res;
-    }
     // D-K5b: by item, what the ended steps' chest takes (do take) moved into the bag — each its count (a move count left out is 1,
     // brief.md 가방·장비 목표, as P1's want); a smelt / cook take is no chest take
     public static Dictionary<string, int> PlanTaken(IEnumerable<PlanStep> ended)
@@ -269,9 +250,7 @@ public static class AIShareRules
     }
 
     // 5-2: the store steps of a tidy, one per item with something over (items whose store failed in this plan left out, M5)
-    public static List<TidyPut> TidyPlan(IList<TidyItem> bag, ICollection<string> failed) => TidyPlan(bag, failed, TidyAt.T2);
-    // 안 쓰는 물건 정리 X1: at — where the tidy runs (read for an item with On only; an item without it is the old table whatever at is)
-    public static List<TidyPut> TidyPlan(IList<TidyItem> bag, ICollection<string> failed, TidyAt at)
+    public static List<TidyPut> TidyPlan(IList<TidyItem> bag, ICollection<string> failed)
     {
         var res = new List<TidyPut>();
         if (bag == null) return res;
@@ -279,10 +258,10 @@ public static class AIShareRules
         {
             if (t == null || string.IsNullOrEmpty(t.Item) || failed != null && failed.Contains(t.Item)) continue;
             bool useNew = t.On || t.FillKeep > 0 || t.DebtKeep > 0;
-            int put = useNew ? SurplusOf(t, at) : Surplus(t.Kind, t.Bag, t.PlanNeed, t.Owed, t.NeedUnknown);
+            int put = useNew ? SurplusOf(t) : Surplus(t.Kind, t.Bag, t.PlanNeed, t.Owed, t.NeedUnknown);
             if (put <= 0) continue;
             // keep = what stays in the bag: the plan's need, the kind's keep, owed, and wall debt keep
-            res.Add(new TidyPut { Item = t.Item, Keep = Math.Max(0, t.PlanNeed) + Math.Max(0, useNew ? KeepOf(t, at) : Keep(t.Kind)) + Math.Max(0, t.Owed) + Math.Max(0, t.DebtKeep), Put = put });
+            res.Add(new TidyPut { Item = t.Item, Keep = Math.Max(0, t.PlanNeed) + Math.Max(0, useNew ? KeepOf(t) : Keep(t.Kind)) + Math.Max(0, t.Owed) + Math.Max(0, t.DebtKeep), Put = put });
         }
         res.Sort((a, b) => string.CompareOrdinal(a.Item, b.Item));
         return res;
@@ -442,20 +421,13 @@ public static class AIShareRules
 // TEST ONLY: one parsed /ai <member> share owe (AIShareRules.ParseTestOwe)
 public sealed class ShareTestOwe { public bool Clear; public string Item = "", Owner = ""; public int N, Bag; }
 
-// 5-2 (M5): the tidy steps are put in once — T1 never after a tidy step, T2 once per step object — and an item whose
-// store failed is left out for the rest of that plan.
+// Track failures and allowed walk retries for this plan only.
 public sealed class ShareTidyGate
 {
-    private readonly HashSet<PlanStep> _t2 = new HashSet<PlanStep>();
     private readonly HashSet<string> _failed = new HashSet<string>(StringComparer.Ordinal);
     private readonly Dictionary<string, int> _walkRetries = new Dictionary<string, int>(StringComparer.Ordinal);
     private string _source;
-    public const string TidyKind = "tidy", DepositKind = "deposit";
     public const int MaxWalkRetries = 2;
-    // T1: the last step was done, the member is at the shared base and the last step was not itself a tidy
-    public bool T1(bool lastDone, bool atBase, string lastKind) => lastDone && atBase && lastKind != TidyKind;
-    // T2: before the step that leaves the base, once for that step object
-    public bool T2(PlanStep next, bool leaves, bool atBase) => next != null && leaves && atBase && _t2.Add(next);
     public void Failed(string source, string item) => Failed(source, item, ErrandFailKind.Other);
     // WalkBlocked allows up to MaxWalkRetries retries into healthy chests before excluding the item from this plan's tidy.
     public bool Failed(string source, string item, ErrandFailKind errandFail)
@@ -477,7 +449,7 @@ public sealed class ShareTidyGate
         return !string.IsNullOrEmpty(item) && _walkRetries.TryGetValue(item, out int n) ? n : 0;
     }
     public ICollection<string> FailedFor(string source) { Source(source); return _failed; }
-    private void Source(string s) { if (s != _source) { _source = s; _failed.Clear(); _walkRetries.Clear(); _t2.Clear(); } }
+    private void Source(string s) { if (s != _source) { _source = s; _failed.Clear(); _walkRetries.Clear(); } }
 }
 
 // §11 여러 기지 (2026-11-13 사용자: "기지는 무조건 공용", "파밍 재료는 본 기지에서"; HEAD: 맡기기는 그 시설이 있는 기지): the world's
@@ -542,7 +514,7 @@ public static class AIShareBases
     // the places' '기지 안' words too.
     public static Func<ShareBase, float, float, bool?> Area;
     public static bool InBase(ShareBase b, float x, float y, float r = R) => Area?.Invoke(b, x, y) ?? AIShareRules.InRadius(x, y, b.X, b.Y, r);
-    /// <summary>C8: InBase for the callers that hold a base point only (bx, by) — LeavesBase · InBaseStep · TeamStationToSee · the
+    /// <summary>C8: InBase for the callers that hold a base point only (bx, by) — LeavesBase · TeamStationToSee · the
     /// memory side's StandingBase. A whole-tile point asks Area (it answers by the point: the main base's range); else the radius.</summary>
     public static bool InBaseAt(float bx, float by, float x, float y, float r)
     {

@@ -31,7 +31,7 @@ public class AIObservation
     public ObjectID equipped;
     public float2 half;
     public int walls, walkable, ores;
-    public readonly List<(int2 p, int tileset, bool ore, int oreTileset)> wallTiles = new List<(int2, int, bool, int)>();
+    public readonly List<(int2 p, int tileset, bool ore, int oreTileset, bool immune)> wallTiles = new List<(int2, int, bool, int, bool)>();
     public readonly List<(int2 p, int tileset)> rootTiles = new List<(int2, int)>();
     public readonly List<SeenEnemy> enemies = new List<SeenEnemy>();
     // pull: 0 = lying, 1 = being pulled into the AI (the game's auto pickup started; a player sees it fly in), 2 = pulled
@@ -110,7 +110,7 @@ public class AIObservation
                     {
                         o.walls++;
                         if (cell.HasOre) o.ores++;
-                        o.wallTiles.Add((p, cell.Wall.tileset, cell.HasOre, cell.OreTileset));
+                        o.wallTiles.Add((p, cell.Wall.tileset, cell.HasOre, cell.OreTileset, cell.HasImmune));
                     }
                     else if (cell.Walkable) o.walkable++;
                 }

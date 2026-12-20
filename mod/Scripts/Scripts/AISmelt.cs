@@ -887,7 +887,7 @@ public static partial class AISmelt
         return true;
     }
     // the running smelt take step: the seconds its station still processes and the key of that put batch (station + result + put)
-    internal static bool TakeWaitNow(World server, Entity player, out string key, out float left, out string output, out string station)
+    internal static bool TakeWaitNow(World server, Entity player, out string key, out float left, out string output, out string station, string fallbackScope = null)
     {
         key = null; left = 0f; output = ""; station = null;
         var g = AIGoals.Goal; if (g.kind != GoalKind.Smelt || g.mode != "take") return false;
@@ -895,7 +895,7 @@ public static partial class AISmelt
         var r = Recipe(server, k.id, g.item); if (r == null) return false;
         left = AISmeltRules.RemainingNow(k.view, r, Now); output = r.Output; station = k.key;   // 검수 B2: the station found, also when the step names none
         if (left <= 0f) return false;
-        key = AIPlanSmeltWait.TakeKey(k.key, r.Output, LoadAt(k.key)?.PutUnix ?? 0);
+        key = AIPlanSmeltWait.TakeKey(k.key, r.Output, LoadAt(k.key)?.PutUnix ?? 0, fallbackScope);
         return true;
     }
     // 실행층 정비 ① 커밋 5 (5-1 · 5-2): a smelt recipe for the plan walk — at the step's station, or (where null) the nearest known
@@ -1731,7 +1731,7 @@ public static partial class AISmelt
     {
         if (!AIInventory.Read(w, x.Station, slot, out var it) || it.objectID == ObjectID.None) return null;
         int room = BagRoom(w, p, it);
-        if (room <= 0) { S.why += $"; 가방에 {it.objectID}을(를) 받을 자리 없음 — 버튼은 누르지 않음(누르면 바닥에 떨어짐); store로 가방을 비우거나 다른 시설"; return null; }
+        if (room <= 0) { S.why += $"; 가방에 {it.objectID}을(를) 받을 자리 없음 — 버튼은 누르지 않음(누르면 바닥에 떨어짐)"; return null; }
         x.Mode = "clear"; x.Slot = slot; x.Output = it.objectID.ToString(); x.Amount = Math.Min(AIInventory.Quantity(it), room); x.Recipe = null; x.HereToo = hereToo;
         // 공용생활 I7 (커밋 6): what a clear moves out is owed (others' backed share there first), but my own backed share of it is mine
         x.Mine = -1;

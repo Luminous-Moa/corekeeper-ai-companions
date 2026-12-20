@@ -652,16 +652,26 @@ public static class AIPlanMaterials
             // a chest out of the station's range (any chest for give / drop / place: the bag is all they use). A chest whose way was not
             // found lately (실기 craftbase-1 s7) comes after the chests with a way (a past failure only orders; the take step tries it and
             // ends blocked if it fails) — r.NoRoute says what is taken from such a chest
-            var wayFirst = new List<PlanChest>();
-            foreach (var c in w.Chests) if (c.Active && (w.ChestRoute == null || w.ChestRoute(c))) wayFirst.Add(c);
-            foreach (var c in w.Chests) if (c.Active && w.ChestRoute != null && !w.ChestRoute(c)) wayFirst.Add(c);
             if (need > 0)
-                foreach (var c in wayFirst)
+            {
+                var wayFirst = new List<(PlanChest chest, bool hasRoute)>();
+                List<PlanChest> noWayChests = null;
+                foreach (var c in w.Chests)
                 {
-                    if (need <= 0) break;
+                    if (!c.Active) continue;
                     if (!anyChest && !Far(c, station, w.ChestRange)) continue;
                     if (Get(c.Items, row.Item) <= 0) continue;
-                    if (w.ChestRoute != null && !w.ChestRoute(c) && noRoute.Add(c.Key + "|" + row.Item)) r.NoRoute.Add(NoWayAt(c, row.Item));
+                    bool ok = w.ChestRoute == null || w.ChestRoute(c);
+                    if (ok) wayFirst.Add((c, true));
+                    else (noWayChests ?? (noWayChests = new List<PlanChest>())).Add(c);
+                }
+                if (noWayChests != null)
+                    foreach (var c in noWayChests) wayFirst.Add((c, false));
+                foreach (var entry in wayFirst)
+                {
+                    if (need <= 0) break;
+                    var c = entry.chest;
+                    if (!entry.hasRoute && noRoute.Add(c.Key + "|" + row.Item)) r.NoRoute.Add(NoWayAt(c, row.Item));
                     if (takeDraws != null && takeDraws(c)) continue;
                     bool chShared = Shared("chest:" + c.Key);
                     int k = Math.Min(need, Get(c.Items, row.Item)); if (Lim(row.Item) && chShared) k = Math.Min(k, fb.Left(row.Item, ShareSource.Now)); if (k <= 0) continue;
@@ -669,6 +679,7 @@ public static class AIPlanMaterials
                     if (Lim(row.Item) && chShared) fb.Take(row.Item, k, ShareSource.Now);
                     why.Add(PlanInsertWhyPart.Chest(c.Key, k));
                 }
+            }
             if (prep.Count == 0) { if (sc == null && !anyChest) r.ShortRaw.Add(row.Item); continue; }
             r.Steps.InsertRange(row.Step, prep);
             r.Inserts.Add((at, prep, new PlanInsertWhy(why)));

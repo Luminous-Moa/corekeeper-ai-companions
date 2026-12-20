@@ -208,15 +208,28 @@ public static partial class AIMemSql
                 int ts = oreKind.TryGetValue(t, out var k) ? k.ts : -1;
                 ores.Add(Mark(t, "present", after.Value, ts));
                 m.markSeen[(0, t.x, t.y)] = unix;
+                m.immuneOresCleared.Remove((t.x, t.y));
             }
             else
             {
                 ores.Add(Mark(t, "gone", before ?? ObjectID.None, -1));
                 m.markSeen.Remove((0, t.x, t.y));
+                m.immuneOresCleared.Add((t.x, t.y));
             }
         }
         foreach (var (t, ore, ts) in ch.OresSeen)
+        {
+            m.immuneOresCleared.Remove((t.x, t.y));
             if (!changed.Contains(t) && Due(m, (0, t.x, t.y), unix, OreSeenEverySecs)) ores.Add(Mark(t, "seen", ore, ts));
+        }
+        foreach (var (t, ore) in ch.ImmuneOres)
+        {
+            if (!changed.Contains(t) && m.immuneOresCleared.Add((t.x, t.y)))
+            {
+                ores.Add(Mark(t, "gone", ore, -1));
+                m.markSeen.Remove((0, t.x, t.y));
+            }
+        }
         m.feed.Marks("ore", ores, unix);
         var water = new List<AIMemMarks.Item>(); changed.Clear();
         foreach (var (t, present) in ch.Water)
@@ -366,6 +379,7 @@ public static partial class AIMemSql
                 foreach (var x in exitsNow) s.Exits.Add(new AIMemSnapshot.ExitSnap { Key = x.key, Outcome = x.outcome, Steps = x.steps, Visits = x.visits, Seq = x.seq });
                 s.ExitSeq = seq;
                 foreach (var c in AITravel.SeenCellsNow()) { s.Seen.Add(c.x); s.Seen.Add(c.y); }
+                foreach (var ip in AITravel.ImmuneWallTiles()) { s.ImmuneOresGone.Add(ip.x); s.ImmuneOresGone.Add(ip.y); }
                 m.feed.Snapshot(s);
                 AIPlayerSpikeMod.Log($"MEMSQL: attach snapshot (travel) posted: exits {s.Exits.Count}, seen {s.Seen.Count / 2}");
             }
@@ -379,6 +393,7 @@ public static partial class AIMemSql
         var s = new AIMemSnapshot { Part = "memory", Utc = now };
         foreach (var (p, o) in AIMemory.AllOres())
             s.Tiles.Add(new AIMemSnapshot.Tile { Mark = "ore", X = p.x, Y = p.y, What = o.ore == ObjectID.None ? null : o.ore.ToString(), WhatId = (int)o.ore, Tileset = o.tileset, Seen = o.seenUnix });
+        if (TravelLoaded()) foreach (var ip in AITravel.ImmuneWallTiles()) { s.ImmuneOresGone.Add(ip.x); s.ImmuneOresGone.Add(ip.y); }
         foreach (var (t, seen) in AIFarm.WaterNow()) s.Tiles.Add(new AIMemSnapshot.Tile { Mark = "water", X = t.x, Y = t.y, Seen = seen });
         var stations = new HashSet<(int, int, int)>();
         foreach (var st in AIMemory.AllStations())

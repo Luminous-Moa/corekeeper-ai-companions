@@ -110,6 +110,7 @@ public static partial class AIBrain
         public List<AICandidate> Candidates;
         internal FarmBuildBox FarmBox;
         internal MaintBuildBox MaintBox;
+        internal ChestBlocks ChestBlocks;
         internal FollowHostState FollowHost;
         public IEnumerator<int> Steps;
         public int Frames;
@@ -519,7 +520,7 @@ public static partial class AIBrain
         var owner = _buildingJob != null && ReferenceEquals(_buildingJob.Context, _building) ? _buildingJob : null;
         if (batch != null && !batch.SearchesReady && owner != null && owner.TakePrewarmed(target, false, out var pw))
         {
-            plans[key] = (Time.realtimeSinceStartup, batch.Start, pw.plan, pw.why);
+            plans[key] = (Time.realtimeSinceStartup, batch.Start, pw.plan, pw.why, AITravel.MapRev);
             AITunnel.LastToolShortRed = pw.red; _building.PlanToolRed[key] = pw.red;
             AITunnel.LastBlockKind = pw.block; _building.PlanBlock[key] = pw.block;
             bool pwUnseen = pw.plan == null && pw.unseen;
@@ -534,7 +535,7 @@ public static partial class AIBrain
         int2 from = batch != null ? batch.Start : AIEdge.StandTile(server, AIBody.Pos(server, player));
         while (!job.Step(32)) yield return 1;
         if (job.Changed) throw new PreparationChanged(job.Reason);
-        plans[key] = (Time.realtimeSinceStartup, from, job.Result, job.Reason);
+        plans[key] = (Time.realtimeSinceStartup, from, job.Result, job.Reason, AITravel.MapRev);
         _building.PlanToolRed[key] = AITunnel.LastToolShortRed;
         _building.PlanBlock[key] = job.BlockKind;
         bool jobUnseen = job.Result == null && job.UnseenBlocked;
@@ -706,7 +707,7 @@ public static partial class AIBrain
     internal static long PlanKey(int2 target, PlanPolicy policy, int maxFills)
         => MoveBlindRules.PlanKeyWithFills(PlanKey(target, policy), maxFills);
 
-    internal static bool TryBlindCachedPlan(Dictionary<long, (float at, int2 from, TunnelPlan plan, string why)> plans, int2 target, bool trapped, out TunnelPlan plan, int maxFills = -1)
+    internal static bool TryBlindCachedPlan(Dictionary<long, (float at, int2 from, TunnelPlan plan, string why, int mapRev)> plans, int2 target, bool trapped, out TunnelPlan plan, int maxFills = -1)
     {
         plan = null;
         if (plans == null) return false;
@@ -756,13 +757,14 @@ public static partial class AIBrain
             why = c.why;
             return c.plan;
         }
-        if (okC && c.plan == null && now - c.at < 10f && math.cmax(math.abs(c.from - me)) <= math.max(6, (int)(math.distance((float2)me, (float2)target) / 8f)))
+        int curMapRev = AITravel.MapRev;
+        if (okC && c.mapRev == curMapRev && c.plan == null && now - c.at < 10f && math.cmax(math.abs(c.from - me)) <= math.max(6, (int)(math.distance((float2)me, (float2)target) / 8f)))
         {
             plan = null; why = c.why; _nPlansCached++;
             unseenBlocked = S._planUnseen.TryGetValue(k, out bool ub) && ub;
             AITunnel.LastUnseenBlocked = unseenBlocked;
         }
-        else if (okC && now - c.at < (_inCombat ? 2f : 5f) && math.cmax(math.abs(c.from - me)) <= math.max(2, (c.plan != null ? c.plan.path.Count : 0) / 10))
+        else if (okC && c.mapRev == curMapRev && now - c.at < (_inCombat ? 2f : 5f) && math.cmax(math.abs(c.from - me)) <= math.max(2, (c.plan != null ? c.plan.path.Count : 0) / 10))
         {
             plan = c.plan; why = c.why; _nPlansCached++;
             unseenBlocked = plan == null && S._planUnseen.TryGetValue(k, out bool ub) && ub;
@@ -819,7 +821,7 @@ public static partial class AIBrain
                 unseenBlocked = plan == null && AITunnel.LastUnseenBlocked;
             }
             if (_building == null) PrunePlans(plans);
-            plans[k] = (now, me, plan, why);
+            plans[k] = (now, me, plan, why, AITravel.MapRev);
             if (_building != null) { _building.PlanToolRed[k] = AITunnel.LastToolShortRed; _building.PlanBlock[k] = AITunnel.LastBlockKind; _building.PlanUnseen[k] = unseenBlocked; }
             else S._planUnseen[k] = unseenBlocked;
             _nPlans++;
@@ -827,7 +829,7 @@ public static partial class AIBrain
         return plan;
     }
 
-    private static void PrunePlans(Dictionary<long, (float at, int2 from, TunnelPlan plan, string why)> plans)
+    private static void PrunePlans(Dictionary<long, (float at, int2 from, TunnelPlan plan, string why, int mapRev)> plans)
     {
         if (plans.Count < 256) return;
         long oldest = 0; float at = float.MaxValue;

@@ -31,7 +31,7 @@ public static partial class AIPlanner
         catch (Exception ex) { AIPlayerSpikeMod.LogError("planner: K1 note facts failed", ex); }
         AIYesNo.Note(AIAgent.Cur, e.AskKey, K1Json.Outcome(e.Step?.Text, e.End, now - e.At, e.Why, proc, left));
         AIPlayerSpikeMod.Log($"CRAFT-ASK q=K1 note key={KeyText(e.AskKey)} step='{e.Step?.Text}' end={e.End} took={now - e.At:F1}s processing={(left.HasValue ? $"{left.Value:F0}s left" : "?")}{(e.Why == "" ? "" : $" why='{Trim(e.Why, 80)}'")}");
-        if (e.End == "done" || e.End == "blocked" || e.End == "budget") S.K1.Round++;
+        if (e.End == "done" || e.End == "blocked" || e.End == "budget") S.K1.AdvanceRound();
         else AISmelt.DropK1Held();   // 검수 B1: set / stop / clear — the held take progress is not given back to another plan
     }
     private static string KeyText(string k) => (k ?? "").Replace(' ', '_');
@@ -43,6 +43,12 @@ public static partial class AIPlanner
         string k = K1Flow.TakeDone(S.K1, cur != null && cur.Do == "smelt" && cur.Mode == "take", now, out float waited);
         // 제련 겹침 안전망 A (N5): a take ended as deferred closes its open wait once, as '미룸' (its decision is K1Defer's NoteCode)
         if (k != null) AIYesNo.Note(AIAgent.Cur, k, K1Json.WaitOutcome(waited, S.SmeltOv.DeferEnd != null ? DeferWaitEnd : K1Rule.WaitEnd(true)));
+    }
+
+    private static void K1CloseWaitOnPlanSet(float now)
+    {
+        string k = S.K1.CloseWait(now, out float waited);
+        if (k != null) AIYesNo.Note(AIAgent.Cur, k, K1Json.WaitOutcome(waited, "계획 바뀜"));
     }
 
     // the step done first could not go on (blocked, cannot start, its goal lost, too long): back to its place, the take again
@@ -243,7 +249,7 @@ public static partial class AIPlanner
             bool atTake = S.Plan.Active && S.Plan.Paused == null && !S._planNext && !S._startCurrent && take != null && take.Do == "smelt" && take.Mode == "take"
                 && AIBrain.Goal.IsReal && S.Plan.Owns(AIBrain.Goal.source);
             string takeKey = null, station = null; float left = 0f; string output = null;
-            if (atTake && !AISmelt.TakeWaitNow(server, player, out takeKey, out left, out output, out station)) atTake = false;
+            if (atTake && !AISmelt.TakeWaitNow(server, player, out takeKey, out left, out output, out station, S.Plan.Source)) atTake = false;
             if (!atTake)
             {
                 string k = st.CloseWait(now, out float waited);
@@ -280,6 +286,13 @@ public static partial class AIPlanner
             var sc = K1Rule.Screen(f, cand);
             if (orderWhy != null && sc.Verdict == K1Verdict.Wait && cand == null) sc.Why += $" (순서 검사로 뺌: {orderWhy})";
             string key = K1Rule.Key(takeKey, st.Round, cand, f.TargetNo);
+            if (K1Flow.ShouldCloseWait(st, key, sc, S.Plan.Interleaves(take)))
+            {
+                string kw = st.CloseWait(now, out float waited);
+                if (kw != null) AIYesNo.Note(AIAgent.Cur, kw, K1Json.WaitOutcome(waited, "판단 바뀜"));
+                f.Trigger = K1Text.Trigger(st.Round > 0, f.Left);
+                key = K1Rule.Key(takeKey, st.Round, cand, f.TargetNo);
+            }
             string src = $"\"멤버\":{AIYesNoBody.Q(AIAgent.Cur.Id)},\"t\":{now.ToString("F1", CultureInfo.InvariantCulture)},\"계획source\":{AIYesNoBody.Q(S.Plan.Source)},\"목표rev\":{AIGoals.GoalRevision},\"꺼내기key\":{AIYesNoBody.Q(takeKey)},\"차례\":{st.Round}";
             var act = K1Flow.Next(st, takeKey, sc, key, S.Plan.Interleaves(take), now,
                 (yes, why) =>

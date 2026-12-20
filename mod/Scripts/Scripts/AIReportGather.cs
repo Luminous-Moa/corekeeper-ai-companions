@@ -30,6 +30,7 @@ internal sealed class ReportFacts
     public FindEventFacts FindAlertFacts;
     public List<OverlapAlertEvent> OverlapAlertEvents;
     public IReadOnlyList<CoopAlertEvent> CoopAlertEvents;
+    public CoopNoticeBatch CoopNotices;
     public List<SmeltDeferredRowFact> SmeltDeferredRows;
     public bool StepOk; public AIGoalCount.HaveResult StepHave; public long StepGot; public int StepBag; public string GatherMoreWord;
     public BaseBoundaryFacts BoundaryFacts;
@@ -112,6 +113,7 @@ internal sealed class ReportFacts
     public int MyPlannedDamage = -1;
     public List<ChestPeerSealFact> ChestPeerSeals;
     public List<BaseChestHealFood> BaseChestHealingFoods;
+    public RecoverySupplyFact Supply;
     public ReportFailRefSnapshot FailRefs;
     public List<FarmTileFailFact> FarmTileFails;
     public PlacesFacts PlacesSnap;
@@ -171,7 +173,6 @@ internal static class AIReportGather
             bagOutside,
             AIShare.CaptureSortCarry(),
             AIShare.CaptureDeferCarry(),
-            AIShare.CaptureBagTidyDoing(),
             stored);
     }
 
@@ -205,7 +206,7 @@ internal static class AIReportGather
         F.SmeltAlertEvents = AIPlanner.TakeSmeltAlertEvents();
         F.FindAlertFacts = AIPlanner.TakeFindAlertEvents();
         F.OverlapAlertEvents = AIPlanner.TakeOverlapAlertEvents();
-        F.CoopAlertEvents = AIPlanner.TakeCoopAlerts(AIAgent.Cur?.Id, F.NowT);
+        F.CoopAlertEvents = AIPlanner.TakeCoopAlerts(server, AIAgent.Cur?.Id, F.NowT, out var coop, out F.CoopNotices);
         F.SmeltDeferredRows = AIPlanner.CaptureSmeltDeferred(server, player);
         F.StepOk = AIGoals.StepProgress(server, player, out F.StepHave, out F.StepGot, out F.StepBag, out _);
         if (F.StepOk) F.GatherMoreWord = AIBrain.GatherMoreWord(server, player);
@@ -280,7 +281,7 @@ internal static class AIReportGather
         Lap.Mark("rg.cando");
         F.SentChestHostGen = S._chestHostGen;
         AIShare.ChestSortTeamPrep(server, S.ChestHostEvent);
-        try { F.Team = AIShare.TeamGather(F.ReportId, out F.TeamShown, out F.TeamNames, F.BaseFurnaces, reportNowMs, F.ReportShareEvals); }
+        try { F.Team = AIShare.TeamGather(F.ReportId, out F.TeamShown, out F.TeamNames, F.BaseFurnaces, reportNowMs, F.ReportShareEvals, coop); }
         catch (Exception e) { AIPlayerSpikeMod.LogError("planner: team failed", e); F.Team = null; F.TeamShown = null; F.TeamNames = null; }
         Lap.Mark("rg.team");
         var visibleChestTiles = AIChestStock.VisibleChestTiles(server, player);
@@ -738,6 +739,8 @@ internal static class AIReportGather
         try
         {
             if (server == null || f.O == null) return;
+            if (!string.IsNullOrEmpty(f.StandingBaseId))
+                f.Supply = new RecoverySupplyFact { BaseId = f.StandingBaseId };
             f.BagSafeEdibleCount = AIBase.CountSafeBagEdible(server, f.BagFood);
             bool wantHeal = f.O.health < f.O.maxHealth && AIItems.HealingInInventory(server, player).Count == 0;
             bool wantEdible = f.O.hunger >= 0 && f.O.hunger < AIFood.EatBelow && f.BagSafeEdibleCount == 0;
@@ -749,6 +752,7 @@ internal static class AIReportGather
                 f.BaseAreaHook,
                 wantHeal,
                 wantEdible,
+                f.Supply,
                 out f.BaseChestHealingFoods,
                 out f.BaseChestEdibleFoods,
                 out f.BaseChestEdibleChecked);

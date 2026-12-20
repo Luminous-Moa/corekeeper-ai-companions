@@ -1,13 +1,7 @@
-// Shared lethal-threat safety check for follow and give-recipient approach, plus escort join timing constants.
+// Shared lethal-threat safety check for follow and give-recipient approach.
 public static class FollowSafetyRules
 {
     public const float ResumeHysteresisTiles = 3.5f;
-    public const float EscortJoinRadiusTiles = 6f;
-    public const float EscortUnstartedGraceSeconds = 20f;
-    public const float EscortUnstartedBusyGraceSeconds = 30f;
-    public const float EscortProgressWindowSeconds = 20f;
-    public const float EscortProgressMinTiles = 2f;
-    public const float EscortJoinMaxSeconds = 120f;
 
     public static bool CheckTargetDanger(
         AIWayMemory way,

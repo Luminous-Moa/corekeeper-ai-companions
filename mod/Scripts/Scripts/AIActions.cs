@@ -113,8 +113,10 @@ public static class AIActions
     private static string MineStale(World server, Entity player, AICandidate c)
     {
         var tr = new AITileReader(server);
-        if (!tr.HasWall(c.tile, out var wall, out _, out _)) return "대상 벽이 이미 없음";
-        if (AIWallData.TryGet(server, wall.tileset, out _, out _, out ObjectID obj) && AIWayLayer.PlacedWallCloser(server, player)(c.tile, obj))
+        tr.Read(c.tile, out var cell);
+        if (!cell.HasWall) return "대상 벽이 이미 없음";
+        if (cell.HasImmune) return AIMapWhy.ImmuneWallReason;
+        if (AIWallData.TryGet(server, cell.Wall.tileset, out _, out _, out ObjectID obj) && AIWayLayer.PlacedWallCloser(server, player)(c.tile, obj))
             return "기지 안 놓인 벽으로 분류되어 채집 불가";
         if (AIEdge.IsProtectedWall(c.tile)) return "공용 기지 둘레·문 옆 벽이라 채집 불가";
         return null;
@@ -177,6 +179,7 @@ public static class AIActions
             var tr = new AITileReader(server);
             tr.Read(c.tile, out var cell);
             if (!cell.HasWall && !cell.HasRoot) return "파 들어갈 대상 벽이 이미 없음";
+            if (cell.HasWall && cell.HasImmune) return AIMapWhy.ImmuneWallReason;
             bool allowTrappedEdge = AIBrain.MoveTrappedEdgeKey(c.key);
             bool allowTrappedPlaced = AIBrain.MoveTrappedOpenKey(c.key);
             bool isPlaced = cell.HasWall && !allowTrappedPlaced

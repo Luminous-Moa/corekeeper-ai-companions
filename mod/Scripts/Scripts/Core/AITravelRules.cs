@@ -260,6 +260,42 @@ public static class AITravelRules
         }
     }
 
+    public const int WalkMaxCells = 6000;
+    private const int TowardScratchKeepMax = 16384;
+    private sealed class TowardScratch
+    {
+        public readonly Dictionary<Cell, Cell> Previous = new Dictionary<Cell, Cell>();
+        public readonly Dictionary<Cell, int> G = new Dictionary<Cell, int>();
+        public readonly List<(int f, int g, Cell c)> Heap = new List<(int f, int g, Cell c)>();
+        public void Clear() { Previous.Clear(); G.Clear(); Heap.Clear(); }
+    }
+    [ThreadStatic] private static TowardScratch _towardScratch;
+
+    // Checks whether at least one cell within tolerance can satisfy the goal test before starting a graph search.
+    internal static bool HasReachableApproach(Cell goal, float tolerance, IDictionary<Cell, bool> observed, Func<Cell, bool> allowed, Func<Cell, bool> openToo)
+    {
+        if (observed == null) return false;
+        if (float.IsNaN(tolerance) || float.IsInfinity(tolerance) || tolerance > 16f) return true;
+        if (!observed.ContainsKey(goal)) return false;
+        double r2 = tolerance > 0f ? (double)(tolerance * tolerance) : 0d;
+        int r = tolerance > 0f ? (int)Math.Floor(Math.Sqrt(r2)) : 0;
+        for (int dy = -r; dy <= r; dy++)
+        {
+            long cy = (long)goal.Y + dy;
+            if (cy < int.MinValue || cy > int.MaxValue) continue;
+            for (int dx = -r; dx <= r; dx++)
+            {
+                if ((dx != 0 || dy != 0) && (double)dx * dx + (double)dy * dy > r2) continue;
+                long cx = (long)goal.X + dx;
+                if (cx < int.MinValue || cx > int.MaxValue) continue;
+                var c = new Cell((int)cx, (int)cy);
+                if (Approach(c, goal, tolerance, observed, allowed)) return true;
+                if (openToo != null && c.Equals(goal) && observed.TryGetValue(c, out bool o) && (o || openToo(c)) && (allowed == null || allowed(c))) return true;
+            }
+        }
+        return false;
+    }
+
     // Two-pass known-tile pathfinding: first routes completely around active avoid zones (allowing outward escape from inside),
     // falling back to the unrestricted search only when no detour exists (e.g. target itself lies inside a zone).
     public static List<Cell> KnownPathAvoiding(
@@ -270,94 +306,158 @@ public static class AITravelRules
         usedFallback = false;
         if (avoidZones != null && avoidZones.Length > 0)
         {
+            if (!HasReachableApproach(goal, tolerance, observed, allowed, openToo)) return null;
             Func<Cell, bool> allowedAvoiding = n => (allowed == null || allowed(n)) && !AvoidTileBlocked(avoidZones, n.X, n.Y, start.X, start.Y);
-            var detour = KnownPath(start, goal, observed, allowedAvoiding, tolerance, openToo);
-            if (detour != null) return detour;
+            if (HasReachableApproach(goal, tolerance, observed, allowedAvoiding, openToo))
+            {
+                var detour = KnownPath(start, goal, observed, allowedAvoiding, tolerance, openToo);
+                if (detour != null) return detour;
+            }
             usedFallback = true;
         }
         return KnownPath(start, goal, observed, allowed, tolerance, openToo);
     }
-    // 이동 문 고침 review-1 R2: the same search with a ceiling — at most maxCells cells taken off the queue (capped: it stopped there,
-    // no way said); dequeued: how many it took (the cost). int.MaxValue: KnownPath as before
+
+    // Two-pass goal-directed A* avoiding active avoid zones, falling back to unrestricted A* if no detour exists.
+    public static List<Cell> KnownPathTowardAvoiding(
+        Cell start, Cell goal, IDictionary<Cell, bool> observed,
+        Func<Cell, bool> allowed, float tolerance, Func<Cell, bool> openToo,
+        (int x, int y, int r)[] avoidZones, int maxCells,
+        out bool usedFallback, out bool capped, out int dequeued)
+    {
+        usedFallback = false; capped = false; dequeued = 0;
+        if (maxCells <= 0) { capped = true; return null; }
+        if (avoidZones == null || avoidZones.Length == 0)
+            return KnownPathToward(start, goal, observed, allowed, tolerance, openToo, maxCells, out capped, out dequeued);
+        if (!HasReachableApproach(goal, tolerance, observed, allowed, openToo)) return null;
+        Func<Cell, bool> allowedAvoiding = n => (allowed == null || allowed(n)) && !AvoidTileBlocked(avoidZones, n.X, n.Y, start.X, start.Y);
+        int d1 = 0;
+        if (HasReachableApproach(goal, tolerance, observed, allowedAvoiding, openToo))
+        {
+            var detour = KnownPathToward(start, goal, observed, allowedAvoiding, tolerance, openToo, maxCells, out bool cap1, out d1);
+            if (detour != null) { capped = cap1; dequeued = d1; return detour; }
+        }
+        usedFallback = true;
+        var fallback = KnownPathToward(start, goal, observed, allowed, tolerance, openToo, maxCells, out bool cap2, out int d2);
+        capped = cap2;
+        dequeued = d1 + d2;
+        return fallback;
+    }
+
+    // Capped BFS over observed cells with optional openToo overrides.
     public static List<Cell> KnownPathCapped(Cell start, Cell goal, IDictionary<Cell, bool> observed, Func<Cell, bool> allowed, float tolerance, Func<Cell, bool> openToo, int maxCells, out bool capped, out int dequeued)
     {
         capped = false; dequeued = 0;
+        if (maxCells <= 0) { capped = true; return null; }
+        if (!HasReachableApproach(goal, tolerance, observed, allowed, openToo)) return null;
         var queue = new Queue<Cell>();
         var previous = new Dictionary<Cell, Cell>();
         var seen = new HashSet<Cell> { start };
         queue.Enqueue(start);
-        Func<Cell, bool> open = p => observed.TryGetValue(p, out bool o) && (o || openToo != null && openToo(p));
         while (queue.Count != 0)
         {
             if (dequeued >= maxCells) { capped = true; return null; }
             var at = queue.Dequeue(); dequeued++;
-            if (Approach(at, goal, tolerance, observed, allowed) || openToo != null && at.Equals(goal) && open(at) && (allowed == null || allowed(at)))
+            if (Approach(at, goal, tolerance, observed, allowed)
+                || (openToo != null && at.Equals(goal) && observed.TryGetValue(at, out bool go) && (go || openToo(at)) && (allowed == null || allowed(at))))
             {
                 var path = new List<Cell>();
                 while (!at.Equals(start)) { path.Add(at); at = previous[at]; }
                 path.Reverse(); return path;
             }
-            foreach (var n in Exits(at, null, p => open(p) && (allowed == null || allowed(p))))
-                if (seen.Add(n)) { previous[n] = at; queue.Enqueue(n); }
+            for (int di = 0; di < Directions.Length; di++)
+            {
+                var d = Directions[di];
+                if ((d.X > 0 && at.X == int.MaxValue) || (d.X < 0 && at.X == int.MinValue) ||
+                    (d.Y > 0 && at.Y == int.MaxValue) || (d.Y < 0 && at.Y == int.MinValue)) continue;
+                var n = new Cell(at.X + d.X, at.Y + d.Y);
+                if (observed.TryGetValue(n, out bool no) && (no || (openToo != null && openToo(n))) && (allowed == null || allowed(n)) && seen.Add(n))
+                {
+                    previous[n] = at; queue.Enqueue(n);
+                }
+            }
         }
         return null;
     }
-    // 이동 문 고침 review-2 N2: the same cells, the same steps and the same goal test as KnownPathCapped, searched toward the goal
-    // (A*: unit steps, h = the Manhattan distance less what the tolerance can cut, never below 0; ties: the deeper cell first) — a
-    // far target past a near door is found within maxCells where the BFS spreads in every direction and stops at the ceiling
+
+    // Goal-directed A* over observed cells with thread-local scratch pooling and cell cap.
     public static List<Cell> KnownPathToward(Cell start, Cell goal, IDictionary<Cell, bool> observed, Func<Cell, bool> allowed, float tolerance, Func<Cell, bool> openToo, int maxCells, out bool capped, out int dequeued)
     {
         capped = false; dequeued = 0;
-        int cut = tolerance > 0f ? 2 * (int)Math.Ceiling(tolerance) : 0;
-        Func<Cell, int> h = c => Math.Max(0, (int)Math.Min(int.MaxValue / 4, Math.Abs((long)c.X - goal.X) + Math.Abs((long)c.Y - goal.Y)) - cut);
-        Func<Cell, bool> open = p => observed.TryGetValue(p, out bool o) && (o || openToo != null && openToo(p));
-        var previous = new Dictionary<Cell, Cell>();
-        var g = new Dictionary<Cell, int> { [start] = 0 };
-        var heap = new List<(int f, int g, Cell c)>();
-        void Push((int f, int g, Cell c) e)
+        if (maxCells <= 0) { capped = true; return null; }
+        if (!HasReachableApproach(goal, tolerance, observed, allowed, openToo)) return null;
+        int cut = tolerance > 0f && !float.IsInfinity(tolerance) && !float.IsNaN(tolerance)
+            ? (tolerance > int.MaxValue / 4 ? int.MaxValue / 2 : 2 * (int)Math.Ceiling(tolerance))
+            : 0;
+        var sc = _towardScratch;
+        _towardScratch = null;
+        if (sc == null) sc = new TowardScratch();
+        try
         {
-            heap.Add(e); int i = heap.Count - 1;
-            while (i > 0) { int p = (i - 1) / 2; if (!Less(heap[i], heap[p])) break; var t = heap[i]; heap[i] = heap[p]; heap[p] = t; i = p; }
-        }
-        (int f, int g, Cell c) Pop()
-        {
-            var top = heap[0]; var last = heap[heap.Count - 1]; heap.RemoveAt(heap.Count - 1);
-            if (heap.Count > 0)
+            var previous = sc.Previous;
+            var g = sc.G;
+            var heap = sc.Heap;
+            g[start] = 0;
+            PushToward(heap, (TowardHeuristic(start, goal, cut), 0, start));
+            while (heap.Count != 0)
             {
-                heap[0] = last; int i = 0;
-                while (true)
+                var e = PopToward(heap);
+                var at = e.c;
+                if (e.g != g[at]) continue;
+                if (dequeued >= maxCells) { capped = true; return null; }
+                dequeued++;
+                if (Approach(at, goal, tolerance, observed, allowed)
+                    || (openToo != null && at.Equals(goal) && observed.TryGetValue(at, out bool go) && (go || openToo(at)) && (allowed == null || allowed(at))))
                 {
-                    int l = 2 * i + 1, r = l + 1, m = i;
-                    if (l < heap.Count && Less(heap[l], heap[m])) m = l;
-                    if (r < heap.Count && Less(heap[r], heap[m])) m = r;
-                    if (m == i) break;
-                    var t = heap[i]; heap[i] = heap[m]; heap[m] = t; i = m;
+                    var path = new List<Cell>();
+                    while (!at.Equals(start)) { path.Add(at); at = previous[at]; }
+                    path.Reverse(); return path;
+                }
+                int ng = e.g + 1;
+                for (int di = 0; di < Directions.Length; di++)
+                {
+                    var d = Directions[di];
+                    if ((d.X > 0 && at.X == int.MaxValue) || (d.X < 0 && at.X == int.MinValue) ||
+                        (d.Y > 0 && at.Y == int.MaxValue) || (d.Y < 0 && at.Y == int.MinValue)) continue;
+                    var n = new Cell(at.X + d.X, at.Y + d.Y);
+                    if (g.TryGetValue(n, out int og) && og <= ng) continue;
+                    if (!observed.TryGetValue(n, out bool no) || (!no && (openToo == null || !openToo(n)))) continue;
+                    if (allowed != null && !allowed(n)) continue;
+                    g[n] = ng; previous[n] = at; PushToward(heap, (ng + TowardHeuristic(n, goal, cut), ng, n));
                 }
             }
-            return top;
+            return null;
         }
-        Push((h(start), 0, start));
-        while (heap.Count != 0)
+        finally
         {
-            var e = Pop();
-            var at = e.c;
-            if (e.g != g[at]) continue;   // an older entry (a shorter way was found): the heuristic is consistent, so a cell taken off is final
-            if (dequeued >= maxCells) { capped = true; return null; }
-            dequeued++;
-            if (Approach(at, goal, tolerance, observed, allowed) || openToo != null && at.Equals(goal) && open(at) && (allowed == null || allowed(at)))
+            bool keep = sc.G.Count <= TowardScratchKeepMax && sc.Heap.Capacity <= TowardScratchKeepMax;
+            sc.Clear();
+            if (keep && _towardScratch == null) _towardScratch = sc;
+        }
+    }
+    private static int TowardHeuristic(Cell c, Cell goal, int cut)
+        => Math.Max(0, (int)Math.Min(int.MaxValue / 4, Math.Abs((long)c.X - goal.X) + Math.Abs((long)c.Y - goal.Y)) - cut);
+    private static void PushToward(List<(int f, int g, Cell c)> heap, (int f, int g, Cell c) e)
+    {
+        heap.Add(e); int i = heap.Count - 1;
+        while (i > 0) { int p = (i - 1) / 2; if (!Less(heap[i], heap[p])) break; var t = heap[i]; heap[i] = heap[p]; heap[p] = t; i = p; }
+    }
+    private static (int f, int g, Cell c) PopToward(List<(int f, int g, Cell c)> heap)
+    {
+        var top = heap[0]; var last = heap[heap.Count - 1]; heap.RemoveAt(heap.Count - 1);
+        if (heap.Count > 0)
+        {
+            heap[0] = last; int i = 0;
+            while (true)
             {
-                var path = new List<Cell>();
-                while (!at.Equals(start)) { path.Add(at); at = previous[at]; }
-                path.Reverse(); return path;
-            }
-            foreach (var n in Exits(at, null, p => open(p) && (allowed == null || allowed(p))))
-            {
-                int ng = e.g + 1;
-                if (g.TryGetValue(n, out int og) && og <= ng) continue;
-                g[n] = ng; previous[n] = at; Push((ng + h(n), ng, n));
+                int l = 2 * i + 1, r = l + 1, m = i;
+                if (l < heap.Count && Less(heap[l], heap[m])) m = l;
+                if (r < heap.Count && Less(heap[r], heap[m])) m = r;
+                if (m == i) break;
+                var t = heap[i]; heap[i] = heap[m]; heap[m] = t; i = m;
             }
         }
-        return null;
+        return top;
     }
     static bool Less((int f, int g, Cell c) a, (int f, int g, Cell c) b) => a.f != b.f ? a.f < b.f : a.g > b.g;
     // A blocked interaction target is never made walkable. Stop at an observed open

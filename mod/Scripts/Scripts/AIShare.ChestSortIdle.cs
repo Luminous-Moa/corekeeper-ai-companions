@@ -149,14 +149,15 @@ public static partial class AIShare
         if (!AITestSwitches.ChestSortActive || d?.Sort == null) return null;
         var run = SortRunOf(AIAgent.Cur.Name);
         AICandidate row = null;
-        try { if (Enum.TryParse(d.Sort.Item, out ObjectID id)) row = AIInventoryMenu.IdleTakeRow(server, player, o, id, d.Sort.Count, d.Sort.From, currentKey, d.Sort.Slot, d.Sort.Variation, d.Sort.Dur); }   // X7b: a marked piece names its slot (-1 none)
+        ChestBlock block = null;
+        try { if (Enum.TryParse(d.Sort.Item, out ObjectID id)) row = AIInventoryMenu.IdleTakeRow(server, player, o, id, d.Sort.Count, d.Sort.From, currentKey, out block, d.Sort.Slot, d.Sort.Variation, d.Sort.Dur); }   // X7b: a marked piece names its slot (-1 none)
         catch (Exception e) { AIPlayerSpikeMod.LogError("chestsort: sort take row failed", e); }
         if (row == null)
         {
             if (run.Trip != null) SortMemoOf(run.BaseId).Note(d.Sort.Item, run.Trip.From, NowMs);   // not picked again for a while (no way / none I may take)
             if (d.Sort.Slot >= 0) AIPlanner.UnusedTakeFailed(d.Sort.GearKey);   // 고침 2 (하-3): a marked take with no row rests too
             run.TakeSkipped(now);
-            AIPlayerSpikeMod.Log($"SORT {AIAgent.Cur.Name}: take {d.Sort.Item} {d.Sort.Count} from {d.Sort.From} — no row (no way known, none there or none I may take); next take{(run.FailRestUntil > now ? $"; 2 in a row: rests {AIChestSort.FailRestMs / 1000} s" : "")}");
+            AIPlayerSpikeMod.Log($"SORT {AIAgent.Cur.Name}: take {d.Sort.Item} {d.Sort.Count} from {d.Sort.From} — no row ({block?.Words ?? "원인 미확인"}); next take{(run.FailRestUntil > now ? $"; 2 in a row: rests {AIChestSort.FailRestMs / 1000} s" : "")}");
         }
         return row;
     }

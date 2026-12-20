@@ -273,6 +273,7 @@ public partial class AIPlayerSpikeMod : IMod
         AIReportRelevance.Info = ReportItemFacts;
         AIHandCapabilities.RegisterMiningWeaponCheck(AIMiningData.TryCheckMiningWeapon);
         AITunnel.ExtraDataMiningBonus = AIMiningData.DataMiningBonus;
+        AITunnel.PlanBatch.FrameClock = () => Time.frameCount;
         AIGoals.HostKoreanItemLookup = AIKoreanItems.Lookup;
         // the judge members (base_area · base_plan · farm_plan): this world's members on, in the members' table order
         AIBaseAreaFlow.WorldMembers = () => { var on = AIWorldSettings.Members(AIPlayerSpikeMod.WorldId); var l = new List<(string, string)>(); foreach (var a in AIAgent.All) if (on.Contains(a.Id)) l.Add((a.Id, a.Name)); return l; };
@@ -347,6 +348,7 @@ public partial class AIPlayerSpikeMod : IMod
     {
         AIHandCapabilities.RegisterMiningWeaponCheck(null);
         AITunnel.ExtraDataMiningBonus = null;
+        AITunnel.PlanBatch.FrameClock = null;
         AIGoals.HostKoreanItemLookup = null;
         AIBaseAreaFlow.WorldMembers = null;
         try { AIDecisionsApi.FlushUsage(); } catch (Exception e) { LogError("usage flush failed", e); }   // 7-실기2분석 A1: the last usage stays
@@ -481,7 +483,6 @@ public partial class AIPlayerSpikeMod : IMod
         finally { LeaveGroupEnd(reason); }
         AIWallData.ClearHostPlacementQuery();
         AITunnel.ClearPools();
-        AIQuickStack.Clear();   // the quick stack rounds are memory only: they go with the world
         AIPlanner.StationBoard.Clear();   // 시설 계획 겹침: the rows of base stations taken go with the world (whatever the switch)
         // the world's talk goes with the world (검수 F5); the line numbers keep counting, so "new" stays right
         AIPlanner.Chat.Clear();

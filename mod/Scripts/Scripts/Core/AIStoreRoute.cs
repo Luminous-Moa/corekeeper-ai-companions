@@ -38,14 +38,18 @@ public static class AIStoreRoute
     // ---------------------------------------------------------------- 4-1 · 4-2 the deposit chest by the roles
     // spots: the deposit candidates as DepositChestIn builds them (KnownChests; Known · Route · Remembered); rows: the base's table rows (the
     // roles' keys and the chests' contents); g: the item's group (0 = none: rank 5 only). rank: the chosen chest's rank (-1: none)
-    public static ShareChestSpot DepositChestRoled(IList<ShareChestSpot> spots, Func<int, int, bool> inBase, float fromX, float fromY, int stack, IList<SortChest> rows, ChestRoleTable roles, int g, string item, out int rank)
+    public static ShareChestSpot DepositChestRoled(IList<ShareChestSpot> spots, Func<int, int, bool> inBase, float fromX, float fromY, int stack, IList<SortChest> rows, ChestRoleTable roles, int g, string item, out int rank, Action<ShareChestSpot> onFull = null)
     {
         rank = -1; ShareChestSpot best = null; int bestSub = 0; float bestD = 0f;
         if (spots == null || inBase == null) return null;
         foreach (var c in spots)
         {
             if (c == null || !c.Known || !c.Route || !inBase(c.X, c.Y)) continue;
-            if (AIShareClaims.Room(c, stack) <= 0) continue;   // seen full for it (the old rule)
+            if (AIShareClaims.Room(c, stack) <= 0)
+            {
+                if (onFull != null && AIChestSort.RoleRank(ViewOf(c, rows, item), roles, g, item, stack, out _, anyRoom: true) >= 0) onFull(c);
+                continue;
+            }
             int r = AIChestSort.RoleRank(ViewOf(c, rows, item), roles, g, item, stack, out int sub);
             if (r < 0) continue;   // keep (or no room)
             float d = (c.X - fromX) * (c.X - fromX) + (c.Y - fromY) * (c.Y - fromY);
@@ -53,30 +57,6 @@ public static class AIStoreRoute
             { best = c; rank = r; bestSub = sub; bestD = d; }
         }
         return best;
-    }
-    // 기지 선택 base 범위 (2026-11-26, 재검수 사소 D): why the roles gave item no chest (the game side asked the ways and got none) — NoWay: a
-    // role chest takes it by what was last seen of its room (its way failed); NoRoom: a role chest would take it had it room (seen full);
-    // NoRole: no chest of the base takes its group at all. No path is asked here (the spots' Route is not read)
-    public static AIBasePick.StoreBlock RoleMissWhy(IList<ShareChestSpot> spots, Func<int, int, bool> inBase, float fromX, float fromY, int stack, IList<SortChest> rows, ChestRoleTable roles, int g, string item)
-    {
-        if (spots == null) return AIBasePick.StoreBlock.NoRole;
-        var routed = new List<ShareChestSpot>(); var unseen = new List<ShareChestSpot>();
-        foreach (var c in spots)
-        {
-            if (c == null) continue;
-            routed.Add(new ShareChestSpot { Key = c.Key, X = c.X, Y = c.Y, Known = c.Known, Route = true, Opened = c.Opened, Remembered = c.Remembered, Free = c.Free, Slots = c.Slots, HasItem = c.HasItem });
-            unseen.Add(new ShareChestSpot { Key = c.Key, X = c.X, Y = c.Y, Known = c.Known, Route = true, Opened = false, Remembered = c.Remembered, Free = c.Slots, Slots = c.Slots, HasItem = c.HasItem });
-        }
-        if (DepositChestRoled(routed, inBase, fromX, fromY, stack, rows, roles, g, item, out _) != null) return AIBasePick.StoreBlock.NoWay;
-        if (DepositChestRoled(unseen, inBase, fromX, fromY, stack, rows, roles, g, item, out _) != null) return AIBasePick.StoreBlock.NoRoom;
-        return AIBasePick.StoreBlock.NoRole;
-    }
-    // the bag's items together: a way failed for any → NoWay; else full for any → NoRoom; else NoRole
-    public static AIBasePick.StoreBlock RoleMissOf(IList<AIBasePick.StoreBlock> perItem)
-    {
-        if (perItem == null || perItem.Count == 0) return AIBasePick.StoreBlock.NoRole;
-        if (perItem.Contains(AIBasePick.StoreBlock.NoWay)) return AIBasePick.StoreBlock.NoWay;
-        return perItem.Contains(AIBasePick.StoreBlock.NoRoom) ? AIBasePick.StoreBlock.NoRoom : AIBasePick.StoreBlock.NoRole;
     }
     // the spot as a table row: the row's key (the roles') and contents, the spot's own room facts (what the old rule saw)
     static SortChest ViewOf(ShareChestSpot c, IList<SortChest> rows, string item)
@@ -133,7 +113,7 @@ public static class AIStoreRoute
         foreach (var c in rows) if (c != null && !skip.Contains($"{c.X},{c.Y}")) filtered.Add(c);
         return filtered;
     }
-    public static bool Routable(PlanStep st) => st != null && st.Do == "store";
+    public static bool Routable(PlanStep st) => st != null && st.Do == "store" && !AIInventoryGoalForm.IsTidy(st);
     public static int Mark(IList<PlanStep> steps, Func<PlanStep, ChestSortScope> scopeOf)
     {
         int n = 0;
@@ -141,7 +121,6 @@ public static class AIStoreRoute
         foreach (var st in steps) if (Routable(st) && scopeOf(st) == ChestSortScope.Full) { st.StoreRoute = true; n++; }
         return n;
     }
-    static bool NoItem(string item) => string.IsNullOrEmpty(item) || item == "null" || item == "none";
     // the ask of a store step: the LLM's step, or a route step expanded again (moved: what it put already — a count left; null when nothing is)
     // 검수 review-k5 F2: itemName — the item as the goal path reads it (the game side: AIBrain.TryItemPublic, case and other names → the
     // ObjectID name), so the ask's item is the very name the bag rows (StoreItem.Item) carry and Expand's filter matches; null: as written
@@ -150,7 +129,7 @@ public static class AIStoreRoute
         if (st == null) return null;
         int count = st.Count > 0 ? st.Count - Math.Max(0, moved) : 0;
         if (st.Count > 0 && count <= 0) return null;
-        string item = NoItem(st.Item) ? null : itemName != null ? itemName(st.Item) ?? st.Item : st.Item;
+        string item = AIInventoryGoalForm.NoItem(st.Item) ? null : itemName != null ? itemName(st.Item) ?? st.Item : st.Item;
         var a = new StoreAsk { Item = item, Slot = st.Slot, Count = count, Keep = st.Keep, Named = st.Where ?? "" };
         if (st.Where != null && st.Where.StartsWith("chest:", StringComparison.Ordinal) && AIPlanCode.TileOf(st.Where, out int x, out int y)) a.NamedKey = RowAt(rows, x, y)?.Key;
         return a;

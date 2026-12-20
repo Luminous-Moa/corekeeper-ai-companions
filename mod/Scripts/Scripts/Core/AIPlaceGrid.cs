@@ -465,18 +465,34 @@ public static class AIPlaceGrid
         return o;
     }
 
-    // 합치기 전 수정 1: the game refuses a tile when a collider overlaps a 0.9 box at the tile's centre (PlacementHandler.
-    // CanPlaceObjectAtPosition: CastCollider of a 0.9 box, CheckEntityIsBlockingPlacement — a placed object, a grave, an
-    // enemy; not a tile, pet, minion or critter). A grave 0.9 off the door tile (its centre (-4.1,-6.9)) took 3 presses
-    // from 0.94 (22-짧은확인 t=716.1); with it picked up the same press placed the door (t=788.8). The game side gives the
-    // colliders' boxes; this is the overlap (a hundredth of a tile of contact is not counted).
+    // 2D XZ 0.9-tile placement overlap rule mirroring PlacementHandler.CheckEntityIsBlockingPlacement's core blocking-object
+    // flags (property 119039444, same ID/firefly, unclearable/drill, electronic overlap, same pseudo-tile).
     public const float PlaceBoxHalf = 0.45f;
     public static bool OverlapsPlaceBox(int x, int y, float minX, float minY, float maxX, float maxY)
         => maxX > x - PlaceBoxHalf + 0.01f && minX < x + PlaceBoxHalf - 0.01f && maxY > y - PlaceBoxHalf + 0.01f && minY < y + PlaceBoxHalf - 0.01f;
-    public static string OverlapNote(string what, float ox, float oy, int x, int y)
-        => $"놓을 칸 ({x},{y})에 {what}({ox:F1},{oy:F1})의 몸이 겹침 — 게임은 놓을 칸 가운데 0.9칸 상자에 물체가 겹치면 놓지 않음(먼저 치워야 놓임)";
-    public static string OverlapNoteShape(string what)
-        => $"놓을 칸 (#,#)에 {what}(#,#)의 몸이 겹침 — 게임은 놓을 칸 가운데 #칸 상자에 물체가 겹치면 놓지 않음(먼저 치워야 놓임)";
+    public static bool OverlapBlocksPlacement(
+        bool itemAllowsBlockingObjects,
+        bool hitAllowsBlockingObjects,
+        bool sameItemId,
+        bool hitIsFirefly,
+        bool hitUnclearable,
+        bool hitRequiresDrill,
+        bool placingElectronic,
+        bool hitHasElectricity,
+        bool hitIsCircuitPlate,
+        bool hitIsAncientCircuitPlate,
+        bool samePseudoTileType)
+    {
+        if (hitIsAncientCircuitPlate) return false;
+        if ((sameItemId && !hitIsFirefly) || hitUnclearable || hitRequiresDrill) return true;
+        if (placingElectronic && hitHasElectricity && !hitIsCircuitPlate) return true;
+        if (samePseudoTileType) return true;
+        return !itemAllowsBlockingObjects && !hitAllowsBlockingObjects;
+    }
+    public static string OverlapNote(string what, float ox, float oy, int x, int y, bool clearable = true)
+        => $"놓을 칸 ({x},{y})에 {what}({ox:F1},{oy:F1})의 몸이 겹침 — 놓을 칸 가운데 0.9칸 상자에 이 물체가 겹쳐 놓을 수 없음({(clearable ? "먼저 치워야 놓임" : "치울 수 없는 물체라 다른 자리를 써야 함")})";
+    public static string OverlapNoteShape(string what, bool clearable = true)
+        => $"놓을 칸 (#,#)에 {what}(#,#)의 몸이 겹침 — 놓을 칸 가운데 #칸 상자에 이 물체가 겹쳐 놓을 수 없음({(clearable ? "먼저 치워야 놓임" : "치울 수 없는 물체라 다른 자리를 써야 함")})";
 
     // 4-neighbour pieces of walkable tiles (excluding `cut`); 0 = not walkable
     private static int[] Label(bool[] pass, int n, HashSet<long> cut, PlaceGridInput g)

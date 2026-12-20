@@ -723,7 +723,7 @@ public static partial class AIEdge
         try { placedWall = AIWayLayer.PlacedWallCloser(server, player); } catch { }
         foreach (var w in o.wallTiles)
         {
-            if (IsEdgeTile(w.p) || IsProtectedWall(w.p) || w.ore) continue;
+            if (IsEdgeTile(w.p) || IsProtectedWall(w.p) || w.ore || w.immune) continue;
             if (!AIWallData.TryGet(server, w.tileset, out int hp, out _, out ObjectID obj)) continue;
             if (placedWall != null && placedWall(w.p, obj)) continue;
             ObjectInfo info = PugDatabase.GetObjectInfo(obj, 0);

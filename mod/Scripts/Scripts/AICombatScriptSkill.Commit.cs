@@ -48,11 +48,12 @@ public sealed partial class CombatScriptSkill
             AIPlayerSpikeMod.Log($"COMBAT-SCRIPT program fight=#{_st.FightN} body=commit kind=charge e={target.E.Index} {target.Id} weapon=slot{_st.MeleeSlot} myArmor={armor} hp={sense.Hp} keep={CP.KeepMin:F1}~{CP.KeepMax:F1} safeStart={CP.SafeStart:F1} restCloseMax={CP.RestCloseMax:F1} forcedLimit={CP.ForcedLimit} watched={(v != null ? 1 : 0)}");
         }
         if (v != null) { if (_st.CommitCharges0 < 0) _st.CommitCharges0 = AICombatCommit.Charges0(chargeN, v.phase); _st.CommitCharges = chargeN; }   // live 결함 4: a charge under way at the take counts
+        bool fleePending = _st.FleePending(now);
         var ci = new CommitBodyIn
         {
             Now = now, Me = new V2(sense.Me.x, sense.Me.z), HasTarget = true, Foe = new V2(target.Pos.x, target.Pos.z), View = v, ChargeN = chargeN,
-            CapOff = v != null && v.capOff, Ground = GroundNow(server, player, sense, now), HandReady = handReady, HurtNow = hurt,
-            Mode = _st.HoldNoStrike ? CommitMode.Rest : CommitMode.Fight, FoeId = target.E.Index,
+            CapOff = v != null && v.capOff, Ground = GroundNow(server, player, sense, now), HandReady = handReady && !fleePending, HurtNow = hurt,
+            Mode = (_st.HoldNoStrike || fleePending) ? CommitMode.Rest : CommitMode.Fight, FoeId = target.E.Index,
         };
         if (_st.RangedKiteOnly) ci.Mode = CommitMode.Rest;
         var m = _st.CommitBody;
@@ -91,9 +92,11 @@ public sealed partial class CombatScriptSkill
         if (AIMotion.SwingSeq != _swingSeqSaid)
         {
             _swingSeqSaid = AIMotion.SwingSeq;
-            if (AICombatDecide.CountsAsSwing(AIBody.HeldHotbarSlot(em, player), _st.MeleeSlot, eat.Active || _ceStage == 1))
+            int heldSlot = AIBody.HeldHotbarSlot(em, player);
+            if (AICombatDecide.CountsAsSwing(heldSlot, _st.MeleeSlot, eat.Active || _ceStage == 1))
             {
                 _st.Swings++;
+                RecordMeleeSwingStart(server, player, target, heldSlot, now);
                 if (!CP.NeedsCapOff || ci.CapOff) { _st.PunishSwings++; _cmPunishSwings++; } else _st.OffWindowSwings++;
                 AIPlayerSpikeMod.Log($"COMBAT-SCRIPT swing start=@{sense.T:F3} fight=#{_st.FightN} e={target.E.Index} body=commit dist={target.Dist:F2} capOff={(ci.CapOff ? 1 : 0)} vulnLeft={(v != null ? v.vulnLeft : 0f):F2} state={o.State} swingLen={swingLen:F3}s");
             }
@@ -106,7 +109,7 @@ public sealed partial class CombatScriptSkill
         // 제안 7 (정함): no open spot — run away from this fight (a non-health leave; no way to run: fight on, the count starts over)
         if (o.NoPlace)
         {
-            if (_st.GuardOnly) return EndGuardHelp("동료 돕기 중단 — 피할 수 없는 자리: " + o.RelWhy);
+            if (_st.GuardOnly) return HandleGuardApproachFail(server, player, sense, target, "피할 수 없는 자리: " + o.RelWhy, now, allowAltDetour: false);
             if (_st.RangedKiteOnly && TryKiteBreakLeave(server, player, sense, target, "원거리 카이팅 돌진 회피 공간 없음 — " + o.RelWhy, weaponLost: false, now, out var kiteOut))
                 return kiteOut;
             if (!_st.RangedKiteOnly)
@@ -121,14 +124,14 @@ public sealed partial class CombatScriptSkill
         int baseSlot = _st.RangedKiteOnly ? _st.RangedSlot : _slot;
         if (eat.Active) bi.slot = eat.Slot; else if (baseSlot >= 0 && baseSlot < 10) bi.slot = baseSlot;
         bi.face = new float2(o.FaceX, o.FaceY);
-        bi.primary = !_st.RangedKiteOnly && o.Primary && !eat.Active;
+        bi.primary = !_st.RangedKiteOnly && !fleePending && o.Primary && !eat.Active;
         bi.secondary = eat.Active && eat.Secondary;
         var want = (_st.RangedKiteOnly && (o.State == CommitBodyState.Close || o.State == CommitBodyState.Punish))
             ? float2.zero
             : new float2(o.MoveX, o.MoveY);
         // 원거리 R2 (4.6): the ranged weapon beside the charge body — a Keep shot when its next charge is far enough off (and its cap is
         // off), the window shot standing with no melee weapon (AICombatFire.CommitShot); the hand changes back for Close / Punish
-        if (_st.RangedSlot >= 0 && _st.RangedSlot < 10 && !eat.Active)
+        if (_st.RangedSlot >= 0 && _st.RangedSlot < 10 && !eat.Active && !fleePending)
         {
             var P = CombatScriptParams.Default;
             var line = FireNow(server, player, sense, target, now);
@@ -143,7 +146,13 @@ public sealed partial class CombatScriptSkill
         }
         if (bi.slot != _cmHand) { if (_cmHand != -2) bi.primary = false; _cmHand = bi.slot; }   // R0 M6: the frame the hand changes lets go
         // live 결함 2: a side step never turns ±90° onto the charge's line (only ±45°); a shut side is picked again by the step itself
-        if (math.lengthsq(want) > 1e-6f) bi.move = Walk(server, player, sense, want, now, o.DodgeKind == "side" ? 3 : 5); else StopWalk();
+        if (math.lengthsq(want) > 1e-6f)
+        {
+            bi.move = (o.State == CommitBodyState.Close && !_st.RangedKiteOnly)
+                ? WalkToAttack(server, player, sense, target, want, CP.SwingReach, now, 5)
+                : Walk(server, player, sense, want, now, o.DodgeKind == "side" ? 3 : 5);
+        }
+        else StopWalk();
         return bi;
     }
 

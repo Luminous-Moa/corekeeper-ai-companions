@@ -30,7 +30,6 @@ public sealed class UnusedRoom
     readonly Dictionary<string, int> _used = new Dictionary<string, int>(StringComparer.Ordinal);
     readonly float _x, _y;
     readonly Func<int, int, int> _wayRank;
-    public bool HasRankSkipped { get; private set; }
     public UnusedRoom(IList<SortChest> rows, ChestRoleTable roles, float fromX, float fromY, Func<int, int, int> wayRank = null)
     {
         _x = fromX; _y = fromY; _wayRank = wayRank;
@@ -40,14 +39,16 @@ public sealed class UnusedRoom
     public int Left(SortChest c) => Math.Max(0, (c.Opened ? c.Free : 1) - (_used.TryGetValue(c.Key, out int u) ? u : 0));
     public SortChest Next()
     {
-        HasRankSkipped = false;
-        SortChest best = null; float bd = 0;
+        SortChest best = null; int br = int.MaxValue; float bd = 0;
         foreach (var c in _chests)
         {
             if (Left(c) <= 0) continue;
-            if (_wayRank != null && _wayRank(c.X, c.Y) > 0) { HasRankSkipped = true; continue; }
+            int rank = _wayRank != null ? _wayRank(c.X, c.Y) : 0;
             float d = (c.X - _x) * (c.X - _x) + (c.Y - _y) * (c.Y - _y);
-            if (best == null || d < bd || d == bd && string.CompareOrdinal(c.Key, best.Key) < 0) { best = c; bd = d; }
+            if (best == null || rank < br || rank == br && (d < bd || d == bd && string.CompareOrdinal(c.Key, best.Key) < 0))
+            {
+                best = c; br = rank; bd = d;
+            }
         }
         return best;
     }
@@ -109,7 +110,7 @@ public static class AIUnusedMove
     }
 
     public static List<GearMove> BagMovesStructured(GearJudged j, IList<GearPiece> pieces, string member, Func<SortChest> unusedTo, Func<GearPiece, string> shareTo,
-        ICollection<string> failed, List<GearMarkClearedNote> ev, out int waiting, List<GearMoveDeferredNote> deferred = null, Func<bool> unusedRankSkipped = null, Func<bool> shareRankSkipped = null)
+        ICollection<string> failed, List<GearMarkClearedNote> ev, out int waiting, List<GearMoveDeferredNote> deferred = null, Func<GearPiece, bool> unusedRankSkipped = null, Func<bool> shareRankSkipped = null)
     {
         waiting = 0; var res = new List<GearMove>();
         if (j == null || pieces == null) return res;
@@ -129,7 +130,7 @@ public static class AIUnusedMove
                 var c = unusedTo?.Invoke();
                 if (c == null)
                 {
-                    if (unusedRankSkipped == null || !unusedRankSkipped()) waiting++;
+                    if (unusedRankSkipped == null || !unusedRankSkipped(p)) waiting++;
                     continue;
                 }
                 mv.To = Where(c); mv.ToKey = c.Key;

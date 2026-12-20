@@ -336,34 +336,12 @@ public sealed class UnusedGearSnapshot
     public Dictionary<string, int> BrokenRepairCosts = new Dictionary<string, int>(StringComparer.Ordinal);
 }
 
-public enum BagTidyFallbackKind { None = 0, KeptOnly = 1, PutAndKept = 2 }
-
 public sealed class BagTidyDraft
 {
-    private static readonly IReadOnlyList<AIBagTidy.Row> EmptyRows = Array.AsReadOnly(new AIBagTidy.Row[0]);
     private static readonly IReadOnlyList<AIBagTidy.KeptRow> EmptyKept = Array.AsReadOnly(new AIBagTidy.KeptRow[0]);
 
-    public bool HasTidyAsk;
-    public bool ShowBag, ShowSoon;
-    public IReadOnlyList<AIBagTidy.Row> BagRows = EmptyRows;
-    public IReadOnlyList<AIBagTidy.Row> SoonRows = EmptyRows;
-    public IReadOnlyList<AIBagTidy.Row> PutRows = EmptyRows;
     public IReadOnlyList<AIBagTidy.KeptRow> KeptRows = EmptyKept;
-    public BagTidyFallbackKind Fallback;
     public UnusedGearDraft UnusedGear;
-
-    public static IReadOnlyList<AIBagTidy.Row> CopyRows(IList<AIBagTidy.Row> src)
-    {
-        if (src == null || src.Count == 0) return EmptyRows;
-        var copy = new List<AIBagTidy.Row>(src.Count);
-        for (int i = 0; i < src.Count; i++)
-        {
-            var r = src[i];
-            if (r == null) continue;
-            copy.Add(new AIBagTidy.Row { Item = r.Item ?? "", To = r.To ?? "", Word = r.Word ?? "", N = r.N, Rest = r.Rest });
-        }
-        return copy.Count == 0 ? EmptyRows : Array.AsReadOnly(copy.ToArray());
-    }
 
     public static IReadOnlyList<AIBagTidy.KeptRow> CopyKept(IList<AIBagTidy.KeptRow> src)
     {
@@ -424,7 +402,7 @@ public sealed class MeBodyFacts
     private static readonly IReadOnlyList<MeBagDeferEntry> EmptyDefer = Array.AsReadOnly(new MeBagDeferEntry[0]);
     private static readonly IReadOnlyList<StoredSpecialEntry> EmptyStored = Array.AsReadOnly(new StoredSpecialEntry[0]);
 
-    public static readonly MeBodyFacts Empty = new MeBodyFacts(0, 0, 0, null, "", null, null, "", null);
+    public static readonly MeBodyFacts Empty = new MeBodyFacts(0, 0, 0, null, "", null, null, null);
 
     public int Hunger { get; }
     public int CoreDist { get; }
@@ -433,7 +411,6 @@ public sealed class MeBodyFacts
     public string BagOutside { get; }
     public IReadOnlyList<MeBagSortEntry> BagSort { get; }
     public IReadOnlyList<MeBagDeferEntry> BagDefer { get; }
-    public string BagTidyDoing { get; }
     public IReadOnlyList<StoredSpecialEntry> StoredSpecial { get; }
 
     public MeBodyFacts(
@@ -444,7 +421,6 @@ public sealed class MeBodyFacts
         string bagOutside,
         IReadOnlyList<MeBagSortEntry> bagSort,
         IReadOnlyList<MeBagDeferEntry> bagDefer,
-        string bagTidyDoing,
         IReadOnlyList<StoredSpecialEntry> storedSpecial)
     {
         Hunger = hunger;
@@ -454,7 +430,6 @@ public sealed class MeBodyFacts
         BagOutside = bagOutside ?? "";
         BagSort = CopySort(bagSort);
         BagDefer = CopyDefer(bagDefer);
-        BagTidyDoing = bagTidyDoing ?? "";
         StoredSpecial = CopyStored(storedSpecial);
     }
 
@@ -832,8 +807,9 @@ public static class AIReportGear
         return what + ". 자기 업그레이드 칸은 이 캐릭터의 칸이라 다른 플레이어가 꺼낼 수 없음; 어디로 갔는지는 확인 못 함";
     }
 
-    public static string ShortageHint(string mode, bool scrapShort)
-        => string.Equals(mode, "repair", StringComparison.Ordinal) && scrapShort
+    public static string ShortageHint(string mode, bool scrapShort, ChestBlock block = null)
+        => !AIRepairFacts.NeedsMaterials(block) ? ""
+            : string.Equals(mode, "repair", StringComparison.Ordinal) && scrapShort
             ? "상자 꺼내기·장비 분해(maintain salvage)로 폐품 조각 확보 필요"
             : "상자 꺼내기/준비 필요";
 
@@ -1034,8 +1010,6 @@ public static class AIReportGear
             if (text != "") sb.Append("\"bag_defer\":\"").Append(E(text)).Append("\",");
         }
         sb.Append("\"enemies_in_view\":").Append(m.EnemiesInView).Append(',');
-        if (!string.IsNullOrEmpty(m.BagTidyDoing))
-            sb.Append("\"bag_tidy\":\"").Append(E(m.BagTidyDoing)).Append("\",");
         if (m.StoredSpecial != null && m.StoredSpecial.Count > 0)
         {
             var tuples = new List<(string item, int n, string where)>(m.StoredSpecial.Count);
@@ -1056,29 +1030,12 @@ public static class AIReportGear
         if (draft == null) return "";
         string E(string s) => esc == null ? (s ?? "") : esc(s ?? "");
         string keptJson = AIBagTidy.KeptJson(AIBagTidy.KeptLine(draft.KeptRows, AIBagTidy.KeptChars), E);
-        if (!draft.HasTidyAsk)
-        {
-            switch (draft.Fallback)
-            {
-                case BagTidyFallbackKind.KeptOnly: return keptJson;
-                case BagTidyFallbackKind.PutAndKept: return AIBagTidy.PutTopJson(draft.PutRows, E) + keptJson;
-                default: return "";
-            }
-        }
+        if (draft.UnusedGear == null) return keptJson;
         var gearLines = UnusedGearLines(gear);
-        var parts = new List<string>();
-        if (draft.ShowBag) parts.Add($"\"bag\":\"{E(AIBagTidy.Line(draft.BagRows, AIBagTidy.BagChars))}\"");
-        if (draft.ShowSoon) parts.Add($"\"soon\":\"{E(AIBagTidy.Line(draft.SoonRows, AIBagTidy.SoonChars))}\"");
-        if (gearLines.Count > 0)
-        {
-            var quoted = new List<string>(gearLines.Count);
-            for (int i = 0; i < gearLines.Count; i++) quoted.Add($"\"{E(gearLines[i])}\"");
-            parts.Add($"\"gear\":[{string.Join(",", quoted)}]");
-        }
-        string putPart = AIBagTidy.PutPart(draft.PutRows, E);
-        if (!string.IsNullOrEmpty(putPart)) parts.Add(putPart);
-        if (parts.Count == 0) return keptJson;
-        return $"\"tidy_ask\":{{{string.Join(",", parts)}}},{keptJson}";
+        if (gearLines.Count == 0) return keptJson;
+        var quoted = new List<string>(gearLines.Count);
+        foreach (string line in gearLines) quoted.Add($"\"{E(line)}\"");
+        return $"\"tidy_ask\":{{\"gear\":[{string.Join(",", quoted)}]}},{keptJson}";
     }
 
     private static int UnusedOrder(GearPiece a, GearPiece b)

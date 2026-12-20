@@ -59,6 +59,7 @@ public sealed class MaintScriptFacts : StepFacts
     public string BlockedWhy = "";
     public StepWhy BlockedKind;
     public bool MoveBlocked;
+    public ChestBlock ScrapFailure;
     public List<string> RelatedItems;
     public bool CheckDoneDeferred;
     public bool FilteredAllRows;
@@ -881,7 +882,7 @@ public sealed class MaintenanceScriptState : StepScriptState
             {
                 ConsecutiveStandRetries++;
                 if (ConsecutiveStandRetries > P.MaxStandRetries)
-                    return BlockPick(StepWhy.Stalled, "M-재시도초과", $"정비 연속 재시도 {ConsecutiveStandRetries}회(한도 {P.MaxStandRetries}회)", false, f.RelatedItems, facilityAccess: namedAccessWait);
+                    return RetryBlock("M-재시도초과", $"정비 연속 재시도 {ConsecutiveStandRetries}회(한도 {P.MaxStandRetries}회)", namedAccessWait);
             }
             pick.Index = -1;
             pick.Kind = MaintPickKind.StandRetry;
@@ -890,6 +891,13 @@ public sealed class MaintenanceScriptState : StepScriptState
             pick.Why = why + note;
             Count(rule);
             return pick;
+        }
+
+        MaintPick RetryBlock(string rule, string why, bool facilityAccess)
+        {
+            var tried = f.ScrapFailure;
+            if (tried == null) return BlockPick(StepWhy.Stalled, rule, why, false, f.RelatedItems, facilityAccess);
+            return BlockPick(tried.Kind, rule, why + " — " + tried.Words, tried.MoveBlocked, new List<string> { "ScrapPart" });
         }
 
         MaintPick BlockPick(StepWhy kind, string rule, string why, bool moveBlocked, List<string> related, bool facilityAccess = false)
@@ -901,7 +909,7 @@ public sealed class MaintenanceScriptState : StepScriptState
             pick.BlockedWhy = string.IsNullOrEmpty(why) ? "정비 진행 불가" : why;
             pick.BlockedKind = kind == StepWhy.None ? StepWhy.Stalled : kind;
             pick.MoveBlocked = moveBlocked;
-            pick.FacilityAccess = facilityAccess;
+            pick.FacilityAccess = facilityAccess && kind != StepWhy.ChestNoWay;
             pick.RelatedItems = related != null ? new List<string>(related) : null;
             ClearCommit();
             Count(rule);
@@ -962,7 +970,7 @@ public sealed class MaintenanceScriptState : StepScriptState
 
         // 5. Same-key consecutive discard/failure stall cap.
         if (ConsecutiveSameKeyFails >= P.MaxSameKeyRepeats)
-            return BlockPick(StepWhy.Stalled, "M-같은키반복막힘", $"같은 정비 행동이 연속 {ConsecutiveSameKeyFails}회 실패·폐기됨({LastDiscardOrFailKey})", false, f.RelatedItems, facilityAccess: _lastFailNamedAccess);
+            return RetryBlock("M-같은키반복막힘", $"같은 정비 행동이 연속 {ConsecutiveSameKeyFails}회 실패·폐기됨({LastDiscardOrFailKey})", _lastFailNamedAccess);
 
         // 6. Posted maintenance request processing wait (under timeout cap checked above).
         if (f.PostedWaiting)

@@ -195,15 +195,21 @@ public readonly struct TeamRenderResult
     public readonly string Json;
     public readonly ICollection<string> ShownIds;
     public readonly ICollection<string> MemberNames;
+    public readonly ICollection<string> CoopShown;
     public readonly bool Succeeded;
 
     public bool IncludeTeamShownChests => !Succeeded;
 
     public TeamRenderResult(string json, ICollection<string> shownIds, ICollection<string> memberNames, bool succeeded)
+        : this(json, shownIds, memberNames, succeeded, null) { }
+
+    public TeamRenderResult(string json, ICollection<string> shownIds, ICollection<string> memberNames,
+        bool succeeded, ICollection<string> coopShown)
     {
         Json = json;
         ShownIds = shownIds;
         MemberNames = memberNames;
+        CoopShown = coopShown;
         Succeeded = succeeded;
     }
 }
@@ -395,8 +401,14 @@ public static class AIReportStock
         Func<string, string> esc,
         int maxItems = CoopParams.MaxSnapshotItems,
         int maxChars = CoopBudgetChars)
+        => RenderCoopWithIds(coop, esc, maxItems, maxChars).Json;
+
+    internal static (string Json, List<string> Ids) RenderCoopWithIds(
+        IList<CoopView> coop, Func<string, string> esc,
+        int maxItems = CoopParams.MaxSnapshotItems, int maxChars = CoopBudgetChars)
     {
-        if (coop == null || coop.Count == 0 || maxItems <= 0) return null;
+        if (coop == null || coop.Count == 0 || maxItems <= 0) return default;
+        var shown = new List<string>();
         string E(string s) => esc == null ? Esc(s) : esc(s ?? "");
         var entries = new List<string>(Math.Min(maxItems, coop.Count));
         int totalChars = 2; // "[]"
@@ -406,44 +418,72 @@ public static class AIReportStock
             if (v == null) continue;
             string itemJson = RenderCoopItemJson(v, E);
             int addChars = itemJson.Length + (entries.Count > 0 ? 1 : 0);
-            if (entries.Count > 0 && maxChars > 0 && totalChars + addChars > maxChars) break;
+            if (entries.Count > 0 && maxChars > 0 && totalChars + addChars > maxChars)
+            {
+                if (v.Progress?.Count > 0)
+                {
+                    // Only full rows settle notices. A second assignment can still be identified.
+                    string summary = RenderCoopItemJson(v, E, summaryOnly: true);
+                    if (totalChars + 1 + summary.Length <= maxChars)
+                    {
+                        entries.Add(summary);
+                        totalChars += 1 + summary.Length;
+                    }
+                }
+                continue;
+            }
             entries.Add(itemJson);
+            shown.Add(v.Id);
             totalChars += addChars;
         }
-        return entries.Count == 0 ? null : "[" + string.Join(",", entries) + "]";
+        return (entries.Count == 0 ? null : "[" + string.Join(",", entries) + "]", shown);
     }
 
-    private static string RenderCoopItemJson(CoopView v, Func<string, string> E)
+    private static string RenderCoopItemJson(CoopView v, Func<string, string> E, bool summaryOnly = false)
     {
         var sb = new StringBuilder();
+        void Names(string key, List<string> values)
+        {
+            sb.Append(",\"").Append(key).Append("\":[");
+            for (int i = 0; i < values.Count; i++)
+            {
+                if (i > 0) sb.Append(',');
+                sb.Append('"').Append(E(values[i])).Append('"');
+            }
+            sb.Append(']');
+        }
         sb.Append("{\"id\":\"").Append(E(v.Id)).Append('"');
         sb.Append(",\"kind\":\"").Append(E(v.Kind)).Append('"');
         sb.Append(",\"state\":\"").Append(E(v.State)).Append('"');
         sb.Append(",\"by\":\"").Append(E(v.ByName)).Append('"');
         sb.Append(",\"what\":\"").Append(E(v.What)).Append('"');
+        if (summaryOnly)
+            return sb.Append(",\"role\":\"").Append(E(v.Role)).Append("\",\"summary\":true}").ToString();
         if (!string.IsNullOrEmpty(v.Where)) sb.Append(",\"where\":\"").Append(E(v.Where)).Append('"');
         if (!string.IsNullOrEmpty(v.Item)) sb.Append(",\"item\":\"").Append(E(v.Item)).Append('"');
         if (v.Count > 0) sb.Append(",\"count\":").Append(v.Count);
         if (v.Kind == "help" && !string.IsNullOrEmpty(v.Item))
             sb.Append(",\"delivered\":").Append(v.DeliveredCount);
         if (v.Need > 0) sb.Append(",\"need\":").Append(v.Need);
-        if (v.ToNames != null && v.ToNames.Count > 0)
+        if (v.ToNames?.Count > 0) Names("to", v.ToNames);
+        if (v.Partners?.Count > 0) Names("partners", v.Partners);
+        if (!string.IsNullOrEmpty(v.Role)) sb.Append(",\"role\":\"").Append(E(v.Role)).Append('"');
+        if (v.Progress?.Count > 0)
         {
-            sb.Append(",\"to\":[");
-            for (int i = 0; i < v.ToNames.Count; i++)
+            sb.Append(",\"progress\":[");
+            for (int i = 0; i < v.Progress.Count; i++)
             {
+                var p = v.Progress[i];
                 if (i > 0) sb.Append(',');
-                sb.Append('"').Append(E(v.ToNames[i])).Append('"');
-            }
-            sb.Append(']');
-        }
-        if (v.Partners != null && v.Partners.Count > 0)
-        {
-            sb.Append(",\"partners\":[");
-            for (int i = 0; i < v.Partners.Count; i++)
-            {
-                if (i > 0) sb.Append(',');
-                sb.Append('"').Append(E(v.Partners[i])).Append('"');
+                sb.Append("{\"who\":\"").Append(E(p.Who)).Append('"');
+                if (!string.IsNullOrEmpty(p.At)) sb.Append(",\"at\":\"").Append(E(p.At)).Append('"');
+                if (p.Dist.HasValue) sb.Append(",\"dist\":").Append(p.Dist.Value);
+                if (!string.IsNullOrEmpty(p.Now)) sb.Append(",\"now\":\"").Append(E(p.Now)).Append('"');
+                if (p.Next != null) Names("next", p.Next);
+                if (!string.IsNullOrEmpty(p.Wait)) sb.Append(",\"wait\":\"").Append(E(p.Wait)).Append('"');
+                if (p.Blocked) sb.Append(",\"blocked\":true");
+                if (p.MoreSteps) sb.Append(",\"more\":true");
+                sb.Append('}');
             }
             sb.Append(']');
         }
@@ -476,9 +516,10 @@ public static class AIReportStock
         if (t == null) return TeamRenderResult.None;
         try
         {
-            string json = AIShareBoard.RenderTeamJson(t, esc);
+            var (json, coopShown) = AIShareBoard.RenderTeamWithIds(t, esc);
             if (string.IsNullOrEmpty(json)) return TeamRenderResult.None;
-            return new TeamRenderResult(json, AIShareBoard.ShownIdsOf(t), AIShareBoard.ShownMemberNames(t), succeeded: true);
+            return new TeamRenderResult(json, AIShareBoard.ShownIdsOf(t), AIShareBoard.ShownMemberNames(t),
+                succeeded: true, coopShown: coopShown);
         }
         catch (Exception e)
         {

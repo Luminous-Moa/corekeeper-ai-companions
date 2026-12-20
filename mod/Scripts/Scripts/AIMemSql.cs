@@ -61,6 +61,7 @@ public static partial class AIMemSql
         // (OreSeenEverySecs / WaterSeenEverySecs; key (0 ore | 1 water, x, y)) — the database's own, of this play
         public readonly AIMemPresence stationPresence = new AIMemPresence();   // B13 R2: per instance and tile (a walking station)
         public readonly Dictionary<(int mark, int x, int y), long> markSeen = new Dictionary<(int mark, int x, int y), long>();
+        public readonly HashSet<(int x, int y)> immuneOresCleared = new HashSet<(int, int)>();
         // 기억 SQLite B6 W12: the attach snapshot's parts not taken yet (their game state not loaded at the attach)
         public bool snapMemory, snapAvoid, snapTravel;   // snapTravel: B11 (the exit records, part travel)
         // 희귀 자연 채집물: a find's last presence written (PresenceEverySecs; key AIMemFeed.FindKey)

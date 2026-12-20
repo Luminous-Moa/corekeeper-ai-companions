@@ -569,8 +569,12 @@ public static class AICombatFlee
 
     // D: how a flight ends when its stretch is released (the same mapping as the event's Why: Escaped / Down / the rest Dropped)
     public static CombatFlightEnd FlightEndFor(CombatReleaseWhy why) => why == CombatReleaseWhy.Escaped ? CombatFlightEnd.Escaped : why == CombatReleaseWhy.Down ? CombatFlightEnd.Down : CombatFlightEnd.Dropped;
-    // the round line's escaped= (the same value the event's Why came from)
-    public static bool RoundEscaped(bool taken, CombatEpisode ep, int fightN) => taken && ep != null && ep.Escaped && ep.FightN == fightN;
+    public static bool RoundFled(bool taken, CombatEpisode ep, int fightN)
+        => taken && ep != null && ep.FightN == fightN && (ep.Fled || ep.KeptFled);
+    public static bool RoundEscaped(bool taken, CombatEpisode ep, int fightN)
+        => taken && ep != null && ep.FightN == fightN && (ep.Escaped || ep.KeptEscaped);
+    public static int RoundFlights(CombatEpisode ep, int fightN)
+        => ep != null && ep.FightN == fightN ? ep.Flights + ep.KeptFlights : 0;
     public static string FlightEndLine(CombatEpisode ep, CombatFlightEnd end, string why, float now, float x, float y, string from)
         => $"COMBAT-SCRIPT flee end fight=#{ep.FightN} outcome={end} why='{why}' after {(ep.FlightAt >= 0f ? now - ep.FlightAt : 0f):F1}s ran={Dist(x, y, ep.FlightX, ep.FlightY):F1} tiles fromTake={Dist(x, y, ep.TakeX, ep.TakeY):F1} plans={ep.FlightPlans} to='{ep.FlightTo}' from={from}";
 

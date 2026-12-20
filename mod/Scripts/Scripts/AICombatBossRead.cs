@@ -76,6 +76,7 @@ public static class AICombatBossRead
         _allowGraceUntil.Clear();
         _approachBlockedUntil.Clear();
         _recoveryRetryCache.Clear();
+        _passByTrack.Clear();
     }
 
     private static void SafeDisposeQuery(ref EntityQuery q)
@@ -304,6 +305,102 @@ public static class AICombatBossRead
             return false;
         }
         return headDist <= AICombatBoss.BossSenseRange;
+    }
+
+    // Frame-isolated segment position tracking for non-target multi-segment boss pass-by sweep detection.
+    // Reuses the same (PrevPos, CurPos) pair across multiple calls or AI agents within the same frame.
+    private struct PassByTrack { public int LastFrame; public float2 PrevPos; public float2 CurPos; }
+    private static readonly Dictionary<(int idx, int ver), PassByTrack> _passByTrack = new Dictionary<(int, int), PassByTrack>();
+    private static readonly List<AICombatBoss.PassBySegment> _passBySegScratch = new List<AICombatBoss.PassBySegment>(16);
+
+    private static float2 ReadPassByPrev(Entity seg, float2 curPos, int frame)
+    {
+        var key = (seg.Index, seg.Version);
+        if (_passByTrack.TryGetValue(key, out var tr))
+        {
+            if (tr.LastFrame == frame) return tr.PrevPos;
+            float2 prev = math.distancesq(tr.CurPos, curPos) > 25f ? curPos : tr.CurPos;
+            _passByTrack[key] = new PassByTrack { LastFrame = frame, PrevPos = prev, CurPos = curPos };
+            return prev;
+        }
+        if (_passByTrack.Count > 128) _passByTrack.Clear();
+        _passByTrack[key] = new PassByTrack { LastFrame = frame, PrevPos = curPos, CurPos = curPos };
+        return curPos;
+    }
+
+    // Evaluates whether a non-target patrolling multi-segment boss (e.g., Ghorm) intersects the character's position
+    // or travel sweep, returning a lateral sidestep direction without triggering boss combat or boss-flee reporting.
+    public static bool TryReadNonTargetPassByDodge(
+        World server, Entity player, AICombatSense.Reads sense, float now,
+        out float2 dodgeMove, out Entity bossEntity, out string bossName)
+    {
+        dodgeMove = float2.zero;
+        bossEntity = Entity.Null;
+        bossName = "";
+        if (sense == null || sense.Foes == null || sense.Foes.Count == 0) return false;
+        EnsureWorldState();
+        var em = server.EntityManager;
+        float3 me = sense.Me;
+        int frame = Time.frameCount;
+        CombatGround g = sense.Ground != null && sense.Ground.Built ? sense.Ground : AICombatSense.Ground(server, player, sense, now);
+
+        for (int i = 0; i < sense.Foes.Count; i++)
+        {
+            var f = sense.Foes[i];
+            if (f == null || f.Hp <= 0 || f.E == Entity.Null || !em.Exists(f.E)) continue;
+            if (!AICombatBoss.TryGetSpec((int)f.Id, out var spec) || !spec.HasMultiSegments) continue;
+            if (f.TargetsMe) continue;
+
+            float3 headPos = f.Pos;
+            bool headValid = math.all(math.isfinite(headPos.xz));
+            bool hasSnake = em.HasComponent<SnakeMovementStateCD>(f.E);
+            SnakeMovementStateCD snake = hasSnake ? em.GetComponentData<SnakeMovementStateCD>(f.E) : default;
+            float segRadius = AICombatBoss.GhormSegmentHazardRadius;
+            if (hasSnake && math.isfinite(snake.attackRadius) && snake.attackRadius > 0.5f)
+                segRadius = math.max(segRadius, snake.attackRadius + 0.9f);
+
+            bool hasDir = false;
+            float2 dir = float2.zero;
+            if (hasSnake && headValid)
+            {
+                dir = snake.facingDirection.xz;
+                if (!math.all(math.isfinite(dir)) || math.lengthsq(dir) <= 1e-4f) dir = snake.currentDirection.xz;
+                if (math.all(math.isfinite(dir)) && math.lengthsq(dir) > 1e-4f) { dir = math.normalize(dir); hasDir = true; }
+            }
+
+            _passBySegScratch.Clear();
+            if (em.HasBuffer<SnakeSegmentsBuffer>(f.E))
+            {
+                var segs = em.GetBuffer<SnakeSegmentsBuffer>(f.E, true);
+                for (int s = 0; s < segs.Length; s++)
+                {
+                    Entity se = segs[s].segment;
+                    if (se == Entity.Null || !em.Exists(se) || !em.HasComponent<LocalTransform>(se)) continue;
+                    float3 sp = em.GetComponentData<LocalTransform>(se).Position;
+                    if (!math.all(math.isfinite(sp.xz))) continue;
+                    float2 prev = ReadPassByPrev(se, sp.xz, frame);
+                    _passBySegScratch.Add(new AICombatBoss.PassBySegment { X = sp.x, Y = sp.z, PrevX = prev.x, PrevY = prev.y, Radius = segRadius });
+                }
+            }
+            if (_passBySegScratch.Count == 0 && headValid)
+            {
+                float2 prev = ReadPassByPrev(f.E, headPos.xz, frame);
+                _passBySegScratch.Add(new AICombatBoss.PassBySegment { X = headPos.x, Y = headPos.z, PrevX = prev.x, PrevY = prev.y, Radius = segRadius });
+            }
+
+            float lineLen = AICombatBoss.GhormPatrolLineLen;
+            float lineHalfW = AICombatBoss.GhormLineHalfW;
+            if (AICombatBoss.EvaluateNonTargetPassBy(
+                me.x, me.z, headPos.x, headPos.z, dir.x, dir.y, hasDir, lineLen, lineHalfW,
+                _passBySegScratch, g, out float mx, out float my))
+            {
+                dodgeMove = new float2(mx, my);
+                bossEntity = f.E;
+                bossName = f.Name ?? f.Id.ToString();
+                return true;
+            }
+        }
+        return false;
     }
 
     // Returns the shortest distance from me to the boss, checking body segments when present.

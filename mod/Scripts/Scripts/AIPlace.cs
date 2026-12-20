@@ -184,7 +184,7 @@ public static class AIPlaceSpot
         }, (x, y) =>
         {
             var t = new int2(x, y);
-            if (!ov.TryGetValue(t, out bool v)) ov[t] = v = OverlapAt(server, player, t, out _);
+            if (!ov.TryGetValue(t, out bool v)) ov[t] = v = OverlapAt(server, player, item, t, out _, out _);
             return v;
         }, out int overlapped);
         outside = outsideN;
@@ -333,7 +333,7 @@ public static class AIPlaceSpot
                 if (!water && !CanGoOnLand(item)) { note = $"{item}은(는) 물 위에만 놓임 — ({f.x},{f.y})는 물 칸이 아님"; noteShape = $"{item}은(는) 물 위에만 놓임 — (#,#)는 물 칸이 아님"; noteTarget = $"({f.x},{f.y})"; return false; }
                 if (!tr.Walkable(f) && !water) { var tt = tr.Top(f).tileType; note = $"{item} 놓을 칸 ({f.x},{f.y})이 걷는 칸이 아님({tt})"; noteShape = $"{item} 놓을 칸 (#,#)이 걷는 칸이 아님({tt})"; noteTarget = $"({f.x},{f.y})"; return false; }
                 }
-                if (OverlapAt(server, player, f, out string ov, out string ovShape)) { note = $"{item} {ov}"; noteShape = $"{item} {ovShape}"; noteTarget = $"({f.x},{f.y})"; return false; }
+                if (OverlapAt(server, player, item, f, out string ov, out string ovShape)) { note = $"{item} {ov}"; noteShape = $"{item} {ovShape}"; noteTarget = $"({f.x},{f.y})"; return false; }
             }
         var bad = new HashSet<long>();
         if (badStands != null) foreach (var b in badStands) bad.Add(PlaceGridInput.Key(b.x, b.y));
@@ -381,14 +381,28 @@ public static class AIPlaceSpot
         return true;
     }
 
-    public static bool OverlapAt(World server, Entity player, int2 t, out string note)
-        => OverlapAt(server, player, t, out note, out _);
-    public static bool OverlapAt(World server, Entity player, int2 t, out string note, out string noteShape)
+    private static bool AllowsBlockingObjects(ObjectID item)
+    {
+        if (item == ObjectID.None) return false;
+        try
+        {
+            var pr = PugDatabase.GetComponent<ObjectPropertiesCD>(item, 0);
+            return pr.IsValid && pr.Has(119039444);
+        }
+        catch { return false; }
+    }
+
+    public static bool OverlapAt(World server, Entity player, ObjectID item, int2 t, out string note, out string noteShape)
     {
         note = ""; noteShape = "";
         try
         {
             var em = server.EntityManager;
+            bool itemAllows = AllowsBlockingObjects(item);
+            ObjectInfo itemInfo = item != ObjectID.None ? PugDatabase.GetObjectInfo(item, 0) : null;
+            TileType itemTileType = itemInfo != null ? itemInfo.tileType : TileType.none;
+            Entity itemPrefab = item != ObjectID.None && server != null && server.IsCreated ? AIGameData.PrimaryPrefab(em, item, 0) : Entity.Null;
+            bool placingElectronic = itemPrefab != Entity.Null && em.HasComponent<Pug.Automation.ElectricityCD>(itemPrefab) && itemTileType != TileType.circuitPlate;
             using (var q = em.CreateEntityQuery(ComponentType.ReadOnly<ObjectDataCD>(), ComponentType.ReadOnly<LocalTransform>(), ComponentType.ReadOnly<Unity.Physics.PhysicsCollider>()))
             using (var ents = q.ToEntityArray(Allocator.Temp))
                 foreach (var e in ents)
@@ -401,9 +415,25 @@ public static class AIPlaceSpot
                     if (!pc.IsValid) continue;
                     var box = pc.Value.Value.CalculateAabb(new Unity.Mathematics.RigidTransform(lt.Rotation, lt.Position));
                     if (!AIPlaceGrid.OverlapsPlaceBox(t.x, t.y, box.Min.x, box.Min.z, box.Max.x, box.Max.z)) continue;
-                    string what = em.GetComponentData<ObjectDataCD>(e).objectID.ToString();
-                    note = AIPlaceGrid.OverlapNote(what, lt.Position.x, lt.Position.z, t.x, t.y);
-                    noteShape = AIPlaceGrid.OverlapNoteShape(what);
+                    ObjectID hitId = em.GetComponentData<ObjectDataCD>(e).objectID;
+                    bool hitAllows = em.HasComponent<ObjectPropertiesCD>(e) && em.GetComponentData<ObjectPropertiesCD>(e).IsValid && em.GetComponentData<ObjectPropertiesCD>(e).Has(119039444);
+                    bool hitIsFirefly = em.HasComponent<FireflyCD>(e);
+                    bool hitUnclearable = (em.HasComponent<IndestructibleCD>(e) && em.IsComponentEnabled<IndestructibleCD>(e))
+                        || em.HasComponent<WayPointCD>(e)
+                        || em.HasComponent<EventTerminalCD>(e);
+                    bool hitRequiresDrill = em.HasComponent<RequiresDrillCD>(e);
+                    bool hitHasElectricity = em.HasComponent<Pug.Automation.ElectricityCD>(e);
+                    bool hitHasPseudo = em.HasComponent<PseudoTileCD>(e);
+                    TileType hitPseudoType = hitHasPseudo ? em.GetComponentData<PseudoTileCD>(e).tileType : TileType.none;
+                    bool hitIsCircuitPlate = hitHasPseudo && hitPseudoType == TileType.circuitPlate;
+                    bool hitIsAncientCircuitPlate = hitHasPseudo && hitPseudoType == TileType.ancientCircuitPlate;
+                    bool samePseudoTileType = itemTileType != TileType.none && hitHasPseudo && hitPseudoType == itemTileType;
+                    if (!AIPlaceGrid.OverlapBlocksPlacement(itemAllows, hitAllows, item != ObjectID.None && hitId == item, hitIsFirefly, hitUnclearable, hitRequiresDrill,
+                        placingElectronic, hitHasElectricity, hitIsCircuitPlate, hitIsAncientCircuitPlate, samePseudoTileType)) continue;
+                    bool clearable = !hitUnclearable && !hitRequiresDrill;
+                    string what = hitId.ToString();
+                    note = AIPlaceGrid.OverlapNote(what, lt.Position.x, lt.Position.z, t.x, t.y, clearable);
+                    noteShape = AIPlaceGrid.OverlapNoteShape(what, clearable);
                     return true;
                 }
             using (var pq = em.CreateEntityQuery(ComponentType.ReadOnly<PlayerGhost>(), ComponentType.ReadOnly<LocalTransform>()))

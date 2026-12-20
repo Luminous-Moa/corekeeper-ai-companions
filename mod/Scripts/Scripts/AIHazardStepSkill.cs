@@ -21,6 +21,12 @@ public sealed class HazardStepSkill : AISkill
     private float _eatAt;
     private ObjectID _eatId;
 
+    private readonly bool _passByMode;
+    private readonly string _passByName;
+    private float _passByClearSince = -1f;
+    private float _passByStartAt = -1f;
+    private float3 _passByStartPos;
+
     private struct EatOut
     {
         public bool Active;
@@ -30,6 +36,7 @@ public sealed class HazardStepSkill : AISkill
 
     public override bool IsWalkSkill => false;
     public override bool SuppressFailureReport => true;
+    public override bool SuppressEndDeciderCall => _passByMode;
 
     public HazardStepSkill()
     {
@@ -37,9 +44,27 @@ public sealed class HazardStepSkill : AISkill
         Key = SkillKey;
     }
 
+    public HazardStepSkill(Entity passByBoss, string passByName)
+    {
+        _passByMode = true;
+        _passByName = string.IsNullOrEmpty(passByName) ? "Boss" : passByName;
+        Name = "보스 통과 횡회피";
+        Key = SkillKey;
+    }
+
     public override bool Start(World server, Entity player, float now)
     {
         var sense = AICombatSense.Frame(server, player, now);
+        _wk.Reset();
+        ResetEat();
+        if (_passByMode)
+        {
+            _passByStartAt = now;
+            _passByStartPos = sense.Me;
+            _passByClearSince = -1f;
+            AIPlayerSpikeMod.Log($"HAZARD-STEP boss-passby start boss={_passByName} goal={AIBrain.Goal.kind} at=({AIFmt.F(sense.Me.x, 1)},{AIFmt.F(sense.Me.z, 1)})");
+            return true;
+        }
         var g = AICombatSense.Ground(server, player, sense, now);
         var meTile = AIBody.TileOf(sense.Me);
         AITileReader tr = null;
@@ -57,8 +82,6 @@ public sealed class HazardStepSkill : AISkill
         bool hasDest = AIHazardStep.PickSafeStep((meTile.x, meTile.y), open, isDamage, out var dest);
         // Tile centers are integer coordinates matching AIBody.TileOf (math.round).
         _nth.Start(now, sense.Me.x, sense.Me.z, hasDest, dest.x, dest.y);
-        _wk.Reset();
-        ResetEat();
         AIPlayerSpikeMod.Log($"HAZARD-STEP noncombat start goal={AIBrain.Goal.kind} at=({AIFmt.F(sense.Me.x, 1)},{AIFmt.F(sense.Me.z, 1)}) dest={(hasDest ? $"({dest.x},{dest.y})" : "none")}");
         return true;
     }
@@ -67,6 +90,30 @@ public sealed class HazardStepSkill : AISkill
     {
         var P = CombatScriptParams.Default;
         var sense = AICombatSense.Frame(server, player, now);
+
+        if (_passByMode)
+        {
+            bool danger = AICombatBossRead.TryReadNonTargetPassByDodge(server, player, sense, now, out float2 dodgeMove, out _, out _);
+            if (danger)
+            {
+                _passByClearSince = -1f;
+                var bi = BodyInput.Idle;
+                var g = AICombatSense.Ground(server, player, sense, now);
+                bi.move = CombatScriptSkill.WalkOnGround(ref _wk, server, g, sense.Me, dodgeMove, now, alts: 5);
+                if (math.lengthsq(bi.move) > 1e-6f) bi.face = bi.move;
+                bi.primary = false;
+                if (now - _passByStartAt < 8f) return bi;
+            }
+            else
+            {
+                if (_passByClearSince < 0f) _passByClearSince = now;
+                if (now - _passByClearSince < 0.25f) return BodyInput.Idle;
+            }
+            float movedPass = math.distance(sense.Me.xz, _passByStartPos.xz);
+            AIPlayerSpikeMod.Log($"HAZARD-STEP boss-passby done boss={_passByName} moved={AIFmt.F(movedPass, 1)} after={AIFmt.F(now - _passByStartAt, 1)}s");
+            if (AIBrain.Goal.kind == GoalKind.None) AIBrain.NoteNoneReobserveAfterCombat();
+            return Finish(SkillStatus.Done, $"비표적 보스 통과 횡회피 완료(이동 {AIFmt.F(movedPass, 1)}칸)");
+        }
 
         if (_nth.Stage == NoThreatStage.StepOff)
         {

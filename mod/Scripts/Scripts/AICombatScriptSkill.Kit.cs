@@ -244,6 +244,8 @@ public sealed partial class CombatScriptSkill
         id = ObjectID.None; variation = 0; slot = -1; foods = "";
         int max = 0, hp = sense.Hp;
         try { if (em.HasComponent<HealthCD>(player)) { var h = em.GetComponentData<HealthCD>(player); max = AIExperience.MaxHp(em, player, h); hp = h.health; } } catch { }
+        if (sense != null && (sense.HurtNow || (sense.LastHurtAt >= 0f && now - sense.LastHurtAt <= 0.5f)))
+            AICombatSense.RefreshBurnNow(server, player, sense);
         f.Missing = Math.Max(0, max - hp);
         var list = AICombatArms.Foods(server, player, max, AICombatArms.HealEffectiveness(server, player));
         f.HasFood = list.Count > 0;

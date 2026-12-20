@@ -164,6 +164,22 @@ public static partial class AICook
         catch { return false; }
     }
 
+    // Matches a base dish ID as well as its Rare/Epic cooked variants (CookedFoodCD.rareVersion/epicVersion).
+    public static bool MatchesDishVariant(World server, ObjectID baseDish, ObjectID actual)
+    {
+        if (baseDish == ObjectID.None || actual == ObjectID.None) return false;
+        if (baseDish == actual) return true;
+        try
+        {
+            var em = server.EntityManager;
+            Entity p = Prefab(server, baseDish);
+            if (p == Entity.Null || !em.HasComponent<CookedFoodCD>(p)) return false;
+            var cd = em.GetComponentData<CookedFoodCD>(p);
+            return cd.rareVersion == actual || cd.epicVersion == actual;
+        }
+        catch { return false; }
+    }
+
     // What eating gives (the game's GetConditionsOnConsume without the player's skill bonuses): raw = the item's own
     // conditionData; cooked = conditionDataWhenCooked of [dish, primary, secondary], largest per condition, x rarity.
     public static Dictionary<ConditionID, int> Effects(World server, ObjectID food, int variation, bool cooked)

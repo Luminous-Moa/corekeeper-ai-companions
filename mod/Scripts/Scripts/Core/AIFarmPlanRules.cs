@@ -39,6 +39,7 @@ public sealed class FarmPlanVerdict
 {
     public enum Kind { Accept, AskAgain, None }
     public Kind Result = Kind.None;
+    public bool RootConfirmAsked;
     public string Error = "", Why = "", RetryNote = "";
     public readonly List<(string seed, int tiles, string why)> Crops = new List<(string seed, int tiles, string why)>();
     public readonly List<string> KeepSeeds = new List<string>();
@@ -137,6 +138,9 @@ public static class AIFarmPlanRules
     }
 
     public static FarmPlanVerdict Check(FarmPlanInput input, string raw, int asked = 1)
+        => Check(input, raw, asked, asked > 1);
+
+    public static FarmPlanVerdict Check(FarmPlanInput input, string raw, int asked, bool rootConfirmed)
     {
         var v = new FarmPlanVerdict();
         var d = AIBaseAreaRules.Object(raw, out string bad);
@@ -151,8 +155,6 @@ public static class AIFarmPlanRules
             if (s.RootSpreads) rootSpread.Add(s.Seed);
             else hasNonRoot = true;
         }
-        bool blockRootSpread = input.HostNotes.Count == 0 && hasNonRoot && rootSpread.Count > 0;
-        var droppedRoot = new List<string>();
         if (!(d.TryGetValue("crops", out var cv) && cv is List<object> cl)) return Fail(v, "crops 칸(작물 목록)이 없음", asked);
         var seen = new HashSet<string>(StringComparer.Ordinal);
         for (int i = 0; i < cl.Count; i++)
@@ -161,13 +163,6 @@ public static class AIFarmPlanRules
             string seed = ExpJson.GetS(c, "seed").Trim();
             if (!known.Contains(seed)) { v.Warnings.Add($"crops[{i}] 버림: 모르는 씨앗 '{seed}'"); continue; }
             if (!AIBasePlanSet.Num(c.TryGetValue("tiles", out var tv) ? tv : null, out int tiles) || tiles < 1 || tiles > MaxTiles) { v.Warnings.Add($"crops[{i}] {seed} 버림: tiles가 1~{MaxTiles} 정수가 아님"); continue; }
-            if (blockRootSpread && rootSpread.Contains(seed))
-            {
-                v.Warnings.Add($"crops[{i}] {seed} 버림: 큰 뿌리 번식 씨앗은 일반 기지 밭에서 제외하고 keep_seeds에 둠");
-                if (!v.KeepSeeds.Contains(seed)) v.KeepSeeds.Add(seed);
-                if (!droppedRoot.Contains(seed)) droppedRoot.Add(seed);
-                continue;
-            }
             if (!seen.Add(seed)) { v.Warnings.Add($"crops[{i}] {seed} 버림: 같은 씨앗이 또 나옴"); continue; }
             v.Crops.Add((seed, tiles, ExpJson.GetS(c, "why")));
         }
@@ -179,13 +174,35 @@ public static class AIFarmPlanRules
             if (!v.KeepSeeds.Contains(s)) v.KeepSeeds.Add(s);
         }
         v.Beds.AddRange(AIFarmBeds.Read(d, v.Warnings));
-        string rootWhy = droppedRoot.Count > 0 ? $" (큰 뿌리 번식 씨앗 {string.Join(", ", droppedRoot)} 제외 — 큰 뿌리 번식 씨앗은 일반 기지 밭에 심지 말고 다른 씨앗으로 채움)" : "";
-        if (v.Crops.Count == 0) return Fail(v, "쓸 수 있는 작물이 없음" + rootWhy, asked);
-        if (v.Total < MinTotal) return Fail(v, $"합계 {I(v.Total)}칸 < {I(MinTotal)}" + rootWhy, asked);
+        if (v.Crops.Count == 0) return Fail(v, "쓸 수 있는 작물이 없음", asked);
+        if (v.Total < MinTotal) return Fail(v, $"합계 {I(v.Total)}칸 < {I(MinTotal)}", asked);
         if (v.Total > MaxTotal) return Fail(v, $"합계 {I(v.Total)}칸 > {I(MaxTotal)}", asked);
+        if (!rootConfirmed && hasNonRoot && rootSpread.Count > 0)
+        {
+            var chosenRoots = new List<(string seed, int tiles)>();
+            foreach (var c in v.Crops)
+                if (rootSpread.Contains(c.seed)) chosenRoots.Add((c.seed, c.tiles));
+            if (chosenRoots.Count > 0)
+            {
+                var parts = new List<string>(chosenRoots.Count);
+                foreach (var r in chosenRoots) parts.Add($"{r.seed} {I(r.tiles)}칸");
+                string picked = string.Join(", ", parts);
+                v.Result = FarmPlanVerdict.Kind.AskAgain;
+                v.RootConfirmAsked = true;
+                v.Error = $"큰 뿌리 번식 씨앗 포함 1회 확인: {picked}";
+                v.RetryNote = RootConfirmNote(picked);
+                return v;
+            }
+        }
         v.Result = FarmPlanVerdict.Kind.Accept;
         return v;
     }
+
+    static string RootConfirmNote(string picked) =>
+        $"[큰 뿌리 번식 씨앗 포함 1회 확인]\n" +
+        $"앞선 답의 작물 계획에 큰 뿌리 번식 씨앗({picked})이 들어 있습니다. 이 씨앗은 자라면서 주변 칸으로 큰 뿌리가 번식해 기지 통로·시설·다른 작물 구역을 막을 수 있습니다.\n" +
+        $"- 위 '호스트 말:'에 플레이어의 요청이 있거나, 기지 밭에 심어야 할 명확한 이유가 있어 의도적으로 고른 것이라면: 이번 답에 그대로 포함해(필요하면 칸 수나 통로·시설에서 떨어진 구역으로 배치 조정 가능) JSON을 다시 내면 이번에는 그대로 채택합니다.\n" +
+        $"- 실수로 넣었거나 기지 밭에 심을 필요가 없다면: 해당 씨앗을 보관 목록(keep_seeds)으로 옮기고 다른 씨앗으로 합계 {I(MinTotal)}~{I(MaxTotal)}칸을 채워 JSON을 다시 내세요. 답은 JSON 하나만.";
 
     static FarmPlanVerdict Fail(FarmPlanVerdict v, string why, int asked)
     {

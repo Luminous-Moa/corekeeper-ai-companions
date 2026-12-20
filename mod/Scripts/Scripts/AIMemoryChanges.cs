@@ -13,6 +13,8 @@ internal sealed class AIMemoryChanges
     internal readonly List<(int2 tile, ObjectID? before, ObjectID? after)> Ores = new List<(int2, ObjectID?, ObjectID?)>();
     // every ore wall in view this tick, changed or not (the database's last_seen, its kind and tileset)
     internal readonly List<(int2 tile, ObjectID ore, int tileset)> OresSeen = new List<(int2, ObjectID, int)>();
+    // Immune ore walls seen in view this tick that were not already in _ores (clears legacy present rows in SQLite once per session).
+    internal readonly List<(int2 tile, ObjectID ore)> ImmuneOres = new List<(int2, ObjectID)>();
     // Absence follows two visible misses; an entity is available only on a sighting.
     internal readonly List<(int2 tile, ObjectID kind, Entity entity)> StationsSeen = new List<(int2, ObjectID, Entity)>();
     internal readonly List<(int2 tile, ObjectID kind)> StationsGone = new List<(int2, ObjectID)>();

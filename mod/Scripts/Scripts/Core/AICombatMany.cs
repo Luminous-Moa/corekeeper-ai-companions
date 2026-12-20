@@ -40,6 +40,7 @@ public struct ManyThreat
     public bool Hazard;          // its own body says dodge now
     public bool StandClear;      // body chose to stand clear off the hazard line without moving
     public float HitIn;          // seconds to its hit (the urgent one is the smallest); large when none
+    public bool HitInConfirmed;  // true only when HitIn comes from a live game timer/phase rather than a fallback estimate
     public float PreferX, PreferY, Need;   // its body's dodge way and the free run it needs
     public float AreaX, AreaY, AreaR;      // its danger area for the other threats' dodge check (a circle; AreaR ≤ 0: none)
     public bool HasLane; public float LaneX, LaneY, LaneDX, LaneDY, LaneW;   // a charge lane / a shot line: the start, the unit way, the half width
@@ -105,6 +106,17 @@ public sealed class ManyMemory
     }
     // design 3.8 / 검수 1 중요 4: RangedStuckSeconds from the first shot after the last damage, at least one shot, none still flying
     public bool RangedStuck(float now, bool inFlight, CombatScriptParams P) => StretchShots > 0 && StretchAt >= 0f && !inFlight && now - StretchAt >= P.RangedStuckSeconds - 1e-4f;
+    // Consumes the ranged no-progress stretch (used on FightOn recovery so the next real shot starts a fresh 8s clock).
+    public void ResetRangedStuck(int shotsTotal)
+    {
+        StretchAt = -1f;
+        StretchShots = 0;
+        ShotsSeen = shotsTotal;
+        StretchDmgAt = DmgAt;
+    }
+    // Exit-closing memory: count of open escape directions from the previous short-window evaluation near this spot.
+    public int PrevOpenExits = -1;
+    public float PrevOpenExitX, PrevOpenExitY;
     public float LastDodgeX, LastDodgeY; public int LastDodgeBy = -1;
     // the progress (design 3.8, N3): damage seen on any threat (the sum of health drops; a threat coming into the sense or leaving it changes nothing)
     public long DamageSum; public float DmgAt = -1f;
@@ -130,7 +142,7 @@ public sealed class ManyMemory
     {
         OrbitSign = 0; OrbitSignAt = -99f; OrbitAt = -99f; OrbitTurns = 0; OrbitFrames = 0; KiteWayKind = -1; KiteWayDeg = 0f;
         Foes.Clear(); Mode = ManyMode.Stand; ModeAt = -99f; TargetId = -1; TargetAt = -99f; CornerSince = -1f; ReopenSince = -1f; DodgeTrapSince = -1f; DodgeChain = 0; LastDodgeBy = -1;
-        MeleeOkAt = -1f; DamageSum = 0; DmgAt = -1f; Kills = 0; StretchAt = -1f; StretchShots = 0; ShotsSeen = -1; StretchDmgAt = -2f; KiteRefAt = -1f; ModeFlips = 0; Cornered = 0; ForcedDodges = 0; Dodges = 0; DodgeTime = 0f; Time = 0f; LastAt = -1f; FoesMax = 0;
+        MeleeOkAt = -1f; DamageSum = 0; DmgAt = -1f; Kills = 0; StretchAt = -1f; StretchShots = 0; ShotsSeen = -1; StretchDmgAt = -2f; PrevOpenExits = -1; KiteRefAt = -1f; ModeFlips = 0; Cornered = 0; ForcedDodges = 0; Dodges = 0; DodgeTime = 0f; Time = 0f; LastAt = -1f; FoesMax = 0;
     }
     public float DodgeShare => Time > 1e-4f ? DodgeTime / Time : 0f;
 }
@@ -838,5 +850,106 @@ public static class AICombatMany
         if (dodging || (moveX * moveX + moveY * moveY) <= 1e-6f || keepsClear) return false;
         moveX = 0f; moveY = 0f;
         return true;
+    }
+
+    // Evaluates multi-threat short-window overlap lethality and exit closing using confirmed timing and live actionLockSeconds.
+    // Ignores fallback sentinel HitIn (>= 90s) and unknown damage (<= 0) so uncertainty never fabricates lethality.
+    public static void EvaluateShortWindow(
+        float meX, float meY, float walkEff, CombatGround g,
+        IReadOnlyList<ManyThreat> threats, IReadOnlyList<int> oneHits,
+        int myHp, int dotInWindow, float actionLockSeconds,
+        ManyMemory mem, CombatScriptParams P,
+        out bool overlapFatal, out bool exitClosing, out int overlapDmg, out int openExitsNow)
+    {
+        overlapFatal = false;
+        exitClosing = false;
+        overlapDmg = 0;
+        openExitsNow = 0;
+        if (threats == null || threats.Count < 2 || myHp <= 0 || walkEff <= 0.1f) return;
+
+        float window = Math.Max(0.05f, actionLockSeconds) + Math.Max(0f, P.StartDelay);
+        int dot = Math.Max(0, dotInWindow);
+        int activeHits = 0;
+        int sumDmg = dot;
+
+        for (int i = 0; i < threats.Count; i++)
+        {
+            var t = threats[i];
+            if (!t.TargetsMe || t.Kind == ManyKind.Unknown) continue;
+            if (!t.Hazard || !t.HitInConfirmed) continue;
+            if (t.HitIn < 0f || t.HitIn >= 89f) continue;
+            if (!t.LineOpen && t.Kind == ManyKind.Shooter) continue;
+            int dmg = (oneHits != null && i < oneHits.Count) ? oneHits[i] : 0;
+            if (dmg <= 0) continue;
+            if (t.HitIn <= window + 0.15f)
+            {
+                sumDmg += dmg;
+                activeHits++;
+            }
+        }
+        overlapDmg = sumDmg;
+
+        // Count 8 cardinal/diagonal escape directions that have walkable clearance and are not closed by incoming threat zones/lanes.
+        const float exitNeed = 2.0f;
+        float[] dirsX = { 1f, 0.7071f, 0f, -0.7071f, -1f, -0.7071f, 0f, 0.7071f };
+        float[] dirsY = { 0f, 0.7071f, 1f, 0.7071f, 0f, -0.7071f, -1f, -0.7071f };
+        int openAfter = 0;
+        bool hasSharedSafeStep = false;
+        float stepDist = Math.Max(0.8f, Math.Min(2.2f, walkEff * Math.Max(0.20f, window)));
+
+        for (int d = 0; d < 8; d++)
+        {
+            float dx = dirsX[d], dy = dirsY[d];
+            if (g != null && g.Built && g.FreeRun(meX, meY, dx, dy, exitNeed) < 1.2f) continue;
+            float sx = meX + dx * stepDist;
+            float sy = meY + dy * stepDist;
+            bool clearNow = true;
+            bool clearAfter = true;
+            int stepDmg = dot;
+            for (int i = 0; i < threats.Count; i++)
+            {
+                var t = threats[i];
+                if (!t.TargetsMe || t.Kind == ManyKind.Unknown) continue;
+                float r = t.AreaR > 0f ? t.AreaR : t.Zone;
+                float adx = sx - t.AreaX, ady = sy - t.AreaY;
+                float dArea = (float)Math.Sqrt(adx * adx + ady * ady);
+                bool inLane = false;
+                if (t.HasLane)
+                {
+                    float lx = sx - t.LaneX, ly = sy - t.LaneY;
+                    float proj = lx * t.LaneDX + ly * t.LaneDY;
+                    if (proj >= -0.5f && proj <= 12f)
+                    {
+                        float perp = Math.Abs(lx * (-t.LaneDY) + ly * t.LaneDX);
+                        if (perp <= t.LaneW + 0.25f) inLane = true;
+                    }
+                }
+                if (dArea < r + 0.15f || inLane) clearNow = false;
+                float close = Math.Max(0f, t.Chase) * window;
+                if (dArea < r + close + 0.25f || inLane) clearAfter = false;
+                if (t.Hazard && t.HitInConfirmed && t.HitIn >= 0f && t.HitIn < 89f && t.HitIn <= window + 0.15f && (dArea < r + 0.15f || inLane))
+                {
+                    int dmg = (oneHits != null && i < oneHits.Count) ? oneHits[i] : 0;
+                    if (dmg > 0) stepDmg += dmg;
+                }
+            }
+            if (clearNow) openExitsNow++;
+            if (clearAfter) openAfter++;
+            if (stepDmg < myHp && clearNow) hasSharedSafeStep = true;
+        }
+
+        if (activeHits >= 2 && sumDmg >= myHp && !hasSharedSafeStep)
+            overlapFatal = true;
+
+        if (mem != null)
+        {
+            bool sameSpot = mem.PrevOpenExits >= 0
+                && (meX - mem.PrevOpenExitX) * (meX - mem.PrevOpenExitX) + (meY - mem.PrevOpenExitY) * (meY - mem.PrevOpenExitY) <= 4.0f;
+            if (sameSpot && mem.PrevOpenExits >= 2 && openExitsNow == 1 && openAfter == 0)
+                exitClosing = true;
+            mem.PrevOpenExits = openExitsNow;
+            mem.PrevOpenExitX = meX;
+            mem.PrevOpenExitY = meY;
+        }
     }
 }

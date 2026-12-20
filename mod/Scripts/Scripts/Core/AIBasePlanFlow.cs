@@ -68,7 +68,7 @@ public sealed class BasePlanJudgeMap
     public int AreaRev; public string AreaSource = "";
 }
 // B10: Fit — the ground fit read with the facts (바닥 붙이기 at the accept); null: none (the crops as answered)
-public sealed class FarmPlanJudgeMap { public FarmPlanInput Input; public string Hash = ""; public FarmFit Fit; }
+public sealed class FarmPlanJudgeMap { public FarmPlanInput Input; public string Hash = ""; public FarmFit Fit; public bool RootConfirmed; public int BadAnswers; }
 
 /// <summary>B10 (4.2): what the members have now for the farm plan's triggers (F2 the seed kinds, F6 the blocks of a seed's ground).</summary>
 public sealed class FarmSeen
@@ -252,12 +252,20 @@ public static class AIBasePlanFlow
     {
         var m = a.Map as FarmPlanJudgeMap;
         if (m?.Input == null) return new JudgeRead { Next = JudgeNext.Fallback, Why = "사실 없음" };
-        var v = AIFarmPlanRules.Check(m.Input, a.Failed ? "" : a.Raw, a.Asked);
+        int badTry = m.BadAnswers + 1;
+        var v = AIFarmPlanRules.Check(m.Input, a.Failed ? "" : a.Raw, badTry, m.RootConfirmed);
+        if (a.Failed) v.Error = "답이 너무 김: " + v.Error;
+        if (v.Result == FarmPlanVerdict.Kind.AskAgain && v.RootConfirmAsked)
+        {
+            m.RootConfirmed = true;
+            return new JudgeRead { Next = JudgeNext.AskAgain, Verdict = v, Retry = v.RetryNote, Why = v.Error };
+        }
+        if (v.Result != FarmPlanVerdict.Kind.Accept) m.BadAnswers = badTry;
         return new JudgeRead
         {
             Next = v.Result == FarmPlanVerdict.Kind.Accept ? JudgeNext.Accept : v.Result == FarmPlanVerdict.Kind.AskAgain ? JudgeNext.AskAgain : JudgeNext.Fallback,
             Verdict = v, Retry = v.Result == FarmPlanVerdict.Kind.AskAgain ? v.RetryNote : "",
-            Why = v.Result == FarmPlanVerdict.Kind.None ? $"나쁜 답 {a.Asked}번: {v.Error}" : v.Why ?? "",
+            Why = v.Result == FarmPlanVerdict.Kind.None ? $"나쁜 답 {badTry}번: {v.Error}" : v.Why ?? "",
         };
     }
 

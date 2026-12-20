@@ -13,7 +13,7 @@ internal static class AIHomeCost
         if (!AITravel.TryGetObservedTile(t, out var obs)) return -1;
         if (obs.WaterOverGround) return -1;
         if (obs.State != AITravel.MapWalk
-            && (obs.Why == AIMapWhy.Wall || obs.Why == AIMapWhy.Root
+            && (obs.Why == AIMapWhy.Wall || obs.Why == AIMapWhy.ImmuneWall || obs.Why == AIMapWhy.Root
                 || obs.Why == AIMapWhy.Water || obs.Why == AIMapWhy.Pit || obs.Why == AIMapWhy.Lava))
             return -1;
         bool pass = AIEdge.PassDoorTile(t);

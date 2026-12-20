@@ -54,7 +54,7 @@ public static partial class AIShare
     // below it as it was. The same rank: the old rule (nearer, Remembered, more free, key) within the failure memory's order (PickByWay: a
     // chest that failed lately after the others, never left out); a way known (ErrandRoute, MaxPlans plans as the old).
     private static readonly HashSet<string> _overSaid = new HashSet<string>(StringComparer.Ordinal);
-    private static bool RoledDepositIn(World server, Entity player, ObjectID item, float fromX, float fromY, ShareBase b, List<ShareChestSpot> spots, Dictionary<ShareChestSpot, AIBase.ChestMem> mem, out ShareChestSpot pick, List<ShareChestSpot> order = null, bool fresh = false, AITunnel.MaterialPlans materialPlans = null, int maxRank = 2, Action<bool> onRankSkipped = null)
+    private static bool RoledDepositIn(World server, Entity player, ObjectID item, float fromX, float fromY, ShareBase b, List<ShareChestSpot> spots, Dictionary<ShareChestSpot, AIBase.ChestMem> mem, out ShareChestSpot pick, List<ShareChestSpot> order = null, bool fresh = false, AITunnel.MaterialPlans materialPlans = null, int maxRank = 2, Action<bool> onRankSkipped = null, Action<ShareChestSpot> full = null, Action<ShareChestSpot, string> noWay = null)
     {
         pick = null;
         if (!AITestSwitches.ChestSortActive) return false;
@@ -63,7 +63,7 @@ public static partial class AIShare
             if (!RoledOn(server, b, out var rows, out var roles, fresh)) return false;
             int g = item == ObjectID.None ? 0 : AIChestSortFacts.Group(server, item), stack = StackOf(item); string name = item.ToString();
             int rank = -1;
-            pick = PickByWay(server, player, spots, mem, s => AIStoreRoute.DepositChestRoled(s, (x, y) => AIChestSortBase.InBase(b, x, y), fromX, fromY, stack, rows, roles, g, name, out rank), order, materialPlans, maxRank, onRankSkipped);
+            pick = PickByWay(server, player, spots, mem, s => AIStoreRoute.DepositChestRoled(s, (x, y) => AIChestSortBase.InBase(b, x, y), fromX, fromY, stack, rows, roles, g, name, out rank, full), order, materialPlans, maxRank, onRankSkipped, noWay);
             if (order != null) return true;   // the order only: nothing logged or said
             var row = pick == null ? null : AIStoreRoute.RowAt(rows, pick.X, pick.Y);
             var role = row == null ? ChestRoleFact.None : roles.RoleOf(row.Key);
@@ -197,16 +197,23 @@ public static partial class AIShare
         if (!AITestSwitches.ChestSortActive || st == null || st.Do != "store" || !AIPlanCode.TileOf(st.Where, out int x, out int y) || !Enum.TryParse(st.Item ?? "", out ObjectID id)) return null;
         try
         {
-            if (!AIChestSortBase.BaseAt(x, y, out var b)) return null;
+            ShareBase b;
+            if (tidyOnly)
+            {
+                b = AIShareBases.Main(SharedBases());
+                if (string.IsNullOrEmpty(b.Id)) return null;
+            }
+            else if (!AIChestSortBase.BaseAt(x, y, out b)) return null;
             bool wayBlocked = AIWayLayer.Memory.ChestRank(new int2(x, y)) > 0;
             bool roledOn = RoledOn(server, b, out var rows, out _, fresh: true);
-            if (!wayBlocked && (!roledOn || AIStoreRoute.RoomFor(rows, st.Where, st.Item, AIChestSortFacts.Read(server, id).Stack, 1))) return null;
+            bool roomOk = !roledOn || AIStoreRoute.RoomFor(rows, st.Where, st.Item, AIChestSortFacts.Read(server, id).Stack, 1);
+            if (!wayBlocked && roomOk) return null;
             float3 p = AIBody.Pos(server, player);
-            int maxRank = (wayBlocked || tidyOnly) ? 0 : 2;
+            int maxRank = wayBlocked && (!tidyOnly || roomOk) ? 0 : 2;
             var spot = DepositChestIn(server, player, id, p.x, p.z, b, maxRank: maxRank);
             if (spot == null || spot.Key == st.Where)
             {
-                if (wayBlocked) skipNoAlt = true;
+                if (wayBlocked && !tidyOnly) skipNoAlt = true;
                 return null;
             }
             if (count > 0) count = Math.Max(1, Math.Min(count, DepositRoom(spot, id)));
@@ -290,35 +297,14 @@ public static partial class AIShare
     }
     // /ai goal 보관 with no item (ScriptChestErrand, where none): every storable item's role chest first — true when the roles decide (picks:
     // the chests with a known way, in the bag's order; none: no row — the chest path's other lines are off here, 3-7); false: as before
-    public static bool StoreRoledChests(World world, Entity player, List<ObjectID> items, out List<(AIBase.ChestMem m, ObjectID it)> picks)
-        => StoreRoledChestsOf(world, player, items, "", out picks);
+    public static bool StoreRoledChests(World world, Entity player, List<ObjectID> items, out List<(AIBase.ChestMem m, ObjectID it)> picks, ChestBlocks blocks = null)
+        => StoreRoledChestsOf(world, player, items, "", out picks, blocks);
     // 상자-후보-기지밖 ⑥ (2026-11-26, 사용자 결정 "본 기지로 가게 고쳐줘"): the same picks in the main base — for a store naming no place when
     // the base I stand in does not decide (an unsorted outpost) and none of its chests takes the bag (full / no way): the main base's role
     // chests next (live ⑥: Fiber ended '넣을 상자 없음' at a full outpost with room at the main base). false: the main base does not decide either
-    public static bool StoreRoledChestsMain(World world, Entity player, List<ObjectID> items, out List<(AIBase.ChestMem m, ObjectID it)> picks)
-        => StoreRoledChestsOf(world, player, items, "base", out picks);
-    // 기지 선택 base 범위 (재검수 사소 D): the sorted main base's roles gave the bag no chest — why (AIStoreRoute.RoleMissWhy per item, no path
-    // asked): a way failed / seen full / no role chest. Asked only for the blocked words (AIBrain.CraftScript), sorting on only
-    internal static AIBasePick.StoreBlock MainRoleMiss(World world, Entity player, List<ObjectID> items)
-    {
-        var why = new List<AIBasePick.StoreBlock>();
-        try
-        {
-            if (!AITestSwitches.ChestSortActive || items == null || !StoreBase(world, player, "base", out var b) || !RoledOn(world, b, out var rows, out var roles, fresh: true)) return AIBasePick.StoreBlock.NoRole;
-            var spots = new List<ShareChestSpot>();
-            foreach (var c in AIBase.KnownChests())
-                spots.Add(new ShareChestSpot { Key = $"chest:{c.tile.x},{c.tile.y}", X = c.tile.x, Y = c.tile.y, Known = true, Route = true, Opened = c.openedUnix != 0, Free = c.free, Slots = c.slots, Remembered = !c.fromTable || AIBase.Remembers(c) });
-            float3 p = AIBody.Pos(world, player);
-            foreach (var it in items)
-            {
-                foreach (var s in spots) s.HasItem = it != ObjectID.None && AIBase.KnownChests().Find(c => c.tile.x == s.X && c.tile.y == s.Y) is AIBase.ChestMem m && m.items.TryGetValue(it, out int n) ? n : 0;
-                why.Add(AIStoreRoute.RoleMissWhy(spots, (x, y) => AIChestSortBase.InBase(b, x, y), p.x, p.z, StackOf(it), rows, roles, it == ObjectID.None ? 0 : AIChestSortFacts.Group(world, it), it.ToString()));
-            }
-        }
-        catch (Exception e) { AIPlayerSpikeMod.LogError("chestsort: role miss words failed (no role chest said)", e); }
-        return AIStoreRoute.RoleMissOf(why);
-    }
-    private static bool StoreRoledChestsOf(World world, Entity player, List<ObjectID> items, string where, out List<(AIBase.ChestMem m, ObjectID it)> picks)
+    public static bool StoreRoledChestsMain(World world, Entity player, List<ObjectID> items, out List<(AIBase.ChestMem m, ObjectID it)> picks, ChestBlocks blocks = null)
+        => StoreRoledChestsOf(world, player, items, "base", out picks, blocks);
+    private static bool StoreRoledChestsOf(World world, Entity player, List<ObjectID> items, string where, out List<(AIBase.ChestMem m, ObjectID it)> picks, ChestBlocks blocks = null)
     {
         picks = new List<(AIBase.ChestMem, ObjectID)>();
         if (!AITestSwitches.ChestSortActive || items == null) return false;
@@ -328,7 +314,7 @@ public static partial class AIShare
             float3 p = AIBody.Pos(world, player);
             foreach (var it in items)
             {
-                var spot = DepositChestIn(world, player, it, p.x, p.z, b, fresh: false);
+                var spot = DepositChestInInternal(world, player, it, p.x, p.z, b, fresh: false, blocks: blocks);
                 if (spot == null) continue;
                 var m = AIBase.KnownChests().Find(c => c.tile.x == spot.X && c.tile.y == spot.Y);
                 if (m != null) picks.Add((m, it));

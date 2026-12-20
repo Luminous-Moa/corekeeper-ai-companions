@@ -229,6 +229,7 @@ public static partial class AIBrain
         AIExpedition.KeepGoalDirect = StepScriptKeepGoalDirect();
         try { using (AIFrameProf.S("cand.compose.exped")) candidates = AIExpedition.Compose(server, player, o, candidates, _building?.Query, AIBody.Current is TravelSkill run && run.Moving); }
         finally { AIExpedition.KeepGoalDirect = false; }
+        if (_buildingJob != null) _buildingJob.ChestBlocks = Goal.kind == GoalKind.Store || Goal.kind == GoalKind.Take ? new ChestBlocks() : null;
         candidates = InventoryChoiceSurface(server, player, o, candidates);
         if (CraftScriptInCharge) CraftScriptLoad(server, player, o, candidates);
         ClearDestApproachChestPin();
@@ -327,7 +328,7 @@ public static partial class AIBrain
         catch (Exception e) { AIPlayerSpikeMod.LogError("brain: avoid-zone refinement failed", e); return candidates; }
     }
 
-    private static List<(int x, int y)> AvoidCandidateRoute(AICandidate c, Dictionary<long, (float at, int2 from, TunnelPlan plan, string why)> plans, bool trapped)
+    private static List<(int x, int y)> AvoidCandidateRoute(AICandidate c, Dictionary<long, (float at, int2 from, TunnelPlan plan, string why, int mapRev)> plans, bool trapped)
     {
         if (c == null || !c.hasTile || plans == null) return null;
         TunnelPlan tp = null;
@@ -412,7 +413,7 @@ public static partial class AIBrain
         int2? chestPin = PeekDestApproachChestPin(AIGoals.GoalRevision, out int2 pinTile) ? pinTile : (int2?)null;
         if (chestPin.HasValue) AIInventoryMenu.SetNextPreferredChest(chestPin);
         AICandidate first;
-        try { first = AIInventoryMenu.GoalChestFirst(server, player, observation, AIBody.Current?.Key ?? ""); }
+        try { first = AIInventoryMenu.GoalChestFirst(server, player, observation, AIBody.Current?.Key ?? "", _buildingJob?.ChestBlocks); }
         finally { if (chestPin.HasValue) AIInventoryMenu.SetNextPreferredChest(null); }
         if (first == null) return ordinary;
         // the goal chest's direct errand (added behind the build's failure marks): asked as named, never left out

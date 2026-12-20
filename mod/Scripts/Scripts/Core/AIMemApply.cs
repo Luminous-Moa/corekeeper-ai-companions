@@ -562,8 +562,20 @@ VALUES(?,'world',?,?,?,?,?,?,?,?,?,?) ON CONFLICT(member_id, coord_sys, cell_siz
 
     private int SnapTiles(AIMemSnapshot s, long ev)
     {
-        if (s.Tiles.Count == 0) return 0;
         int n = 0;
+        if (s.ImmuneOresGone.Count > 1)
+        {
+            long before = _c.ScalarLong("SELECT total_changes()", 0);
+            using (var clr = _c.Prepare(@"UPDATE tile_marks SET state = 'gone', change_event = ?4, change_sequence = ?5, change_utc = ?6
+WHERE member_id = ?1 AND coord_sys = 'world' AND mark = 'ore' AND x = ?2 AND y = ?3 AND state = 'present'"))
+                for (int i = 0; i + 1 < s.ImmuneOresGone.Count; i += 2)
+                {
+                    clr.Again().Bind(1, s.Member).Bind(2, s.ImmuneOresGone[i]).Bind(3, s.ImmuneOresGone[i + 1])
+                      .Bind(4, ev).Bind(5, _seq).Bind(6, s.Utc > 0 ? (object)s.Utc : null).Step();
+                }
+            n += (int)(_c.ScalarLong("SELECT total_changes()", before) - before);
+        }
+        if (s.Tiles.Count == 0) return n;
         using (var get = _c.Prepare("SELECT state, what_entity, change_utc FROM tile_marks WHERE member_id = ? AND coord_sys = 'world' AND mark = ? AND x = ? AND y = ?"))
         using (var ins = _c.Prepare(@"INSERT INTO tile_marks(member_id, coord_sys, mark, x, y, what_entity, tileset, state, first_event, first_sequence, first_utc, change_event, change_sequence, change_utc, last_seen_utc, last_seen_sequence)
 VALUES(?1, 'world', ?2, ?3, ?4, ?5, ?6, 'present', ?7, ?8, ?9, ?7, ?8, ?9, ?9, ?8)"))

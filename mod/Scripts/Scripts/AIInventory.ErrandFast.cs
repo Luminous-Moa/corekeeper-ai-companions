@@ -5,6 +5,41 @@ using Unity.Mathematics;
 
 public sealed partial class InventorySkill
 {
+    private bool GoalTake => _move.mode == "errand_take" && !_move.silentFailure && _errandGoal?.kind == GoalKind.Take;
+
+    private bool TakeErrandReplaced()
+    {
+        if (_move.mode != "errand_take" || _move.silentFailure || _errandGoal == null) return false;
+        if (!ReferenceEquals(_errandGoal, AIGoals.Goal)) return true;
+        return GoalTake && (_errandGoal.item != _move.errandItem ||
+            _errandGoal.slot >= 0 && (!_move.errandExactSlot || _errandGoal.slot != _move.errandSlot));
+    }
+
+    private BodyInput CancelTakeErrand(World world, Entity player, float now)
+    {
+        if (_errandSub?._sent == true && _errandSub.Status == SkillStatus.Running)
+        {
+            _errandSub.Tick(world, player, now);
+            if (_errandSub.Status == SkillStatus.Done) _errandMoved += _errandSub.ConfirmedWork;
+        }
+        ConfirmedWork = ConfirmedReceived = _errandMoved;
+        return ErrandEnd(world, SkillStatus.Cancelled, $"꺼내기 목표가 바뀌어 중단(이전 요청 수령 확인 {_errandMoved}개)", record: false);
+    }
+
+    // 안 쓰는 물건 정리 X7b (design 5-2): the opened chest's slot of the marked piece — that very slot when the three (item · variation ·
+    // durability) are there, else another slot of this chest with the three (the take moves to it); false: none (the take fails, the mark goes)
+    private bool ErrandGearSlot(World world)
+    {
+        var inv = world.EntityManager.GetBuffer<InventoryBuffer>(_errandBox, true); if (inv.Length == 0) return false;
+        var slots = new List<(int slot, string item, int variation, int amount)>();
+        for (int i = inv[0].startIndex; i < inv[0].startIndex + inv[0].size; i++)
+            if (AIInventory.Read(world, _errandBox, i, out var x) && x.objectID != ObjectID.None) slots.Add((i - inv[0].startIndex, x.objectID.ToString(), x.variation, x.amount));
+        int at = AIUnusedMove.TakeSlot(slots, _move.errandSlot, _move.errandItem.ToString(), math.max(0, _move.errandVariation), _move.errandDur);
+        if (at < 0) return false;
+        if (at != _move.errandSlot) Facts.Add($"표시한 칸 {_move.errandSlot}이 바뀜 — 같은 상자 칸 {at}의 같은 조각을 꺼냄");
+        _move.errandSlot = at; return true;
+    }
+
     internal static bool TryPickFastStand(World world, Entity player, IList<int2> stands, float3 chestPos, out int2 chosen)
     {
         chosen = default;

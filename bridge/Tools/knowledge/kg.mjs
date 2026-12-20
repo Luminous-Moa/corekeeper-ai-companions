@@ -169,6 +169,15 @@ export function factsOpen(g, k, view) {
   if (n.shotBy?.length) return view.open.has(k) && n.shotBy.some((s) => s !== k && factsOpen(g, s, view));
   return view.open.has(k);
 }
+
+export function potionFlag(g, k, view) {
+  if (!view?.open?.has(k) || !factsOpen(g, k, view)) return null;
+  const node = g.nodes[k], item = node.facts?.item;
+  if (node.type !== 'Eatable' || !item || typeof item !== 'object' || Array.isArray(item)) return null;
+  // Game dump 26332184 omits the flag on non-potions.
+  return item.isPotion === undefined ? false : typeof item.isPotion === 'boolean' ? item.isPotion : null;
+}
+
 // The fact lines of a node in Korean (facts-lines.mjs): attacks, special attacks, behaviour, tile, farming, item use,
 // base object. Inside an open node a character still does not read drop tables, chests or spawning.
 export function factLines(g, k, view) {

@@ -253,45 +253,58 @@ public static partial class AIMaintenance
             }
         return missing.Count == 0 ? (FailureReasonFact?)null : FailureReasonFact.Fixed(string.Join(", ", missing), string.Join(", ", shapes));
     }
-    // unusedfix-8c (사용자 결정 나): the take row of a repair's ScrapPart shortfall — the known chests (AIBase.KnownChests, the same chests ScrapHad's shared
-    // count comes from) seen holding ScrapPart, what it may take of each (ShareTakeCap: another member's share, a reserved one stay), nearest the station,
-    // then nearest the member (AIRepairFacts.PlanScrap); the row is the chest take errand with no goal (AIInventoryMenu.IdleTakeRow). null: none to
-    // take. words: with a row, what it takes (the row's own count, its chest, the bag's shortfall); with none, what stays short after the
-    // chests ("" when the bag's shortfall is no ScrapPart). Graves are not looked at.
-    private static AICandidate ScrapFetch(World world, Entity player, AIObservation observation, string currentKey, MaintenanceRequest request, int2 station, out string words, int totalShortBy = -1)
+    private static AICandidate ScrapFetch(World world, Entity player, AIObservation observation, string currentKey, MaintenanceRequest request, int2 station, out string words, out ChestBlock block, int totalShortBy = -1)
     {
         words = "";
+        block = null;
         int firstShortBy = 0; foreach (var c in request.Costs) if (c.Item == ObjectID.ScrapPart && c.Available < c.Needed) firstShortBy += c.Needed - c.Available;
         if (firstShortBy <= 0) return null;
         int shortBy = totalShortBy > firstShortBy ? totalShortBy : firstShortBy;
         var chests = new List<AIRepairFacts.ScrapChest>();
         foreach (var m in AIBase.KnownChests())
         {
-            int seen = m != null && m.openedUnix > 0 && m.items != null && m.items.TryGetValue(ObjectID.ScrapPart, out int n) ? n : 0;
-            if (seen <= 0) continue;
-            int may = AIInventory.ShareTakeCap(m.tile, ObjectID.ScrapPart, seen, seen);
-            chests.Add(new AIRepairFacts.ScrapChest { Key = $"chest:{m.tile.x},{m.tile.y}", X = m.tile.x, Y = m.tile.y, Seen = seen, May = may });
+            if (m == null) continue;
+            int seen = AIInventoryMenu.TakeStock(world, player, m, ObjectID.ScrapPart, out var visible);
+            int may = seen > 0 ? AIInventory.ShareTakeCap(m.tile, ObjectID.ScrapPart, seen, seen, record: false) : 0;
+            chests.Add(new AIRepairFacts.ScrapChest {
+                Key = $"chest:{m.tile.x},{m.tile.y}", X = m.tile.x, Y = m.tile.y, Seen = seen, May = may,
+                Live = visible != Entity.Null, OpenedUnix = m.openedUnix,
+                NoWay = seen > 0 && AIChestStock.NoWayAt(m.tile.x, m.tile.y)
+            });
         }
         if (observation == null) observation = AIObservation.Take(world, player, false);
         int2 me = AIBody.TileOf(observation.pos);
         int usable = -1; try { usable = Math.Max(0, AIShare.Usable(ObjectID.ScrapPart.ToString()).MineChestNow); } catch { }
         var plan = AIRepairFacts.PlanScrap(chests, shortBy, station.x, station.y, me.x, me.y, usable);
+        var blocks = new ChestBlocks();
         if (plan.Total < firstShortBy)
         {
-            words = AIRepairFacts.StillShortWords(firstShortBy, plan.Total);
+            bool routeLimited = plan.Seen >= firstShortBy && usable >= 0 && usable < firstShortBy && chests.Exists(c => c.NoWay)
+                && AIInventory.TakeRouteLimited(ObjectID.ScrapPart, usable);
+            block = AIRepairFacts.ScrapBlock(plan, chests, firstShortBy, routeLimited, blocks, NowUnix());
             return null;
         }
         foreach (var c in plan.Order)
         {
             int take = Math.Min(shortBy, Math.Min(c.May, c.Seen));
-            var row = AIInventoryMenu.IdleTakeRow(world, player, observation, ObjectID.ScrapPart, take, c.Key, currentKey);
-            if (row == null) continue;
+            var row = AIInventoryMenu.IdleTakeRow(world, player, observation, ObjectID.ScrapPart, take, c.Key, currentKey, out var refused, allowed: c.May);
+            if (row == null) { c.Note(blocks, refused); continue; }
             words = AIRepairFacts.FetchWords(row.itemCount, c.Key, shortBy);
-            AIPlayerSpikeMod.Log($"MAINT {AIAgent.Cur?.Name}: repair short of ScrapPart {shortBy} in the bag — take {take} from {c.Key} (chests give {plan.Total})");
+            AIPlayerSpikeMod.Log($"MAINT {AIAgent.Cur?.Name}: repair short of ScrapPart {shortBy} in the bag — take {row.itemCount} from {c.Key} (chests give {plan.Total})");
             return row;
         }
-        words = AIRepairFacts.StillShortWords(firstShortBy, 0);
+        block = AIRepairFacts.ScrapBlock(plan, chests, firstShortBy, false, blocks, NowUnix());
         return null;
+    }
+    private static string ReportMissing(State s, MaintenanceRequest request, LifeSelection chosen, string missing, ChestBlock block)
+    {
+        bool scrapShort = request.Costs.Exists(c => c.Item == ObjectID.ScrapPart && c.Available < c.Needed);
+        string hint = AIReportGear.ShortageHint(chosen.Mode, scrapShort, block);
+        string msg = $"{chosen.Where} 장비 {AIInventory.Text(request.BeforeItem)}: 실제 비용 {CostsText(request)}; {missing}";
+        if (block != null) msg += "; " + block.Words;
+        if (hint != "") msg += ". " + hint;
+        RecordShortage(s, msg, AIRepairFacts.NeedsMaterials(block) ? BuildShortageFact(request, chosen, NowUnix(), AIGoals.GoalRevision) : null);
+        return msg;
     }
     // 재검수 하-a3 (사용자: 이번에는 좁게, 일반 폐품 지킴은 리팩터링 뒤 자동 수리 일에서): the ScrapPart this member's active repair goal is about to spend —
     // tidy keeps it in the bag while that goal is open (AIBasePlan.Carried adds it: the one 'not tidied' count every tidy path reads). Only the current
@@ -553,19 +566,17 @@ public static partial class AIMaintenance
         if (chosen.Mode == "repair" && chosen.MatchesGoal)   // 하-a3: what the active repair goal spends — tidy keeps it in the bag (RepairKeep)
         { int need = 0; foreach (var c in request.Costs) if (c.Item == ObjectID.ScrapPart) need += c.Needed; s.RepairScrapNeed = need; s.RepairNeedRev = AIGoals.GoalRevision; }
         why = Missing(request);
+        ChestBlock scrapBlock = null;
         if (why != null && chosen.Mode == "repair")
         {
             // unusedfix-8c (사용자 결정 나): the repair's ScrapPart short in the bag — take the shortfall from a shared chest it may use first, then repair
             // (the take is the repair's own way, not a separate goal: no goal on the row; the repair is chosen again once the bag has it)
-            var fetch = ScrapFetch(world, player, observation, currentKey, request, tile, out string words);
+            var fetch = ScrapFetch(world, player, observation, currentKey, request, tile, out string words, out scrapBlock);
             if (fetch != null) { fetch.life = AIRepairFacts.FetchLife(chosen, fetch.itemCount); fetch.progress = chosen.MatchesGoal; RecordShortage(s, $"{chosen.Where} 장비 {AIInventory.Text(item)}: 실제 비용 {CostsText(request)}; {why} — {words}", null); return fetch; }
-            if (words != "") why += "; " + words;
         }
         if (why != null)
         {
-            bool scrapShort = request.Costs.Exists(c => c.Item == ObjectID.ScrapPart && c.Available < c.Needed);
-            RecordShortage(s, $"{chosen.Where} 장비 {AIInventory.Text(item)}: 실제 비용 {CostsText(request)}; {why}. {AIReportGear.ShortageHint(chosen.Mode, scrapShort)}",
-                BuildShortageFact(request, chosen, NowUnix(), AIGoals.GoalRevision));
+            ReportMissing(s, request, chosen, why, scrapBlock);
             return null;
         }
         if (chosen.Mode == "upgrade")
@@ -1832,9 +1843,12 @@ public static partial class AIMaintenance
                 s.RepairScrapNeed = totalNeeded; s.RepairNeedRev = AIGoals.GoalRevision;
             }
             string missWhy = Missing(request);
+            ChestBlock scrapBlock = null;
             if (missWhy != null && chosenSel.Mode == "repair")
             {
-                var fetch = ScrapFetch(world, player, observation, currentKey, request, tile, out string words, totalShortBy);
+                var fetch = ScrapFetch(world, player, observation, currentKey, request, tile, out string words, out scrapBlock, totalShortBy);
+                var tried = fetch != null || scrapBlock != null ? AIBrain.LastScrapFailure() : null;
+                if (tried != null) box.ScrapFailure = tried.WithWords(missWhy + " — " + tried.Words);
                 if (fetch != null)
                 {
                     fetch.life = AIRepairFacts.FetchLife(chosenSel, fetch.itemCount);
@@ -1843,18 +1857,17 @@ public static partial class AIMaintenance
                     AddMaintCand(fetch, MaintRole.ScrapFetch, chosenSt.where, chosenSel.Slot);
                     return;
                 }
-                if (words != "") missWhy += "; " + words;
+                if (tried != null) scrapBlock = tried.WithWords(tried.Words + " · 다시 확인한 " + scrapBlock.Words);
             }
             if (missWhy != null)
             {
-                bool scrapShort = request.Costs.Exists(c => c.Item == ObjectID.ScrapPart && c.Available < c.Needed);
-                string msg = $"{chosenSt.where} 장비 {AIInventory.Text(item)}: 실제 비용 {CostsText(request)}; {missWhy}. {AIReportGear.ShortageHint(chosenSel.Mode, scrapShort)}";
-                RecordShortage(s, msg, BuildShortageFact(request, chosenSel, NowUnix(), AIGoals.GoalRevision));
+                string msg = ReportMissing(s, request, chosenSel, missWhy, scrapBlock);
                 string partial = s.RepairGoal != null ? s.RepairGoal.PartialDoneWords() : "";
                 var rel = new List<string>();
                 foreach (var c in request.Costs) if (c.Available < c.Needed) rel.Add(c.Item.ToString());
                 box.BlockedNow = true;
-                box.BlockedKind = StepWhy.MaterialShort;
+                box.BlockedKind = scrapBlock?.Kind ?? StepWhy.MaterialShort;
+                box.MoveBlocked = scrapBlock?.MoveBlocked == true;
                 box.BlockedWhy = (partial != "" ? partial + ", 남은 슬롯 " + chosenSel.Slot + " " + item.objectID + " 막힘: " : "") + msg;
                 box.RelatedItems = rel;
                 return;

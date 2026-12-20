@@ -21,17 +21,26 @@ public static partial class AITunnel
             PlanJob job = null;
             try
             {
-                capture = new PlanBatch(server, player, null, checkMovement: true, pooled: true);
-                while (!capture.StepCapture(4096)) { }
-                bool reuse = batch != null;
-                if (!(batch ?? capture).TryBeginMaterial(capture, target, out job))
+                bool reuse;
+                if (batch != null && batch.CanFastReuseSameFrame(server, player))
                 {
-                    DropBatch();
-                    job = new PlanJob(capture, target, -1, false, validateOnCompletion: true, useShared: false);
-                    job.RunUntilDone();
-                    return job;
+                    reuse = true;
+                    job = batch.BeginMaterialFastReuse(target);
                 }
-                if (!reuse) { batch = capture; capture = null; }
+                else
+                {
+                    capture = new PlanBatch(server, player, null, checkMovement: true, pooled: true);
+                    while (!capture.StepCapture(4096)) { }
+                    reuse = batch != null;
+                    if (!(batch ?? capture).TryBeginMaterial(capture, target, out job))
+                    {
+                        DropBatch();
+                        job = new PlanJob(capture, target, -1, false, validateOnCompletion: true, useShared: false);
+                        job.RunUntilDone();
+                        return job;
+                    }
+                    if (!reuse) { batch = capture; capture = null; }
+                }
 
                 int red = LastToolShortRed;
                 var block = LastBlockKind;
@@ -90,7 +99,7 @@ public static partial class AITunnel
         private readonly Dictionary<ObjectID, bool> explosiveRisk = new Dictionary<ObjectID, bool>();
         internal struct TileFact : IEquatable<TileFact>
         {
-            public bool Known, Seen, Wall, Walkable, WalkDoor, Blocked, DoorThere, WallOk, Explosive;
+            public bool Known, Seen, Wall, Immune, Walkable, WalkDoor, Blocked, DoorThere, WallOk, Explosive;
             public byte Mapped, MapWhy;
             public int Tileset, Hp, Red, Cost;
             public ObjectID Object;
@@ -99,7 +108,7 @@ public static partial class AITunnel
             public bool WaterOverGround;
             public bool Solid => Wall || Break != PathBreak.None;
             public bool Equals(TileFact other) => Break == other.Break && BreakIndex == other.BreakIndex && BreakVersion == other.BreakVersion && BreakSpan == other.BreakSpan && Fill == other.Fill && WaterOverGround == other.WaterOverGround &&
-                Known == other.Known && Seen == other.Seen && Wall == other.Wall && Mapped == other.Mapped && MapWhy == other.MapWhy &&
+                Known == other.Known && Seen == other.Seen && Wall == other.Wall && Immune == other.Immune && Mapped == other.Mapped && MapWhy == other.MapWhy &&
                 Walkable == other.Walkable && WalkDoor == other.WalkDoor && Blocked == other.Blocked &&
                 DoorThere == other.DoorThere && WallOk == other.WallOk && Explosive == other.Explosive && Tileset == other.Tileset &&
                 Hp == other.Hp && Red == other.Red && Cost == other.Cost &&
@@ -125,7 +134,7 @@ public static partial class AITunnel
             internal bool CostsTaken;
             /// <summary>Idle pool caps: windowed batches keep up to PoolMax tables (<= KeepMaxTiles); frontier batches use a separate smaller pool.</summary>
             internal const int PoolMax = 4, KeepMaxTiles = 1 << 14;
-            internal const int FrontierPoolMax = 2, FrontierKeepMaxTiles = 1 << 17;
+            internal const int FrontierPoolMax = 4, FrontierKeepMaxTiles = 1 << 17;
             static readonly Stack<TileScratch> _pool = new Stack<TileScratch>();
             static readonly Stack<TileScratch> _frontierPool = new Stack<TileScratch>();
             internal static int Pooled => _pool.Count;
@@ -167,6 +176,8 @@ public static partial class AITunnel
             if (forFrontier) TileScratch.GiveForFrontier(s);
             else TileScratch.Give(s);
         }
+        internal static Func<int> FrameClock;
+        private int capturedFrame = -1, capturedMapRev = -1, validatedCount;
         private int validationPhase, validationIndex;
         public bool Ready { get; private set; }
         public float3 Position { get; private set; }
@@ -285,6 +296,9 @@ public static partial class AITunnel
                         if (capturedCapsFor != null) { try { FillCaps = capturedCapsFor(server, player, Position); } catch { FillCaps = null; } }
                         capturedAvoidFor = AvoidZonesFor;
                         if (capturedAvoidFor != null) { try { avoidZones = capturedAvoidFor(); } catch { avoidZones = null; } }
+                        capturedFrame = FrameClock != null ? FrameClock() : -1;
+                        capturedMapRev = AITravel.MapRev;
+                        validatedCount = 0;
                         Ready = true;
                         break;
                 }
@@ -334,6 +348,42 @@ public static partial class AITunnel
             validationStarted = false;
             ValidationCompleted = false;
             return new PlanJob(this, target, -1, false, validateOnCompletion: true, useShared: false, walkOnly: walkOnly, material: true);
+        }
+
+        internal bool CanFastReuseSameFrame(World server, Entity player)
+        {
+            if (FrameClock == null) return false;
+            int fc = FrameClock();
+            if (fc < 0 || fc != capturedFrame) return false;
+            if (!Ready || Released || pendingJobs != 0 || Changed || !ValidationCompleted) return false;
+            if (capturedCapsFor != null && FillCaps == null) return false;
+            if (!ReferenceEquals(this.server, server) || this.player != player) return false;
+            if (WindowRadius != (WindowOff ? 0 : AIWindowLeg.Radius)) return false;
+            if (AITravel.MapRev != capturedMapRev) return false;
+            if (!math.all(AIBody.Pos(server, player) == Position) || !math.all(AIEdge.StandTile(server, Position) == Start)) return false;
+            if (AIEdge.AnyPlanActive != edgeActive || AIEdge.PlanMutationVer != edgeVer) return false;
+            if (!ReferenceEquals(capturedCapsFor, FillCapsFor) || !ReferenceEquals(capturedAvoidFor, AvoidZonesFor)) return false;
+            try
+            {
+                if (!ReferenceEquals(AIObjects.BlockedInView(server, player, out _), objBlocked) ||
+                    !ReferenceEquals(AIObjects.OccupiedInView(server, player), objOccupied) ||
+                    !ReferenceEquals(AIObjects.BreakableInView(server, player), breakables))
+                    return false;
+            }
+            catch { return false; }
+            int dmg = PlannedDamage(server, player, out int effect, out string note);
+            if (dmg != Damage || effect != MiningEffect || note != DamageNote) return false;
+            int rootDmg = PlannedDamage(server, player, out _, out string rootNote, wall: false);
+            if (rootDmg != RootDamage || rootNote != RootNote) return false;
+            int brkDmg = PlannedBreakDamage(server, player, rootDmg, out string brkNote);
+            if (brkDmg != BreakDamage || brkNote != BreakNote) return false;
+            return true;
+        }
+
+        internal PlanJob BeginMaterialFastReuse(int2 target)
+        {
+            ValidationCompleted = false;
+            return new PlanJob(this, target, -1, false, validateOnCompletion: true, useShared: false, material: true);
         }
 
         internal bool TryBeginMaterial(PlanBatch capture, int2 target, out PlanJob job)
@@ -451,11 +501,13 @@ public static partial class AITunnel
         // mining damage. One rule for the shared trees and the single plans.
         internal int HitsOf(TileFact f, int damage)
         {
+            if (f.Immune) return 0;
             int d = AIPathBreak.TileDamage(f.Break, damage, Damage, RootDamage, BreakDamage);
             return f.WallOk && d > f.Red ? (int)math.ceil(f.Hp / (float)(d - f.Red)) : 0;
         }
         internal int CostOf(TileFact f, int damage)
         {
+            if (f.Immune) return -1;
             if (!f.Solid) return f.Cost;
             if (f.Break == PathBreak.Fill) return f.Cost;
             return AIWayRules.BreakCost(f.Break, f.WallOk, f.Hp, f.Red, f.BreakSpan, damage, Damage, RootDamage, BreakDamage);
@@ -538,6 +590,7 @@ public static partial class AITunnel
                 if (cell.HasWall)
                 {
                     PopulateWallFact(ref f, cell.Wall.tileset);
+                    f.Immune = cell.HasImmune;
                     return f;
                 }
                 f.Walkable = cell.Walkable;
@@ -609,9 +662,10 @@ public static partial class AITunnel
             }
             if (mapped != AITravel.MapWalk)
             {
-                if (why == AIMapWhy.Wall)
+                if (why == AIMapWhy.Wall || why == AIMapWhy.ImmuneWall)
                 {
                     PopulateWallFact(ref f, tileset);
+                    f.Immune = why == AIMapWhy.ImmuneWall;
                     return f;
                 }
                 if (why == AIMapWhy.Root)
@@ -662,7 +716,15 @@ public static partial class AITunnel
         {
             if (pendingJobs != 0) throw new InvalidOperationException("Finish batch plans before validation.");
             validationStarted = true;
-            validationPhase = 0; validationIndex = 0;
+            validationPhase = 0;
+            int fc = FrameClock != null ? FrameClock() : -1;
+            if (fc >= 0 && fc == capturedFrame && AITravel.MapRev == capturedMapRev)
+                validationIndex = validatedCount;
+            else
+            {
+                validatedCount = 0;
+                validationIndex = 0;
+            }
             ValidationCompleted = Changed;
             LastStepWork = 0;
         }
@@ -728,6 +790,8 @@ public static partial class AITunnel
                         int finalRoot = PlannedDamage(server, player, out _, out _, wall: false);
                         if (finalDamage != Damage || finalEffect != MiningEffect || finalNote != DamageNote || finalRoot != RootDamage || PlannedBreakDamage(server, player, finalRoot, out _) != BreakDamage)
                         { MarkChanged("검증 중 계획 도구 피해"); break; }
+                        int fc = FrameClock != null ? FrameClock() : -1;
+                        if (fc >= 0 && fc == capturedFrame && AITravel.MapRev == capturedMapRev) validatedCount = readTiles.Count;
                         ValidationCompleted = true;
                         break;
                 }
@@ -748,6 +812,7 @@ public static partial class AITunnel
         private AITunnelSearch.SharedSearchJob closed, open;
         public int Unknown { get; private set; }
         public int UnknownWalls { get; private set; }
+        public int ImmuneWalls { get; private set; }
         public int ToolShortCount { get; private set; }
         public int ToolShortRed { get; private set; }
         public ObjectID ToolShortExample { get; private set; }
@@ -790,6 +855,7 @@ public static partial class AITunnel
             if (value >= 0) value += batch.AvoidPenalty(x, y);
             costs.Add(t, value);
             if (!f.Known) Unknown++;
+            else if (f.Immune) ImmuneWalls++;
             else if ((f.Wall && !f.WallOk) || (f.Break == PathBreak.RootTile && f.Tileset == AIMapWhy.UnknownTileset)) UnknownWalls++;
             else if (f.Wall && value < 0)
             {
@@ -849,7 +915,9 @@ public static partial class AITunnel
             int cost = batch.CostOf(f, damage);
             if (noExplosive && f.Wall && cost >= 0 && ExplosiveObj(f.Object)) return -1;   // 폭발 벽 2차 C4: visited, no fact
             if (noFill && f.Break == PathBreak.Fill) return -1;   // crossfill X2 (3-3): the fill tiles closed — visited, no fact
-            if (!f.Known || ((f.Wall || f.Break == PathBreak.RootTile) && f.Tileset == AIMapWhy.UnknownTileset)) fact.Unknown = true;
+            if (!f.Known) fact.Unknown = true;
+            else if (f.Immune) fact.Immune = true;
+            else if ((f.Wall || f.Break == PathBreak.RootTile) && f.Tileset == AIMapWhy.UnknownTileset) fact.Unknown = true;
             else if (f.Wall && cost < 0)
             {
                 fact.ToolShort = true; fact.Example = (int)f.Object; fact.ExampleIsNone = f.Object == ObjectID.None;

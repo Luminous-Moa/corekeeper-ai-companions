@@ -12,7 +12,7 @@ using System.Text;
 public enum StepPath { Finished, UpperStop, ExecBlocked, Unconfirmed, CannotStart, Orphaned, AreaEnd, SoftFail, EmptyPass, Defer, Cleared }
 public enum StepHandling { None = 0, SoftSkipped, EmptyPassed, K1PutBack, RetriedOtherChest }
 public enum StepWhy { None, MaterialShort, NoChestRoom, NotInChest, NoRecipient, NotTaken, NoSpot, NoItem, Stalled,
-                      NothingToDo, RuleGap, GroundMismatch, HeldTiles, GoalLost, Unconfirmed, WrongWhere, RootCovered, ToolWeak }
+                      NothingToDo, RuleGap, GroundMismatch, HeldTiles, GoalLost, Unconfirmed, WrongWhere, RootCovered, ToolWeak, BagNoRoom, ShareShort, ChestNoWay, ChestUnknown }
 
 // The facts an end path fills in (values only)
 public struct StepEndIn
@@ -23,6 +23,7 @@ public struct StepEndIn
     public bool AreaStep;                          // a range farm step (n/m always)
     public string Detail;                          // the end's words: completion basis / block reason / the goal check's refusal
     public string EndWhy;                          // the goal end's sentence (logs, the experience record's cause); null: by the path
+    public bool KeepCauseOnComplete;               // preserves EndWhy as ExpRun.cause even when Outcome is completed
     public string ClearedOutcome, ClearedCls;      // Orphaned: the values of the goal's end when it was cleared
     public EndBy ClearedBy;                        // Orphaned: who ended that goal (GoalEnd.By)
     public bool FromGoal; public string GoalStep;  // the end of the goal running now (AIGoals.EndIn): the plan step it ran (AIGoal.stepText, "" outside a plan)
@@ -85,6 +86,7 @@ public sealed class StepResult
     public List<(int x, int y, string ground)> CutTiles;
     public (string tiles, string layers) AreaGround;
     public string EndWhy;
+    public bool KeepCauseOnComplete;
     public int AgainN; public string AgainWords;
     public float At; public long Unix;
     public long TimelineSeq, EndSeq, CauseSeq;
@@ -106,7 +108,7 @@ public sealed class StepResult
     public long[] FailRefIds;
 
     // The value ClearGoal takes: the sentence (logs, the experience record's cause), the outcome and class as values, this result
-    public GoalEnd ToGoalEnd() => new GoalEnd(EndWhy ?? AIStepResult.DefaultEndWhy(this), Outcome, Cls) { Result = this };
+    public GoalEnd ToGoalEnd() => new GoalEnd(EndWhy ?? AIStepResult.DefaultEndWhy(this), Outcome, Cls) { Result = this, KeepCauseOnComplete = KeepCauseOnComplete };
     // Deep copy of this result and its mutable reference fields (Orders, Ended, CutTiles).
     public StepResult Copy() => CopyOf(this);
 
@@ -178,6 +180,7 @@ public sealed class StepResult
         }
         copy.AreaGround = src.AreaGround;
         copy.EndWhy = src.EndWhy;
+        copy.KeepCauseOnComplete = src.KeepCauseOnComplete;
         copy.AgainN = src.AgainN;
         copy.AgainWords = src.AgainWords;
         copy.At = src.At;
@@ -385,7 +388,7 @@ public static class AIStepRefusal
 }
 
 // The order the planner applies a result in (SettleSteps)
-public enum SettleStep { RecordLast, CodeHandled, Hold, TidyHeld, OrderNote, EventLine, Report, Advance, PlanEnd, IdleStart, None }
+public enum SettleStep { RecordLast, CodeHandled, Hold, OrderNote, EventLine, Report, Advance, PlanEnd, IdleStart, None }
 
 // Where a result's basis is read from (one place: AIPlanner.StepResult Basis)
 public interface IStepBasis { StepBasis Of(in StepEndIn x); }
@@ -402,7 +405,7 @@ public static partial class AIStepResult
         var r = new StepResult
         {
             Path = x.Path, Step = x.Step ?? "", Shown = x.FromGoal && !string.IsNullOrEmpty(x.GoalStep) ? x.GoalStep : x.Shown ?? x.Step ?? "", Source = x.Source ?? "", GoalDo = x.GoalDo ?? "", InPlan = x.InPlan, PlanAt = x.PlanAt, PlanOf = x.PlanOf,
-            At = x.At, Unix = x.Unix, TimelineSeq = x.TimelineSeq, EndSeq = x.EndSeq, CauseSeq = x.CauseSeq, Basis = x.Basis ?? "", BasisCore = x.BasisCore ?? "", AreaGround = x.AreaGround, EndWhy = x.EndWhy, AgainN = x.AgainN, AgainWords = x.AgainWords, What = x.Detail ?? "",
+            At = x.At, Unix = x.Unix, TimelineSeq = x.TimelineSeq, EndSeq = x.EndSeq, CauseSeq = x.CauseSeq, Basis = x.Basis ?? "", BasisCore = x.BasisCore ?? "", AreaGround = x.AreaGround, EndWhy = x.EndWhy, KeepCauseOnComplete = x.KeepCauseOnComplete, AgainN = x.AgainN, AgainWords = x.AgainWords, What = x.Detail ?? "",
             Orders = OrdersOf(x.GoalOrders, x.Carried), Ended = x.Ended, Done = x.Done > 0 ? x.Done : 0, GoalRev = x.GoalRev, StopAnswerReport = x.AnswerReport,
             RelatedItems = CleanRelatedItems(x.RelatedItems),
             FailToken = x.FailToken, DirectFailActId = x.DirectFailActId, HasFacilityAccessBlock = x.HasFacilityAccessBlock, LiveNoPath = x.LiveNoPath,
@@ -430,7 +433,7 @@ public static partial class AIStepResult
             case StepPath.ExecBlocked: Set(r, "blocked", "막힘", "goal_stalled", false); r.Cls = ClsOf(x.Why); break;
             case StepPath.Unconfirmed: Set(r, "unknown", "결과 모름", "goal_stalled", false); break;
             case StepPath.CannotStart:   // its where the cause: a place-bound block; else by its kind
-                Set(r, "blocked", "막힘", "plan_step_failed", false); r.Cls = x.Why == StepWhy.WrongWhere ? ClsOf(x.Why) : ClsOfDo(x.GoalDo); r.PlaceBound = PlaceBoundCls(r.Cls); break;
+                Set(r, "blocked", "막힘", "plan_step_failed", false); r.Cls = StartClass(x); r.PlaceBound = PlaceBoundCls(r.Cls); break;
             case StepPath.Orphaned:
             {
                 string o = string.IsNullOrEmpty(x.ClearedOutcome) ? "blocked" : x.ClearedOutcome;
@@ -438,7 +441,7 @@ public static partial class AIStepResult
                 r.Cls = x.ClearedCls ?? "";
                 break;
             }
-            case StepPath.SoftFail: Set(r, "blocked", "막힘", null, true); r.Handling = StepHandling.SoftSkipped; r.Cls = x.Path == StepPath.CannotStart ? ClsOfDo(x.GoalDo) : x.Path == StepPath.Orphaned ? x.ClearedCls ?? "" : ClsOf(x.Why); break;
+            case StepPath.SoftFail: Set(r, "blocked", "막힘", null, true); r.Handling = StepHandling.SoftSkipped; r.Cls = x.Path == StepPath.CannotStart ? StartClass(x) : x.Path == StepPath.Orphaned ? x.ClearedCls ?? "" : ClsOf(x.Why); break;
             case StepPath.EmptyPass: Set(r, "empty", OutcomeWord("empty", EndBy.None), null, true); r.Handling = StepHandling.EmptyPassed; break;
             case StepPath.Defer: Set(r, "cancelled", OutcomeWord("cancelled", EndBy.None), null, true); break;
         }
@@ -528,6 +531,10 @@ public static partial class AIStepResult
         switch (w)
         {
             case StepWhy.MaterialShort: return "cannot_craft";
+            case StepWhy.BagNoRoom: return "bag_no_room";
+            case StepWhy.ShareShort: return "share_short";
+            case StepWhy.ChestNoWay: return "chest_no_way";
+            case StepWhy.ChestUnknown: return "chest_unknown";
             case StepWhy.NoChestRoom: return "no_place";
             case StepWhy.NotInChest: return "no_source";
             case StepWhy.NoRecipient: case StepWhy.NotTaken: return "no_target";
@@ -544,6 +551,8 @@ public static partial class AIStepResult
         }
     }
 
+    private static string StartClass(StepEndIn x) => x.Why == StepWhy.None ? ClsOfDo(x.GoalDo) : ClsOf(x.Why);
+
     // The class of a step that could not start, by its kind
     public static string ClsOfDo(string d)
     {
@@ -559,6 +568,7 @@ public static partial class AIStepResult
     }
 
     public static bool PlaceBoundCls(string cls) => cls == "ground_mismatch" || cls == "held_tiles" || cls == "wrong_where" || cls == "root_covered";
+    public static bool TransientStateCls(string cls) => cls == "bag_no_room" || cls == "share_short" || cls == "chest_no_way" || cls == "chest_unknown";
 
     // A goal that ended outside Settle (AIPlanner.NoteCleared): its end as a result of its own — no trigger, no plan going on or
     // held (Settle does not run for it), the end's sentence in full as the reason. shown: the plan step it ran (the step's words with
@@ -728,7 +738,7 @@ public static partial class AIStepResult
         if (r.Holds)
         {
             if (codeHandled) { s.Add(SettleStep.CodeHandled); return s; }
-            s.Add(SettleStep.Hold); s.Add(SettleStep.TidyHeld); s.Add(SettleStep.OrderNote); s.Add(SettleStep.EventLine);
+            s.Add(SettleStep.Hold); s.Add(SettleStep.OrderNote); s.Add(SettleStep.EventLine);
             s.Add(SettleStep.Report); s.Add(SettleStep.IdleStart);
             return s;
         }

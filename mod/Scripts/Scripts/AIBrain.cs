@@ -100,6 +100,15 @@ public static partial class AIBrain
     private static int _exploreOptions { get => S._exploreOptions; set => S._exploreOptions = value; }   // explore candidates offered in the last build
     private static string _exploreFrontierNote { get => S._exploreFrontierNote; set => S._exploreFrontierNote = value; }      // last remembered-frontier search (when nothing new within one screen)
     private static int _toolShortRed { get => S._toolShortRed; set => S._toolShortRed = value; }   // reduction of the easiest tool-short goal wall in the last build
+    internal static bool _nonExploreGoal { get => S._nonExploreGoal; set => S._nonExploreGoal = value; }
+    internal static int _nonExploreGoalRev { get => S._nonExploreGoalRev; set => S._nonExploreGoalRev = value; }
+    internal static bool _nonExploreVisible { get => S._nonExploreVisible; set => S._nonExploreVisible = value; }
+    internal static bool IsNonExploreGatherGoal(World server, AIGoal g)
+    {
+        if (g == null || !g.IsReal || g.kind != GoalKind.Gather || g.item == ObjectID.None || server == null || !server.IsCreated) return false;
+        Entity prefab = AIGameData.PrimaryPrefab(server.EntityManager, g.item, 0);
+        return prefab != Entity.Null && server.EntityManager.HasComponent<PlayerGraveCD>(prefab);
+    }
     private static bool _wasDown { get => S._wasDown; set => S._wasDown = value; }
     private static Entity _aliveBody { get => S._aliveBody; set => S._aliveBody = value; }
     private static string _skippedNote { get => S._skippedNote; set => S._skippedNote = value; }
@@ -165,7 +174,7 @@ public static partial class AIBrain
         public readonly Dictionary<long, int> PlanToolRed = new Dictionary<long, int>();
         public readonly Dictionary<long, AITunnelSearch.PlanBlockKind> PlanBlock = new Dictionary<long, AITunnelSearch.PlanBlockKind>();
         public readonly Dictionary<long, bool> PlanUnseen = new Dictionary<long, bool>();
-        public readonly Dictionary<long, (float at, int2 from, TunnelPlan plan, string why)> Plans = new Dictionary<long, (float, int2, TunnelPlan, string)>();
+        public readonly Dictionary<long, (float at, int2 from, TunnelPlan plan, string why, int mapRev)> Plans = new Dictionary<long, (float, int2, TunnelPlan, string, int)>();
         public bool Trapped;   // 이동 갇힘 파나감 (2026-11-16): this build's map verdict found no way out on foot (AIBrain.MoveCommonJudgeTrapped)
         public readonly Dictionary<int2, int> _reachDist = new Dictionary<int2, int>();
         public int _nPlans, _nPlansCached;
@@ -302,7 +311,7 @@ public static partial class AIBrain
             AIPlayerSpikeMod.Log($"SKILL-FAIL-SUPPRESSED skill={s.Name} key={s.Key} (job failure suppressed)");
         string st = s.Status == SkillStatus.Done ? "완료" : s.Status == SkillStatus.Failed ? "실패" : "취소";
         bool suppressGuardEnd = ConsumeSuppressGuardEndCall(s);
-        if (_applying || suppressGuardEnd) return;
+        if (_applying || suppressGuardEnd || s.SuppressEndDeciderCall) return;
         _needCall = true;
         _needReason = $"기술 끝({s.Name} {st})";
     }

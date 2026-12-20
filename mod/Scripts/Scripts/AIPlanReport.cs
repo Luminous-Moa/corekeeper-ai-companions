@@ -38,6 +38,7 @@ internal sealed class BuiltReport
     public ReportObsFacts Obs;
     public FourZoneExposure Exposure;
     public bool TeamSucceeded;
+    public CoopNoticeBatch CoopShown;
 }
 
 public static partial class AIPlanReport
@@ -84,6 +85,7 @@ public static partial class AIPlanReport
             Obs = f.Obs,
             Exposure = exposure,
             TeamSucceeded = teamSucceeded,
+            CoopShown = teamSucceeded ? CoopNoticeTracker.Shown(f.CoopNotices, rendered.Team.CoopShown) : null,
         };
         return built;
     }

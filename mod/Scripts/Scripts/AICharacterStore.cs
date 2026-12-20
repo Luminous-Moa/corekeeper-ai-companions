@@ -487,11 +487,9 @@ public static class AICharacterStore
 
         if (em.HasBuffer<LockedObjectsBuffer>(player))
         {
-            // a quick stack round's locks are its own for a moment: while a round runs or still owns locks, a slot its locks may be
-            // on is written unlocked
             var locked = em.GetBuffer<LockedObjectsBuffer>(player);
             cd.lockedObjects.Clear();
-            for (int i = 0; i < locked.Length; i++) cd.lockedObjects.Add(locked[i].Value && !AIQuickStack.ShouldMaskCarriedLocks(server, player, i));
+            for (int i = 0; i < locked.Length; i++) cd.lockedObjects.Add(locked[i].Value);
         }
 
         if (em.HasComponent<CoinAmountCD>(player)) cd.coinAmount = em.GetComponentData<CoinAmountCD>(player).Value;

@@ -46,9 +46,21 @@ public class MineSkill : AISkill
         if (_requested.HasValue)
         {
             _target = _requested.Value;
-            if (!AIVision.CanSee(pos, _target)) { Status = SkillStatus.Failed; Reason = "대상 칸이 보이지 않음"; return false; }
-            if (!tr.HasWall(_target, out TileCD w, out _wallOre, out _)) { Status = SkillStatus.Failed; Reason = $"대상 칸에 벽이 없음({tr.Top(_target).tileType})"; return false; }
-            _wallTileset = w.tileset;
+            Key = $"mine:{_target.x},{_target.y}";
+            WorkKey = FailureWorkKeyFact.AtTile("mine:#,#", _target.x, _target.y);
+            if (!AIVision.CanSee(pos, _target))
+            {
+                Status = SkillStatus.Failed;
+                if (AITravel.MapWhy(_target) == AIMapWhy.ImmuneWall)
+                    SetFailure(FailureReasonFact.Fixed("마지막 관측에서 게임 보호(피해 면역) 벽으로 기록됨(시야 밖 현재 상태 미확인 — 인근 열린 칸으로 이동해 재확인 필요)", "마지막 관측에서 게임 보호(피해 면역) 벽으로 기록됨(시야 밖 현재 상태 미확인 — 인근 열린 칸으로 이동해 재확인 필요)"));
+                else Reason = "대상 칸이 보이지 않음";
+                return false;
+            }
+            tr.Read(_target, out var cell);
+            if (!cell.HasWall) { Status = SkillStatus.Failed; Reason = $"대상 칸에 벽이 없음({cell.Top.tileType})"; return false; }
+            if (cell.HasImmune) { Status = SkillStatus.Failed; SetFailure(FailureReasonFact.Fixed(AIMapWhy.ImmuneWallReason, AIMapWhy.ImmuneWallReason)); return false; }
+            _wallTileset = cell.Wall.tileset;
+            _wallOre = cell.HasOre;
             if (!TryStandFor(tr, _target, pos, shut, standBlocked, out _stand)) { Status = SkillStatus.Failed; Reason = "대상 옆에 설 수 있는 칸이 없음"; return false; }
         }
         else
@@ -58,6 +70,7 @@ public class MineSkill : AISkill
             bool found = false;
             foreach (var w in o.wallTiles)
             {
+                if (w.immune) continue;
                 if (_oreOnly && !w.ore) continue;
                 if (!TryStandFor(tr, w.p, pos, shut, standBlocked, out int2 stand)) continue;
                 if (!AIWallData.TryGet(server, w.tileset, out _, out _, out _)) continue; // skip indestructible/unknown walls
@@ -65,13 +78,13 @@ public class MineSkill : AISkill
                 if (d < best) { best = d; _target = w.p; _stand = stand; _wallTileset = w.tileset; _wallOre = w.ore; found = true; }
             }
             if (!found) { Status = SkillStatus.Failed; Reason = _oreOnly ? "보이는 광석 벽 중 다가갈 수 있는 것이 없음" : "보이는 벽 중 다가갈 수 있는 것이 없음"; return false; }
+            Key = $"mine:{_target.x},{_target.y}";
+            WorkKey = FailureWorkKeyFact.AtTile("mine:#,#", _target.x, _target.y);
         }
         if (!AIWallData.TryGet(server, _wallTileset, out _hp, out _reduction, out _wallObj))
         {
             Status = SkillStatus.Failed; Reason = $"이 벽(tileset {(Tileset)_wallTileset})의 데이터를 읽을 수 없음(부술 수 없는 벽일 수 있음)"; return false;
         }
-        Key = $"mine:{_target.x},{_target.y}";
-        WorkKey = FailureWorkKeyFact.AtTile("mine:#,#", _target.x, _target.y);
         var limit = AIGathering.WallLimitFact(server, player, _target, "MineSkill.Start");
         if (limit.HasValue) { ObserveOnce("explicit-max", limit.Value.Text); Status = SkillStatus.Failed; SetFailure(limit.Value); return false; }
         // 레일 보호 검수 H1: an explosive wall with a rail in its blast reach is not mined (it would blow up)
@@ -113,9 +126,14 @@ public class MineSkill : AISkill
     {
         var tr = new AITileReader(server);
         float2 face = math.normalize((float2)(_target - _stand));
-        if (_goneAt > 0f || !tr.HasWall(_target, out _, out _, out _))
+        tr.Read(_target, out var curCell);
+        if (_goneAt > 0f || !curCell.HasWall)
         {
             return Done(server, player, now, tr);
+        }
+        if (curCell.HasImmune)
+        {
+            return Finish(SkillStatus.Failed, FailureReasonFact.Fixed(AIMapWhy.ImmuneWallReason, AIMapWhy.ImmuneWallReason));
         }
         var limit = AIGathering.WallLimitFact(server, player, _target, "MineSkill.Tick 파괴 입력 전");
         if (limit.HasValue) { ObserveOnce("explicit-max", limit.Value.Text); return Finish(SkillStatus.Failed, limit.Value); }

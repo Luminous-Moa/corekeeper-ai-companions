@@ -21,7 +21,10 @@ export const CAP_WORDS = '검색은 한 판단에';
 // Keep the raw and decoded versions of one reply together, including on a re-ask.
 export function answerFields(a, last, calls, itemNames = createItemNames(null), maxQ = 3) {
   const { answer, raw, drops, error, prefetch } = itemNames.decodeAnswer(a, maxQ);
-  return { answer, raw, nameDrops: drops, nameError: error, prefetch, last, callIdx: calls.length - 1 };
+  // Always replace the earlier request, including when the recheck omitted it.
+  const recallKeep = a?.recall_keep === undefined ? null
+    : Array.isArray(a.recall_keep) ? a.recall_keep.filter(id => typeof id === 'string') : [];
+  return { answer, raw, nameDrops: drops, nameError: error, prefetch, recallKeep, last, callIdx: calls.length - 1 };
 }
 
 export function firstJson(text) {
@@ -49,10 +52,10 @@ export function firstJson(text) {
 // None given: the turn is the same bytes as before.
 export function reportTurn(b, { index = '', prefetched = '', searchNote = '', facts = '', lead = '', numberLast = false, lasting = '' } = {}) {
   const num = `보고 번호 ${b.report_id}, 목표 수정 번호 ${b.goal_rev}.`;
-  // A report with state.body.tidy_ask (bag/soon and/or gear) adds one line after the "for" line asking for stash/gear fields.
-  const ta = b.report?.state?.body?.tidy_ask;
-  const tBag = !!(ta && (ta.bag || ta.soon)), tGear = !!(ta && ta.gear && (!Array.isArray(ta.gear) || ta.gear.length));
-  const tidy = tBag || tGear ? `이번 보고에 tidy_ask가 있으니 답에 ${[tBag && '"stash"(tidy_ask.bag·soon의 물건마다)', tGear && '"gear"(tidy_ask.gear의 u번호마다 keep|share|unused)'].filter(Boolean).join('·')}도 넣는다.` : null;
+  const gear = b.report?.state?.body?.tidy_ask?.gear;
+  const tidy = Array.isArray(gear) && gear.length
+    ? '이번 보고에 tidy_ask가 있으니 답에 "gear"(tidy_ask.gear의 u번호마다 keep|share|unused)도 넣는다.'
+    : null;
   return [
     ...(lead ? [lead, ''] : []),
     ...(numberLast ? [] : [num]),
@@ -170,7 +173,13 @@ export function recallSummary(rounds, prefetchUsed) {
 // kept when a request ended before any CLI call, dropped after ttl.
 export class PrefetchStore {
   constructor(ttlMs = 30 * 60000, now = () => Date.now()) { this.m = new Map(); this.ttl = ttlMs; this.now = now; }
-  put(key, queries) { if (Array.isArray(queries) && queries.length) this.m.set(key, { queries: queries.slice(0, 3), atMs: this.now() }); }
+  put(key, queries) {
+    if (!Array.isArray(queries) || !queries.length) return;
+    // A no-search decision may have left the prior reservation waiting. Keep its original expiry.
+    const pending = this.m.get(key);
+    if (pending && this.now() - pending.atMs <= this.ttl) return;
+    this.m.set(key, { queries: queries.slice(0, 3), atMs: this.now() });
+  }
   take(key) {
     const p = this.m.get(key);
     if (!p) return null;

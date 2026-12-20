@@ -60,38 +60,17 @@ public static partial class AIPlanner
             if (AIPlanHoldRules.LineEnds(S.HoldLine.text, S.Plan.Current?.Text ?? r.Step, ended)) S.HoldLine = default;   // that step ended: its blocks count from 1 again
             if (r.Path == StepPath.SoftFail) SoftSide(r);
             // the side work of a step that ended well (a soft step that was the last ends the plan as done)
-            if (done || r.Path == StepPath.SoftFail && !S.Plan.HasNext) DoneSide(server, player, r, now);
+            if (done || r.Path == StepPath.SoftFail && !S.Plan.HasNext) DoneSide(server, player, r, now, done);
         }
         bool handled = false;
         if (inPlan && r.Holds)
         {
             handled = CodeHandles(server, player, r, trigger, now);
         }
-        bool invalidUseRepeatWait = false;
-        if (!handled && r.Outcome == "blocked" && AIInventoryRules.IsInvalidUseDetail(r.What)
-            && (string.IsNullOrEmpty(r.Source) || !string.Equals(S._invalidUseRepeatSource, r.Source, StringComparison.Ordinal)))
-        {
-            string curItem = r.Ended?.Item;
-            if (string.IsNullOrEmpty(curItem) && inPlan) curItem = S.Plan.Current?.Item;
-            if (string.IsNullOrEmpty(curItem) && AIGoals.Goal != null && AIGoals.Goal.item != ObjectID.None) curItem = AIGoals.Goal.item.ToString();
-            int curHostSeq = S.HostOrderSeq;
-            int curBagFood = SafeBagEdibleCountNow(server, player);
-            invalidUseRepeatWait = AIPlanRules.InvalidUseRepeatWait(
-                S._invalidUseRepeatItem, S._invalidUseRepeatHostSeq, S._invalidUseRepeatBagFood,
-                S._invalidUseRepeatAt, S._invalidUseRepeatCount,
-                curItem, curHostSeq, curBagFood, now, AIPlanHoldRules.RepeatWaitSeconds,
-                out int nextCount);
-            S._invalidUseRepeatItem = curItem;
-            S._invalidUseRepeatSource = r.Source;
-            S._invalidUseRepeatHostSeq = curHostSeq;
-            S._invalidUseRepeatBagFood = curBagFood;
-            S._invalidUseRepeatAt = now;
-            S._invalidUseRepeatCount = nextCount;
-        }
-        RunSteps(server, player, r, AIStepResult.SettleSteps(r, inPlan, inPlan && !S.Plan.HasNext, handled), new SettleRun { Trigger = trigger, Done = done, Ended = ended, Queue = queue, RepeatWait = invalidUseRepeatWait, InPlan = inPlan });
+        RunSteps(server, player, r, AIStepResult.SettleSteps(r, inPlan, inPlan && !S.Plan.HasNext, handled), new SettleRun { Trigger = trigger, Done = done, Ended = ended, Queue = queue, InPlan = inPlan });
     }
 
-    private sealed class SettleRun { public string Trigger; public bool Done, Ended, Queue, RepeatWait, InPlan; }
+    private sealed class SettleRun { public string Trigger; public bool Done, Ended, Queue, InPlan; }
 
     // Runs result settlement steps in order.
     private static void RunSteps(World server, Entity player, StepResult r, List<SettleStep> steps, SettleRun c)
@@ -105,7 +84,6 @@ public static partial class AIPlanner
                 case SettleStep.RecordLast: RecordLast(r); break;
                 case SettleStep.CodeHandled: RecordEndedInInterval(r); return;
                 case SettleStep.Hold: HoldNow(server, player, r, now); break;
-                case SettleStep.TidyHeld: BagTidyHeld(); break;
                 case SettleStep.OrderNote:
                 {
                     long prevCauseSeq = S._orderCauseSeq;
@@ -116,23 +94,6 @@ public static partial class AIPlanner
                 }
                 case SettleStep.EventLine: AddResultEvent(r); break;
                 case SettleStep.Report:
-                    if (c.RepeatWait)
-                    {
-                        if (!queue && !Auto && string.IsNullOrEmpty(r.Source)) break;
-                        if (_pendingTrigger == null || PlanInbox.Priority(trigger) > PlanInbox.Priority(_pendingTrigger))
-                        {
-                            _pendingTrigger = trigger;
-                            _retryAt = now + AIPlanHoldRules.RepeatWaitSeconds;
-                            S._pendingIsReask = false;
-                            S._pendingIsBackoff = false;
-                            AIPlayerSpikeMod.Log($"PLAN {AIAgent.Cur.Name}: repeated invalid-use block ({r.Step}): waiting {AIPlanHoldRules.RepeatWaitSeconds:F0}s before next report ({trigger})");
-                        }
-                        else
-                        {
-                            AIPlayerSpikeMod.Log($"PLAN {AIAgent.Cur.Name}: repeated invalid-use block ({r.Step}): waiting report ({_pendingTrigger}) kept");
-                        }
-                        break;
-                    }
                     if (queue) { if (_pendingTrigger == null || PlanInbox.Priority(trigger) > PlanInbox.Priority(_pendingTrigger)) { _pendingTrigger = trigger; _retryAt = now; } break; }
                     if (!Auto && string.IsNullOrEmpty(r.Source)) break;   // a real goal ended with auto off: reported only with a source
                     if (S._owedPlanTrigger != null && trigger == S._owedPlanTrigger && _req != null) break;   // owed (실게임3 M1): the answer on the way decides
@@ -183,12 +144,12 @@ public static partial class AIPlanner
 
     // the side work of a step that ended well: the take's wait ends (K1), a put of this plan noted (제련 겹침), a step done first is done,
     // the owed deposit / the tidy at the plan's end (공용생활 큐), the route's rest (상자분류정리 K5)
-    private static void DoneSide(World server, Entity player, StepResult r, float now)
+    private static void DoneSide(World server, Entity player, StepResult r, float now, bool done)
     {
         K1TakeDone(now);
         OverlapPutDone(r.Source, r.Step);
         if (S.Plan.IsFirst(S.Plan.Current)) S.Plan.FirstDone();
-        ShareAfterDone(server, player, r.Step, r.Source);
+        ShareAfterDone(server, player, r.Step, r.Source, confirmedMove: done && r.Done > 0);
         RouteDone(server, player, S.Plan.Current);
     }
 

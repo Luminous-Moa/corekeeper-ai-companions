@@ -124,8 +124,17 @@ public class CombatScriptParams : StepScriptParams
     // ---- running away (2a-2, design 5.6 / 3.1 '달아날 수 없음' / 6; Core/AICombatFlee.cs)
     public float FleeSlowerShare = 0.8f;                // design 5.6 [확인 대기]: slower = chase ≤ this × my walk (and not ranged)
     public float FleeOffPathTiles = 1.5f;               // design 5.6: after a dodge, this far off the way → a new navigator
-    public float CannotFleeHoldSeconds = 15f;           // design 3.1 (review 2, 2.2-14): "cannot flee" once true holds this long
-    public float FleePendingSeconds = 0.25f;            // 모드성능 검수 3 M4: the flight's last way still searched on the combat lane — a short wait (= RuleSeconds), not 'cannot flee'
+    public float CannotFleeHoldSeconds = 15f;           // duration a general cannot-flee latch suppresses the same flight failure
+    public float CannotFleeReopenMoveTiles = 2.0f;      // minimum position shift before re-probing a general cannot-flee within the same fight
+    public float CannotFleeReopenSeconds = 1.5f;        // minimum interval between same-fight cannot-flee reopen probes
+    public float FleePendingSeconds = 0.25f;            // short wait while a combat-lane path plan is still running
+    public float GuardApproachHoldSeconds = 15f;        // voluntary mate-guard hold duration after detour alternatives are exhausted
+    public float JumpSoftTradeMaxHpFrac = 0.05f;        // max expected one-hit / effective-HP share for one-shot jump soft-trade
+    public float JumpSoftTradeMinAfterMaxFrac = 0.50f;  // minimum remaining HP / max-HP share after one hit for jump soft-trade
+    public int JumpSoftTradeMaxHits = 2;                // max conservative hits-to-kill for jump soft-trade
+    public int JumpSoftTradeFails = 3;                  // slow-floor Approach->KeepAway/Relocate failures before allowing one jump soft-trade
+    public int MeleeMissRelocateCount = 3;              // consecutive confirmed zero-damage solo melee swings before relocating or stopping
+    public float MeleeMissSettleSeconds = 0.35f;        // time after melee swing start to confirm whether the hit dealt damage
     public float FleeFastNearTiles = 3f;                // design 3.1 ②: a threat that targets me this near, as fast as my walk
     public float FleeNoGainSeconds = 5f, FleeNoGainTiles = 1f;   // design 3.1 ③: this long running away and the nearest threat not this much farther
     // "cannot flee" ④ (AICombatFlee.RangedPursuitCost) [실기 근접여러마리 2·3차, 첫 값 — 실기로 맞춤]: a flight's pace is this share of my walk
@@ -531,10 +540,36 @@ public sealed class CombatScriptState : StepScriptState
     // 실기 뒤 고침 A: the flight planned where the leave was decided (the engage, the skill's Leave); the body's first plan IS this
     // one (same function, same inputs, same frame) — so a take is never followed by a same-frame 'cannot flee' ①
     public CombatFlightPlan FleePlanned;
-    // design 3.1 '달아날 수 없음': once true it holds CannotFleeHoldSeconds (review 2, 2.2-14) — across fights (a time, not a fight's)
+    // General cannot-flee latch for the current fight (cleared on a new fight number, and early-reopened when a valid route opens).
     public float CannotFleeUntil = -1f; public string CannotFleeWhy = "";
+    public int CannotFleeFightN = -1;
+    public float CannotFleeFromX, CannotFleeFromY, CannotFleeProbeAt = -99f;
     public bool CannotFlee(float now) => now < CannotFleeUntil;
-    public void LatchCannotFlee(string why, float now, CombatScriptParams P) { CannotFleeUntil = now + P.CannotFleeHoldSeconds; CannotFleeWhy = why ?? ""; FleePendingUntil = -1f; }
+    public void LatchCannotFlee(string why, float now, CombatScriptParams P, float meX = 0f, float meY = 0f)
+    {
+        CannotFleeUntil = now + P.CannotFleeHoldSeconds;
+        CannotFleeWhy = why ?? "";
+        CannotFleeFightN = FightN;
+        CannotFleeFromX = meX;
+        CannotFleeFromY = meY;
+        CannotFleeProbeAt = now;
+        FleePendingUntil = -1f;
+    }
+    public void ClearCannotFlee()
+    {
+        CannotFleeUntil = -1f;
+        CannotFleeWhy = "";
+        CannotFleeFightN = -1;
+        CannotFleeProbeAt = -99f;
+    }
+    public bool CanProbeCannotFleeReopen(float meX, float meY, float now, CombatScriptParams P)
+    {
+        if (!CannotFlee(now) || CannotFleeFightN != FightN) return false;
+        if (now - CannotFleeProbeAt < P.CannotFleeReopenSeconds) return false;
+        float dx = meX - CannotFleeFromX, dy = meY - CannotFleeFromY;
+        return dx * dx + dy * dy >= P.CannotFleeReopenMoveTiles * P.CannotFleeReopenMoveTiles;
+    }
+    public void NoteCannotFleeProbe(float now) => CannotFleeProbeAt = now;
     // 'cannot flee' ④ (a ranged chaser whose shots would down me in the flight): held CannotFleeHoldSeconds once true, for that chaser
     // (PursuedFoe: its entity index and version) — it holds while the chaser is there, targets me and is still faster than my walk allows
     // (AICombatFlee.PursuitHolds); a new fight clears it. Only the health leave reads it (EngageRule / EscapeRule: stay; the hook's leave of
@@ -543,11 +578,11 @@ public sealed class CombatScriptState : StepScriptState
     public bool Pursued(float now) => now < PursuedUntil;
     public void LatchPursued(string why, int foe, int foeVer, float now, CombatScriptParams P) { PursuedUntil = now + P.CannotFleeHoldSeconds; PursuedWhy = why ?? ""; PursuedFoe = foe; PursuedFoeVer = foeVer; PursuedLeaveSaid = false; }
     public void ClearPursued() { PursuedUntil = -1f; PursuedWhy = ""; PursuedFoe = -1; PursuedFoeVer = -1; PursuedLeaveSaid = false; }
-    // 모드성능 검수 3 M4: the flight's last way is still searched (the path worker's combat lane) — 'cannot flee' only for FleePendingSeconds:
-    // the leave is judged again then and the next plan from here takes the finished way; meanwhile the body dodges, no strike
-    public float FleePendingUntil = -1f;
+    // Short wait while the combat-lane path plan is still computing (separate from general CannotFlee).
+    public float FleePendingUntil = -1f; public string FleePendingWhy = "";
     public bool FleePending(float now) => now < FleePendingUntil;
-    public void LatchFleePending(string why, float now, CombatScriptParams P) { CannotFleeUntil = FleePendingUntil = now + P.FleePendingSeconds; CannotFleeWhy = why ?? ""; }
+    public void LatchFleePending(string why, float now, CombatScriptParams P) { FleePendingUntil = now + P.FleePendingSeconds; FleePendingWhy = why ?? ""; }
+    public void ClearFleePending() { FleePendingUntil = -1f; FleePendingWhy = ""; }
     // Progress clock: target and its health, last change, last observed dealt damage, last hurt.
     public int TargetId = -1, TargetHp = -1;
     public float TargetHpAt = -1f, LastDealtAt = -1f, LastHurtAt = -999f;
@@ -576,7 +611,9 @@ public sealed class CombatScriptState : StepScriptState
     // of this fight (the round line: jumps= jumpHits= jumpForced= jumpKeepAway= jumpRelocations=)
     public bool Dodging;
     public int Jumps, JumpHits, JumpForced, JumpKeepAways, JumpRelocations;
-    public int RangeShots, RangeHits, RangeDodges, RangeForced;   // R 몸 (3.3 R): the shots at me that passed (their end lines), those that hit, dodges walked, forced picks
+    public int RangeShots, RangeHits, RangeDodges, RangeForced;
+    public readonly HashSet<(int foeId, long tick)> RangeRecTicks = new HashSet<(int, long)>();
+    public readonly List<(int foeId, long tick, float at)> PendingRangeRecHits = new List<(int, long, float)>();
     // 원거리 R1 (전투 전종 설계 4절; design-2c 3.2 · 5.2 · 8): the fight's ranged weapon — RangedSlot (picked at the take, 10.. bag), Ranged: the
     // body shoots with it now (RangedWhy: rangedOnly | unreachable), RangedRecoil: its recoil (the musket); the shots' counts (round line)
     // and their memory (Core/AICombatFire FireMemory: learned blocks, the shrunk reach); Wields: weapon-mode changes after the take
@@ -612,6 +649,25 @@ public sealed class CombatScriptState : StepScriptState
     public float BossAllowGraceUntil = -1f;
     public readonly BossMemory BossBody = new BossMemory();
     public int WeaponSlot => Ranged ? RangedSlot : MeleeSlot;          // the slot the body holds
+    // Confirmed melee damage attribution (weapon identity, target, and swing sequence).
+    public string MyHitWeaponId = "";
+    public int MyHitWeaponVar;
+    public CombatEntityKey MyHitTarget = CombatEntityKey.Null;
+    public uint LastMeleeSwingSeq, LastAttributedSwingSeq;
+    public float LastMeleeSwingAt = -99f;
+    public int LastMeleeSwingSlot = -1, LastMeleeSwingVar;
+    public string LastMeleeSwingWeaponId = "";
+    public CombatEntityKey LastMeleeSwingTarget = CombatEntityKey.Null;
+    // Per-fight JumpKind soft-trade state (one-shot right survives skill restart; fail counter resets on guard->normal promotion).
+    public int JumpApproachSlowFails;
+    public bool JumpSoftTradeUsed, JumpSoftTradeActive, JumpDealtFirstStrike;
+    // Consecutive confirmed zero-damage solo melee swing counter for auxiliary reposition/abort.
+    public CombatEntityKey MeleeMissTarget = CombatEntityKey.Null;
+    public int MeleeMissSlot = -1, MeleeMissCount;
+    public bool MeleeMissRelocated, MeleeMissRepositioning;
+    public int MeleeMissOriginX, MeleeMissOriginY;
+    public float MeleeMissRepositionStartAt = -1f, MeleeMissHoldUntil = -1f;
+    public uint MeleeMissCheckedSeq;
     public bool HasArm => RangedKiteOnly ? (Ranged && RangedSlot >= 0) : (Ranged ? RangedSlot >= 0 : MeleeSlot >= 0);   // a weapon to fight on with (the 'cannot flee' answer)
 
     // A new fight: everything of the last one goes. Returns true when it was a new fight.
@@ -628,7 +684,11 @@ public sealed class CombatScriptState : StepScriptState
         MyHitSum = 0; MyHitN = 0; EngageRule = ""; RetreatRule = ""; LeaveRule = ""; RetreatSaid = -1; HeldBackSaid = false; EngageNoted = false; HpAtFight = -1;
         EngageNoteKey = ""; EngageSeq = 0; EngageAt = -1f; EngageHits0 = 0; EngageKilledAt = -1f; EscapeHp = -1; EscapeHits = -1; EngageRetreatRule = ""; EngageLeaveRule = "";
         FleeOrder = false; Fleeing = false; FleeHealth = false; FleeUnwinnable = false; FleeFoeName = ""; FleeEarlyHealth = false; RespawnEvacuate = false; FleeFightOn = false; FleeWhy = ""; FleePlanned = null;
-        WeaponSwaps = 0; Eats = 0; ClearPursued();
+        WeaponSwaps = 0; Eats = 0; ClearCannotFlee(); ClearFleePending(); ClearPursued();
+        MyHitWeaponId = ""; MyHitWeaponVar = 0; MyHitTarget = CombatEntityKey.Null;
+        LastMeleeSwingSeq = 0; LastAttributedSwingSeq = 0; LastMeleeSwingAt = -99f; LastMeleeSwingSlot = -1; LastMeleeSwingVar = 0; LastMeleeSwingWeaponId = ""; LastMeleeSwingTarget = CombatEntityKey.Null;
+        JumpApproachSlowFails = 0; JumpSoftTradeUsed = false; JumpSoftTradeActive = false; JumpDealtFirstStrike = false;
+        MeleeMissTarget = CombatEntityKey.Null; MeleeMissSlot = -1; MeleeMissCount = 0; MeleeMissRelocated = false; MeleeMissRepositioning = false; MeleeMissOriginX = 0; MeleeMissOriginY = 0; MeleeMissRepositionStartAt = -1f; MeleeMissHoldUntil = -1f; MeleeMissCheckedSeq = 0;
         SafetyHeld = false; HeldWhy = ""; HeldAt = -1f; SafetyHolds = 0; Retakes = 0; HeldCategory = CombatFightCategory.None; Category = CombatFightCategory.None;
         PassAnswer = CombatHandAnswer.None; HoldNoStrike = false; Answers = 0; StuckAnswers = 0;
         OkSince = -1f; HoldStartAt = -1f; CauseGone = false; StuckIgnoresHurt = false; FoeAvoid = CombatAvoid.Unknown;
@@ -636,7 +696,7 @@ public sealed class CombatScriptState : StepScriptState
         CommitBody.Reset(); CommitCharges0 = -1; CommitCharges = -1; PunishSwings = 0; OffWindowSwings = 0;
         LeaveCheckAt = -999f; LeaveObserveAt = -999f; LeaveAsk = false; LeaveTaken = false; ReleaseEmergency = false; FleeRetry = false; FleeRetryAt = -999f; FleeRetryTries = 0; JumpKeepingAway = false; HoldRetryAt = -999f; HoldRetryTries = 0; RetreatToEnd = false; BossFlee = false; EndedByEscape = false; EscapeWhy = "";
         LeaveHelds = 0; FleeRetries = 0; BossFlees = 0;
-        Dodging = false; Jumps = 0; JumpHits = 0; JumpForced = 0; JumpKeepAways = 0; JumpRelocations = 0; RangeShots = 0; RangeHits = 0; RangeDodges = 0; RangeForced = 0;
+        Dodging = false; Jumps = 0; JumpHits = 0; JumpForced = 0; JumpKeepAways = 0; JumpRelocations = 0; RangeShots = 0; RangeHits = 0; RangeDodges = 0; RangeForced = 0; RangeRecTicks.Clear(); PendingRangeRecHits.Clear();
         RangedSlot = -1; Ranged = false; RangedLast = false; RangedFirst = false; RangedKiteOnly = false; SwitchBacks = 0; HitsICanTakeNow = int.MaxValue; LastOneHit = 0; LineShutFor = 0f; MeleeWhy = ""; SwapAt = -99f; RangedWhy = ""; RangedRecoil = 0f; Shots = 0; ShotHits = 0; ShotStopped = 0; ShotLost = 0; ShotOther = 0; ShotUnread = 0; ShotsLineShut = 0; Wields = 0; Fire.Reset();
         ShiftSeenSince = -1f; ShiftAt = -1f; CategoryShifts = 0; DownShifts = 0;
         EngageStartedAt = -1f; EngageClockPending = false; TakeFoes.Clear(); NewFoeOneHitDown = false; GuardOnly = false; GuardTarget = CombatEntityKey.Null; GuardBaseWallsDug = 0; GuardBaseWallsReserved = 0; MinHoldLogAt = -99f;
@@ -648,11 +708,61 @@ public sealed class CombatScriptState : StepScriptState
 
     public void TakeOver(float now)
     {
-        InCharge = true; Waiting = false; Starts++; EndedByEscape = false; EscapeWhy = ""; EscapeHp = -1; EscapeHits = -1;
+        InCharge = true; Waiting = false; Starts++;
+        if (!NoThreatOnly)
+        {
+            EndedByEscape = false; EscapeWhy = ""; EscapeHp = -1; EscapeHits = -1;
+        }
         if (SafetyHeld) { SafetyHeld = false; Retakes++; Count("retake"); }
         CommitBody.ClearTransient();   // review-2d1a 좋음-3: the charge body starts its moves over at a (re)take; its counts stay (H15)
         if (TookAt < 0f) TookAt = now;
         RestartProgressClock(now);   // the progress clock starts when the script takes the fight
+    }
+
+    public void UpdateMaxFromTake(float x, float y)
+    {
+        if (TookAt < 0f) return;
+        float dx = x - TakeX, dy = y - TakeY;
+        float d = (float)Math.Sqrt(dx * dx + dy * dy);
+        if (d > MaxFromTake) MaxFromTake = d;
+    }
+
+    public void QueueRangeRecHit(int foeId, long tick, float now)
+    {
+        var key = (foeId, tick);
+        if (RangeRecTicks.Contains(key)) return;
+        for (int k = 0; k < PendingRangeRecHits.Count; k++)
+            if (PendingRangeRecHits[k].foeId == foeId && PendingRangeRecHits[k].tick == tick) return;
+        PendingRangeRecHits.Add((foeId, tick, now));
+    }
+
+    public bool ClaimRangeRecHit(int foeId, float minAt, out long tick)
+    {
+        for (int k = 0; k < PendingRangeRecHits.Count; k++)
+        {
+            if (PendingRangeRecHits[k].foeId != foeId || PendingRangeRecHits[k].at < minAt) continue;
+            tick = PendingRangeRecHits[k].tick;
+            PendingRangeRecHits.RemoveAt(k);
+            RangeRecTicks.Add((foeId, tick));
+            return true;
+        }
+        tick = -1;
+        return false;
+    }
+
+    public int FlushPendingRangeRecHits()
+    {
+        int added = 0;
+        for (int k = 0; k < PendingRangeRecHits.Count; k++)
+        {
+            var item = PendingRangeRecHits[k];
+            if (!RangeRecTicks.Add((item.foeId, item.tick))) continue;
+            RangeHits++;
+            if (RangeShots < RangeHits) RangeShots = RangeHits;
+            added++;
+        }
+        PendingRangeRecHits.Clear();
+        return added;
     }
 
     // Resets both target-change and dealt-damage progress timestamps when resuming or taking combat control.

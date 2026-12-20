@@ -1416,6 +1416,113 @@ public static class AICombatBoss
             my = toY;
         }
     }
+
+    public struct PassBySegment
+    {
+        public float X, Y, PrevX, PrevY, Radius;
+    }
+
+    // Shared pure lateral dodge for a non-target patrolling multi-segment boss (e.g., Ghorm).
+    // Triggers only when the character intersects the head's travel corridor or a segment sweep circle.
+    public static bool EvaluateNonTargetPassBy(
+        float meX, float meY,
+        float headX, float headY, float dirX, float dirY, bool hasDir,
+        float lineLen, float lineHalfW,
+        IReadOnlyList<PassBySegment> segs,
+        CombatGround g,
+        out float moveX, out float moveY)
+    {
+        moveX = 0f;
+        moveY = 0f;
+        bool hitCorridor = false;
+        if (hasDir && lineLen > 0f && lineHalfW > 0f)
+        {
+            float lx = meX - headX, ly = meY - headY;
+            float proj = lx * dirX + ly * dirY;
+            if (proj >= -1.5f && proj <= lineLen)
+            {
+                float perp = Math.Abs(lx * (-dirY) + ly * dirX);
+                if (perp <= lineHalfW) hitCorridor = true;
+            }
+        }
+
+        bool hitSeg = false;
+        float nearestSegX = headX, nearestSegY = headY, nearestSegDistSq = float.MaxValue;
+        if (segs != null)
+        {
+            for (int i = 0; i < segs.Count; i++)
+            {
+                var s = segs[i];
+                float r = Math.Max(0.5f, s.Radius);
+                float dSq = DistPointToSegmentSq(meX, meY, s.PrevX, s.PrevY, s.X, s.Y);
+                if (dSq < nearestSegDistSq)
+                {
+                    nearestSegDistSq = dSq;
+                    nearestSegX = s.X;
+                    nearestSegY = s.Y;
+                }
+                if (dSq <= r * r) hitSeg = true;
+            }
+        }
+
+        if (!hitCorridor && !hitSeg) return false;
+
+        // Prefer the shorter lateral perpendicular direction off the boss travel line; fall back to radial away from nearest segment.
+        float p1x, p1y, p2x, p2y;
+        if (hasDir)
+        {
+            float lx = meX - headX, ly = meY - headY;
+            float side = lx * (-dirY) + ly * dirX;
+            float sign = side >= 0f ? 1f : -1f;
+            p1x = -dirY * sign; p1y = dirX * sign;
+            p2x = -p1x; p2y = -p1y;
+        }
+        else
+        {
+            float rx = meX - nearestSegX, ry = meY - nearestSegY;
+            float rl = (float)Math.Sqrt(rx * rx + ry * ry);
+            p1x = rl > 1e-4f ? rx / rl : 1f;
+            p1y = rl > 1e-4f ? ry / rl : 0f;
+            p2x = -p1x; p2y = -p1y;
+        }
+
+        float[] candsX = { p1x, p2x, (p1x - (hasDir ? dirX : 0f)), (p2x - (hasDir ? dirX : 0f)) };
+        float[] candsY = { p1y, p2y, (p1y - (hasDir ? dirY : 0f)), (p2y - (hasDir ? dirY : 0f)) };
+        float bestRun = -1f;
+        int bestIdx = -1;
+        for (int k = 0; k < candsX.Length; k++)
+        {
+            float cx = candsX[k], cy = candsY[k];
+            float cl = (float)Math.Sqrt(cx * cx + cy * cy);
+            if (cl <= 1e-4f) continue;
+            cx /= cl; cy /= cl;
+            float run = (g != null && g.Built) ? g.FreeRun(meX, meY, cx, cy, 3.0f) : 3.0f;
+            if (run >= 1.2f)
+            {
+                moveX = cx; moveY = cy;
+                return true;
+            }
+            if (run > bestRun)
+            {
+                bestRun = run; bestIdx = k;
+                moveX = cx; moveY = cy;
+            }
+        }
+        if (bestIdx >= 0 && bestRun > 0.25f) return true;
+        moveX = p1x; moveY = p1y;
+        return true;
+    }
+
+    static float DistPointToSegmentSq(float px, float py, float ax, float ay, float bx, float by)
+    {
+        float abx = bx - ax, aby = by - ay;
+        float apx = px - ax, apy = py - ay;
+        float lenSq = abx * abx + aby * aby;
+        if (lenSq <= 1e-6f) return apx * apx + apy * apy;
+        float t = Math.Max(0f, Math.Min(1f, (apx * abx + apy * aby) / lenSq));
+        float cx = ax + abx * t - px, cy = ay + aby * t - py;
+        return cx * cx + cy * cy;
+    }
 }
 
 public struct BossMemRecord

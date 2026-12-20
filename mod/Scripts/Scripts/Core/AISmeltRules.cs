@@ -712,7 +712,7 @@ public static class AISmeltRules
     public static string TakeNoRowWhy(string output, bool outputHere, int bagRoom, bool shareOn, int shareOut, int takeableMine, string shareNote, out bool empty)
     {
         empty = false;
-        if (outputHere && bagRoom <= 0 && !(shareOn && takeableMine <= 0)) return $"가방에 {output}을(를) 받을 자리 없음 — 가방을 비우거나(store) 다른 일";
+        if (outputHere && bagRoom <= 0 && !(shareOn && takeableMine <= 0)) return $"가방에 {output}을(를) 받을 자리 없음";
         if (shareOn && shareOut > 0 && takeableMine <= 0) { empty = true; return shareNote; }
         return null;
     }
@@ -723,7 +723,7 @@ public static class AISmeltRules
     public static string TakeLabel(string output, int n, string key)
         => $"꺼내기 — 출력 {output} {n}개({key}, 기지 공용 결과물; 가방 증가로 확인)";
     public static string ClearLabel(string item, int n, string slotWord, string key, string why)
-        => $"먼저 꺼내기 — {key} {slotWord}의 {item} {n}개를 가방으로({why}; 기지 공용 자원, 필요 없으면 나중에 store로 보관)";
+        => $"먼저 꺼내기 — {key} {slotWord}의 {item} {n}개를 가방으로({why}; 기지 공용 자원)";
     public static string WaitLabel(string output, int coming, float left, string key)
         => $"시설 곁에서 기다리기(남은 약 {Sec(left)}초) — {key}에서 {output} {coming}개가 더 나오는 중; 이 단계는 꺼내기라 기다리는 것이 목표에 맞음";
     // The wait beside a station that seems stopped (검수 고칠 것 2): still offered, not counted as the step's progress.

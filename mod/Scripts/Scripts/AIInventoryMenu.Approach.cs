@@ -127,10 +127,8 @@ public static partial class AIInventoryMenu
                 {
                     if (mem == null || seenTiles.Contains(mem.tile)) continue;
                     if (allowChest != null && !allowChest(mem.tile)) continue;
-                    var vis = AIInventory.MenuVisibleChest(world, player, mem);
-                    bool holds = vis != Entity.Null ? AIInventory.ChestCount(world, vis, g.item, -1) > 0 : Remembered(mem, g.item) > 0;
-                    bool unopened = vis == Entity.Null && mem.openedUnix == 0;
-                    if (unopenedPass ? !unopened : !holds) continue;
+                    bool unopened = mem.openedUnix == 0 && AIInventory.MenuVisibleChest(world, player, mem) == Entity.Null;
+                    if (unopenedPass != unopened) continue;
                     if (ChestErrand(world, player, obs, "", g, mem, g.item) != null)
                     {
                         seenTiles.Add(mem.tile);

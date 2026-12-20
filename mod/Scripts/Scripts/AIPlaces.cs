@@ -284,6 +284,24 @@ public static partial class AIPlaceGoal
             case "ore":
             {
                 var at = new int2(r.X, r.Y);
+                if (AIVision.CanSee(me, at))
+                {
+                    tr.Read(at, out var cell);
+                    if (cell.HasWall && cell.HasImmune)
+                        return $"{AIPlaces.Format(r)} — {AIMapWhy.ImmuneWallReason}";
+                    if (cell.HasWall && cell.HasOre && AIBrain.TryOreObject(server, cell.OreTileset, out ObjectID liveOre)
+                        && string.Equals(liveOre.ToString(), r.Item, StringComparison.OrdinalIgnoreCase))
+                    {
+                        t.Label = $"광석 {liveOre} ({r.X},{r.Y})"; t.Center = at; t.ArriveR = 1.5f; t.AreaR = 3f;
+                        SideStands(tr, me, at, t.Stands);
+                        return null;
+                    }
+                    return $"{AIPlaces.Format(r)} — 지금 보이는 칸에 그 광석이 없음";
+                }
+                else if (AITravel.MapWhy(at) == AIMapWhy.ImmuneWall)
+                {
+                    return $"{AIPlaces.Format(r)} — 마지막 관측에서 게임 보호(피해 면역) 광석 벽으로 기록됨(시야 밖 미확인 — 확인하려면 인근 좌표로 이동)";
+                }
                 if (!AIMemory.OreAt(at, out var ore) || !string.Equals(ore.ore.ToString(), r.Item, StringComparison.OrdinalIgnoreCase))
                     return $"{AIPlaces.Format(r)} — 그 칸의 광석은 기억에 없음(다시 보았을 때 없어 잊었거나 잘못된 식별자). 아는 장소는 보고 places 참고";
                 t.Label = $"광석 {ore.ore} ({r.X},{r.Y})"; t.Center = at; t.ArriveR = 1.5f; t.AreaR = 3f;

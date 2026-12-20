@@ -37,6 +37,12 @@ public static partial class AIBrain
                 bool objMatch = gatherOre && wanted.Contains(obj);
                 bool oreMatch = gatherOre && ore != ObjectID.None && wanted.Contains(ore);
                 bool isMatch = objMatch || oreMatch;
+                if (w.immune)
+                {
+                    if (isMatch && !blocks.Exists(b => b.StartsWith("보이는 목표 품목 벽") && b.Contains("피해 면역")))
+                        blocks.Add($"보이는 목표 품목 벽 {obj}{(ore != ObjectID.None ? "+" + ore : "")} ({w.p.x},{w.p.y}): {AIMapWhy.ImmuneWallReason}");
+                    continue;
+                }
                 if (!StandReachable(w.p))
                 {
                     bool extraObj = extraWall.Contains(obj.ToString());
@@ -77,7 +83,7 @@ public static partial class AIBrain
                 string goalWord = t.main ? $"보이는 목표 {kindWord}" : t.goal ? $"보이는 보조 목표 {kindWord}" : "";
                 DeferRoute(k, t.p, $"{label} ({t.p.x},{t.p.y})", (plan, why) =>
                 {
-                if (plan == null) { blocks.Add($"{(t.goal ? goalWord : "보이는 벽(목표 품목 아님)")} ({t.p.x},{t.p.y}): {why}"); if (t.main && why.Contains("도구 부족")) toolRed = MinRed(toolRed, AITunnel.LastToolShortRed); return; }
+                if (plan == null) { blocks.Add($"{(t.goal ? goalWord : "보이는 벽(목표 품목 아님)")} ({t.p.x},{t.p.y}): {why}"); if (t.main && why.Contains("도구 부족") && AITunnel.LastToolShortRed > 0) toolRed = MinRed(toolRed, AITunnel.LastToolShortRed); return; }
                 lDig.Add(new AICandidate { kind = "dig", key = k, tile = t.p, digWall = true, targetLabel = label, progress = t.main });
                 });
                 yield return 0;
@@ -102,14 +108,16 @@ public static partial class AIBrain
                     foreach (var e in ents)
                     {
                         if (e == player || em0.HasComponent<PlayerGhost>(e) || em0.HasComponent<EnemyCD>(e) || em0.HasComponent<TileCD>(e) || em0.HasComponent<PickUpItemCD>(e)) continue;
-                        if (em0.HasComponent<PlayerGraveCD>(e)) continue;   // 실기 D9: a grave is offered only as "내 무덤 열기" (AIGrave), never as a break target
+                        bool isGrave = em0.HasComponent<PlayerGraveCD>(e);
                         // 모드성능2 R1 P2 (design-2.md 3-①): the view first — every test below is a read joined by "and", so one out of
                         // view is left out as before, without its drop text, name test and food facts (a world scan of strings)
                         float3 p = em0.GetComponentData<LocalTransform>(e).Position;
                         if (!AIVision.CanSee(o.pos, p.xz)) continue;
                         // Earlier no-damage observations remain available for comparison.
                         var id = em0.GetComponentData<ObjectDataCD>(e).objectID;
-                        bool learned = AIDrops.Known((int)id);
+                        bool graveAsked = isGrave && gatherGoalItem != ObjectID.None && gatherGoalItem == id;
+                        if (isGrave && !graveAsked) continue;
+                        bool learned = !isGrave && AIDrops.Known((int)id);
                         // 첫채집 (user 2026-11-27, work/2026-11/2026-11-27-첫채집-설계.md 2-1 ①②, Q1): a rare find the host keeps to break himself
                         // (AIRareFinds.TellOnly: giant mushroom, amber and crystal meteor boulders, the ore boulders) is not chosen by the AI on its own —
                         // neither a break nor the dig to it (the dig options come from this list) — unless what a goal wants (wanted: a gather item, a craft /
@@ -135,13 +143,16 @@ public static partial class AIBrain
                         // two HeartBerryPlants through a polluted learned drop, ai2 2026-11-04 E7); ripe ones are the shared field's harvest
                         if (AIFarmPlotBook.FieldUnripe(server, e)) continue;
                         // A wild unripe plant remains an option; the missing harvest is a fact, not a goal-dependent exclusion.
-                        bool forGoal = (!(fs.plant && !fs.ripe) && gatherOre && (learned ? wanted.Exists(w => AIDrops.GivesLikely((int)id, w)) : (wanted.Contains(ObjectID.Wood) && woody)))
-                            || (gatherOre && ((pickFarm && wanted.Contains(id)) || tellAsked));   // 첫채집: itself wanted / the host's order
-                        bool foodGoal = !(fs.plant && !fs.ripe) && fs.food != ObjectID.None && wanted.Contains(fs.food);
-                        bool foodHunger = fs.food != ObjectID.None && foodNeed;
+                        bool forGoal = isGrave
+                            ? graveAsked
+                            : ((!(fs.plant && !fs.ripe) && gatherOre && (learned ? wanted.Exists(w => AIDrops.GivesLikely((int)id, w)) : (wanted.Contains(ObjectID.Wood) && woody)))
+                                || (gatherOre && ((pickFarm && wanted.Contains(id)) || tellAsked)));   // 첫채집: itself wanted / the host's order
+                        bool foodGoal = !isGrave && !(fs.plant && !fs.ripe) && fs.food != ObjectID.None && wanted.Contains(fs.food);
+                        bool foodHunger = !isGrave && fs.food != ObjectID.None && foodNeed;
                         if (!forGoal && !foodGoal && !foodHunger && !learned && !woody && !fs.plant && fs.food == ObjectID.None && !pickFarm && !em0.HasComponent<DestructibleObjectCD>(e)) continue;
                         int hp = em0.GetComponentData<HealthCD>(e).health;
                         if (hp <= 0) continue;
+                        if (graveAsked) nonExploreVisible = true;
                         // 사실 수정 2026-11-09 (재실기 #127 "CopperOreBoulder 체력 12960480"): the game marks objects no hit can
                         // damage with a damage reduction no weapon or pick reaches (ore boulders: 99999999); "부수기" there has no
                         // effect, so it is not offered
@@ -150,6 +161,7 @@ public static partial class AIBrain
                         var gives = learned ? AIDrops.Likely((int)id) : new List<ObjectID>();   // D10: a rare drop does not make it goal gathering
                         if (!learned && woody && !gives.Contains(ObjectID.Wood)) gives.Add(ObjectID.Wood);
                         if (!learned && pickFarm && !gives.Contains(id)) gives.Add(id);   // 첫채집: it gives itself
+                        if (graveAsked && !gives.Contains(id)) gives.Add(id);
                         if (!learned && tellAsked) { var tg = tellGive != ObjectID.None ? tellGive : id; if (!gives.Contains(tg)) gives.Add(tg); }
                         if (fs.food != ObjectID.None && !(fs.plant && !fs.ripe) && !gives.Contains(fs.food)) gives.Add(fs.food);
                         brk.Add((math.distance(o.pos.xz, p.xz), e, id, p, hp, forGoal || foodGoal, gives, foodHunger && !(fs.plant && !fs.ripe)));
@@ -270,7 +282,7 @@ public static partial class AIBrain
                     if (k == curKey) continue;
                     Action<TunnelPlan, string> complete = (plan, why) =>
                     {
-                    if (plan == null) { blocks.Add($"기억한 광석 ({r.p.x},{r.p.y}): {why}"); if (gatherOre && r.o.ore == wantedFirst && why.Contains("도구 부족")) toolRed = MinRed(toolRed, AITunnel.LastToolShortRed); return; }
+                    if (plan == null) { blocks.Add($"기억한 광석 ({r.p.x},{r.p.y}): {why}"); if (gatherOre && r.o.ore == wantedFirst && why.Contains("도구 부족") && AITunnel.LastToolShortRed > 0) toolRed = MinRed(toolRed, AITunnel.LastToolShortRed); return; }
                     lRemember.Add(new AICandidate { kind = "dig", key = k, tile = r.p, digWall = true, targetLabel = $"기억한 광석 {r.o.ore}", itemId = r.o.ore, progress = gatherOre && wanted.Contains(r.o.ore),
                         seenAgo = AIMemory.Ago(r.o.seenUnix) });
                     };
@@ -307,6 +319,7 @@ public static partial class AIBrain
             for (int i = 0; i < o.items.Count; i++)
             {
                 var it = o.items[i];
+                if (nonExploreGoal && it.id == gatherGoalItem) nonExploreVisible = true;
                 int2 t = AIBody.TileOf(it.pos);
                 bool isMatch = gatherOre && wanted.Contains(it.id);
                 if (AIBasePlan.MoveDropAt(t, it.id)) continue;   // 기지 설계 ②단계 N8 (4.6): a moved object dropped by its move — left to that move's search

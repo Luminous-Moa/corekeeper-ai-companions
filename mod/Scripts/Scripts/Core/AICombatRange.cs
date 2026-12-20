@@ -224,11 +224,14 @@ public static class AICombatRange
     // 재실기 결함 2 · 검수 11 S38: a drop of my health in a tracked shot's watch is the shot's only when it is large (≥ hitDrop), a real hurt
     // (the sense's hurt — not the test tool's health set), not before the shot could have reached me (sinceShot ≥ its flight), no other
     // enemy's melee hit is due then, and it is not a burn's tick or two (a multiple of dotTick while burning). why: the first that failed.
-    public static bool ShotHit(int drop, bool realHurt, float sinceShot, float earliest, bool otherMelee, bool burning, int dotTick, int hitDrop, out string why)
+    public static bool ShotHit(int drop, bool realHurt, float sinceShot, float earliest, bool otherMelee, bool burning, int dotTick, int hitDrop, out string why, bool confirmedShooter = false, bool otherAttacker = false)
     {
-        why = drop < hitDrop ? "small" : !realHurt ? "nothurt" : sinceShot < earliest - 0.02f ? "early" : otherMelee ? "melee" : burning && dotTick > 0 && drop <= 2 * dotTick + 1 && Math.Min(drop % dotTick, dotTick - drop % dotTick) <= 1 ? "burn" : "";
+        if (confirmedShooter) { why = ""; return true; }
+        why = drop < hitDrop ? "small" : !realHurt ? "nothurt" : sinceShot < earliest - 0.02f ? "early" : otherAttacker ? "other" : otherMelee ? "melee" : burning && AIDownCause.MatchesDotTick(drop, dotTick) ? "burn" : "";
         return why == "";
     }
+    public static bool IsRangedRecHit(bool isShooter, bool recIsShot, float dist, float zone, int meleePhase)
+        => isShooter && (recIsShot || (meleePhase == 0 && dist > zone + 0.5f));
     // 재실기 결함 2: the earliest the shot can reach me after it left (its flight from the spawn point to my body)
     public static float EarliestHit(float dist, RangeProfile R, float body) => Math.Max(0f, dist - body - R.Radius - R.SpawnAhead) / Math.Max(0.1f, R.Speed);
     public static float SafeDist(RangeProfile R, float walk, float body)

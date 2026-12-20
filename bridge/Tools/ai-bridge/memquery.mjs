@@ -15,7 +15,7 @@ import {
 
 import * as kg from '../knowledge/kg.mjs';
 import { itemQueryFields } from './item-names.mjs';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 
 // Character budgets remain available to replay callers.
 export const LIMITS = { index: Infinity, prefetch: Infinity, query: Infinity, search: Infinity };
@@ -1474,16 +1474,62 @@ function qFollow(ctx, q, opts) {
   return { text: `${t.keys.map((k) => `${k} ${keyName(ctx, k)}`).join(', ')}의 기억 관계 ${l.length}개(최신 먼저)\n${[...l].sort((a, b) => b.play - a.play).map((r) => evLine(ctx, r, opts)).join('\n')}`, hits: l.length };
 }
 
-function qGame(ctx, q, { autoSpeech = false } = {}) {
+const oneLine = text => text.replace(/\s+/g, ' ').trim();
+
+// A successful search may include an unrelated, unopened key in the same search string.
+function publicGameText(ctx, text) {
+  if (!ctx.view) return false;
+  for (const [key] of text.matchAll(/\b(?:o:\d+|r:[\w.-]+)/g)) {
+    if (key.startsWith('o:') ? !ctx.view.open.has(key) : !kg.ruleKeys(ctx.game, ctx.view).includes(key)) return false;
+  }
+  return true;
+}
+
+function gameResult(op, target, lines, summary) {
+  const signature = createHash('sha256').update(JSON.stringify(lines)).digest('hex');
+  return { op, target, summary: oneLine(summary), signature };
+}
+
+export function currentGameResult(ctx, entry) {
+  if (!ctx?.game || !ctx.view) return false;
+  const { op, target } = entry;
+  let current;
+  const r = runQuery(ctx, { q: 'game', op, target }, { onGameResult: result => { current = result; } });
+  return !r.err && !!current && current.target === target && current.signature === entry.signature && current.summary === entry.summary;
+}
+
+function firstFindTitle(ctx, lines) {
+  for (const line of lines) {
+    const key = /^(?:찾음\(열린 것만\): |\s+)(o:\d+)\s/.exec(line)?.[1];
+    if (key && ctx.view.open.has(key)) return objName(ctx, key);
+    const set = /^\s+(?:Lv-?\d+ )?세트 ([^(]+)/.exec(line);
+    if (set) return set[1].trim();
+  }
+  return '';
+}
+
+function qGame(ctx, q, { autoSpeech = false, ruleHistory, onGameResult } = {}) {
   if (!ctx.game) return { text: '게임 자료 없음: game 질의를 할 수 없음', hits: 0, err: 'nodata' };
   const op = q.op;
   if (!['how', 'uses', 'station', 'find', 'rule'].includes(op)) return { text: 'game의 op는 how(얻는 법)·uses(쓰임·효과·세트·업그레이드)·station(제작대 목록)·find(이름·장착 칸·효과 낱말·세트로 찾기)·rule(게임 규칙: 스폰·기지 안전·적 길·벽 부수기, target은 낱말)', hits: 0, err: 'arg' };
   const view = ctx.view;   // never null here
   let target = String(q.target ?? '').trim();
   if (op === 'rule') {   // general game rules: open to every character, target optional (none: the list)
-    const lines = kg.rule(ctx.game, target, view, { compactMiss: autoSpeech });
-    if (autoSpeech && !lines.length) return { text: '이 낱말에 맞는 공개 규칙 없음', hits: 0 };
+    const lines = kg.rule(ctx.game, target, view, { compactMiss: true });
+    if (!lines.length) {
+      if (autoSpeech) return { text: '이 낱말에 맞는 공개 규칙 없음', hits: 0 };
+      const last = ruleHistory?.last;
+      const prior = last ? ` 직전 성공 '${last.target}'${last.title ? ` (첫 제목 ‘${last.title}’)` : ''}.` : '';
+      return { text: `게임 규칙 '${oneLine(target)}' 0건.${prior} 목차는 game.rule의 target을 비워서 조회.`, hits: 0 };
+    }
     const hits = lines.filter((l) => l.startsWith('r:')).length;
+    if (!autoSpeech && target && hits) {
+      const key = lines[0].split(' ')[0];
+      const title = oneLine(ctx.game.nodes[key]?.title || '');
+      const visible = publicGameText(ctx, target);
+      if (ruleHistory) ruleHistory.last = visible ? { target: oneLine(target), title } : null;
+      if (visible) onGameResult?.(gameResult(op, target, lines, `${hits}건 표시 · 첫 규칙 ${title || key}`));
+    }
     return { text: [`게임 규칙${target ? ` '${target}'` : ''} (rules.json, 수준: 게임 데이터·웹·사용자·추정)`, ...lines.map((l) => `  ${l}`)].join('\n'), hits };
   }
   if (!target) return { text: 'game 질의에는 target이 필요', hits: 0, err: 'arg' };
@@ -1491,8 +1537,20 @@ function qGame(ctx, q, { autoSpeech = false } = {}) {
   target = target.split(/([,，、])/).map((x) => x.replace(/^(\s*)n:\s*(?=\S)/, '$1')).join('');
   if (op === 'find') {   // names, equipment slots, effect words, sets (kg.search); open things only
     const r = kg.search(ctx.game, target, view);
+    if (!autoSpeech && onGameResult && r.hits && publicGameText(ctx, target)) {
+      const title = firstFindTitle(ctx, r.lines);
+      onGameResult(gameResult(op, target, r.lines, `${r.hits}건${title ? ` · 첫 결과 ${title}` : ''}`));
+    }
     return { text: r.lines.join('\n'), hits: r.hits };
   }
+  const answer = ({ key, lines, ...r }) => {
+    if (!autoSpeech && onGameResult && key && lines.length && ctx.game.nodes[key]) {
+      const recipe = op === 'how' && lines.find(l => l.startsWith('만드는 곳:'));
+      const summary = `${objName(ctx, key)} · ${recipe || lines[0]}`;
+      if (publicGameText(ctx, summary)) onGameResult(gameResult(op, key, lines, summary));
+    }
+    return r;
+  };
   // several targets in one query ("o:8672, o:8758" or names with commas): each one's answer, up to GAME_MULTI
   const targets = target.split(/[,，、]/).map((x) => x.trim()).filter(Boolean);
   // station too (2026-11-12: 'station "구리 작업대, 구리 모루"' was one name and failed); the same thing named twice
@@ -1500,11 +1558,11 @@ function qGame(ctx, q, { autoSpeech = false } = {}) {
   if (targets.length > 1) {
     const listMax = Math.max(3, Math.floor(kg.QUERY_LINES / Math.min(targets.length, GAME_MULTI)));
     const seen = new Set();
-    const rs = targets.slice(0, GAME_MULTI).map((t) => gameOne(ctx, op, t, view, listMax)).filter((r) => { const h = r.text.split('\n')[0]; if (seen.has(h)) return false; seen.add(h); return true; });
+    const rs = targets.slice(0, GAME_MULTI).map((t) => gameOne(ctx, op, t, view, listMax)).filter((r) => { const h = r.text.split('\n')[0]; if (seen.has(h)) return false; seen.add(h); return true; }).map(answer);
     if (targets.length > GAME_MULTI) rs.push({ text: `(대상 ${targets.length}개 가운데 앞의 ${GAME_MULTI}개만 함)`, hits: 0 });
     return { text: rs.map((r) => r.text).join('\n'), hits: rs.reduce((a, r) => a + r.hits, 0), err: rs.every((r) => r.err) ? rs[0].err : undefined };
   }
-  return gameOne(ctx, op, target, view);
+  return answer(gameOne(ctx, op, target, view));
 }
 const GAME_MULTI = 6;
 // (반영 확인 1: not '본 적 없는 것' — the character may have said the thing itself, e.g. 폭발벽 in play2)
@@ -1546,7 +1604,7 @@ function gameOne(ctx, op, target, view, listMax = kg.LIST_MAX) {
   }
   const lines = kg[op](ctx.game, k, view);
   const exact = kg.namesOf(ctx.game.nodes[k] || {}).some((x) => x.toLowerCase() === target.toLowerCase()) || /^(o:)?d+/.test(target);
-  return { text: [`${k} ${objName(ctx, k)} (${op}, 이 캐릭터가 본 범위)`, ...lines.map((l) => `  ${l}`), ...(exact ? [] : ruleNote)].join('\n'), hits: lines.length };
+  return { text: [`${k} ${objName(ctx, k)} (${op}, 이 캐릭터가 본 범위)`, ...lines.map((l) => `  ${l}`), ...(exact ? [] : ruleNote)].join('\n'), hits: lines.length, key: k, lines };
 }
 
 function qFind(ctx, q, opts) {
@@ -1717,12 +1775,12 @@ function stripFailRefMarks(text, refTag, refEnd) {
 }
 
 // Query count is a call-budget policy; result text is never cut to a character budget.
-export function runQueries(ctx, queries, { maxQ = 3, sections = true, autoSpeech = false, foldFarmGoals = false, wantTiles = false, farmSummaries = null } = {}) {
+export function runQueries(ctx, queries, { maxQ = 3, sections = true, autoSpeech = false, foldFarmGoals = false, wantTiles = false, farmSummaries = null, ruleHistory = {}, onGameResult } = {}) {
   const list = Array.isArray(queries) ? queries : [];
   const log = [], parts = [];
   if (!list.length) return { text: 'recall은 질의 객체 1~3개의 배열(예: [{"q":"about","target":"o:3050"}])', log: [{ q: null, err: 'empty', hits: 0, chars: 0 }], failRefs: [], partRefs: [] };
   const head = header(ctx);
-  const selected = list.slice(0, maxQ), opts = recallOptions(ctx, { sections, autoSpeech, wantTiles });
+  const selected = list.slice(0, maxQ), opts = recallOptions(ctx, { sections, autoSpeech, wantTiles, ruleHistory, onGameResult });
   const refTag = `\u0000FR:${randomUUID()}:`;
   const refEnd = '\u0000/FR';
   opts.markFailRef = (id, line) => `${refTag}${id}:${line}${refEnd}`;

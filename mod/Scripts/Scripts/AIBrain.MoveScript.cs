@@ -29,6 +29,8 @@ public static partial class AIBrain
     {
         public MoveScriptRun() : base(MovePickWords) { }
         public int GoalRev = -1;
+        public int DecidedFollowRev = -1;
+        public bool FollowBlocked;
         public AICandidate Pick; public MoveRunPick Decision; public MoveRow Row; public bool Pending;
         public float Standing, LastFrame = -1f, LastStats = -1f; public int UpperCalls;
         public int CombatN = -1;   // the combat mode count (AICombatChoices.N) at the last pick: a fight since then is time away
@@ -39,7 +41,6 @@ public static partial class AIBrain
         public int ConsecutiveErrors; public bool ErrorReported;
         public bool ApproachNoCloser; public float ApproachElapsed, ApproachBestDist, ApproachDistNow; public string ApproachTargetKey = "";
         public float NotifiedHostStillSince = -1f;
-        public string ReportedEscortKey = "";
         // (the host doors seen are no longer kept here: HostDoorBook _hostDoors below, per character apart from this run — 호스트 문 채집)
     }
     // per character (member id); not part of the recorded brain state (like the gather script's runs)
@@ -92,6 +93,9 @@ public static partial class AIBrain
     // the step is one the move rules own (커밋 4: the exploration step; 커밋 5: goto · home · the grave)
     internal static bool MoveScriptGoal => Goal.IsReal && (MoveStepRules.It.Owns(Goal.kind) || DestApproachOn);
     internal static bool MoveScriptInCharge => MoveScriptGoal && !AICombatChoices.On && !S._inCombat && !AITestControl.Held;
+    internal static bool? AppliedFollowBlocked => Goal.kind == GoalKind.Follow
+        && _msRuns.TryGetValue(AIAgent.Cur.Id ?? "", out var run) && run.DecidedFollowRev == AIGoals.GoalRevision
+        ? run.FollowBlocked : (bool?)null;
     // 커밋 5 (설계 2-0): the rules want a way out (their PreferDig — the gather script's GatherScriptWayOut form)
     internal static bool MoveScriptWayOut => MoveScriptInCharge && _msRuns.TryGetValue(AIAgent.Cur.Id ?? "", out var r) && r.St != null && r.GoalRev == AIGoals.GoalRevision && r.St.PreferDig;
     // 커밋 5 (설계 2-0): the build makes the map verdict's digs for a goto / home / grave step with no walk to the destination
@@ -643,8 +647,6 @@ public static partial class AIBrain
                     for (int i = 0; i < wp.path.Count; i++) { int dd = math.abs(wp.path[i].x - me.x) + math.abs(wp.path[i].y - me.y); if (dd < nd) { nd = dd; near = i; } }
                     f.WalkLeft = near >= 0 && nd <= 2 ? wp.path.Count - 1 - near : wp.path.Count; f.WalkWallsLeft = wp.walls.Count; f.WallsMined = tw.WallsMined;
                 }
-                AIPlanner.FillEscortJoinFacts(server, player, ref f, now);
-                f.EscortReportedKey = run.ReportedEscortKey ?? "";
             }
             catch (Exception e) { AIPlayerSpikeMod.LogError("move rules: destination facts failed", e); }
         }
@@ -780,6 +782,11 @@ public static partial class AIBrain
                 return;
             }
         }
+        if (!DestApproachOn && Goal.kind == GoalKind.Follow)
+        {
+            run.DecidedFollowRev = run.GoalRev;
+            run.FollowBlocked = d.FollowFarNoDig || d.Nothing;
+        }
         if (d.Replan)
         {
             var blockedList = AIStallText.SplitTargets(_blockNote);
@@ -792,10 +799,7 @@ public static partial class AIBrain
                 if (run.St != null)
                 {
                     run.St.MarkFollowReported(d.FollowReportKey);
-                    run.St.MarkEscortReported(d.EscortReportKey);
                 }
-                if (!string.IsNullOrEmpty(d.EscortReportKey))
-                    run.ReportedEscortKey = d.EscortReportKey;
                 if (d.HostAfkNotify && d.HostAfkStillSince >= 0f)
                     run.NotifiedHostStillSince = d.HostAfkStillSince;
             }
@@ -837,6 +841,7 @@ public static partial class AIBrain
         if (_building != null) { plan = c.plan; return true; }
         float now = Time.realtimeSinceStartup;
         int2 me = AIEdge.StandTile(server, AIBody.Pos(server, player));
+        if (c.mapRev != AITravel.MapRev) return false;
         if (c.plan == null && now - c.at < 10f && math.cmax(math.abs(c.from - me)) <= math.max(6, (int)(math.distance((float2)me, (float2)target) / 8f))) return true;
         if (c.plan != null && now - c.at < (_inCombat ? 2f : 5f) && math.cmax(math.abs(c.from - me)) <= math.max(2, c.plan.path.Count / 10)) { plan = c.plan; return true; }
         return false;
@@ -889,7 +894,7 @@ public sealed class BagTidySkill : AISkill
             var sort = AIInventoryBulk.Moves(server, player, "bag", Entity.Null, sortOnly: true).Find(m => m.mode == "sort_bag");
             if (sort == null) { _nothing = AIInventoryBulk.Stale(server, player, new AIInventoryMove { mode = "sort_bag", fromEntity = player, toEntity = player }) ?? "정렬 선택지 없음"; return true; }
             sort.goal = null;
-            _sub = new InventorySkill(sort);
+            _sub = new InventorySkill(sort, autoBagSort: IsAuto);
             if (!_sub.Start(server, player, now))
             {
                 var wk = _sub.ResolveWorkKey(); var rf = _sub.ResolveFailure();

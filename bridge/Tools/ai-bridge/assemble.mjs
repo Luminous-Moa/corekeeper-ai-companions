@@ -8,7 +8,7 @@
 //     selector    select.mjs createSelector(...) or null (no selection)
 //     body        the body the turn is built from when the selection is off or failed ({report_id, goal_rev, report, …})
 //     brief       the whole brief (the slim one for a slim report) — kept when the selection is off or failed
-//     blocks      {pf, front, lastjoin, failCarried}: the prefetched blocks, in that order in the turn ('' / undefined: none)
+//     blocks      {pf, front, recentGame, lastjoin, failCarried}: the prefetched blocks, in that order in the turn ('' / undefined: none)
 //     index, searchNote, lasting: reportTurn's parts as they are
 //     select      select()'s inputs but the prefetched flag: {pk, report, view, name, hostName, recall, mem, nowSec, stock, …}
 //   -> { brief, turn, prefetched, sel, selErr, error, turnBody, facts }
@@ -17,8 +17,10 @@
 // and the report-number line goes to its end. Any exception of the selection: everything as with the selection off, sel
 // null, selErr the stack's head (the log's), error the exception itself.
 import { reportTurn } from './recall-loop.mjs';
+import { supplyFacts } from './departure.mjs';
+import { stripSoloCoop } from './select-brief.mjs';
 
-export const BLOCK_ORDER = ['pf', 'front', 'lastjoin', 'failCarried'];
+export const BLOCK_ORDER = ['pf', 'front', 'recentGame', 'lastjoin', 'failCarried'];
 
 const nonEmptyStr = (v) => typeof v === 'string' && v.trim().length > 0;
 
@@ -71,11 +73,12 @@ export function assemble({ selector = null, body, brief, blocks = {}, index = ''
       if (sel.split) { lead = sel.varying || ''; numberLast = true; }
     } catch (e) { sel = null; turnBody = body; facts = ''; lead = ''; numberLast = false; out = brief; selErr = String(e?.stack || e).slice(0, 300); error = e; }
   }
+  if (!sel) out = stripSoloCoop(out, turnBody?.report);
   const activeSide = sel ? sel.side : (select?.side || null);
   const failRefs = reportFailRefsOf(activeSide);
   const noWayChests = reportNoWayChestsOf(activeSide, turnBody?.report, sel, facts);
   const prefetched = BLOCK_ORDER.map((k) => blocks[k]).filter(Boolean).join('\n\n');
-  const outFacts = [facts, resultChain].filter(Boolean).join('\n\n');
+  const outFacts = [facts, supplyFacts(activeSide, select), resultChain].filter(Boolean).join('\n\n');
   // Only the copies sent to the model use display names. Observation reads the originals.
   let displayTurnBody = turnBody;
   const parts = { index, prefetched, searchNote, facts: outFacts, lead, numberLast, lasting };

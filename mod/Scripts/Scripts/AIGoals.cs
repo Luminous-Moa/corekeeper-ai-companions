@@ -123,13 +123,6 @@ public static class AIGoals
         // 목표 수 규칙 N1: every end but an overwrite is recorded here, once, with its outcome as it is (EndGoal comes here first)
         if (real && AIGoalCountSources.Current(out var cw, out var cp)) RecordEnded(cw, cp, Goal, e.Outcome, null, Time.realtimeSinceStartup, endSeq, timelineSeq);
         else if (real) RecordEnded(null, Entity.Null, Goal, e.Outcome, null, Time.realtimeSinceStartup, endSeq, timelineSeq);
-        // 기지 선택 실기 결함 1·2 (사용자 결정 2026-11-26): a take / counted store not of a plan that ended well — what it left in the bag is kept by
-        // the idle tidy (T3 · ⑥) until the next goal or plan (AIShare.TidyGoalEnded; off with chest sorting inactive)
-        if (real && (Goal.kind == GoalKind.Take || Goal.kind == GoalKind.Store) && Goal.item != ObjectID.None && AIGoalCountSources.Current(out var kw, out var kp))
-        {
-            AIBody.InventoryCounts(kw, kp).TryGetValue(Goal.item, out int bagAfter);
-            AIShare.TidyGoalEnded(Goal.kind, Goal.item.ToString(), Goal.count, Goal.keep, AITidyGoalKept.EndedWell(e), AIPlanner.Cur.Plan.Owns(Goal.source), bagAfter);
-        }
         Goal = new AIGoal();
         AIBrain.DestApproachClear();
         AIBrain.CraftScriptOnGoalCleared();
@@ -470,7 +463,6 @@ public static class AIGoals
         g.stepText = AIPlanner.StepTextOf(source);   // a plan step's goal: the plan's step now (ApplyStepExtras sets the step it started)
         Goal = g;
         if (g.IsReal) AIPlanner.HostHeldRelease("goal");   // 안 쓰는 물건 정리 X2 (design 2-9): a real goal is a movement — the host's stop is released (while chest sorting is active)
-        if (g.IsReal) AIShare.TidyGoalKeptRelease("goal");   // 기지 선택 실기 결함 1·2: an ended goal's kept items are kept until the next goal (사용자 결정 2026-11-26)
         S.Completion = S.Blocked = "";
         S.CompletionTimelineSeq = 0; S.BlockedTimelineSeq = 0;
         S.CompletionUnix = 0; S.BlockedUnix = 0;
@@ -622,6 +614,17 @@ public static class AIGoals
     // at once (not up to 0.5 s later), so the step completes before the "기술 끝" call is sent with stale choices.
     public static void CheckSoon() => _lastGoalCheck = AIRunGate.GoalCheckNow;
 
+    internal static bool EndUnconfirmedDrop(World server, Entity player, float now, int answerReport = 0)
+    {
+        var drop = AIInventory.DropFor(Goal);
+        if (drop?.Unconfirmed != true || AIBrain.InCombatNow || AIVitals.DownLossPending) return false;
+        string summary = drop.Summary();
+        var end = EndIn(StepPath.Unconfirmed, summary, summary);
+        end.AnswerReport = answerReport;
+        EndGoal(server, player, now, end, EndOrder.ClearStopReport, summary);
+        return true;
+    }
+
     public static bool CheckDone(World server, Entity player, float now)
     {
         if (!Goal.IsReal || !AIRunGate.GoalCheckDue(now, _lastGoalCheck)) return false;
@@ -639,6 +642,7 @@ public static class AIGoals
         var refreshProf = AIFrameProf.S("goals.refresh");
         RefreshCompletion(server, player, now);
         refreshProf.Dispose();
+        if (EndUnconfirmedDrop(server, player, now)) return true;
         // 분해 검수 고칠 것 1 (2026-11-11): the goal's one salvage request was processed but the result was not fully seen
         // (the ScrapPart fell to the ground, or the change was not read). The item may be gone, so the goal does not stay
         // with its item and slot: it is closed as it is — not as completed — and the upper LLM is told the fact.
@@ -656,11 +660,16 @@ public static class AIGoals
             return true;
         }
         if (!MeasuredStep(Goal) || !CompletionObserved || AIBrain.InCombatNow) return false;   // re-review A: count-less farm/cook mode is unmeasured
+        // Hold completion while an explicit gather-PlayerGrave break is still settling own-grave recovery/bag-tidy/AIGrave.Opened.
+        if (Goal.kind == GoalKind.Gather && AIBody.Current is BreakSkill graveBreak && graveBreak.GraveRecoveryPending) return false;
         string detail = S.Completion;
         if (AIBrain.GatherMoreHold(server, player, now, ref detail)) return false;   // gathermore: past the count the step goes on until a stop condition (Core/AIGatherMore.cs); detail = the stop's words
         AIPlayerSpikeMod.Log("GOAL completed by its observed condition: " + detail);
         var endProf = AIFrameProf.S("goals.end");
-        EndGoal(server, player, now, EndIn(StepPath.Finished, detail, ExpRun.ProgramCompletedWhy), EndOrder.ClearStopReport, "단계 완료 조건 충족(프로그램이 완료)");
+        bool dropObs = Goal.kind == GoalKind.Drop && !string.IsNullOrEmpty(detail);
+        var doneIn = EndIn(StepPath.Finished, detail, dropObs ? detail : ExpRun.ProgramCompletedWhy);
+        doneIn.KeepCauseOnComplete = dropObs;
+        EndGoal(server, player, now, doneIn, EndOrder.ClearStopReport, "단계 완료 조건 충족(프로그램이 완료)");
         endProf.Dispose();
         return true;
     }
@@ -854,8 +863,15 @@ public static class AIGoals
     // 30 minutes (BlockRepeat: its count and words)
     public static void EndBlocked(World server, Entity player, float now, string why, StepWhy kind = StepWhy.None, int againN = 0, string againWords = null, bool moveBlocked = false, IReadOnlyList<string> relatedItems = null, bool hasFacilityAccessBlock = false, long directFailActId = 0, FacilityNoPathRef liveNoPath = default)
     {
-        AIPlayerSpikeMod.Log("GOAL ended not done (the ① rules found the step blocked): " + why);
         var x = EndIn(StepPath.ExecBlocked, why, BlockedWhy + ": " + why);
+        var drop = AIInventory.DropFor(Goal);
+        if (drop?.Confirmed > 0)
+        {
+            string summary = drop.Summary() + " · " + why;
+            x.Detail = summary;
+            x.EndWhy = summary;
+        }
+        AIPlayerSpikeMod.Log("GOAL ended not done (the ① rules found the step blocked): " + x.Detail);
         x.Why = kind; x.AgainN = againN; x.AgainWords = againWords;
         x.MoveBlocked = moveBlocked;
         x.HasFacilityAccessBlock = hasFacilityAccessBlock;

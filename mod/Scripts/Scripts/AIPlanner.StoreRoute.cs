@@ -1,6 +1,6 @@
 // AIPlanner — the plan queue's side of 상자분류정리 K5 (2026-11-16, work/2026-11/2026-11-15-상자분류정리/design.md 4-3 · 7-2 K5; the rules are
-// Core/AIStoreRoute.cs and AIChestSort.Expand, the facts AIShare.StoreRoute.cs). Only behind AITestSwitches.ChestSortActive — off, every entry
-// returns at once, no step is marked or replaced and nothing is said (the plans run as before, byte for byte).
+// Core/AIStoreRoute.cs and AIChestSort.Expand, the facts AIShare.StoreRoute.cs). Role routing depends on ChestSortActive.
+// An explicit main-base tidy is expanded before role routing, regardless of the switch.
 //  - StoreRouteMark (Apply, beside ChestMarkPlan): the received LLM store steps into the main base marked; their where stays as written
 //  - StoreRouteGate (StartNextStep · StartCurrentStep · StartMovedStep, right after ChestStepGate, before CheckGoal): a marked store is put
 //    into role chests — its place taken by route steps (kind route, "store <item> [n] chest:x,y"); no table / no roles → as named (no
@@ -31,6 +31,73 @@ public static partial class AIPlanner
             if (n > 0) AIPlayerSpikeMod.Log($"STORE-ROUTE {AIAgent.Cur.Name}: report #{_reqReport} {n} store step(s) marked for the role chests (the where as written): {string.Join(" → ", steps.FindAll(s => s.StoreRoute).ConvertAll(s => s.Text))}");
         }
         catch (Exception e) { AIPlayerSpikeMod.LogError("planner: store route marks failed (the steps as given)", e); }
+    }
+
+    private static bool IsPlannedTidy(PlanStep step)
+    {
+        return AIInventoryGoalForm.IsTidy(step) && S.Plan.KindOf(step) == null && GoalSource.IsLlm(S.Plan.Source);
+    }
+
+    private static List<PlanStep> TidyRows(World server, Entity player, out ChestBlock block)
+    {
+        if (!AtMainBase(server, player))
+        {
+            block = new ChestBlock(StepWhy.WrongWhere, "가방 정리는 본 기지에서만 가능 — 본 기지로 귀환한 뒤 다시 시도");
+            return null;
+        }
+        if (AIInventory.Gate(server, player) is string why)
+        {
+            block = ChestBlock.Unknown($"가방 정리 준비 불가 — {why}");
+            return null;
+        }
+        int from = S.Plan.Index + 1;
+        var rest = new List<PlanStep>();
+        ShareWalk walk;
+        if (!S.Plan.HasNext) walk = new ShareWalk();
+        else
+        {
+            PlanWorld world = null;
+            using (var plans = new AITunnel.MaterialPlans())
+            {
+                rest = PlanFrom(server, player, from, ref world, plans);
+                walk = AIPlanMaterials.Walk(rest, world, from).ShareWalk;
+            }
+            TidyBagNeeds.ProtectLater(rest, walk, s =>
+            {
+                if (s.Do == "use") return AIBrain.TryDeclaredItemPublic(s.Item, out _, out string name) ? name : null;
+                return S.Plan.KindOf(s.Origin) == null && AIBrain.TryItemPublic(s.Item, out ObjectID id, out _) ? id.ToString() : null;
+            });
+        }
+        return AIShare.TidySteps(server, player, rest, walk, out block);
+    }
+
+    private static bool TidyGate(World server, Entity player, ref PlanStep st, float now)
+    {
+        if (!IsPlannedTidy(st)) return false;
+        List<PlanStep> rows;
+        ChestBlock block;
+        try { rows = TidyRows(server, player, out block); }
+        catch (Exception e)
+        {
+            AIPlayerSpikeMod.LogError("planner: cannot prepare bag tidy", e);
+            rows = null;
+            block = new ChestBlock(StepWhy.ChestUnknown, "가방 정리에 필요한 물품과 상자 상태를 확인하지 못함");
+        }
+        if (rows != null && rows.Count > 0)
+        {
+            // The item selectors already reported every skipped row. Only a complete miss holds the plan here.
+            if (S.Plan.ReplaceTidy(st, rows))
+            {
+                S._shareWalkDirty = true;
+                st = S.Plan.Current;
+                AIPlayerSpikeMod.Log($"PLAN {AIAgent.Cur.Name}: by=code:tidy {string.Join(" → ", rows.ConvertAll(x => x.Text))}");
+                return false;
+            }
+            block = new ChestBlock(StepWhy.ChestUnknown, "현재 계획의 가방 정리 단계를 교체할 수 없음");
+        }
+        if (block != null) StepCannotStart(server, player, now, st, block.Words, false, block);
+        else RoutePass(server, player, st, "본 기지에 정리할 물건 없음");
+        return true;
     }
 
     // 4-3-2 2 · 3: true when st was handled (the caller returns); st may come back as the first route step that starts now
@@ -145,6 +212,11 @@ public static partial class AIPlanner
     private static bool StoreRouteFirst(World server, Entity player, float now)
     {
         var c = S.Plan.Current;
+        if (IsPlannedTidy(c))
+        {
+            DeferReceivedFirstStep(server, player, now, "새 계획 1단계 가방 정리 준비", "received plan: tidy next tick", "본 기지 가방 정리 준비");
+            return true;
+        }
         if (!AITestSwitches.ChestSortActive || c == null || S.Plan.KindOf(c) != null || !c.StoreRoute) return false;
         try
         {

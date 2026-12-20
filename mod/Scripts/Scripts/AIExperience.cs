@@ -281,7 +281,7 @@ public static class AIExperience
             if (g.kind == GoalKind.Craft && Alive(s.server, s.player)) { var cs = CraftState(s.server, s.player, g.item); r.Open.craftMissing = cs.miss; r.Open.craftStation = cs.st; }
             if (g.kind == GoalKind.Place && Alive(s.server, s.player)) r.Open.placeSlot = AIBasePlanPlace.GoalMainPlanSlotState(s.server, s.player, g.item, g.where);
             string run = r.Open.run;
-            if (r.GoalEnd(g, why, end.Outcome, end.Cls, got, c, WorkArea(s), x))
+            if (r.GoalEnd(g, why, end.Outcome, end.Cls, got, c, WorkArea(s), x, keepCauseOnComplete: end.KeepCauseOnComplete))
             {
                 s.failRefs.EndRun(run);
                 s.lastEndedKey = KeyOf(g);

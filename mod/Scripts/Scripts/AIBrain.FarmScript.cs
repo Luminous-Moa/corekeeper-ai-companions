@@ -99,6 +99,7 @@ public static partial class AIBrain
         public int ApproachGoalRev = -1;
         public FarmRole ApproachRole;
         public string ApproachTargetKey = "";
+        public string ApproachHandbackPartialKey = "";
         public int ApproachWorkMarkRev = -1;
         public int ApproachWorkConfirmed, ApproachWorkHarvested;
         public int LastApproachBlockRev = -1;
@@ -190,6 +191,7 @@ public static partial class AIBrain
         run.ApproachGoalRev = rev;
         run.ApproachRole = FarmRole.None;
         run.ApproachTargetKey = "";
+        run.ApproachHandbackPartialKey = "";
         run.ApproachWorkMarkRev = -1;
         run.ApproachWorkConfirmed = 0;
         run.ApproachWorkHarvested = 0;
@@ -304,7 +306,13 @@ public static partial class AIBrain
             return false;
         }
 
-        bool ok = AIFarm.GoOptionEx(server, player, me, at, what, why, curKey, ref searchBudget, out walk, out running, out budgetExhausted, designated);
+        bool handbackPartial = run.ApproachGoalRev == rev
+            && !string.IsNullOrEmpty(run.ApproachHandbackPartialKey)
+            && string.Equals(run.ApproachHandbackPartialKey, targetKey, StringComparison.Ordinal);
+
+        bool ok = AIFarm.GoOptionEx(server, player, me, at, what, why, curKey, ref searchBudget, out walk, out running, out budgetExhausted, designated, bypassPlanNone: handbackPartial);
+        if (running && handbackPartial)
+            run.ApproachHandbackPartialKey = "";
         if (running && box != null) box.AnyWalking = true;
         if (budgetExhausted && box != null) box.BudgetExhausted = true;
         if (ok && run.LastApproachBlockRev == rev
@@ -313,12 +321,16 @@ public static partial class AIBrain
             run.LastApproachBlockRev = -1;
             run.LastApproachBlock = default;
         }
-        if (!ok && !running && !budgetExhausted && canApproach && !exhausted)
+        if (!ok && !running && !budgetExhausted)
         {
-            string failWhy = AIFarm.LastGoFailWhy();
-            run.ApproachDeferredKeys[targetKey] = failWhy ?? "";
-            RegisterFarmApproachCandidate(box, role, at, what, designated, targetKey, failWhy);
-            approachDeferred = true;
+            if (handbackPartial) run.ApproachHandbackPartialKey = "";
+            if (canApproach && !exhausted)
+            {
+                string failWhy = AIFarm.LastGoFailWhy();
+                run.ApproachDeferredKeys[targetKey] = failWhy ?? "";
+                RegisterFarmApproachCandidate(box, role, at, what, designated, targetKey, failWhy);
+                approachDeferred = true;
+            }
         }
         return ok;
     }
@@ -398,6 +410,7 @@ public static partial class AIBrain
         int rev = AIGoals.GoalRevision;
         if (run.ApproachGoalRev != rev)
             ResetFarmApproachState(run, rev);
+        run.ApproachHandbackPartialKey = "";
         if (!string.IsNullOrEmpty(probe.TargetKey))
             run.ApproachTargetKey = probe.TargetKey;
         run.LastApproachBlockRev = -1;
@@ -413,7 +426,18 @@ public static partial class AIBrain
         run.ApproachDeferredKeys.Clear();
         run.ApproachDeferredMapRev = AITravel.MapRev;
         if (probe.RouteSteps >= 0 && !probe.RoutePartial)
+        {
+            run.ApproachHandbackPartialKey = "";
             AIWayLayer.Memory.Planned(new int2(probe.X, probe.Y), WayPlanSays.Found, "", $"farm:go:{probe.X},{probe.Y}");
+        }
+        else if (probe.RouteSteps >= 0 && probe.RoutePartial && !string.IsNullOrEmpty(probe.TargetKey))
+        {
+            run.ApproachHandbackPartialKey = probe.TargetKey;
+        }
+        else
+        {
+            run.ApproachHandbackPartialKey = "";
+        }
     }
 
     private static void FarmScriptBlockFromApproach(World server, Entity player, float now, DestApproachBlock block)
@@ -422,6 +446,7 @@ public static partial class AIBrain
         int rev = AIGoals.GoalRevision;
         if (run.ApproachGoalRev != rev)
             ResetFarmApproachState(run, rev);
+        run.ApproachHandbackPartialKey = "";
 
         string key = block.TargetKey ?? "";
         if (!string.IsNullOrEmpty(key) && !run.ApproachExhaustedKeys.Add(key))
@@ -1242,6 +1267,8 @@ public static partial class AIBrain
         var meta = run.PendingStartMeta;
         var box = run.PendingStartBox;
         ClearPendingStart(run);
+        if (run.ApproachGoalRev == AIGoals.GoalRevision)
+            run.ApproachHandbackPartialKey = "";
 
         try
         {
@@ -1473,6 +1500,7 @@ public static partial class AIBrain
         int rev = AIGoals.GoalRevision;
         bool hasApproach = box != null && box.ApproachProbe.Eligible;
         string approachBlockedWhy = run.LastApproachBlockRev == rev ? (run.LastApproachBlock.Why ?? "") : "";
+        bool runningUnownedTravel = cur is TravelSkill && !cur.UserCommand;
 
         var f = new FarmScriptFacts
         {
@@ -1508,11 +1536,12 @@ public static partial class AIBrain
             HarvestWaitSec = box?.HarvestWaitSec ?? 0,
             HeldCount = box?.HeldTiles.Count ?? 0,
             Running = cur != null,
+            RunningUnownedTravel = runningUnownedTravel,
             AnyWalking = box?.AnyWalking ?? false,
             BudgetExhausted = box?.BudgetExhausted ?? false,
             CheckDoneDeferred = IsCheckDoneDeferred(server, player, o.health),
             RunningFarmWait = cur != null && !string.IsNullOrEmpty(cur.Key) && cur.Key.StartsWith("farmwait:", StringComparison.Ordinal),
-            RunningWalkingForward = IsFarmWalkingForward(run, cur, now),
+            RunningWalkingForward = !runningUnownedTravel && IsFarmWalkingForward(run, cur, now),
             MinimalBuild = minimal,
             FilteredAllFarmRows = box != null && box.SuppliedFarmKeys.Count > 0 && survivingFarmRows == 0,
             SelectedPlantSeed = settledPlantSeed,

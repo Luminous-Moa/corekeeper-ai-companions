@@ -19,6 +19,7 @@ public class TunnelSkill : AISkill
     private int _wallsMined, _steps;
     private int2 _childTarget;
     private bool _minedTarget, _goneOnArrival;
+    private HashSet<int2> _immuneReplanned;
     private const int MaxWalkSegment = 30;
     private Dictionary<ObjectID, int> _invBefore;
     private float _lastProgress;
@@ -181,6 +182,27 @@ public class TunnelSkill : AISkill
         _lastProgress = now;
         _who = AIAgent.Cur?.Id ?? "";
         _originWorld = AIPlayerSpikeMod.WorldIdNow ?? "";
+        float3 startPos = AIBody.Pos(server, player);
+        if (AIVision.CanSee(startPos, _target))
+        {
+            var startTr = new AITileReader(server);
+            startTr.Read(_target, out var targetCell);
+            if (targetCell.HasWall && targetCell.HasImmune)
+            {
+                Status = SkillStatus.Failed;
+                SetFailure(FailureReasonFact.Fixed(AIMapWhy.ImmuneWallReason, AIMapWhy.ImmuneWallReason));
+                return false;
+            }
+        }
+        else if (AITravel.MapWhy(_target) == AIMapWhy.ImmuneWall)
+        {
+            string immWhy = UserCommand
+                ? "마지막 관측에서 게임 보호(피해 면역) 벽으로 기록됨(시야 밖 현재 상태 미확인 — 인근 열린 칸으로 이동해 재확인 필요)"
+                : AIMapWhy.ImmuneWallReason;
+            Status = SkillStatus.Failed;
+            SetFailure(FailureReasonFact.Fixed(immWhy, immWhy));
+            return false;
+        }
         var preClose = CloseWall;
         _preClose = preClose;
         _initAllowEdge = _allowEdge;
@@ -367,7 +389,7 @@ public class TunnelSkill : AISkill
         int bad = AITrip.RestChanged(p.path.Count,
             i => !wallAt.Contains(p.path[i]) ? AITrip.RestTile.Open : p.breaks.ContainsKey(p.path[i]) ? AITrip.RestTile.Break : AITrip.RestTile.Wall,
             i => AITravel.KnownWalkable(p.path[i]) || AIEdge.PassDoorTile(p.path[i]) && !AIEdge.IsWalkDoorTile(p.path[i]),
-            i => AIVision.CanSee(pos, p.path[i]) ? tr.HasWall(p.path[i], out _, out _, out _) : AITravel.MapWhy(p.path[i]) == AIMapWhy.Wall);
+            i => AIVision.CanSee(pos, p.path[i]) ? HasMineableWall(tr, p.path[i]) : AITravel.MapWhy(p.path[i]) == AIMapWhy.Wall);
         if (bad >= 0)
         {
             var c = p.path[bad];
@@ -764,6 +786,29 @@ public class TunnelSkill : AISkill
                 bool brk = plan.breaks.TryGetValue(w.p, out var bk);
                 if (!brk)
                 {
+                    if (AIVision.CanSee(pos, w.p))
+                    {
+                        var immTr = new AITileReader(server);
+                        immTr.Read(w.p, out var immCell);
+                        if (immCell.HasWall && immCell.HasImmune)
+                        {
+                            AITravel.ObserveView(server, player, true);
+                            AIBrain.ForgetPlan(_target);
+                            if (_targetIsWall && math.all(w.p == _target))
+                            {
+                                Finish(SkillStatus.Failed, SummaryFact(server, player, AIMapWhy.ImmuneWallReason, AIMapWhy.ImmuneWallReason));
+                                return false;
+                            }
+                            if ((_immuneReplanned ?? (_immuneReplanned = new HashSet<int2>())).Add(w.p))
+                            {
+                                AIPlayerSpikeMod.Log($"SKILL 파들어가기: step {_steps}: midway wall ({w.p.x},{w.p.y}) is immune; replanning detour");
+                                return NextStep(server, player, now, null);
+                            }
+                            SetWorkKey(Key, FailureWorkKeyFact.Named(Key, "dig:#,#"));
+                            Finish(SkillStatus.Failed, SummaryFact(server, player, $"경유 벽 ({w.p.x},{w.p.y})이 {AIMapWhy.ImmuneWallReason}", "경유 벽 (#,#)이 " + AIMapWhy.ImmuneWallReason, $"({w.p.x},{w.p.y})"));
+                            return false;
+                        }
+                    }
                     bool inEdgeOk = EdgeOk != null && EdgeOk.Contains(w.p);
                     string edgeStop = AIBaseGuard.TunnelMineProtectedWallStop(AIEdge.IsProtectedWall(w.p), _targetIsWall && math.all(w.p == _target), _allowEdge, inEdgeOk);
                     if (edgeStop != null)
@@ -824,6 +869,8 @@ public class TunnelSkill : AISkill
         while (i < last && (AITravel.KnownWalkable(path[i + 1]) || AIEdge.PassDoorTile(path[i + 1]) && !AIEdge.IsWalkDoorTile(path[i + 1]))) i++;
         return i;
     }
+
+    private static bool HasMineableWall(AITileReader tr, int2 t) { tr.Read(t, out var cell); return cell.HasWall && !cell.HasImmune; }
 
     // The plan says open where the walk cannot go: the cached route to this target is dropped (the next option plans
     // afresh) and the skill stops with that fact, instead of a walk child failing at 0.0 s.
@@ -1055,6 +1102,17 @@ public class TunnelSkill : AISkill
             }
             if (down) { Finish(SkillStatus.Failed, SummaryFact(server, player, "AI가 쓰러짐", "AI가 쓰러짐"), SkillEnd.Down); return false; }
             int2 k = _childTarget;
+            if (c is MineSkill && c.Reason == AIMapWhy.ImmuneWallReason && !(_targetIsWall && math.all(k == _target)))
+            {
+                AITravel.ObserveView(server, player, true);
+                AIBrain.ForgetPlan(_target);
+                if ((_immuneReplanned ?? (_immuneReplanned = new HashSet<int2>())).Add(k))
+                {
+                    AIPlayerSpikeMod.Log($"SKILL 파들어가기: step {_steps}: midway mine ({k.x},{k.y}) hit immune wall; replanning detour");
+                    return NextStep(server, player, now, null);
+                }
+                SetWorkKey(Key, FailureWorkKeyFact.Named(Key, "dig:#,#"));
+            }
             // where the AI was when it failed, not only the child's target: a walk segment's target is a point ahead on
             // the route, so "같은 칸 (-35,50)" read as if the AI stood there while it was stuck 26 tiles back at (-61,52)
             // (2026-11-04 memory test, walk to a remembered Furnace)
@@ -1093,11 +1151,11 @@ public class TunnelSkill : AISkill
         return text;
     }
 
-    private FailureReasonFact SummaryFact(World server, Entity player, string why, string whyShape)
+    private FailureReasonFact SummaryFact(World server, Entity player, string why, string whyShape, string target = null)
     {
         SummaryTail(server, player, out string tail, out string tailShape);
         string text = (why ?? "") + tail;
-        return new FailureReasonFact(text, (whyShape ?? why ?? "") + tailShape, text, null, false);
+        return new FailureReasonFact(text, (whyShape ?? why ?? "") + tailShape, text, target, false);
     }
 
     // Steps a FastWalk tunnel directly without route planning; arriveNow lets callers signal immediate reach.

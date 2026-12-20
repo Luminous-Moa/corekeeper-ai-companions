@@ -593,7 +593,7 @@ public sealed partial class GatherScriptState
     GatherPick HandOffOre(IList<GatherRow> rows, GatherFacts f, GatherScriptParams P, List<int> visible, Func<GatherRow, bool> usable,
         Func<int, string, string, string, string, GatherPick> take, string where, string doing)
     {
-        if (!f.HandQ2 || f.FromAbove) return null;   // K3: no Q2 at a step the upper side decided
+        if (!f.HandQ2 || f.FromAbove || f.NoExplore) return null;   // K3: no Q2 at a step the upper side decided; no off-goal ore for non-explorable targets
         float now = f.Now;
         bool targetRuns = where == "target";
         if (targetRuns)

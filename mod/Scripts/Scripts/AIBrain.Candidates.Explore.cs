@@ -173,12 +173,14 @@ public static partial class AIBrain
                             if (AIVision.CanSee(o.pos, f.t))
                             {
                                 tr.Read(f.t, out var cell);
+                                if (cell.HasWall && cell.HasImmune) continue;
                                 isWall = cell.HasWall;
                                 isRoot = cell.HasRoot;
                             }
                             else
                             {
                                 byte mapWhy = AITravel.MapWhy(f.t);
+                                if (mapWhy == AIMapWhy.ImmuneWall) continue;
                                 isWall = mapWhy == AIMapWhy.Wall;
                                 isRoot = mapWhy == AIMapWhy.Root;
                             }
@@ -287,6 +289,7 @@ public static partial class AIBrain
                                 rejects.BaseEdge += frontierBlocked.BaseEdge + frontierBlocked.Placed;
                                 rejects.FillLimit += frontierBlocked.FillLimit;
                                 rejects.FillShort += frontierBlocked.FillShort;
+                                rejects.OutOfRange += frontierBlocked.RangeCap;
                             }
                             string note = MoveBlindRules.NoOfferNote(usableFrontier, ranOut, in rejects);
                             st._blindNote = note;
@@ -361,7 +364,7 @@ public static partial class AIBrain
                 if (AIVision.CanSee(o.pos, t))
                 {
                     tr.Read(t, out var cell);
-                    if (cell.HasWall) return WallStep(t, cell.Wall.tileset);
+                    if (cell.HasWall) return cell.HasImmune ? default : WallStep(t, cell.Wall.tileset);
                     if (cell.HasRoot) return RootStep(cell.Root.tileset);
                     if (!cell.Walkable) return FillStep(t, AIPlaceSpot.FillKindOf(cell));
                     return default;

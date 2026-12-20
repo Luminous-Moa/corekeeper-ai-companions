@@ -43,7 +43,17 @@ public static class AICombatArms
                 a.HasStats = AIVitals.HitStats(AIVitals.HitKey(it.objectID, false), out a.StatsPerHit, out _);
                 float cd = AIMotion.CooldownOf(it.objectID);
                 a.SwingSeconds = cd > 0f ? cd : P.SwingSeconds;
-                if (st != null && k == st.MeleeSlot) { a.Current = true; a.SeenSum = st.MyHitSum; a.SeenN = st.MyHitN; }
+                if (st != null && k == st.MeleeSlot)
+                {
+                    a.Current = true;
+                    if (st.MyHitN > 0
+                        && string.Equals(st.MyHitWeaponId, a.Id, StringComparison.Ordinal)
+                        && st.MyHitWeaponVar == it.variation)
+                    {
+                        a.SeenSum = st.MyHitSum;
+                        a.SeenN = st.MyHitN;
+                    }
+                }
             }
             res.Add(a);
         }
@@ -406,6 +416,7 @@ public static class AICombatArms
         if (!em.Exists(player) || !em.HasBuffer<ContainedObjectsBuffer>(player)) return res;
         var buf = em.GetBuffer<ContainedObjectsBuffer>(player, true);
         int end = AIBody.MainEnd(em, player, buf.Length);
+        bool poisoned = IsPoisonedHealingReduced(server, player);
         var seen = new HashSet<long>();
         for (int k = 0; k < end; k++)
         {
@@ -427,7 +438,7 @@ public static class AICombatArms
                 if (c.value < 0 && (c.id == "HealthAddition" || c.id == "HealthAdditionPercentage" || c.id == "HealOverTime")) hurts = true;
             }
             if (hurts) continue;
-            int heal = AICombatDecide.FoodHeal(conds, maxHp, effectivenessPct, CombatScriptParams.Default.EatHotExtraTicks);
+            int heal = AICombatDecide.FoodHeal(conds, maxHp, effectivenessPct, CombatScriptParams.Default.EatHotExtraTicks, poisoned);
             if (heal <= 0) continue;
             // 재검수 N2: a drink that heals and fills no hunger (HeartberrySoda, DistilledSlime) is a potion too
             res.Add(new CombatFood { Slot = k, Id = it.objectID.ToString(), Variation = it.variation, Heal = heal, HealsOverTime = hot,
@@ -435,12 +446,23 @@ public static class AICombatArms
         }
         return res;
     }
-    // the heal-over-time multiplier's % the game applies: 1 + SummarizedConditionsBuffer[ConditionID 105 =
-    // IncreasedHealthRegenEffectiveness] / 100 (HealFromConditionsSystem.cs:173 — 재확인 M3: not the effects buffer's 105)
+    // Returns true when live Poisoned reduces all healing (instant and over-time) to 25% without poison immunity.
+    public static bool IsPoisonedHealingReduced(World server, Entity player)
+    {
+        try
+        {
+            return EntityUtility.GetConditionValue(ConditionID.Poisoned, player, server) > 0
+                && EntityUtility.GetConditionValue(ConditionID.ImmuneToPoison, player, server) == 0;
+        }
+        catch { return false; }
+    }
+
+    // Returns the heal-over-time effectiveness modifier (%) from IncreasedHealthRegenEffectiveness.
     public static float HealEffectiveness(World server, Entity player)
     {
         if (!CombatScriptParams.Default.EatHealEffectiveness) return 0f;
-        try { return EntityUtility.GetConditionValue(ConditionID.IncreasedHealthRegenEffectiveness, player, server); } catch { return 0f; }
+        try { return EntityUtility.GetConditionValue(ConditionID.IncreasedHealthRegenEffectiveness, player, server); }
+        catch { return 0f; }
     }
 
     // 재확인 S7: the conditions eating this food gives, as GetConditionsOnConsume makes them (null + why when a part cannot be

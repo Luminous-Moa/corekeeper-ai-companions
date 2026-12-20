@@ -19,6 +19,7 @@ public sealed partial class CombatScriptSkill
     private CombatJumpState _jSaid = CombatJumpState.Idle; private bool _jStarted; private float _jHitWatchUntil = -1f; private bool _jHitCounted;
     private float _jSlowAt = -1f; private float3 _jSlowFrom; private int _jSlowLines;
     private float _jKeepSince = -1f, _jLineAt = -99f; private int _jLinesHeld;   // 검수 1 B2: the keep-away's start; S5: the state line's last time, lines held back
+    private float _jApproachSince = -1f; private int _jSoftRefusedFails = -1;
 
     // the target is a kind the jump body takes (P2: its only attack is a jump — 3000, 3008, 3021, 3022, 3026, 3027, 6839)
     internal static bool JumpKind(AICombatSense.Foe f)
@@ -26,37 +27,90 @@ public sealed partial class CombatScriptSkill
            && AICombatKind.JumpTellOk(f.Kind.JumpP != null ? f.Kind.JumpP.Tell : 0f);   // 검수 1 I1: not Electro-Pest before it is measured
     private static JumpProfile JumpOf(AICombatSense.Foe f) => f != null && f.Kind != null && f.Kind.JumpP != null ? f.Kind.JumpP : JumpProfile.Red;
 
-    private CombatJumpIn JumpIn(World server, Entity player, float now, AICombatSense.Reads sense, AICombatSense.Foe target, bool handReady, float swingLeft, bool noStrike, bool dodgeOnly)
+    private CombatJumpIn JumpIn(World server, Entity player, float now, AICombatSense.Reads sense, AICombatSense.Foe target, bool handReady, float swingLeft, bool noStrike, bool dodgeOnly, bool allowSoftTrade = false)
         => new CombatJumpIn
         {
             Now = now, Me = new V2(sense.Me.x, sense.Me.z), Foe = new V2(target.Pos.x, target.Pos.z), HasTarget = true,
             Phase = target.JumpPhase, WindupLeft = target.JumpLeft, HasLand = target.JumpHasLand && now - target.JumpAirAt < 2f, Land = new V2(target.JumpLand.x, target.JumpLand.y),
             Walk = CombatScriptParams.Default.Walk * sense.MySlow, Ground = GroundNow(server, player, sense, now),
-            HandReady = handReady, SwingLeft = swingLeft, NoStrike = noStrike, DodgeOnly = dodgeOnly,
+            HandReady = handReady, SwingLeft = swingLeft, NoStrike = noStrike, DodgeOnly = dodgeOnly, AllowSoftTrade = allowSoftTrade,
         };
 
     private BodyInput JumpFight(World server, Entity player, float now, AICombatSense.Reads sense, AICombatSense.Foe target, EatOut eat, bool handReady, float swingLeft, bool hurt)
     {
+        var P = CombatScriptParams.Default;
         var J = JumpOf(target);
         if (!_jStarted)
         {
             _jStarted = true; _st.Stance = "싸움: 점프 몸";
-            AIPlayerSpikeMod.Log($"COMBAT-SCRIPT program fight=#{_st.FightN} body=jump kind={target.Id} e={target.E.Index} weapon=slot{_st.MeleeSlot} hp={sense.Hp} walk={CombatScriptParams.Default.Walk * sense.MySlow:F2} (slow me {sense.MySlow:F2}) {J.Text()} canClear={(J.CanClear(CombatScriptParams.Default.Walk * sense.MySlow) ? 1 : 0)} keepOut={J.KeepOut:F2}");
+            AIPlayerSpikeMod.Log($"COMBAT-SCRIPT program fight=#{_st.FightN} body=jump kind={target.Id} e={target.E.Index} weapon=slot{_st.MeleeSlot} hp={sense.Hp} walk={P.Walk * sense.MySlow:F2} (slow me {sense.MySlow:F2}) {J.Text()} canClear={(J.CanClear(P.Walk * sense.MySlow) ? 1 : 0)} keepOut={J.KeepOut:F2}");
         }
-        var o = AICombatJump.Step(JumpIn(server, player, now, sense, target, handReady, swingLeft, _st.HoldNoStrike || _st.FleeRetry, false), _jm, J);
+        bool singleThreat = Math.Max(_st.Mine, _st.Threats) <= 1;
+        if (_st.JumpSoftTradeActive)
+        {
+            string endWhy = hurt ? "hurt" : _st.GuardOnly ? "guard" : _st.JumpDealtFirstStrike ? "hit" : !singleThreat ? "multiThreat" : sense.MySlow <= 0.05f ? "zeroSpeed" : sense.DotUncertain ? "dotUncertain" : null;
+            if (endWhy == null)
+            {
+                var curFacts = AICombatRules.Of(server, player, target, sense, _st, now);
+                if (!curFacts.Ok || !AICombatJump.CanAllowSoftTrade(false, false, singleThreat, sense.DotUncertain, sense.Hp, curFacts.MyMaxHp, sense.DotNow, curFacts.Taken.OneHit, curFacts.HitsToKill, P.JumpSoftTradeFails, P))
+                    endWhy = "conditionLost";
+            }
+            if (endWhy != null)
+            {
+                _st.JumpSoftTradeActive = false;
+                AIPlayerSpikeMod.Log($"COMBAT-SCRIPT jump soft-trade end fight=#{_st.FightN} e={target.E.Index} why={endWhy}");
+            }
+        }
+        else if (!_st.JumpSoftTradeUsed && !_st.GuardOnly && !_st.JumpDealtFirstStrike && singleThreat && sense.MySlow > 0.05f && !sense.DotUncertain && _st.JumpApproachSlowFails >= P.JumpSoftTradeFails && _jSoftRefusedFails != _st.JumpApproachSlowFails)
+        {
+            var sfFacts = AICombatRules.Of(server, player, target, sense, _st, now);
+            if (sfFacts.Ok && AICombatJump.CanAllowSoftTrade(_st.GuardOnly, _st.JumpSoftTradeUsed, singleThreat, sense.DotUncertain, sense.Hp, sfFacts.MyMaxHp, sense.DotNow, sfFacts.Taken.OneHit, sfFacts.HitsToKill, _st.JumpApproachSlowFails, P))
+            {
+                _st.JumpSoftTradeUsed = true;
+                _st.JumpSoftTradeActive = true;
+                AIPlayerSpikeMod.Log($"COMBAT-SCRIPT jump soft-trade start fight=#{_st.FightN} e={target.E.Index} fails={_st.JumpApproachSlowFails} oneHit={sfFacts.Taken.OneHit} hp={sense.Hp}/{sfFacts.MyMaxHp} hits={sfFacts.HitsToKill}");
+            }
+            else
+            {
+                _jSoftRefusedFails = _st.JumpApproachSlowFails;
+            }
+        }
+        var prevState = _jSaid;
+        bool fleePending = _st.FleePending(now);
+        var o = AICombatJump.Step(JumpIn(server, player, now, sense, target, handReady, swingLeft, _st.HoldNoStrike || _st.FleeRetry || fleePending, false, _st.JumpSoftTradeActive && !fleePending), _jm, J);
+        if (o.State == CombatJumpState.Approach)
+        {
+            if (_jApproachSince < 0f) _jApproachSince = now;
+        }
+        else
+        {
+            if (prevState == CombatJumpState.Approach
+                && _jApproachSince >= 0f && now - _jApproachSince >= 0.15f
+                && (o.State == CombatJumpState.KeepAway || o.State == CombatJumpState.Relocate)
+                && !_st.GuardOnly && !_st.JumpDealtFirstStrike && !_st.JumpSoftTradeActive && sense.MySlow > 0.05f
+                && (!o.CanClear || (sense.Ground.Built && sense.Ground.IsSlowAt(sense.Me.x, sense.Me.z))))
+            {
+                _st.JumpApproachSlowFails++;
+            }
+            _jApproachSince = -1f;
+        }
         JumpLines(o, now, sense, target, J, hurt);
-        TrackMeleeSwing(server, player, eat.Active);
+        TrackMeleeSwing(server, player, eat.Active, target, now);
         // 검수 1 B2: the keep-away (my walk cannot make the dodge) is no 'no progress' — and when it lasts JumpKeepAwayFleeSeconds the
         // fight is run away from (a slime is slow); no way to run: the jump body goes on (fight on / hold) — never the decision model
         _st.JumpKeepingAway = o.State == CombatJumpState.KeepAway || o.State == CombatJumpState.Relocate;   // 재검수 B3: a move off the slow floor is part of the keep-away (the door, the 8 s)
-        if (_st.JumpKeepingAway) { if (_jKeepSince < 0f) _jKeepSince = now; } else _jKeepSince = -1f;
-        if (_jKeepSince >= 0f && now - _jKeepSince >= CombatScriptParams.Default.JumpKeepAwayFleeSeconds)
+        if (_st.JumpKeepingAway)
+        {
+            if (_jKeepSince < 0f || DetourMadeProgressRecently(now)) _jKeepSince = now;
+        }
+        else _jKeepSince = -1f;
+        if (_jKeepSince >= 0f && now - _jKeepSince >= P.JumpKeepAwayFleeSeconds)
         {
             float kept = now - _jKeepSince; _jKeepSince = now;   // asked again only after the same stretch
             if (_st.GuardOnly)
             {
-                AIPlayerSpikeMod.Log($"COMBAT-SCRIPT jump keepaway-end fight=#{_st.FightN} e={target.E.Index} after {AIFmt.F(kept, 1)}s (guardOnly) — end guard help");
-                return EndGuardHelp($"동료 돕기 중단 — 점프 몸 {AIFmt.F(kept, 0)}초 물러나기");
+                AIPlayerSpikeMod.Log($"COMBAT-SCRIPT jump keepaway-end fight=#{_st.FightN} e={target.E.Index} after {AIFmt.F(kept, 1)}s (guardOnly) — handle guard approach fail");
+                return HandleGuardApproachFail(server, player, sense, target, $"점프 몸 {AIFmt.F(kept, 0)}초 물러나기", now);
             }
             AIPlayerSpikeMod.Log($"COMBAT-SCRIPT jump keepaway-flee fight=#{_st.FightN} e={target.E.Index} after {kept:F1}s of keeping away (walk {o.WalkHere:F2}, slow me {sense.MySlow:F2}) — run away (검수 1 B2)");
             return Leave(server, player, sense, target, $"점프 몸 — 걷기로 착지를 비킬 수 없어 {kept:F0}초 물러나기만 함", now, false, true);
@@ -64,10 +118,16 @@ public sealed partial class CombatScriptSkill
         var bi = BodyInput.Idle;
         if (eat.Active) bi.slot = eat.Slot; else if (_st.MeleeSlot >= 0 && _st.MeleeSlot < 10) bi.slot = _st.MeleeSlot;
         bi.face = new float2(o.FaceX, o.FaceY);
-        bi.primary = o.Primary && !eat.Active;
+        bi.primary = o.Primary && !eat.Active && !fleePending;
         bi.secondary = eat.Active && eat.Secondary;
         var want = new float2(o.MoveX, o.MoveY);
-        if (math.lengthsq(want) > 1e-6f) { bi.move = Walk(server, player, sense, want, now, o.State == CombatJumpState.Dodge ? 3 : 5); if (o.State == CombatJumpState.Dodge && math.lengthsq(bi.move) > 1e-6f) bi.face = bi.move; }
+        if (math.lengthsq(want) > 1e-6f)
+        {
+            bi.move = (o.State == CombatJumpState.Approach || o.State == CombatJumpState.Strike)
+                ? WalkToAttack(server, player, sense, target, want, J.SwingReach, now, 5)
+                : Walk(server, player, sense, want, now, o.State == CombatJumpState.Dodge ? 3 : 5);
+            if (o.State == CombatJumpState.Dodge && math.lengthsq(bi.move) > 1e-6f) bi.face = bi.move;
+        }
         else StopWalk();
         SlowCellLine(sense, now, math.lengthsq(bi.move) > 1e-6f);
         return bi;

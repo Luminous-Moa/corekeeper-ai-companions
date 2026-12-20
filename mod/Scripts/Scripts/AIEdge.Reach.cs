@@ -282,6 +282,8 @@ public static partial class AIEdge
         if (AIWayLayer.Memory.InRespawnGrace(now)) return false;
         if (!AIBrain.CombatScriptIsGuarding(e))
         {
+            if (AIBrain.CombatScriptGuardBreachCooldowns.IsApproachHeld(AIBrain.EntityKey(e), now))
+                return false;
             if (!AICombatRules.EvaluateGuardHelp(server, player, e, id, pos, dist, reach, now, AIBrain.CombatScriptRecoveryWait, out var ev))
             {
                 var logKey = (e.Index, ev.Why ?? "");

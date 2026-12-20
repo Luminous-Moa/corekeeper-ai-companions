@@ -232,7 +232,7 @@ internal static partial class AIWayLayer
         if (seen)
         {
             tr.Read(t, out var cell);
-            if (cell.HasWall) return CanPassWallOnEscape(server, dmg, byTileset, placed, edgeActive, t, cell.Wall.tileset);
+            if (cell.HasWall) return !cell.HasImmune && CanPassWallOnEscape(server, dmg, byTileset, placed, edgeActive, t, cell.Wall.tileset);
             bool walkableNow = cell.Walkable && !(cell.HasWater && !cell.HasBridge);
             if (cell.HasRoot) return CanPassRootOnEscape(server, getRootDmg, byRoot, walkableNow, true, cell.Root.tileset);
             bool obj = objBlocked != null && objBlocked.Contains(t);
@@ -244,6 +244,7 @@ internal static partial class AIWayLayer
             return AIWayRules.CanPassNonWallOnEscape(in nonWall);
         }
         if (!AITravel.TryGetObservedTile(t, out var obs)) return false;
+        if (obs.Why == AIMapWhy.ImmuneWall) return false;
         if (obs.Why == AIMapWhy.Wall) return CanPassWallOnEscape(server, dmg, byTileset, placed, edgeActive, t, obs.Tileset);
         if (obs.Why == AIMapWhy.Root) return CanPassRootOnEscape(server, getRootDmg, byRoot, false, false, obs.Tileset);
         if (obs.Why == AIMapWhy.Unknown) return true;

@@ -1,13 +1,20 @@
 // Inventory plan shape only. World checks, concrete slots and actual transfer results belong to AIInventory.
 public static class AIInventoryGoalForm
 {
+    public static bool NoItem(string item) => string.IsNullOrEmpty(item) || item == "null" || item == "none";
+
+    public static bool IsTidy(PlanStep step)
+        => step != null && step.Do == "store" && NoItem(step.Item)
+            && step.Count == -1 && step.Keep == -1 && step.Slot == -1
+            && (string.IsNullOrEmpty(step.Where) || step.Where == AIBasePick.Main || step.Where == AIWorldBaseSet.MainId);
+
     public static int CountFor(GoalKind kind, int count) => count < 0 && AIGoalKinds.IsInventory(kind) ? 1 : count < 0 && kind == GoalKind.Store ? 0 : count;
 
     public static string Check(PlanStep s)
     {
         if (!AIGoalKinds.TryWire(s.Do, out var kind) || (!AIGoalKinds.IsInventory(kind) && kind != GoalKind.Store)) return "가방·장비 목표가 아님";
         if (kind == GoalKind.Use) return UseForm(s);
-        bool hasItem = !string.IsNullOrEmpty(s.Item) && s.Item != "null" && s.Item != "none";
+        bool hasItem = !NoItem(s.Item);
         if (kind != GoalKind.Unequip && kind != GoalKind.Store && !hasItem) return "품목을 지정해야 함";
         if (kind == GoalKind.Unequip && !hasItem && string.IsNullOrEmpty(s.Where) && s.Slot < 0) return "벗을 품목이나 착용 슬롯을 지정해야 함";
         if (s.Keep < -1 || s.Keep > int.MaxValue || s.Slot < -1 || s.Slot > int.MaxValue) return "keep/slot 범위 밖";

@@ -78,7 +78,8 @@ public static partial class AIBrain
     private static ObjectID GatherHandOffOre(World server, AITileReader tiles, AICandidate c, HashSet<ObjectID> goal)
     {
         if (c.kind != "mine" || c.progress || c.toolShort) return ObjectID.None;
-        if (!tiles.HasWall(c.tile, out _, out bool ore, out int oreTs) || !ore || !TryOreObject(server, oreTs, out ObjectID item)) return ObjectID.None;
+        tiles.Read(c.tile, out var cell);
+        if (!cell.HasWall || cell.HasImmune || !cell.HasOre || !TryOreObject(server, cell.OreTileset, out ObjectID item)) return ObjectID.None;
         return goal.Contains(item) ? ObjectID.None : item;
     }
 
@@ -133,7 +134,7 @@ public static partial class AIBrain
         var side = new HashSet<string>(StringComparer.Ordinal);
         try { foreach (var x in AIPlanner.ExtraGoalsNow(server, player)) if (!x.Filled) side.Add(x.Item); } catch (Exception e) { AIPlayerSpikeMod.LogError("gather hand: extra goals failed", e); }
         var seen = new Dictionary<ObjectID, int>();
-        foreach (var w in o.wallTiles) if (w.ore && TryOreObject(server, w.oreTileset, out ObjectID id)) seen[id] = (seen.TryGetValue(id, out int n) ? n : 0) + 1;
+        foreach (var w in o.wallTiles) if (w.ore && !w.immune && TryOreObject(server, w.oreTileset, out ObjectID id)) seen[id] = (seen.TryGetValue(id, out int n) ? n : 0) + 1;
         for (int i = 0; i < cands.Count && i < rows.Count; i++)
         {
             var c = cands[i]; var r = rows[i];

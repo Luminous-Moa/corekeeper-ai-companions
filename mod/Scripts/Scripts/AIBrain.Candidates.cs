@@ -15,10 +15,13 @@ public static partial class AIBrain
         public readonly List<(int x, int y)> _pathBlockers = new List<(int, int)>();
         public string _pathBlockerGoal = "";
         public int _toolShortRed;
+        public bool _nonExploreGoal;
+        public int _nonExploreGoalRev = -1;
+        public bool _nonExploreVisible;
         public string _blockNote = "";
         public readonly List<string> _blockedTargets = new List<string>();
         public string _blockLogged = "";
-        public readonly Dictionary<long, (float at, int2 from, TunnelPlan plan, string why)> _plans = new Dictionary<long, (float, int2, TunnelPlan, string)>();
+        public readonly Dictionary<long, (float at, int2 from, TunnelPlan plan, string why, int mapRev)> _plans = new Dictionary<long, (float, int2, TunnelPlan, string, int)>();
         public readonly Dictionary<long, bool> _planUnseen = new Dictionary<long, bool>();
         public int _planDamage = -1;
         public float _planDamageLogAt = -999f;
@@ -69,7 +72,7 @@ public static partial class AIBrain
         AITileReader tr; AISkill cur; string curKey; int est; string estNote; int2 me; HashSet<int2> reach;
         HashSet<(int x, int y)> doorReach;   // 이동 문 고침 M1b (DoorReachable)
         List<AICandidate> lCraft; List<ObjectID> wanted; bool canMine, canFight, canRoot, canBreak; string noMine, noFight, noRoot, noBreak;
-        bool gatherOre; ObjectID wantedFirst; List<string> blocks; int toolRed; List<string> guardBlocks = new List<string>();
+        bool gatherOre; ObjectID wantedFirst; ObjectID gatherGoalItem; bool nonExploreGoal; bool nonExploreVisible; List<string> blocks; int toolRed; List<string> guardBlocks = new List<string>();
         List<AICandidate> lCont, lFollow, lMine, lDig, lRemember, lItem, lDigExplore, lOther, lCombat, lLife;
         List<SeenPlayer> mates;
         FollowHostState _followHost;
@@ -253,6 +256,9 @@ public static partial class AIBrain
             canBreak = AIBody.CanHitObject(server, player, out _, out noBreak);
             gatherOre = wanted.Count > 0;
             wantedFirst = gatherOre ? wanted[0] : ObjectID.None;
+            gatherGoalItem = Goal.IsReal && Goal.kind == GoalKind.Gather ? Goal.item : ObjectID.None;
+            nonExploreGoal = IsNonExploreGatherGoal(server, Goal);
+            nonExploreVisible = false;
             S._wantedNow = new List<ObjectID>(wanted);
             blocks = new List<string>(guardBlocks);
             toolRed = 0;   // easiest tool-short goal wall in this build (visible walls and tunnel plans to goal ores; 0 = none)
@@ -366,6 +372,9 @@ public static partial class AIBrain
             toolRed = MinRed(toolRed, AIExpedition.ExcludedToolRed(query));
             { string xn = AIExpedition.ExcludedGoalNote(query); if (xn != "") blocks.Add(xn); }
             _toolShortRed = toolRed;
+            _nonExploreGoal = nonExploreGoal;
+            _nonExploreGoalRev = AIGoals.GoalRevision;
+            _nonExploreVisible = nonExploreVisible;
             blocks.AddRange(AIPlaceSpot.TakeNoSpot(player));
             // the blocked targets
             SetBlockNote(blocks);
