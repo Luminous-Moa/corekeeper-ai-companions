@@ -11,19 +11,28 @@ import { SETUP_DIR } from './home.mjs';
 export const BASE_URL = 'https://api.openai.com/v1';
 const WHO = 'OpenAI API', KEY_CMD = 'setup.cmd key openai';
 
-export const cacheKey = (system) => 'ckai-' + crypto.createHash('sha256').update(system, 'utf8').digest('hex').slice(0, 16);
+export const cacheKey = (system, turnPrefix = '', cacheKeyHint = '') => {
+  const src = turnPrefix || cacheKeyHint ? `${system}\0${turnPrefix}\0${cacheKeyHint}` : system;
+  return 'ckai-' + crypto.createHash('sha256').update(src, 'utf8').digest('hex').slice(0, 16);
+};
 
 // The request body (exported for the tests and for verify).
-export function body({ model, effort, system, turn }) {
+export function body({ model, effort, system, turn, turnPrefix = '', cacheKeyHint = '' }) {
+  const userContent = turnPrefix
+    ? [
+      { type: 'input_text', text: turnPrefix, prompt_cache_breakpoint: { mode: 'explicit' } },
+      { type: 'input_text', text: turn },
+    ]
+    : [{ type: 'input_text', text: turn }];
   return {
     model, store: false,
     input: [
       { role: 'developer', content: [{ type: 'input_text', text: system, prompt_cache_breakpoint: { mode: 'explicit' } }] },
-      { role: 'user', content: [{ type: 'input_text', text: turn }] },
+      { role: 'user', content: userContent },
     ],
     ...(effort ? { reasoning: { effort } } : {}),
     prompt_cache_options: { mode: 'explicit', ttl: '30m' },
-    prompt_cache_key: cacheKey(system),
+    prompt_cache_key: cacheKey(system, turnPrefix, cacheKeyHint),
   };
 }
 
@@ -58,14 +67,14 @@ export async function ready({ key, cliDir = SETUP_DIR } = {}) {
 }
 
 // One call. Resolves {ok, text, usage, error, detail, detail_raw}; never throws. fetch: tests only.
-export async function call({ model, effort, system, turn, timeoutMs, signal, key, cliDir = SETUP_DIR, fetch } = {}) {
+export async function call({ model, effort, system, turn, turnPrefix = '', cacheKeyHint = '', timeoutMs, signal, key, cliDir = SETUP_DIR, fetch } = {}) {
   const Client = await loadSdk('openai', cliDir);
   const bad = before({ Client, key, timeoutMs, who: WHO, keyCmd: KEY_CMD, envVar: 'OPENAI_CUSTOM_HEADERS' });
   if (bad) return result(bad, key);
   const lim = limits(timeoutMs, signal);
   let r;
   try {
-    r = await client(Client, key, fetch).responses.create(body({ model, effort, system, turn }), { signal: lim.signal, timeout: timeoutMs });
+    r = await client(Client, key, fetch).responses.create(body({ model, effort, system, turn, turnPrefix, cacheKeyHint }), { signal: lim.signal, timeout: timeoutMs });
   } catch (e) {
     return result(fromThrown(e, { who: WHO, keyCmd: KEY_CMD, Client, timedOut: lim.timedOut(), aborted: lim.aborted() }), key);
   }

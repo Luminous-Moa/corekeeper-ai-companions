@@ -25,6 +25,8 @@ internal sealed class ReportFacts
     public string HostName = "";
     public int HostStillSeconds;
     public List<string> Gather;
+    public List<string> KnownGather;
+    public HashSet<string> PinnedCanDo;
     public List<GearAlertEvent> GearAlertEvents;
     public List<SmeltAlertEvent> SmeltAlertEvents;
     public FindEventFacts FindAlertFacts;
@@ -191,8 +193,11 @@ internal static class AIReportGather
         foreach (var kv in AIBody.MainCounts(server, player)) bagItems.Add((kv.Key.ToString(), kv.Value));
         string bagOutside = AIBagText.OutsideLine(AIBody.OutsideMain(server, player), AIInventory.MainStart(server, player), AIInventory.MainEnd(server, player));
         Lap.Mark("rg.obs");
-        F.Gather = AIKnowledge.KnownItems(server, player, F.OTiles, F.InvAll).ConvertAll(id => id.ToString());
-        AIReportWorldGather.CaptureFoodSources(server, player, F.O, F.Gather, out F.VisibleFoodSources, out F.DroppedFoods, out F.LearnedFoods, out F.VisibleFoodFailed, out F.LearnedFoodFailed);
+        var knownItems = AIKnowledge.KnownItems(server, player, F.OTiles, F.InvAll);
+        F.KnownGather = knownItems.ConvertAll(id => id.ToString());
+        F.PinnedCanDo = PinnedCanDoItems();
+        F.Gather = FilterGatherItems(server, player, knownItems, F.PinnedCanDo);
+        AIReportWorldGather.CaptureFoodSources(server, player, F.O, F.KnownGather, out F.VisibleFoodSources, out F.DroppedFoods, out F.LearnedFoods, out F.VisibleFoodFailed, out F.LearnedFoodFailed);
         F.HostInWorld = AIBody.TryHostPosition(server, out F.Host);
         F.HostName = AIBody.HostName();
         if (F.HostInWorld)
@@ -459,22 +464,88 @@ internal static class AIReportGather
         return tiles;
     }
 
-    // can_do.craft: craftable things with what the bag has against what one needs (hand recipes and stations in view), grouped by
-    // where they are made
+    private static HashSet<string> PinnedCanDoItems()
+    {
+        var pinned = new HashSet<string>(StringComparer.Ordinal);
+        void Add(string s) { if (!string.IsNullOrEmpty(s) && s != "null") pinned.Add(s); }
+        var g = AIBrain.Goal;
+        if (g != null && g.IsReal && g.item != ObjectID.None) Add(g.item.ToString());
+        if (S.Plan != null)
+        {
+            foreach (var st in S.Plan.KeepsSteps())
+            {
+                if (st == null) continue;
+                Add(st.Item);
+                Add(st.Second);
+            }
+        }
+        if (S.Extra != null && S.Extra.Items != null)
+        {
+            foreach (var x in S.Extra.Items)
+                if (x != null) Add(x.Item);
+        }
+        if (S.Orders != null)
+        {
+            foreach (var o in S.Orders.OpenAll())
+                if (o?.Goal != null) Add(o.Goal.Item);
+        }
+        return pinned;
+    }
+
+    private static List<string> FilterGatherItems(World server, Entity player, List<ObjectID> known, HashSet<string> pinned)
+    {
+        var result = new List<string>(known.Count);
+        for (int i = 0; i < known.Count; i++)
+        {
+            ObjectID id = known[i];
+            string name = id.ToString();
+            if (pinned != null && pinned.Contains(name)) { result.Add(name); continue; }
+            ObjectInfo info = PugDatabase.GetObjectInfo(id, 0);
+            if (info == null) continue;
+            int objType = (int)info.objectType;
+            bool isPetEgg = false;
+            if (objType == AIChestSort.TypeNonUsable && !info.isStackable)
+            {
+                Entity prefab = AIInventory.Prefab(server, new ContainedObjectsBuffer { objectData = new ObjectDataCD { objectID = id, amount = 1 } });
+                if (prefab != Entity.Null && server.EntityManager.HasComponent<ObjectCategoryTagsCD>(prefab))
+                    isPetEgg = ChestTags.Has(server.EntityManager.GetComponentData<ObjectCategoryTagsCD>(prefab).tagsBitMask, ChestTags.PetEgg);
+            }
+            var gf = new GatherFilterFacts
+            {
+                ObjectType = objType,
+                ObjectTypeName = info.objectType.ToString(),
+                TileType = (int)info.tileType,
+                IsStackable = info.isStackable,
+                IsSeed = objType == AIChestSort.TypePlaceable && AIFarm.IsSeed(server, id),
+                IsCookedFood = objType == AIChestSort.TypeEatable && AICook.IsCookedFood(server, id, 0),
+                IsSmeltOnly = objType == AIChestSort.TypeNonUsable && AISmelt.IsSmeltOnly(server, player, id),
+                HasCraftRecipe = objType == AIChestSort.TypePlaceable && info.requiredObjectsToCraft != null && info.requiredObjectsToCraft.Count > 0,
+                IsPetEgg = isPetEgg,
+            };
+            if (AIReportWorld.IsGatherCandidate(gf)) result.Add(name);
+        }
+        return result;
+    }
+
+    // can_do.craft: ready and pinned recipes keep full material lines; material-short recipes collapse to a station name summary
     private static void Craft(ReportFacts F)
     {
         World server = F.Server; Entity player = F.Player;
         var rows = new List<(string where, string item, int have)>();
         var lines = new Dictionary<string, CraftRecipeLine>(StringComparer.Ordinal);
+        var fullMap = new Dictionary<string, bool>(StringComparer.Ordinal);
         var idByName = new Dictionary<string, ObjectID>(StringComparer.Ordinal);
+        var pinned = F.PinnedCanDo;
         void Row(string where, ObjectID cid)
         {
             string name = cid.ToString();
             var m = AICraft.Materials(server, player, cid, 1, F.InvAll);
             int have = AICraft.HasMaterials(m) ? 2 : m.Exists(x => x.have > 0) ? 1 : 0;
+            bool isFull = have == 2 || m.Count == 0 || (pinned != null && pinned.Contains(name));
             rows.Add((where, name, have));
             idByName[name] = cid;
             if (!lines.ContainsKey(name)) lines[name] = new CraftRecipeLine { Item = cid.ToString(), Mats = m.ConvertAll(x => (x.id.ToString(), x.need, x.have)) };
+            if (!fullMap.ContainsKey(name) || isFull) fullMap[name] = isFull;
         }
         foreach (var cid in AICraft.HandRecipes(server, player)) Row("손", cid);
         F.Near = AICraft.StationsInView(server, player);
@@ -491,14 +562,20 @@ internal static class AIReportGather
         // station's (furnace) results: they go to can_do.smelt (AISmelt)
         foreach (var st in F.Near) { if (AICook.IsPotItem(server, st.id) || !AICraft.PrefabManual(server, st.id)) continue; foreach (var r in st.recipes) Row(st.id.ToString(), r); }
         var groups = AIPlaces.CraftGroups(rows, AIPlanReport.CraftMax, out int craftMore);
-        groups = AIPlaces.CapGroups(groups, x => lines[x].Text, AIPlanReport.CraftChars, ref craftMore);
+        groups = AIPlaces.CapGroups(groups, x => fullMap[x] ? lines[x].Text : x, AIPlanReport.CraftChars, ref craftMore);
         F.CraftMore = craftMore;
         F.CraftIds = new List<ObjectID>();
         F.CraftGroups = new List<CanDoCraftGroupFact>();
         foreach (var gr in groups)
         {
-            F.CraftGroups.Add(new CanDoCraftGroupFact { Where = gr.where, Items = gr.items.ConvertAll(x => lines[x]) });
-            foreach (var x in gr.items) if (idByName.TryGetValue(x, out ObjectID cid)) F.CraftIds.Add(cid);
+            var group = new CanDoCraftGroupFact { Where = gr.where };
+            foreach (var x in gr.items)
+            {
+                if (fullMap[x]) group.Items.Add(lines[x]);
+                else group.ShortItems.Add(x);
+                if (idByName.TryGetValue(x, out ObjectID cid)) F.CraftIds.Add(cid);
+            }
+            F.CraftGroups.Add(group);
         }
     }
 
@@ -507,7 +584,7 @@ internal static class AIReportGather
     {
         World server = F.Server; Entity player = F.Player;
         var expKeys = new List<string>();
-        foreach (var x in F.Gather) expKeys.Add(AIGoalKinds.Of(GoalKind.Gather).WireName + ":" + x);
+        foreach (var x in F.KnownGather) expKeys.Add(AIGoalKinds.Of(GoalKind.Gather).WireName + ":" + x);
         foreach (var cid in F.CraftIds) expKeys.Add(AIGoalKinds.Of(GoalKind.Craft).WireName + ":" + cid);
         expKeys.Add(AIGoalKinds.Of(GoalKind.Explore).WireName); expKeys.Add(AIGoalKinds.ExperienceKey(GoalKind.Explore, "", false, "dig")); expKeys.Add(AIGoalKinds.Of(GoalKind.Follow).WireName); expKeys.Add(AIGoalKinds.Of(GoalKind.Farm).WireName); expKeys.Add(AIGoalKinds.Of(GoalKind.Cook).WireName); expKeys.Add(AIGoalKinds.Of(GoalKind.Goto).WireName);
         foreach (var e in F.PlaceEntries) expKeys.Add(AIGoalKinds.Of(GoalKind.Place).WireName + ":" + e.id);

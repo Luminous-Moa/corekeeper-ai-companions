@@ -210,7 +210,11 @@ public static partial class AIBasePlanMove
         {
             if (here.State != BasePlanSlot.Free) return "taken";
             if (here.ForMove != "" && here.ForMove != m.Id) return "another move's";
-            if (AIBasePlanSlots.Fits(here, m.Item, m.W, m.H) == 0) return "kind";
+            string use = kind == "store" ? null : AIBasePlanRules.RowKindByName(m.Item);
+            var match = AIBasePlanSlots.RuntimeMatchProvider != null
+                ? AIBasePlanSlots.RuntimeMatchProvider(null, r.Slots, m.Item, m.W, m.H, use, false)
+                : AIBasePlanSlots.OptionsForRecord(r, AIBasePlanSlots.Key(m.Item, m.W, m.H, use));
+            if (!AIBasePlanSlots.CanUseSlot(here, m.Item, m.W, m.H, use, match, out _, out _)) return "kind";
             return "";
         }
         foreach (var s in r.Slots)
@@ -672,9 +676,13 @@ public static partial class AIBasePlanMove
         why = "";
         if (r.Moves.Exists(m => !m.Ended && m.EntX == x && m.EntY == y)) { why = "이미 옮기는 중"; return null; }
         string kind = AIBasePlanRules.KindOf(item);
+        string use = kind == "store" ? null : AIBasePlanRules.RowKindByName(item);
+        var match = AIBasePlanSlots.RuntimeMatchProvider != null
+            ? AIBasePlanSlots.RuntimeMatchProvider(null, r.Slots, item, w, h, use, false)
+            : AIBasePlanSlots.OptionsForRecord(r, AIBasePlanSlots.Key(item, w, h, use));
         var zones = r.Zones.FindAll(z => z.Kind == kind && (string.IsNullOrEmpty(zone) || z.Id == zone));
         BasePlanSlot slot = null;
-        foreach (var z in zones) { slot = AIBasePlanSlots.Pick(r.Slots.FindAll(s => s.Zone == z.Id && !(s.X == x && s.Y == y) && !r.Moves.Exists(o => !o.Ended && o.To == s.Id)), item, w, h, "", 0, null); if (slot != null) break; }   // not another open move's target
+        foreach (var z in zones) { slot = AIBasePlanSlots.Pick(r.Slots.FindAll(s => s.Zone == z.Id && !(s.X == x && s.Y == y) && !r.Moves.Exists(o => !o.Ended && o.To == s.Id)), item, w, h, "", 0, null, use: use, match: match); if (slot != null) break; }   // not another open move's target
         if (slot == null) { why = $"{kind} 구역에 {item} {w}×{h} 빈 자리가 없음"; return null; }
         var own = Owner(item, x, y, ledger, r.Slots, null);
         // review-D 확인10: a host's object keeps the asked-once rules — asked once with no yes: not put in; released or a yes for this target:

@@ -192,11 +192,11 @@ public static class AIBaseWidenDoorRun
     /// </summary>
     internal static bool WaitLook(World server, Entity player, BasePlanRecord rec, float now)
     {
-        if (rec == null || rec.DoorWait.Count == 0 && !rec.DoorStore.Exists(x => x.Member == Me)) return false;
+        if (rec == null || rec.DoorWait.Count == 0 && !rec.DoorStore.Exists(x => x.Member == Me && x.N > 0)) return false;
         if (_waitAt.TryGetValue(Me, out float at) && now < at) return false;
         _waitAt[Me] = now + 1f;
         long unix = AIBasePlan.Unix;
-        var mine = rec.DoorStore.Find(x => x.Member == Me);
+        var mine = rec.DoorStore.Find(x => x.Member == Me && x.N > 0);
         if (mine != null && StoreLeft(server, player, rec, mine, now)) return true;
         if (rec.DoorWait.Count == 0) return false;
         var tr = new AITileReader(server); var objs = AIBaseWidenSteps.Objs(server, player);
@@ -306,6 +306,7 @@ public static class AIBaseWidenDoorRun
     // 3.9 하1: this member's leftover doors into a base chest (the deposit chest of that item), said; gone from the bag: off the list
     static bool StoreLeft(World server, Entity player, BasePlanRecord rec, WidenDoorStore s, float now)
     {
+        if (s == null || s.N <= 0) { if (s != null) rec.DoorStore.Remove(s); return false; }
         if (!Enum.TryParse(s.Item, out ObjectID id)) { AIBaseWiden.StoreDone(rec, s, s.N); return false; }
         if (_storeNext.TryGetValue(Me + "|" + s.Item, out long nx) && AIBasePlan.Unix < nx) return false;   // X7 (review 하6): failed lately
         AIBody.InventoryCounts(server, player).TryGetValue(id, out int have);

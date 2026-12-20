@@ -27,7 +27,7 @@ public static partial class AIBasePlan
         if (string.IsNullOrEmpty(item)) return "station";
         try
         {
-            server = server ?? _readServer;
+            server = server ?? _liveServer ?? _readServer ?? _slotMatchCache.World;
             if (server != null && server.IsCreated && Enum.TryParse(item, out ObjectID id) && id != ObjectID.None)
             {
                 bool isChest = AIBase.IsChestItem(server, id);

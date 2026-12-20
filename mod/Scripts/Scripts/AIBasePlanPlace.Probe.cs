@@ -52,19 +52,19 @@ public static partial class AIBasePlanPlace
             if (scope == PlanScope.Old) return r;
             if (scope == PlanScope.WalkBack) { r.WalkBack = true; return r; }
             if (scope == PlanScope.Defer) { r.Handled = true; r.ConfirmedImpossible = true; return r; }
+            string use = AIBasePlan.PlaceUse(server, player, item);
             if (slots == null)
             {
                 r.Handled = true;
                 string gk = AIBasePlan.FirstWaitKey();
                 long waited = _firstSince.TryGetValue(gk, out long t0) ? now - t0 : 0;
                 bool firstOver = waited >= AIBasePlanSlots.FirstWaitMs;
-                bool holdStop = AIBasePlan.PlaceStops(AIBasePlanSlots.Key(item.ToString(), size.x, size.y), item.ToString(), out _);
+                bool holdStop = AIBasePlan.PlaceStops(AIBasePlanSlots.Key(item.ToString(), size.x, size.y, use), item.ToString(), out _);
                 if (pending && !firstOver && !holdStop) r.Waiting = true;
                 else r.ConfirmedImpossible = true;
                 return r;
             }
 
-            string use = AIBasePlan.PlaceUse(server, player, item);
             var dig = AIBasePlan.DigTodo();
             IList<BasePlanSlot> probeSlots = slots;
             for (int i = 0; i < slots.Count; i++)
@@ -81,7 +81,8 @@ public static partial class AIBasePlanPlace
                     };
                 }
             }
-            var ordered = AIBasePlanSlots.Ordered(probeSlots, item.ToString(), size.x, size.y, member, now, _holds, onlyId, use, dig: dig, near: NearSlotsFor(server, item, probeSlots));
+            var match = AIBasePlanSlots.MatchFor(server, probeSlots, item.ToString(), size.x, size.y, use);
+            var ordered = AIBasePlanSlots.Ordered(probeSlots, item.ToString(), size.x, size.y, member, now, _holds, onlyId, use, dig: dig, match: match, near: NearSlotsFor(server, item, probeSlots));
             bool accessBlocked = false;
             int triedCount = 0;
             BasePlanSlot stickyFar = null; string stickyWhy = "";
@@ -146,7 +147,7 @@ public static partial class AIBasePlanPlace
                 r.RouteWhy = ReferenceEquals(chosen, stickyFar) ? stickyWhy : firstWhy;
                 return r;
             }
-            if (accessBlocked || (dig != null && AIBasePlanSlots.Ordered(slots, item.ToString(), size.x, size.y, member, now, null, onlyId, use).Count > 0))
+            if (accessBlocked || (dig != null && AIBasePlanSlots.Ordered(slots, item.ToString(), size.x, size.y, member, now, null, onlyId, use, match: match).Count > 0))
             {
                 r.Handled = true; r.Waiting = true; return r;
             }

@@ -13,11 +13,17 @@ export const MAX_TOKENS = 16000;
 const WHO = 'Anthropic API', KEY_CMD = 'setup.cmd key anthropic';
 
 // The request body (exported for the tests and for verify).
-export function body({ model, effort, system, turn }) {
+export function body({ model, effort, system, turn, turnPrefix = '' }) {
+  const content = turnPrefix
+    ? [
+      { type: 'text', text: turnPrefix, cache_control: { type: 'ephemeral' } },
+      { type: 'text', text: turn },
+    ]
+    : turn;
   return {
     model, max_tokens: MAX_TOKENS,
     system: [{ type: 'text', text: system, cache_control: { type: 'ephemeral' } }],
-    messages: [{ role: 'user', content: turn }],
+    messages: [{ role: 'user', content }],
     thinking: { type: 'adaptive' },
     ...(effort ? { output_config: { effort } } : {}),
   };
@@ -46,14 +52,14 @@ export async function ready({ key, cliDir = SETUP_DIR } = {}) {
 }
 
 // One call. Resolves {ok, text, usage, error, detail, detail_raw}; never throws. fetch: tests only.
-export async function call({ model, effort, system, turn, timeoutMs, signal, key, cliDir = SETUP_DIR, fetch } = {}) {
+export async function call({ model, effort, system, turn, turnPrefix = '', timeoutMs, signal, key, cliDir = SETUP_DIR, fetch } = {}) {
   const Client = await loadSdk('@anthropic-ai/sdk', cliDir);
   const bad = before({ Client, key, timeoutMs, who: WHO, keyCmd: KEY_CMD, envVar: 'ANTHROPIC_CUSTOM_HEADERS' });
   if (bad) return result(bad, key);
   const lim = limits(timeoutMs, signal);
   let m;
   try {
-    m = await client(Client, key, fetch).messages.create(body({ model, effort, system, turn }), { signal: lim.signal, timeout: timeoutMs });
+    m = await client(Client, key, fetch).messages.create(body({ model, effort, system, turn, turnPrefix }), { signal: lim.signal, timeout: timeoutMs });
   } catch (e) {
     return result(fromThrown(e, { who: WHO, keyCmd: KEY_CMD, Client, timedOut: lim.timedOut(), aborted: lim.aborted() }), key);
   }

@@ -908,7 +908,7 @@ public class PlaceSkill : AISkill
             if (po.fail != null) return Retry(server, player, po.fail);
             if (!po.press) return new BodyInput { move = new float2(po.mx, po.my), slot = _slot, nudge = po.nudge };
         }
-        if (PlanSlot && !pressing && !AIBasePlanPlace.ClaimPlacement(_item, _spot.anchor))
+        if (PlanSlot && !pressing && !AIBasePlanPlace.ClaimPlacement(_item, _spot.anchor, server))
         {
             Status = SkillStatus.Cancelled;
             Reason = "기지 설계 자리가 바뀌었거나 다른 멤버가 사용 중";

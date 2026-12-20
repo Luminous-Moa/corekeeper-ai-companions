@@ -1197,6 +1197,10 @@
             "guid": "ab62cf539c824620b283fa74fd8fc622"
         },
         {
+            "path": "Scripts/Scripts/Core/AIBasePlanTools.cs",
+            "guid": "4f8c9b2e7a134d569e01b2c3d4e5f6a7"
+        },
+        {
             "path": "Scripts/Scripts/Core/AIBasePlanSpace.cs",
             "guid": "8ae486d38248d8641b5afed5baa03165"
         },
@@ -1209,8 +1213,16 @@
             "guid": "ee4133a6ec9f42b3a43ab8404eeb1187"
         },
         {
+            "path": "Scripts/Scripts/Core/AIBasePlanRooms.cs",
+            "guid": "66d7c68793c641ae9d9c617bade99d2c"
+        },
+        {
             "path": "Scripts/Scripts/Core/AIBasePlanPrefs.cs",
             "guid": "4f7c2a91e83b4d059a6e1b2c7d48e301"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIBasePlanPerimeter.cs",
+            "guid": "890262ab2dd54baabab6d9675bf9d4a7"
         },
         {
             "path": "Scripts/Scripts/Core/AIBasePlanNear.cs",
@@ -1255,6 +1267,10 @@
         {
             "path": "Scripts/Scripts/Core/AIBasePlanAsk.cs",
             "guid": "3bb54cac06974c738a8226f237675044"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIBasePlanAccess.cs",
+            "guid": "6a87558dcac54a85ab8bdb2a51b47374"
         },
         {
             "path": "Scripts/Scripts/Core/AIBaseMap.cs",

@@ -63,8 +63,9 @@ public static partial class AIBasePlanMove
     /// first among them), then the rest, ten at most.</summary>
     public static List<PlanMoveObject> Objects(BasePlanGrid g)
     {
+        int cap = g != null && g.In != null && g.In.MaxMoveObjects > 0 ? g.In.MaxMoveObjects : MaxObjects;
         var l = AllObjects(g);
-        if (l.Count > MaxObjects) l.RemoveRange(MaxObjects, l.Count - MaxObjects);
+        if (l.Count > cap) l.RemoveRange(cap, l.Count - cap);
         for (int i = 0; i < l.Count; i++) l[i].N = i + 1;
         return l;
     }
@@ -93,12 +94,15 @@ public static partial class AIBasePlanMove
             all.Add(m);
         }
         var l = all.FindAll(m => m.Misfit.Count > 0 && m.Uncapped);
-        l.AddRange(all.FindAll(m => m.Misfit.Count > 0 && !m.Uncapped));
-        l.AddRange(all.FindAll(m => m.Misfit.Count == 0));
+        l.AddRange(all.FindAll(m => m.Misfit.Count > 0 && !m.Uncapped && m.Movable));
+        l.AddRange(all.FindAll(m => m.Misfit.Count > 0 && !m.Uncapped && !m.Movable));
+        l.AddRange(all.FindAll(m => m.Misfit.Count == 0 && m.Movable));
+        l.AddRange(all.FindAll(m => m.Misfit.Count == 0 && !m.Movable));
         return l;
     }
 
-    // what does not fit: on a path / farm zone of the design before, outside every zone of its kind, the base point's four, a door's ring
+    // what does not fit: on a path / farm zone of the design before, outside every zone of its kind, the base point's four, a door's ring,
+    // and (when rich facts are present) non-generator station > 10 tiles from real chests or non-electric station adjacent to a generator
     static void Misfits(BasePlanGrid g, PlanMoveObject m)
     {
         var a = g.A; var prev = g.In.Previous;
@@ -118,6 +122,35 @@ public static partial class AIBasePlanMove
             }
         if (baseFour) m.Misfit.Add("기지 지점 4방");
         if (door) m.Misfit.Add("문 둘레");
+
+        // Rich-fact misfits (active only when ChestStocks or PowerRoles are supplied so legacy synthetic tests remain untouched)
+        if (!chest && (g.In.ChestStocks.Count > 0 || g.In.PowerRoles.Count > 0))
+        {
+            var realChests = AIBasePlanSpace.RealChests(g);
+            double bestRealDist = double.MaxValue;
+            foreach (var rc in realChests)
+            {
+                double d = Math.Sqrt((rc.x - m.X) * (rc.x - m.X) + (rc.y - m.Y) * (rc.y - m.Y));
+                if (d < bestRealDist) bestRealDist = d;
+            }
+            var role = g.In.PowerRoleOf(m.Obj.id);
+            // 1. Real chest > 10 tiles (generators do not craft from chests)
+            if (role != PowerRole.Source && realChests.Count > 0 && bestRealDist > AIBasePlanNear.CraftRange)
+                m.Misfit.Add("실제 상자 10칸 밖");
+            // 2. Non-electric station adjacent to a generator (wasting a powered neighbor slot)
+            if (role == PowerRole.None)
+            {
+                int[] dxs = { 1, -1, 0, 0 }, dys = { 0, 0, 1, -1 };
+                bool nextToGen = false;
+                for (int k = 0; k < 4 && !nextToGen; k++)
+                {
+                    int nx = m.X + dxs[k], ny = m.Y + dys[k];
+                    if (g.ObjAt.TryGetValue((nx, ny), out var nbr) && g.In.PowerRoleOf(nbr.id) == PowerRole.Source) nextToGen = true;
+                    else if (g.In.Devices.Exists(dev => dev.X == nx && dev.Y == ny && dev.PowerRole == PowerRole.Source)) nextToGen = true;
+                }
+                if (nextToGen) m.Misfit.Add("발전기 옆 비전기 시설(전기 자리 낭비)");
+            }
+        }
     }
     static bool Covers(BasePlanZone z, PlanMoveObject m)
     {
@@ -149,9 +182,9 @@ public static partial class AIBasePlanMove
         for (int y = m.Y; y < m.Y + m.H && !stand; y++) { stand |= W(m.X - 1, y) || W(m.X + m.W, y); }
         return stand ? "" : "칠 자리 없음(옮길 수 없음)";
     }
-    static bool Walk(BasePlanGrid g, int x, int y) => g.InPlan(x, y) && ".,dpg=rNT".IndexOf(g.At(x, y)) >= 0;
+    static bool Walk(BasePlanGrid g, int x, int y) => g.InPlan(x, y) && g.Walkable(x, y, allowOutsideOpen: false);
     // an object outside the range is struck from the open land round it too ('x' on an open tile — not an object's — outside the range)
-    static bool WalkOut(BasePlanGrid g, int x, int y) { if (Walk(g, x, y)) return true; if (!g.InPlan(x, y) || g.At(x, y) != 'x') return false; char c = g.A.At(x, y); return c == '.' || c == '='; }
+    static bool WalkOut(BasePlanGrid g, int x, int y) => g.InPlan(x, y) && g.Walkable(x, y, allowOutsideOpen: true);
 
     static readonly string[] Circled = { "①", "②", "③", "④", "⑤", "⑥", "⑦", "⑧", "⑨", "⑩" };
     /// <summary>2.4: one object's fact line — number, item, tile, size, owner, what does not fit, what keeps it.</summary>
@@ -266,7 +299,8 @@ public static partial class AIBasePlanRules
             var zone = v.Zones.Find(z => z.Id == to && z.Kind == kind) ?? v.Zones.Find(z => z.Kind == kind);
             if (zone == null) { v.Warnings.Add($"moves {n} 버림: {kind} 구역이 없음"); continue; }
             // kept past the cap, warned once; an AI's station outside the range is not counted
-            if (!obj.Uncapped && capped++ == AIBasePlanMove.MaxMoves) v.Warnings.Add($"moves: 한 답에 {AIBasePlanMove.MaxMoves}개 넘게 옮김(범위 밖 AI 시설은 세지 않음)");
+            int moveCap = g.In.OfflineAllMoves ? 6 : AIBasePlanMove.MaxMoves;
+            if (!obj.Uncapped && capped++ == moveCap) v.Warnings.Add($"moves: 한 답에 {moveCap}개 넘게 옮김(범위 밖 AI 시설은 세지 않음)");
             if (obj.Recent) v.Warnings.Add($"moves {n}: {obj.Obj.id}는 24시간 안에 옮긴 물건");                             // 3판 V3 (B): kept, warned
             var m = new BasePlanMove
             {

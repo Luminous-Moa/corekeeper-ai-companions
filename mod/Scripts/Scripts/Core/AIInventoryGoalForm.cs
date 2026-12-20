@@ -26,6 +26,9 @@ public static class AIInventoryGoalForm
         return null;
     }
 
+    public static string EquipTypeMismatch(string item)
+        => $"'{item}'은(는) 착용 장비 칸에 장착할 수 없음 — 도구·무기는 equip이 아니라 hold(손에 들기)를 써야 함";
+
     public const string UseFormError = "사용은 품목과 선택 슬롯, 한 번만";
     // use: an item (a name; InvalidSelector is a non-string), an optional slot of 0 or more, a count left out or 1; nothing else
     private static string UseForm(PlanStep s)

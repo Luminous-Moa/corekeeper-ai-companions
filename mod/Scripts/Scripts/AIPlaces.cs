@@ -1664,6 +1664,8 @@ public static partial class AIPlaceGoal
         public bool IsMaintenance;
         public bool IsPowerSource;
         public bool RequiresElectricity;
+        public bool WalkablePower;
+        public PowerRole PowerRole;
         public bool IsShared => AIFacilityRules.IsSharedBaseFacility(IsCraftStation, IsMaintenance, IsPowerSource);
     }
 
@@ -1699,12 +1701,18 @@ public static partial class AIPlaceGoal
         int craftingType = hasCrafting ? (int)em.GetComponentData<CraftingCD>(prefab).craftingType : -1;
         int recipeCount = AICraft.PrefabRecipes(server, id).Count;
 
+        bool isPowerSource = AIFacilityRules.IsPowerSource(isPlaceable, hasElectricity, sourceEnergy, isLever);
+        bool walkablePseudo = prefab != Entity.Null && em.HasComponent<PseudoTileCD>(prefab) && em.GetComponentData<PseudoTileCD>(prefab).tileType.IsWalkableTile();
+        bool walkablePower = (isPowerSource || hasElectricity) && (walkablePseudo || AIFacilityRules.WalkablePowerByName(id.ToString()));
+
         flags = new FacilityFlags
         {
             IsCraftStation = IsCraftStation(server, id),
             IsMaintenance = AIFacilityRules.IsMaintenance(isPlaceable, hasCrafting, craftingType, recipeCount),
-            IsPowerSource = AIFacilityRules.IsPowerSource(isPlaceable, hasElectricity, sourceEnergy, isLever),
+            IsPowerSource = isPowerSource,
             RequiresElectricity = requiresElectricity,
+            WalkablePower = walkablePower,
+            PowerRole = AIFacilityRules.PowerRoleOf(true, isPowerSource, requiresElectricity),
         };
         _facilityCache[id] = flags;
         return true;
@@ -1729,6 +1737,12 @@ public static partial class AIPlaceGoal
 
     internal static bool RequiresElectricity(World server, ObjectID id)
         => TryGetFacilityFlags(server, id, out var flags) && flags.RequiresElectricity;
+
+    internal static PowerRole PowerRoleOf(World server, ObjectID id)
+        => TryGetFacilityFlags(server, id, out var flags) ? flags.PowerRole : PowerRole.Unknown;
+
+    internal static bool IsWalkablePower(World server, ObjectID id)
+        => TryGetFacilityFlags(server, id, out var flags) && flags.WalkablePower;
 
     // Visible power-source facilities, kept separate from AICraft.StationsInView so crafting never treats them as craft stations.
     internal static List<AICraft.Station> PowerFacilitiesInView(World server, Entity player)

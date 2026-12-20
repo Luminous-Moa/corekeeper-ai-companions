@@ -3,8 +3,9 @@
 //      The default thresholds are past >= 0.5 or game >= 0.45. Gate errors and matches in GATE_RE
 //      also trigger a search.
 //   2. Calls role:front to generate queries when needed (default: claude-cli, claude-sonnet-5-5, effort low).
-//      The system prompt includes the game section of the memory index and the known game names.
-//      The turn includes the rest of the index, recent chat and the host's words.
+//      The system prompt holds only the member-independent shared rules so every member shares one cache and new
+//      discoveries never invalidate it. The turn includes the memory index, the character name, the game section,
+//      known game names, recent chat and the host's words (or [지금 상황]).
 //      The front accepts up to MEM_MAX memory queries and K_MAX game queries.
 //      On failure it can use fallbackQueries when memFrontFallback is on.
 //   3. Runs the queries against the member's context and adds one block of results to the turn.
@@ -54,10 +55,9 @@
 //   - by default the gate runs first. Only a need verdict or a gate error triggers query generation.
 //     With memFrontParallel:true or MEM_FRONT_PARALLEL=1 both calls start together. A negative verdict
 //     discards the generated queries (parallel_drop).
-//   - the query prompt: the index without its game section, a [지금 상황] block (≤ 3000 chars), the last chat lines, and
-//     "계기: …" last; the system is ONE for both turns (querySystemAll: the instruction with both paragraphs, the B1
-//     links — water, chest contents, blocked exits, avoid zones, placed stations, fields, plan decisions — and the B4
-//     heard lines as about p:<speaker> / find; the game section and the names stay last, so one cache serves both);
+//   - the query prompt: the index, character name, game section, known names, a [지금 상황] block (≤ 3000 chars),
+//     the last chat lines, and "계기: …" last; the system is ONE shared instruction for every member and both turns
+//     (querySystemAll: both paragraphs, the B1 links and the B4 heard lines, with no per-member name or view data);
 //   - if query generation fails (busy, timeout, parse, usage limit), fallbackQueries picks queries by trigger.
 //     The block marks them as defaults. Set memFrontFallback:false or MEM_FRONT_FALLBACK=0 to disable them.
 //   - the same situation again within SIT.REUSE_MS (memFrontSitReuseSec; same member, world, goal, why_ended, plan step,
@@ -637,15 +637,15 @@ const PROMPT2 = 'game의 target은 [게임 물건 이름] 목록에 있는 이�
   + "무엇을 가리키는지 기억을 봐야 아는 말('아까 그거', '하던 거')이면 첫 고르기에서 기억을 찾고, 두 번째 고르기에서 그 물건의 game 질의를 쓴다."
   + ' 앞서 건넸는지 확인할 때는 {"q":"about","target":"p:호스트"} 대신 goal 질의 {"q":"goal","key":"g:give:CopperSword"}를 쓴다(물건은 [게임 물건 이름]의 괄호 안 영어 이름).';
 export const WHEN_ALL = '- {"q": "when", "ago_min"';
-// B2 (design 1-3): ONE system for both turns — the host's words and the situation — so one cache serves both. The
-// query lines name what B1a/B1b linked into the graph (memgraph 'current memory' rows of near / about / find, the plan
-// decisions of goal, follow's names) and the B4 heard lines (about p:<speaker> / find; agreed with the B4 worker:
-// no new q kind). GAME_ADD and PROMPT2 are the 11-12 sim's, unchanged; the game section and the names stay last.
-const QUERY_SYS_ALL = (name) => `너는 Core Keeper 게임 속 캐릭터 ${name}다. 다음 행동을 정하기 전에, 보고 밖에 저장된 ${name}의 기억에서 무엇을 찾아볼지 정한다. 지금은 찾을 것만 정한다. 대답이나 행동은 다음 차례에 검색 결과와 게임 보고를 함께 받아서 한다.
+// B2 (design 1-3): ONE static system for both turns and all members — the host's words and the situation — so one
+// cache serves all. The query lines name what B1a/B1b linked into the graph (memgraph 'current memory' rows of near /
+// about / find, the plan decisions of goal, follow's names) and the B4 heard lines (about p:<speaker> / find).
+// Per-member name, game summary, and known item names are appended in the turn via turnViewParts().
+const QUERY_SYS_ALL = () => `너는 Core Keeper 게임 속 AI 캐릭터다. 다음 행동을 정하기 전에, 보고 밖에 저장된 이 캐릭터의 기억에서 무엇을 찾아볼지 정한다. 지금은 찾을 것만 정한다. 대답이나 행동은 다음 차례에 검색 결과와 게임 보고를 함께 받아서 한다.
 차례는 두 가지다.
 - 차례 끝 줄이 "<이름>(호스트): 말"이면 호스트가 방금 너에게 한 말을 받은 것이다. 이 말에 대답하거나 따르기 전에 찾을 것을 정한다.
 - 차례에 [지금 상황]이 있고 끝 줄이 "계기: …"이면 호스트의 말 없이 다음 할 일을 정하는 차례다. 게임 보고에는 지금 상태와 짧은 최근분만 있고, 지난 기록(전에 해 본 목표와 막힌 까닭, 쓰러진 곳과 원인, 받은 부탁의 진행, 둔 곳·본 곳, 막혔던 길, 피할 곳)은 여기서 찾아야만 보인다. 지난 기록이 다음 할 일을 바꿀 수 있으면 찾는다.
-차례에 memory_index(목차)가 붙는다. ${name}가 이 월드에서 겪은 적·장소·동료의 요약이다. 적·장소·동료 칸은 상한 없이 모두 점수순으로 실린다. 목표 시도·물건·상자·광석처럼 목차에 칸이 없는 기록은 아래 질의로 찾는다. ${name}가 본 게임 지식(제작대·레시피)의 요약과 [게임 물건 이름] 목록은 이 지시의 맨 끝에 있다.
+차례에 memory_index(목차), 캐릭터 이름, [본 게임 지식 요약], [게임 물건 이름] 목록이 붙는다. 이 캐릭터가 이 월드에서 겪은 적·장소·동료의 요약이다. 적·장소·동료 칸은 상한 없이 모두 점수순으로 실린다. 목표 시도·물건·상자·광석처럼 목차에 칸이 없는 기록은 아래 질의로 찾는다.
 
 답은 JSON 하나만 쓴다:
 {"decision": "recall", "recall": [{"q": "about", "target": "o:3050"}], "why": "짧게"}
@@ -656,7 +656,7 @@ const QUERY_SYS_ALL = (name) => `너는 Core Keeper 게임 속 캐릭터 ${name}
 - {"q": "near", "place": "base", "radius": 32, "show": ["chest", "station"]} — near place: here·base·core·tile:x,y(타일 좌표)·area:이름, radius 양의 정수, show 볼 칸 → 그 둘레에서 show에 적은 칸만 나온다. 지금 기억 칸: chest(상자와 안을 본 때의 내용), station(제작대, 내가 놓은 것), ore(기억한 광석), find(본 희귀 자연 채집물 자리), water(가까운 물가), farm(밭), blocked(가 보고 막혔던 길), dead_end(막다른 길), avoid(피할 곳), visited(가 본 적이 있는지). 둘레의 사건 칸: down(쓰러짐), fight(싸움), goal(목표 결과), talk(그 자리에서 나눈 말·받은 지시), eat(먹음), area(지역 들어감), events(사건 전부), heard(그 자리에서 들은 말·채팅창 알림). 이번에 필요한 칸만 적는다. show를 빼면 모든 칸이 나온다(기지 둘레는 쌓인 사건만 1만 자가 넘는다)
 - {"q": "when", "ago_min": [90, 30], "kind": "down"} — when ago_min: [90, 30] → 90분 전~30분 전 사건과 그 구간의 들은 말(kind로 거를 수 있음 — near의 사건 칸 이름과 같다. "kind": "heard"면 들은 말만, "notice"면 채팅창 알림만)
 - {"q": "follow", "id": "e:12"} — follow id: e:번호·r:시도·h:들은 말·o:·area:·tile: (rel: down|fight|goal 등) → 그 기록에 이어진 것(판단이면 계획에 든 목표, 내 말이면 나온 물건, h:이면 그 한 줄의 말한 이·때·나온 것)
-- {"q": "game", "op": "how", "target": "이름"} — game op: how(얻는 법)·uses(쓰임·효과·세트·업그레이드)·station(제작대 목록)·find(이름, 장착 칸·효과 낱말·세트: '반지', '근접 무기', '반지 치명', '세트'), target → ${name}가 본 범위의 게임 지식. target은 쉼표로 여럿
+- {"q": "game", "op": "how", "target": "이름"} — game op: how(얻는 법)·uses(쓰임·효과·세트·업그레이드)·station(제작대 목록)·find(이름, 장착 칸·효과 낱말·세트: '반지', '근접 무기', '반지 치명', '세트'), target → 이 캐릭터가 본 범위의 게임 지식. target은 쉼표로 여럿
   ${GAME_ADD} ${PROMPT2}
 - {"q": "find", "text": "낱말"} — find text: 낱말 → 그 말이 든 기록과 들은 말, 그리고 그 말에 맞는 지금 기억: '막혔던 곳'·'막힘'(막힌 출구, 최근에 겪은 것부터), '물'(가까운 물가), '밭', '피할 곳', 물건·제작대 이름(든 상자, 기억한 자리)
 - 막힌 곳은 {"q": "find", "text": "막혔던 곳"}나 near의 blocked, 물은 {"q": "near", "place": "here", "radius": 32, "show": ["water"]}, 기지 상자와 그 내용은 {"q": "near", "place": "base", "radius": 32, "show": ["chest"]}, 한 물건이 든 상자는 {"q": "about", "target": "구리 주괴"}, 피할 곳은 near의 avoid나 {"q": "find", "text": "피할 곳"}으로 찾는다. 다른 멤버가 한 말이나 호스트가 다른 멤버에게 한 말(들은 말)은 {"q": "about", "target": "p:<말한 이>"}나 {"q": "find", "text": "낱말"}로 찾고, 어느 때의 들은 말은 {"q": "when", "ago_min": [분, 분], "kind": "heard"}로 찾는다. 들은 말 한 줄([h:…])은 {"q": "follow", "id": "h:…"}로 연다.
@@ -669,22 +669,26 @@ const QUERY_SYS_ALL = (name) => `너는 Core Keeper 게임 속 캐릭터 ${name}
   계획·목표를 마침, 다시 판단, 정해진 때: 열린 호스트 지시가 있으면 about p:<호스트>(부탁받은 일), 다음에 할 목표 키의 goal, 곁목표 품목의 game how
   장비가 닳음·부서짐: 그 장비의 game how, goal g:craft:<장비>, {"q": "near", "place": "base", "radius": 32, "show": ["station", "chest"]}(제작대, 상자에 둔 고철)
   가공이 다 됨: 대개 필요한 사실이 보고에 있다
-결과는 ${name} 자신의 기록, 들은 말, 본 게임 지식뿐이다.
+결과는 이 캐릭터 자신의 기록, 들은 말, 본 게임 지식뿐이다.
 호스트의 말이 인사·잡담이거나, 지금 상태·지금 보이는 것·지금 바로 할 짧은 행동만으로 되는 말이라 기억을 찾을 필요가 없으면 recall을 빈 목록으로 둔다: {"decision": "recall", "recall": [], "why": "짧게"}
 [지금 상황] 차례에서는 하던 계획을 그대로 이어 가면 되고 필요한 사실이 [지금 상황]에 다 있을 때만 recall을 빈 목록으로 둔다.`;
-export function querySystemAll(name, { game = '', names = '', time = false } = {}) {
-  return (time ? withTimeHelp(QUERY_SYS_ALL(name), WHEN_ALL) : QUERY_SYS_ALL(name)) + (game ? `\n\n[본 게임 지식 요약]\n${game}` : '') + (names ? `\n\n[게임 물건 이름] 이 캐릭터가 본 범위(이 밖의 것은 아직 모름)\n${names}` : '');
+export function querySystemAll(_name = '', { time = false } = {}) {
+  return time ? withTimeHelp(QUERY_SYS_ALL(), WHEN_ALL) : QUERY_SYS_ALL();
 }
-// Builds the situation turn: memory index (without its game section), [지금 상황], recent chat, and trigger.
+function turnViewParts(name, { game = '', names = '' } = {}) {
+  return (name ? `\n\n캐릭터: ${name}` : '') + (game ? `\n\n[본 게임 지식 요약]\n${game}` : '') + (names ? `\n\n[게임 물건 이름] 이 캐릭터가 본 범위(이 밖의 것은 아직 모름)\n${names}` : '');
+}
+// Builds the situation turn: shared static system prompt; per-call turn carries memory index, character name,
+// game view, [지금 상황], recent chat, and trigger.
 function situationParts(ctx, name, report, { chat = [], side = null, vitalsFacts = null, goalFacts = null, eventsFacts = null } = {}) {
   const { mem, game } = splitIndex(memoryIndex(ctx));
-  const system = querySystemAll(name, { game, names: nameList(ctx), ...(ctx.memTime === true ? { time: true } : {}) });
-  const turn = mem + `\n\n[지금 상황]\n${situationState(report, { vitalsFacts, goalFacts, eventsFacts, side })}` + (chat.length ? `\n\n[바로 앞 대화] 오래된 것부터\n${chat.join('\n')}` : '') + `\n\n계기: ${triggerKo(report?.wake?.trigger)}. 다음 할 일을 정하기 전에 무엇을 찾아볼지 정한다.`;
+  const system = querySystemAll('', { ...(ctx.memTime === true ? { time: true } : {}) });
+  const turn = mem + turnViewParts(name, { game, names: nameList(ctx) }) + `\n\n[지금 상황]\n${situationState(report, { vitalsFacts, goalFacts, eventsFacts, side })}` + (chat.length ? `\n\n[바로 앞 대화] 오래된 것부터\n${chat.join('\n')}` : '') + `\n\n계기: ${triggerKo(report?.wake?.trigger)}. 다음 할 일을 정하기 전에 무엇을 찾아볼지 정한다.`;
   return { system, turn };
 }
-// the memory index split at its game-knowledge section (it depends only on the view): { mem, game }. Review 1 F4: this
-// leans on memgraph memoryIndex pushing '게임 지식' as its LAST section (every row starts with a space, so no row equals
-// the head) — a section added after it would silently go to the system; front.test.mjs checks the split.
+// the memory index split at its game-knowledge section (it depends only on the view): { mem, game }. This leans on
+// memgraph memoryIndex pushing '게임 지식' as its LAST section (every row starts with a space, so no row equals the
+// head); front.test.mjs checks the split.
 const GAME_SEC = '\n게임 지식\n';
 export function splitIndex(text) {
   const i = text.lastIndexOf(GAME_SEC);
@@ -731,15 +735,13 @@ function replantHint({ store, game, view }) {
     return '[농사 위치] 지난 수확지는 {"q":"goal","key":"g:farm"}으로 먼저 확인한다. 성공한 칸은 농사 실행 기록에 있다.';
   return '[농사 위치] 수확과 그 뒤의 심기가 서로 다른 실행일 수 있다. 최근 농사 목표를 각각 {"q":"goal","key":"목표 키"}로 확인한다. ' + recent.join(', ');
 }
-// the call's two parts (memcache): system = instruction + the index's game section + names; turn = the memory index
-// without its game section + earlier chat when on + a replant hint when needed + "<host>(호스트): utt"
-// all (B2, memFrontAll on): the one system of both turns; the turn stays the same bytes
+// Shared static system prompt across all members and turns; per-member name, game summary, and known names sit in turn.
 function queryParts(ctx, name, utt, { chat = [], replant = false } = {}) {
   const host = ctx.store.meta().hostName || '호스트';
   const { mem, game } = splitIndex(memoryIndex(ctx));
-  const system = querySystemAll(name, { game, names: nameList(ctx), ...(ctx.memTime === true ? { time: true } : {}) });
+  const system = querySystemAll('', { ...(ctx.memTime === true ? { time: true } : {}) });
   const hint = replant ? '\n\n' + replantHint(ctx) : '';
-  const turn = mem + (chat.length ? `\n\n[바로 앞 대화] 오래된 것부터\n${chat.join('\n')}` : '') + hint + `\n\n${host}(호스트): ${utt}`;
+  const turn = mem + turnViewParts(name, { game, names: nameList(ctx) }) + (chat.length ? `\n\n[바로 앞 대화] 오래된 것부터\n${chat.join('\n')}` : '') + hint + `\n\n${host}(호스트): ${utt}`;
   return { system, turn };
 }
 // Standalone callers also pass index-only replay contexts.

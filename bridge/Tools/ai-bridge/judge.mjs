@@ -12,6 +12,8 @@ import { EFFORTS } from './llm/table.mjs';
 
 export const JUDGE_KINDS = ['base_area', 'base_plan', 'farm_plan'];
 export const JUDGE_TIMEOUT_SEC = 150;
+export const JUDGE_MIN_TIMEOUT_SEC = 10;
+export const JUDGE_SYSTEM_MODES = ['default', 'base_plan_tools'];
 
 // The judge call's effort and time limit for a kind: effort from cfg.judgeEffort[kind] else table.characters[member].effort;
 // timeoutSec from cfg.judgeTimeoutSecByKind[kind] else cfg.judgeTimeoutSec else 150.
@@ -21,6 +23,25 @@ export function judgeCfg(kind, member, cfg, table = null) {
   const own = table?.characters?.[member]?.effort ?? null;
   const effort = cfg?.judgeEffort?.[kind] || own || null;
   return { timeoutSec: byKind > 0 ? byKind : base, effort };
+}
+
+// Clamps an optional per-call timeout_sec to [JUDGE_MIN_TIMEOUT_SEC, maxSec] (never exceeding maxSec).
+export function resolveTimeoutSec(reqSec, maxSec) {
+  if (reqSec == null) return maxSec;
+  return Math.min(maxSec, Math.max(JUDGE_MIN_TIMEOUT_SEC, reqSec));
+}
+
+// Normalizes adapter usage objects so input/output/cached/cache_write/cost_usd are consistently present.
+export function normUsage(u) {
+  if (!u || typeof u !== 'object') return null;
+  return {
+    ...u,
+    input: Number(u.input) || 0,
+    output: Number(u.output) || 0,
+    cached: u.cached == null ? 0 : (Number(u.cached) || 0),
+    cache_write: u.cache_write == null ? 0 : (Number(u.cache_write) || 0),
+    cost_usd: typeof u.cost_usd === 'number' && Number.isFinite(u.cost_usd) ? u.cost_usd : null,
+  };
 }
 
 // Checks every configured judgeEffort against each character's way at bridge start; throws one line on mismatch.
@@ -40,6 +61,7 @@ export function checkJudgeEffort(cfg, table) {
 
 export const MAP_TEXT_MAX = 120000;
 export const JUDGE_SYS = '도구를 쓰지 말고, 이 대화의 글만 보고 판단한다. 글이 정한 꼴의 답 하나만 쓴다.';
+export const JUDGE_SYS_BASE_PLAN_TOOLS = '이 대화의 글과 게임 도구 결과만 보고 판단한다. 외부 명령·파일 접근 없이, 글이 정한 꼴의 단일 JSON 객체 하나만 답한다({"action":"tools","calls":[...]}, {"action":"commit","why":"..."}, 또는 최종 설계 JSON {"zones":[...],...}).';
 const WORLD_RE = /^[0-9a-f]{32}$/;
 export const RAW_LIMIT = 64 * 1024;
 const LOG_RAW_MAX = 4000;
@@ -53,7 +75,12 @@ export function checkRequest(b) {
   if (!WORLD_RE.test(String(b.world || ''))) return 'world must be the 32-hex world guid';
   if (!b.base || typeof b.base !== 'object' || !Number.isInteger(b.base.x) || !Number.isInteger(b.base.y)) return 'base needs integer x and y';
   if (typeof b.map_text !== 'string' || !b.map_text.trim()) return 'map_text missing';
+  if (b.prefix_text != null && typeof b.prefix_text !== 'string') return 'prefix_text must be a string';
+  const prefixLen = typeof b.prefix_text === 'string' ? b.prefix_text.length : 0;
   if (b.map_text.length > MAP_TEXT_MAX) return `map_text over ${MAP_TEXT_MAX} chars`;
+  if (prefixLen + b.map_text.length > MAP_TEXT_MAX) return `prefix_text + map_text over ${MAP_TEXT_MAX} chars`;
+  if (b.timeout_sec != null && (!Number.isInteger(b.timeout_sec) || b.timeout_sec <= 0)) return 'timeout_sec must be a positive integer';
+  if (b.system_mode != null && !JUDGE_SYSTEM_MODES.includes(b.system_mode)) return `system_mode must be one of ${JUDGE_SYSTEM_MODES.join(', ')}`;
   if (typeof b.map_hash !== 'string' || !b.map_hash) return 'map_hash missing';
   if (!Number.isInteger(b.prompt_rev)) return 'prompt_rev must be an integer';
   if (b.host_notes != null && (!Array.isArray(b.host_notes) || b.host_notes.some((s) => typeof s !== 'string'))) return 'host_notes must be strings';
@@ -132,11 +159,16 @@ export function createJudge({ MEMBERS, cfg, table = null, call, busy, preflight,
     if (!Object.hasOwn(MEMBERS, member)) return errUnknownMember(MEMBERS);
     const why = checkRequest(body);
     if (why) return bad(why);
-    const { timeoutSec, effort } = judgeCfg(body.kind, member, cfg, table);
+    const { timeoutSec: maxTimeoutSec, effort } = judgeCfg(body.kind, member, cfg, table);
+    const timeoutSec = resolveTimeoutSec(body.timeout_sec, maxTimeoutSec);
+    const sysMode = body.system_mode || 'default';
+    const sys = sysMode === 'base_plan_tools' ? JUDGE_SYS_BASE_PLAN_TOOLS : JUDGE_SYS;
+    const turnPrefix = typeof body.prefix_text === 'string' ? body.prefix_text : '';
     const key = `judge:${body.world}`;
     if (busy.has(key)) { log({ kind: body.kind, member, world: body.world, ok: false, error: 'busy', map_hash: body.map_hash }); return errBusy(); }
     busy.add(key);
     const echo = { kind: body.kind, world: body.world, base: { id: body.base.id ?? 'base', x: body.base.x, y: body.base.y }, map_hash: body.map_hash, prompt_rev: body.prompt_rev };
+    let timer;
     try {
       const m = await preflight.check(member);
       const cli = MEMBERS[member].cli;
@@ -144,8 +176,14 @@ export function createJudge({ MEMBERS, cfg, table = null, call, busy, preflight,
       if (!m.login) return errLogin(m);
       if (!m.subscriptionOk) return errAuth(cli, m);
       const turn = body.map_text;
-      const req = call(member, JUDGE_SYS, turn, timeoutSec, { tag: `judge:${member}`, ...(effort ? { effort } : {}) });
-      let timer;
+      const callOpts = {
+        tag: `judge:${member}`,
+        noSeed: true,
+        ...(effort ? { effort } : {}),
+        ...(turnPrefix ? { turnPrefix } : {}),
+        ...(body.map_hash ? { cacheKeyHint: body.map_hash } : {}),
+      };
+      const req = call(member, sys, turn, timeoutSec, callOpts);
       // Backup timeout past the LLM layer's 2 s child-close grace so the layer's own timeout resolves first.
       const limit = new Promise((res) => { timer = setTimeout(() => res({ ok: false, text: '', ms: timeoutSec * 1000, detail: `judge timeout after ${timeoutSec} s` }), timeoutSec * 1000 + 3000); });
       const r = (await Promise.race([Promise.resolve(req).catch((e) => ({ ok: false, text: '', ms: 0, detail: String(e?.message || e) })), limit])) || { ok: false, text: '', detail: 'no result' };
@@ -157,17 +195,22 @@ export function createJudge({ MEMBERS, cfg, table = null, call, busy, preflight,
       const error = !r.ok ? cliErr(r.detail || '', r.error) : tooLong ? 'too_long' : parsed.obj ? null : 'parse';
       const errWhy = error === 'too_long' ? `answer ${text.length} chars > ${RAW_LIMIT}`
         : r.ok ? parsed.why : String(r.detail || '').slice(0, 300);
+      const usage = normUsage(r.usage);
       const out = {
         ok: !error, member, cli, model: r.model, effort: r.effort ?? effort, ms, ...echo,
         answer: error ? null : parsed.obj, raw: tooLong ? '' : text, error,
         detail: error ? errWhy : null,
-        prompt_chars: JUDGE_SYS.length + turn.length, answer_chars: String(r.text || '').length, usage: r.usage,
+        prompt_chars: sys.length + turnPrefix.length + turn.length, answer_chars: String(r.text || '').length, usage,
       };
       log({ ...echo, member, cli, model: r.model, effort: r.effort ?? effort, ok: out.ok, error, detail: out.detail, ms, gone: aborted() || undefined, prompt_chars: out.prompt_chars,
-        answer_chars: out.answer_chars, usage: r.usage, host_notes: body.host_notes, raw: text.slice(0, LOG_RAW_MAX), raw_cut: text.length > LOG_RAW_MAX || undefined,
+        answer_chars: out.answer_chars, usage, host_notes: body.host_notes, raw: text.slice(0, LOG_RAW_MAX), raw_cut: text.length > LOG_RAW_MAX || undefined,
+        ...(turnPrefix ? { prefix_chars: turnPrefix.length } : {}),
+        ...(sysMode !== 'default' ? { system_mode: sysMode } : {}),
+        ...(body.timeout_sec != null ? { timeout_sec: timeoutSec } : {}),
         ...(r.detail_raw ? { detail_raw: r.detail_raw } : {}) });
       return { status: 200, out };
     } finally {
+      clearTimeout(timer);
       busy.delete(key);
     }
   };

@@ -340,4 +340,18 @@ public static partial class AIInventory
         }
         return true;
     }
+
+    private static string CheckEquipType(World world, Entity player, ObjectID item, int slot)
+    {
+        for (int i = MainStart(world, player); i < MainEnd(world, player); i++)
+        {
+            if ((slot < 0 || slot == i) && Read(world, player, i, out var a) && a.objectID == item)
+            {
+                var info = Info(a);
+                return info != null && !GearSlots(world, player).Exists(x => x.type == info.objectType)
+                    ? AIInventoryGoalForm.EquipTypeMismatch(item.ToString()) : null;
+            }
+        }
+        return null;
+    }
 }

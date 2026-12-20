@@ -63,14 +63,16 @@ export function failureOf(text) {
 // One call in cwd (the call's own folder). Resolves {ok, text, usage, error, detail, detail_raw}; never throws.
 // bin: the binary, or [binary, ...arguments before the CLI's own] (tests run a node script that way).
 // proxy: a local recording proxy's address (setup's verify only), as ANTHROPIC_BASE_URL.
-export async function call({ bin = claudeBin(), model, effort, system, turn, timeoutMs, signal, cwd, home, token, proxy } = {}) {
+// turnPrefix: when non-empty, appended to system.md so Claude Code CLI's 5m system prompt cache covers it across rounds.
+export async function call({ bin = claudeBin(), model, effort, system, turn, turnPrefix = '', timeoutMs, signal, cwd, home, token, proxy } = {}) {
   if (!validMs(timeoutMs)) return result({ error: 'spawn', detail: 'spawn: 시간 한도 없음' }, token);
   if (!cwd || !home) return result({ error: 'spawn', detail: 'spawn: 호출 폴더 없음' }, token);
   const missing = binProblem(bin);
   if (missing) return result({ error: 'spawn', detail: missing }, token);
   if (!token) return result({ error: 'login', detail: `not logged in: claude 토큰 없음 — ${LOGIN_CMD}` }, token);
   const sysFile = path.join(cwd, 'system.md');
-  fs.writeFileSync(sysFile, system);
+  const sysText = turnPrefix ? `${system}\n\n${turnPrefix}` : system;
+  fs.writeFileSync(sysFile, sysText);
   const [exe, ...pre] = [].concat(bin);
   const r = await run({ bin: exe, args: [...pre, ...claudeArgs({ model, effort, sysFile })], stdin: turn, cwd, addEnv: { ...claudeEnv({ home, token }), ...(proxy ? { ANTHROPIC_BASE_URL: proxy, NO_PROXY: localNoProxy() } : {}) }, timeoutMs, signal });
   const failed = runFailure(r, 'claude', [token]);

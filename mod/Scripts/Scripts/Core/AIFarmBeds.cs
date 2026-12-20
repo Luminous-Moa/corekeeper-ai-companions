@@ -149,7 +149,7 @@ public static class AIFarmBeds
                     {
                         if (!at.TryGetValue((x, y), out int i) || taken[i]) continue;
                         var z = fit.Zone[i];
-                        if (z.NearRail) continue;
+                        if (z.NearRail || z.SprinklerCenter) continue;
                         bool right = b.Ground != "" ? z.Ground == b.Ground : g.Contains(z.Ground);
                         bool plantedOk = z.Code == 'p' && (string.IsNullOrEmpty(z.CropSeed) || z.CropSeed == b.Seed || !bedSeeds.Contains(z.CropSeed));
                         if (right && (Usable(z.Code) || plantedOk)) { taken[i] = true; picked.Add((i, false, b.Seed, z.Ground)); continue; }
@@ -214,6 +214,7 @@ public static class AIFarmBeds
             for (int i = 0; i < fit.Zone.Count && got < c.tiles; i++)
             {
                 var z = fit.Zone[i];
+                if (z.NearRail || z.SprinklerCenter) continue;
                 bool plantedOk = z.Code == 'p' && (string.IsNullOrEmpty(z.CropSeed) || z.CropSeed == c.seed || !bedSeeds.Contains(z.CropSeed));
                 if (!taken[i] && (Usable(z.Code) || plantedOk) && g.Contains(z.Ground)) { taken[i] = true; got++; fc.Taken.Add((z.X, z.Y)); }
             }

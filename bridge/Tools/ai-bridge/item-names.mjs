@@ -182,6 +182,9 @@ export function createItemNames(game) {
             return wall ? wall + ko.replace(/ 바닥재?$/, '') : ko;
           });
         }
+        if (path.startsWith('state.world.can_do.craft.') && path.endsWith('[]') && v.startsWith('재료 부족: ')) {
+          return '재료 부족: ' + v.slice('재료 부족: '.length).split(',').map(id => displayOf(id.trim())).join(', ');
+        }
         if (itemFields.has(path)) return item(v);
         if (path === 'timeline[].effects[].detail') return translateText(v, { protectedNames: names, protectQuotes: false });
         return show(v);

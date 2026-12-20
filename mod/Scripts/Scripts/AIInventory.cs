@@ -1136,6 +1136,7 @@ public static partial class AIInventory
             for (int i = MainStart(world, player); i < MainEnd(world, player); i++) if ((slot < 0 || slot == i) && Read(world, player, i, out var a) && a.objectID == item) found = true;
             // 사용자 플레이 3 E: an equip of what is worn already starts (and is done at once, GoalDone) instead of 'cannot start' (which holds the plan)
             if (!found && kind == GoalKind.Equip && HandAlready(world, player, kind, item, where, slot) != null) found = true;
+            else if (found && kind == GoalKind.Equip) { string eqErr = CheckEquipType(world, player, item, slot); if (eqErr != null) return eqErr; }
         }
         return found ? null : "지정한 물품이 현재 요청한 가방/장비 슬롯에 없음";
     }

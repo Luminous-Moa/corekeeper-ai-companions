@@ -22,6 +22,34 @@ public static partial class AIBasePlan
     static readonly Dictionary<string, AreaInput> _before = new Dictionary<string, AreaInput>(StringComparer.Ordinal);   // B8b: base id → the last judged map (PrevCode)
 
     static readonly HashSet<string> _pickNoData = new HashSet<string>(StringComparer.Ordinal);   // review-b8b 확인 2: mining items with no MiningIncrease data (logged once)
+    sealed class SlotMatchCache
+    {
+        public int Frame = -1;
+        public PowerNetReport Power;
+        public HashSet<string> Demand;
+        public World World;
+        public void Clear() { Frame = -1; Power = null; Demand = null; World = null; }
+    }
+    static readonly SlotMatchCache _slotMatchCache = new SlotMatchCache();
+    static World _liveServer;
+
+    static void NoteLiveServer(World server)
+    {
+        if (server != null && server.IsCreated) _liveServer = server;
+    }
+
+    static void AttachSlotMatchHooks()
+    {
+        _slotMatchCache.Clear();
+        AIBasePlanSlots.RuntimeMatchProvider = SlotMatchForObj;
+    }
+
+    static void DetachSlotMatchHooks()
+    {
+        _liveServer = null;
+        _slotMatchCache.Clear();
+        AIBasePlanSlots.RuntimeMatchProvider = null;
+    }
 
     static void EnterJudgeSession()
     {
@@ -30,6 +58,7 @@ public static partial class AIBasePlan
         _readJob = null;
         _readSeq = 0;
         _readBy = null;
+        AttachSlotMatchHooks();
     }
 
     // On a world exit the request is released before the runner is dropped. With
@@ -53,6 +82,7 @@ public static partial class AIBasePlan
         _readServer = null;
         _readPlayer = Entity.Null;
         _before.Clear();
+        DetachSlotMatchHooks();
     }
 
     // ------------------------------------------------------------------ driving (AIBaseArea.Drive)
@@ -148,6 +178,8 @@ public static partial class AIBasePlan
         {
             Area = a, Signal = _brain.SignalOf(job.BaseId), NoDig = !DigOn,
             ForMainBase = job.BaseId == Main && job.Why != JudgeWhy.Test && job.Only == null,   // 3판 2.3 (S10): the main base's own judgement
+            RichFacts = true,
+            TwoLineRuler = true,
         };
         if (input.Signal == SignalNow.MembersKey) { input.Signal = ""; input.MembersJoined = true; }   // the redesign of a design made before any member
         input.Redesign = job.Why == JudgeWhy.HostAgain && string.IsNullOrEmpty(input.Signal) && !input.MembersJoined;
@@ -176,6 +208,7 @@ public static partial class AIBasePlan
             catch (Exception e) { AIPlayerSpikeMod.LogError("baseplan: facility demand read failed", e); }
         }
         AIFirstRepair.PlanInput(input.ToPlace, job.BaseId);   // 수리대 챙기기 S2 (설계 1.2): the main base's ToPlace gets SalvageAndRepairStation while none was ever placed (firstrepair.off: nothing)
+        PopulateRichFacts(input, a, _readServer);   // full chest stock facts (all chests, separated from 60s movable-empty check) + ECS PowerRole & device facts (after ToPlace)
         return input;
     }
 
@@ -512,6 +545,316 @@ public static partial class AIBasePlan
             }
         }
         catch (Exception e) { AIPlayerSpikeMod.LogError("baseplan: chest facts read failed (none given: no chest moved)", e); }
+    }
+
+    // Populates BasePlanInput with full AIBaseStock/AIShare.Board.Chests stock facts (not truncated at 10, separated from
+    // the 60s empty-movable check) and ECS PowerRole / walkable-power / automation device facts.
+    static void PopulateRichFacts(BasePlanInput input, AreaInput a, World server)
+    {
+        if (input == null || a == null) return;
+        try
+        {
+            long nowMs = NowMs;
+            foreach (var c in AIShare.Board.Chests.Values)
+            {
+                if (c == null) continue;
+                if (input.Range != null && !input.Range.Contains((c.X, c.Y))) continue;
+                var stock = new ChestStockFact
+                {
+                    X = c.X, Y = c.Y, Opened = c.Opened,
+                    AgeSec = c.OpenedMs > 0 ? (int)Math.Max(0, (nowMs - c.OpenedMs) / 1000L) : 0,
+                };
+                var movableFact = AIBasePlanMove.ChestFact(c, nowMs);
+                stock.EmptyMovable60s = movableFact != null && movableFact.InnerKnown && movableFact.Inner == 0;
+                var bag = new List<(string item, int n)>();
+                foreach (var kv in c.Items)
+                {
+                    if (kv.Value <= 0) continue;
+                    stock.Items[kv.Key] = kv.Value;
+                    stock.Total += kv.Value;
+                    bag.Add((kv.Key, kv.Value));
+                }
+                bag.Sort((p, q) => q.n != p.n ? q.n.CompareTo(p.n) : string.CompareOrdinal(p.item, q.item));
+                for (int i = 0; i < bag.Count && i < 6; i++) stock.TopItems.Add(bag[i]);
+                if (bag.Count > 0)
+                {
+                    var grouped = new List<(string item, int n)>(bag.Count);
+                    foreach (var it in bag)
+                    {
+                        string g = null;
+                        if (ChestGroupOf != null && Enum.TryParse(it.item, out ObjectID oid) && oid != ObjectID.None)
+                            try { g = ChestGroupOf(oid); } catch { g = null; }
+                        grouped.Add((string.IsNullOrEmpty(g) ? it.item : g, it.n));
+                    }
+                    stock.Group = AIBasePlanGroups.Majority(grouped) ?? "";
+                }
+                input.ChestStocks.Add(stock);
+            }
+        }
+        catch (Exception e) { AIPlayerSpikeMod.LogError("baseplan: rich chest stock facts read failed", e); }
+
+        if (server == null || !server.IsCreated) return;
+        try
+        {
+            var elecActive = new Dictionary<(int x, int y, ObjectID id), bool>();
+            var em = server.EntityManager;
+            var elecDesc = new EntityQueryDesc
+            {
+                All = new[]
+                {
+                    ComponentType.ReadOnly<Pug.Automation.ElectricityCD>(),
+                    ComponentType.ReadOnly<ObjectDataCD>(),
+                    ComponentType.ReadOnly<Unity.Transforms.LocalTransform>(),
+                },
+                None = new[] { ComponentType.ReadOnly<PlayerGhost>() },
+                Options = EntityQueryOptions.IncludeDisabledEntities,
+            };
+            using (var eq = em.CreateEntityQuery(elecDesc))
+            using (var ents = eq.ToEntityArray(Allocator.Temp))
+            {
+                for (int i = 0; i < ents.Length; i++)
+                {
+                    var e = ents[i];
+                    if (em.HasComponent<EntityDestroyedCD>(e) && em.IsComponentEnabled<EntityDestroyedCD>(e)) continue;
+                    var eid = em.GetComponentData<ObjectDataCD>(e).objectID;
+                    var t = AIBody.TileOf(em.GetComponentData<Unity.Transforms.LocalTransform>(e).Position);
+                    bool powered = em.GetComponentData<Pug.Automation.ElectricityCD>(e).hasEnoughElectricityToPowerStuff;
+                    var key = (t.x, t.y, eid);
+                    if (!elecActive.TryGetValue(key, out bool had) || (!had && powered))
+                        elecActive[key] = powered;
+                }
+            }
+            void RecordRole(string itemName)
+            {
+                if (string.IsNullOrEmpty(itemName) || input.PowerRoles.ContainsKey(itemName)) return;
+                if (Enum.TryParse(itemName, out ObjectID oid) && oid != ObjectID.None)
+                    input.PowerRoles[itemName] = AIPlaceGoal.PowerRoleOf(server, oid);
+            }
+            foreach (var o in a.objects)
+            {
+                if (o == null || string.IsNullOrEmpty(o.id) || o.tiles.Count == 0) continue;
+                RecordRole(o.id);
+                var box = AIBasePlanMap.Box(o.tiles);
+                bool hasOid = Enum.TryParse(o.id, out ObjectID oid) && oid != ObjectID.None;
+                bool walkPow = hasOid && AIPlaceGoal.IsWalkablePower(server, oid) || AIFacilityRules.WalkablePowerByName(o.id);
+                if (walkPow) foreach (var t in o.tiles) input.WalkablePowerTiles.Add(t);
+                if (AIFacilityRules.IsWireByName(o.id)) foreach (var t in o.tiles) input.Wires.Add(t);
+                else if (AIFacilityRules.IsAncientWireByName(o.id)) foreach (var t in o.tiles) input.AncientWires.Add(t);
+                var role = input.PowerRoleOf(o.id);
+                string cat = null;
+                if (AIFacilityRules.IsWireByName(o.id)) cat = "wire";
+                else if (AIFacilityRules.IsAncientWireByName(o.id)) cat = "ancient_wire";
+                else if (o.id.IndexOf("Sprinkler", StringComparison.OrdinalIgnoreCase) >= 0) cat = "sprinkler";
+                else if (o.id.IndexOf("Portal", StringComparison.OrdinalIgnoreCase) >= 0 || o.id == "WayPoint") cat = "portal";
+                else if (o.id.IndexOf("Conveyor", StringComparison.OrdinalIgnoreCase) >= 0 || o.id.IndexOf("RobotArm", StringComparison.OrdinalIgnoreCase) >= 0
+                    || o.id.IndexOf("Drill", StringComparison.OrdinalIgnoreCase) >= 0 || o.id.IndexOf("Logic", StringComparison.OrdinalIgnoreCase) >= 0
+                    || o.id.IndexOf("Delay", StringComparison.OrdinalIgnoreCase) >= 0) cat = "automation";
+                if (cat != null)
+                {
+                    bool active = false;
+                    if (hasOid)
+                        foreach (var t in o.tiles)
+                            if (elecActive.TryGetValue((t.x, t.y, oid), out bool powered) && powered) { active = true; break; }
+                    input.Devices.Add(new DeviceFact { X = box.x0, Y = box.y0, Id = o.id, Category = cat, PowerRole = role, WalkablePower = walkPow, Active = active });
+                }
+            }
+            foreach (var p in input.ToPlace) RecordRole(p.item);
+        }
+        catch (Exception e) { AIPlayerSpikeMod.LogError("baseplan: rich power/device facts read failed", e); }
+    }
+
+    static SlotMatchOptions SlotMatchForObj(object serverObj, IList<BasePlanSlot> slots, string item, int w, int h, string use, bool forSignalCheck)
+        => SlotMatchFor(serverObj as World, slots, item, w, h, use, forSignalCheck);
+
+    internal static SlotMatchOptions SlotMatchFor(World server, IList<BasePlanSlot> slots, string item, int w, int h, string use, bool forSignalCheck = false)
+    {
+        server = server ?? _liveServer ?? _readServer ?? _slotMatchCache.World;
+        var look = LookNow();
+        var rec = CurrentWorldLoaded ? _set.Find(look.BaseId) : null;
+        if (rec != null && !rec.AtPoint(look.X, look.Y)) rec = null;
+        string key = !string.IsNullOrEmpty(item) ? AIBasePlanSlots.Key(item, Math.Max(1, w), Math.Max(1, h), use) : null;
+        try
+        {
+            if (server != null && server.IsCreated)
+            {
+                RefreshSlotMatchCache(server, rec, look);
+                var pNet = _slotMatchCache.Power;
+                bool hasPower = pNet != null && pNet.GeneratorCount > 0;
+                var reserved = AIBasePlanSlots.CollectReservedUses(rec, slots, _slotMatchCache.Demand);
+                return new SlotMatchOptions
+                {
+                    HasPowerSource = hasPower,
+                    AllowUnpoweredFallback = !hasPower || (!forSignalCheck && AIBasePlanSlots.PowerFallbackAllowed(rec, key)),
+                    IsPowered = hasPower ? (Func<BasePlanSlot, bool>)(sl => AIBasePlanSlots.SlotIsPowered(pNet, sl)) : null,
+                    ReservedUses = reserved.Count > 0 ? reserved : null,
+                };
+            }
+        }
+        catch (Exception e) { AIPlayerSpikeMod.LogError("baseplan: live slot match options read failed (record fallback)", e); }
+        return AIBasePlanSlots.OptionsForRecord(rec, key, forSignalCheck: forSignalCheck);
+    }
+
+    static void RefreshSlotMatchCache(World server, BasePlanRecord rec, BasePlanLook look)
+    {
+        int frame = Time.frameCount;
+        if (_slotMatchCache.Frame == frame && ReferenceEquals(_slotMatchCache.World, server) && _slotMatchCache.Power != null) return;
+        _slotMatchCache.Frame = frame;
+        _slotMatchCache.World = server;
+        _slotMatchCache.Power = ReadLivePowerNet(server, rec, look);
+        _slotMatchCache.Demand = ReadLiveDemandUses(server);
+    }
+
+    static PowerNetReport ReadLivePowerNet(World server, BasePlanRecord rec, BasePlanLook look)
+    {
+        var nodes = new List<PowerNode>();
+        var genTiles = new List<Unity.Mathematics.int2>();
+        var seen = new HashSet<(int x, int y, string id)>();
+        bool InBase(int x, int y) => look?.InRange != null ? look.InRange(x, y) : Math.Abs(x - look.X) <= 32 && Math.Abs(y - look.Y) <= 32;
+        var em = server.EntityManager;
+        var elecDesc = new EntityQueryDesc
+        {
+            All = new[]
+            {
+                ComponentType.ReadOnly<Pug.Automation.ElectricityCD>(),
+                ComponentType.ReadOnly<ObjectDataCD>(),
+                ComponentType.ReadOnly<Unity.Transforms.LocalTransform>(),
+            },
+            None = new[] { ComponentType.ReadOnly<PlayerGhost>() },
+            Options = EntityQueryOptions.IncludeDisabledEntities,
+        };
+        using (var eq = em.CreateEntityQuery(elecDesc))
+        using (var ents = eq.ToEntityArray(Allocator.Temp))
+        {
+            for (int i = 0; i < ents.Length; i++)
+            {
+                var e = ents[i];
+                if (em.HasComponent<EntityDestroyedCD>(e) && em.IsComponentEnabled<EntityDestroyedCD>(e)) continue;
+                var oid = em.GetComponentData<ObjectDataCD>(e).objectID;
+                var t = AIBody.TileOf(em.GetComponentData<Unity.Transforms.LocalTransform>(e).Position);
+                if (!InBase(t.x, t.y)) continue;
+                var elec = em.GetComponentData<Pug.Automation.ElectricityCD>(e);
+                string name = oid.ToString();
+                if (AIPlaceGoal.IsPowerSourceFacility(server, oid) || (elec.sourceEnergy > 1 && !elec.blocksElectricityOnSpecificVariation))
+                {
+                    if (seen.Add((t.x, t.y, name)))
+                    {
+                        nodes.Add(new PowerNode
+                        {
+                            X = t.x, Y = t.y, Id = name, Role = PowerRole.Source,
+                            SourceEnergy = elec.sourceEnergy > 0 ? elec.sourceEnergy : AIFacilityRules.DefaultSourceEnergy,
+                            WalkablePower = AIPlaceGoal.IsWalkablePower(server, oid) || AIFacilityRules.WalkablePowerByName(name),
+                        });
+                        genTiles.Add(t);
+                    }
+                }
+                else if (AIFacilityRules.IsWireByName(name))
+                {
+                    if (seen.Add((t.x, t.y, "ElectricalWire")))
+                        nodes.Add(new PowerNode { X = t.x, Y = t.y, Id = "ElectricalWire", IsWire = true, WalkablePower = true });
+                }
+            }
+        }
+        if (rec?.Slots != null)
+            foreach (var s in rec.Slots)
+            {
+                if (s == null || s.State != BasePlanSlot.Placed) continue;
+                string name = !string.IsNullOrEmpty(s.Seen) ? s.Seen : s.Item;
+                var role = s.Use == "power_src" ? PowerRole.Source : AIFacilityRules.PowerRoleByName(name);
+                if (role == PowerRole.Source && seen.Add((s.X, s.Y, name)))
+                {
+                    nodes.Add(new PowerNode { X = s.X, Y = s.Y, Id = name, Role = PowerRole.Source, WalkablePower = AIFacilityRules.WalkablePowerByName(name) });
+                    genTiles.Add(new Unity.Mathematics.int2(s.X, s.Y));
+                }
+            }
+        if (genTiles.Count > 0)
+        {
+            var pseudoWires = new HashSet<(int x, int y)>();
+            using (var pq = em.CreateEntityQuery(new EntityQueryDesc
+            {
+                All = new[] { ComponentType.ReadOnly<PseudoTileCD>(), ComponentType.ReadOnly<Unity.Transforms.LocalTransform>() },
+                Options = EntityQueryOptions.IncludeDisabledEntities,
+            }))
+            using (var pents = pq.ToEntityArray(Allocator.Temp))
+            {
+                for (int i = 0; i < pents.Length; i++)
+                {
+                    var e = pents[i];
+                    if (em.HasComponent<EntityDestroyedCD>(e) && em.IsComponentEnabled<EntityDestroyedCD>(e)) continue;
+                    if (em.GetComponentData<PseudoTileCD>(e).tileType != TileType.circuitPlate) continue;
+                    var t = AIBody.TileOf(em.GetComponentData<Unity.Transforms.LocalTransform>(e).Position);
+                    pseudoWires.Add((t.x, t.y));
+                }
+            }
+            var tr = new AITileReader(server);
+            var layerBuf = new List<TileCD>(8);
+            var visited = new HashSet<(int x, int y)>();
+            var q = new Queue<(int x, int y, int d)>();
+            for (int i = 0; i < genTiles.Count; i++)
+            {
+                var gt = (genTiles[i].x, genTiles[i].y);
+                if (visited.Add(gt)) q.Enqueue((gt.x, gt.y, 0));
+            }
+            int[] dxs = { 1, -1, 0, 0 }, dys = { 0, 0, 1, -1 };
+            while (q.Count > 0 && visited.Count < 1024)
+            {
+                var cur = q.Dequeue();
+                if (cur.d >= AIFacilityRules.MaxWireHops) continue;
+                for (int k = 0; k < 4; k++)
+                {
+                    int nx = cur.x + dxs[k], ny = cur.y + dys[k];
+                    if (!visited.Add((nx, ny))) continue;
+                    var pt = new Unity.Mathematics.int2(nx, ny);
+                    bool isWire = pseudoWires.Contains((nx, ny))
+                        || (tr.Ok && HasCircuitPlateTile(tr, pt, layerBuf));
+                    if (!isWire) continue;
+                    if (seen.Add((nx, ny, "ElectricalWire")))
+                        nodes.Add(new PowerNode { X = nx, Y = ny, Id = "ElectricalWire", IsWire = true, WalkablePower = true });
+                    q.Enqueue((nx, ny, cur.d + 1));
+                }
+            }
+        }
+        return AIFacilityRules.EvaluatePower(nodes);
+    }
+
+    static bool HasCircuitPlateTile(AITileReader tr, Unity.Mathematics.int2 tile, List<TileCD> buf)
+    {
+        buf.Clear();
+        tr.Read(tile, out _, buf);
+        for (int i = 0; i < buf.Count; i++)
+            if (buf[i].tileType == TileType.circuitPlate) return true;
+        return false;
+    }
+
+    static HashSet<string> ReadLiveDemandUses(World server)
+    {
+        var uses = new HashSet<string>(StringComparer.Ordinal);
+        if (server == null || !server.IsCreated) return uses;
+        try
+        {
+            foreach (var m in AIAgent.All)
+            {
+                if (!AIPlayerSpikeMod.IsJoined(m)) continue;
+                using (AIAgent.Enter(m))
+                {
+                    var player = AIPlayerSpikeMod.ServerPlayerOf(m);
+                    if (player == Entity.Null) continue;
+                    var goal = AIGoals.Goal;
+                    if (goal != null && (goal.kind == GoalKind.Place || goal.kind == GoalKind.Craft) && AIBasePlanPlace.BaseItem(server, goal.item))
+                    {
+                        string u = RowKindOf(goal.item.ToString(), server);
+                        if (AIBasePlanSlots.IsDedicatedUse(u)) uses.Add(u);
+                    }
+                    foreach (var kv in AIBody.InventoryCounts(server, player))
+                        if (kv.Value > 0 && AIBasePlanPlace.BaseItem(server, kv.Key))
+                        {
+                            string u = RowKindOf(kv.Key.ToString(), server);
+                            if (AIBasePlanSlots.IsDedicatedUse(u)) uses.Add(u);
+                        }
+                }
+            }
+        }
+        catch (Exception e) { AIPlayerSpikeMod.LogError("baseplan: live slot demand read failed", e); }
+        return uses;
     }
 
     // POST /v1/judge (S3 contract): the prompt made on the worker thread + the runner's retry note (AIBasePlanFlow.Body)

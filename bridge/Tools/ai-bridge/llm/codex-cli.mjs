@@ -223,7 +223,8 @@ function parseRunResult(r, outFile, seedUsage = null) {
 // bin: the binary, or [binary, ...arguments before the CLI's own] (tests run a node script that way).
 // proxy: a local recording proxy's address (setup's verify only): codex sends its requests there, uncompressed.
 // useSeed: reuse a per-(model,effort,system) seed session via `exec fork --ephemeral` so OpenAI caches the system prompt.
-export async function call({ bin = codexBin(), model, effort, system, turn, timeoutMs, signal, cwd, home, proxy, useSeed = false } = {}) {
+// noSeed: skip ensureSeed even when useSeed is true (used by judge:* to avoid 45s seed overhead and /v1/plan seed eviction).
+export async function call({ bin = codexBin(), model, effort, system, turn, turnPrefix = '', noSeed = false, timeoutMs, signal, cwd, home, proxy, useSeed = false } = {}) {
   if (!validMs(timeoutMs)) return result({ error: 'spawn', detail: 'spawn: 시간 한도 없음' });
   if (!cwd || !home) return result({ error: 'spawn', detail: 'spawn: 호출 폴더 없음' });
   const missing = binProblem(bin);
@@ -233,15 +234,16 @@ export async function call({ bin = codexBin(), model, effort, system, turn, time
   const [exe, ...pre] = [].concat(bin);
   const addEnv = { ...codexEnv({ home }), ...(proxy ? { NO_PROXY: localNoProxy() } : {}) };
   const deadline = Date.now() + timeoutMs;
+  const effectiveTurn = turnPrefix ? `${turnPrefix}\n\n${turn}` : turn;
 
   const runDirect = async (ms) => {
     const args = codexArgs({ model, effort, outFile });
     if (proxy) args.splice(1, 0, '-c', `openai_base_url="${proxy}/backend-api/codex"`, '--disable', 'enable_request_compression');
-    const r = await run({ bin: exe, args: [...pre, ...args], stdin: system + SEPARATOR + turn, cwd, addEnv, timeoutMs: ms, signal });
+    const r = await run({ bin: exe, args: [...pre, ...args], stdin: system + SEPARATOR + effectiveTurn, cwd, addEnv, timeoutMs: ms, signal });
     return parseRunResult(r, outFile);
   };
 
-  if (useSeed && !proxy && typeof system === 'string' && system.length >= MIN_SEED_CHARS) {
+  if (useSeed && !noSeed && !proxy && typeof system === 'string' && system.length >= MIN_SEED_CHARS) {
     const key = seedKeyOf(bin, home, model, effort, system);
     const ensured = await ensureSeed({ key, bin, model, effort, system, deadline, signal, home });
     if (ensured.aborted) return result({ error: 'aborted', detail: 'aborted: 호출이 취소됨' });
@@ -251,7 +253,7 @@ export async function call({ bin = codexBin(), model, effort, system, turn, time
     const remAfterSeed = deadline - Date.now();
     if (seed && remAfterSeed > 500) {
       const fArgs = codexForkArgs({ model, effort, outFile, threadId: seed.threadId });
-      const r = await run({ bin: exe, args: [...pre, ...fArgs], stdin: turn, cwd, addEnv, timeoutMs: remAfterSeed, signal });
+      const r = await run({ bin: exe, args: [...pre, ...fArgs], stdin: effectiveTurn, cwd, addEnv, timeoutMs: remAfterSeed, signal });
       const res = parseRunResult(r, outFile, seed.usage);
       if (res.ok || res.error === 'aborted' || res.error === 'timeout' || res.error === 'login' || res.error === 'limit') return res;
       if (seedCache.get(key) === seed) seedCache.delete(key);

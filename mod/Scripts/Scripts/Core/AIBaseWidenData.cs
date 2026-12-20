@@ -191,12 +191,13 @@ public static class WidenJson
             }
             sb.Append(']');
         }
-        if (r.DoorStore.Count > 0)
+        var liveStores = r.DoorStore.FindAll(s => s != null && s.N > 0);
+        if (liveStores.Count > 0)
         {
             sb.Append(",\n \"door_store\":[");
-            for (int i = 0; i < r.DoorStore.Count; i++)
+            for (int i = 0; i < liveStores.Count; i++)
             {
-                var s = r.DoorStore[i];
+                var s = liveStores[i];
                 sb.Append(i > 0 ? "," : "").Append("{\"member\":").Append(ExpJson.S(s.Member)).Append(",\"item\":").Append(ExpJson.S(s.Item)).Append(",\"n\":").Append(I(s.N))
                   .Append(",\"dig\":").Append(ExpJson.S(s.Dig)).Append(",\"unix\":").Append(L(s.Unix));
                 BPJson.Extra(sb, s.Extra); sb.Append('}');
@@ -364,6 +365,7 @@ public static class WidenJson
             {
                 if (!(o is Dictionary<string, object> e) || !Str(e, "member", out string m) || !Str(e, "item", out string item) || !Str(e, "dig", out string dig) || !OptNum(e, "n", out int n) || !OptL(e, "unix", out long u))
                 { w.Add($"{at}: door_store 한 칸이 틀림 — 버림"); continue; }
+                if (n <= 0) continue;
                 r.DoorStore.Add(new WidenDoorStore { Member = m, Item = item, Dig = dig, N = n, Unix = u, Extra = BPJson.Unknown(e, "member", "item", "n", "dig", "unix") });
             }
         }

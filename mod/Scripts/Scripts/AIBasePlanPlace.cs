@@ -141,9 +141,10 @@ public static partial class AIBasePlanPlace
                 // 3판 2.4-5 (사용자 결정 "추천대로"): made ready outside the main base while a design is there or coming — not placed there.
                 // 검수 중요 2 (A안): the member goes on with other work; back in the main base the deferral ends (EnteredBase) and the item
                 // goes on the design's slot; meanwhile the crafts whose way is placing it are held (CraftHeld)
-                var od = new PlanPlaceAnswer { Act = PlanPlaceAct.Defer, Reason = PlanPlaceAnswer.Outside, Key = AIBasePlanSlots.Key(item.ToString(), AIPlaceSpot.SizeOf(item).x, AIPlaceSpot.SizeOf(item).y),
+                string outUse = AIBasePlan.PlaceUse(server, player, item);
+                var od = new PlanPlaceAnswer { Act = PlanPlaceAct.Defer, Reason = PlanPlaceAnswer.Outside, Key = AIBasePlanSlots.Key(item.ToString(), size.x, size.y, outUse),
                     Why = AIBasePlanSlots.OutsideWhy(item.ToString()) };
-                return Deferred(server, player, item, od, AIPlaceSpot.SizeOf(item), head, toBlocks, slots, now, null, null, out none);
+                return Deferred(server, player, item, od, size, head, toBlocks, slots, now, null, null, out none);
             }
             if (scope == PlanScope.WalkBack && (slots != null || pending))
             {
@@ -169,12 +170,14 @@ public static partial class AIBasePlanPlace
                     if (s.State == BasePlanSlot.Placed && math.distance(me.xz, new float2(s.X, s.Y)) <= AIPlaceSpot.SearchR && !HasBaseItemAt(server, new int2(s.X, s.Y)))
                     { s.State = BasePlanSlot.Free; s.Seen = ""; s.PlacedBy = ""; s.Origin = ""; s.Moved = 0; AIBasePlan.SlotChanged($"{s.Id} ({s.X},{s.Y}) free again: its object is gone", freed: true); }   // 검수 중요 1: the deferrals with a slot now end
             string use = slots != null ? AIBasePlan.PlaceUse(server, player, item) : null;   // 3판 2.5: the row kind (a station), null a chest
+            ask.Use = use ?? "";
             var dig = slots != null ? AIBasePlan.DigTodo() : null;   // 기지 넓히기 W2 (2.4): the slots on tiles still to dig are waited on, not picked
+            var match = slots != null ? AIBasePlanSlots.MatchFor(server, slots, item.ToString(), size.x, size.y, use) : null;
    // review-B 확인1: a chest by its group, a station by its use (the near switch on)
             var tried = new List<string>();
             var accessBlocked = new HashSet<BasePlanSlot>();
             if (slots != null)
-                foreach (var s in AIBasePlanSlots.Ordered(slots, item.ToString(), size.x, size.y, member, now, _holds, onlyId, use, dig: dig, near: NearSlotsFor(server, item, slots)))
+                foreach (var s in AIBasePlanSlots.Ordered(slots, item.ToString(), size.x, size.y, member, now, _holds, onlyId, use, dig: dig, match: match, near: NearSlotsFor(server, item, slots)))
                 {
                     if (tried.Count >= 4) break;   // the ones tried are left out 3 min: the next build looks at the slots after them (review-b9 확인 6)
                     var anchor = new int2(s.X, s.Y);
@@ -201,15 +204,15 @@ public static partial class AIBasePlanPlace
                     _holds.NoWay(s.Id, member, now, why: noWay);   // 6.3: no way there (or only through walls) — this slot left out 3 min for this member (the member's cause: not counted toward bad)
                     tried.Add($"{s.Id}: {noWay}");
                 }
-            string key = AIBasePlanSlots.Key(item.ToString(), size.x, size.y);
+            string key = AIBasePlanSlots.Key(item.ToString(), size.x, size.y, use);
             // review-b9 꼭 2 · 확인 6: free slots of the size there (held by others, left out, tried now) — busy, not an S-slot
-            if (slots != null && ask.Slot == null) ask.SlotsBusy = AIBasePlanSlots.Ordered(slots, item.ToString(), size.x, size.y, member, now, null, onlyId, use, dig: dig).Count > 0;
+            if (slots != null && ask.Slot == null) ask.SlotsBusy = AIBasePlanSlots.Ordered(slots, item.ToString(), size.x, size.y, member, now, null, onlyId, use, dig: dig, match: match).Count > 0;
             ask.NamedFailed = onlyId != null && tried.Count > 0 && ask.Slot == null && accessBlocked.Count == 0;
             // 기지 넓히기 W2 (2.4): no usable slot but one of the size on tiles an open dig job still digs — the widening is on its way: wait on the dig
             // (its 3 min starts again as the queue digs or seals), no busy count, no S-slot
             if (slots != null && ask.Slot == null && (accessBlocked.Count > 0 || dig != null && !ask.SlotsBusy))
             {
-                var blocked = AIBasePlanSlots.Ordered(slots, item.ToString(), size.x, size.y, member, now, null, onlyId, use);
+                var blocked = AIBasePlanSlots.Ordered(slots, item.ToString(), size.x, size.y, member, now, null, onlyId, use, match: match);
                 if (blocked.Count > 0)
                 {
                     var p = AIBasePlan.SlotDigProgress(blocked, accessBlocked);
@@ -241,6 +244,8 @@ public static partial class AIBasePlanPlace
                 {
                     var s = a.Slot;
                     _holds.Hold(s.Id, member, now); _holds.BusyReset(s.Id); _holds.ClearNoWay(s.Id, member); Clear(member);   // review-b9-fix 확인 B: it takes the item now — its busy count starts again
+                    if (match != null && AIBasePlanSlots.CanUseSlot(s, item.ToString(), size.x, size.y, use, match, out _, out bool unpoweredPlace) && unpoweredPlace)
+                        LogOnce(member + "|unpowered|" + item, s.Id, $"BASEPLAN place {member}: {item} → slot {s.Id} ({s.X},{s.Y}) 미통전 일반 자리 폴백({(match.HasPowerSource ? "재설계 2회 후 통전 자리 없음" : "기지 내 발전기 없음")})");
                     LogOnce(member + "|" + item, "place " + s.Id, $"BASEPLAN place {member}: {item} → slot {s.Id} ({s.X},{s.Y}) in reach{triedText}");
                     return new List<AICandidate> { new AICandidate
                     {
@@ -249,6 +254,8 @@ public static partial class AIBasePlanPlace
                 }
                 case PlanPlaceAct.Walk:
                     _holds.Hold(a.Slot.Id, member, now); _holds.ClearNoWay(a.Slot.Id, member); Clear(member);   // held on while the walk goes on (asked again each build)
+                    if (match != null && AIBasePlanSlots.CanUseSlot(a.Slot, item.ToString(), size.x, size.y, use, match, out _, out bool unpoweredWalk) && unpoweredWalk)
+                        LogOnce(member + "|unpowered|" + item, a.Slot.Id, $"BASEPLAN place {member}: {item} → slot {a.Slot.Id} ({a.Slot.X},{a.Slot.Y}) 미통전 일반 자리 폴백({(match.HasPowerSource ? "재설계 2회 후 통전 자리 없음" : "기지 내 발전기 없음")})");
                     LogOnce(member + "|" + item, "walk " + a.Slot.Id, $"BASEPLAN place {member}: {item} → slot {a.Slot.Id} ({a.Slot.X},{a.Slot.Y}) far — walk{triedText}");
                     return new List<AICandidate> { walk };
                 default:   // Wait
@@ -271,7 +278,7 @@ public static partial class AIBasePlanPlace
     // review-b9-fix 확인 B (HEAD): a busy stop (3 min over, slots there but none usable) counted once a wait on each slot that could not take
     // the item for its own cause (review-b9-fix2 확인 3: not a member's no way); the third in a row → bad (the S-slot way when no free slot of
     // the size is left). Not a slot another holds. The count itself is Core's (PlanSlotHolds.CountBusy, review-b9-fix2 좋음 4: tested).
-    internal static bool ClaimPlacement(ObjectID item, int2 tile)
+    internal static bool ClaimPlacement(ObjectID item, int2 tile, World server = null)
     {
         Fresh();
         var slots = AIBasePlan.PlanSlots(out _, out _);
@@ -280,8 +287,10 @@ public static partial class AIBasePlanPlace
         var size = AIPlaceSpot.SizeOf(item);
         var now = NowMs;
         var member = Me;
+        string use = AIBasePlanSlots.KindOf(item.ToString()) == "store" ? null : AIBasePlan.RowKindOf(item.ToString(), server);
+        var match = AIBasePlanSlots.MatchFor(server, slots, item.ToString(), size.x, size.y, use);
         var slot = slots.Find(s => s.X == tile.x && s.Y == tile.y && s.State == BasePlanSlot.Free &&
-            s.ForMove == "" && AIBasePlanSlots.Fits(s, item.ToString(), size.x, size.y) > 0);
+            s.ForMove == "" && AIBasePlanSlots.CanUseSlot(s, item.ToString(), size.x, size.y, use, match, out _, out _));
         if (slot == null || _holds.HeldByOther(slot.Id, member, now)) return false;
         _holds.Hold(slot.Id, member, now);
         return true;
@@ -323,7 +332,7 @@ public static partial class AIBasePlanPlace
         return s != null && s.State == BasePlanSlot.Free && (_holds.HeldByOther(id, member, now) || _holds.LeftOut(id, member, now));
     }
 
-    // a usable free slot of the item's kind and size in the design now (not on a tile still to dig); the dig read once, when first asked
+    // a usable free slot of the item's kind, size, and use in the design now (not on a tile still to dig); uses the unified slot matching helper
     static Func<string, int, int, bool> Usable(List<BasePlanSlot> slots, long now)
     {
         HashSet<(int x, int y)> dig = null; bool read = false;
@@ -331,7 +340,9 @@ public static partial class AIBasePlanPlace
         {
             if (slots == null) return false;
             if (!read) { dig = AIBasePlan.DigTodo(); read = true; }
-            return AIBasePlanSlots.Ordered(slots, item, w, h, null, now, null, dig: dig).Count > 0;
+            string use = AIBasePlanSlots.KindOf(item) == "store" ? null : AIBasePlan.RowKindOf(item);
+            var match = AIBasePlanSlots.MatchFor(null, slots, item, w, h, use);
+            return AIBasePlanSlots.HasUsableSlot(slots, item, w, h, use, dig, match);
         };
     }
 
@@ -727,7 +738,12 @@ public static partial class AIBasePlanPlace
         var keys = AIBasePlan.StoppedKeys();
         if (keys.Count == 0) return false;
         int2 sz = AIPlaceSpot.SizeOf(item);
-        return keys.Contains(AIBasePlanSlots.Key(item.ToString(), sz.x, sz.y));
+        string use = AIBasePlanSlots.KindOf(item.ToString()) == "store" ? null : AIBasePlan.RowKindOf(item.ToString(), server);
+        bool stopped = keys.Contains(AIBasePlanSlots.Key(item.ToString(), sz.x, sz.y, use))
+                    || keys.Contains(AIBasePlanSlots.Key(item.ToString(), sz.x, sz.y));
+        if (!stopped) return false;
+        if (use == "power_use" && PlaceSlotState(server, item) == 1) return false;
+        return true;
     }
 
     /// <summary>The design slot a plan: place names (its anchor and size), or null.</summary>

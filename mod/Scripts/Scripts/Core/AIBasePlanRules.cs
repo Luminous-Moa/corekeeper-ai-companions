@@ -55,6 +55,63 @@ public sealed class BasePlanAsk
     public Func<IList<BasePlanSlot>> Placed;
 }
 
+public sealed class TenTileStationReport
+{
+    public string Item = "";
+    public int X, Y;
+    public bool Old;
+    public double BestRealDist = double.MaxValue;
+    public double BestPlannedDist = double.MaxValue;
+    public int NearRealCount;
+    public int NearTotalCount;
+    public int OverflowCount;
+    public int OverflowMaterialCount;
+    public bool Rank20Tie;
+    public int UnopenedNearCount;
+    public readonly List<string> OverflowDetails = new List<string>();
+}
+
+public sealed class TenTileStockLink
+{
+    public string Use;
+    public int X, Y, ChestX, ChestY, Rank;
+    public double Distance = double.PositiveInfinity;
+    public string Status => double.IsPositiveInfinity(Distance) ? "unknown"
+        : Rank == 0 ? "out_of_range" : Rank > AIStockScope.NearMax ? "outside_top20" : "linked";
+
+    internal bool Matches(ChestStockFact stock)
+    {
+        if (stock == null || !stock.Opened || stock.Total <= 0) return false;
+        return Use == "make" ? stock.Group == "재료" || stock.Group == "블록"
+             : Use == "smelt" ? stock.Group == "광물" : Use == "cook" && stock.Group == "음식";
+    }
+}
+
+public sealed class TenTileReport
+{
+    public int RealChestCount;
+    public int PlannedChestCount;
+    public string Basis = ""; // "real" | "planned_fresh"
+    public readonly List<TenTileStationReport> Stations = new List<TenTileStationReport>();
+    public readonly List<TenTileStockLink> StockLinks = new List<TenTileStockLink>();
+    public (int linked, int known, int unknown) StockCounts(string use)
+    {
+        int linked = 0, known = 0, unknown = 0;
+        foreach (var link in StockLinks)
+        {
+            if (link.Use != use) continue;
+            if (link.Status == "unknown") { unknown++; continue; }
+            known++;
+            if (link.Status == "linked") linked++;
+        }
+        return (linked, known, unknown);
+    }
+    public readonly List<string> RealUnmet = new List<string>();
+    public readonly List<string> OverflowWarnings = new List<string>();
+    public readonly List<string> TieWarnings = new List<string>();
+    public int UnopenedNearTotal;
+}
+
 public sealed class BasePlanVerdict
 {
     public enum Kind { Accept, AskAgain, None }
@@ -69,6 +126,10 @@ public sealed class BasePlanVerdict
     public readonly Dictionary<string, HashSet<(int x, int y)>> ZoneTiles = new Dictionary<string, HashSet<(int x, int y)>>(StringComparer.Ordinal);
     public readonly List<BasePlanSlot> Slots = new List<BasePlanSlot>();
     public readonly List<BasePlanRow> Rows = new List<BasePlanRow>();                 // 3판 2.5: the rows read (laid as slots)
+    public readonly List<BasePlanZone> OutOfWindowZones = new List<BasePlanZone>();
+    public readonly List<BasePlanRow> OutOfWindowRows = new List<BasePlanRow>();
+    public readonly List<BasePlanSlot> OutOfWindowSlots = new List<BasePlanSlot>();
+    public TenTileReport TenTilesInfo;
     public readonly List<(string forZone, List<(int x, int y)> tiles)> Digs = new List<(string forZone, List<(int x, int y)> tiles)>();
     public readonly List<BasePlanSkip> DigSkips = new List<BasePlanSkip>();
     // B7 (사용자 결정, digs 항목의 user_walls): of the dig tiles, those that are a person's wall dug because their item kept it on;
@@ -76,12 +137,19 @@ public sealed class BasePlanVerdict
     public readonly HashSet<(int x, int y)> UserWallTiles = new HashSet<(int x, int y)>(), KeepUserWalls = new HashSet<(int x, int y)>();
     public bool UserWallsOff;                                       // some digs item said user_walls false
     public bool DigOff;                                             // B8a (HEAD 결정 5): baseplan-dig.off — the answer's digs were not taken (BasePlanInput.NoDig)
-    public readonly List<string> Unplaced = new List<string>();   // stations to place that found no row tile of their kind
+    public readonly List<string> Unplaced = new List<string>();   // demands with neither a matching named slot nor a free row tile
     public bool SignalSolved = true;
     public string SignalWhy = "";
     public readonly List<string> NearUnmet = new List<string>();   // N2: the answer's stations with no chest within 10 tiles
     public readonly List<BasePlanMove> Moves = new List<BasePlanMove>();   // ②단계 N3: the answer's moves kept (N3~N7), their targets set
     public int MovesLeft;   // ②단계 N6 (P7): the objects not fitting the design (movable) the answer left out of its moves
+    public readonly List<(int x, int y)> Walls = new List<(int x, int y)>();
+    public readonly List<(int x, int y)> Doors = new List<(int x, int y)>();
+    public bool BoundaryClosed;
+    public int BoundaryLeaks, DoorErrors, OutsideZoneTiles;
+    public readonly List<(int x, int y)> BoundaryLeakSamples = new List<(int x, int y)>();
+    internal int RejectedDoors;
+    internal readonly List<string> WorkIssues = new List<string>();
     public int DigTiles { get { int n = 0; foreach (var d in Digs) n += d.tiles.Count; return n; } }
     /// <summary>3판 2.2-3: this answer's own warning (not the map's, not about the objects there before only).</summary>
     public bool Mine(string w) => !Old.Contains(w);
@@ -94,7 +162,7 @@ public static partial class AIBasePlanRules
     public const int AskMax = 2;                              // an answer that cannot be read is asked once more with why (S1's rule)
     public const int FarmClear = 2;                           // C4b: farm tiles this near rail / laid floor are not tilled by the script
     public static readonly string[] Kinds = { "craft", "store", "farm", "path" };
-    public static readonly string[] RowKinds = { "make", "smelt", "cook", "station", "chest" };
+    public static readonly string[] RowKinds = { "make", "smelt", "cook", "power_src", "power_use", "station", "chest" };
     public const int MaxRowTiles = 64;                        // a row longer than the window: not one row (dropped)
     static int Rank(string kind) => kind == "path" ? 0 : kind == "farm" ? 1 : kind == "craft" ? 2 : 3;
     // the facility demand's order by the item's kind in the game data: chest 0, button station 1 (none of the others),
@@ -117,6 +185,7 @@ public static partial class AIBasePlanRules
         v.Keep = d.TryGetValue("keep", out var kv) && kv is bool kb && kb;
         if (v.Keep) return KeepBefore(g, v, ask);
         var pendingDig = AIBasePlanFlow.OpenDigTiles(!g.In.NoDig ? g.In.Previous : null);
+        var pendingWalls = AIBasePlanAccess.PendingWalls(g);
         if (!(d.TryGetValue("zones", out var zv) && zv is List<object> zl)) return Fail(v, "zones 칸(구역 목록)이 없음", ask);
 
         // C1: the zones' shape
@@ -155,25 +224,37 @@ public static partial class AIBasePlanRules
         {
             if (d.TryGetValue("digs", out var fv) && fv is List<object> fl && fl.Count > 0) Warn(v, $"digs {fl.Count}개 버림: 이번 설계는 지금 열린 칸만 씀(캐기는 기지를 넓힐 때)");
         }
-        else if (d.TryGetValue("digs", out var dv) && dv is List<object> dl)
+        bool digDisabled = g.In.NoDig || g.In.FirstDesign;
+        if (d.TryGetValue("digs", out var dv) && dv is List<object> dl)
             for (int i = 0; i < dl.Count; i++)
             {
                 if (!(dl[i] is Dictionary<string, object> dd) || !(dd.TryGetValue("rects", out var rv) && rv is List<object> rl) || rl.Count == 0)
-                { Warn(v, $"digs[{i}] 버림: rects가 없음"); continue; }
+                { if (!digDisabled) Warn(v, $"digs[{i}] 버림: rects가 없음"); continue; }
                 var walls = new List<(int x, int y)>();
                 bool shape = true;
                 foreach (var r in rl) if (!Rect(r, out _)) { shape = false; break; }
-                if (!shape) { Warn(v, $"digs[{i}] 버림: 직사각형이 정수 네 개가 아님"); continue; }
+                if (!shape) { if (!digDisabled) Warn(v, $"digs[{i}] 버림: 직사각형이 정수 네 개가 아님"); continue; }
                 bool on = UserWallsOn(dd, out string uw);
-                if (uw != "") Warn(v, $"digs[{i}] {uw}");
-                if (!on) v.UserWallsOff = true;
+                if (!digDisabled && uw != "") Warn(v, $"digs[{i}] {uw}");
+                if (!digDisabled && !on) v.UserWallsOff = true;
                 foreach (var r in rl)
                 {
                     Rect(r, out var rc);
-                    for (int x = rc.x1; x <= rc.x2; x++)
-                        for (int y = rc.y1; y <= rc.y2; y++)
+                    for (long lx = rc.x1; lx <= rc.x2; lx++)
+                        for (long ly = rc.y1; ly <= rc.y2; ly++)
                         {
-                            if (!g.A.In(x, y) || !AIBasePlanMap.IsWall(g.At(x, y))) continue;
+                            int x = (int)lx, y = (int)ly;
+                            if (!g.A.In(x, y))
+                            {
+                                if (once.Add((x, y))) v.WorkIssues.Add($"굴착 ({x},{y}) 관측 창 밖");
+                                continue;
+                            }
+                            if (!AIBasePlanMap.IsWall(g.At(x, y)) || pendingWalls.Contains((x, y))) continue;
+                            if (digDisabled)
+                            {
+                                if (once.Add((x, y))) v.WorkIssues.Add($"굴착 ({x},{y}) " + (g.In.NoDig ? "캐기 꺼짐" : "첫 설계는 무굴착"));
+                                continue;
+                            }
                             (on ? userOn : userOff).Add((x, y));
                             if (once.Add((x, y))) { walls.Add((x, y)); allWalls.Add((x, y)); }
                         }
@@ -191,6 +272,10 @@ public static partial class AIBasePlanRules
             v.UserWallTiles.IntersectWith(digTiles);
             if (v.UserWallTiles.Count > 0) Warn(v, $"digs: 사람이 놓았을 수 있는 벽 {v.UserWallTiles.Count}칸도 캠(user_walls 켬)");
             v.DigSkips.AddRange(skipped);
+            var reported = new HashSet<(int, int)>();
+            foreach (var s in skipped) reported.Add((s.X, s.Y));
+            foreach (var t in allWalls)
+                if (!digTiles.Contains(t) && !reported.Contains(t)) v.WorkIssues.Add($"굴착 ({t.x},{t.y}) 굴착 규칙에서 제외");
             if (skipped.Count > 0) Warn(v, $"digs: 캘 수 없는 칸 {skipped.Count}개 뺌");
             // 3판 D7 (B): past one job's size — kept, warned (the time it takes)
             if (ctx != null && ctx.Over > 0)
@@ -205,8 +290,7 @@ public static partial class AIBasePlanRules
         // the map after the digs (C11)
         var post = (char[])g.Sym.Clone();
         foreach (var t in digTiles) post[g.Idx(t.x, t.y)] = 'g';
-        foreach (var t in pendingDig)
-            if (g.InPlan(t.x, t.y) && AIBasePlanMap.IsWall(g.At(t.x, t.y))) post[g.Idx(t.x, t.y)] = 'g';
+        foreach (var t in pendingWalls) post[g.Idx(t.x, t.y)] = 'g';
         bool Inside(int x, int y) => g.InRange(x, y) || digTiles.Contains((x, y)) || pendingDig.Contains((x, y)) || g.In.Dug.Contains((x, y));
 
         // C2: cut to the window and to the range ∪ the dig tiles ∪ the dug tiles
@@ -214,9 +298,10 @@ public static partial class AIBasePlanRules
         {
             var tiles = new HashSet<(int x, int y)>(); var all = new HashSet<(int x, int y)>();
             foreach (var r in z.Rects)
-                for (int x = r.x1; x <= r.x2; x++)
-                    for (int y = r.y1; y <= r.y2; y++)
+                for (long lx = r.x1; lx <= r.x2; lx++)
+                    for (long ly = r.y1; ly <= r.y2; ly++)
                     {
+                        int x = (int)lx, y = (int)ly;
                         if (!all.Add((x, y))) continue;
                         if (!g.InPlan(x, y) || !Inside(x, y)) continue;
                         tiles.Add((x, y));
@@ -282,7 +367,11 @@ public static partial class AIBasePlanRules
             foreach (var job in v.Digs) job.tiles.RemoveAll(t => !used.Contains(t));
             v.Digs.RemoveAll(dig => dig.tiles.Count == 0);
             foreach (var t in digTiles)
-                if (!used.Contains(t) && !pendingDig.Contains(t)) post[g.Idx(t.x, t.y)] = g.At(t.x, t.y);
+                if (!used.Contains(t) && !pendingWalls.Contains(t))
+                {
+                    post[g.Idx(t.x, t.y)] = g.At(t.x, t.y);
+                    v.WorkIssues.Add($"굴착 ({t.x},{t.y}) 채택된 구역 밖(T8)");
+                }
             digTiles.IntersectWith(used);
         }
         v.KeepUserWalls.IntersectWith(digTiles); v.UserWallTiles.IntersectWith(digTiles);   // T8: of the dig tiles left
@@ -308,20 +397,160 @@ public static partial class AIBasePlanRules
         fill.LayRows(v, ReadRows(d, v), ask);
         MovesBefore(g, d, v, fill);   // ②단계 N3: the answer's moves (the move switch on)
         fill.MoveTargets(v, ask);     // V6: each on a row tile of its kind in its zone
-        fill.NameToPlace(v, ask);     // 2.5: the stations to place named on a row tile of their kind
         pendingDig.UnionWith(digTiles);
         if (pendingDig.Count > 0) fill.PreDig(v, pendingDig);   // C11: off the dig tiles, the way kept on the map of now too
+        fill.NameToPlace(v, ask);     // 2.5: match demand only against slots kept after C11
         int n = 0;
         foreach (var s in v.Slots) s.Id = "s" + (++n).ToString(CultureInfo.InvariantCulture);
         MovesAfter(g, v, fill);
+        RecordRejectedMoves(g, d, v, fill);
         fill.AfterWarnings(v, zones.ConvertAll(p => p.z), kept0);
         TenTiles(g, v);
         ToPlaceRoom(g, v, ask);
+        pendingWalls.UnionWith(digTiles);
+        ReadAndCheckBoundary(g, d, v, post, pendingWalls);
+        CollectOutOfWindow(g, v);
 
         // C12: does the answer solve its signal (B: warned, the brain counts the try)
         Signal(g, v, ask, digTiles);
         v.Result = BasePlanVerdict.Kind.Accept;
         return v;
+    }
+
+    // Splits rect r by subtracting clip box, returning 0..4 disjoint rects without int overflow.
+    static List<(int x1, int y1, int x2, int y2)> SubtractRect((int x1, int y1, int x2, int y2) r, (int x0, int y0, int x1, int y1) clip)
+    {
+        var outList = new List<(int x1, int y1, int x2, int y2)>();
+        int x1 = Math.Min(r.x1, r.x2), x2 = Math.Max(r.x1, r.x2);
+        int y1 = Math.Min(r.y1, r.y2), y2 = Math.Max(r.y1, r.y2);
+        if (x2 < clip.x0 || x1 > clip.x1 || y2 < clip.y0 || y1 > clip.y1)
+        {
+            outList.Add((x1, y1, x2, y2));
+            return outList;
+        }
+        int ix1 = Math.Max(x1, clip.x0), ix2 = Math.Min(x2, clip.x1);
+        int iy1 = Math.Max(y1, clip.y0), iy2 = Math.Min(y2, clip.y1);
+        if (y1 < iy1) outList.Add((x1, y1, x2, iy1 - 1));
+        if (iy2 < y2) outList.Add((x1, iy2 + 1, x2, y2));
+        if (x1 < ix1) outList.Add((x1, iy1, ix1 - 1, iy2));
+        if (ix2 < x2) outList.Add((ix2 + 1, iy1, x2, iy2));
+        return outList;
+    }
+
+    static List<(int x1, int y1, int x2, int y2)> SubtractPlan(BasePlanGrid g, (int x1, int y1, int x2, int y2) r)
+    {
+        var list = SubtractRect(r, g.Main);
+        if (!g.HasBand || list.Count == 0) return list;
+        var next = new List<(int x1, int y1, int x2, int y2)>();
+        foreach (var piece in list) next.AddRange(SubtractRect(piece, g.Band));
+        return next;
+    }
+
+    static List<(int y, int x0, int x1)> MergeRuns(List<(int y, int x0, int x1)> raw)
+    {
+        var res = new List<(int y, int x0, int x1)>();
+        if (raw.Count == 0) return res;
+        raw.Sort((p, q) => p.y != q.y ? p.y.CompareTo(q.y) : p.x0 != q.x0 ? p.x0.CompareTo(q.x0) : p.x1.CompareTo(q.x1));
+        var cur = raw[0];
+        for (int i = 1; i < raw.Count; i++)
+        {
+            var nxt = raw[i];
+            if (nxt.y == cur.y && (long)nxt.x0 <= (long)cur.x1 + 1)
+                cur = (cur.y, cur.x0, Math.Max(cur.x1, nxt.x1));
+            else
+            {
+                res.Add(cur);
+                cur = nxt;
+            }
+        }
+        res.Add(cur);
+        return res;
+    }
+
+    // Preserves previous zones, rows, and slots lying outside the 64x64+band editing window so redesigns never clip them.
+    static void CollectOutOfWindow(BasePlanGrid g, BasePlanVerdict v)
+    {
+        var prev = g?.In?.Previous;
+        if (prev == null) return;
+        foreach (var z in prev.Zones)
+        {
+            var outRects = new List<(int x1, int y1, int x2, int y2)>();
+            foreach (var r in z.Rects) outRects.AddRange(SubtractPlan(g, r));
+            var rawRuns = new List<(int y, int x0, int x1)>();
+            if (z.Inside != null)
+            {
+                foreach (var run in z.Inside)
+                {
+                    int rx0 = Math.Min(run.x0, run.x1), rx1 = Math.Max(run.x0, run.x1);
+                    foreach (var piece in SubtractPlan(g, (rx0, run.y, rx1, run.y)))
+                        rawRuns.Add((piece.y1, piece.x1, piece.x2));
+                }
+            }
+            else
+            {
+                foreach (var piece in outRects)
+                {
+                    long rows = (long)piece.y2 - piece.y1 + 1;
+                    if (rows <= 0 || rows > (1 << 16)) continue;
+                    for (long ly = piece.y1; ly <= piece.y2; ly++) rawRuns.Add(((int)ly, piece.x1, piece.x2));
+                }
+            }
+            var outInside = MergeRuns(rawRuns);
+            if (z.Inside != null)
+            {
+                if (outInside.Count == 0) continue;
+                if (outRects.Count == 0)
+                    foreach (var run in outInside) outRects.Add((run.x0, run.y, run.x1, run.y));
+            }
+            else if (outRects.Count == 0)
+            {
+                continue;
+            }
+            var copy = new BasePlanZone { Id = z.Id, Kind = z.Kind, Note = z.Note, Extra = z.Extra };
+            copy.Rects.AddRange(outRects);
+            if (outInside.Count > 0) copy.Inside = outInside;
+            v.OutOfWindowZones.Add(copy);
+        }
+        foreach (var r in prev.Rows)
+        {
+            if (r == null) continue;
+            var tiles = r.Tiles();
+            int start = -1;
+            for (int i = 0; i <= tiles.Count; i++)
+            {
+                bool outside = i < tiles.Count && !g.InPlan(tiles[i].x, tiles[i].y);
+                if (outside)
+                {
+                    if (start < 0) start = i;
+                }
+                else if (start >= 0)
+                {
+                    var first = tiles[start];
+                    var last = tiles[i - 1];
+                    v.OutOfWindowRows.Add(new BasePlanRow { Zone = r.Zone, Kind = r.Kind, X0 = first.x, Y0 = first.y, X1 = last.x, Y1 = last.y, Front = r.Front, Extra = r.Extra });
+                    start = -1;
+                }
+            }
+        }
+        foreach (var s in prev.Slots)
+        {
+            if (s == null) continue;
+            int w = Math.Max(1, s.W), h = Math.Max(1, s.H);
+            bool anyIn = false;
+            for (int dx = 0; dx < w && !anyIn; dx++)
+                for (int dy = 0; dy < h && !anyIn; dy++)
+                {
+                    long tx = (long)s.X + dx, ty = (long)s.Y + dy;
+                    if (tx >= int.MinValue && tx <= int.MaxValue && ty >= int.MinValue && ty <= int.MaxValue && g.InPlan((int)tx, (int)ty))
+                        anyIn = true;
+                }
+            if (!anyIn)
+            {
+                var copy = Copy(s);
+                copy.ForMove = "";
+                v.OutOfWindowSlots.Add(copy);
+            }
+        }
     }
 
     // keep:true (3판 2.7 J9 · S7): the design before as it is — this answer's zones, rows, slots, digs and moves are not used. None
@@ -375,41 +604,193 @@ public static partial class AIBasePlanRules
             }
             if (room < total) { v.SignalSolved = false; v.SignalWhy = $"밭 자리 {room}칸(캘 칸 가운데 바닥을 맞출 수 있는 칸 포함) < 밭 계획 {total}칸"; }
         }
-        else if (sig.ok && !v.Slots.Exists(s => s.By != "seen" && s.W == sig.w && s.H == sig.h && s.State == BasePlanSlot.Free && KindOf(s.Item) == sig.kind))
-        { v.SignalSolved = false; v.SignalWhy = $"{sig.item} {sig.w}×{sig.h} 자리가 남지 않음"; }
+        else if (sig.ok)
+        {
+            string sigUse = AIBasePlanSlots.IsDedicatedUse(sig.item) ? sig.item : null;
+            bool solved = v.Slots.Exists(s =>
+                s.By != "seen" && s.W == sig.w && s.H == sig.h && s.State == BasePlanSlot.Free && KindOf(s.Item) == sig.kind
+                && AIBasePlanSlots.CanUseSlot(s, sig.item, sig.w, sig.h, sigUse, null, out _, out _));
+            if (!solved) { v.SignalSolved = false; v.SignalWhy = $"{sig.item} {sig.w}×{sig.h} 자리가 남지 않음"; }
+        }
         if (!v.SignalSolved) Warn(v, "넓힐 까닭을 풀지 못함: " + v.SignalWhy);
     }
 
-    // N2 (B): a station with no chest within 10 tiles (centre to centre) — the answer's slots warned as this answer's, an object there
-    // before as '있던 물건' (shown, no turn 2)
-    static void TenTiles(BasePlanGrid g, BasePlanVerdict v)
+    // Analyzes 10-tile reach (separating real chests C from planned chests V) and exact 20-chest top-N Euclidean cap
+    // mirroring AIStockScope.Near (NearRange=10, NearMax=20). Shared by Check.TenTiles and AIBasePlanTools.simulate_plan.
+    public static TenTileReport AnalyzeTenTiles(BasePlanGrid g, IList<BasePlanSlot> slots, IList<BasePlanMove> moves = null)
     {
-        var chests = new List<(double x, double y)>(); var stations = new List<(double x, double y, string item, bool old)>();
-        foreach (var s in v.Slots)
-        {
-            if (s.State == BasePlanSlot.Bad || s.By == "seen") continue;
-            double cx = s.X + (s.W - 1) / 2.0, cy = s.Y + (s.H - 1) / 2.0;
-            if (KindOf(s.Item) == "store") chests.Add((cx, cy)); else stations.Add((cx, cy, s.Item, false));
-        }
+        var rep = new TenTileReport();
+        if (g?.A == null) return rep;
+        var stockByPos = new Dictionary<(int x, int y), ChestStockFact>();
+        if (g.In?.ChestStocks != null)
+            foreach (var cs in g.In.ChestStocks)
+                stockByPos[(cs.X, cs.Y)] = cs;
+        var movedFrom = new HashSet<(int x, int y)>();
+        if (moves != null)
+            foreach (var m in moves)
+                if (m != null)
+                    for (int dx = 0; dx < Math.Max(1, m.W); dx++)
+                        for (int dy = 0; dy < Math.Max(1, m.H); dy++)
+                            movedFrom.Add((m.FromX + dx, m.FromY + dy));
+
+        var realChests = new List<(double x, double y, int tx, int ty, string key, ChestStockFact stock)>();
+        var plannedChests = new List<(double x, double y, int tx, int ty, string key)>();
+        var stations = new List<(double x, double y, string item, BasePlanSlot slot)>();
+
+        var realSeen = new HashSet<(int x, int y)>();
         foreach (var o in g.A.objects)
         {
             if (o.kind != "station" && o.kind != "chest" && o.kind != "pot" || o.tiles.Count == 0) continue;
             var b = AIBasePlanMap.Box(o.tiles);
             if (!g.InPlan(b.x0, b.y0) || !g.InRange(b.x0, b.y0)) continue;
+            if (movedFrom.Contains((b.x0, b.y0))) continue;
             double cx = (b.x0 + b.x1) / 2.0, cy = (b.y0 + b.y1) / 2.0;
-            if (o.kind == "chest") chests.Add((cx, cy)); else stations.Add((cx, cy, o.id, true));
+            if (o.kind == "chest")
+            {
+                if (realSeen.Add((b.x0, b.y0)))
+                {
+                    stockByPos.TryGetValue((b.x0, b.y0), out var cs);
+                    realChests.Add((cx, cy, b.x0, b.y0, $"chest:{o.id}@{b.x0},{b.y0}", cs));
+                }
+            }
+            else
+                stations.Add((cx, cy, o.id, null));
         }
-        int shown = 0;
+        if (slots != null)
+        {
+            foreach (var s in slots)
+            {
+                if (s == null || s.State == BasePlanSlot.Bad || s.By == "seen") continue;
+                double cx = s.X + (s.W - 1) / 2.0, cy = s.Y + (s.H - 1) / 2.0;
+                if (KindOf(s.Item) == "store")
+                {
+                    if (!realSeen.Contains((s.X, s.Y)))
+                        plannedChests.Add((cx, cy, s.X, s.Y, $"plan:chest@{s.X},{s.Y}"));
+                }
+                else stations.Add((cx, cy, s.Item, s));
+            }
+        }
+
+        rep.RealChestCount = realChests.Count;
+        rep.PlannedChestCount = plannedChests.Count;
+        rep.Basis = realChests.Count > 0 ? "real" : "planned_fresh";
+
+        var checkedSlots = new HashSet<(int x, int y)>();
         foreach (var st in stations)
         {
-            double best = double.MaxValue;
-            foreach (var c in chests) { double dd = Math.Sqrt((c.x - st.x) * (c.x - st.x) + (c.y - st.y) * (c.y - st.y)); if (dd < best) best = dd; }
-            if (best <= AIBasePlanNear.CraftRange) continue;
-            string at = $"({((int)Math.Floor(st.x)).ToString(CultureInfo.InvariantCulture)},{((int)Math.Floor(st.y)).ToString(CultureInfo.InvariantCulture)})";
-            string far = best < 1e9 ? $"(가장 가까운 상자 {best.ToString("0.0", CultureInfo.InvariantCulture)}칸)" : "(상자 없음)";
-            if (!st.old) { v.NearUnmet.Add($"{st.item} {at}"); Warn(v, $"N2: {st.item} {at}에서 {AIBasePlanNear.CraftRange}칸 안에 상자가 없음{far}"); }
-            else if (shown++ < 5) OldWarn(v, $"N2: 있던 {st.item} {at}에서 {AIBasePlanNear.CraftRange}칸 안에 상자가 없음{far}");
+            var sr = new TenTileStationReport
+            {
+                Item = st.item,
+                X = (int)Math.Floor(st.x),
+                Y = (int)Math.Floor(st.y),
+                Old = st.slot == null,
+            };
+            TenTileStockLink link = null;
+            var slot = st.slot;
+            if (slot != null && slot.State == BasePlanSlot.Free)
+            {
+                string use = string.IsNullOrEmpty(slot.Use) ? RowKindByName(slot.Item) : slot.Use;
+                if ((use == "make" || use == "smelt" || use == "cook") && checkedSlots.Add((slot.X, slot.Y)))
+                {
+                    link = new TenTileStockLink { Use = use, X = slot.X, Y = slot.Y };
+                    rep.StockLinks.Add(link);
+                }
+            }
+            var allNear = new List<(double d, string key, bool real, int tx, int ty, ChestStockFact stock)>();
+            foreach (var c in realChests)
+            {
+                double dd = Math.Sqrt((c.x - st.x) * (c.x - st.x) + (c.y - st.y) * (c.y - st.y));
+                if (dd < sr.BestRealDist) sr.BestRealDist = dd;
+                if (link != null && dd > AIBasePlanNear.CraftRange && link.Matches(c.stock)
+                    && (dd < link.Distance || dd == link.Distance && (c.tx < link.ChestX || c.tx == link.ChestX && c.ty < link.ChestY)))
+                {
+                    link.Distance = dd;
+                    link.ChestX = c.tx;
+                    link.ChestY = c.ty;
+                }
+                if (dd <= AIBasePlanNear.CraftRange)
+                {
+                    sr.NearRealCount++;
+                    allNear.Add((dd, c.key, true, c.tx, c.ty, c.stock));
+                    if (c.stock != null && !c.stock.Opened) sr.UnopenedNearCount++;
+                }
+            }
+            foreach (var c in plannedChests)
+            {
+                double dd = Math.Sqrt((c.x - st.x) * (c.x - st.x) + (c.y - st.y) * (c.y - st.y));
+                if (dd < sr.BestPlannedDist) sr.BestPlannedDist = dd;
+                if (dd <= AIBasePlanNear.CraftRange)
+                    allNear.Add((dd, c.key, false, c.tx, c.ty, null));
+            }
+            sr.NearTotalCount = allNear.Count;
+            allNear.Sort((p, q) => p.d != q.d ? p.d.CompareTo(q.d) : string.CompareOrdinal(p.key, q.key));
+            if (link != null)
+            {
+                // Rank against all nearby chests, including planned ones. Only observed stock can satisfy the use.
+                int index = allNear.FindIndex(c => c.real && link.Matches(c.stock));
+                if (index >= 0)
+                {
+                    var c = allNear[index];
+                    link.Rank = index + 1;
+                    link.Distance = c.d;
+                    link.ChestX = c.tx;
+                    link.ChestY = c.ty;
+                }
+            }
+            if (allNear.Count > AIStockScope.NearMax)
+            {
+                sr.OverflowCount = allNear.Count - AIStockScope.NearMax;
+                if (Math.Abs(allNear[AIStockScope.NearMax - 1].d - allNear[AIStockScope.NearMax].d) < 1e-4)
+                    sr.Rank20Tie = true;
+                for (int i = AIStockScope.NearMax; i < allNear.Count; i++)
+                {
+                    var ov = allNear[i];
+                    bool hasMaterials = ov.real && ov.stock != null && ov.stock.Total > 0;
+                    if (hasMaterials) sr.OverflowMaterialCount++;
+                    if (sr.OverflowDetails.Count < 4)
+                    {
+                        string grp = ov.stock != null && !string.IsNullOrEmpty(ov.stock.Group) ? $"[{ov.stock.Group}]" : "";
+                        sr.OverflowDetails.Add($"#{i + 1} ({ov.tx},{ov.ty}){(ov.real ? grp : "(예정)")} {ov.d.ToString("0.0", CultureInfo.InvariantCulture)}칸");
+                    }
+                }
+                string at = $"({sr.X.ToString(CultureInfo.InvariantCulture)},{sr.Y.ToString(CultureInfo.InvariantCulture)})";
+                if (sr.OverflowMaterialCount > 0)
+                    rep.OverflowWarnings.Add($"20상자 초과: {sr.Item} {at} 반경 10칸 상자 {sr.NearTotalCount}개 중 21위 밖 재료 상자 {sr.OverflowMaterialCount}개 밀림({string.Join(", ", sr.OverflowDetails)})");
+                else if (!sr.Old)
+                    rep.OverflowWarnings.Add($"20상자 초과: {sr.Item} {at} 반경 10칸 상자 {sr.NearTotalCount}개(상한 {AIStockScope.NearMax}개 초과 {sr.OverflowCount}개)");
+                if (sr.Rank20Tie)
+                    rep.TieWarnings.Add($"20·21위 거리 동률: {sr.Item} {at} ({allNear[AIStockScope.NearMax - 1].d.ToString("0.0", CultureInfo.InvariantCulture)}칸)");
+            }
+            if (sr.UnopenedNearCount > 0) rep.UnopenedNearTotal += sr.UnopenedNearCount;
+            if (realChests.Count > 0 && sr.BestRealDist > AIBasePlanNear.CraftRange && !sr.Old)
+                rep.RealUnmet.Add($"{sr.Item} ({sr.X.ToString(CultureInfo.InvariantCulture)},{sr.Y.ToString(CultureInfo.InvariantCulture)})");
+            rep.Stations.Add(sr);
         }
+        return rep;
+    }
+
+    // N2 (B): a station with no chest within 10 tiles (centre to centre) — splits real chests (C) vs planned chests (V)
+    // and simulates the 20-chest top-N Euclidean cap. When C == 0 (fresh base), planned chests satisfy N2 cleanly.
+    static void TenTiles(BasePlanGrid g, BasePlanVerdict v)
+    {
+        var rep = AnalyzeTenTiles(g, v.Slots, v.Moves);
+        v.TenTilesInfo = rep;
+        int shown = 0;
+        foreach (var sr in rep.Stations)
+        {
+            double best = rep.RealChestCount > 0 ? sr.BestRealDist : sr.BestPlannedDist;
+            if (best <= AIBasePlanNear.CraftRange) continue;
+            string at = $"({sr.X.ToString(CultureInfo.InvariantCulture)},{sr.Y.ToString(CultureInfo.InvariantCulture)})";
+            string kindWord = rep.RealChestCount > 0 ? "실제 상자" : "상자";
+            string far = best < 1e9 ? $"(가장 가까운 {kindWord} {best.ToString("0.0", CultureInfo.InvariantCulture)}칸" +
+                (rep.RealChestCount > 0 && sr.BestPlannedDist <= AIBasePlanNear.CraftRange ? $", 예정 상자만 {sr.BestPlannedDist.ToString("0.0", CultureInfo.InvariantCulture)}칸)" : ")") : "(상자 없음)";
+            if (!sr.Old) { v.NearUnmet.Add($"{sr.Item} {at}"); Warn(v, $"N2: {sr.Item} {at}에서 {AIBasePlanNear.CraftRange}칸 안에 {kindWord}가 없음{far}"); }
+            else if (shown++ < 5) OldWarn(v, $"N2: 있던 {sr.Item} {at}에서 {AIBasePlanNear.CraftRange}칸 안에 {kindWord}가 없음{far}");
+        }
+        int ovShown = 0;
+        foreach (var w in rep.OverflowWarnings) if (ovShown++ < 4) Warn(v, w);
+        int tieShown = 0;
+        foreach (var w in rep.TieWarnings) if (tieShown++ < 2) Warn(v, w);
     }
 
     // C9b (B, conditional): a station or a chest to place (ToPlace, 시설 수요) with no free row tile of its kind; a farm plan with no farm zone
@@ -424,6 +805,240 @@ public static partial class AIBasePlanRules
         bool farmPlan = ask.FarmTotal > 0 || g.In.FarmLines.Count > 0;
         if (farmPlan && !v.Zones.Exists(z => z.Kind == "farm")) Warn(v, "밭 계획이 있는데 farm 구역이 없음");
     }
+
+    static void RecordRejectedMoves(BasePlanGrid g, Dictionary<string, object> d, BasePlanVerdict v, Filler fill)
+    {
+        if (!d.TryGetValue("moves", out var raw) || !(raw is List<object> moves) || moves.Count == 0) return;
+        List<PlanMoveObject> objects = null;
+        var checkedNumbers = new HashSet<int>();
+        foreach (var move in moves)
+        {
+            if (!(move is Dictionary<string, object> req) || !Whole(req, "n", out int n) || !checkedNumbers.Add(n) || v.Moves.Exists(m => m.N == n)) continue;
+            var want = fill.MoveWants.Find(p => p.move.N == n).move;
+            if (want != null)
+            {
+                string why = fill.MoveSlots.TryGetValue(want, out var slot)
+                    ? $"원래 위치로 가는 길 차단(N7), 목표 ({slot.X},{slot.Y})"
+                    : $"{want.ToZone}에 맞는 예약 자리 없음";
+                v.WorkIssues.Add($"이전 #{n} {want.Item} ({want.FromX},{want.FromY}) {why}");
+                continue;
+            }
+            if (!g.In.Move) { v.WorkIssues.Add($"이전 #{n} 이전 기능 꺼짐"); continue; }
+            objects = objects ?? AIBasePlanMove.Objects(g);
+            var o = objects.Find(p => p.N == n);
+            v.WorkIssues.Add(o == null ? $"이전 #{n} 물건 번호 없음" :
+                $"이전 #{n} {o.Obj.id} ({o.X},{o.Y}) " + (o.Movable ? "맞는 목표 구역 없음" : o.Blocked));
+        }
+    }
+
+    // ------------------------------------------------------------------ Base boundary (walls & doors)
+
+    static void ReadAndCheckBoundary(BasePlanGrid g, Dictionary<string, object> d, BasePlanVerdict v, char[] post, HashSet<(int x, int y)> digTiles)
+    {
+        bool hasWalls = d.TryGetValue("walls", out var wv) && wv != null;
+        bool hasDoors = d.TryGetValue("doors", out var drv) && drv != null;
+        if (!hasWalls && !hasDoors) return;
+
+        var wallRaw = new List<(int x, int y)>();
+        var wallRawSet = new HashSet<(int x, int y)>();
+        if (hasWalls)
+        {
+            if (!(wv is List<object> wl))
+            {
+                Warn(v, "walls 버림: 목록이 아님");
+            }
+            else
+            {
+                for (int i = 0; i < wl.Count; i++)
+                {
+                    var item = wl[i];
+                    if (Rect(item, out var rc))
+                    {
+                        for (long lx = rc.x1; lx <= rc.x2; lx++)
+                            for (long ly = rc.y1; ly <= rc.y2; ly++)
+                                if (wallRawSet.Add(((int)lx, (int)ly))) wallRaw.Add(((int)lx, (int)ly));
+                    }
+                    else
+                    {
+                        var pt = Pt(item);
+                        if (pt.HasValue)
+                        {
+                            if (wallRawSet.Add(pt.Value)) wallRaw.Add(pt.Value);
+                        }
+                        else if (item is Dictionary<string, object> wd)
+                        {
+                            var f = Pt(wd.TryGetValue("from", out var fo) ? fo : null);
+                            var t = Pt(wd.TryGetValue("to", out var to) ? to : null);
+                            if (f.HasValue && t.HasValue)
+                            {
+                                int x0 = Math.Min(f.Value.x, t.Value.x), x1 = Math.Max(f.Value.x, t.Value.x);
+                                int y0 = Math.Min(f.Value.y, t.Value.y), y1 = Math.Max(f.Value.y, t.Value.y);
+                                long ww = (long)x1 - x0 + 1, wh = (long)y1 - y0 + 1;
+                                if (ww > 0 && wh > 0 && ww <= (1 << 12) && wh <= (1 << 12) && ww * wh <= (1 << 12))
+                                {
+                                    for (long lx = x0; lx <= x1; lx++)
+                                        for (long ly = y0; ly <= y1; ly++)
+                                            if (wallRawSet.Add(((int)lx, (int)ly))) wallRaw.Add(((int)lx, (int)ly));
+                                }
+                                else Warn(v, $"walls[{i}] 버림: 영역이 너무 큼");
+                            }
+                            else if (Whole(wd, "x", out int wx) && Whole(wd, "y", out int wy))
+                            {
+                                if (wallRawSet.Add((wx, wy))) wallRaw.Add((wx, wy));
+                            }
+                            else Warn(v, $"walls[{i}] 버림: [x1,y1,x2,y2], [x,y] 또는 {{from,to}} 꼴이 아님");
+                        }
+                        else Warn(v, $"walls[{i}] 버림: [x1,y1,x2,y2], [x,y] 또는 {{from,to}} 꼴이 아님");
+                    }
+                }
+            }
+        }
+
+        var doorRaw = new List<(int x, int y)>();
+        var doorRawSet = new HashSet<(int x, int y)>();
+        if (hasDoors)
+        {
+            if (!(drv is List<object> drl))
+            {
+                Warn(v, "doors 버림: 목록이 아님");
+            }
+            else
+            {
+                for (int i = 0; i < drl.Count; i++)
+                {
+                    var item = drl[i];
+                    var pt = Pt(item);
+                    if (pt.HasValue)
+                    {
+                        if (doorRawSet.Add(pt.Value)) doorRaw.Add(pt.Value);
+                    }
+                    else if (item is Dictionary<string, object> dd && Whole(dd, "x", out int dx) && Whole(dd, "y", out int dy))
+                    {
+                        if (doorRawSet.Add((dx, dy))) doorRaw.Add((dx, dy));
+                    }
+                    else Warn(v, $"doors[{i}] 버림: [x,y] 또는 {{x,y}} 꼴이 아님");
+                }
+            }
+        }
+
+        // If a tile is in both doors and walls, remove it from walls (door opens 1 tile cleanly).
+        if (doorRawSet.Count > 0 && wallRaw.Count > 0)
+        {
+            wallRaw.RemoveAll(t => doorRawSet.Contains(t));
+            wallRawSet.ExceptWith(doorRawSet);
+        }
+        if (wallRaw.Count == 0 && doorRaw.Count == 0)
+        {
+            CheckBoundary(g, v, digTiles);
+            return;
+        }
+
+        AIBasePlanAccess.Footprints(v, out var movedFrom, out var occupied, out var solid);
+        var validWallSet = new HashSet<(int x, int y)>();
+        var skippedWalls = new List<string>();
+        foreach (var t in wallRaw)
+        {
+            if (g.InPlan(t.x, t.y) && AIBasePlanMap.IsWall(post[g.Idx(t.x, t.y)])) continue;
+            string reason = BoundaryConflict(g, t.x, t.y, digTiles, movedFrom, occupied);
+            if (reason != null)
+            {
+                string sample = $"({t.x},{t.y}) {reason}";
+                skippedWalls.Add(sample);
+                v.WorkIssues.Add("벽 " + sample);
+                continue;
+            }
+            validWallSet.Add(t);
+            v.Walls.Add(t);
+        }
+        if (skippedWalls.Count > 0)
+            Warn(v, $"walls: 놓을 수 없는 벽 {skippedWalls.Count}칸 건너뜀 ({string.Join(", ", skippedWalls.GetRange(0, Math.Min(4, skippedWalls.Count)))})");
+
+        foreach (var t in doorRaw)
+        {
+            if (g.At(t.x, t.y) == 'D' || g.Doors.Contains(t)) continue;
+            string reason = BoundaryConflict(g, t.x, t.y, digTiles, movedFrom, occupied);
+            if (reason == null && !ExitSpotOk(g, validWallSet, t.x, t.y, digTiles, movedFrom, solid))
+                reason = "양옆 벽(N+S 또는 E+W)과 앞뒤 통로 미충족";
+            if (reason != null)
+            {
+                v.RejectedDoors++;
+                string issue = $"doors ({t.x},{t.y}) 오류: {reason}(ExitSpotOk)";
+                v.WorkIssues.Add(issue);
+                Warn(v, issue);
+                continue;
+            }
+            v.Doors.Add(t);
+        }
+
+        CheckBoundary(g, v, digTiles);
+        if (v.BoundaryLeaks > 0)
+        {
+            var pts = v.BoundaryLeakSamples.ConvertAll(p => $"({p.x},{p.y})");
+            Warn(v, $"기지 경계 미마감: 열린 출구 {v.BoundaryLeaks}곳 ({string.Join(", ", pts)})");
+        }
+        if (v.OutsideZoneTiles > 0)
+            Warn(v, $"기지 경계 밖 구역·자리 {v.OutsideZoneTiles}칸");
+    }
+
+    public static bool CanBuildBoundary(BasePlanGrid g, int x, int y, HashSet<(int x, int y)> digTiles = null,
+        HashSet<(int x, int y)> movedFrom = null, HashSet<(int x, int y)> newSlots = null)
+        => BoundaryConflict(g, x, y, digTiles, movedFrom, newSlots) == null;
+
+    static string BoundaryConflict(BasePlanGrid g, int x, int y, HashSet<(int x, int y)> digTiles,
+        HashSet<(int x, int y)> movedFrom, HashSet<(int x, int y)> occupied)
+    {
+        if (g?.A == null || !g.InPlan(x, y)) return "창 밖";
+        var t = (x, y);
+        if (g.A.hasCore && t == (g.A.coreX, g.A.coreY) || Math.Abs((long)x - g.A.baseX) + Math.Abs((long)y - g.A.baseY) <= 1)
+            return "코어·기지 지점 4방";
+        if (occupied != null && occupied.Contains(t)) return "설비 자리와 겹침";
+        char c = g.At(x, y);
+        if (c == 'p' || g.In.Tiles.TryGetValue(t, out var tile) && tile.Crop) return "작물(p)";
+        if (c == 'D' || g.Doors.Contains(t)) return "기존 문";
+        bool moved = movedFrom != null && movedFrom.Contains(t);
+        if (g.HasPowerTile(x, y) && !(moved && g.ObjAt.TryGetValue(t, out var old) && AIFacilityRules.WalkablePowerByName(old.id)))
+            return "전선·매설 장치";
+        if (moved) return null;
+        if (AIBasePlanMap.IsObject(c) || g.ObjAt.ContainsKey(t)) return "기존 물체";
+        if (AIBasePlanMap.IsWall(c) && digTiles != null && digTiles.Contains(t)) return null;
+        if (c == 'x') c = g.A.At(x, y);
+        return ".,=gdr".IndexOf(c) >= 0 ? null : $"설치 불가({c})";
+    }
+
+    public static bool ExitSpotOk(BasePlanGrid g, HashSet<(int x, int y)> plannedWalls, int x, int y,
+        HashSet<(int x, int y)> digTiles = null, HashSet<(int x, int y)> movedFrom = null, HashSet<(int x, int y)> newSlots = null)
+    {
+        if (g?.A == null || !g.InPlan(x, y)) return false;
+        char TileAt(int tx, int ty)
+        {
+            char c = g.At(tx, ty);
+            return digTiles != null && digTiles.Contains((tx, ty)) && AIBasePlanMap.IsWall(c) ? 'g' : c;
+        }
+        bool IsWallBarrier(int tx, int ty)
+        {
+            if (!g.A.In(tx, ty)) return false;
+            if (plannedWalls != null && plannedWalls.Contains((tx, ty))) return true;
+            char c = TileAt(tx, ty);
+            if (AIBasePlanMap.IsWall(c)) return true;
+            if (c == 'x') return AIBasePlanMap.IsWall(g.A.At(tx, ty));
+            return false;
+        }
+        bool IsPassable(int tx, int ty)
+        {
+            if (!g.InPlan(tx, ty)) return false;
+            if (plannedWalls != null && plannedWalls.Contains((tx, ty))) return false;
+            if (newSlots != null && newSlots.Contains((tx, ty))) return false;
+            if (movedFrom != null && movedFrom.Contains((tx, ty))) return true;
+            return g.WalkableChar(TileAt(tx, ty), tx, ty, allowOutsideOpen: true);
+        }
+        if (!IsPassable(x, y) || g.At(x, y) != 'D' && !CanBuildBoundary(g, x, y, digTiles, movedFrom, newSlots)) return false;
+        bool nsWalls = IsWallBarrier(x, y + 1) && IsWallBarrier(x, y - 1) && IsPassable(x - 1, y) && IsPassable(x + 1, y);
+        bool ewWalls = IsWallBarrier(x - 1, y) && IsWallBarrier(x + 1, y) && IsPassable(x, y + 1) && IsPassable(x, y - 1);
+        return nsWalls || ewWalls;
+    }
+
+    public static HashSet<(int x, int y)> CheckBoundary(BasePlanGrid g, BasePlanVerdict v, HashSet<(int x, int y)> digTiles)
+        => AIBasePlanAccess.CheckBoundary(g, v, digTiles).Inside;
 
     static BasePlanVerdict Fail(BasePlanVerdict v, string why, BasePlanAsk ask)
     {
@@ -465,7 +1080,8 @@ public static partial class AIBasePlanRules
             if (f.Value.x != t.Value.x && f.Value.y != t.Value.y) { Warn(v, tag + " 버림: 가로(같은 y)나 세로(같은 x) 한 줄이 아님"); continue; }
             if (front.Length != 1 || "NSEW".IndexOf(front[0]) < 0) { Warn(v, tag + " 버림: front가 N·S·E·W가 아님"); continue; }
             if (Array.IndexOf(RowKinds, kind) < 0) { Warn(v, tag + $" 버림: kind '{kind}'를 모름"); continue; }
-            if (Math.Max(Math.Abs(t.Value.x - f.Value.x), Math.Abs(t.Value.y - f.Value.y)) + 1 > MaxRowTiles) { Warn(v, tag + $" 버림: {MaxRowTiles}칸보다 긺"); continue; }
+            long rowLen = Math.Max(Math.Abs((long)t.Value.x - f.Value.x), Math.Abs((long)t.Value.y - f.Value.y)) + 1;
+            if (rowLen > MaxRowTiles) { Warn(v, tag + $" 버림: {MaxRowTiles}칸보다 긺"); continue; }
             var row = new BasePlanRow { Zone = zone, Kind = kind, X0 = f.Value.x, Y0 = f.Value.y, X1 = t.Value.x, Y1 = t.Value.y, Front = front[0] };
             bool horiz = row.Y0 == row.Y1 && row.X0 != row.X1, vert = row.X0 == row.X1 && row.Y0 != row.Y1;
             if (horiz && (row.Front == 'E' || row.Front == 'W') || vert && (row.Front == 'N' || row.Front == 'S')) Warn(v, tag + ": front가 줄과 나란함(가로 줄은 N/S, 세로 줄은 E/W)");
@@ -519,7 +1135,8 @@ public static partial class AIBasePlanRules
         r = (0, 0, 0, 0);
         if (!(o is List<object> p) || p.Count != 4 || !AIBasePlanSet.Num(p[0], out int a) || !AIBasePlanSet.Num(p[1], out int b) || !AIBasePlanSet.Num(p[2], out int c) || !AIBasePlanSet.Num(p[3], out int e)) return false;
         r = (Math.Min(a, c), Math.Min(b, e), Math.Max(a, c), Math.Max(b, e));
-        return (long)(r.x2 - r.x1 + 1) * (r.y2 - r.y1 + 1) <= 1 << 16;
+        long w = (long)r.x2 - r.x1 + 1, h = (long)r.y2 - r.y1 + 1;
+        return w > 0 && h > 0 && w <= (1 << 16) && h <= (1 << 16) && w * h <= (1 << 16);
     }
     static bool Whole(Dictionary<string, object> d, string k, out int v) { v = 0; return d.TryGetValue(k, out var o) && AIBasePlanSet.Num(o, out v); }
 
@@ -535,11 +1152,11 @@ public static partial class AIBasePlanRules
         return false;
     }
 
-    // S-slot's key: station2x2 → (station, 2, 2, craft); chest1x1 → (chest, 1, 1, store)
+    // S-slot's key: station2x2 → (station, 2, 2, craft); chest1x1 → (chest, 1, 1, store); power_use1x1 → (power_use, 1, 1, craft)
     public static (bool ok, string item, int w, int h, string kind) SlotSignal(string signal)
     {
         if (string.IsNullOrEmpty(signal) || !signal.StartsWith("slot:", StringComparison.Ordinal)) return (false, "", 0, 0, "");
-        var m = Regex.Match(signal.Substring(5), @"^([A-Za-z]+?)(\d+)x(\d+)$");
+        var m = Regex.Match(signal.Substring(5), @"^([A-Za-z_]+?)(\d+)x(\d+)$");
         if (!m.Success) return (false, "", 0, 0, "");
         string item = m.Groups[1].Value;
         return (true, item, int.Parse(m.Groups[2].Value, CultureInfo.InvariantCulture), int.Parse(m.Groups[3].Value, CultureInfo.InvariantCulture), KindOf(item));
@@ -547,9 +1164,8 @@ public static partial class AIBasePlanRules
     public static string KindOf(string item) => (item ?? "").IndexOf("chest", StringComparison.OrdinalIgnoreCase) >= 0 ? "store" : "craft";
 
     /// <summary>
-    /// 3판 2.5: the row kind of a base item by its name — a chest → chest; a cooking pot → cook; a furnace or smelter → smelt; a name
-    /// with WorkBench · Anvil · Repair → make; any other station → station. The game gives its own (AIBasePlan.RowKindOf: the pot and
-    /// the process station from the game data).
+    /// Row kind classification with power roles: chest → chest; cooking pot → cook; power source → power_src; electric consumer → power_use;
+    /// furnace/smelter → smelt; WorkBench/Anvil/Repair/ElectronicsTable/AutomationTable → make; other → station.
     /// </summary>
     public static string RowKindByName(string item)
     {
@@ -557,8 +1173,11 @@ public static partial class AIBasePlanRules
         bool Has(string w) => s.IndexOf(w, StringComparison.OrdinalIgnoreCase) >= 0;
         if (Has("Chest")) return "chest";
         if (Has("CookingPot")) return "cook";
+        var role = AIFacilityRules.PowerRoleByName(s);
+        if (role == PowerRole.Source) return "power_src";
+        if (role == PowerRole.Consumer) return "power_use";
         if (Has("Furnace") || Has("Smelter")) return "smelt";
-        if (Has("WorkBench") || Has("Anvil") || Has("Repair")) return "make";
+        if (Has("WorkBench") || Has("Anvil") || Has("Repair") || Has("ElectronicsTable") || Has("AutomationTable")) return "make";
         return "station";
     }
     static string RowKind(BasePlanAsk ask, string item) => KindOf(item) == "store" ? "chest" : ask.RowKindOf?.Invoke(item) ?? RowKindByName(item);
@@ -631,6 +1250,23 @@ public static partial class AIBasePlanRules
 
     // ------------------------------------------------------------------ the walk and the slots
 
+    // Start on current ground, in the surrounding ring, or around the full footprint of a large base object.
+    internal static void SeedWalk(BasePlanGrid g, Func<int, int, bool> trySeed)
+    {
+        var a = g.A;
+        if (trySeed(a.baseX, a.baseY)) return;
+        bool seeded = false;
+        for (int dx = -1; dx <= 1; dx++)
+            for (int dy = -1; dy <= 1; dy++) seeded |= trySeed(a.baseX + dx, a.baseY + dy);
+        if (seeded || !g.ObjAt.TryGetValue((a.baseX, a.baseY), out var o)) return;
+        foreach (var t in o.tiles)
+            for (int k = 0; k < 4; k++)
+            {
+                int x = t.x + Dx[k], y = t.y + Dy[k];
+                if (!o.tiles.Contains((x, y))) trySeed(x, y);
+            }
+    }
+
     // the 4-way walk of one map (the sym array given) inside the window shown, with the slots' footprints blocked
     public sealed class Filler
     {
@@ -653,11 +1289,7 @@ public static partial class AIBasePlanRules
             if (_blocked[i] || _objectCells.Contains(i)) return false;
             int x = X(i), y = Y(i);
             if (!_g.InPlan(x, y)) return false;
-            char c = _s[i];
-            if (".,dpg=rNT".IndexOf(c) >= 0) return true;
-            if (c == 'D') return true;   // a door, whoever hung it, is passed
-            if (c == 'x') { char raw = _g.A.At(x, y); return raw == '.' || raw == '='; }
-            return false;
+            return _g.WalkableChar(_s[i], x, y, allowOutsideOpen: true);
         }
 
         public bool[] Reach()
@@ -665,12 +1297,15 @@ public static partial class AIBasePlanRules
             var seen = new bool[_s.Length];
             var q = new Queue<int>();
             var a = _g.A;
-            void SeedAt(int i) { if (!seen[i] && Walkable(i)) { seen[i] = true; q.Enqueue(i); } }
-            void Seed(int x, int y) { if (a.In(x, y)) SeedAt(_g.Idx(x, y)); }
-            Seed(a.baseX, a.baseY);
-            if (q.Count == 0) for (int dx = -1; dx <= 1; dx++) for (int dy = -1; dy <= 1; dy++) Seed(a.baseX + dx, a.baseY + dy);
-            // B6 (S2 덤프): the base point on an object bigger than 3×3 (the core is 5×5): the walkable ring round that object
-            if (q.Count == 0) foreach (int i in Side(a.baseX, a.baseY)) SeedAt(i);
+            SeedWalk(_g, (x, y) =>
+            {
+                if (!a.In(x, y)) return false;
+                int i = _g.Idx(x, y);
+                if (seen[i] || !Walkable(i)) return false;
+                seen[i] = true;
+                q.Enqueue(i);
+                return true;
+            });
             while (q.Count > 0)
             {
                 int i = q.Dequeue(); int x = X(i), y = Y(i);
@@ -695,7 +1330,9 @@ public static partial class AIBasePlanRules
 
         // the walkable 4-neighbours of a tile; a tile of an object (the core, a station): of that object's whole footprint (B6: the
         // 5×5 core's middle has no walkable neighbour, its side is the ring round it)
-        public List<int> Side(int x, int y)
+        public List<int> Side(int x, int y) => Side(x, y, false);
+
+        List<int> Side(int x, int y, bool includeBefore)
         {
             var a = _g.A; var l = new List<int>();
             var foot = new HashSet<(int x, int y)>();
@@ -706,13 +1343,12 @@ public static partial class AIBasePlanRules
                     int nx = t.x + Dx[k], ny = t.y + Dy[k];
                     if (foot.Contains((nx, ny)) || !a.In(nx, ny)) continue;
                     int j = _g.Idx(nx, ny);
-                    if (Walkable(j) && !l.Contains(j)) l.Add(j);
+                    if ((Walkable(j) || includeBefore && _before != null && _before[j]) && !l.Contains(j)) l.Add(j);
                 }
             return l;
         }
 
-        // C9 · C7b (B6 · 검수 9100398d 꼭 1): what a zone is reached by — its walkable tiles, and for craft · store their walkable
-        // 4-neighbours (a zone its own slots fill is reached at its rim); a wall or object tile of the zone counts for nothing
+        // C9 · C7b: a full craft/store zone is served at its facilities' rims. Walls and unrelated objects have no stands.
         public List<int> ZoneGroup(HashSet<(int x, int y)> tiles, string kind)
         {
             var a = _g.A; var l = new List<int>(); var has = new HashSet<int>();
@@ -721,7 +1357,13 @@ public static partial class AIBasePlanRules
                 if (!a.In(t.x, t.y)) continue;
                 int i = _g.Idx(t.x, t.y);
                 bool walk = Walkable(i) || _slotAt.ContainsKey(i);   // a tile a new slot took was walkable before it
-                if (!walk) continue;
+                if (!walk)
+                {
+                    if ((kind == "craft" || kind == "store") && AIBasePlanMap.IsObject(_s[i]) &&
+                        _g.ObjAt.TryGetValue(t, out var o) && AIBasePlanAccess.Facility(o))
+                        foreach (int stand in Side(t.x, t.y, true)) if (has.Add(stand)) l.Add(stand);
+                    continue;
+                }
                 if (has.Add(i)) l.Add(i);
                 if (kind == "farm" || kind == "path") continue;
                 for (int k = 0; k < 4; k++) { int nx = t.x + Dx[k], ny = t.y + Dy[k]; if (!a.In(nx, ny)) continue; int j = _g.Idx(nx, ny); if (Walkable(j) && has.Add(j)) l.Add(j); }
@@ -799,7 +1441,7 @@ public static partial class AIBasePlanRules
             if (_blocked[i] || _objectCells.Contains(i)) return false;
             char c = _s[i];
             if (c != '.' && c != ',' && c != '=' && c != 'g') return false;
-            if (Math.Abs(x - a.baseX) + Math.Abs(y - a.baseY) <= 1) return false;
+            if (Math.Abs((long)x - a.baseX) + Math.Abs((long)y - a.baseY) <= 1) return false;
             return true;
         }
 
@@ -816,9 +1458,15 @@ public static partial class AIBasePlanRules
         public BasePlanSlot TryPlace(string item, int x0, int y0, int w, int h, out string why)
         {
             why = "";
-            for (int x = x0; x < x0 + w; x++) for (int y = y0; y < y0 + h; y++) if (!SlotTile(x, y)) { why = $"({x},{y})가 자리 칸이 아님(벽·물·레일·물체·기지 지점 곁·범위 밖·다른 자리)"; return null; }
+            for (int dx = 0; dx < w; dx++)
+                for (int dy = 0; dy < h; dy++)
+                {
+                    long lx = (long)x0 + dx, ly = (long)y0 + dy;
+                    if (lx < int.MinValue || lx > int.MaxValue || ly < int.MinValue || ly > int.MaxValue || !SlotTile((int)lx, (int)ly))
+                    { why = $"({lx},{ly})가 자리 칸이 아님(벽·물·레일·물체·기지 지점 곁·범위 밖·다른 자리)"; return null; }
+                }
             var cells = new List<int>();
-            for (int x = x0; x < x0 + w; x++) for (int y = y0; y < y0 + h; y++) { int i = _g.Idx(x, y); cells.Add(i); _blocked[i] = true; }
+            for (int dx = 0; dx < w; dx++) for (int dy = 0; dy < h; dy++) { int i = _g.Idx(x0 + dx, y0 + dy); cells.Add(i); _blocked[i] = true; }
             if (!Holds()) { foreach (int i in cells) _blocked[i] = false; why = "길을 끊음(기지 지점에서 코어·문·창 끝으로 가는 길)"; return null; }
             var slot = new BasePlanSlot { Item = item, X = x0, Y = y0, W = w, H = h };
             foreach (int i in cells) _slotAt[i] = slot;
@@ -854,7 +1502,13 @@ public static partial class AIBasePlanRules
                 (int w, int h)? size = s.item == "chest" ? ask.ChestSize : s.item == "station" ? ask.StationSize : ask.SizeOf?.Invoke(s.item);
                 if (size == null) { Warn(v, $"slots {s.item} ({s.x},{s.y}) 버림: 크기를 모름"); continue; }
                 var slot = TryPlace(s.item, s.x, s.y, size.Value.w, size.Value.h, out string why);
-                if (slot == null) { Warn(v, $"slots {s.item} ({s.x},{s.y}) 버림: {why}"); continue; }
+                if (slot == null)
+                {
+                    string issue = $"slots {s.item} ({s.x},{s.y}) 버림: {why}";
+                    Warn(v, issue);
+                    v.WorkIssues.Add(issue);
+                    continue;
+                }
                 string kind = KindOf(s.item);
                 var z = v.Zones.Find(q => q.Kind == kind && v.ZoneTiles[q.Id].Contains((s.x, s.y)));
                 if (z == null) { Warn(v, $"slots {s.item} ({s.x},{s.y}): 제 구역({kind}) 밖"); z = v.Zones.Find(q => v.ZoneTiles[q.Id].Contains((s.x, s.y))); }
@@ -896,7 +1550,7 @@ public static partial class AIBasePlanRules
                         if (prevRowTiles.Contains((t.x, t.y, r.Row.Kind ?? ""))) continue;
                         Cut(t, "이미 물건이 있는 칸"); continue;
                     }
-                    if (Math.Abs(t.x - a.baseX) + Math.Abs(t.y - a.baseY) <= 1) { Cut(t, "기지 지점·그 4방"); continue; }
+                    if (Math.Abs((long)t.x - a.baseX) + Math.Abs((long)t.y - a.baseY) <= 1) { Cut(t, "기지 지점·그 4방"); continue; }
                     if (c == 'x') { Cut(t, "기지 범위 밖"); continue; }
                     if (c != '.' && c != ',' && c != '=' && c != 'g') { Cut(t, "놓을 수 없는 칸(벽·물·용암·레일·일군 땅·스폰 받침)"); continue; }
                     if (_blocked[i]) { Note(rowOf.TryGetValue(i, out int other) ? $"줄 {other}과 같은 칸(앞 줄이 가짐)" : "다른 자리와 같은 칸"); continue; }
@@ -933,22 +1587,25 @@ public static partial class AIBasePlanRules
             }
         }
 
-        // 2.5: each station / chest to place named on the first free row tile of its kind (Fits 1: it is that item's slot first)
+        // 2.5: use an explicit item slot first, then the first free row tile of its kind. A slot serves one request.
         public void NameToPlace(BasePlanVerdict v, BasePlanAsk ask)
         {
+            if (_g.In.ToPlace.Count == 0) return;
+            var rows = new HashSet<BasePlanSlot>();
+            foreach (var (_, slots) in _rows) rows.UnionWith(slots);
+            var free = v.Slots.FindAll(s => s.By != "seen" && s.State == BasePlanSlot.Free && s.ForMove == "" && !MoveSlots.ContainsValue(s));
             foreach (var p in _g.In.ToPlace)
             {
                 string kind = RowKind(ask, p.item);
-                BasePlanSlot got = null;
-                foreach (var (_, slots) in _rows)
-                {
-                    foreach (var s in slots)
-                        if (s.State == BasePlanSlot.Free && s.ForMove == "" && s.W >= p.w && s.H >= p.h && (kind == "chest" ? s.Item == "chest" : s.Item == "station" && s.Use == kind)) { got = s; break; }
-                    if (got != null) break;
-                }
-                if (got != null) { got.Item = p.item; continue; }
+                var got = free.Find(s => !rows.Contains(s) && s.W >= p.w && s.H >= p.h && AIBasePlanSlots.Fits(s, p.item, p.w, p.h) == 1)
+                    ?? free.Find(s => rows.Contains(s) && s.W >= p.w && s.H >= p.h &&
+                        (kind == "chest" ? s.Item == "chest" : s.Item == "station" && s.Use == kind))
+                    ?? (AIBasePlanSlots.IsPowerSlotUse(kind)
+                        ? free.Find(s => rows.Contains(s) && s.W >= p.w && s.H >= p.h && s.Item == "station" && s.Use == "station")
+                        : null);
+                if (got != null) { got.Item = p.item; free.Remove(got); continue; }
                 v.Unplaced.Add($"{p.item} {p.w}×{p.h}");
-                Warn(v, $"앞으로 놓을 {p.item} {p.w}×{p.h}: kind '{kind}' 줄에 빈 칸이 없음");
+                Warn(v, $"앞으로 놓을 {p.item} {p.w}×{p.h}: 지정 자리나 kind '{kind}' 줄에 빈 칸이 없음");
             }
         }
 

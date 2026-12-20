@@ -503,10 +503,24 @@ public sealed class CraftRecipeLine
     public string Text => $"{Item}: {MatsText(Mats)}";
 }
 
+public struct GatherFilterFacts
+{
+    public int ObjectType;
+    public string ObjectTypeName;
+    public int TileType;
+    public bool IsStackable;
+    public bool IsSeed;
+    public bool IsCookedFood;
+    public bool IsSmeltOnly;
+    public bool HasCraftRecipe;
+    public bool IsPetEgg;
+}
+
 public sealed class CanDoCraftGroupFact
 {
     public string Where = "";
     public List<CraftRecipeLine> Items = new List<CraftRecipeLine>();
+    public List<string> ShortItems = new List<string>();
 }
 
 public sealed class CanDoPlaceFact
@@ -1461,6 +1475,27 @@ public static class AIReportWorld
         return "[" + string.Join(",", lines) + "]";
     }
 
+    public static bool IsGatherCandidate(GatherFilterFacts f)
+    {
+        if (f.IsCookedFood || f.IsSmeltOnly) return false;
+        if (AIChestSort.IsGearType(f.ObjectType)) return false;
+        string tn = f.ObjectTypeName ?? "";
+        if (tn == "Creature" || tn == "NonObtainable" || tn == "Critter"
+            || tn == "TrainingDummy" || tn == "CastingItem") return false;
+        if (f.ObjectType == AIChestSort.TypeNonUsable)
+            return f.IsStackable || f.IsPetEgg;
+        if (f.ObjectType == AIChestSort.TypePlaceable)
+        {
+            if (f.IsSeed) return true;
+            if (f.HasCraftRecipe) return false;
+            return f.TileType != 0;
+        }
+        return true;
+    }
+
+    public static string ShortCraftLine(IList<string> shortItems)
+        => shortItems == null || shortItems.Count == 0 ? "" : "재료 부족: " + string.Join(", ", shortItems);
+
     private static readonly Func<string, string> StandardEsc = AIReportStock.Esc;
 
     public static string CanDoObject4Zone(ReportWorldFacts w, bool canRecoverGrave, Func<string, string> esc)
@@ -1493,11 +1528,13 @@ public static class AIReportWorld
                 if (!firstGroup) sb.Append(',');
                 firstGroup = false;
                 sb.Append('"').Append(E(esc, g.Where)).Append("\":[");
+                int written = 0;
                 if (g.Items != null)
                 {
                     for (int ii = 0; ii < g.Items.Count; ii++)
                     {
-                        if (ii > 0) sb.Append(',');
+                        if (written > 0) sb.Append(',');
+                        written++;
                         var line = g.Items[ii];
                         if (pieceSafeEsc)
                         {
@@ -1526,6 +1563,11 @@ public static class AIReportWorld
                             sb.Append('"').Append(E(esc, line?.Text ?? "")).Append('"');
                         }
                     }
+                }
+                if (g.ShortItems != null && g.ShortItems.Count > 0)
+                {
+                    if (written > 0) sb.Append(',');
+                    sb.Append('"').Append(E(esc, ShortCraftLine(g.ShortItems))).Append('"');
                 }
                 sb.Append(']');
             }
@@ -1694,7 +1736,10 @@ public static class AIReportWorld
             {
                 if (g == null) continue;
                 var items = g.Items ?? new List<CraftRecipeLine>();
-                craftParts.Add($"\"{E(esc, g.Where)}\":[{string.Join(",", items.ConvertAll(x => $"\"{E(esc, x?.Text ?? "")}\""))}]");
+                var rendered = items.ConvertAll(x => $"\"{E(esc, x?.Text ?? "")}\"");
+                if (g.ShortItems != null && g.ShortItems.Count > 0)
+                    rendered.Add($"\"{E(esc, ShortCraftLine(g.ShortItems))}\"");
+                craftParts.Add($"\"{E(esc, g.Where)}\":[{string.Join(",", rendered)}]");
             }
         }
         var placeParts = (c.Place ?? new List<CanDoPlaceFact>()).ConvertAll(p => $"\"{E(esc, $"{p.Item}:{p.Count}")}\"");

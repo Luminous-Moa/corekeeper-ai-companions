@@ -651,11 +651,20 @@ public static class AISmeltRules
     // all out, the station's time left (out of view: its last observation) included
     public static string RecipeText(SmeltRecipe r, int bag, int chests, string chestWord, int inputRoom, float leftNow = -1f, string unseen = "")
     {
+        string head = $"{r.Output}: {r.Input} {r.PerOutput}→1({Sec(r.Seconds)}초)";
+        bool noMat = bag <= 0 && chests <= 0 && string.IsNullOrEmpty(unseen);
+        if (noMat)
+        {
+            string room = inputRoom < 0 ? "(칸 미확인)" : inputRoom == 0 ? "(한도 0)" : "";
+            string left = inputRoom >= 0 && leftNow > 0f ? $", 완료 약 {Sec(leftNow)}초" : "";
+            return $"{head} · 재료 0{room}{left}";
+        }
+        string unseenPart = string.IsNullOrEmpty(unseen) ? "" : $"({unseen})";
         if (inputRoom < 0)
-            return $"{r.Output}: {r.Input} {r.PerOutput}개당 1개, 1개 약 {Sec(r.Seconds)}초, 지금 가방 {bag}개·{chestWord} {chests}개{(string.IsNullOrEmpty(unseen) ? "" : $"({unseen})")} (시설 칸 미확인 — 입력 여유·최대 수·남은 시간 미확인)";
+            return $"{head} · 가방 {bag}·{chestWord} {chests}{unseenPart} · 칸 미확인";
         int max = (int)Math.Min((long)bag + chests, inputRoom) / Math.Max(1, r.PerOutput);
-        return $"{r.Output}: {r.Input} {r.PerOutput}개당 1개, 1개 약 {Sec(r.Seconds)}초, 지금 가방 {bag}개·{chestWord} {chests}개{(string.IsNullOrEmpty(unseen) ? "" : $"({unseen})")}로 최대 {max}개(입력 칸 한도 {inputRoom}개)"
-            + (leftNow >= 0f ? $", 최대로 넣으면 다 나오기까지 약 {Sec(Math.Max(0f, leftNow) + Math.Max(0, max) * Math.Max(0f, r.Seconds))}초(지금 그 시설 남은 시간 포함)" : "");
+        return $"{head} · 가방 {bag}·{chestWord} {chests}{unseenPart} → 최대 {max}(한도 {inputRoom})"
+            + (leftNow >= 0f ? $", 완료 약 {Sec(Math.Max(0f, leftNow) + Math.Max(0, max) * Math.Max(0f, r.Seconds))}초" : "");
     }
     public static string BaseStateText(BoardStation s, SmeltRecipe r, SmeltLoad load, long nowUnix, bool freshRead = false)
     {

@@ -102,6 +102,7 @@ public struct FarmZoneTile
     public bool NearWater;     // water or lava 4-next to it
     public bool NoDig;         // review-b10 좋음 5 (5.4 사실 7): ground the shovel cannot dig (Obsidian · ExcavationBorder · nonDiggableGroundTilesets)
     public bool NearRail;      // 기지 설계 3판 4.1 C4b: within 2 of rail or laid floor — the hoe would dig them out, the script does not till it (no room)
+    public bool SprinklerCenter; // 5x5 sprinkler module center tile reserved for Sprinkler (not tilled/planted)
 }
 
 /// <summary>One block item of a tileset: how many in the main base's chests, the joined members' bags and the host's bag.</summary>
@@ -196,7 +197,7 @@ public static class AIFarmPlanFacts
         if (!hasZone || fit == null) return -1;
         if (!fit.ZoneKnown) return -2;
         int n = 0;
-        foreach (var t in fit.Zone) if (Usable(t.Code) && !t.NearRail) n++;   // 3판 C4b: a tile the script does not till is no room
+        foreach (var t in fit.Zone) if (Usable(t.Code) && !t.NearRail && !t.SprinklerCenter) n++;   // 3판 C4b: a tile the script does not till is no room
         return n;
     }
 
@@ -206,7 +207,7 @@ public static class AIFarmPlanFacts
         if (fit == null || !fit.Known || !fit.ZoneKnown || fit.Unknown(seed)) return -1;
         var g = fit.Grounds(seed);
         int n = 0;
-        foreach (var t in fit.Zone) if (Usable(t.Code) && g.Contains(t.Ground)) n++;
+        foreach (var t in fit.Zone) if (Usable(t.Code) && !t.NearRail && !t.SprinklerCenter && g.Contains(t.Ground)) n++;
         return n;
     }
 

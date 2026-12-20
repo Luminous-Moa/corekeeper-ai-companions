@@ -108,10 +108,19 @@ public sealed class SignalNow
         int shortBy = total - room;
         return new SignalNow { Key = FarmKey, Stands = total > 0 && shortBy > Math.Max(1, total / 10), Short = Math.Max(0, shortBy), Worker = worker };
     }
-    /// <summary>S-slot: SlotFor found no slot of this size (key slot:station1x1, slot:chest1x1 …) — stands at once.</summary>
-    public static SignalNow Slot(string item, int w, int h, bool stands) =>
-        new SignalNow { Key = SlotKey(item, w, h), Stands = stands, Worker = true };
-    public static string SlotKey(string item, int w, int h) => "slot:" + (AIBasePlanRules.KindOf(item) == "store" ? "chest" : "station") + w.ToString(CultureInfo.InvariantCulture) + "x" + h.ToString(CultureInfo.InvariantCulture);
+    /// <summary>S-slot: SlotFor found no slot of this size (key slot:station1x1, slot:chest1x1, slot:power_use1x1 …) — stands at once.</summary>
+    public static SignalNow Slot(string item, int w, int h, bool stands, string use = null) =>
+        new SignalNow { Key = SlotKey(item, w, h, use), Stands = stands, Worker = true };
+    public static string SlotKey(string item, int w, int h) => SlotKey(item, w, h, null);
+    public static string SlotKey(string item, int w, int h, string use)
+    {
+        string prefix;
+        if (AIBasePlanRules.KindOf(item) == "store") prefix = "chest";
+        else if (!string.IsNullOrEmpty(use) && AIBasePlanSlots.IsDedicatedUse(use)) prefix = use;
+        else if (string.IsNullOrEmpty(use) && AIBasePlanSlots.IsPowerSlotUse(AIBasePlanRules.RowKindByName(item))) prefix = AIBasePlanRules.RowKindByName(item);
+        else prefix = "station";
+        return "slot:" + prefix + w.ToString(CultureInfo.InvariantCulture) + "x" + h.ToString(CultureInfo.InvariantCulture);
+    }
 }
 
 // NoUpper: said instead when the speaking member's upper LLM cannot take words (read when said); "" — Text either way
@@ -421,7 +430,7 @@ public static class AIBasePlanFlow
 
     // Returns Stands=false signals for slot:* entries not in skipKeys, not waiting on an open dig job,
     // and now satisfied by a usable non-digging free slot in r.Slots.
-    public static List<SignalNow> ResolvedSlotSignals(BasePlanRecord r, ICollection<string> skipKeys = null)
+    public static List<SignalNow> ResolvedSlotSignals(BasePlanRecord r, ICollection<string> skipKeys = null, SlotMatchOptions match = null)
     {
         var list = new List<SignalNow>();
         if (r == null || r.Signals.Count == 0) return list;
@@ -430,32 +439,61 @@ public static class AIBasePlanFlow
         {
             if (s == null || !s.Key.StartsWith("slot:", StringComparison.Ordinal)) continue;
             if (skipKeys != null && skipKeys.Contains(s.Key)) continue;
+            var slot = AIBasePlanRules.SlotSignal(s.Key);
+            string sigUse = slot.ok && AIBasePlanSlots.IsDedicatedUse(slot.item) ? slot.item : null;
+            var opts = match ?? (slot.ok && AIBasePlanSlots.RuntimeMatchProvider != null
+                ? AIBasePlanSlots.RuntimeMatchProvider(null, r.Slots, slot.item, slot.w, slot.h, sigUse, true)
+                : AIBasePlanSlots.OptionsForRecord(r, s.Key, forSignalCheck: true));
             if (!string.IsNullOrEmpty(s.Wait))
             {
                 var wd = r.Dig(s.Wait);
-                if (wd != null && wd.Open && DigMatchesSignal(r, wd, s.Key)) continue;
+                if (wd != null && wd.Open && DigMatchesSignal(r, wd, s.Key, opts)) continue;
             }
             if (openDig == null) openDig = OpenDigTiles(r);
-            if (PlanDefers.Stands(r.Slots, s.Key, openDig) == false)
+            if (PlanDefers.Stands(r.Slots, s.Key, openDig, opts) == false)
                 list.Add(new SignalNow { Key = s.Key, Stands = false, Worker = true });
         }
         return list;
     }
 
-    internal static bool DigMatchesSignal(BasePlanRecord rec, BasePlanDig dig, string key)
+    internal static bool DigMatchesSignal(BasePlanRecord rec, BasePlanDig dig, string key, SlotMatchOptions match = null)
     {
         var slot = AIBasePlanRules.SlotSignal(key);
-        return !slot.ok || dig.For == slot.kind || dig.For == "" || DigSuppliesSlot(rec, dig, slot);
-    }
-
-    internal static bool DigSuppliesSlot(BasePlanRecord rec, BasePlanDig dig, (bool ok, string item, int w, int h, string kind) slot)
-    {
+        if (!slot.ok) return true;
         var tiles = new HashSet<(int x, int y)>(AIBaseWiden.Tiles(dig.Todo));
         tiles.UnionWith(AIBaseWiden.Tiles(dig.Dug));
+        bool digHasSlots = false;
+        if (rec?.Slots != null)
+            foreach (var s in rec.Slots)
+                if (s != null && s.State == BasePlanSlot.Free && s.ForMove == "" && AIBasePlanSlots.Digging(s, tiles))
+                { digHasSlots = true; break; }
+        if (digHasSlots) return DigSuppliesSlot(rec, dig, slot, match, tiles);
+        if (AIBasePlanSlots.IsPowerSlotUse(slot.item) && rec != null && rec.Slots.Count > 0) return false;
+        return dig.For == slot.kind || dig.For == "";
+    }
+
+    internal static bool DigSuppliesSlot(BasePlanRecord rec, BasePlanDig dig, (bool ok, string item, int w, int h, string kind) slot, SlotMatchOptions match = null, HashSet<(int x, int y)> digTiles = null)
+    {
+        var tiles = digTiles ?? new HashSet<(int x, int y)>(AIBaseWiden.Tiles(dig.Todo));
+        if (digTiles == null) tiles.UnionWith(AIBaseWiden.Tiles(dig.Dug));
+        string use = AIBasePlanSlots.IsDedicatedUse(slot.item) ? slot.item : null;
+        var opts = match ?? (AIBasePlanSlots.RuntimeMatchProvider != null
+            ? AIBasePlanSlots.RuntimeMatchProvider(null, rec?.Slots, slot.item, slot.w, slot.h, use, true)
+            : AIBasePlanSlots.OptionsForRecord(rec, forSignalCheck: true));
         foreach (var s in rec.Slots)
             if (s.State == BasePlanSlot.Free && s.ForMove == "" &&
-                s.W >= slot.w && s.H >= slot.h && AIBasePlanSlots.KindOf(s.Item) == slot.kind && AIBasePlanSlots.Digging(s, tiles)) return true;
+                s.W >= slot.w && s.H >= slot.h && AIBasePlanSlots.KindOf(s.Item) == slot.kind
+                && AIBasePlanSlots.CanUseSlot(s, slot.item, slot.w, slot.h, use, opts, out _, out _)
+                && AIBasePlanSlots.Digging(s, tiles)) return true;
         return false;
+    }
+
+    static bool SlotsOverlap(BasePlanSlot a, BasePlanSlot b)
+    {
+        if (a == null || b == null) return false;
+        int aw = Math.Max(1, a.W), ah = Math.Max(1, a.H);
+        int bw = Math.Max(1, b.W), bh = Math.Max(1, b.H);
+        return a.X < b.X + bw && b.X < a.X + aw && a.Y < b.Y + bh && b.Y < a.Y + ah;
     }
 
     public static BasePlanRecord Apply(BasePlanRecord prev, JudgeJob job, BasePlanVerdict v, BasePlanJudgeMap read, long unix, string inputFile, out string digId)
@@ -501,6 +539,65 @@ public static class AIBasePlanFlow
         }
         foreach (var s in v.Slots) { if (s.Unix == 0) s.Unix = unix; r.Slots.Add(s); }
         r.Rows.AddRange(v.Rows);
+        // Preserve out-of-window (64x64+) zones, rows, and slots across redesigns at the same base point
+        if (same && !v.Keep)
+        {
+            var renamedZones = new Dictionary<string, string>(StringComparer.Ordinal);
+            foreach (var oz in v.OutOfWindowZones)
+            {
+                var existing = r.Zone(oz.Id);
+                if (existing == null || existing.Kind != oz.Kind)
+                {
+                    string zoneId = oz.Id;
+                    if (existing != null)
+                    {
+                        zoneId = oz.Id + "_" + oz.Kind;
+                        int suffix = 2;
+                        while (r.Zone(zoneId) != null) zoneId = oz.Id + "_" + oz.Kind + (suffix++).ToString(CultureInfo.InvariantCulture);
+                        renamedZones[oz.Id] = zoneId;
+                    }
+                    var cz = new BasePlanZone { Id = zoneId, Kind = oz.Kind, Note = oz.Note, Extra = oz.Extra };
+                    cz.Rects.AddRange(oz.Rects);
+                    if (oz.Inside != null) cz.Inside = new List<(int y, int x0, int x1)>(oz.Inside);
+                    r.Zones.Add(cz);
+                }
+                else
+                {
+                    if (existing.Inside != null || oz.Inside != null)
+                    {
+                        var merged = new HashSet<(int x, int y)>();
+                        if (existing.Inside != null) merged.UnionWith(Tiles(existing.Inside));
+                        else foreach (var rect in existing.Rects) for (int x = rect.x1; x <= rect.x2; x++) for (int y = rect.y1; y <= rect.y2; y++) merged.Add((x, y));
+                        if (oz.Inside != null) merged.UnionWith(Tiles(oz.Inside));
+                        else foreach (var rect in oz.Rects) for (int x = rect.x1; x <= rect.x2; x++) for (int y = rect.y1; y <= rect.y2; y++) merged.Add((x, y));
+                        existing.Inside = AIBasePlanRules.ToRuns(merged);
+                    }
+                    foreach (var rect in oz.Rects) if (!existing.Rects.Contains(rect)) existing.Rects.Add(rect);
+                }
+            }
+            foreach (var orow in v.OutOfWindowRows)
+            {
+                string rZone = renamedZones.TryGetValue(orow.Zone, out var mappedZone) ? mappedZone : orow.Zone;
+                if (!r.Rows.Exists(x => x.Zone == rZone && x.Kind == orow.Kind && x.X0 == orow.X0 && x.Y0 == orow.Y0 && x.X1 == orow.X1 && x.Y1 == orow.Y1 && x.Front == orow.Front))
+                    r.Rows.Add(new BasePlanRow { Zone = rZone, Kind = orow.Kind, X0 = orow.X0, Y0 = orow.Y0, X1 = orow.X1, Y1 = orow.Y1, Front = orow.Front, Extra = orow.Extra });
+            }
+            int nextSlotNum = r.Slots.Count;
+            foreach (var s in r.Slots)
+                if (s != null && s.Id != null && s.Id.StartsWith("s", StringComparison.Ordinal) && int.TryParse(s.Id.Substring(1), out int sn) && sn > nextSlotNum)
+                    nextSlotNum = sn;
+            foreach (var os in v.OutOfWindowSlots)
+            {
+                if (r.Slots.Exists(x => SlotsOverlap(x, os))) continue;
+                string sZone = renamedZones.TryGetValue(os.Zone, out var mappedZone) ? mappedZone : os.Zone;
+                r.Slots.Add(new BasePlanSlot
+                {
+                    Id = "s" + (++nextSlotNum).ToString(CultureInfo.InvariantCulture),
+                    Zone = sZone, Item = os.Item, By = os.By, State = os.State, Seen = os.Seen, PlacedBy = os.PlacedBy,
+                    X = os.X, Y = os.Y, W = os.W, H = os.H, Unix = os.Unix, Use = os.Use, Pair = os.Pair,
+                    Origin = os.Origin, ForMove = "", Moved = os.Moved, Extra = os.Extra,
+                });
+            }
+        }
         if (keepPlaced && same)
         {
             int n = r.Slots.Count;
@@ -520,7 +617,16 @@ public static class AIBasePlanFlow
             // are asked again; a key with a try or a judgement goes on
             // review-b11 확인 5 (HEAD): the farm zones moved — the patches dropped (the zone for every crop) until the fit is made again
             if (same && prev.Farm != null && prev.Farm.Patches.Count > 0 && FarmPlanView.ZonesDiffer(prev, r)) { prev.Farm.Patches.Clear(); prev.Farm.Refit = true; }
-            if (same) { r.Farm = prev.Farm; foreach (var s in prev.Signals) if (!AIBasePlanFlow.RecordedOnly(s)) r.Signals.Add(s); r.HasWallsSeen = prev.HasWallsSeen; r.WallsSeenUnix = prev.WallsSeenUnix; r.WallsSeenHash = prev.WallsSeenHash; r.WallsSeenExtra = prev.WallsSeenExtra; }
+            if (same)
+            {
+                r.Farm = prev.Farm;
+                foreach (var s in prev.Signals) if (!AIBasePlanFlow.RecordedOnly(s)) r.Signals.Add(s);
+                r.HasWallsSeen = prev.HasWallsSeen; r.WallsSeenUnix = prev.WallsSeenUnix; r.WallsSeenHash = prev.WallsSeenHash; r.WallsSeenExtra = prev.WallsSeenExtra;
+                r.DoorWait.AddRange(prev.DoorWait);
+                foreach (var ds in prev.DoorStore)
+                    if (ds != null && ds.N > 0)
+                        r.DoorStore.Add(new WidenDoorStore { Member = ds.Member, Item = ds.Item, Dig = ds.Dig, N = ds.N, Unix = ds.Unix, Extra = ds.Extra });
+            }
             if (partial || v.Keep && same) { r.Moves.AddRange(prev.Moves); r.Asks.AddRange(prev.Asks); r.AskedObjects.AddRange(prev.AskedObjects); r.MovesLeft = prev.MovesLeft; r.P7 = prev.P7; }
         }
         foreach (var w in v.Warnings) if (r.Warnings.Count < 20 && !r.Warnings.Contains(w)) r.Warnings.Add(w);
@@ -535,6 +641,7 @@ public static class AIBasePlanFlow
     public static void ApplyFinish(BasePlanRecord movesPrev, BasePlanRecord designPrev, BasePlanRecord r, BasePlanVerdict v, BasePlanJudgeMap read, long unix, out string digId)
     {
         digId = "";
+        r.DoorStore.RemoveAll(ds => ds == null || ds.N <= 0);
         bool same = movesPrev != null && movesPrev.AtPoint(r.BaseX, r.BaseY);
         bool kept = v.Keep && same;
         if (!kept && !ReferenceEquals(movesPrev, r)) AIBasePlanMove.ApplyMoves(movesPrev, r, v, unix, v.MovesLeft, same);   // ②단계 N6 (4.7): the moves going on, the new ones by owner, the questions (review-C 꼭3: another point — the struck or carried put back)
@@ -739,7 +846,14 @@ public static class AIBasePlanFlow
         if (key == SignalNow.FirstFarmKey) return "첫 밭";
         var s = AIBasePlanRules.SlotSignal(key);
         if (!s.ok) return key;
-        return (s.item == "chest" ? "상자" : "시설") + " " + s.w.ToString(CultureInfo.InvariantCulture) + "x" + s.h.ToString(CultureInfo.InvariantCulture) + " 자리";
+        string label = s.item == "chest" ? "상자"
+            : s.item == "power_src" ? "발전기"
+            : s.item == "power_use" ? "전기 시설"
+            : s.item == "make" ? "제작 시설"
+            : s.item == "smelt" ? "제련 시설"
+            : s.item == "cook" ? "요리 시설"
+            : "시설";
+        return label + " " + s.w.ToString(CultureInfo.InvariantCulture) + "x" + s.h.ToString(CultureInfo.InvariantCulture) + " 자리";
     }
 
     /// <summary>What a widening notice says it cannot take in words: no LLM takes words now, and what the host can do without one.</summary>

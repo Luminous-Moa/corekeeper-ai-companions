@@ -8,7 +8,7 @@
 // - API (127.0.0.1:8331):
 //   GET  /v1/health            -> {ok, members: {<id>: {...}}, busy, cli_versions?, version_warning?}
 //   POST /v1/plan  {member, world, report_id, goal_rev, report} -> {ok, ms, answer|null, raw, error, ..., recall_summary}
-//   POST /v1/judge {member, world, kind:"base_area"|"base_plan"|"farm_plan", base:{id,x,y}, map_text, map_hash, prompt_rev, host_notes?}
+//   POST /v1/judge {member, world, kind:"base_area"|"base_plan"|"farm_plan", base:{id,x,y}, map_text, map_hash, prompt_rev, host_notes?, prefix_text?, timeout_sec?, system_mode?}
 //                  -> {ok, ms, kind, world, base, map_hash, prompt_rev, answer|null, raw, error, ...}
 // - Logs: logs/plan.jsonl, logs/judge.jsonl, logs/recall.jsonl, logs/prompts/ (when dump is on).
 
@@ -216,6 +216,9 @@ async function start() {
     : (member, system, turn, sec, o = {}) => llm.call({
       tag: o.tag ?? member, ...table.characters[member], ...(o.effort ? { effort: o.effort } : {}),
       ...(o.signal ? { signal: o.signal } : {}),
+      ...(o.turnPrefix ? { turnPrefix: o.turnPrefix } : {}),
+      ...(o.cacheKeyHint ? { cacheKeyHint: o.cacheKeyHint } : {}),
+      ...(o.noSeed ? { noSeed: true } : {}),
       system, turn, timeoutMs: Math.round(sec * 1000),
     });
 

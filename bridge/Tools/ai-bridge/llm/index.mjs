@@ -31,13 +31,13 @@ export function createLlm({ table, secrets = {}, home = bridgeHome(), cliDir = S
 
   const ways = {
     'claude-cli': (o, cwd) => C.call({ ...o, bin: bin.claude, cwd, home, token: token(), proxy: proxy.claude }),
-    'codex-cli': (o, cwd) => X.call({ ...o, bin: bin.codex, cwd, home, proxy: proxy.codex, useSeed: codexSeed && !proxy.codex }),
+    'codex-cli': (o, cwd) => X.call({ ...o, bin: bin.codex, cwd, home, proxy: proxy.codex, useSeed: codexSeed && !proxy.codex && !o.noSeed }),
     'anthropic-api': (o) => A.call({ ...o, key: secretValue(secrets, 'anthropic_key'), cliDir, fetch: apiFetch }),
     'openai-api': (o) => O.call({ ...o, key: secretValue(secrets, 'openai_key'), cliDir, fetch: apiFetch }),
   };
 
-  // {tag, way, model, effort, system, turn, timeoutMs, signal} -> {ok, text, ms, model, effort, way, usage, error, detail, detail_raw}
-  async function call({ tag, way, model, effort, system, turn, timeoutMs, signal } = {}) {
+  // {tag, way, model, effort, system, turn, turnPrefix?, cacheKeyHint?, noSeed?, timeoutMs, signal} -> {ok, text, ms, model, effort, way, usage, error, detail, detail_raw}
+  async function call({ tag, way, model, effort, system, turn, turnPrefix = '', cacheKeyHint = '', noSeed = false, timeoutMs, signal } = {}) {
     const t0 = Date.now();
     const out = (r) => ({
       ok: !r.error, text: r.error ? '' : r.text, ms: Date.now() - t0, model, effort, way, usage: r.usage ?? null, error: r.error || null,
@@ -49,6 +49,8 @@ export function createLlm({ table, secrets = {}, home = bridgeHome(), cliDir = S
     if (wrong) return bad(`표 밖 값 — ${wrong}`);
     if (!validMs(timeoutMs)) return bad('시간 한도 없음');
     if (typeof system !== 'string' || typeof turn !== 'string') return bad('system·turn이 글이 아님');
+    if (typeof turnPrefix !== 'string') return bad('turnPrefix가 글이 아님');
+    if (typeof cacheKeyHint !== 'string') return bad('cacheKeyHint가 글이 아님');
     const ac = new AbortController();
     const onAbort = () => ac.abort();
     if (signal?.aborted) ac.abort(); else signal?.addEventListener('abort', onAbort, { once: true });
@@ -57,7 +59,7 @@ export function createLlm({ table, secrets = {}, home = bridgeHome(), cliDir = S
     const dir = way.endsWith('-cli') ? path.join(home, 'work', safeTag(tag), crypto.randomUUID()) : null;
     try {
       if (dir) { fs.mkdirSync(dir, { recursive: true }); active.add(dir); }
-      return out(await ways[way]({ model, effort, system, turn, timeoutMs, signal: ac.signal }, dir));
+      return out(await ways[way]({ model, effort, system, turn, turnPrefix, cacheKeyHint, noSeed: !!noSeed, timeoutMs, signal: ac.signal }, dir));
     } catch (e) {
       return out({ error: 'spawn', detail: 'spawn: 브리지 안 오류', detail_raw: String(e?.stack || e) });
     } finally {

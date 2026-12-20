@@ -180,6 +180,7 @@ public sealed class PlanPlaceAsk
     public bool FirstOver;                      // 3판 N6b: this generation's first-design wait (3 min) is over — no wait, deferred at once
     public long WaitedMs;                       // how long this member has waited for this item (0 the first look)
     public string Item = ""; public int W = 1, H = 1;
+    public string Use = "";
     public BasePlanSlot Slot;                   // the slot picked (null none)
     public bool Near;                           // the slot is in reach to place from here (else the walk)
     public bool HoldStop; public string HoldWhy = "";   // brain.Hold: stuck · claude down → stop (사용자 결정 1)
@@ -193,6 +194,15 @@ public sealed class PlanPlaceAsk
     public bool Digging; public int DigDug, DigAll;
     public PlanNoSlotState NoSlotState;
     public int CapWaitMin;
+}
+
+public sealed class SlotMatchOptions
+{
+    public bool HasPowerSource;
+    public bool AllowUnpoweredFallback;
+    public Func<BasePlanSlot, bool> IsPowered;
+    public HashSet<string> ReservedUses;
+    public bool UsedUnpoweredFallback;
 }
 
 public static class AIBasePlanSlots
@@ -253,8 +263,9 @@ public static class AIBasePlanSlots
 
     /// <summary>The kind of a base item: store (a chest), else craft (a station, a pot).</summary>
     public static string KindOf(string item) => AIBasePlanRules.KindOf(item);
-    /// <summary>The S-slot key of an item (4.3): slot:chest1x1, slot:station1x1 …</summary>
+    /// <summary>The S-slot key of an item (4.3): slot:chest1x1, slot:station1x1, slot:power_use1x1 …</summary>
     public static string Key(string item, int w, int h) => SignalNow.SlotKey(item, w, h);
+    public static string Key(string item, int w, int h, string use) => SignalNow.SlotKey(item, w, h, use);
 
     /// <summary>0 not this item's slot · 1 its own item · 2 a generic one of its kind and size · 3 a bigger generic one of its kind.</summary>
     public static int Fits(BasePlanSlot s, string item, int w, int h)
@@ -267,40 +278,261 @@ public static class AIBasePlanSlots
         return w <= s.W && h <= s.H ? 3 : 0;
     }
 
+    public static bool IsDedicatedUse(string u) => u == "make" || u == "smelt" || u == "cook" || u == "power_src" || u == "power_use";
+    public static bool IsPowerSlotUse(string u) => u == "power_src" || u == "power_use";
+
+    public static bool SlotIsPowered(PowerNetReport net, BasePlanSlot s)
+    {
+        if (net == null || s == null) return false;
+        int w = Math.Max(1, s.W), h = Math.Max(1, s.H);
+        for (int x = s.X; x < s.X + w; x++)
+            for (int y = s.Y; y < s.Y + h; y++)
+                if (net.IsPowered(x, y)) return true;
+        return false;
+    }
+
+    public static bool PowerFallbackAllowed(BasePlanRecord rec, string forKey = null)
+    {
+        if (rec == null) return false;
+        if (!string.IsNullOrEmpty(forKey))
+        {
+            var sig = rec.Signal(forKey);
+            if (sig != null && (sig.Stuck || sig.Tries >= AIBasePlanFlow.StuckTries)) return true;
+        }
+        foreach (var sig in rec.Signals)
+        {
+            if (sig == null || !sig.Key.StartsWith("slot:power_use", StringComparison.Ordinal)) continue;
+            if (sig.Stuck || sig.Tries >= AIBasePlanFlow.StuckTries) return true;
+        }
+        return false;
+    }
+
+    public static HashSet<string> CollectReservedUses(BasePlanRecord rec, IList<BasePlanSlot> slots = null, IEnumerable<string> extraUses = null)
+    {
+        var reserved = new HashSet<string>(StringComparer.Ordinal);
+        void AddUse(string u)
+        {
+            if (IsDedicatedUse(u)) reserved.Add(u);
+        }
+        if (extraUses != null) foreach (var u in extraUses) AddUse(u);
+        var list = slots ?? rec?.Slots;
+        if (list != null)
+            for (int i = 0; i < list.Count; i++)
+            {
+                var s = list[i];
+                if (s == null || s.State != BasePlanSlot.Free || s.ForMove != "" || string.IsNullOrEmpty(s.Item)) continue;
+                if (string.Equals(s.Item, Station, StringComparison.OrdinalIgnoreCase) || string.Equals(s.Item, Chest, StringComparison.OrdinalIgnoreCase)) continue;
+                string u = !string.IsNullOrEmpty(s.Use) ? s.Use : AIBasePlanRules.RowKindByName(s.Item);
+                AddUse(u);
+            }
+        if (rec != null)
+            foreach (var sig in rec.Signals)
+            {
+                if (sig == null) continue;
+                var parsed = AIBasePlanRules.SlotSignal(sig.Key);
+                if (parsed.ok && IsDedicatedUse(parsed.item)) AddUse(parsed.item);
+            }
+        return reserved;
+    }
+
+    public static SlotMatchOptions OptionsForRecord(BasePlanRecord rec, string forKey = null, IEnumerable<string> extraReservedUses = null, bool forSignalCheck = false)
+    {
+        if (rec == null && extraReservedUses == null) return null;
+        var nodes = new List<PowerNode>();
+        if (rec?.Slots != null)
+            foreach (var s in rec.Slots)
+            {
+                if (s == null || s.State != BasePlanSlot.Placed) continue;
+                string name = !string.IsNullOrEmpty(s.Seen) ? s.Seen : s.Item;
+                var role = s.Use == "power_src" ? PowerRole.Source : AIFacilityRules.PowerRoleByName(name);
+                if (role == PowerRole.Source)
+                    nodes.Add(new PowerNode { X = s.X, Y = s.Y, Id = name, Role = PowerRole.Source, WalkablePower = AIFacilityRules.WalkablePowerByName(name) });
+            }
+        var pNet = AIFacilityRules.EvaluatePower(nodes);
+        bool hasPower = pNet.GeneratorCount > 0;
+        var reserved = CollectReservedUses(rec, rec?.Slots, extraReservedUses);
+        return new SlotMatchOptions
+        {
+            HasPowerSource = hasPower,
+            AllowUnpoweredFallback = !hasPower || (!forSignalCheck && PowerFallbackAllowed(rec, forKey)),
+            IsPowered = hasPower ? (Func<BasePlanSlot, bool>)(sl => SlotIsPowered(pNet, sl)) : null,
+            ReservedUses = reserved.Count > 0 ? reserved : null,
+        };
+    }
+
+    // Hook registered by AIBasePlan (Unity runtime) so Unity-free Core and PlacePlanScene compile without ECS types.
+    public static Func<object, IList<BasePlanSlot>, string, int, int, string, bool, SlotMatchOptions> RuntimeMatchProvider;
+
+    public static SlotMatchOptions MatchFor(object server, IList<BasePlanSlot> slots, string item, int w, int h, string use, bool forSignalCheck = false)
+    {
+        if (RuntimeMatchProvider != null)
+            return RuntimeMatchProvider(server, slots, item, w, h, use, forSignalCheck);
+        if (slots == null) return null;
+        var reserved = CollectReservedUses(null, slots);
+        var nodes = new List<PowerNode>();
+        for (int i = 0; i < slots.Count; i++)
+        {
+            var s = slots[i];
+            if (s == null || s.State != BasePlanSlot.Placed) continue;
+            string name = !string.IsNullOrEmpty(s.Seen) ? s.Seen : s.Item;
+            var role = s.Use == "power_src" ? PowerRole.Source : AIFacilityRules.PowerRoleByName(name);
+            if (role == PowerRole.Source)
+                nodes.Add(new PowerNode { X = s.X, Y = s.Y, Id = name, Role = PowerRole.Source, WalkablePower = AIFacilityRules.WalkablePowerByName(name) });
+        }
+        var pNet = AIFacilityRules.EvaluatePower(nodes);
+        bool hasPower = pNet.GeneratorCount > 0;
+        return new SlotMatchOptions
+        {
+            HasPowerSource = hasPower,
+            AllowUnpoweredFallback = !hasPower,
+            IsPowered = hasPower ? (Func<BasePlanSlot, bool>)(sl => SlotIsPowered(pNet, sl)) : null,
+            ReservedUses = reserved.Count > 0 ? reserved : null,
+        };
+    }
+
+    // Unified slot matching (flexible power protection + dedicated make/smelt/cook reserve protection):
+    // Shared by Ordered, AIBasePlanPlace.Usable, PlanDefers.Stands, and AIBasePlanFlow.DigMatchesSignal.
+    public static bool CanUseSlot(BasePlanSlot s, string item, int w, int h, string use, SlotMatchOptions opts, out int pref, out bool unpoweredFallback)
+    {
+        pref = 3;
+        unpoweredFallback = false;
+        if (s == null || string.IsNullOrEmpty(item) || s.W < w || s.H < h) return false;
+        bool isGenericQuery = string.Equals(item, Station, StringComparison.OrdinalIgnoreCase)
+                           || string.Equals(item, Chest, StringComparison.OrdinalIgnoreCase);
+        bool isUseQuery = IsDedicatedUse(item);
+        string su = s.Use ?? "";
+        string effUse = !string.IsNullOrEmpty(use)
+            ? use
+            : (KindOf(item) == "store" ? "" : (isUseQuery ? item : AIBasePlanRules.RowKindByName(item)));
+        int fit = Fits(s, item, w, h);
+        if (fit <= 0)
+        {
+            // A generic slot signal (slot:station1x1 / slot:chest1x1) or dedicated use signal (slot:power_use1x1 / slot:make1x1 ...)
+            // is also satisfied by a free named slot of the same kind and size (for a dedicated use signal, its use must match).
+            if ((!isGenericQuery && !isUseQuery) || KindOf(s.Item) != KindOf(item)) return false;
+            if (isUseQuery)
+            {
+                string slotEffUse = !string.IsNullOrEmpty(su) ? su : AIBasePlanRules.RowKindByName(s.Item);
+                if (slotEffUse != effUse) return false;
+            }
+            fit = 2;
+        }
+
+        // Explicit named slot for this exact item (never treat generic "station"/"chest" or dedicated use queries as explicit named matches)
+        if (fit == 1 && !isGenericQuery && !isUseQuery)
+        {
+            if (effUse == "power_use" && opts != null && opts.IsPowered != null && !opts.IsPowered(s))
+            {
+                if (opts.HasPowerSource && !opts.AllowUnpoweredFallback) return false;
+                unpoweredFallback = true;
+                pref = 1;
+                return true;
+            }
+            pref = 0;
+            return true;
+        }
+
+        // Non-electric facilities NEVER steal power_src or power_use slots
+        if (su == "power_src")
+        {
+            if (effUse != "power_src") return false;
+            pref = 0;
+            return true;
+        }
+        if (su == "power_use")
+        {
+            if (effUse != "power_use") return false;
+            if (opts == null || opts.IsPowered == null || opts.IsPowered(s)) { pref = 0; return true; }
+            if (opts.HasPowerSource && !opts.AllowUnpoweredFallback) return false;
+            unpoweredFallback = true;
+            pref = 1;
+            return true;
+        }
+
+        // Electric consumer (power_use) looking at non-power_use slots: flexible power protection
+        if (effUse == "power_use")
+        {
+            bool reservedOther = (su == "make" || su == "smelt" || su == "cook") && opts?.ReservedUses != null && opts.ReservedUses.Contains(su);
+            if (reservedOther) return false;
+            if (su == "" || su == "station")
+            {
+                if (opts != null && opts.IsPowered != null && opts.IsPowered(s)) { pref = 1; return true; }
+                if (opts != null && opts.HasPowerSource && !opts.AllowUnpoweredFallback) return false;
+                unpoweredFallback = opts != null;
+                pref = 2;
+                return true;
+            }
+            if (opts != null && opts.HasPowerSource && !opts.AllowUnpoweredFallback) return false;
+            unpoweredFallback = opts != null;
+            pref = 3;
+            return true;
+        }
+
+        // Dedicated make / smelt / cook slots: protect when demand/reserve exists
+        if (su == "make" || su == "smelt" || su == "cook")
+        {
+            if (effUse == su) { pref = 0; return true; }
+            if (opts?.ReservedUses != null && opts.ReservedUses.Contains(su)) return false;
+            pref = 2;
+            return true;
+        }
+
+        // Generic slot ("" or "station")
+        if (!string.IsNullOrEmpty(use) && su == use) { pref = 0; return true; }
+        if (su == "") { pref = string.IsNullOrEmpty(use) ? 0 : 1; return true; }
+        pref = su == "station" ? 1 : 2;
+        return true;
+    }
+
+    public static bool HasUsableSlot(IList<BasePlanSlot> slots, string item, int w, int h, string use = null, ICollection<(int x, int y)> dig = null, SlotMatchOptions match = null)
+        => Ordered(slots, item, w, h, null, 0, null, null, use, null, dig, null, match).Count > 0;
+
     /// <summary>
     /// 2.3 SlotFor: the free slot for the item (own item → generic same size → generic bigger; the design's order within each),
     /// held by no other member, not left out for this member. onlyId: that slot alone (a plan: place, 6.1 G7). The member's held
     /// slot first while it still fits and is free.
     /// </summary>
-    public static BasePlanSlot Pick(IList<BasePlanSlot> slots, string item, int w, int h, string member, long now, PlanSlotHolds holds, string onlyId = null, string use = null, string moveId = null, ICollection<(int x, int y)> dig = null)
+    public static BasePlanSlot Pick(IList<BasePlanSlot> slots, string item, int w, int h, string member, long now, PlanSlotHolds holds, string onlyId = null, string use = null, string moveId = null, ICollection<(int x, int y)> dig = null, SlotMatchOptions match = null)
     {
-        var l = Ordered(slots, item, w, h, member, now, holds, onlyId, use, moveId, dig);
+        var l = Ordered(slots, item, w, h, member, now, holds, onlyId, use, moveId, dig, null, match);
         return l.Count > 0 ? l[0] : null;
     }
 
     /// <summary>Every usable slot for the item in Pick's order (the game tries the next when one cannot take it now).</summary>
-    // ②단계 N2 (2.7 자리 고르기): use — the item's use (a station: smelt · cook · make) or group (a chest: 광물 …), null: not known;
+    // ②단계 N2 (2.7 자리 고르기): use — the item's use (a station: smelt · cook · make · power_src · power_use) or group (a chest: 광물 …), null: not known;
     // moveId — the move this member carries out (N6). Within each Fits rank: the same use first, then a slot with none, then another
     // use (use not known: a slot with a use goes last). A slot marked for a move (for_move) is that move's alone. No slot with a use or
     // a mark (the near fill off, an old file): the order of ①.
     // 수리대 챙기기 S1 (설계 1.2, 중-3): near — the tiles (the design's seen / placed workbench and anvil slots) the item goes nearest to within
     // each Fits · Pref group (AIFirstRepair gives them for SalvageAndRepairStation only); null or none: the order as before
-    public static List<BasePlanSlot> Ordered(IList<BasePlanSlot> slots, string item, int w, int h, string member, long now, PlanSlotHolds holds, string onlyId = null, string use = null, string moveId = null, ICollection<(int x, int y)> dig = null, IList<(int x, int y)> near = null)
+    public static List<BasePlanSlot> Ordered(IList<BasePlanSlot> slots, string item, int w, int h, string member, long now, PlanSlotHolds holds, string onlyId = null, string use = null, string moveId = null, ICollection<(int x, int y)> dig = null, IList<(int x, int y)> near = null, SlotMatchOptions match = null)
     {
         var res = new List<BasePlanSlot>();
         if (slots == null) return res;
-        bool Usable(BasePlanSlot s, bool ignoreLeftOut = false) => s.State == BasePlanSlot.Free && Fits(s, item, w, h) > 0 && !Digging(s, dig) && (s.ForMove == "" || s.ForMove == moveId) && (holds == null || !holds.HeldByOther(s.Id, member, now) && (ignoreLeftOut || !holds.LeftOut(s.Id, member, now)));
-        int Pref(BasePlanSlot s) => !string.IsNullOrEmpty(use) && s.Use == use ? 0 : s.Use == "" ? (string.IsNullOrEmpty(use) ? 0 : 1) : 2;
-        if (onlyId != null) { foreach (var s in slots) if (s.Id == onlyId && Usable(s, ignoreLeftOut: true)) res.Add(s); return res; }
+        if (match != null) match.UsedUnpoweredFallback = false;
+        var prefs = new Dictionary<BasePlanSlot, int>();
+        var fallbacks = new HashSet<BasePlanSlot>();
+        bool Usable(BasePlanSlot s, bool ignoreLeftOut = false)
+        {
+            if (s.State != BasePlanSlot.Free || Digging(s, dig) || (s.ForMove != "" && s.ForMove != moveId)) return false;
+            if (holds != null && (holds.HeldByOther(s.Id, member, now) || (!ignoreLeftOut && holds.LeftOut(s.Id, member, now)))) return false;
+            if (!CanUseSlot(s, item, w, h, use, match, out int pref, out bool fb)) return false;
+            prefs[s] = pref;
+            if (fb) fallbacks.Add(s);
+            return true;
+        }
+        if (onlyId != null) { foreach (var s in slots) if (s.Id == onlyId && Usable(s, ignoreLeftOut: true)) res.Add(s); if (match != null && res.Count > 0 && fallbacks.Contains(res[0])) match.UsedUnpoweredFallback = true; return res; }
         string mine = holds?.HeldBy(member, now);
         if (moveId != null) foreach (var s in slots) if (s.ForMove == moveId && Usable(s) && !res.Contains(s)) res.Add(s);   // N2: the move's own target first
         if (mine != null) foreach (var s in slots) if (s.Id == mine && Usable(s)) res.Add(s);
         if (near != null && near.Count > 0)
         {
-            for (int rank = 1; rank <= 3; rank++) for (int pref = 0; pref <= 2; pref++) res.AddRange(NearFirst(slots, s => Fits(s, item, w, h) == rank && Pref(s) == pref && Usable(s) && !res.Contains(s), near));
+            for (int rank = 1; rank <= 3; rank++) for (int pref = 0; pref <= 3; pref++) res.AddRange(NearFirst(slots, s => Fits(s, item, w, h) == rank && Usable(s) && prefs[s] == pref && !res.Contains(s), near));
+            if (match != null && res.Count > 0 && fallbacks.Contains(res[0])) match.UsedUnpoweredFallback = true;
             return res;
         }
-        for (int rank = 1; rank <= 3; rank++) for (int pref = 0; pref <= 2; pref++) foreach (var s in slots) if (Fits(s, item, w, h) == rank && Pref(s) == pref && Usable(s) && !res.Contains(s)) res.Add(s);
+        for (int rank = 1; rank <= 3; rank++) for (int pref = 0; pref <= 3; pref++) foreach (var s in slots) if (Fits(s, item, w, h) == rank && Usable(s) && prefs[s] == pref && !res.Contains(s)) res.Add(s);
+        if (match != null && res.Count > 0 && fallbacks.Contains(res[0])) match.UsedUnpoweredFallback = true;
         return res;
     }
 
@@ -358,7 +590,7 @@ public static class AIBasePlanSlots
     public static PlanPlaceAnswer Decide(PlanPlaceAsk a)
     {
         if (a == null || !a.On || !a.BaseItem || !a.InMainBase) return PlanPlaceAnswer.Old;
-        string key = Key(a.Item, a.W, a.H), word = ItemWord(a.Item);
+        string key = Key(a.Item, a.W, a.H, a.Use), word = ItemWord(a.Item);
         PlanPlaceAnswer Defer(string reason, string why, string k = null) => new PlanPlaceAnswer { Act = PlanPlaceAct.Defer, Key = k ?? key, Reason = reason, Why = $"{word}({a.Item}): {why}, 미룸 — 자리가 생기면 놓음" };
         if (!a.HasPlan)
         {
@@ -559,14 +791,18 @@ public sealed class PlanDefers
 
     /// <summary>N5: whether the S-slot key stands by the record now — true: no free slot of its kind and size; false: one free (not on a
     /// tile being dug); null: free ones only on tiles a dig job still digs (left as it is, as the hook does while digging).</summary>
-    public static bool? Stands(IList<BasePlanSlot> slots, string key, ICollection<(int x, int y)> dig)
+    public static bool? Stands(IList<BasePlanSlot> slots, string key, ICollection<(int x, int y)> dig, SlotMatchOptions match = null)
     {
         var k = AIBasePlanRules.SlotSignal(key);
         if (!k.ok || slots == null) return false;
+        string use = AIBasePlanSlots.IsDedicatedUse(k.item) ? k.item : null;
+        if (match == null && AIBasePlanSlots.RuntimeMatchProvider != null)
+            match = AIBasePlanSlots.RuntimeMatchProvider(null, slots, k.item, k.w, k.h, use, true);
         bool dug = false;
         foreach (var s in slots)
         {
             if (s.State != BasePlanSlot.Free || s.ForMove != "" || s.W < k.w || s.H < k.h || AIBasePlanSlots.KindOf(s.Item) != k.kind) continue;
+            if (!AIBasePlanSlots.CanUseSlot(s, k.item, k.w, k.h, use, match, out _, out _)) continue;
             if (AIBasePlanSlots.Digging(s, dig)) { dug = true; continue; }
             return false;
         }

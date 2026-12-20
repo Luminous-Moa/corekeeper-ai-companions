@@ -115,6 +115,7 @@ public static partial class AIBasePlan
             if (flow == null || string.IsNullOrEmpty(w)) return;
             if (_brain != null && (_world != w || _brain.Flow != flow)) Left(_world != w ? "다른 월드" : "새 실행기");
             if (_brain == null) Enter(w, flow);
+            NoteLiveServer(server);
             Writes.Pump();
             float now = Time.realtimeSinceStartup;
             if (!EnsureLoaded(now)) return;
