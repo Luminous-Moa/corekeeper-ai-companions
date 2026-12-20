@@ -6,16 +6,21 @@ Core Keeper 게임 속에서 **Claude, ChatGPT 같은 AI가 실제 플레이어 
 
 ---
 
-## 빠른 설치 (Claude Code · Codex 자동 설치 권장)
+## 빠른 설치 — Claude Code · Codex만 있으면 아주 쉽습니다
 
-이 모드는 게임 모드 본체(`mod`)와 내 PC에서 도는 로컬 브리지(`bridge`)로 구성됩니다.  
-설치를 직접 진행하기 번거로우시다면 **Claude Code**나 **Codex**를 열고 아래 문장을 그대로 붙여 넣으세요.
+이 모드는 게임 모드 본체(`mod`)와 내 PC에서 도는 로컬 브리지(`bridge`)로 구성되지만, **Claude Code나 Codex만 있으면 직접 복잡하게 설정할 필요가 전혀 없습니다.**  
+Claude Code나 Codex를 열고 아래 한 문장만 그대로 붙여 넣으세요.
 
-> `https://github.com/Luminous-Moa/corekeeper-ai-companions` 링크를 보고 `INSTALL.md` 순서대로 설치해 줘.
+```text
+https://github.com/Luminous-Moa/corekeeper-ai-companions 링크를 보고 INSTALL.md 순서대로 설치해 줘.
+```
 
-- 에이전트가 전제 확인·릴리스 다운로드·모드 설치(창작마당 또는 GitHub Releases 수동 설치)·브리지 초기화·포트 설정·게임 지식 구축까지 차례대로 대신 진행합니다.
-- **Node.js 24 설치(미설치 시)·AI 계정 로그인·API 키 입력·브리지 창 실행 및 유지·게임 UI 조작**만 보안 및 환경상 사용자에게 안내합니다.
-- **스팀 창작마당 (모드 본체 구독)**: [Core Keeper AI Companions [KR Only]](https://steamcommunity.com/sharedfiles/filedetails/?id=3857687446) *(구독만으로 실행되지 않으며 아래 로컬 브리지 설치가 필요합니다)*
+- 릴리스 다운로드·모드 설치(창작마당 또는 수동)·브리지 초기화·포트 설정·게임 지식 구축까지 **AI가 순서대로 전부 대신 진행**해 줍니다.
+- 사용자가 직접 하는 일은 딱 3가지뿐입니다:
+  1. AI가 알려 주는 명령어로 **계정 로그인(또는 API 키 입력) 한 번** *(Node.js 24 미만이면 설치 명령어 한 줄 포함)*
+  2. 게임 모드 화면에서 **모드 켜기 (`Skip Safety Checks` 허용)**
+  3. 플레이하는 동안 **브리지 창(`start-bridge.cmd`) 켜 두기**
+- **스팀 창작마당 (모드 본체 구독)**: [Core Keeper AI Companions [KR Only]](https://steamcommunity.com/sharedfiles/filedetails/?id=3857687446) *(구독만으로 실행되지 않으며 위 로컬 브리지 실행이 필요합니다)*
 - 상세 설치 절차서: [INSTALL.md](INSTALL.md)
 - 릴리스 다운로드 (모드 ZIP · 브리지 ZIP): [GitHub Releases](https://github.com/Luminous-Moa/corekeeper-ai-companions/releases)
 
