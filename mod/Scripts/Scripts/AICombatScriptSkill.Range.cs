@@ -38,6 +38,7 @@ public sealed partial class CombatScriptSkill
     private RangeLiveOut _rLiveLast;
     private int _rLiveSide;
     private bool _rLastLive;
+    private bool _rLiveDodgeOn;
     private bool _rLiveReadOk = true;
     internal bool HasLiveEnemyProjectile => _rLiveLast.Active;
     internal bool LiveProjectileReadOk => _rLiveReadOk;
@@ -132,10 +133,12 @@ public sealed partial class CombatScriptSkill
                     Forced = _rLiveLast.Forced,
                     Pick = _rLiveLast.Pick,
                 };
+                if (_rLast.Hold || math.lengthsq(new float2(_rLast.MoveX, _rLast.MoveY)) <= 1e-6f) _rLiveDodgeOn = false;
                 if (!_rLast.Waits) _st.Dodging = true;
                 move = new float2(_rLast.MoveX, _rLast.MoveY);
                 return true;
             }
+            _rLiveDodgeOn = false;
             return false;
         }
         var R = f.Kind.RangeP;
@@ -208,23 +211,35 @@ public sealed partial class CombatScriptSkill
                 o.Forced = _rLiveLast.Forced;
                 o.Pick = _rLiveLast.Pick;
             }
-            else if (!o.Dodging)
+            else
             {
-                _rLastLive = true;
-                o.Dodging = true;
-                o.Hold = true;
-                o.MoveX = 0f;
-                o.MoveY = 0f;
-                o.Need = _rLiveLast.Need;
-                o.Gap = _rLiveLast.Gap;
-                o.ImpactIn = _rLiveLast.ImpactIn;
+                _rLiveDodgeOn = false;
+                if (!o.Dodging)
+                {
+                    _rLastLive = true;
+                    o.Dodging = true;
+                    o.Hold = true;
+                    o.MoveX = 0f;
+                    o.MoveY = 0f;
+                    o.Need = _rLiveLast.Need;
+                    o.Gap = _rLiveLast.Gap;
+                    o.ImpactIn = _rLiveLast.ImpactIn;
+                }
             }
         }
+        else _rLiveDodgeOn = false;
         _rLast = o;
         if (!o.Dodging) return false;
         if (!o.Waits) _st.Dodging = true;   // P2 (I9a): a safety refusal waits for the dodge's end (검수 8 I3: not while only holding clear / keeping off)
         move = new float2(o.MoveX, o.MoveY);
         return true;
+    }
+
+    private void NoteLiveDodgeUsed(string body, int hp)
+    {
+        if (_rLiveDodgeOn || !_rLastLive || _rLast.Hold) return;
+        _rLiveDodgeOn = true;
+        AIPlayerSpikeMod.Log($"COMBAT-SCRIPT dodge kind=live go fight=#{_st.FightN} count={_rLiveLast.Count} body={body} pick={_rLast.Pick} forced={(_rLast.Forced ? 1 : 0)} gap={AIFmt.F(_rLast.Gap, 2)} need={AIFmt.F(_rLast.Need, 2)} impactIn={AIFmt.F(_rLast.ImpactIn, 2)} hp={hp}");
     }
 
     // 검수 8 I3: holding clear of a line — does a walk along the move keep me out of it (true with no line held)
@@ -289,6 +304,7 @@ public sealed partial class CombatScriptSkill
                 if (o.State == CombatBodyState.Dodge) return;
                 if (!_rLast.Hold)
                 {
+                    NoteLiveDodgeUsed(body, sense.Hp);
                     o.MoveX = _rLast.MoveX; o.MoveY = _rLast.MoveY; o.Primary = false;
                     if (_rLast.MoveX * _rLast.MoveX + _rLast.MoveY * _rLast.MoveY > 1e-8f) { o.FaceX = _rLast.MoveX; o.FaceY = _rLast.MoveY; }
                     return;

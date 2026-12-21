@@ -242,6 +242,7 @@ public sealed class AIMemSnapshot : AIMemRec
     public bool FindsKept;
     public readonly List<NoDamageSnap> NoDamage = new List<NoDamageSnap>();
     public readonly List<int> Seen = new List<int>();   // observed tile coordinates x0, y0, x1, y1 … (Part travel)
+    public int HeldSeenCells;   // held seen-cell count when cells are synced separately via AIMemCellsSync
     public readonly List<int> ImmuneOresGone = new List<int>();   // immune wall tile coordinates x0, y0 … (Part memory; clears stale SQLite present ores)
     public int CellSize = 1;
     public readonly List<ExitSnap> Exits = new List<ExitSnap>();
@@ -263,6 +264,7 @@ public sealed class AIMemSnapshot : AIMemRec
         F(sb, FindsKept);
         F(sb, NoDamage.Count); foreach (var n in NoDamage) { F(sb, n.KindName); F(sb, n.KindId); F(sb, n.X); F(sb, n.Y); F(sb, n.Seen); }
         F(sb, Seen.Count); foreach (var c in Seen) F(sb, c);
+        if (HeldSeenCells > 0) F(sb, HeldSeenCells);
         F(sb, CellSize);
         F(sb, Exits.Count); foreach (var x in Exits) { F(sb, x.Key); F(sb, x.Outcome); F(sb, x.Steps); F(sb, x.Visits); F(sb, x.Seq); }
         F(sb, ExitSeq);
@@ -280,6 +282,46 @@ public sealed class AIMemTalk : AIMemRec
     public long Utc, ChatBytes;   // ChatBytes (B11 재검수): the chat file's size at the attach — the talk part reads up to it
     public override string Tag => "talk";
     public override void Canon(StringBuilder sb) { F(sb, Tag); F(sb, Member); F(sb, ChatPath); F(sb, MemberDir); F(sb, Utc); F(sb, ChatBytes); }
+}
+
+// Chunked sync of observed tile coordinates on attach (spatial_cells): skips cells already in DB and commits missing
+// cells in bounded chunks so a large world map never blocks the single writer thread.
+public sealed class AIMemCellsSync : AIMemRec
+{
+    public string Member, CoordSys = "world", State = "seen", Digest;
+    public int CellSize = 1, Offset;
+    public long Utc;
+    public int[] Cells;   // x0, y0, x1, y1 ... (shared immutable array across chunks)
+    public override string Tag => "cs";
+    public override void Canon(StringBuilder sb)
+    {
+        F(sb, Tag); F(sb, Member); F(sb, CoordSys); F(sb, State); F(sb, CellSize); F(sb, Utc); F(sb, Offset);
+        F(sb, Cells != null ? Cells.Length : 0); F(sb, Digest ?? ComputeDigest(Cells));
+    }
+
+    public static string ComputeDigest(int[] cells)
+    {
+        ulong h = 14695981039346656037UL;
+        if (cells != null)
+            for (int i = 0; i < cells.Length; i++)
+            {
+                uint v = (uint)cells[i];
+                h ^= v & 0xff; h *= 1099511628211UL;
+                h ^= (v >> 8) & 0xff; h *= 1099511628211UL;
+                h ^= (v >> 16) & 0xff; h *= 1099511628211UL;
+                h ^= (v >> 24) & 0xff; h *= 1099511628211UL;
+            }
+        return h.ToString("x16");
+    }
+}
+
+// Auto-backfill of missing exp event IDs inside [minId..maxId] from the member's events*.jsonl files on attach.
+public sealed class AIMemExpBackfill : AIMemRec
+{
+    public string Member, MemberDir;
+    public long Utc;
+    public override string Tag => "bf";
+    public override void Canon(StringBuilder sb) { F(sb, Tag); F(sb, Member); F(sb, MemberDir); F(sb, Utc); }
 }
 
 // A shared utterance as said (design 5.2 utterances): not anyone's personal knowledge by itself.
@@ -400,8 +442,9 @@ public struct AIMemAck
     public bool Duplicate;
     public string Rejected;   // not null: resolved without data (a reference the writer found missing: why); its sequence number is used
     public bool Conflict;     // the same batch id came again with other records: nothing applied, the first one stands (Committed: its number)
-    public bool More;         // chatinc: a talk chunk that stopped at its limit — the member's feed posts the next one (AIMemFeed.TalkAgain)
-    public override string ToString() => $"ack {BatchId} {Epoch}#{SourceSeq} -> {Committed}{(Duplicate ? " (already committed)" : "")}{(Conflict ? " (CONFLICT: other records under a committed id)" : "")}{(Rejected != null ? " (rejected: " + Rejected + ")" : "")}{(More ? " (more talk to come)" : "")}";
+    public bool More;         // chatinc / cells_sync / exp_backfill: stopped at chunk limit — the feed posts the next chunk
+    public int NextOffset;    // cells_sync: next pair offset when More is true
+    public override string ToString() => $"ack {BatchId} {Epoch}#{SourceSeq} -> {Committed}{(Duplicate ? " (already committed)" : "")}{(Conflict ? " (CONFLICT: other records under a committed id)" : "")}{(Rejected != null ? " (rejected: " + Rejected + ")" : "")}{(More ? " (more to come)" : "")}";
 }
 
 // JSON strings for the payloads the memory feed makes (the same escapes as ExpJson.S; kept here so the database files

@@ -354,6 +354,69 @@ public sealed class AIMemFeed : IExpSink
         Writer.Post(b); Posted++;
     }
 
+    // Chunked attach sync of observed cells (spatial_cells): checks existing rows on the writer thread and inserts only missing cells in chunks.
+    private int[] _cellsSyncArr;
+    private string _cellsSyncDigest, _cellsSyncState, _cellsSyncBatch;
+    private int _cellsSyncSize;
+    private long _cellsSyncUtc;
+    public void CellsSnapshot(int[] cells, long utc, int cellSize = 1, string state = "seen")
+    {
+        if (Writer.Off || cells == null || cells.Length < 2) return;
+        _cellsSyncArr = cells;
+        _cellsSyncDigest = AIMemCellsSync.ComputeDigest(cells);
+        _cellsSyncState = state ?? "seen";
+        _cellsSyncSize = cellSize;
+        _cellsSyncUtc = utc;
+        PostCellsSync(0);
+    }
+
+    public bool CellsAgain(AIMemAck a)
+    {
+        if (!a.More || _cellsSyncArr == null || a.BatchId != _cellsSyncBatch || Writer.Off) return false;
+        if (a.NextOffset < 0 || a.NextOffset * 2 >= _cellsSyncArr.Length) return false;
+        PostCellsSync(a.NextOffset);
+        return true;
+    }
+
+    public void CellsDone(AIMemAck a)
+    {
+        if (!a.More && a.BatchId == _cellsSyncBatch) { _cellsSyncArr = null; _cellsSyncDigest = null; }
+    }
+
+    private void PostCellsSync(int offset)
+    {
+        var b = new AIMemBatch(Member, "cells_sync");
+        b.Add(new AIMemCellsSync { Member = Member, State = _cellsSyncState, CellSize = _cellsSyncSize, Utc = _cellsSyncUtc, Offset = offset, Cells = _cellsSyncArr, Digest = _cellsSyncDigest });
+        _cellsSyncBatch = b.Id;
+        Writer.Post(b); Posted++;
+    }
+
+    // Attach-time backfill of missing exp event IDs from events*.jsonl on the writer thread.
+    private string _backfillDir, _backfillBatch;
+    private long _backfillUtc;
+    public void ExpBackfill(string memberDir, long utc)
+    {
+        if (Writer.Off || string.IsNullOrEmpty(memberDir)) return;
+        _backfillDir = memberDir;
+        _backfillUtc = utc;
+        PostExpBackfill();
+    }
+
+    public bool BackfillAgain(AIMemAck a)
+    {
+        if (!a.More || _backfillDir == null || a.BatchId != _backfillBatch || Writer.Off) return false;
+        PostExpBackfill();
+        return true;
+    }
+
+    private void PostExpBackfill()
+    {
+        var b = new AIMemBatch(Member, "exp_backfill");
+        b.Add(new AIMemExpBackfill { Member = Member, MemberDir = _backfillDir, Utc = _backfillUtc });
+        _backfillBatch = b.Id;
+        Writer.Post(b); Posted++;
+    }
+
     // Cells newly seen in view (pairs x, y of cellSize-tile cells)
     public void Cells(string state, IList<int> cells, long utc, int cellSize = 1)
     {

@@ -109,7 +109,7 @@ async function start() {
     { createLlm },
     { configPath, readConfig, makeTable, cliName, waysOf, modelWarning, resolvePort },
     { readSecrets, secretValue, secretStatus },
-    { bridgeHome, SETUP_DIR },
+    { bridgeHome, SETUP_DIR, resolveCliDir },
   ] = await Promise.all([
     import('node:http'),
     import('./memory.mjs'),
@@ -210,7 +210,7 @@ async function start() {
     for (const line of formatCodexHelpers(o)) console.log(line);
   };
 
-  const llm = FAKE_CHAT ? null : createLlm({ table, secrets, home: HOME, cliDir: SETUP_DIR, log: llmLog });
+  const llm = FAKE_CHAT ? null : createLlm({ table, secrets, home: HOME, cliDir: resolveCliDir(process.env, SETUP_DIR), log: llmLog });
   const call = FAKE_CHAT
     ? (member, system, turn, sec, o = {}) => FAKE_CHAT(member, system, turn, sec, o)
     : (member, system, turn, sec, o = {}) => llm.call({

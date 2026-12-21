@@ -11,7 +11,7 @@ import { loadSdk } from '../../ai-bridge/llm/api-common.mjs';
 import { DEFAULT_PORT, configPath, readConfig, resolvePort } from '../../ai-bridge/llm/table.mjs';
 import * as C from '../../ai-bridge/llm/claude-cli.mjs';
 import * as X from '../../ai-bridge/llm/codex-cli.mjs';
-import { makeHome, shortPath, readJson } from './common.mjs';
+import { makeHome, shortPath, readJson, cliDirOf } from './common.mjs';
 
 export const NPM_ARGS = ['ci', '--omit=dev', '--include=optional', '--ignore-scripts=false', '--no-audit', '--no-fund'];
 const NPM_MS = 60 * 60e3;
@@ -68,11 +68,19 @@ export async function init(ctx, args = []) {
   const cfg = configPath(ctx.env);
   if (!fs.existsSync(cfg)) { fs.writeFileSync(cfg, '{}\n'); ctx.out(`빈 설정을 만듦: ${cfg}`); }
   const env = { PATH: shortPath(ctx.env) };
+  const installDir = cliDirOf(ctx);
   if (npmRun) {
     const npm = npmOf(ctx);
     if (!npm) { ctx.out('npm을 찾지 못함 — Node 24 설치(npm 포함)를 확인하세요.'); return 1; }
+    if (installDir !== ctx.setupDir) {
+      fs.mkdirSync(installDir, { recursive: true });
+      for (const f of ['package.json', 'package-lock.json']) {
+        const src = path.join(ctx.setupDir, f);
+        if (fs.existsSync(src)) fs.copyFileSync(src, path.join(installDir, f));
+      }
+    }
     ctx.out('npm ci: 고정 판 claude·codex CLI와 SDK를 받습니다(처음에는 몇 분, 약 0.9GB).');
-    const r = await run({ bin: npm[0], args: [...npm.slice(1), ...NPM_ARGS], cwd: ctx.setupDir, addEnv: env, timeoutMs: NPM_MS });
+    const r = await run({ bin: npm[0], args: [...npm.slice(1), ...NPM_ARGS], cwd: installDir, addEnv: env, timeoutMs: NPM_MS });
     if (r.spawnError || r.timedOut || r.code !== 0) {
       ctx.out(`npm ci 실패(${r.spawnError || (r.timedOut ? '1시간 넘김 — 다시 실행하면 받은 것은 npm 캐시에서 이어집니다' : `exit ${r.code}`)}):`);
       for (const l of tailLines(r.err || r.out, 8)) ctx.out(`  ${l}`);
@@ -80,9 +88,9 @@ export async function init(ctx, args = []) {
     }
     if (/allowScripts|install-scripts/i.test(r.err + r.out)) ctx.out('참고: npm이 설치 스크립트 허용 경고를 냈습니다. 아래 실행 파일 확인을 봅니다.');
   }
-  const claude = ctx.bins.claude || C.claudeBin(ctx.setupDir), codex = ctx.bins.codex || X.codexBin(ctx.setupDir);
+  const claude = ctx.bins.claude || C.claudeBin(installDir), codex = ctx.bins.codex || X.codexBin(installDir);
   let cp = C.binProblem(claude), why = '';
-  const installCjs = path.join(ctx.setupDir, 'node_modules', '@anthropic-ai', 'claude-code', 'install.cjs');
+  const installCjs = path.join(installDir, 'node_modules', '@anthropic-ai', 'claude-code', 'install.cjs');
   if (cp && /연결되지 않음/.test(cp)) {
     if (!fs.existsSync(installCjs)) why = 'claude 패키지의 설치 스크립트가 없음 — 위 npm ci 출력을 확인하세요';
     else {
@@ -93,7 +101,7 @@ export async function init(ctx, args = []) {
     }
   }
   const xp = X.binProblem(codex);
-  const sdks = [['@anthropic-ai/sdk', await loadSdk('@anthropic-ai/sdk', ctx.setupDir)], ['openai', await loadSdk('openai', ctx.setupDir)]];
+  const sdks = [['@anthropic-ai/sdk', await loadSdk('@anthropic-ai/sdk', installDir)], ['openai', await loadSdk('openai', installDir)]];
   const tested = readJson(path.join(ctx.setupDir, 'tested-versions.json'), {});
   const cv = cp ? null : await C.version({ bin: claude, home: ctx.home }), xv = xp ? null : await X.version({ bin: codex, home: ctx.home });
   ctx.out(`claude: ${cp ? why || cp.replace(/^spawn: /, '') : vs(cv, tested['claude-cli'])}`);

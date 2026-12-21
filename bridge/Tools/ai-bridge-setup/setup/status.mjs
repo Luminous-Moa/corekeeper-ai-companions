@@ -5,7 +5,7 @@ import path from 'node:path';
 import { createLlm } from '../../ai-bridge/llm/index.mjs';
 import { makeTable, readConfig, waysOf } from '../../ai-bridge/llm/table.mjs';
 import { readSecrets, secretStatus } from '../../ai-bridge/llm/secrets.mjs';
-import { readJson } from './common.mjs';
+import { readJson, cliDirOf } from './common.mjs';
 import { tableLines, warningLines } from './table-cmd.mjs';
 import { portLine } from './port-cmd.mjs';
 
@@ -22,7 +22,7 @@ export async function status(ctx) {
   try { secrets = await readSecrets(ctx.home); } catch (e) { ctx.out(`비밀값을 읽지 못함: ${e.message}`); }
   const st = secretStatus(secrets);
   const tested = readJson(path.join(ctx.setupDir, 'tested-versions.json'), {});
-  const llm = createLlm({ table, secrets, home: ctx.home, cliDir: ctx.setupDir, bins: ctx.bins });
+  const llm = createLlm({ table, secrets, home: ctx.home, cliDir: cliDirOf(ctx), bins: ctx.bins });
   const used = waysOf(table);
   const checked = await llm.check();
   const ver = await llm.versions();

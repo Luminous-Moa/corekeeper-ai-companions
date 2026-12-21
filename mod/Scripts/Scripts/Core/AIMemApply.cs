@@ -14,9 +14,17 @@ internal sealed class AIMemApply
     // chatinc: the writer's time line cache and the talk part's chunk (AIMemDb's; none: no cache, the default chunk)
     private readonly AIChatReplay.TimeLineCache _timeLines;
     private readonly int _chunkLines; private readonly long _chunkBytes;
+    private readonly Dictionary<(string member, string coordSys, string state, int cellSize), HashSet<long>> _cellsSyncCache;
+    private readonly int _cellsChunk; private readonly int _backfillChunk;
     public AIMemApply(AISqlite connection, long seq, long now, Dictionary<int, string> packages, AIChatReplay.TimeLineCache timeLines = null,
-        int chunkLines = AIMemDb.TalkChunkLinesDefault, long chunkBytes = AIMemDb.TalkChunkBytesDefault)
-    { _c = connection; _seq = seq; _now = now; _packages = packages; _timeLines = timeLines; _chunkLines = Math.Max(1, chunkLines); _chunkBytes = Math.Max(1, chunkBytes); }
+        int chunkLines = AIMemDb.TalkChunkLinesDefault, long chunkBytes = AIMemDb.TalkChunkBytesDefault,
+        Dictionary<(string member, string coordSys, string state, int cellSize), HashSet<long>> cellsSyncCache = null,
+        int cellsChunk = AIMemDb.CellsChunkDefault, int backfillChunk = AIMemDb.BackfillChunkDefault)
+    {
+        _c = connection; _seq = seq; _now = now; _packages = packages; _timeLines = timeLines;
+        _chunkLines = Math.Max(1, chunkLines); _chunkBytes = Math.Max(1, chunkBytes);
+        _cellsSyncCache = cellsSyncCache; _cellsChunk = Math.Max(1, cellsChunk); _backfillChunk = Math.Max(1, backfillChunk);
+    }
 
     public void Do(AIMemBatch b, int i)
     {
@@ -36,6 +44,8 @@ internal sealed class AIMemApply
             case AIMemMarks tm: Marks(tm, _eventIds[tm.EventIndex]); break;
             case AIMemSnapshot sn: Snapshot(sn); break;
             case AIMemTalk tk: Talk(tk); break;
+            case AIMemCellsSync cs: CellsSync(cs); break;
+            case AIMemExpBackfill bf: ExpBackfill(bf); break;
             case AIMemFind fd: Find(fd, _eventIds[fd.EventIndex]); break;
             case AIMemCatalogImport cat: Catalog(cat, _packages.TryGetValue(i, out string text) ? text : null); break;
             default: throw new AIMemInvalid("unknown record " + b.Records[i].GetType().Name);
@@ -211,11 +221,13 @@ WHERE n.catalog_id = (SELECT active_catalog FROM database_meta WHERE id = 1) AND
         return _eventIds.TryGetValue(g.EventIndex, out long id) && id >= 0 ? id : (long?)null;
     }
 
-    private void GoalRun(AIMemGoalRun g)
+    private void GoalRun(AIMemGoalRun g) => GoalRun(g, EventIdOf(g), g.EventIndex >= 0 && _inserted.Contains(g.EventIndex));
+
+    private void GoalRun(AIMemGoalRun g, long? evId, bool evInserted)
     {
         if (g.IfRunOpen && !RunOpen(g.Member, g.RunId)) return;
         Member(g.Member);
-        object ev = EventIdOf(g);
+        object ev = evId.HasValue ? (object)evId.Value : null;
         object target = string.IsNullOrEmpty(g.Item) ? null : (object)Entity("object_kind", "game", g.Item);
         Entity("goal_run", "member:" + g.Member, g.RunId);
         _c.Run("INSERT OR IGNORE INTO goal_runs(member_id, run_id) VALUES(?, ?)", g.Member, g.RunId);
@@ -230,7 +242,7 @@ WHERE n.catalog_id = (SELECT active_catalog FROM database_meta WHERE id = 1) AND
             // a run ends once (goals.jsonl: an ended run is never written twice); -1 stays -1 (not known, not 0)
             int ended = _c.Run("UPDATE goal_runs SET outcome=?, cls=?, cause=?, got=?, took=?, moved=?, summary_json=?, end_event=?, end_sequence=?, goal_key=COALESCE(goal_key, ?), goal_kind=COALESCE(goal_kind, ?), target_entity=COALESCE(target_entity, ?), source=COALESCE(source, ?) WHERE member_id=? AND run_id=? AND outcome IS NULL",
                 g.Outcome ?? "unknown", g.Cls, g.Cause, g.Got, g.Took, g.Moved, string.IsNullOrEmpty(g.SummaryJson) ? null : Json(g.SummaryJson), ev, _seq, g.Key, g.GoalKind, target, g.Source, g.Member, g.RunId);
-            if (ended == 1 && g.NearbyKnown && ev != null && _inserted.Contains(g.EventIndex)) Nearby(g, (long)ev);
+            if (ended == 1 && g.NearbyKnown && ev != null && evInserted) Nearby(g, (long)ev);
         }
         else throw new AIMemInvalid("goal run phase " + g.Phase);
     }
@@ -451,7 +463,7 @@ WHERE state <> 'gone'"))
     // - tile_marks: a tile with no row: present, first / change / last seen at the game's time (Seen); a row gone or of
     //   another ore kind: present again, change_* this event — unless the database's change is newer than Seen (it saw the
     //   tile since); present with the same kind: nothing.
-    // - stations / chests: none of that kind current on the tile (v_station_current / v_chest_current and instance_of) and the
+    // - stations / chests: none of that kind current on the tile (latest row of v_station_obs / v_chest_obs and instance_of) and the
     //   tile's newest observation not newer than the game's time for it (묶음④ review 사소-1, the tiles' rule): an
     //   observation via attach_snapshot of the instance snap:<kind>@x,y (the R3 rules of Station / Chest: a later look by an
     //   ECS key on the tile is unconfirmed, never added); a chest whose contents were read: contents at that time, else
@@ -474,7 +486,8 @@ WHERE state <> 'gone'"))
         }
         else if (s.Part == "travel")
         {
-            held += $",\"exit\":{s.Exits.Count},\"seen\":{s.Seen.Count / 2}";
+            int heldSeen = s.Seen.Count > 0 ? s.Seen.Count / 2 : s.HeldSeenCells;
+            held += $",\"exit\":{s.Exits.Count},\"seen\":{heldSeen}";
             var sb = new System.Text.StringBuilder(",\"exits\":[");
             for (int i = 0; i < s.Exits.Count; i++)
             {
@@ -518,8 +531,8 @@ WHERE state <> 'gone'"))
     private bool SnapFind(string member, AIMemSnapshot.FindSnap f, long ev)
     {
         if (string.IsNullOrEmpty(f.KindName) || f.KindId <= 0) return false;
-        var last = _c.Rows(@"SELECT o.aspect, o.observed_utc FROM observations o JOIN entities e ON e.entity_id = o.entity_id
-WHERE o.member_id = ? AND e.kind = 'find' AND e.scope = 'world' AND e.source_id = ? ORDER BY o.observation_id DESC LIMIT 1", member, $"{f.KindId}:{f.X},{f.Y}");
+        var last = _c.Rows(@"SELECT o.aspect, o.observed_utc FROM entities e JOIN observations o ON o.entity_id = e.entity_id
+WHERE e.kind = 'find' AND e.scope = 'world' AND e.catalog_id = '' AND e.source_id = ? AND o.member_id = ? ORDER BY o.observation_id DESC LIMIT 1", $"{f.KindId}:{f.X},{f.Y}", member);
         if (last.Count == 1 && (last[0][0] == "presence" || (last[0][1] != null && long.Parse(last[0][1], CultureInfo.InvariantCulture) > f.Seen))) return false;
         int w = Math.Max(1, f.W), h = Math.Max(1, f.H);
         Find(new AIMemFind { Member = member, KindName = f.KindName, KindId = f.KindId, X = f.X, Y = f.Y, W = w, H = h, Aspect = "presence", ObservedUtc = f.First }, ev, "attach_snapshot");
@@ -548,16 +561,390 @@ WHERE o.member_id = ? AND e.kind = 'find' AND e.scope = 'world' AND e.source_id 
         Event(e);
     }
 
-    // Observed tile coordinates the travel snapshot holds that the database lacks; additions only.
+    private HashSet<long> LoadExistingCells(string member, string coordSys, int cellSize, string state)
+    {
+        long cnt = _c.ScalarLong("SELECT COUNT(*) FROM spatial_cells WHERE member_id = ? AND coord_sys = ? AND cell_size = ? AND state = ?", 0, member, coordSys, cellSize, state);
+        if (cnt <= 0) return new HashSet<long>();
+        var have = new HashSet<long>((int)Math.Min(cnt, int.MaxValue));
+        using (var sel = _c.Prepare("SELECT cx, cy FROM spatial_cells WHERE member_id = ? AND coord_sys = ? AND cell_size = ? AND state = ?"))
+        {
+            sel.Bind(1, member).Bind(2, coordSys).Bind(3, cellSize).Bind(4, state);
+            while (sel.Step())
+                have.Add(((long)(int)sel.Long(0) << 32) ^ (uint)(int)sel.Long(1));
+        }
+        return have;
+    }
+
+    private bool LastCellsSyncPending(string member) => _c.ScalarLong(
+        "SELECT COALESCE((SELECT json_extract(payload_json, '$.done') = 0 FROM events WHERE scope = 'member' AND member_id = ? AND kind = 'state_snapshot' AND json_extract(payload_json, '$.part') = 'travel_cells' ORDER BY event_id DESC LIMIT 1), 0)",
+        0, member) == 1;
+
+    private void CloseCellsSyncPending(AIMemCellsSync cs, int next, int total)
+    {
+        Event(new AIMemEvent
+        {
+            Member = cs.Member, Source = "mem", Kind = "state_snapshot", Src = "game", OccurredUtc = cs.Utc, KnownUtc = cs.Utc, PayloadSchema = "mem.snapshot/1",
+            PayloadJson = $"{{\"part\":\"travel_cells\",\"offset\":{cs.Offset},\"next\":{next},\"total\":{total},\"done\":true,\"written\":{{\"cells\":0}}}}",
+        });
+    }
+
+    private int InsertMissingCells(string member, string coordSys, string state, List<int> missing, long ev, long utc, int cellSize)
+    {
+        if (missing.Count < 2) return 0;
+        long before = _c.ScalarLong("SELECT total_changes()", 0);
+        using (var ins = _c.Prepare(@"INSERT INTO spatial_cells(member_id, coord_sys, cell_size, cx, cy, state, first_event, last_event, first_sequence, last_sequence, first_utc, last_utc)
+VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(member_id, coord_sys, cell_size, cx, cy, state) DO NOTHING"))
+            for (int i = 0; i + 1 < missing.Count; i += 2)
+                ins.Again().Bind(1, member).Bind(2, coordSys).Bind(3, cellSize).Bind(4, missing[i]).Bind(5, missing[i + 1]).Bind(6, state).Bind(7, ev).Bind(8, ev).Bind(9, _seq).Bind(10, _seq).Bind(11, utc).Bind(12, utc).Step();
+        return (int)(_c.ScalarLong("SELECT total_changes()", before) - before);
+    }
+
+    // Observed tile coordinates the travel snapshot holds that the database lacks; additions only (pre-diffed via covering index).
     private int SnapCells(string member, string state, List<int> cells, long ev, long utc, int cellSize)
     {
         if (cells.Count < 2) return 0;
-        long before = _c.ScalarLong("SELECT total_changes()", 0);
-        using (var ins = _c.Prepare(@"INSERT INTO spatial_cells(member_id, coord_sys, cell_size, cx, cy, state, first_event, last_event, first_sequence, last_sequence, first_utc, last_utc)
-VALUES(?,'world',?,?,?,?,?,?,?,?,?,?) ON CONFLICT(member_id, coord_sys, cell_size, cx, cy, state) DO NOTHING"))
-            for (int i = 0; i + 1 < cells.Count; i += 2)
-                ins.Again().Bind(1, member).Bind(2, cellSize).Bind(3, cells[i]).Bind(4, cells[i + 1]).Bind(5, state).Bind(6, ev).Bind(7, ev).Bind(8, _seq).Bind(9, _seq).Bind(10, utc).Bind(11, utc).Step();
-        return (int)(_c.ScalarLong("SELECT total_changes()", before) - before);
+        var have = LoadExistingCells(member, "world", cellSize, state);
+        var missing = new List<int>();
+        for (int i = 0; i + 1 < cells.Count; i += 2)
+        {
+            int x = cells[i], y = cells[i + 1];
+            long k = ((long)x << 32) ^ (uint)y;
+            if (have.Add(k)) { missing.Add(x); missing.Add(y); }
+        }
+        return InsertMissingCells(member, "world", state, missing, ev, utc, cellSize);
+    }
+
+    // Chunked attach sync of observed cells (spatial_cells): skips cells already committed and inserts missing cells in bounded chunks.
+    private void CellsSync(AIMemCellsSync cs)
+    {
+        Member(cs.Member);
+        if (cs.Cells == null || cs.Cells.Length < 2)
+        {
+            if (LastCellsSyncPending(cs.Member)) CloseCellsSyncPending(cs, 0, 0);
+            return;
+        }
+        int total = cs.Cells.Length / 2;
+        var ck = (cs.Member, cs.CoordSys, cs.State, cs.CellSize);
+        if (cs.Offset >= total)
+        {
+            _cellsSyncCache?.Remove(ck);
+            if (LastCellsSyncPending(cs.Member)) CloseCellsSyncPending(cs, total, total);
+            return;
+        }
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        HashSet<long> have;
+        if (cs.Offset > 0 && _cellsSyncCache != null && _cellsSyncCache.TryGetValue(ck, out var cached)) have = cached;
+        else have = LoadExistingCells(cs.Member, cs.CoordSys, cs.CellSize, cs.State);
+        var missing = new List<int>();
+        var chunkSeen = new HashSet<long>();
+        int p = cs.Offset;
+        while (p < total && missing.Count < _cellsChunk * 2)
+        {
+            int x = cs.Cells[p * 2], y = cs.Cells[p * 2 + 1];
+            long k = ((long)x << 32) ^ (uint)y;
+            if (!have.Contains(k) && chunkSeen.Add(k)) { missing.Add(x); missing.Add(y); }
+            p++;
+        }
+        while (p < total)
+        {
+            long k = ((long)cs.Cells[p * 2] << 32) ^ (uint)cs.Cells[p * 2 + 1];
+            if (!have.Contains(k)) break;
+            p++;
+        }
+        int written = 0;
+        if (missing.Count > 0)
+        {
+            long ev = Event(new AIMemEvent
+            {
+                Member = cs.Member, Source = "mem", Kind = "state_snapshot", Src = "game", OccurredUtc = cs.Utc, KnownUtc = cs.Utc, PayloadSchema = "mem.snapshot/1",
+                PayloadJson = $"{{\"part\":\"travel_cells\",\"offset\":{cs.Offset},\"next\":{p},\"total\":{total},\"done\":{(p >= total ? "true" : "false")}}}",
+            }).id;
+            written = InsertMissingCells(cs.Member, cs.CoordSys, cs.State, missing, ev, cs.Utc, cs.CellSize);
+            _c.Run("UPDATE events SET payload_json = json_set(payload_json, '$.written', json(?)) WHERE event_id = ?", $"{{\"cells\":{written}}}", ev);
+        }
+        else if (p >= total && LastCellsSyncPending(cs.Member))
+        {
+            CloseCellsSyncPending(cs, p, total);
+        }
+        if (p < total)
+        {
+            More = true; NextOffset = p;
+            if (_cellsSyncCache != null) _cellsSyncCache[ck] = have;
+        }
+        else _cellsSyncCache?.Remove(ck);
+        Note = $"MEMSQL: cells sync {cs.Member}: checked {cs.Offset}..{p} of {total}, inserted {written}, {sw.ElapsedMilliseconds} ms{(More ? ", more to come" : "")}";
+    }
+
+    // Skips rotated event files (events-<ts>-<maxId>.jsonl) whose max event ID is strictly below minGap.
+    private static bool RotatedFileBelowMinGap(string path, long minGap)
+    {
+        string name = System.IO.Path.GetFileName(path);
+        if (string.IsNullOrEmpty(name) || !name.StartsWith("events-", StringComparison.Ordinal) || !name.EndsWith(".jsonl", StringComparison.Ordinal)) return false;
+        int dot = name.Length - 6;
+        int dash = name.LastIndexOf('-', dot - 1);
+        if (dash <= 7 || dash + 1 >= dot) return false;
+        for (int i = 7; i < dash; i++) if (name[i] < '0' || name[i] > '9') return false;
+        for (int i = dash + 1; i < dot; i++) if (name[i] < '0' || name[i] > '9') return false;
+        return long.TryParse(name.Substring(dash + 1, dot - dash - 1), NumberStyles.Integer, CultureInfo.InvariantCulture, out long rotMax) && rotMax < minGap;
+    }
+
+    // Auto-backfill of missing exp event IDs inside [minId..maxId] from the member's events*.jsonl files on attach.
+    private void ExpBackfill(AIMemExpBackfill bf)
+    {
+        Member(bf.Member);
+        var ids = new List<long>();
+        using (var sel = _c.Prepare("SELECT source_event_id FROM events WHERE scope = 'member' AND member_id = ? AND source = 'exp' AND source_event_id IS NOT NULL ORDER BY source_event_id"))
+        {
+            sel.Bind(1, bf.Member);
+            while (sel.Step()) ids.Add(sel.Long(0));
+        }
+        if (ids.Count < 2) return;
+        var have = new HashSet<long>(ids.Count);
+        long minGap = long.MaxValue, maxGap = long.MinValue, gapCount = 0;
+        long prev = ids[0];
+        have.Add(prev);
+        for (int i = 1; i < ids.Count; i++)
+        {
+            long cur = ids[i];
+            have.Add(cur);
+            if (cur > prev + 1)
+            {
+                if (minGap == long.MaxValue) minGap = prev + 1;
+                maxGap = cur - 1;
+                gapCount += cur - prev - 1;
+            }
+            if (cur > prev) prev = cur;
+        }
+        if (gapCount == 0) return;
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        var files = AIChatReplay.EventFiles(bf.MemberDir);
+        int filled = 0;
+        long minFilled = long.MaxValue, maxFilled = long.MinValue;
+        var filledIds = new HashSet<long>();
+        foreach (string ep in files)
+        {
+            if (RotatedFileBelowMinGap(ep, minGap)) continue;
+            foreach (string line in AIChatReplay.SharedLines(ep))
+            {
+                if (!TryExtractEventId(line, out long quickId) || quickId < minGap || quickId > maxGap || have.Contains(quickId) || filledIds.Contains(quickId)) continue;
+                object parsed; try { parsed = AIMemRules.Js.Parse(line); } catch { continue; }
+                var dRoot = parsed as Dictionary<string, object>;
+                if (dRoot == null) continue;
+                long id = JsLong(dRoot, "id");
+                if (id != quickId || id < minGap || id > maxGap || have.Contains(id) || filledIds.Contains(id)) continue;
+                string sess = JsStr(dRoot, "sess");
+                string kind = JsStr(dRoot, "kind");
+                if (string.IsNullOrEmpty(sess) || string.IsNullOrEmpty(kind)) continue;
+                Dictionary<string, object> dMap = null;
+                string dJson = "{}";
+                if (dRoot.TryGetValue("d", out var dObj))
+                {
+                    dMap = dObj as Dictionary<string, object>;
+                    if (dMap == null) continue;
+                    dJson = ExtractRawField(line, "d");
+                    if (string.IsNullOrEmpty(dJson) || dJson[0] != '{' || !Valid(dJson)) continue;
+                }
+                if (filled >= _backfillChunk) { More = true; break; }
+                string run = JsStr(dRoot, "run");
+                string src = JsStr(dRoot, "src") ?? "game";
+                long t = JsLong(dRoot, "t");
+                double play = JsDouble(dRoot, "play", -1);
+                var ev = new AIMemEvent
+                {
+                    Member = bf.Member, Source = "exp", Session = sess, SourceEventId = id, Kind = kind, Run = run, Src = src,
+                    OccurredUtc = t, KnownUtc = t, Play = play, PayloadSchema = "exp.d/1", PayloadJson = dJson,
+                };
+                if (dRoot.TryGetValue("ents", out var entsObj) && entsObj is List<object> entsList)
+                    foreach (var x in entsList) if (x is string xs && !string.IsNullOrEmpty(xs)) ev.Ents.Add(xs);
+                var r = Event(ev);
+                if (r.change == EventChange.Inserted)
+                {
+                    filled++;
+                    filledIds.Add(id);
+                    if (id < minFilled) minFilled = id;
+                    if (id > maxFilled) maxFilled = id;
+                    if (!string.IsNullOrEmpty(run) && (kind == "goal_start" || kind == "goal_continue" || kind == "goal_end"))
+                        BackfillGoalRun(bf.Member, kind, run, id, ev.Ents, dMap, dJson, r.id);
+                }
+            }
+            if (More) break;
+        }
+        // If rotation occurred mid-scan while gaps remain, schedule one follow-up pass to pick up the rotated file.
+        if (!More && filled < gapCount)
+        {
+            var filesNow = AIChatReplay.EventFiles(bf.MemberDir);
+            var seenFiles = new HashSet<string>(files, StringComparer.OrdinalIgnoreCase);
+            foreach (var f in filesNow) if (!seenFiles.Contains(f)) { More = true; break; }
+        }
+        if (filled > 0)
+        {
+            Event(new AIMemEvent
+            {
+                Member = bf.Member, Source = "mem", Kind = "state_snapshot", Src = "game", OccurredUtc = bf.Utc, KnownUtc = bf.Utc, PayloadSchema = "mem.snapshot/1",
+                PayloadJson = $"{{\"part\":\"exp_backfill\",\"filled\":{filled},\"min_id\":{minFilled},\"max_id\":{maxFilled},\"done\":{(More ? "false" : "true")}}}",
+            });
+            Note = $"MEMSQL: exp backfill {bf.Member}: filled {filled} missing event(s) (id {minFilled}..{maxFilled}, {sw.ElapsedMilliseconds} ms){(More ? ", more to come" : "")}";
+        }
+        else
+        {
+            Note = $"MEMSQL: exp backfill {bf.Member}: {gapCount} missing id(s) not found in event files (first id {minGap}, {sw.ElapsedMilliseconds} ms){(More ? ", retrying after file rotation" : "")}";
+        }
+    }
+
+    internal static string NormalizeGoalKind(string raw)
+    {
+        if (string.IsNullOrEmpty(raw)) return "";
+        if (raw == "sort_chest") return "sortchest";
+        if (raw == "recover_grave") return "grave";
+        if (raw == "maintain") return "maintenance";
+        return raw;
+    }
+
+    private void BackfillGoalRun(string member, string kind, string run, long sourceEventId, List<string> ents, Dictionary<string, object> d, string dJson, long evId)
+    {
+        if (d == null) return;
+        string key = JsStr(d, "key") ?? "";
+        string goalKind = JsStr(d, "kind");
+        if (string.IsNullOrEmpty(goalKind) && !string.IsNullOrEmpty(key)) { int c = key.IndexOf(':'); goalKind = c > 0 ? key.Substring(0, c) : key; }
+        goalKind = NormalizeGoalKind(goalKind);
+        string item = JsStr(d, "item") ?? "";
+        if (string.IsNullOrEmpty(item) && ents != null)
+            foreach (var x in ents) if (x.StartsWith("item:", StringComparison.Ordinal)) { item = x.Substring(5); break; }
+        string to = JsStr(d, "to") ?? "";
+        string srcRaw = JsStr(d, "source_raw") ?? JsStr(d, "source") ?? "";
+        string source = JsStr(d, "source");
+        if (string.IsNullOrEmpty(source) || (!string.Equals(source, "llm", StringComparison.Ordinal) && !string.Equals(source, "host", StringComparison.Ordinal)))
+            source = srcRaw.StartsWith("llm", StringComparison.Ordinal) ? "llm" : "host";
+        int count = (int)JsLong(d, "count");
+        if (kind == "goal_start")
+        {
+            Member(member);
+            object target = string.IsNullOrEmpty(item) ? null : (object)Entity("object_kind", "game", item);
+            Entity("goal_run", "member:" + member, run);
+            _c.Run("INSERT OR IGNORE INTO goal_runs(member_id, run_id) VALUES(?, ?)", member, run);
+            _c.Run(@"UPDATE goal_runs SET goal_key = COALESCE(NULLIF(goal_key, ''), ?), goal_kind = COALESCE(NULLIF(goal_kind, ''), ?), target_entity = COALESCE(target_entity, ?),
+  to_name = COALESCE(to_name, ?), source = CASE WHEN continues > 0 AND source IS NOT NULL THEN source ELSE COALESCE(NULLIF(source, ''), ?) END,
+  source_raw = CASE WHEN continues > 0 AND source_raw IS NOT NULL THEN source_raw ELSE COALESCE(NULLIF(source_raw, ''), ?) END,
+  count = CASE WHEN continues > 0 THEN count ELSE ? END, start_event = ?, start_sequence = ?
+WHERE member_id = ? AND run_id = ? AND start_sequence IS NULL",
+                key, goalKind, target, string.IsNullOrEmpty(to) ? null : to, source, srcRaw, count, evId, _seq, member, run);
+            return;
+        }
+        if (kind == "goal_continue")
+        {
+            Member(member);
+            Entity("goal_run", "member:" + member, run);
+            _c.Run("INSERT OR IGNORE INTO goal_runs(member_id, run_id) VALUES(?, ?)", member, run);
+            bool hasLater = _c.ScalarLong(
+                "SELECT EXISTS(SELECT 1 FROM events WHERE scope = 'member' AND member_id = ? AND source = 'exp' AND run_id = ? AND kind = 'goal_continue' AND source_event_id > ?)",
+                0, member, run, sourceEventId) == 1;
+            if (hasLater)
+                _c.Run("UPDATE goal_runs SET continues = continues + 1 WHERE member_id = ? AND run_id = ?", member, run);
+            else
+                _c.Run("UPDATE goal_runs SET continues = continues + 1, count = ?, source = COALESCE(?, source), source_raw = COALESCE(?, source_raw) WHERE member_id = ? AND run_id = ?",
+                    count, string.IsNullOrEmpty(source) ? null : source, string.IsNullOrEmpty(srcRaw) ? null : srcRaw, member, run);
+            return;
+        }
+        var g = new AIMemGoalRun
+        {
+            Member = member, RunId = run, Key = key, GoalKind = goalKind, Item = item, To = to,
+            Source = source, SourceRaw = srcRaw, Count = count,
+            Phase = "end",
+            Outcome = JsStr(d, "outcome") ?? "unknown",
+            Cls = JsStr(d, "cls"),
+            Cause = JsStr(d, "cause"),
+            Got = d.ContainsKey("got") ? (int)JsLong(d, "got") : -1,
+            Took = d.ContainsKey("took") ? (int)JsLong(d, "took") : -1,
+            Moved = d.ContainsKey("moved") ? (int)JsLong(d, "moved") : -1,
+            SummaryJson = dJson,
+        };
+        GoalRun(g, evId, true);
+    }
+
+    private static string JsStr(Dictionary<string, object> d, string k) => d != null && d.TryGetValue(k, out var v) ? v as string : null;
+    private static long JsLong(Dictionary<string, object> d, string k)
+    {
+        if (d == null || !d.TryGetValue(k, out var v) || v == null) return 0;
+        if (v is double dv) return (long)dv;
+        if (v is string s && long.TryParse(s, NumberStyles.Integer, CultureInfo.InvariantCulture, out long n)) return n;
+        return 0;
+    }
+    private static double JsDouble(Dictionary<string, object> d, string k, double dflt)
+        => d != null && d.TryGetValue(k, out var v) && v is double dv ? dv : dflt;
+
+    // Fast pre-filter for top-level exact integer "id" in a JSONL event line before full parsing.
+    internal static bool TryExtractEventId(string line, out long id)
+    {
+        id = 0;
+        string raw = ExtractRawField(line, "id");
+        if (string.IsNullOrEmpty(raw)) return false;
+        int s = raw[0] == '-' ? 1 : 0;
+        if (s >= raw.Length) return false;
+        for (int i = s; i < raw.Length; i++) if (raw[i] < '0' || raw[i] > '9') return false;
+        return long.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out id);
+    }
+
+    // Extracts the raw JSON value substring of a top-level field (e.g. "d" or "id") from a JSON object line.
+    internal static string ExtractRawField(string line, string fieldName)
+    {
+        if (string.IsNullOrEmpty(line) || string.IsNullOrEmpty(fieldName)) return null;
+        int i = 0, n = line.Length;
+        while (i < n && line[i] != '{') i++;
+        if (i >= n) return null;
+        int depth = 0;
+        bool inStr = false;
+        while (i < n)
+        {
+            char c = line[i];
+            if (inStr) { if (c == '\\') { i += 2; continue; } if (c == '"') inStr = false; i++; continue; }
+            if (c == '"')
+            {
+                if (depth == 1 && i + 1 + fieldName.Length < n && line[i + 1 + fieldName.Length] == '"'
+                    && string.CompareOrdinal(line, i + 1, fieldName, 0, fieldName.Length) == 0)
+                {
+                    int j = i + 2 + fieldName.Length;
+                    while (j < n && (line[j] == ' ' || line[j] == '\t')) j++;
+                    if (j < n && line[j] == ':')
+                    {
+                        j++;
+                        while (j < n && (line[j] == ' ' || line[j] == '\t')) j++;
+                        int valStart = j;
+                        if (valStart >= n) return null;
+                        char vc = line[valStart];
+                        if (vc == '{' || vc == '[')
+                        {
+                            int vd = 0; bool vs = false;
+                            while (j < n)
+                            {
+                                char ch = line[j];
+                                if (vs) { if (ch == '\\') { j += 2; continue; } if (ch == '"') vs = false; j++; continue; }
+                                if (ch == '"') vs = true;
+                                else if (ch == '{' || ch == '[') vd++;
+                                else if (ch == '}' || ch == ']') { vd--; if (vd == 0) return line.Substring(valStart, j - valStart + 1); }
+                                j++;
+                            }
+                            return null;
+                        }
+                        if (vc == '"')
+                        {
+                            j++;
+                            while (j < n) { if (line[j] == '\\') { j += 2; continue; } if (line[j] == '"') return line.Substring(valStart, j - valStart + 1); j++; }
+                            return null;
+                        }
+                        while (j < n && line[j] != ',' && line[j] != '}' && line[j] != ' ' && line[j] != '\t' && line[j] != '\r' && line[j] != '\n') j++;
+                        int valEnd = j;
+                        while (j < n && (line[j] == ' ' || line[j] == '\t' || line[j] == '\r' || line[j] == '\n')) j++;
+                        if (valEnd == valStart || j >= n || (line[j] != ',' && line[j] != '}')) return null;
+                        return line.Substring(valStart, valEnd - valStart);
+                    }
+                }
+                inStr = true; i++; continue;
+            }
+            if (c == '{' || c == '[') depth++;
+            else if (c == '}' || c == ']') depth--;
+            i++;
+        }
+        return null;
     }
 
     private int SnapTiles(AIMemSnapshot s, long ev)
@@ -603,9 +990,12 @@ VALUES(?1, 'world', ?2, ?3, ?4, ?5, ?6, 'present', ?7, ?8, ?9, ?7, ?8, ?9, ?9, ?
 
     private bool SnapThing(string member, AIMemSnapshot.Thing t, long ev)
     {
-        string occ = $"tile:{t.X},{t.Y}", view = t.Object == "station" ? "v_station_current" : "v_chest_current";
-        bool there = _c.ScalarLong($@"SELECT EXISTS(SELECT 1 FROM {view} v JOIN entity_links l ON l.from_entity = v.entity_id AND l.member_id = '' AND l.relation = 'instance_of'
-JOIN entities k ON k.entity_id = l.to_entity AND k.kind = 'object_kind' AND k.scope = 'game' AND k.source_id = ? WHERE v.member_id = ? AND v.occupancy_key = ?)", 0, t.KindName, member, occ) == 1;
+        string occ = $"tile:{t.X},{t.Y}", obsView = t.Object == "station" ? "v_station_obs" : "v_chest_obs";
+        var cur = _c.Rows($"SELECT aspect, entity_id FROM {obsView} WHERE member_id = ? AND occupancy_key = ? ORDER BY observation_id DESC LIMIT 1", member, occ);
+        bool there = cur.Count == 1 && cur[0][0] != "absence" && cur[0][1] != null
+            && _c.ScalarLong(@"SELECT EXISTS(SELECT 1 FROM entity_links l JOIN entities k ON k.entity_id = l.to_entity
+WHERE l.member_id = '' AND l.from_entity = ? AND l.relation = 'instance_of' AND k.kind = 'object_kind' AND k.scope = 'game' AND k.source_id = ?)",
+                0, long.Parse(cur[0][1], CultureInfo.InvariantCulture), t.KindName) == 1;
         if (there) return false;   // the database holds that kind there now
         // 묶음④ review 사소-1: as for tiles — the database looked at the tile (any kind, an absence too) after the game's time
         // for the thing (its seen, or its contents' read): the game's memory is the older one, nothing put back
@@ -637,7 +1027,7 @@ JOIN entities k ON k.entity_id = l.to_entity AND k.kind = 'object_kind' AND k.sc
     {
         long zone = Entity("avoid_zone", "member:" + member, z.At);
         var last = _c.Rows(@"SELECT e.kind, json_extract(e.payload_json, '$.r'), json_extract(e.payload_json, '$.why'), json_type(e.payload_json, '$.xy') FROM event_entities ee JOIN events e ON e.event_id = ee.event_id
-WHERE ee.entity_id = ? AND ee.role = 'zone' AND e.member_id = ? ORDER BY e.event_id DESC LIMIT 1", zone, member);
+WHERE ee.entity_id = ? AND ee.role = 'zone' AND e.member_id = ? ORDER BY COALESCE(e.occurred_utc, 0) DESC, CASE WHEN e.source = 'mem' AND json_extract(e.payload_json, '$.snapshot') = 1 THEN 0 WHEN e.source = 'exp' AND e.source_event_id IS NOT NULL THEN 1 ELSE 2 END DESC, COALESCE(e.source_event_id, 0) DESC, e.event_id DESC LIMIT 1", zone, member);
         // B11 (design R5 / U12): a zone at a named place (no tile in its at) has its tile only in avoid-zones.json (x, y): the
         // snapshot's avoid_set carries it as xy, and one whose newest event lacks it (an exp avoid_set: d has no tile then) is set
         // again with it, so the reader gives the zone the file gives
@@ -704,8 +1094,9 @@ ON CONFLICT(member_id, coord_sys, cell_size, cx, cy, state) DO UPDATE SET last_e
             PayloadJson = "{\"part\":\"talk\",\"first\":true,\"written\":{\"lines\":0,\"new\":0,\"heard\":0},\"cursor\":" + cursor + "}" });
     }
 
-    public bool More;      // chatinc: this talk chunk stopped at its limit; the file has more whole lines up to the attach's size
-    public string Note;    // chatinc: one line for the writer's notes (what the talk part read)
+    public bool More;      // chatinc / cells_sync / exp_backfill: stopped at chunk limit; more chunks to come
+    public int NextOffset; // cells_sync: next pair offset when More is true
+    public string Note;    // writer note for the log
     private void Talk(AIMemTalk t)
     {
         Member(t.Member);

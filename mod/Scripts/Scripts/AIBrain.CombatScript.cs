@@ -537,6 +537,11 @@ public static partial class AIBrain
                 var curSense = sense ?? AICombatSense.Frame(server, player, now);
                 if (AICombatBossRead.TryReadNonTargetPassByDodge(server, player, curSense, now, out _, out Entity passBoss, out string passName))
                 {
+                    if (CombatScriptHasAnyThreat(server, player, curSense, now))
+                    {
+                        _inCombat = AICombatChoices.Observe(server, true, now, "hazard-threat");
+                        return false;
+                    }
                     CancelPendingChoices("비표적 보스 통과 횡회피");
                     StepScriptDropPicks("비표적 보스 통과 횡회피");
                     S._reflexStart = true;
@@ -549,6 +554,11 @@ public static partial class AIBrain
                 // Non-combat nearby enemy attack-tell sidestep (melee AoE, jump landing, or charge lane covering my tile).
                 if (TryReadNonCombatTellSidestep(server, player, curSense, now, out _, out _, out string tellName))
                 {
+                    if (CombatScriptHasAnyThreat(server, player, curSense, now))
+                    {
+                        _inCombat = AICombatChoices.Observe(server, true, now, "hazard-threat");
+                        return false;
+                    }
                     CancelPendingChoices("비전투 공격 전조 비킴");
                     StepScriptDropPicks("비전투 공격 전조 비킴");
                     S._reflexStart = true;

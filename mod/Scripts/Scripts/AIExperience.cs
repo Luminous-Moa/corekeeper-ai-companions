@@ -116,7 +116,7 @@ public static class AIExperience
         if (r.MemSink is AIMemFeed feed) { string me = AIAgent.Cur.Id; feed.NearbyNow = () => NearbyNow(me); }   // 기억 SQLite B3 W2: the people near at a run's end (nothing with memsql.off: no feed)
         r.ReplayLoadClose();   // …except the unknown end Load gave a run the database has open (nothing without a sink)
         r.ReplayLoadStart();   // 기억 SQLite B1: …and Load's session_start, d {"play"} only, after that end as in the file (nothing without a sink)
-        if (AIMemSql.On) AIMemSql.AttachSnapshot();   // 기억 SQLite B6 W12: what the game holds of this member now (nothing with memsql.off: no writer)
+        if (AIMemSql.On) { if (r.MemSink != null) AIMemSql.AttachSnapshot(); }   // 기억 SQLite B6 W12: what the game holds of this member now (nothing with memsql.off: no writer)
         s.firstItemScan = r.Items.Count == 0;
         s.lastDowns = -1; s.hpKnown = false; s.inFight = false; s.bosses.Clear(); s.bossKillRecorded.Clear(); s.area = ""; s.areaCand = ""; s.biomeCache.Clear(); s.lastTick = -1f;
         AIPlayerSpikeMod.Log($"EXP: loaded for world {w} ({AIAgent.Cur.Id}): goal runs {r.Book.Rows.Count}, next event id {r.NextId}, play {r.Play / 3600:F1}h, session {r.Sess}, {sw.ElapsedMilliseconds} ms ({r.Dir})");

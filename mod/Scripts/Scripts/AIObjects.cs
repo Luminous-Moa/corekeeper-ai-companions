@@ -29,11 +29,11 @@ public static class AIObjects
     private static readonly Dictionary<Entity, (int frame, int2 me, HashSet<int2> set)> _staticFrame = new Dictionary<Entity, (int, int2, HashSet<int2>)>();
     private static readonly Dictionary<Entity, (int frame, int2 me, HashSet<int2> set)> _occFrame = new Dictionary<Entity, (int, int2, HashSet<int2>)>();
 
-    private static bool IsDestroyed(EntityManager em, Entity e)
+    internal static bool IsDestroyed(EntityManager em, Entity e)
         => em.HasComponent<EntityDestroyedCD>(e) && em.IsComponentEnabled<EntityDestroyedCD>(e);
 
     // Computes an object's tile footprint origin and size with DirectionCD rotation applied.
-    private static void FootprintOf(EntityManager em, Entity e, float3 pos, ObjectInfo info, out int2 baseT, out int2 size)
+    internal static void FootprintOf(EntityManager em, Entity e, float3 pos, ObjectInfo info, out int2 baseT, out int2 size)
     {
         size = info != null ? new int2(math.max(1, info.prefabTileSize.x), math.max(1, info.prefabTileSize.y)) : new int2(1, 1);
         int2 corner = info != null ? new int2(info.prefabCornerOffset.x, info.prefabCornerOffset.y) : int2.zero;
@@ -87,7 +87,7 @@ public static class AIObjects
     private static long EntKey(Entity e) => ((long)e.Index << 32) | (uint)e.Version;
     // 검수 F5: another world (AIMemory.Ensure): the large objects and per-frame results of the last one go
     // (the keys are entities, which a new world numbers again)
-    public static void ClearMemory() { _bigSeen.Clear(); _frame.Clear(); _staticFrame.Clear(); _occFrame.Clear(); _what.Clear(); _critterOnly.Clear(); _objBlocksKind.Clear(); _craftable = null; CraftableComplete = false; }
+    public static void ClearMemory() { _bigSeen.Clear(); _frame.Clear(); _staticFrame.Clear(); _occFrame.Clear(); _what.Clear(); _critterOnly.Clear(); _objBlocksKind.Clear(); _craftable = null; CraftableComplete = false; AITileBlocker.ClearMemory(); }
 
     // 폭발 벽 2차 C1 (detonate2-design 4-2): every object id someone can make — the hand recipes and the recipe list of every
     // station prefab in the game data (all ObjectIDs, like AISmelt.Catalog). Built once per world (ClearMemory).

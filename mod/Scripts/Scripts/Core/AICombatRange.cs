@@ -637,14 +637,14 @@ public static class AICombatRange
         return true;
     }
 
-    // Returns false if stepping along move for look seconds would re-enter any approaching live projectile corridor.
+    // Returns false if stepping along move for look seconds would re-enter or cross any approaching live projectile corridor.
     public static bool LiveKeepsClear(V2 me, V2 move, float walk, float body, IReadOnlyList<LiveProjectile> projs, float look = HoldLook)
     {
         if (projs == null || projs.Count == 0) return true;
         float ml = Len(move);
         if (ml < 1e-5f) return true;
         float step = Math.Max(0.25f, walk * look);
-        var next = new V2(me.x + move.x / ml * step, me.y + move.y / ml * step);
+        var delta = new V2(move.x / ml * step, move.y / ml * step);
         for (int i = 0; i < projs.Count; i++)
         {
             var p = projs[i];
@@ -652,12 +652,36 @@ public static class AICombatRange
             if (dir.x == 0f && dir.y == 0f) continue;
             float rad = p.Radius > 0.05f ? p.Radius : 0.5f;
             float need = rad + LiveClearPad;
+            float aPass = -(body + rad + LivePassPad);
             var from = new V2(p.X, p.Y);
-            float gNow = Math.Abs(LineGap(from, dir, me, out float aNow));
-            if (aNow < -(body + rad + LivePassPad) || aNow > 18f) continue;
-            float gNext = Math.Abs(LineGap(from, dir, next, out float aNext));
-            if (aNext < -(body + rad + LivePassPad)) continue;
-            if (gNext < need && gNext < gNow + 0.05f) return false;
+            float s0 = LineGap(from, dir, me, out float a0);
+            float da = V2.Dot(delta, dir);
+            float ds = V2.Cross(dir, delta);
+            // Clip t in [0, 1] to the longitudinal approaching/overlapping window a(t) >= aPass.
+            float t0 = 0f, t1 = 1f;
+            if (Math.Abs(da) < 1e-6f)
+            {
+                if (a0 < aPass) continue;
+            }
+            else if (da > 0f)
+            {
+                float tMin = (aPass - a0) / da;
+                if (tMin > t0) t0 = tMin;
+            }
+            else
+            {
+                float tMax = (aPass - a0) / da;
+                if (tMax < t1) t1 = tMax;
+            }
+            if (t0 > t1) continue;
+            float aStart = a0 + da * t0, aEnd = a0 + da * t1;
+            if (aStart > 18f && aEnd > 18f) continue;
+            float sStart = s0 + ds * t0, sEnd = s0 + ds * t1;
+            if (sStart * sEnd < 0f && (Math.Abs(sStart) > 0.05f || Math.Abs(sEnd) > 0.05f))
+                return false;
+            float gStart = Math.Abs(sStart), gEnd = Math.Abs(sEnd);
+            if (gEnd < need && gEnd <= gStart + 1e-4f)
+                return false;
         }
         return true;
     }

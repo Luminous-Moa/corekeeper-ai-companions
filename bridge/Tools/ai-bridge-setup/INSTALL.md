@@ -1,7 +1,8 @@
 # Core Keeper AI 캐릭터 — 설치 (에이전트용)
 
-사용자가 [GitHub 저장소](https://github.com/Luminous-Moa/corekeeper-ai-companions) 링크를 Claude Code 또는 Codex에 붙여 넣어 설치를 요청하면 이 문서를 순서대로 따른다. [GitHub Releases](https://github.com/Luminous-Moa/corekeeper-ai-companions/releases)에서 모드와 브리지의 버전을 맞춘다.
-직접 수동으로 설치하는 사용자는 아래 `[에이전트]`와 `[사용자에게 넘김]` 단계를 모두 일반 PowerShell 창에서 직접 실행하면 된다(기본 Steam 게임 경로: `C:\Program Files (x86)\Steam\steamapps\common\Core Keeper`, PowerShell 편의 변수: `$setup = "$env:LOCALAPPDATA\CoreKeeperAIBridge\app\Tools\ai-bridge-setup\setup.cmd"`).
+사용자가 [GitHub 저장소](https://github.com/Luminous-Moa/corekeeper-ai-companions) 링크를 Claude Code 또는 Codex에 붙여 넣어 설치를 요청하면 이 문서를 순서대로 따른다.
+**스팀 창작마당 모드 패키지(`3857687446`)에 브리지(`Tools\ai-bridge`, `Tools\ai-bridge-setup`, `Tools\knowledge`)가 함께 동봉되어 있으므로, 창작마당 구독자는 별도로 브리지 ZIP을 받을 필요가 없다.** 스팀이 모드를 업데이트할 때 모드와 브리지가 항상 같은 버전으로 함께 자동 갱신된다.
+직접 수동으로 설치하는 사용자는 아래 `[에이전트]`와 `[사용자에게 넘김]` 단계를 모두 일반 PowerShell 창에서 직접 실행하면 된다.
 
 ## 규칙
 - 단계마다 **[에이전트]**(에이전트가 실행) 또는 **[사용자에게 넘김]**(사용자가 게임 또는 일반 PowerShell 창에서 직접 실행)이다.
@@ -9,9 +10,12 @@
 - 확인이 기대와 다르면 다음 단계로 가지 않고 결과 줄을 사용자에게 보인다.
 - 에이전트는 `%LOCALAPPDATA%\CoreKeeperAIBridge\secrets.dat`, `%LOCALAPPDATA%\CoreKeeperAIBridge\codex-home\auth.json`, `%LOCALAPPDATA%\CoreKeeperAIBridge\claude-config\`를 열거나 읽지 않는다. 토큰·키 값을 묻거나 받지 않는다.
 - **Windows x64만 지원한다**(ARM Windows, macOS, Linux 안 됨).
-- 아래 [에이전트] 단계의 `SETUP`은 설치 스크립트다.
-  - PowerShell: `& "$env:LOCALAPPDATA\CoreKeeperAIBridge\app\Tools\ai-bridge-setup\setup.cmd"`
-  - cmd(또는 셸이 cmd를 부를 때): `"%LOCALAPPDATA%\CoreKeeperAIBridge\app\Tools\ai-bridge-setup\setup.cmd"`
+- 아래 [에이전트] 단계의 `BRIDGE_DIR`은 2·4단계에서 확인한 `Tools\ai-bridge-setup` 폴더 경로다.
+  - 스팀 창작마당 구독자(권장): `<Steam라이브러리>\steamapps\workshop\content\1621690\3857687446\Tools\ai-bridge-setup` (기본 `C:\Program Files (x86)\Steam\steamapps\workshop\content\1621690\3857687446\Tools\ai-bridge-setup`)
+  - GitHub 수동 설치자: `<Core Keeper>\CoreKeeper_Data\StreamingAssets\Mods\AIPlayerSpike\Tools\ai-bridge-setup` (또는 단독 브리지 ZIP을 푼 `%LOCALAPPDATA%\CoreKeeperAIBridge\app\Tools\ai-bridge-setup`)
+- 아래 [에이전트] 단계의 `SETUP`은 `"<BRIDGE_DIR>\setup.cmd"`다.
+  - PowerShell: `& "<BRIDGE_DIR>\setup.cmd"`
+  - cmd(또는 셸이 cmd를 부를 때): `"<BRIDGE_DIR>\setup.cmd"`
 
 ## 1. 전제 [에이전트]
 - 할 일: `node -v`, `node -p process.arch`
@@ -20,22 +24,24 @@
 
 ## 2. 모드 넣기 (둘 중 한 가지)
 
-### 스팀 창작마당 구독 (공개 후 권장) [사용자에게 넘김]
-- 전할 말: "Core Keeper 창작마당에서 Core Keeper AI Companions를 구독하고 다운로드가 끝나면 알려 주세요. 창작마당에 아직 공개 전이면 수동 설치로 진행하겠습니다."
-- 확인: 다운로드 완료 후 3단계에서 표시 이름을 확인한다. 수동 설치는 건너뛴다.
+### 스팀 창작마당 구독 (권장 — 브리지 동봉, 자동 동시 업데이트) [사용자에게 넘김]
+- 전할 말: "Core Keeper 스팀 창작마당에서 `Core Keeper AI Companions`(ID `3857687446`)를 구독하고 다운로드가 끝나면 알려 주세요."
+- 확인 [에이전트]: 스팀 라이브러리(`C:\Program Files (x86)\Steam\steamapps\libraryfolders.vdf` 등)에서 `steamapps\workshop\content\1621690\3857687446` 폴더를 찾아 `ModManifest.json`과 `Tools\ai-bridge-setup\setup.cmd`가 함께 있는지 확인한다. 확인되면 그 `Tools\ai-bridge-setup` 경로를 `BRIDGE_DIR`로 삼고 수동 설치는 건너뛴다.
 
-### GitHub Releases 수동 설치 [에이전트]
-- 게임을 종료하고 `CoreKeeperAICompanions-mod-<버전>.zip`을 `…\Core Keeper\CoreKeeper_Data\StreamingAssets\Mods\AIPlayerSpike`에 푼다. 기존 수동 설치본은 먼저 Mods 밖에 백업한다.
-- 확인: 그 폴더 바로 아래 `ModManifest.json`에서 `"displayName": "Core Keeper AI Companions"`와 `"skipSafetyChecks": true`를 확인한다.
+### GitHub Releases 수동 설치 (창작마당 미사용 시) [에이전트]
+- 게임을 종료하고 [GitHub Releases](https://github.com/Luminous-Moa/corekeeper-ai-companions/releases)에서 `CoreKeeperAICompanions-mod-<버전>.zip`을 `…\Core Keeper\CoreKeeper_Data\StreamingAssets\Mods\AIPlayerSpike`에 푼다. 기존 수동 설치본은 먼저 Mods 밖에 백업한다.
+- 확인: 그 폴더 바로 아래 `ModManifest.json`에서 `"displayName": "Core Keeper AI Companions"`와 `"skipSafetyChecks": true`를 확인하고, `Tools\ai-bridge-setup\setup.cmd`가 함께 있는지 확인한다. 그 경로를 `BRIDGE_DIR`로 삼는다.
 
 ## 3. 게임의 Skip Safety Checks [사용자에게 넘김]
 - 전할 말: "게임을 켜서 모드 화면(Mods)에서 Core Keeper AI Companions를 켜고, 외부 통신 허용(Skip Safety Checks) 안내가 나오면 허용해 주세요."
 - 확인: 사용자가 '끝'.
 
-## 4. 브리지 받기 [에이전트]
-- 할 일: 릴리스의 `CoreKeeperAICompanions-bridge-<버전>-win-x64.zip`을 `%LOCALAPPDATA%\CoreKeeperAIBridge\app\`에 푼다. 안에 `Tools\ai-bridge`, `Tools\ai-bridge-setup`, `Tools\knowledge`가 있다.
+## 4. 브리지 확인 및 포트 확인 [에이전트]
+- 할 일: 2단계에서 확보한 `BRIDGE_DIR`로 `SETUP help`를 실행해 동봉된 브리지가 정상 인식되는지 확인한다.
+  - 참고: 예전 버전에서 `%LOCALAPPDATA%\CoreKeeperAIBridge\app\`에 브리지 ZIP을 따로 받아둔 기존 사용자라면, 그 `app` 폴더는 지우고 창작마당 모드 폴더의 브리지(`BRIDGE_DIR`)로 전환하면 된다(설정·로그인·기억 DB는 `%LOCALAPPDATA%\CoreKeeperAIBridge\`와 게임 월드 폴더에 그대로 유지됨).
+  - 참고: 단독 브리지 ZIP(`CoreKeeperAICompanions-bridge-<버전>-win-x64.zip`)을 별도 폴더에 풀어 쓰는 경우에도 동일한 `setup.cmd` 명령을 사용한다.
+  - 참고: 게임 지식 그래프 자료(`knowledge`)는 13단계에서 사용자 PC에서 생성한다. 없어도 물건 이름만으로 동작한다.
 - 확인: `SETUP help` → 명령 목록이 나옴.
-- 참고: 게임 지식 그래프 자료(`Tools\knowledge\data`)는 이 배포에 없다. 없으면 브리지는 물건 이름만으로 돈다.
 
 ### 포트 확인 [에이전트]
 - `SETUP port`로 현재 포트를 확인한다. 기본값은 8331이다. 다른 프로그램이 8331을 사용 중이면 `SETUP init` 전에 `SETUP port <번호>` 한 줄로 모드와 브리지가 함께 쓸 빈 포트(1~65535)를 설정한다. 예를 들어 `SETUP port 9000`을 실행한다.
@@ -44,6 +50,7 @@
 
 ## 5. 설치 [에이전트]
 - 할 일: `SETUP init` (설정한 포트에서 브리지가 켜져 있으면 먼저 사용자에게 브리지 창을 끄게 한다)
+  - 참고: 스팀 창작마당 경로에서 실행하면 고정 판 CLI·SDK(`node_modules`, 약 0.9GB)는 `%LOCALAPPDATA%\CoreKeeperAIBridge\deps\`에 설치되므로, 이후 스팀이 모드를 자동 업데이트해도 지워지지 않는다.
 - 확인: 종료 코드 `0`이고 마지막 줄이 `init 끝.`으로 시작함
 - 안 되면: 출력 꼬리를 사용자에게 보인다. npm 설정은 바꾸지 않는다.
 
@@ -56,30 +63,30 @@
 
 ## 7. claude 로그인 [사용자에게 넘김] (표에 claude-cli가 있을 때)
 - 전할 말: "새 일반 PowerShell 창에서 아래를 실행해 주세요. 브라우저에서 승인하면 창에 토큰이 한 번 나옵니다. 토큰 전체를 먼저 복사한 뒤 Enter를 누르고, 다음 입력 칸(화면에 안 보임)에 붙여 넣고 Enter를 누르면 창이 지워집니다. 끝나면 창을 닫고 '끝'이라고 말해 주세요.
-  `& "$env:LOCALAPPDATA\CoreKeeperAIBridge\app\Tools\ai-bridge-setup\setup.cmd" login claude`"
+  `& "<BRIDGE_DIR>\setup.cmd" login claude`" *(에이전트는 `<BRIDGE_DIR>`을 실제 확인된 경로로 채워서 전달)*
 - 확인: `SETUP status` → `claude-cli: … 토큰 있음(…), 로그인 확인됨`
 - 안 되면: `토큰 없음` → 7을 다시 부탁. `실행 파일 없음` 문구 → 5로.
 
 ## 8. codex 로그인 [사용자에게 넘김] (표에 codex-cli가 있을 때)
 - 전할 말: "새 PowerShell 창에서 아래를 실행하고 브라우저에서 승인해 주세요.
-  `& "$env:LOCALAPPDATA\CoreKeeperAIBridge\app\Tools\ai-bridge-setup\setup.cmd" login codex`"
+  `& "<BRIDGE_DIR>\setup.cmd" login codex`" *(에이전트는 `<BRIDGE_DIR>`을 실제 확인된 경로로 채워서 전달)*
   (브라우저를 못 쓰면 끝에 ` --device-auth`)
 - 확인: `SETUP status` → `codex-cli: … ChatGPT 로그인`
 
 ## 9. API 키 [사용자에게 넘김] (선택, 표에 API 방식이 있을 때)
 - 전할 말: "새 PowerShell 창에서 아래를 실행하고 키를 붙여 넣어 주세요.
-  `& "$env:LOCALAPPDATA\CoreKeeperAIBridge\app\Tools\ai-bridge-setup\setup.cmd" key anthropic`" (OpenAI 키면 끝을 `key openai`로)
+  `& "<BRIDGE_DIR>\setup.cmd" key anthropic`" (OpenAI 키면 끝을 `key openai`로; `<BRIDGE_DIR>`을 실제 경로로 채워 전달)
 - 확인: `SETUP status` → `키 있음`
 
 ## 10. Celeris 키 [사용자에게 넘김] (선택)
-- 전할 말: "새 PowerShell 창에서 `& "$env:LOCALAPPDATA\CoreKeeperAIBridge\app\Tools\ai-bridge-setup\setup.cmd" key celeris`를 실행해 주세요." 키가 없으면 이 단계는 건너뛴다. 키가 없어도 오류나 채팅 경고 없이 기억 검색을 진행한다.
+- 전할 말: "새 PowerShell 창에서 `& "<BRIDGE_DIR>\setup.cmd" key celeris`를 실행해 주세요." 키가 없으면 이 단계는 건너뛴다. 키가 없어도 오류나 채팅 경고 없이 기억 검색을 진행한다.
 
 ## 11. 순정 확인 [에이전트] (선택, 표에 CLI 방식이 있을 때 사용자 동의 뒤)
 - 할 일: `SETUP verify --yes` (표가 쓰는 CLI 방식을 한 번씩 실제로 부른다)
 - 확인: `순정 확인 통과` (표에 CLI 방식이 전혀 없으면 `"표에 CLI 방식이 없어 확인할 것이 없습니다"`도 정상이다)
 
 ## 12. 브리지 켜기 [사용자에게 넘김]
-- 전할 말: "새 PowerShell 창에서 `& "$env:LOCALAPPDATA\CoreKeeperAIBridge\app\Tools\ai-bridge-setup\start-bridge.cmd"`를 실행하고 게임을 하는 동안 그 창을 켜 두세요."
+- 전할 말: "새 PowerShell 창에서 `& "<BRIDGE_DIR>\start-bridge.cmd"`를 실행하고 게임을 하는 동안 그 창을 켜 두세요." *(에이전트는 `<BRIDGE_DIR>`을 실제 경로로 채워 전달)*
 - 확인: `curl.exe -s http://127.0.0.1:<포트>/v1/health` → `"ok":true` 및 사용할 캐릭터(`members.<이름>.ok`)가 `true`인지 확인한다. `<포트>`에는 `start-bridge.cmd` 창에 표시된 실제 포트 번호(기본 `SETUP port` 값, 보통 8331)를 넣는다.
 
 ## 13. 게임 지식 추출 (권장)
@@ -102,7 +109,8 @@
 설치가 끝나면 아래 **필수 안내사항·기본 이용 방법·질문 안내**를 사용자에게 한 번에 정리해 전달한다.
 
 ### 필수 안내사항
-- **게임을 다시 켤 때**: 플레이할 때마다 먼저 `start-bridge.cmd` 창을 켜 둔 상태에서 호스트로 월드에 들어가 `/ai ... on`으로 AI를 부른다(바탕화면에 `%LOCALAPPDATA%\CoreKeeperAIBridge\app\Tools\ai-bridge-setup\start-bridge.cmd` 바로가기를 만들어 두면 편하다). 브리지 창을 닫으면 AI 판단이 멈춘다.
+- **게임을 다시 켤 때**: 플레이할 때마다 먼저 `start-bridge.cmd` 창을 켜 둔 상태에서 호스트로 월드에 들어가 `/ai ... on`으로 AI를 부른다(바탕화면에 `<BRIDGE_DIR>\start-bridge.cmd` 바로가기를 만들어 두면 편하다). 브리지 창을 닫으면 AI 판단이 멈춘다.
+- **업데이트 방법**: 스팀 창작마당 구독자는 스팀이 모드를 업데이트할 때 **브리지 파일도 자동으로 함께 최신화**되므로 브리지 ZIP을 다시 받을 필요가 없다(브리지 창이 켜져 있었다면 한 번 껐다 켜기만 하면 반영).
 - **데이터·비용**: 제작자 중계 서버는 없으며, 내 PC(`127.0.0.1`)에서 사용자가 선택한 AI 서비스(Anthropic / OpenAI 등)로 직접 전송된다. 구독 한도·API 비용은 본인 계정에 부과된다.
 - **채팅 기록 범위**: `@이름` 또는 `@모두` 멘션이 붙은 채팅만 AI를 즉시 호출한다. 멘션 없는 일반 채팅은 바로 호출하지 않지만, AI가 월드에 있는 동안 들은 내용은 로컬 기억 DB(`memory.sqlite`)에 저장되어 이후 기억 검색 시 선택한 AI 서비스로 전달될 수 있다.
 

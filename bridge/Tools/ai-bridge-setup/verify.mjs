@@ -11,6 +11,7 @@ import { makeTable, readConfig, waysOf } from '../ai-bridge/llm/table.mjs';
 import { readSecrets, redactorOf } from '../ai-bridge/llm/secrets.mjs';
 import { SEPARATOR } from '../ai-bridge/llm/codex-cli.mjs';
 import { startProxy } from './setup/proxy.mjs';
+import { cliDirOf } from './setup/common.mjs';
 
 export const UPSTREAM = { claude: 'https://api.anthropic.com', codex: 'https://chatgpt.com' };
 export const SAMPLE = {
@@ -56,7 +57,7 @@ export async function verify(ctx, args = []) {
   const hide = redactorOf(secrets);
   const upstream = { ...UPSTREAM, ...(ctx.upstream || {}) };
   const px = { claude: await startProxy({ upstream: upstream.claude, keep: opt('--keep') }), codex: await startProxy({ upstream: upstream.codex, keep: opt('--keep') }) };
-  const llm = createLlm({ table, secrets, home: ctx.home, cliDir: ctx.setupDir, bins: ctx.bins, proxy: { claude: px.claude.url, codex: px.codex.url } });
+  const llm = createLlm({ table, secrets, home: ctx.home, cliDir: cliDirOf(ctx), bins: ctx.bins, proxy: { claude: px.claude.url, codex: px.codex.url } });
   const ver = await llm.versions();
   const pass = {};
   try {

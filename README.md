@@ -2,28 +2,28 @@
 
 Core Keeper 게임 속에서 **Claude, ChatGPT 같은 AI가 실제 플레이어 캐릭터(몸)를 갖고**, 채팅으로 자연스럽게 대화하고 기억하며 함께 탐험·전투·생활하는 동료 모드입니다.
 
-> 현재 **한국어 · Windows 64-bit(x64) · Node.js 24 이상**을 지원하는 초기 데모 버전(`0.2.4-demo`)입니다.
+> 현재 **한국어 · Windows 64-bit(x64) · Node.js 24 이상**을 지원하는 초기 데모 버전(`0.2.5-demo`)입니다.
 
 ---
 
 ## 빠른 설치 — Claude Code · Codex만 있으면 아주 쉽습니다
 
-이 모드는 게임 모드 본체(`mod`)와 내 PC에서 도는 로컬 브리지(`bridge`)로 구성되지만, **Claude Code나 Codex만 있으면 직접 복잡하게 설정할 필요가 전혀 없습니다.**  
+이 모드는 게임 모드 본체(`mod`)와 내 PC에서 도는 로컬 브리지(`bridge`)로 구성됩니다. **스팀 창작마당 모드 패키지에 브리지(순수 JS 오픈소스)가 함께 동봉**되어 있어 모드와 브리지가 자동으로 같은 버전으로 업데이트되며, **Claude Code나 Codex만 있으면 직접 복잡하게 설정할 필요가 전혀 없습니다.**  
 Claude Code나 Codex를 열고 아래 한 문장만 그대로 붙여 넣으세요.
 
 ```text
 https://github.com/Luminous-Moa/corekeeper-ai-companions 링크를 보고 INSTALL.md 순서대로 설치해 줘.
 ```
 
-- 릴리스 다운로드·모드 설치(창작마당 또는 수동)·브리지 초기화·포트 설정·게임 지식 구축까지 **AI가 순서대로 전부 대신 진행**해 줍니다.
+- 창작마당 폴더 내 동봉 브리지 확인·초기화·포트 설정·게임 지식 구축까지 **AI가 순서대로 전부 대신 진행**해 줍니다.
 - 설치가 끝나면 **상세한 이용 방법과 필수 안내사항도 Claude Code / Codex가 바로 정리해 주며**, 이후 모드 관련 질문이나 설정 변경·문제 해결도 그대로 물어보시면 됩니다.
 - 사용자가 직접 하는 일은 딱 3가지뿐입니다:
   1. AI가 알려 주는 명령어로 **계정 로그인(또는 API 키 입력) 한 번** *(Node.js 24 미만이면 설치 명령어 한 줄 포함)*
   2. 게임 모드 화면에서 **모드 켜기 (`Skip Safety Checks` 허용)**
-  3. 플레이하는 동안 **브리지 창(`start-bridge.cmd`) 켜 두기**
-- **스팀 창작마당 (모드 본체 구독)**: [Core Keeper AI Companions [KR Only]](https://steamcommunity.com/sharedfiles/filedetails/?id=3857687446) *(구독만으로 실행되지 않으며 위 로컬 브리지 실행이 필요합니다)*
+  3. 플레이하는 동안 **브리지 창(`start-bridge.cmd`) 켜 두기** *(이후 업데이트는 스팀이 모드와 브리지를 함께 자동 갱신)*
+- **스팀 창작마당 (모드 + 브리지 동봉, 자동 업데이트 권장)**: [Core Keeper AI Companions [KR Only]](https://steamcommunity.com/sharedfiles/filedetails/?id=3857687446) *(구독 후 최초 1회 설정 및 플레이 중 로컬 브리지 실행이 필요합니다)*
 - 상세 설치 절차서: [INSTALL.md](INSTALL.md)
-- 릴리스 다운로드 (모드 ZIP · 브리지 ZIP): [GitHub Releases](https://github.com/Luminous-Moa/corekeeper-ai-companions/releases)
+- 릴리스 다운로드 (수동 설치용 모드 ZIP · 단독 브리지 ZIP): [GitHub Releases](https://github.com/Luminous-Moa/corekeeper-ai-companions/releases)
 
 ---
 
@@ -68,7 +68,8 @@ https://github.com/Luminous-Moa/corekeeper-ai-companions 링크를 보고 INSTAL
 
 - **`Skip Safety Checks`가 필요한 이유**: Core Keeper ModSDK에서 로컬 HTTP 통신을 허용해 내 PC 안의 로컬 브리지(`127.0.0.1`, 기본 포트 `8331`, `setup.cmd port <번호>`로 변경 가능)와 연결하기 위해 필요합니다.
 - **데이터 전송 범위**: **제작자 중계 서버는 사용하지 않습니다.** AI 판단을 위해 게임 상황·대화·기억 일부가 **사용자가 선택한 AI 서비스(Anthropic / OpenAI, 및 선택적 보조 판정 설정 시 Celeris / OpenAI)로 직접 전송**됩니다.
-- **자격증명 로컬 보관**: CLI 로그인 정보와 API 키는 사용자 PC의 `%LOCALAPPDATA%\CoreKeeperAIBridge\`에만 저장되며, 외부로 유출하거나 로그·프롬프트에 출력하지 않습니다.
+- **자격증명·의존성 로컬 보관**: CLI 로그인 정보, API 키, 고정 판 CLI 패키지(`deps/node_modules`)는 사용자 PC의 `%LOCALAPPDATA%\CoreKeeperAIBridge\`에만 저장되며(스팀 창작마당 업데이트 시에도 유지), 외부로 유출하거나 로그·프롬프트에 출력하지 않습니다.
+- **창작마당 동봉 파일 투명성**: 스팀 창작마당 모드 폴더에 동봉된 `Tools/`는 실행 파일(`.exe`)이 없는 순수 JavaScript·문서 오픈소스이며, 이 GitHub 저장소의 `bridge/`와 100% 동일합니다. 모드가 브리지를 몰래 자동 실행하지 않으며 사용자가 직접 `start-bridge.cmd`로 켤 때만 로컬(`127.0.0.1`)에서 동작합니다.
 - **게임 데이터 정책**: 브리지 배포본에는 완성된 게임 지식 그래프나 추가 이름 추출 파일이 포함되지 않으며(사용자 PC에서 `/ai kgdump` + `setup.cmd kg-build`로 직접 구축), 모드에는 실시간 규칙 실행에 필요한 일부 정적 게임 정보(`AIGameFactsData.cs`)가 포함됩니다.
 
 ---
@@ -82,7 +83,7 @@ https://github.com/Luminous-Moa/corekeeper-ai-companions 링크를 보고 INSTAL
 - [CHANGELOG.md](CHANGELOG.md) — 버전별 변경 이력 및 업데이트 안내
 - [ARCHITECTURE.md](ARCHITECTURE.md) — 기술 아키텍처 심층 해설 (구현 원리 · 코드 근거 포함)
 - [LICENSE](LICENSE) — 라이선스 및 제3자 폰트 고지
-- `mod/` — GitHub Releases의 `CoreKeeperAICompanions-mod-<버전>.zip`과 동일한 모드 실행 소스(C#)
+- `mod/` — 모드 실행 소스(C#) *(스팀 창작마당 패키지와 Releases의 `mod` ZIP에는 아래 `bridge/`가 함께 동봉됨)*
 - `bridge/` — GitHub Releases의 `CoreKeeperAICompanions-bridge-<버전>-win-x64.zip`과 동일한 로컬 브리지 및 설치 도구 소스(Node.js)
 
 설치 전에 소스코드를 직접 확인하거나 AI 에이전트로 분석해 보실 수 있습니다.

@@ -5,9 +5,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { bridgeHome } from '../../ai-bridge/llm/home.mjs';
+import { bridgeHome, resolveCliDir } from '../../ai-bridge/llm/home.mjs';
 
 export const SETUP_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
+export const cliDirOf = (ctx) => ctx.cliDir || resolveCliDir(ctx.env, ctx.setupDir);
 
 // A child on this window's own console (setup-token, codex login, cls): resolves its exit code (null when it did not
 // start). bin: a path, or [binary, ...arguments before args].

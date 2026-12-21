@@ -11,7 +11,7 @@ import * as X from './codex-cli.mjs';
 import * as A from './anthropic-api.mjs';
 import * as O from './openai-api.mjs';
 import { redactorOf, secretValue } from './secrets.mjs';
-import { bridgeHome, SETUP_DIR } from './home.mjs';
+import { bridgeHome, SETUP_DIR, resolveCliDir } from './home.mjs';
 import { validMs, DETAIL_MAX, RAW_MAX } from './result.mjs';
 import { entryOf, entryProblem, waysOf } from './table.mjs';
 
@@ -21,7 +21,7 @@ const clip = (s, n) => (s.length > n ? s.slice(0, n - 1) + '…' : s);
 // table: from table.mjs makeTable(). secrets: the readSecrets() object. proxy: {claude, codex} local recording proxy
 // addresses, given only by setup's verify for its own run. bins / apiFetch: tests only (a stand-in binary,
 // as a path or [binary, ...arguments]; a fetch for the SDKs). log(obj): what check() found worth a line.
-export function createLlm({ table, secrets = {}, home = bridgeHome(), cliDir = SETUP_DIR, log = () => {}, proxy = {}, bins = {}, apiFetch, codexSeed = true } = {}) {
+export function createLlm({ table, secrets = {}, home = bridgeHome(), cliDir = resolveCliDir({ ...process.env, AI_BRIDGE_HOME: home }, SETUP_DIR), log = () => {}, proxy = {}, bins = {}, apiFetch, codexSeed = true } = {}) {
   const bin = { claude: bins.claude ?? C.claudeBin(cliDir), codex: bins.codex ?? X.codexBin(cliDir) };
   const token = () => secretValue(secrets, 'claude_token');
   const hide = redactorOf(secrets);

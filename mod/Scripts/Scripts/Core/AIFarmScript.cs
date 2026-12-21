@@ -106,6 +106,7 @@ public sealed class FarmScriptFacts : StepFacts
     public int CanWater;
 
     public int DryCount, WaterBareCount, WaterTileCount, WaterKnownCount;
+    public bool HasWaterWorkLeft;
     public bool SeedsAvail;
     public int HarvestWaitSec;
 
@@ -114,6 +115,8 @@ public sealed class FarmScriptFacts : StepFacts
 
     public bool Running, RunningUnownedTravel, AnyWalking, BudgetExhausted, CheckDoneDeferred;
     public bool RunningWalkingForward, RunningFarmWait, MinimalBuild, FilteredAllFarmRows, PeerClaimedDeferred;
+    public bool TransientBlockedDeferred;
+    public string TransientBlockedWhy = "";
 
     public string EmptyCode = "", EmptyWhy = "", EmptyActKey = "";
     public bool GoalDoneNow;
@@ -781,7 +784,9 @@ public sealed class FarmScriptState : StepScriptState
 
     static bool IsDirectNamedAction(FarmRow r, FarmScriptFacts f)
         => r.IsDesignated
-        || (r.Role == FarmRole.SeedFetch && (r.Kind == "take" || f.BagSeedCount == 0));
+        || (r.Role == FarmRole.SeedFetch && (r.Kind == "take" || f.BagSeedCount == 0))
+        || (f.Mode == "water" && f.HasCan && f.CanWantsWater && f.CanWater < FarmScriptParams.Default.WaterPerUse && f.HasWaterWorkLeft
+            && (r.Role == FarmRole.Fill || r.Role == FarmRole.FillWalk));
 
     public FarmPick Decide(IList<FarmRow> rows, FarmScriptFacts f, FarmScriptParams P)
     {
@@ -885,16 +890,17 @@ public sealed class FarmScriptState : StepScriptState
             return pick;
         }
 
-        FarmPick StandRetryPick(string rule, string why, float retrySec, bool exemptFromLimit)
+        FarmPick StandRetryPick(string rule, string why, float retrySec, bool exemptFromLimit, string stallDetail = null)
         {
             if (!exemptFromLimit)
             {
+                string suffix = !string.IsNullOrEmpty(stallDetail) ? " — " + stallDetail : "";
                 float elapsed = now - NoProgressSince;
                 if (elapsed >= P.StallSeconds)
-                    return StallBlock($"농사 무진척 {AIFmt.F(elapsed, 0)}초(한도 {AIFmt.F(P.StallSeconds, 0)}초)");
+                    return StallBlock($"농사 무진척 {AIFmt.F(elapsed, 0)}초(한도 {AIFmt.F(P.StallSeconds, 0)}초){suffix}");
                 ConsecutiveStandRetries++;
                 if (ConsecutiveStandRetries > P.MaxStandRetries)
-                    return StallBlock($"농사 연속 재시도 {ConsecutiveStandRetries}회(한도 {P.MaxStandRetries}회)");
+                    return StallBlock($"농사 연속 재시도 {ConsecutiveStandRetries}회(한도 {P.MaxStandRetries}회){suffix}");
             }
             pick.Index = -1;
             pick.Kind = FarmPickKind.StandRetry;
@@ -935,10 +941,12 @@ public sealed class FarmScriptState : StepScriptState
         }
 
         // Pre-block check prevents entering destination approach when required tools/seeds or area preconditions are missing.
+        bool waterRefillApproach = f.Mode == "water" && f.HasCan && f.CanWater < P.WaterPerUse && f.HasWaterWorkLeft && f.ApproachRole == FarmRole.FillWalk;
         bool preBlocked = (f.Mode == "hoe" && !f.HasHoe && f.ApproachRole != FarmRole.GroundOutWalk)
             || ((f.Mode == "water" || f.Mode == "fill") && !f.HasCan)
             || (f.Mode == "plant" && !f.SeedsAvail)
-            || f.EmptyCode == "noplot" || f.EmptyCode == "nocan" || f.EmptyCode == "tool"
+            || f.EmptyCode == "noplot" || f.EmptyCode == "nocan"
+            || (f.EmptyCode == "tool" && !waterRefillApproach)
             || f.EmptyCode == "nowater" || f.EmptyCode == "noseed" || f.EmptyCode == "full";
 
         // 1. Common interrupts: R1 danger retreat -> R3 heal eat -> R4 hunger eat.
@@ -987,19 +995,27 @@ public sealed class FarmScriptState : StepScriptState
 
         // Zero usable rows: distinguish transient absence and deferred rows from destination approach and terminal resolution.
         bool runningOwnedOrExternal = f.Running && !f.RunningUnownedTravel;
-        bool transient = runningOwnedOrExternal || f.AnyWalking || f.BudgetExhausted || f.CheckDoneDeferred || f.MinimalBuild || f.FilteredAllFarmRows || f.PeerClaimedDeferred;
+        bool transient = runningOwnedOrExternal || f.AnyWalking || f.BudgetExhausted || f.CheckDoneDeferred || f.MinimalBuild || f.FilteredAllFarmRows || f.PeerClaimedDeferred || f.TransientBlockedDeferred;
         if (transient)
         {
+            string retryRule = "F-잠시대기";
+            string stallDetail = null;
             string why = f.RunningFarmWait ? "작물 익기 대기 실행 중"
                 : f.RunningWalkingForward ? "전진 이동 실행 중"
                 : f.CheckDoneDeferred ? "완료 확인 보류 중(전투·다운)"
                 : f.MinimalBuild ? "최소 빌드 — 다음 빌드에 다시 살핌"
                 : f.FilteredAllFarmRows ? "후보가 필터에서 모두 빠져 다음 빌드에 다시 살핌"
                 : f.PeerClaimedDeferred ? "다른 동료가 남은 밭 칸을 처리 중 — 잠시 후 다시 살핌"
+                : f.TransientBlockedDeferred ? (!string.IsNullOrEmpty(f.TransientBlockedWhy) ? f.TransientBlockedWhy + " — 비켜나길 잠시 대기" : "이동 개체가 남은 밭 칸 점유 중 — 비켜나길 잠시 대기")
                 : f.BudgetExhausted ? "경로 탐색 예산 소진 — 다음 빌드에 다시 살핌"
                 : f.AnyWalking ? "이동 탐색 중 — 다음 빌드에 다시 살핌"
                 : "현재 행동 실행 중 — 다음 빌드에 다시 살핌";
-            return StandRetryPick("F-잠시대기", why, P.RetrySeconds, stallExempt);
+            if (!runningOwnedOrExternal && !f.CheckDoneDeferred && !f.MinimalBuild && !f.FilteredAllFarmRows && !f.PeerClaimedDeferred && f.TransientBlockedDeferred)
+            {
+                retryRule = "F-점유대기";
+                stallDetail = !string.IsNullOrEmpty(f.TransientBlockedWhy) ? f.TransientBlockedWhy : "이동 개체 칸 점유 지속";
+            }
+            return StandRetryPick(retryRule, why, P.RetrySeconds, stallExempt, stallDetail);
         }
 
         if (HasExcludedEligibleRow(rows, f, P, now, out float minExclRem))
@@ -1149,7 +1165,10 @@ public sealed class FarmScriptState : StepScriptState
         }
         else if (mode == "water")
         {
-            matched = PickRole(FarmRole.DesignatedTileWalk, "F-지정칸이동", "지정 물주기 칸이 화면 밖이라 이동")
+            bool wantWaterFill = f.HasCan && f.CanWantsWater && f.CanWater < P.WaterPerUse && !f.GoalDoneNow && !f.RequestSatisfied && f.HasWaterWorkLeft;
+            matched = (wantWaterFill && PickRole(FarmRole.Fill, "F-물채우기", "보이는 물에서 물뿌리개 채우기"))
+                || (wantWaterFill && PickRole(FarmRole.FillWalk, "F-물칸이동", "기억한 물 칸으로 이동"))
+                || PickRole(FarmRole.DesignatedTileWalk, "F-지정칸이동", "지정 물주기 칸이 화면 밖이라 이동")
                 || PickRole(FarmRole.RootWaterOrPlant, "F-큰뿌리제거", "지정 물주기 범위의 큰 뿌리 제거")
                 || PickRole(FarmRole.Water, "F-물주기", "마른 작물·빈 판 땅 물주기")
                 || PickRole(FarmRole.FieldWalk, "F-밭으로이동", "화면 밖 밭으로 이동")

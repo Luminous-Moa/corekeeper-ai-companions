@@ -105,7 +105,9 @@ public sealed partial class CombatScriptSkill
             {
                 ManyEnd(now, "noThreat");
                 AIPlayerSpikeMod.Log($"COMBAT-SCRIPT many end-empty fight=#{_st.FightN} after {now - _mEmptySince:F1}s with foes=0");
-                return EndSelf(CombatSelfEnd.Released, "여럿: 위협 적 없음(3초 조용함)");
+                AICombatChoices.End("여럿: 위협 적 없음(3초 조용함)");
+                AIBrain.SyncCombatModeOff();
+                return EndSelf(CombatSelfEnd.ModeEnded, "여럿: 위협 적 없음(3초 조용함)");
             }
         }
         else _mEmptySince = -1f;
@@ -242,6 +244,7 @@ public sealed partial class CombatScriptSkill
         // Active live-projectile dodge takes priority over stand/kite even when the projectile came from a secondary shooter.
         if (_mLiveRangeDodge && math.lengthsq(_mLiveRangeMove) > 1e-6f && o.Mode != ManyMode.Dodge)
         {
+            NoteLiveDodgeUsed("many", sense.Hp);
             bi.move = Walk(server, player, sense, _mLiveRangeMove, now, 3);
             if (math.lengthsq(bi.move) > 1e-6f) bi.face = bi.move;
             bi.primary = false;

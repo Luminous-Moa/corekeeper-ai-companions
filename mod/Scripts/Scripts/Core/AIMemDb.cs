@@ -73,9 +73,14 @@ public sealed class AIMemDb : IDisposable
     // file goes in chunks, the other batches in between); the members' time lines are read once per state of their event files
     public const int TalkChunkLinesDefault = 2000;   // design 5000; measured (50 MB, four members): 2000 keeps the other batches' wait under 0.35 s (5000: 0.77 s), the total the same
     public const long TalkChunkBytesDefault = 4L << 20;
+    public const int CellsChunkDefault = 4000;
+    public const int BackfillChunkDefault = 500;
     public int TalkChunkLines = TalkChunkLinesDefault;
     public long TalkChunkBytes = TalkChunkBytesDefault;
+    public int CellsChunkSize = CellsChunkDefault;
+    public int BackfillChunkLines = BackfillChunkDefault;
     private readonly AIChatReplay.TimeLineCache _timeLines = new AIChatReplay.TimeLineCache();
+    private readonly Dictionary<(string member, string coordSys, string state, int cellSize), HashSet<long>> _cellsSyncCache = new Dictionary<(string, string, string, int), HashSet<long>>();
 
     private AIMemDb(string path, string world) { Path = path; WorldId = world; }
 
@@ -170,8 +175,8 @@ public sealed class AIMemDb : IDisposable
 
     // ------------------------------------------------------------------ apply
 
-    // More (chatinc): a talk chunk stopped at its limit (the feed posts the next one); Note: a line for the writer's notes
-    public struct Result { public long Committed; public bool Duplicate, Conflict; public string Rejected; public bool More; public string Note; }
+    // More: a talk / cells_sync / exp_backfill chunk stopped at its limit (the feed posts the next one); Note: writer note
+    public struct Result { public long Committed; public bool Duplicate, Conflict; public string Rejected; public bool More; public int NextOffset; public string Note; }
 
     // One batch in one transaction. A batch already committed (same id) answers its first sequence (Duplicate) when the
     // records are the same, Conflict when they are not; neither applies anything.
@@ -197,7 +202,7 @@ public sealed class AIMemDb : IDisposable
             long next = _c.ScalarLong("SELECT committed_sequence FROM database_meta WHERE id = 1", 0) + 1;
             var packages = new Dictionary<int, string>();
             string rejected = Check(b, packages, out string checkNote);
-            var tx = new AIMemApply(_c, next, nowUtc, packages, _timeLines, TalkChunkLines, TalkChunkBytes);
+            var tx = new AIMemApply(_c, next, nowUtc, packages, _timeLines, TalkChunkLines, TalkChunkBytes, _cellsSyncCache, CellsChunkSize, BackfillChunkLines);
             if (rejected == null)
                 for (int i = 0; i < b.Records.Count; i++) tx.Do(b, i);
             _c.Run("INSERT INTO write_batches(batch_uuid, producer_epoch, source_seq, input_hash, committed_sequence, member_id, kind, records, status, reason, committed_utc) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
@@ -209,11 +214,11 @@ public sealed class AIMemDb : IDisposable
             // chatinc: a talk part's note says the whole batch's time too (its commit: the WAL pages of the lines it put in)
             string note = rejected == null && tx.Note != null ? tx.Note + $" (the batch {(System.Diagnostics.Stopwatch.GetTimestamp() - t0) * 1000 / System.Diagnostics.Stopwatch.Frequency} ms with its commit)" : null;
             if (rejected == null && checkNote != null) note = note == null ? checkNote : checkNote + "; " + note;
-            return new Result { Committed = next, Rejected = rejected, More = rejected == null && tx.More, Note = note };
+            return new Result { Committed = next, Rejected = rejected, More = rejected == null && tx.More, NextOffset = rejected == null ? tx.NextOffset : 0, Note = note };
         }
         finally
         {
-            if (!done) { try { if (_c.InTransaction) _c.Exec("ROLLBACK"); } catch { } }
+            if (!done) { _cellsSyncCache.Clear(); try { if (_c.InTransaction) _c.Exec("ROLLBACK"); } catch { } }
         }
     }
 
@@ -365,6 +370,12 @@ public sealed class AIMemDb : IDisposable
                 return null;
             case AIMemTalk tk:   // B11 review 중요-1
                 return string.IsNullOrEmpty(tk.Member) || string.IsNullOrEmpty(tk.ChatPath) ? "a talk snapshot without member / chat file" : null;
+            case AIMemCellsSync cs:
+                if (string.IsNullOrEmpty(cs.Member) || cs.CoordSys == null) return "cells sync without member / coordinate system";
+                if (cs.State != "seen" && cs.State != "visited") return "cells sync state " + (cs.State ?? "(none)");
+                return cs.CellSize <= 0 || cs.Offset < 0 ? "cells sync with invalid cell size / offset" : null;
+            case AIMemExpBackfill bf:
+                return string.IsNullOrEmpty(bf.Member) || string.IsNullOrEmpty(bf.MemberDir) ? "exp backfill without member / folder" : null;
             case AIMemFind fd:   // 희귀 자연 채집물
                 if (string.IsNullOrEmpty(fd.Member) || string.IsNullOrEmpty(fd.KindName) || fd.KindId <= 0) return "a find look without member / kind";
                 if (fd.Aspect != "presence" && fd.Aspect != "absence") return "find aspect " + (fd.Aspect ?? "(none)");
@@ -460,6 +471,7 @@ public sealed class AIMemDb : IDisposable
     public void Dispose() => Close();
     public void Close()
     {
+        _cellsSyncCache.Clear();
         if (_c == null) return;
         try { _c.Exec("PRAGMA wal_checkpoint(TRUNCATE)"); } catch { }
         _c.Close(); _c = null;

@@ -267,11 +267,14 @@ public partial class FarmSkill : AISkill, ILifeResult, IFarmGame, IFailureFacts
     void IFarmGame.GaveUp()
     {
         int2 t = T;
-        string why = $"{_presses}번 눌러도 변화 없음(연달아 {AIFarmApproach.NoChangeCap}번)";
-        AIPlayerSpikeMod.Log($"SKILL {Name}: ({t.x},{t.y}) given up after {_presses} press(es): {AIFarmApproach.NoChangeCap} in a row changed nothing{(Attacking ? " (hit)" : "")}");
-        _fails.Add(t.x, t.y, "눌러도 칸 상태가 바뀌지 않음", $"{_presses}번 누름(연달아 {AIFarmApproach.NoChangeCap}번 변화 없음)", whyCode: "no_change");
-        AIFarm.NoteFarmFail(_act, t, WayReason.FarmNoChange, why, "눌러도 칸 상태가 바뀌지 않음");
-        ObserveOnce("farm-no-change:" + t, $"({t.x},{t.y}) {_presses}번 눌렀으나 상태 변화 확인 안 됨 — 연달아 {AIFarmApproach.NoChangeCap}번이라 그 칸을 {AIFarm.FarmFailSeconds(_act, t):F0}초 빼고 다음 칸으로");
+        var blocker = AITileBlocker.InspectTile(_w, _p, t, _act);
+        string baseWhy = $"{_presses}번 눌러도 변화 없음(연달아 {AIFarmApproach.NoChangeCap}번)";
+        string why = AITileBlockerRules.FormatFailureDetail(baseWhy, blocker);
+        string blockLabel = AITileBlockerRules.FormatFailureDetail("눌러도 칸 상태가 바뀌지 않음", blocker);
+        AIPlayerSpikeMod.Log($"SKILL {Name}: ({t.x},{t.y}) given up after {_presses} press(es): {AIFarmApproach.NoChangeCap} in a row changed nothing{(Attacking ? " (hit)" : "")}{(blocker.IsBlocked ? " [" + blocker.Reason + "]" : "")}");
+        _fails.Add(t.x, t.y, blockLabel, why, key: "눌러도 칸 상태가 바뀌지 않음", whyCode: "no_change");
+        AIFarm.NoteFarmFail(_act, t, WayReason.FarmNoChange, why, blockLabel);
+        ObserveOnce("farm-no-change:" + t, $"({t.x},{t.y}) {_presses}번 눌렀으나 상태 변화 확인 안 됨{(blocker.IsBlocked ? " — " + blocker.Reason : "")} — 연달아 {AIFarmApproach.NoChangeCap}번이라 그 칸을 {AIFarm.FarmFailSeconds(_act, t):F0}초 빼고 다음 칸으로");
     }
     // a seeder press plants its whole area: a target planted by an earlier press of this run is this run's work,
     // not a changed tile

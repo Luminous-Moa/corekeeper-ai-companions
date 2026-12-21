@@ -108,6 +108,8 @@ public sealed class AIMemWriter
     // chatinc (memsql 읽기 기본 켬 준비 2.5): the talk part's chunk (AIMemDb.TalkChunkLines / TalkChunkBytes; tests make it small)
     public int TalkChunkLines = AIMemDb.TalkChunkLinesDefault;
     public long TalkChunkBytes = AIMemDb.TalkChunkBytesDefault;
+    public int CellsChunkSize = AIMemDb.CellsChunkDefault;
+    public int BackfillChunkLines = AIMemDb.BackfillChunkDefault;
     public int QueueCap = 20000;
     public long QueueCapRecords = 400000;
     private long _queuedRecords;
@@ -267,6 +269,7 @@ public sealed class AIMemWriter
                 catch (Exception e) { return Failed(head, e, "open"); }   // busy, an I/O error: tried again like a failed apply
                 db.BeforeCommit = b => BeforeCommit?.Invoke(b);
                 db.TalkChunkLines = TalkChunkLines; db.TalkChunkBytes = TalkChunkBytes;
+                db.CellsChunkSize = CellsChunkSize; db.BackfillChunkLines = BackfillChunkLines;
                 lock (_gate)
                 {
                     _db = db; _generation = db.GenerationId; _committed = db.Committed;
@@ -315,7 +318,7 @@ public sealed class AIMemWriter
                 Closed(closed);
                 return -2;
             }
-            var ack = new AIMemAck { BatchId = head.Id, Epoch = head.Epoch, SourceSeq = head.SourceSeq, Member = head.Member, Kind = head.Kind, Committed = res.Committed, Duplicate = res.Duplicate, Conflict = res.Conflict, Rejected = res.Rejected, More = res.More };
+            var ack = new AIMemAck { BatchId = head.Id, Epoch = head.Epoch, SourceSeq = head.SourceSeq, Member = head.Member, Kind = head.Kind, Committed = res.Committed, Duplicate = res.Duplicate, Conflict = res.Conflict, Rejected = res.Rejected, More = res.More, NextOffset = res.NextOffset };
             lock (_gate)
             {
                 if (res.Note != null) NoteLocked(res.Note);   // chatinc: what the talk part read

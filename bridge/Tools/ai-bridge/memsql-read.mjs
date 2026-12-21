@@ -56,7 +56,7 @@ const WHY_KO = {
   missing: '기억 DB 파일이 없음', open: '기억 DB를 열지 못함', not_memory_db: '기억 DB가 아님', not_ready: '기억 DB가 아직 준비되지 않음',
   schema: '기억 DB 판이 다름', world: '다른 월드의 기억 DB', generation: '기억 DB가 새로 시작됨(세대 바뀜)', no_member: '기억 DB에 이 멤버 기록이 아직 없음',
   pre_b1: '기억 DB가 접속 시작 기록이 없는 옛 판', gap: '기억 DB 기록에 빠진 곳이 있음', rejected: '기억 DB가 기록 묶음을 거부함',
-  talk_pending: '기억 DB가 옛 대화를 아직 넣는 중', stale: '기억 DB가 뒤처짐', stopped: '기억 DB 기록이 멈춘 듯함', read: '기억 DB를 읽다 실패함', rebuild: '기억 DB 기록을 되살리지 못함',
+  talk_pending: '기억 DB가 옛 대화를 아직 넣는 중', cells_pending: '기억 DB가 탐색한 지도를 아직 넣는 중', stale: '기억 DB가 뒤처짐', stopped: '기억 DB 기록이 멈춘 듯함', read: '기억 DB를 읽다 실패함', rebuild: '기억 DB 기록을 되살리지 못함',
 };
 
 let modeSaid = '';
@@ -112,7 +112,7 @@ export function fileLastId(fileStore) {
 // The checks after a read: {why, at, detail, F, D, holes [{kind, a, b, excused|accepted}]} (why '' = passed)
 // heard (B11): the decision reads the heard lines from the database (LINKS.heard): a rejected world talk batch is a hole of
 // this member's too, and a heard row without its chat file line (pre_line) sends the decision to the files
-function check(r, fileStore, acc, member, heard = false) {
+function check(r, fileStore, acc, member, heard = false, spatial = false) {
   const chk = r.cache.index.chk, gen = r.boundary.generation, holes = [];
   const F = fileLastId(fileStore), D = chk.last ? chk.last.sid : -Infinity;
   let why = '', at = null, detail = '';
@@ -139,6 +139,8 @@ function check(r, fileStore, acc, member, heard = false) {
   if (!why && heard && r.preLine) { why = 'pre_line'; detail = `${r.preLine}`; }
   // chatinc: the talk part still putting the chat file's old lines in (in chunks): its heard lines are only the first part
   if (!why && heard && r.talkPending) { why = 'talk_pending'; detail = `${r.talkPending} bytes`; }
+  // cells_sync: chunked spatial_cells attach sync still running (done:false): wait for final chunk before answering spatial queries from DB
+  if (!why && spatial && r.cellsPending) { why = 'cells_pending'; detail = `${r.cellsPending} cells`; }
   if (!why && D < F) { why = 'stale'; detail = `${F - D}`; }
   return { why, at, detail, F, D, holes };
 }
@@ -424,14 +426,14 @@ export async function decide({ read, mode, fileCtx, fullFile = null, root, world
   if (modeSaid !== mode) { modeSaid = mode; console.log(`ai-bridge: memory sqlite read ${mode}${read.compare?.() ? ' + compare' : ''}`); }
   try {
     {
-      const file = memDbPath(root, world), acc = readAccept(logsDir), heardOn = !!LINKS.heard;
+      const file = memDbPath(root, world), acc = readAccept(logsDir), heardOn = !!LINKS.heard, spatialOn = !!LINKS.spatial;
       const t0 = performance.now();
       // B11 review 사소-5: the LINKS sources this decision reads, and none once its checks send it to the files
-      const links = { spatial: !!LINKS.spatial, heard: heardOn, nearby: !!(LINKS.spatial || LINKS.text || LINKS.heard) };
-      const gate = (x) => !check(x, fileCtx.store, acc, member, heardOn).why;
+      const links = { spatial: spatialOn, heard: heardOn, nearby: !!(spatialOn || LINKS.text || heardOn) };
+      const gate = (x) => !check(x, fileCtx.store, acc, member, heardOn, spatialOn).why;
       r = readDb({ file, world, member, game, joinEnd, links, gate });
       if (r.ok) {
-        chk = check(r, fileCtx.store, acc, member, heardOn);
+        chk = check(r, fileCtx.store, acc, member, heardOn, spatialOn);
         // review 사소-2: no wait when the writer has stopped — its last commit older than STOPPED_S, or the last decision ended
         // stale at the same D (a writer off for this play: queue full, gave up) — the files at once
         const stopped = chk.why === 'stale' && ((r.lastCommitUtc && recvAt / 1000 - r.lastCommitUtc > STOPPED_S) || st.staleD === chk.D);
@@ -439,7 +441,7 @@ export async function decide({ read, mode, fileCtx, fullFile = null, root, world
           await sleep(WAIT_MS); waited++;
           const again = readDb({ file, world, member, game, joinEnd, links, gate });
           if (!again.ok) { r = again; chk = null; break; }
-          r = again; chk = check(r, fileCtx.store, acc, member, heardOn);
+          r = again; chk = check(r, fileCtx.store, acc, member, heardOn, spatialOn);
         }
       }
       st.staleD = r.ok && chk?.why === 'stale' ? chk.D : undefined;

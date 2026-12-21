@@ -177,6 +177,10 @@
             "guid": "4f9a2c8e1b6d4703a5e8c2d9f1b4e73a"
         },
         {
+            "path": "Scripts/Scripts/Core/AITileBlockerRules.cs",
+            "guid": "4f8a1e2c7b3d49a0b6c5e1f2a3d49b01"
+        },
+        {
             "path": "Scripts/Scripts/Core/AIThreatHistory.cs",
             "guid": "627dfc468deb4a5b8947ecfb5c654585"
         },
@@ -1459,6 +1463,10 @@
         {
             "path": "Scripts/Scripts/AITileReader.cs",
             "guid": "80d18e4644b6483f87989d3fbd700310"
+        },
+        {
+            "path": "Scripts/Scripts/AITileBlocker.cs",
+            "guid": "9c2e7b4a1d6f48e3a5b0c7d8e9f12a02"
         },
         {
             "path": "Scripts/Scripts/AITestWorldEdit.cs",

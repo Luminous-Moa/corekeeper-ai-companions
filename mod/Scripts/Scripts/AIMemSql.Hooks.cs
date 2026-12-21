@@ -290,6 +290,9 @@ public static partial class AIMemSql
         try
         {
             var m = Cur; if (m == null) return;
+            long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            string dir = _world != null ? AIMemory.CharDir(_world) : null;
+            if (!string.IsNullOrEmpty(dir)) m.feed.ExpBackfill(dir, now);
             m.snapMemory = true; m.snapAvoid = true; m.snapTravel = true;
             bool mem = MemoryLoaded(), avoid = AvoidLoaded(), travel = TravelLoaded();
             AIPlayerSpikeMod.Log($"MEMSQL: attach snapshot of {AIAgent.Cur.Id}: at the attach memory.json {(mem ? "loaded" : "NOT loaded (taken at its first observation tick)")}, avoid zones {(avoid ? "loaded" : "not read by the planner yet (taken from avoid-zones.json now)")}, travel memory {(travel ? "loaded" : "not read yet (taken once the travel memory is read)")}");
@@ -302,12 +305,12 @@ public static partial class AIMemSql
             KnownBeforeAttach(m);
             // B11 review 중요-1 (HEAD 2026-11-24): the talk part — the chat file's lines said before the database took the world's
             // talk, read on the writer thread (this member's audience by its time line). Paths only here: no file read on the main thread.
-            if (_world != null)
+            if (!string.IsNullOrEmpty(dir))
             {
-                string dir = AIMemory.CharDir(_world), chat = System.IO.Path.Combine(System.IO.Path.GetDirectoryName(dir) ?? "", AIChatFile.FileName);
+                string chat = System.IO.Path.Combine(System.IO.Path.GetDirectoryName(dir) ?? "", AIChatFile.FileName);
                 // B11 재검수 (review-2 사소-3): read up to the file's size now; what is appended after the attach is W9's (a stat, no read)
                 long size = 0; try { var fi = new System.IO.FileInfo(chat); if (fi.Exists) size = fi.Length; } catch { }
-                m.feed.TalkSnapshot(chat, dir, DateTimeOffset.UtcNow.ToUnixTimeSeconds(), size);
+                m.feed.TalkSnapshot(chat, dir, now, size);
             }
         }
         catch (Exception ex) { AIPlayerSpikeMod.LogError("MEMSQL: attach snapshot not taken", ex); }
@@ -378,10 +381,17 @@ public static partial class AIMemSql
                 var exitsNow = AITravel.ExitsNow(out int seq);
                 foreach (var x in exitsNow) s.Exits.Add(new AIMemSnapshot.ExitSnap { Key = x.key, Outcome = x.outcome, Steps = x.steps, Visits = x.visits, Seq = x.seq });
                 s.ExitSeq = seq;
-                foreach (var c in AITravel.SeenCellsNow()) { s.Seen.Add(c.x); s.Seen.Add(c.y); }
                 foreach (var ip in AITravel.ImmuneWallTiles()) { s.ImmuneOresGone.Add(ip.x); s.ImmuneOresGone.Add(ip.y); }
+                var seenList = AITravel.SeenCellsNow();
+                s.HeldSeenCells = seenList.Count;
                 m.feed.Snapshot(s);
-                AIPlayerSpikeMod.Log($"MEMSQL: attach snapshot (travel) posted: exits {s.Exits.Count}, seen {s.Seen.Count / 2}");
+                if (seenList.Count > 0)
+                {
+                    var seenArr = new int[seenList.Count * 2];
+                    for (int i = 0; i < seenList.Count; i++) { seenArr[i * 2] = seenList[i].x; seenArr[i * 2 + 1] = seenList[i].y; }
+                    m.feed.CellsSnapshot(seenArr, now, 1);
+                }
+                AIPlayerSpikeMod.Log($"MEMSQL: attach snapshot (travel) posted: exits {s.Exits.Count}, seen {seenList.Count} (chunked cells sync)");
             }
         }
         catch (Exception ex) { m.snapMemory = false; m.snapAvoid = false; m.snapTravel = false; AIPlayerSpikeMod.LogError("MEMSQL: attach snapshot not taken", ex); }

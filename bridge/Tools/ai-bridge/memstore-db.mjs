@@ -133,12 +133,27 @@ const caches = new Map();   // `${file}|${member}|${joinEnd}` -> {generation, sc
 function stmt(db, sql) { return db.prepare(sql); }
 
 // The exp events after the cache's end up to S, with their entity rows and place, into the index.
+// When an exp_backfill snapshot commits, the index rebuilds once in source_event_id order so filled gaps align cleanly.
 function readEvents(db, c, member, S) {
+  if (c.index.seq > 0) {
+    const bf = stmt(db, `SELECT EXISTS(SELECT 1 FROM events WHERE scope = 'member' AND member_id = ? AND kind = 'state_snapshot'
+      AND committed_sequence > ? AND committed_sequence <= ? AND json_extract(payload_json, '$.part') = 'exp_backfill') AS x`).get(member, c.index.seq, S);
+    if (bf && bf.x === 1) {
+      const rebuilds = (c.index.rebuilds || 0) + 1;
+      c.index.reset();
+      c.index.rebuilds = rebuilds;
+    }
+  }
+  const hasBackfill = c.index.seq === 0 && stmt(db, `SELECT EXISTS(SELECT 1 FROM events WHERE scope = 'member' AND member_id = ? AND kind = 'state_snapshot'
+    AND committed_sequence <= ? AND json_extract(payload_json, '$.part') = 'exp_backfill') AS x`).get(member, S)?.x === 1;
+  const orderSql = hasBackfill
+    ? 'ORDER BY CASE WHEN e.source_event_id IS NULL THEN 1 ELSE 0 END, e.source_event_id, e.committed_sequence, e.event_id'
+    : 'ORDER BY e.committed_sequence, e.event_id';
   const evs = stmt(db, `SELECT e.event_id, e.session_id, e.source_event_id, e.kind, e.run_id, e.src, e.occurred_utc, e.play, e.payload_schema, e.payload_json, e.committed_sequence,
       p.x, p.y, p.cx, p.cy
     FROM events e LEFT JOIN event_places p ON p.event_id = e.event_id
     WHERE e.scope = 'member' AND e.member_id = ? AND e.source = 'exp' AND e.committed_sequence > ? AND e.committed_sequence <= ?
-    ORDER BY e.committed_sequence, e.event_id`).all(member, c.index.seq, S);
+    ${orderSql}`).all(member, c.index.seq, S);
   if (!evs.length) { c.index.seq = S; return 0; }
   const rel = new Map();
   for (const r of stmt(db, `SELECT ee.event_id, ee.role, en.kind, en.source_id, json_extract(en.static_json, '$.object_id') AS oid
@@ -553,7 +568,9 @@ function readSpatial(db, c, member, game, S, P) {
   for (const r of stmt(db, `SELECT e.kind, e.payload_json AS p FROM entities z JOIN event_entities ee ON ee.entity_id = z.entity_id AND ee.role = 'zone'
       JOIN events e ON e.event_id = ee.event_id
       WHERE z.kind = 'avoid_zone' AND z.scope = ? AND e.member_id = ? AND e.committed_sequence <= ?
-        AND e.event_id = (SELECT MAX(e2.event_id) FROM event_entities ee2 JOIN events e2 ON e2.event_id = ee2.event_id WHERE ee2.entity_id = z.entity_id AND ee2.role = 'zone' AND e2.member_id = ? AND e2.committed_sequence <= ?)`).all(`member:${member}`, member, S, member, S)) {
+        AND e.event_id = (SELECT e2.event_id FROM event_entities ee2 JOIN events e2 ON e2.event_id = ee2.event_id
+          WHERE ee2.entity_id = z.entity_id AND ee2.role = 'zone' AND e2.member_id = ? AND e2.committed_sequence <= ?
+          ORDER BY COALESCE(e2.occurred_utc, 0) DESC, CASE WHEN e2.source = 'mem' AND json_extract(e2.payload_json, '$.snapshot') = 1 THEN 0 WHEN e2.source = 'exp' AND e2.source_event_id IS NOT NULL THEN 1 ELSE 2 END DESC, COALESCE(e2.source_event_id, 0) DESC, e2.event_id DESC LIMIT 1)`).all(`member:${member}`, member, S, member, S)) {
     if (r.kind !== 'avoid_set') continue;
     const d = jp(r.p); if (!d) continue;
     const xy = Array.isArray(d.tile) ? d.tile : Array.isArray(d.xy) ? d.xy : null;   // R5: a named place's tile is xy (the snapshot's)
@@ -684,6 +701,11 @@ function readTalkPending(db, member, S) {
       WHERE member_id = ? AND kind = 'state_snapshot' AND json_extract(payload_json, '$.part') = 'talk' AND committed_sequence <= ? ORDER BY event_id DESC LIMIT 1`).get(member, S);
   return t && t.done === 0 ? `${t.b}/${t.t}` : null;
 }
+function readCellsPending(db, member, S) {
+  const t = stmt(db, `SELECT json_extract(payload_json, '$.done') AS done, json_extract(payload_json, '$.next') AS n, json_extract(payload_json, '$.total') AS tot FROM events
+      WHERE scope = 'member' AND member_id = ? AND kind = 'state_snapshot' AND json_extract(payload_json, '$.part') = 'travel_cells' AND committed_sequence <= ? ORDER BY event_id DESC LIMIT 1`).get(member, S);
+  return t && t.done === 0 ? `${t.n}/${t.tot}` : null;
+}
 function heardOfDb(u, member) {
   if (u.raw && u.raw.ver === u.ver) return u.raw.v;
   const c = u.c, playOf = (h) => {
@@ -790,7 +812,7 @@ export function readDb({ file, world, member, game, joinEnd = false, timeoutMs =
     const ms = { db_build: +(performance.now() - tRead).toFixed(2), db_open: +(tRead - t0).toFixed(2) };
     if (generation) return { ok: false, why: 'generation', detail: `${boundary.generation}`, boundary, ms };
     if (!m || !c.index.chk.n) return { ok: false, why: 'no_member', boundary, ms };
-    const r = { ok: true, boundary, cache: c, known, points, pointTimes, goneAt, spatial: null, heard: null, preLine: 0, nearby: null, rejected, rejectedShared, lastCommitUtc: lastCommit ? Number(lastCommit.committed_utc) : null, since: sinceRow ? Number(sinceRow.committed_utc) : null, newEvents, ms };
+    const r = { ok: true, boundary, cache: c, known, points, pointTimes, goneAt, spatial: null, heard: null, preLine: 0, cellsPending: null, nearby: null, rejected, rejectedShared, lastCommitUtc: lastCommit ? Number(lastCommit.committed_utc) : null, since: sinceRow ? Number(sinceRow.committed_utc) : null, newEvents, ms };
     // B11 (design 2.1-2.4): the LINKS sections' sources at the same boundary — only those the decision reads, and none when
     // the checks already send it to the files
     const tSp = performance.now();
@@ -800,6 +822,7 @@ export function readDb({ file, world, member, game, joinEnd = false, timeoutMs =
     // (기억DB 빠르게: the parts kept in the row cache and read on — a read that fails half way drops the cache, as readEvents' does)
     try {
       if (links.heard && !(r.talkPending = readTalkPending(db, member, S))) { const utt = readHeard(db, c, member, S); r.heard = heardOfDb(utt, member); r.preLine = utt.preLine; }
+      if (links.spatial) r.cellsPending = readCellsPending(db, member, S);
       if (!gate || gate(r)) {
         if (links.spatial) r.spatial = readSpatial(db, c, member, game, S, P);
         if (links.nearby) r.nearby = readNearby(db, member, S, c);
@@ -825,14 +848,14 @@ export class DbStore extends FileStore {
     const index = read.cache.index;
     const statePlay = Number.isFinite(fileState?.statePlay) ? fileState.statePlay : null;
     super(index, { ...fileState, play: statePlay == null ? index.maxPlay : Math.max(index.maxPlay, statePlay), known: undefined, view: undefined, viewNote: undefined });
-    this.db = { boundary: read.boundary, known: read.known, points: read.points, spatial: read.spatial, heard: read.heard, talkPending: read.talkPending, nearby: read.nearby, goneAt: read.goneAt };
+    this.db = { boundary: read.boundary, known: read.known, points: read.points, spatial: read.spatial, heard: read.heard, talkPending: read.talkPending, cellsPending: read.cellsPending, nearby: read.nearby, goneAt: read.goneAt };
   }
   known() { return this.db.known; }
   memPoints() { return this.db.points; }
   // B11 (design 2.1-2.4; design-v3 3.4): the LINKS sections from the database, read at the decision's boundary.
   // spatial(): FileStore.spatial's lists (a copy each call: the query marks the dead ends on them); heard(): FileStore.heard's
   // shape (the same object for the decision, as heardOf's cache expects of a store); nearby(run): {known, names} or null.
-  spatial() { const s = this.db.spatial; if (!s) throw new Error('DbStore.spatial: not read for this decision (LINKS.spatial off at its start)'); return { ...s, farm: readFarmPlots(this.dir), exits: s.exits.map((e) => ({ ...e })) }; }
+  spatial() { const s = this.db.spatial; if (!s) throw new Error(this.db.cellsPending ? `DbStore.spatial: not read (the cells sync still putting spatial_cells in: ${this.db.cellsPending})` : 'DbStore.spatial: not read for this decision (LINKS.spatial off at its start)'); return { ...s, farm: readFarmPlots(this.dir), exits: s.exits.map((e) => ({ ...e })) }; }
   heard() { const h = this.db.heard; if (h == null) throw new Error(this.db.talkPending ? `DbStore.heard: not read (the talk part still putting the chat file in: ${this.db.talkPending})` : 'DbStore.heard: not read for this decision (LINKS.heard off at its start)'); return h && (h.lines.length || h.extraCount) ? h : null; }   // nothing heard: null (as no world talk file)
   nearby(run) { return this.db.nearby?.get(run) ?? null; }
   // (G4: the exit records' newest event times, the H8 window)

@@ -14,6 +14,18 @@ export function bridgeHome(env = process.env) {
   return path.join(env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'), 'CoreKeeperAIBridge');
 }
 
+// Whether setupDir lives inside Steam Workshop's managed item folder (updates wipe untracked files there).
+export const isWorkshopSetupDir = (setupDir = SETUP_DIR) => /[\\/]steamapps[\\/]workshop[\\/]content[\\/]/i.test(String(setupDir || ''));
+
+// Where node_modules (pinned CLIs & SDKs) lives: keep setupDir when node_modules is already there,
+// otherwise use <bridgeHome>/deps if present (or when running from Steam Workshop).
+export function resolveCliDir(env = process.env, setupDir = SETUP_DIR) {
+  if (fs.existsSync(path.join(setupDir, 'node_modules'))) return setupDir;
+  const homeDeps = path.join(bridgeHome(env), 'deps');
+  if (fs.existsSync(path.join(homeDeps, 'node_modules')) || isWorkshopSetupDir(setupDir)) return homeDeps;
+  return setupDir;
+}
+
 // Whether file is inside <cliDir>/node_modules (module lookup also climbs to the folders above, never used here).
 // Both paths are compared as real paths: a junction or link on the way to the setup folder does not move it.
 export function insideSetup(file, cliDir = SETUP_DIR) {

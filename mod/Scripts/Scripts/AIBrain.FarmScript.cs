@@ -49,6 +49,8 @@ public static partial class AIBrain
         public bool AnyWalking;
         public bool BudgetExhausted;
         public bool PeerClaimedDeferred;
+        public bool TransientBlockedDeferred;
+        public string TransientBlockedWhy = "";
         public string SelectedPlantSeed = "";
         public int EligibleCount;
         public List<int2> HeldTiles = new List<int2>();
@@ -57,6 +59,7 @@ public static partial class AIBrain
         // InViewPlotsToNote without the plots that have work in this build (FarmWorkTiles)
         public List<int2> InViewIdlePlots = new List<int2>();
         public int DryBareCount;
+        public bool HasWaterWorkLeft;
         public int HarvestWaitSec;
         public bool FarmPlanExists;
         public int BagSeedCount, BagBlockCount, BagToolCount;
@@ -649,8 +652,9 @@ public static partial class AIBrain
             if (string.IsNullOrEmpty(mode) || mode == "harvest")
             {
                 var hReq = string.IsNullOrEmpty(mode) ? SubReq(request, "harvest") : request;
-                var hc = AIFarm.MakeActCandidateForScript(server, player, o, hReq, snap, out int hElig, out var hHeld, out bool hPeerAll);
+                var hc = AIFarm.MakeActCandidateForScript(server, player, o, hReq, snap, out int hElig, out var hHeld, out bool hPeerAll, out bool hTransAll, out string hTransWhy);
                 if (hPeerAll) box.PeerClaimedDeferred = true;
+                if (hTransAll) { box.TransientBlockedDeferred = true; if (string.IsNullOrEmpty(box.TransientBlockedWhy)) box.TransientBlockedWhy = hTransWhy; }
                 if (mode == "harvest") { box.EligibleCount = hElig; box.HeldTiles = hHeld; }
                 if (hc != null)
                 {
@@ -728,8 +732,9 @@ public static partial class AIBrain
                 {
                     var ch = ranked[i];
                     if (ch.Source != FarmSeedSource.Bag || !seenPlantSeeds.Add(ch.Seed)) continue;
-                    AIFarm.MakePlantCandidatesForScript(server, player, o, pReq, snap, ch.Seed, seederBlocked, out var seederCand, out var handCand, out bool pPeerAll);
+                    AIFarm.MakePlantCandidatesForScript(server, player, o, pReq, snap, ch.Seed, seederBlocked, out var seederCand, out var handCand, out bool pPeerAll, out bool pTransAll, out string pTransWhy);
                     if (pPeerAll) box.PeerClaimedDeferred = true;
+                    if (pTransAll) { box.TransientBlockedDeferred = true; if (string.IsNullOrEmpty(box.TransientBlockedWhy)) box.TransientBlockedWhy = pTransWhy; }
                     if (seederCand != null)
                     {
                         AddCand(seederCand, new FarmRowMeta
@@ -814,8 +819,9 @@ public static partial class AIBrain
             if (string.IsNullOrEmpty(mode) || mode == "water")
             {
                 var wReq = string.IsNullOrEmpty(mode) ? SubReq(request, "water") : request;
-                var wc = AIFarm.MakeActCandidateForScript(server, player, o, wReq, snap, out int wElig, out var wHeld, out bool wPeerAll);
+                var wc = AIFarm.MakeActCandidateForScript(server, player, o, wReq, snap, out int wElig, out var wHeld, out bool wPeerAll, out bool wTransAll, out string wTransWhy);
                 if (wPeerAll) box.PeerClaimedDeferred = true;
+                if (wTransAll) { box.TransientBlockedDeferred = true; if (string.IsNullOrEmpty(box.TransientBlockedWhy)) box.TransientBlockedWhy = wTransWhy; }
                 if (mode == "water") { box.EligibleCount = wElig; box.HeldTiles = wHeld; }
                 if (wc != null)
                 {
@@ -829,24 +835,40 @@ public static partial class AIBrain
                 }
             }
 
-            // 6. Fill + FillWalk.
-            if (string.IsNullOrEmpty(mode) || mode == "fill")
+            // 6. Fill + FillWalk (for mode == "water", only when the can is below one use AND watering work remains).
+            if (mode == "water")
             {
-                var fReq = string.IsNullOrEmpty(mode) ? SubReq(request, "fill") : request;
-                var fc = AIFarm.MakeActCandidateForScript(server, player, o, fReq, snap, out int fElig, out var fHeld, out _);
+                bool hasWork = box.EligibleCount > 0
+                    || AIFarm.TryTileWalkTarget(server, player, o.pos, request, out _, out _)
+                    || (snap.plots > 0 && AIFarm.FieldOutOfViewForScript(request, o.pos, out _, out _));
+                if (!hasWork)
+                {
+                    AIFarm.UncheckedPlotsReadOnly(server, o.pos, request, snap, out _, out var farUncheckedWater);
+                    if (farUncheckedWater.Count > 0) hasWork = true;
+                }
+                box.HasWaterWorkLeft = hasWork;
+            }
+            bool supplyFill = string.IsNullOrEmpty(mode)
+                || mode == "fill"
+                || (mode == "water" && box.HasCan && box.CanWater < AIFarm.WaterPerUse && box.HasWaterWorkLeft);
+            if (supplyFill)
+            {
+                var fReq = mode == "fill" ? request : FillSubReq(request, detachGoal: mode == "water");
+                var fc = AIFarm.MakeActCandidateForScript(server, player, o, fReq, snap, out int fElig, out var fHeld, out _, out _, out _);
                 if (mode == "fill") { box.EligibleCount = fElig; box.HeldTiles = fHeld; }
                 if (fc != null)
                 {
+                    if (mode == "water") fc.progress = true;
                     AddCand(fc, new FarmRowMeta
                     {
                         Role = FarmRole.Fill,
                         TileX = fc.tile.x,
                         TileY = fc.tile.y,
-                        IsDesignated = designated,
+                        IsDesignated = mode == "fill" && designated,
                     });
                 }
                 if (AIFarmPlotOrder.CanWantsWater(box.HasCan, box.CanWater, box.CanMax)
-                    && !(request.Where != null && request.Where.StartsWith("tile:", StringComparison.Ordinal)))
+                    && !(mode == "fill" && request.Where != null && request.Where.StartsWith("tile:", StringComparison.Ordinal)))
                 {
                     var waters = AIFarm.FillWaterWalkOrder(o.pos, snap);
                     for (int i = 0; i < waters.Count; i++)
@@ -874,8 +896,9 @@ public static partial class AIBrain
             if (string.IsNullOrEmpty(mode) || mode == "hoe")
             {
                 var hoeReq = string.IsNullOrEmpty(mode) ? SubReq(request, "hoe") : request;
-                var hoec = AIFarm.MakeActCandidateForScript(server, player, o, hoeReq, snap, out int hoeElig, out var hoeHeld, out bool hoePeerAll);
+                var hoec = AIFarm.MakeActCandidateForScript(server, player, o, hoeReq, snap, out int hoeElig, out var hoeHeld, out bool hoePeerAll, out bool hoeTransAll, out string hoeTransWhy);
                 if (hoePeerAll) box.PeerClaimedDeferred = true;
+                if (hoeTransAll) { box.TransientBlockedDeferred = true; if (string.IsNullOrEmpty(box.TransientBlockedWhy)) box.TransientBlockedWhy = hoeTransWhy; }
                 if (mode == "hoe") { box.EligibleCount = hoeElig; box.HeldTiles = hoeHeld; }
                 if (hoec != null)
                 {
@@ -1142,6 +1165,21 @@ public static partial class AIBrain
         var q = baseReq.Copy();
         q.Mode = subMode;
         if (string.IsNullOrEmpty(q.Where)) q.Where = "farm";
+        return q;
+    }
+
+    private static LifeSelection FillSubReq(LifeSelection baseReq, bool detachGoal)
+    {
+        var q = baseReq.Copy();
+        q.Mode = "fill";
+        q.Where = "";
+        q.Item = "";
+        if (detachGoal)
+        {
+            q.MatchesGoal = false;
+            q.Goal = null;
+            q.RequestedCount = 1;
+        }
         return q;
     }
 
@@ -1545,6 +1583,7 @@ public static partial class AIBrain
             CanWantsWater = box != null && AIFarmPlotOrder.CanWantsWater(box.HasCan, box.CanWater, box.CanMax),
             DryCount = snap?.dry.Count ?? 0,
             WaterBareCount = box?.DryBareCount ?? 0,
+            HasWaterWorkLeft = box?.HasWaterWorkLeft ?? false,
             WaterTileCount = 0,
             WaterKnownCount = AIFarm.KnownWaterCount,
             SeedsAvail = snap?.SeedsAvail ?? false,
@@ -1560,6 +1599,8 @@ public static partial class AIBrain
             MinimalBuild = minimal,
             FilteredAllFarmRows = box != null && box.SuppliedFarmKeys.Count > 0 && survivingFarmRows == 0,
             PeerClaimedDeferred = box?.PeerClaimedDeferred ?? false,
+            TransientBlockedDeferred = box?.TransientBlockedDeferred ?? false,
+            TransientBlockedWhy = box?.TransientBlockedWhy ?? "",
             SelectedPlantSeed = settledPlantSeed,
             AutoFillWater = box != null && AIFarmPlotOrder.CanWantsWater(box.HasCan, box.CanWater, box.CanMax),
             BagSeedCount = box?.BagSeedCount ?? 0,

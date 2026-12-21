@@ -108,7 +108,13 @@ public static partial class AIMemSql
         // review-chatinc-2 사소-3: the off file not readable — on (the default), said once in the log
         try { on = !AIFileFlags.Exists(Path.Combine(Root, OffFile)); }
         catch (Exception e) { if (!_offFileSaid) { _offFileSaid = true; AIPlayerSpikeMod.Log($"MEMSQL: {OffFile} could not be checked ({e.GetType().Name}: {e.Message}); the memory database stays on (the default)"); } }
-        if (!on || string.IsNullOrEmpty(world) || string.IsNullOrEmpty(member)) return null;
+        if (!on)
+        {
+            if (_writer != null) StopWriter("memsql.off");
+            _off = true;
+            return null;
+        }
+        if (string.IsNullOrEmpty(world) || string.IsNullOrEmpty(member)) return null;
         try
         {
             if (_writer != null && _world != world) StopWriter("world change");
@@ -151,7 +157,7 @@ public static partial class AIMemSql
     {
         var w = _writer; if (w == null) return;
         _lastT = Time.realtimeSinceStartup;
-        if (_talkOwed.Count > 0) { var owed = _talkOwed.ToArray(); _talkOwed.Clear(); foreach (var o in owed) TalkAgain(o); }   // chatinc: kept by a flush
+        if (_moreOwed.Count > 0) { var owed = _moreOwed.ToArray(); _moreOwed.Clear(); foreach (var o in owed) ContinueMore(o); }   // kept by a flush
         w.Pump(l => AIPlayerSpikeMod.Log(l), Ack);
         if ((w.Refused != null || w.Dead) && !_refusedSaid)
         {
@@ -171,22 +177,32 @@ public static partial class AIMemSql
     // feed has the values; the member still attached to this writer, the writer not off). A flush (a leave) only keeps such an
     // ACK (AckFlush: the flush is not made longer by new chunks; the next Pump posts it); a stop (world change, the exit, the
     // mod's shutdown) drops it — the cursor keeps where it got to and the next attach reads on
-    private static readonly List<AIMemAck> _talkOwed = new List<AIMemAck>();
+    private static readonly List<AIMemAck> _moreOwed = new List<AIMemAck>();
     private static void Ack(AIMemAck a)
     {
         AckSay(a);
-        TalkAgain(a);
+        ContinueMore(a);
     }
 
-    private static void TalkAgain(AIMemAck a)
+    private static void ContinueMore(AIMemAck a)
     {
-        if (a.More && a.Member != null && !_off && _writer != null && _members.TryGetValue(a.Member, out var m)) m.feed.TalkAgain(a);
+        if (a.Member == null || _writer == null || !_members.TryGetValue(a.Member, out var m)) return;
+        if (!a.More)
+        {
+            if (a.Kind == "cells_sync") m.feed.CellsDone(a);
+            return;
+        }
+        if (_off) return;
+        if (a.Kind == "cells_sync") m.feed.CellsAgain(a);
+        else if (a.Kind == "exp_backfill") m.feed.BackfillAgain(a);
+        else m.feed.TalkAgain(a);
     }
 
     private static void AckFlush(AIMemAck a)
     {
         AckSay(a);
-        if (a.More) _talkOwed.Add(a);
+        if (a.More) _moreOwed.Add(a);
+        else if (a.Kind == "cells_sync" && a.Member != null && _members.TryGetValue(a.Member, out var m)) m.feed.CellsDone(a);
     }
 
     // an ACK that is not a success (rejected: resolved without its rows; conflict: another batch under a committed id) is
@@ -226,7 +242,7 @@ public static partial class AIMemSql
         foreach (var m in _members.Values) { try { FlushCells(m, nowUnix); if (m.observing) { m.observing = false; m.feed.End(); } } catch { } }
         try { Life.Stop(w, why, l => AIPlayerSpikeMod.Log(l), AckSay, timeoutMs, joinMs); }
         catch (Exception e) { AIPlayerSpikeMod.LogError("MEMSQL: stop failed", e); }
-        _writer = null; _world = null; _members.Clear(); _talkOwed.Clear(); _server = null; _worldFeed = null;
+        _writer = null; _world = null; _members.Clear(); _moreOwed.Clear(); _server = null; _worldFeed = null;
     }
 
     // B0b: a line written at once past the log queue; any thread (the writer's own when it closes on a fault)

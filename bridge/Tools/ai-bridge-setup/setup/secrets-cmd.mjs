@@ -6,10 +6,10 @@ import { childEnv } from '../../ai-bridge/llm/run.mjs';
 import { putSecret, dropSecret } from '../../ai-bridge/llm/secrets.mjs';
 import * as C from '../../ai-bridge/llm/claude-cli.mjs';
 import * as X from '../../ai-bridge/llm/codex-cli.mjs';
-import { gatesOpen, clearWindow, makeHome, cleanSecret, storeLine } from './common.mjs';
+import { gatesOpen, clearWindow, makeHome, cleanSecret, storeLine, cliDirOf } from './common.mjs';
 
-const claudeBinOf = (ctx) => ctx.bins.claude || C.claudeBin(ctx.setupDir);
-const codexBinOf = (ctx) => ctx.bins.codex || X.codexBin(ctx.setupDir);
+const claudeBinOf = (ctx) => ctx.bins.claude || C.claudeBin(cliDirOf(ctx));
+const codexBinOf = (ctx) => ctx.bins.codex || X.codexBin(cliDirOf(ctx));
 export const TOKEN_RE = /^sk-ant-oat[\w-]{20,}$/;
 const TOKEN_FALLBACK_RE = /^\S{20,}$/;
 const KEYS = { anthropic: 'anthropic_key', openai: 'openai_key', celeris: 'celeris_key' };

@@ -414,15 +414,34 @@ public sealed partial class CombatScriptSkill
         }
         if (rDodge)
         {
-            bool jumpOrCharge = chargeDodge != "" || (target != null && (JumpKind(target) || CommitKind(target)));
-            var rpick = AICombatRange.Arbitrate(_rLast, _rm, new V2(sense.Me.x, sense.Me.z), P.Walk * sense.MySlow, dodge, new V2(o.MoveX, o.MoveY), false,
-                target != null, target != null ? new V2(target.Pos.x, target.Pos.z) : new V2(0f, 0f), out V2 rmv, out _, jumpOrCharge ? -1f : MeleeIn(target), jumpOrCharge ? 0f : target != null ? target.Zone : 0f, GroundNow(server, player, sense, now));
-            if (rpick == AICombatRange.OverPick.Range || rpick == AICombatRange.OverPick.StandClear || rpick == AICombatRange.OverPick.Slide || rpick == AICombatRange.OverPick.WaitShot)
+            bool takeRange = false;
+            float2 rangeMv = rMove;
+            if (_rLastLive)
+            {
+                if (!_rLast.Hold && math.lengthsq(rMove) > 1e-6f
+                    && (!dodge || target == null || math.dot(rMove, sense.Me.xz - target.Pos.xz) >= 0f))
+                {
+                    NoteLiveDodgeUsed("flee", sense.Hp);
+                    takeRange = true;
+                }
+            }
+            else
+            {
+                bool jumpOrCharge = chargeDodge != "" || (target != null && (JumpKind(target) || CommitKind(target)));
+                var rpick = AICombatRange.Arbitrate(_rLast, _rm, new V2(sense.Me.x, sense.Me.z), P.Walk * sense.MySlow, dodge, new V2(o.MoveX, o.MoveY), false,
+                    target != null, target != null ? new V2(target.Pos.x, target.Pos.z) : new V2(0f, 0f), out V2 rmv, out _, jumpOrCharge ? -1f : MeleeIn(target), jumpOrCharge ? 0f : target != null ? target.Zone : 0f, GroundNow(server, player, sense, now));
+                if (rpick == AICombatRange.OverPick.Range || rpick == AICombatRange.OverPick.StandClear || rpick == AICombatRange.OverPick.Slide || rpick == AICombatRange.OverPick.WaitShot)
+                {
+                    takeRange = true;
+                    rangeMv = new float2(rmv.x, rmv.y);
+                }
+            }
+            if (takeRange)
             {
                 bool inDoor = _fWalk != null && _fWalk.InDoorStep;
                 if (!_fDodging) { _fDodging = true; _fDodgedInDoor = inDoor; _turn = 0; StopWalk(); }
                 else if (inDoor) _fDodgedInDoor = true;
-                return WithFleeEat(server, player, sense, now, RangeFleeInput(server, player, sense, new float2(rmv.x, rmv.y), now));
+                return WithFleeEat(server, player, sense, now, RangeFleeInput(server, player, sense, rangeMv, now));
             }
         }
         var dodgeFoe = chargeDodge != "" && chargeFoe != null ? chargeFoe : target;
@@ -435,6 +454,15 @@ public sealed partial class CombatScriptSkill
             else if (inDoor) _fDodgedInDoor = true;
             if (sideStand) { if (dodgeFoe != null) bi.face = new float2(dodgeFoe.Pos.x - sense.Me.x, dodgeFoe.Pos.z - sense.Me.z); return WithFleeEat(server, player, sense, now, bi); }
             bi.move = Walk(server, player, sense, new float2(o.MoveX, o.MoveY), now);
+            if (rDodge && _rLastLive && !RangeKeepsClear(sense, bi.move))
+            {
+                float meleeIn = chargeDodge == "" && target != null && !JumpKind(target) && !CommitKind(target) ? MeleeIn(target) : -1f;
+                if (meleeIn < 0f || meleeIn - Math.Max(0f, _rLast.ImpactIn) - AICombatRange.PassWait >= AICombatRange.MeleeOutSeconds)
+                {
+                    bi.move = float2.zero;
+                    StopWalk();
+                }
+            }
             bi.face = math.lengthsq(bi.move) > 1e-6f ? bi.move : new float2(o.FaceX, o.FaceY);
             return WithFleeEat(server, player, sense, now, bi);
         }
@@ -514,6 +542,7 @@ public sealed partial class CombatScriptSkill
             else
             {
                 bi.move = Walk(server, player, sense, to - sense.Me.xz, now);
+                if (rDodge && !RangeKeepsClear(sense, bi.move)) { bi.move = float2.zero; StopWalk(); }
                 if (math.lengthsq(bi.move) > 1e-6f) bi.face = bi.move;
                 return WithFleeEat(server, player, sense, now, bi);
             }
@@ -526,6 +555,7 @@ public sealed partial class CombatScriptSkill
         // ---- the walk
         AICombatFlee.OffPath(sense.Me.x, sense.Me.z, _fPath, _fSeg, out _fSeg);
         var ns = _fWalk.Step(server, player, now, out var walkIn, holdSlot: bi.slot);
+        if (ns == WalkStatus.Moving && _fWalk.InDoorStep && rDodge && !RangeKeepsClear(sense, walkIn.move)) { walkIn.move = float2.zero; StopWalk(); return WithFleeEat(server, player, sense, now, walkIn); }
         if (ns == WalkStatus.Moving && _fWalk.InDoorStep) { PauseEatForDoor(now); _turn = 0; StopWalk(); return walkIn; }
         float2 move = walkIn.move;
         if (ns == WalkStatus.Arrived)
