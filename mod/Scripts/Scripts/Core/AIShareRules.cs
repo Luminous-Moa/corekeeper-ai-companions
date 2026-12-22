@@ -513,6 +513,8 @@ public static class AIShareBases
     // test goes through here — the base design's InMain (MainAt), the base walls (AIBaseWalls.InAny → InBaseAt), the idle work's inside,
     // the places' '기지 안' words too.
     public static Func<ShareBase, float, float, bool?> Area;
+    public static Func<ShareBase, float, float, int, bool?> AreaWithin;
+    public const int MainTidyMarginTiles = 15;
     public static bool InBase(ShareBase b, float x, float y, float r = R) => Area?.Invoke(b, x, y) ?? AIShareRules.InRadius(x, y, b.X, b.Y, r);
     /// <summary>C8: InBase for the callers that hold a base point only (bx, by) — LeavesBase · TeamStationToSee · the
     /// memory side's StandingBase. A whole-tile point asks Area (it answers by the point: the main base's range); else the radius.</summary>
@@ -570,10 +572,27 @@ public static class AIShareBases
     public static bool InAny(IList<ShareBase> bases, float x, float y, float r = R) => IndexAt(bases, x, y, r) >= 0;
     // the tidy's place (T1 · T2): inside the main base's radius (an outpost overlapping it does not take it away)
     public static bool InMain(IList<ShareBase> bases, float x, float y, float r = R) => InBase(Main(bases), x, y, r);
+    // Explicit bag tidy is allowed inside the main base or within marginTiles of its boundary (excluding outposts).
+    public static bool CanTidyAt(IList<ShareBase> bases, float x, float y, int marginTiles = MainTidyMarginTiles, float r = R)
+        => CanTidyAt(bases, x, y, marginTiles, r, Area, AreaWithin);
+    public static bool CanTidyAt(IList<ShareBase> bases, float x, float y, int marginTiles, float r,
+        Func<ShareBase, float, float, bool?> area, Func<ShareBase, float, float, int, bool?> areaWithin)
+    {
+        int at = IndexAt(bases, x, y, r, area);
+        if (at >= 0) return bases[at].Main;
+        var main = Main(bases);
+        bool? within = areaWithin?.Invoke(main, x, y, marginTiles);
+        if (within.HasValue) return within.Value;
+        bool? exact = area?.Invoke(main, x, y);
+        if (exact.HasValue) return exact.Value;
+        return AIShareRules.InRadius(x, y, main.X, main.Y, r + Math.Max(0, marginTiles));
+    }
     /// <summary>기지범위-판정-통일 (2026-11-26): (x, y) is the main base's — IndexAt names the main base: in its range (inside, edge, moat)
     /// even with an outpost nearer, else within r of it and no outpost nearer. The base design's InMain (AIBasePlanPlace.InMain: before
     /// it, StandingBase.main and AIBasePlan.Covers or 20 tiles, a test of its own).</summary>
-    public static bool MainAt(IList<ShareBase> bases, float x, float y, float r = R) { int i = IndexAt(bases, x, y, r); return i >= 0 && bases[i].Main; }
+    public static bool MainAt(IList<ShareBase> bases, float x, float y, float r = R) => MainAt(bases, x, y, r, Area);
+    public static bool MainAt(IList<ShareBase> bases, float x, float y, float r, Func<ShareBase, float, float, bool?> area)
+    { int i = IndexAt(bases, x, y, r, area); return i >= 0 && bases[i].Main; }
     // (x, y) and (x2, y2) lie in the same base (both inside one, nearest-base rule)
     public static bool SameBase(IList<ShareBase> bases, float x, float y, float x2, float y2, float r = R)
     {

@@ -180,6 +180,27 @@ public static class AIFarmPlotOrder
     }
 
     public static int FarmWait(float nextRipe) => nextRipe < 0f || nextRipe > WaitMaxSeconds ? 0 : math.clamp((int)math.ceil(nextRipe), 1, WaitStep);
+
+    // Rejects a default shared-field harvest step at acceptance when every plot is in view, nothing is ripe,
+    // and the next ripe crop exceeds WaitMaxSeconds (or no crop is growing toward ripe).
+    public static string HarvestAcceptRefusal(string mode, string where, int plots, int inView, int ripe, float nextRipeSeconds, int growing = 0, int dry = 0)
+    {
+        if (mode != "harvest") return null;
+        string w = AILifeGoalForm.Text(where);
+        if (w != null && w != "farm") return null;
+        if (plots <= 0 || inView < plots || ripe > 0) return null;
+        if (nextRipeSeconds >= 0f && nextRipeSeconds <= WaitMaxSeconds) return null;
+        if (nextRipeSeconds > WaitMaxSeconds)
+        {
+            int sec = (int)math.ceil(nextRipeSeconds);
+            return $"다 자란 작물 0칸, 가장 빠른 작물까지 {sec}초 남음({(int)WaitMaxSeconds}초 초과 대기 없음)";
+        }
+        if (growing > 0 && dry > 0)
+            return $"다 자란 작물 0칸, 자라는 작물 {growing}칸(물 안 준 칸 {dry}칸)으로 익을 시간 미정 — 수확할 작물 없음";
+        if (growing > 0)
+            return $"다 자란 작물 0칸, 자라는 작물 {growing}칸의 수확 가능 시점 미정 — 수확할 작물 없음";
+        return "다 자란 작물 0칸, 자라는 작물 없음 — 수확할 작물 없음";
+    }
     // farmdefect 1 (review M1, re-review R2): which empty farm steps say their facts at all — a plant step without an item
     // whose area still has empty plots is none (its seed is chosen in the life list); with no empty plot left it is
     public static bool EmptyStepAsked(string mode, string item, int eligible) => !(mode == "plant" && string.IsNullOrEmpty(item) && eligible > 0);

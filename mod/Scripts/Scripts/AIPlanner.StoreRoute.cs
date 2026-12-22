@@ -40,9 +40,9 @@ public static partial class AIPlanner
 
     private static List<PlanStep> TidyRows(World server, Entity player, out ChestBlock block)
     {
-        if (!AtMainBase(server, player))
+        if (!AtMainBaseForTidy(server, player))
         {
-            block = new ChestBlock(StepWhy.WrongWhere, "가방 정리는 본 기지에서만 가능 — 본 기지로 귀환한 뒤 다시 시도");
+            block = new ChestBlock(StepWhy.WrongWhere, "가방 정리는 본 기지(또는 본 기지 경계 15칸 이내)에서만 가능 — 본 기지로 귀환한 뒤 다시 시도");
             return null;
         }
         if (AIInventory.Gate(server, player) is string why)
@@ -144,7 +144,7 @@ public static partial class AIPlanner
                 AIPlayerSpikeMod.Log($"{head}: {r.Why} — not started ({line})");
                 if (origin != null) S.Plan.RouteTell(origin);
                 RouteFlush();
-                StepCannotStart(server, player, now, st, line, false);   // its words are the result's reason (why_ended), not an event of their own
+                StepCannotStart(server, player, now, st, line, false, new ChestBlock(StepWhy.NoChestRoom, line));   // its words are the result's reason (why_ended), not an event of their own
                 return true;
             }
             default:

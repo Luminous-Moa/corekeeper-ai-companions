@@ -84,6 +84,11 @@ public static class AIWindowLeg
         // gate touches unseen ground or the window's edge (the ground goes on past it — not a pocket shut by walls / water);
         // AtEdge: on the window's edge (the rest is past the window)
         public bool Front, Open, AtEdge, Unseen;   // Unseen: unseen ground next to the gate (D5 gives an inside target a leg only then)
+        public bool AllDrifted;                    // Candidates > 0, but every candidate's route exceeded DriftTiles
+        public bool ConfirmedDetour;               // In-window full route exceeding DriftTiles approved with zero fog ahead
+        public bool UnseenFound, UnseenTurned, UnseenAtEdge;
+        public (int x, int y) UnseenTile;
+        public double UnseenPlanDrift;
         public double GateH, PlanDrift;
         public int Candidates, Checked;
     }
@@ -159,12 +164,33 @@ public static class AIWindowLeg
         public bool Any => Unknown + ToolShort + Water + Other + Immune > 0;
     }
 
-    // the route's largest straight-line distance past best (the start is not on it)
+    public enum FullRouteVerdict { Accept, RejectFog, ConfirmedDetour }
+
+    // Evaluates an in-window full route during an active trip: routes drifting past DriftTiles are rejected when fog lies ahead, or approved as a confirmed detour when the target side is fully observed.
+    public static FullRouteVerdict JudgeFullRoute(List<(int x, int y)> route, (int x, int y) target, AILegHint hint, (int x, int y) start, int unknownFront, out double drift)
+    {
+        drift = 0;
+        if (route == null || hint == null || double.IsNaN(hint.Best)) return FullRouteVerdict.Accept;
+        double best = Math.Min(hint.Best, AITrip.Dist(start, target));
+        drift = RouteDrift(route, target, best);
+        if (drift <= DriftTiles) return FullRouteVerdict.Accept;
+        return unknownFront > 0 ? FullRouteVerdict.RejectFog : FullRouteVerdict.ConfirmedDetour;
+    }
+
+    // the route's largest straight-line distance past running best (the start is not on it)
     public static double RouteDrift(List<(int x, int y)> route, (int x, int y) target, double best)
     {
+        if (route == null || route.Count == 0) return 0;
+        double runBest = best;
         double m = double.NegativeInfinity;
-        if (route != null) foreach (var t in route) { double d = AITrip.Dist(t, target) - best; if (d > m) m = d; }
-        return route == null || route.Count == 0 ? 0 : m;
+        foreach (var t in route)
+        {
+            double dist = AITrip.Dist(t, target);
+            if (dist < runBest) runBest = dist;
+            double d = dist - runBest;
+            if (d > m) m = d;
+        }
+        return m;
     }
 
     // 검수 M3: the job's tables, reused (one per thread; a job takes them at its scan and gives them back when done)
@@ -189,25 +215,27 @@ public static class AIWindowLeg
         readonly (int x, int y) _lastDir;
         readonly List<(int x, int y)> _taboo = new List<(int x, int y)>();   // the hint's taboo places when the job began (검수 L3), less those round the start (M2)
         readonly int _w, _progressMin, _drift;
+        readonly bool _wantUnseen;
         readonly double _d0, _best;
         readonly long _width, _count;
         long _scan;
         Scratch _s; int _n;   // the candidates: a binary min-heap of keys (a pocket's end ? 1 : 0) << 62 | score << IdxBits | index
-        bool _hasAll, _hasSame; long _allKey, _sameKey; int _rounds;
+        bool _hasAll, _hasSame, _hasUnseen, _hasUnseenSame; long _allKey, _sameKey, _unseenKey, _unseenSameKey; int _rounds;
         public bool IsCompleted { get; private set; }
         public int LastStepWork { get; private set; }
         public Gate Result;
         public Facts Facts;
         public List<(int x, int y)> Route;   // start (left out) to the gate; null when none
+        public List<(int x, int y)> UnseenRoute;   // start (left out) to the best drift-compliant unseen-adjacent gate; null when none
         public double StartH => _d0;
         public double Best => _best;
         public int Rounds => _rounds;   // rounds of MaxCheck candidates looked at
 
         public FrontJob((int x, int y) start, (int x, int y) lo, (int x, int y) hi, (int x, int y) target, Dist dist, Func<(int x, int y), (int x, int y)> parent,
-            AILegHint hint = null, Classify classify = null, int w = W, int progressMin = ProgressMin, int drift = DriftTiles)
+            AILegHint hint = null, Classify classify = null, int w = W, int progressMin = ProgressMin, int drift = DriftTiles, bool wantUnseen = false)
         {
             _start = start; _lo = lo; _hi = hi; _target = target; _dist = dist; _parent = parent; _hint = hint; _classify = classify;
-            _w = w; _progressMin = progressMin; _drift = drift;
+            _w = w; _progressMin = progressMin; _drift = drift; _wantUnseen = wantUnseen;
             _d0 = AITrip.Dist(start, target);
             _best = hint != null && !double.IsNaN(hint.Best) ? Math.Min(hint.Best, _d0) : _d0;
             if (hint != null) { _lastDir = hint.LastDir; foreach (var p in hint.Taboo) if (Chebyshev(p, start) > TabooTiles) _taboo.Add(p); }
@@ -229,6 +257,7 @@ public static class AIWindowLeg
             if (!InWin(x, y)) return false;
             return _dist((int)x, (int)y, out g);
         }
+        bool SettledExpanded(long x, long y) => !(x == _target.x && y == _target.y) && Settled(x, y, out _);
         bool Toward(long x, long y) => AITrip.Dist(((int)x, (int)y), _target) < _d0;
         // a settled tile's neighbours: Open — the ground goes on past it (a neighbour outside the window, or one not settled that is unseen
         // ground); Shut — not open and a neighbour is shut ground (a tool-short wall, water, a blocked tile): a pocket's end. A tile whose
@@ -289,6 +318,7 @@ public static class AIWindowLeg
             if (Settled(x, y, out long g))
             {
                 Result.Settled++;
+                if (t == _target) return;
                 double h = AITrip.Dist(t, _target);
                 if (!(h < _d0 - _progressMin) || h > _best + _drift) return;
                 Result.Candidates++;
@@ -300,7 +330,7 @@ public static class AIWindowLeg
                 return;
             }
             if (_classify == null || !Toward(x, y)) return;
-            if (!(Settled(x + 1, y, out _) || Settled(x - 1, y, out _) || Settled(x, y + 1, out _) || Settled(x, y - 1, out _))) return;
+            if (!(SettledExpanded(x + 1, y) || SettledExpanded(x - 1, y) || SettledExpanded(x, y + 1) || SettledExpanded(x, y - 1))) return;
             switch (_classify(t.Item1, t.Item2))
             {
                 case Block.Unknown: Facts.Unknown++; break;
@@ -343,17 +373,25 @@ public static class AIWindowLeg
                     for (; _scan < end; _scan++) ScanOne(_scan);
                     continue;
                 }
-                if (_n > 0 && !(_hasAll && _hasSame))
+                bool mainDone = _hasAll && _hasSame;
+                bool unseenDone = !_wantUnseen || (_hasUnseen && _hasUnseenSame);
+                if (_n > 0 && !(mainDone && unseenDone))
                 {
                     long key = _s.Heap[0];
-                    // the choice is made: an open candidate found and the rest are pockets, or no same-way one can win any more
-                    if (_hasAll && (TierKey(_allKey) && !TierKey(key) || Score(key) * (1.0 - TurnGain) > Score(_allKey))) { _n = 0; continue; }
+                    bool mainCutoff = mainDone || (_hasAll && (TierKey(_allKey) && !TierKey(key) || Score(key) * (1.0 - TurnGain) > Score(_allKey)));
+                    bool unseenCutoff = unseenDone || !TierKey(key) || (_hasUnseen && Score(key) * (1.0 - TurnGain) > Score(_unseenKey));
+                    if (mainCutoff && unseenCutoff) { _n = 0; continue; }
                     Pop();
                     if (Result.Checked++ % MaxCheck == 0) _rounds++;
                     var t = TileOf(key & ((1L << IdxBits) - 1));
                     if (DriftTo(t) > _drift) continue;
                     if (!_hasAll) { _hasAll = true; _allKey = key; }
                     if (!_hasSame && Same(t) && TierKey(key) == TierKey(_allKey)) { _hasSame = true; _sameKey = key; }
+                    if (_wantUnseen && TierKey(key) && (!_hasUnseen || !_hasUnseenSame) && UnseenAt(t.Item1, t.Item2))
+                    {
+                        if (!_hasUnseen) { _hasUnseen = true; _unseenKey = key; }
+                        if (!_hasUnseenSame && Same(t)) { _hasUnseenSame = true; _unseenSameKey = key; }
+                    }
                     continue;
                 }
                 Finish();
@@ -378,6 +416,21 @@ public static class AIWindowLeg
                 Result.AtEdge = t.Item1 == _lo.x || t.Item1 == _hi.x || t.Item2 == _lo.y || t.Item2 == _hi.y;
                 Route = AIWindowLeg.Route(_start, t, _parent);
             }
+            else if (Result.Candidates > 0)
+            {
+                Result.AllDrifted = true;
+            }
+            if (_hasUnseen)
+            {
+                long uk; bool uturned;
+                if (_hasUnseenSame && !(Score(_unseenKey) < (1.0 - TurnGain) * Score(_unseenSameKey))) { uk = _unseenSameKey; uturned = false; }
+                else { uk = _unseenKey; uturned = !Same(TileOf(_unseenKey & ((1L << IdxBits) - 1))); }
+                var ut = TileOf(uk & ((1L << IdxBits) - 1));
+                Result.UnseenFound = true; Result.UnseenTile = ut; Result.UnseenTurned = uturned;
+                Result.UnseenPlanDrift = DriftTo(ut);
+                Result.UnseenAtEdge = ut.Item1 == _lo.x || ut.Item1 == _hi.x || ut.Item2 == _lo.y || ut.Item2 == _hi.y;
+                UnseenRoute = AIWindowLeg.Route(_start, ut, _parent);
+            }
             GiveScratch(_s); _s = null;
         }
     }
@@ -393,9 +446,10 @@ public static class AIWindowLeg
 
     // ---- the words (D2·D4): what is on the target's side — the unseen ground first; a tool-short wall is said to block only when
     // it is on the target's side (toolShortAll: every one the search met; the rest are said not to be on the target's side)
-    public static string BlockWords(Facts f, int toolShortAll = 0, string example = "", int damage = -1)
+    public static string BlockWords(Facts f, int toolShortAll = 0, string example = "", int damage = -1, bool allDrifted = false)
     {
         var parts = new List<string>();
+        if (allDrifted) parts.Add($"가까워지는 후보가 모두 헤맴 상한(+{DriftTiles}칸)을 넘음");
         if (f.Unknown > 0) parts.Add($"목표 쪽은 아직 못 본 땅(경계 {f.Unknown}칸)");
         string dmg = damage >= 0 ? $"추정 피해 {damage}" : "";
         if (f.ToolShort > 0) parts.Add($"목표 쪽 도구 부족 벽 {f.ToolShort}개{Paren(example, dmg)}");
@@ -407,9 +461,10 @@ public static class AIWindowLeg
         if (rest > 0 && f.ToolShort == 0) parts.Add($"그 밖에 본, 지금 가진 캐는 도구로 못 캐는 벽 {rest}개{Paren(dmg, "")}는 목표 쪽 길목이 아님");
         return string.Join("; ", parts);
     }
-    public static string BlockWordsShape(Facts f, int toolShortAll = 0, string example = "", int damage = -1)
+    public static string BlockWordsShape(Facts f, int toolShortAll = 0, string example = "", int damage = -1, bool allDrifted = false)
     {
         var parts = new List<string>();
+        if (allDrifted) parts.Add("가까워지는 후보가 모두 헤맴 상한(+#칸)을 넘음");
         if (f.Unknown > 0) parts.Add("목표 쪽은 아직 못 본 땅(경계 #칸)");
         string dmg = damage >= 0 ? "추정 피해 #" : "";
         if (f.ToolShort > 0) parts.Add($"목표 쪽 도구 부족 벽 #개{Paren(example, dmg)}");
@@ -429,7 +484,8 @@ public static class AIWindowLeg
         string fr = !front.Found ? "front=none"
             : $"front=({front.Tile.x},{front.Tile.y}) frontH={front.GateH.ToString("F0", c)} frontG={front.G} frontScore={front.Score} frontDrift={front.PlanDrift.ToString("F0", c)} frontTurned={(front.Turned ? 1 : 0)}";
         return $" kind={(frontUsed ? "front" : "edge")} gateH={gateH.ToString("F0", c)} planDrift={planDrift.ToString("F0", c)} gateScore={gateScore} {fr} cands={front.Candidates} checked={front.Checked} settled={front.Settled}"
-            + $" unknownFront={f.Unknown} toolShortFront={f.ToolShort} waterFront={f.Water} otherFront={f.Other}";
+            + $" unknownFront={f.Unknown} toolShortFront={f.ToolShort} waterFront={f.Water} otherFront={f.Other}"
+            + (front.AllDrifted ? " allDrifted=1" : "");
     }
     // TUNNEL-DIG (F0, D1 "캐는 게 더 빠를 때만"): a wall mined on a trip — the search's cost of it (1 + 2·hits, AITunnel CostOf) and
     // the time it took as walking tiles (secs × walk speed); ratio > 1: digging is slower than the cost says (the rule digs too much)

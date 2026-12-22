@@ -3,6 +3,8 @@
 // protocol envelope → logs. Reply keys live in protocol.mjs; member checks in preflight.mjs; server/CLIs in bridge.mjs.
 // Per-member decision memory (index, prefetch, search cap state) lives inside createPlan().
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import { createMemoryOpener, memoryIndex, runQueries, freezeQueries, linksFollow, isSpatialOn } from './memory.mjs';
 import { wantTilesFor } from './front.mjs';
 import { recallLoop, PrefetchStore, usageSum, CAP_WORDS } from './recall-loop.mjs';
@@ -31,7 +33,23 @@ const WORLD_RE = /^[0-9a-f]{32}$/;
 // before roleCheck; carries unasked facts into the member's next turn.
 // memTime (optional): true enables wall-clock time formatting (ctx.memTime) and logs mem_time: true.
 // sceneRecord (scene-record.mjs, optional): records raw body, memory cut, blocks, and built prompt to logs/scenes/.
-export function createPlan({ MEMBERS, cfg, call, game, briefFor, busy, preflight, log, recallLog, lat, p90Sec, DEADLINE_SEC, selector = null, promptDump = null, front = null, lastJoin = null, nsobs = null, memRead = null, memTime = false, lasting = null, roleCheck = null, failRecheck = null, sceneRecord = null, onSideWarnings = null }) {
+export function createPlan({ MEMBERS, cfg, call, game, briefFor, busy, preflight, log, recallLog, lat, p90Sec, DEADLINE_SEC, selector = null, promptDump = null, front = null, lastJoin = null, nsobs = null, memRead = null, memTime = false, lasting = null, roleCheck = null, failRecheck = null, sceneRecord = null, onSideWarnings = null, multiMember = undefined }) {
+  const explicitMultiMember = typeof multiMember === 'boolean' ? multiMember : undefined;
+  const resolveMultiMember = (body, worldValid) => {
+    if (typeof body?.multi_member === 'boolean') return body.multi_member;
+    if (explicitMultiMember !== undefined) return explicitMultiMember;
+    if (worldValid && cfg?.aiPlayers) {
+      try {
+        const raw = fs.readFileSync(path.join(cfg.aiPlayers, body.world, 'settings.json'), 'utf8').replace(/^\uFEFF/, '');
+        const d = JSON.parse(raw);
+        if (Array.isArray(d?.members)) {
+          const unique = new Set(d.members.filter((id) => typeof id === 'string' && Object.hasOwn(MEMBERS, id)));
+          return unique.size > 1;
+        }
+      } catch { /* absent or unreadable settings.json falls back to report-based hasCoopTeam */ }
+    }
+    return undefined;
+  };
   const openMemory = createMemoryOpener(viewForCall, undefined, memRead);
   const itemNames = createItemNames(game);
   const memberNames = Object.fromEntries(Object.entries(MEMBERS).map(([id, m]) => [id, m.name]));
@@ -170,8 +188,9 @@ export function createPlan({ MEMBERS, cfg, call, game, briefFor, busy, preflight
         : '';
       // ---- prompt selection and first turn assembly (assemble.mjs): keeps brief fixed as system prompt and puts varying parts at the turn head.
       const canRecall = !noSearch && budget > 0 && isSpatialOn();
+      const callMultiMember = resolveMultiMember(body, worldValid);
       const A = assemble({ selector, body, itemNames, brief: briefOf(), index, searchNote, lasting: lastingIn?.block || '', resultChain, blocks: blk },
-        { pk, report, view: ctx?.view || null, name: MEMBERS[member].name, hostName: ctx?.store.meta().hostName || '', recall: !!index || !noSearch, canRecall, mem: ctx, nowSec: asOfSec(body, recvAt), side });
+        { pk, report, view: ctx?.view || null, name: MEMBERS[member].name, hostName: ctx?.store.meta().hostName || '', recall: !!index || !noSearch, canRecall, mem: ctx, nowSec: asOfSec(body, recvAt), side, multiMember: callMultiMember });
       const { brief, sel, selErr, turnBody, facts, prefetched, turn: baseTurn } = A;
       if (onSideWarnings) {
         onSideWarnings({
@@ -197,7 +216,7 @@ export function createPlan({ MEMBERS, cfg, call, game, briefFor, busy, preflight
       if (sceneRecord?.on()) {
         try {
           sceneRecord.write({ body, recvAt, member, name: MEMBERS[member].name, ctx, joinEnd, memTime: memTime === true, memoryIndex: !!cfg.memoryIndex,
-            select: { on: !!sel, error: selErr || undefined, switches: sel ? sel.log.switches : selector?.switches() || null, recall: !!index || !noSearch, canRecall, hostName: ctx?.store.meta().hostName || '', log: sel ? sel.log : null },
+            select: { on: !!sel, error: selErr || undefined, switches: sel ? sel.log.switches : selector?.switches() || null, recall: !!index || !noSearch, canRecall, multiMember: callMultiMember, hostName: ctx?.store.meta().hostName || '', log: sel ? sel.log : null },
             blocks: { index, ...blk, searchNote, lasting: lastingIn?.block || '', resultChain },
             out: { brief, turn: baseTurn, sys_hash: sysHash } });
         } catch (e) { console.error(`scene-record: ${String(e?.message || e).slice(0, 200)}`); }   // the record never stops a decision
@@ -247,10 +266,10 @@ ${fail.facts}` : baseTurn, budget, recvAt, deadlineMs: DEADLINE_SEC * 1000, p90S
       const r = loop.last || { ok: false, text: '', ms: 0, detail: loop.detail || '' };
       const answer = loop.answer || null;
       const lastingFields = lasting && answer ? lasting.take(answer) : null;   // before shape() and the envelope: never to the mod
-      if (selector && answer) { try { selector.note(pk, answer); } catch { /* never fails a decision */ } }   // its goal kinds bring their usage sections with the next reports
       const countIsDropped = [];   // count_is and invalid maintain.where values stripped by shape() (logged; answer is kept)
       const shapeDrops = [...(loop.nameDrops || [])];
       const bad = loop.error ? null : (loop.nameError || shape(answer, countIsDropped, shapeDrops));
+      if (selector && answer) { try { selector.note(pk, answer); } catch { /* never fails a decision */ } }   // after shape(): normalized goal kinds bring their usage sections with the next reports
       const error = loop.error === 'cli' ? cliErr(r.detail || '', r.error) : loop.error ? loop.error : bad ? 'parse' : null;
       if (loop.capHit && error === 'parse') capHitLast.add(pk);
       const usage = usageSum(loop.calls) || r.usage;   // all calls of this decision (each sends the whole prompt again)

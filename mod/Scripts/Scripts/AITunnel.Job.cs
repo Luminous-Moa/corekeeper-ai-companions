@@ -288,7 +288,7 @@ public static partial class AITunnel
                         phase = 3;
                         break;
                     case 3:
-                        if (!useShared && (!validateOnCompletion || material) && !PlanBatch.MergeOff && closeWall == null && banFill == null && !strictEdge && maxFills < 0)
+                        if (!useShared && (!validateOnCompletion || material) && !PlanBatch.MergeOff && closeWall == null && banFill == null && !strictEdge && maxFills < 0 && (legHint == null || double.IsNaN(legHint.Best)))
                         {
                             var g = batch.MergeGroupFor(plan.damage, walkOnly, noExplosive, noFill, allowEdge);
                             bool closedPass = !allowEdge;
@@ -302,6 +302,7 @@ public static partial class AITunnel
                     case 5:
                         ReadSearchResult();
                         if (found == null && batch.WindowRadius > 0 && WindowLeg()) { phase = 11; break; }   // 모드성능 S4: a far target's first leg (one unit: ≤ 4·2R edge reads + the leg's parents); farleg: the front scan stepped (phase 11)
+                        if (found != null && batch.WindowRadius > 0 && CheckFullRouteDrift()) { phase = 11; break; }
                         if (plan.passes == 2) TwoPass++;
                         phase = found == null ? 8 : 6;
                         break;
@@ -369,7 +370,7 @@ public static partial class AITunnel
         // ---- 모드성능 S4 (설계 2-A, AIWindowLeg): the window's first leg
         public static string WindowCutWords(int r) => $"; 판단 창(반경 {r}칸) 안에서 본 것이며 창 밖으로 돌아오는 길은 계산하지 않음";
         // the passes of the finished search (its distances and parents); d2 null when pass 2 did not run
-        private void SearchPasses(out AIWindowLeg.Dist d1, out Func<(int x, int y), (int x, int y)> p1, out AIWindowLeg.Dist d2, out Func<(int x, int y), (int x, int y)> p2)
+        private void SearchPasses(out AIWindowLeg.Dist d1, out Func<(int x, int y), (int x, int y)> p1, out AIWindowLeg.Dist d2, out Func<(int x, int y), (int x, int y)> p2, bool allowSucceeded = false)
         {
             d1 = null; p1 = null; d2 = null; p2 = null;
             if (sharedSearch != null)
@@ -387,16 +388,16 @@ public static partial class AITunnel
             else if (search != null)
             {
                 var a = search.FirstSearch; var b = search.SecondSearch;
-                if (a != null) { d1 = a.TryDistance; p1 = a.ParentOf; }
-                if (b != null) { d2 = b.TryDistance; p2 = b.ParentOf; }
+                if (a != null) { d1 = allowSucceeded ? (AIWindowLeg.Dist)a.TrySettledDistance : a.TryDistance; p1 = a.ParentOf; }
+                if (b != null) { d2 = allowSucceeded ? (AIWindowLeg.Dist)b.TrySettledDistance : b.TryDistance; p2 = b.ParentOf; }
             }
         }
         // No route in the window: a target outside it gets the leg to the best gate of pass 1 (the edge kept closed: pol.edge-door-first),
         // else of pass 2 (the edge open: edgeRoute); a target inside it is only marked when the search reached the window's edge.
         // farleg: true when a front scan was begun (phase 11 steps it; FrontDone ends it)
-        private bool WindowLeg()
+        private bool WindowLeg(bool allowSucceeded = false, bool wantUnseen = false)
         {
-            SearchPasses(out var d1, out var p1, out var d2, out var p2);
+            SearchPasses(out var d1, out var p1, out var d2, out var p2, allowSucceeded);
             if (d1 == null) return false;
             var start = (batch.Start.x, batch.Start.y); var t = (target.x, target.y);
             bool inside = AIWindowLeg.Inside(start, batch.WindowRadius, t);
@@ -407,7 +408,25 @@ public static partial class AITunnel
             // farleg F1: every target with no way in the window — the front gate decides (D1·D3·D5)
             frontSecond = false;
             if (fs != null && fs.frontTally != null) fs.frontTally.Reset();
-            frontJob = new AIWindowLeg.FrontJob(start, batch.WinLo, batch.WinHi, t, d1, p1, legHint, ClassifyFn);
+            frontJob = new AIWindowLeg.FrontJob(start, batch.WinLo, batch.WinHi, t, d1, p1, legHint, ClassifyFn, wantUnseen: wantUnseen);
+            return true;
+        }
+        // Active-trip full-route drift check: if an in-window route drifts past DriftTiles, run FrontJob to check for fog ahead.
+        private bool CheckFullRouteDrift()
+        {
+            if (legHint == null || double.IsNaN(legHint.Best)) return false;
+            var start = (batch.Start.x, batch.Start.y);
+            var t = (target.x, target.y);
+            double best = Math.Min(legHint.Best, AITrip.Dist(start, t));
+            if (AIWindowLeg.RouteDrift(found, t, best) <= AIWindowLeg.DriftTiles) return false;
+            if (!WindowLeg(allowSucceeded: true, wantUnseen: true)) return false;
+            if (plan.edgeRoute && fd2 != null)
+            {
+                frontSecond = true;
+                if (fs != null && fs.frontTally != null) fs.frontTally.Reset();
+                frontJob = new AIWindowLeg.FrontJob(start, batch.WinLo, batch.WinHi, t, fd2, fp2, legHint, ClassifyFn, wantUnseen: true);
+            }
+            fullRoute = found;
             return true;
         }
         // crossfill X4 (3-3, M8): the route's fill tiles more than the bag's items (AIFillCross.Enough) — the plan with them closed (noFill: its own
@@ -480,6 +499,7 @@ public static partial class AITunnel
             tally.Note(x, y, k, waterOverGround, IsFrontToward(x, y), batch.FillCaps);
         }
         private AIWindowLeg.Gate oldGate; private bool oldSecond, oldInside, frontSecond;
+        private List<(int x, int y)> fullRoute;
         private List<(int x, int y)> shutEdge; private double shutEdgeDrift;   // crossfill2 검수5 I1: a pocket's leg's old edge route (null: none)
         private Func<(int x, int y), (int x, int y)> fp1, fp2; private AIWindowLeg.Dist fd2;
         private AIWindowLeg.FrontJob frontJob;
@@ -508,7 +528,7 @@ public static partial class AITunnel
         private bool FrontDone()
         {
             var fj = frontJob;
-            if (!fj.Result.Found && !frontSecond && fd2 != null)
+            if (fullRoute == null && !fj.Result.Found && !frontSecond && fd2 != null)
             {
                 frontSecond = true; frontToolShortExample = ObjectID.None; frontToolShortRed = 0; frontToolShortTiles?.Clear();
                 if (fs != null && fs.frontTally != null) fs.frontTally.Reset();
@@ -516,13 +536,54 @@ public static partial class AITunnel
                 return false;
             }
             plan.frontRun = true; plan.front = fj.Result; plan.frontFacts = fj.Facts; plan.startH = fj.StartH;
-            plan.frontWords = AIWindowLeg.BlockWords(fj.Facts, plan.toolShortSeen, frontToolShortExample == ObjectID.None ? "" : frontToolShortExample.ToString(), plan.damage);   // 검수 M5: the damage said as before
-            plan.frontWordsShape = AIWindowLeg.BlockWordsShape(fj.Facts, plan.toolShortSeen, frontToolShortExample == ObjectID.None ? "" : frontToolShortExample.ToString(), plan.damage);
+            plan.frontWords = AIWindowLeg.BlockWords(fj.Facts, plan.toolShortSeen, frontToolShortExample == ObjectID.None ? "" : frontToolShortExample.ToString(), plan.damage, fj.Result.AllDrifted);   // 검수 M5: the damage said as before
+            plan.frontWordsShape = AIWindowLeg.BlockWordsShape(fj.Facts, plan.toolShortSeen, frontToolShortExample == ObjectID.None ? "" : frontToolShortExample.ToString(), plan.damage, fj.Result.AllDrifted);
             if (batch.FillCaps != null)
             {
                 int og = fs?.frontTally?.OverGround.Count ?? 0;
                 plan.frontWords = FillFrontWords(plan.frontWords, fj.Facts, og);
                 plan.frontWordsShape = FillFrontWordsShape(plan.frontWordsShape, fj.Facts, og);
+            }
+            if (fullRoute != null)
+            {
+                var start = (batch.Start.x, batch.Start.y);
+                var t = (target.x, target.y);
+                var verdict = AIWindowLeg.JudgeFullRoute(fullRoute, t, legHint, start, fj.Facts.Unknown, out double drift);
+                plan.planDrift = drift;
+                if (verdict == AIWindowLeg.FullRouteVerdict.RejectFog)
+                {
+                    if (fj.Result.UnseenFound && fj.UnseenRoute != null && fj.UnseenRoute.Count > 0)
+                    {
+                        found = fj.UnseenRoute;
+                        plan.partial = true;
+                        plan.gate = new int2(fj.Result.UnseenTile.x, fj.Result.UnseenTile.y);
+                        plan.estRestTiles = (int)Math.Min(int.MaxValue, AIWindowLeg.H(fj.Result.UnseenTile, t));
+                        plan.edgeRoute = frontSecond;
+                        plan.legTurned = fj.Result.UnseenTurned;
+                        plan.legTaboo = fj.Result.Tabooed;
+                        plan.gateScore = oldGate.Score;
+                        plan.planDrift = fj.Result.UnseenPlanDrift;
+                        plan.gateFront = true;
+                        plan.nearFront = oldInside;
+                        plan.FrontAtEdge = fj.Result.UnseenAtEdge;
+                    }
+                    else
+                    {
+                        found = new List<(int x, int y)>(0);
+                        plan.partial = true;
+                        plan.noCloser = true;
+                        plan.gate = batch.Start;
+                        plan.estRestTiles = (int)Math.Min(int.MaxValue, AIWindowLeg.H(start, t));
+                    }
+                }
+                else
+                {
+                    found = fullRoute;
+                    if (verdict == AIWindowLeg.FullRouteVerdict.ConfirmedDetour)
+                        plan.front.ConfirmedDetour = true;
+                }
+                fullRoute = null;
+                return true;
             }
             // farleg F1: a front gate is the leg — a far target's (D1), or an inside target's whose side is unseen ground (D5)
             if (fj.Result.Found && fj.Route != null && fj.Route.Count > 0 && (!oldInside || fj.Result.Unseen))   // 검수 M1: D5 by the gate's own fact (unseen ground next to it), not the window's count

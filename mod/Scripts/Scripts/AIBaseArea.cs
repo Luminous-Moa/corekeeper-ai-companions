@@ -80,6 +80,13 @@ public static class AIBaseArea
         if (s == null || b.X != s.X || b.Y != s.Y) return null;
         return AIBaseAreaRules.Covers(s.R, s.Moat, (int)math.round(x), (int)math.round(y));   // the tile as AIBody.TileOf
     }
+    /// <summary>Main base's shared range expanded by marginTiles (inside, edge, or moat within marginTiles); null when no range applies.</summary>
+    public static bool? ShareAreaWithin(ShareBase b, float x, float y, int marginTiles)
+    {
+        var s = _share;
+        if (s == null || b.X != s.X || b.Y != s.Y) return null;
+        return AIBaseAreaRules.CoversWithin(s.R, s.Moat, (int)math.round(x), (int)math.round(y), marginTiles, s.Boxed ? s.Box : ((int, int, int, int)?)null);
+    }
     /// <summary>C8 + basestock (12장 알릴 것 3): the bounding box of the range ShareArea answers for base b (the same snapshot); null: the
     /// radius (no range for b). Game thread (the base stock reader): the box is worked out once per snapshot.</summary>
     public static (int x0, int y0, int x1, int y1)? ShareBox(ShareBase b)
@@ -198,6 +205,7 @@ public static class AIBaseArea
         if (string.IsNullOrEmpty(w)) return;
         if (_world != null && _world != w) Leave("다른 월드");
         if (AIShareBases.Area == null) AIShareBases.Area = ShareArea;   // C8: InBase asks the range (null answers: the radius)
+        if (AIShareBases.AreaWithin == null) AIShareBases.AreaWithin = ShareAreaWithin;
         bool on = On;
         bool share = ShareOn;                          // C8 (basearea-share.off)
         if (!on && !_used) { if (share) ShareRead(w, now); else _share = null; }   // C8: basearea.off, the shared side on — base-areas.json read for InBase alone (no trigger, no call)

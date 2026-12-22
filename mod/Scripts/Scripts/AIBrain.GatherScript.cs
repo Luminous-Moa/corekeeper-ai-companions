@@ -44,6 +44,46 @@ public static partial class AIBrain
     // they are not where the script goes now, so the build makes the exploration's dig choices as with no remembered target
     internal static bool GatherHandPutOff => GatherScriptGoal && _gsRuns.TryGetValue(AIAgent.Cur.Id ?? "", out var r) && r.St != null && r.GoalRev == AIGoals.GoalRevision && r.St.HandPutOff;   // the state of this step, not one left from an earlier goal
 
+    internal static bool GatherRememberedAllResting(List<AICandidate> remembered, float2 mePos, float now)
+    {
+        if (!GatherScriptGoal || remembered == null || remembered.Count == 0) return false;
+        if (!_gsRuns.TryGetValue(AIAgent.Cur.Id ?? "", out var r) || r.St == null || r.GoalRev != AIGoals.GoalRevision) return false;
+        bool anyProgress = false;
+        foreach (var c in remembered)
+        {
+            if (!c.progress) continue;
+            anyProgress = true;
+            float dist = math.distance(mePos, (float2)c.tile);
+            if (!r.St.IsRememberedResting(c.key, c.tile.x, c.tile.y, dist, now)) return false;
+        }
+        return anyProgress;
+    }
+
+    internal static (int x, int y)? GatherExploreToward(List<AICandidate> remembered, float2 mePos, float now)
+    {
+        if (!GatherScriptGoal) return null;
+        GatherScriptState st = null;
+        if (_gsRuns.TryGetValue(AIAgent.Cur.Id ?? "", out var r) && r.St != null && r.GoalRev == AIGoals.GoalRevision)
+        {
+            st = r.St;
+            int obsNow = -1;
+            try { obsNow = AITravel.ObservedCount; } catch { }
+            var hint = st.FogHint(now, mePos.x, mePos.y, obsNow);
+            if (hint.HasValue) return hint;
+        }
+        if (remembered == null || remembered.Count == 0) return null;
+        float bestD = float.MaxValue;
+        (int x, int y)? best = null;
+        foreach (var c in remembered)
+        {
+            if (!c.progress || c.digExplosive) continue;
+            if (st != null && st.IsHardDeferred(c.key, now)) continue;
+            float d = math.distance(mePos, (float2)c.tile);
+            if (d < bestD) { bestD = d; best = (c.tile.x, c.tile.y); }
+        }
+        return best;
+    }
+
     private static GatherScriptState GsState(GatherScriptRun run, float now)
     {
         int rev = AIGoals.GoalRevision;
@@ -95,7 +135,9 @@ public static partial class AIBrain
         if (!_applying) run.IdleSince = now;   // nothing runs from here until the next pick starts
         int endStatus = s.Status == SkillStatus.Done ? 0 : s.Status == SkillStatus.Failed ? 1 : 2;
         if (AIDetonateRules.HeldByBlast(endStatus, s.Key, AIDetonate.BlastBlockAt, now)) { endStatus = 2; AIPlayerSpikeMod.Log($"SCRIPT end of {s.Key} counted as cancelled (the blast move filter held it: {s.Reason})"); }   // 폭발 벽 2차 검수 반영 4
-        try { run.St.NoteEnd(s.Key, endStatus, s.Reason, now, GatherScriptParams.For(AIAgent.Cur.Id), s.FailHead, s.End, s.EndValue?.WayId ?? -1); }
+        int obsNow = -1;
+        try { obsNow = AITravel.ObservedCount; } catch { }
+        try { run.St.NoteEnd(s.Key, endStatus, s.Reason, now, GatherScriptParams.For(AIAgent.Cur.Id), s.FailHead, s.End, s.EndValue?.WayId ?? -1, s.FailedUnseen, obsNow); }
         catch (Exception e) { AIPlayerSpikeMod.LogError("gather script: end note failed", e); }
         if (run.St.DetonateOutNote != null) { AIPlayerSpikeMod.Log(run.St.DetonateOutNote); run.St.DetonateOutNote = null; }   // 폭발 벽 2차 C5
     }
@@ -226,7 +268,7 @@ public static partial class AIBrain
         catch { }
         try { f.BagFull = Goal.item != ObjectID.None && !AIBody.BagHasRoomFor(server, player, Goal.item); } catch { }
         try { if (!f.BagFull && RootPull.GoalBagFull(server, player, Goal.item)) f.BagFull = true; } catch { }   // rootfast 뿌리 남은 결함 하3: the goal item's stacks full at 9999 is a full bag too
-        try { f.SeenCells = AITravel.ProgressBucketCount; } catch { }
+        try { f.SeenCells = AITravel.ProgressBucketCount; f.ObservedCells = AITravel.ObservedCount; } catch { }
         if (cur is AIGatherSkill rootGroup && rootGroup.RootNow(out int2 rootAt)) { f.RunAt = true; f.RunX = rootAt.x; f.RunY = rootAt.y; }   // rootfast 뿌리 남은 결함 ③: a root group's place is its root now
         f.StallObjects = true; if (cur is AIGatherSkill nowGroup) f.RunObject = nowGroup.NowKey;   // 버섯 부수기 무진척: a no-progress step leaves out the object (the member the group works on now) with the choice
         var np = NoProgressNow; f.WatchStalled = np.Stalled; f.WatchTravelLike = np.TravelLike;

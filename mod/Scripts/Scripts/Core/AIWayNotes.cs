@@ -266,7 +266,7 @@ public static partial class WayNotes
         float ago = Math.Max(0f, now - r.At);
         string when = ago < 60f ? $"{(int)ago}초 전" : $"{(int)(ago / 60f)}분 전";
         var c = r.Ev.RingAt != null && r.Ev.RingAt.Length > 0 ? r.Ev.RingAt[0] : r.Ev.From;
-        return $" 지난 구간 이동 기록: {when} ({r.Ev.From.x},{r.Ev.From.y})에서 멈춤 — {r.Ev.Blocks}. 그 뒤 막힌 둘레(가장 가까웠던 ({c.x},{c.y})와 멈춘 자리 {r.Ev.RingTiles}칸 안)의 본 지도는 바뀌지 않았음.";
+        return $" 지난 구간 이동 기록: {when} ({r.Ev.From.x},{r.Ev.From.y})에서 멈춤 — {r.Ev.Blocks}. 그 뒤 막힌 둘레(가장 가까웠던 ({c.x},{c.y}) {r.Ev.RingTiles}칸 안)의 본 지도는 바뀌지 않았음.";
     }
     // a record's line in '잠시 뺀 것' (the policy's form: what blocked, where, what lets it go — game words, no inner key):
     // "출구 (12,3): 막다른 길 — 그 통로 둘레가 바뀌면(파거나 새로 보면) 다시 고름"

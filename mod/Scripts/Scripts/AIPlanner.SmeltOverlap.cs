@@ -110,7 +110,7 @@ public static partial class AIPlanner
         var back = WaitAt(server, player, station, output, take.Count, got, nowU, out _);
         float left = back.Model == SmeltOverlap.OwnBatch ? back.W : f.Left;   // L5: a take with a count no more than my put — until my count is out
         var restSteps = PlanRest();
-        var rest = restSteps.ConvertAll(x => (x.Do, x.Item, x.Mode, x.Text));   // M1: the steps after the take only (a step done first used it already)
+        var rest = restSteps.ConvertAll(x => (x.Do, x.Item, x.Mode, x.Text, x.Slot));   // M1: the steps after the take only (a step done first used it already)
         bool only = DeferRule.OnlyStoresList(output, rest, AISmelt.CraftMaterialsOf, out List<string> userSteps, out List<int> userAt);
         var userRefs = StepRefFact.List(userAt.ConvertAll(i => restSteps[i]));
         string users = string.Join(" → ", userSteps);
@@ -387,7 +387,7 @@ public static partial class AIPlanner
         for (int i = ti + 1; i < steps.Count; i++)
         {
             var s = steps[i]; if (s == null) continue;
-            bool uses = AISmeltRules.UsedBy(c.Take.Output, new[] { (s.Do, s.Item, s.Mode, s.Text) }, AISmelt.CraftMaterialsOf) != null;
+            bool uses = AISmeltRules.UsedBy(c.Take.Output, new[] { (s.Do, s.Item, s.Mode, s.Text, s.Slot) }, AISmelt.CraftMaterialsOf) != null;
             after.Add(uses ? $"{s.Text}(결과물을 씀)" : s.Text);
         }
         var f = new OverlapFacts

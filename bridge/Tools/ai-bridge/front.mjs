@@ -89,7 +89,7 @@ export const GATE = { PAST_T: 0.5, GAME_T: 0.45, TIMEOUT_MS: 2000, N: 10, N_MAX:
 // its longest (90 s) and the resend, and is short enough that words said again minutes later are judged anew.
 export const REUSE_MS = 180000;
 // MAX_ALL (B2): with every call on the front, one slot per member (three members calling at once never wait as busy)
-export const QUERY_GEN = { TIMEOUT_MS: 8000, MAX: 2, MAX_ALL: 3, MIN_LEFT_MS: 2500, HARD_EXTRA_MS: 2000 };
+export const QUERY_GEN = { TIMEOUT_MS: 8000, MAX: 2, MAX_ALL: 3, MIN_LEFT_MS: 2500, HARD_EXTRA_MS: 2000, CACHE_WARM_MS: 270000 };
 // B2: the situation path. PAST_T / GAME_T: the starting thresholds, leaning to "need" (design 1-2; the new gold sets
 // them). REUSE_MS covers repeated situations. TEXT_MAX limits gate input and STATE_MAX limits the query prompt's
 // [지금 상황] block. EV_GATE and EV_QUERY limit the event lines in each.
@@ -1152,6 +1152,32 @@ export function createFront({ cfg = {}, logsDir, env = process.env, gate = null,
   const querySec = Number(env.MEM_FRONT_QUERY_SEC ?? env.MEM_FRONT_OPUS_SEC ?? cfg.memFrontQuerySec ?? cfg.memFrontOpusSec);
   const queryTimeoutMs = querySec >= 3 && querySec <= 30 ? querySec * 1000 : QUERY_GEN.TIMEOUT_MS;
   const queryLimitMs = () => queryTimeoutMs;
+  const cacheWarmMs = num('MEM_FRONT_CACHE_WARM_SEC', 'memFrontCacheWarmSec', QUERY_GEN.CACHE_WARM_MS / 1000, (v) => v >= 0 && v <= 3600) * 1000;
+  const warmAt = new Map();
+  const warming = new Map();
+  const isWarm = (sh) => {
+    if (cacheWarmMs <= 0) return true;
+    const t = warmAt.get(sh);
+    return t !== undefined && (now() - t) < cacheWarmMs;
+  };
+  const waitPromise = (p, ms, sig) => {
+    if (sig?.aborted) return Promise.resolve('aborted');
+    if (ms <= 0) return Promise.resolve('timeout');
+    return new Promise((resolve) => {
+      let done = false;
+      const finish = (v) => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        sig?.removeEventListener('abort', onAbort);
+        resolve(v);
+      };
+      const onAbort = () => finish('aborted');
+      const timer = setTimeout(() => finish('timeout'), ms);
+      sig?.addEventListener('abort', onAbort, { once: true });
+      p.then(() => finish('done'), () => finish('done'));
+    });
+  };
   // Count cap per query kind (MEM_FRONT_N "about:8,near:30" / config memFrontN {about: 8, …}; off / -1: not counted);
   // character cap is only the safety net, logged when it cuts (MEM_FRONT_SAFE_MAX / memFrontSafeMax, default SAFE_MAX;
   // 0 / off: none; under 1000: default).
@@ -1179,7 +1205,7 @@ export function createFront({ cfg = {}, logsDir, env = process.env, gate = null,
   // MEM_FRONT_GATE_DECISION=0 wins over the config; logs/mem-front-gate-decision.off turns it off without a restart
   const gateDecOn = () => env.MEM_FRONT_GATE_DECISION !== '0' && (env.MEM_FRONT_GATE_DECISION === '1' || cfg.memFrontGateDecision === true) && !mark('mem-front-gate-decision.off');
   const settings = { gate_n: gateN, past_t: T.p, game_t: T.g, gate_who: gateWho, gate_chat: gateChatN, reuse_s: reuseMs / 1000 };
-  const allSettings = { sit_past_t: TS.p, sit_game_t: TS.g, parallel, fallback: fallbackOn, sit_reuse_s: sitReuseMs / 1000, query_gen_max: QUERY_GEN.MAX_ALL, query_gen_s: queryTimeoutMs / 1000, count_n: Object.fromEntries(Object.entries(countN).map(([k, v]) => [k, v === Infinity ? 'off' : v])), safe_max: safeMax === Infinity ? 'off' : safeMax, entry_max: entryMax === Infinity ? 'off' : entryMax };
+  const allSettings = { sit_past_t: TS.p, sit_game_t: TS.g, parallel, fallback: fallbackOn, sit_reuse_s: sitReuseMs / 1000, query_gen_max: QUERY_GEN.MAX_ALL, query_gen_s: queryTimeoutMs / 1000, cache_warm_s: cacheWarmMs / 1000, count_n: Object.fromEntries(Object.entries(countN).map(([k, v]) => [k, v === Infinity ? 'off' : v])), safe_max: safeMax === Infinity ? 'off' : safeMax, entry_max: entryMax === Infinity ? 'off' : entryMax };
   const status = () => ({ key: hasKey, ...settings, ...(gateDecOn() ? { gate_decision: true } : {}), ...(allOn() ? { all: true } : {}), ...(codeOn() ? { code: true, code_triggers: codeTriggers } : {}), ...allSettings });
   const logFile = logsDir ? path.join(logsDir, 'front.jsonl') : null;
   const write = (o) => { if (!logFile) return; try { fs.appendFileSync(logFile, JSON.stringify({ t: new Date().toISOString(), ...o }) + '\n'); } catch { /* the log never stops a decision */ } };
@@ -1220,28 +1246,54 @@ export function createFront({ cfg = {}, logsDir, env = process.env, gate = null,
   const normUtt = (s) => String(s).normalize('NFC').toLowerCase().replace(/\s+/g, ' ').replace(/[\s.!?~…]+$/, '').trim();
 
   // Generate queries from the system prompt and turn. Return { ok, qs, why } and write the log fields into L.
+  // When a sys_hash cache is cold and another call is already warming it, wait for that call within remaining time.
   // ok false: busy, a failed call or no query list in the answer (L.query_gen_err says which)
   async function askQueries(system, turn, L, signal = null) {
-    Object.assign(L, { sys_chars: system.length, sys_hash: sysHash(system), turn_chars: turn.length });
+    const sh = sysHash(system);
+    Object.assign(L, { sys_chars: system.length, sys_hash: sh, turn_chars: turn.length });
     if (signal?.aborted) { L.query_gen_err = 'aborted'; return { ok: false }; }
     const tw = now(), lim = queryLimitMs();
-    const got = await querySlots.acquire(lim - QUERY_GEN.MIN_LEFT_MS);
-    L.wait_ms = now() - tw;
-    if (!got) { L.query_gen_err = 'busy'; return { ok: false }; }
-    if (signal?.aborted) { querySlots.release(); L.query_gen_err = 'aborted'; return { ok: false }; }
-    const left = lim - L.wait_ms;
-    if (left < QUERY_GEN.MIN_LEFT_MS) { querySlots.release(); L.query_gen_err = 'busy'; return { ok: false }; }
-    let r;
-    try { r = await callQueryModel(system, turn, left, signal ? { signal } : undefined); } finally { querySlots.release(); }
-    L.query_gen_ms = r.ms; if (r.usage) L.query_gen_usage = r.usage;
-    if (!r.ok) { L.query_gen_err = r.err; if (r.detail_raw) L.query_gen_err_raw = r.detail_raw; return { ok: false }; }
-    L.query_gen_raw = String(r.text).slice(0, 600);   // C
-    const objs = allJson(r.text);
-    const sq = splitQueries(objs);
-    if (!sq) { L.query_gen_err = 'parse'; return { ok: false }; }
-    if (objs.length > 1) L.query_gen_objects = objs.length;
-    if (sq.all > sq.mq.length + sq.kq.length) L.query_gen_over = sq.all - sq.mq.length - sq.kq.length;   // over MEM_MAX / K_MAX
-    return { ok: true, qs: [...sq.mq, ...sq.kq], why: String(objs.find((o) => o.why)?.why || '').slice(0, 200) };
+    let warmDone = null, warmToken = null;
+    while (!isWarm(sh)) {
+      const inflight = warming.get(sh);
+      if (inflight) {
+        const waitBudget = lim - (now() - tw) - QUERY_GEN.MIN_LEFT_MS;
+        if (waitBudget < 0) { L.wait_ms = now() - tw; L.query_gen_err = 'busy'; return { ok: false }; }
+        const w = await waitPromise(inflight, waitBudget, signal);
+        if (w === 'aborted' || signal?.aborted) { L.wait_ms = now() - tw; L.query_gen_err = 'aborted'; return { ok: false }; }
+        if (w === 'timeout' || lim - (now() - tw) < QUERY_GEN.MIN_LEFT_MS) { L.wait_ms = now() - tw; L.query_gen_err = 'busy'; return { ok: false }; }
+        continue;
+      }
+      warmToken = new Promise((res) => { warmDone = res; });
+      warming.set(sh, warmToken);
+      break;
+    }
+    try {
+      const acquireBudget = lim - (now() - tw) - QUERY_GEN.MIN_LEFT_MS;
+      const got = acquireBudget >= 0 ? await querySlots.acquire(acquireBudget) : false;
+      L.wait_ms = now() - tw;
+      if (!got) { L.query_gen_err = 'busy'; return { ok: false }; }
+      if (signal?.aborted) { querySlots.release(); L.query_gen_err = 'aborted'; return { ok: false }; }
+      const left = lim - L.wait_ms;
+      if (left < QUERY_GEN.MIN_LEFT_MS) { querySlots.release(); L.query_gen_err = 'busy'; return { ok: false }; }
+      let r;
+      try { r = await callQueryModel(system, turn, left, signal ? { signal } : undefined); } finally { querySlots.release(); }
+      L.query_gen_ms = r.ms; if (r.usage) L.query_gen_usage = r.usage;
+      if (!r.ok) { L.query_gen_err = r.err; if (r.detail_raw) L.query_gen_err_raw = r.detail_raw; return { ok: false }; }
+      L.query_gen_raw = String(r.text).slice(0, 600);   // C
+      const objs = allJson(r.text);
+      const sq = splitQueries(objs);
+      if (!sq) { L.query_gen_err = 'parse'; return { ok: false }; }
+      if (cacheWarmMs > 0) warmAt.set(sh, now());
+      if (objs.length > 1) L.query_gen_objects = objs.length;
+      if (sq.all > sq.mq.length + sq.kq.length) L.query_gen_over = sq.all - sq.mq.length - sq.kq.length;   // over MEM_MAX / K_MAX
+      return { ok: true, qs: [...sq.mq, ...sq.kq], why: String(objs.find((o) => o.why)?.why || '').slice(0, 200) };
+    } finally {
+      if (warmDone) {
+        if (warming.get(sh) === warmToken) warming.delete(sh);
+        warmDone();
+      }
+    }
   }
 
   // Return the gate verdict and generated queries for one host line. A null qs means no query response.

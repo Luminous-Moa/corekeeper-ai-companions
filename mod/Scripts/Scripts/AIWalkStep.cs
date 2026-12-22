@@ -109,6 +109,10 @@ public sealed class AIWalkStep
     private readonly WalkStuckMemory _stuckMem = new WalkStuckMemory();
     private int _consecutiveStucks;
     private int _bodyStucks;
+    private bool _hasStuckAnchor;
+    private float2 _stuckAnchorPos;
+    private int2 _stuckGoalTile;
+    private float _stuckBestTargetDist;
     private float2? _escapeWp;
     private int2 _escapeTile;
     private float _escapeUntil;
@@ -137,6 +141,7 @@ public sealed class AIWalkStep
     }
     private static readonly Dictionary<(string id, int2 t), float> _doorNotPassableAt = new Dictionary<(string id, int2 t), float>();
     private static readonly Dictionary<(string id, int2 t), BlockedDoorSnapshot> _failedDoorCache = new Dictionary<(string id, int2 t), BlockedDoorSnapshot>();
+    private static readonly RecentStuckEdgeMemory _recentStuckEdges = new RecentStuckEdgeMemory();
 
     // Clears cached failed-door snapshots across all agents (called on world switch).
     public static void ClearFailedDoorCache()
@@ -145,13 +150,21 @@ public sealed class AIWalkStep
         _doorNotPassableAt.Clear();
     }
 
-    // Clears cached failed-door snapshots for a single agent (called on agent reset).
+    // Clears cached failed-door snapshots and short-lived stuck edges for a single agent (called on agent reset).
     public static void ClearFailedDoorCacheFor(string agentId)
     {
         string id = agentId ?? "";
         RemoveForAgent(_failedDoorCache, id);
         RemoveForAgent(_doorNotPassableAt, id);
+        _recentStuckEdges.ClearAgent(id);
     }
+
+    // Clears all agents' short-lived stuck edges when the world changes, or only the joining member's edges within the same world.
+    public static void ResetRecentStuckEdgesForMember(string worldId, string memberId)
+        => _recentStuckEdges.ResetForMember(worldId, memberId);
+
+    // Clears short-lived recently stuck directional edges across all agents.
+    public static void ClearRecentStuckEdges() => _recentStuckEdges.ClearAll();
 
     private static void RemoveForAgent<T>(Dictionary<(string id, int2 t), T> map, string id)
     {
@@ -268,7 +281,21 @@ public sealed class AIWalkStep
             StuckCount = 0;
             _consecutiveStucks = 0;
             _bodyStucks = 0;
+            _hasStuckAnchor = false;
+            _stuckAnchorPos = default;
+            _stuckGoalTile = default;
+            _stuckBestTargetDist = 0f;
             _stuckMem.ClearAll();
+            int2 startCur = AIBody.TileOf(p);
+            int inherited = _recentStuckEdges.CopyTo(
+                AIAgent.Cur?.Id,
+                startCur.x,
+                startCur.y,
+                now,
+                _stuckMem,
+                stillBlocked: (fx, fy, tx, ty) => IsRecentStuckEdgeStillBlocked(server, player, p, startCur, new int2(fx, fy), new int2(tx, ty)));
+            if (inherited > 0)
+                AIPlayerSpikeMod.Log($"nav: inherited {inherited} recently stuck edge(s) near ({startCur.x},{startCur.y})");
             Replans = 0;
             _walkStart = now;
             _walkBudget = _budget + 20f;
@@ -338,6 +365,7 @@ public sealed class AIWalkStep
         _path = null;
         _escapeWp = null;
         _overlapProbedAtTile = false;
+        _hasStuckAnchor = false;
         _stuckMem.ClearAll();
         _avoidZonesNow = null;
         _avoidSig = 0L;
@@ -504,8 +532,22 @@ public sealed class AIWalkStep
 
         // Stuck detection runs outside door steps and direct-step waits.
         if (AIWalkStepRules.HardTimeoutReached(in _stall, now - _walkStart)) return FailTimeout();
+        if (_hasStuckAnchor)
+        {
+            int2 goalTile = _segGoal ?? Target;
+            float goalDist = math.distance(pos.xz, (float2)goalTile);
+            if (!math.all(goalTile == _stuckGoalTile))
+            {
+                _stuckGoalTile = goalTile;
+                _stuckBestTargetDist = goalDist;
+            }
+            float anchorDist = math.distance(pos.xz, _stuckAnchorPos);
+            float targetGain = _stuckBestTargetDist - goalDist;
+            if (AIWalkStepRules.ResetStucksOnRealProgress(anchorDist, targetGain, ref _consecutiveStucks, ref _bodyStucks))
+                _hasStuckAnchor = false;
+        }
         float movedSinceProgress = math.distance(pos.xz, _lastProgressPos.xz);
-        if (AIWalkStepRules.ResetStucksOnProgress(movedSinceProgress, ref _consecutiveStucks, ref _bodyStucks))
+        if (movedSinceProgress >= AIWalkStepRules.StuckProgressDistance)
         {
             _lastProgressPos = pos;
             _lastProgressT = now;
@@ -515,26 +557,65 @@ public sealed class AIWalkStep
         {
             StuckCount++;
             _lastProgressT = now;
+            CaptureStuckAnchor(pos);
             int2 intendedDir = IntendedCardinalDir(pos, cur);
             int2 intendedNext = cur + intendedDir;
             bool bodyNear = false;
             try { bodyNear = AIObjects.BodyNear(server, player, intendedNext); } catch { }
             if (bodyNear)
             {
-                _bodyStucks++;
-                AIPlayerSpikeMod.Log($"nav: stuck #{StuckCount} at ({pos.x:F2},{pos.z:F2}) blocked by nearby body ({_bodyStucks}/{AIWalkStepRules.DefaultMaxBodyStucks}); waiting");
-                if (_bodyStucks >= AIWalkStepRules.DefaultMaxBodyStucks)
+                try { _objBlockedNow = AIObjects.BlockedInView(server, player, out _); _objBlockedStatic = AIObjects.BlockedStaticInView(server, player); }
+                catch (Exception ex) { AIPlayerSpikeMod.LogError("nav: body stuck blocked-in-view read failed", ex); }
+                _avoidZonesNow = CurrentAvoidZones();
+                _avoidSig = AITravelRules.AvoidZonesHash(_avoidZonesNow);
+                _avoidOrigin = cur;
+                bool hasAnyLateral = false;
+                int2? openEscape = ProbeAndLearnEdges(
+                    server, player, pos, cur, intendedDir, now,
+                    out _, out _, out bool intendedPassableDoor,
+                    lateralOnly: true,
+                    candidateFilter: cand =>
+                    {
+                        hasAnyLateral = true;
+                        return HasBodyBypassPath(cand, cur, intendedNext, now);
+                    });
+                bool hasBypassPath = openEscape.HasValue;
+                var bodyAction = AIWalkStepRules.DecideBodyStuck(hasAnyLateral, hasBypassPath, ref _bodyStucks, out SkillEnd bodyFailCode);
+                if (bodyAction == BodyStuckAction.Fail)
                 {
+                    if (!intendedPassableDoor)
+                        _recentStuckEdges.Record(AIAgent.Cur?.Id, cur.x, cur.y, intendedNext.x, intendedNext.y, now);
+                    AIPlayerSpikeMod.Log($"nav: stuck #{StuckCount} at ({pos.x:F2},{pos.z:F2}) blocked by nearby body ({_bodyStucks}/{AIWalkStepRules.DefaultMaxBodyStucks}); failing");
                     FailReason = $"({cur.x},{cur.y})에서 다른 캐릭터·적에 막혀 이동하지 못함";
                     FailReasonShape = "(#,#)에서 다른 캐릭터·적에 막혀 이동하지 못함";
                     FailReasonTarget = $"({cur.x},{cur.y})";
-                    FailCode = SkillEnd.Stuck;
+                    FailCode = bodyFailCode;
                     NoWay = null;
                     NavFail = NavFail.None;
                     return FinishFailed();
                 }
-                _escapeWp = null;
-                _path = null;
+                if (bodyAction == BodyStuckAction.Detour && openEscape.HasValue)
+                {
+                    if (!intendedPassableDoor)
+                    {
+                        for (int i = 0; i < CardinalDirs.Length; i++)
+                        {
+                            int2 entry = intendedNext + CardinalDirs[i];
+                            _stuckMem.BlockEdge(entry.x, entry.y, intendedNext.x, intendedNext.y, now, AIWalkStepRules.BodyBypassEdgeTtlSeconds);
+                        }
+                    }
+                    SetEscapeWaypoint(pos, cur, openEscape.Value, now);
+                    AIPlayerSpikeMod.Log($"nav: stuck #{StuckCount} at ({pos.x:F2},{pos.z:F2}) blocked by nearby body ({_bodyStucks}/{AIWalkStepRules.DefaultMaxBodyStucks}); sidestepping to ({openEscape.Value.x},{openEscape.Value.y})");
+                    _path = null;
+                }
+                else
+                {
+                    AIPlayerSpikeMod.Log($"nav: stuck #{StuckCount} at ({pos.x:F2},{pos.z:F2}) blocked by nearby body ({_bodyStucks}/{AIWalkStepRules.DefaultMaxBodyStucks}); waiting");
+                    _escapeWp = null;
+                    _path = null;
+                    input = new BodyInput { slot = holdSlot };
+                    return WalkStatus.Moving;
+                }
             }
             else
             {
@@ -552,6 +633,8 @@ public sealed class AIWalkStep
                 }
                 if (failStuck)
                 {
+                    if (!intendedPassableDoor)
+                        _recentStuckEdges.Record(AIAgent.Cur?.Id, cur.x, cur.y, intendedNext.x, intendedNext.y, now);
                     string blocker = DescribeBlocker(server, player, cur, intendedNext, hitEntity, hitPos);
                     FailReason = $"({cur.x},{cur.y})에서 이동 막힘({_consecutiveStucks}회 탈출 실패: {blocker})";
                     FailReasonShape = "(#,#)에서 이동 막힘(#회 탈출 실패: #)";
@@ -564,14 +647,8 @@ public sealed class AIWalkStep
                 }
                 if (openEscape.HasValue)
                 {
-                    int2 escTile = openEscape.Value;
-                    int2 ed = escTile - cur;
-                    _escapeTile = escTile;
-                    _escapeWp = ed.x != 0 && ed.y == 0 ? new float2(escTile.x, pos.z)
-                        : ed.y != 0 && ed.x == 0 ? new float2(pos.x, escTile.y)
-                        : (float2)escTile;
-                    _escapeUntil = now + 2f;
-                    AIPlayerSpikeMod.Log($"nav: physics escape waypoint from ({cur.x},{cur.y}) -> ({escTile.x},{escTile.y})");
+                    SetEscapeWaypoint(pos, cur, openEscape.Value, now);
+                    AIPlayerSpikeMod.Log($"nav: physics escape waypoint from ({cur.x},{cur.y}) -> ({openEscape.Value.x},{openEscape.Value.y})");
                 }
                 else
                 {
@@ -680,14 +757,7 @@ public sealed class AIWalkStep
                 _overlapProbedTile = cur;
                 PreProbeOverlappedTile(server, player, pos, cur, now);
             }
-            Func<int2, bool> allowed = n => (AITravel.KnownWalkable(n) || _doorsPassable && AIEdge.PassDoorTile(n) && !AIEdge.IsWalkDoorTile(n))
-                && (!_knownOnly || KnownAtStart(n))
-                && (math.all(n == Target) || (_doorsPassable && AIEdge.PassDoorTile(n)) || !_objBlockedNow.Contains(n));
-            if (HasBlockedDoors)
-            {
-                var baseAllowed = allowed;
-                allowed = n => !IsDoorBlocked(n) && baseAllowed(n);
-            }
+            Func<int2, bool> allowed = BuildWalkAllowed();
             Func<int2, int2, bool> edgeAllowed = _stuckMem.HasAnyActive(now)
                 ? (Func<int2, int2, bool>)((a, b) => !_stuckMem.IsEdgeBlocked(a.x, a.y, b.x, b.y, now))
                 : null;
@@ -1246,8 +1316,75 @@ public sealed class AIWalkStep
             AIPlayerSpikeMod.Log($"nav: overlap pre-probe at ({cur.x},{cur.y}): {blockedCount}/4 directions physically blocked");
     }
 
+    private void CaptureStuckAnchor(float3 pos)
+    {
+        if (_hasStuckAnchor) return;
+        int2 goal = _segGoal ?? Target;
+        _hasStuckAnchor = true;
+        _stuckAnchorPos = pos.xz;
+        _stuckGoalTile = goal;
+        _stuckBestTargetDist = math.distance(pos.xz, (float2)goal);
+    }
+
+    private void SetEscapeWaypoint(float3 pos, int2 cur, int2 escTile, float now)
+    {
+        int2 ed = escTile - cur;
+        _escapeTile = escTile;
+        _escapeWp = ed.x != 0 && ed.y == 0 ? new float2(escTile.x, pos.z)
+            : ed.y != 0 && ed.x == 0 ? new float2(pos.x, escTile.y)
+            : (float2)escTile;
+        _escapeUntil = now + 2f;
+    }
+
+    private bool IsRecentStuckEdgeStillBlocked(World server, Entity player, float3 pos, int2 cur, int2 from, int2 to)
+    {
+        bool bodyAt = false;
+        try { bodyAt = AIObjects.BodyAtTile(server, player, to); }
+        catch (Exception ex) { AIPlayerSpikeMod.LogError("nav: stuck edge body recheck failed", ex); }
+        if (bodyAt) return true;
+        float3 probePos = math.all(from == cur) ? pos : new float3(from.x, pos.y, from.y);
+        return ProbeDirectionBlocked(server, player, probePos, to - from, out Entity he, out _) == ProbeResult.Blocked
+            && !IsPassableDoorHit(server, probePos, he, to);
+    }
+
+    private Func<int2, bool> BuildWalkAllowed()
+    {
+        Func<int2, bool> allowed = n => (AITravel.KnownWalkable(n) || _doorsPassable && AIEdge.PassDoorTile(n) && !AIEdge.IsWalkDoorTile(n))
+            && (!_knownOnly || KnownAtStart(n))
+            && (math.all(n == Target) || (_doorsPassable && AIEdge.PassDoorTile(n)) || !_objBlockedNow.Contains(n));
+        if (HasBlockedDoors)
+        {
+            var baseAllowed = allowed;
+            allowed = n => !IsDoorBlocked(n) && baseAllowed(n);
+        }
+        return allowed;
+    }
+
+    // Verifies that stepping onto sideTile leads to an actual bypass route around the body-occupied intendedNext tile.
+    private bool HasBodyBypassPath(int2 sideTile, int2 cur, int2 intendedNext, float now)
+    {
+        int2 goal = _segGoal ?? Target;
+        float tol = _segGoal.HasValue ? 0f : Tolerance;
+        var baseAllowed = BuildWalkAllowed();
+        Func<int2, bool> allowed = n => !math.all(n == intendedNext) && baseAllowed(n);
+        Func<int2, int2, bool> edgeAllowed = (a, b) =>
+            !(math.all(a == cur) && math.all(b == intendedNext))
+            && !(math.all(a == sideTile) && math.all(b == cur))
+            && !_stuckMem.IsEdgeBlocked(a.x, a.y, b.x, b.y, now);
+        var bypass = TryPlanFromTile(
+            sideTile,
+            goal,
+            allowed,
+            tol,
+            _doorsPassable ? (Func<int2, bool>)DoorOpenToo : null,
+            edgeAllowed,
+            out _);
+        return bypass != null;
+    }
+
     private int2? ProbeAndLearnEdges(World server, Entity player, float3 pos, int2 cur, int2 intendedDir, float now,
-        out Entity intendedHit, out float3 intendedHitPos, out bool intendedPassableDoor)
+        out Entity intendedHit, out float3 intendedHitPos, out bool intendedPassableDoor,
+        bool lateralOnly = false, Func<int2, bool> candidateFilter = null)
     {
         intendedHit = Entity.Null;
         intendedHitPos = default;
@@ -1277,9 +1414,11 @@ public sealed class AIWalkStep
             }
             if (probe != ProbeResult.Clear) continue;
             if (math.all(d == intendedDir)) continue;
+            if (lateralOnly && d.x * intendedDir.x + d.y * intendedDir.y != 0) continue;
             if (_stuckMem.IsEdgeBlocked(cur.x, cur.y, cand.x, cand.y, now)) continue;
             if (!tr.Walkable(cand) || AITravel.OverGroundAt(tr, cand) || _objBlockedStatic.Contains(cand) || IsDoorBlocked(cand)) continue;
             if (AITravelRules.AvoidTileBlocked(avoidZones, cand.x, cand.y, cur.x, cur.y)) continue;
+            if (candidateFilter != null && !candidateFilter(cand)) continue;
             float dist = math.distancesq((float2)cand, (float2)goal);
             if (dist < bestDist)
             {

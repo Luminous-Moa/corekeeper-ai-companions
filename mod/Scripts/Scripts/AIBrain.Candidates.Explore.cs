@@ -398,7 +398,9 @@ public static partial class AIBrain
             AIBrain.MoveCommonJudgeTrapped(trapped, judged: true);
             (int x, int y)? toward = Goal.kind == GoalKind.Follow && _followHost.Known && !_followHost.Visible
                 ? ((int)math.round(_followHost.X), (int)math.round(_followHost.Y))
-                : ((int, int)?)null;
+                : Goal.kind == GoalKind.Gather && AIBrain.GatherScriptInCharge
+                    ? AIBrain.GatherExploreToward(lRemember, o.pos.xz, Time.realtimeSinceStartup)
+                    : ((int, int)?)null;
             var picked = AIExploreJudge.Pick(digs, wayOut, look.Walk.New, d =>
             {
                 string k = AIExploreJudge.DigKey(d);
@@ -468,6 +470,11 @@ public static partial class AIBrain
             {
                 try { using (AIFrameProf.S("cand.judge")) JudgeDigs(AIBrain.GatherScriptWayOut); }
                 catch (Exception e) { AIPlayerSpikeMod.LogError("brain: explore judge (gather script) failed", e); }
+            }
+            else if (AIBrain.GatherScriptInCharge && !lMine.Exists(c => c.progress) && !lItem.Exists(c => c.progress) && !lDig.Exists(c => c.progress) && AIBrain.GatherRememberedAllResting(lRemember, o.pos.xz, Time.realtimeSinceStartup))
+            {
+                try { using (AIFrameProf.S("cand.judge")) JudgeDigs(AIBrain.GatherScriptWayOut); }
+                catch (Exception e) { AIPlayerSpikeMod.LogError("brain: explore judge (gather trip-rest) failed", e); }
             }
             // 이동탐험 커밋 5 (설계 2-0): a goto / home / grave step the move rules are in charge of, with no walk to the destination
             // in this build (or the rules want a way out) — the same dig choices, for digging toward the destination

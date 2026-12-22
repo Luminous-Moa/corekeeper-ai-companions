@@ -32,6 +32,27 @@ public static class AIObjects
     internal static bool IsDestroyed(EntityManager em, Entity e)
         => em.HasComponent<EntityDestroyedCD>(e) && em.IsComponentEnabled<EntityDestroyedCD>(e);
 
+    // Identifies living, non-destroyed EnemyCD entities that cannot move on their own.
+    internal static bool IsImmobileEnemy(EntityManager em, Entity e)
+    {
+        if (!em.HasComponent<EnemyCD>(e)) return false;
+        bool destroyed = IsDestroyed(em, e);
+        bool hasHealth = em.HasComponent<HealthCD>(e);
+        int health = hasHealth ? em.GetComponentData<HealthCD>(e).health : 0;
+        bool hasSpeed = em.HasComponent<MovementSpeedCD>(e);
+        float originalSpeed = hasSpeed ? em.GetComponentData<MovementSpeedCD>(e).originalSpeed : 0f;
+        bool hasAltMovement = em.HasComponent<BossCD>(e)
+            || em.HasComponent<SlimeBossJumpStateCD>(e)
+            || em.HasComponent<JumpAttackStateCD>(e)
+            || em.HasComponent<ChargeAttackStateCD>(e)
+            || em.HasComponent<SnakeMovementStateCD>(e)
+            || em.HasComponent<TeleportStateCD>(e)
+            || em.HasComponent<ChaseStateCD>(e)
+            || em.HasComponent<RandomWalkStateCD>(e)
+            || em.HasComponent<RoamingStateCD>(e);
+        return AIWalkStepRules.IsImmobileEnemy(true, destroyed, hasHealth, health, hasSpeed, originalSpeed, hasAltMovement);
+    }
+
     // Computes an object's tile footprint origin and size with DirectionCD rotation applied.
     internal static void FootprintOf(EntityManager em, Entity e, float3 pos, ObjectInfo info, out int2 baseT, out int2 size)
     {
@@ -45,7 +66,7 @@ public static class AIObjects
         baseT = AIBody.TileOf(pos) + corner;
     }
 
-    // A player or creature body within ~1 tile of t (a walk stopped by a body is not a blocked tile).
+    // A living player, mobile enemy, or cattle body within ~1 tile of t (excludes destroyed, dead, and immobile EnemyCD entities).
     public static bool BodyNear(World server, Entity player, int2 t)
     {
         var em = server.EntityManager;
@@ -54,8 +75,43 @@ public static class AIObjects
         {
             foreach (var e in ents)
             {
-                if (e == player || !(em.HasComponent<PlayerGhost>(e) || em.HasComponent<EnemyCD>(e))) continue;
+                if (e == player || IsDestroyed(em, e)) continue;
+                bool isPlayer = em.HasComponent<PlayerGhost>(e);
+                bool isEnemy = !isPlayer && em.HasComponent<EnemyCD>(e);
+                bool isCattle = !isPlayer && !isEnemy && em.HasComponent<CattleCD>(e);
+                if (!isPlayer && !isEnemy && !isCattle) continue;
+                if (em.GetComponentData<HealthCD>(e).health <= 0) continue;
+                if (isEnemy && IsImmobileEnemy(em, e)) continue;
                 if (math.distance(em.GetComponentData<LocalTransform>(e).Position.xz, (float2)t) <= 1.2f) return true;
+            }
+        }
+        return false;
+    }
+
+    // A living player or mobile blocking creature body actually occupying tile t.
+    public static bool BodyAtTile(World server, Entity player, int2 t)
+    {
+        var em = server.EntityManager;
+        List<AICritterWalk.Leaf> playerLeaves = null;
+        using (var q = em.CreateEntityQuery(ComponentType.ReadOnly<LocalTransform>(), ComponentType.ReadOnly<HealthCD>()))
+        using (var ents = q.ToEntityArray(Allocator.Temp))
+        {
+            foreach (var e in ents)
+            {
+                if (e == player || IsDestroyed(em, e)) continue;
+                bool isPlayer = em.HasComponent<PlayerGhost>(e);
+                bool isEnemy = !isPlayer && em.HasComponent<EnemyCD>(e);
+                if (!isPlayer && !isEnemy) continue;
+                if (em.GetComponentData<HealthCD>(e).health <= 0) continue;
+                if (isEnemy && IsImmobileEnemy(em, e)) continue;
+                float3 p = em.GetComponentData<LocalTransform>(e).Position;
+                if (!math.all(AIBody.TileOf(p) == t) && math.distance(p.xz, (float2)t) > 0.65f) continue;
+                if (isEnemy && em.HasComponent<Unity.Physics.PhysicsCollider>(e) && em.HasComponent<ObjectDataCD>(e))
+                {
+                    if (playerLeaves == null) playerLeaves = Leaves(em, player);
+                    if (!ObjectBlocksPlayer(em, playerLeaves, e, em.GetComponentData<ObjectDataCD>(e))) continue;
+                }
+                return true;
             }
         }
         return false;
@@ -277,7 +333,7 @@ public static class AIObjects
             _blockedQuery = server.EntityManager.CreateEntityQuery(new EntityQueryDesc
             {
                 All = new[] { ComponentType.ReadOnly<ObjectDataCD>(), ComponentType.ReadOnly<LocalTransform>(), ComponentType.ReadOnly<Unity.Physics.PhysicsCollider>() },
-                None = new[] { ComponentType.ReadOnly<PlayerGhost>(), ComponentType.ReadOnly<EnemyCD>(), ComponentType.ReadOnly<PickUpItemCD>(), ComponentType.ReadOnly<TileCD>() }
+                None = new[] { ComponentType.ReadOnly<PlayerGhost>(), ComponentType.ReadOnly<PickUpItemCD>(), ComponentType.ReadOnly<TileCD>() }
             });
             _blockedQueryWorld = server;
         }
@@ -308,6 +364,8 @@ public static class AIObjects
             {
                 var e = ents[i];
                 if (e == player || IsDestroyed(em, e)) continue;
+                bool isEnemy = em.HasComponent<EnemyCD>(e);
+                if (isEnemy && !IsImmobileEnemy(em, e)) continue;
                 float3 p = posArr[i].Position;
                 if (!AIVision.CanSee(me, p.xz)) continue;
                 var od = em.GetComponentData<ObjectDataCD>(e);
@@ -331,7 +389,7 @@ public static class AIObjects
                 if (breakable != null)
                 {
                     int bhp = em.HasComponent<HealthCD>(e) ? em.GetComponentData<HealthCD>(e).health : 0;
-                    bool natural = em.HasComponent<RootCD>(e) || em.HasComponent<DestructibleObjectCD>(e);
+                    bool natural = !isEnemy && (em.HasComponent<RootCD>(e) || em.HasComponent<DestructibleObjectCD>(e));
                     if (AIPathBreak.NaturalBreakable(info != null && info.objectType == ObjectType.PlaceablePrefab, em.HasComponent<DoorCD>(e), em.HasComponent<GateCD>(e),
                         em.HasBuffer<CanCraftObjectsBuffer>(e), critter, natural, bhp, em.HasComponent<PlantCD>(e) || em.HasComponent<GrowingCD>(e)))
                     {
@@ -348,7 +406,7 @@ public static class AIObjects
                 AICritterWalk.Footprint(baseT, size, critter, critterOpen, od.objectID, res, critters, solid, what);
                 n++;
                 if (size.x * size.y > 1 && big.Count < 4) big.Add($"{od.objectID} {size.x}x{size.y} at ({baseT.x},{baseT.y})");
-                if (size.x * size.y > 1 && !critter)
+                if (size.x * size.y > 1 && !critter && !isEnemy)
                 {
                     long entKey = EntKey(e);
                     seenIds.Add(entKey);

@@ -144,7 +144,7 @@ public static partial class AIShare
     public static ShareChestSpot DepositChestIn(World server, Entity player, ObjectID item, float fromX, float fromY, ShareBase b, List<ShareChestSpot> order = null, bool fresh = true, int maxRank = 2, Action<bool> onRankSkipped = null)
         => DepositChestInInternal(server, player, item, fromX, fromY, b, order, fresh, null, maxRank, onRankSkipped);
 
-    internal static ShareChestSpot DepositChestInInternal(World server, Entity player, ObjectID item, float fromX, float fromY, ShareBase b, List<ShareChestSpot> order = null, bool fresh = true, AITunnel.MaterialPlans materialPlans = null, int maxRank = 2, Action<bool> onRankSkipped = null, ChestBlocks blocks = null, ChestSlotReserve reserve = null)
+    internal static ShareChestSpot DepositChestInInternal(World server, Entity player, ObjectID item, float fromX, float fromY, ShareBase b, List<ShareChestSpot> order = null, bool fresh = true, AITunnel.MaterialPlans materialPlans = null, int maxRank = 2, Action<bool> onRankSkipped = null, ChestBlocks blocks = null, ChestSlotReserve reserve = null, bool mainOwnedOnly = false)
     {
         var spots = new List<ShareChestSpot>(); var mem = new Dictionary<ShareChestSpot, AIBase.ChestMem>();
         string itemName = item == ObjectID.None ? "" : item.ToString();
@@ -163,6 +163,13 @@ public static partial class AIShare
                 ChestBlock.FromErrand(ErrandFailKind.ChestFull, "마지막으로 확인한 상자에 넣을 자리 없음"));
             noWay = (s, why) => blocks.Note(s.X, s.Y, item.ToString(), s.HasItem, -1, mem[s].openedUnix, false,
                 ChestBlock.FromErrand(ErrandFailKind.WalkBlocked, why));
+        }
+        if (mainOwnedOnly)
+        {
+            var bases = SharedBases();
+            Func<int, int, bool> mainOnly = (x, y) => AIShareBases.MainAt(bases, x, y);
+            if (RoledDepositIn(server, player, item, fromX, fromY, b, spots, mem, out var roledMain, order, fresh, materialPlans, maxRank, onRankSkipped, full, noWay, mainOnly)) return roledMain;
+            return PickByWay(server, player, spots, mem, spots => AIShareClaims.DepositChest(spots, mainOnly, fromX, fromY, StackOf(item), full), order, materialPlans, maxRank, onRankSkipped, noWay);
         }
         if (RoledDepositIn(server, player, item, fromX, fromY, b, spots, mem, out var roled, order, fresh, materialPlans, maxRank, onRankSkipped, full, noWay)) return roled;
         return PickByWay(server, player, spots, mem, spots => AIShareClaims.DepositChest(spots, (x, y) => AIShareBases.InBase(b, x, y), fromX, fromY, StackOf(item), full), order, materialPlans, maxRank, onRankSkipped, noWay);

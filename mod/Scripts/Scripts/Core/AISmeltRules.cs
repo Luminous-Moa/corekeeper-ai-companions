@@ -498,14 +498,15 @@ public static class AISmeltRules
     // ---- after a take: keep it in the bag or store it in a base chest
     // The first later plan step that uses output: a craft of it or of something whose materials (up to 3 deep) include it;
     // a give / drop / hold / place / store / equip of it; any maintain step (repair / upgrade costs may be bars). Null when
-    // none. rest: (do, item, mode, text) of the steps after the running one; materials: an item's craft materials.
-    public static string UsedBy(string output, IList<(string Do, string Item, string Mode, string Text)> rest, Func<string, IList<string>> materials)
+    // none. rest: (do, item, mode, text, slot) of the steps after the running one; materials: an item's craft materials.
+    public static string UsedBy(string output, IList<(string Do, string Item, string Mode, string Text, int Slot)> rest, Func<string, IList<string>> materials)
     {
         if (string.IsNullOrEmpty(output) || rest == null) return null;
         foreach (var s in rest)
         {
             string item = AILifeGoalForm.Text(s.Item);
             if (s.Do == "maintain") return s.Text;
+            if (s.Do == "store" && item == null && s.Slot < 0) return s.Text;
             if (item == null) continue;
             if (item == output && (s.Do == "craft" || s.Do == "give" || s.Do == "drop" || s.Do == "hold" || s.Do == "place" || s.Do == "store" || s.Do == "equip")) return s.Text;
             if (s.Do == "craft" && materials != null && Needs(item, output, materials, 3, new HashSet<string>(StringComparer.Ordinal))) return s.Text;
@@ -532,7 +533,7 @@ public static class AISmeltRules
 
     // 재실기 N7: what a finished smelt step took into the bag (its result and what it took out first) that no later plan
     // step uses, summed per item in order: "CopperBar 16개, TinBar 3개"; null when every one is used or nothing was taken.
-    public static string UnusedTaken(IList<(string item, int n)> taken, IList<(string Do, string Item, string Mode, string Text)> rest, Func<string, IList<string>> materials)
+    public static string UnusedTaken(IList<(string item, int n)> taken, IList<(string Do, string Item, string Mode, string Text, int Slot)> rest, Func<string, IList<string>> materials)
     {
         if (taken == null) return null;
         var order = new List<string>(); var sum = new Dictionary<string, int>(StringComparer.Ordinal);

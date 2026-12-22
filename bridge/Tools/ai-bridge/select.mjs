@@ -50,7 +50,7 @@ const KEEP_CALLS = 2;   // an answer's goal kinds bring their usage sections for
 const DO_KIND = { unequip: 'equip', hold: 'equip', drop: 'equip', give: 'equip' };
 
 // briefRaw: brief.md with the [[index]] marks resolved and {{name}} still in it. logsDir: where the mark files are.
-export function createSelector({ game = null, briefRaw, cfg = {}, logsDir = null, table = loadTable(), split = null }) {
+export function createSelector({ game = null, briefRaw, cfg = {}, logsDir = null, table = loadTable(), split = null, multiMember: defaultMultiMember = false }) {
   const S = split || splitBrief(briefRaw);
   const last = new Map();   // world/member -> {kinds, left}
   const marked = (file) => !!logsDir && fs.existsSync(path.join(logsDir, file));
@@ -69,7 +69,7 @@ export function createSelector({ game = null, briefRaw, cfg = {}, logsDir = null
     },
     // Raw side inputs (stock, goalFacts, ...) are validated once per call unless a validated `side` bundle is supplied.
     // Missing or invalid side values produce warnings and unknown state (never falling back to report text).
-    select({ pk = '', report, view = null, name, hostName = '', prefetched = false, recall = true, canRecall = recall, mem = null, nowSec = null, stock = null, goalFacts = null, eventsFacts = null, gearFacts = null, vitalsFacts = null, worldFacts = null, obsFacts = null, side = null, hints = null }) {
+    select({ pk = '', report, view = null, name, hostName = '', prefetched = false, recall = true, canRecall = recall, mem = null, nowSec = null, stock = null, goalFacts = null, eventsFacts = null, gearFacts = null, vitalsFacts = null, worldFacts = null, obsFacts = null, side = null, hints = null, multiMember = defaultMultiMember }) {
       const t0 = performance.now();
       if (!report || typeof report !== 'object' || Array.isArray(report)) throw new Error('the report is not an object');   // plan.mjs then sends it as it is
       const sw = switches();
@@ -109,7 +109,7 @@ export function createSelector({ game = null, briefRaw, cfg = {}, logsDir = null
         hostAdded = true;
       }
       const ask = [...R.goals.keys()].flatMap((g) => table.goals[g]?.brief || []);
-      const B = composeBrief(S, { report: out, name, ask, prefetched, recall, sw, side: sideForBrief, hints });
+      const B = composeBrief(S, { report: out, name, ask, prefetched, recall, sw, side: sideForBrief, hints, multiMember });
       const brief = slim ? slimBrief(B.brief) : B.brief;
       const facts = R.facts.length ? `${FACTS_HEAD}\n${R.facts.map((l) => `- ${l}`).join('\n')}` : '';
       const reportChars = JSON.stringify(report).length, sentChars = JSON.stringify(out).length;

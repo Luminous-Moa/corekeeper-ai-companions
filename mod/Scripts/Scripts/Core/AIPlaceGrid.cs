@@ -498,6 +498,10 @@ public static class AIPlaceGrid
         => $"놓을 칸 ({x},{y})에 {what}({ox:F1},{oy:F1})의 몸이 겹침 — 놓을 칸 가운데 0.9칸 상자에 이 물체가 겹쳐 놓을 수 없음({(clearable ? "먼저 치워야 놓임" : "치울 수 없는 물체라 다른 자리를 써야 함")})";
     public static string OverlapNoteShape(string what, bool clearable = true)
         => $"놓을 칸 (#,#)에 {what}(#,#)의 몸이 겹침 — 놓을 칸 가운데 #칸 상자에 이 물체가 겹쳐 놓을 수 없음({(clearable ? "먼저 치워야 놓임" : "치울 수 없는 물체라 다른 자리를 써야 함")})";
+    public static string CattleOverlapNote(string what, float ox, float oy, int x, int y)
+        => $"놓을 칸 ({x},{y})에 가축 {what}({ox:F1},{oy:F1})의 몸이 겹침 — 놓을 칸 가운데 0.9칸 상자에 가축이 있어 놓을 수 없음(비켜야 놓임)";
+    public static string CattleOverlapNoteShape(string what)
+        => $"놓을 칸 (#,#)에 가축 {what}(#,#)의 몸이 겹침 — 놓을 칸 가운데 #칸 상자에 가축이 있어 놓을 수 없음(비켜야 놓임)";
 
     // 4-neighbour pieces of walkable tiles (excluding `cut`); 0 = not walkable
     private static int[] Label(bool[] pass, int n, HashSet<long> cut, PlaceGridInput g)

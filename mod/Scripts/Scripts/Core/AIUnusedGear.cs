@@ -199,10 +199,90 @@ public static class AIUnusedGear
         d = b.Percent.CompareTo(a.Percent); if (d != 0) return d;
         return string.CompareOrdinal(a.Key, b.Key);
     }
-    public static string Where(GearPiece p, string me) =>
-        p.At == GearAt.Chest ? $"[상자 {p.X},{p.Y} 칸 {p.Slot}]" : p.Owner == me ? (p.At == GearAt.Worn ? "[내 착용]" : $"[내 가방 칸 {p.Slot}]") : $"[{p.Owner} {(p.At == GearAt.Worn ? "착용" : "가방")}]";
+    public readonly struct CompareDisplayEntry
+    {
+        public readonly GearPiece Piece;
+        public readonly int Count;
+        public CompareDisplayEntry(GearPiece piece, int count) { Piece = piece; Count = count; }
+    }
+
+    private static bool IsCompareOnlyChest(GearPiece p, bool isAsked)
+        => p != null && p.At == GearAt.Chest && !isAsked && (p.PlanUse == null || !p.PlanUse.Any);
+
+    private static string CompareGroupKey(GearPiece p, Func<GearPiece, string> repairOf)
+    {
+        var sb = new StringBuilder();
+        sb.Append(p.Item ?? "").Append('\u001f')
+          .Append(p.Variation).Append('\u001f')
+          .Append(p.Usable ? '1' : '0').Append('\u001f')
+          .Append(p.Level).Append('\u001f')
+          .Append(p.Value).Append('\u001f')
+          .Append(p.ValueWord ?? "").Append('\u001f')
+          .Append(p.Set ?? "").Append('\u001f')
+          .Append(p.Use ?? "").Append('\u001f');
+        if (!p.Usable)
+        {
+            string repair = repairOf != null && p.Max > 0 && p.Amount <= 0 ? (repairOf(p) ?? "") : (p.Repair ?? "");
+            sb.Append(repair).Append('\u001f');
+        }
+        if (p.Effects != null)
+            for (int i = 0; i < p.Effects.Count; i++)
+                sb.Append(p.Effects[i] ?? "").Append('\u001e');
+        return sb.ToString();
+    }
+
+    private static bool IsBetterCompareRep(GearPiece cand, GearPiece cur)
+    {
+        if (cur == null) return true;
+        if (cand.Usable != cur.Usable) return cand.Usable;
+        if (cand.Percent != cur.Percent) return cand.Percent > cur.Percent;
+        if (cand.Amount != cur.Amount) return cand.Amount > cur.Amount;
+        return string.CompareOrdinal(cand.Key, cur.Key) < 0;
+    }
+
+    // Groups identical comparison-only chest pieces (unasked, not plan-used) by Item, Variation, Usable, Level, Value,
+    // Effects, Set, Use, and broken Repair info, keeping only the highest-durability representative with its group count.
+    public static List<CompareDisplayEntry> CompactComparePieces(IList<GearPiece> keep, IList<bool> isAsked, Func<GearPiece, string> repairOf = null)
+    {
+        var res = new List<CompareDisplayEntry>();
+        if (keep == null || keep.Count == 0) return res;
+        var groups = new Dictionary<string, (GearPiece rep, int count)>(StringComparer.Ordinal);
+        for (int i = 0; i < keep.Count; i++)
+        {
+            var p = keep[i];
+            bool asked = isAsked != null && i < isAsked.Count && isAsked[i];
+            if (!IsCompareOnlyChest(p, asked)) continue;
+            string key = CompareGroupKey(p, repairOf);
+            if (!groups.TryGetValue(key, out var g))
+                groups[key] = (p, 1);
+            else
+                groups[key] = (IsBetterCompareRep(p, g.rep) ? p : g.rep, g.count + 1);
+        }
+        var emitted = new HashSet<string>(StringComparer.Ordinal);
+        for (int i = 0; i < keep.Count; i++)
+        {
+            var p = keep[i];
+            if (p == null) continue;
+            bool asked = isAsked != null && i < isAsked.Count && isAsked[i];
+            if (!IsCompareOnlyChest(p, asked))
+            {
+                res.Add(new CompareDisplayEntry(p, 1));
+                continue;
+            }
+            string key = CompareGroupKey(p, repairOf);
+            var g = groups[key];
+            if (ReferenceEquals(p, g.rep) && emitted.Add(key))
+                res.Add(new CompareDisplayEntry(p, g.count));
+        }
+        return res;
+    }
+
+    public static string Where(GearPiece p, string me, int chestGroupCount = 1) =>
+        p.At == GearAt.Chest
+            ? (chestGroupCount > 1 ? $"[상자 {p.X},{p.Y} 칸 {p.Slot} 등 ×{chestGroupCount}]" : $"[상자 {p.X},{p.Y} 칸 {p.Slot}]")
+            : p.Owner == me ? (p.At == GearAt.Worn ? "[내 착용]" : $"[내 가방 칸 {p.Slot}]") : $"[{p.Owner} {(p.At == GearAt.Worn ? "착용" : "가방")}]";
     // one piece: "u1 CopperMiningPick 캐기 +40 내구 12% [상자 -5,-1 칸 2]" (+ Lv when the same item comes at other levels, effects, the marks)
-    public static string PieceText(GearPiece p, int u, string me, bool showLevel, int best, bool hasRepairOverride = false, string repairOverride = null)
+    public static string PieceText(GearPiece p, int u, string me, bool showLevel, int best, bool hasRepairOverride = false, string repairOverride = null, int chestGroupCount = 1)
     {
         var sb = new StringBuilder();
         if (u > 0) sb.Append('u').Append(u).Append(' ');
@@ -213,7 +293,7 @@ public static class AIUnusedGear
         if (p.Effects.Count > 0) sb.Append(" {").Append(string.Join(AIGearWords.Join, p.Effects)).Append('}');
         if (p.Set != "") sb.Append(' ').Append(p.Set);
         if (p.Value < 0 && p.Effects.Count == 0 && p.Use != "") sb.Append(" (용도: ").Append(p.Use).Append(')');   // unusedfix-8b (KG): no value, no effect — its use
-        sb.Append(' ').Append(Where(p, me));
+        sb.Append(' ').Append(Where(p, me, chestGroupCount));
         if (best >= 0 && p.Value == best && p.Usable) sb.Append(' ').Append(Best);
         if (p.PlanUse.Any) sb.Append(' ').Append(PlanUses);
         return sb.ToString();

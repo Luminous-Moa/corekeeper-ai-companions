@@ -45,6 +45,7 @@ public static class AITunnelSearch
         private static readonly int[] Dx = { 1, -1, 0, 0 }, Dy = { 0, 0, 1, -1 };
         private readonly Dictionary<(int, int), int> _g = new Dictionary<(int, int), int>();
         private readonly Dictionary<(int, int), (int, int)> _came = new Dictionary<(int, int), (int, int)>();
+        private readonly HashSet<(int, int)> _settled = new HashSet<(int, int)>();
         private readonly Heap _heap = new Heap();
         private readonly (int x, int y) _start, _target, _lo, _hi;
         private readonly Func<int, int, int> _cost;
@@ -63,6 +64,13 @@ public static class AITunnelSearch
         {
             g = 0;
             if (!IsCompleted || Capped || Result != null || !_g.TryGetValue((x, y), out int v)) return false;
+            g = v; return true;
+        }
+        // Returns the final distance for any tile popped and settled by a completed non-capped search (including succeeded searches).
+        public bool TrySettledDistance(int x, int y, out long g)
+        {
+            g = 0;
+            if (!IsCompleted || Capped || !_settled.Contains((x, y)) || !_g.TryGetValue((x, y), out int v)) return false;
             g = v; return true;
         }
         public (int x, int y) ParentOf((int x, int y) t) => _came[t];
@@ -104,6 +112,7 @@ public static class AITunnelSearch
                     if (_guard++ >= _guardMax) { Capped = true; _phase = 3; continue; }
                     var (f, c) = _heap.Pop();
                     if (_g.TryGetValue(c, out int cc) && f > cc) continue;
+                    _settled.Add(c);
                     if (c == _target) { _path = new List<(int x, int y)>(); _trace = _target; _phase = 1; continue; }
                     for (int d = 0; d < 4; d++)
                     {

@@ -182,11 +182,12 @@ public static class AIPlanRules
         => cut == 0 && !askedAgainAlready && (forHost || (!goalReal && !planActive && !planNext));
 
     // The refused answer was for the host's request: its report was the host speaking (host_said, host_goal), or the answer
-    // followed a host instruction ("order" or an "orders" entry follow).
-    public static bool RefusedForHost(string trigger, string order, IDictionary<int, string> orders)
+    // followed a currently open host instruction carried by that report.
+    public static bool RefusedForHost(string trigger, string order, IDictionary<int, string> orders, bool hasOpenLatest, bool hasOpenEarlier)
     {
-        if (IsHostTrigger(trigger) || OrderState(order) == "따름") return true;
-        if (orders != null) foreach (var kv in orders) if (OrderState(kv.Value) == "따름") return true;
+        if (IsHostTrigger(trigger)) return true;
+        if (hasOpenLatest && OrderState(order) == "따름") return true;
+        if (hasOpenEarlier && orders != null) foreach (var kv in orders) if (OrderState(kv.Value) == "따름") return true;
         return false;
     }
 

@@ -108,9 +108,9 @@ public static class DeferRule
 
     // The later steps (PlanRest) that use output: none, or stores of output only → true; userSteps: those steps' words; userAt: their
     // indexes in rest
-    public static bool OnlyStoresList(string output, IList<(string Do, string Item, string Mode, string Text)> rest, Func<string, IList<string>> materials, out List<string> userSteps)
+    public static bool OnlyStoresList(string output, IList<(string Do, string Item, string Mode, string Text, int Slot)> rest, Func<string, IList<string>> materials, out List<string> userSteps)
         => OnlyStoresList(output, rest, materials, out userSteps, out _);
-    public static bool OnlyStoresList(string output, IList<(string Do, string Item, string Mode, string Text)> rest, Func<string, IList<string>> materials, out List<string> userSteps, out List<int> userAt)
+    public static bool OnlyStoresList(string output, IList<(string Do, string Item, string Mode, string Text, int Slot)> rest, Func<string, IList<string>> materials, out List<string> userSteps, out List<int> userAt)
     {
         userSteps = new List<string>(); userAt = new List<int>();
         bool other = false;
@@ -121,13 +121,14 @@ public static class DeferRule
                 string u = AISmeltRules.UsedBy(output, new[] { s }, materials);
                 if (u == null) continue;
                 userSteps.Add(u); userAt.Add(i);
-                if (!(s.Do == "store" && AILifeGoalForm.Text(s.Item) == output)) other = true;
+                string stItem = AILifeGoalForm.Text(s.Item);
+                if (!(s.Do == "store" && (stItem == output || (stItem == null && s.Slot < 0)))) other = true;
             }
         return !other;
     }
 
     // The later steps (PlanRest) that use output: none, or stores of output only → true; users: those steps' words
-    public static bool OnlyStores(string output, IList<(string Do, string Item, string Mode, string Text)> rest, Func<string, IList<string>> materials, out string users)
+    public static bool OnlyStores(string output, IList<(string Do, string Item, string Mode, string Text, int Slot)> rest, Func<string, IList<string>> materials, out string users)
     {
         bool ok = OnlyStoresList(output, rest, materials, out List<string> used);
         users = string.Join(" → ", used);

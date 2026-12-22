@@ -54,7 +54,7 @@ public static partial class AIShare
     // below it as it was. The same rank: the old rule (nearer, Remembered, more free, key) within the failure memory's order (PickByWay: a
     // chest that failed lately after the others, never left out); a way known (ErrandRoute, MaxPlans plans as the old).
     private static readonly HashSet<string> _overSaid = new HashSet<string>(StringComparer.Ordinal);
-    private static bool RoledDepositIn(World server, Entity player, ObjectID item, float fromX, float fromY, ShareBase b, List<ShareChestSpot> spots, Dictionary<ShareChestSpot, AIBase.ChestMem> mem, out ShareChestSpot pick, List<ShareChestSpot> order = null, bool fresh = false, AITunnel.MaterialPlans materialPlans = null, int maxRank = 2, Action<bool> onRankSkipped = null, Action<ShareChestSpot> full = null, Action<ShareChestSpot, string> noWay = null)
+    private static bool RoledDepositIn(World server, Entity player, ObjectID item, float fromX, float fromY, ShareBase b, List<ShareChestSpot> spots, Dictionary<ShareChestSpot, AIBase.ChestMem> mem, out ShareChestSpot pick, List<ShareChestSpot> order = null, bool fresh = false, AITunnel.MaterialPlans materialPlans = null, int maxRank = 2, Action<bool> onRankSkipped = null, Action<ShareChestSpot> full = null, Action<ShareChestSpot, string> noWay = null, Func<int, int, bool> inBaseOverride = null)
     {
         pick = null;
         if (!AITestSwitches.ChestSortActive) return false;
@@ -63,7 +63,8 @@ public static partial class AIShare
             if (!RoledOn(server, b, out var rows, out var roles, fresh)) return false;
             int g = item == ObjectID.None ? 0 : AIChestSortFacts.Group(server, item), stack = StackOf(item); string name = item.ToString();
             int rank = -1;
-            pick = PickByWay(server, player, spots, mem, s => AIStoreRoute.DepositChestRoled(s, (x, y) => AIChestSortBase.InBase(b, x, y), fromX, fromY, stack, rows, roles, g, name, out rank, full), order, materialPlans, maxRank, onRankSkipped, noWay);
+            Func<int, int, bool> inBase = inBaseOverride ?? ((x, y) => AIChestSortBase.InBase(b, x, y));
+            pick = PickByWay(server, player, spots, mem, s => AIStoreRoute.DepositChestRoled(s, inBase, fromX, fromY, stack, rows, roles, g, name, out rank, full), order, materialPlans, maxRank, onRankSkipped, noWay);
             if (order != null) return true;   // the order only: nothing logged or said
             var row = pick == null ? null : AIStoreRoute.RowAt(rows, pick.X, pick.Y);
             var role = row == null ? ChestRoleFact.None : roles.RoleOf(row.Key);
@@ -212,7 +213,7 @@ public static partial class AIShare
             if (!wayBlocked && roomOk) return null;
             float3 p = AIBody.Pos(server, player);
             int maxRank = wayBlocked && (!tidyOnly || roomOk) ? 0 : 2;
-            var spot = DepositChestIn(server, player, id, p.x, p.z, b, maxRank: maxRank);
+            var spot = DepositChestInInternal(server, player, id, p.x, p.z, b, maxRank: maxRank, mainOwnedOnly: tidyOnly);
             if (spot == null || spot.Key == st.Where)
             {
                 if (!roomOk) { skipNoAlt = true; skipWhy = chestMissing ? StepWhy.ChestUnknown : StepWhy.NoChestRoom; }

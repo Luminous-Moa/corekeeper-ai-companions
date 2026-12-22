@@ -362,6 +362,25 @@ public static class AIDetonate
 
     // ------------------------------------------------------------------ 2차 C5: the gather script's lighting (3절)
 
+    private static float ReadExplosionRadius(EntityManager em, ObjectID wallObj, out bool ignoreExploding)
+    {
+        ignoreExploding = false;
+        float radius = AIDetonateRules.DefaultRadius;
+        var prefab = AIGameData.PrimaryPrefab(em, wallObj, 0);
+        if (prefab != Entity.Null && em.HasComponent<IsExplosiveCD>(prefab))
+        {
+            var ix = em.GetComponentData<IsExplosiveCD>(prefab);
+            ignoreExploding = ix.ignoreExploding;
+            var xp = AIGameData.PrimaryPrefab(em, ix.explosionID, 0);
+            if (xp != Entity.Null && em.HasComponent<ExplosionCD>(xp))
+            {
+                float r = em.GetComponentData<ExplosionCD>(xp).radius;
+                if (r > 0.1f) radius = Math.Max(r, AIDetonateRules.DefaultRadius);
+            }
+        }
+        return radius;
+    }
+
     // The cheap preconditions of an Explosive dig row (S10: the judge runs only at the skill's start): the wall E is the
     // explosive wall nearest on the planned way (TunnelPlan.walls are in way order), no fight, health at least 70%, the
     // judge's tool conditions on its data (AIDetonateRules.ToolWhy: a carried mining tool whose net hit lowers it, one hit
@@ -371,16 +390,44 @@ public static class AIDetonate
     {
         e = default; clusterKey = ""; why = "";
         if (plan == null) { why = "길 없음"; return false; }
+        if (plan.walls == null || plan.walls.Count == 0) { why = "길에 폭발 벽 없음"; return false; }
         var tr = new AITileReader(server);
         float rt = Time.realtimeSinceStartup;
+        float3 pos = o != null ? o.pos : AIBody.Pos(server, player);
         bool found = false;
-        foreach (var w in plan.walls) if (ExplosiveAt(server, tr, (w.p.x, w.p.y), rt)) { e = w.p; found = true; break; }
+        bool firstWallIsExplosive = false;
+        for (int wi = 0; wi < plan.walls.Count; wi++)
+        {
+            var w = plan.walls[wi];
+            if (!AIVision.CanSee(pos, w.p))
+            {
+                if (wi == 0) return AIDetonateRules.ScriptRowPrecheck(false, true, false, false, false, false, out why);
+                continue;
+            }
+            if (ExplosiveAt(server, tr, (w.p.x, w.p.y), rt))
+            {
+                e = w.p;
+                found = true;
+                firstWallIsExplosive = wi == 0;
+                break;
+            }
+        }
         if (!found) { why = "길에 폭발 벽 없음"; return false; }
+        if (firstWallIsExplosive && plan.fills != null && plan.fills.Count > 0 && plan.path != null)
+        {
+            int eIdx = plan.path.IndexOf(e);
+            int fIdx = plan.path.IndexOf(plan.fills[0].p);
+            if (eIdx >= 0 && fIdx >= 0 && fIdx < eIdx) firstWallIsExplosive = false;
+        }
+        if (!firstWallIsExplosive)
+            return AIDetonateRules.ScriptRowPrecheck(true, false, false, false, false, false, out why);
         if (AIBrain.CombatModeOn || AIBrain.InCombatNow) { why = "전투 중"; return false; }
         if (o != null && o.maxHealth > 0 && (float)o.health / o.maxHealth < AIDetonateRules.HpMin) { why = "체력"; return false; }
         tr.Read(e, out var eCell);
         if (eCell.HasWall && eCell.HasImmune) { why = AIMapWhy.ImmuneWallReason; return false; }
         if (!eCell.HasWall || !AIWallData.TryGet(server, eCell.Wall.tileset, out int maxHp, out int red, out int maxPerHit, out int minPerHit, out ObjectID wallObj)) { why = "벽 자료 못 읽음"; return false; }
+        float radius = ReadExplosionRadius(server.EntityManager, wallObj, out bool ignoreExploding);
+        if (ignoreExploding) { why = "이 벽은 게임 자료상 폭발하지 않음(ignoreExploding)"; return false; }
         int th = AIWallData.TileEntityHealth(server, e);
         int hp = th >= 0 ? th : maxHp;
         bool has = PickTool(server, player, red, wallObj.ToString(), out int tslot, out ObjectID tid, out int tb);
@@ -388,8 +435,75 @@ public static class AIDetonate
         int tvar = has && AIInventory.Read(server, player, tslot, out var titem) ? titem.variation : 0;
         string tw = AIDetonateRules.ToolWhy(has, tid.ToString(), tvar, wallObj.ToString(), gross, red, maxPerHit, minPerHit, hp);
         if (tw != null) { why = tw; return false; }
-        var cl = AIDetonateRules.Cluster((e.x, e.y), c => ExplosiveAt(server, tr, c, rt), AIDetonateRules.RLink(AIDetonateRules.DefaultRadius), AIDetonateRules.ScanRadius, out bool overflow);
+        float rl = AIDetonateRules.RLink(radius), dSafe = AIDetonateRules.DSafe(radius);
+        Func<(int x, int y), bool> cellInView = c => AIVision.CanSee(pos, new float2(c.x, c.y));
+        var cl = AIDetonateRules.ClusterInView((e.x, e.y), cellInView, c => ExplosiveAt(server, tr, c, rt), rl, AIDetonateRules.ScanRadius, out bool overflow, out bool clusterOutOfView);
         if (overflow) { why = "무리가 읽은 범위 밖까지 이어짐"; return false; }
+        bool perimeterInView = !clusterOutOfView && AIDetonateRules.ClusterPerimeterInView(cl, rl + 1f, cellInView);
+        if (clusterOutOfView || !perimeterInView)
+            return AIDetonateRules.ScriptRowPrecheck(true, true, false, false, clusterOutOfView, perimeterInView, out why);
+        var placed = AIObjects.PlacedByPeopleInView(server, player);
+        var craftable = AIObjects.Craftable(server, player);
+        int br = (int)Math.Ceiling(rl + 1f);
+        var checkedProt = new HashSet<int2>();
+        foreach (var c in cl)
+            for (int dx = -br; dx <= br; dx++)
+                for (int dy = -br; dy <= br; dy++)
+                {
+                    var t = new int2(c.x + dx, c.y + dy);
+                    if (AIDetonateRules.Dist(c, (t.x, t.y)) > rl + 1f || !checkedProt.Add(t)) continue;
+                    if (AIRailRead.At(tr, t)) { why = $"폭발 범위 안에 레일 ({t.x},{t.y})이 있음"; return false; }
+                    if (placed != null && placed.TryGetValue(t, out ObjectID pid)) { why = $"폭발 범위 안에 놓인 물체 {pid} ({t.x},{t.y})이 있음"; return false; }
+                    if (BuiltWall(server, tr, t, craftable, out ObjectID wid)) { why = $"폭발 범위 안에 지은 벽 {wid} ({t.x},{t.y})이 있음"; return false; }
+                    if (AIEdge.AnyIsInside(t)) { why = $"폭발 범위 안에 기지 안 칸 ({t.x},{t.y})이 있음"; return false; }
+                    if (AIEdge.WallFact(t).Kind != default(EdgeWallKind)) { why = $"폭발 범위 안에 기지 테두리 ({t.x},{t.y})가 있음"; return false; }
+                }
+        var blocked = AIObjects.BlockedInView(server, player, out _);
+        var shut = new HashSet<int2>();
+        foreach (var d in AIEdge.ShutDoorsNear(server, e, AIDetonateRules.ScanRadius))
+            if (cellInView((d.x, d.y))) shut.Add(d);
+        var inCluster = new HashSet<(int x, int y)>(cl);
+        var others = new List<(int x, int y)>();
+        int sc = AIDetonateRules.ScanRadius;
+        for (int dx = -sc; dx <= sc; dx++)
+            for (int dy = -sc; dy <= sc; dy++)
+            {
+                var c = (e.x + dx, e.y + dy);
+                if (!inCluster.Contains(c) && cellInView(c) && ExplosiveAt(server, tr, c, rt)) others.Add(c);
+            }
+        int ir = (int)Math.Ceiling(rl);
+        Func<(int x, int y), bool> avoid = c =>
+            !cellInView((c.x + ir, c.y)) || !cellInView((c.x - ir, c.y))
+            || !cellInView((c.x, c.y + ir)) || !cellInView((c.x, c.y - ir))
+            || (others.Count > 0 && AIDetonateRules.MinDist(c.x, c.y, others) < rl);
+        int2 meTile = AIBody.TileOf(pos);
+        int ePathIdx = plan.path != null ? plan.path.IndexOf(e) : -1;
+        int2? pathPrev = ePathIdx > 0 ? (int2?)plan.path[ePathIdx - 1] : null;
+        Func<(int x, int y), bool> standOk = c => cellInView(c) && AIEdge.StandOk(tr, new int2(c.x, c.y), blocked, shut);
+        Func<(int x, int y), bool> reachable = c =>
+        {
+            var t = new int2(c.x, c.y);
+            if (math.all(meTile == t)) return true;
+            if (pathPrev.HasValue && math.all(t == pathPrev.Value)) return true;
+            return AITravel.KnownPath(meTile, t, n => (AITravel.KnownWalkable(n) || AIEdge.PassDoorTile(n)) && !blocked.Contains(n) && (!shut.Contains(n) || AIEdge.PassDoorTile(n)), 0f) != null;
+        };
+        Func<(int x, int y), bool> retreatWalkable = c =>
+            cellInView(c) && AIEdge.StandOk(tr, new int2(c.x, c.y), blocked, shut);
+        bool hasRetreat = AIDetonateRules.PickStand(
+            (e.x, e.y), standOk, reachable,
+            c => AIDetonateRules.PickRetreat(c, retreatWalkable, cl, dSafe, AIDetonateRules.MaxRetreatTiles, avoid),
+            pos.x, pos.z, out _, out _);
+        bool hasStand = hasRetreat;
+        if (!hasStand)
+        {
+            foreach (var d in new[] { new int2(1, 0), new int2(-1, 0), new int2(0, 1), new int2(0, -1) })
+            {
+                var n = e + d;
+                if (standOk((n.x, n.y)) && reachable((n.x, n.y))) { hasStand = true; break; }
+            }
+        }
+        if (!AIDetonateRules.ScriptRowPrecheck(true, firstWallIsExplosive, hasStand, hasRetreat, clusterOutOfView, perimeterInView, out why))
+            return false;
         clusterKey = AIDetonateRules.ClusterKey(cl);
         return true;
     }

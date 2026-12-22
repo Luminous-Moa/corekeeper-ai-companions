@@ -2,20 +2,21 @@
 // Pots are shared base facilities: any member may use any pot it knows. A member that put ingredients in keeps a put record on
 // its own memory of that pot; the judgement reads what the pot holds now and the records of every member on that pot:
 //   inputs empty (no other member sending)      → Use   (anyone may take a finished dish or put)
-//   the latest record matching the pot is mine  → Mine  (put · fill · clear · take · wait)
-//   anything else                               → Avoid (both inputs full: cooking, nothing comes out; one input left with
-//                                                  nobody sending: stalled — a member that needs the pot may clear it out)
+//   my active-batch record matches the pot      → Mine  (joint Mine for same-pair co-cookers; put · fill · clear · take · wait)
+//   anything else                               → Avoid (both inputs full: cooking — different recipe avoided, same pair may
+//                                                  co-cook via AllowsPut; one input left with nobody sending: stalled — clearout)
 using System;
 using System.Collections.Generic;
 
-// What a member put into a pot: the two inputs it meant, the dish they make, when it sent them, and whether the move is still
-// unconfirmed (Putting).
+// What a member put into a pot: the two inputs it meant, the dish they make, when it sent them, whether the move is still
+// unconfirmed (Putting), and the start timestamp of the active batch (BatchStartMs, 0 when unknown/legacy).
 public sealed class PotRecord
 {
     public string Member = "";
     public int InA, VarA, InB, VarB, Dish, DishVar;
     public long AtMs;
     public bool Putting;
+    public long BatchStartMs;
 }
 
 // What a pot holds now (ids as ints).
@@ -31,7 +32,7 @@ public enum PotUseKind { Use, Mine, Avoid }
 public sealed class PotUse
 {
     public PotUseKind Kind;
-    public bool Cooking, Stalled, Putting;
+    public bool Cooking, Stalled, Putting, HasMine;
     public string By = "";     // the member whose record matches ("" not known: the host or nobody's record)
 
     // the words for an avoided pot ("" for one in use)
@@ -43,7 +44,7 @@ public sealed class PotUse
 
     // a copy of an avoid judgement; null when the pot may be used
     public static PotUse AvoidCopy(PotUse u) => u == null || u.Kind != PotUseKind.Avoid ? null
-        : new PotUse { Kind = u.Kind, Cooking = u.Cooking, Stalled = u.Stalled, Putting = u.Putting, By = u.By };
+        : new PotUse { Kind = u.Kind, Cooking = u.Cooking, Stalled = u.Stalled, Putting = u.Putting, HasMine = u.HasMine, By = u.By };
 }
 
 // One look at a pot: its id and tile, how far it was, what its two inputs and its output held and how long the dish had left
@@ -91,24 +92,46 @@ public static class AIPotUse
         return best;
     }
 
+    // Latest fresh-batch start timestamp among live matching confirmed records (0 when none).
+    public static long ActiveBatchStart(IList<PotRecord> records, PotState st, long nowMs)
+    {
+        long start = 0;
+        if (records == null) return 0;
+        for (int i = 0; i < records.Count; i++)
+        {
+            var r = records[i];
+            if (r != null && !r.Putting && r.BatchStartMs > start && Matches(r, st, nowMs))
+                start = r.BatchStartMs;
+        }
+        return start;
+    }
+
+    private static bool InActiveBatch(PotRecord r, long batchStart)
+        => r.Putting || batchStart <= 0 || (r.BatchStartMs > 0 ? r.BatchStartMs >= batchStart : r.AtMs >= batchStart);
+
     public static PotUse Decide(PotState st, string me, IList<PotRecord> records, long nowMs)
     {
-        var top = Latest(records, r => Matches(r, st, nowMs));
-        var otherPutting = Latest(records, r => r.Putting && r.Member != me && Live(r, nowMs));
-        if (top != null && top.Member == me) return new PotUse { Kind = PotUseKind.Mine, By = me };
+        long batchStart = ActiveBatchStart(records, st, nowMs);
+        var myMatch = Latest(records, r => r.Member == me && Matches(r, st, nowMs) && InActiveBatch(r, batchStart));
+        var myPutting = Latest(records, r => r.Member == me && r.Putting && Live(r, nowMs));
+        if (myPutting != null) return new PotUse { Kind = PotUseKind.Mine, By = me };
+        var otherPutting = Latest(records, r => r.Member != me && r.Putting && Live(r, nowMs));
+        if (otherPutting != null)
+            return new PotUse { Kind = PotUseKind.Avoid, Putting = true, By = otherPutting.Member, HasMine = myMatch != null };
+
+        var top = Latest(records, r => Matches(r, st, nowMs) && InActiveBatch(r, batchStart));
         if (st.InputsEmpty)
         {
-            if (otherPutting != null) return new PotUse { Kind = PotUseKind.Avoid, Putting = true, By = otherPutting.Member };
+            if (myMatch != null) return new PotUse { Kind = PotUseKind.Mine, By = me };
             return new PotUse { Kind = PotUseKind.Use, By = top?.Member ?? "" };
         }
-        string by = top?.Member ?? "";
-        if (st.Cooking) return new PotUse { Kind = PotUseKind.Avoid, Cooking = true, By = by };
-        if (top != null && top.Putting || otherPutting != null)
+        if (st.Cooking)
         {
-            string who = top != null && top.Putting ? top.Member : otherPutting.Member;
-            return new PotUse { Kind = PotUseKind.Avoid, Putting = true, By = who };
+            if (myMatch != null) return new PotUse { Kind = PotUseKind.Mine, By = me };
+            return new PotUse { Kind = PotUseKind.Avoid, Cooking = true, By = top?.Member ?? "" };
         }
-        return new PotUse { Kind = PotUseKind.Avoid, Stalled = true, By = by };
+        if (top != null && top.Member == me) return new PotUse { Kind = PotUseKind.Mine, By = me };
+        return new PotUse { Kind = PotUseKind.Avoid, Stalled = true, By = top?.Member ?? "" };
     }
 
     // put · fill · clear · take · wait · clearout
@@ -123,6 +146,27 @@ public static class AIPotUse
         }
     }
 
+    // Whether a cooking pot's two input slots hold the exact same ingredient pair (direct or swapped slot order).
+    public static bool MatchesCookingPair(PotState st, int a, int varA, int b, int varB, out bool swapped)
+    {
+        swapped = false;
+        if (!st.Cooking) return false;
+        if (st.InA == a && st.VarA == varA && st.InB == b && st.VarB == varB) return true;
+        if (st.InA == b && st.VarA == varB && st.InB == a && st.VarB == varA) { swapped = true; return true; }
+        return false;
+    }
+
+    // Whether a put of (a, varA) + (b, varB) is allowed: empty usable pot, or cooking pot (own/other/host) with matching pair.
+    public static bool AllowsPut(PotUse u, PotState st, int a, int varA, int b, int varB, out bool swapped)
+    {
+        swapped = false;
+        if (u == null) return false;
+        if (st.InputsEmpty) return Allows(u, "put");
+        if (u.Putting || !st.Cooking) return false;
+        if (u.Kind != PotUseKind.Mine && !(u.Kind == PotUseKind.Avoid && u.Cooking)) return false;
+        return MatchesCookingPair(st, a, varA, b, varB, out swapped);
+    }
+
     // My dish is no longer in the pot: the inputs are not mine (empty or another's) and the output holds none of my dish. A record
     // still sending is not gone.
     public static bool MineGone(PotRecord mine, PotState st)
@@ -131,12 +175,34 @@ public static class AIPotUse
         return !InputsAre(mine, st) && !OutputIs(mine, st);
     }
 
-    // The output is my dish: my latest record names it and no other member has a later record matching the pot.
+    // Batch-aware MineGone: also gone when a newer fresh batch started on this pot after my confirmed record.
+    public static bool MineGone(PotRecord mine, PotState st, IList<PotRecord> records, long nowMs)
+    {
+        if (mine == null || mine.Putting) return false;
+        if (MineGone(mine, st)) return true;
+        long batchStart = ActiveBatchStart(records, st, nowMs);
+        return !InActiveBatch(mine, batchStart);
+    }
+
+    // The output is my dish: my live record matches the output and belongs to the active batch.
     public static bool OutputMine(string me, PotState st, IList<PotRecord> records, long nowMs)
     {
         if (st.OutN <= 0) return false;
-        var mine = Latest(records, r => r.Member == me && Live(r, nowMs) && OutputIs(r, st));
-        if (mine == null) return false;
-        return Latest(records, r => r.Member != me && r.AtMs > mine.AtMs && Matches(r, st, nowMs)) == null;
+        long batchStart = ActiveBatchStart(records, st, nowMs);
+        return Latest(records, r => r.Member == me && Live(r, nowMs) && OutputIs(r, st) && InActiveBatch(r, batchStart)) != null;
+    }
+
+    // Whether another member holds a confirmed live record matching this output in the active batch.
+    public static bool HasOtherOutputOwner(string me, PotState st, IList<PotRecord> records, long nowMs)
+    {
+        if (st.OutN <= 0 || records == null) return false;
+        long batchStart = ActiveBatchStart(records, st, nowMs);
+        for (int i = 0; i < records.Count; i++)
+        {
+            var r = records[i];
+            if (r != null && r.Member != me && !r.Putting && Live(r, nowMs) && OutputIs(r, st) && InActiveBatch(r, batchStart))
+                return true;
+        }
+        return false;
     }
 }

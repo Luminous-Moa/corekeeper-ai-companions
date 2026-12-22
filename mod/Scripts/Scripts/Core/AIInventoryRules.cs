@@ -126,6 +126,32 @@ public static class AIInventoryRules
         return removed > 0 && removed <= requested && removed == added ? removed : 0;
     }
 
+    // Allows settled chest transfers where another member concurrently withdrew from the same source slot or deposited into the same destination slot.
+    public static int ObservedTransferSettled(InventoryStamp beforeSource, InventoryStamp afterSource, int beforeDestinationCount, int afterDestinationCount, int requested, bool sharedSource, bool sharedDestination)
+    {
+        int exact = ObservedTransfer(beforeSource, afterSource, beforeDestinationCount, afterDestinationCount, requested);
+        if (exact > 0) return exact;
+        if (requested <= 0 || beforeSource.Id == 0) return 0;
+        int remaining = afterSource.Id == 0 ? 0 : beforeSource.SameObject(afterSource) ? afterSource.Count : -1;
+        if (remaining < 0) return 0;
+        if (!beforeSource.Stackable && afterSource.Id != 0) return 0;
+        int removed = beforeSource.Count - remaining;
+        int added = afterDestinationCount - beforeDestinationCount;
+        if (sharedSource && added > 0 && added <= requested && removed >= added) return added;
+        if (sharedDestination && removed > 0 && removed <= requested && added >= removed) return removed;
+        return 0;
+    }
+
+    // Ranks hotbar swap targets for a use goal: already on hotbar (0), empty (1), non-gear/non-tool (2), gear/tool/weapon (3).
+    public static int UseHotbarRank(bool sameSlot, bool destEmpty, bool destIsGearOrTool)
+        => sameSlot ? 0 : destEmpty ? 1 : destIsGearOrTool ? 3 : 2;
+
+    public const float AutoBagSortNoChangeSettleSeconds = 0.2f;
+
+    // True when a settled auto bag sort produced no slot change for at least the settle window.
+    public static bool AutoBagSortSettledNoChange(bool autoBagSort, bool settled, float settleElapsed, bool unchanged)
+        => autoBagSort && settled && unchanged && settleElapsed >= AutoBagSortNoChangeSettleSeconds;
+
     // HasBeenPickedUp means the move was queued, not consumed. The bound floor's actual decrease must agree with
     // the receiver's actual gain; disappearance/overflow cannot promote an unrelated or differently-sized gain.
     public static int ObservedDelivery(int sourceRemoved, int requested, bool uniqueFloorBound, bool pickupRequestedForRecipient, int floorRemoved, int receiverGain)

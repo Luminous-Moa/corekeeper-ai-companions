@@ -153,7 +153,8 @@ export function dropRules(r, { prefetched = false, recall = true, gearFacts = nu
   return drop;
 }
 
-export function hasCoopTeam(report) {
+export function hasCoopTeam(report, { multiMember = false } = {}) {
+  if (multiMember) return true;
   if (!report || typeof report !== 'object' || Array.isArray(report)) return true;
   return filled(report?.state?.world?.team?.members)
     || filled(report?.state?.world?.team?.coop)
@@ -161,21 +162,21 @@ export function hasCoopTeam(report) {
 }
 
 // Removes the team-only coop block from an unselected or fallback brief when the report has no teammates or coop state.
-export function stripSoloCoop(brief, report) {
-  if (typeof brief !== 'string' || !brief || hasCoopTeam(report)) return brief;
+export function stripSoloCoop(brief, report, opts = {}) {
+  if (typeof brief !== 'string' || !brief || hasCoopTeam(report, opts)) return brief;
   return brief.replace(/(^|\r?\n)- state\.world\.team\.coop [^\r\n]*(?:\r?\n  - [^\r\n]*){0,3}(?=\r?\n|$)/, '');
 }
 
 // report: the report as it will be sent (after the lists are cut). ask: section ids the search and the last answers
 // asked for. sw: the switches {cut, facts, brief}. Returns brief (system prompt), varying (front of the turn; '' when
 // absent or whole), split, sections, fields, varyingIds, and dropped.
-export function composeBrief(S, { report, name, ask = [], prefetched = false, recall = true, sw = {}, gearFacts = null, goalFacts = null, eventsFacts = null, vitalsFacts = null, worldFacts = null, side = null, hints = null }) {
+export function composeBrief(S, { report, name, ask = [], prefetched = false, recall = true, sw = {}, gearFacts = null, goalFacts = null, eventsFacts = null, vitalsFacts = null, worldFacts = null, side = null, hints = null, multiMember = false }) {
   const sub = (t) => t.split('{{name}}').join(name);
   const whole = !S.ok || sw.brief === false;
   const extra = addonText(S.extra, { ...sw, brief: !whole });
-  const hasTeam = hasCoopTeam(report);
+  const hasTeam = hasCoopTeam(report, { multiMember });
   if (whole) {   // the whole brief, then the new text
-    const baseText = hasTeam ? S.whole : (S.ok ? S.wholeSolo : stripSoloCoop(S.whole, report));
+    const baseText = hasTeam ? S.whole : (S.ok ? S.wholeSolo : stripSoloCoop(S.whole, report, { multiMember }));
     const brief = sub(`${baseText}\n\n${extra}`);
     return { brief, varying: '', split: false, headChars: brief.length, sections: null, dropped: null, fields: null, varyingIds: null };
   }

@@ -358,12 +358,26 @@ WHERE n.catalog_id = (SELECT active_catalog FROM database_meta WHERE id = 1) AND
         long? ent = null; string identity = "first"; object altOf = null; long otherEnt = -1;
         if (st.Aspect == "absence")
         {
-            var last = _c.Rows(@"SELECT o.entity_id FROM v_station_obs o JOIN entity_links l ON l.from_entity = o.entity_id AND l.relation = 'instance_of'
+            if (st.Via == "purge")
+            {
+                // Purge clears a tile only when the newest station observation on that tile is still that kind (never hides a real station on top).
+                var top = _c.Rows(@"SELECT o.entity_id, o.aspect, k.source_id FROM v_station_obs o
+LEFT JOIN entity_links l ON l.from_entity = o.entity_id AND l.relation = 'instance_of' AND l.member_id = ''
+LEFT JOIN entities k ON k.entity_id = l.to_entity AND k.kind = 'object_kind'
+WHERE o.member_id = ? AND o.occupancy_key = ? ORDER BY o.observation_id DESC LIMIT 1", st.Member, occ);
+                if (top.Count != 1 || top[0][0] == null || top[0][1] == "absence" || top[0][2] != (st.KindName ?? "")) return;
+                ent = long.Parse(top[0][0], CultureInfo.InvariantCulture);
+                identity = "session";
+            }
+            else
+            {
+                var last = _c.Rows(@"SELECT o.entity_id FROM v_station_obs o JOIN entity_links l ON l.from_entity = o.entity_id AND l.relation = 'instance_of'
 JOIN entities k ON k.entity_id = l.to_entity AND k.kind = 'object_kind' AND k.source_id = ?
 WHERE o.member_id = ? AND o.occupancy_key = ? AND o.aspect <> 'absence' ORDER BY o.observation_id DESC LIMIT 1", st.KindName ?? "", st.Member, occ);
-            if (last.Count != 1 || last[0][0] == null) return;
-            ent = long.Parse(last[0][0], CultureInfo.InvariantCulture);
-            identity = "session";
+                if (last.Count != 1 || last[0][0] == null) return;
+                ent = long.Parse(last[0][0], CultureInfo.InvariantCulture);
+                identity = "session";
+            }
         }
         else
         {
@@ -507,6 +521,7 @@ WHERE state <> 'gone'"))
         }).id;
         int wTiles = SnapTiles(s, ev), wThings = 0, wZones = 0;
         foreach (var t in s.Things) if (SnapThing(s.Member, t, ev)) wThings++;
+        wThings += SnapPurgeStations(s, ev);
         foreach (var z in s.Zones) if (SnapZone(s.Member, z, s.Utc, s.Live)) wZones++;
         string written = $"{{\"tiles\":{wTiles},\"objects\":{wThings},\"zones\":{wZones}";
         if (s.Part == "memory")
@@ -1020,6 +1035,32 @@ WHERE l.member_id = '' AND l.from_entity = ? AND l.relation = 'instance_of' AND 
         }
         if (t.Placed) _c.Run("INSERT INTO event_entities(event_id, ord, entity_id, role) VALUES(?,?,?,'placed')", ev, NextOrd(ev), Entity(t.Object, "world", key, t.KindName));
         return true;
+    }
+
+    // Clears stale current station rows whose kind is marked purged (e.g., cattle) without touching tiles where another station is on top.
+    private int SnapPurgeStations(AIMemSnapshot s, long ev)
+    {
+        if (s.PurgedStationKinds == null || s.PurgedStationKinds.Count == 0) return 0;
+        var kinds = new HashSet<string>(s.PurgedStationKinds, StringComparer.Ordinal);
+        var rows = _c.Rows(@"SELECT o.entity_id, o.x, o.y, o.occupancy_key, k.source_id
+FROM v_station_current o
+JOIN entity_links l ON l.from_entity = o.entity_id AND l.relation = 'instance_of' AND l.member_id = ''
+JOIN entities k ON k.entity_id = l.to_entity AND k.kind = 'object_kind'
+WHERE o.member_id = ?", s.Member);
+        int n = 0;
+        for (int i = 0; i < rows.Count; i++)
+        {
+            string kindName = rows[i][4];
+            if (string.IsNullOrEmpty(kindName) || !kinds.Contains(kindName)) continue;
+            long ent = long.Parse(rows[i][0], CultureInfo.InvariantCulture);
+            int x = int.Parse(rows[i][1], CultureInfo.InvariantCulture);
+            int y = int.Parse(rows[i][2], CultureInfo.InvariantCulture);
+            string occ = rows[i][3];
+            _c.Run("INSERT INTO observations(member_id, entity_id, aspect, evidence_event, observed_utc, complete, via, coord_sys, x, y, occupancy_key, identity, alt_of, committed_sequence) VALUES(?,?,'absence',?,?,1,'purge','world',?,?,?,'session',NULL,?)",
+                s.Member, ent, ev, s.Utc, x, y, occ, _seq);
+            n++;
+        }
+        return n;
     }
 
     // live (B11 R5): the zone set during the play (AIMemSql.AvoidChanged), not the attach's: marked live instead of snapshot

@@ -73,7 +73,7 @@ export function assemble({ selector = null, body, brief, blocks = {}, index = ''
       if (sel.split) { lead = sel.varying || ''; numberLast = true; }
     } catch (e) { sel = null; turnBody = body; facts = ''; lead = ''; numberLast = false; out = brief; selErr = String(e?.stack || e).slice(0, 300); error = e; }
   }
-  if (!sel) out = stripSoloCoop(out, turnBody?.report);
+  if (!sel) out = stripSoloCoop(out, turnBody?.report, { multiMember: !!select?.multiMember });
   const activeSide = sel ? sel.side : (select?.side || null);
   const failRefs = reportFailRefsOf(activeSide);
   const noWayChests = reportNoWayChestsOf(activeSide, turnBody?.report, sel, facts);

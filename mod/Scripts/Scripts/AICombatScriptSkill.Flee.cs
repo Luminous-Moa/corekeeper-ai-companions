@@ -87,6 +87,7 @@ public sealed partial class CombatScriptSkill
     {
         var bw = BodyInput.Idle;
         if (_st.WeaponSlot >= 0 && _st.WeaponSlot < 10) bw.slot = _st.WeaponSlot;
+        if (_rLast.Go) { _turn = 0; StopWalk(); }
         if (math.lengthsq(move) > 1e-6f) bw.move = Walk(server, player, sense, move, now); else StopWalk();
         if (math.lengthsq(bw.move) > 1e-6f) bw.face = bw.move;
         else if (_rShooter != Entity.Null && sense.By.TryGetValue(_rShooter, out var sf)) bw.face = AIBody.DirTo(sense.Me, sf.Pos.xz);
@@ -320,6 +321,8 @@ public sealed partial class CombatScriptSkill
             AIPlayerSpikeMod.Log($"COMBAT-REACT fight=#{_st.FightN} frames={(_fPlanFrame >= 0 ? UnityEngine.Time.frameCount - _fPlanFrame : -1)} planned={(_fUsedPlanned ? 1 : 0)} planMs={_fPlanMs:F1} retreatMs={_fRetreatMs:F1} homeMs={_fHomeMs:F2} home={(_fHome == "" ? "-" : _fHome)}");
         }
 
+        float2 passMove = float2.zero; string passName = "";
+        bool bossPassBy = !_st.BossAllowed && AICombatBossRead.TryReadNonTargetPassByDodge(server, player, sense, now, out passMove, out _, out passName, includeNonAllowedTargets: true);
         // ---- the ends
         // 2a 실기 2 (user decision): the goal is the aggro drop — no enemy read has targeted or hit me for FleeAggroOffSeconds
         float lastAggro = -999f;
@@ -334,6 +337,7 @@ public sealed partial class CombatScriptSkill
             clearDue = now - _fClearSince >= P.FleeClearSeconds;
         }
         else _fClearSince = -1f;
+        if (bossPassBy) { aggroOff = false; clearDue = false; _fClearSince = -1f; }
         float limit = retreating ? P.RetreatMaxSeconds : P.FleeMaxSeconds;
         // TPC 실기 결함 1 · 검수 4 B4: ONE order for the ends of a flight (AICombatFlee.EndStep) — the time limit; then the walk away from a
         // ranged enemy that still has me in its range and line (it runs in THIS frame, also on the frame an end is first reached — the
@@ -343,6 +347,33 @@ public sealed partial class CombatScriptSkill
         bool rDodge = RangeDodge(server, player, now, sense, "flee", out float2 rMove);
         // … and while it is stepped out of, the aggro end and the 10-tile end wait for it to pass (the time limit does not)
         if (_st.BossFlee) CheckBossBlockedReport(server, player, sense, chaser ?? target, now);
+        if (bossPassBy && now - _fStartAt < limit)
+        {
+            float2 pbMove = Walk(server, player, sense, passMove, now, alts: 5);
+            if (rDodge && math.lengthsq(pbMove) > 1e-6f && !RangeKeepsClear(sense, pbMove))
+            {
+                float2 altMove = Walk(server, player, sense, -passMove, now, alts: 5);
+                if (math.lengthsq(altMove) > 1e-6f && RangeKeepsClear(sense, altMove)) pbMove = altMove;
+            }
+            if (math.lengthsq(pbMove) > 1e-6f)
+            {
+                _st.Dodging = true;
+                _st.Stance = "달아남: 보스 통과 비킴";
+                bool inDoor = _fWalk != null && _fWalk.InDoorStep;
+                if (!_fDodging) { _fDodging = true; _fDodgedInDoor = inDoor; _turn = 0; StopWalk(); }
+                else if (inDoor) _fDodgedInDoor = true;
+                var pb = BodyInput.Idle;
+                if (_st.WeaponSlot >= 0 && _st.WeaponSlot < 10) pb.slot = _st.WeaponSlot;
+                pb.move = pbMove;
+                pb.face = pbMove;
+                if (now - _passByLogAt >= 1.0f)
+                {
+                    _passByLogAt = now;
+                    AIPlayerSpikeMod.Log($"COMBAT-SCRIPT boss-passby fight=#{_st.FightN} boss={passName} at=({sense.Me.x:F1},{sense.Me.z:F1})");
+                }
+                return WithFleeEat(server, player, sense, now, pb);
+            }
+        }
         switch (AICombatFlee.EndStep(_fRangedWalk, rn != null || rDodge && _fRangedWalk, now - _fStartAt >= limit, aggroOff && !rDodge, clearDue && !rDodge))
         {
             case AICombatFlee.FlightEndStep.Limit:
@@ -469,6 +500,7 @@ public sealed partial class CombatScriptSkill
         if (AICombatFlee.DodgeEnds(dodge, attackOn, _fDodging))   // 검수 S2: only once its attack is over (a standing dodge is not the end)
         {
             _fDodging = false;
+            _st.Stance = "달아남";
             float off = AICombatFlee.OffPath(sense.Me.x, sense.Me.z, _fPath, _fSeg, out int offSeg);
             bool nearer = charger && AICombatFlee.WayNearerCharger(sense.Me.x, sense.Me.z, _fPath, offSeg, chaser.Pos.x, chaser.Pos.z, P);   // 검수 5 중-1
             if (AICombatFlee.Rebuild(true, _fDodgedInDoor, off, P, nearer))

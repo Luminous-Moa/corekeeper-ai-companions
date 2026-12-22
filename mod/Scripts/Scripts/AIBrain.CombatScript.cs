@@ -535,7 +535,7 @@ public static partial class AIBrain
             if (!AICombatChoices.On && !_inCombat && !_wasDown && !AIDetonate.Waiting)
             {
                 var curSense = sense ?? AICombatSense.Frame(server, player, now);
-                if (AICombatBossRead.TryReadNonTargetPassByDodge(server, player, curSense, now, out _, out Entity passBoss, out string passName))
+                if (AICombatBossRead.TryReadNonTargetPassByDodge(server, player, curSense, now, out _, out Entity passBoss, out string passName, includeNonAllowedTargets: true))
                 {
                     if (CombatScriptHasAnyThreat(server, player, curSense, now))
                     {
@@ -1312,7 +1312,8 @@ public static partial class AIBrain
     {
         if (run.RoundSaid) return;
         run.RoundSaid = true;
-        st.FlushPendingRangeRecHits();
+        st.FlushPendingRangeRecHits((foeId, _) =>
+            AIPlayerSpikeMod.Log($"COMBAT-SCRIPT dodge kind=range end fight=#{st.FightN} e={foeId} #0 body=untracked moved=0 start=untracked pick=- forced=0 gap0=- gap=- hit=1 drop=0 hitGap=- hitAt=- earliest=- hp={sense.Hp} (shots {st.RangeShots}, hits {st.RangeHits})"));
         var m = sense.Measure;
         bool taken = st.TookAt >= 0f;
         float killedAt = st.KilledAt >= 0f ? st.KilledAt : AICombatChoices.AllKilledAt >= run.FightAt && run.FightAt >= 0f ? AICombatChoices.AllKilledAt : -1f;
@@ -1328,7 +1329,20 @@ public static partial class AIBrain
             {
                 var ld = AIVitals.LastDown;
                 if (AIVitals.Downs > run.Downs0 && ld != null) downBy = AIDownCause.DownByWord(ld.By, ld.Near);
-                if (Enum.TryParse(downBy, out ObjectID dk) && AIGameFacts.Monster((int)dk, 0, out var dgm) == GameFactsHit.Found && dgm != null && dgm.isBoss == true) downBoss = 1;
+                if (Enum.TryParse(downBy, out ObjectID dk))
+                {
+                    bool factBoss = AIGameFacts.Monster((int)dk, 0, out var dgm) == GameFactsHit.Found && dgm != null && dgm.isBoss == true;
+                    bool dbBoss = false;
+                    try
+                    {
+                        bool worldReady = Manager.ecs != null
+                            && ((Manager.ecs.ClientWorld != null && Manager.ecs.ClientWorld.IsCreated)
+                                || (Manager.ecs.ServerWorld != null && Manager.ecs.ServerWorld.IsCreated));
+                        if (worldReady) dbBoss = PugDatabase.HasComponent<BossCD>(dk);
+                    }
+                    catch { }
+                    if (factBoss || dbBoss || AICombatBoss.IsSupported((int)dk)) downBoss = 1;
+                }
             }
             catch { }
         }

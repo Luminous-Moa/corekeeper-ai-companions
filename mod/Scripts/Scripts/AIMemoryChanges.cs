@@ -18,6 +18,7 @@ internal sealed class AIMemoryChanges
     // Absence follows two visible misses; an entity is available only on a sighting.
     internal readonly List<(int2 tile, ObjectID kind, Entity entity)> StationsSeen = new List<(int2, ObjectID, Entity)>();
     internal readonly List<(int2 tile, ObjectID kind)> StationsGone = new List<(int2, ObjectID)>();
+    internal readonly List<(int2 tile, ObjectID kind)> StationsPurged = new List<(int2, ObjectID)>();
     internal readonly List<(int2 tile, bool present)> Water = new List<(int2, bool)>();
     internal readonly List<int2> WaterSeen = new List<int2>();   // every water tile in view at a water scan (every 5 s)
     // 희귀 자연 채집물 (Core/AIRareFinds.cs): every rare find in view at a scan (base tile, kind, size), and the ones forgotten
@@ -36,5 +37,11 @@ internal sealed class AIMemoryChanges
     {
         var missing = (tile, kind);
         if (!StationsGone.Contains(missing)) StationsGone.Add(missing);
+    }
+
+    internal void PurgedStation(int2 tile, ObjectID kind)
+    {
+        var purged = (tile, kind);
+        if (!StationsPurged.Contains(purged)) StationsPurged.Add(purged);
     }
 }

@@ -68,6 +68,20 @@ public static partial class AIPlanner
         {
             handled = CodeHandles(server, player, r, trigger, now);
         }
+        if (inPlan && !handled && r.Outcome == "blocked" && r.Cls == "no_place" && r.GoalDo == "store" && r.ChestRoomShort && S.Plan.HasNext)
+        {
+            var cur = S.Plan.Current;
+            string curWhere = cur?.Where ?? r.Ended?.Where;
+            var rest = S.Plan.Rest();
+            var restStore = new List<(string Do, string Where)>(rest.Count);
+            for (int i = 0; i < rest.Count; i++)
+                if (rest[i] != null) restStore.Add((rest[i].Do, rest[i].Where));
+            AIStepResult.NoteRemainingStoreBlocked(
+                r,
+                restStore,
+                w => AIShare.StoreBase(server, player, w, out var b) ? b.Id : null,
+                curWhere);
+        }
         RunSteps(server, player, r, AIStepResult.SettleSteps(r, inPlan, inPlan && !S.Plan.HasNext, handled), new SettleRun { Trigger = trigger, Done = done, Ended = ended, Queue = queue, InPlan = inPlan });
     }
 

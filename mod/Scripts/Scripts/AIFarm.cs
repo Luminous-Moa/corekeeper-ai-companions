@@ -2072,6 +2072,23 @@ public static partial class AIFarm
         return $"밭: {SnapText(Take(server, player, o.pos))}. 기지 {AIBase.BaseText}. 규칙: {Rule}.";
     }
 
+    // Whether a default shared-field harvest step has anything ripe or ripening within WaitMaxSeconds when the whole field is visible.
+    public static string CanHarvestNow(World server, Entity player, string mode, string where)
+    {
+        if (mode != "harvest") return null;
+        string w = AILifeGoalForm.Text(where);
+        if (w != null && w != "farm") return null;
+        var s = Take(server, player, AIBody.Pos(server, player));
+        int ripe = s.ripe.Count + (s.held.TryGetValue("harvest", out var hh) ? hh.Count : 0);
+        int totalPlots = s.field.Count;
+        int fieldInView = 0;
+        for (int i = 0; i < totalPlots; i++)
+            if (AIVision.CanSee(s.me, s.field[i])) fieldInView++;
+        int plots = totalPlots > 0 ? totalPlots : s.plots;
+        int inView = totalPlots > 0 ? fieldInView : s.inView;
+        return AIFarmPlotOrder.HarvestAcceptRefusal(mode, where, plots, inView, ripe, s.nextRipe, s.growing.Count, s.dry.Count);
+    }
+
     // Whether a farm goal with no selector makes sense now (the upper LLM's answer check, the report's can_do). The where rule of an
     // answer is AIFarmPlotBook.OutsideFarmRoom, checked by AIPlanner.CheckGoal before any selector passes.
     public static string CanFarm(World server, Entity player) => CanFarm(Take(server, player, AIBody.Pos(server, player)));

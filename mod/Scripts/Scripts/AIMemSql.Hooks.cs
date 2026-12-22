@@ -241,6 +241,8 @@ public static partial class AIMemSql
         foreach (var t in ch.WaterSeen)
             if (!changed.Contains(t) && Due(m, (1, t.x, t.y), unix, WaterSeenEverySecs)) water.Add(Mark(t, "seen", ObjectID.None, -1));
         m.feed.Marks("water", water, unix);
+        foreach (var (t, kind) in ch.StationsPurged) m.feed.Station(null, kind.ToString(), (int)kind, t.x, t.y, "absence", "purge", unix);
+        foreach (var (t, kind) in ch.StationsGone) m.feed.Station(null, kind.ToString(), (int)kind, t.x, t.y, "absence", "in_view", unix);
         foreach (var (t, kind, e) in ch.StationsSeen)
         {
             if (server == null) break;
@@ -248,7 +250,6 @@ public static partial class AIMemSql
             if (!m.stationPresence.Due(key, t.x, t.y, unix, PresenceEverySecs)) continue;   // B13 R2: a station that walked to a new tile at once
             m.feed.Station(key, kind.ToString(), (int)kind, t.x, t.y, "presence", "in_view", unix);
         }
-        foreach (var (t, kind) in ch.StationsGone) m.feed.Station(null, kind.ToString(), (int)kind, t.x, t.y, "absence", "in_view", unix);
         // 희귀 자연 채집물 (Core/AIRareFinds.cs): a find in view every PresenceEverySecs (its key is the kind and the base tile:
         // the same thing in every play), a forgotten one (two scans without it) as its absence
         foreach (var (t, kind, size) in ch.FindsSeen)
@@ -431,7 +432,40 @@ public static partial class AIMemSql
             s.Finds.Add(new AIMemSnapshot.FindSnap { KindName = ((ObjectID)f.Id).ToString(), KindId = f.Id, X = f.Tile.x, Y = f.Tile.y, W = Math.Max(1, f.Size.x), H = Math.Max(1, f.Size.y), First = f.First, Seen = f.Seen });
         s.FindsKept = AIMemory.FindsKept;
         foreach (var (id, t, seen) in AIMemory.NoDamageNow()) s.NoDamage.Add(new AIMemSnapshot.NoDamageSnap { KindName = ((ObjectID)id).ToString(), KindId = id, X = t.x, Y = t.y, Seen = seen });
+        foreach (var kindName in CattleStationKinds(AIMemory.TryServerWorld())) s.PurgedStationKinds.Add(kindName);
         return s;
+    }
+
+    private static List<string> _cattleStationKinds;
+
+    // Scans the prefab database once to collect all cattle ObjectID names so attach snapshots can clear legacy cattle station rows.
+    private static IReadOnlyList<string> CattleStationKinds(World server)
+    {
+        if (_cattleStationKinds != null) return _cattleStationKinds;
+        if (server == null || !server.IsCreated) return Array.Empty<string>();
+        try
+        {
+            var em = server.EntityManager;
+            using (var q = em.CreateEntityQuery(ComponentType.ReadOnly<PugDatabase.DatabaseBankCD>()))
+            {
+                if (q.CalculateEntityCount() != 1) return Array.Empty<string>();
+                var bank = q.GetSingleton<PugDatabase.DatabaseBankCD>().databaseBankBlob;
+                ref var infos = ref bank.Value.objectInfos;
+                var seen = new HashSet<ObjectID>();
+                var names = new List<string>();
+                for (int i = 0; i < infos.Length; i++)
+                {
+                    ObjectID id = infos[i].objectID;
+                    if (id == ObjectID.None || !seen.Add(id)) continue;
+                    Entity prefab = PugDatabase.GetPrimaryPrefabEntity(id, bank, 0);
+                    if (prefab == Entity.Null || !em.Exists(prefab)) continue;
+                    if (AICraft.IsCattleEntity(em, prefab)) names.Add(id.ToString());
+                }
+                _cattleStationKinds = names;
+                return _cattleStationKinds;
+            }
+        }
+        catch { return Array.Empty<string>(); }
     }
 
     // ------------------------------------------------------------------ the world's talk (기억 SQLite B5)

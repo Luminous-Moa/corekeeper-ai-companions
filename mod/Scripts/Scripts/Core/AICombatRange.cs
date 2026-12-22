@@ -475,7 +475,8 @@ public static class AICombatRange
     // Evaluates all live in-flight enemy projectiles together and computes a multi-shot-safe lateral dodge or hold.
     public static bool EvaluateLiveProjectiles(
         V2 me, float body, float walk, float swingLeft, CombatGround g,
-        IReadOnlyList<LiveProjectile> projs, ref int lastSide, out RangeLiveOut o)
+        IReadOnlyList<LiveProjectile> projs, ref int lastSide, out RangeLiveOut o,
+        V2 committedDir = default, int committedSide = 0)
     {
         o = new RangeLiveOut { ImpactIn = -1f, Pick = "" };
         if (projs == null || projs.Count == 0) return false;
@@ -552,7 +553,15 @@ public static class AICombatRange
             return true;
         }
 
-        int prefer = Math.Abs(primaryGap) > 0.05f ? (primaryGap >= 0f ? 1 : -1) : (lastSide != 0 ? lastSide : 1);
+        bool hasCommit = committedSide != 0
+            && (committedDir.x * committedDir.x + committedDir.y * committedDir.y > 1e-6f)
+            && V2.Dot(Norm(committedDir, new V2(0f, 0f)), primaryDir) > 0.5f;
+        bool commitApplied = hasCommit && Math.Abs(primaryGap) <= 0.45f;
+        int prefer;
+        if (commitApplied) prefer = committedSide >= 0 ? 1 : -1;
+        else if (Math.Abs(primaryGap) > 0.05f) prefer = primaryGap >= 0f ? 1 : -1;
+        else prefer = lastSide != 0 ? lastSide : 1;
+        bool stickySide = commitApplied || (lastSide != 0 && prefer == lastSide);
         var perpP = new V2(-primaryDir.y, primaryDir.x);
         var perpM = new V2(primaryDir.y, -primaryDir.x);
         var diagP = Norm(new V2(perpP.x + primaryDir.x * 0.6f, perpP.y + primaryDir.y * 0.6f), perpP);
@@ -600,25 +609,37 @@ public static class AICombatRange
                     if (marginEnd < minMargin) minMargin = marginEnd;
                     if (gjEnd < nj) clearsAll = false;
                 }
-                // Check intermediate transit samples so moving away from primary does not walk across a secondary projectile mid-step.
-                if (j != primaryIdx)
+                // Check intermediate transit samples for every approaching projectile (including primary) so stepping across an imminent shot is rejected.
+                float gjStartSigned = LineGap(pjFrom, dj, me, out _);
+                float gjEndSigned = LineGap(pjFrom, dj, end, out _);
+                for (int si = 0; si < LiveSampleFracs.Length; si++)
                 {
-                    for (int si = 0; si < LiveSampleFracs.Length; si++)
-                    {
-                        float frac = LiveSampleFracs[si];
-                        float tAt = moveDur * frac;
-                        var meAt = new V2(me.x + d.x * (moveDist * frac), me.y + d.y * (moveDist * frac));
-                        var pjAt = new V2(pj.X + dj.x * (spdj * tAt), pj.Y + dj.y * (spdj * tAt));
-                        float dx = meAt.x - pjAt.x, dy = meAt.y - pjAt.y;
-                        float sep = (float)Math.Sqrt(dx * dx + dy * dy);
-                        float transitMargin = sep - (body + rj + 0.35f);
-                        if (transitMargin < minMargin) minMargin = transitMargin;
-                        if (transitMargin < 0f) clearsAll = false;
-                    }
+                    float frac = LiveSampleFracs[si];
+                    float tAt = moveDur * frac;
+                    var meAt = new V2(me.x + d.x * (moveDist * frac), me.y + d.y * (moveDist * frac));
+                    var pjAt = new V2(pj.X + dj.x * (spdj * tAt), pj.Y + dj.y * (spdj * tAt));
+                    float dx = meAt.x - pjAt.x, dy = meAt.y - pjAt.y;
+                    float sep = (float)Math.Sqrt(dx * dx + dy * dy);
+                    float transitMargin = sep - (body + rj + 0.35f);
+                    if (transitMargin < minMargin) minMargin = transitMargin;
+                    if (transitMargin < 0f) clearsAll = false;
+                }
+                if (gjStartSigned * gjEndSigned < -1e-4f)
+                {
+                    float crossFrac = Math.Abs(gjStartSigned) / (Math.Abs(gjStartSigned) + Math.Abs(gjEndSigned));
+                    float tCross = moveDur * crossFrac;
+                    var meCross = new V2(me.x + d.x * (moveDist * crossFrac), me.y + d.y * (moveDist * crossFrac));
+                    var pjCross = new V2(pj.X + dj.x * (spdj * tCross), pj.Y + dj.y * (spdj * tCross));
+                    float cdx = meCross.x - pjCross.x, cdy = meCross.y - pjCross.y;
+                    float cSep = (float)Math.Sqrt(cdx * cdx + cdy * cdy);
+                    float crossMargin = cSep - (body + rj + 0.35f);
+                    if (crossMargin < minMargin) minMargin = crossMargin;
+                    if (crossMargin < 0f) clearsAll = false;
                 }
             }
             if (minMargin == float.MaxValue) minMargin = primaryEndGap - primaryNeed;
-            float score = (clearsAll ? 100f : 0f) + minMargin * 10f + Math.Min(run, 2.5f) - k * 0.2f;
+            float keepSideBonus = (stickySide && k < 2 && clearsAll) ? 25f : 0f;
+            float score = (clearsAll ? 100f : 0f) + keepSideBonus + minMargin * 10f + Math.Min(run, 2.5f) - k * 0.2f;
             if (score > bestScore)
             {
                 bestScore = score;

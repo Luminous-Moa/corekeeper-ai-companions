@@ -1085,8 +1085,13 @@ public static class AIReportGear
         int lastV = int.MinValue;
         bool first = true;
         int Rank(GearPiece p) => p.Value >= 0 ? p.Value : -1 - p.Effects.Count;
-        foreach (var p in keep)
+        var askedFlags = new bool[keep.Count];
+        for (int i = 0; i < keep.Count; i++) askedFlags[i] = asked.Contains(keep[i]);
+        var displayed = AIUnusedGear.CompactComparePieces(keep, askedFlags, repairOf);
+        for (int i = 0; i < displayed.Count; i++)
         {
+            var entry = displayed[i];
+            var p = entry.Piece;
             if (!first) sb.Append(Rank(p) == lastV ? " · " : " > ");
             first = false;
             lastV = Rank(p);
@@ -1094,7 +1099,7 @@ public static class AIReportGear
             bool showLevel = items.TryGetValue(p.Item, out var lv) && lv.Count > 1;
             bool hasOverride = repairOf != null && p.Max > 0 && p.Amount <= 0;
             string repair = hasOverride ? repairOf(p) : null;
-            sb.Append(AIUnusedGear.PieceText(p, u, f.Me, showLevel, best, hasOverride, repair));
+            sb.Append(AIUnusedGear.PieceText(p, u, f.Me, showLevel, best, hasOverride, repair, entry.Count));
         }
         return sb.Append(tail).Append(cut > 0 ? AIUnusedGear.CutWords(cut) : "").ToString();
     }

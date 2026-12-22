@@ -47,10 +47,28 @@ public static class AIDetonateRules
     // The explosive walls one hit on e may set off: from e, every explosive wall within rLink of a wall already taken.
     // overflow = a member lies on the edge of the read square (scan): more may lie beyond, the cluster is not known.
     public static List<(int x, int y)> Cluster((int x, int y) e, Func<(int x, int y), bool> isExplosive, float rLink, int scan, out bool overflow)
+        => ClusterInView(e, null, isExplosive, rLink, scan, out overflow, out _);
+
+    // Builds the explosive cluster around e using only cells accepted by inView.
+    // Any cell within rLink of a cluster member that fails inView sets outOfView without querying isExplosive.
+    public static List<(int x, int y)> ClusterInView(
+        (int x, int y) e,
+        Func<(int x, int y), bool> inView,
+        Func<(int x, int y), bool> isExplosive,
+        float rLink,
+        int scan,
+        out bool overflow,
+        out bool outOfView)
     {
         overflow = false;
+        outOfView = false;
         var res = new List<(int x, int y)> { e };
         var seen = new HashSet<(int x, int y)> { e };
+        if (inView != null && !inView(e))
+        {
+            outOfView = true;
+            return res;
+        }
         int reach = (int)Math.Ceiling(rLink);
         for (int i = 0; i < res.Count; i++)
         {
@@ -62,11 +80,37 @@ public static class AIDetonateRules
                     var n = (c.x + dx, c.y + dy);
                     if (seen.Contains(n) || Dist(c, n) > rLink) continue;
                     if (Math.Abs(n.Item1 - e.x) > scan || Math.Abs(n.Item2 - e.y) > scan) continue;
+                    if (inView != null && !inView(n))
+                    {
+                        outOfView = true;
+                        continue;
+                    }
                     if (!isExplosive(n)) continue;
                     seen.Add(n); res.Add(n);
                 }
         }
         return res;
+    }
+
+    // Returns true only when every cell within checkRadius of every cluster member satisfies inView.
+    public static bool ClusterPerimeterInView(
+        IList<(int x, int y)> cluster,
+        float checkRadius,
+        Func<(int x, int y), bool> inView)
+    {
+        if (cluster == null || cluster.Count == 0 || inView == null) return false;
+        int br = (int)Math.Ceiling(checkRadius);
+        var checkedCells = new HashSet<(int x, int y)>();
+        foreach (var c in cluster)
+            for (int dx = -br; dx <= br; dx++)
+                for (int dy = -br; dy <= br; dy++)
+                {
+                    var t = (c.x + dx, c.y + dy);
+                    if (Dist(c, t) > checkRadius) continue;
+                    if (!checkedCells.Add(t)) continue;
+                    if (!inView(t)) return false;
+                }
+        return true;
     }
 
     // ---- 2차 C2: the watch of lit walls (detonate2-design 1-1). Times are seconds of the server world clock.
@@ -249,6 +293,33 @@ public static class AIDetonateRules
     // longer than the plain way through them
     public const int AvoidExtraTiles = 20;
     public static bool AvoidWayOk(int roundTiles, int plainTiles) => roundTiles <= plainTiles + AvoidExtraTiles;
+
+    // Formats a signed route-length delta for detour logs (+4, -6, 0).
+    public static string FormatDelta(int diff) => diff.ToString("+#;-#;0", System.Globalization.CultureInfo.InvariantCulture);
+
+    public const string ExplosiveMidStopText = "진행 중 다음 구간이 폭발성 벽을 지나 멈춤(이 선택지는 폭발성 벽을 지나지 않는 길로 낸 것). 다른 길·다른 행동을 선택.";
+    public static string ExplosiveStopFor(int stepsTaken) => stepsTaken > 0 ? ExplosiveMidStopText : AIExploreJudge.ExplosiveStopText;
+    public static bool IsExplosiveStop(string reason) => !string.IsNullOrEmpty(reason) && (reason.Contains(AIExploreJudge.ExplosiveStopText) || reason.Contains(ExplosiveMidStopText));
+
+    // Pre-checks whether the explosive wall on a planned route is fully observable and has a reachable stand with a valid retreat.
+    public static bool ScriptRowPrecheck(
+        bool inView,
+        bool firstWallIsExplosive,
+        bool hasStandNeighbor,
+        bool hasRetreat,
+        bool clusterOutOfView,
+        bool perimeterInView,
+        out string why)
+    {
+        if (!inView) { why = "폭발 벽이 시야 밖"; return false; }
+        if (!firstWallIsExplosive) { why = "폭발 벽 앞에 먼저 부술 벽이 있음"; return false; }
+        if (clusterOutOfView) { why = "폭발 벽 무리 연결 범위 일부가 시야 밖"; return false; }
+        if (!perimeterInView) { why = "기지 판정 범위(무리 둘레) 일부가 시야 밖"; return false; }
+        if (!hasStandNeighbor) { why = "폭발 벽 옆에 설 수 있는 칸이 없음"; return false; }
+        if (!hasRetreat) { why = "치는 자리에서 물러날 자리가 없음"; return false; }
+        why = "";
+        return true;
+    }
 
     // 반영 2 R-a (detonate2-impl-1-review 반영 확인): a failed skill end is the blast move filter's (counted as cancelled
     // by the gather script) only when the filter cut a step within BlastHeldSeconds before the end — not for a cut long

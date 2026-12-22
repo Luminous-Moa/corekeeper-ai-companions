@@ -111,7 +111,7 @@ public sealed class HazardStepSkill : AISkill
 
         if (_passByMode)
         {
-            bool danger = AICombatBossRead.TryReadNonTargetPassByDodge(server, player, sense, now, out float2 dodgeMove, out _, out _);
+            bool danger = AICombatBossRead.TryReadNonTargetPassByDodge(server, player, sense, now, out float2 dodgeMove, out _, out _, includeNonAllowedTargets: true);
             if (danger)
             {
                 _passByClearSince = -1f;

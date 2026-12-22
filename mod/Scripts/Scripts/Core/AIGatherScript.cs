@@ -121,6 +121,7 @@ public sealed class GatherRow : MoveRow
 public sealed class GatherFacts : MoveFacts
 {
     public int GoalCount;              // SeenCells, WatchStalled, WatchTravelLike, HeadWalk: MoveFacts
+    public int ObservedCells = -1;     // 1-tile observed cell count (AITravel.ObservedCount); -1 falls back to SeenCells
     public bool BagFull;               // the bag takes no more of the goal item (no empty slot, no stack of it)
     // 채집 손 규칙 (Core/AIGatherHand.cs): HandQ2 enables Q2; FromAbove marks an upper-decided step (Q1 lines 1 · 2 · 4 · C only, no Q2).
     // PickDur is the durability of the pick the plan mines with (-1 bare hands), PickSpare the other picks' sum; BagEmpty empty slots
@@ -268,8 +269,8 @@ public sealed partial class GatherScriptState : MoveScriptState
     public string HeadKey = ""; string _tryKey = ""; int _tryN;
     public int Detours, Retries;   // counts of a live comparison: stops on the way, targets taken again after an end without a gain
     int TriedAgain(string key) { if (key == _tryKey) _tryN++; else { _tryKey = key ?? ""; _tryN = 1; } return _tryN; }
-    // a tool-short wall, or (사용자 플레이 2) a dig whose way at its start broke an explosive wall and was refused: not tried again at once
-    static bool HardFail(string reason) => !string.IsNullOrEmpty(reason) && (reason.Contains("도구 부족") || reason.Contains(AIExploreJudge.ExplosiveStopText));
+    // a tool-short wall, or a dig whose way broke an explosive wall and was refused: not tried again at once
+    static bool HardFail(string reason) => !string.IsNullOrEmpty(reason) && (reason.Contains("도구 부족") || AIDetonateRules.IsExplosiveStop(reason));
     public static float CostOf(GatherRow r, GatherScriptParams P) => (r.Walk >= 0 ? r.Walk : r.Dist) + r.Walls * P.WallTiles + (r.Explosive && r.Detonate ? r.DetonateCost : 0f);
     // 폭발 벽 2차 C5 (F4): per cluster, the DetonateSkill starts of the last DetonateWindow seconds (at most DetonateTries) and
     // the clusters left out after a refused judge (all its walls: whichever wall is E, the same key)
@@ -305,8 +306,232 @@ public sealed partial class GatherScriptState : MoveScriptState
         x = ix; y = iy;
         return true;
     }
+    public const int TripZoneRadius = 8;
+    public const float TripZoneMinDist = 14f;
+    public const float TripZoneRestSeconds = 45f;
+    public const float TripZoneMinRestSeconds = 6f;
+    public const int TripZoneSeenGain = 8;
+    public const float FogHintSeconds = 120f;
+    public const int FogHintSeenGain = 24;
+    public const string TripZoneRestWhy = "같은 구역 원정 멈춤 뒤 시야 밝히기 쉼";
+
+    sealed class TripZoneRest
+    {
+        public int X, Y;
+        public float At, Until;
+        public int SeenAt;
+        public readonly Dictionary<string, (int x, int y)> DeferredKeys = new Dictionary<string, (int, int)>(StringComparer.Ordinal);
+    }
+    readonly List<TripZoneRest> _tripZones = new List<TripZoneRest>();
+    bool _hasFogHint;
+    int _fogHintX, _fogHintY;
+    float _fogHintAt;
+    int _fogHintSeen;
+
+    static int ObservedOf(GatherFacts f) => f.ObservedCells >= 0 ? f.ObservedCells : f.SeenCells;
+
+    public bool IsHardDeferred(string exKey, float now) => TryGetDefer(exKey, now, out var e) && e.Kind == DeferKind.HardFail;
+
+    public bool IsTripZoneRested(int x, int y, float dist, float now)
+    {
+        if (dist <= TripZoneMinDist) return false;
+        for (int i = 0; i < _tripZones.Count; i++)
+        {
+            var z = _tripZones[i];
+            if (now >= z.Until) continue;
+            if (Math.Max(Math.Abs(x - z.X), Math.Abs(y - z.Y)) <= TripZoneRadius) return true;
+        }
+        return false;
+    }
+
+    public bool IsRememberedResting(string exKey, int x, int y, float dist, float now)
+    {
+        if (TryGetDefer(exKey, now, out var de))
+        {
+            if (de.Kind != DeferKind.TripZoneRest) return true;
+            return dist > TripZoneMinDist && IsTripZoneRested(x, y, dist, now);
+        }
+        return IsTripZoneRested(x, y, dist, now);
+    }
+
+    public (int x, int y)? FogHint(float now, float meX, float meY, int observedCells = -1)
+    {
+        if (!_hasFogHint) return null;
+        int obs = observedCells >= 0 ? observedCells : _observed;
+        if (_fogHintSeen < 0 && obs >= 0) _fogHintSeen = obs;
+        bool expired = now - _fogHintAt >= FogHintSeconds;
+        bool arrived = !float.IsNaN(meX) && !float.IsNaN(meY) && Tiles(meX, meY, _fogHintX, _fogHintY) <= TripZoneRadius;
+        bool opened = obs >= 0 && _fogHintSeen >= 0 && obs - _fogHintSeen >= FogHintSeenGain;
+        if (expired || arrived || opened)
+        {
+            _hasFogHint = false;
+            return null;
+        }
+        return (_fogHintX, _fogHintY);
+    }
+
+    bool InAnyActiveZone(int rx, int ry, float now)
+    {
+        for (int i = 0; i < _tripZones.Count; i++)
+        {
+            var z = _tripZones[i];
+            if (now >= z.Until) continue;
+            if (Math.Max(Math.Abs(rx - z.X), Math.Abs(ry - z.Y)) <= TripZoneRadius) return true;
+        }
+        return false;
+    }
+
+    void ReleaseTripZoneDeferIfOnlyZone(string exKey, float now)
+    {
+        if (TryGetDefer(exKey, now, out var de) && de.Kind == DeferKind.TripZoneRest)
+            ReleaseDefer(exKey);
+    }
+
+    void PruneZoneDefersOutside(TripZoneRest z, float now)
+    {
+        if (z.DeferredKeys.Count == 0) return;
+        List<string> drop = null;
+        foreach (var kv in z.DeferredKeys)
+        {
+            var p = kv.Value;
+            if (Math.Max(Math.Abs(p.x - z.X), Math.Abs(p.y - z.Y)) > TripZoneRadius)
+                (drop ?? (drop = new List<string>())).Add(kv.Key);
+        }
+        if (drop == null) return;
+        for (int i = 0; i < drop.Count; i++)
+        {
+            string k = drop[i];
+            var p = z.DeferredKeys[k];
+            z.DeferredKeys.Remove(k);
+            if (!InAnyActiveZone(p.x, p.y, now)) ReleaseTripZoneDeferIfOnlyZone(k, now);
+        }
+    }
+
+    void NoteTripStopZone(int tx, int ty, float now, bool setFogHint, int observedCells)
+    {
+        float until = now + TripZoneRestSeconds;
+        TripZoneRest existing = null;
+        for (int i = 0; i < _tripZones.Count; i++)
+        {
+            var z = _tripZones[i];
+            if (Math.Max(Math.Abs(tx - z.X), Math.Abs(ty - z.Y)) <= TripZoneRadius) { existing = z; break; }
+        }
+        if (existing != null)
+        {
+            existing.X = tx; existing.Y = ty; existing.At = now; existing.Until = Math.Max(existing.Until, until); existing.SeenAt = observedCells;
+            PruneZoneDefersOutside(existing, now);
+        }
+        else
+        {
+            _tripZones.Add(new TripZoneRest { X = tx, Y = ty, At = now, Until = until, SeenAt = observedCells });
+        }
+        if (setFogHint)
+        {
+            _hasFogHint = true; _fogHintX = tx; _fogHintY = ty; _fogHintAt = now; _fogHintSeen = observedCells;
+        }
+    }
+
+    void ClearTripZoneNear(int tx, int ty, float now)
+    {
+        if (_hasFogHint && Math.Max(Math.Abs(tx - _fogHintX), Math.Abs(ty - _fogHintY)) <= TripZoneRadius) _hasFogHint = false;
+        List<TripZoneRest> removed = null;
+        for (int i = _tripZones.Count - 1; i >= 0; i--)
+        {
+            var z = _tripZones[i];
+            if (Math.Max(Math.Abs(tx - z.X), Math.Abs(ty - z.Y)) > TripZoneRadius) continue;
+            (removed ?? (removed = new List<TripZoneRest>())).Add(z);
+            _tripZones.RemoveAt(i);
+        }
+        if (removed != null)
+            for (int i = 0; i < removed.Count; i++)
+                ReleaseTripZoneDefers(removed[i], now);
+    }
+
+    void ReleaseTripZoneDefers(TripZoneRest z, float now)
+    {
+        foreach (var kv in z.DeferredKeys)
+            if (!InAnyActiveZone(kv.Value.x, kv.Value.y, now))
+                ReleaseTripZoneDeferIfOnlyZone(kv.Key, now);
+        z.DeferredKeys.Clear();
+    }
+
+    void UpdateTripZones(IList<GatherRow> rows, GatherFacts f, float now)
+    {
+        int obsNow = ObservedOf(f);
+        FogHint(now, f.X, f.Y, obsNow);
+        List<TripZoneRest> removed = null;
+        for (int i = _tripZones.Count - 1; i >= 0; i--)
+        {
+            var z = _tripZones[i];
+            if (z.SeenAt < 0 && obsNow >= 0) z.SeenAt = obsNow;
+            bool expired = now >= z.Until;
+            bool opened = now - z.At >= TripZoneMinRestSeconds && obsNow >= 0 && z.SeenAt >= 0 && obsNow - z.SeenAt >= TripZoneSeenGain;
+            if (expired || opened)
+            {
+                (removed ?? (removed = new List<TripZoneRest>())).Add(z);
+                _tripZones.RemoveAt(i);
+            }
+        }
+        if (removed != null)
+            for (int i = 0; i < removed.Count; i++)
+                ReleaseTripZoneDefers(removed[i], now);
+        for (int zi = 0; zi < _tripZones.Count; zi++)
+        {
+            var z = _tripZones[zi];
+            if (z.DeferredKeys.Count == 0) continue;
+            List<string> drop = null;
+            foreach (var kv in z.DeferredKeys)
+            {
+                var p = kv.Value;
+                bool nearNow = Tiles(f.X, f.Y, p.x, p.y) <= TripZoneMinDist;
+                bool outsideZone = Math.Max(Math.Abs(p.x - z.X), Math.Abs(p.y - z.Y)) > TripZoneRadius;
+                if (nearNow || outsideZone) (drop ?? (drop = new List<string>())).Add(kv.Key);
+            }
+            if (drop == null) continue;
+            for (int di = 0; di < drop.Count; di++)
+            {
+                string k = drop[di];
+                var p = z.DeferredKeys[k];
+                z.DeferredKeys.Remove(k);
+                if (Tiles(f.X, f.Y, p.x, p.y) <= TripZoneMinDist || !InAnyActiveZone(p.x, p.y, now))
+                    ReleaseTripZoneDeferIfOnlyZone(k, now);
+            }
+        }
+        if (rows == null) return;
+        for (int ri = 0; ri < rows.Count; ri++)
+        {
+            var r = rows[ri];
+            if (!r.Progress || !r.Remembered || !r.HasPos || string.IsNullOrEmpty(r.ExKey)) continue;
+            float dist = Tiles(f.X, f.Y, r.X, r.Y);
+            int rx = (int)Math.Round(r.X), ry = (int)Math.Round(r.Y);
+            if (dist <= TripZoneMinDist)
+            {
+                for (int zi = 0; zi < _tripZones.Count; zi++) _tripZones[zi].DeferredKeys.Remove(r.ExKey);
+                ReleaseTripZoneDeferIfOnlyZone(r.ExKey, now);
+                continue;
+            }
+            bool covered = false;
+            for (int zi = 0; zi < _tripZones.Count; zi++)
+            {
+                var z = _tripZones[zi];
+                if (Math.Max(Math.Abs(rx - z.X), Math.Abs(ry - z.Y)) > TripZoneRadius) continue;
+                covered = true;
+                if (TryGetDefer(r.ExKey, now, out var cur))
+                {
+                    if (cur.Kind != DeferKind.TripZoneRest) break;
+                    z.DeferredKeys[r.ExKey] = (rx, ry);
+                    if (cur.Until >= z.Until) break;
+                }
+                Defer(r.ExKey, z.Until, DeferKind.TripZoneRest, TripZoneRestWhy, TripZoneRestWhy);
+                z.DeferredKeys[r.ExKey] = (rx, ry);
+                break;
+            }
+            if (!covered) ReleaseTripZoneDeferIfOnlyZone(r.ExKey, now);
+        }
+    }
+
     public float SkipTargetsUntil;
-    bool _has; float _gainAt, _ax, _ay; int _goal, _seen = -1;
+    bool _has; float _gainAt, _ax, _ay; int _goal, _seen = -1, _observed = -1;
     GoalHave _goalHave = new GoalHave();   // have-fix: the goal items at the last look, item by item (its 'gain'; _goal stays as before)
 
     readonly Dictionary<int, int> _ownWayFails = new Dictionary<int, int>();
@@ -417,7 +642,7 @@ public sealed partial class GatherScriptState : MoveScriptState
 
     // A skill ended (the brain tells every end while the script's goal runs). status: 0 done, 1 failed, 2 cancelled.
     // head: the failure's short words for the left-out table (AISkill.FailHead: a walk's head, else the reason); null: the reason
-    public void NoteEnd(string runKey, int status, string reason, float now, GatherScriptParams P, string head = null, SkillEnd end = SkillEnd.None, int wayId = -1)
+    public void NoteEnd(string runKey, int status, string reason, float now, GatherScriptParams P, string head = null, SkillEnd end = SkillEnd.None, int wayId = -1, bool failedUnseen = false, int observedCells = -1)
     {
         if (string.IsNullOrEmpty(runKey) || runKey != CommitRunKey) return;
         string key = CommitKey, cat = CommitCat;
@@ -446,6 +671,8 @@ public sealed partial class GatherScriptState : MoveScriptState
         if (status == 1 && cat == CatExplore) DropHead("탐험이 실패함: " + (reason ?? ""), now, true, P);   // 갈래 유지: its new ground is given up for a while
         if (status == 1 && end != SkillEnd.Down && blind) BlindFailed(Round(bx), Round(by), now);
         if (status == 0 && key == HeadKey) HeadKey = "";   // 채집 동선: the trip arrived
+        if (status == 0 && cat == CatTarget && (KeyTile(key, out float arrX, out float arrY) || KeyTile(runKey, out arrX, out arrY)))
+            ClearTripZoneNear((int)Math.Round(arrX), (int)Math.Round(arrY), now);
         if (status == 1)
         {
             // 채집 동선 (user play 1 #42: a dig failed after 0.5 s on a walk re-planned round an object that came into view;
@@ -461,7 +688,14 @@ public sealed partial class GatherScriptState : MoveScriptState
             string obj = _stallObjects && cat == CatTarget ? FailObject(key, runKey) : "";
             bool noHit = obj != "" && AIBreakStand.IsNoHit(reason);
             bool hard = HardFail(reason);
-            bool again = P.RouteOrder && cat == CatTarget && !hard && !noHit && TriedAgain(obj != "" ? obj : key) < P.SameTargetTries;
+            bool tripStop = cat == CatTarget && AITrip.IsTripStopReason(reason);
+            if (tripStop && (KeyTile(key, out float tx, out float ty) || KeyTile(runKey, out tx, out ty)))
+            {
+                bool fogHint = !hard && (failedUnseen || (reason != null && reason.Contains("아직 못 본 땅")));
+                int obsAt = observedCells >= 0 ? observedCells : _observed;
+                NoteTripStopZone((int)Math.Round(tx), (int)Math.Round(ty), now, fogHint, obsAt);
+            }
+            bool again = P.RouteOrder && cat == CatTarget && !hard && !noHit && !tripStop && TriedAgain(obj != "" ? obj : key) < P.SameTargetTries;
             if (again) Retries++;
             if (!again)
             {
@@ -611,6 +845,8 @@ public sealed partial class GatherScriptState : MoveScriptState
             _doneKey = null;
         }
         _has = true; _goal = f.GoalCount; _goalHave = GoalHave.Of(f); if (f.SeenCells >= 0) _seen = f.SeenCells;
+        int obsNow = ObservedOf(f); if (obsNow >= 0) _observed = obsNow;
+        UpdateTripZones(rows, f, now);
 
         // ---- self-recovery step: the current choice brought nothing for StallSeconds (or the watch says so)
         string stepNote = "";
@@ -649,7 +885,10 @@ public sealed partial class GatherScriptState : MoveScriptState
             {
                 if (_defer.TryGetRaw(kv.Key, out var fe) && fe.Kind == DeferKind.FightNear)
                 {
-                    if (kv.Value.IsActive(now)) _defer.RestoreEntry(kv.Key, kv.Value);
+                    bool restore = kv.Value.IsActive(now);
+                    if (restore && kv.Value.Kind == DeferKind.TripZoneRest && KeyTile(kv.Key, out float kx, out float ky))
+                        restore = IsTripZoneRested((int)Math.Round(kx), (int)Math.Round(ky), Tiles(f.X, f.Y, kx, ky), now);
+                    if (restore) _defer.RestoreEntry(kv.Key, kv.Value);
                     else _defer.Release(kv.Key);
                 }
             }
@@ -952,7 +1191,11 @@ public sealed partial class GatherScriptState : MoveScriptState
             if (out1 != null && out1.Contains(r.ExKey ?? "")) continue;
             float d = Tiles(f.X, f.Y, r.X, r.Y); if (d < rd) { rd = d; rx = r.X; ry = r.Y; res = true; }
         }
-        if (!res) return null;
+        if (!res)
+        {
+            var hint = FogHint(now, f.X, f.Y, ObservedOf(f));
+            return hint.HasValue ? ((float)hint.Value.x, (float)hint.Value.y) : ((float, float)?)null;
+        }
         return (rx, ry);
     }
 

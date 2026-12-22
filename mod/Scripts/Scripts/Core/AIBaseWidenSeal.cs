@@ -617,7 +617,7 @@ public static partial class AIBaseWiden
     {
         why = why ?? "";
         if (why.Contains(KeepOpenWhy)) return SealMiss.AccessChanged;
-        if (why.Contains("멈춰 선 사람")) return SealMiss.Mob;
+        if (why.Contains("멈춰 선 사람") || why.Contains("가축 ")) return SealMiss.Mob;
         if (why.Contains("설 칸") || why.Contains("갈 수 없음")) return SealMiss.NoStand;
         if (why.Contains("가방에") && why.Contains("없음")) return SealMiss.NoBlocks;
         return SealMiss.ModRefused;

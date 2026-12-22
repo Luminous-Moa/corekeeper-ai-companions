@@ -113,6 +113,7 @@ public sealed class CraftFacts : StepFacts
     public string SmeltWhy = "";
     public string PlaceWhy = "";
     public bool CookNamedWhere;
+    public bool CookPuttingWait;
     public string CookShortWhy = "";
     // give / drop (2-5)
     public bool RecipientVisible = true;
@@ -164,7 +165,8 @@ public static class DirectStepRules
 
     public static DirectEndKind ClassifyUse(bool done, bool cancelled, int confirmedWork, bool inputSent)
     {
-        if (done) return confirmedWork > 0 ? DirectEndKind.Succeeded : DirectEndKind.Unconfirmed;
+        if (confirmedWork > 0) return DirectEndKind.Succeeded;
+        if (done) return DirectEndKind.Unconfirmed;
         if (cancelled) return inputSent ? DirectEndKind.Unconfirmed : DirectEndKind.Blocked;
         return DirectEndKind.Blocked;
     }
@@ -247,6 +249,7 @@ public sealed class CraftScriptState : StepScriptState
     public const string StallWhy = "진척 없음";
     public const string CookWaitRule = "C9-솥곁에서기다림";   // 검수 M1: a wait step that waited (ByRule) ends done when nothing cooks
     public const string CookLookAgainRule = "C9-요리중다시봄";   // fix-1: a dish cooks, this build has no wait row — looked at again (CookLookAgainMax)
+    public const string CookPuttingWaitRule = "C9-합승전송대기";   // another member is sending into a shared cooking pot — recheck once the send settles
     public const string CookTakenRule = "C9-남이가져감";   // another member took what I put into its bag → blocked with who (no chest take)
     public const string CookChestRule = "C9-상자에서찾기";   // what I put went to a shared chest (or soon) or nobody known took it, nothing else to do → blocked, where to look
     // review-bu02fix 중요 1: 'no row toward the goal' counts the rows the rules may take now — a failed errand row is only left out
@@ -810,6 +813,11 @@ public sealed class CraftScriptState : StepScriptState
                     pick.Rule = "C9-잠시뺀줄기다림"; pick.Why = $"고를 줄을 잠시 뺌 — {briefWhy}; 풀리면 다시 고름" + note; Count(pick.Rule);
                     return pick;
                 }
+                if (!put && f.CookPuttingWait)
+                {
+                    pick.Rule = CookPuttingWaitRule; pick.Why = "다른 멤버가 같은 솥에 재료를 넣는 중 — 전송 끝나면 다시 봄" + note; Count(pick.Rule);
+                    return pick;
+                }
                 // fix-1 (base14f 실기 cw-a t=3128.7 · 3149.7, L8 t=3597.7 · 4052.4 · 4491.9): the pot facts are read at the pick, the rows
                 // a moment before it (the build). A dish cooking (SmeltLeft) with no wait row in this build is that gap — not 'nothing
                 // to wait for' nor '요리가 끝남' (M1's done) → no pick, looked at again (the next build has the pot's wait row);
@@ -841,7 +849,7 @@ public sealed class CraftScriptState : StepScriptState
                 if (mode == "") return Block("솥에 할 일 없음(꺼낼 것·넣을 짝·요리 중인 것·놓을 솥 없음)" + cookNote, StepWhy.NothingToDo, moveBlocked: f.CookNoWay);
                 if (!string.IsNullOrEmpty(f.CookShortWhy))
                     return Block(f.CookShortWhy + (f.Done > 0 ? $" — 이번 단계에 {f.Done}짝은 넣음" : "") + cookNote, StepWhy.MaterialShort, moveBlocked: false);
-                return Block("넣기 후보 없음(빈 솥·맞는 재료 짝·출력 종류를 지금 관측에서 충족하지 못함)" + (f.Done > 0 ? $" — 이번 단계에 {f.Done}짝은 넣음" : "") + cookNote, StepWhy.NothingToDo, moveBlocked: f.CookNoWay, access: f.CookNoWay);
+                return Block("넣기 후보 없음(빈 솥 또는 같은 재료 요리 중 솥·맞는 재료 짝·출력 종류를 지금 관측에서 충족하지 못함)" + (f.Done > 0 ? $" — 이번 단계에 {f.Done}짝은 넣음" : "") + cookNote, StepWhy.NothingToDo, moveBlocked: f.CookNoWay, access: f.CookNoWay);
             }
         }
         return Block("이 단계 종류는 ① 규칙 밖", StepWhy.RuleGap);

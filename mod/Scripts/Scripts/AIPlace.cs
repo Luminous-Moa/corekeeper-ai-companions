@@ -104,7 +104,7 @@ public static class AIPlaceSpot
     public static List<PlaceOption> AllOptions(World server, Entity player, ObjectID item, HashSet<int2> extraRefused, out string note, PlaceArea area = null)
     {
         var g = Grid(server, player, item, 0, out _, area);
-        // Previous failed presses are history. Current placement facts decide applicability.
+        foreach (var r in Refused(server, player, item)) g.refused.Add(PlaceGridInput.Key(r.x, r.y));
         if (extraRefused != null) foreach (var a in extraRefused) g.refused.Add(PlaceGridInput.Key(a.x, a.y));
         return OptionsOn(g, item, out note);
     }
@@ -170,6 +170,7 @@ public static class AIPlaceSpot
         none = null;
         // 제작쪽 실기결함 1: a spot a body overlaps (the check before pressing) is refused here and the options picked again
         var g = Grid(server, player, item, 0, out _, area);
+        foreach (var r in Refused(server, player, item)) g.refused.Add(PlaceGridInput.Key(r.x, r.y));
         if (boundary != null)
             for (int x = 0; x < g.n; x++)
                 for (int y = 0; y < g.n; y++)
@@ -269,23 +270,47 @@ public static class AIPlaceSpot
     // either (it says nothing about the tile).
     public const float RefusedSeconds = 300f;
     private static readonly Dictionary<(Entity, ObjectID), Dictionary<int2, float>> _refused = new Dictionary<(Entity, ObjectID), Dictionary<int2, float>>();
+    private static World _refusedWorld;
+    private static void EnsureRefusedWorld(World server)
+    {
+        if (server == null || ReferenceEquals(_refusedWorld, server)) return;
+        _refused.Clear();
+        _refusedWorld = server;
+    }
+    public static void ClearRefused()
+    {
+        _refused.Clear();
+        _refusedWorld = null;
+    }
+    private static void PruneExpiredRefused(Dictionary<int2, float> d, float now)
+    {
+        List<int2> expired = null;
+        foreach (var kv in d)
+            if (now >= kv.Value) (expired ?? (expired = new List<int2>())).Add(kv.Key);
+        if (expired != null) foreach (var k in expired) d.Remove(k);
+    }
     public static void NoteRefused(World server, Entity player, ObjectID item, int2 anchor, float now)
     {
+        EnsureRefusedWorld(server);
         if (AIPlaceGrid.SpawnPad(anchor.x, anchor.y)) { AIPlayerSpikeMod.Log($"PLACE: ({anchor.x},{anchor.y}) refused for {item}: the spawn pad (permanent, not noted)"); return; }
         bool body = false;
         try { body = AIObjects.BodyNear(server, player, anchor); } catch { }
         if (body) { AIPlayerSpikeMod.Log($"PLACE: ({anchor.x},{anchor.y}) refused for {item} with a body on or next to it; not noted"); return; }
         if (!_refused.TryGetValue((player, item), out var d)) _refused[(player, item)] = d = new Dictionary<int2, float>();
+        else PruneExpiredRefused(d, now);
         d[anchor] = now + RefusedSeconds;
         AIPlayerSpikeMod.Log($"PLACE: ({anchor.x},{anchor.y}) refused by the game for {item}; left out for {RefusedSeconds:F0}s");
         AIBasePlanPlace.Refused(item, anchor);   // 기지 설계 B9: a design slot refused a third time → bad
     }
-    private static List<int2> Refused(Entity player, ObjectID item)
+    private static List<int2> Refused(World server, Entity player, ObjectID item)
     {
+        EnsureRefusedWorld(server);
         var l = new List<int2>();
         if (!_refused.TryGetValue((player, item), out var d)) return l;
         float now = Time.realtimeSinceStartup;
-        foreach (var kv in d) if (now < kv.Value) l.Add(kv.Key);
+        PruneExpiredRefused(d, now);
+        if (d.Count == 0) { _refused.Remove((player, item)); return l; }
+        foreach (var kv in d) l.Add(kv.Key);
         return l;
     }
 
@@ -427,7 +452,7 @@ public static class AIPlaceSpot
             using (var ents = q.ToEntityArray(Allocator.Temp))
                 foreach (var e in ents)
                 {
-                    if (e == player || em.HasComponent<PlayerGhost>(e) || em.HasComponent<EnemyCD>(e) || em.HasComponent<TileCD>(e) || em.HasComponent<CritterCD>(e)
+                    if (e == player || em.HasComponent<PlayerGhost>(e) || em.HasComponent<EnemyCD>(e) || em.HasComponent<CattleCD>(e) || em.HasComponent<TileCD>(e) || em.HasComponent<CritterCD>(e)
                         || em.HasComponent<PetCD>(e) || em.HasComponent<MinionCD>(e) || em.HasComponent<PickUpItemCD>(e)) continue;
                     var lt = em.GetComponentData<LocalTransform>(e);
                     if (math.distance(lt.Position.xz, (float2)t) > 3f) continue;
@@ -467,6 +492,35 @@ public static class AIPlaceSpot
                     if (still < StillBodies.StillSeconds) continue;
                     note = StillBodies.Note(p.x, p.z, t.x, t.y, still);
                     noteShape = StillBodies.NoteShape;
+                    return true;
+                }
+            using (var cq = em.CreateEntityQuery(ComponentType.ReadOnly<CattleCD>(), ComponentType.ReadOnly<LocalTransform>()))
+            using (var cs = cq.ToEntityArray(Allocator.Temp))
+                foreach (var e in cs)
+                {
+                    if (e == player || AIObjects.IsDestroyed(em, e)) continue;
+                    var lt = em.GetComponentData<LocalTransform>(e);
+                    if (math.distance(lt.Position.xz, (float2)t) > 3f) continue;
+                    bool overlaps;
+                    if (em.HasComponent<Unity.Physics.PhysicsCollider>(e))
+                    {
+                        var pc = em.GetComponentData<Unity.Physics.PhysicsCollider>(e);
+                        if (pc.IsValid)
+                        {
+                            var box = pc.Value.Value.CalculateAabb(new Unity.Mathematics.RigidTransform(lt.Rotation, lt.Position));
+                            overlaps = AIPlaceGrid.OverlapsPlaceBox(t.x, t.y, box.Min.x, box.Min.z, box.Max.x, box.Max.z);
+                        }
+                        else overlaps = AIPlaceGrid.OverlapsPlaceBox(t.x, t.y, lt.Position.x - StillBodies.BodyHalf, lt.Position.z - StillBodies.BodyHalf, lt.Position.x + StillBodies.BodyHalf, lt.Position.z + StillBodies.BodyHalf);
+                    }
+                    else
+                    {
+                        overlaps = AIPlaceGrid.OverlapsPlaceBox(t.x, t.y, lt.Position.x - StillBodies.BodyHalf, lt.Position.z - StillBodies.BodyHalf, lt.Position.x + StillBodies.BodyHalf, lt.Position.z + StillBodies.BodyHalf);
+                    }
+                    if (!overlaps) continue;
+                    string what = em.HasComponent<ObjectDataCD>(e) && em.GetComponentData<ObjectDataCD>(e).objectID != ObjectID.None
+                        ? em.GetComponentData<ObjectDataCD>(e).objectID.ToString() : "가축";
+                    note = AIPlaceGrid.CattleOverlapNote(what, lt.Position.x, lt.Position.z, t.x, t.y);
+                    noteShape = AIPlaceGrid.CattleOverlapNoteShape(what);
                     return true;
                 }
         }
@@ -679,6 +733,8 @@ public class PlaceSkill : AISkill
     static readonly ConditionalWeakTable<World, WallPress> WallPresses = new ConditionalWeakTable<World, WallPress>();
     private readonly ObjectID _item;
     public bool TileFault { get; private set; }   // 제작대-놓기 재검수 N2: Start failed because of the tile (no spot / stand), not the bag or the hand slot
+    public bool PressRefused { get; private set; }
+    public bool BodyBlocked { get; private set; }
     private int _slot, _before, _presses, _spots;
     private float _pressAt = -1f, _lastLog;
     private bool _blocksPassage, _pressSent;
@@ -735,7 +791,8 @@ public class PlaceSkill : AISkill
             Status = SkillStatus.Failed;
             if (targetGone) End = SkillEnd.TargetGone;
             SetFailure(FailureReasonFact.Fixed(why, whyShape ?? why, whyTarget));
-            TileFault = true;
+            if (why != null && (why.Contains("멈춰 선 사람") || why.Contains("가축 "))) BodyBlocked = true;
+            else TileFault = true;
             return false;
         }
         // 상자분류정리 K3 3-7 2: the store goal's chest-path place line was taken — asked again now; allowed: the base's placing mark begins here
@@ -798,6 +855,23 @@ public class PlaceSkill : AISkill
         return BodyInput.Idle;
     }
 
+    private bool TryResolveLoadedWall(World server, out BodyInput result)
+    {
+        result = default;
+        if (!_target.HasValue) return false;
+        if (!AIWallData.TryReadLoadedWall(server, _target.Value, out bool loaded, out bool hasWall, out ObjectID actualWall) || !loaded || !hasWall)
+            return false;
+        if (actualWall == _item && _item != ObjectID.None && _presses > 0)
+        {
+            try { AIEdge.NotePlaced(server, _item, _target.Value); } catch (Exception e) { AIPlayerSpikeMod.LogError("edge: note placed failed", e); }
+            AIPlacedWallBook.Note(server, _item, _target.Value);
+        }
+        else if (actualWall != ObjectID.None && (actualWall != _item || _presses == 0))
+            AIPlacedWallBook.NoteFallback(server, actualWall, _target.Value);
+        result = Placed(server, $"{_item} 놓음({_target.Value.x},{_target.Value.y})");
+        return true;
+    }
+
     public override BodyInput Tick(World server, Entity player, float now)
     {
         if (_wallPressWorld != null && now - _pressAt >= 0.8f) ReleaseWallPress();
@@ -809,18 +883,8 @@ public class PlaceSkill : AISkill
             string cut = DigFillRules.FillWatchCut(_presses, pressingNow, DigFillRules.FillElapsed(_debtSettleStart, now));
             if (cut != null)
             {
+                if (TryResolveLoadedWall(server, out var resolved)) return resolved;
                 ReleaseWallPress();
-                if (AIWallData.TryReadLoadedWall(server, _target.Value, out bool loaded, out bool hasWall, out ObjectID actualWall) && loaded && hasWall)
-                {
-                    if (actualWall == _item && _item != ObjectID.None && _presses > 0)
-                    {
-                        try { AIEdge.NotePlaced(server, _item, _target.Value); } catch (Exception e) { AIPlayerSpikeMod.LogError("edge: note placed failed", e); }
-                        AIPlacedWallBook.Note(server, _item, _target.Value);
-                    }
-                    else if (actualWall != ObjectID.None && (actualWall != _item || _presses == 0))
-                        AIPlacedWallBook.NoteFallback(server, actualWall, _target.Value);
-                    return Placed(server, $"{_item} 놓음({_target.Value.x},{_target.Value.y})");
-                }
                 return Finish(SkillStatus.Failed, FailureReasonFact.Fixed(cut, DigFillRules.FillWatchCutShape(_presses, pressingNow, DigFillRules.FillElapsed(_debtSettleStart, now))));
             }
         }
@@ -920,7 +984,33 @@ public class PlaceSkill : AISkill
         if (t > 0.8f)
         {
             if (_presses >= 3)
-                ObserveOnce("place-no-change", $"고른 칸 ({_spot.anchor.x},{_spot.anchor.y})에 3번 눌렀으나 놓임을 확인하지 못함");
+            {
+                if (FillMode && _target.HasValue)
+                {
+                    var pv = FillNow(server);
+                    if (pv == AIFillCross.Press.AlreadyFilled)
+                    {
+                        ReleaseWallPress(true);
+                        return Finish(SkillStatus.Done, AIFillCross.PressWords(pv), SkillEnd.TargetGone);
+                    }
+                }
+                else if (!FillMode && _target.HasValue && AIPlaceSpot.IsWallTileItem(_item)
+                    && TryResolveLoadedWall(server, out var wallDone))
+                {
+                    return wallDone;
+                }
+                bool bodyNear = false;
+                try { bodyNear = AIObjects.BodyNear(server, player, _spot.anchor); } catch { }
+                AIPlaceSpot.NoteRefused(server, player, _item, _spot.anchor, now);
+                ReleaseWallPress();
+                PressRefused = true;
+                if (bodyNear) BodyBlocked = true;
+                else if (FillMode) FillCellFault = true;
+                return Finish(SkillStatus.Failed, FailureReasonFact.Fixed(
+                    $"고른 칸 ({_spot.anchor.x},{_spot.anchor.y})에 3번 눌렀으나 놓임을 확인하지 못함",
+                    "고른 칸 (#,#)에 #번 눌렀으나 놓임을 확인하지 못함",
+                    $"({_spot.anchor.x},{_spot.anchor.y})"));
+            }
             _pressAt = now; _pressSent = false; t = 0f;
         }
         bool secondary = t > 0.05f && t < 0.55f;

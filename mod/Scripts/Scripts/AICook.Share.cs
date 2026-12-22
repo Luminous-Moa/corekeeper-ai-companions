@@ -1,7 +1,8 @@
 // AICook.Share — the base's cooking pots are shared facilities (what is one's own is only the bag and what is worn).
 // Every pot a member sees is remembered and used, whoever placed it. A member that puts ingredients in keeps a put record on its
 // own memory of that pot; the pot judgement (Core/AIPotUse.cs) reads what the pot holds and every member's record:
-//   - another member's dish (or one nobody known put in) cooking: not touched; finished (inputs empty): anyone takes it
+//   - another member's dish (or one nobody known put in) cooking: different recipe avoided; same ingredient pair may co-cook
+//     via put (joint Mine for active-batch members); finished (inputs empty): anyone takes it
 //   - a pot this step needs holding another dish in the output, or one input left with nobody sending: emptied first (clearout),
 //     what comes out goes to the bag when this member will use it, else to a shared chest (owed, deposited when the step ends)
 //   - what I put no longer in the pot: my cook step ends saying who took it — another member into its bag (not in a chest), into a
@@ -88,9 +89,21 @@ public static partial class AICook
         return res;
     }
 
+    internal static bool OtherPuttingAt(int2 tile, ObjectID id)
+    {
+        var recs = RecordsAt(tile, id);
+        string me = AIAgent.Cur.Name;
+        long now = NowMs;
+        for (int i = 0; i < recs.Count; i++)
+            if (recs[i] != null && recs[i].Member != me && recs[i].Putting && AIPotUse.Live(recs[i], now))
+                return true;
+        return false;
+    }
+
     internal static PotUse UseOf(PotView v) => AIPotUse.Decide(PotStateOf(v), AIAgent.Cur.Name, RecordsAt(v.tile, v.id), NowMs);
     internal static bool Allows(PotView v, string mode) => AIPotUse.Allows(UseOf(v), mode);
     internal static bool OutputMine(PotView v) => AIPotUse.OutputMine(AIAgent.Cur.Name, PotStateOf(v), RecordsAt(v.tile, v.id), NowMs);
+    internal static bool HasOtherOutputOwner(PotView v) => AIPotUse.HasOtherOutputOwner(AIAgent.Cur.Name, PotStateOf(v), RecordsAt(v.tile, v.id), NowMs);
     private static string AvoidText(PotView v) { var u = UseOf(v); return u.Kind == PotUseKind.Avoid ? " — 피함: " + u.Why : ""; }
     // /ai cook: the judgement in a word
     private static string UseWord(PotView v)
@@ -152,11 +165,50 @@ public static partial class AICook
 
     // ------------------------------------------------------------------ put records
 
+    private static void ClearPutBase(PotMem m)
+    {
+        m.prevRec = null;
+        m.putHasBase = false;
+        m.putBaseNA = 0;
+        m.putBaseNB = 0;
+        m.putBaseOutN = 0;
+    }
+
     // CookSkill, right before the first ingredient goes: what this member is putting in (Putting until confirmed)
     internal static void NotePutting(Selection x)
     {
         var m = KnownPotAt(x.Tile, x.PotId); if (m == null) return;
-        var r = new PotRecord { Member = AIAgent.Cur.Name, Dish = (int)x.Output, DishVar = x.OutputVariation, AtMs = NowMs, Putting = true };
+        long now = NowMs;
+        m.prevRec = m.rec != null && !m.rec.Putting ? m.rec : null;
+        m.putHasBase = x.InputA.objectID != ObjectID.None || x.InputB.objectID != ObjectID.None;
+        m.putBaseNA = x.InputA.objectID != ObjectID.None ? x.InputA.amount : 0;
+        m.putBaseNB = x.InputB.objectID != ObjectID.None ? x.InputB.amount : 0;
+        m.putBaseOutN = x.BeforeOutput.objectID == x.Output && x.BeforeOutput.variation == x.OutputVariation ? x.BeforeOutput.amount : 0;
+        long batchStart;
+        if (!m.putHasBase && m.putBaseOutN <= 0)
+        {
+            batchStart = now;
+        }
+        else
+        {
+            var curSt = new PotState
+            {
+                InA = (int)x.InputA.objectID, VarA = x.InputA.variation, NA = m.putBaseNA,
+                InB = (int)x.InputB.objectID, VarB = x.InputB.variation, NB = m.putBaseNB,
+                OutId = (int)x.BeforeOutput.objectID, OutVar = x.BeforeOutput.variation, OutN = x.BeforeOutput.objectID != ObjectID.None ? x.BeforeOutput.amount : 0,
+            };
+            batchStart = AIPotUse.ActiveBatchStart(RecordsAt(x.Tile, x.PotId), curSt, now);
+            if (batchStart <= 0 && m.prevRec != null && m.prevRec.BatchStartMs > 0) batchStart = m.prevRec.BatchStartMs;
+        }
+        var r = new PotRecord
+        {
+            Member = AIAgent.Cur.Name,
+            Dish = (int)x.Output,
+            DishVar = x.OutputVariation,
+            AtMs = now,
+            Putting = true,
+            BatchStartMs = batchStart,
+        };
         if (x.Mode == "put") { r.InA = (int)x.A; r.VarA = x.VarA; r.InB = (int)x.B; r.VarB = x.VarB; }
         else
         {
@@ -173,24 +225,39 @@ public static partial class AICook
     {
         var m = KnownPotAt(x.Tile, x.PotId);
         if (m?.rec == null || !m.rec.Putting) return;
-        m.rec.Putting = false; AIMemory.MarkDirty();
+        m.rec.Putting = false; ClearPutBase(m); AIMemory.MarkDirty();
     }
 
-    // Every other end of a put / fill (a failed send or confirm, the skill cancelled): my ingredients left in the pot keep a plain
-    // record (mine to fill or fix; stalled for the others); nothing went in → no record.
-    internal static void SettlePutting(World w, Selection x)
+    // Every other end of a put / fill (a failed send or confirm, the skill cancelled): if this attempt moved items in, keep a plain
+    // record; otherwise restore any previous plain record (or clear for a new co-cooker).
+    internal static void SettlePutting(World w, Selection x, bool confirmedAdded = false)
     {
         var m = KnownPotAt(x.Tile, x.PotId);
         if (m?.rec == null || !m.rec.Putting) return;
         PotView v = null;
         try { if (w != null && w.EntityManager.Exists(x.Pot)) v = Read(w, x.Pot, default); } catch { v = null; }
-        Settle(m, v);
+        Settle(m, v, confirmedAdded);
     }
-    private static void Settle(PotMem m, PotView v)
+    private static void Settle(PotMem m, PotView v, bool confirmedAdded = false)
     {
-        bool left = v != null && (v.nA > 0 && (int)v.inA == m.rec.InA && v.inVarA == m.rec.VarA || v.nB > 0 && (int)v.inB == m.rec.InB && v.inVarB == m.rec.VarB);
-        AIPlayerSpikeMod.Log($"COOK: {m.rec.Member}'s put into pot ({m.tile.x},{m.tile.y}) ended unconfirmed — {(left ? "its ingredients left in: a plain record" : "nothing went in: no record")}");
-        if (left) m.rec.Putting = false; else m.rec = null;
+        bool added;
+        if (!m.putHasBase)
+        {
+            added = confirmedAdded || (v != null && (v.nA > 0 && (int)v.inA == m.rec.InA && v.inVarA == m.rec.VarA || v.nB > 0 && (int)v.inB == m.rec.InB && v.inVarB == m.rec.VarB));
+        }
+        else
+        {
+            int produced = v != null && (int)v.outId == m.rec.Dish && v.outVar == m.rec.DishVar ? math.max(0, v.outN - m.putBaseOutN) : 0;
+            int curA = v != null && (int)v.inA == m.rec.InA && v.inVarA == m.rec.VarA ? v.nA : 0;
+            int curB = v != null && (int)v.inB == m.rec.InB && v.inVarB == m.rec.VarB ? v.nB : 0;
+            int cookedForA = math.max(produced, math.max(0, m.putBaseNB - curB));
+            int cookedForB = math.max(produced, math.max(0, m.putBaseNA - curA));
+            bool grew = (curA - m.putBaseNA + cookedForA) > 0 || (curB - m.putBaseNB + cookedForB) > 0;
+            added = confirmedAdded || grew;
+        }
+        AIPlayerSpikeMod.Log($"COOK: {m.rec.Member}'s put into pot ({m.tile.x},{m.tile.y}) ended unconfirmed — {(added ? "its ingredients left in: a plain record" : m.prevRec != null ? "nothing went in: restored prior record" : "nothing went in: no record")}");
+        if (added) m.rec.Putting = false; else m.rec = m.prevRec;
+        ClearPutBase(m);
         AIMemory.MarkDirty();
     }
 
@@ -201,15 +268,15 @@ public static partial class AICook
     {
         if (m.rec == null) return;
         if (AIBody.Current is CookSkill cs && cs.Status == SkillStatus.Running && cs.OnPot(m.tile)) return;
-        if (m.rec.Putting) { if (!AIPotUse.Live(m.rec, NowMs)) Settle(m, v); return; }
-        if (!AIPotUse.MineGone(m.rec, PotStateOf(v))) return;
+        if (m.rec.Putting) { if (!AIPotUse.Live(m.rec, NowMs)) Settle(m, v, false); return; }
+        if (!AIPotUse.MineGone(m.rec, PotStateOf(v), RecordsAt(m.tile, m.id), NowMs)) return;
         bool dish = !beforeKnown || before.Cooking || before.InputsEmpty || before.OutN > 0 && before.OutId == m.rec.Dish && before.OutVar == m.rec.DishVar;
         ObjectID item = dish ? (ObjectID)m.rec.Dish : before.NA > 0 ? (ObjectID)before.InA : (ObjectID)before.InB;
         int variation = dish ? m.rec.DishVar : before.NA > 0 ? before.VarA : before.VarB;
         var by = TakenBy(PotKey(m), item, variation, m.rec.AtMs);
         S.lost[PotKey(m)] = new Lost { Item = item, Variation = variation, Unix = NowMs / 1000, PutMs = m.rec.AtMs, By = by?.By ?? "", Bag = by != null && !by.Owed };
         AIPlayerSpikeMod.Log($"COOK: my {item} is no longer in pot ({m.tile.x},{m.tile.y}) ({v.Text}); {(by == null ? "taken by someone not known (the host?), maybe into a chest" : by.Owed ? by.By + " took it out into a shared chest" : by.By + " took it into its bag")}");
-        m.rec = null; AIMemory.MarkDirty();
+        m.rec = null; ClearPutBase(m); AIMemory.MarkDirty();
     }
 
     // what I put that is no longer in a pot, and who took it (By "" not known)
@@ -239,9 +306,12 @@ public static partial class AICook
     internal static void NoteReceived(World w, Selection x, int received, PotView after)
     {
         var m = KnownPotAt(x.Tile, x.PotId);
-        if (m?.rec != null && !m.rec.Putting && (after == null || AIPotUse.MineGone(m.rec, PotStateOf(after)))) { m.rec = null; S.lost.Remove(PotKey(m)); AIMemory.MarkDirty(); }
+        if (m?.rec != null && !m.rec.Putting && (after == null || AIPotUse.MineGone(m.rec, PotStateOf(after), RecordsAt(x.Tile, x.PotId), NowMs)))
+        {
+            m.rec = null; ClearPutBase(m); S.lost.Remove(PotKey(m)); AIMemory.MarkDirty();
+        }
         int owed = x.Clearout && !x.Keep ? received : 0;
-        if (x.FromOther && received > 0)
+        if ((x.FromOther || x.HasOtherOwner) && received > 0)
         {
             long now = NowMs;
             S.taken.RemoveAll(t => now - t.AtMs > LostKeepSeconds * 1000);

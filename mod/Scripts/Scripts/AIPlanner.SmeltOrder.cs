@@ -88,7 +88,7 @@ public static partial class AIPlanner
         {
             all = S.Plan.Steps(); int b = all.Count;
             for (int i = at + chestSteps.Count; i < all.Count; i++)
-                if (AISmeltRules.UsedBy(pk.Output, new List<(string, string, string, string)> { (all[i].Do, all[i].Item, all[i].Mode, all[i].Text) }, AISmelt.CraftMaterialsOf) != null) { b = i; break; }
+                if (AISmeltRules.UsedBy(pk.Output, new List<(string, string, string, string, int)> { (all[i].Do, all[i].Item, all[i].Mode, all[i].Text, all[i].Slot) }, AISmelt.CraftMaterialsOf) != null) { b = i; break; }
             S.Plan.InsertBefore(b, new List<PlanStep> { bag }, AIPlanShare.Pickup);
         }
         var put = new List<PlanStep>(chestSteps); if (bag != null) put.Add(bag);

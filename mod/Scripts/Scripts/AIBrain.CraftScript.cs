@@ -392,7 +392,7 @@ public static partial class AIBrain
         }
         if (string.IsNullOrEmpty(s.Key)) return;
         if (!_csRuns.TryGetValue(AIAgent.Cur.Id ?? "", out var run) || run.St == null || run.GoalRev != AIGoals.GoalRevision) return;
-        try { run.St.NoteEnd(s.Key, s.Status == SkillStatus.Done ? 0 : s.Status == SkillStatus.Failed ? 1 : 2, s.Reason, s is PlaceSkill ps && ps.TileFault, now, CraftScriptParams.For(AIAgent.Cur.Id), s.FailHead, s.Walk?.Owns(s.Reason) == true, s is InventorySkill invSkill && invSkill.PreSendSightLost); }
+        try { run.St.NoteEnd(s.Key, s.Status == SkillStatus.Done ? 0 : s.Status == SkillStatus.Failed ? 1 : 2, s.Reason, s is PlaceSkill ps && (ps.TileFault || ps.PressRefused || ps.BodyBlocked), now, CraftScriptParams.For(AIAgent.Cur.Id), s.FailHead, s.Walk?.Owns(s.Reason) == true, s is InventorySkill invSkill && invSkill.PreSendSightLost); }
         catch (Exception e) { AIPlayerSpikeMod.LogError("① rules: end note failed", e); }
         if (Goal.kind == GoalKind.Cook && s.ObservationGoalRevision == run.GoalRev
             && s is ILifeResult lr && !(s is CookSkill cs && cs.IsClearout)) run.CookWork += Math.Max(0, lr.ConfirmedWork);
@@ -895,7 +895,7 @@ public static partial class AIBrain
             f.StationId = ObjectID.CookingPot.ToString();
             f.CookNamedWhere = !string.IsNullOrEmpty(Goal.where);
             f.CookNoWay = AICook.ScriptNoWay;
-            try { AICook.ScriptFacts(server, player, out int cookOut, out float cookLeft, out string cookNote, out string cookLost, out bool cookToBag); f.SmeltOut = cookOut; f.SmeltLeft = cookLeft; f.CookNote = cookNote; f.CookMineGone = cookLost; f.CookGoneToBag = cookToBag; f.CookShortWhy = AICook.ScriptMaterialShortWhy(server, player); }
+            try { AICook.ScriptFacts(server, player, out int cookOut, out float cookLeft, out string cookNote, out string cookLost, out bool cookToBag, out bool cookPuttingWait); f.SmeltOut = cookOut; f.SmeltLeft = cookLeft; f.CookNote = cookNote; f.CookMineGone = cookLost; f.CookGoneToBag = cookToBag; f.CookPuttingWait = cookPuttingWait; f.CookShortWhy = AICook.ScriptMaterialShortWhy(server, player); }
             catch (Exception e) { AIPlayerSpikeMod.LogError("① rules: cook facts failed", e); }
             // 검수 M1 · L1: a step with a mode and no count (AIGoals.CountlessLifeMode) — its done is what this step confirmed
             f.Countless = !string.IsNullOrEmpty(Goal.mode) && Goal.count <= 0; f.TakeCount = Goal.count;

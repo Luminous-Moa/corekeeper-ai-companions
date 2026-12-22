@@ -294,7 +294,7 @@ public static partial class SmeltOverlap
             for (int i = p + 1; i < t; i++)
             {
                 var s = res[i];
-                if (s == null || AISmeltRules.UsedBy(o, new[] { (s.Do, s.Item, s.Mode, s.Text) }, materials) == null) continue;
+                if (s == null || AISmeltRules.UsedBy(o, new[] { (s.Do, s.Item, s.Mode, s.Text, s.Slot) }, materials) == null) continue;
                 if (shortAt == null || !shortAt(given.IndexOf(s), o)) continue;   // L4: the bag covers the result already — it stays (검수 하7: another material short does not move it)
                 moved.Add(s);
             }

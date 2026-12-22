@@ -11,8 +11,8 @@
 //   Planned       what a plan's answer notes: no way — NotePlanNone from the body; a whole way — FoundWay; a first leg — nothing
 //   PlanNoneTiles the cells the code's choosing leaves out now (a way not found from about here; a far walk's stop, alsoTrip)
 //   PlanNoneFact  the record of a cell wherever the body stands (a fact read)
-//   NoteTripStop  a far walk stopped on its way to a target: TripStopSeconds, or the member's seen map round where it was blocked
-//                 changes (the closest it got and where it stopped, SideRing tiles), a better tool, the target reached (Arrived)
+//   NoteTripStop  a far walk stopped on its way to a target: TripStopSeconds, or the member's seen map round the closest it got
+//                 changes (SideRing tiles), a better tool, the target reached (Arrived)
 //   TripNote      the stop's fact on the target's option ("" none)
 //   NoteFill      a fill failed at a cell for the cell's own fault (FillFailed, the kind its sub: FillFailedSeconds, sooner when the
 //                 cell's layers change); the kind turned off too (FillKindOff, FillKindOffSeconds). Neither is loaded again
@@ -129,10 +129,11 @@ public sealed partial class AIWayMemory
     public bool PlanNoneToolRecheck(IWayNow me, int x, int y) { var r = PlanNoneAt(x, y); return r != null && SeeTool(me.Tool) > r.RecheckTool; }
 
     // stopAt: where the walk stopped; closest: the closest it got; best: that distance; runKey: the walk's key (the record's key is trip:x,y)
+    // Watches the map ring around closest only so unrelated edits near stopAt do not release the block early.
     public WayFail NoteTripStop(IWayNow me, (int x, int y) target, (int x, int y) stopAt, (int x, int y) closest, double best, string why, string runKey)
     {
         why = why ?? "";
-        var ev = WayRing.Of(me, new[] { closest, stopAt }, P.SideRing, false);
+        var ev = WayRing.Of(me, new[] { closest }, P.SideRing, false);
         SeeTool(me.Tool); ev.Tool = ToolHigh; ev.From = stopAt; ev.FromKnown = true; ev.Blocks = why;
         return Note(WayPlace.Tile(target.x, target.y, 0f, false, $"trip:{target.x},{target.y}"), WayReason.TripStop, "", ev, 0, "구간 이동 멈춤: " + why, me.Now, me.Unix);
     }

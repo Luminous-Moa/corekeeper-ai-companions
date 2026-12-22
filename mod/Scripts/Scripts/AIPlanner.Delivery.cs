@@ -249,7 +249,8 @@ public static partial class AIPlanner
             string worldFactsJson = AIReportWorld.BridgeJson(built.World, AIPlanReport.EscOf, built.Exposure?.FilteredExpRecentFacts);
             string obsFactsJson = AIReportObs.BridgeJson(built.Obs, AIPlanReport.EscOf);
             string stockJson = AIReportStock.BridgeJson(built.Stock, !built.TeamSucceeded);
-            string body = $"{{\"member\":\"{AIAgent.Cur.Id}\",\"world\":\"{AIPlayerSpikeMod.WorldId}\",\"report_id\":{rid},\"goal_rev\":{rev},\"goal_facts\":{goalFactsJson},\"events_facts\":{eventsFactsJson},\"gear_facts\":{gearFactsJson},\"vitals_facts\":{vitalsFactsJson},\"world_facts\":{worldFactsJson},\"obs_facts\":{obsFactsJson},\"report_unix\":{built.Unix},\"report\":{report},\"stock\":{stockJson}}}";
+            bool multiMember = AIWorldSettings.Members(AIPlayerSpikeMod.WorldId).Count > 1;
+            string body = $"{{\"member\":\"{AIAgent.Cur.Id}\",\"world\":\"{AIPlayerSpikeMod.WorldId}\",\"multi_member\":{(multiMember ? "true" : "false")},\"report_id\":{rid},\"goal_rev\":{rev},\"goal_facts\":{goalFactsJson},\"events_facts\":{eventsFactsJson},\"gear_facts\":{gearFactsJson},\"vitals_facts\":{vitalsFactsJson},\"world_facts\":{worldFactsJson},\"obs_facts\":{obsFactsJson},\"report_unix\":{built.Unix},\"report\":{report},\"stock\":{stockJson}}}";
             req = new UnityWebRequest(BridgeUrl + "/v1/plan", "POST");
             req.uploadHandler = new UploadHandlerRaw(Encoding.UTF8.GetBytes(body));
             req.downloadHandler = new DownloadHandlerBuffer();

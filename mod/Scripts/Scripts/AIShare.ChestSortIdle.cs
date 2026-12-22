@@ -213,7 +213,7 @@ public static partial class AIShare
         }
         catch (Exception e) { AIPlayerSpikeMod.LogError("chestsort: sort take note failed", e); }
     }
-    private static void SortTouch(int x, int y) { if (_sortTouch.Count > 256) _sortTouch.Clear(); _sortTouch[x + "," + y] = NowMs; }
+    internal static void SortTouch(int x, int y) { if (!AITestSwitches.ChestSortActive) return; if (_sortTouch.Count > 256) _sortTouch.Clear(); _sortTouch[x + "," + y] = NowMs; }
 
     // a sort carry's deposit goes into the chest its trip planned — when that chest is still a row with room for it and nobody's (5-4); the
     // count no more than that room. Else the deposit as DepositSteps chose it (its role chest now)

@@ -542,6 +542,36 @@ public static class AIBaseAreaRules
     /// the one test of a tile in a base's judged range.</summary>
     public static bool Covers(AreaRange r, AreaMoat moat, int x, int y) => r != null && (r.IsInside(x, y) || r.IsEdge(x, y) || moat != null && moat.Contains(x, y));
 
+    /// <summary>True when (x, y) is covered by the range (inside, edge, or moat) or lies within Euclidean marginTiles of any covered tile.</summary>
+    public static bool CoversWithin(AreaRange r, AreaMoat moat, int x, int y, int marginTiles, (int x0, int y0, int x1, int y1)? box = null)
+    {
+        if (r == null) return false;
+        if (Covers(r, moat, x, y)) return true;
+        if (marginTiles <= 0) return false;
+        if (!box.HasValue) box = ShareBox(r, moat);
+        if (!box.HasValue) return false;
+        var b = box.Value;
+        if (x < b.x0 - marginTiles || x > b.x1 + marginTiles || y < b.y0 - marginTiles || y > b.y1 + marginTiles) return false;
+        long m2 = (long)marginTiles * marginTiles;
+        foreach (var t in r.Inside)
+        {
+            long dx = x - t.x, dy = y - t.y;
+            if (dx * dx + dy * dy <= m2) return true;
+        }
+        foreach (var t in r.Edge)
+        {
+            long dx = x - t.x, dy = y - t.y;
+            if (dx * dx + dy * dy <= m2) return true;
+        }
+        if (moat != null)
+            foreach (var t in moat.Tiles)
+            {
+                long dx = x - t.x, dy = y - t.y;
+                if (dx * dx + dy * dy <= m2) return true;
+            }
+        return false;
+    }
+
     /// <summary>True when (x, y) is inside or on the outer wall of a non-disk judged base range.</summary>
     public static bool IsProtectedGatherWall(AreaRange r, int x, int y) => r != null && !r.IsDisk && (r.IsInside(x, y) || r.IsEdge(x, y));
 

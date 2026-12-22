@@ -582,7 +582,8 @@ public class BaseSealSkill : BaseStepSkill
                     }
                     var ps = s as PlaceSkill;
                     var why = AIBaseWiden.SealMissOf(s.Reason);
-                    if ((ps == null || !ps.TileFault) && why != SealMiss.NoBlocks && why != SealMiss.AccessChanged) why = SealMiss.GameRefused;
+                    if (ps != null && ps.BodyBlocked) why = SealMiss.Mob;
+                    else if ((ps == null || !ps.TileFault) && why != SealMiss.NoBlocks && why != SealMiss.AccessChanged && why != SealMiss.Mob) why = SealMiss.GameRefused;
                     Miss(d, _t, why, s.Reason, now, s.ResolveFailure().Shape); return;
                 }
                 _done++; _walled.Add(_t); AIBasePlan.Widen.SealWalled(d.Id, _t);   // 고침4: a dig-fill cell of the walks (TunnelSkill.WidenSealWalls — closed way first, filled once opened), counted for the notice

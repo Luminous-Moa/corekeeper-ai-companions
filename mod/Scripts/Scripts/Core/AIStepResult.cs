@@ -97,6 +97,7 @@ public sealed class StepResult
     public StepHandling Handling;
     public long Done;                              // work already done on the ending goal when it ended (carried into PlanHeld)
     public bool MoveBlocked;                       // whether this step ended due to a movement or route access block
+    public bool ChestRoomShort;                    // whether this step ended due to chest room shortage (NoChestRoom / ChestFull)
     public ErrandFailKind ErrandFail;              // structured chest-errand failure kind when ended from a chest errand
     public List<string> RelatedItems = new List<string>();   // structured English ObjectIDs related to this end (never null)
     public long FailToken;
@@ -197,6 +198,7 @@ public sealed class StepResult
         copy.Handling = src.Handling;
         copy.Done = src.Done;
         copy.MoveBlocked = src.MoveBlocked;
+        copy.ChestRoomShort = src.ChestRoomShort;
         copy.ErrandFail = src.ErrandFail;
         copy.RelatedItems = src.RelatedItems == null ? new List<string>() : new List<string>(src.RelatedItems);
         copy.FailToken = src.FailToken;
@@ -410,6 +412,7 @@ public static partial class AIStepResult
             Orders = OrdersOf(x.GoalOrders, x.Carried), Ended = x.Ended, Done = x.Done > 0 ? x.Done : 0, GoalRev = x.GoalRev, StopAnswerReport = x.AnswerReport,
             RelatedItems = CleanRelatedItems(x.RelatedItems),
             FailToken = x.FailToken, DirectFailActId = x.DirectFailActId, HasFacilityAccessBlock = x.HasFacilityAccessBlock, LiveNoPath = x.LiveNoPath,
+            ChestRoomShort = x.Why == StepWhy.NoChestRoom || x.ErrandFail == ErrandFailKind.ChestFull,
             ErrandFail = x.ErrandFail,
         };
         var path = x.Path;
@@ -664,6 +667,49 @@ public static partial class AIStepResult
 
     // "막힘(된 칸 0/9)"
     public static string Head(StepResult r) => r == null ? "" : r.Word + (r.DoneM >= 0 ? $"(된 칸 {r.DoneN}/{r.DoneM})" : "");
+
+    public const string RemainingStoreBlockedNote = "같은 기지의 남은 보관 단계도 빈 상자 자리가 부족할 수 있음(상자 공간 확인 필요)";
+
+    // Appends a factual note to Basis when a store step fails for chest room shortage and a remaining plan step targets the same base.
+    public static void NoteRemainingStoreBlocked(StepResult r, IList<(string Do, string Where)> rest, Func<string, string> baseIdOf, string currentWhere)
+    {
+        if (r == null || r.Outcome != "blocked" || r.Cls != "no_place" || r.GoalDo != "store" || !r.ChestRoomShort || rest == null || rest.Count == 0)
+            return;
+        string curBase = baseIdOf != null ? baseIdOf(currentWhere) : null;
+        bool sameBaseNext = false;
+        for (int i = 0; i < rest.Count; i++)
+        {
+            var st = rest[i];
+            if (st.Do != "store") break;
+            if (baseIdOf != null)
+            {
+                string nextBase = baseIdOf(st.Where);
+                if (!string.IsNullOrEmpty(curBase) && !string.IsNullOrEmpty(nextBase))
+                {
+                    if (string.Equals(curBase, nextBase, StringComparison.Ordinal)) { sameBaseNext = true; break; }
+                    continue;
+                }
+            }
+            if (SameStoreBaseWhere(currentWhere, st.Where)) { sameBaseNext = true; break; }
+        }
+        if (!sameBaseNext || HasPhrase(r.Basis, RemainingStoreBlockedNote)) return;
+        r.Basis = string.IsNullOrEmpty(r.Basis) ? RemainingStoreBlockedNote : r.Basis + " · " + RemainingStoreBlockedNote;
+    }
+
+    private static bool SameStoreBaseWhere(string a, string b)
+    {
+        string na = NormalizeStoreBaseWhere(a);
+        string nb = NormalizeStoreBaseWhere(b);
+        return !string.IsNullOrEmpty(na) && string.Equals(na, nb, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static string NormalizeStoreBaseWhere(string w)
+    {
+        string t = string.IsNullOrWhiteSpace(w) ? null : w.Trim();
+        if (t == null || t == "null" || t == "base" || t == "base:main") return "base:main";
+        if (t.StartsWith("base:", StringComparison.OrdinalIgnoreCase)) return t;
+        return "";
+    }
 
     private static bool HasPhrase(string text, string phrase)
         => !string.IsNullOrEmpty(text) && !string.IsNullOrEmpty(phrase) && text.IndexOf(phrase, StringComparison.Ordinal) >= 0;

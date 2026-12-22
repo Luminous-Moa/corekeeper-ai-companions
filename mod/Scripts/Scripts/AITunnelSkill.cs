@@ -257,7 +257,7 @@ public class TunnelSkill : AISkill
         bool wasFenced = _fw.Fenced && !_fw.Escaped;
         Func<TunnelPlan> closed = () =>
         {
-            var plan = AITunnel.Plan(server, player, _target, out string why, allowEdge: wasFenced && _fw.Escaped ? _initAllowEdge : _allowEdge, walkOnly: WalkOnly, noExplosive: AvoidExplosive, closeWall: CloseWall, banFill: BanFillNow, maxFills: RemainingMaxFills);
+            var plan = AITunnel.Plan(server, player, _target, out string why, allowEdge: wasFenced && _fw.Escaped ? _initAllowEdge : _allowEdge, walkOnly: WalkOnly, noExplosive: AvoidExplosive, closeWall: CloseWall, legHint: _trip?.Hint ?? _walkHint, banFill: BanFillNow, maxFills: RemainingMaxFills);
             closedWhy = why;
             closedWhyShape = AITunnel.LastReasonShape;
             closedUnseen = plan == null && AITunnel.LastUnseenBlocked;
@@ -282,7 +282,7 @@ public class TunnelSkill : AISkill
             got = _fw.Plan(closed, () => _fw.Asked, DigFillRules.LowerBound(me.x, me.y, _target.x, _target.y),
                 () =>
                 {
-                    var openPlan = AITunnel.Plan(server, player, _target, out _, allowEdge: true, walkOnly: WalkOnly, noExplosive: AvoidExplosive, closeWall: _preClose, banFill: BanFillNow, maxFills: RemainingMaxFills);
+                    var openPlan = AITunnel.Plan(server, player, _target, out _, allowEdge: true, walkOnly: WalkOnly, noExplosive: AvoidExplosive, closeWall: _preClose, legHint: _trip?.Hint ?? _walkHint, banFill: BanFillNow, maxFills: RemainingMaxFills);
                     openUnseen = openPlan == null && AITunnel.LastUnseenBlocked;
                     return openPlan;
                 },
@@ -375,39 +375,90 @@ public class TunnelSkill : AISkill
     private bool ContinueLeg(World server, Entity player, out TunnelPlan rest)
     {
         rest = null;
-        if (!_lastWalkDone || _plan == null || !_plan.partial || _plan.path.Count == 0) return false;
+        bool confirmed = _plan != null && !_plan.partial && _plan.front.ConfirmedDetour;
+        if (!_lastWalkDone || _plan == null || (!_plan.partial && !confirmed) || _plan.path.Count == 0) return false;
         int2 me = AIEdge.StandTile(server, AIBody.Pos(server, player));
         // walkfix A1: the rest begins after the tile the walk was sent to (the body within a tile of it), not after the last route tile within a
         // tile of the body — that skipped the wall / fill tile / unseen tile in front of a walk to it (AITrip.RestStart)
         var path0 = _plan.path; int2 end0 = _childTarget;
         int at = AITrip.RestStart(path0.Count, i => (path0[i].x, path0[i].y), (end0.x, end0.y), (me.x, me.y));
-        if (at < 0 || _plan.path.Count - 1 - at <= AITrip.PrefetchTiles) return false;
+        if (at < 0 || (!confirmed && _plan.path.Count - 1 - at <= AITrip.PrefetchTiles) || at >= _plan.path.Count - 1) return false;
         var p = new TunnelPlan { damage = _plan.damage, miningEffect = _plan.miningEffect, damageNote = _plan.damageNote, edgeRoute = _plan.edgeRoute, edgeClosed = _plan.edgeClosed, walkOnly = _plan.walkOnly, noExplosive = _plan.noExplosive,
-            partial = true, gate = _plan.gate, estRestTiles = _plan.estRestTiles, toolShortSeen = _plan.toolShortSeen, sharedSearch = _plan.sharedSearch };
+            partial = _plan.partial, gate = _plan.gate, estRestTiles = _plan.estRestTiles, toolShortSeen = _plan.toolShortSeen, sharedSearch = _plan.sharedSearch,
+            frontRun = _plan.frontRun, front = _plan.front, frontFacts = _plan.frontFacts, planDrift = _plan.planDrift, noFill = _plan.noFill, fillBag = _plan.fillBag };
         for (int i = at + 1; i < _plan.path.Count; i++) p.path.Add(_plan.path[i]);
         var left = new HashSet<int2>(p.path);
         var wallAt = new HashSet<int2>();
         foreach (var w in _plan.walls) if (left.Contains(w.p)) { p.walls.Add(w); wallAt.Add(w.p); p.totalHits += w.hits; if (_plan.breaks.TryGetValue(w.p, out var b)) p.breaks[w.p] = b; }
-        foreach (var f in _plan.fills) if (left.Contains(f.p)) return false;
+        Dictionary<int2, FillKind> fillAt = null;
+        if (!confirmed)
+        {
+            foreach (var f in _plan.fills) if (left.Contains(f.p)) return false;
+        }
+        else
+        {
+            foreach (var f in _plan.fills)
+            {
+                if (!left.Contains(f.p)) continue;
+                if (ReferenceEquals(p.fills, TunnelPlan.NoFills)) p.fills = new List<(int2, FillKind)>();
+                p.fills.Add(f);
+                (fillAt ?? (fillAt = new Dictionary<int2, FillKind>()))[f.p] = f.kind;
+            }
+        }
         AITravel.ObserveView(server, player, true);
         var pos = AIBody.Pos(server, player);
+        HashSet<int2> fillOccupied = null;
+        if (confirmed && p.fills.Count > 0)
+        {
+            if (RemainingMaxFills >= 0 && p.fills.Count > RemainingMaxFills) return false;
+            FillCaps caps = null;
+            var capsFor = AITunnel.PlanBatch.FillCapsFor;
+            if (capsFor != null) caps = capsFor(server, player, pos);
+            int nw = 0, np = 0, nl = 0;
+            for (int i = 0; i < p.fills.Count; i++)
+            {
+                var f = p.fills[i];
+                if (BanFillNow != null && BanFillNow(f.p, f.kind)) return false;
+                if (caps == null || !AIFillCross.Fillable(caps, f.kind, f.p.x, f.p.y)) return false;
+                if (f.kind == FillKind.Water) nw++;
+                else if (f.kind == FillKind.Pit) np++;
+                else if (f.kind == FillKind.Lava) nl++;
+            }
+            if (!AIFillCross.Enough(caps.Items, nw, np, nl, out _)) return false;
+            fillOccupied = AIObjects.OccupiedInView(server, player);
+        }
         var tr = new AITileReader(server);
         var em = server.EntityManager;
         int bad = AITrip.RestChanged(p.path.Count,
-            i => !wallAt.Contains(p.path[i]) ? AITrip.RestTile.Open : p.breaks.ContainsKey(p.path[i]) ? AITrip.RestTile.Break : AITrip.RestTile.Wall,
+            i => fillAt != null && fillAt.ContainsKey(p.path[i]) ? AITrip.RestTile.Break : !wallAt.Contains(p.path[i]) ? AITrip.RestTile.Open : p.breaks.ContainsKey(p.path[i]) ? AITrip.RestTile.Break : AITrip.RestTile.Wall,
             i => AITravel.KnownWalkable(p.path[i]) || AIEdge.PassDoorTile(p.path[i]) && !AIEdge.IsWalkDoorTile(p.path[i]),
             i => AIVision.CanSee(pos, p.path[i]) ? HasMineableWall(tr, p.path[i]) : AITravel.MapWhy(p.path[i]) == AIMapWhy.Wall,
-            i => BreakThere(em, tr, pos, p.path[i], p.breaks[p.path[i]]));
+            i => fillAt != null && fillAt.TryGetValue(p.path[i], out var fk)
+                ? FillThere(tr, pos, p.path[i], fk, fillOccupied)
+                : BreakThere(em, tr, pos, p.path[i], p.breaks[p.path[i]]));
         if (bad >= 0)
         {
             var c = p.path[bad];
-            string whatChanged = p.breaks.ContainsKey(c) ? "the break obstacle is gone" : wallAt.Contains(c) ? "the wall is gone" : AITravel.MapState(c) == AITravel.MapBlocked ? "blocked now" : "not observed walkable";
+            string whatChanged = fillAt != null && fillAt.ContainsKey(c) ? "the fill tile changed" : p.breaks.ContainsKey(c) ? "the break obstacle is gone" : wallAt.Contains(c) ? "the wall is gone" : AITravel.MapState(c) == AITravel.MapBlocked ? "blocked now" : "not observed walkable";
             AIPlayerSpikeMod.Log($"SKILL 파들어가기: step {_steps}: the leg's rest changed at ({c.x},{c.y}) ({whatChanged}) — planned again from here");
             _lastWalkDone = false;   // (the plan searched now is the one taken, not this rest read again once it is there)
             return false;
         }
         rest = p;
         return true;
+    }
+
+    private static bool FillThere(AITileReader tr, float3 pos, int2 tile, FillKind expected, HashSet<int2> occupiedInView)
+    {
+        if (expected == FillKind.None) return false;
+        if (AIVision.CanSee(pos, tile))
+        {
+            if (occupiedInView != null && occupiedInView.Contains(tile)) return false;
+            tr.Read(tile, out var cell);
+            return !cell.Walkable && !cell.HasWall && !cell.HasRoot
+                && AIFillCross.KindOf(cell.Top.tileType == TileType.water, cell.Top.tileset, cell.Top.tileType == TileType.pit) == expected;
+        }
+        return AIMapWhy.FillKindFromWhy(AITravel.MapWhy(tile)) == expected;
     }
 
     private static bool BreakThere(EntityManager em, AITileReader tr, float3 pos, int2 tile, (PathBreak kind, Entity e) bk)
@@ -443,8 +494,18 @@ public class TunnelSkill : AISkill
     // way the body made (검수 3 M1: a replan after each wall dug keeps the leg, its gate replaced)
     private bool TripLeg(World server, Entity player, TunnelPlan plan)
     {
-        if (!plan.partial) return true;
+        if (!plan.partial)
+        {
+            _lastFacts = plan.frontRun ? plan.frontFacts : default;
+            if (_trip != null)
+            {
+                if (plan.front.ConfirmedDetour) _trip.ApproveDetour(plan.planDrift);
+                else _trip.ClearApprovedDetour();
+            }
+            return true;
+        }
         if (_trip == null) _trip = new AITrip((_target.x, _target.y));
+        _trip.ClearApprovedDetour();
         int2 me = AIEdge.StandTile(server, AIBody.Pos(server, player));
         if (plan.frontRun) { _frontRuns++; if (plan.front.Found) _frontSegs++; _lastFacts = plan.frontFacts; }
         // farleg F1 (D2): no known tile brings it closer — it stops here before walking, with the facts (the old gate's leg is not walked)
@@ -482,6 +543,7 @@ public class TunnelSkill : AISkill
     private void MaybeAhead(World server, Entity player)
     {
         if (_ahead != null || _pending != null || !AsyncOk || !_segWalk.Active || _plan == null || math.all(_childTarget == _target)) return;
+        if (_plan.front.ConfirmedDetour) return;
         if (_plan.partial && !math.all(_childTarget == _plan.gate)) return;
         float3 pos = AIBody.Pos(server, player);
         if (math.distance(pos.xz, (float2)_childTarget) > AITrip.PrefetchTiles) return;
@@ -748,18 +810,19 @@ public class TunnelSkill : AISkill
                 var round = AITunnel.Plan(server, player, _target, out _, allowEdge: _allowEdge, walkOnly: WalkOnly, noExplosive: true, closeWall: CloseWall, legHint: _trip?.Hint ?? _walkHint, banFill: BanFillNow, maxFills: RemainingMaxFills);
                 if (round != null && !round.noCloser && !AIExploreJudge.RouteRefused(round.RiskText(server)) && AIDetonateRules.AvoidWayOk(round.path.Count, plan.path.Count))
                 {
-                    AIPlayerSpikeMod.Log($"SKILL 파들어가기: step {_steps}: explosive wall on route ({plan.path.Count} tiles) — detouring round ({round.path.Count} tiles, +{round.path.Count - plan.path.Count})");
+                    int diff = round.path.Count - plan.path.Count;
+                    AIPlayerSpikeMod.Log($"SKILL 파들어가기: step {_steps}: explosive wall on route ({plan.path.Count} tiles) — detouring round ({round.path.Count} tiles, {AIDetonateRules.FormatDelta(diff)})");
                     Facts.Add($"explosive detour: {plan.path.Count}->{round.path.Count} tiles");
                     AvoidExplosive = true;
                     DropTicket(ref _ahead, _aheadAsk0);
                     DropTicket(ref _pending, _pendingAsk0);
                     plan = round;
-                    if (round.partial && !walkedOn && !TripLeg(server, player, round)) return TripStop(server, player);
+                    if (!walkedOn && !TripLeg(server, player, round)) return TripStop(server, player);
                 }
             }
             if (AIExploreJudge.RouteRefused(plan.RiskText(server)))
             {
-                string stop = AIExploreJudge.ExplosiveStopText;
+                string stop = AIDetonateRules.ExplosiveStopFor(_steps);
                 AIPlayerSpikeMod.Log($"SKILL 파들어가기: {stop}");
                 AIBrain.ForgetPlan(_target);
                 Finish(SkillStatus.Failed, Summary(server, player, stop));
@@ -1154,6 +1217,7 @@ public class TunnelSkill : AISkill
             {
                 _lastProgress = now; if (!already) _crossFilled++;
                 Facts.Add($"{_crossKind} ({at.x},{at.y}) {(already ? "already filled" : $"filled with {_crossItem}")}");
+                if (_plan != null && !_plan.partial && _plan.front.ConfirmedDetour) _lastWalkDone = true;
                 return NextStep(server, player, now, null);
             }
             if (c.End == SkillEnd.TargetGone)
@@ -1198,6 +1262,7 @@ public class TunnelSkill : AISkill
             NoteBrokenMineChild(server, c, true);
             _lastProgress = now;
             if (TryFill(server, player, now, false)) return true;   // 파고메우기: a cell already past (the walk went on beyond it)
+            if (_plan != null && !_plan.partial && _plan.front.ConfirmedDetour) _lastWalkDone = true;
         }
         else
         {
@@ -1346,11 +1411,14 @@ public class TunnelSkill : AISkill
                 if (!TryFill(server, player, now, false) && !NextStep(server, player, now, null)) return BodyInput.Idle;
             }
         }
-        // 모드성능 S5: segment travel — the closest it has been and the drift (AITrip; only on a first leg)
+        // Segment travel drift and no-gain watch stay active across in-window full routes and approved confirmed detours.
         if (!NoNewDig && _trip != null && _trip.Stop == null)
         {
             int2 st = AIEdge.StandTile(server, pos);
-            if (_trip.Moved((st.x, st.y), _plan != null && _plan.partial) != null)
+            bool confirmed = _plan != null && !_plan.partial && _plan.front.ConfirmedDetour;
+            bool watchDrift = AITrip.ShouldWatchDrift(_plan != null, _plan != null && _plan.partial, _trip.Active, confirmed);
+            bool trackNoGain = _plan != null && !_plan.partial;
+            if (_trip.Moved((st.x, st.y), watchDrift, confirmed, trackNoGain) != null)
             {
                 _segWalk.Stop();
                 _segHoldSlot = -1;

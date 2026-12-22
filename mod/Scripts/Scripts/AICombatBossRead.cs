@@ -332,7 +332,8 @@ public static class AICombatBossRead
     // or travel sweep, returning a lateral sidestep direction without triggering boss combat or boss-flee reporting.
     public static bool TryReadNonTargetPassByDodge(
         World server, Entity player, AICombatSense.Reads sense, float now,
-        out float2 dodgeMove, out Entity bossEntity, out string bossName)
+        out float2 dodgeMove, out Entity bossEntity, out string bossName,
+        bool includeNonAllowedTargets = false)
     {
         dodgeMove = float2.zero;
         bossEntity = Entity.Null;
@@ -349,7 +350,7 @@ public static class AICombatBossRead
             var f = sense.Foes[i];
             if (f == null || f.Hp <= 0 || f.E == Entity.Null || !em.Exists(f.E)) continue;
             if (!AICombatBoss.TryGetSpec((int)f.Id, out var spec) || !spec.HasMultiSegments) continue;
-            if (f.TargetsMe) continue;
+            if (f.TargetsMe && (!includeNonAllowedTargets || IsBossAllowed(server, f.E, f.Id, f.Pos))) continue;
 
             float3 headPos = f.Pos;
             bool headValid = math.all(math.isfinite(headPos.xz));

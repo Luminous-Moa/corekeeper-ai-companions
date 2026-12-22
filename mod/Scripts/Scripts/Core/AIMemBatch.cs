@@ -244,6 +244,7 @@ public sealed class AIMemSnapshot : AIMemRec
     public readonly List<int> Seen = new List<int>();   // observed tile coordinates x0, y0, x1, y1 … (Part travel)
     public int HeldSeenCells;   // held seen-cell count when cells are synced separately via AIMemCellsSync
     public readonly List<int> ImmuneOresGone = new List<int>();   // immune wall tile coordinates x0, y0 … (Part memory; clears stale SQLite present ores)
+    public readonly List<string> PurgedStationKinds = new List<string>();   // non-station object kinds (e.g. cattle) purged from current SQLite station rows on attach
     public int CellSize = 1;
     public readonly List<ExitSnap> Exits = new List<ExitSnap>();
     public int ExitSeq;
@@ -269,6 +270,7 @@ public sealed class AIMemSnapshot : AIMemRec
         F(sb, Exits.Count); foreach (var x in Exits) { F(sb, x.Key); F(sb, x.Outcome); F(sb, x.Steps); F(sb, x.Visits); F(sb, x.Seq); }
         F(sb, ExitSeq);
         if (ImmuneOresGone.Count > 0) { F(sb, ImmuneOresGone.Count); foreach (var c in ImmuneOresGone) F(sb, c); }
+        if (PurgedStationKinds.Count > 0) { F(sb, PurgedStationKinds.Count); foreach (var k in PurgedStationKinds) F(sb, k); }
     }
 }
 

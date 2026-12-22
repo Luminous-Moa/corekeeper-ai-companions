@@ -34,6 +34,8 @@ public static class AIMemory
         public string _path;
         public readonly Dictionary<int2, Ore> _ores = new Dictionary<int2, Ore>();
         public bool _dirty;
+        public bool _cattlePurged;
+        public readonly List<(int2 tile, ObjectID id)> _cattlePurgedPendingSql = new List<(int2, ObjectID)>();
         public float _lastObserve = -999f;
         public float _lastSave;
         // 희귀 자연 채집물 (Core/AIRareFinds.cs): the finds (a memory field) and the book that keeps them (this scan's sightings,
@@ -96,6 +98,7 @@ public static class AIMemory
         public long[] potSeen = new long[0];
         public int[] potPutA = new int[0], potPutVarA = new int[0], potPutB = new int[0], potPutVarB = new int[0], potPutDish = new int[0], potPutDishVar = new int[0];
         public long[] potPutUnix = new long[0];
+        public long[] potPutBatch = new long[0];
         public int[] potHeard = new int[0];   // 1: known from the board only (not seen by this character yet)
         // what this character put into auto processing stations (AISmelt.Export / Import, 2026-11-08 자동 가공; shared base
         // 2026-11-09: it limits nothing, smelt_ready and the report words): per station [key, output, input] and
@@ -197,7 +200,7 @@ public static class AIMemory
         if (w == _world) return true;
         if (_world != null) Save(true);
         _world = w;
-        _ores.Clear(); _stations.Clear(); _noDamage.Clear(); _bosses.Clear(); S._findBook.Clear(); AIDrops.Clear(); AIObjects.ClearMemory(); AIWalkStep.ClearFailedDoorCache(); AIBlastWatch.Clear(); AIDetonateRules.UnlitWorld(w); AIBase.ClearMemory(); AIFarm.ClearMemory(); AICook.ClearMemory(); AISmelt.ClearMemory(); AIEdge.ClearWorld(); _dirty = false;   // 호스트문채집 검수 2 N3: another world — the edge memory and my doors (ClearWorld; the test command's ClearMemory keeps my doors)
+        _ores.Clear(); _stations.Clear(); _noDamage.Clear(); _bosses.Clear(); S._findBook.Clear(); S._cattlePurged = false; S._cattlePurgedPendingSql.Clear(); AIDrops.Clear(); AIObjects.ClearMemory(); AIWalkStep.ClearFailedDoorCache(); AIWalkStep.ResetRecentStuckEdgesForMember(w, AIAgent.Cur?.Id); AIBlastWatch.Clear(); AIDetonateRules.UnlitWorld(w); AIBase.ClearMemory(); AIFarm.ClearMemory(); AICook.ClearMemory(); AISmelt.ClearMemory(); AIEdge.ClearWorld(); _dirty = false;   // Clears per-world memory and edge/door state on world change.
         _path = Path.Combine(CharDir(w, true), "memory.json");
         try
         {
@@ -230,6 +233,7 @@ public static class AIMemory
                     AISmelt.Import(d);
                     AIEdge.Import(d);
                     S._findBook.Import(d.findId, d.findXY, d.findWH, d.findFirst, d.findSeen, AIRareFinds.HasArrays(text));
+                    PurgeCattleStationsOnce(TryServerWorld(), null);
                 }
             }
             AIPlayerSpikeMod.Log($"MEMORY loaded for world {w}: remembered ores {_ores.Count}, stations {_stations.Count} [{StationsText()}], learned drops [{AIDrops.Summary()}], no-damage objects {_noDamage.Count}{(S._finds.Count > 0 ? $", rare finds {S._finds.Count} [{FindsText()}]" : "")} ({_path})");
@@ -353,6 +357,53 @@ public static class AIMemory
         if (_dirty && now - _lastSave > 30f) Save(false);
     }
 
+    internal static World TryServerWorld()
+    {
+        try
+        {
+            var server = Manager.ecs?.ServerWorld;
+            return server != null && server.IsCreated ? server : null;
+        }
+        catch { return null; }
+    }
+
+    private static void FlushPendingCattlePurgeSql(AIMemoryChanges changes)
+    {
+        if (changes == null || S._cattlePurgedPendingSql.Count == 0) return;
+        foreach (var (t, id) in S._cattlePurgedPendingSql) changes.PurgedStation(t, id);
+        S._cattlePurgedPendingSql.Clear();
+    }
+
+    // Removes any previously persisted cattle entries from remembered stations once the server prefab database is ready,
+    // notifying the shared board and queuing SQLite purge updates. Marks completion only when every station kind resolves.
+    private static void PurgeCattleStationsOnce(World server, AIMemoryChanges changes)
+    {
+        FlushPendingCattlePurgeSql(changes);
+        if (S._cattlePurged) return;
+        if (server == null || !server.IsCreated || !AICook.IsDbReady(server)) return;
+        var drop = new List<(int2 tile, Station st)>();
+        bool allResolved = true;
+        foreach (var kv in _stations)
+        {
+            if (!AICraft.TryIsCattlePrefab(server, kv.Value.id, out bool isCattle))
+            {
+                allResolved = false;
+                continue;
+            }
+            if (isCattle) drop.Add((kv.Key, kv.Value));
+        }
+        foreach (var (t, st) in drop)
+        {
+            _stations.Remove(t);
+            if (changes != null) changes.PurgedStation(t, st.id);
+            else S._cattlePurgedPendingSql.Add((t, st.id));
+            _dirty = true;
+            AIShare.NoteGone(AIPlaces.ObjectId("station", st.id.ToString(), t.x, t.y));
+            AIPlayerSpikeMod.Log($"MEMORY: station {st.id} at ({t.x},{t.y}) is cattle; purged from memory");
+        }
+        if (allResolved) S._cattlePurged = true;
+    }
+
     // Crafting stations in view are remembered (kind, tile, time). A remembered station whose tile is in view while no
     // station of that kind is there, on two observations in a row (about 2 s; a station entity can appear a moment
     // after its area loads), is forgotten.
@@ -369,6 +420,7 @@ public static class AIMemory
             }
         }
         catch (Exception e) { AIPlayerSpikeMod.LogError("MEMORY: stations in view failed", e); return; }
+        PurgeCattleStationsOnce(server, changes);
         foreach (var kv in inView)
         {
             bool had = _stations.TryGetValue(kv.Key, out var old);
@@ -405,6 +457,7 @@ public static class AIMemory
     public static void NotePlaced(ObjectID id, float3 p)
     {
         if (!Ensure()) return;
+        if (AICraft.IsCattlePrefab(TryServerWorld(), id)) return;
         int2 t = AIBody.TileOf(p);
         _stations[t] = new Station { id = id, tile = t, seenUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds(), placed = true };
         _dirty = true;

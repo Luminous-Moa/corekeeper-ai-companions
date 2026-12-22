@@ -20,11 +20,17 @@ public static partial class AIPlanner
         try { float3 p = AIBody.Pos(server, player); return AIShare.BaseAt(p.x, p.z, out _); }
         catch (Exception e) { AIPlayerSpikeMod.LogError("planner: shared base check failed", e); return false; }
     }
-    // in the main base (AIShare.SharedBase: the host's base, else the core) — explicit tidy and gear reports
+    // in the main base (AIShare.SharedBase: the host's base, else the core) — gear reports and T1
     private static bool AtMainBase(World server, Entity player)
     {
         try { float3 p = AIBody.Pos(server, player); return AIShare.InMainBase(p.x, p.z); }
         catch (Exception e) { AIPlayerSpikeMod.LogError("planner: main base check failed", e); return false; }
+    }
+    // inside the main base or within the main base tidy margin (excluding outposts) — explicit store tidy
+    private static bool AtMainBaseForTidy(World server, Entity player)
+    {
+        try { float3 p = AIBody.Pos(server, player); return AIShare.CanTidyAt(p.x, p.z); }
+        catch (Exception e) { AIPlayerSpikeMod.LogError("planner: main base tidy check failed", e); return false; }
     }
 
     // R1: a deposit / tidy step code put in that cannot start or lost its goal — passed over (never C5, never held): its result (막힘 ·

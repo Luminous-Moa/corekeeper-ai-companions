@@ -325,6 +325,12 @@ export function shape(a, warn, drops) {
     if (a.plan != null) {
       if (!Array.isArray(a.plan) || a.plan.length === 0) return `plan must be a nonempty list of goals`;
       for (let i = 0; i < a.plan.length; i++) { const e = goalShape(a.plan[i], warn, `plan[${i}]`); if (e) return `plan[${i}]: ${e}`; }
+    } else if (a.goal && typeof a.goal === 'object' && !Array.isArray(a.goal) && a.goal.do === 'hold'
+      && Object.entries(a.goal).every(([k, v]) => k === 'do' || v === null || v === undefined)) {
+      // Bare {"do":"hold"} with no arguments is normalized to a wait decision.
+      a.decision = 'hold';
+      delete a.goal;
+      drop('goal.do "hold"(인자 없음)을 대기(decision "hold")로 정규화함 — 손에 들기는 item 필수');
     } else {
       const e = goalShape(a.goal, warn, 'goal');
       if (e) return e;

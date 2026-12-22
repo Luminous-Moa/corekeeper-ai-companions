@@ -1869,7 +1869,20 @@ public static partial class AIPlanner
             AIExperience.PlanResult("accepted", _reqReport, _reqTrigger, "set-refused", string.Join(" → ", steps.ConvertAll(x => x.Text)), a.why, a.say, cutNote, secs, reply.RecallSummaryRaw, S._ansAbout);
             ReportCompletionConflict(server, player, completionConflict, completionConflictKey);
             // 실기 D3: a refused plan for the host's request is asked again at once even under a goal (follow …), once
-            bool forHost = AIPlanRules.RefusedForHost(_reqTrigger, a.order, a.orders);
+            var latestOrder = S.Orders.Latest;
+            bool hasOpenLatest = latestOrder != null && latestOrder.Open && AIPlanRules.OrderApplies(S._reqOrderSeq, latestOrder.Id);
+            bool hasOpenEarlier = false;
+            if (a.orders != null)
+            {
+                foreach (var kv in a.orders)
+                {
+                    if (AIPlanRules.OrderState(kv.Value) != "따름") continue;
+                    var eo = S.Orders.Find(kv.Key);
+                    if (eo != null && eo != latestOrder && eo.Open && AIPlanRules.EarlierOrderApplies(kv.Key, S._reqOrderSeq))
+                    { hasOpenEarlier = true; break; }
+                }
+            }
+            bool forHost = AIPlanRules.RefusedForHost(_reqTrigger, a.order, a.orders, hasOpenLatest, hasOpenEarlier);
             bool coopCapacityFull = coopRefusedSet && coopRefusedWhy == AICoopApply.CoRejectSetWhy;
             if (AIPlanRules.RefusedAskAgain(cut, AIBrain.Goal.IsReal, S.Plan.Active, S._planNext, askedBefore, forHost || coopCapacityFull))
             {
@@ -2384,6 +2397,7 @@ public static partial class AIPlanner
             string form = StepForm(new PlanStep(d, item, count, where, keep, slot, mode, second));
             if (form != null) return form;
             if (d == "farm" && AIFarmPlotBook.OutsideFarmRoom(where, mode) is string room) return AIStepRefusal.WhereWords(room);   // the where rule (the farm room) holds for explicit selectors too
+            if (d == "farm" && AIFarm.CanHarvestNow(server, player, AILifeGoalForm.Text(mode), where) is string harvestWhy) return harvestWhy;
             // Explicit selectors are narrowed in the tree; physical validity is checked at execution.
             if (AILifeGoalForm.Text(mode) != null || AILifeGoalForm.Text(item) != null || AILifeGoalForm.Text(second) != null || AILifeGoalForm.Text(where) != null) return null;
         }

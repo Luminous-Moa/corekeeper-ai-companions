@@ -138,7 +138,7 @@ public static partial class AIShare
         }
         var m = M;
         var blocks = new ChestBlocks();
-        var spot = DepositChestInInternal(w, p, id, m.X, m.Y, main, materialPlans: materialPlans, maxRank: 2, blocks: blocks, reserve: reserve);
+        var spot = DepositChestInInternal(w, p, id, m.X, m.Y, main, materialPlans: materialPlans, maxRank: 2, blocks: blocks, reserve: reserve, mainOwnedOnly: true);
         block = spot != null ? null : blocks.Summary(true, $"{item.Item} {item.Put}개 정리", DateTimeOffset.UtcNow.ToUnixTimeSeconds());
         if (block != null) AIPlayerSpikeMod.Log($"SHARE {AIAgent.Cur.Name}: {block.Words}");
         return spot;

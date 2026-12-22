@@ -114,11 +114,11 @@ public sealed partial class CombatScriptSkill
         float walkNow = P.Walk * sense.MySlow;
         float swingLeftNow = SwingRest(server, player);
         CombatGround liveGround = _rLiveProjs.Count > 0 ? GroundNow(server, player, sense, now) : null;
-        bool hasLiveThreat = _rLiveProjs.Count > 0 && AICombatRange.EvaluateLiveProjectiles(meV2, sense.BodyRadius, walkNow, swingLeftNow, liveGround, _rLiveProjs, ref _rLiveSide, out _rLiveLast);
 
         if (f == null)
         {
-            if (hasLiveThreat && _rLiveLast.Dodging)
+            bool hasLiveNoShooter = _rLiveProjs.Count > 0 && AICombatRange.EvaluateLiveProjectiles(meV2, sense.BodyRadius, walkNow, swingLeftNow, liveGround, _rLiveProjs, ref _rLiveSide, out _rLiveLast);
+            if (hasLiveNoShooter && _rLiveLast.Dodging)
             {
                 _rLastLive = true;
                 _rLast = new RangeDodgeOut
@@ -195,6 +195,10 @@ public sealed partial class CombatScriptSkill
             AIPlayerSpikeMod.Log($"COMBAT-SCRIPT program fight=#{_st.FightN} body=range-dodge kind={f.Id} e={f.E.Index} {R.Text()} early={(AICombatRange.Close(f.Dist, R, i.Walk, i.Body) ? 1 : 0)}@{f.Dist:F1} straightState={(f.RangeStraight ? 1 : 0)} locked={(f.RangeLocked ? 1 : 0)} (설계 3.3 R 앞당김)");
         }
         // Live in-flight projectiles take precedence for multi-shot clearance and holding clear until real pass/despawn.
+        bool hasCommit = _rm.Active && _rm.HasLine && !_rm.Passed && _rm.Side != 0;
+        V2 commitDir = hasCommit ? _rm.Dir : default;
+        int commitSide = hasCommit ? _rm.Side : 0;
+        bool hasLiveThreat = _rLiveProjs.Count > 0 && AICombatRange.EvaluateLiveProjectiles(meV2, sense.BodyRadius, walkNow, swingLeftNow, liveGround, _rLiveProjs, ref _rLiveSide, out _rLiveLast, commitDir, commitSide);
         if (hasLiveThreat && _rLiveLast.Dodging)
         {
             if (!_rLiveLast.Hold)
@@ -279,7 +283,10 @@ public sealed partial class CombatScriptSkill
             _rOwedUntil = now;
             RangeEndLine(now, sense);
         }
-        _st.FlushPendingRangeRecHits();
+        var flushSense = AICombatSense.Cur;
+        int flushHp = flushSense != null ? flushSense.Hp : -1;
+        _st.FlushPendingRangeRecHits((foeId, _) =>
+            AIPlayerSpikeMod.Log($"COMBAT-SCRIPT dodge kind=range end fight=#{_st.FightN} e={foeId} #0 body=untracked moved=0 start=untracked pick=- forced=0 gap0=- gap=- hit=1 drop=0 hitGap=- hitAt=- earliest=- hp={flushHp} (shots {_st.RangeShots}, hits {_st.RangeHits})"));
     }
 
     // the end line once the hit watch after the pass is over (a hit in the watch is counted on the way)

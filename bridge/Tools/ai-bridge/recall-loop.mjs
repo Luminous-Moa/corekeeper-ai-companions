@@ -27,19 +27,41 @@ export function answerFields(a, last, calls, itemNames = createItemNames(null), 
   return { answer, raw, nameDrops: drops, nameError: error, prefetch, recallKeep, last, callIdx: calls.length - 1 };
 }
 
-export function firstJson(text) {
-  const t = String(text || '').replace(/```(?:json)?/g, '');
-  const i = t.indexOf('{');
-  if (i < 0) return null;
-  let depth = 0, inStr = false, esc = false;
-  for (let k = i; k < t.length; k++) {
-    const c = t[k];
-    if (inStr) { if (esc) esc = false; else if (c === '\\') esc = true; else if (c === '"') inStr = false; continue; }
-    if (c === '"') inStr = true;
-    else if (c === '{') depth++;
-    else if (c === '}' && --depth === 0) { try { return JSON.parse(t.slice(i, k + 1)); } catch { return null; } }
+function allTopJson(text) {
+  const t = String(text || '');
+  const out = [];
+  let i = 0;
+  while (i < t.length) {
+    const ch = t[i];
+    if (ch !== '{' && ch !== '[') { i++; continue; }
+    const open = ch, close = ch === '{' ? '}' : ']';
+    let depth = 0, inStr = false, esc = false, end = -1;
+    for (let k = i; k < t.length; k++) {
+      const c = t[k];
+      if (inStr) { if (esc) esc = false; else if (c === '\\') esc = true; else if (c === '"') inStr = false; continue; }
+      if (c === '"') inStr = true;
+      else if (c === open) depth++;
+      else if (c === close && --depth === 0) { end = k; break; }
+    }
+    if (end < 0) break;
+    if (open === '{') {
+      try {
+        const o = JSON.parse(t.slice(i, end + 1));
+        if (o && typeof o === 'object' && !Array.isArray(o)) out.push(o);
+      } catch { /* skip non-JSON brace block */ }
+    }
+    i = end + 1;
   }
-  return null;
+  return out;
+}
+
+export function firstJson(text) {
+  const objs = allTopJson(text);
+  if (!objs.length) return null;
+  for (let i = objs.length - 1; i >= 0; i--) {
+    if (typeof objs[i].decision === 'string') return objs[i];
+  }
+  return objs[0];
 }
 
 // The first turn: the report (as before), the memory index and what was looked up ahead (when there is any).

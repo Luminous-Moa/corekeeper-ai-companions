@@ -1891,6 +1891,7 @@ public class TakeSkill : AISkill
     private readonly AIWalkStep _walk = new AIWalkStep();
     private bool _sent;
     private bool _pendingNoted;
+    private bool _sortTouched;
     private float _sentAt;
     private string _postedRun = "";
     private int _before, _expect, _bagBeforeSend, _chestBeforeSend;
@@ -1975,10 +1976,18 @@ public class TakeSkill : AISkill
         if (c - _before >= _expect)
         {
             var opened = AIBase.NoteOpened(server, _chest);
+            int2 touchTile = opened?.tile ?? _tile;
             int chestNow = 0;
             if (opened != null && opened.items != null) opened.items.TryGetValue(_item, out chestNow);
             if (_expect > 0 && opened != null && _chestBeforeSend - chestNow > 0 && c - _bagBeforeSend > 0)
-                AIExperience.ChestOk(_postedRun, "take", _item == ObjectID.None ? "" : _item.ToString(), opened?.tile ?? _tile);
+            {
+                if (!_sortTouched)
+                {
+                    _sortTouched = true;
+                    try { AIShare.SortTouch(touchTile.x, touchTile.y); } catch (Exception e) { AIPlayerSpikeMod.LogError("take: sort touch failed", e); }
+                }
+                AIExperience.ChestOk(_postedRun, "take", _item == ObjectID.None ? "" : _item.ToString(), touchTile);
+            }
             AIBase.TakeDone(Key, _item, c - _before);
             return Finish(SkillStatus.Done, $"상자에서 {_item} {c - _before}개 꺼냄 · 가방 {AIBody.InventoryDiff(_invBefore, invNow)}");
         }
@@ -1991,5 +2000,27 @@ public class TakeSkill : AISkill
     }
 
     public override string Progress(World server, Entity player) => _walk.Active ? "상자로 가는 중" : "꺼내는 중";
-    public override void Cleanup(World server) { _walk.Stop(); }
+    public override void Cleanup(World server)
+    {
+        _walk.Stop();
+        if (_sent && !_sortTouched && _chest != Entity.Null && _expect > 0 && Status != SkillStatus.Done && server != null && server.IsCreated)
+        {
+            try
+            {
+                var em = server.EntityManager;
+                if (em.Exists(_chest) && em.HasBuffer<ContainedObjectsBuffer>(_chest))
+                {
+                    var opened = AIBase.NoteOpened(server, _chest);
+                    int chestNow = 0;
+                    if (opened != null && opened.items != null) opened.items.TryGetValue(_item, out chestNow);
+                    if (opened != null && _chestBeforeSend - chestNow > 0)
+                    {
+                        _sortTouched = true;
+                        AIShare.SortTouch(opened.tile.x, opened.tile.y);
+                    }
+                }
+            }
+            catch (Exception e) { AIPlayerSpikeMod.LogError("take: cleanup sort touch failed", e); }
+        }
+    }
 }

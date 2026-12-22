@@ -750,7 +750,7 @@ public sealed class CombatScriptState : StepScriptState
         return false;
     }
 
-    public int FlushPendingRangeRecHits()
+    public int FlushPendingRangeRecHits(Action<int, long> onAdded = null)
     {
         int added = 0;
         for (int k = 0; k < PendingRangeRecHits.Count; k++)
@@ -758,7 +758,8 @@ public sealed class CombatScriptState : StepScriptState
             var item = PendingRangeRecHits[k];
             if (!RangeRecTicks.Add((item.foeId, item.tick))) continue;
             RangeHits++;
-            if (RangeShots < RangeHits) RangeShots = RangeHits;
+            RangeShots++;
+            onAdded?.Invoke(item.foeId, item.tick);
             added++;
         }
         PendingRangeRecHits.Clear();

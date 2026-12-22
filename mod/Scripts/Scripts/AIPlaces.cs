@@ -1821,7 +1821,7 @@ public class PlaceTilesSkill : AISkill
             if (!_cur.Start(server, player, now))
             {
                 var cur = _cur; _cur = null;
-                string why = cur.Reason; bool tileFault = cur.TileFault;
+                string why = cur.Reason; bool tileFault = cur.TileFault || cur.BodyBlocked;
                 // 재검수 N2: a cause that is not the tile (the bag, the hand slot) ends the batch instead of skipping every tile
                 if (AIPlaces.OnTileStartFail(tileFault) == AIPlaces.TileStartFail.Stop)
                 {

@@ -1188,7 +1188,7 @@ public static partial class AISmelt
     // item and count taken are in the bag and no later step uses them; whether to store it is the upper LLM's.
     public static string AfterTake(string output, int count = 0)
     {
-        var rest = AIPlanner.PlanRest().ConvertAll(x => (x.Do, x.Item, x.Mode, x.Text));
+        var rest = AIPlanner.PlanRest().ConvertAll(x => (x.Do, x.Item, x.Mode, x.Text, x.Slot));
         string used = AISmeltRules.UsedBy(output, rest, CraftMaterials);
         bool store = used != null && rest.Exists(x => x.Do == "store" && x.Text == used);
         return AISmeltRules.AfterTakeNote(output, used, store, count);
@@ -1301,7 +1301,7 @@ public static partial class AISmelt
         var taken = new List<(string, int)>();
         if (output != null && got > 0) taken.Add((output, got));
         taken.AddRange(s.cleared);
-        var rest = AIPlanner.PlanRestWithEarly().ConvertAll(x => (x.Do, x.Item, x.Mode, x.Text));   // 제작 Celeris K1 (3-7): a result a step done first used is not 'unused'
+        var rest = AIPlanner.PlanRestWithEarly().ConvertAll(x => (x.Do, x.Item, x.Mode, x.Text, x.Slot));   // 제작 Celeris K1 (3-7): a result a step done first used is not 'unused'
         s.unused = rest.Count == 0 ? null : AISmeltRules.UnusedTaken(taken, rest, CraftMaterials);
         s.unusedSource = g.source; s.unusedText = g.Text;
     }

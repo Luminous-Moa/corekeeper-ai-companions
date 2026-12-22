@@ -38,7 +38,7 @@ public static partial class AIPlanner
             var j = UnusedJudged(); string me = AIAgent.Cur.Name ?? ""; long ms = UnusedNowMs;
             if (!UnusedHasMarks(j, me)) { if (j != null) UnusedWaitBoard.Shared.Set(AIShareBases.Main(AIShare.SharedBases()).Id, me, 0, ms); return none; }   // 고침 2 (code-review-3 하-2): no mark left → nothing of mine waits
             float3 at = AIBody.Pos(server, player);
-            if (!AIShare.InMainBase(at.x, at.z)) return none;   // outside the main base the marks wait (5-1)
+            if (!AIShare.CanTidyAt(at.x, at.z)) return none;   // outside the main base tidy range the marks wait (5-1)
             var roles = AIShare.UnusedMainRoles(server, out string mainId);
             List<SortChest> rows = null; bool live = false;
             if (mainId != null) rows = AIChestSortBase.Rows(mainId, out live);
@@ -66,7 +66,7 @@ public static partial class AIPlanner
                     return null;
                 }
                 var misses = blocked == null ? null : new ChestBlocks();
-                var spot = AIShare.DepositChestInInternal(server, player, id, at.x, at.z, main, materialPlans: materialPlans, maxRank: 2, onRankSkipped: v => shareMissReported = v, blocks: misses, reserve: reserve);
+                var spot = AIShare.DepositChestInInternal(server, player, id, at.x, at.z, main, materialPlans: materialPlans, maxRank: 2, onRankSkipped: v => shareMissReported = v, blocks: misses, reserve: reserve, mainOwnedOnly: true);
                 if (spot == null && misses != null)
                 {
                     blocked(p, misses.Summary(true, "나눔", UnixNow));

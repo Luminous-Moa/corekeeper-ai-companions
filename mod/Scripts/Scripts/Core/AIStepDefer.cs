@@ -21,6 +21,7 @@ public enum DeferKind : byte
     FledDefer,       // Exploration commit deferred due to a fled fight spot.
     RepeatDoneLimit, // Idle reflex repeated-completion cap.
     FollowFail = 16, // Temporary rest after a host-follow attempt failed.
+    TripZoneRest = 17, // Temporary rest for far remembered ores near a stopped trip zone while revealing fog.
 }
 
 public readonly struct StepDeferEntry

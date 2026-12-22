@@ -105,6 +105,158 @@ public sealed class WalkStuckMemory
     public void ClearAll() => _blocked.Clear();
 }
 
+// Short-lived per-agent memory of recently stuck directional edges carried across walk restarts.
+public sealed class RecentStuckEdgeMemory
+{
+    public const float DefaultTtlSeconds = 18f;
+    private const int MaxEdgesPerAgent = 16;
+    private const int MaxAgents = 64;
+
+    private string _world = "";
+    private readonly Dictionary<string, Dictionary<WalkStuckEdge, float>> _byAgent =
+        new Dictionary<string, Dictionary<WalkStuckEdge, float>>(StringComparer.Ordinal);
+
+    public void Record(string agentId, int fromX, int fromY, int toX, int toY, float now, float ttlSeconds = DefaultTtlSeconds)
+    {
+        if (fromX == toX && fromY == toY) return;
+        string id = agentId ?? "";
+        float ttl = ttlSeconds > 0f ? ttlSeconds : DefaultTtlSeconds;
+        float until = now + ttl;
+        if (!_byAgent.TryGetValue(id, out var edges))
+        {
+            if (_byAgent.Count >= MaxAgents) PruneAll(now);
+            if (_byAgent.Count >= MaxAgents) _byAgent.Clear();
+            _byAgent[id] = edges = new Dictionary<WalkStuckEdge, float>();
+        }
+        PruneMap(edges, now);
+        var key = new WalkStuckEdge(fromX, fromY, toX, toY);
+        if (edges.TryGetValue(key, out float prev) && prev >= until) return;
+        if (!edges.ContainsKey(key) && edges.Count >= MaxEdgesPerAgent)
+        {
+            WalkStuckEdge oldest = default;
+            float minUntil = float.MaxValue;
+            foreach (var kv in edges)
+            {
+                if (kv.Value < minUntil) { minUntil = kv.Value; oldest = kv.Key; }
+            }
+            if (minUntil < float.MaxValue) edges.Remove(oldest);
+        }
+        edges[key] = until;
+    }
+
+    // Copies unexpired nearby stuck edges into target; edges that fail stillBlocked are pruned immediately.
+    public int CopyTo(
+        string agentId,
+        int curX,
+        int curY,
+        float now,
+        WalkStuckMemory target,
+        int maxDist = WalkStuckMemory.DefaultClearDist,
+        Func<int, int, int, int, bool> stillBlocked = null)
+    {
+        if (target == null) return 0;
+        string id = agentId ?? "";
+        if (!_byAgent.TryGetValue(id, out var edges) || edges.Count == 0) return 0;
+        PruneMap(edges, now);
+        if (edges.Count == 0)
+        {
+            _byAgent.Remove(id);
+            return 0;
+        }
+        int copied = 0;
+        List<WalkStuckEdge> cleared = null;
+        foreach (var kv in edges)
+        {
+            int dist = Math.Max(Math.Abs(kv.Key.FromX - curX), Math.Abs(kv.Key.FromY - curY));
+            if (dist >= maxDist) continue;
+            float rem = kv.Value - now;
+            if (rem <= 0f) continue;
+            if (stillBlocked != null && !stillBlocked(kv.Key.FromX, kv.Key.FromY, kv.Key.ToX, kv.Key.ToY))
+            {
+                if (cleared == null) cleared = new List<WalkStuckEdge>();
+                cleared.Add(kv.Key);
+                continue;
+            }
+            target.BlockEdge(kv.Key.FromX, kv.Key.FromY, kv.Key.ToX, kv.Key.ToY, now, rem);
+            copied++;
+        }
+        if (cleared != null)
+        {
+            for (int i = 0; i < cleared.Count; i++) edges.Remove(cleared[i]);
+            if (edges.Count == 0) _byAgent.Remove(id);
+        }
+        return copied;
+    }
+
+    public int CountFor(string agentId, float now)
+    {
+        string id = agentId ?? "";
+        if (!_byAgent.TryGetValue(id, out var edges)) return 0;
+        PruneMap(edges, now);
+        if (edges.Count == 0)
+        {
+            _byAgent.Remove(id);
+            return 0;
+        }
+        return edges.Count;
+    }
+
+    // Clears all agents when the world changes; within the same world, clears only the specified agent.
+    public void ResetForMember(string worldId, string agentId)
+    {
+        string w = worldId ?? "";
+        if (_world != w)
+        {
+            _world = w;
+            _byAgent.Clear();
+            return;
+        }
+        _byAgent.Remove(agentId ?? "");
+    }
+
+    public void ClearAgent(string agentId) => _byAgent.Remove(agentId ?? "");
+
+    public void ClearAll()
+    {
+        _byAgent.Clear();
+        _world = "";
+    }
+
+    private void PruneAll(float now)
+    {
+        List<string> empty = null;
+        foreach (var kv in _byAgent)
+        {
+            PruneMap(kv.Value, now);
+            if (kv.Value.Count == 0)
+            {
+                if (empty == null) empty = new List<string>();
+                empty.Add(kv.Key);
+            }
+        }
+        if (empty != null)
+            for (int i = 0; i < empty.Count; i++) _byAgent.Remove(empty[i]);
+    }
+
+    private static void PruneMap(Dictionary<WalkStuckEdge, float> map, float now)
+    {
+        if (map.Count == 0) return;
+        List<WalkStuckEdge> drop = null;
+        foreach (var kv in map)
+        {
+            if (now >= kv.Value)
+            {
+                if (drop == null) drop = new List<WalkStuckEdge>();
+                drop.Add(kv.Key);
+            }
+        }
+        if (drop != null)
+            for (int i = 0; i < drop.Count; i++) map.Remove(drop[i]);
+    }
+}
+
+public enum BodyStuckAction { Wait, Detour, Fail }
+
 public readonly struct StallPolicy
 {
     public readonly float HardTimeoutSeconds;
@@ -148,16 +300,60 @@ public readonly struct BaseDigResult
 public static class AIWalkStepRules
 {
     public const int DefaultMaxStucks = 5;
-    public const int DefaultMaxBodyStucks = 10;
+    public const int DefaultMaxBodyStucks = 6;
     public const float StuckProgressDistance = 0.4f;
+    public const float StuckAnchorEscapeDistance = 1.2f;
+    public const float StuckTargetGainDistance = 0.6f;
+    public const float BodyBypassEdgeTtlSeconds = 8f;
+    public const float ImmobileEnemySpeedThreshold = 0.01f;
 
-    // Resets obstacle and body stuck counters when movement reaches StuckProgressDistance.
-    public static bool ResetStucksOnProgress(float movedDist, ref int consecutiveStucks, ref int bodyStucks)
+    // Resets obstacle and body stuck counters only after escaping the first stuck anchor or reducing goal distance.
+    public static bool ResetStucksOnRealProgress(
+        float distFromAnchor,
+        float targetDistReduction,
+        ref int consecutiveStucks,
+        ref int bodyStucks)
     {
-        if (movedDist < StuckProgressDistance) return false;
+        bool escapedAnchor = !float.IsNaN(distFromAnchor) && distFromAnchor >= StuckAnchorEscapeDistance;
+        bool gainedTarget = !float.IsNaN(targetDistReduction) && targetDistReduction >= StuckTargetGainDistance;
+        if (!escapedAnchor && !gainedTarget) return false;
         consecutiveStucks = 0;
         bodyStucks = 0;
         return true;
+    }
+
+    // Decides whether a body-blocked stuck fails at the cap, detours via a side tile with a verified bypass path, or waits.
+    public static BodyStuckAction DecideBodyStuck(
+        bool hasOpenEscape,
+        bool hasBypassPath,
+        ref int bodyStucks,
+        out SkillEnd failCode,
+        int maxBodyStucks = DefaultMaxBodyStucks)
+    {
+        bodyStucks++;
+        if (bodyStucks >= maxBodyStucks)
+        {
+            failCode = SkillEnd.Stuck;
+            return BodyStuckAction.Fail;
+        }
+        failCode = SkillEnd.None;
+        return hasOpenEscape && hasBypassPath ? BodyStuckAction.Detour : BodyStuckAction.Wait;
+    }
+
+    // Identifies living, non-destroyed EnemyCD entities that have neither base movement speed nor alternative movement components.
+    public static bool IsImmobileEnemy(
+        bool isEnemy,
+        bool isDestroyed,
+        bool hasHealth,
+        int health,
+        bool hasMoveSpeed,
+        float originalSpeed,
+        bool hasAltMovement)
+    {
+        if (!isEnemy || isDestroyed || hasAltMovement) return false;
+        if (hasHealth && health <= 0) return false;
+        if (!hasMoveSpeed) return true;
+        return float.IsNaN(originalSpeed) || originalSpeed <= ImmobileEnemySpeedThreshold;
     }
 
     // Records a consecutive obstacle stuck and fails with SkillEnd.Stuck once maxStucks is reached.

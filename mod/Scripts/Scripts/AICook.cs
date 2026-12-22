@@ -42,6 +42,9 @@ public static partial class AICook
         public string last => lastLook == null ? "" : lastLook.Text;
         public string avoid => avoidUse == null ? "" : avoidUse.Why;
         public PotRecord rec;       // what this character put in (null: nothing of mine in it)
+        internal PotRecord prevRec; // confirmed record preserved while Putting is in flight (not serialized directly)
+        internal bool putHasBase;   // true when NotePutting started on a pot with existing inputs
+        internal int putBaseNA, putBaseNB, putBaseOutN;
         public bool heard;          // known from the board only (not seen by this character yet): not uploaded again
         public PotState seen;       // the slots at the last look
         internal bool MatchesId(ObjectID currentId) => id == currentId;
@@ -77,15 +80,15 @@ public static partial class AICook
     public static void Export(AIMemory.Data d)
     {
         var id = new List<int>(); var xy = new List<int>(); var sn = new List<long>();
-        var heard = new List<int>(); var pa = new List<int>(); var va = new List<int>(); var pb = new List<int>(); var vb = new List<int>(); var dish = new List<int>(); var dv = new List<int>(); var at = new List<long>();
+        var heard = new List<int>(); var pa = new List<int>(); var va = new List<int>(); var pb = new List<int>(); var vb = new List<int>(); var dish = new List<int>(); var dv = new List<int>(); var at = new List<long>(); var batch = new List<long>();
         foreach (var p in S.pots.Values)
         {
             id.Add((int)p.id); xy.Add(p.tile.x); xy.Add(p.tile.y); sn.Add(p.seenUnix); heard.Add(p.heard ? 1 : 0);
-            var r = p.rec != null && !p.rec.Putting ? p.rec : null;   // a move still unconfirmed is not saved
-            pa.Add(r?.InA ?? 0); va.Add(r?.VarA ?? 0); pb.Add(r?.InB ?? 0); vb.Add(r?.VarB ?? 0); dish.Add(r?.Dish ?? 0); dv.Add(r?.DishVar ?? 0); at.Add(r?.AtMs ?? 0);
+            var r = p.rec != null ? (!p.rec.Putting ? p.rec : p.prevRec) : null;   // a move still unconfirmed falls back to prior confirmed record
+            pa.Add(r?.InA ?? 0); va.Add(r?.VarA ?? 0); pb.Add(r?.InB ?? 0); vb.Add(r?.VarB ?? 0); dish.Add(r?.Dish ?? 0); dv.Add(r?.DishVar ?? 0); at.Add(r?.AtMs ?? 0); batch.Add(r?.BatchStartMs ?? 0);
         }
         d.potId = id.ToArray(); d.potXY = xy.ToArray(); d.potSeen = sn.ToArray(); d.potHeard = heard.ToArray();
-        d.potPutA = pa.ToArray(); d.potPutVarA = va.ToArray(); d.potPutB = pb.ToArray(); d.potPutVarB = vb.ToArray(); d.potPutDish = dish.ToArray(); d.potPutDishVar = dv.ToArray(); d.potPutUnix = at.ToArray();
+        d.potPutA = pa.ToArray(); d.potPutVarA = va.ToArray(); d.potPutB = pb.ToArray(); d.potPutVarB = vb.ToArray(); d.potPutDish = dish.ToArray(); d.potPutDishVar = dv.ToArray(); d.potPutUnix = at.ToArray(); d.potPutBatch = batch.ToArray();
     }
 
     // the put record saved beside pot i (none: an old file, or nothing of mine in it)
@@ -93,7 +96,8 @@ public static partial class AICook
     {
         if (d.potPutUnix == null || i >= d.potPutUnix.Length || d.potPutUnix[i] <= 0) return null;
         int At(int[] a) => a != null && i < a.Length ? a[i] : 0;
-        return new PotRecord { Member = AIAgent.Cur.Name, InA = At(d.potPutA), VarA = At(d.potPutVarA), InB = At(d.potPutB), VarB = At(d.potPutVarB), Dish = At(d.potPutDish), DishVar = At(d.potPutDishVar), AtMs = d.potPutUnix[i] };
+        long batchStart = d.potPutBatch != null && i < d.potPutBatch.Length ? d.potPutBatch[i] : 0;
+        return new PotRecord { Member = AIAgent.Cur.Name, InA = At(d.potPutA), VarA = At(d.potPutVarA), InB = At(d.potPutB), VarB = At(d.potPutVarB), Dish = At(d.potPutDish), DishVar = At(d.potPutDishVar), AtMs = d.potPutUnix[i], BatchStartMs = batchStart };
     }
 
     // ------------------------------------------------------------------ game data
@@ -595,6 +599,7 @@ public static partial class AICook
         public bool Clearout;   // a take / clear that empties a pot this step needs (no progress of the step)
         public bool Keep;       // a clearout's items go to the bag for use (else to a shared chest)
         public bool FromOther;  // a take or clearout of what is not this member's own dish (noted for the pot's owner to read)
+        public bool HasOtherOwner; // a co-cooked take where another active-batch member also holds a confirmed record
     }
     private static string IngredientKey(ObjectID id, int variation) => id + "#v" + variation;
     private static bool IngredientMatches(string selector, ObjectID id, int variation) =>
@@ -649,24 +654,31 @@ public static partial class AICook
             if (AIInventory.Read(w, p, i, out var x) && x.objectID == id && x.variation == variation) count += AIInventory.Quantity(x);
         return count;
     }
+    private static bool CountlessPutSatisfied(LifeSelection s)
+        => s != null && s.MatchesGoal && s.Goal is AIGoal g && g.count <= 0
+           && (g.mode == "put" || g.mode == "fill")
+           && AILife.ConfirmedWork(g) >= MaxPairs;
+
     public static AICandidate ExactCandidate(World w, Entity p, AIObservation o, string currentKey, LifeSelection s)
         => ExactCandidateCore(w, p, o, currentKey, s, checkWalk: true);
 
     private static AICandidate ExactCandidateCore(World w, Entity p, AIObservation o, string currentKey, LifeSelection s, bool checkWalk)
     {
-        if (s == null || AILife.RequestSatisfied(s) || string.IsNullOrEmpty(s.Mode) || string.IsNullOrEmpty(s.Where)) return null;
+        if (s == null || AILife.RequestSatisfied(s) || CountlessPutSatisfied(s) || string.IsNullOrEmpty(s.Mode) || string.IsNullOrEmpty(s.Where)) return null;
         var own = FirstKnownPotInView(w, p, s.Where);
         if (own == null)
         {
             if (s.Mode == "put" && !HasBagPutPair(w, p, s.Item, s.Second)) return null;
             if (s.Mode == "fill" && !HasBagFillIngredient(w, p, s.Item)) return null;
-            return MemoryWalk(w, p, o, KnownPots().Find(m => PotKey(m) == s.Where), s);
+            var mem = KnownPots().Find(m => PotKey(m) == s.Where);
+            if (!IsOffscreenPotEligible(w, p, mem, s.Where, s.Mode, better: false, s.Item, s.Second)) return null;
+            return MemoryWalk(w, p, o, mem, s);
         }
-        // a pot another member is cooking in (or one nobody known put in) is not used; a clearout empties the output or a stalled
-        // input of a pot this step needs (AICook.Share.cs)
+        // a pot another member is cooking a different pair in (or sending into) is not used; a clearout empties the output or a
+        // stalled input of a pot this step needs (AICook.Share.cs)
         bool clearout = s.Mode == "clearout";
         string mode = clearout ? (s.Item == "out" ? "take" : "clear") : s.Mode;
-        if (!Allows(own, s.Mode)) return null;
+        if (s.Mode != "put" && !Allows(own, s.Mode)) return null;
         if (s.Mode == "wait")
         {
             // 요리 스크립트 (2026-11-14, 실기 L8 t=3854~3878): the wait page of a pot that finished with output was a dead end
@@ -685,9 +697,16 @@ public static partial class AICook
             return new AICandidate { kind = "cookwait", key = key, entity = own.entity, tile = own.tile, waitSeconds = sec, life = s.Copy() };
         }
         if (mode != "put" && mode != "fill" && mode != "take" && mode != "clear") return null;
-        var x = new Selection { Pot = own.entity, Mode = mode, Where = PotKey(own), OutputSlot = own.outIdx, Tile = own.tile, PotId = own.id, Clearout = clearout, Keep = clearout && s.Second == "keep", FromOther = (clearout || mode == "take") && !OutputMine(own) };
+        var x = new Selection
+        {
+            Pot = own.entity, Mode = mode, Where = PotKey(own), OutputSlot = own.outIdx, Tile = own.tile, PotId = own.id,
+            Clearout = clearout, Keep = clearout && s.Second == "keep",
+            FromOther = (clearout || mode == "take") && !OutputMine(own),
+            HasOtherOwner = !clearout && mode == "take" && HasOtherOutputOwner(own),
+        };
         if (!AIInventory.Read(w, own.entity, 0, out x.InputA) || !AIInventory.Read(w, own.entity, 1, out x.InputB) || !AIInventory.Read(w, own.entity, own.outIdx, out x.BeforeOutput)) return null;
         int requested = s.RequestedCount, available, sourceAvailable;
+        bool reversed = false;
         Pair pair = null;
         if (mode == "take")
         {
@@ -712,12 +731,28 @@ public static partial class AICook
         }
         else
         {
-            if (string.IsNullOrEmpty(s.Item) || mode == "put" && (string.IsNullOrEmpty(s.Second) || !own.Empty) || mode == "fill" && own.Empty) return null;
-            var a = Source(w, p, s.Item); if (a.slot < 0) return null;
-            x.A = a.item.objectID; x.VarA = a.item.variation; x.SourceA = a.item; x.SlotA = a.slot;
+            if (string.IsNullOrEmpty(s.Item) || mode == "put" && string.IsNullOrEmpty(s.Second) || mode == "fill" && own.Empty) return null;
             if (mode == "put")
             {
-                var b = Partner(w, p, a, s.Second); if (b.slot < 0) return null;
+                (int slot, ContainedObjectsBuffer item) a, b;
+                if (own.Cooking)
+                {
+                    bool direct = IngredientMatches(s.Item, own.inA, own.inVarA) && IngredientMatches(s.Second, own.inB, own.inVarB);
+                    reversed = !direct && IngredientMatches(s.Item, own.inB, own.inVarB) && IngredientMatches(s.Second, own.inA, own.inVarA);
+                    if (!direct && !reversed) return null;
+                    a = Source(w, p, IngredientKey(own.inA, own.inVarA));
+                    if (a.slot < 0) return null;
+                    b = Partner(w, p, a, IngredientKey(own.inB, own.inVarB));
+                }
+                else
+                {
+                    a = Source(w, p, s.Item);
+                    if (a.slot < 0) return null;
+                    b = Partner(w, p, a, s.Second);
+                }
+                if (b.slot < 0) return null;
+                if (!AIPotUse.AllowsPut(UseOf(own), PotStateOf(own), (int)a.item.objectID, a.item.variation, (int)b.item.objectID, b.item.variation, out bool swapped) || swapped) return null;
+                x.A = a.item.objectID; x.VarA = a.item.variation; x.SourceA = a.item; x.SlotA = a.slot;
                 x.B = b.item.objectID; x.VarB = b.item.variation; x.SourceB = b.item; x.SlotB = b.slot;
                 pair = Predict(w, x.A, x.B); if (pair == null) return null;
                 sourceAvailable = x.SlotA == x.SlotB ? a.item.amount / 2 : math.min(a.item.amount, b.item.amount);
@@ -727,6 +762,8 @@ public static partial class AICook
             }
             else
             {
+                var a = Source(w, p, s.Item); if (a.slot < 0) return null;
+                x.A = a.item.objectID; x.VarA = a.item.variation; x.SourceA = a.item; x.SlotA = a.slot;
                 // fill: the empty input slot when only the other one holds an ingredient (either side), or a top-up of the
                 // input slot that already holds this exact ingredient while both hold one (cooking continues with more pairs).
                 bool topUp = own.nA > 0 && own.nB > 0;
@@ -746,7 +783,16 @@ public static partial class AICook
             if (own.outN > 0 && (own.outId != pair.dish || own.outVar != pair.variation)) return null;
             available = math.min(available, 9999 - own.outN);
             pair.n = available;
-            x.Amount = math.min(requested > 0 ? requested : MaxPairs, math.min(MaxPairs, math.min(available, sourceAvailable)));
+            bool countlessExplicit = s.MatchesGoal && s.Goal is AIGoal gg && gg.count <= 0 && (gg.mode == "put" || gg.mode == "fill");
+            int target;
+            if (requested > 0) target = requested;
+            else if (countlessExplicit)
+            {
+                target = MaxPairs - AILife.ConfirmedWork(s.Goal as AIGoal);
+                if (target <= 0) return null;
+            }
+            else target = MaxPairs;
+            x.Amount = math.min(target, math.min(available, sourceAvailable));
             x.Output = pair.dish; x.OutputVariation = pair.variation;
         }
         if (x.Amount <= 0) return null;
@@ -757,9 +803,12 @@ public static partial class AICook
         x.NormalizedKey = $"cook:{keyMode}:#:#:{x.A}:#:#:{x.B}:#:#:{x.Output}:#:t#:n#";
         var binding = s.Copy(); binding.OfferedCount = x.Amount;
         bool receive = x.Mode == "take" || x.Mode == "clear";
+        ObjectID candItem = receive ? x.Output : (reversed ? x.B : x.A);
+        int candVar = receive ? x.OutputVariation : (reversed ? x.VarB : x.VarA);
+        ObjectID candSecond = reversed ? x.A : x.B;
         if (clearout)
             return new AICandidate { kind = "cook", key = x.Key, entity = own.entity, tile = own.tile, actionMode = "clearout", itemId = x.Output, itemVariation = x.OutputVariation, itemCount = x.Amount, progress = false, life = binding, cook = x };
-        return new AICandidate { kind = "cook", key = x.Key, entity = own.entity, tile = own.tile, actionMode = x.Mode, itemId = receive ? x.Output : x.A, itemVariation = receive ? x.OutputVariation : x.VarA, secondItemId = x.B, itemCount = x.Amount, progress = s.MatchesGoal, life = binding, cook = x };
+        return new AICandidate { kind = "cook", key = x.Key, entity = own.entity, tile = own.tile, actionMode = x.Mode, itemId = candItem, itemVariation = candVar, secondItemId = candSecond, itemCount = x.Amount, progress = s.MatchesGoal, life = binding, cook = x };
     }
 
     // Returns true when an in-view cooking pot is within ChestReach or reachable by a usable direct walk-only route.
@@ -858,17 +907,25 @@ public static partial class AICook
     internal static string ScriptMaterialShortWhy(World w, Entity p)
         => RequestedMaterialShortWhy(w, p, AILife.ForGoal(AIBrain.Goal));
 
-    private static List<PotMem> EligibleOffscreenPots(World w, Entity p, float3 me, string where, string mode)
+    private static bool IsOffscreenPotEligible(World w, Entity p, PotMem m, string where, string mode, bool better, string item, string second)
+    {
+        if (m == null) return false;
+        if (!(where == "" ? InBase(m) : PotKey(m) == where)) return false;
+        bool namedAny = where != "" && mode == "";
+        if (namedAny) return true;
+        if (OtherPuttingAt(m.tile, m.id)) return false;
+        if (mode == "put") return MemoryRank(w, p, m, mode, better, item, second) >= 0;
+        bool avoidCleared = m.avoid == "" || (m.avoidUse != null && m.avoidUse.Putting);
+        return avoidCleared && MemoryRank(w, p, m, mode, better, item, second) >= 0;
+    }
+
+    private static List<PotMem> EligibleOffscreenPots(World w, Entity p, float3 me, string where, string mode, string item, string second)
     {
         bool better = mode == "" && BestPair(w, p) != null;
-        bool namedAny = where != "" && mode == "";
-        var mems = KnownPots().FindAll(m =>
-            (where == "" ? InBase(m) : PotKey(m) == where)
-            && !AIVision.CanSee(me, m.tile)
-            && (namedAny || (m.avoid == "" || mode == "put" && !m.cooking) && MemoryRank(m, mode, better) >= 0));
+        var mems = KnownPots().FindAll(m => !AIVision.CanSee(me, m.tile) && IsOffscreenPotEligible(w, p, m, where, mode, better, item, second));
         mems.Sort((a, b) =>
         {
-            int ra = MemoryRank(a, mode, better), rb = MemoryRank(b, mode, better);
+            int ra = MemoryRank(w, p, a, mode, better, item, second), rb = MemoryRank(w, p, b, mode, better, item, second);
             return ra != rb ? ra.CompareTo(rb) : math.distance(me.xz, (float2)a.tile).CompareTo(math.distance(me.xz, (float2)b.tile));
         });
         return mems;
@@ -925,7 +982,7 @@ public static partial class AICook
         var probe = new DestApproachProbe();
         if (g == null || !g.IsReal || g.byCode || g.kind != GoalKind.Cook) return probe;
         var goal = AILife.ForGoal(g);
-        if (goal == null || AILife.RequestSatisfied(goal)) return probe;
+        if (goal == null || AILife.RequestSatisfied(goal) || CountlessPutSatisfied(goal)) return probe;
 
         var obs = o;
         if (obs == null) return probe;
@@ -965,8 +1022,7 @@ public static partial class AICook
             var mem = KnownPots().Find(m => PotKey(m) == where);
             if (mem == null) return probe;
             if (AIVision.CanSee(obs.pos, mem.tile)) return probe;
-            bool namedAny = mode == "";
-            if (!namedAny && !((mem.avoid == "" || mode == "put" && !mem.cooking) && MemoryRank(mem, mode, better) >= 0)) return probe;
+            if (!IsOffscreenPotEligible(w, p, mem, where, mode, better, goal.Item, goal.Second)) return probe;
             bool memUsable = AICraft.TryApproachPlan(w, p, new AIMemory.Station { id = mem.id, tile = mem.tile }, out _, out int memSteps, out string memRouteWhy);
             probe.Eligible = true;
             probe.DirectNamed = true;
@@ -1017,14 +1073,12 @@ public static partial class AICook
             if (hasPot > 0 && hasBagPotPlaceSpot != null && hasBagPotPlaceSpot()) hasAlt = true;
         }
 
-        var mems = KnownPots().FindAll(m => (where == "" ? InBase(m) : PotKey(m) == where)
-            && !AIVision.CanSee(obs.pos, m.tile)
-            && (m.avoid == "" || mode == "put" && !m.cooking)
-            && MemoryRank(m, mode, better) >= 0);
+        var mems = KnownPots().FindAll(m => !AIVision.CanSee(obs.pos, m.tile)
+            && IsOffscreenPotEligible(w, p, m, where, mode, better, goal.Item, goal.Second));
         float2 me = obs.pos.xz;
         mems.Sort((a, b) =>
         {
-            int ra = MemoryRank(a, mode, better), rb = MemoryRank(b, mode, better);
+            int ra = MemoryRank(w, p, a, mode, better, goal.Item, goal.Second), rb = MemoryRank(w, p, b, mode, better, goal.Item, goal.Second);
             return ra != rb ? ra.CompareTo(rb) : math.distance(me, (float2)a.tile).CompareTo(math.distance(me, (float2)b.tile));
         });
 
@@ -1083,17 +1137,17 @@ public static partial class AICook
     // ------------------------------------------------------------------ 요리 스크립트 (2026-11-14, 2026-11-14-요리기다림판단.md 방안 2)
     // The rows the ① rules (Core/AICraftScript.cs, case Cook) need for a cook step that the ordinary build does not offer —
     // loaded by AIBrain.CraftScriptLoad while the rules are in charge.
-    // A step with no where (실기 L8: plan #24 'cook mode=take count=3') is bound to each known pot in view,
-    // nearest first (a take: the pots whose output is my dish first), one row per pot by its state and the pot judgement
-    // (AIPotUse: a pot another member is cooking in gets no row):
+    // A step with no where is bound to each known pot in view, nearest first (a take: the pots whose output is my dish first;
+    // a put: empty pots first, then matching cooking pots, then clearouts), one row per pot by its state and pot judgement
+    // (AIPotUse: a different-recipe cooking pot or active Putting pot gets no row):
     //   take             the output (ExactCandidate, the requested count), else a wait beside it while my dish cooks
     //   wait             the wait while my dish cooks
     //   put / fill / clear  the exact row; ingredients the step left open are chosen here (InputRow); a put blocked by another
     //                    dish in the output or a stalled input: the clearout of that pot first (ClearoutRow)
     //   no mode          nothing more (Candidates already gives one row per pot)
     // A step with a where: only that pot (so a take of a cooking pot gets its wait). Then every known pot of a shared base
-    // remembered out of view, its walk (MemoryWalk) when its last look makes it worth it for the mode (MemoryRank; nothing known:
-    // always; another member's dish cooking at the last look: not walked to), in that order, then the nearest.
+    // remembered out of view, its walk (MemoryWalk) when eligible (MemoryRank; nothing known: always; different-recipe cooking
+    // pot or active Putting pot: not walked to), in that order, then the nearest.
     public static List<AICandidate> ScriptRows(World w, Entity p, AIObservation o, string currentKey)
     {
         var res = new List<AICandidate>();
@@ -1101,40 +1155,55 @@ public static partial class AICook
         S.lastWalkNoWayWhy = "";
         S.lastWalkNoWayKey = "";
         var goal = AILife.ForGoal(AIBrain.Goal);
-        if (goal == null || AILife.RequestSatisfied(goal)) return res;
+        if (goal == null || AILife.RequestSatisfied(goal) || CountlessPutSatisfied(goal)) return res;
         string mode = goal.Mode ?? "", where = goal.Where ?? "";
         var inView = KnownPotsInView(w, p, where);
         if (mode == "take") inView = MineFirst(inView);
-        foreach (var pot in inView)
+        if (mode == "put")
         {
-            var bound = goal.Copy(); bound.Where = PotKey(pot);
-            AICandidate c = null;
-            if (mode == "take")
+            var emptyPuts = new List<AICandidate>();
+            var coCookPuts = new List<AICandidate>();
+            var clearouts = new List<AICandidate>();
+            foreach (var pot in inView)
             {
-                c = ExactCandidate(w, p, o, currentKey, bound);
-                if (c == null && pot.Cooking) { var wait = bound.Copy(); wait.Mode = "wait"; wait.Item = ""; c = ExactCandidate(w, p, o, currentKey, wait); }
+                var bound = goal.Copy(); bound.Where = PotKey(pot);
+                var c = InputRow(w, p, o, currentKey, bound, pot);
+                if (c != null)
+                {
+                    if (pot.Empty) emptyPuts.Add(c);
+                    else coCookPuts.Add(c);
+                }
+                else
+                {
+                    c = ClearoutRow(w, p, o, currentKey, pot, goal);
+                    if (c != null) clearouts.Add(c);
+                }
             }
-            else if (mode == "wait") c = ExactCandidate(w, p, o, currentKey, bound);
-            else if (mode == "put" || mode == "fill" || mode == "clear")
+            res.AddRange(emptyPuts);
+            res.AddRange(coCookPuts);
+            res.AddRange(clearouts);
+        }
+        else
+        {
+            foreach (var pot in inView)
             {
-                c = InputRow(w, p, o, currentKey, bound, pot);
-                if (c == null && mode == "put") c = ClearoutRow(w, p, o, currentKey, pot, goal);
+                var bound = goal.Copy(); bound.Where = PotKey(pot);
+                AICandidate c = null;
+                if (mode == "take")
+                {
+                    c = ExactCandidate(w, p, o, currentKey, bound);
+                    if (c == null && pot.Cooking) { var wait = bound.Copy(); wait.Mode = "wait"; wait.Item = ""; c = ExactCandidate(w, p, o, currentKey, wait); }
+                }
+                else if (mode == "wait") c = ExactCandidate(w, p, o, currentKey, bound);
+                else if (mode == "fill" || mode == "clear") c = InputRow(w, p, o, currentKey, bound, pot);
+                if (c != null) res.Add(c);
             }
-            if (c != null) res.Add(c);
         }
         bool materialShort = (mode == "put" && !HasBagPutPair(w, p, goal.Item, goal.Second))
             || (mode == "fill" && !HasBagFillIngredient(w, p, goal.Item));
         if (!materialShort)
         {
-            bool better = mode == "" && BestPair(w, p) != null;
-            bool namedAny = where != "" && mode == "";
-            var mems = KnownPots().FindAll(m => (where == "" ? InBase(m) : PotKey(m) == where) && (namedAny || (m.avoid == "" || mode == "put" && !m.cooking) && MemoryRank(m, mode, better) >= 0));
-            float2 me = o.pos.xz;
-            mems.Sort((a, b) =>
-            {
-                int ra = MemoryRank(a, mode, better), rb = MemoryRank(b, mode, better);
-                return ra != rb ? ra.CompareTo(rb) : math.distance(me, (float2)a.tile).CompareTo(math.distance(me, (float2)b.tile));
-            });
+            var mems = EligibleOffscreenPots(w, p, o.pos, where, mode, goal.Item ?? "", goal.Second ?? "");
             foreach (var m in mems)
             {
                 var bound = goal.Copy(); bound.Where = PotKey(m);
@@ -1144,14 +1213,27 @@ public static partial class AICook
         }
         return res;
     }
-    // 검수 M2 · L3: whether a pot remembered out of view is worth the walk for the step's mode, and its order (lower first); -1:
-    // not walked to. Its last look decides (nothing seen yet: always walked to, after the known useful ones). 'Cooking' is both
-    // inputs filled (PotMem.cooking), not 'something in' (busy): a pot with one input left neither cooks nor gives output.
+
+    // Whether an offscreen remembered cooking pot holds the exact explicitly requested ingredient pair (direct or swapped)
+    // and the bag can actually supply those remembered slot variations.
+    internal static bool MemoryMatchesPut(World w, Entity p, PotMem m, string item, string second)
+    {
+        if (m == null || m.last == "" || !m.seen.Cooking) return false;
+        if (string.IsNullOrEmpty(item) || string.IsNullOrEmpty(second)) return false;
+        ObjectID inA = (ObjectID)m.seen.InA, inB = (ObjectID)m.seen.InB;
+        bool direct = IngredientMatches(item, inA, m.seen.VarA) && IngredientMatches(second, inB, m.seen.VarB);
+        bool swapped = IngredientMatches(item, inB, m.seen.VarB) && IngredientMatches(second, inA, m.seen.VarA);
+        if (!direct && !swapped) return false;
+        return HasBagPutPair(w, p, IngredientKey(inA, m.seen.VarA), IngredientKey(inB, m.seen.VarB));
+    }
+
+    // Whether a pot remembered out of view is worth the walk for the step's mode, and its order (lower first); -1:
+    // not walked to. Its last look decides (nothing seen yet: always walked to, after the known useful ones).
     //   take             output, then cooking                 wait     cooking
     //   no mode          output, cooking, empty with a better pair in the bag
-    //   put              empty (a pot with something in takes no put)
+    //   put              empty (0), then cooking with matching pair (1)
     //   fill             one input only, then cooking (a top-up)          clear   something in
-    internal static int MemoryRank(PotMem m, string mode, bool betterPair)
+    internal static int MemoryRank(World w, Entity p, PotMem m, string mode, bool betterPair, string item, string second)
     {
         bool known = m.last != "", empty = !m.busy;
         int rank;
@@ -1160,7 +1242,7 @@ public static partial class AICook
             case "take": rank = m.outN > 0 ? 0 : m.cooking ? 1 : -1; break;
             case "wait": rank = m.cooking ? 0 : -1; break;
             case "": rank = m.outN > 0 ? 0 : m.cooking ? 1 : empty && betterPair ? 2 : -1; break;
-            case "put": rank = empty ? 0 : -1; break;
+            case "put": rank = empty ? 0 : MemoryMatchesPut(w, p, m, item, second) ? 1 : -1; break;
             case "fill": rank = !empty && !m.cooking ? 0 : m.cooking ? 1 : -1; break;
             case "clear": rank = !empty ? 0 : -1; break;
             default: rank = -1; break;
@@ -1216,11 +1298,17 @@ public static partial class AICook
     // and, for a take (its item) or a step with no mode, the words when what I put was taken out of its pot by someone else, saying who
     // ("" none), and whether another member took it into its bag (lostToBag: not in a chest).
     public static void ScriptFacts(World w, Entity p, out int outN, out float left, out string note, out string lost, out bool lostToBag)
-        => ScriptFacts(w, p, out outN, out left, out note, out lost, out lostToBag, targetKey: null);
+        => ScriptFacts(w, p, out outN, out left, out note, out lost, out lostToBag, out _, targetKey: null);
+
+    internal static void ScriptFacts(World w, Entity p, out int outN, out float left, out string note, out string lost, out bool lostToBag, out bool puttingWait)
+        => ScriptFacts(w, p, out outN, out left, out note, out lost, out lostToBag, out puttingWait, targetKey: null);
 
     internal static void ScriptFacts(World w, Entity p, out int outN, out float left, out string note, out string lost, out bool lostToBag, string targetKey)
+        => ScriptFacts(w, p, out outN, out left, out note, out lost, out lostToBag, out _, targetKey: targetKey);
+
+    internal static void ScriptFacts(World w, Entity p, out int outN, out float left, out string note, out string lost, out bool lostToBag, out bool puttingWait, string targetKey)
     {
-        outN = 0; left = -1f;
+        outN = 0; left = -1f; puttingWait = false;
         var goal = AILife.ForGoal(AIBrain.Goal);
         string where = goal?.Where ?? "", mode = goal?.Mode ?? "";
         var parts = new List<string>();
@@ -1229,9 +1317,20 @@ public static partial class AICook
             var use = UseOf(pot);
             if (AIPotUse.Allows(use, "take")) outN += pot.outN;
             if (use.Kind == PotUseKind.Mine && pot.Cooking && pot.timeLeft >= 0f && (left < 0f || pot.timeLeft < left)) left = pot.timeLeft;
+            else if (use.Putting && use.HasMine && (pot.Cooking || (mode != "wait" && pot.outN > 0))) puttingWait = true;
             string room = "";
             if (pot.outN > 0 && AIInventory.Read(w, pot.entity, pot.outIdx, out var output) && MainRoom(w, p, output) <= 0) room = "(가방에 받을 자리 없음)";
             parts.Add("솥 " + pot.Text + room + (use.Kind == PotUseKind.Avoid ? " — 피함: " + use.Why : ""));
+        }
+        float3 mePos = AIBody.Pos(w, p);
+        if (!puttingWait)
+        {
+            foreach (var m in KnownPots())
+            {
+                if (!(where == "" ? InBase(m) : PotKey(m) == where)) continue;
+                if (AIVision.CanSee(mePos, m.tile)) continue;
+                if (m.rec != null && !m.rec.Putting && OtherPuttingAt(m.tile, m.id)) { puttingWait = true; break; }
+            }
         }
         if (parts.Count == 0)
         {
@@ -1242,7 +1341,7 @@ public static partial class AICook
         if (!materialShort)
         {
             float3 me = AIBody.Pos(w, p);
-            var eligible = EligibleOffscreenPots(w, p, me, where, mode);
+            var eligible = EligibleOffscreenPots(w, p, me, where, mode, goal?.Item ?? "", goal?.Second ?? "");
             if (!string.IsNullOrEmpty(targetKey))
             {
                 var target = eligible.Find(m => PotKey(m) == targetKey);
@@ -1310,12 +1409,31 @@ public static partial class AICook
         if (PotKey(selectedPot) != x.Where) return "선택한 솥의 종류/위치가 바뀜";
         if (!AIInventory.Read(w, x.Pot, 0, out var a) || !a.EqualsExact(x.InputA) || !AIInventory.Read(w, x.Pot, 1, out var b) || !b.EqualsExact(x.InputB) || !AIInventory.Read(w, x.Pot, x.OutputSlot, out var output) || !output.EqualsExact(x.BeforeOutput)) return "선택 뒤 솥 입력/출력 슬롯이 바뀜";
         // another member started sending into it meanwhile (its record is read before this one sends)
-        if (!Allows(selectedPot, x.Clearout ? "clearout" : x.Mode)) return LostSelectedPot + ": " + UseOf(selectedPot).Why;
+        bool allowed = !x.Clearout && x.Mode == "put"
+            ? AIPotUse.AllowsPut(UseOf(selectedPot), PotStateOf(selectedPot), (int)x.A, x.VarA, (int)x.B, x.VarB, out bool swapped) && !swapped
+            : Allows(selectedPot, x.Clearout ? "clearout" : x.Mode);
+        if (!allowed) return LostSelectedPot + ": " + UseOf(selectedPot).Why;
         if (x.Mode == "take") return MainRoom(w, p, output) < x.Amount ? "선택 뒤 가방 수령 공간이 줄어듦" : null;
         if (x.Mode == "clear") return MainRoom(w, p, x.TargetSlot == 0 ? a : b) < x.Amount ? "선택 뒤 가방 수령 공간이 줄어듦" : null;
         if (!AIInventory.Read(w, p, x.SlotA, out a) || !a.EqualsExact(x.SourceA)) return "선택한 첫 재료 슬롯/variation/수량이 바뀜";
         if (x.Mode == "put" && (!AIInventory.Read(w, p, x.SlotB, out b) || !b.EqualsExact(x.SourceB))) return "선택한 둘째 재료 슬롯/variation/수량이 바뀜";
         return null;
+    }
+
+    // Refreshes a cooking top-up put baseline right before send when normal cooking progressed during approach.
+    internal static void TryRefreshCookingPutBaseline(World w, Selection x, PotView selectedPot)
+    {
+        if (x == null || selectedPot == null || x.Clearout || x.Mode != "put") return;
+        if (x.InputA.objectID == ObjectID.None && x.InputB.objectID == ObjectID.None) return;
+        if (PotKey(selectedPot) != x.Where) return;
+        if (!AIInventory.Read(w, x.Pot, 0, out var curA) || !AIInventory.Read(w, x.Pot, 1, out var curB) || !AIInventory.Read(w, x.Pot, x.OutputSlot, out var curOut)) return;
+        if (!AIPotUse.AllowsPut(UseOf(selectedPot), PotStateOf(selectedPot), (int)x.A, x.VarA, (int)x.B, x.VarB, out bool swapped) || swapped) return;
+        if (selectedPot.outN > 0 && (selectedPot.outId != x.Output || selectedPot.outVar != x.OutputVariation)) return;
+        if (9999 - selectedPot.outN < x.Amount) return;
+        if (SlotRoom(w, x.Pot, 0, x.SourceA) < x.Amount || SlotRoom(w, x.Pot, 1, x.SourceB) < x.Amount) return;
+        x.InputA = curA;
+        x.InputB = curB;
+        x.BeforeOutput = curOut;
     }
     public static AISkill Make(AICandidate c)
     {
@@ -1419,7 +1537,7 @@ public class CookSkill : AISkill, ILifeResult
     private bool _sentA, _sentB, _sentTake, _sentClear, _bonusPending;
     private int _beforeA, _beforeB, _beforeReceived, _sentBCount, _removedA;
     private float _sentAt, _bonusAt;
-    private Unity.NetCode.NetworkTick _takeTick, _bonusTick;
+    private Unity.NetCode.NetworkTick _takeTick, _bonusTick, _putTick;
     private string _takeResult;
     private int2 _tile;
     public int ConfirmedWork { get; private set; }
@@ -1465,12 +1583,12 @@ public class CookSkill : AISkill, ILifeResult
     // record; nothing went in: none)
     private BodyInput Fail(World w, string why, SkillEnd end = SkillEnd.None)
     {
-        if (_request != null) AICook.SettlePutting(w, _request);
+        if (_request != null) AICook.SettlePutting(w, _request, _removedA > 0);
         return Finish(SkillStatus.Failed, why, end);
     }
     private BodyInput Fail(World w, FailureReasonFact why, SkillEnd end = SkillEnd.None)
     {
-        if (_request != null) AICook.SettlePutting(w, _request);
+        if (_request != null) AICook.SettlePutting(w, _request, _removedA > 0);
         return Finish(SkillStatus.Failed, why, end);
     }
     private string RecordObserved(World w, Entity p, string stage, int work, int received, string note)
@@ -1513,6 +1631,7 @@ public class CookSkill : AISkill, ILifeResult
         var face = AIBody.DirTo(AIBody.Pos(w, p), pot.pos.xz);
         if (!_sentA && !_sentB && !_sentTake && !_sentClear)
         {
+            AICook.TryRefreshCookingPutBaseline(w, _request, pot);
             string stale = AIInventory.Gate(w, p) ?? AICook.StaleContents(w, p, _request, pot);
             if (stale != null) return Fail(w, stale);
             if (_request.Mode == "clear")
@@ -1525,19 +1644,20 @@ public class CookSkill : AISkill, ILifeResult
             {
                 int end = AIInventory.MainEnd(w, p);   // S2
                 _beforeReceived = AICook.MainCount(w, p, _request.Output, _request.OutputVariation);
+                if (!_request.Clearout && !_request.HasOtherOwner && AICook.HasOtherOutputOwner(pot)) _request.HasOtherOwner = true;
                 if (!AICraft.QueueInventoryChange(w, p, Create.MoveOrDropAmount(_request.Pot, _request.OutputSlot, p, -1, end, _request.Amount, AIBody.Pos(w, p)), out _takeTick, out _)) return Fail(w, "수령 UI 요청을 넣지 못함");
                 _sentTake = true; _sentAt = now;
             }
             else if (_request.Mode == "fill")
             {
                 AICook.NotePutting(_request);
-                if (!AICraft.QueueInventoryChange(w, p, Create.MoveOrDropAmount(p, _request.SlotA, _request.Pot, _request.TargetSlot, -1, _request.Amount, AIBody.Pos(w, p)))) return Fail(w, FailureReasonFact.Fixed($"입력{_request.TargetSlot} UI 요청을 넣지 못함", "입력# UI 요청을 넣지 못함"));
+                if (!AICraft.QueueInventoryChange(w, p, Create.MoveOrDropAmount(p, _request.SlotA, _request.Pot, _request.TargetSlot, -1, _request.Amount, AIBody.Pos(w, p)), out _putTick, out _)) return Fail(w, FailureReasonFact.Fixed($"입력{_request.TargetSlot} UI 요청을 넣지 못함", "입력# UI 요청을 넣지 못함"));
                 _sentB = true; _sentBCount = _request.Amount; _beforeB = _beforeA; _sentAt = now;
             }
             else
             {
                 AICook.NotePutting(_request);
-                if (!AICraft.QueueInventoryChange(w, p, Create.MoveOrDropAmount(p, _request.SlotA, _request.Pot, 0, -1, _request.Amount, AIBody.Pos(w, p)))) return Fail(w, FailureReasonFact.Fixed("입력0 UI 요청을 넣지 못함", "입력# UI 요청을 넣지 못함"));
+                if (!AICraft.QueueInventoryChange(w, p, Create.MoveOrDropAmount(p, _request.SlotA, _request.Pot, 0, -1, _request.Amount, AIBody.Pos(w, p)), out _putTick, out _)) return Fail(w, FailureReasonFact.Fixed("입력0 UI 요청을 넣지 못함", "입력# UI 요청을 넣지 못함"));
                 _sentA = true; _sentAt = now;
             }
             return new BodyInput { face = face, slot = -1 };
@@ -1587,21 +1707,31 @@ public class CookSkill : AISkill, ILifeResult
             return new BodyInput { face = face, slot = -1 };
         }
         int produced = OutputProduced(pot);
+        int beforePotA = _request.InputA.objectID == _request.A && _request.InputA.variation == _request.VarA ? _request.InputA.amount : 0;
+        int beforePotB = _request.Mode == "put" && _request.InputB.objectID == _request.B && _request.InputB.variation == _request.VarB ? _request.InputB.amount : 0;
         if (_sentA && !_sentB)
         {
             int removed = _beforeA - AICook.MainCount(w, p, _request.A, _request.VarA);
-            int present = pot.inA == _request.A && pot.inVarA == _request.VarA ? pot.nA : 0;
-            _removedA = math.min(_request.Amount, math.min(removed, present));
+            int presentA = pot.inA == _request.A && pot.inVarA == _request.VarA ? pot.nA : 0;
+            int presentB = pot.inB == _request.B && pot.inVarB == _request.VarB ? pot.nB : 0;
+            int cookedA = math.max(produced, math.max(0, beforePotB - presentB));
+            int addedA = math.max(0, presentA - beforePotA + cookedA);
+            _removedA = math.min(_request.Amount, math.min(removed, addedA));
             if (_removedA > 0)
             {
-                if (!pot.Empty && pot.nB > 0) return Fail(w, FailureReasonFact.Fixed("첫 투입 뒤 입력1이 다른 요청으로 바뀜; 자동 대체하지 않음", "첫 투입 뒤 입력#이 다른 요청으로 바뀜; 자동 대체하지 않음"));
+                bool slotBUnexpected = _request.InputB.objectID == ObjectID.None
+                    ? (!pot.Empty && pot.nB > 0)
+                    : (pot.nB > 0 && (pot.inB != _request.B || pot.inVarB != _request.VarB));
+                if (slotBUnexpected) return Fail(w, FailureReasonFact.Fixed("첫 투입 뒤 입력1이 다른 요청으로 바뀜; 자동 대체하지 않음", "첫 투입 뒤 입력#이 다른 요청으로 바뀜; 자동 대체하지 않음"));
                 if (!SameSource(w, p, _request.SlotB, _request.SourceB, _removedA)) return Fail(w, FailureReasonFact.Fixed("첫 투입 뒤 선택한 둘째 재료 슬롯이 바뀜; 현재 입력0은 솥에 잔류", "첫 투입 뒤 선택한 둘째 재료 슬롯이 바뀜; 현재 입력#은 솥에 잔류"));
                 _beforeB = AICook.MainCount(w, p, _request.B, _request.VarB);
-                if (!AICraft.QueueInventoryChange(w, p, Create.MoveOrDropAmount(p, _request.SlotB, _request.Pot, 1, -1, _removedA, AIBody.Pos(w, p)))) return Fail(w, FailureReasonFact.Fixed("입력0 일부 투입 뒤 입력1 요청을 넣지 못함; 입력0 잔류", "입력# 일부 투입 뒤 입력# 요청을 넣지 못함; 입력# 잔류"));
+                if (!AICraft.QueueInventoryChange(w, p, Create.MoveOrDropAmount(p, _request.SlotB, _request.Pot, 1, -1, _removedA, AIBody.Pos(w, p)), out _putTick, out _)) return Fail(w, FailureReasonFact.Fixed("입력0 일부 투입 뒤 입력1 요청을 넣지 못함; 입력0 잔류", "입력# 일부 투입 뒤 입력# 요청을 넣지 못함; 입력# 잔류"));
                 _sentB = true; _sentBCount = _removedA; _sentAt = now;
                 return new BodyInput { face = face, slot = -1 };
             }
-            if (now - _sentAt > 2f) ObserveOnce("first-pending", $"입력0 투입 미확인: 가방 감소 {removed}, 입력0 {present}; 입력1을 미리/반복 보내지 않음");
+            if (_putTick.IsValid && AICraft.UIActionSettled(w, p, _putTick))
+                return Fail(w, FailureReasonFact.Fixed($"입력0 투입 요청 처리 후 솥 반영 없음(가방 감소 {removed}, 입력0 {presentA})", "입력# 투입 요청 처리 후 솥 반영 없음"));
+            if (now - _sentAt > 2f) ObserveOnce("first-pending", $"입력0 투입 미확인: 가방 감소 {removed}, 입력0 {presentA}; 입력1을 미리/반복 보내지 않음");
             return new BodyInput { face = face, slot = -1 };
         }
         if (_request.Mode == "fill")
@@ -1610,22 +1740,36 @@ public class CookSkill : AISkill, ILifeResult
             int present = _request.TargetSlot == 0 ? (pot.inA == _request.A && pot.inVarA == _request.VarA ? pot.nA : 0) : (pot.inB == _request.A && pot.inVarB == _request.VarA ? pot.nB : 0);
             var beforeSlot = _request.TargetSlot == 0 ? _request.InputA : _request.InputB;
             int beforePresent = beforeSlot.objectID == _request.A && beforeSlot.variation == _request.VarA ? beforeSlot.amount : 0;
-            int added = math.max(0, math.min(_sentBCount, math.min(removedFill, present - beforePresent + produced)));
-            if (added > 0) return EndObserved(w, p, "inserted", added, 0, $"투입 단계, 음식 확보 아님. 입력{_request.TargetSlot}에 실제 {added} 추가; 실제 입력 [{pot.nA},{pot.nB}], 출력 {pot.outN}, 확인된 자동 생산 {produced}");
+            var otherBeforeSlot = _request.TargetSlot == 0 ? _request.InputB : _request.InputA;
+            int otherBefore = otherBeforeSlot.objectID != ObjectID.None ? otherBeforeSlot.amount : 0;
+            int otherPresent = _request.TargetSlot == 0
+                ? (otherBeforeSlot.objectID != ObjectID.None && pot.inB == otherBeforeSlot.objectID && pot.inVarB == otherBeforeSlot.variation ? pot.nB : 0)
+                : (otherBeforeSlot.objectID != ObjectID.None && pot.inA == otherBeforeSlot.objectID && pot.inVarA == otherBeforeSlot.variation ? pot.nA : 0);
+            int cookedFill = math.max(produced, math.max(0, otherBefore - otherPresent));
+            int added = math.max(0, math.min(_sentBCount, math.min(removedFill, present - beforePresent + cookedFill)));
+            if (added > 0) return EndObserved(w, p, "inserted", added, 0, $"투입 단계, 음식 확보 아님. 입력{_request.TargetSlot}에 실제 {added} 추가; 실제 입력 [{pot.nA},{pot.nB}], 출력 {pot.outN}, 확인된 자동 생산 {cookedFill}");
+            if (_putTick.IsValid && AICraft.UIActionSettled(w, p, _putTick))
+                return Fail(w, FailureReasonFact.Fixed($"입력{_request.TargetSlot} 투입 요청 처리 후 솥 반영 없음(가방 감소 {removedFill}, 입력 {present})", "입력# 투입 요청 처리 후 솥 반영 없음"));
             if (now - _sentAt > 2f) ObserveOnce("fill-pending", $"입력{_request.TargetSlot} 투입 미확인: 가방 감소 {removedFill}, 입력 {present}(이전 {beforePresent}), 출력증가 {produced}; 반복 발송하지 않음");
             return new BodyInput { face = face, slot = -1 };
         }
-        ObjectID bId = _request.Mode == "fill" ? _request.A : _request.B;
-        int bVar = _request.Mode == "fill" ? _request.VarA : _request.VarB;
+        ObjectID bId = _request.B;
+        int bVar = _request.VarB;
         int removedB = _beforeB - AICook.MainCount(w, p, bId, bVar);
-        int presentB = pot.inB == bId && pot.inVarB == bVar ? pot.nB : 0;
-        int confirmedB = math.min(_sentBCount, math.min(removedB, presentB + produced));
-        int confirmedA = _request.Mode == "fill" ? _sentBCount : math.min(_removedA, (pot.inA == _request.A && pot.inVarA == _request.VarA ? pot.nA : 0) + produced);
+        int presentA2 = pot.inA == _request.A && pot.inVarA == _request.VarA ? pot.nA : 0;
+        int presentB2 = pot.inB == bId && pot.inVarB == bVar ? pot.nB : 0;
+        int cooked = math.max(produced, math.max(0, (beforePotA + _removedA) - presentA2));
+        int addedB = math.max(0, presentB2 - beforePotB + cooked);
+        int addedA2 = math.max(0, presentA2 - beforePotA + cooked);
+        int confirmedB = math.min(_sentBCount, math.min(removedB, addedB));
+        int confirmedA = math.min(_removedA, addedA2);
         int confirmed = math.max(0, math.min(confirmedA, confirmedB));
-        if (confirmed > 0) return EndObserved(w, p, "inserted", confirmed, 0, $"투입 단계, 음식 확보 아님. 실제 입력 [{pot.nA},{pot.nB}], 출력 {pot.outN}, 확인된 자동 생산 {produced}; 남은 빈 입력은 다음 fill 선택");
-        if (now - _sentAt > 2f) ObserveOnce("pair-pending", $"둘째 투입 미확인: 가방 감소 {removedB}, 입력1 {presentB}, 출력증가 {produced}; 요청량 전체 성공으로 세지 않고 반복 발송하지 않음");
+        if (confirmed > 0) return EndObserved(w, p, "inserted", confirmed, 0, $"투입 단계, 음식 확보 아님. 실제 입력 [{pot.nA},{pot.nB}], 출력 {pot.outN}, 확인된 자동 생산 {cooked}; 남은 빈 입력은 다음 fill 선택");
+        if (_putTick.IsValid && AICraft.UIActionSettled(w, p, _putTick))
+            return Fail(w, FailureReasonFact.Fixed($"둘째 투입 요청 처리 후 솥 반영 없음(가방 감소 {removedB}, 입력1 {presentB2})", "둘째 투입 요청 처리 후 솥 반영 없음"));
+        if (now - _sentAt > 2f) ObserveOnce("pair-pending", $"둘째 투입 미확인: 가방 감소 {removedB}, 입력1 {presentB2}, 출력증가 {produced}; 요청량 전체 성공으로 세지 않고 반복 발송하지 않음");
         return new BodyInput { face = face, slot = -1 };
     }
     public override string Progress(World server, Entity player) => _walk.Active ? "선택한 솥으로 이동" : $"요리 {_request?.Mode}{(_request != null && _request.TargetSlot >= 0 ? " 입력" + _request.TargetSlot : "")}: 이번 요청 {RequestedWork}, 확인 {ConfirmedWork}, 확보 {ConfirmedReceived}, {ResultStage}";
-    public override void Cleanup(World server) { _walk.Stop(); if (_request != null) AICook.SettlePutting(server, _request); }
+    public override void Cleanup(World server) { _walk.Stop(); if (_request != null) AICook.SettlePutting(server, _request, _removedA > 0); }
 }

@@ -1,5 +1,6 @@
 // Fast-walk stand selection, start-failure handling, and tool-short chest seal recording for InventorySkill errands.
 using System.Collections.Generic;
+using Inventory;
 using Unity.Entities;
 using Unity.Mathematics;
 
@@ -138,5 +139,156 @@ public sealed partial class InventorySkill
         var seal = AITunnel.CheckToolShortSeal(world, player, stands);
         if (seal.Confirmed)
             AIWayLayer.Memory.NoteChestToolSeal(memory.tile, seal.NeedDamage, seal.TestedDamage, seal.BlockTiles, why);
+    }
+
+    private Unity.NetCode.NetworkTick _postedTick = Unity.NetCode.NetworkTick.Invalid;
+    private float _bulkSettledAt = -1f;
+    private const float UseRestoreTimeoutSeconds = 3f;
+    private bool _useRestore, _useMarkCompleted, _useCompletedMarked, _useRestoreSameId;
+    private float _useRestoreAt;
+    private Unity.NetCode.NetworkTick _useRestoreTick = Unity.NetCode.NetworkTick.Invalid;
+    private Entity _usePlayer;
+    private ContainedObjectsBuffer _useRestoreFromBefore, _useRestoreToBefore;
+    private SkillStatus _useEndStatus;
+    private string _useEndReason = "", _useEndReasonShape = "";
+
+    private static bool QueueObservedOrFallback(World world, Entity player, InventoryChangeData change, out Unity.NetCode.NetworkTick postedTick)
+    {
+        if (AICraft.QueueInventoryChange(world, player, change, out postedTick, out _)) return true;
+        postedTick = Unity.NetCode.NetworkTick.Invalid;
+        return AICraft.QueueInventoryChange(world, player, change);
+    }
+
+    private void MarkUseCompleted(World world, Entity player, string reason)
+    {
+        if (_useCompletedMarked || world == null || !world.IsCreated || _move == null) return;
+        _useCompletedMarked = true;
+        AIInventory.Completed(world, player, _move, reason);
+    }
+
+    private void CleanupUseRestore(World world)
+    {
+        if (!DirectUse || _useCompletedMarked || world == null || !world.IsCreated || _move == null) return;
+        if (!_useMarkCompleted && ConfirmedWork <= 0) return;
+        Entity player = _usePlayer != Entity.Null ? _usePlayer : _move.toEntity;
+        string doneReason = !string.IsNullOrEmpty(_useEndReason) ? _useEndReason : Reason ?? "";
+        if (!string.IsNullOrEmpty(_swapNote) && !doneReason.Contains(_swapNote)) doneReason += " · " + _swapNote;
+        MarkUseCompleted(world, player, doneReason);
+    }
+
+    private static bool MatchesRestoreSlot(ContainedObjectsBuffer current, ContainedObjectsBuffer expected)
+    {
+        if (expected.objectID == ObjectID.None) return current.objectID == ObjectID.None;
+        return AIInventory.Identity(current, expected) && current.amount == expected.amount;
+    }
+
+    private BodyInput FinishUse(World world, Entity player, SkillStatus status, string reason, string reasonShape, bool markCompleted, string restoreNote = null)
+    {
+        string r = _swapNote == "" ? reason : reason + " · " + _swapNote;
+        string rs = _swapNote == "" ? (reasonShape ?? reason) : (reasonShape ?? reason) + " · " + _swapNoteShape;
+        if (!string.IsNullOrEmpty(restoreNote))
+        {
+            r += " · " + restoreNote;
+            rs += " · " + restoreNote;
+        }
+        if (markCompleted) MarkUseCompleted(world, player, r);
+        return status == SkillStatus.Failed ? Finish(status, FailureReasonFact.Fixed(r, rs)) : Finish(status, r);
+    }
+
+    private BodyInput EndUse(World world, Entity player, float now, SkillStatus status, string reason, string reasonShape = null, bool markCompleted = false)
+    {
+        _usePlayer = player;
+        if (DirectUse && _move.from != _move.to && _move.beforeTo.objectID != ObjectID.None
+            && AIInventory.Read(world, player, _move.from, out var nowFrom)
+            && AIInventory.Identity(nowFrom, _move.beforeTo)
+            && AIInventory.Read(world, player, _move.to, out var nowToBefore)
+            && (nowToBefore.objectID == ObjectID.None || AIInventory.Identity(nowToBefore, _move.beforeFrom)))
+        {
+            var swapBack = Create.Swap(player, player, _move.from, _move.to);
+            if (QueueObservedOrFallback(world, player, swapBack, out var restoreTick))
+            {
+                _useRestore = true;
+                _useMarkCompleted = markCompleted;
+                _useRestoreFromBefore = nowFrom;
+                _useRestoreToBefore = nowToBefore;
+                _useRestoreSameId = nowToBefore.objectID != ObjectID.None && AIInventory.Identity(nowToBefore, nowFrom);
+                _useRestoreTick = restoreTick;
+                _useRestoreAt = now;
+                _useEndStatus = status;
+                _useEndReason = reason;
+                _useEndReasonShape = reasonShape ?? reason;
+                Facts.Add($"원래 핫바 복원 교환 요청: {AIInventory.Text(_move.beforeTo)} 슬롯 {_move.from} → 핫바 {_move.to}");
+                return BodyInput.Idle;
+            }
+            Facts.Add("원래 핫바 복원 미확인(교환 요청 큐에 넣지 못함)");
+            return FinishUse(world, player, status, reason, reasonShape, markCompleted, "원래 핫바 복원 미확인");
+        }
+        return FinishUse(world, player, status, reason, reasonShape, markCompleted);
+    }
+
+    private BodyInput UseRestoreTick(World world, Entity player, float now)
+    {
+        bool restored = false;
+        if (AIInventory.Read(world, player, _move.to, out var nowTo)
+            && AIInventory.Read(world, player, _move.from, out var nowFrom))
+        {
+            if (_useRestoreSameId)
+            {
+                bool settled = _useRestoreTick.IsValid && AICraft.UIActionSettled(world, player, _useRestoreTick);
+                bool swapped = (nowTo.EqualsExact(_useRestoreFromBefore) && nowFrom.EqualsExact(_useRestoreToBefore))
+                    || (MatchesRestoreSlot(nowTo, _useRestoreFromBefore) && MatchesRestoreSlot(nowFrom, _useRestoreToBefore));
+                restored = settled && swapped;
+            }
+            else
+            {
+                restored = AIInventory.Identity(nowTo, _move.beforeTo)
+                    && MatchesRestoreSlot(nowFrom, _useRestoreToBefore);
+            }
+        }
+        if (restored)
+        {
+            Facts.Add("원래 핫바 복원 확인");
+            return FinishUse(world, player, _useEndStatus, _useEndReason, _useEndReasonShape, _useMarkCompleted, "원래 핫바 복원 확인");
+        }
+        if (now - _useRestoreAt > UseRestoreTimeoutSeconds)
+        {
+            Facts.Add("원래 핫바 복원 미확인");
+            return FinishUse(world, player, _useEndStatus, _useEndReason, _useEndReasonShape, _useMarkCompleted, "원래 핫바 복원 미확인");
+        }
+        return BodyInput.Idle;
+    }
+
+    private BodyInput? TryAutoBagSortNoChange(World world, Entity player, float now)
+    {
+        if (!_autoBagSort || !_postedTick.IsValid || !AICraft.UIActionSettled(world, player, _postedTick)) return null;
+        if (_bulkSettledAt < 0f) _bulkSettledAt = now;
+        if (!AIInventoryRules.AutoBagSortSettledNoChange(_autoBagSort, true, now - _bulkSettledAt, IsBulkUnchanged(world, player))) return null;
+        ResultStage = "이미 정렬된 상태 확인";
+        string already = "자동 가방 정렬 확인: 이미 정렬된 상태(칸 변화 없음)";
+        AIInventory.Completed(world, player, _move, already, 0);
+        return Finish(SkillStatus.Done, already);
+    }
+
+    private bool IsBulkUnchanged(World world, Entity player)
+    {
+        if (_bulkBefore == null || _move == null || _move.mode != "sort_bag") return false;
+        var em = world.EntityManager;
+        if (!_bulkBefore.TryGetValue(player, out var was) || !em.Exists(player) || !em.HasBuffer<ContainedObjectsBuffer>(player)) return false;
+        var cur = em.GetBuffer<ContainedObjectsBuffer>(player, true);
+        foreach (int i in AIInventory.CarriedSlots(world, player))
+        {
+            var a = i < was.Length ? was[i] : default;
+            var b = i < cur.Length ? cur[i] : default;
+            if (!b.EqualsExact(a)) return false;
+        }
+        return true;
+    }
+
+    private int ObservedTransferWithSettle(World world, Entity player)
+    {
+        bool settled = _move.IsChestTransfer && _postedTick.IsValid && AICraft.UIActionSettled(world, player, _postedTick);
+        return settled
+            ? _move.ObservedAmount(world, settled: true, sharedSource: _move.fromEntity != player, sharedDestination: _move.toEntity != player)
+            : _move.ObservedAmount(world);
     }
 }

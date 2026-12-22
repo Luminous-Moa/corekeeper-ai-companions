@@ -17,6 +17,8 @@ public static partial class AIShare
     public static bool InSharedBase(int x, int y) => AIShareBases.InAny(SharedBases(), x, y);
     // the tidy's place: inside the main base (T1 · T2 and their chests are the main base's only)
     public static bool InMainBase(float x, float y) => AIShareBases.InMain(SharedBases(), x, y);
+    // explicit bag tidy: inside the main base or within MainTidyMarginTiles of its boundary (excluding outposts)
+    public static bool CanTidyAt(float x, float y) => AIShareBases.CanTidyAt(SharedBases(), x, y);
     // the base (x, y) is in (the nearest one within the radius); false: none
     public static bool BaseAt(float x, float y, out ShareBase b) => AIShareBases.At(SharedBases(), x, y, out b);
     // two places in one base (the place check counts the stations of the base it places in)

@@ -11,12 +11,12 @@ goal.do 전체 목록(종류마다 한 줄: 하는 일 · 얻는 것 · 필요�
 - 제작(craft): 손·제작대 버튼으로 item을 count개 만듦 · 얻는 것: 그 품목(가방) · 필요한 것: 재료와 제작대(미대신제작 — 없으면 막힘+제작 사슬; 가방 제작대는 기지 설계 자리에 게임 쪽이 자동 배치, 설계 없으면 place)
 - 자동 가공(smelt): 용광로 등에 재료를 넣고(put) 결과물을 꺼냄(take) · 얻는 것: 주괴·유리 등(가방) · 필요한 것: 아는 가공 시설, 재료(가방·10칸 상자)
 - 꺼내기(take): 상자에서 item을 count개 꺼냄(slot 선택 시 상자의 해당 칸에서만) · 얻는 것: 그 품목(가방) · 필요한 것: 그 품목이 든 아는 상자
-- 보관(store): 품목 지정 보관 또는 본 기지 일괄 정리(인수 생략 또는 where에 base·base:main만 지정) · 얻는 것: 상자 보관, 가방 빈칸 · 필요한 것: 일괄 정리는 본 기지에서 실행(밖에서는 먼저 귀환)
+- 보관(store): 품목 지정 보관 또는 본 기지 일괄 정리(인수 생략 또는 where에 base·base:main만 지정) · 얻는 것: 상자 보관, 가방 빈칸 · 필요한 것: 일괄 정리는 본 기지(또는 경계 15칸 이내, 전초기지 제외)에서 실행(그보다 먼 밖·전초기지에서는 먼저 귀환)
 - 놓기(place): 가방 물건(제작대·상자·솥·문·횃불·벽·바닥·다리 등)을 장소에 놓음 · 얻는 것: 놓인 물건 · 필요한 것: can_do.place 물건, 장소
 - 농사(farm): 공용 밭을 일구고(hoe)·심고(plant)·물 채우고(fill)·물 주고(water)·거둠(harvest) · 얻는 것: 작물 · 필요한 것: mode마다 — hoe 괭이, plant 씨앗+판 땅, fill 물뿌리개+아는 물, water 물 든 물뿌리개, harvest 다 자란 작물
 - 요리(cook): 요리 솥에 재료 둘을 넣고(put) 요리를 꺼냄(take) · 얻는 것: 요리 음식 · 필요한 것: 빈/사용 가능 아는 요리 솥, 요리 재료 둘
 - 정비(maintain): 수리(repair; slots·all로 복수 수리 가능)·강화(upgrade)·pending 회수(recover)·분해(salvage) · 얻는 것: 회복/강화/회수 장비, 폐품 조각(ScrapPart)+반환 재료 · 필요한 것: repair·salvage는 SalvageAndRepairStation, upgrade·recover는 UpgradeForge, 비용 재료(가방), 업그레이드에는 item과 slot 둘 다, 분해에는 item+slot·slots·from:"unused"
-- 가방·장비(equip·unequip·hold·drop·give): 착용·해제·손에 들기·내려놓기·상대에게 건네기 · 얻는 것: 바뀐 착용·손 상태, give는 상대 수령 · 필요한 것: inventory_actions 실제 item 이름(slot만으로는 안 됨; unequip은 착용 슬롯 가능), give는 수령자(화면 밖 60칸 이내 자동 추적)
+- 가방·장비(equip·unequip·hold·drop·give): 착용·해제·손에 들기·내려놓기·상대에게 건네기(대기는 goal이 아닌 decision:"hold") · 얻는 것: 바뀐 착용·손 상태, give는 상대 수령 · 필요한 것: inventory_actions 실제 item 이름(slot만으로는 안 됨; hold도 item 필요, unequip은 착용 슬롯 가능), give는 수령자(화면 밖 60칸 이내 자동 추적)
 - 무덤 열기(recover_grave): 내 무덤으로 가서 휘둘러 엶 · 얻는 것: 무덤 물건(가방) · 필요한 것: 남은 내 무덤(lost_on_down.grave)
 - 가기(goto): 장소로 걸어감(길 파기, 기지 밖 물·구덩이 블록 메우기) · 얻는 것: 그 장소 도착 · 필요한 것: 장소 식별자(places·tile:x,y)
 - 탐험(explore): 미탐색 구역 이동(mode "dig"는 미확인 벽 우선 파기; 끝은 직접 중단) · 얻는 것: 새 구역·광석·시설·상자 기억 · 필요한 것: 언제든 됨

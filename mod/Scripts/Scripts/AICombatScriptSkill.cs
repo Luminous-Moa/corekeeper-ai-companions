@@ -391,7 +391,7 @@ public sealed partial class CombatScriptSkill : AISkill
     {
         outIn = BodyInput.Idle;
         if (_st.BossAllowed || _st.BossFlee) return false;
-        if (!AICombatBossRead.TryReadNonTargetPassByDodge(server, player, sense, now, out float2 passMove, out _, out string passName))
+        if (!AICombatBossRead.TryReadNonTargetPassByDodge(server, player, sense, now, out float2 passMove, out _, out string passName, includeNonAllowedTargets: true))
             return false;
         _st.Dodging = true;
         _st.Stance = "싸움: 보스 통과 비킴";

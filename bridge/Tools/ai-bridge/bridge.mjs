@@ -183,6 +183,10 @@ async function start() {
   const MEMBERS = Object.fromEntries(Object.entries(NAMES).map(([id, name]) => [id, {
     cli: cliName(table.characters[id].way), way: table.characters[id].way, name,
   }]));
+  const envMembersRaw = process.env.AI_BRIDGE_MEMBERS;
+  const startMembers = [...new Set((envMembersRaw || Object.keys(MEMBERS).join(',')).split(',').map((x) => x.trim()).filter((x) => Object.hasOwn(MEMBERS, x)))];
+  // Only pin multiMember when AI_BRIDGE_MEMBERS explicitly configures startup membership; otherwise plan.mjs resolves per world/request.
+  const multiMember = envMembersRaw ? startMembers.length > 1 : undefined;
 
   let secrets = {};
   if (!FAKE_CHAT) {
@@ -268,7 +272,7 @@ async function start() {
 
   let selector = null;
   try {
-    selector = createSelector({ game, briefRaw: briefMode(briefTpl, !!cfg.memoryIndex), cfg, logsDir: LOGS });
+    selector = createSelector({ game, briefRaw: briefMode(briefTpl, !!cfg.memoryIndex), cfg, logsDir: LOGS, multiMember });
     console.log(`ai-bridge: prompt selection ${selector.on() ? 'ON' : 'off'} ${JSON.stringify(selector.switches())} (config promptSelect / selectCut / selectFacts / selectBrief, or the files prompt-select.off / select-cut.off / select-facts.off / select-brief.off in ${LOGS}); brief split ${selector.brief.ok ? 'ok' : 'NOT USED — ' + selector.brief.why}${selector.brief.notes.length ? ' / ' + selector.brief.notes.join(' / ') : ''}`);
   } catch (e) { console.log(`ai-bridge: prompt selection NOT STARTED (${String(e.message || e).slice(0, 200)}): every call sends everything`); }
   const dumpDir = path.join(LOGS, 'prompts');
@@ -340,7 +344,7 @@ async function start() {
   const { createSceneRecord } = await import('./scene-record.mjs');
   const sceneCliVersions = cliVersions ? { 'claude-cli': cliVersions['claude-cli'] ?? null, 'codex-cli': cliVersions['codex-cli'] ?? null } : null;
   const sceneRecord = createSceneRecord({ logsDir: LOGS, cfg, here: HERE, gameDir, game, cliVersions: sceneCliVersions });
-  const plan = createPlan({ MEMBERS, cfg, call, game, briefFor, busy, preflight, log, recallLog, lat, p90Sec, DEADLINE_SEC, selector, promptDump, front, lastJoin, nsobs, memRead, memTime: true, lasting, roleCheck, failRecheck, sceneRecord, onSideWarnings });
+  const plan = createPlan({ MEMBERS, cfg, call, game, briefFor, busy, preflight, log, recallLog, lat, p90Sec, DEADLINE_SEC, selector, promptDump, front, lastJoin, nsobs, memRead, memTime: true, lasting, roleCheck, failRecheck, sceneRecord, onSideWarnings, multiMember });
   const judgeLog = (o) => fs.appendFileSync(path.join(LOGS, 'judge.jsonl'), JSON.stringify({ t: new Date().toISOString(), ...o }) + '\n');
   const judge = createJudge({ MEMBERS, cfg, table, call, busy, preflight, log: judgeLog });
 
@@ -388,7 +392,6 @@ async function start() {
     }
   });
 
-  const startMembers = (process.env.AI_BRIDGE_MEMBERS || Object.keys(MEMBERS).join(',')).split(',').map((x) => x.trim()).filter((x) => Object.hasOwn(MEMBERS, x));
   const h = health();
   for (const id of startMembers) {
     const m = h.members[id];

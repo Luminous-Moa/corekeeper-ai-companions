@@ -64,6 +64,14 @@ public static class AICraft
     // its milk, gathered from the animal, not a crafting station's button).
     private static bool ManualType(CraftingType type) => !CraftingCD.IsProcessAutoCrafter(type) && type != CraftingType.Cattle;
 
+    // Identifies cattle entities that carry crafting components for animal products rather than crafting stations.
+    internal static bool IsCattleEntity(EntityManager em, Entity entity)
+    {
+        if (entity == Entity.Null) return false;
+        return em.HasComponent<CattleCD>(entity)
+            || (em.HasComponent<CraftingCD>(entity) && em.GetComponentData<CraftingCD>(entity).craftingType == CraftingType.Cattle);
+    }
+
     // Identifies early core boss statues that require crystal insertion before crafting is allowed.
     internal static bool IsBossStatueEntity(EntityManager em, Entity entity)
     {
@@ -91,11 +99,13 @@ public static class AICraft
 
     private static readonly Dictionary<ObjectID, bool> _prefabBossStatue = new Dictionary<ObjectID, bool>();
     private static readonly Dictionary<ObjectID, bool> _prefabManual = new Dictionary<ObjectID, bool>();
+    private static readonly Dictionary<ObjectID, bool> _prefabCattle = new Dictionary<ObjectID, bool>();
 
-    private static bool TryReadPrefabKind(World server, ObjectID station, out bool manual, out bool bossStatue)
+    private static bool TryReadPrefabKind(World server, ObjectID station, out bool manual, out bool bossStatue, out bool cattle)
     {
         manual = false;
         bossStatue = false;
+        cattle = false;
         if (server == null || !server.IsCreated || station == ObjectID.None) return false;
         try
         {
@@ -106,20 +116,33 @@ public static class AICraft
                 var bank = q.GetSingleton<PugDatabase.DatabaseBankCD>().databaseBankBlob;
                 Entity prefab = PugDatabase.GetPrimaryPrefabEntity(station, bank, 0);
                 if (prefab == Entity.Null || !em.Exists(prefab)) return false;
-                manual = em.HasComponent<CraftingCD>(prefab) && ManualType(em.GetComponentData<CraftingCD>(prefab).craftingType);
+                cattle = IsCattleEntity(em, prefab);
+                manual = !cattle && em.HasComponent<CraftingCD>(prefab) && ManualType(em.GetComponentData<CraftingCD>(prefab).craftingType);
                 bossStatue = IsBossStatueEntity(em, prefab);
                 _prefabManual[station] = manual;
                 _prefabBossStatue[station] = bossStatue;
+                _prefabCattle[station] = cattle;
                 return true;
             }
         }
         catch { return false; }
     }
 
+    internal static bool TryIsCattlePrefab(World server, ObjectID id, out bool isCattle)
+    {
+        isCattle = false;
+        if (id == ObjectID.None) return true;
+        if (_prefabCattle.TryGetValue(id, out isCattle)) return true;
+        return TryReadPrefabKind(server, id, out _, out _, out isCattle);
+    }
+
+    internal static bool IsCattlePrefab(World server, ObjectID id)
+        => TryIsCattlePrefab(server, id, out bool cattle) && cattle;
+
     internal static bool PrefabNeedsBossStatueActivation(World server, ObjectID station)
     {
         if (_prefabBossStatue.TryGetValue(station, out bool needs)) return needs;
-        return TryReadPrefabKind(server, station, out _, out needs) && needs;
+        return TryReadPrefabKind(server, station, out _, out needs, out _) && needs;
     }
 
     // Checks activation for a boss statue kind (optionally at a specific tile) in the server world.
@@ -217,7 +240,7 @@ public static class AICraft
     private static bool PrefabManualKind(World server, ObjectID station)
     {
         if (_prefabManual.TryGetValue(station, out bool manual)) return manual;
-        return TryReadPrefabKind(server, station, out manual, out _) && manual;
+        return TryReadPrefabKind(server, station, out manual, out _, out _) && manual;
     }
 
     // Checks whether a station prefab is a manual button station; boss statues also require activation.
@@ -718,6 +741,7 @@ public static class AICraft
             foreach (var e in ents)
             {
                 if (em.HasComponent<PlayerGhost>(e)) continue;
+                if (IsCattleEntity(em, e)) continue;
                 if (!IsBossStatueActivated(server, e)) continue;
                 float3 p = em.GetComponentData<LocalTransform>(e).Position;
                 if (!AIVision.CanSee(me, p.xz)) continue;

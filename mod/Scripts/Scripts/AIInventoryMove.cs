@@ -70,7 +70,7 @@ public sealed class AIInventoryMove
 
     // The running skill checks the destination's durability too. A maintenance observer
     // first counts one matching identity, then applies its own exact receipt/upgrade checks.
-    internal int ObservedAmount(World world, bool pendingMaintenance = false)
+    internal int ObservedAmount(World world, bool pendingMaintenance = false, bool settled = false, bool sharedSource = false, bool sharedDestination = false)
     {
         if (!AIInventory.Read(world, fromEntity, from, out var source) || !AIInventory.Read(world, toEntity, to, out var destination)) return 0;
         int Units(ContainedObjectsBuffer slot)
@@ -79,6 +79,9 @@ public sealed class AIInventoryMove
             if (!pendingMaintenance && AIInventory.Info(beforeFrom)?.isStackable != true && slot.amount != beforeFrom.amount) return 0;
             return AIInventory.Quantity(slot);
         }
-        return AIInventoryRules.ObservedTransfer(AIInventory.Stamp(beforeFrom), AIInventory.Stamp(source), Units(beforeTo), Units(destination), pendingMaintenance ? 1 : count);
+        int requested = pendingMaintenance ? 1 : count;
+        return settled
+            ? AIInventoryRules.ObservedTransferSettled(AIInventory.Stamp(beforeFrom), AIInventory.Stamp(source), Units(beforeTo), Units(destination), requested, sharedSource, sharedDestination)
+            : AIInventoryRules.ObservedTransfer(AIInventory.Stamp(beforeFrom), AIInventory.Stamp(source), Units(beforeTo), Units(destination), requested);
     }
 }

@@ -19,12 +19,14 @@ public sealed class AITrip
 {
     public const int PrefetchTiles = 6, DriftTiles = 16, NoGainLegs = 4, NoGainTiles = 16;
     public const int LegTiles = AIWindowLeg.Radius - PrefetchTiles;   // 검수 3 M1: the way walked (tiles) that makes the next plan a new leg
+    public const double ConfirmedDetourMargin = 4.0;
     public readonly AILegHint Hint = new AILegHint();
     public (int x, int y) Target;
     public int Legs, Turns, LegsNoGain;
     // straight-line distances to the target (검수 3 M1): at the start, the closest so far (and where), the closest when the no-gain
     // count last began, the largest drift; the way walked (the sum of the body's tile steps)
     public double Straight = -1, Best = double.MaxValue, Mark = double.MaxValue, MaxDrift, Walked;
+    public double ApprovedDrift = DriftTiles;   // drift bound active during an approved confirmed detour (max of DriftTiles and planDrift + margin)
     public (int x, int y) BestAt, At;
     public bool HasGate; public (int x, int y) Gate;
     public string Stop;   // the stop's facts; null while it goes on
@@ -40,9 +42,22 @@ public sealed class AITrip
     public static double Dist((int x, int y) a, (int x, int y) b) { double dx = (double)a.x - b.x, dy = (double)a.y - b.y; return Math.Sqrt(dx * dx + dy * dy); }
     static long Up(double v) => (long)Math.Ceiling(v - 1e-9);
 
-    // the body stands on tile at (every tick of the walk): the closest so far, the distance walked, the drift (only while it is on
-    // a leg: a target in the window is a near walk again)
-    public string Moved((int x, int y) at, bool onLeg)
+    // Keeps drift monitoring active while a trip is running, including in-window full routes and approved confirmed detours.
+    public static bool ShouldWatchDrift(bool hasPlan, bool partial, bool tripActive, bool confirmedDetour)
+        => hasPlan && (partial || tripActive);
+
+    public void ApproveDetour(double planDrift)
+        => ApprovedDrift = Math.Max(DriftTiles, planDrift + ConfirmedDetourMargin);
+
+    public void ClearApprovedDetour()
+        => ApprovedDrift = DriftTiles;
+
+    public static bool IsTripStopReason(string reason)
+        => !string.IsNullOrEmpty(reason) && reason.StartsWith("먼 목표 (", StringComparison.Ordinal) && reason.Contains("멈춤");
+
+    // Tracks body tile steps, closest distance, drift bound (DriftTiles or ApprovedDrift on a confirmed detour),
+    // and leg-based no-gain stops during full-route/confirmed-detour travel where Leg() is not invoked.
+    public string Moved((int x, int y) at, bool onLeg, bool onConfirmedDetour = false, bool trackNoGain = false)
     {
         double d = Dist(at, Target);
         if (Straight < 0) Straight = d;
@@ -52,11 +67,32 @@ public sealed class AITrip
         Hint.Best = Best;   // farleg: the front gate's bound (AIWindowLeg.FrontJob; the old Pick does not read it)
         double drift = d - Best;
         if (drift > MaxDrift) MaxDrift = drift;
-        if (Stop == null && onLeg && Active && drift > DriftTiles)
+        if (Stop == null && onLeg && Active)
         {
-            StopWhy = StopKind.Drift;
-            Stop = $"먼 목표 ({Target.x},{Target.y})까지 구간 {Legs}개를 갔으나 가장 가까웠던 직선 거리 {Best:F0}칸보다 {Up(drift)}칸 멀어져 멈춤(헤맴 상한 +{DriftTiles}칸){GateWords()}";
-            StopShape = $"먼 목표 (#,#)까지 구간 #개를 갔으나 가장 가까웠던 직선 거리 #칸보다 #칸 멀어져 멈춤(헤맴 상한 +#칸){GateShape()}";
+            double cap = onConfirmedDetour ? Math.Max(DriftTiles, ApprovedDrift) : DriftTiles;
+            if (drift > cap)
+            {
+                StopWhy = StopKind.Drift;
+                Stop = $"먼 목표 ({Target.x},{Target.y})까지 구간 {Legs}개를 갔으나 가장 가까웠던 직선 거리 {Best:F0}칸보다 {Up(drift)}칸 멀어져 멈춤(헤맴 상한 +{Up(cap)}칸){GateWords()}";
+                StopShape = $"먼 목표 (#,#)까지 구간 #개를 갔으나 가장 가까웠던 직선 거리 #칸보다 #칸 멀어져 멈춤(헤맴 상한 +#칸){GateShape()}";
+                return Stop;
+            }
+            if (onConfirmedDetour || trackNoGain)
+            {
+                while (Stop == null && Walked - _legWalked >= LegTiles)
+                {
+                    Legs++;
+                    _legWalked += LegTiles;
+                    if (Best < Mark - NoGainTiles) { Mark = Best; LegsNoGain = 0; }
+                    else LegsNoGain++;
+                    if (LegsNoGain >= NoGainLegs)
+                    {
+                        StopWhy = StopKind.NoGain;
+                        Stop = $"먼 목표 ({Target.x},{Target.y})까지 구간 {Legs - 1}개를 갔으나 {NoGainLegs}구간 동안 {NoGainTiles}칸 넘게 가까워지지 않아 멈춤(가장 가까웠던 직선 거리 {Best:F0}칸){GateWords()}";
+                        StopShape = $"먼 목표 (#,#)까지 구간 #개를 갔으나 #구간 동안 #칸 넘게 가까워지지 않아 멈춤(가장 가까웠던 직선 거리 #칸){GateShape()}";
+                    }
+                }
+            }
         }
         return Stop;
     }

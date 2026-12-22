@@ -482,6 +482,7 @@ public partial class AIPlayerSpikeMod : IMod
         }
         finally { LeaveGroupEnd(reason); }
         AIWallData.ClearHostPlacementQuery();
+        AIPlaceSpot.ClearRefused();
         AITunnel.ClearPools();
         AIPlanner.DropReadAhead();
         AIPlanner.StationBoard.Clear();   // 시설 계획 겹침: the rows of base stations taken go with the world (whatever the switch)

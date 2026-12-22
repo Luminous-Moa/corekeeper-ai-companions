@@ -354,4 +354,20 @@ public static partial class AIInventory
         }
         return null;
     }
+
+    internal static int UseHotbarMoveRank(AIInventoryMove move)
+    {
+        bool destEmpty = move.beforeTo.objectID == ObjectID.None;
+        bool destProtected = false;
+        if (!destEmpty)
+        {
+            var toInfo = Info(move.beforeTo);
+            if (toInfo != null)
+            {
+                string toType = toInfo.objectType.ToString();
+                destProtected = AIHandCapabilities.IsGearKind(toType) || HoldKind(move.beforeTo.objectID, toType);
+            }
+        }
+        return AIInventoryRules.UseHotbarRank(move.from == move.to, destEmpty, destProtected);
+    }
 }
