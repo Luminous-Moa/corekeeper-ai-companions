@@ -35,12 +35,15 @@ public struct ManyThreat
     public float Chase;          // its run, tiles/s
     public int Hp, HitsLeft;     // my shots left to kill it (ceil(hp / a shot's damage); int.MaxValue unknown)
     public bool LineOpen, TargetsMe;
+    public bool NoTarget;        // dodged and kept off like the others, never picked to strike (a guard fight: not one to help against)
     public bool Window;          // a charging kind: its vulnerable window (or no damage cap) — the target pick puts it last outside the window
     // this frame
     public bool Hazard;          // its own body says dodge now
     public bool StandClear;      // body chose to stand clear off the hazard line without moving
+    public bool ByShot;          // a hazard for its shot in flight alone (ApplyRangeDodgeThreat)
     public float HitIn;          // seconds to its hit (the urgent one is the smallest); large when none
     public bool HitInConfirmed;  // true only when HitIn comes from a live game timer/phase rather than a fallback estimate
+    public float StrikeIn;       // a melee wind-up whose rest was read: seconds to its end (0: none, or not read)
     public float PreferX, PreferY, Need;   // its body's dodge way and the free run it needs
     public float AreaX, AreaY, AreaR;      // its danger area for the other threats' dodge check (a circle; AreaR ≤ 0: none)
     public bool HasLane; public float LaneX, LaneY, LaneDX, LaneDY, LaneW;   // a charge lane / a shot line: the start, the unit way, the half width
@@ -52,6 +55,10 @@ public struct ManyThreat
 public struct ManyFrameIn
 {
     public float Now, MeX, MeY, WalkEff;
+    public float DodgeWalk;      // my real speed now, tiles/s — for a dodge's way only (0: I cannot walk; below 0: not read, WalkEff)
+    public float SwingLeft;      // the rest of my running swing (0: none)
+    public IReadOnlyList<AIHazardStep.NonCombatTellThreat> Tells;   // every attack foretold near me with its one hit — for a dodge's way only (null: not read)
+    public Func<float, float, int> ShotCost;   // what the shots coming at me take on a dodge's way (dx, dy) (null: nothing)
     public IReadOnlyList<ManyThreat> T;
     public CombatGround G;
     public bool CanShoot;        // the hand holds the ranged weapon, its cooldown is over, the recoil is clear, no eat
@@ -71,6 +78,7 @@ public struct ManyFrameOut
     public bool Shoot; public string ShotWhy;
     public int TargetId;
     public bool Dodging; public int DodgeBy; public bool Forced; public string Pick;
+    public bool DodgeAsIs;       // the dodge's way was picked by where it ends: walked as it is or not at all
     public bool ToMelee, ToRanged;
     public float Run; public int NearN, FastN; public float BandMin;
     public bool MeleeStrikeOk;   // melee mode: every other threat is quiet (a new swing may start) — or relaxed (MeleeRelaxed)
@@ -97,10 +105,12 @@ public sealed class ManyMemory
     public float MeleeOkAt = -1f;   // HEAD 결정 D3: the last melee frame whose strict window ('every other quiet') was open (-1 not in melee)
     // 검수 1 중요 4: the ranged no-progress clock — the first shot after the last damage seen (-1 none since), the shots since, the damage time it is for
     public float StretchAt = -1f; public int StretchShots, ShotsSeen = -1; public float StretchDmgAt = -2f;
-    // the shots fired (the skill's st.Shots): a new shot after the last damage starts the stretch
-    public void NoteShots(int shotsTotal, float now)
+    // the shots fired (the skill's st.Shots): a new shot after the last progress starts the stretch. gainAt: when that was
+    // (null: the last damage on any threat)
+    public void NoteShots(int shotsTotal, float now, float? gainAt = null)
     {
-        if (DmgAt != StretchDmgAt) { StretchDmgAt = DmgAt; StretchAt = -1f; StretchShots = 0; }
+        float at = gainAt ?? DmgAt;
+        if (at != StretchDmgAt) { StretchDmgAt = at; StretchAt = -1f; StretchShots = 0; }
         if (ShotsSeen >= 0 && shotsTotal > ShotsSeen) { if (StretchAt < 0f) StretchAt = now; StretchShots += shotsTotal - ShotsSeen; }
         ShotsSeen = shotsTotal;
     }
@@ -118,6 +128,7 @@ public sealed class ManyMemory
     public int PrevOpenExits = -1;
     public float PrevOpenExitX, PrevOpenExitY;
     public float LastDodgeX, LastDodgeY; public int LastDodgeBy = -1;
+    public int DodgeShut; public float DodgeShutAt = -99f;   // the dodge ways (WayBit) whose walk did not move, and when the last was added
     // the progress (design 3.8, N3): damage seen on any threat (the sum of health drops; a threat coming into the sense or leaving it changes nothing)
     public long DamageSum; public float DmgAt = -1f;
     // a threat of this stretch killed (gone from the sense, its health 0 — the sense never reads that frame's 0): its last health seen
@@ -141,7 +152,7 @@ public sealed class ManyMemory
     public void Reset()
     {
         OrbitSign = 0; OrbitSignAt = -99f; OrbitAt = -99f; OrbitTurns = 0; OrbitFrames = 0; KiteWayKind = -1; KiteWayDeg = 0f;
-        Foes.Clear(); Mode = ManyMode.Stand; ModeAt = -99f; TargetId = -1; TargetAt = -99f; CornerSince = -1f; ReopenSince = -1f; DodgeTrapSince = -1f; DodgeChain = 0; LastDodgeBy = -1;
+        Foes.Clear(); Mode = ManyMode.Stand; ModeAt = -99f; TargetId = -1; TargetAt = -99f; CornerSince = -1f; ReopenSince = -1f; DodgeTrapSince = -1f; DodgeChain = 0; LastDodgeBy = -1; DodgeShut = 0; DodgeShutAt = -99f;
         MeleeOkAt = -1f; DamageSum = 0; DmgAt = -1f; Kills = 0; StretchAt = -1f; StretchShots = 0; ShotsSeen = -1; StretchDmgAt = -2f; PrevOpenExits = -1; KiteRefAt = -1f; ModeFlips = 0; Cornered = 0; ForcedDodges = 0; Dodges = 0; DodgeTime = 0f; Time = 0f; LastAt = -1f; FoesMax = 0;
     }
     public float DodgeShare => Time > 1e-4f ? DodgeTime / Time : 0f;
@@ -194,13 +205,13 @@ public static class AICombatMany
     }
 
     // the 16 ways around `bx, by` in the order of their turn from it: 0, +22.5, −22.5, … , 180
-    static void Way(float bx, float by, int k, out float x, out float y)
+    internal static void Way(float bx, float by, int k, out float x, out float y)
     {
         int step = (k + 1) / 2; float deg = (k % 2 == 1 ? 1f : -1f) * 22.5f * step; if (k == 0) deg = 0f;
         double r = deg * Math.PI / 180.0; float c = (float)Math.Cos(r), s = (float)Math.Sin(r);
         x = bx * c - by * s; y = bx * s + by * c;
     }
-    const int Ways = 16;
+    internal const int Ways = 16;
 
     static bool Norm(ref float x, ref float y)
     {
@@ -447,29 +458,128 @@ public static class AICombatMany
 
     // design 3.2: the dodge of the urgent threat u checked against every other threat's area. Candidates: its body's way, then the 16 ways
     // around it; taken when the free run ≥ need and the walk's points (every 0.5 tile to its end) are in no other area. None: the fewest
-    // areas, then the longest run (forced).
-    public static void DodgePick(float meX, float meY, IReadOnlyList<ManyThreat> t, int u, CombatGround g, CombatScriptParams P, out float dx, out float dy, out bool forced, out string pick)
+    // areas, then the longest run (forced). With my walk given, a melee wind-up whose end is known is dodged by where each way ends (StrikePick);
+    // so is a shot while there is such a wind-up (StrikeOf), its own way looked at first.
+    // shotCost: what the shots coming at me take on a way, one more part of what is left; an attack whose end is not read is dodged only on ways
+    // where it is nothing; none: (0, 0).
+    public static void DodgePick(float meX, float meY, IReadOnlyList<ManyThreat> t, int u, CombatGround g, CombatScriptParams P, out float dx, out float dy, out bool forced, out string pick, float walk = -1f, float swingLeft = 0f, int shut = 0, IReadOnlyList<AIHazardStep.NonCombatTellThreat> tells = null, Func<float, float, int> shotCost = null)
     {
         if (t[u].StandClear) { dx = 0f; dy = 0f; forced = false; pick = "stand"; return; }
         float px = t[u].PreferX, py = t[u].PreferY;
         if (!Norm(ref px, ref py)) { px = meX - t[u].X; py = meY - t[u].Y; if (!Norm(ref px, ref py)) { px = 1f; py = 0f; } }
+        int strike = walk >= 0f ? StrikeOf(t, u, shotCost != null) : -1;
+        if (strike >= 0) { StrikePick(meX, meY, t, strike, px, py, g, P, walk, swingLeft, shut, tells, shotCost, out dx, out dy, out forced, out pick); return; }
         float need = Math.Max(1f, t[u].Need);
+        bool byTells = walk >= 0f && TellsWeighed(t[u], tells, shotCost != null); int bestLeft = int.MaxValue;
         int bestBad = int.MaxValue; float bestRun = -1f; dx = px; dy = py; forced = false; pick = "prefer";
         for (int k = 0; k < Ways; k++)
         {
             Way(px, py, k, out float wx, out float wy);
-            float run = g != null && g.Built ? g.FreeRun(meX, meY, wx, wy, need + 0.5f) : need + 0.5f;
-            int bad = 0;
-            for (int j = 0; j < t.Count; j++)
+            int left = shotCost != null ? shotCost(wx, wy) : 0;
+            if (byTells)
             {
-                if (j == u) continue;
-                for (float s = 0.5f; s <= need + 1e-3f; s += 0.5f) if (InArea(t[j], meX + wx * s, meY + wy * s, P)) { bad++; break; }
+                if (g != null && g.Built && !g.StepOk(meX, meY, wx, wy, P.StepLook, out _, out _, out _)) continue;
+                left += AIHazardStep.Remains(meX, meY, wx, wy, walk, swingLeft, g, tells, P);
             }
-            if (run >= need - 1e-3f && bad == 0) { dx = wx; dy = wy; forced = false; pick = k == 0 ? "prefer" : DegWord[k]; return; }
+            else if (left > 0) continue;
+            float run = g != null && g.Built ? g.FreeRun(meX, meY, wx, wy, need + 0.5f) : need + 0.5f;
+            int bad = AreasOn(meX, meY, wx, wy, need, t, u, false, byTells ? tells : null, shotCost != null, P);
+            if (run >= need - 1e-3f && bad == 0 && left == 0) { dx = wx; dy = wy; forced = false; pick = k == 0 ? "prefer" : DegWord[k]; return; }
             int score = bad + (run >= need - 1e-3f ? 0 : 1);
-            if (score < bestBad || score == bestBad && run > bestRun) { bestBad = score; bestRun = run; dx = wx; dy = wy; pick = (k == 0 ? "prefer" : DegWord[k]) + "!"; }
+            if (left < bestLeft || left == bestLeft && (score < bestBad || score == bestBad && run > bestRun)) { bestLeft = left; bestBad = score; bestRun = run; dx = wx; dy = wy; pick = (k == 0 ? "prefer" : DegWord[k]) + "!"; }
         }
+        if (bestBad == int.MaxValue) { dx = 0f; dy = 0f; pick = "shot!"; }
         forced = true;
+    }
+    // a shot's dodge is weighed against the attacks foretold near me, those of enemies that are none of the threats too
+    static bool TellsWeighed(in ManyThreat u, IReadOnlyList<AIHazardStep.NonCombatTellThreat> tells, bool shotsWeighed) => u.ByShot && shotsWeighed && tells != null && tells.Count > 0;
+    // how many threats other than u have an area on the way's first `len` tiles (attacking: only those that attack now; those among the tells
+    // are left out — where they reach is judged by AIHazardStep.Remains; shotsWeighed: nor is the line of a shot I walk out of, judged by shotCost)
+    static int AreasOn(float meX, float meY, float wx, float wy, float len, IReadOnlyList<ManyThreat> t, int u, bool attacking, IReadOnlyList<AIHazardStep.NonCombatTellThreat> tells, bool shotsWeighed, CombatScriptParams P)
+    {
+        int n = 0;
+        for (int j = 0; j < t.Count; j++)
+        {
+            if (j == u || attacking && !t[j].Hazard && t[j].StrikeIn <= 0f || Told(tells, t[j].Id)) continue;
+            var a = t[j]; if (shotsWeighed && a.ByShot) a.HasLane = false;
+            for (float s = 0.5f; s <= len + 1e-3f; s += 0.5f) if (InArea(a, meX + wx * s, meY + wy * s, P)) { n++; break; }
+        }
+        return n;
+    }
+    static bool Told(IReadOnlyList<AIHazardStep.NonCombatTellThreat> tells, int id)
+    {
+        if (tells != null) for (int i = 0; i < tells.Count; i++) if (tells[i].EntityId == id) return true;
+        return false;
+    }
+
+    // a melee wind-up whose end is read from the game: its dodge is picked by where my walk is then
+    public static bool StrikeKnown(in ManyThreat t) => t.Hazard && StrikeTold(t);
+    static bool StrikeTold(in ManyThreat t) => t.HitInConfirmed && t.StrikeIn > 0f && !t.StandClear;
+    // the threat a dodge is for: the hazard whose hit is the first (-1: none)
+    public static int Urgent(IReadOnlyList<ManyThreat> t)
+    {
+        int u = -1;
+        for (int k = 0; k < t.Count; k++) if (t[k].Hazard && t[k].HitIn < (u >= 0 ? t[u].HitIn : float.MaxValue)) u = k;
+        return u;
+    }
+    // The threat whose wind-up the dodge of u is picked by (StrikePick), -1: none. u's own; for a shot, which is weighed on every way whoever shot
+    // it (shotsWeighed), the wind-up that asks for a dodge itself before one that only reaches where I would walk, then the one that ends first.
+    public static int StrikeOf(IReadOnlyList<ManyThreat> t, int u, bool shotsWeighed)
+    {
+        if (u < 0) return -1;
+        if (StrikeKnown(t[u])) return u;
+        if (!t[u].ByShot || !shotsWeighed) return -1;
+        int s = -1;
+        for (int k = 0; k < t.Count; k++)
+            if (StrikeTold(t[k]) && (s < 0 || (t[k].Hazard != t[s].Hazard ? t[k].Hazard : t[k].HitIn < t[s].HitIn))) s = k;
+        return s;
+    }
+    // my real speed: the measured walk × the game's summed movement effect × the slow-down of a weapon wound up (1: none); held (snared,
+    // stunned): none
+    public static float RealWalk(int moveEffect, float windup, CombatScriptParams P, bool held = false) => held ? 0f : P.Walk * Math.Max(0.1f, 1f + moveEffect / 1000f) * Math.Max(0f, windup);
+    // the seconds of `left` that I walk: the start's delay and the running swing's share lost
+    public static float WalkSeconds(float left, float swingLeft, CombatScriptParams P)
+        => Math.Max(0f, left - P.StartDelay - P.K * Math.Min(Math.Max(0f, swingLeft), Math.Max(0f, left)));
+    // how much of a walk of d tiles along the unit way (wx, wy) there is before what is shut
+    public static float OpenWalk(float meX, float meY, float wx, float wy, float d, CombatGround g)
+        => d <= 0f ? 0f : g != null && g.Built ? Math.Min(d, g.FreeRun(meX, meY, wx, wy, d + 0.25f)) : d;
+    // Whether a walk of `seconds` at `walk` along the unit way (wx, wy) ends outside the circle (cx, cy, r); only what is shut shortens the
+    // walk. dist: how far from the circle's centre it ends.
+    public static bool EndsOutside(float meX, float meY, float wx, float wy, float walk, float seconds, CombatGround g, float cx, float cy, float r, out float dist)
+    {
+        float d = OpenWalk(meX, meY, wx, wy, walk * seconds, g);
+        dist = Dist(meX + wx * d, meY + wy * d, cx, cy);
+        return dist >= r;
+    }
+    // the bit of a way in ManyMemory.DodgeShut: sixteen directions of the world
+    public static int WayBit(float wx, float wy) => 1 << (((int)Math.Round(Math.Atan2(wy, wx) * 8.0 / Math.PI) % 16 + 16) % 16);
+
+    // The dodge of the wind-up of u by where each way ends when it is over. The ways whose first step is shut, whose walk did not move
+    // (shut) are left out. The way on which the least of all the attacks foretold still hits me (AIHazardStep.Remains; tells not read: u alone);
+    // then one that ends outside u's zone; then DodgePick's order over the tiles really walked: outside, the fewest areas and what is shut, the
+    // longest run; inside, the fewest areas of the others that attack now, the farthest from u. Even: the nearer to the unit way (px, py). Not
+    // forced: nothing hits me and no area is crossed. No way at all: stand.
+    static void StrikePick(float meX, float meY, IReadOnlyList<ManyThreat> t, int u, float px, float py, CombatGround g, CombatScriptParams P, float walk, float swingLeft, int shut, IReadOnlyList<AIHazardStep.NonCombatTellThreat> tells, Func<float, float, int> shotCost, out float dx, out float dy, out bool forced, out string pick)
+    {
+        float secs = WalkSeconds(t[u].StrikeIn, swingLeft, P);
+        float len = Math.Max(0.5f, (float)Math.Ceiling(walk * secs * 2f - 1e-3f) / 2f);   // the walk, in the half tiles AreasOn looks at
+        bool built = g != null && g.Built, bestOut = false;
+        int bestLeft = int.MaxValue, best = int.MaxValue; float bestBy = -1f;
+        dx = 0f; dy = 0f; forced = true; pick = "shut!";
+        for (int k = 0; k < Ways; k++)
+        {
+            Way(px, py, k, out float wx, out float wy);
+            if (shut != 0 && (shut & WayBit(wx, wy)) != 0) continue;
+            if (built && !g.StepOk(meX, meY, wx, wy, P.StepLook, out _, out _, out _)) continue;
+            bool outside = EndsOutside(meX, meY, wx, wy, walk, secs, g, t[u].X, t[u].Y, t[u].Zone, out float dist);
+            int left = tells != null ? AIHazardStep.Remains(meX, meY, wx, wy, walk, swingLeft, g, tells, P) : outside ? 0 : 1;
+            if (shotCost != null) left += shotCost(wx, wy);
+            float run = built ? g.FreeRun(meX, meY, wx, wy, len + 0.5f) : len + 0.5f, by = outside ? run : dist;
+            int score = AreasOn(meX, meY, wx, wy, len, t, u, !outside, tells, shotCost != null, P) + (outside && run < len - 1e-3f ? 1 : 0);
+            if (left == 0 && outside && score == 0) { dx = wx; dy = wy; forced = false; pick = k == 0 ? "prefer" : DegWord[k]; return; }
+            bool better = left != bestLeft ? left < bestLeft : outside != bestOut ? outside : score != best ? score < best : by > bestBy + 1e-4f;
+            if (better) { bestLeft = left; bestOut = outside; best = score; bestBy = by; dx = wx; dy = wy; pick = (k == 0 ? "prefer" : DegWord[k]) + "!"; }
+        }
     }
 
     // design 3.7 (ranged): the line open > a charging kind outside its window last > the fewest shots left > the nearest; held ManyHoldSeconds
@@ -477,12 +587,12 @@ public static class AICombatMany
     public static int PickTarget(IReadOnlyList<ManyThreat> t, ManyMemory m, float now, bool melee, CombatScriptParams P)
     {
         int held = -1;
-        for (int i = 0; i < t.Count; i++) if (t[i].Id == m.TargetId && t[i].Kind != ManyKind.Unknown && t[i].Hp != 0) held = i;
+        for (int i = 0; i < t.Count; i++) if (t[i].Id == m.TargetId && t[i].Kind != ManyKind.Unknown && !t[i].NoTarget && t[i].Hp != 0) held = i;
         if (held >= 0 && now - m.TargetAt < P.ManyHoldSeconds) return held;
         int best = -1;
         for (int i = 0; i < t.Count; i++)
         {
-            if (t[i].Kind == ManyKind.Unknown) continue;
+            if (t[i].Kind == ManyKind.Unknown || t[i].NoTarget) continue;
             if (best < 0 || Better(t[i], t[best], melee)) best = i;
         }
         if (best >= 0 && t[best].Id != m.TargetId) { m.TargetId = t[best].Id; m.TargetAt = now; }
@@ -578,12 +688,18 @@ public static class AICombatMany
         o.Run = arun; o.BestRun = bestRun; o.LastWayKind = m.KiteWayKind; o.LastWayDeg = m.KiteWayDeg;
 
         // 1. dodge
-        int u = -1, hazardN = 0; float least = float.MaxValue;
-        for (int k = 0; k < t.Count; k++) if (t[k].Hazard) { hazardN++; if (t[k].HitIn < least) { least = t[k].HitIn; u = k; } }
+        int u = Urgent(t), hazardN = 0;
+        for (int k = 0; k < t.Count; k++) if (t[k].Hazard) hazardN++;
         if (u >= 0)
         {
-            DodgePick(i.MeX, i.MeY, t, u, i.G, P, out float dx, out float dy, out bool forced, out string pick);
-            o.Mode = ManyMode.Dodge; o.Dodging = true; o.DodgeBy = u; o.Forced = forced; o.Pick = pick; o.MoveX = dx; o.MoveY = dy; o.ShotWhy = "dodge";
+            // a dodge's walk that does not move: its way is shut until I move or the walk is tried again
+            if (!m.Stuck) m.DodgeShut = 0;
+            else if (m.LastMoved && m.LastDodgeBy >= 0 && i.Now - m.DodgeShutAt >= P.ManyStuckSeconds - 1e-4f) { m.DodgeShut |= WayBit(m.LastDodgeX, m.LastDodgeY); m.DodgeShutAt = i.Now; }
+            DodgePick(i.MeX, i.MeY, t, u, i.G, P, out float dx, out float dy, out bool forced, out string pick, i.DodgeWalk >= 0f ? i.DodgeWalk : i.WalkEff, i.SwingLeft, m.DodgeShut, i.Tells, i.ShotCost);
+            int strike = StrikeOf(t, u, i.ShotCost != null);
+            o.DodgeAsIs = strike >= 0 || TellsWeighed(t[u], i.Tells, i.ShotCost != null);
+            o.Mode = ManyMode.Dodge; o.Dodging = true; o.DodgeBy = strike >= 0 ? strike : u; o.Forced = forced; o.Pick = pick; o.MoveX = dx; o.MoveY = dy; o.ShotWhy = "dodge";
+            // the memory keeps the urgent one, whoever the way was picked by
             if (m.LastDodgeBy != t[u].Id) { m.Dodges++; m.DodgeChain++; if (forced) m.ForcedDodges++; }
             m.LastDodgeBy = t[u].Id; m.LastDodgeX = dx; m.LastDodgeY = dy; m.DodgeTime += dt;
             if (m.KiteRefAt >= 0f) m.KiteRefAt += dt;   // 검수 1 중요 2: the dodge's time is not the kite's
@@ -840,7 +956,7 @@ public static class AICombatMany
     public static void ApplyRangeDodgeThreat(ref ManyThreat t, bool rangeDodgeActive, bool isShooter, bool waits, float moveX, float moveY)
     {
         if (!RangeDodgeMoves(rangeDodgeActive, isShooter, waits, moveX, moveY)) return;
-        if (!t.Hazard) { t.Hazard = true; t.PreferX = moveX; t.PreferY = moveY; t.Need = 1f; t.HitIn = 0.2f; }
+        if (!t.Hazard) { t.Hazard = true; t.PreferX = moveX; t.PreferY = moveY; t.Need = 1f; t.HitIn = 0.2f; t.StrikeIn = 0f; t.ByShot = true; }
         t.ShotGateOk = false;
     }
 

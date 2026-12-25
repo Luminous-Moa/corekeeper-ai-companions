@@ -72,13 +72,18 @@ public sealed class MaintenanceMaterialDelta
     public int Before { get; }
     public int After { get; }
     public int Needed { get; }
+    // What the chests the station draws from held of the item: NearBefore -1 when the bag alone paid, NearAfter -1 when they could not be read again.
+    public int NearBefore { get; }
+    public int NearAfter { get; }
 
-    public MaintenanceMaterialDelta(string itemId, int before, int after, int needed)
+    public MaintenanceMaterialDelta(string itemId, int before, int after, int needed, int nearBefore = -1, int nearAfter = -1)
     {
         ItemId = itemId ?? "";
         Before = before;
         After = after;
         Needed = needed;
+        NearBefore = nearBefore;
+        NearAfter = nearAfter;
     }
 }
 
@@ -157,6 +162,7 @@ public sealed class MaintenanceResultFact
     public MaintenanceMaterialDelta[] Materials;
     public bool RepairBeforeLevel;
     public string StationMissingWhy = "";
+    public bool Reinforce;
     public bool Upgraded;
     public int BeforeLevel;
     public int AfterLevel;
@@ -212,7 +218,8 @@ public sealed class MaintenanceResultFact
         MaintenanceItemFact beforeItem,
         MaintenanceItemFact afterItem,
         MaintenanceMaterialDelta[] materials,
-        string stationMissingWhy = "")
+        string stationMissingWhy = "",
+        bool reinforce = false)
         => new MaintenanceResultFact
         {
             Kind = MaintenanceResultKind.Outcome,
@@ -224,6 +231,7 @@ public sealed class MaintenanceResultFact
             AfterItem = afterItem ?? MaintenanceItemFact.Empty,
             Materials = CopyArray(materials),
             StationMissingWhy = stationMissingWhy ?? "",
+            Reinforce = reinforce,
         };
 
     public static MaintenanceResultFact UpgradeOutcome(bool upgraded, MaintenanceMaterialDelta[] materials, bool repairBeforeLevel)
@@ -383,6 +391,7 @@ public static class AIMaintenanceFacts
         Materials = MaintenanceResultFact.CopyArray(r.Materials),
         RepairBeforeLevel = r.RepairBeforeLevel,
         StationMissingWhy = r.StationMissingWhy ?? "",
+        Reinforce = r.Reinforce,
         Upgraded = r.Upgraded,
         BeforeLevel = r.BeforeLevel,
         AfterLevel = r.AfterLevel,
@@ -415,30 +424,38 @@ public static class AIMaintenanceFacts
         if (materials != null && materials.Length > 0)
         {
             var parts = new string[materials.Length];
-            for (int i = 0; i < materials.Length; i++)
-            {
-                var m = materials[i];
-                int delta = m.Before > m.After ? m.Before - m.After : 0;
-                parts[i] = $"{m.ItemId} 가방·파우치 {m.Before}→{m.After}, 실제 감소 {delta}, 요청 비용 {m.Needed}";
-            }
+            for (int i = 0; i < materials.Length; i++) parts[i] = MaterialChange(materials[i]);
             core = string.Join(" / ", parts);
         }
-        return repairBeforeLevel ? core + "; 레벨 변화를 보기 전에 일반 수리를 게시해 그 재료 소비가 위 감소에 섞였을 수 있음" : core;
+        return repairBeforeLevel ? core + "; 레벨 변화를 보기 전에 일반 수리나 강화를 게시해 그 재료 소비가 위 감소에 섞였을 수 있음" : core;
+    }
+    private static string MaterialChange(MaintenanceMaterialDelta m)
+    {
+        int bag = Math.Max(0, m.Before - m.After);
+        string head = $"{m.ItemId} 가방·파우치 {m.Before}→{m.After}";
+        if (m.NearBefore < 0) return $"{head}, 실제 감소 {bag}, 요청 비용 {m.Needed}";
+        head += $"·{AIStockScope.NearSmeltLabel} {m.NearBefore}→";
+        return m.NearAfter < 0
+            ? $"{head}못 읽음, 실제 감소는 가방 {bag}까지 확인, 요청 비용 {m.Needed}"
+            : $"{head}{m.NearAfter}, 실제 감소 {bag + Math.Max(0, m.NearBefore - m.NearAfter)}, 요청 비용 {m.Needed}";
     }
 
-    public static string RenderRepairHead(bool confirmed, bool lateObserver)
-        => lateObserver
+    public static string RenderRepairHead(bool confirmed, bool lateObserver, bool reinforce = false)
+        => reinforce ? lateObserver
+                ? (confirmed ? "게시한 강화의 실제 내구도 변화 확인" : "게시한 강화 요청 소비 확인; target 변화 미확인")
+                : (confirmed ? "실제 내구도 변화 확인; 재료 결과는 별도" : "요청 처리 확인, 강화 상태 변화 미확인")
+            : lateObserver
             ? (confirmed ? "게시한 일반 수리의 실제 내구도 변화 확인" : "게시한 일반 수리 요청 소비 확인; target 변화 미확인")
             : (confirmed ? "실제 내구도 변화 확인; 재료 결과는 별도" : "요청 처리 확인, 수리 상태 변화 미확인; 재요청 없음");
 
     public static string RenderRepairBody(MaintenanceResultFact r)
     {
-        if (r == null || !r.SlotReadable) return "수리 대상 슬롯 미관측";
+        if (r == null || !r.SlotReadable) return r?.Reinforce == true ? "강화 대상 슬롯 미관측" : "수리 대상 슬롯 미관측";
         return $"장비 {MaintenanceItemFact.RenderText(r.BeforeItem)}→{MaintenanceItemFact.RenderText(r.AfterItem)}, 내구도 변화 {(r.Confirmed ? "확인" : "미확인")}. {RenderMaterialChanges(r.Materials)}";
     }
 
     public static string RenderUpgradeHead(bool upgraded)
-        => upgraded ? "정확한 레벨 변화와 main 가방 회수1 확인" : "미강화 원본 main 회수1 확인; upgrade 성공 아님";
+        => upgraded ? "정확한 레벨 변화와 main 가방 회수1 확인" : "업그레이드 안 된 원본 main 회수1 확인; upgrade 성공 아님";
 
     public static string RenderSalvageBody(MaintenanceResultFact r)
     {
@@ -480,7 +497,7 @@ public static class AIMaintenanceFacts
                 string tail = r.LateObserver && !string.IsNullOrEmpty(r.StationMissingWhy)
                     ? ". 시설 현재 관측: " + r.StationMissingWhy + "; 시설 buffer는 읽지 않음"
                     : "";
-                return RenderRepairHead(r.Confirmed, r.LateObserver) + ". " + RenderRepairBody(r) + tail;
+                return RenderRepairHead(r.Confirmed, r.LateObserver, r.Reinforce) + ". " + RenderRepairBody(r) + tail;
             }
             case MaintenanceResultDetailKind.UpgradeOutcome:
                 return RenderUpgradeHead(r.Upgraded) + ". " + RenderMaterialChanges(r.Materials, r.RepairBeforeLevel);

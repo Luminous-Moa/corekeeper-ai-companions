@@ -88,7 +88,7 @@ export function goalShape(g, warn, at = 'goal') {
     else if (g.from !== undefined) return 'from is only for maintain salvage';
   }
   if (g.do === 'maintain') {
-    if (!['repair', 'upgrade', 'recover', 'salvage'].includes(g.mode)) return 'maintain mode must be repair/upgrade/recover/salvage';
+    if (!['repair', 'reinforce', 'upgrade', 'recover', 'salvage'].includes(g.mode)) return 'maintain mode must be repair/reinforce/upgrade/recover/salvage';
     if (Object.hasOwn(g, 'from') && g.from === null) delete g.from;
     else if (g.from !== undefined) {
       if (g.mode !== 'salvage') return 'maintain from is only for salvage';
@@ -133,7 +133,7 @@ export function goalShape(g, warn, at = 'goal') {
       if (g.slots != null) return 'maintain repair cannot specify both slots and all';
       if (Object.hasOwn(g, 'count') && g.count != null) return 'maintain repair cannot specify count with all';
     }
-    if (g.mode === 'upgrade' && (!g.item || g.item === 'null' || g.slot == null)) return 'maintain upgrade needs both item and slot';
+    if ((g.mode === 'reinforce' || g.mode === 'upgrade') && (!g.item || g.item === 'null' || g.slot == null)) return `maintain ${g.mode} needs both item and slot`;
     // 분해: 단건(item + slot), 가방 복수(slots), [안 씀] 상자 일괄(from:"unused" + 선택 item/count)
     if (g.mode === 'salvage') {
       if (g.from === 'unused') {
@@ -353,18 +353,17 @@ export function shape(a, warn, drops) {
       if (Object.keys(a.valuable).length === 0) delete a.valuable;
     }
   }
-  // 안 쓰는 물건 정리 X2b (2026-11-19, design.md 4-3): "stash": {"<ObjectID>": true | false | 0 … 9999} — what of each named item stays in
-  // the bag at this plan's tidies (true: all in, false: none put — kept past the plan's end up to 60 min, 가방 남김 D5; n: n kept). Like valuable: an entry of a bad name or value
-  // is dropped (the rest stays), a non-object or an empty one too. The mod reads it the same way (AIPlanProtocol.StashNameOk · StashValueOf)
-  // and refuses gear names and the 31st on by name in its next report
-  if (a.stash != null) {
-    if (typeof a.stash !== 'object' || Array.isArray(a.stash)) { drop(`stash ${show(a.stash)} 뺌(객체가 아님: {"<ObjectID>": true|false|0~9999} 꼴)`); delete a.stash; }
+  // "lock": {"<ObjectID>": true | false | 0 … 9999} — how much of each named item a store without an item keeps in the bag (true: all,
+  // n: n of them, false / 0: unlocked). Like valuable: an entry of a bad name or value is dropped (the rest stays), a non-object or an
+  // empty one too. The mod reads it the same way (AIPlanProtocol.LockNameOk · LockValueOf) and refuses gear names and a new item past 30
+  if (a.lock != null) {
+    if (typeof a.lock !== 'object' || Array.isArray(a.lock)) { drop(`lock ${show(a.lock)} 뺌(객체가 아님: {"<품목>": 남길 수|true|false} 꼴)`); delete a.lock; }
     else {
-      for (const [k, v] of Object.entries(a.stash)) {
-        const why = !ITEM_NAME.test(k) ? NAME_WHY : !(typeof v === 'boolean' || (Number.isInteger(v) && v >= 0 && v <= 9999)) ? '값은 true·false나 0~9999 정수' : null;
-        if (why) { drop(`stash의 ${show(k)}: ${show(v)} 뺌(${why})`); delete a.stash[k]; }
+      for (const [k, v] of Object.entries(a.lock)) {
+        const why = !ITEM_NAME.test(k) ? NAME_WHY : !(typeof v === 'boolean' || (Number.isInteger(v) && v >= 0 && v <= 9999)) ? '값은 남길 수(0~9999 정수)·true·false' : null;
+        if (why) { drop(`lock의 ${show(k)}: ${show(v)} 뺌(${why})`); delete a.lock[k]; }
       }
-      if (Object.keys(a.stash).length === 0) delete a.stash;
+      if (Object.keys(a.lock).length === 0) delete a.lock;
     }
   }
   // 안 쓰는 물건 정리 X6 (2026-11-19, design.md 4-3, 결정 N3): "gear": {"u1": "keep" | "share" | "unused"} — the LLM's judgment of the gear pieces
@@ -380,6 +379,20 @@ export function shape(a, warn, drops) {
         if (why) { drop(`gear의 ${show(k)}: ${show(v)} 뺌(${why})`); delete a.gear[k]; } else a.gear[k] = w;
       }
       if (Object.keys(a.gear).length === 0) delete a.gear;
+    }
+  }
+  // "gone": {"f12": "forget"} — base facilities gone from their tile that are forgotten, by the number of their row in
+  // state.world.base_gone. Read like gear: an entry of a bad key (^f[0-9]{1,6}$) or value is dropped (the rest stays), a non-object
+  // or an empty one too. The mod reads it the same way (AIPlanProtocol.GoneKeyOf · GoneValueOk)
+  if (a.gone != null) {
+    if (typeof a.gone !== 'object' || Array.isArray(a.gone)) { drop(`gone ${show(a.gone)} 뺌(객체가 아님: {"f12": "forget"} 꼴)`); delete a.gone; }
+    else {
+      for (const [k, v] of Object.entries(a.gone)) {
+        const w = typeof v === 'string' ? v.trim().toLowerCase() : null;
+        const why = !/^f[0-9]{1,6}$/.test(k) ? '번호는 state.world.base_gone의 f12 꼴' : w !== 'forget' ? '값은 forget' : null;
+        if (why) { drop(`gone의 ${show(k)}: ${show(v)} 뺌(${why})`); delete a.gone[k]; } else a.gone[k] = w;
+      }
+      if (Object.keys(a.gone).length === 0) delete a.gone;
     }
   }
   // 2026-11-08 목표계층: "step" (keep / ask only; the mod refuses it with set / hold and says so in the next report)

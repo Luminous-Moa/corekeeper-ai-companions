@@ -37,7 +37,7 @@ public static class AIChoiceHead
             case "farm":
                 return p1 == "hoe" || p1 == "water" || p1 == "plant" || p1 == "harvest" || p1 == "fill" ? p1 : "";
             case "maintain":
-                return p1 == "repair" || p1 == "salvage" || p1 == "upgrade" || p1 == "recover" || p1 == "salvage_return" ? p1 : "";
+                return p1 == "repair" || p1 == "reinforce" || p1 == "salvage" || p1 == "upgrade" || p1 == "recover" || p1 == "salvage_return" ? p1 : "";
             case "inventory":
                 switch (p1)
                 {
@@ -81,8 +81,9 @@ public static class AIChoiceHead
             case "cookwait": return "요리 대기";
             case "farm": return mode == "hoe" ? "밭 갈기" : mode == "water" ? "물 주기" : mode == "plant" ? "심기" : mode == "harvest" ? "수확" : mode == "fill" ? "물 채우기" : "농사";
             case "farmwait": return "농사 대기";
+            case "dropwait": return "줍기 대기";
             case "maintain":
-                return mode == "repair" ? "수리" : mode == "salvage" ? "분해" : mode == "upgrade" ? "강화"
+                return mode == "repair" ? "수리" : mode == "reinforce" ? "강화" : mode == "salvage" ? "분해" : mode == "upgrade" ? "업그레이드"
                     : mode == "recover" ? "정비 회수" : mode == "salvage_return" ? "분해대 회수" : "정비";
             case "inventory":
                 switch (mode)
@@ -246,6 +247,7 @@ public static class AIChoiceHead
             case "smeltwait":
             case "cookwait":
             case "farmwait":
+            case "dropwait":
             case "sleep":
             case "doorclose":
             case "edgefill":

@@ -7,7 +7,7 @@
     "take": { "ko": "상자에서 꺼내기", "brief": ["b.r.inventory", "b.do.store"] },
     "store": { "ko": "상자에 보관", "brief": ["b.do.store", "b.r.inventory"] },
     "equip": { "ko": "가방·장비(장착·해제·들기·버리기·건네기)", "brief": ["b.r.inventory"] },
-    "maintain": { "ko": "장비 수리·업그레이드", "brief": ["b.do.maintain"] },
+    "maintain": { "ko": "장비 수리·강화·업그레이드", "brief": ["b.do.maintain"] },
     "recover_grave": { "ko": "내 무덤 열기", "brief": ["b.do.grave"] },
     "avoid": { "ko": "피할 곳 지정(답의 avoid 칸)", "brief": ["b.avoid"] },
     "place": { "ko": "놓기", "brief": ["b.do.place"] },

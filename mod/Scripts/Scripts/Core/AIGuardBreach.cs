@@ -80,6 +80,7 @@ public sealed class GuardBreachWall
 public sealed class GuardBreachPlan
 {
     public GuardWayKind Kind;
+    public CombatEntityKey Foe = CombatEntityKey.Null;   // the enemy this plan goes to, written when the plan is taken up
     public float EstimatedSeconds;
     public (int x, int y)? FirstDoor;
     // First closed door encountered after the last wall segment (or overall when Walls is empty).

@@ -12,7 +12,8 @@ using System.Text;
 public enum StepPath { Finished, UpperStop, ExecBlocked, Unconfirmed, CannotStart, Orphaned, AreaEnd, SoftFail, EmptyPass, Defer, Cleared }
 public enum StepHandling { None = 0, SoftSkipped, EmptyPassed, K1PutBack, RetriedOtherChest }
 public enum StepWhy { None, MaterialShort, NoChestRoom, NotInChest, NoRecipient, NotTaken, NoSpot, NoItem, Stalled,
-                      NothingToDo, RuleGap, GroundMismatch, HeldTiles, GoalLost, Unconfirmed, WrongWhere, RootCovered, ToolWeak, BagNoRoom, ShareShort, ChestNoWay, ChestUnknown }
+                      NothingToDo, RuleGap, GroundMismatch, HeldTiles, GoalLost, Unconfirmed, WrongWhere, RootCovered, ToolWeak, BagNoRoom, ShareShort, ChestNoWay, ChestUnknown,
+                      BossFirepower, BossDefeat, BossMissing, BossUnsupported }
 
 // The facts an end path fills in (values only)
 public struct StepEndIn
@@ -83,6 +84,7 @@ public sealed class StepResult
     public int GoalRev;                            // goal revision of the ending execution (0 when no goal run started)
     public int DoneN = -1, DoneM = -1;
     public string What = "", Where = "", Change = "", Basis = "", BasisCore = "";   // the reason: what, where, what change would undo it, the basis
+    public string Facility = "";                   // the fact of a gone base facility the blocked step needs (AIFacilityLines.Fact): said in front of What (EffectiveWhat)
     public List<(int x, int y, string ground)> CutTiles;
     public (string tiles, string layers) AreaGround;
     public string EndWhy;
@@ -170,6 +172,7 @@ public sealed class StepResult
         copy.DoneN = src.DoneN;
         copy.DoneM = src.DoneM;
         copy.What = src.What;
+        copy.Facility = src.Facility;
         copy.Where = src.Where;
         copy.Change = src.Change;
         copy.Basis = src.Basis;
@@ -351,15 +354,18 @@ public static class AIStepRefusal
     public struct Mark
     {
         public bool Met, WhereBound;
+        public StepWhy Kind;
         public List<string> RelatedItems;
     }
     public static bool Met { get; private set; }
     public static bool WhereBound { get; private set; }
+    public static StepWhy Kind { get; private set; }
     private static List<string> _relatedItems;
     public static IReadOnlyList<string> RelatedItems => _relatedItems;
-    public static void Clear() { Met = false; WhereBound = false; _relatedItems = null; }
+    public static void Clear() { Met = false; WhereBound = false; Kind = StepWhy.None; _relatedItems = null; }
     public static string MetWords(string words) { Met = true; return words; }
     public static string WhereWords(string words) { if (words != null) WhereBound = true; return words; }
+    public static string WhyWords(string words, StepWhy kind) { if (words != null && kind != StepWhy.None) Kind = kind; return words; }
     public static string ItemWords(string words, params string[] items)
     {
         if (words != null) AddItems(items);
@@ -383,6 +389,7 @@ public static class AIStepRefusal
         {
             Met = Met,
             WhereBound = WhereBound,
+            Kind = Kind,
             RelatedItems = _relatedItems == null ? new List<string>() : new List<string>(_relatedItems),
         };
         Clear();
@@ -551,6 +558,10 @@ public static partial class AIStepResult
             case StepWhy.WrongWhere: return "wrong_where";
             case StepWhy.RootCovered: return "root_covered";
             case StepWhy.ToolWeak: return "tool_weak";
+            case StepWhy.BossFirepower: return "boss_firepower";
+            case StepWhy.BossDefeat: return "boss_defeat";
+            case StepWhy.BossMissing: return "boss_missing";
+            case StepWhy.BossUnsupported: return "boss_unsupported";
             default: return "";
         }
     }
@@ -567,6 +578,7 @@ public static partial class AIStepResult
             case "craft": case "smelt": return "cannot_craft";
             case "give": return "no_target";
             case "place": return "no_spot";
+            case "hunt": return "boss_missing";
             default: return "";
         }
     }
@@ -668,7 +680,7 @@ public static partial class AIStepResult
     // "막힘(된 칸 0/9)"
     public static string Head(StepResult r) => r == null ? "" : r.Word + (r.DoneM >= 0 ? $"(된 칸 {r.DoneN}/{r.DoneM})" : "");
 
-    public const string RemainingStoreBlockedNote = "같은 기지의 남은 보관 단계도 빈 상자 자리가 부족할 수 있음(상자 공간 확인 필요)";
+    public const string RemainingStoreBlockedNote = "같은 기지의 남은 보관 단계도 상자 빈칸이 부족할 수 있음";
 
     // Appends a factual note to Basis when a store step fails for chest room shortage and a remaining plan step targets the same base.
     public static void NoteRemainingStoreBlocked(StepResult r, IList<(string Do, string Where)> rest, Func<string, string> baseIdOf, string currentWhere)
@@ -719,8 +731,14 @@ public static partial class AIStepResult
         if (r == null) return "";
         string what = r.What ?? "";
         if (r.LiveNoPathActive && !HasPhrase(what, AIFacilityNoPath.StillLiveLine))
-            return string.IsNullOrEmpty(what) ? AIFacilityNoPath.StillLiveLine : what + " · " + AIFacilityNoPath.StillLiveLine;
-        return what;
+            what = string.IsNullOrEmpty(what) ? AIFacilityNoPath.StillLiveLine : what + " · " + AIFacilityNoPath.StillLiveLine;
+        return WithFacility(r.Facility, what);
+    }
+    // a blocked step's reason behind the fact of the gone facility it needs ("" none: the reason as it is)
+    public static string WithFacility(string fact, string why)
+    {
+        if (string.IsNullOrEmpty(fact)) return why;
+        return string.IsNullOrEmpty(why) ? fact : fact + " " + why;
     }
 
     public static bool HasCompleteFailureReason(StepResult r)

@@ -19,12 +19,27 @@ import { createItemNames } from './item-names.mjs';
 export const CAP_WORDS = '검색은 한 판단에';
 
 // Keep the raw and decoded versions of one reply together, including on a re-ask.
-export function answerFields(a, last, calls, itemNames = createItemNames(null), maxQ = 3) {
-  const { answer, raw, drops, error, prefetch } = itemNames.decodeAnswer(a, maxQ);
+export function answerFields(a, last, calls, itemNames = createItemNames(null), maxQ = 3, { stripStrategy = false } = {}) {
+  const { answer, raw, drops, error, prefetch } = itemNames.decodeAnswer(a, maxQ, { stripStrategy });
   // Always replace the earlier request, including when the recheck omitted it.
   const recallKeep = a?.recall_keep === undefined ? null
     : Array.isArray(a.recall_keep) ? a.recall_keep.filter(id => typeof id === 'string') : [];
-  return { answer, raw, nameDrops: drops, nameError: error, prefetch, recallKeep, last, callIdx: calls.length - 1 };
+  let strategySignal = null;
+  if (stripStrategy) {
+    const alignRaw = typeof a?.strategy_align === 'string' ? a.strategy_align.trim().toLowerCase() : '';
+    const sigRaw = typeof a?.strategy_signal === 'string' ? a.strategy_signal.trim().toLowerCase() : '';
+    const validAlign = ['follow', 'detour', 'done', 'blocked'].includes(alignRaw) ? alignRaw : '';
+    const explicitSig = ['done', 'blocked'].includes(sigRaw) ? sigRaw : '';
+    const validSig = ['done', 'blocked'].includes(validAlign) ? validAlign : explicitSig;
+    if (validAlign || validSig) {
+      strategySignal = {
+        align: validSig || validAlign,
+        signal: validSig || null,
+        note: typeof a?.strategy_note === 'string' ? a.strategy_note.trim() : '',
+      };
+    }
+  }
+  return { answer, raw, nameDrops: drops, nameError: error, prefetch, recallKeep, strategySignal, last, callIdx: calls.length - 1 };
 }
 
 function allTopJson(text) {
@@ -72,7 +87,7 @@ export function firstJson(text) {
 // lasting: the block of lasting.mjs ("오래 가는 것"), after the search note and before the last blank line — just above
 // the lines that ask for the answer, with numberLast or without.
 // None given: the turn is the same bytes as before.
-export function reportTurn(b, { index = '', prefetched = '', searchNote = '', facts = '', lead = '', numberLast = false, lasting = '' } = {}) {
+export function reportTurn(b, { index = '', prefetched = '', searchNote = '', facts = '', lead = '', numberLast = false, strategy = '', lasting = '' } = {}) {
   const num = `보고 번호 ${b.report_id}, 목표 수정 번호 ${b.goal_rev}.`;
   const gear = b.report?.state?.body?.tidy_ask?.gear;
   const tidy = Array.isArray(gear) && gear.length
@@ -87,6 +102,7 @@ export function reportTurn(b, { index = '', prefetched = '', searchNote = '', fa
     ...(index ? ['', index] : []),
     ...(prefetched ? ['', prefetched] : []),
     ...(searchNote ? ['', searchNote] : []),
+    ...(strategy ? ['', strategy] : []),
     ...(lasting ? ['', lasting] : []),
     '',
     ...(numberLast ? [num] : []),
@@ -107,12 +123,26 @@ export function composeTurn(baseTurn, rounds, { searchesLeft, budget, forceFinal
   return parts.join('\n');
 }
 
+// Follow-up text for stateful multi-turn sessions where earlier rounds are already in the session history.
+export function composeFollowUp(newRounds, { startIdx = 0, searchesLeft, budget, forceFinal, forceWhy }) {
+  const parts = [];
+  newRounds.forEach((r, i) => {
+    parts.push(`너의 검색 요청 (${startIdx + i + 1}/${budget}): ${JSON.stringify(r.request)}`);
+    parts.push(`검색 결과:\n${r.result}`);
+  });
+  if (forceFinal) parts.push(`${forceWhy || '이번 차례의 추가 검색 한도에 도달했다.'} 지금까지 확인한 내용으로 set/keep/hold/ask 중 하나를 답할 차례다.`);
+  else if (newRounds.length) parts.push(`남은 검색 가능 횟수: ${searchesLeft}번. 이미 확인한 내용은 위 결과를 참고하고, 충분하면 set/keep/hold/ask로 답한다.`);
+  return parts.join('\n');
+}
+
 export async function recallLoop({
-  chat,                      // async (turnText, timeoutSec) -> {ok, text, ms, detail, usage}
+  chat,                      // async (turnText, timeoutSec, meta?) -> {ok, text, ms, detail, usage}
   runQueries,                // (queries) -> {text, log}
   itemNames = createItemNames(null), protectedNames = [],
+  stripStrategy = false,
   baseTurn,                  // the first turn (report, memory_index, prefetched)
   recvAt,                    // ms: when the bridge got the request
+  searchStartAt = recvAt,    // ms: start of the search window (shifted when a synchronous pre-step ran before this loop)
   now = () => Date.now(),
   deadlineMs = 120000,
   budget = 2,                // searches per decision for this member
@@ -131,7 +161,7 @@ export async function recallLoop({
   const rounds = [];         // {request, result, log, ms}
   const calls = [];          // {ms, ok, timeoutSec, chars}
   let searchesLeft = noSearch ? 0 : budget;
-  let forceFinal = false, forceWhy = '', capHit = false, deadlineHit = false;
+  let forceFinal = false, forceWhy = '', capHit = false, deadlineHit = false, sentRoundIdx = 0;
   const out = (o) => ({ rounds, calls, searches: rounds.length, capHit, deadlineHit, ...o });
 
   for (;;) {
@@ -147,15 +177,19 @@ export async function recallLoop({
     s = Math.floor(s);
     if (s < minCallSec) { deadlineHit = true; return out({ error: 'timeout', detail: `판단 마감(${Math.round(deadlineMs / 1000)}초)까지 남은 시간이 모자람` }); }
     const turn = composeTurn(baseTurn, rounds, { searchesLeft, budget, forceFinal, forceWhy });
+    const followUp = calls.length > 0
+      ? composeFollowUp(rounds.slice(sentRoundIdx), { startIdx: sentRoundIdx, searchesLeft, budget, forceFinal, forceWhy })
+      : null;
+    sentRoundIdx = rounds.length;
     for (const rd of rounds) rd.sent = true;
-    const r = await chat(turn, s);
+    const r = await chat(turn, s, { followUp });
     calls.push({ ms: r.ms, ok: r.ok, timeoutSec: s, chars: turn.length, usage: r.usage || null });
     if (aborted()) return out({ error: 'aborted', detail: '모드가 연결을 끊음', last: r });
     if (!r.ok) return out({ error: 'cli', last: r });
     const a = firstJson(r.text);
     if (!a || a.decision !== 'recall') {
       if (!a) return out({ answer: null, last: r });
-      return out(answerFields(a, r, calls, itemNames, maxQ));
+      return out(answerFields(a, r, calls, itemNames, maxQ, { stripStrategy }));
     }
     // a recall
     if (forceFinal) {
@@ -165,7 +199,7 @@ export async function recallLoop({
     const leftNow = (deadline - now()) / 1000;
     const why = noSearch ? `${noSearchWhy || '이번 판단에는 검색을 할 수 없다'}. 검색은 더 할 수 없다.`
       : searchesLeft <= 0 ? `${CAP_WORDS} ${budget}번까지다. 검색은 더 할 수 없다.`
-      : now() - recvAt > searchWindowMs ? '판단을 시작한 지 오래되어 검색은 더 할 수 없다.'
+      : now() - searchStartAt > searchWindowMs ? '판단을 시작한 지 오래되어 검색은 더 할 수 없다.'
         : leftNow < p90Sec * 2 + reserveSec ? '남은 시간이 모자라 검색은 더 할 수 없다.' : '';
     if (why) { forceFinal = true; forceWhy = why; if (!noSearch && searchesLeft <= 0) capHit = true; continue; }
     const t0 = now();

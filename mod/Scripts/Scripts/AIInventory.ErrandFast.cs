@@ -166,8 +166,31 @@ public sealed partial class InventorySkill
         AIInventory.Completed(world, player, _move, reason);
     }
 
+    private bool UseSwapDisplaced => DirectUse && _move.from != _move.to && _move.beforeTo.objectID != ObjectID.None;
+
+    // The displaced item lies in the source slot, and the hotbar slot holds the used item or nothing.
+    private bool UseSwapInPlace(ContainedObjectsBuffer from, ContainedObjectsBuffer to)
+        => AIInventory.Identity(from, _move.beforeTo) && (to.objectID == ObjectID.None || AIInventory.Identity(to, _move.beforeFrom));
+
+    // A use cut off or failed asks once for the swap back when its hotbar swap is in place or still waits to be processed
+    // (the server processes one request a tick in order, so the swap back runs after it). The result is not awaited.
+    private void RestoreOnCut(World world)
+    {
+        if (!UseSwapDisplaced || _useRestore || Status == SkillStatus.Done || !_sent || world == null || !world.IsCreated) return;
+        Entity player = _usePlayer != Entity.Null ? _usePlayer : _move.toEntity;
+        if (!AIInventory.Read(world, player, _move.from, out var from) || !AIInventory.Read(world, player, _move.to, out var to)) return;
+        bool waiting = _postedTick.IsValid && !AICraft.UIActionSettled(world, player, _postedTick)
+            && from.EqualsExact(_move.beforeFrom) && to.EqualsExact(_move.beforeTo);
+        if (!waiting && !UseSwapInPlace(from, to)) return;
+        _useRestore = QueueObservedOrFallback(world, player, Create.Swap(player, player, _move.from, _move.to), out _);
+        string note = _useRestore ? " · 원래 핫바로 되돌리기 요청함" : " · 원래 핫바로 되돌리기 요청을 넣지 못함";
+        if (Status == SkillStatus.Failed) SetFailure(ResolveFailure().WithSuffix(note));
+        else Reason += note;
+    }
+
     private void CleanupUseRestore(World world)
     {
+        RestoreOnCut(world);
         if (!DirectUse || _useCompletedMarked || world == null || !world.IsCreated || _move == null) return;
         if (!_useMarkCompleted && ConfirmedWork <= 0) return;
         Entity player = _usePlayer != Entity.Null ? _usePlayer : _move.toEntity;
@@ -198,11 +221,10 @@ public sealed partial class InventorySkill
     private BodyInput EndUse(World world, Entity player, float now, SkillStatus status, string reason, string reasonShape = null, bool markCompleted = false)
     {
         _usePlayer = player;
-        if (DirectUse && _move.from != _move.to && _move.beforeTo.objectID != ObjectID.None
+        if (UseSwapDisplaced
             && AIInventory.Read(world, player, _move.from, out var nowFrom)
-            && AIInventory.Identity(nowFrom, _move.beforeTo)
             && AIInventory.Read(world, player, _move.to, out var nowToBefore)
-            && (nowToBefore.objectID == ObjectID.None || AIInventory.Identity(nowToBefore, _move.beforeFrom)))
+            && UseSwapInPlace(nowFrom, nowToBefore))
         {
             var swapBack = Create.Swap(player, player, _move.from, _move.to);
             if (QueueObservedOrFallback(world, player, swapBack, out var restoreTick))

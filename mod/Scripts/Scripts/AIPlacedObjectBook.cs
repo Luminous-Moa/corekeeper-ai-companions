@@ -1,11 +1,13 @@
 // AIPlacedObjectBook — 기지 설계 ②단계 N0 (설계 2026-11-16-기지설계-2단계 design.md 3.2 '장부', 4.5, 6장 N0): the game side of the
 // world's placed-object ledger (Core/AIPlacedObjects.cs, AIPlayers/<world>/placed-objects.json). Always on (no switch: the ledger is
-// written with the base design and its ②단계 switches off, so the objects placed before they run are known). Reached from
-// PlaceSkill's three confirms only (AIPlace.cs: a chest, a pot, a station seen placed by this member). It changes no behaviour: the
-// ledger in memory, one file written 5 s later off the game thread (AIBatchWriter, as the wall ledger), never an exception out.
-//   Note        a station / chest / pot seen placed at the tile of its entity position → a row (by this member, origin ai)
-//   ForgetRead  the base design's map read (AIBasePlan.ReadDone): the rows inside the read with no object of their item now dropped
+// written with the base design and its ②단계 switches off, so the objects placed before they run are known). The one writer of the
+// file: the ledger in memory, one file written 5 s later off the game thread (AIBatchWriter, as the wall ledger), never an exception out.
+//   Note        a station / chest / pot seen placed at the tile of its entity position (PlaceSkill's three confirms, AIPlace.cs) → a row
+//               (by this member, origin ai); the other facility the ledger had there and the line this one closes: AIFacilityBook.Placed
+//   ForgetRead  the base design's map read (AIBasePlan.ReadDone): the rows inside the read with no object of their item now dropped —
+//               the ones the facility looks judge (AIFacilityBook) are left to them
 //   Ledger      the world's ledger (null while its file is not read or is broken) — the base design reads it only with a ②단계 switch on
+//   Changed     the ledger changed by a facility look (AIFacilityBook): written with the next batch
 //   FlushNow    as the wall ledger's (called from AIPlacedWallBook.FlushNow, so the world left writes both batches)
 using System;
 using System.Collections.Generic;
@@ -49,14 +51,19 @@ public static class AIPlacedObjectBook
             var t = AIBody.TileOf(pos);
             string by = AIAgent.Cur?.Name ?? "";
             long unix = DateTimeOffset.UtcNow.ToUnixTimeSeconds(); string origin = movedPerson ? AIPlacedObjects.Unknown : AIPlacedObjects.Ai;
-            if (!book.Note(t.x, t.y, item.ToString(), by, origin, unix, movedPerson ? unix : 0, bases)) return;
+            bool Put() => book.Note(t.x, t.y, item.ToString(), by, origin, unix, movedPerson ? unix : 0, bases);
+            List<FacilityEvent> changes = null;
+            if (!(_read && !_broken ? AIFacilityBook.Placed(book, t.x, t.y, item, Put, out changes) : Put())) return;
+            origin = book.At(t.x, t.y)?.Origin ?? origin;   // unknown when it stands for one no member had placed
             AIPlayerSpikeMod.Log($"PLACEDOBJ note {item} ({t.x},{t.y}) by={by} origin={origin}{(movedPerson ? " moved" : "")} — {book.Count} object(s){(_read ? "" : " (file not read yet: not saved)")}");
             Save(w, book);
+            AIFacilityBook.Follow(changes);
         }
         catch (Exception e) { AIPlayerSpikeMod.LogError("PLACEDOBJ: note failed", e); }
     }
 
-    /// <summary>TPC R1 (결함 후보 5): an object of item moved away from (x, y) by a base move — that tile's row of item dropped at once.</summary>
+    /// <summary>TPC R1 (결함 후보 5): an object of item taken off (x, y) by a base move (AIBaseTidyRun.Off) — that tile's row of item dropped at
+    /// once, or the line that waits opened for it closed.</summary>
     public static void Moved(int x, int y, string item)
     {
         try
@@ -64,15 +71,22 @@ public static class AIPlacedObjectBook
             string w = AIPlayerSpikeMod.WorldId;
             if (string.IsNullOrEmpty(w)) return;
             var book = Book(w);
-            var row = book.At(x, y);
-            if (row == null || row.Item != item || !book.Remove(x, y)) return;
+            if (!AIFacilityLedger.Leave(book, x, y, item, out var line)) return;
             AIPlayerSpikeMod.Log($"PLACEDOBJ forget ({x},{y}) moved away");
             Save(w, book);
+            if (line != null) AIFacilityBook.Follow(new List<FacilityEvent> { line });
         }
         catch (Exception e) { AIPlayerSpikeMod.LogError("PLACEDOBJ: moved forget failed", e); }
     }
 
-    // the base design's map read (AIBasePlan.ReadDone, game thread): the rows inside the read with no object of their item dropped
+    /// <summary>A facility look changed the ledger given by Ledger: written with the next batch.</summary>
+    public static void Changed(AIPlacedObjects book)
+    {
+        if (_world != null && ReferenceEquals(book, _book)) Save(_world, book);
+    }
+
+    // the base design's map read (AIBasePlan.ReadDone, game thread): the rows inside the read with no object of their item dropped, but
+    // those the facility looks judge (a broken file: all of them)
     public static void ForgetRead(AreaInput a)
     {
         try
@@ -80,7 +94,7 @@ public static class AIPlacedObjectBook
             string w = AIPlayerSpikeMod.WorldId;
             if (string.IsNullOrEmpty(w) || a == null) return;
             var book = Book(w);
-            var gone = book.ForgetRead(a);
+            var gone = book.ForgetRead(a, _read && !_broken ? o => !AIFacilityBook.Judges(o) : (Func<PlacedObject, bool>)null);
             if (gone.Count == 0) return;
             foreach (var g in gone) AIPlayerSpikeMod.Log($"PLACEDOBJ forget ({g.x},{g.y}) gone");
             Save(w, book);

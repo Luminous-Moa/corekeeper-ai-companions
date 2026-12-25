@@ -754,6 +754,7 @@ public sealed class ReportWorldFacts
     public long Unix;
     public FindEventFacts Finds = new FindEventFacts();
     public BaseBoundaryFacts BaseBoundary;
+    public IReadOnlyList<string> BaseGone;   // the base facilities gone from their tile (AIFacilityLines.Lines; null: none)
     public HostFacts Host = new HostFacts();
     public IReadOnlyList<AvoidZone> AvoidZones = new List<AvoidZone>();
     public PlacesFacts Places = new PlacesFacts();
@@ -1166,6 +1167,15 @@ public static class AIReportWorld
     {
         string text = FormatBaseBoundary(w?.BaseBoundary);
         return text == null ? "" : $"\"base_boundary\":\"{E(esc, text)}\",";
+    }
+
+    // the base facilities gone from their tile and not settled, a row each ("" none: no field)
+    public static string BaseGoneField(ReportWorldFacts w, Func<string, string> esc)
+    {
+        if (w?.BaseGone == null || w.BaseGone.Count == 0) return "";
+        var rows = new List<string>(w.BaseGone.Count);
+        foreach (var t in w.BaseGone) rows.Add("\"" + E(esc, t) + "\"");
+        return "\"base_gone\":[" + string.Join(",", rows) + "],";
     }
 
     public static string AvoidField(ReportWorldFacts w, Func<string, string> esc)

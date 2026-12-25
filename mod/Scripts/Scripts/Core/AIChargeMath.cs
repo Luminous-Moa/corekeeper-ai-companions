@@ -87,6 +87,10 @@ public static class AIChargeMath
         return 0.5f * sp * Accel + sp * (t - Accel);
     }
 
+    // The tiles a charge still runs of its maxRun seconds: all of them before it starts, less what it has run once it charges.
+    public static float RunLeft(ChargeView v, float speed, float maxRun)
+        => Run(maxRun, speed) - (v.phase == ChargePhase.Charging ? Run(Math.Min(v.phaseElapsed, maxRun), speed) : 0f);
+
     // Seconds from now until the charge starts moving (anticipation left), 0 when it already runs.
     public static float GoIn(ChargeView v, float anticipation = Anticipation) => v.phase == ChargePhase.Anticipation ? Math.Max(0f, anticipation - v.phaseElapsed) : 0f;
     // Seconds from now until the aim locks (0 when locked or running).

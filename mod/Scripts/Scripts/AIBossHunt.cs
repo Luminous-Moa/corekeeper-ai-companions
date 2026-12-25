@@ -8,6 +8,24 @@ using Unity.Mathematics;
 using Unity.Transforms;
 using UnityEngine;
 
+public struct BossHuntMemberStatus
+{
+    public bool Active;
+    public ObjectID BossId;
+    public bool HasTarget;
+    public int2 Target;
+    public bool HasArenaTile;
+    public int2 ArenaTile;
+    public bool IsMobileBoss;
+    public bool WaitingAmbushOrIntercept;
+    public bool Supported;
+    public int GoalRevision;
+    public string LastEndOutcome;
+    public string LastEndWhy;
+    public ObjectID LastEndBossId;
+    public int LastEndGoalRevision;
+}
+
 public static class AIBossHunt
 {
     public const float TargetMatchRadius = 35f;
@@ -36,18 +54,114 @@ public static class AIBossHunt
         public string DoneNote = "";
         public bool Retreated;
         public string StalledWhy = "";
+        public StepWhy StalledKind = StepWhy.None;
         public string LastWhy = "";
+        public bool WaitingAmbushOrIntercept;
         public bool HasMarkerSample;
         public float3 PrevMarkerPos;
         public float PrevMarkerAt;
         public float3 LastMarkerPos;
         public float LastMarkerAt;
         public bool UsingScannerIntercept;
+        public string LastEndOutcome = "";
+        public string LastEndWhy = "";
+        public ObjectID LastEndBossId = ObjectID.None;
+        public int LastEndGoalRevision;
     }
 
     private static State S => AIAgent.Cur.Get<State>(AISlot.BossHunt);
 
     private static State PeekState() => AIAgent.Cur?.Peek<State>(AISlot.BossHunt);
+
+    internal static ObjectID PeekCurrentBossId()
+    {
+        var g = AIGoals.Goal;
+        var s = PeekState();
+        return EffectiveBossId(g, s);
+    }
+
+    private static void RecordEnd(State s, string outcome, string why, ObjectID bossId, int goalRev, bool preserveExistingForRev = false)
+    {
+        if (s == null) return;
+        string norm = AICombatBoss.NormalizeBossHuntEndOutcome(outcome);
+        if (string.IsNullOrEmpty(norm)) return;
+        if (preserveExistingForRev && s.LastEndGoalRevision == goalRev && !string.IsNullOrEmpty(s.LastEndOutcome))
+        {
+            if (s.LastEndOutcome == norm && !string.IsNullOrEmpty(s.LastEndWhy))
+            {
+                if (s.LastEndBossId == ObjectID.None && bossId != ObjectID.None) s.LastEndBossId = bossId;
+                return;
+            }
+            if ((s.LastEndOutcome == "completed" || s.LastEndOutcome == "blocked") && norm == "cancelled")
+                return;
+        }
+        s.LastEndOutcome = norm;
+        s.LastEndWhy = why ?? "";
+        s.LastEndBossId = bossId;
+        s.LastEndGoalRevision = goalRev;
+    }
+
+    public static void NoteGoalEnded(AIGoal endedGoal, string outcome, string why, int goalRev, ObjectID bossIdOverride = ObjectID.None, bool hasExplicitBossId = false)
+    {
+        if (endedGoal == null || endedGoal.kind != GoalKind.Hunt) return;
+        var s = S;
+        ObjectID bid = hasExplicitBossId
+            ? bossIdOverride
+            : (bossIdOverride != ObjectID.None ? bossIdOverride : EffectiveBossId(endedGoal, s));
+        RecordEnd(s, outcome, why, bid, goalRev, preserveExistingForRev: true);
+    }
+
+    public static bool TryReadMemberHunt(string memberNameOrId, out BossHuntMemberStatus status)
+    {
+        status = default;
+        if (string.IsNullOrWhiteSpace(memberNameOrId)) return false;
+        var agent = AIAgent.Find(memberNameOrId);
+        if (agent == null) return false;
+        return TryReadMemberHunt(agent, out status);
+    }
+
+    public static bool TryReadMemberHunt(AIAgent agent, out BossHuntMemberStatus status)
+    {
+        status = default;
+        if (agent == null) return false;
+        var g = AIGoals.PeekGoal(agent);
+        var s = agent.Peek<State>(AISlot.BossHunt);
+        int rev = AIGoals.PeekGoalRevision(agent);
+        bool active = g != null && g.kind == GoalKind.Hunt
+            && (s == null || (!s.Killed && !s.Retreated && string.IsNullOrEmpty(s.StalledWhy)));
+        ObjectID bossId = active ? EffectiveBossId(g, s) : ObjectID.None;
+        if (active && bossId != ObjectID.None)
+        {
+            int2 attemptTile = AICombatBoss.IsMobileSingle((int)bossId)
+                ? int2.zero
+                : (s != null && s.HasArenaTile ? s.ArenaTile : (s != null && s.HasTarget ? s.Target : int2.zero));
+            if (AICombatBossRead.IsAttemptGaveUpForAgent(agent.Id, bossId, attemptTile, Time.realtimeSinceStartup, out _))
+            {
+                active = false;
+                bossId = ObjectID.None;
+            }
+        }
+        bool supported = active && bossId != ObjectID.None && AICombatBoss.IsSupported((int)bossId);
+        bool isMobile = active && bossId != ObjectID.None && AICombatBoss.IsMobileSingle((int)bossId);
+        status = new BossHuntMemberStatus
+        {
+            Active = active,
+            BossId = bossId,
+            HasTarget = active && s != null && s.HasTarget,
+            Target = active && s != null && s.HasTarget ? s.Target : default,
+            HasArenaTile = active && s != null && s.HasArenaTile,
+            ArenaTile = active && s != null && s.HasArenaTile ? s.ArenaTile : default,
+            IsMobileBoss = isMobile,
+            WaitingAmbushOrIntercept = active && s != null && s.WaitingAmbushOrIntercept,
+            Supported = supported,
+            GoalRevision = rev,
+            LastEndOutcome = s != null ? (s.LastEndOutcome ?? "") : "",
+            LastEndWhy = s != null ? (s.LastEndWhy ?? "") : "",
+            LastEndBossId = s != null ? s.LastEndBossId : ObjectID.None,
+            LastEndGoalRevision = s != null ? s.LastEndGoalRevision : 0,
+        };
+        return true;
+    }
 
     private static string UnsupportedBossText(string name)
         => $"아직 지원하지 않는 보스 '{name}' — 지원 보스({AICombatBoss.SupportedCount}종): {AICombatBoss.SupportedNamesJoined("·")}";
@@ -64,28 +178,30 @@ public static class AIBossHunt
     private static bool MatchesTarget(AIGoal g, State s, ObjectID bossId, float3 bossPos, float maxRadius)
     {
         if (g == null || g.kind != GoalKind.Hunt) return false;
-        if (g.item != ObjectID.None && g.item != bossId) return false;
-        if (AICombatBoss.IsMobileSingle((int)bossId) && EffectiveBossId(g, s) == bossId)
-            return true;
-        if (s != null && s.HasTarget && math.distance((float2)s.Target, bossPos.xz) > maxRadius) return false;
-        return true;
+        return AICombatBoss.MatchesHuntTarget(
+            (int)g.item, s != null ? (int)s.BossId : 0,
+            s != null && s.HasTarget, s != null ? s.Target.x : 0f, s != null ? s.Target.y : 0f,
+            (int)bossId, bossPos.x, bossPos.z, maxRadius);
     }
 
-    private static bool TryCheckAttemptBlocked(AIGoal g, State s, float now, out string stallWhy)
+    private static bool TryCheckAttemptBlocked(AIGoal g, State s, float now, out string stallWhy, out StepWhy stallKind)
     {
         stallWhy = null;
+        stallKind = StepWhy.None;
         if (g == null || s == null || !s.HasTarget) return false;
         ObjectID bid = EffectiveBossId(g, s);
         int2 arena = AttemptTile(g, s);
-        if (AICombatBossRead.IsAttemptGaveUp(bid, arena, now, out string gWhy))
+        if (AICombatBossRead.IsAttemptGaveUp(bid, arena, now, out string gWhy, out StepWhy gKind))
         {
             stallWhy = string.IsNullOrEmpty(gWhy) ? "보스전에서 물러남" : gWhy;
+            stallKind = gKind != StepWhy.None ? gKind : AICombatBoss.StepWhyForBossHuntBlock(BossHuntBlockReason.Retreat);
             return true;
         }
         int downs = AICombatBossRead.GetAttemptDowns(bid, arena);
         if (downs >= AICombatBoss.GiveUpDowns)
         {
             stallWhy = $"같은 보스전 시도에서 {downs}회 쓰러져 사냥 중단";
+            stallKind = AICombatBoss.StepWhyForBossHuntBlock(BossHuntBlockReason.ConsecutiveDowns);
             return true;
         }
         return false;
@@ -111,23 +227,24 @@ public static class AIBossHunt
         return MatchesTarget(g, s, bossId, bossPos, TargetMatchRadius);
     }
 
-    public static void NotifyBossRetreat(ObjectID bossId, float3 bossPos, string why)
+    public static void NotifyBossRetreat(ObjectID bossId, float3 bossPos, string why, StepWhy kind = StepWhy.BossDefeat)
     {
         var g = AIGoals.Goal;
         if (g == null || g.kind != GoalKind.Hunt) return;
         var s = S;
-        if (s.Killed || s.Retreated) return;
+        if (!AICombatBoss.CanPropagateHuntKill(s.Killed, s.Retreated, s.StalledWhy)) return;
         if (!MatchesTarget(g, s, bossId, bossPos, KillMatchRadius)) return;
         s.Retreated = true;
+        s.WaitingAmbushOrIntercept = false;
         s.StalledWhy = string.IsNullOrEmpty(why) ? "보스전에서 물러남" : why;
+        s.StalledKind = kind != StepWhy.None ? kind : AICombatBoss.StepWhyForBossHuntBlock(BossHuntBlockReason.Retreat);
+        RecordEnd(s, "blocked", s.StalledWhy, bossId != ObjectID.None ? bossId : EffectiveBossId(g, s), AIGoals.PeekGoalRevision());
         AIPlayerSpikeMod.Log($"BOSSHUNT: retreat notified ({bossId}) — {s.StalledWhy}");
         AIGoals.CheckSoon();
     }
 
-    public static void NotifyBossKilled(ObjectID bossId, float3 bossPos)
+    private static void MarkBossKilledForCurrent(ObjectID bossId, float3 bossPos, int2 killTile, bool isMobile, string propagatedFrom = null)
     {
-        int2 killTile = AIBody.TileOf(bossPos);
-        bool isMobile = AICombatBoss.IsMobileSingle((int)bossId);
         if (isMobile) AIMemory.ForgetBossById(bossId);
         else if (bossId != ObjectID.None) AIMemory.ForgetBossNear(bossId, killTile, ForgetRadius);
         try { AIWayLayer.Memory.ClearBossFledNear(bossPos.x, bossPos.z, 30f); } catch { }
@@ -138,7 +255,7 @@ public static class AIBossHunt
         var g = AIGoals.Goal;
         if (g == null || g.kind != GoalKind.Hunt) return;
         var s = S;
-        if (s.Killed || s.Retreated) return;
+        if (!AICombatBoss.CanPropagateHuntKill(s.Killed, s.Retreated, s.StalledWhy)) return;
         if (!MatchesTarget(g, s, bossId, bossPos, KillMatchRadius)) return;
         if (bossId != ObjectID.None && !isMobile)
         {
@@ -152,9 +269,36 @@ public static class AIBossHunt
             }
         }
         s.Killed = true;
+        s.WaitingAmbushOrIntercept = false;
         s.DoneNote = $"{bossId} 처치 완료";
-        AIPlayerSpikeMod.Log($"BOSSHUNT: kill confirmed — {s.DoneNote} at ({killTile.x},{killTile.y})");
+        RecordEnd(s, "completed", s.DoneNote, bossId != ObjectID.None ? bossId : EffectiveBossId(g, s), AIGoals.PeekGoalRevision());
+        if (string.IsNullOrEmpty(propagatedFrom))
+            AIPlayerSpikeMod.Log($"BOSSHUNT: kill confirmed — {s.DoneNote} at ({killTile.x},{killTile.y})");
+        else
+            AIPlayerSpikeMod.Log($"BOSSHUNT: kill propagated from {propagatedFrom} to {AIAgent.Cur.Name} — {s.DoneNote} at ({killTile.x},{killTile.y})");
         AIGoals.CheckSoon();
+    }
+
+    public static void NotifyBossKilled(ObjectID bossId, float3 bossPos)
+    {
+        int2 killTile = AIBody.TileOf(bossPos);
+        bool isMobile = AICombatBoss.IsMobileSingle((int)bossId);
+        var origin = AIAgent.Cur;
+        MarkBossKilledForCurrent(bossId, bossPos, killTile, isMobile);
+        if (bossId == ObjectID.None) return;
+        string originName = origin != null ? origin.Name : "unknown";
+        for (int i = 0; i < AIAgent.All.Length; i++)
+        {
+            var other = AIAgent.All[i];
+            if (other == null || ReferenceEquals(other, origin) || !AIPlayerSpikeMod.IsJoined(other)) continue;
+            var og = AIGoals.PeekGoal(other);
+            if (og == null || og.kind != GoalKind.Hunt) continue;
+            var os = other.Peek<State>(AISlot.BossHunt);
+            if (os != null && !AICombatBoss.CanPropagateHuntKill(os.Killed, os.Retreated, os.StalledWhy)) continue;
+            if (!MatchesTarget(og, os, bossId, bossPos, KillMatchRadius)) continue;
+            using (AIAgent.Enter(other))
+                MarkBossKilledForCurrent(bossId, bossPos, killTile, isMobile, originName);
+        }
     }
 
     public static void CheckKillDuringDown(ObjectID bossId, float3 bossPos)
@@ -177,6 +321,7 @@ public static class AIBossHunt
         var s = PeekState();
         if (s == null || s.Killed || s.Retreated) return;
         if (g.item != ObjectID.None && g.item != bossId) return;
+        if (g.item == ObjectID.None && s.BossId != ObjectID.None && s.BossId != bossId) return;
         if (!AICombatBoss.IsSupported((int)bossId)) return;
         bool isMobile = AICombatBoss.IsMobileSingle((int)bossId);
         bool isMobileTarget = isMobile && EffectiveBossId(g, s) == bossId;
@@ -205,9 +350,13 @@ public static class AIBossHunt
     }
 
     private static string ValidateForm(PlanStep s, out string normItem, out string normWhere)
+        => ValidateForm(s, out normItem, out normWhere, out _);
+
+    private static string ValidateForm(PlanStep s, out string normItem, out string normWhere, out StepWhy failKind)
     {
         normItem = null;
         normWhere = null;
+        failKind = StepWhy.None;
         if (s == null) return "hunt 단계가 비어 있음";
         if (s.Count != -1 || s.Keep != -1 || s.Slot != -1
             || s.Slots != null || s.AllGiven || s.SlotsInvalid || s.AllInvalid)
@@ -219,7 +368,10 @@ public static class AIBossHunt
         if (item == null && where == null)
             return "hunt는 보스 이름(item) 또는 위치(where)가 필요함";
         if (item != null && !AICombatBoss.IsSupportedName(item))
+        {
+            failKind = AICombatBoss.StepWhyForBossHuntBlock(BossHuntBlockReason.UnsupportedBoss);
             return UnsupportedBossText(item);
+        }
         if (where != null)
         {
             if (!AIPlaces.Parse(where, out var r, out string err)) return err;
@@ -228,7 +380,10 @@ public static class AIBossHunt
             if (r.Kind == "boss")
             {
                 if (!AICombatBoss.IsSupportedName(r.Item))
+                {
+                    failKind = AICombatBoss.StepWhyForBossHuntBlock(BossHuntBlockReason.UnsupportedBoss);
                     return UnsupportedBossText(r.Item);
+                }
                 if (item != null && !string.Equals(item, r.Item, StringComparison.OrdinalIgnoreCase))
                     return $"hunt의 item('{item}')과 where('{where}')의 보스가 다름";
             }
@@ -238,20 +393,31 @@ public static class AIBossHunt
         return null;
     }
 
-    public static string CheckForm(PlanStep s) => ValidateForm(s, out _, out _);
+    public static string CheckForm(PlanStep s) => ValidateForm(s, out _, out _, out _);
+
+    public static string CheckForm(PlanStep s, out StepWhy failKind) => ValidateForm(s, out _, out _, out failKind);
 
     public static string CheckGoal(World server, Entity player, string item, string where)
+        => CheckGoal(server, player, item, where, out _);
+
+    public static string CheckGoal(World server, Entity player, string item, string where, out StepWhy failKind)
     {
-        string form = ValidateForm(new PlanStep("hunt", item, -1, where), out string it, out string wh);
+        string form = ValidateForm(new PlanStep("hunt", item, -1, where), out string it, out string wh, out failKind);
         if (form != null) return form;
         if (wh == null)
         {
             if (it == null || !Enum.TryParse(it, true, out ObjectID bossId) || bossId == ObjectID.None)
+            {
+                failKind = AICombatBoss.StepWhyForBossHuntBlock(BossHuntBlockReason.UnsupportedBoss);
                 return UnsupportedBossText(item ?? "");
+            }
             float3 pos = AIBody.Pos(server, player);
             if (!AIMemory.TryFindRememberedBoss(bossId, pos, out _)
                 && !AICombatBossRead.TryFindActiveBossMarker(server, bossId, out _))
+            {
+                failKind = AICombatBoss.StepWhyForBossHuntBlock(BossHuntBlockReason.LocationUnknown);
                 return "그 보스 위치를 아직 모름 — 위치를 알거나 알려 준 뒤 사냥 가능";
+            }
         }
         return null;
     }
@@ -286,7 +452,15 @@ public static class AIBossHunt
 
     public static void OnGoalSet(World server, Entity player, AIGoal g)
     {
-        var s = new State { BossId = g.item };
+        var prev = PeekState();
+        var s = new State
+        {
+            BossId = g.item,
+            LastEndOutcome = prev != null ? prev.LastEndOutcome : "",
+            LastEndWhy = prev != null ? prev.LastEndWhy : "",
+            LastEndBossId = prev != null ? prev.LastEndBossId : ObjectID.None,
+            LastEndGoalRevision = prev != null ? prev.LastEndGoalRevision : 0,
+        };
         AIAgent.Cur.Slots[AISlot.BossHunt] = s;
         try
         {
@@ -378,15 +552,20 @@ public static class AIBossHunt
         if (!s.HasTarget)
         {
             s.StalledWhy = "그 보스 위치를 아직 모름 — 위치를 알거나 알려 준 뒤 사냥 가능";
+            s.StalledKind = AICombatBoss.StepWhyForBossHuntBlock(BossHuntBlockReason.LocationUnknown);
+            RecordEnd(s, "blocked", s.StalledWhy, EffectiveBossId(g, s), AIGoals.PeekGoalRevision());
             AIGoals.CheckSoon();
             return res;
         }
 
         float now = Time.realtimeSinceStartup;
-        if (TryCheckAttemptBlocked(g, s, now, out string attemptWhy))
+        if (TryCheckAttemptBlocked(g, s, now, out string attemptWhy, out StepWhy attemptKind))
         {
             s.Retreated = true;
+            s.WaitingAmbushOrIntercept = false;
             s.StalledWhy = attemptWhy;
+            s.StalledKind = attemptKind;
+            RecordEnd(s, "blocked", s.StalledWhy, EffectiveBossId(g, s), AIGoals.PeekGoalRevision());
             AIPlayerSpikeMod.Log($"BOSSHUNT: attempt blocked before approach — {attemptWhy}");
             AIGoals.CheckSoon();
             return res;
@@ -403,6 +582,7 @@ public static class AIBossHunt
             s.EmptySince = -1f;
             s.LastWhy = "";
             float d = math.distance(pos.xz, livePos.xz);
+            s.WaitingAmbushOrIntercept = d <= EngageWaitRadius;
             int2 bossTile = AIBody.TileOf(livePos);
             if (d > EngageWaitRadius)
             {
@@ -424,7 +604,10 @@ public static class AIBossHunt
 
         if (g.item == ObjectID.None && unsupportedId != ObjectID.None)
         {
+            s.WaitingAmbushOrIntercept = false;
             s.StalledWhy = UnsupportedBossText(unsupportedId.ToString());
+            s.StalledKind = AICombatBoss.StepWhyForBossHuntBlock(BossHuntBlockReason.UnsupportedBoss);
+            RecordEnd(s, "blocked", s.StalledWhy, unsupportedId, AIGoals.PeekGoalRevision());
             AIPlayerSpikeMod.Log($"BOSSHUNT: unsupported boss {unsupportedId} found at ({s.Target.x},{s.Target.y})");
             AIGoals.CheckSoon();
             return res;
@@ -542,6 +725,7 @@ public static class AIBossHunt
                 s.UsingScannerIntercept = true;
             }
             float interceptDist = math.distance(pos.xz, (float2)s.Target);
+            s.WaitingAmbushOrIntercept = interceptDist <= EngageWaitRadius;
             if (interceptDist > EngageWaitRadius)
             {
                 s.LastWhy = AIPlaceGoal.WalkTo(server, player, curKey, s.Target, $"{bossLabel} 요격 지점 ({s.Target.x},{s.Target.y})", "보스를 요격하려고", res);
@@ -562,6 +746,7 @@ public static class AIBossHunt
 
         if (mode == MobileBossOutOfViewMode.AmbushAtSpot)
         {
+            s.WaitingAmbushOrIntercept = true;
             if (!AIBrain.InCombatNow && curKey != "hunt:ambush")
             {
                 res.Add(new AICandidate
@@ -576,6 +761,7 @@ public static class AIBossHunt
             return;
         }
 
+        s.WaitingAmbushOrIntercept = false;
         s.LastWhy = AIPlaceGoal.WalkTo(server, player, curKey, s.Target, TargetLabel(g, s), "보스가 지나갈 경로 자리로 이동하려고", res);
     }
 
@@ -594,21 +780,33 @@ public static class AIBossHunt
     }
 
     public static bool TryEndStalled(World server, Entity player, float now, out string why)
+        => TryEndStalled(server, player, now, out why, out _);
+
+    public static bool TryEndStalled(World server, Entity player, float now, out string why, out StepWhy kind)
     {
         why = "";
+        kind = StepWhy.None;
         var g = AIGoals.Goal;
         var s = PeekState();
         if (g == null || g.kind != GoalKind.Hunt || s == null || s.Killed) return false;
         if (s.Retreated || !string.IsNullOrEmpty(s.StalledWhy))
         {
             why = string.IsNullOrEmpty(s.StalledWhy) ? "보스전에서 물러남" : s.StalledWhy;
+            kind = s.StalledKind != StepWhy.None
+                ? s.StalledKind
+                : AICombatBoss.StepWhyForBossHuntBlock(s.Retreated ? BossHuntBlockReason.Retreat : BossHuntBlockReason.BossAbsent);
+            RecordEnd(s, "blocked", why, EffectiveBossId(g, s), AIGoals.PeekGoalRevision(), preserveExistingForRev: true);
             return true;
         }
-        if (TryCheckAttemptBlocked(g, s, now, out string attemptWhy))
+        if (TryCheckAttemptBlocked(g, s, now, out string attemptWhy, out StepWhy attemptKind))
         {
             s.Retreated = true;
+            s.WaitingAmbushOrIntercept = false;
             s.StalledWhy = attemptWhy;
+            s.StalledKind = attemptKind;
             why = attemptWhy;
+            kind = attemptKind;
+            RecordEnd(s, "blocked", why, EffectiveBossId(g, s), AIGoals.PeekGoalRevision());
             return true;
         }
         if (!s.HasTarget || AIBrain.InCombatNow)
@@ -633,6 +831,7 @@ public static class AIBossHunt
             if (EvaluateMobileBossOutOfView(server, wantItem, in mobileSpec, s, pos, now, out _) == MobileBossOutOfViewMode.TimedOut)
             {
                 why = s.StalledWhy;
+                kind = s.StalledKind != StepWhy.None ? s.StalledKind : AICombatBoss.StepWhyForBossHuntBlock(BossHuntBlockReason.AmbushTimeout);
                 return true;
             }
             return false;
@@ -654,13 +853,18 @@ public static class AIBossHunt
         }
         if (g.item == ObjectID.None && unsupportedId != ObjectID.None)
         {
+            s.WaitingAmbushOrIntercept = false;
             s.StalledWhy = UnsupportedBossText(unsupportedId.ToString());
+            s.StalledKind = AICombatBoss.StepWhyForBossHuntBlock(BossHuntBlockReason.UnsupportedBoss);
+            RecordEnd(s, "blocked", s.StalledWhy, unsupportedId, AIGoals.PeekGoalRevision());
             why = s.StalledWhy;
+            kind = s.StalledKind;
             return true;
         }
         if (AdvanceEmptyCheck(g, s, now))
         {
             why = s.StalledWhy;
+            kind = s.StalledKind != StepWhy.None ? s.StalledKind : AICombatBoss.StepWhyForBossHuntBlock(BossHuntBlockReason.BossAbsent);
             return true;
         }
         return false;
@@ -710,7 +914,10 @@ public static class AIBossHunt
         if (now - s.EmptySince < waitSec) return false;
         AIMemory.ForgetBossById(bossId);
         string bossLabel = !string.IsNullOrEmpty(spec.Name) ? spec.Name : bossId.ToString();
+        s.WaitingAmbushOrIntercept = false;
         s.StalledWhy = $"{waitSec:F0}초 동안 {bossLabel}을(를) 만나지 못함 — 이미 처치되었거나 경로 밖 좌표일 수 있음";
+        s.StalledKind = AICombatBoss.StepWhyForBossHuntBlock(BossHuntBlockReason.AmbushTimeout);
+        RecordEnd(s, "blocked", s.StalledWhy, bossId, AIGoals.PeekGoalRevision());
         AIPlayerSpikeMod.Log($"BOSSHUNT: {bossLabel} unseen for {waitSec:F0}s near ({s.Target.x},{s.Target.y}) — forgotten and stalled");
         AIGoals.CheckSoon();
         return true;
@@ -720,9 +927,12 @@ public static class AIBossHunt
     {
         int forgetRadius = g.item == ObjectID.None ? AIBossMemRules.AbsentForgetRadius : ForgetRadius;
         AIMemory.ForgetBossNear(g.item, s.Target, forgetRadius);
+        s.WaitingAmbushOrIntercept = false;
         s.StalledWhy = g.item != ObjectID.None
             ? $"그 자리({s.Target.x},{s.Target.y})에 해당 보스({g.item})가 없음"
             : $"그 자리({s.Target.x},{s.Target.y})에 해당 보스가 없음";
+        s.StalledKind = AICombatBoss.StepWhyForBossHuntBlock(BossHuntBlockReason.BossAbsent);
+        RecordEnd(s, "blocked", s.StalledWhy, EffectiveBossId(g, s), AIGoals.PeekGoalRevision());
         AIPlayerSpikeMod.Log($"BOSSHUNT: boss absent at ({s.Target.x},{s.Target.y}) for {EmptyConfirmSeconds:F0}s — forgotten (r={forgetRadius}) and stalled");
         AIGoals.CheckSoon();
     }

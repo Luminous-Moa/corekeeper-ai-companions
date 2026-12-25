@@ -260,7 +260,7 @@ public static partial class AIInventoryMenu
         }
         if (AIBasePick.Is(g.where)) return PickedBaseErrand(world, player, observation, currentKey, g, items, preferredTile, blocks);   // 기지 선택: that base only
         bool baseWord = g.kind == GoalKind.Store && !named && AIInventory.IsBaseWhere(g.where);
-        if (g.kind == GoalKind.Store && !named && (baseWord ? AIShare.StoreRoledChestsMain(world, player, items, out var roled, blocks) : AIShare.StoreRoledChests(world, player, items, out roled, blocks)))
+        if (g.kind == GoalKind.Store && !named && AIShare.StoreRoledChestsFor(world, player, g.where, items, out var roled, blocks))
         {
             if (blocks != null && roled.Count == 0) blocks.RoleMiss = true;
             if (preferredTile.HasValue)
@@ -357,12 +357,12 @@ public static partial class AIInventoryMenu
         // 상자-후보-기지밖 F1: sorting on and the roles not deciding — a store naming no chest or area offers no chest outside every world base
         // here too (AIBase.Candidates' rule A, AIChestSort.StoreChestOffered); off: every known chest as before
         // F1 검수 사소 2: nor a chest of a sorted base (AIShare.PrepStoreOk, Candidates' K5 3-7 1 · 4 — no 'any chest' store into it; the roles
-        // place things there); a store naming an area keeps every chest as asked
+        // place things there), a store naming an area too
         mainNext = false;
         if (g.kind == GoalKind.Store && !named && AITestSwitches.ChestSortActive)
         {
             bool namedWhere = AIChestSort.StoreNamesPlace(g.where, AIInventory.IsBaseWhere(g.where));
-            chests = chests.FindAll(m => AIChestSort.StoreChestOffered(true, namedWhere, AIBase.InWorldBase(m.tile)) && (namedWhere || AIShare.PrepStoreOk(world, m.tile.x, m.tile.y)));
+            chests = chests.FindAll(m => AIChestSort.StoreChestOffered(true, namedWhere, AIBase.InWorldBase(m.tile)) && AIShare.PrepStoreOk(world, m.tile.x, m.tile.y));
             mainNext = !namedWhere && !baseWord;   // base 통일: the base words are the main base already (no ⑥ step after)
         }
         chests.Sort((a, b) => { int r = AIWayLayer.Memory.ChestRank(a.tile).CompareTo(AIWayLayer.Memory.ChestRank(b.tile)); return r != 0 ? r : math.distance((float2)a.tile, here).CompareTo(math.distance((float2)b.tile, here)); });
@@ -443,7 +443,7 @@ public static partial class AIInventoryMenu
     {
         block = ChestBlock.Unknown();
         if (item == ObjectID.None || want <= 0 || !AIPlanCode.TileOf(where, out int cx, out int cy) || !Readable(world, player)) return null;
-        var memory = AIShare.SortChestAt(cx, cy); if (memory == null) return null;
+        var memory = AIBase.KnownChests().Find(m => m.tile.x == cx && m.tile.y == cy); if (memory == null) return null;
         return TakeRow(world, player, currentKey, memory, item, want, 0, false, null, out block, slot, variation, dur, allowed, exactSlot: exactSlot, ignoreNoWay: ignoreNoWay);
     }
 
@@ -455,15 +455,15 @@ public static partial class AIInventoryMenu
     }
 
     // Checks whether an out-of-view chest memory confirms no room for storing an item (respecting stack merges and confirmed tables).
-    internal static bool OutOfViewStoreFull(AIBase.ChestMem memory, ObjectID item, bool stackable, bool confirmedOnly)
+    internal static bool OutOfViewStoreFull(AIBase.ChestMem memory, ContainedObjectsBuffer carried, bool stackable, bool confirmedOnly)
     {
         if (memory == null || memory.free > 0) return false;
         bool fullKnown = confirmedOnly
             ? AIBaseStockTake.ConfirmedTable(memory.fromTable, memory.tableFresh, memory.openedUnix)
             : memory.openedUnix != 0;
         if (!fullKnown) return false;
-        bool canMergeRemembered = stackable && item != ObjectID.None && Remembered(memory, item) > 0;
-        return !canMergeRemembered;
+        if (!stackable || carried.objectID == ObjectID.None) return true;
+        return memory.stacks != null ? !(memory.stacks.TryGetValue(AIInventory.KeyOf(carried), out int on) && on > 0) : Remembered(memory, carried.objectID) <= 0;
     }
 
     private static AICandidate ChestErrand(World world, Entity player, AIObservation observation, string currentKey, AIGoal g, AIBase.ChestMem memory, ObjectID item = ObjectID.None, ChestBlocks blocks = null)
@@ -483,6 +483,16 @@ public static partial class AIInventoryMenu
         return StoreRow(world, player, currentKey, memory, it, g.slot < 0 ? -1 : g.slot, math.max(0, left), g.keep, directNamed || allowStaleOutOfViewFull, blocks, out _);
     }
 
+    // The carried slots of an item in the order StoreRow puts them (slot -1: every slot of it).
+    internal static List<StackPart> StoreParts(World world, Entity player, ObjectID item, int slot = -1)
+    {
+        var parts = new List<StackPart>();
+        foreach (var i in Items(world, player))
+            if (i.value.objectID == item && AIInventory.IsCarried(world, player, i.slot) && (slot == -1 || i.slot == slot))
+                parts.Add(new StackPart { Key = AIInventory.KeyOf(i.value), N = AIInventory.Quantity(i.value) });
+        return parts;
+    }
+
     private static AICandidate StoreRow(World world, Entity player, string currentKey, AIBase.ChestMem memory, ObjectID item, int slot,
         int left, int keep, bool confirmedOnly, ChestBlocks blocks, out ChestBlock block)
     {
@@ -494,7 +504,7 @@ public static partial class AIInventoryMenu
         AICandidate leaf = null;
         if (carried == null || count <= 0) block = new ChestBlock(StepWhy.NoItem, carried == null ? "보관할 물품이 가방에 없음" : "남길 수량을 빼면 보관할 물품 없음");
         else if (visible != Entity.Null && !AIInventory.TryChestRoom(world, visible, carried.value, out room)) block = ChestBlock.Unknown("상자 칸을 읽지 못함");
-        else if (visible != Entity.Null ? room < count : OutOfViewStoreFull(memory, item, AIInventory.Info(carried.value)?.isStackable == true, confirmedOnly))
+        else if (visible != Entity.Null ? room < count : OutOfViewStoreFull(memory, carried.value, AIInventory.Info(carried.value)?.isStackable == true, confirmedOnly))
             block = new ChestBlock(StepWhy.NoChestRoom, $"{count}개를 넣을 상자 공간 부족");
         else
         {

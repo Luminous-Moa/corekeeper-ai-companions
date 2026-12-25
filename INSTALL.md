@@ -39,13 +39,14 @@
 ## 4. 브리지 확인 및 포트 확인 [에이전트]
 - 할 일: 2단계에서 확보한 `BRIDGE_DIR`로 `SETUP help`를 실행해 동봉된 브리지가 정상 인식되는지 확인한다.
   - 참고: 예전 버전에서 `%LOCALAPPDATA%\CoreKeeperAIBridge\app\`에 브리지 ZIP을 따로 받아둔 기존 사용자라면, 그 `app` 폴더는 지우고 창작마당 모드 폴더의 브리지(`BRIDGE_DIR`)로 전환하면 된다(설정·로그인·기억 DB는 `%LOCALAPPDATA%\CoreKeeperAIBridge\`와 게임 월드 폴더에 그대로 유지됨).
+  - 참고: 이전 토큰 기반 버전에서 업데이트한 `claude-cli` 사용자는 일반 PowerShell 창에서 `& "<BRIDGE_DIR>\setup.cmd" login claude`를 한 번 다시 실행(예전 `claude_token` 자동 정리)하고 브리지를 재시작해야 한다.
   - 참고: 단독 브리지 ZIP(`CoreKeeperAICompanions-bridge-<버전>-win-x64.zip`)을 별도 폴더에 풀어 쓰는 경우에도 동일한 `setup.cmd` 명령을 사용한다.
-  - 참고: 게임 지식 그래프 자료(`knowledge`)는 13단계에서 사용자 PC에서 생성한다. 없어도 물건 이름만으로 동작한다.
+  - 참고: 게임 지식 그래프 자료(`knowledge`)는 12단계에서 사용자 PC에서 생성한다. 없어도 물건 이름만으로 동작한다.
 - 확인: `SETUP help` → 명령 목록이 나옴.
 
 ### 포트 확인 [에이전트]
 - `SETUP port`로 현재 포트를 확인한다. 기본값은 8331이다. 다른 프로그램이 8331을 사용 중이면 `SETUP init` 전에 `SETUP port <번호>` 한 줄로 모드와 브리지가 함께 쓸 빈 포트(1~65535)를 설정한다. 예를 들어 `SETUP port 9000`을 실행한다.
-- 기본값 복원은 `SETUP port reset`이다. 포트를 바꿨다면 게임을 다시 시작하고 브리지는 12단계에서 켠다.
+- 기본값 복원은 `SETUP port reset`이다. 포트를 바꿨다면 게임을 다시 시작하고 브리지는 11단계에서 켠다.
 - 참고: 브리지의 `AI_BRIDGE_PORT` 환경변수나 모드의 `AIPlayers\bridge-port.txt`가 따로 설정돼 있으면 `SETUP port` 값보다 우선한다.
 
 ## 5. 설치 [에이전트]
@@ -55,17 +56,17 @@
 - 안 되면: 출력 꼬리를 사용자에게 보인다. npm 설정은 바꾸지 않는다.
 
 ## 6. 캐릭터별 AI 정하기 [에이전트]
-- 할 일: 사용자에게 어느 구독(Claude·ChatGPT)을 쓸지, API 방식을 쓸지 묻는다(키가 있는지만 묻고 값은 묻지 않는다; 키는 9단계에서 사용자가 직접 넣는다). 바꿀 칸만 `SETUP set <claude|gpt|gemini|grok|role:front|role:roleCheck> <claude-cli|codex-cli|anthropic-api|openai-api> [모델] [강도]`. 모델을 안 주면 그 방식의 기본 모델이 들어간다.
+- 할 일: 사용자에게 어느 구독(Claude·ChatGPT)을 쓸지, API 방식을 쓸지 묻는다(키가 있는지만 묻고 값은 묻지 않는다; 키는 9단계에서 사용자가 직접 넣는다). 바꿀 칸만 `SETUP set <claude|gpt|gemini|grok|role:front|role:roleCheck> <claude-cli|codex-cli|anthropic-api|openai-api|gemini-api> [모델] [강도]`. 모델을 안 주면 그 방식의 기본 모델이 들어간다.
   - 예(Claude 구독만 있을 때): `SETUP set gpt claude-cli`, `SETUP set gemini claude-cli`, `SETUP set grok claude-cli`.
   - 예(ChatGPT 구독만 있을 때): `SETUP set claude codex-cli`, `SETUP set role:front codex-cli`, `SETUP set role:roleCheck codex-cli`.
-  - 예(Anthropic API 키만 쓸 때 — 6칸 모두 전환): `SETUP set claude anthropic-api`, `SETUP set gpt anthropic-api`, `SETUP set gemini anthropic-api`, `SETUP set grok anthropic-api`, `SETUP set role:front anthropic-api`, `SETUP set role:roleCheck anthropic-api` (OpenAI API 키만 쓰면 `openai-api`).
+  - 예(Anthropic API 키만 쓸 때 — 6칸 모두 전환): `SETUP set claude anthropic-api`, `SETUP set gpt anthropic-api`, `SETUP set gemini anthropic-api`, `SETUP set grok anthropic-api`, `SETUP set role:front anthropic-api`, `SETUP set role:roleCheck anthropic-api` (OpenAI API 키만 쓰면 `openai-api`, Gemini API 키만 쓰면 `gemini-api`).
 - 확인: `SETUP status`의 `표:` 아래 줄을 확인한다(`경고:` 줄이 있으면 모델을 사용자와 다시 정한다). 로그인·키 입력 전에는 `준비 안 됨: ...`과 함께 종료 코드 `1`이 나오는 것이 정상이므로 여기서 멈추지 않고 7~9단계로 진행한다.
 
 ## 7. claude 로그인 [사용자에게 넘김] (표에 claude-cli가 있을 때)
-- 전할 말: "새 일반 PowerShell 창에서 아래를 실행해 주세요. 브라우저에서 승인하면 창에 토큰이 한 번 나옵니다. 토큰 전체를 먼저 복사한 뒤 Enter를 누르고, 다음 입력 칸(화면에 안 보임)에 붙여 넣고 Enter를 누르면 창이 지워집니다. 끝나면 창을 닫고 '끝'이라고 말해 주세요.
+- 전할 말: "새 일반 PowerShell 창에서 아래를 실행하고 브라우저에서 승인해 주세요.
   `& "<BRIDGE_DIR>\setup.cmd" login claude`" *(에이전트는 `<BRIDGE_DIR>`을 실제 확인된 경로로 채워서 전달)*
-- 확인: `SETUP status` → `claude-cli: … 토큰 있음(…), 로그인 확인됨`
-- 안 되면: `토큰 없음` → 7을 다시 부탁. `실행 파일 없음` 문구 → 5로.
+- 확인: `SETUP status` → `claude-cli: … 로그인 확인됨`
+- 안 되면: `로그인 필요` → 7을 다시 부탁. `실행 파일 없음` 문구 → 5로.
 
 ## 8. codex 로그인 [사용자에게 넘김] (표에 codex-cli가 있을 때)
 - 전할 말: "새 PowerShell 창에서 아래를 실행하고 브라우저에서 승인해 주세요.
@@ -75,21 +76,17 @@
 
 ## 9. API 키 [사용자에게 넘김] (선택, 표에 API 방식이 있을 때)
 - 전할 말: "새 PowerShell 창에서 아래를 실행하고 키를 붙여 넣어 주세요.
-  `& "<BRIDGE_DIR>\setup.cmd" key anthropic`" (OpenAI 키면 끝을 `key openai`로; `<BRIDGE_DIR>`을 실제 경로로 채워 전달)
+  `& "<BRIDGE_DIR>\setup.cmd" key anthropic`" (OpenAI 키면 끝을 `key openai`, Gemini 키면 `key gemini`로; `<BRIDGE_DIR>`을 실제 경로로 채워 전달)
 - 확인: `SETUP status` → `키 있음`
 
 ## 10. Celeris 키 [사용자에게 넘김] (선택)
 - 전할 말: "새 PowerShell 창에서 `& "<BRIDGE_DIR>\setup.cmd" key celeris`를 실행해 주세요." 키가 없으면 이 단계는 건너뛴다. 키가 없어도 오류나 채팅 경고 없이 기억 검색을 진행한다.
 
-## 11. 순정 확인 [에이전트] (선택, 표에 CLI 방식이 있을 때 사용자 동의 뒤)
-- 할 일: `SETUP verify --yes` (표가 쓰는 CLI 방식을 한 번씩 실제로 부른다)
-- 확인: `순정 확인 통과` (표에 CLI 방식이 전혀 없으면 `"표에 CLI 방식이 없어 확인할 것이 없습니다"`도 정상이다)
-
-## 12. 브리지 켜기 [사용자에게 넘김]
+## 11. 브리지 켜기 [사용자에게 넘김]
 - 전할 말: "새 PowerShell 창에서 `& "<BRIDGE_DIR>\start-bridge.cmd"`를 실행하고 게임을 하는 동안 그 창을 켜 두세요." *(에이전트는 `<BRIDGE_DIR>`을 실제 경로로 채워 전달)*
 - 확인: `curl.exe -s http://127.0.0.1:<포트>/v1/health` → `"ok":true` 및 사용할 캐릭터(`members.<이름>.ok`)가 `true`인지 확인한다. `<포트>`에는 `start-bridge.cmd` 창에 표시된 실제 포트 번호(기본 `SETUP port` 값, 보통 8331)를 넣는다.
 
-## 13. 게임 지식 추출 (권장)
+## 12. 게임 지식 추출 (권장)
 
 건너뛰어도 물건 이름만으로 동작한다. 지식 자료는 사용자 PC에서 만든다.
 
@@ -99,19 +96,19 @@
 
 ### 지식 구축 [에이전트]
 - `SETUP kg-build`를 실행한다. 게임을 찾지 못하면 `SETUP kg-build --game "<설치 폴더>"`로 지정한다.
-- 확인: `게임 지식 구축 완료`와 카탈로그 경로가 출력되면 사용자에게 게임과 브리지를 다시 켜도록 안내하고 12단계 연결을 다시 확인한다.
+- 확인: `게임 지식 구축 완료`와 카탈로그 경로가 출력되면 사용자에게 게임과 브리지를 다시 켜도록 안내하고 11단계 연결을 다시 확인한다.
 
-## 14. 첫 접속·대화 확인 [사용자에게 넘김]
+## 13. 첫 접속·대화 확인 [사용자에게 넘김]
 - 전할 말: "호스트로 게임 월드에 들어간 뒤 채팅에 `/ai claude on` (또는 `/ai on`으로 기본 Claude 입장)을 입력해 AI를 들이고, 3초 카운트다운 뒤 입장 완료(`/ai claude status`로 확인 가능)되면 `@클로드 안녕!`처럼 `@이름`(또는 `@모두`) 멘션을 붙여 말을 걸어 첫 응답을 확인해 주세요."
-- 확인: 사용자가 첫 응답 확인을 알리면 15단계 안내를 전하고 설치를 마친다.
+- 확인: 사용자가 첫 응답 확인을 알리면 14단계 안내를 전하고 설치를 마친다.
 
-## 15. 설치 완료 후 필수 안내 및 이용 방법 전달 [에이전트]
+## 14. 설치 완료 후 필수 안내 및 이용 방법 전달 [에이전트]
 설치가 끝나면 아래 **필수 안내사항·기본 이용 방법·질문 안내**를 사용자에게 한 번에 정리해 전달한다.
 
 ### 필수 안내사항
 - **게임을 다시 켤 때**: 플레이할 때마다 먼저 `start-bridge.cmd` 창을 켜 둔 상태에서 호스트로 월드에 들어가 `/ai ... on`으로 AI를 부른다(바탕화면에 `<BRIDGE_DIR>\start-bridge.cmd` 바로가기를 만들어 두면 편하다). 브리지 창을 닫으면 AI 판단이 멈춘다.
-- **업데이트 방법**: 스팀 창작마당 구독자는 스팀이 모드를 업데이트할 때 **브리지 파일도 자동으로 함께 최신화**되므로 브리지 ZIP을 다시 받을 필요가 없다(브리지 창이 켜져 있었다면 한 번 껐다 켜기만 하면 반영).
-- **데이터·비용**: 제작자 중계 서버는 없으며, 내 PC(`127.0.0.1`)에서 사용자가 선택한 AI 서비스(Anthropic / OpenAI 등)로 직접 전송된다. 구독 한도·API 비용은 본인 계정에 부과된다.
+- **업데이트 방법**: 스팀 창작마당 구독자는 스팀이 모드를 업데이트할 때 **브리지 파일도 자동으로 함께 최신화**되므로 브리지 ZIP을 다시 받을 필요가 없다(브리지 창이 켜져 있었다면 한 번 껐다 켜기만 하면 반영). 이전 토큰 기반 버전에서 업데이트한 `claude-cli` 사용자는 일반 PowerShell 창에서 `& "<BRIDGE_DIR>\setup.cmd" login claude`를 한 번 다시 실행(예전 `claude_token` 자동 정리)하고 브리지를 재시작해야 한다.
+- **데이터·비용**: 제작자 중계 서버는 없으며, 내 PC(`127.0.0.1`)에서 사용자가 선택한 AI 서비스(Anthropic / OpenAI / Google 등)로 직접 전송된다. 구독 한도·API 비용은 본인 계정에 부과된다. Claude 구독 CLI(`claude-cli`) 로그인 시에는 Anthropic 공식 Claude Code CLI의 기본 동작에 따라 로그인한 Claude 계정 이메일이 Anthropic 요청 문맥에 포함될 수 있다.
 - **채팅 기록 범위**: `@이름` 또는 `@모두` 멘션이 붙은 채팅만 AI를 즉시 호출한다. 멘션 없는 일반 채팅은 바로 호출하지 않지만, AI가 월드에 있는 동안 들은 내용은 로컬 기억 DB(`memory.sqlite`)에 저장되어 이후 기억 검색 시 선택한 AI 서비스로 전달될 수 있다.
 
 ### 기본 이용 방법

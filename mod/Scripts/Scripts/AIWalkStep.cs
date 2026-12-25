@@ -351,6 +351,19 @@ public sealed class AIWalkStep
         _budget = math.max(_budget, (now - _start) + 8f);
     }
 
+    // `dt` seconds of the walk went to something else (a dodge): its clocks do not count them. A door not pressed yet that this took me away from is
+    // walked to anew from where I am.
+    public void Waited(float dt)
+    {
+        _start += dt; _walkStart += dt; _lastWalkMoveAt += dt; _lastProgressT += dt;
+        if (_doorStep == null || HoldsDoor) return;
+        if (math.distance(AIBody.Pos(_lastServer, _lastPlayer).xz, (float2)_doorTile) <= AIDoorPass.DoorBeside) { AIDoorPass.Waited(_doorStep, dt); return; }
+        AIBody.ClearDoorObs(_doorStep);
+        AIBody.ReleaseSuppressOwnDoorTrack();
+        _doorStep = null;
+        _path = null;
+    }
+
     // Stops the walk, checks host door close owe, and releases door observation only if this driver owns it.
     public void Stop()
     {

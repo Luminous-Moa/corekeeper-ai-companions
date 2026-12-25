@@ -161,7 +161,7 @@ public static class AIBaseStock
     // the row a read makes: opened, read now, by no member (design.md 1-1: SeenBy "", SeenMs = OpenedMs = ReadMs)
     public static BoardChest RowOf(BoardChest read, long nowMs)
     {
-        var r = new BoardChest { Key = read.Key ?? "", X = read.X, Y = read.Y, Opened = true, Free = read.Free, Slots = read.Slots, SeenBy = "", SeenMs = nowMs, OpenedMs = nowMs };
+        var r = new BoardChest { Key = read.Key ?? "", X = read.X, Y = read.Y, Opened = true, Free = read.Free, Slots = read.Slots, Stacks = read.Stacks, SeenBy = "", SeenMs = nowMs, OpenedMs = nowMs };
         if (read.Items != null) foreach (var kv in read.Items) if (kv.Value > 0) r.Items[kv.Key] = kv.Value;
         return r;
     }
@@ -206,9 +206,11 @@ public static class AIBaseStock
     /// query (null: every tile of a loaded base); a row not read whose tile was not loaded is kept and not counted as missed.
     /// baseOf: tile → base id (null: no base), the one rule of which base a chest is of (BaseOf). disabled (K5 결함 2A): how many
     /// of the read chests the game had Disabled (far from every player; the query takes them) — for the read line only.
+    /// ledgerRows: how many chests of this base the facility ledger has standing — with none found, they keep the safety on as the
+    /// board's rows do (a world just entered has an empty board).
     /// </summary>
     public static BaseStockResult Apply(ShareBoard b, BaseStockState st, string baseId, IList<BoardChest> read, bool loaded,
-        Func<int, int, bool> tileLoaded, Func<int, int, string> baseOf, long nowMs, bool settled = false, int disabled = 0)
+        Func<int, int, bool> tileLoaded, Func<int, int, string> baseOf, long nowMs, bool settled = false, int disabled = 0, int ledgerRows = 0)
     {
         // settled (share-review-k2 N1, the loading delay): the base disk has been inside an immediate circle for LoadHold.HoldMs — its
         // chunks are loaded, so 'no chest found' ZeroReadsToTrust times in a row means none is there (the safety lets go)
@@ -230,7 +232,7 @@ public static class AIBaseStock
         // gone in view (GoneSeen) is counted missed — so chests that really went still go.
         int found = 0;
         if (read != null) foreach (var r in read) if (r != null && !string.IsNullOrEmpty(r.Key) && baseOf(r.X, r.Y) == s.Id) found++;
-        bool rowsThere = CountRows(b, s.Id, baseOf) > 0;
+        bool rowsThere = ledgerRows > 0 || CountRows(b, s.Id, baseOf) > 0;
         if (found == 0 && rowsThere && settled) s.ZeroReads++; else s.ZeroReads = 0;   // K4N-1 · review-indep 3: only settled reads count
         if (found == 0 && rowsThere && !(settled && s.ZeroReads >= ZeroReadsToTrust))
         {
@@ -341,7 +343,7 @@ public static class AIBaseStock
             if (m == null || string.IsNullOrEmpty(m.Key) || baseOf(m.X, m.Y) != s.Id) continue;
             if (st.IsLive(m.Key)) continue;
             if (!before.ContainsKey(m.Key)) { b.Chests.TryGetValue(m.Key, out var old); before[m.Key] = old; }
-            var copy = new BoardChest { Key = m.Key, X = m.X, Y = m.Y, Opened = m.Opened, Free = m.Free, Slots = m.Slots, SeenBy = m.SeenBy ?? "", SeenMs = m.SeenMs, OpenedMs = m.OpenedMs };
+            var copy = new BoardChest { Key = m.Key, X = m.X, Y = m.Y, Opened = m.Opened, Free = m.Free, Slots = m.Slots, Stacks = m.Stacks, SeenBy = m.SeenBy ?? "", SeenMs = m.SeenMs, OpenedMs = m.OpenedMs };
             foreach (var kv in m.Items) copy.Items[kv.Key] = kv.Value;
             b.PutChest(copy);
             if (!b.Chests.TryGetValue(m.Key, out var now) || now != copy) continue;   // the board's row stayed (newer opening, or gone)
@@ -458,7 +460,7 @@ public static class AIBaseStock
         {
             var c = b.Chests[k]; string id = baseOf(c.X, c.Y);
             if (id == null) continue;
-            var copy = new BoardChest { Key = c.Key, X = c.X, Y = c.Y, Opened = c.Opened, Free = c.Free, Slots = c.Slots, SeenBy = c.SeenBy, SeenMs = c.SeenMs, OpenedMs = c.OpenedMs };
+            var copy = new BoardChest { Key = c.Key, X = c.X, Y = c.Y, Opened = c.Opened, Free = c.Free, Slots = c.Slots, Stacks = c.Stacks, SeenBy = c.SeenBy, SeenMs = c.SeenMs, OpenedMs = c.OpenedMs };
             foreach (var kv in c.Items) copy.Items[kv.Key] = kv.Value;
             var m = st?.Row(k); var s = st?.Get(id);
             bool fresh = m != null && m.Live && m.Missed == 0 && s != null && s.Read && !s.Stale && m.ReadMs >= s.ReadMs;

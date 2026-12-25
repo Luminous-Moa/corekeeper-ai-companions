@@ -153,6 +153,12 @@ public sealed class MoveRunFacts : MoveFacts
     public float HostStillSeconds;
     public float HostStillSince = -1f;
     public float NotifiedHostStillSince = -1f;
+    public bool HostHuntBoss;
+    public bool HostHuntMobile;
+    public bool HostHuntWaiting;
+    public bool HostHuntAssistAllowed;
+    public bool HostHuntSafeStand;
+    public string HostHuntStandKey = "";
     public bool WorkApproach;
     public bool DestWalkOnly;
 }
@@ -175,6 +181,7 @@ public sealed class MoveRunRow : MoveRow
     public bool PathBlocker;
     public bool HostWatchWait;
     public bool OwnGrave;
+    public bool BossStand;
 }
 
 // One held halt as a look dealt with it — its kind, whose run, dealt with after time away (Late), digging first set
@@ -1215,7 +1222,12 @@ public sealed class MoveRunState : MoveScriptState
 
         float hostDist = follow && f.HostKnown ? Tiles(f.X, f.Y, f.HostX, f.HostY) : 0f;
         bool followFarNoDig = follow && !f.HostVisible && f.HostKnown && hostDist > P.FollowFarNoDigTiles;
-        bool blockFollowPreferDig = follow && (f.HostVisible || followFarNoDig || f.HostNear || !f.HostKnown);
+        bool followBossStandMove = follow && f.HostHuntBoss && !f.HostHuntSafeStand && !string.IsNullOrEmpty(f.HostHuntStandKey)
+            && (!f.HostHuntAssistAllowed || (f.HostHuntMobile && f.HostHuntWaiting));
+        bool followBossHold = follow && f.HostHuntBoss
+            && ((!f.HostHuntAssistAllowed && (f.HostHuntSafeStand || string.IsNullOrEmpty(f.HostHuntStandKey)))
+                || (f.HostHuntMobile && f.HostHuntWaiting && f.HostHuntSafeStand));
+        bool blockFollowPreferDig = follow && (f.HostVisible || followFarNoDig || f.HostNear || !f.HostKnown || followBossHold || followBossStandMove);
 
         // ---- progress: explore uses newly seen cells or movement; dest uses distance/plan/walls; follow uses near-wait, distance gain, or anchor-bounded projection
         DestState dst = null;
@@ -1225,7 +1237,7 @@ public sealed class MoveRunState : MoveScriptState
             pick.DestState = dst;
         }
         bool saw = _has && f.SeenCells >= 0 && _seen >= 0 && f.SeenCells > _seen;
-        bool moved = !dest && !follow && _has && Math.Max(Math.Abs(f.X - _ax), Math.Abs(f.Y - _ay)) >= P.MoveTiles;
+        bool moved = ((!dest && !follow) || followBossStandMove) && _has && Math.Max(Math.Abs(f.X - _ax), Math.Abs(f.Y - _ay)) >= P.MoveTiles;
         bool closer = dest && DestCloser(f, rows, P) && _has;
         bool followCloser = false;
         bool followGotCloser = false;
@@ -1254,7 +1266,7 @@ public sealed class MoveRunState : MoveScriptState
                 _followNearLine = -1f; _followAnchorLine = -1f;
             }
         }
-        bool huntWait = HasHuntIntentionalWait(f, rows);
+        bool huntWait = HasHuntIntentionalWait(f, rows) || followBossHold;
         if (huntWait)
         {
             _progressAt = now; _newAt = now; _ax = f.X; _ay = f.Y; StallSteps = 0; PreferDig = false; KnownExitPicks = 0;
@@ -1515,6 +1527,42 @@ public sealed class MoveRunState : MoveScriptState
                 if (graveIdx >= 0)
                     return Take(graveIdx, "M-내무덤열기", "따라가기: 보이는 내 무덤이 있어 먼저 엶", CatFollowGrave, "grave");
             }
+            MoveRunPick TryBossStandMove(string contWhy, string pickWhy)
+            {
+                if (running && !string.IsNullOrEmpty(f.HostHuntStandKey) && f.RunningKey == f.HostHuntStandKey && cont >= 0 && !rows[cont].InHotZone)
+                    return Take(cont, "M-보스동행자리이동계속", contWhy, null, "bossstand");
+                if (!string.IsNullOrEmpty(f.HostHuntStandKey))
+                {
+                    for (int i = 0; i < rows.Count; i++)
+                    {
+                        if (rows[i].Key == f.HostHuntStandKey && Usable(rows[i]))
+                            return Take(i, "M-보스동행자리이동", pickWhy, CatFollow, "bossstand");
+                    }
+                }
+                for (int i = 0; i < rows.Count; i++)
+                {
+                    if (rows[i] is MoveRunRow bsr && bsr.BossStand && Usable(bsr))
+                        return Take(i, "M-보스동행자리이동", pickWhy, CatFollow, "bossstand");
+                }
+                return null;
+            }
+            if (f.HostHuntBoss && !f.HostHuntSafeStand)
+            {
+                if (!f.HostHuntAssistAllowed)
+                {
+                    var escPick = TryBossStandMove(
+                        "따라가기: 가세 불가 보스 사냥 위험 구역 밖으로 이동 중",
+                        "따라가기: 가세 불가 보스 사냥 위험 구역 밖 안전 자리로 비켜섬");
+                    if (escPick != null) return escPick;
+                }
+                else if (f.HostHuntMobile && f.HostHuntWaiting)
+                {
+                    var standPick = TryBossStandMove(
+                        "따라가기: 이동 보스 길목 밖 안전 대기 자리로 이동 중",
+                        "따라가기: 이동 보스 길목 밖 안전 대기 자리로 비켜섬");
+                    if (standPick != null) return standPick;
+                }
+            }
             if (f.HostKnown && f.HostAlive)
             {
                 bool targetOneHit = f.FollowTargetOneHitEnemy;
@@ -1569,6 +1617,38 @@ public sealed class MoveRunState : MoveScriptState
                 if (running && cont >= 0 && stop >= 0 && !f.RunningHostWatch && !f.RunningKey.StartsWith("wait", StringComparison.Ordinal))
                     return Take(stop, "M-따라가기위험대기", $"따라가기: 호스트 쪽 활성 위험 구역({followHotWhy}) — 진행 중인 이동을 멈추고 안전 거리 대기", null, "");
                 return DangerWait("M-따라가기위험대기", $"따라가기: 호스트 쪽 활성 위험 구역({followHotWhy}) — 안전거리 대기", followSpotId);
+            }
+            if (f.HostHuntBoss)
+            {
+                if (!f.HostHuntAssistAllowed)
+                {
+                    if (running && cont >= 0 && stop >= 0 && !f.RunningHostWatch && !f.RunningKey.StartsWith("wait", StringComparison.Ordinal))
+                        return Take(stop, "M-따라가기위험대기", "따라가기: 리더 보스 사냥 중 — 가세 불가로 안전 거리 대기", null, "");
+                    return DangerWait("M-따라가기위험대기", "따라가기: 리더 보스 사냥 중 — 가세 불가로 안전 거리 대기", -1);
+                }
+                if (f.HostHuntMobile && f.HostHuntWaiting)
+                {
+                    if (f.HostHuntSafeStand)
+                    {
+                        ClearCommit();
+                        _progressAt = now; _newAt = now; StallSteps = 0;
+                        if (running && cont >= 0 && stop >= 0 && !f.RunningKey.StartsWith("wait", StringComparison.Ordinal))
+                            return Take(stop, "M-보스동행안전대기", "따라가기: 리더 이동 보스 사냥 중 — 안전 대기 자리에서 대기하려고 이동 멈춤", null, "");
+                        if (wait >= 0)
+                            return Take(wait, "M-보스동행안전대기", "따라가기: 리더 이동 보스 사냥 중 — 길목 밖 안전 거리에서 대기", null, "");
+                        pick.Rule = "M-보스동행안전대기"; pick.Why = "따라가기: 리더 이동 보스 사냥 중 — 길목 밖 안전 거리에서 대기" + stepNote; Count(pick.Rule);
+                        return pick;
+                    }
+                    if (f.HostNear)
+                    {
+                        ClearCommit();
+                        _progressAt = now; _newAt = now; StallSteps = 0;
+                        if (wait >= 0)
+                            return Take(wait, "M-보스동행안전대기", "따라가기: 리더 이동 보스 사냥 중 — 안전 대기 자리 후보 없어 현 위치 대기", null, "");
+                        pick.Rule = "M-보스동행안전대기"; pick.Why = "따라가기: 리더 이동 보스 사냥 중 — 안전 대기 자리 후보 없어 현 위치 대기" + stepNote; Count(pick.Rule);
+                        return pick;
+                    }
+                }
             }
             if (running && f.HostKnown && !string.IsNullOrEmpty(f.HostKey) && f.RunningKey == f.HostKey && cont >= 0)
             {

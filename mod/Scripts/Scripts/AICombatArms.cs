@@ -33,7 +33,6 @@ public static class AICombatArms
             if (it.objectID == ObjectID.None) continue;
             var info = PugDatabase.GetObjectInfo(it.objectID, it.variation);
             if (info == null) continue;
-            if (AIShare.SortCarried(buf, it.objectID)) continue;   // 상자분류정리 K7 review-k7 F2: a sort carry is no arm of mine (off: never)
             string type = info.objectType.ToString();
             if (!AIHandCapabilities.IsWeapon(type) && !AICombatDecide.DamagingTool(type)) continue;
             var a = new CombatArm { Slot = k, Id = it.objectID.ToString(), Type = type, Broken = PlayerController.ItemIsBroken(it.objectData) };
@@ -111,7 +110,6 @@ public static class AICombatArms
         id = buf[slot].objectID.ToString();
         var info = PugDatabase.GetObjectInfo(buf[slot].objectID, buf[slot].variation);
         if (info == null) return false;
-        if (AIShare.SortCarried(buf, buf[slot].objectID)) return false;   // 상자분류정리 K7 review-k7 F2: a sort carry is no arm of mine (off: never)
         broken = PlayerController.ItemIsBroken(buf[slot].objectData);
         return AICombatDecide.MeleeArm(info.objectType.ToString(), broken);
     }
@@ -214,7 +212,6 @@ public static class AICombatArms
             if (it.objectID == ObjectID.None) continue;
             var info = PugDatabase.GetObjectInfo(it.objectID, it.variation);
             if (info == null || !AIHandCapabilities.IsDistanceWeapon(info.objectType.ToString())) continue;
-            if (AIShare.SortCarried(buf, it.objectID)) continue;   // a sort carry is no arm of mine
             var a = RangedKind(server, it.objectID, it.variation, info.objectType.ToString());
             a.Slot = k; a.Broken = PlayerController.ItemIsBroken(it.objectData); a.Durability = it.amount;
             if (AIVitals.WeaponData(server, it.objectID, out int dmg, out float cd, it.variation)) { a.Damage = dmg; if (cd > 0f) a.Cooldown = cd; }
@@ -325,7 +322,6 @@ public static class AICombatArms
         {
             var it = buf[k];
             if (it.objectID == ObjectID.None || PlayerController.ItemIsBroken(it.objectData)) continue;
-            if (AIShare.SortCarried(buf, it.objectID)) continue;
             var info = PugDatabase.GetObjectInfo(it.objectID, it.variation);
             if (info == null) continue;
             string type = info.objectType.ToString();

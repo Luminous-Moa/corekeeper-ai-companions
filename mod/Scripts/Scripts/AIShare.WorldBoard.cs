@@ -76,7 +76,7 @@ public static partial class AIShare
         foreach (var bp in AICook.BoardPots(me)) Board.PutStation(bp);   // the base pots: the board's Busy / state words
         foreach (var c in AIBase.OwnChests())
         {
-            var bc = new BoardChest { Key = AIPlaces.ObjectId("chest", c.id.ToString(), c.tile.x, c.tile.y), X = c.tile.x, Y = c.tile.y, Opened = c.openedUnix != 0, Free = c.free, Slots = c.slots, SeenBy = me, SeenMs = c.seenUnix * 1000, OpenedMs = c.openedUnix * 1000 };
+            var bc = new BoardChest { Key = AIPlaces.ObjectId("chest", c.id.ToString(), c.tile.x, c.tile.y), X = c.tile.x, Y = c.tile.y, Opened = c.openedUnix != 0, Free = c.free, Slots = c.slots, Stacks = c.stacks, SeenBy = me, SeenMs = c.seenUnix * 1000, OpenedMs = c.openedUnix * 1000 };
             foreach (var kv in c.items) bc.Items[kv.Key.ToString()] = kv.Value;
             if (AIBaseStockReader.Upload(bc)) continue;
             Board.PutChest(bc);

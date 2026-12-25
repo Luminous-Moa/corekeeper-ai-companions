@@ -367,6 +367,11 @@ public struct CombatThreatInfo
     public bool RangeKnown;
     public int ObjectId;
     public bool BossAllowed;
+    public bool BossAllowNoGrace;
+    public bool BossAllowHostGrace;
+    public float BossAllowHostGraceUntil;
+    public bool HasBossEntityId;
+    public int BossEntityId;
 }
 
 // What the brain reads for one hook frame.
@@ -412,6 +417,11 @@ public struct CombatObserved
     public bool LeaveNow; public string LeaveWhy; public bool LeaveBoss; public CombatHandAnswer LeaveAnswer;
     public bool RetreatToEnd;                  // 3.5.1-6: this flight is the third from the same enemy within 60 s — to the retreat point
     public bool BossAllowed;
+    public bool BossAllowNoGrace;
+    public bool BossAllowHostGrace;
+    public float BossAllowHostGraceUntil;
+    public bool HasBossEntityId;
+    public int BossEntityId;
 }
 public struct CombatHookOut
 {
@@ -425,6 +435,8 @@ public struct CombatHookOut
     public bool Retake;          // 2c-p: this takeover takes a held fight again (StartWhy stays "takeover")
     public bool Answered;        // 2c-p: this takeover is the script's answer to a leave that cannot run (CombatScriptState.PassAnswer)
     public bool LeaveTake;       // P1a: this takeover is the leave of a held / released fight (3.5.1-4)
+    public bool BossAssistEnded; // ally/self boss combat allowance ended without grace (suppresses solo boss-flee report)
+    public bool CancelBossFleeToAssist; // plain boss flee cancelled to join an allowed boss fight
     public bool Unreleased;      // P1a (R2-I1): a released fight's leave check said leave — the release is lifted and the fight observed
     public bool Shifted; public CombatFightCategory ShiftFrom, ShiftTo; public float ShiftSettle;   // ⑥r (design 3.1판 2.3): the fight in charge shifted between 1:1 and ⑥r this frame
     public bool CloseModeNoThreat;   // NotYet without active hurt or during no-threat cooldown: close combat mode immediately
@@ -628,8 +640,27 @@ public sealed class CombatScriptState : StepScriptState
     public bool EngageClockPending;
     public readonly HashSet<CombatEntityKey> TakeFoes = new HashSet<CombatEntityKey>();
     public bool NewFoeOneHitDown;
+    // A mate-guard fight: GuardFoes are the enemies that passed the entry check (the mate-guard entry check) in it. GuardFirst is the one it
+    // was taken against; GuardMany: two or more to help against, or another than GuardFirst — the many body until the guard fight ends.
+    // GuardFailFoe: the enemy whose help failed last, with none left to help against since. GuardPromoted: the fight turned to self-defence and
+    // the body has not followed yet. GuardHeldOnMateAt: when the held enemy was last seen after a mate.
     public bool GuardOnly;
-    public CombatEntityKey GuardTarget = CombatEntityKey.Null;
+    public readonly HashSet<CombatEntityKey> GuardFoes = new HashSet<CombatEntityKey>();
+    public CombatEntityKey GuardFirst = CombatEntityKey.Null;
+    public bool GuardMany;
+    public CombatEntityKey GuardFailFoe = CombatEntityKey.Null;
+    public bool GuardPromoted;
+    public float GuardHeldOnMateAt = -99f;
+    public void BeginGuard(CombatEntityKey first)
+    {
+        EndGuard();
+        GuardOnly = true; GuardFirst = first;
+        if (!first.IsNull) GuardFoes.Add(first);
+    }
+    public void EndGuard()
+    {
+        GuardOnly = false; GuardFoes.Clear(); GuardFirst = CombatEntityKey.Null; GuardMany = false; GuardFailFoe = CombatEntityKey.Null; GuardPromoted = false; GuardHeldOnMateAt = -99f;
+    }
     public int GuardBaseWallsDug;
     public int GuardBaseWallsReserved;
     public float MinHoldLogAt = -99f;
@@ -646,8 +677,19 @@ public sealed class CombatScriptState : StepScriptState
     public float BossFleeStartAt = -1f;
     public int BossFleeRetryFails;
     public bool BossAllowed;
+    public bool BossAllowNoGrace;
+    public bool FleePriorSurvival;
     public float BossAllowGraceUntil = -1f;
+    public int BossAllowedId = -1;
+    public int SuppressAssistEndBossId = -1;
     public readonly BossMemory BossBody = new BossMemory();
+    public void SuppressAssistEndFleeForBoss(int bossEntityIndex) => SuppressAssistEndBossId = bossEntityIndex;
+    public bool ConsumeAssistEndFleeSuppression(int bossEntityIndex)
+    {
+        if (bossEntityIndex < 0 || SuppressAssistEndBossId != bossEntityIndex) return false;
+        SuppressAssistEndBossId = -1;
+        return true;
+    }
     public int WeaponSlot => Ranged ? RangedSlot : MeleeSlot;          // the slot the body holds
     // Confirmed melee damage attribution (weapon identity, target, and swing sequence).
     public string MyHitWeaponId = "";
@@ -699,10 +741,10 @@ public sealed class CombatScriptState : StepScriptState
         Dodging = false; Jumps = 0; JumpHits = 0; JumpForced = 0; JumpKeepAways = 0; JumpRelocations = 0; RangeShots = 0; RangeHits = 0; RangeDodges = 0; RangeForced = 0; RangeRecTicks.Clear(); PendingRangeRecHits.Clear();
         RangedSlot = -1; Ranged = false; RangedLast = false; RangedFirst = false; RangedKiteOnly = false; SwitchBacks = 0; HitsICanTakeNow = int.MaxValue; LastOneHit = 0; LineShutFor = 0f; MeleeWhy = ""; SwapAt = -99f; RangedWhy = ""; RangedRecoil = 0f; Shots = 0; ShotHits = 0; ShotStopped = 0; ShotLost = 0; ShotOther = 0; ShotUnread = 0; ShotsLineShut = 0; Wields = 0; Fire.Reset();
         ShiftSeenSince = -1f; ShiftAt = -1f; CategoryShifts = 0; DownShifts = 0;
-        EngageStartedAt = -1f; EngageClockPending = false; TakeFoes.Clear(); NewFoeOneHitDown = false; GuardOnly = false; GuardTarget = CombatEntityKey.Null; GuardBaseWallsDug = 0; GuardBaseWallsReserved = 0; MinHoldLogAt = -99f;
+        EngageStartedAt = -1f; EngageClockPending = false; TakeFoes.Clear(); NewFoeOneHitDown = false; EndGuard(); GuardBaseWallsDug = 0; GuardBaseWallsReserved = 0; MinHoldLogAt = -99f;
         NoThreatOnly = false; NoThreatPromoting = false; EmergencyCooldownUntil = -1f; EmergencyStopped = false; HadEmergencyStop = false; EmergencyStopWhy = ""; EmergencyReported = false; AttackSkillCleanSince = -1f;
         BossBlockedReported = false; BossFleeStartAt = -1f; BossFleeRetryFails = 0;
-        BossAllowed = false; BossAllowGraceUntil = -1f; BossBody.Reset();
+        BossAllowed = false; BossAllowNoGrace = false; FleePriorSurvival = false; BossAllowGraceUntil = -1f; BossAllowedId = -1; SuppressAssistEndBossId = -1; BossBody.Reset();
         return true;
     }
 
@@ -774,7 +816,7 @@ public sealed class CombatScriptState : StepScriptState
     {
         if (Released) return;
         SafetyHeld = true; HeldWhy = why ?? ""; HeldAt = now; HeldCategory = cat; InCharge = false; Waiting = false; HoldNoStrike = false; OkSince = -1f; CauseGone = false; SafetyHolds++;
-        GuardOnly = false; GuardTarget = CombatEntityKey.Null;
+        EndGuard();
         Count("safetyheld");
     }
 
@@ -788,7 +830,7 @@ public sealed class CombatScriptState : StepScriptState
         if (Released) return;
         Released = true; ReleaseWhy = why ?? ""; ReleasedAt = now; InCharge = false; Waiting = false; SafetyHeld = false; HoldNoStrike = false;
         ReleaseEmergency = emergency; FleeRetry = false; LeaveTaken = false;
-        GuardOnly = false; GuardTarget = CombatEntityKey.Null;
+        EndGuard();
         Count("release");
     }
 
@@ -798,10 +840,10 @@ public sealed class CombatScriptState : StepScriptState
     {
         InCharge = false; Released = false; Waiting = false; SafetyHeld = false; HoldNoStrike = false;
         FleeOrder = false; Fleeing = false; FleeUnwinnable = false; FleeFoeName = ""; FleeEarlyHealth = false; RespawnEvacuate = false; FleeRetry = false; LeaveTaken = false; RetreatToEnd = false; BossFlee = false; RangedKiteOnly = false;
-        GuardOnly = false; GuardTarget = CombatEntityKey.Null;
+        EndGuard();
         EngageStartedAt = -1f; EngageClockPending = false; TakeFoes.Clear(); NewFoeOneHitDown = false;
         NoThreatOnly = false; NoThreatPromoting = false; BossFleeStartAt = -1f; BossFleeRetryFails = 0;
-        BossAllowed = false; BossAllowGraceUntil = -1f;
+        BossAllowed = false; BossAllowNoGrace = false; FleePriorSurvival = false; BossAllowGraceUntil = -1f; BossAllowedId = -1; SuppressAssistEndBossId = -1;
         ObserveOwed = true; LeaveAsk = true; EndedByEscape = true; EscapeWhy = why ?? ""; EscapedAt = now; EscapeHp = hp; EscapeHits = hits;
         Count("escapeEnd");
     }
@@ -1188,7 +1230,8 @@ public static class AICombatScript
             // Boss joins a fight in charge (including while already fleeing/retrying): promote once to boss flight without clobbering an existing boss retry clock.
             else if (!taking && ob.LeaveNow && ob.LeaveBoss && !st.SafetyHeld)
             {
-                if (st.BossAllowed && !st.BossFlee && i.Now < st.BossAllowGraceUntil)
+                bool sameAllowedBoss = !ob.HasBossEntityId || st.BossAllowedId < 0 || ob.BossEntityId == st.BossAllowedId;
+                if (sameAllowedBoss && !st.BossAllowNoGrace && st.BossAllowed && !st.BossFlee && i.Now < st.BossAllowGraceUntil)
                 {
                     o.Handled = true;
                     o.Note = "boss allow grace active";
@@ -1196,8 +1239,13 @@ public static class AICombatScript
                 }
                 if (!st.BossFlee)
                 {
-                    st.FleeHealth = false; st.FleeEarlyHealth = false; st.FleeUnwinnable = false; st.FleeFoeName = ""; st.FleeWhy = ob.LeaveWhy ?? ""; st.FleeFightOn = false; st.LeaveRule = "boss:leave"; st.EngageLeaveRule = "boss:leave";
-                    st.LeaveTaken = true; st.BossFlee = true; st.BossAllowed = false; st.BossAllowGraceUntil = -1f; st.BossFlees++; o.LeaveTake = true;
+                    bool wasNoGraceAssist = sameAllowedBoss && st.BossAllowed && (st.BossAllowNoGrace || ob.BossAllowNoGrace);
+                    bool keepSurvivalFlee = (st.Fleeing || st.FleeOrder || st.FleeRetry)
+                        && (st.FleePriorSurvival || st.FleeHealth || st.FleeEarlyHealth || st.FleeUnwinnable);
+                    if (keepSurvivalFlee) st.FleePriorSurvival = true;
+                    st.FleeHealth = false; st.FleeEarlyHealth = false; st.FleeUnwinnable = false; st.FleeFoeName = "";
+                    st.FleeWhy = ob.LeaveWhy ?? ""; st.FleeFightOn = false; st.LeaveRule = "boss:leave"; st.EngageLeaveRule = "boss:leave";
+                    st.LeaveTaken = true; st.BossFlee = true; st.BossAllowed = false; st.BossAllowNoGrace = false; st.BossAllowGraceUntil = -1f; st.BossAllowedId = -1; st.BossFlees++; o.LeaveTake = true; o.BossAssistEnded = wasNoGraceAssist;
                     st.Category = ob.Category == CombatFightCategory.SlimeBoss ? CombatFightCategory.SlimeBoss : CombatFightCategory.Boss;
                     if (!st.Fleeing && !st.FleeOrder)
                     {
@@ -1225,21 +1273,75 @@ public static class AICombatScript
                     }
                 }
             }
-            if (!taking && !leaveTake && ob.Safety == CombatSafety.Ok && !st.SafetyHeld && !st.Fleeing && !st.FleeOrder)
+            if (!taking && !leaveTake && ob.Safety == CombatSafety.Ok && !st.SafetyHeld
+                && st.BossFlee && !st.FleePriorSurvival && !st.FleeHealth && !st.FleeEarlyHealth && !st.FleeUnwinnable && ob.BossAllowed)
+            {
+                st.BossFlee = false;
+                st.FleeOrder = false;
+                st.Fleeing = false;
+                st.FleeRetry = false;
+                st.LeaveTaken = false;
+                st.RetreatToEnd = false;
+                st.FleeWhy = "";
+                st.BossFleeStartAt = -1f;
+                st.BossFleeRetryFails = 0;
+                o.CancelBossFleeToAssist = true;
+            }
+            if (!taking && !leaveTake && ob.Safety == CombatSafety.Ok && !st.SafetyHeld
+                && !st.Fleeing && !st.FleeOrder && !st.FleeRetry
+                && !st.FleePriorSurvival && !st.FleeHealth && !st.FleeEarlyHealth && !st.FleeUnwinnable)
             {
                 if (ob.BossAllowed && !st.BossFlee)
                 {
+                    bool bossChanged = ob.HasBossEntityId && st.BossAllowedId >= 0 && ob.BossEntityId != st.BossAllowedId;
+                    if (bossChanged) st.BossAllowGraceUntil = -1f;
                     st.BossAllowed = true;
-                    st.BossAllowGraceUntil = i.Now + 5f;
+                    if (ob.HasBossEntityId) st.BossAllowedId = ob.BossEntityId;
+                    if (ob.BossAllowHostGraceUntil > 0f)
+                    {
+                        if (ob.BossAllowHostGraceUntil > i.Now)
+                        {
+                            st.BossAllowNoGrace = false;
+                            st.BossAllowGraceUntil = ob.BossAllowHostGraceUntil;
+                        }
+                        else
+                        {
+                            st.BossAllowNoGrace = true;
+                            st.BossAllowGraceUntil = -1f;
+                        }
+                    }
+                    else if (!ob.BossAllowNoGrace)
+                    {
+                        if (ob.BossAllowHostGrace || st.BossAllowGraceUntil <= i.Now)
+                        {
+                            st.BossAllowNoGrace = false;
+                            st.BossAllowGraceUntil = i.Now + 5f;
+                        }
+                        else
+                        {
+                            st.BossAllowNoGrace = false;
+                        }
+                    }
+                    else if (st.BossAllowGraceUntil > i.Now)
+                    {
+                        st.BossAllowNoGrace = false;
+                    }
+                    else
+                    {
+                        st.BossAllowNoGrace = true;
+                        st.BossAllowGraceUntil = -1f;
+                    }
                 }
-                else if (st.BossAllowed && !st.BossFlee && i.Now < st.BossAllowGraceUntil)
+                else if (!st.BossAllowNoGrace && st.BossAllowed && !st.BossFlee && i.Now < st.BossAllowGraceUntil)
                 {
                     st.BossAllowed = true;
                 }
                 else
                 {
                     st.BossAllowed = false;
+                    st.BossAllowNoGrace = false;
                     st.BossAllowGraceUntil = -1f;
+                    st.BossAllowedId = -1;
                 }
                 CategoryShift(st, cat, i.Now, i.Dodging, P, ref o);
             }
@@ -1285,7 +1387,26 @@ public static class AICombatScript
             st.RetreatToEnd = ob.RetreatToEnd && (st.FleeOrder || st.FleeRetry);
             if (leaveTake) { st.LeaveTaken = true; st.BossFlee = ob.LeaveBoss; if (ob.LeaveBoss) st.BossFlees++; else st.LeaveHelds++; o.LeaveTake = true; }
             st.BossAllowed = ob.BossAllowed && !leaveTake && !st.BossFlee;
-            st.BossAllowGraceUntil = st.BossAllowed ? i.Now + 5f : -1f;
+            if (st.BossAllowed)
+            {
+                if (ob.BossAllowHostGraceUntil > 0f)
+                {
+                    bool activeGrace = ob.BossAllowHostGraceUntil > i.Now;
+                    st.BossAllowNoGrace = !activeGrace;
+                    st.BossAllowGraceUntil = activeGrace ? ob.BossAllowHostGraceUntil : -1f;
+                }
+                else
+                {
+                    st.BossAllowNoGrace = ob.BossAllowNoGrace;
+                    st.BossAllowGraceUntil = !ob.BossAllowNoGrace ? i.Now + 5f : -1f;
+                }
+            }
+            else
+            {
+                st.BossAllowNoGrace = false;
+                st.BossAllowGraceUntil = -1f;
+            }
+            st.BossAllowedId = (st.BossAllowed && ob.HasBossEntityId) ? ob.BossEntityId : -1;
             st.LeaveAsk = false;
         }
         else if (!i.SkillMine)
@@ -1328,6 +1449,15 @@ public static class AICombatScript
         => st != null && fightOn && st.FightN == fightN && !st.InCharge && !st.Waiting && (st.SafetyHeld || st.Released && !st.ReleaseEmergency)
            && now - st.LeaveCheckAt >= P.LeaveCheckSeconds - 1e-4f;
 
+    public enum DisallowedBossGuardAction { None, EndMode, Flee }
+
+    // Blocks normal 1:1/many combat against a boss when boss engagement is not currently allowed.
+    public static DisallowedBossGuardAction DisallowedBossAction(bool isBoss, bool bossAllowed, bool bossFlee, bool targetsMe, bool hurtNow)
+    {
+        if (!isBoss || (bossAllowed && !bossFlee)) return DisallowedBossGuardAction.None;
+        return (targetsMe || hurtNow) ? DisallowedBossGuardAction.Flee : DisallowedBossGuardAction.EndMode;
+    }
+
     // 검수 1 I4: the first boss among the threats that target me (-1 none) — a boss there is the boss's flight whatever their count
     public static int BossIndex(IReadOnlyList<CombatThreatInfo> mine)
     {
@@ -1336,6 +1466,17 @@ public static class AICombatScript
     }
     // 검수 1 S4: a boss is reported upward at most every BossReportSeconds (lastAt < 0 or far back: due)
     public static bool BossReportDue(float lastAt, float now, CombatScriptParams P) => lastAt < -900f || now - lastAt >= P.BossReportSeconds;
+    public const float AssistEndSuppressSeconds = 10f;
+    // One-shot solo boss-flee report suppression that survives ModeEnded -> immediate follow-up flee against the same boss.
+    public static bool TryConsumeAssistEndRunSuppression(ref int bossId, ref float until, int bossKey, float now)
+    {
+        if (bossId < 0) return false;
+        if (now > until) { bossId = -1; until = -1f; return false; }
+        if (bossKey < 0 || bossKey != bossId) return false;
+        bossId = -1;
+        until = -1f;
+        return true;
+    }
     // 검수 1 I2: the third flight's retreat holds for the flight tried again too (its flight, when it starts, walks to the retreat point)
     public static bool LeaveRetreat(bool third, CombatHandAnswer ans) => third && (ans == CombatHandAnswer.Flee || ans == CombatHandAnswer.FleeRetry);
 

@@ -31,7 +31,7 @@ export function createPreflight({ MEMBERS, llm = null, busy = new Set(), fake = 
       out.cli_versions = { 'claude-cli': versions['claude-cli'] ?? null, 'codex-cli': versions['codex-cli'] ?? null };
       if (testedVersions) {
         const diff = ['claude-cli', 'codex-cli'].filter((w) => versions[w] && testedVersions[w] && versions[w] !== testedVersions[w]);
-        if (diff.length) out.version_warning = `순정 확인 안 된 판(${diff.map((w) => `${w} ${versions[w]} ≠ ${testedVersions[w]}`).join(', ')})`;
+        if (diff.length) out.version_warning = `확인된 판과 다름(${diff.map((w) => `${w} ${versions[w]} ≠ ${testedVersions[w]}`).join(', ')})`;
       }
     }
     if (sideWarnings && sideWarnings.size > 0) out.side_warnings = [...sideWarnings.values()];

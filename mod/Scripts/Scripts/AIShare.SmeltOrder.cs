@@ -46,15 +46,25 @@ public static partial class AIShare
     // the (station, result) my plan still takes out (a smelt take ahead, the running take with its station found), my open deferred holds
     // (commit 3), my pickup steps ahead (commit 4) and whether I take beside that station now (HereAt: the running smelt take, the station
     // seen within 2 s and I stand within the take's reach — walking there is not Here)
+    // It runs every frame for every member, so it fills the lists below and the signal it replaced last again.
+    private static readonly List<PlanStep> _sigSteps = new List<PlanStep>();
+    private static readonly List<SmeltOrderEntry> _sigLines = new List<SmeltOrderEntry>();
+    private static readonly List<SmeltHold> _sigHolds = new List<SmeltHold>();
+    private static readonly Func<PlanStep, (string station, string output)?> _pickupOf = s => PickupOf(s, _sigLines);
+    private static readonly Func<PlanStep, bool> _liveStep = LiveStep;
+    private static SmeltOrderSignal _sigSpare;
+    private static void OrderSignalForget() { _sigSteps.Clear(); _sigLines.Clear(); _sigHolds.Clear(); _sigSpare = null; }
     private static void OrderSignalTick(World server, Entity player)
     {
+        using var prof = AIFrameProf.D("share", "order");
         string me = AIAgent.Cur.Name;
         if (!SmeltOrderOn) { Order.Signals.Remove(me); return; }
         try
         {
-            Order.Pickups(me).Prune(LiveStep);   // 고침 1 (중3): the links of steps that ended or left the plan go
+            Order.Pickups(me).Prune(_liveStep);   // 고침 1 (중3): the links of steps that ended or left the plan go
             var st = AIPlanner.Cur.Plan;
-            var steps = st.Keeps ? st.KeepsSteps() : new List<PlanStep>();   // a held plan holds its order lines too
+            var steps = _sigSteps; steps.Clear(); _sigLines.Clear(); _sigHolds.Clear();
+            st.KeepsSteps(steps);   // a held plan holds its order lines too
             int from = st.Keeps ? st.KeepsIndex : 0;
             var g = AIGoals.Goal; string hereSt = null, hereOut = null;
             string smeltWhere = g != null && g.kind == GoalKind.Smelt && g.mode == "take" ? AISmelt.ActiveStationKeyOrGoal(g) : "";
@@ -64,9 +74,12 @@ public static partial class AIShare
                 steps.Add(new PlanStep("smelt", item, 0, smeltWhere, mode: "take"));
                 if (AISmelt.HereAt(server, player, smeltWhere)) { hereSt = smeltWhere; hereOut = item; }
             }
-            var sig = SmeltOrderRules.Signal(me, steps, from, Order.LinesOf(me), Order.HoldsOf(me), PickupOf, hereSt, hereOut);
-            if (!Order.Signals.TryGetValue(me, out var was) || was.Sig() != sig.Sig()) AIPlayerSpikeMod.Log($"SMELT-ORDER {me}: holds [{string.Join(", ", sig.Holds)}]{(sig.Picks.Count > 0 ? $" picks [{string.Join(", ", sig.Picks)}]" : "")}{(sig.Here != "" ? $" here {sig.Here}" : "")}");
-            Order.Signals[me] = sig;
+            Order.LinesOf(me, _sigLines); Order.HoldsOf(me, _sigHolds);
+            var sig = SmeltOrderRules.Signal(me, steps, from, _sigLines, _sigHolds, _pickupOf, hereSt, hereOut, _sigSpare);
+            _sigSpare = null;
+            if (Order.Signals.TryGetValue(me, out var was) && was.Same(sig)) { _sigSpare = sig; return; }
+            if (was == null || was.Sig() != sig.Sig()) AIPlayerSpikeMod.Log($"SMELT-ORDER {me}: holds [{string.Join(", ", sig.Holds)}]{(sig.Picks.Count > 0 ? $" picks [{string.Join(", ", sig.Picks)}]" : "")}{(sig.Here != "" ? $" here {sig.Here}" : "")}");
+            Order.Signals[me] = sig; _sigSpare = was;
         }
         catch (Exception e) { AIPlayerSpikeMod.LogError("share: order signal failed (none: my lines read Public)", e); Order.Signals.Remove(me); }
     }
@@ -127,15 +140,15 @@ public static partial class AIShare
 
     // ---- 6 (commit 4; 고침 1 중3): the owner back — its reservations, the pickup steps' links (one SmeltPickLinks per member)
     // a step of my plan (running or held) at or after its step now (a pickup link of it is live)
-    private static bool LiveStep(PlanStep s) { var st = AIPlanner.Cur.Plan; if (!st.Keeps || s == null) return false; int i = st.KeepsSteps().IndexOf(s); return i >= 0 && i >= st.KeepsIndex; }
+    private static bool LiveStep(PlanStep s) { var st = AIPlanner.Cur.Plan; if (!st.Keeps || s == null) return false; int i = st.KeepsIndexOf(s); return i >= 0 && i >= st.KeepsIndex; }
     // 6-3 PickupLink: a pickup step code put in continues the hold of (station, result) (옮김 보유 c) while it is ahead in my plan
     internal static void LinkPickup(PlanStep s, string station, string output) => Order.Pickups(AIAgent.Cur.Name).Add(s, station, output, LiveStep);
     // a step's pickup hold: the link of a pickup step code put in, else (중2) my own chest take of a result whose moved share is open
-    private static (string station, string output)? PickupOf(PlanStep s)
+    private static (string station, string output)? PickupOf(PlanStep s, List<SmeltOrderEntry> myLines)
     {
         if (s == null) return null;
         if (Order.Pickups(AIAgent.Cur.Name).TryGet(s, out var l)) return l;
-        return SmeltOrderOn ? SmeltOrderChestTake.Of(s, Order.LinesOf(AIAgent.Cur.Name)) : null;
+        return SmeltOrderOn ? SmeltOrderChestTake.Of(s, myLines) : null;
     }
     // 6-2 r (고침 1, review-impl 꼭1 · 하4): my order book reservations of item from that station (null: every station) — per chest my FromOrder
     // DepositFor whole (presence: a deposit just made is mine before the board shows it) and cut to the board's chest count (DepositNow), and

@@ -57,7 +57,7 @@ public sealed class GearPiece
     public GearAt At; public string Owner = "";   // the member (bag / worn); "" for a chest piece
     public string Chest = ""; public int X, Y;    // a chest piece: its key and tile
     public int Slot = -1;
-    public bool Guard;                       // 2-7 검수 A5: never asked, any value refused (the hand, the chosen hand, the only usable pick / melee, a sort carry)
+    public bool Guard;                       // 2-7 검수 A5: never asked, any value refused (the hand, the chosen hand, the only usable pick / melee)
     public GearPlanUse PlanUse = GearPlanUse.None;   // 2-7 M4: what of a plan uses it (the step's verb and item, or this plan's take): asked, keep only
     public bool Usable => Max <= 0 || Amount > 0;
     public int Percent => Max <= 0 ? 100 : (int)Math.Max(0L, (long)Amount * 100 / Max);
@@ -104,7 +104,7 @@ public static class AIUnusedGear
     public const string Best = "(이 종류에서 값 가장 큼)", PlanUses = "(남은 단계가 씀)";
 
     // 4-4: the durability in words only (the signature: using a pick never changes it, H4)
-    public static string DurWord(int amount, int max) { switch (AIGearWear.Level(amount, max)) { case WearLevel.Broken: return "부서짐"; case WearLevel.Worn: return "닳음"; case WearLevel.Usable: return "쓸 만함"; case WearLevel.Full: return "새것"; case WearLevel.Reinforced: return "보강됨"; default: return ""; } }
+    public static string DurWord(int amount, int max) { switch (AIGearWear.Level(amount, max)) { case WearLevel.Broken: return "부서짐"; case WearLevel.Worn: return "닳음"; case WearLevel.Usable: return "쓸 만함"; case WearLevel.Full: return "새것"; case WearLevel.Reinforced: return "강화됨"; default: return ""; } }
     // the kind's best main value among the usable pieces (every place); -1: the kind has no value (or no usable piece)
     public static int KindBest(IList<GearPiece> pieces, string kind)
     {

@@ -65,9 +65,8 @@ public static class AICombatRules
         {
             var em = server.EntityManager; var k = foe.Kind;
             f.FoeHp = foe.Hp; f.Boss = k.Boss;
-            f.MyMaxHp = em.HasComponent<HealthCD>(player) ? AIExperience.MaxHp(em, player, em.GetComponentData<HealthCD>(player)) : 0;
+            f.Taken = ReckonTaken(server, player, foe, st, now, seenMax, out f.MyMaxHp);
             var me = MyEffects(server, player, now);
-            f.Taken = AICombatFacts.Taken(TakenIn(server, player, foe, me, f.MyMaxHp, seenMax >= 0 ? seenMax : st.OneHitSeen, st.WeaponSlot, now), P);
             // the fight's weapon: the slot picked when it was taken (2b: AICombatDecide.PickWeapon — a weapon or a damaging tool, maybe still in the bag)
             ObjectID wid = ObjectID.None; int wvar = 0;
             // 원거리 R1: the weapon the body holds now (the ranged one while it shoots: its shot is the swing the rows count)
@@ -108,11 +107,27 @@ public static class AICombatRules
             f.Avoid = AICombatFacts.AvoidableForKind(k.Melee, k.Reach, foe.Zone, k.Anticipation, k.CooldownMin, P.SwingSeconds, k.JumpP, k.CommitP, P, out f.AvoidWhy);
             f.Ok = true;
         }
-        catch (Exception e)
-        {
-            if (now - _errAt >= 30f) { _errAt = now; AIPlayerSpikeMod.LogError("combat script: the damage reckoning could not read the game (the rules see unknown; this line at most every 30 s)", e); }
-        }
+        catch (Exception e) { NoteReckonError(now, e); }
         return f;
+    }
+
+    // One enemy's one hit on me alone, as Of reckons it. Ok = false when something could not be read.
+    public static (bool Ok, CombatHitTaken Taken) TakenOf(World server, Entity player, AICombatSense.Foe foe, CombatScriptState st, float now, int seenMax = -1)
+    {
+        try { return (true, ReckonTaken(server, player, foe, st, now, seenMax, out _)); }
+        catch (Exception e) { NoteReckonError(now, e); return (false, default); }
+    }
+    private static CombatHitTaken ReckonTaken(World server, Entity player, AICombatSense.Foe foe, CombatScriptState st, float now, int seenMax, out int myMaxHp)
+    {
+        var em = server.EntityManager;
+        myMaxHp = em.HasComponent<HealthCD>(player) ? AIExperience.MaxHp(em, player, em.GetComponentData<HealthCD>(player)) : 0;
+        return AICombatFacts.Taken(TakenIn(server, player, foe, MyEffects(server, player, now), myMaxHp, seenMax >= 0 ? seenMax : st.OneHitSeen, st.WeaponSlot, now), CombatScriptParams.Default);
+    }
+    private static void NoteReckonError(float now, Exception e)
+    {
+        if (now - _errAt < 30f) return;
+        _errAt = now;
+        AIPlayerSpikeMod.LogError("combat script: the damage reckoning could not read the game (the rules see unknown; this line at most every 30 s)", e);
     }
 
     // P1a (전투 전종 설계 3.5.1-2): one enemy's one-hit inputs — the field, the kind's record damage (the largest of its attacks that

@@ -65,13 +65,13 @@ public static partial class AIShare
     }
 
     // 5-4 (R3, dev-3a 알림 2): a store of n of item into a chest was confirmed — a goal's store, a goal-less errand (the idle work's
-    // deposit) alike (AIInventory.Completed). Only a chest of a shared base (any) empties the ledger; what was another's becomes its deposit.
-    public static void NoteStored(World world, Entity chest, ObjectID item, int n)
+    // deposit) alike (AIInventory.Completed). fromSlot · variation: the bag slot it left (-1: not known). Only a chest of a shared base (any) empties the ledger; what was another's becomes its deposit.
+    public static void NoteStored(World world, Entity chest, ObjectID item, int n, int fromSlot = -1, int variation = 0)
     {
         if (n <= 0 || item == ObjectID.None || !ChestKey(world, chest, out string key, out int x, out int y)) return;
         ChestStoredRole(world, x, y, item, n);   // 상자분류정리 K5 4-2 rank 3: a store confirmed into a spare of the sorted base gives it the group (off: nothing)
         DeferStored(x, y, item, n);   // 상자분류정리 D-S1: a put into the main base takes the carried list down (another's share first; off: nothing)
-        if (AITestSwitches.ChestSortActive) AIPlanner.UnusedCarryStored(key, item, n);   // 안 쓰는 물건 정리 X7b: a marked carry put (its event)
+        AIPlanner.UnusedMovedIn(world, key, item, fromSlot, variation);
         string me = AIAgent.Cur.Name;
         if (Registry.OwedCount(me, item.ToString()) <= 0) return;
         bool inBase = InSharedBase(x, y);
@@ -81,7 +81,6 @@ public static partial class AIShare
         if (inBase) M.Deposits.Watch.Stored(item.ToString(), n);   // B-1: a deposit of it went
         AIPlayerSpikeMod.Log(done > 0 ? $"SHARE {me}: owed {item} {done} stored into {key}; owed left [{OwedText(me)}]" : $"SHARE {me}: {item} {n} stored into {key} — {(inBase ? "nothing owed of it" : "not a chest of the shared base: the owed stays")}");
     }
-    // 검수 impl-1 B3: I took n of item out of a chest — what was deposited for me there shrinks
     // impl-5-share-review 8 (검수 impl-2 A1): a give of n of item to receiver / a drop (receiver "") was confirmed (an LLM step or the
     // idle give) — the receiver's own share is handed over; the rest of the ledger no higher than the bag after (ShareRegistry.GaveAway)
     public static void NoteGaveAway(World world, Entity player, ObjectID item, int n, string receiver)
@@ -100,10 +99,11 @@ public static partial class AIShare
     {
         M.Deposits.MarkStep(items, station, NowMs);
     }
-    public static void NoteTaken(World world, Entity chest, ObjectID item, int n, bool skipUnusedMark = false)
+    // I took n of item out of a chest into my bag slot toSlot (-1: not known) — what was deposited for me there shrinks
+    public static void NoteTaken(World world, Entity chest, ObjectID item, int n, bool skipUnusedMark = false, int toSlot = -1)
     {
         if (n <= 0 || item == ObjectID.None || !ChestKey(world, chest, out string key, out _, out _)) return;
-        SortTakenNote(key, item, n);   // 상자분류정리 K7 5-1 · 5-4: the sort's own take becomes a sort carry; every take notes the chest (off: nothing)
+        AIPlanner.UnusedTakeConfirmed(M.Server, M.Player, key, item, toSlot);
         if (!skipUnusedMark)
             if (AITestSwitches.ChestSortActive && M.Server != null) AIPlanner.UnusedTakenOut(M.Server, M.Player, key, item, n);   // 안 쓰는 물건 정리 X7b (3-4): taken out of [안 씀] — 씀(꺼내 씀)
         string pst = null, pout = null; bool pick = SmeltOrderOn && PickupNow(item.ToString(), out pst, out pout, false);   // 고침 1 (중2): my own chest take of a moved share too   // 공용 용광로 순서 6-3: a pickup step's take — my order deposits first
@@ -144,15 +144,18 @@ public static partial class AIShare
     public static ShareChestSpot DepositChestIn(World server, Entity player, ObjectID item, float fromX, float fromY, ShareBase b, List<ShareChestSpot> order = null, bool fresh = true, int maxRank = 2, Action<bool> onRankSkipped = null)
         => DepositChestInInternal(server, player, item, fromX, fromY, b, order, fresh, null, maxRank, onRankSkipped);
 
-    internal static ShareChestSpot DepositChestInInternal(World server, Entity player, ObjectID item, float fromX, float fromY, ShareBase b, List<ShareChestSpot> order = null, bool fresh = true, AITunnel.MaterialPlans materialPlans = null, int maxRank = 2, Action<bool> onRankSkipped = null, ChestBlocks blocks = null, ChestSlotReserve reserve = null, bool mainOwnedOnly = false)
+    internal static ShareChestSpot DepositChestInInternal(World server, Entity player, ObjectID item, float fromX, float fromY, ShareBase b, List<ShareChestSpot> order = null, bool fresh = true, AITunnel.MaterialPlans materialPlans = null, int maxRank = 2, Action<bool> onRankSkipped = null, ChestBlocks blocks = null, ChestSlotReserve reserve = null, bool mainOwnedOnly = false, int skip = 0, Func<int, int, bool> within = null)
     {
         var spots = new List<ShareChestSpot>(); var mem = new Dictionary<ShareChestSpot, AIBase.ChestMem>();
-        string itemName = item == ObjectID.None ? "" : item.ToString();
+        // the bag's slots of the item in the order they are put; skip: how many of it go into chests picked before this one
+        var parts = item == ObjectID.None ? null : AIChestRoom.Skip(AIInventoryMenu.StoreParts(server, player, item), skip);
+        var tail = new StackKey((int)item);
         foreach (var c in AIBase.KnownChests())   // 기지 자원 동기화 #14: the table's base chests (R2: the executor takes their identifiers, K3)
         {
+            if (within != null && !within(c.tile.x, c.tile.y)) continue;
             var s = new ShareChestSpot { Key = $"chest:{c.tile.x},{c.tile.y}", X = c.tile.x, Y = c.tile.y, Known = true, Route = true, Opened = c.openedUnix != 0, Free = c.free, Slots = c.slots, HasItem = item != ObjectID.None && c.items.TryGetValue(item, out int n) ? n : 0,
-                Remembered = !c.fromTable || AIBase.Remembers(c) };   // #36 (G8): on a tie my memory's chest first (its route record fits)
-            reserve?.Apply(s, itemName);
+                Stacks = c.stacks, Parts = parts, Tail = tail, Remembered = !c.fromTable || AIBase.Remembers(c) };   // #36 (G8): on a tie my memory's chest first (its route record fits)
+            reserve?.Apply(s);
             spots.Add(s); mem[s] = c;
         }
         Action<ShareChestSpot> full = null;
@@ -233,9 +236,22 @@ public static partial class AIShare
     }
 
     // impl-5-share-review K6: what of item in my bag is another's share (owed with an owner) — the bag counts less this. Surplus I
-    // carry is not kept from my own use (it is only deposited when a deposit step can). OwedAll: every owed entry (the deposits).
+    // carry is not kept from my own use (it is only deposited when a deposit step can).
     public static int OwedCount(string item) => Registry.OwedForOthers(AIAgent.Cur.Name, item);
-    public static int OwedAll(string item) => Registry.OwedCount(AIAgent.Cur.Name, item);
+    // How many of n the item's lock lets a deposit put into a chest of base chestBase (an index of SharedBases), with bag of it in the bag:
+    // the most of what is over the lock, what goes back to others there first and, in the main base, what a store naming it while locked left
+    // to be put in.
+    internal static int LockCap(string item, int n, int bag, int chestBase)
+    {
+        int keep = AIPlanner.LockKeep(item);
+        if (keep == 0) return n;
+        string me = AIAgent.Cur.Name;
+        var bases = SharedBases();
+        int back = Registry.ReturnFirst(me, item, o => AIShareBases.StoreRank(bases, o, chestBase));
+        int over = keep == AIBagLock.All ? 0 : Math.Max(0, bag - keep);
+        if (chestBase >= 0 && bases[chestBase].Main) over = Math.Max(over, _defer.OverLock(me, item));
+        return Math.Min(n, Math.Max(back, over));
+    }
     public static List<ShareOwed> Owed() => Registry.Owed(AIAgent.Cur.Name);
 
     // 5-4 (R3): the store steps (kind deposit) that empty the owed ledger — one per item, "store <item> <n> chest:x,y" into the
@@ -253,6 +269,11 @@ public static partial class AIShare
     {
         var res = new List<PlanStep>(); var m = M; string me = AIAgent.Cur.Name;
         var owed = Registry.Owed(me);
+        if (owed.Exists(o => o.ForMember == ""))
+        {
+            var named = AIPlanner.LlmStoreItems(m.Server, m.Player);   // surplus a store step of the plan puts in goes where that step says
+            owed = owed.FindAll(o => o.ForMember != "" || !named.Contains(o.Item));
+        }
         Dictionary<string, int> only = null;
         if (!atBaseOnly)
         {
@@ -280,12 +301,19 @@ public static partial class AIShare
         foreach (var o in owed) sum[o.Item] = (sum.TryGetValue(o.Item, out int n) ? n : 0) + o.Count;
         if (defer != null) foreach (var (dit, dn) in defer) sum[dit] = AIChestSortDefer.DepositSum(sum.TryGetValue(dit, out int dv) ? dv : 0, dn);   // D-S1 (review-ds1 F1): max(the ledger's share, the carried count) — the carried count holds the ledger's part already
         if (only != null) foreach (var it in new List<string>(sum.Keys)) sum[it] = only.TryGetValue(it, out int n2) ? Math.Min(sum[it], n2) : 0;
+        var allBases = SharedBases(); int toBase = allBases.FindIndex(b => b.Id == dbase.Id);
         using (var mp = new AITunnel.MaterialPlans())
         foreach (var kv in sum)
         {
             if (!Enum.TryParse(kv.Key, out ObjectID id)) continue;
             int bag = AIInventory.Available(m.Server, m.Player, id), n = Math.Min(kv.Value, bag);
             n = Math.Min(n, Math.Max(0, bag - AIBasePlan.Carried(me, kv.Key)));   // 기지 설계 ②단계 N8 (4.6): a station carried for a move is not deposited
+            int free = LockCap(kv.Key, n, bag, toBase), onLedger = 0;
+            var rows = owed.FindAll(o => o.Item == kv.Key && AIShareBases.DepositsHere(allBases, o, toBase));   // the rows of the base it goes to
+            foreach (var o in rows) onLedger += o.Count;
+            int kept = Math.Min(n, onLedger) - free;
+            if (kept > 0) Registry.DropSurplus(me, kv.Key, kept, rows);   // the lock keeps it: no longer on its way to a chest
+            n = free;
             if (n <= 0) continue;
             var spot = DepositChestInInternal(m.Server, m.Player, id, m.X, m.Y, dbase, materialPlans: mp);
             if (spot == null)
@@ -295,6 +323,7 @@ public static partial class AIShare
             }
             m.Said.Remove("nochest:" + kv.Key);
             n = Math.Min(n, DepositRoom(spot, id));   // 검수 impl-2 L12: no more than the chest takes as last seen
+            if (n <= 0) continue;
             res.Add(new PlanStep("store", kv.Key, n, spot.Key));
             m.Deposits.Watch.Offered(res[res.Count - 1], kv.Key, NowMs);   // B-1
             foreach (var o in owed) if (o.Item == kv.Key) o.ToChest = spot.Key;

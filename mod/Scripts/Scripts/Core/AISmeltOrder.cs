@@ -48,6 +48,15 @@ public sealed class SmeltOrderSignal
     public readonly HashSet<string> Keep = new HashSet<string>(StringComparer.Ordinal);
     public string Here = "";   // SmeltOrderBook.KeyOf(station, output) or "" (a take with no result named: station|*)
     public bool HereAt(string station, string output) => Here != "" && (Here == SmeltOrderBook.KeyOf(station, output) || Here == SmeltOrderBook.KeyOf(station, "*"));
+    public bool Same(SmeltOrderSignal o)
+        => o != null && Member == o.Member && Here == o.Here && Same(Holds, o.Holds) && Same(Picks, o.Picks) && Same(Keep, o.Keep);
+    private static bool Same(HashSet<string> a, HashSet<string> b)
+    {
+        if (a.Count != b.Count) return false;
+        foreach (var x in a) if (!b.Contains(x)) return false;
+        return true;
+    }
+    public void Clear() { Member = ""; Here = ""; Holds.Clear(); Picks.Clear(); Keep.Clear(); }
     public string Sig()
     {
         var l = new List<string>(Holds); l.Sort(StringComparer.Ordinal);
@@ -108,8 +117,12 @@ public sealed class SmeltOrderBook
     public List<SmeltOrderEntry> LinesOf(string member)
     {
         var res = new List<SmeltOrderEntry>();
-        foreach (var l in _lines.Values) foreach (var e in l) if (e.Member == member) res.Add(e);
+        LinesOf(member, res);
         return res;
+    }
+    public void LinesOf(string member, List<SmeltOrderEntry> into)
+    {
+        foreach (var l in _lines.Values) for (int i = 0; i < l.Count; i++) if (l[i].Member == member) into.Add(l[i]);
     }
     public int LeftOf(string member, string station, string output) { int n = 0; foreach (var e in Lines(station, output)) if (e.Member == member) n += e.Left; return n; }
     public int MovedOpenOf(string member, string station, string output) { int n = 0; foreach (var e in Lines(station, output)) if (e.Member == member) n += e.MovedOpen; return n; }
@@ -362,6 +375,7 @@ public sealed class SmeltOrderBook
         return h;
     }
     public List<SmeltHold> HoldsOf(string owner) => Holds.FindAll(h => h.Owner == owner);
+    public void HoldsOf(string owner, List<SmeltHold> into) { for (int i = 0; i < Holds.Count; i++) if (Holds[i].Owner == owner) into.Add(Holds[i]); }
     public int CloseHolds(string owner, Func<SmeltHold, bool> which) => Holds.RemoveAll(h => h.Owner == owner && (which == null || which(h)));
 
     // the log line of one station and result (11장)
@@ -378,10 +392,12 @@ public sealed class SmeltOrderBook
 // with its line) — as AIShare.PlanTakes reads a take, never every item (하7).
 public static class SmeltOrderRules
 {
+    // into: a signal nobody reads any more, filled again (null: a new one)
     public static SmeltOrderSignal Signal(string member, IList<PlanStep> steps, int index, IList<SmeltOrderEntry> myLines, IList<SmeltHold> myHolds,
-        Func<PlanStep, (string station, string output)?> pickupOf, string hereStation, string hereOutput)
+        Func<PlanStep, (string station, string output)?> pickupOf, string hereStation, string hereOutput, SmeltOrderSignal into = null)
     {
-        var s = new SmeltOrderSignal { Member = member ?? "" };
+        var s = into ?? new SmeltOrderSignal();
+        s.Clear(); s.Member = member ?? "";
         if (steps != null)
             for (int i = Math.Max(0, index); i < steps.Count; i++)
             {
@@ -391,9 +407,9 @@ public static class SmeltOrderRules
                 if (st.Do != "smelt" || st.Mode != "take") continue;
                 string item = AILifeGoalForm.Text(st.Item), where = AILifeGoalForm.Text(st.Where);
                 if (item != null && where != null) { s.Holds.Add(SmeltOrderBook.KeyOf(where, item)); s.Keep.Add(item); continue; }
-                if (myLines != null) foreach (var e in myLines) if ((item == null || e.Output == item) && (where == null || e.Station == where)) { s.Holds.Add(e.Key); s.Keep.Add(e.Output); }
+                if (myLines != null) for (int k = 0; k < myLines.Count; k++) { var e = myLines[k]; if ((item == null || e.Output == item) && (where == null || e.Station == where)) { s.Holds.Add(e.Key); s.Keep.Add(e.Output); } }
             }
-        if (myHolds != null) foreach (var h in myHolds) { s.Holds.Add(SmeltOrderBook.KeyOf(h.Station, h.Output)); s.Keep.Add(h.Output); }
+        if (myHolds != null) for (int k = 0; k < myHolds.Count; k++) { var h = myHolds[k]; s.Holds.Add(SmeltOrderBook.KeyOf(h.Station, h.Output)); s.Keep.Add(h.Output); }
         if (!string.IsNullOrEmpty(hereStation)) s.Here = SmeltOrderBook.KeyOf(hereStation, string.IsNullOrEmpty(hereOutput) ? "*" : hereOutput);
         return s;
     }
@@ -569,7 +585,7 @@ public static class SmeltOrderChestTake
     public static (string station, string output)? Of(PlanStep s, IList<SmeltOrderEntry> myLines)
     {
         if (s == null || s.Do != "take" || string.IsNullOrEmpty(s.Item) || s.Item == "null" || string.IsNullOrEmpty(s.Where) || !s.Where.StartsWith("chest:", StringComparison.Ordinal) || myLines == null) return null;
-        foreach (var e in myLines) if (e.Output == s.Item && e.MovedOpen > 0) return (e.Station, e.Output);
+        for (int k = 0; k < myLines.Count; k++) { var e = myLines[k]; if (e.Output == s.Item && e.MovedOpen > 0) return (e.Station, e.Output); }
         return null;
     }
 }

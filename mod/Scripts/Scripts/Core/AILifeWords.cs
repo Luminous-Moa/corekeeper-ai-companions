@@ -23,7 +23,7 @@ public static class AILifeWords
         ("cook", "put", "솥에 재료 넣기"), ("cook", "fill", "솥의 빈 입력 칸 채우기"), ("cook", "clear", "솥 입력 칸 비우기"), ("cook", "clearout", "솥 입력 칸 비우기"),
         ("cook", "take", "완성 접시 꺼내기"), ("cook", "wait", "요리 기다리기"),
         ("inventory", "store", "상자에 넣기"), ("inventory", "take", "상자에서 꺼내기"),
-        ("maintenance", "repair", "수리"), ("maintenance", "upgrade", "업그레이드"), ("maintenance", "recover", "맡긴 장비 되찾기"),
+        ("maintenance", "repair", "수리"), ("maintenance", "reinforce", "강화"), ("maintenance", "upgrade", "업그레이드"), ("maintenance", "recover", "맡긴 장비 되찾기"),
         ("maintenance", "salvage", "분해"), ("maintenance", "salvage_return", "분해대에 넣은 것 되찾기"),
     };
     public static string Mode(string branch, string mode)

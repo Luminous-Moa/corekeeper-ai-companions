@@ -601,6 +601,7 @@ public class BaseDoorSkill : BaseStepSkill
                 return Place(server, player, now);
             case Ph.Mats:
                 if (!ok) return NoDoor(rec, "재료를 꺼내지 못해: " + s.Reason);
+                if (s is TakeSkill mat && mat.Received < mat.Asked) return NoDoor(rec, $"재료를 모자라게 꺼냄: {mat.Received}/{mat.Asked}개");
                 return NextMat(server, player, rec, now);
             case Ph.ToBench:
                 if (!ok) return NoDoor(rec, "작업대로 가지 못해: " + s.Reason);
@@ -719,6 +720,7 @@ public class BaseDoorStoreSkill : BaseStepSkill
             var bb = _back.Tick(server, player, now);
             if (_back.Status == SkillStatus.Running) return bb;
             _back.Cleanup(server);
+            if (_back.Received < _back.Asked) Log($"door_store {Me}: own {_item} {_back.Asked - _back.Received}개 not taken back");
             return Said(_put);
         }
         var bi = _store.Tick(server, player, now);

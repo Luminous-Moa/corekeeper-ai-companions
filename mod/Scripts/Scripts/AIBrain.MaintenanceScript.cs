@@ -40,6 +40,7 @@ public static partial class AIBrain
         public StepWhy BlockedKind;
         public bool MoveBlocked;
         public ChestBlock ScrapFailure;
+        public string ScrapFailureItem = AIRepairFacts.ScrapItemName;
         public List<string> RelatedItems;
     }
 
@@ -134,7 +135,7 @@ public static partial class AIBrain
 
     private static bool IsMaintWorkSkill(AISkill cur)
         => cur is MaintenanceStationSkill
-            || (cur is InventorySkill inv && ((inv.ErrandMode == "errand_take" && inv.ErrandItem == ObjectID.ScrapPart) || inv.IsSalvageTake));
+            || (cur is InventorySkill inv && ((inv.ErrandMode == "errand_take" && AIMaintenance.IsFetchItem(inv.ErrandItem)) || inv.IsSalvageTake));
 
     private static bool IsRunningMaintWorkSkill()
     {
@@ -218,15 +219,18 @@ public static partial class AIBrain
             hasFacilityAccessBlock: facilityAccess, directFailActId: directActId, liveNoPath: liveNoPath);
     }
 
-    internal static ChestBlock LastScrapFailure()
+    // The chest errand of this maintenance goal that failed last (null: none); item: what it went for.
+    internal static ChestBlock LastScrapFailure(out string item)
     {
+        item = "";
         var run = MtsRun;
         if (run.GoalRev != AIGoals.GoalRevision || !AIBase.ErrandFailedFor(Goal)
             || AIBase.ErrandFailKey != run.St?.LastDiscardOrFailKey
-            || AIBase.ErrandFailMode != "errand_take" || AIBase.ErrandFailItem != ObjectID.ScrapPart) return null;
+            || AIBase.ErrandFailMode != "errand_take" || !AIMaintenance.IsFetchItem(AIBase.ErrandFailItem)) return null;
+        item = AIBase.ErrandFailItem.ToString();
         var t = AIBase.ErrandFailTile;
         return ChestBlock.FromErrand(AIBase.ErrandFailKind,
-            AIStockWords.TriedChestWords(t.x, t.y, ObjectID.ScrapPart.ToString(), false, AIBase.ErrandFailWords, AIBase.ErrandFailKind));
+            AIStockWords.TriedChestWords(t.x, t.y, item, false, AIBase.ErrandFailWords, AIBase.ErrandFailKind));
     }
 
     // StepArea("maintenance").Load: runs after InventoryChoiceSurface; seals Load exceptions into MaintBuildBox.
@@ -420,6 +424,7 @@ public static partial class AIBrain
             BlockedKind = box != null ? box.BlockedKind : StepWhy.None,
             MoveBlocked = box != null && box.MoveBlocked,
             ScrapFailure = box?.ScrapFailure,
+            ScrapFailureItem = box?.ScrapFailureItem ?? AIRepairFacts.ScrapItemName,
             RelatedItems = box?.RelatedItems,
             CheckDoneDeferred = IsCheckDoneDeferred(server, player, o.health),
             FilteredAllRows = box != null && box.SuppliedMaintKeys.Count > 0 && survivingMaintRows == 0,
@@ -529,6 +534,13 @@ public static partial class AIBrain
             AIGoals.CheckSoon();
             if (AIGoals.CheckDone(server, player, now))
             {
+                MaintenanceScriptStats(run, now, "end");
+                return;
+            }
+            // the request would spend others' share in the bag: its deposit goes in before this step when one can start
+            if (AIPlanner.DepositFirstRecheck(server, player, now, "blocked"))
+            {
+                AIPlayerSpikeMod.Log($"SCRIPT-BLOCKED step='{Goal.Text}' why='{d.BlockedWhy}' recheck=deposit-first area=maintenance");
                 MaintenanceScriptStats(run, now, "end");
                 return;
             }

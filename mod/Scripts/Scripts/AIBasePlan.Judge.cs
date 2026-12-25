@@ -527,14 +527,15 @@ public static partial class AIBasePlan
     static AIPlacedObjects PlacedLedger() => AIPlacedObjectBook.Ledger(_world);
 
     // ②단계 N5 (2.4 · 3.2 · 5.1): the move and near facts of the read, on the game thread — the two switches (both off: nothing set, so
-    // the brief, the facts, the hash and the fill are ①'s and the ledger is not read), the time, the placed-object ledger, and each
+    // the brief, the facts, the hash and the fill are ①'s and the ledger is not read), the time, the placed-object ledger (its
+    // rows of this moment: the worker thread and the answer's check read them), and each
     // chest's inside as the team board says it within 60 s (AIBasePlanMove.ChestFact; not on the board or older: not known → not moved)
     static void NearMoveFacts(BasePlanInput input)
     {
         input.Move = MoveOn;
         if (!input.Move) return;
         input.Now = UnixSec;
-        try { input.Ledger = AIPlacedObjectBook.Ledger(_world); } catch (Exception e) { AIPlayerSpikeMod.LogError("baseplan: placed-object ledger read failed (none given)", e); }
+        try { input.Ledger = AIPlacedObjectBook.Ledger(_world)?.RowsNow(); } catch (Exception e) { AIPlayerSpikeMod.LogError("baseplan: placed-object ledger read failed (none given)", e); }
         try
         {
             long now = NowMs;

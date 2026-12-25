@@ -224,6 +224,7 @@ public static partial class AIBrain
 
     private static void RefreshPendingExecution(float now)
     {
+        using var prof = AIFrameProf.D("brain", "execution");
         // Fresh events still call ObserveExecution immediately. Repeating an unchanged
         // pending condition waits until its previous decision has been consumed.
         if (S.Preparation != null || _needCall ||
@@ -274,6 +275,7 @@ public static partial class AIBrain
 
     private static bool? ObserveBagFullTick(World server, Entity player)
     {
+        using var prof = AIFrameProf.D("brain", "bag");
         if (S._bagTidyRunning) return null;
         bool? full = ReadCarriedBagFull(server, player);
         if (full == false) S._autoTidyTried = false;

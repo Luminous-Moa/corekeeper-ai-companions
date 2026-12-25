@@ -44,11 +44,14 @@ public static partial class AIPlanner
         Settle(server, player, r);
     }
 
-    // A skipped tidy records its failure, clears any tracked gear-move step mapping, and invalidates the share walk.
+    // A skipped store takes the steps right after it for the same item and chest with it. A skipped tidy records its failure, clears any
+    // tracked gear-move step mapping, and invalidates the share walk.
     private static void SoftSide(StepResult r)
     {
         var st = S.Plan.Current; string kind = S.Plan.KindOf(st);
         AIPlayerSpikeMod.Log($"PLAN {AIAgent.Cur.Name}: code step {S.Plan.Index + 1}/{S.Plan.Count} '{st?.Text}' ({kind}) passed over: {r.What}");
+        int same = S.Plan.DropSameStores();
+        if (same > 0) AIPlayerSpikeMod.Log($"PLAN {AIAgent.Cur.Name}: {same} more '{st.Item}' into {st.Where} passed over with it");
         if (kind == AIPlanShare.Tidy && st != null)
         {
             UMove.Steps.Remove(st);
@@ -281,6 +284,7 @@ public static partial class AIPlanner
             if (g.kind == GoalKind.Smelt) { AISmelt.StepProgress(out int put, out int got); return g.mode == "take" ? got : put; }
             if (AIInventory.OwnsGoal(g)) return AIInventory.MovedForGoal(g);
             if ((g.kind == GoalKind.Gather || g.kind == GoalKind.Craft) && AIGoals.StepAcquired(server, player, out long acq, out _)) return acq;
+            if (g.kind == GoalKind.Place && !AIPlaces.IsShapeWhere(st.Where)) return AIPlaceGoal.PlacedSinceStart(g.item);
             return 0;
         }
         catch { return 0; }

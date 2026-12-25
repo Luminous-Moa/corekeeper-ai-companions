@@ -11,6 +11,7 @@
 //   DeferStored        NoteStored's line: a confirmed put into the main base takes them off the list (another's share first)
 //   DeferReturnSteps   the bag full while carrying: the A path's role chest steps
 //   DeferJson          the report's me.bag_defer ('기지에 들어가면 넣을 것')
+//   DeferLock          an item locked: its carried count cut to what the lock leaves over
 //   DeferTick          AIShare.Tick's line: the world's file read once, the list cut to the bag once a second
 using System;
 using System.Collections.Generic;
@@ -52,12 +53,12 @@ public static partial class AIShare
         try
         {
             if (!string.IsNullOrEmpty(st.Item) && st.Item != "null" && st.Item != "none" && StoreItemName(st.Item) == null) return null;
-            var ask = AIStoreRoute.AskOf(st, null, 0, StoreItemName);
+            var ask = AIStoreRoute.AskOf(st, 0, StoreItemName);
             var items = AIChestSortDefer.Amounts(ask, StoreItemsNow(server, player, ask));
             if (items.Count == 0) return null;
             string me = AIAgent.Cur.Name;
             DeferLoad();
-            _defer.Add(me, items); _deferDirty = true;
+            _defer.Add(me, items, it => AIPlanner.LockKeep(it) != 0); _deferDirty = true;
             DeferRecount(server, player, me, true);
             DeferSave();
             AIPlayerSpikeMod.Log($"STORE-DEFER {me}: '{st.Text}' outside every base — carried until the main base: {AIChestSortDefer.ListText(items)}; the list now [{AIChestSortDefer.ListText(_defer.Of(me))}]");
@@ -121,8 +122,11 @@ public static partial class AIShare
             _deferBackAt[me] = ms;
             DeferRecount(server, player, me, true);
             var res = new List<PlanStep>(); var why = new List<string>();
-            foreach (var (item, n) in _defer.Of(me))
+            int toMain = SharedBases().FindIndex(b => b.Id == main.Id);
+            foreach (var (item, carried) in _defer.Of(me))
             {
+                int n = Enum.TryParse(item, out ObjectID id) ? LockCap(item, carried, AIInventory.Available(server, player, id), toMain) : carried;
+                if (n <= 0) { why.Add($"{item}: locked"); continue; }
                 var r = StoreRouteExpand(server, player, new PlanStep("store", item, n), 0, out _);
                 if (r != null && r.Next == ExpandNext.Run) res.AddRange(AIStoreRoute.StepsOf(r));
                 else why.Add($"{item}: {(r == null ? "not the sorted base" : r.Why)}");
@@ -150,6 +154,7 @@ public static partial class AIShare
     // ---------------------------------------------------------------- AIShare.Tick's line
     internal static void DeferTick(World server, Entity player)
     {
+        using var prof = AIFrameProf.D("share", "defer");
         if (!AITestSwitches.ChestSortActive || !AITestSwitches.ChestSortDefer || server == null) return;
         try
         {
@@ -172,6 +177,23 @@ public static partial class AIShare
             _deferDirty = true;
             AIPlayerSpikeMod.Log($"STORE-DEFER {me}: the bag holds less than carried — [{was}] → [{AIChestSortDefer.ListText(_defer.Of(me))}]");
         }
+    }
+    // A lock just set on item: what is carried of it drops to what the lock leaves over (all locked: none) and no longer goes over the lock.
+    internal static void DeferLock(World server, Entity player, string item)
+    {
+        if (!DeferActive || server == null) return;
+        try
+        {
+            string me = AIAgent.Cur.Name; int keep = AIPlanner.LockKeep(item);
+            DeferLoad();
+            _defer.LockChanged(me, item);
+            if (keep == 0 || _defer.Count(me, item) <= 0) return;
+            int free = keep == AIBagLock.All || !Enum.TryParse(item, out ObjectID id) ? 0 : Math.Max(0, AIInventory.Available(server, player, id) - keep);
+            if (!_defer.Recount(me, it => it == item ? free : int.MaxValue)) return;
+            _deferDirty = true; DeferSave();
+            AIPlayerSpikeMod.Log($"STORE-DEFER {me}: {item} locked — the list now [{AIChestSortDefer.ListText(_defer.Of(me))}]");
+        }
+        catch (Exception e) { AIPlayerSpikeMod.LogError("chestsort: carried list not cut to the lock", e); }
     }
     // 규칙 3: the world's file (AIPlayers/<world>/chest-sort-defer.txt), read once a world
     private static void DeferLoad()

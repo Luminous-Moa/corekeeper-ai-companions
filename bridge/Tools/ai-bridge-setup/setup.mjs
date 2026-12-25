@@ -9,9 +9,8 @@ export const COMMANDS = {
   'kg-build': '[--game <폴더>] [--dump <파일>] [--no-catalog] — 내 PC 게임으로 지식 구축',
   set: '<캐릭터|role:front|role:roleCheck> <방식> [모델] [강도] — 표 고치기',
   login: 'claude | codex [--device-auth] — 사용자가 자기 창에서',
-  key: 'anthropic | openai | celeris — 사용자가 자기 창에서',
-  forget: 'claude | anthropic | openai | celeris — 비밀값 하나 지우기',
-  verify: '--yes — claude·codex 순정 확인(실제 호출 2번)',
+  key: 'anthropic | openai | gemini | celeris — 사용자가 자기 창에서',
+  forget: 'claude(로그아웃·옛 토큰 정리) | anthropic | openai | gemini | celeris — 인증/비밀값 지우기',
 };
 
 export function nodeProblem(version = process.versions.node) {
@@ -37,7 +36,7 @@ export async function main(argv, ctx = null) {
     port: () => import('./setup/port-cmd.mjs').then((m) => m.port),
     'kg-build': () => import('./setup/kg-build.mjs').then((m) => m.kgBuild),
     login: () => import('./setup/secrets-cmd.mjs').then((m) => m.login), key: () => import('./setup/secrets-cmd.mjs').then((m) => m.key),
-    forget: () => import('./setup/secrets-cmd.mjs').then((m) => m.forget), verify: () => import('./verify.mjs').then((m) => m.verify),
+    forget: () => import('./setup/secrets-cmd.mjs').then((m) => m.forget),
   }[cmd];
   return (await mod())(c, rest);
 }

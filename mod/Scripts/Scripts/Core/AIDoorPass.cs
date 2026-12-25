@@ -327,6 +327,16 @@ public static class AIDoorPass
         }
     }
 
+    // `dt` seconds of a step that has not pressed yet went to something else (a dodge): its clocks do not count them, and how near the body came and
+    // its corrections are looked at anew from where that left it.
+    public static void Waited(DoorPassState s, float dt)
+    {
+        if (s.startAt < 0f) return;
+        s.startAt += dt; s.stepAt += dt; s.progressAt += dt; s.bestDist = float.MaxValue;
+        if (s.autoWaitAt >= 0f) s.autoWaitAt += dt;
+        s.ResetPulses();
+    }
+
     // where the body was when a step timed out (for the fact)
     private static string WhereNote(DoorPassState s, float along, float side)
     {

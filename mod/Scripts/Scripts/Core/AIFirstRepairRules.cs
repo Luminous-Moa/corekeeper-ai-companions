@@ -21,6 +21,7 @@ public sealed class FirstRepairFacts
 {
     public bool On = true;
     public bool LedgerKnown;          // ① the world's placed-object ledger read and not broken
+    public bool LineOpen;             // a repair station that stood in a base is gone and not settled: the report has its line
     public bool EverPlaced;           // ① its firsts has SalvageAndRepairStation
     public bool HostBusy;             // ③ a 받음 / 따름 host order, or the goal is the host's
     public string Trigger = "";       // ⑥
@@ -196,6 +197,7 @@ public static class AIFirstRepairRules
         FirstRepairPick None(string why) => new FirstRepairPick { Why = why };
         if (f == null || !f.On) return None("firstrepair.off");
         if (!f.LedgerKnown) return None("장부 모름(못 읽음·깨짐)");
+        if (f.LineOpen) return None("사라진 수리대의 줄이 있음(state.world.base_gone)");
         if (f.EverPlaced)
         {
             if (f.BoardStationInBase) return None("놓은 적 있음, 기지에 수리대 있음");

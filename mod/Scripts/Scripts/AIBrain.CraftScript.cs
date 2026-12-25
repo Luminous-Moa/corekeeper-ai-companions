@@ -31,7 +31,7 @@ public static partial class AIBrain
         public string ShortItem = "";      // 커밋 5: the step's first short material (5-4 repeat words)
         public IdleDecision IdleD; public string IdleRunKey = "", IdleLine = ""; public float IdleLineAt = -999f;   // 커밋 6: the idle work's pick
         public string IdleDepositKey = "";   // 공용생활 R3 2b: the idle work's owed deposit errand in flight
-        public string IdleSortKey = "";      // 상자분류정리 K7: the idle work's sort take errand in flight
+        public string IdleUnusedKey = "";    // the idle work's take of a marked chest gear in flight
         // 공용생활 C4 (검수 G4): the team station the walk was loaded for, and those walked to in this step (not offered again — gone
         // from the board's memory or not seen on arrival: the place goes ahead)
         public string TeamLoaded = ""; public readonly HashSet<string> TeamTried = new HashSet<string>(StringComparer.Ordinal); public int TeamTriedRev = -1;
@@ -349,18 +349,17 @@ public static partial class AIBrain
             if (!ok) AIPlanner.AddEventRecord(EventRecord.StorageDepositWaitFailed(AIFailureText.CleanReason(s.Reason)), force: true);
             return;
         }
-        // 상자분류정리 K7: the idle work's sort take ended — what it took is in the 공용 ledger already (a sort carry, at its confirmed take); the
-        // next look deposits it (no event: the sort's progress is not reported, 6장)
-        if (_csRuns.TryGetValue(AIAgent.Cur.Id ?? "", out var srun) && srun.IdleSortKey != "" && s.Key == srun.IdleSortKey)
+        // the idle work's take of a marked chest gear ended — the next look puts the piece into [안 씀]
+        if (_csRuns.TryGetValue(AIAgent.Cur.Id ?? "", out var urun) && urun.IdleUnusedKey != "" && s.Key == urun.IdleUnusedKey)
         {
-            srun.IdleSortKey = ""; srun.IdleRunKey = "";
-            NoneReflexFlow.HandleIdleSortEnd(reflexYield, null,
+            urun.IdleUnusedKey = ""; urun.IdleRunKey = "";
+            NoneReflexFlow.HandleIdleUnusedEnd(reflexYield,
                 () =>
                 {
-                    AIShare.SortYield();
-                    AIPlayerSpikeMod.Log($"IDLE sort {s.Key} yielded for reflex");
+                    AIPlanner.UnusedTakeYield();
+                    AIPlayerSpikeMod.Log($"IDLE unused {s.Key} yielded for reflex");
                 },
-                () => AIShare.SortEnded(s.Status == SkillStatus.Done, s.Reason, now));
+                () => AIPlanner.UnusedTakeEnded(s.Status == SkillStatus.Done, s.Reason));
             return;
         }
         if (_csRuns.TryGetValue(AIAgent.Cur.Id ?? "", out var orun) && orun.IdleRunKey != "" && s.Key == orun.IdleRunKey)   // the idle work's ore ended
@@ -392,7 +391,7 @@ public static partial class AIBrain
         }
         if (string.IsNullOrEmpty(s.Key)) return;
         if (!_csRuns.TryGetValue(AIAgent.Cur.Id ?? "", out var run) || run.St == null || run.GoalRev != AIGoals.GoalRevision) return;
-        try { run.St.NoteEnd(s.Key, s.Status == SkillStatus.Done ? 0 : s.Status == SkillStatus.Failed ? 1 : 2, s.Reason, s is PlaceSkill ps && (ps.TileFault || ps.PressRefused || ps.BodyBlocked), now, CraftScriptParams.For(AIAgent.Cur.Id), s.FailHead, s.Walk?.Owns(s.Reason) == true, s is InventorySkill invSkill && invSkill.PreSendSightLost); }
+        try { run.St.NoteEnd(s.Key, s.Status == SkillStatus.Done ? 0 : s.Status == SkillStatus.Failed ? 1 : 2, s.Reason, s is PlaceSkill ps && !ps.BodyBlocked && (ps.TileFault || ps.PressRefused), now, CraftScriptParams.For(AIAgent.Cur.Id), s.FailHead, s.Walk?.Owns(s.Reason) == true, s is InventorySkill invSkill && invSkill.PreSendSightLost); }
         catch (Exception e) { AIPlayerSpikeMod.LogError("① rules: end note failed", e); }
         if (Goal.kind == GoalKind.Cook && s.ObservationGoalRevision == run.GoalRev
             && s is ILifeResult lr && !(s is CookSkill cs && cs.IsClearout)) run.CookWork += Math.Max(0, lr.ConfirmedWork);
@@ -581,7 +580,7 @@ public static partial class AIBrain
                 return "";
             case GoalKind.Place:
                 if ((k == "place" || k == "placetiles") && c.progress) return CraftRole.PlaceTile;
-                if ((k == "dig" || k == "root") && c.progress) return CraftRole.StationWalk;   // the walk or root clear to the place (AIPlaceGoal)
+                if ((k == "dig" || k == "root" || k == "dropwait") && c.progress) return CraftRole.StationWalk;   // the walk or root clear to the place, or to its item on the ground (AIPlaceGoal)
                 return "";
             case GoalKind.Store: case GoalKind.Take:
                 if (AIInventoryMenu.IsGoalChestDirect(c) || _csLoaded.Contains(c.key ?? "") && c.inventory != null && AIInventory.Errand(c.inventory.mode)) return CraftRole.Chest;
@@ -929,7 +928,7 @@ public static partial class AIBrain
             {
                 var items = new List<ObjectID>(); foreach (var x in AIBase.Storable(server, player, Goal.item)) if (!items.Contains(x.id)) items.Add(x.id);
                 var l = new List<(int x, int y, string seen)>();
-                if (AIShare.StoreRoledChests(server, player, items, out var roled))
+                if (AIShare.StoreRoledChestsFor(server, player, AIPlanner.RouteAskedWhere(), items, out var roled))
                     foreach (var (m, _) in roled) if (!math.all(m.tile == t) && !l.Exists(c => c.x == m.tile.x && c.y == m.tile.y)) l.Add((m.tile.x, m.tile.y, Seen(m, true, nowUnix)));
                 string o = AIStockWords.OtherChestsWords(l, "아직 안 가 본 역할·넘침 상자");
                 return $"아직 안 넣음 — {tried}{(o == "" ? "" : ". " + o)}";
@@ -1080,15 +1079,14 @@ public static partial class AIBrain
             var items = new List<ObjectID>();
             if (Goal.item != ObjectID.None) items.Add(Goal.item);
             else foreach (var x in AIBase.Storable(server, player, ObjectID.None)) if (!items.Contains(x.id)) items.Add(x.id);
-            bool baseWord = AIInventory.IsBaseWhere(Goal.where);
-            if (items.Count > 0 && (baseWord ? AIShare.StoreRoledChestsMain(server, player, items, out var roled) : AIShare.StoreRoledChests(server, player, items, out roled)))
+            if (items.Count > 0 && AIShare.StoreRoledChestsFor(server, player, Goal.where, items, out var roled))
             {
                 l = new List<AIBase.ChestMem>();
                 foreach (var (rm, _) in roled) if (!l.Contains(rm)) l.Add(rm);
             }
             else
             {
-                l = AIInventoryMenu.ScriptChestOrder(server, player, here, Goal, false, default, baseWord, out _);
+                l = AIInventoryMenu.ScriptChestOrder(server, player, here, Goal, false, default, AIInventory.IsBaseWhere(Goal.where), out _);
             }
         }
         else
@@ -1190,6 +1188,7 @@ public static partial class AIBrain
             // 공용생활 실기 1판 D2: a chest take with nothing more to do may be done-short (moved some, the rest another's plan share)
             if (Goal.kind == GoalKind.Take && d.BlockedKind == StepWhy.ShareShort && !AIBase.ErrandFailedFor(Goal))
                 AIInventory.AllowShareShort(Goal);
+            if (Goal.kind == GoalKind.Place) AIPlaceGoal.EndContents(server, "the walk to them is blocked");   // placed: what is left on the ground does not make the step fail
             AIGoals.CheckSoon();
             if (AIGoals.CheckDone(server, player, now)) { AIPlayerSpikeMod.Log($"SCRIPT blocked candidate set aside: step='{stepText}' why='{why}' — its completion condition holds (completed) area=craft"); CraftScriptStats(run, now, "end"); return; }
             // 공용 검수 B-2 (impl-6): the press would use another's share in the bag — the owed deposit goes in before this step (at the
@@ -1382,7 +1381,9 @@ public static partial class AIBrain
                     }
                     case GoalKind.Place:
                     {
-                        string placeFact = AIPlaceGoal.ApproachBlockFact(server, player, block.X, block.Y);
+                        // on the way to a drop the block's tile is the drop's, not the place's: its own reason alone
+                        string placeFact = (block.TargetKey ?? "").StartsWith("place:drop:", StringComparison.Ordinal)
+                            ? AIPlaceGoal.NoChoiceWhy : AIPlaceGoal.ApproachBlockFact(server, player, block.X, block.Y);
                         if (!string.IsNullOrEmpty(placeFact)) fullWhy += ". " + placeFact;
                         break;
                     }
@@ -1449,8 +1450,8 @@ public static partial class AIBrain
         try { f.InBase = AIShare.InMainBase(o.pos.x, o.pos.z); } catch (Exception e) { AIPlayerSpikeMod.LogError("idle work: base judgement failed", e); }   // 기지범위-판정-통일: the shared base judgement (was the built shape, else 15 tiles)
         Dictionary<ObjectID, int> inv = null;
         try { inv = AIBody.InventoryCounts(server, player); } catch { }
-        foreach (var dep in AIPlanner.IdleDeposits(server, player)) if (dep != null && dep.Do == "store") f.Deposits.Add((dep.Item, dep.Count, dep.Where));   // 공용생활 R3 2b (empty until the 공용 commit 6)
-        AIShare.SortIdleFacts(server, player, o, st, now, f);   // 상자분류정리 K7: the sort's turn (deposit → sort → wait) and a carry's chest (off: nothing)
+        foreach (var dep in AIPlanner.IdleDeposits(server, player)) if (dep != null && dep.Do == "store") f.Deposits.Add((dep.Item, dep.Count, dep.Where, -1));   // 공용생활 R3 2b (empty until the 공용 commit 6)
+        AIPlanner.UnusedIdleFacts(server, player, o, f);
         f.InBag = item => inv != null && Enum.TryParse(item, out ObjectID id) && inv.TryGetValue(id, out int n) ? n : 0;
         // 검수 R1: only the ore wall groups are ores (a dirt wall, root or mushroom group is not); 검수 G2: rows left out are not offered
         var rows = new List<IdleRow>(cands.Count);
@@ -1482,18 +1483,17 @@ public static partial class AIBrain
             {
                 if (Enum.TryParse(d.Item, out ObjectID id))
                 {
-                    pick = AIInventoryMenu.IdleStoreRow(server, player, o, id, d.DepositCount, d.DepositWhere, AIBody.Current?.Key ?? "", out ChestBlock block, AIPlanner.UnusedCarrySlot(server, player, d.Item));
+                    pick = AIInventoryMenu.IdleStoreRow(server, player, o, id, d.DepositCount, d.DepositWhere, AIBody.Current?.Key ?? "", out ChestBlock block, d.DepositSlot);
                     if (pick == null && block != null) AIPlayerSpikeMod.Log($"IDLE deposit {d.Item}: {block.Words}");
                 }
             }
             catch (Exception e) { AIPlayerSpikeMod.LogError("idle work: deposit row failed", e); }
             if (pick == null) { st.DepositEnded(false, now, P); AIShare.DeferDepositFailed(d.Item); d.Action = "wait"; d.Item = ""; d.Row = f.WaitRow; if (d.Row >= 0) pick = cands[d.Row]; }
         }
-        else if (d.Action == "sort")   // 상자분류정리 K7: the sort's take out of the chest (none: it stands this look; the trip goes on)
+        else if (d.Action == "unused")
         {
-            try { pick = AIShare.SortRow(server, player, o, d, AIBody.Current?.Key ?? "", now); }
-            catch (Exception e) { AIPlayerSpikeMod.LogError("idle work: sort row failed", e); }
-            if (pick == null) { d.Action = "wait"; d.Sort = null; d.Item = ""; d.Row = f.WaitRow; if (d.Row >= 0) pick = cands[d.Row]; }
+            pick = AIPlanner.UnusedTakeRow(server, player, o, d.Unused, AIBody.Current?.Key ?? "");
+            if (pick == null) { d.Action = "wait"; d.Unused = null; d.Item = ""; d.Row = f.WaitRow; if (d.Row >= 0) pick = cands[d.Row]; }
         }
         else if (d.Row >= 0) pick = cands[d.Row];
         st.Note(d);   // 공용생활 §11: the idle work's words for the team board (AIShare.IdleWorkNow)
@@ -1529,7 +1529,7 @@ public static partial class AIBrain
             return;
         }
         if (d.Action == "deposit") { AIPlanner.Idle.DepositRunning = true; run.IdleDepositKey = c.key ?? ""; AIShare.DeferIdleTry(d.Item); }   // 공용생활 R3 2b
-        if (d.Action == "sort") { run.IdleSortKey = c.key ?? ""; AIShare.SortApplied(d.Sort, c.key ?? ""); }   // 상자분류정리 K7
+        if (d.Action == "unused") { run.IdleUnusedKey = c.key ?? ""; AIPlanner.UnusedTakeApplied(d.Unused, c.key ?? ""); }
         run.IdleRunKey = AIIdleWork.RunKeyAfter(d.Action, c.kind, c.key, run.IdleRunKey);
         ApplyIdleWork(server, player, now, run, c, $"DECISION #{run.Id} IDLE RESULT action={d.Action} ({Trim(Summary(c), 80)}) area=craft");
     }

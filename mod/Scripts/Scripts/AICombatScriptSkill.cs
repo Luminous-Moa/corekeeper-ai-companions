@@ -109,7 +109,7 @@ public sealed partial class CombatScriptSkill : AISkill
     private (int meX, int meY, int foeX, int foeY, int builds, int excl) _detourFailKey;
     private bool _detourFailValid;
     private CombatEntityKey _guardAltFoe = CombatEntityKey.Null;
-    private float _passByLogAt = -99f;
+    private float _passByLogAt = -99f; private int _passBySaid = -1;
     private static EntityQuery _allyPlayerQ;
     private static World _allyPlayerQWorld;
 
@@ -391,21 +391,52 @@ public sealed partial class CombatScriptSkill : AISkill
     {
         outIn = BodyInput.Idle;
         if (_st.BossAllowed || _st.BossFlee) return false;
-        if (!AICombatBossRead.TryReadNonTargetPassByDodge(server, player, sense, now, out float2 passMove, out _, out string passName, includeNonAllowedTargets: true))
+        if (!AICombatBossRead.TryReadNonTargetPassByDodge(server, player, sense, now, out _, out Entity passBoss, out string passName, includeNonAllowedTargets: true))
             return false;
         _st.Dodging = true;
         _st.Stance = "싸움: 보스 통과 비킴";
         if (eat.Active) { outIn.slot = eat.Slot; outIn.secondary = eat.Secondary; }
         else if (_st.WeaponSlot >= 0 && _st.WeaponSlot < 10) outIn.slot = _st.WeaponSlot;
-        outIn.move = Walk(server, player, sense, passMove, now, alts: 5);
+        outIn.move = PassByWalk(server, player, sense, now, passBoss, passName, "fight");
         if (math.lengthsq(outIn.move) > 1e-6f) outIn.face = outIn.move;
         outIn.primary = false;
-        if (now - _passByLogAt >= 1.0f)
-        {
-            _passByLogAt = now;
-            AIPlayerSpikeMod.Log($"COMBAT-SCRIPT boss-passby fight=#{_st.FightN} boss={passName} at=({sense.Me.x:F1},{sense.Me.z:F1})");
-        }
         return true;
+    }
+
+    // The walk of a frame that passes a boss (after TryReadNonTargetPassByDodge) — one for the 1:1 body, the many body, the quiet of a guard fight
+    // and the flight: past the boss and out of the other enemies' foretold attacks when a way does both, else out of what hits harder
+    // (AICombatBoss.PassByAmong), the way as it is or none. The shots a way leaves me in are one of those attacks (ShotCost); their own dodge, or
+    // the stand clear of their lines, is one of the ways. Only a walk past the boss can make its kept side count as one that does not move.
+    private float2 PassByWalk(World server, Entity player, AICombatSense.Reads sense, float now, Entity boss, string bossName, string body)
+    {
+        var P = CombatScriptParams.Default;
+        bool shotOn = RangeDodgeOnce(server, player, now, sense, body, out float2 shotMove) && !_rLast.Waits && math.lengthsq(shotMove) > 1e-6f;
+        if (!shotOn) shotMove = float2.zero;
+        var g = GroundNow(server, player, sense, now);
+        float3 me = sense.Me;
+        TellsNow(server, player, sense, now, boss.Index);
+        bool shots = _rLast.Dodging || _rLiveProjs.Count > 0;
+        int ShotCost(float x, float y) => this.ShotCost(server, player, sense, now, new float2(x, y));
+        int bossHit = (_tells.Count > 0 || shots) && sense.By.TryGetValue(boss, out var bossFoe) ? OneHitOf(server, player, bossFoe, now) : 0;   // nothing else foretold: nothing to weigh it against
+        bool found = AICombatBoss.PassByAmong(me.x, me.z, AICombatBossRead.PassByWays, bossHit, _tells, RealWalkNow(server, player, sense, now), SwingRest(server, player), g,
+            (x, y) => x * x + y * y < 1e-6f ? !shotOn : g.StepOk(me.x, me.z, x, y, P.StepLook, out _, out _, out _),
+            P, out float dx, out float dy, out int others, out var pick, shots ? ShotCost : (Func<float, float, int>)null, _rLast.Dodging ? (shotMove.x, shotMove.y) : ((float x, float y)?)null);
+        float2 move = float2.zero;
+        if (found && pick != PassByPick.Shot) move = Walk(server, player, sense, new float2(dx, dy), now, alts: 1);
+        else if (shotOn)
+        {
+            NoteLiveDodgeUsed(body, sense.Hp);
+            if (found || _rLast.Go) { _turn = 0; StopWalk(); }
+            move = Walk(server, player, sense, shotMove, now, found ? 1 : 3);   // weighed: as it is
+        }
+        AICombatBossRead.NotePassByWalk(found && pick != PassByPick.Attack && pick != PassByPick.Shot ? move : float2.zero);
+        if (AICombatBossRead.PassByLineDue(now, ref _passByLogAt, ref _passBySaid, out string text, (int)pick))
+        {
+            string among = pick == PassByPick.None ? "pick=-"
+                : $"pick={pick.ToString().ToLowerInvariant()} bossHit={(bossHit > 0 ? bossHit.ToString() : "-")} othersHit={(others < 0 || others >= ShotHitUnread ? "-" : others.ToString())} foes={string.Join(",", _tells.ConvertAll(t => "e" + t.EntityId))}";
+            AIPlayerSpikeMod.Log($"COMBAT-SCRIPT boss-passby fight=#{_st.FightN} boss={bossName} at=({AIFmt.F(me.x, 1)},{AIFmt.F(me.z, 1)}) {text} {among}");
+        }
+        return move;
     }
 
     // Clears active local attack detour state.
@@ -531,11 +562,12 @@ public sealed partial class CombatScriptSkill : AISkill
         return Walk(server, player, sense, directWant, now, alts);
     }
 
-    // Handles voluntary mate-guard approach stall: retries at most one alternate local detour per foe (when melee detour applies), then applies a 15s per-foe voluntary hold.
+    // Handles voluntary mate-guard approach stall: retries at most one alternate local detour per foe (when melee detour applies), then this foe's help
+    // fails (GuardFail: a 15s per-foe voluntary hold) and the guard fight goes on with another one, or in the quiet.
     private BodyInput HandleGuardApproachFail(World server, Entity player, AICombatSense.Reads sense, AICombatSense.Foe target, string why, float now, bool allowAltDetour = true)
     {
         var P = CombatScriptParams.Default;
-        var key = target != null ? AIBrain.EntityKey(target.E) : _st.GuardTarget;
+        var key = AIBrain.EntityKey(target != null ? target.E : AIBrain.CombatScriptHeld);
         if (allowAltDetour && target != null && !key.IsNull && _guardAltFoe != key)
         {
             if (_detourPath.Count > 0) _detourExcluded.Add(_detourPath[0]);
@@ -559,13 +591,8 @@ public sealed partial class CombatScriptSkill : AISkill
                 return BodyInput.Idle;
             }
         }
-        if (!key.IsNull)
-        {
-            AIBrain.CombatScriptGuardBreachCooldowns.NoteApproachHold(key, now, P.GuardApproachHoldSeconds);
-            AIPlayerSpikeMod.Log($"COMBAT-SCRIPT guard approach-hold fight=#{_st.FightN} key={key} secs={P.GuardApproachHoldSeconds:F0} why='{why}'");
-        }
         ClearLocalDetour();
-        return EndGuardHelp("동료 돕기 중단 — " + why, suppressDeciderCall: true, failedFoe: target != null ? (Entity?)target.E : null);
+        return GuardFail(server, player, sense, key, target != null ? target.Name : "적", breach: false, why, now);
     }
 
     // Tracks ranged weapon shot starts for boss combat without projectile fate tracking.
@@ -797,6 +824,9 @@ public sealed partial class CombatScriptSkill : AISkill
         }
     }
 
+    private static bool IsBossFoe(EntityManager em, AICombatSense.Foe f)
+        => f != null && ((f.Kind != null && f.Kind.Boss) || AICombatSense.IsBossEntity(em, f.E, f.Id));
+
     // The enemy the body works on: the held one (the fight was taken against it) while the sense reads it, else the nearest
     // threat of the last heavy observation, else the nearest melee enemy that targets me.
     private static AICombatSense.Foe Target(AICombatSense.Reads sense)
@@ -804,6 +834,23 @@ public sealed partial class CombatScriptSkill : AISkill
         var held = AIBrain.CombatScriptHeld;
         if (held != Entity.Null && sense.By.TryGetValue(held, out var h)) return h;
         return sense.Nearest(f => AIBrain.CombatScriptIsThreat(f.E)) ?? sense.Nearest(f => f.Kind.Melee && f.TargetsMe);
+    }
+
+    // Fight target lookup that skips a stale disallowed boss in Held whenever a non-boss threat is present.
+    private AICombatSense.Foe TargetForFight(AICombatSense.Reads sense, EntityManager em)
+    {
+        var held = AIBrain.CombatScriptHeld;
+        if (held != Entity.Null && sense.By.TryGetValue(held, out var h))
+        {
+            if (!IsBossFoe(em, h) || (_st.BossAllowed && !_st.BossFlee) || _st.BossFlee || _st.FleeOrder)
+                return h;
+            var nonBoss = sense.Nearest(f => AIBrain.CombatScriptIsThreat(f.E) && !IsBossFoe(em, f))
+                ?? sense.Nearest(f => f.Kind != null && f.Kind.Melee && f.TargetsMe && !IsBossFoe(em, f));
+            return nonBoss ?? h;
+        }
+        return sense.Nearest(f => AIBrain.CombatScriptIsThreat(f.E) && (!IsBossFoe(em, f) || _st.BossAllowed || _st.BossFlee))
+            ?? sense.Nearest(f => AIBrain.CombatScriptIsThreat(f.E))
+            ?? sense.Nearest(f => f.Kind.Melee && f.TargetsMe);
     }
 
     // ---- the fighting body (1b-2). Core/AICombatBody.Step decides; here: the reads into it, the walk on the map, the hand,
@@ -816,7 +863,7 @@ public sealed partial class CombatScriptSkill : AISkill
         var em = server.EntityManager;
         var sense = AICombatSense.Frame(server, player, now);
         _st.UpdateMaxFromTake(sense.Me.x, sense.Me.z);
-        var target = Target(sense);
+        var target = TargetForFight(sense, em);
         GuardApproachPreCheck(server, player, sense, target, now);
         // NoThreatHurt runs ahead of both 1:1 Fight and ManyFight; only a real targeting threat or approved guard target cancels it.
         if ((_st.NoThreatOnly || _nth.Active) && HasRealThreatForNoThreat(server, player, sense, now, P))
@@ -831,8 +878,27 @@ public sealed partial class CombatScriptSkill : AISkill
         {
             return NoThreatHurtStep(server, player, sense, now);
         }
+        if (_st.GuardOnly && target != null && target.E != AIBrain.CombatScriptHeld) target = null;   // a guard fight strikes the held enemy only: the stand-in for one that is gone has neither its weapon nor its plan
         if (HoldRetryGo(sense, target, now, server, player)) return Flee(server, player, now);   // 재검수 I5
         if (_st.BossAllowed && !_st.BossFlee) return BossFight(server, player, now, sense, target);
+        if (target != null && IsBossFoe(em, target) && !(_st.FleeRetry && _st.BossFlee))
+        {
+            bool hurtBoss = sense.HurtNow || sense.LastHurtAt == now;
+            var bossGuard = AICombatScript.DisallowedBossAction(true, _st.BossAllowed, _st.BossFlee, target.TargetsMe, hurtBoss);
+            if (bossGuard == AICombatScript.DisallowedBossGuardAction.EndMode)
+            {
+                AIBrain.CombatScriptClearHeldIfBoss(target.E);
+                StopWalk();
+                AICombatChoices.End("보스 교전 허용 해제");
+                AIBrain.SyncCombatModeOff();
+                return EndSelf(CombatSelfEnd.ModeEnded, "보스 교전 허용 해제");
+            }
+            if (bossGuard == AICombatScript.DisallowedBossGuardAction.Flee)
+            {
+                _st.BossFlee = true;
+                return Leave(server, player, sense, target, "보스 교전 허용 해제 — 물러남", now);
+            }
+        }
         // ⑥r (여러 마리 원거리 design 3.1판 3.9, 재검수 R2): the many body — before the 1:1 flight-retry block (it tries the flight itself);
         // a shift between 1:1 and ⑥r (the hook's CategoryShift) is followed first (the hand, the held enemy)
         if (ManyShiftSeen(server, player, sense, target, now)) return ManyFight(server, player, now, sense, target);
@@ -941,7 +1007,7 @@ public sealed partial class CombatScriptSkill : AISkill
         // 2b: the eat (AICombatScriptSkill.Kit.cs) — while it runs the hand holds the food and the primary is let go; the body
         // still steps (a wind-up is dodged while eating)
         var eat = EatStep(server, player, sense, target, now);
-        if (GuardApproachTick(server, player, now, sense, target, eat, out var gaIn)) return gaIn;
+        if (GuardApproachTick(server, player, now, sense, target, eat, out var gaIn)) { _st.Dodging = false; return gaIn; }
         if (TryPassByBossDodge(server, player, sense, eat, now, out var passOut)) return passOut;
 
         // 원거리 R1: the body with the ranged weapon (S/AICombatScriptSkill.Shoot.cs)
@@ -1015,7 +1081,7 @@ public sealed partial class CombatScriptSkill : AISkill
         }
         else if (math.lengthsq(want) > 1e-6f)
         {
-            bi.move = (o.State == CombatBodyState.Approach || (o.State == CombatBodyState.Strike && target != null && !AICombatBody.MeleeLineClear(GroundNow(server, player, sense, now), sense.Me.x, sense.Me.z, target.Pos.x, target.Pos.z)))
+            bi.move = WalksIn(server, player, sense, target, o.State, now)
                 ? WalkToAttack(server, player, sense, target, want, P.SwingReach, now)
                 : Walk(server, player, sense, want, now);
         }
@@ -1049,11 +1115,16 @@ public sealed partial class CombatScriptSkill : AISkill
         return Leave(server, player, sense, target, why, now, false, true);
     }
 
-    // Returns true only when an approved guard target or a reachable/open-line threat actively targeting or hitting this AI exists.
+    // The fighting body's walk of this state goes up to the enemy to strike it (WalkToAttack's), it is no dodge, bait or step back.
+    private bool WalksIn(World server, Entity player, AICombatSense.Reads sense, AICombatSense.Foe target, CombatBodyState state, float now)
+        => target != null && (state == CombatBodyState.Approach
+            || state == CombatBodyState.Strike && !AICombatBody.MeleeLineClear(GroundNow(server, player, sense, now), sense.Me.x, sense.Me.z, target.Pos.x, target.Pos.z));
+
+    // Returns true only when an enemy to help against or a reachable/open-line threat actively targeting or hitting this AI exists.
     private bool HasRealThreatForNoThreat(World server, Entity player, AICombatSense.Reads sense, float now, CombatScriptParams P)
     {
-        if (_st.GuardOnly && !_st.GuardTarget.IsNull) return true;
         if (sense == null) return false;
+        if (_st.GuardOnly && GuardHelpables(server, player, sense, now).Count > 0) return true;
         float range = AIBrain.Settings().combatRange;
         foreach (var f in sense.Foes)
         {
@@ -1139,14 +1210,20 @@ public sealed partial class CombatScriptSkill : AISkill
             _st.BeginEngageClock(now, AIBrain.CombatScriptEngageClockKeys());
     }
 
-    private BodyInput EndGuardHelp(string why, bool suppressDeciderCall = false, Entity? failedFoe = null)
+    private BodyInput EndGuardHelp(string why)
     {
-        _st.GuardOnly = false;
-        _st.GuardTarget = CombatEntityKey.Null;
-        if (suppressDeciderCall) AIBrain.SuppressNextGuardEndCall(this, failedFoe);
+        _st.EndGuard();
         AICombatChoices.End(why);
         AIBrain.SyncCombatModeOff();
         return EndSelf(CombatSelfEnd.ModeEnded, why);
+    }
+
+    // The fight is over and the last thing in it was a help that failed, with nobody left to help against since: this skill's end asks the upper
+    // decider nothing, and the failed enemy counts as seen.
+    private void SuppressFailedGuardEnd()
+    {
+        if (_st.GuardFailFoe.IsNull || AICombatChoices.On) return;
+        AIBrain.SuppressNextGuardEndCall(this, new Entity { Index = _st.GuardFailFoe.Index, Version = _st.GuardFailFoe.Version });
     }
 
     private bool GuardCurrentWeaponBroken(World server, Entity player)
@@ -1205,26 +1282,50 @@ public sealed partial class CombatScriptSkill : AISkill
         return "무기가 부서졌고 바꿀 근접·원거리 무기가 없음";
     }
 
-    // Enforces mate-guard exit and self-defence promotion priority within a single frame:
-    // 1) boss join -> flee, 2) A or B targets me -> promote (keep clock), 3) all weapons broken -> flee,
-    // 4) target dead / aggro dropped / beyond combat range / ranged no-progress -> end mode (no flee),
-    // 5) GuardHelpStop -> RecoveryWait + end mode without fleeing.
+    // The range an enemy counts in for self-defence: the one it is read in without the guard fight's exception (a joined enemy is read farther off).
+    private static bool InSelfDefenceRange(AICombatSense.Foe f, CombatScriptParams P)
+        => f.Dist <= P.SenseTiles
+           || f.Dist <= P.RangedSenseTiles && f.Kind != null && (f.Kind.Range || f.Kind.Beam || f.Kind.Mortar || f.Kind.RangeMax > 0f);
+
+    // The body's part of a promotion to self-defence, once: the approach ends and the hand takes the weapon back, the quiet ends, the many body
+    // turns to the enemy the fight is held against and may strike every threat.
+    private void GuardFollowPromotion(World server, Entity player, float now)
+    {
+        if (!_st.GuardPromoted) return;
+        _st.GuardPromoted = false;
+        AbortGuardApproach(server, player, now, "자위전 승격", restoreWeapon: !_st.FleeOrder && !_st.BossFlee);
+        GuardQuietEnd(now, "promote");
+        _st.JumpApproachSlowFails = 0;
+        _mm.TargetId = AIBrain.CombatScriptHeld.Index; _mm.TargetAt = now; _gPromotedAt = now;
+        for (int i = 0; i < _mT.Count; i++) { var free = _mT[i]; free.NoTarget = false; _mT[i] = free; }
+    }
+
+    // One frame of a guard fight ahead of the bodies, in this order:
+    // 1) boss join -> flee, 2) an enemy targets me -> promote to self-defence (keep clock), 3) all weapons broken -> flee,
+    // 4) the enemies to help against: they keep the mode's clock; the held one stays while it is one of them, else a change to the nearest,
+    // 5) none -> the quiet (the mode's own end rule closes the fight), 6) unsafe ranged-only help -> this foe fails,
+    // 7) GuardHelpStop -> RecoveryWait + end mode without fleeing.
+    // true: endOut is this frame's input; the guard fight is over when _st.GuardOnly is off then. false: the body fights `target`.
     private bool GuardOnlyStep(World server, Entity player, AICombatSense.Reads sense, ref AICombatSense.Foe target, float now, out BodyInput endOut)
     {
         endOut = BodyInput.Idle;
         var P = CombatScriptParams.Default;
         AICombatSense.Foe bossFoe = null, targetingMe = null;
+        int onMeCount = 0; bool targetOnMe = false;
         foreach (var f in sense.Foes)
         {
             bool onMe = f.TargetsMe || AICombatScript.HitTargetsMe(false, f.HitMeAt > -900f ? now - f.HitMeAt : -1f, P);
             if ((onMe || target != null && f.E == target.E) && f.Kind != null && f.Kind.Boss) { bossFoe = f; break; }
-            if (onMe && (targetingMe == null || f.Dist < targetingMe.Dist)) targetingMe = f;
+            if (!onMe || f.Hp <= 0 || !InSelfDefenceRange(f, P)) continue;
+            onMeCount++;
+            if (targetingMe == null || f.Dist < targetingMe.Dist) targetingMe = f;
+            if (target != null && f.E == target.E) targetOnMe = true;
         }
         // 1) Boss joined
         if (bossFoe != null)
         {
             AbortGuardApproach(server, player, now, "보스 합류", restoreWeapon: false);
-            _st.GuardOnly = false; _st.GuardTarget = CombatEntityKey.Null;
+            _st.EndGuard();
             _st.BossFlee = true; _st.LeaveRule = "boss:leave"; _st.EngageLeaveRule = "boss:leave";
             _st.Category = AICombatBoss.HasCap((int)bossFoe.Id, BossCapabilities.JumpLandingBox) ? CombatFightCategory.SlimeBoss : CombatFightCategory.Boss;
             AIBrain.CombatScriptSetBossName(bossFoe.Name);
@@ -1232,25 +1333,13 @@ public sealed partial class CombatScriptSkill : AISkill
             endOut = Leave(server, player, sense, bossFoe, $"보스 {bossFoe.Name}: 맞서지 않고 물러남", now, false);
             return true;
         }
-        // 2) A or B started targeting me -> promote to self-defence (inherit engage clock)
+        // 2) An enemy started targeting me -> promote to self-defence against it (inherit engage clock)
         if (targetingMe != null)
         {
-            var prevGuardTarget = _st.GuardTarget;
-            int onMeCount = 0;
-            foreach (var f in sense.Foes)
-                if (f.Hp > 0 && (f.TargetsMe || AICombatScript.HitTargetsMe(false, f.HitMeAt > -900f ? now - f.HitMeAt : -1f, P))) onMeCount++;
-            AbortGuardApproach(server, player, now, "자위전 승격", restoreWeapon: true);
-            _st.GuardOnly = false; _st.GuardTarget = CombatEntityKey.Null;
-            _st.JumpApproachSlowFails = 0;
+            if (!targetOnMe) target = targetingMe;
+            AIBrain.CombatScriptGuardPromote(target.E, onMeCount);
+            GuardFollowPromotion(server, player, now);
             AIBrain.CombatScriptWakeObserve();
-            if (target == null || !(target.TargetsMe || AICombatScript.HitTargetsMe(false, target.HitMeAt > -900f ? now - target.HitMeAt : -1f, P)))
-            {
-                AIBrain.CombatScriptSetHeld(targetingMe.E);
-                target = targetingMe;
-            }
-            if (target == null || AIBrain.EntityKey(target.E) != prevGuardTarget || onMeCount > 1)
-                _st.RangedKiteOnly = false;
-            AIPlayerSpikeMod.Log($"COMBAT-SCRIPT guard promote fight=#{_st.FightN} to=e{target.E.Index} {target.Name}");
             return false;
         }
         // 3) All weapons broken with no replacement melee/ranged weapon -> flee
@@ -1258,43 +1347,37 @@ public sealed partial class CombatScriptSkill : AISkill
         if (brokenWhy != null)
         {
             AbortGuardApproach(server, player, now, "무기 파손", restoreWeapon: false);
-            _st.GuardOnly = false; _st.GuardTarget = CombatEntityKey.Null;
+            _st.EndGuard();
             endOut = Leave(server, player, sense, target, "무기 — " + brokenWhy, now);
             return true;
         }
-        // 4) Target dead / gone / out of view / no longer targeting host or ally / healthy ranged no-progress (keep beyond 8 tiles while in view)
-        bool inView = target != null && AIVision.CanSee(sense.Me, target.Pos.xz);
-        bool stillOnMate = false;
-        if (target != null && AIBrain.EntityKey(target.E) == _st.GuardTarget && inView)
+        // 4) The enemies to help against (beyond 8 tiles too while in view), then the one the body fights
+        var help = GuardHelpables(server, player, sense, now);
+        if (_gMateThreat) AICombatChoices.NoteThreat(now);
+        if (help.Count > 1 && !_st.GuardMany) { _st.GuardMany = true; AIBrain.CombatScriptWakeObserve(); }
+        if (rangedNoProg != null && target != null && help.Contains(target))
         {
-            try { stillOnMate = AIEdge.TargetsMate(server, target.E, player) != MateTarget.None; } catch { stillOnMate = false; }
-        }
-        if (target == null || AIBrain.EntityKey(target.E) != _st.GuardTarget || !inView || !stillOnMate)
-        {
-            var clearKey = target != null ? AIBrain.EntityKey(target.E) : _st.GuardTarget;
-            AbortGuardApproach(server, player, now, "대상 종료", restoreWeapon: false);
-            if (clearKey.Index >= 0 && (target == null || !stillOnMate)) AIBrain.CombatScriptGuardBreachCooldowns.ClearFoe(clearKey);
-            string whyEnd = target == null ? "동료 돕기 대상 처치/이탈" : !inView ? $"동료 돕기 대상 시야 이탈({AIFmt.F(target.Dist, 1)}칸)" : "동료 돕기 대상 어그로 해제";
-            endOut = EndGuardHelp(whyEnd);
+            endOut = HandleGuardApproachFail(server, player, sense, target, rangedNoProg, now, allowAltDetour: false);
             return true;
         }
-        if (rangedNoProg != null)
+        target = GuardSettle(server, player, sense, now, out bool switched);
+        // 5) Nobody to help against now
+        if (target == null)
         {
-            AbortGuardApproach(server, player, now, "원거리 진척 없음", restoreWeapon: false);
-            endOut = EndGuardHelp("동료 돕기 중단 — " + rangedNoProg);
+            endOut = GuardQuietInput(server, player, sense, null, now);
             return true;
         }
-        // 5) Pure helper low-hits stop after minimum engage duration (no flee, enter recovery wait)
+        // 6) Ranged-only help stays only while it is safe
         if (_st.RangedKiteOnly)
         {
             int threatsNow = 1;
             foreach (var f in sense.Foes)
             {
-                if (f == null || f.Hp <= 0 || f.Blocked || (target != null && f.E == target.E)) continue;
+                if (f == null || f.Hp <= 0 || f.Blocked || f.E == target.E) continue;
                 if (f.Dist <= P.ShootMaxTiles + 2f) threatsNow++;
             }
-            bool foeRanged = target != null && target.Kind != null && (target.Kind.Range || target.Kind.Beam || target.Kind.Mortar || target.Kind.RangeMax > 0f);
-            bool kiteSafe = _st.Ranged && target != null && !target.Blocked
+            bool foeRanged = target.Kind != null && (target.Kind.Range || target.Kind.Beam || target.Kind.Mortar || target.Kind.RangeMax > 0f);
+            bool kiteSafe = _st.Ranged && !target.Blocked
                 && AICombatDecide.RangedOneHitCanKeep(
                     threats: threatsNow, foeRanged: foeRanged,
                     isCharger: CommitKind(target),
@@ -1306,6 +1389,7 @@ public sealed partial class CombatScriptSkill : AISkill
                 return true;
             }
         }
+        // 7) Pure helper low-hits stop after minimum engage duration (no flee, enter recovery wait)
         if (now - _interimAt >= P.RuleSeconds)
         {
             _interimAt = now;
@@ -1321,7 +1405,14 @@ public sealed partial class CombatScriptSkill : AISkill
                 return true;
             }
         }
-        return false;
+        // The frame of a change strikes nobody; another enemy than the first waits for the many body.
+        bool waitsBody = _st.GuardMany && _st.Category != CombatFightCategory.ManyRanged && AIBrain.EntityKey(target.E) != _st.GuardFirst;
+        if (!switched && !waitsBody) return false;
+        bool dodged = _st.Dodging;
+        if (waitsBody && GuardApproachRestsFrame(server, player, sense, target, now, out endOut)) return true;
+        endOut = GuardQuietInput(server, player, sense, target, now);
+        if (waitsBody && dodged && !_st.Dodging) AIBrain.CombatScriptWakeObserve();   // the dodge that held the body's change back is over
+        return true;
     }
 
     // ---- the common pieces
@@ -1710,6 +1801,7 @@ public sealed partial class CombatScriptSkill : AISkill
         try { ShotFlush(server, now); } catch { }
         try { ManyEnd(now, "skill end"); } catch { }   // ⑥r: the many body's end line before the round line
         try { GuardApproachCleanup(server, now); } catch { }
+        try { SuppressFailedGuardEnd(); } catch { }
         try { BossCleanup(server, now); } catch { }
         AIBrain.CombatScriptSkillEnded(this, now);
     }

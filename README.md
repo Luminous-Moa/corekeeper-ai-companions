@@ -2,7 +2,7 @@
 
 Core Keeper 게임 속에서 **Claude, ChatGPT 같은 AI가 실제 플레이어 캐릭터(몸)를 갖고**, 채팅으로 자연스럽게 대화하고 기억하며 함께 탐험·전투·생활하는 동료 모드입니다.
 
-> 현재 **한국어 · Windows 64-bit(x64) · Node.js 24 이상**을 지원하는 초기 데모 버전(`0.2.6-demo`)입니다.
+> 현재 **한국어 · Windows 64-bit(x64) · Node.js 24 이상**을 지원하는 초기 데모 버전(`0.2.7-demo`)입니다.
 
 ---
 
@@ -31,7 +31,7 @@ https://github.com/Luminous-Moa/corekeeper-ai-companions 링크를 보고 INSTAL
 - **Core Keeper** (Steam, Windows 64-bit)
 - **Node.js 24 이상** (x64)
 - **본인의 AI 계정 또는 API 키**
-  - **Claude 구독 / ChatGPT 구독 (CLI 로그인)** 또는 **Anthropic / OpenAI API 키**
+  - **Claude 구독 / ChatGPT 구독 (CLI 로그인)** 또는 **Anthropic / OpenAI / Gemini API 키**
   - 구독 한도 또는 API 사용 요금은 본인 계정에 부과됩니다.
 
 ---
@@ -66,7 +66,7 @@ https://github.com/Luminous-Moa/corekeeper-ai-companions 링크를 보고 INSTAL
 ## 보안 · `Skip Safety Checks` · 데이터 안내
 
 - **`Skip Safety Checks`가 필요한 이유**: Core Keeper ModSDK에서 로컬 HTTP 통신을 허용해 내 PC 안의 로컬 브리지(`127.0.0.1`, 기본 포트 `8331`, `setup.cmd port <번호>`로 변경 가능)와 연결하기 위해 필요합니다.
-- **데이터 전송 범위**: **제작자 중계 서버는 사용하지 않습니다.** AI 판단을 위해 게임 상황·대화·기억 일부가 **사용자가 선택한 AI 서비스(Anthropic / OpenAI, 및 선택적 보조 판정 설정 시 Celeris / OpenAI)로 직접 전송**됩니다.
+- **데이터 전송 범위**: **제작자 중계 서버는 사용하지 않습니다.** AI 판단을 위해 게임 상황·대화·기억 일부가 **사용자가 선택한 AI 서비스(Anthropic / OpenAI / Google Gemini, 및 선택적 보조 판정 설정 시 Celeris / OpenAI)로 직접 전송**됩니다.
 - **자격증명·의존성 로컬 보관**: CLI 로그인 정보, API 키, 고정 판 CLI 패키지(`deps/node_modules`)는 사용자 PC의 `%LOCALAPPDATA%\CoreKeeperAIBridge\`에만 저장되며(스팀 창작마당 업데이트 시에도 유지), 외부로 유출하거나 로그·프롬프트에 출력하지 않습니다.
 - **창작마당 동봉 파일 투명성**: 스팀 창작마당 모드 폴더에 동봉된 `Tools/`는 실행 파일(`.exe`)이 없는 순수 JavaScript·문서 오픈소스이며, 이 GitHub 저장소의 `bridge/`와 100% 동일합니다. 모드가 브리지를 몰래 자동 실행하지 않으며 사용자가 직접 `start-bridge.cmd`로 켤 때만 로컬(`127.0.0.1`)에서 동작합니다.
 - **게임 데이터 정책**: 브리지 배포본에는 완성된 게임 지식 그래프나 추가 이름 추출 파일이 포함되지 않으며(사용자 PC에서 `/ai kgdump` + `setup.cmd kg-build`로 직접 구축), 모드에는 실시간 규칙 실행에 필요한 일부 정적 게임 정보(`AIGameFactsData.cs`)가 포함됩니다.

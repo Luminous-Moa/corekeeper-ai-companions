@@ -39,6 +39,7 @@ public sealed class BoardChest
     public string Key = ""; public int X, Y;
     public bool Opened; public int Free, Slots;
     public Dictionary<string, int> Items = new Dictionary<string, int>(StringComparer.Ordinal);
+    public IReadOnlyDictionary<StackKey, int> Stacks;   // what its stacks still take, per stack key (null: not known)
     public string SeenBy = ""; public long SeenMs, OpenedMs;
 }
 // One member as the others see it (members row of team).
@@ -851,7 +852,7 @@ public static partial class AIShareBoard
         var head = new List<TeamChestHeadFact>();
         if (headLines != null)
             for (int i = 0; i < headLines.Count; i++)
-                if (headLines[i] != null) head.Add(new TeamChestHeadFact { Counted = headLines[i].Counted, Empty = headLines[i].Empty, Unseen = headLines[i].Unseen, HostEvent = headLines[i].HostEvent });
+                if (headLines[i] != null) head.Add(new TeamChestHeadFact { Fill = headLines[i].Fill, HostEvent = headLines[i].HostEvent });
         var owed = new List<TeamOwedFact>();
         if (mineOwed != null)
             foreach (var o in mineOwed)
@@ -930,7 +931,7 @@ public static partial class AIShareBoard
         members.Sort((p, q) => p.Index.CompareTo(q.Index));
         var rows = BaseRows(b, mine, bases, fromX, fromY, ago, me, nowMs, stock, parts, baseFurnaces);
         var sort = b?.Sort;
-        var head = sort == null ? null : AIChestReport.Apply(rows, sort);
+        var head = sort == null ? null : AIChestReport.Apply(rows, sort, b.Chests);
         return FitTeamFacts(members, rows, shared, mineOwed, out metrics, MembersBudget, SharedBudget, head, coop);
     }
     public static bool HasTeam(TeamFacts t) => t != null && (t.Members.Count > 0 || t.HeadLines.Count > 0 || t.KeptBaseRows.Count > 0 || t.KeptSharedRows.Count > 0 || MineOwedText(t.MineOwed) != "" || (t.Coop != null && t.Coop.Count > 0));

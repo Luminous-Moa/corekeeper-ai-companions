@@ -112,9 +112,9 @@ export function sceneOf(o, bridge, { travel = false } = {}) {
       memSrc: ctx?.memSrc ?? null, dbSince: ctx?.dbSince ?? null, lastKinds: s.log?.last_kinds || [], lastLeft: s.log?.last_left ?? 0,
       prefetchedFlag: !!(b.pf || b.front), recall: s.recall, canRecall: typeof s.canRecall === 'boolean' ? s.canRecall : !!s.recall, ...(typeof s.multiMember === 'boolean' ? { multiMember: s.multiMember } : {}), nowSec: recvAt / 1000, reportUnix: Number.isFinite(body.report_unix) ? body.report_unix : null },
     mem_state,
-    blocks: { index: b.index || '', pf: b.pf || '', front: b.front || '', recentGame: b.recentGame || '', lastjoin: b.lastjoin || '', failCarried: b.failCarried || '', searchNote: b.searchNote || '', lasting: b.lasting || '', resultChain: b.resultChain || '' },
+    blocks: { index: b.index || '', pf: b.pf || '', front: b.front || '', recentGame: b.recentGame || '', lastjoin: b.lastjoin || '', failCarried: b.failCarried || '', searchNote: b.searchNote || '', ...(b.strategy ? { strategy: b.strategy } : {}), ...(b.strategy_system_tail ? { strategy_system_tail: b.strategy_system_tail } : {}), lasting: b.lasting || '', resultChain: b.resultChain || '' },
     lastjoin_in: b.lastjoinIn || null,
-    out: { brief: o.out.brief, turn: o.out.turn, sys_hash: o.out.sys_hash, select_log: s.log },
+    out: { brief: o.out.brief, turn: o.out.turn, sys_hash: o.out.sys_hash, select_log: s.log, ...(o.surface ? { surface: o.surface } : {}) },
     mem_cut,
     flags: { frozen_report_dependent: frozen },
   };

@@ -13,7 +13,7 @@
 // the 씀 · 씀(나눔) · 씀(답 없음) pieces once (씀(꺼내 씀) never, L5). Always: a 안씀 / 나눔 bag piece used since (durability down) is taken back
 // as 씀 (no move); a 씀 record follows its piece to another slot of the same member (L3-2); a [안 씀] chest's pieces' records go; a record
 // not seen for 30 days goes. X7a (HEAD 결정, H4): a 안씀 / 나눔 mark follows its piece the same way (durability ≤ the shown one; lower → 씀),
-// one found nowhere goes with an event (asked again at the next report); X7b: a chest 안씀 mark follows within its chest, else goes.
+// one found nowhere goes with an event (asked again at the next report); a chest 안씀 mark follows within its chest, else goes.
 using System;
 using System.Collections.Generic;
 using System.Globalization;
@@ -95,6 +95,15 @@ public sealed class GearJudged
     }
     // 3-4 (X7b): a piece taken out of [안 씀] on purpose — 씀(꺼내 씀), never asked again
     public void TakenOut(GearPiece p, int kindBest, long unix) => Answer(p, Judge.UseTaken, kindBest, "꺼내 씀", unix);
+    // a 안씀 chest piece taken out for [안 씀]: its chest record goes, and the bag slot it came into (bagKey; null: not known) is 안씀 with the
+    // durability read there. false: no such chest record
+    public bool MoveToBag(string chestKey, string bagKey, int dur, long unix)
+    {
+        var e = Get(chestKey); if (e == null) return false;
+        _m.Remove(chestKey);
+        if (bagKey != null) _m[bagKey] = new JudgedEntry { Value = Judge.Unused, By = AIUnusedMove.MovingBy, Dur = dur, Kind = e.Kind, Best = e.Best, Unix = unix, SeenUnix = unix };
+        return true;
+    }
     public void Forget(string key) { if (key != null) _m.Remove(key); }
 
     // ---- every look at a member's bag (bagOf) and, for the asking member, the base chests (chestsRead): the records follow and are checked.
@@ -216,7 +225,7 @@ public sealed class GearJudged
             case GearClearReason.UsedSinceMark:
                 return $"gear: {n.Item} {where} 표시 뒤 씀 — 옮기지 않음";
             case GearClearReason.Guarded:
-                return $"gear: {n.Item} {where} 표시 지움 — 손·고른 손·하나뿐인 도구·정리 운반이라 옮기지 않음";
+                return $"gear: {n.Item} {where} 표시 지움 — 손·고른 손·하나뿐인 도구라 옮기지 않음";
             default:
                 return "";
         }

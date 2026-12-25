@@ -19,6 +19,8 @@ public static partial class AIBrain
         public Entity Entity;
         public string Key, Label;
         public float X, Y, Dist;
+        public bool HostHuntBoss, HostHuntMobile, HostHuntWaiting, HostHuntAssistAllowed, HostHuntSafeStand;
+        public string HostHuntStandKey;
     }
 
     // Resolves the current follow target (human host or named AI teammate) once per candidate build.
@@ -125,6 +127,140 @@ public static partial class AIBrain
         public IEnumerable<int> FollowSteps()
         {
             S._pathBlockers.Clear(); S._pathBlockerGoal = "";
+            if (Goal.kind == GoalKind.Follow && _followHost.Known && _followHost.IsAi
+                && AICombatBossRead.TryReadFollowedAllyHunt(server, out _, out var leaderHunt))
+            {
+                _followHost.HostHuntBoss = true;
+                _followHost.HostHuntMobile = leaderHunt.IsMobileBoss;
+                bool gaveUp = false;
+                if (leaderHunt.BossId != ObjectID.None)
+                {
+                    int2 attemptTile = leaderHunt.IsMobileBoss
+                        ? int2.zero
+                        : (leaderHunt.HasArenaTile ? leaderHunt.ArenaTile : leaderHunt.Target);
+                    gaveUp = AICombatBossRead.IsAttemptGaveUp(leaderHunt.BossId, attemptTile, Time.realtimeSinceStartup, out _);
+                }
+                _followHost.HostHuntAssistAllowed = leaderHunt.BossId == ObjectID.None || (leaderHunt.Supported && !gaveUp);
+                bool hasTarget = leaderHunt.HasTarget;
+                float tx = hasTarget ? leaderHunt.Target.x : _followHost.X;
+                float ty = hasTarget ? leaderHunt.Target.y : _followHost.Y;
+                bool standActive = _followHost.HostHuntMobile
+                    && AICombatBoss.ShouldUseCompanionMobileHuntStand(leaderHunt.WaitingAmbushOrIntercept, hasTarget, _followHost.X, _followHost.Y, tx, ty);
+                _followHost.HostHuntWaiting = standActive;
+
+                bool needNoAssistEscape = false;
+                bool needMobileStand = false;
+                bool noAssistUseLocal = false;
+                float noAssistAnchorX = _followHost.X, noAssistAnchorY = _followHost.Y;
+                if (!_followHost.HostHuntAssistAllowed)
+                {
+                    bool safeOuter = AICombatBoss.IsCompanionNoAssistSafe(
+                        o.pos.x, o.pos.z, _followHost.X, _followHost.Y, _followHost.HostHuntMobile, hasTarget, tx, ty);
+                    _followHost.HostHuntSafeStand = safeOuter;
+                    needNoAssistEscape = !safeOuter
+                        && AICombatBoss.ShouldSearchCompanionNoAssistEscape(
+                            o.pos.x, o.pos.z, _followHost.X, _followHost.Y, _followHost.HostHuntMobile, hasTarget, tx, ty,
+                            out noAssistUseLocal, out noAssistAnchorX, out noAssistAnchorY);
+                }
+                else if (standActive)
+                {
+                    bool safeStand = AICombatBoss.IsCompanionMobileHuntSafeStand(
+                        o.pos.x, o.pos.z, _followHost.X, _followHost.Y, hasTarget, tx, ty);
+                    _followHost.HostHuntSafeStand = safeStand;
+                    needMobileStand = !safeStand
+                        && AICombatBoss.NeedsCompanionMobileHuntStandMove(o.pos.x, o.pos.z, _followHost.X, _followHost.Y, hasTarget, tx, ty);
+                }
+
+                if (needNoAssistEscape || needMobileStand)
+                {
+                    bool keepRunningStand = cur != null && cur.IsWalkSkill && cur.IsWalkOnly
+                        && MoveRunState.TryParseDigTile(curKey, out int curSx, out int curSy)
+                        && (needNoAssistEscape
+                            ? AICombatBoss.IsCompanionNoAssistSafe(curSx, curSy, _followHost.X, _followHost.Y, _followHost.HostHuntMobile, hasTarget, tx, ty)
+                            : AICombatBoss.IsCompanionMobileHuntSafeStand(curSx, curSy, _followHost.X, _followHost.Y, hasTarget, tx, ty));
+                    if (keepRunningStand)
+                    {
+                        _followHost.HostHuntStandKey = curKey;
+                    }
+                    else
+                    {
+                        AITileReader reader = tr;
+                        if (reader == null || !reader.Ok)
+                        {
+                            try { reader = new AITileReader(server); tr = reader; } catch { reader = null; }
+                        }
+                        if (reader != null && reader.Ok)
+                        {
+                            var tileCache = new Dictionary<long, (bool open, bool hasWall)>(96);
+                            (bool open, bool hasWall) ReadCached(int cx, int cy)
+                            {
+                                long ck = ((long)cx << 32) ^ (uint)cy;
+                                if (tileCache.TryGetValue(ck, out var hit)) return hit;
+                                reader.Read(new int2(cx, cy), out var cell);
+                                bool open = cell.Walkable && !cell.HasWall && !(cell.HasWater && !cell.HasBridge);
+                                var val = (open, cell.HasWall);
+                                tileCache[ck] = val;
+                                return val;
+                            }
+                            bool IsOpenTile(int cx, int cy) => ReadCached(cx, cy).open;
+                            bool IsClearLine(int cx, int cy)
+                            {
+                                if (!IsOpenTile(cx, cy)) return false;
+                                float2 dest = new float2(cx, cy);
+                                float len = math.distance(o.pos.xz, dest);
+                                for (float d = 0.75f; d < len - 0.25f; d += 0.75f)
+                                {
+                                    float2 p = math.lerp(o.pos.xz, dest, d / math.max(len, 0.01f));
+                                    if (ReadCached((int)math.round(p.x), (int)math.round(p.y)).hasWall) return false;
+                                }
+                                return true;
+                            }
+
+                            var standCands = new (int x, int y)[4];
+                            var triedCands = new HashSet<long>();
+                            int addedCount = 0;
+                            float nowStand = Time.realtimeSinceStartup;
+                            string standLabel = needNoAssistEscape ? "보스 사냥 위험 구역 이탈 대기 자리" : "보스 동행 안전 대기 자리";
+                            for (int pass = 0; pass < 2 && addedCount < 2; pass++)
+                            {
+                                Func<int, int, bool> pred = pass == 0 ? (Func<int, int, bool>)IsClearLine : IsOpenTile;
+                                int count = needNoAssistEscape
+                                    ? AICombatBoss.TryPickCompanionNoAssistSafeCandidates(
+                                        o.pos.x, o.pos.z, _followHost.X, _followHost.Y, _followHost.HostHuntMobile, hasTarget, tx, ty, pred, standCands, 4,
+                                        noAssistUseLocal ? noAssistAnchorX : float.NaN,
+                                        noAssistUseLocal ? noAssistAnchorY : float.NaN)
+                                    : AICombatBoss.TryPickCompanionBossStandCandidates(
+                                        o.pos.x, o.pos.z, _followHost.X, _followHost.Y, hasTarget, tx, ty, pred, standCands, 4);
+                                for (int ci = 0; ci < count && addedCount < 3; ci++)
+                                {
+                                    int sx = standCands[ci].x;
+                                    int sy = standCands[ci].y;
+                                    long ck = ((long)sx << 32) ^ (uint)sy;
+                                    if (!triedCands.Add(ck)) continue;
+                                    string standKey = $"dig:{sx},{sy}";
+                                    if (AIWayLayer.Choices.WayLost(standKey) || MoveScriptRowExcluded(standKey, nowStand)) continue;
+                                    var standTile = new int2(sx, sy);
+                                    foreach (var step in AheadPlan(standTile, walkOnly: true)) yield return step;
+                                    var standPlan = PlanC(server, player, standTile, out _, walkOnly: true);
+                                    if (standPlan != null)
+                                    {
+                                        if (string.IsNullOrEmpty(_followHost.HostHuntStandKey))
+                                            _followHost.HostHuntStandKey = standKey;
+                                        if (standKey != curKey)
+                                        {
+                                            var cand = AIApproach.WalkCandidate(standTile, standLabel, true, walkOnly: true);
+                                            cand.bossStand = true;
+                                            lFollow.Add(cand);
+                                        }
+                                        addedCount++;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if (_buildingJob != null) _buildingJob.FollowHost = _followHost;
+            }
             // follow: the resolved follow target (host or AI teammate) or visible teammates (explore goal). One stable key per
             // player ("follow:<entity>"; the walk re-aims as they move, so choosing it again continues it).
             foreach (var p in mates)

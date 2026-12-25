@@ -24,6 +24,10 @@ public static partial class AIMaintenance
         public string Observation = "";
         public int RetainRunId;
         public readonly Dictionary<ObjectID, int> MaterialsBefore = new Dictionary<ObjectID, int>();
+        // The cost items the bag alone could not pay when the request was posted: what the station's chests held of them, and those chests.
+        public readonly Dictionary<ObjectID, int> NearBefore = new Dictionary<ObjectID, int>();
+        public List<Entity> NearChests;
+        public bool DrewNear => NearBefore.Count > 0;
         // Material deltas frozen when the level change was seen so a later repair or pickup does not enter them.
         public MaintenanceMaterialDelta[] MaterialDeltas;
         // Recovery became impossible as seen now (the player's own upgrade slot no longer holds the item; D5 2026-11-10:

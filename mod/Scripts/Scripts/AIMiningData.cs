@@ -82,7 +82,7 @@ public static class AIMiningData
         for (int i = 0; i < buf.Length; i++)
         {
             var it = buf[i];
-            if (it.objectID == ObjectID.None || PlayerController.ItemIsBroken(it.objectData) || AIShare.SortCarried(buf, it.objectID)) continue;
+            if (it.objectID == ObjectID.None || PlayerController.ItemIsBroken(it.objectData)) continue;
             var info = PugDatabase.GetObjectInfo(it.objectID, it.variation);
             if (info == null || !AIHandCapabilities.Mines(info.objectType.ToString(), it.objectID.ToString())) continue;
             var prefab = AIInventory.Prefab(server, it);

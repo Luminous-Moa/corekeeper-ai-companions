@@ -63,7 +63,7 @@ function reportNoWayChestsOf(side, report, sel, facts) {
   return [...out];
 }
 
-export function assemble({ selector = null, body, brief, blocks = {}, index = '', searchNote = '', lasting = '', resultChain = '', itemNames = null }, select = {}) {
+export function assemble({ selector = null, body, brief, blocks = {}, index = '', searchNote = '', strategy = '', lasting = '', resultChain = '', itemNames = null }, select = {}) {
   let sel = null, selErr = '', error = null, turnBody = body, facts = '', lead = '', numberLast = false, out = brief;
   if (selector?.on()) {
     try {
@@ -81,12 +81,12 @@ export function assemble({ selector = null, body, brief, blocks = {}, index = ''
   const outFacts = [facts, supplyFacts(activeSide, select), resultChain].filter(Boolean).join('\n\n');
   // Only the copies sent to the model use display names. Observation reads the originals.
   let displayTurnBody = turnBody;
-  const parts = { index, prefetched, searchNote, facts: outFacts, lead, numberLast, lasting };
+  const parts = { index, prefetched, searchNote, facts: outFacts, lead, numberLast, strategy, lasting };
   if (itemNames?.enabled) {
     const protectedNames = new Set([...itemNames.protectedNames(body.report), select.hostName, select.name].filter(Boolean));
     out = itemNames.translateText(out, { protectedNames: [], protectQuotes: false });
     displayTurnBody = { ...turnBody, report: itemNames.translateReport(turnBody.report, { protectedNames }) };
-    for (const key of ['index', 'prefetched', 'searchNote', 'facts', 'lead']) {
+    for (const key of ['index', 'prefetched', 'searchNote', 'facts', 'lead', 'strategy']) {
       parts[key] = itemNames.translateText(parts[key], { protectedNames, protectQuotes: key !== 'lead' });
     }
   }

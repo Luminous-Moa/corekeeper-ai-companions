@@ -88,6 +88,26 @@ public static class AIExperience
 
     private static bool Alive(World server, Entity player) => server != null && server.IsCreated && server.EntityManager.Exists(player);
 
+    // The recorder's files, read on a pool thread from the join on (AIPlayerSpikeMod.Step1) and taken by the first Rec, which
+    // waits for a read still running. No read ahead, another world's, a post for one of the files since, a read error: Rec
+    // reads them itself. By member id; main thread only.
+    private static readonly Dictionary<string, AIReadAhead<ExpLoadRead>> _recAhead = new Dictionary<string, AIReadAhead<ExpLoadRead>>(StringComparer.Ordinal);
+    internal static void ReadAhead()
+    {
+        string id = AIAgent.Cur.Id; _recAhead.Remove(id);
+        string w = AIPlayerSpikeMod.WorldId;
+        if (string.IsNullOrEmpty(w)) return;
+        var s = S;
+        if (s.rec != null && s.world == w) return;   // held: Rec reads nothing
+        try
+        {
+            var files = new ExpRecorder(AIMemory.CharDir(w), w, id);   // only its folder is used
+            _recAhead[id] = AIReadAhead<ExpLoadRead>.StartWork(AIRecords.Writer, w, files.EventsPath, files.ReadFiles, more: files.ReadPaths);
+        }
+        catch (Exception e) { AIPlayerSpikeMod.LogError("exp: the read ahead could not be started (the first use reads the files)", e); }
+    }
+    internal static void DropReadAhead() => _recAhead.Remove(AIAgent.Cur.Id);
+
     private static ExpRecorder Rec(World server, Entity player)
     {
         var s = S;
@@ -100,7 +120,22 @@ public static class AIExperience
         // 기록쓰기분리 (2026-11-13): the files go through the shared writer thread; the main thread's part is timed
         var r = new ExpRecorder(AIMemory.CharDir(w), w, AIAgent.Cur.Id) { Log = m => AIPlayerSpikeMod.Log(m), Writer = AIRecords.Writer, Prof = AIRecords.Prof };
         var sw = Stopwatch.StartNew();
-        try { r.Load(Alive(server, player) ? Cond(server, player) : null); }
+        string how;
+        try
+        {
+            var stale = Alive(server, player) ? Cond(server, player) : null;
+            _recAhead.TryGetValue(AIAgent.Cur.Id, out var ahead); _recAhead.Remove(AIAgent.Cur.Id);
+            double waited = 0; string why = ahead == null ? "no read ahead" : ahead.Key != w || !string.Equals(ahead.Path, r.EventsPath, StringComparison.Ordinal) ? "the read ahead was of another world" : null;
+            bool took = why == null && ahead.TryTake(AIRecords.Writer, -1, out waited, out why);
+            if (waited > 0) AIFrameProf.Add("rec.wait", waited);
+            if (took)
+            {
+                r.Load(ahead.Value, stale);
+                how = $"files read ahead in {ahead.ReadMs:F0} ms, waited {waited:F1} ms";
+            }
+            else { r.Load(stale); how = $"files read on the main thread ({why}, waited {waited:F1} ms)"; }
+            how += $", loaded after {sw.Elapsed.TotalMilliseconds:F1} ms";
+        }
         catch (Exception e)
         {
             // nothing half-read is written on top of the files: the memory stays off for this join
@@ -119,7 +154,7 @@ public static class AIExperience
         if (AIMemSql.On) { if (r.MemSink != null) AIMemSql.AttachSnapshot(); }   // 기억 SQLite B6 W12: what the game holds of this member now (nothing with memsql.off: no writer)
         s.firstItemScan = r.Items.Count == 0;
         s.lastDowns = -1; s.hpKnown = false; s.inFight = false; s.bosses.Clear(); s.bossKillRecorded.Clear(); s.area = ""; s.areaCand = ""; s.biomeCache.Clear(); s.lastTick = -1f;
-        AIPlayerSpikeMod.Log($"EXP: loaded for world {w} ({AIAgent.Cur.Id}): goal runs {r.Book.Rows.Count}, next event id {r.NextId}, play {r.Play / 3600:F1}h, session {r.Sess}, {sw.ElapsedMilliseconds} ms ({r.Dir})");
+        AIPlayerSpikeMod.Log($"EXP: loaded for world {w} ({AIAgent.Cur.Id}): goal runs {r.Book.Rows.Count}, next event id {r.NextId}, play {r.Play / 3600:F1}h, session {r.Sess}, {sw.ElapsedMilliseconds} ms ({r.Dir}); {how}");
         FightsReadAhead(r, s);   // mainfile: the fight tally's first read, off the main thread from here
         return r;
     }
@@ -155,6 +190,61 @@ public static class AIExperience
     // The max health the game uses (HealthCD.GetMaxHealthWithConditions): base max plus the condition effects.
     public static int MaxHp(EntityManager em, Entity player, HealthCD h)
         => em.HasBuffer<SummarizedConditionEffectsBuffer>(player) ? h.GetMaxHealthWithConditions(em.GetBuffer<SummarizedConditionEffectsBuffer>(player, true)) : h.maxHealth;   // 검수 작은 것 5: read-only (called by the frequent observation)
+
+    // 0 = non-combat item, 1 = weapon, 2 = armor.
+    private static readonly Dictionary<(ObjectID, int), byte> _combatEquipKind = new Dictionary<(ObjectID, int), byte>();
+
+    private static byte CombatEquipKindOf(ObjectID id, int variation)
+    {
+        var key = (id, variation);
+        if (_combatEquipKind.TryGetValue(key, out byte kind)) return kind;
+        ObjectInfo info = PugDatabase.GetObjectInfo(id, variation);
+        if (info == null) return 0;
+        var ty = info.objectType;
+        if (ty == ObjectType.MeleeWeapon || ty == ObjectType.RangeWeapon) kind = 1;
+        else if (ty == ObjectType.Helm || ty == ObjectType.BreastArmor || ty == ObjectType.PantsArmor) kind = 2;
+        else kind = 0;
+        if (_combatEquipKind.Count > 512) _combatEquipKind.Clear();
+        _combatEquipKind[key] = kind;
+        return kind;
+    }
+
+    // Returns the open run's merged pre-down combat condition, or null if none is recorded.
+    public static ExpCond PeekOpenDownCond()
+    {
+        try { return RecHeld()?.Open?.cDown; }
+        catch { return null; }
+    }
+
+    // Lightweight combat-stat snapshot (weaponLv, armorLv, hpMax) matching CondImpl for boss retry checks.
+    public static ExpCond CurrentCombatCondForBoss(World server, Entity player, ExpCond reuse = null)
+    {
+        if (!Alive(server, player)) return null;
+        var c = reuse ?? new ExpCond();
+        c.weaponLv = 0; c.armorLv = 0; c.hpMax = 0;
+        var em = server.EntityManager;
+        try
+        {
+            if (em.HasComponent<HealthCD>(player)) c.hpMax = MaxHp(em, player, em.GetComponentData<HealthCD>(player));
+            if (em.HasBuffer<ContainedObjectsBuffer>(player))
+            {
+                var buf = em.GetBuffer<ContainedObjectsBuffer>(player, true);
+                for (int i = 0; i < buf.Length; i++)
+                {
+                    var item = buf[i];
+                    if (item.objectID == ObjectID.None) continue;
+                    byte kind = CombatEquipKindOf(item.objectID, item.variation);
+                    if (kind == 0) continue;
+                    if (kind == 1 && PlayerController.ItemIsBroken(item.objectData)) continue;
+                    int lv = ItemLevel(item.objectData);
+                    if (kind == 1) { if (lv > c.weaponLv) c.weaponLv = lv; }
+                    else if (lv > c.armorLv) c.armorLv = lv;
+                }
+            }
+        }
+        catch (Exception e) { AIPlayerSpikeMod.LogError("exp: combat cond failed", e); return null; }
+        return c;
+    }
 
     // answer-stall.md 7: timed (exp.cond), it runs inside every goal start / end
     public static ExpCond Cond(World server, Entity player) { using (AIFrameProf.S("exp.cond")) return CondImpl(server, player); }
@@ -1018,6 +1108,7 @@ public static class AIExperience
         if (enemies.Count == 0 && info != null) enemies.AddRange(info.Seen);
         r.Down(enemies, cause, info?.Cond ?? Cond(server, player), info?.By, info != null ? new[] { info.TileX, info.TileZ } : null, info?.Near ?? "",
             info?.Goal, info != null ? AIDownCause.DoingAtDown(info.Skill, info.Last) : null, info?.Last);   // 기억 정비 R1
+        r.MergeOpenDownCond(AICombatBossRead.PeekRecentBossAliveCond(Time.realtimeSinceStartup));
         AIPlayerSpikeMod.Log($"EXP: down recorded (run {r.Open?.run ?? "none"}, by [{(info != null ? string.Join(",", info.By.ConvertAll(b => $"{b.Kind}:{b.Name}")) : "")}]{(!string.IsNullOrEmpty(info?.Near) ? $", near {info.Near}" : "")}, enemies seen [{string.Join(",", enemies)}])");
     }
 

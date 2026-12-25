@@ -720,7 +720,8 @@ public static class AIPlaceSpot
 // option the decision model chose (AIPlaceSpot.Candidates: each spot states what placing there cuts; 코어-안전지대 단계 1)
 // or, without a tile, AIPlaceSpot.Choose; the AI walks next to it first. A given tile that does not take after 3 presses
 // fails and is left out of the options for a while (a chosen spot: the next one, 3 spots). Done when the bag has one
-// less and the chest / pot / station is in view within 3 tiles, or the tile layer / new object is on the footprint
+// less — or, for a facility, the game took the placing and a new one stands on the spot (AIPlaces.WentDown) — and the
+// chest / pot / station is in view within 3 tiles, or the tile layer / new object is on the footprint
 // (wall blocks, wood wall, fence, floor, door, fence gate, torch: AIPlaceSpot.PlacedAt).
 public class PlaceSkill : AISkill
 {
@@ -737,7 +738,8 @@ public class PlaceSkill : AISkill
     public bool BodyBlocked { get; private set; }
     private int _slot, _before, _presses, _spots;
     private float _pressAt = -1f, _lastLog;
-    private bool _blocksPassage, _pressSent;
+    private bool _blocksPassage, _pressSent, _facility;
+    private uint _tookThen;          // PlacingTick at the first press on the spot
     private World _wallPressWorld;
     private bool _settleOn;          // 합치기 전 수정 1: at the stand, standing still for the press (AIPlaceGrid.PressStep)
     private PlacePressState _press;
@@ -755,6 +757,7 @@ public class PlaceSkill : AISkill
     private HashSet<(int2, TileType, int)> _layersBefore;            // the footprint's tile layers before placing (a tile item: a new layer of its type)
     private readonly int2? _stand;                                   // the stand the chosen option stated (review F1)
     public PlaceSkill(ObjectID item) { Name = "놓기"; _item = item; SetWorkKey($"place:{item}", FailureWorkKeyFact.Plain($"place:{item}")); }
+    public ObjectID Item => _item;
     public int Presses => _presses;   // 기지 넓히기 1차 X3: read only — the seal counts a tile the game does not take after 4 presses as a failure (the skill itself keeps pressing)
     public bool PlanSlot;
     public bool DebtFill;
@@ -770,7 +773,7 @@ public class PlaceSkill : AISkill
     public bool WaterStop { get; private set; }
     private float _lessAt = -1f;   // 검수 I3 (가): when the bag first showed the fill block gone
     public bool FillCellFault { get; private set; }   // 재검수 R2: the fill failed by the tile (a wall stood, no ground after the block) — the member's 10-min book
-    public bool Judged;               // 기지 넓히기 1차 X5 (plan-6 HEAD 덧붙임 ④): the widen store already asked PlaceAllowed — the store / place goal chest lines are not asked again
+    public bool Judged;               // 기지 넓히기 1차 X5 (plan-6 HEAD 덧붙임 ④): the widen store decided on the chest itself — the store / place goal chest lines are not asked again
     private readonly bool _standOnly;   // 단계 2: only the given stand (the tile that closes a gap is placed from inside)
     public PlaceSkill(ObjectID item, int2 tile, bool allowImmune = false, int2? stand = null, bool standOnly = false)
     {
@@ -806,6 +809,7 @@ public class PlaceSkill : AISkill
         foreach (var s in AICraft.StationsInView(server, player)) if (s.id == _item) _chestsBefore.Add(s.entity);   // 실게임3 R-a: stations of this kind before
         if (AIPlaceGoal.IsPowerSourceFacility(server, _item))
             foreach (var s in AIPlaceGoal.PowerFacilitiesInView(server, player)) if (s.id == _item) _chestsBefore.Add(s.entity);
+        _facility = !FillMode && AIBasePlanPlace.SlotOccupantItem(server, _item);
         Facts.Add($"item={_item} slot={_slot}");
         return true;
     }
@@ -889,16 +893,17 @@ public class PlaceSkill : AISkill
             }
         }
         if (have < _before && FillMode && _target.HasValue) return FillTick(server, now);   // crossfill X3
-        if (have < _before)
+        if (AIPlaces.WentDown(_before, have, _facility, _presses, _tookThen, _facility ? PlacingTick(server, player) : 0, () => Stands(server)))
         {
             _walk.Stop();
             // a chest has no recipe list: judged by a new chest of that kind in view within 3 tiles (not one that stood
             // there before, e.g. the host's), which becomes this character's own chest (AIBase, 생활-기지)
             if (AIBase.IsChestItem(server, _item))
             {
-                var ch = AIBase.ChestsInView(server, player).Find(c => c.id == _item && c.dist <= 3f && !_chestsBefore.Contains(c.entity));
+                var chs = AIBase.ChestsInView(server, player).FindAll(c => c.id == _item && c.dist <= 3f && !_chestsBefore.Contains(c.entity));
+                var ch = chs.Find(c => OnSpot(c.pos)) ?? (chs.Count > 0 ? chs[0] : null);   // the one on the spot first: another member may have put one down beside it
                 if (ch != null && AIMemSql.On) AIMemSql.Placed(server, ch.entity, ch.id, ch.pos, false);   // 기억 SQLite B3 W7 (on unless AIPlayers/memsql.off): the chest just placed (moved here — the same MovedOrigin as below —: nothing, D6)
-                if (ch != null && AITestSwitches.ChestSortActive) { var ct = AIBody.TileOf(ch.pos); AIShare.ChestPlaced(ct.x, ct.y); }   // 상자분류정리 K3 2-3: the base's placing mark ends
+                if (ch != null && AITestSwitches.ChestSortActive) { var ct = AIBody.TileOf(ch.pos); AIShare.ChestPlaced(ct.x, ct.y, !Judged && AIPlaceGoal.ChestsLeftAfterOne(server, player, _item)); }   // 상자분류정리 K3 2-3: the base's placing mark ends with the goal's last chest
                 if (ch != null) { bool mo = AIBasePlan.MovedOrigin(AIBody.TileOf(ch.pos), _item); AIBase.NoteOpened(server, ch.entity, !mo); AIPlacedObjectBook.Note(_item, ch.pos, mo); return Placed(server, $"{_item} 놓음 ({ch.pos.x:F0},{ch.pos.z:F0}) {ch.dist:F1}칸{SpotText()}"); }   // 기지 설계 ②단계 N0: the placed-object ledger (always on; logs, never throws)
                 if (now - _pressAt > 2f) ObserveOnce("pending-1", $"가방에서 {_item}이 줄었으나 근처에 보이지 않음");
                 return BodyInput.Idle;
@@ -907,7 +912,8 @@ public class PlaceSkill : AISkill
             // (AICook, 먹거리 자급 3; every pot seen is remembered and shared)
             if (AICook.IsPotItem(server, _item))
             {
-                var pv = AICook.PotsInView(server, player).Find(p => p.id == _item && p.dist <= 3f && !_chestsBefore.Contains(p.entity));
+                var pvs = AICook.PotsInView(server, player).FindAll(p => p.id == _item && p.dist <= 3f && !_chestsBefore.Contains(p.entity));
+                var pv = pvs.Find(p => OnSpot(p.pos)) ?? (pvs.Count > 0 ? pvs[0] : null);
                 if (pv != null && AIMemSql.On) AIMemSql.Placed(server, pv.entity, pv.id, pv.pos, true);   // 기억 SQLite B3 W7 (on unless memsql.off): the pot (a station)
                 if (pv != null) { bool mo = AIBasePlan.MovedOrigin(AIBody.TileOf(pv.pos), _item); if (!mo) { AICook.NotePlaced(server, pv.entity); AIMemory.NotePlaced(pv.id, pv.pos); } AIPlacedObjectBook.Note(_item, pv.pos, mo); return Placed(server, $"{_item} 놓음 ({pv.pos.x:F0},{pv.pos.z:F0}) {pv.dist:F1}칸{SpotText()}"); }
                 if (now - _pressAt > 2f) ObserveOnce("pending-2", $"가방에서 {_item}이 줄었으나 근처에 새 솥이 보이지 않음");
@@ -922,8 +928,7 @@ public class PlaceSkill : AISkill
             for (int si = 0; si < sts.Count; si++)
             {
                 stBefore[si] = _chestsBefore.Contains(sts[si].entity);
-                int2 stT = AIBody.TileOf(sts[si].pos);
-                stOn[si] = _spot != null && stT.x >= _spot.anchor.x && stT.y >= _spot.anchor.y && stT.x < _spot.anchor.x + _spot.size.x && stT.y < _spot.anchor.y + _spot.size.y;
+                stOn[si] = OnSpot(sts[si].pos);
                 stDist[si] = sts[si].dist;
             }
             int sti = AIPlaces.NewPlacedIndex(stBefore, stOn, stDist, 3f);
@@ -1007,8 +1012,8 @@ public class PlaceSkill : AISkill
                 if (bodyNear) BodyBlocked = true;
                 else if (FillMode) FillCellFault = true;
                 return Finish(SkillStatus.Failed, FailureReasonFact.Fixed(
-                    $"고른 칸 ({_spot.anchor.x},{_spot.anchor.y})에 3번 눌렀으나 놓임을 확인하지 못함",
-                    "고른 칸 (#,#)에 #번 눌렀으나 놓임을 확인하지 못함",
+                    $"고른 칸 ({_spot.anchor.x},{_spot.anchor.y})에 3번 눌렀으나 놓임을 확인하지 못함{(bodyNear ? " (1.2칸 안에 사람·가축·적이 있음)" : "")}",
+                    "고른 칸 (#,#)에 #번 눌렀으나 놓임을 확인하지 못함" + (bodyNear ? " (#칸 안에 사람·가축·적이 있음)" : ""),
                     $"({_spot.anchor.x},{_spot.anchor.y})"));
             }
             _pressAt = now; _pressSent = false; t = 0f;
@@ -1052,10 +1057,29 @@ public class PlaceSkill : AISkill
         if (secondary && !_pressSent)
         {
             _pressSent = true;
+            _before = Math.Max(_before, have);   // what the bag picked up on the way counts: one less than now is this press taken
+            if (_presses == 0) _tookThen = PlacingTick(server, player);
             _presses++;
             AIPlayerSpikeMod.Log($"SKILL 놓기: aim at ({aim.x:F1},{aim.y:F1}) press #{_presses} from ({me.x:F2},{me.z:F2}), {(_press != null ? _press.pressDist : -1f):F2} off the tile, standing still");
         }
         return new BodyInput { slot = _slot, face = AIBody.DirTo(me, aim), aim = true, hasPoint = true, point = aim, secondary = secondary };
+    }
+
+    // the tick at which the game last took a placing of this player (0: none, or not read)
+    private static uint PlacingTick(World server, Entity player)
+    {
+        var em = server.EntityManager;
+        if (!em.HasComponent<PlacementCD>(player)) return 0;
+        var t = em.GetComponentData<PlacementCD>(player).timeSincePlaced;
+        return t.isRunning ? t.startTick.SerializedData : 0;
+    }
+    // a new object of the item stands on the spot
+    private bool Stands(World server) => _spot != null && AIPlaceSpot.EntityOn(server, _item, _spot.anchor, _spot.size, _sameBefore) != Entity.Null;
+    private bool OnSpot(float3 pos)
+    {
+        if (_spot == null) return false;
+        int2 t = AIBody.TileOf(pos);
+        return t.x >= _spot.anchor.x && t.y >= _spot.anchor.y && t.x < _spot.anchor.x + _spot.size.x && t.y < _spot.anchor.y + _spot.size.y;
     }
 
     // the ground fix: the target's top is water (not lava) now

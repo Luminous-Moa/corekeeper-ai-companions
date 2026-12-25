@@ -1,17 +1,19 @@
-// 상자분류정리 K3 (2026-11-15, work/2026-11/2026-11-15-상자분류정리/design.md 2-4 · 3-1 ~ 3-7 · 7-2 K3): the game side of 'one more chest or
-// not' — the facts of a place / craft of a chest inside a base (the base stock table's rows through AIChestSortBase, what it would be
-// for, another member's placing) put to Core AIChestSort.PlaceAllowed. Everything returns 'as before' (an unchecked Allow, the count as
-// asked) unless AITestSwitches.ChestSortActive (default on unless chestsort.off exists): off, no fact is read, nothing is logged.
+// 상자분류정리 K3 (2026-11-15, work/2026-11/2026-11-15-상자분류정리/design.md 2-4 · 3-1 ~ 3-7 · 7-2 K3): the game side of a chest placed / crafted
+// inside a base — how many chests to add is the LLM's (or the host's) choice; the check only passes a place / craft over while another
+// member is placing a chest at that base (Core AIChestSort.PlaceAllowed). Everything returns 'as before' (an unchecked Allow) unless
+// AITestSwitches.ChestSortActive (default on unless chestsort.off exists): off, no fact is read, nothing is logged.
 //
 // The API (3-4 · 3-5; 기지 설계 확장 B9 calls it in this order — its spot (AIPlaces.Target) → ChestPlaceCheck → AIShareBoard.PlaceCheck →
 // the place skill; a skip wins over a free spot B9 kept):
 //   SortScope(x, y)                                   → None (off / outside every base) · Full (the main base) · CapOnly (an outpost)
-//   ChestPlaceCheck(server, player, goal, x, y)       → a place goal of a chest at tile (x, y) (AIPlaces.ShareSkip; B9's spot)
-//   ChestCraftCheck(server, player, craft, laterPlaces[, laterSteps]) → a plan's craft step of a chest (the base of its first later place)
-//   ChestPlaceCheckAt(server, player, x, y, craft[, item, count, source]) → a place / craft with no goal (B9's own path, the store goal's
+//   ChestPlaceCheck(server, goal, x, y)               → a place goal of a chest at tile (x, y) (AIPlaces.ShareSkip; B9's spot)
+//   ChestCraftCheck(server, player, craft, place)     → a plan's craft step of a chest at its start (the base of the place it leads to)
+//   ChestPlaceCheckAt(server, x, y, craft[, item, source]) → a place / craft with no goal (B9's own path, the store goal's
 //                                                       chest path 3-7, the host's /ai goal, the test commands)
-//   ChestPlacingBegin(d) / ChestPlaced(x, y)          → 2-3 '놓는 중 1개' (Core ChestPlacingBoard): begun when allowed, ended when placed
-// The decision: Allow / Count (0 or 1 when Checked) / Group (the new chest's role; -1 in K3) / Why (the event words) / Log / BaseId.
+//   ChestTaken(d) / ChestPlaced(x, y, more)           → 2-3 '놓는 중' (Core ChestPlacingBoard): begun when a go is taken, ended when the goal's last
+//                                                       chest is placed; ChestPlacingBase() / ChestPlacingEnd(member): AIPlanner.TickChestPlacing
+//                                                       ends it when nothing of the member leads to a chest there any more, Withdraw when it leaves
+//   WidenChests(…) / WidenMakePicked(…) / WidenStoring(…) → the base chests as the widen store orders them, its new chest's '놓는 중', its blocks on the way
 using System;
 using System.Collections.Generic;
 using Unity.Entities;
@@ -31,7 +33,7 @@ public static partial class AIShare
 
     // a chest item (InventoryAutoTransferEnabledCD, not a station: AIBase.IsChestItem)
     public static bool IsChestItem(World server, ObjectID id) { try { return AIBase.IsChestItem(server, id); } catch { return false; } }
-    // a plan step that crafts / places a chest (a code step is none: the caller leaves code steps out)
+    // a plan step that crafts / places a chest
     public static ChestStepKind ChestStepOf(World server, PlanStep st)
     {
         if (st == null || server == null) return ChestStepKind.None;
@@ -41,81 +43,60 @@ public static partial class AIShare
         return craft ? ChestStepKind.Craft : ChestStepKind.Place;
     }
 
-    // 3-2: a place goal of a chest whose spot is (x, y) — the goal's source says host or not; its later store steps (the plan it is a
-    // step of) say what it would be for
-    public static ChestPlaceDecision ChestPlaceCheck(World server, Entity player, AIGoal g, int x, int y, bool readOnly = false)
+    // 3-2: a place goal of a chest whose spot is (x, y) — the goal's source says host or not
+    public static ChestPlaceDecision ChestPlaceCheck(World server, AIGoal g, int x, int y, bool readOnly = false)
     {
-        if (g == null) return new ChestPlaceDecision();
-        if (!AITestSwitches.ChestSortActive) return new ChestPlaceDecision { Count = g.count };
+        if (g == null || !AITestSwitches.ChestSortActive) return new ChestPlaceDecision();
         bool host = !(g.source ?? "").StartsWith("llm:", StringComparison.Ordinal);
-        List<PlanStep> later = null;
-        try { var pl = AIPlanner.Cur.Plan; if (pl.Owns(g.source)) later = pl.Rest(); } catch { }
-        return Judge(server, player, g.item, g.count, x, y, false, host ? "host" : null, later, countRepeat: !readOnly, ofPlan: true, readOnly: readOnly);
+        return Judge(server, g.item, x, y, ChestStepKind.Place, host ? "host" : null, countRepeat: !readOnly);
     }
 
-    // 3-6: a craft step of a chest — asked at the base of the first later place (its where's tile, else the base I stand in), else the
-    // craft's own where (station:…@x,y; a station outside every base: not asked), else the main base (재검수 B'9)
-    public static ChestPlaceDecision ChestCraftCheck(World server, Entity player, PlanStep craft, IList<PlanStep> laterPlaces, IList<PlanStep> laterSteps = null, bool received = false)
+    // 3-6: a craft step of a chest about to start — asked at the base of the place it leads to (its where's tile, else the base I stand in)
+    public static ChestPlaceDecision ChestCraftCheck(World server, Entity player, PlanStep craft, PlanStep place)
     {
-        if (craft == null) return new ChestPlaceDecision();
-        if (!AITestSwitches.ChestSortActive) return new ChestPlaceDecision { Count = craft.Count };
-        if (!AIBrain.TryItemPublic(craft.Item ?? "", out ObjectID id, out _)) return new ChestPlaceDecision { Count = craft.Count };
-        float x, y;
-        var first = laterPlaces != null && laterPlaces.Count > 0 ? laterPlaces[0] : null;
-        if (first != null) PlaceTile(server, player, first.Where, out x, out y);
-        else if (AIPlanCode.TileOf(craft.Where, out int cx, out int cy)) { x = cx; y = cy; }
-        else { var mb = AIShareBases.Main(SharedBases()); x = mb.X; y = mb.Y; }
-        return Judge(server, player, id, Math.Max(1, craft.Count), x, y, true, null, laterSteps, true, !received);
-    }
-    // 3-6 1: a received plan whose first chest step is a place (검수 B2's #120 form) — at its where's base
-    public static ChestPlaceDecision ChestPlaceStepCheck(World server, Entity player, PlanStep place, IList<PlanStep> laterSteps = null, bool received = false)
-    {
-        if (place == null) return new ChestPlaceDecision();
-        if (!AITestSwitches.ChestSortActive || !AIBrain.TryItemPublic(place.Item ?? "", out ObjectID id, out _)) return new ChestPlaceDecision { Count = place.Count };
+        if (!AITestSwitches.ChestSortActive || !AIBrain.TryItemPublic(craft.Item ?? "", out ObjectID id, out _)) return new ChestPlaceDecision();
         PlaceTile(server, player, place.Where, out float x, out float y);
-        return Judge(server, player, id, Math.Max(1, place.Count), x, y, false, null, laterSteps, true, !received);
+        return Judge(server, id, x, y, ChestStepKind.Craft, null, true);
+    }
+    // the base a plan's chest place step places in ("" outside every base)
+    public static string ChestPlaceBase(World server, Entity player, PlanStep place)
+    {
+        PlaceTile(server, player, place.Where, out float x, out float y);
+        return AIChestSortBase.BaseAt(x, y, out var b) ? b.Id : "";
     }
 
     // 3-5 · 3-7 · 3-2 · 3-6: a place (craft: false) or craft of a chest with no goal at tile (x, y). source: "host" (/ai goal), "test" (the
     // test commands), null (code: the store goal's chest path — no repeat count). item None: the wooden chest
-    public static ChestPlaceDecision ChestPlaceCheckAt(World server, Entity player, int x, int y, bool craft, ObjectID item = ObjectID.None, int count = 1, string source = null)
+    public static ChestPlaceDecision ChestPlaceCheckAt(World server, int x, int y, bool craft, ObjectID item = ObjectID.None, string source = null)
     {
-        if (!AITestSwitches.ChestSortActive) return new ChestPlaceDecision { Count = count };
-        if (item == ObjectID.None) item = ObjectID.InventoryChest;
-        return Judge(server, player, item, Math.Max(1, count), x, y, craft, source, null, source != null);
+        if (!AITestSwitches.ChestSortActive) return new ChestPlaceDecision();
+        return Judge(server, item == ObjectID.None ? ObjectID.InventoryChest : item, x, y, craft ? ChestStepKind.Craft : ChestStepKind.Place, source, source != null);
     }
 
-    // 2-3 · 검수 B8: an allowed place / craft holds the base's one '놓는 중' for 60 s (another member's check counts it as an empty chest)
-    public static void ChestPlacingBegin(ChestPlaceDecision d)
-    {
-        if (!AITestSwitches.ChestSortActive || d == null || !d.Checked || !d.Allow || string.IsNullOrEmpty(d.BaseId)) return;
-        try { if (ChestPlacingBoard.Shared.Begin(d.BaseId, AIAgent.Cur.Name, d.Group, NowMs)) LogChest("placing", $"CHEST-PLACING {AIAgent.Cur.Name}: {d.BaseId} — one chest on its way (60 s)"); }
-        catch (Exception e) { AIPlayerSpikeMod.LogError("chestsort: placing mark failed", e); }
-    }
-    // a decision that was taken — a place goal's check, a plan that was set (its marks), a craft step judged at its start, the host's / a test
-    // command, the chest path's line taken; never a line offered nor an answer dropped. Allowed → the base's '놓는 중 1개'. Skipped with an
-    // empty spare to give (3-1 1; review-k34 B1: PlaceAllowed gives one only while no chest of the group has room) → it becomes g's next chest
+    // 2-3 · 검수 B8: a decision that was taken — a place goal's check, a craft step judged at its start, the
+    // host's / a test command, the chest path's line taken; never a line offered nor an answer dropped. A go holds the base's '놓는 중' for 60 s
+    // (another member's chest place / craft there is passed over meanwhile)
     public static void ChestTaken(ChestPlaceDecision d)
     {
-        if (!AITestSwitches.ChestSortActive || d == null || !d.Checked) return;
-        if (d.Allow) { ChestPlacingBegin(d); return; }
-        if (d.Assign == null || d.AssignGroup < 1) return;
+        if (!AITestSwitches.ChestSortActive || d == null || !d.Checked || !d.Allow) return;
+        PlacingBegin(d.BaseId, -1);
+    }
+    // g: the role the placed chest gets (-1: as the roles give a new chest)
+    private static bool PlacingBegin(string baseId, int g)
+    {
+        if (string.IsNullOrEmpty(baseId)) return true;
         try
         {
-            var t = _roles?.Get(d.BaseId);
-            if (t != null && AIChestSort.TakeSpare(t, d.Assign, d.AssignGroup, Unix))
-            { AIPlayerSpikeMod.Log($"CHEST-ROLES {d.BaseId}: {d.Assign} → {t.Label(d.Assign)} (an empty spare given what the skipped chest was for)"); _rolesDirty = true; SaveRoles(); }
+            if (!ChestPlacingBoard.Shared.Begin(baseId, AIAgent.Cur.Name, g, NowMs)) return false;
+            LogChest("placing", $"CHEST-PLACING {AIAgent.Cur.Name}: {baseId} — a chest on its way (60 s)");
+            return true;
         }
-        catch (Exception e) { AIPlayerSpikeMod.LogError("chestsort: spare role failed", e); }
+        catch (Exception e) { AIPlayerSpikeMod.LogError("chestsort: placing mark failed", e); return true; }
     }
-    // 검수 review-k34 A2: a held Allow renews its mark (every 2 s while the goal places nothing yet); false: another member holds the base's
+    // 검수 review-k34 A2: a held Allow renews its mark (every 2 s while the goal has chests to place); false: another member holds the base's
     // mark now — the caller turns the decision into a skip (true when not active / nothing to renew)
-    public static bool ChestPlacingRenew(ChestPlaceDecision d)
-    {
-        if (!AITestSwitches.ChestSortActive || d == null || !d.Checked || !d.Allow || string.IsNullOrEmpty(d.BaseId)) return true;
-        try { return ChestPlacingBoard.Shared.Begin(d.BaseId, AIAgent.Cur.Name, d.Group, NowMs); }
-        catch (Exception e) { AIPlayerSpikeMod.LogError("chestsort: placing renew failed (kept)", e); return true; }
-    }
+    public static bool ChestPlacingRenew(ChestPlaceDecision d) =>
+        !AITestSwitches.ChestSortActive || d == null || !d.Checked || !d.Allow || PlacingBegin(d.BaseId, -1);
     // Non-mutating check of whether another member currently holds this base's placing mark.
     public static bool CanRenewChestPlacingReadOnly(ChestPlaceDecision d)
     {
@@ -123,45 +104,48 @@ public static partial class AIShare
         try { return ChestPlacingBoard.Shared.Others(d.BaseId, AIAgent.Cur.Name, NowMs) == 0; }
         catch { return true; }
     }
-    // the chest this member just placed (AIPlace's new-chest branch): its base's '놓는 중' ends (K4 gives the new chest the g)
-    public static void ChestPlaced(int x, int y)
+    // the chest this member just placed (AIPlace's new-chest branch; K4 gives the new chest the g). more: its goal has chests left to place —
+    // the base's '놓는 중' goes on; else it ends
+    public static void ChestPlaced(int x, int y, bool more)
     {
         if (!AITestSwitches.ChestSortActive) return;
         try
         {
-            AIBase.PrepChestPlaced();   // the chest a store goal's preparation took out, if it was that one, is placed
             if (!AIChestSortBase.BaseAt(x, y, out var b)) return;
             string me = AIAgent.Cur.Name;
             if (ChestPlacingBoard.Shared.Others(b.Id, me, NowMs) > 0) return;   // another member's mark: not mine to end
-            int g = ChestPlacingBoard.Shared.Placed(b.Id, me, NowMs);
+            int g = ChestPlacingBoard.Shared.Placed(b.Id, me, NowMs, more);
             // K4 2-3 (검수 B8): the g the check gave goes with the placed tile; the row's first sync makes it g's next chest (OnAdded)
             if (g >= 1) { if (_placedG.Count > 32) _placedG.Clear(); _placedG[PlacedKey(b.Id, x, y)] = (g, NowMs); }
-            AIPlayerSpikeMod.Log($"CHEST-PLACED {me}: chest at ({x},{y}) in {b.Id} — the placing mark ends{(g >= 1 ? $"; its role {(g == AIUnusedMove.PlacedMark ? "[안 씀]" : ChestGroup.Name(g))}" : "")}");
+            AIPlayerSpikeMod.Log($"CHEST-PLACED {me}: chest at ({x},{y}) in {b.Id} — the placing mark {(more ? "goes on" : "ends")}{(g >= 1 ? $"; its role {ChestGroup.Name(g)}" : "")}");
         }
         catch (Exception e) { AIPlayerSpikeMod.LogError("chestsort: placed note failed", e); }
     }
+    // the base this member's '놓는 중' holds now (null: none)
+    internal static string ChestPlacingBase() => ChestPlacingBoard.Shared.BaseOf(AIAgent.Cur.Name, NowMs);
+    // a member's '놓는 중' ended with no chest placed (AIPlanner.TickChestPlacing, Withdraw)
+    internal static void ChestPlacingEnd(string member)
+    {
+        if (ChestPlacingBoard.Shared.End(member)) AIPlayerSpikeMod.Log($"CHEST-PLACING {member}: no chest on its way any more, the placing mark ends");
+    }
 
-    // 3-7 2: the store goal's 'place a chest from the bag' line — offered only when a chest may be placed here, or the bag's chest is the one
-    // a store goal's chest preparation took out (still in the bag) and the base has no empty chest (AIChestSort.PrepPlaceGo; true: as before). Offering
-    // only checks: the line is built at every decision and the model may not take it, so no '놓는 중' mark here (HEAD 지시 2026-11-15) —
-    // that begins when the line is taken (ChestPrepPlaceTaken, the place skill's start)
+    // 3-7 2: the store goal's 'place a chest from the bag' line (offered when no base chest has room) — while no other member is placing one
+    // here. Offering only checks: the line is built at every decision and the model may not take it, so no '놓는 중' mark here (HEAD 지시
+    // 2026-11-15) — that begins when the line is taken (ChestPrepPlaceTaken, the place skill's start)
     public static bool ChestPrepPlaceOk(World server, Entity player, ObjectID chest)
     {
         if (!AITestSwitches.ChestSortActive) return true;
         try
         {
             float3 p = AIBody.Pos(server, player);
-            var d = Judge(server, player, chest, 1, p.x, p.z, false, null, null, false);
-            if (!d.Checked) return true;
-            bool go = AIChestSort.PrepPlaceGo(d, AIBase.PrepChestOut(server, player, chest));   // the chest the preparation took out: placed though skipped
-            LogChest("prep-place", $"BASE {AIAgent.Cur.Name}: chest path place line {(go ? "offered" : "not offered")}{(go && !d.Allow ? " (the chest the preparation took out)" : "")} — {d.Log}");
-            return go;
+            var d = Judge(server, chest, p.x, p.z, ChestStepKind.Place, null, false);
+            if (d.Checked) LogChest("prep-place", $"BASE {AIAgent.Cur.Name}: chest path place line {(d.Allow ? "offered" : "not offered")} — {d.Log}");
+            return d.Allow;
         }
         catch (Exception e) { AIPlayerSpikeMod.LogError("chestsort: chest path place check failed (as before)", e); return true; }
     }
-    // 3-7 2: that line was taken (PlaceSkill.Start under a store goal): asked again now — allowed: the base's '놓는 중 1개' begins; skipped
-    // meanwhile (another member began one, a chest emptied): false with the words, the skill fails and nothing is placed — but the chest the
-    // preparation took out is placed while PrepPlaceGo holds (no mark begins: the check skipped) (true: as before)
+    // 3-7 2: that line was taken (PlaceSkill.Start under a store goal): asked again now — allowed: the base's '놓는 중' begins; another member
+    // began one meanwhile: false with the words, the skill fails and nothing is placed (true: as before)
     public static bool ChestPrepPlaceTaken(World server, Entity player, ObjectID chest, out string why)
     {
         why = "";
@@ -169,15 +153,12 @@ public static partial class AIShare
         try
         {
             float3 p = AIBody.Pos(server, player);
-            var d = Judge(server, player, chest, 1, p.x, p.z, false, null, null, false);
+            var d = Judge(server, chest, p.x, p.z, ChestStepKind.Place, null, false);
             if (!d.Checked) return true;
-            bool prepOut = !d.Allow && AIChestSort.PrepPlaceGo(d, AIBase.PrepChestOut(server, player, chest));   // the chest the preparation took out: placed though skipped
-            AIPlayerSpikeMod.Log($"BASE {AIAgent.Cur.Name}: chest path place taken — {(d.Allow ? "placing" : prepOut ? "placing the chest the preparation took out" : "not placed")}: {d.Log}");
-            ChestTaken(d);   // the line was taken: allowed → the mark; skipped → a spare may take the group (review-k34 B1)
-            if (d.Allow) return true;
-            if (prepOut) return true;
+            AIPlayerSpikeMod.Log($"BASE {AIAgent.Cur.Name}: chest path place taken — {(d.Allow ? "placing" : "not placed")}: {d.Log}");
+            ChestTaken(d);
             why = d.Why;
-            return false;
+            return d.Allow;
         }
         catch (Exception e) { AIPlayerSpikeMod.LogError("chestsort: chest path place taken check failed (as before)", e); return true; }
     }
@@ -192,7 +173,7 @@ public static partial class AIShare
             float3 p = AIBody.Pos(server, player);
             ShareBase b;
             if (!(AIInventory.IsBaseWhere(where) && StoreBase(server, player, where, out b))) b = StandingBase(p.x, p.z);
-            var d = Judge(server, player, chest, 1, b.X, b.Y, true, null, null, false);
+            var d = Judge(server, chest, b.X, b.Y, ChestStepKind.Craft, null, false);
             if (!d.Checked) return true;
             LogChest("prep-craft", $"BASE {AIAgent.Cur.Name}: chest path craft target {(d.Allow ? "kept" : "dropped")} — {d.Log}");
             return d.Allow;   // checks only, as the place line: the chest made is placed through that line (ChestPrepPlaceTaken marks it)
@@ -200,41 +181,87 @@ public static partial class AIShare
         catch (Exception e) { AIPlayerSpikeMod.LogError("chestsort: chest path craft check failed (as before)", e); return true; }
     }
 
-    /// <summary>
-    /// 기지 넓히기 1차 X5 (plan-6 HEAD 덧붙임 ②·③): the widen store's chest check — PlaceAllowed on the main base's table with want = the dug
-    /// blocks to put in (Core WidenPlaceFacts; not T1's want, which KeepFor would take them out of); the decision taken (ChestTaken: allowed →
-    /// the base's '놓는 중', a spare given [블록]). blockTiles: the chests of the role [블록]. Not judged (off, no table, outside a base): not Checked.
-    /// </summary>
-    public static ChestPlaceDecision WidenChestCheck(World server, Entity player, ObjectID chest, ObjectID block, int want, out HashSet<(int x, int y)> blockTiles)
+    /// <summary>기지 넓히기 1차 X5: the main base's chests as the widen store puts the dug blocks into them (Core AIBaseWiden.BlockOrder / StorePick).
+    /// Judged false (off, no table read, no base): no order is known and no new chest is made.</summary>
+    internal sealed class WidenChestFacts
     {
-        blockTiles = new HashSet<(int x, int y)>();
-        var none = new ChestPlaceDecision { Count = 1 };
-        if (!AITestSwitches.ChestSortActive || server == null) return none;
+        public bool Judged, Placing, Roled;
+        public string BaseId = "";
+        public readonly HashSet<(int x, int y)> BlockTiles = new HashSet<(int x, int y)>();   // the chests of the role [블록]
+        public readonly Dictionary<(int x, int y), string> Keys = new Dictionary<(int x, int y), string>();   // the table's row keys
+        public Dictionary<(int x, int y), int> Order = new Dictionary<(int x, int y), int>();
+    }
+    internal static WidenChestFacts WidenChests(World server, Entity player, ObjectID block)
+    {
+        var w = new WidenChestFacts();
+        if (!AITestSwitches.ChestSortActive || server == null) return w;
         try
         {
             var mb = AIBase.WorldBase();
-            if (!mb.set || !AIChestSortBase.BaseAt(mb.x, mb.y, out var b) || ScopeOfBase(b) == ChestSortScope.None) return none;
+            if (!mb.set || !AIChestSortBase.BaseAt(mb.x, mb.y, out var b) || ScopeOfBase(b) == ChestSortScope.None) return w;
             var rows = AIChestSortBase.Rows(b.Id, out bool live);
             var roles = RolesFor(server, b, rows, live);
-            if (ScopeOfBase(b) == ChestSortScope.Full && roles == null && _roles == null && NowMs < _rolesRetryMs) return none;
-            if (roles != null) foreach (var r in rows) if (roles.Rank(r.Key, ChestGroup.Block) > 0) blockTiles.Add((r.X, r.Y));
-            var f = AIBaseWiden.WidenPlaceFacts(rows, roles, live, b.Id, block.ToString(), want, StackOfName(server, block.ToString()), ChestPlacingBoard.Shared.Others(b.Id, AIAgent.Cur.Name, NowMs));
-            return AIChestSort.PlaceAllowed(f);   // 기지 넓히기 1차 X13 (review-impl1 하7): ChestTaken by the store's pick only when it uses the decision
+            if (ScopeOfBase(b) == ChestSortScope.Full && roles == null && _roles == null && NowMs < _rolesRetryMs) return w;
+            if (roles != null) foreach (var r in rows) if (roles.Rank(r.Key, ChestGroup.Block) > 0) w.BlockTiles.Add((r.X, r.Y));
+            if (!live || rows.Exists(r => !r.Live)) return w;
+            float3 p = AIBody.Pos(server, player);
+            foreach (var r in rows) w.Keys[(r.X, r.Y)] = r.Key;
+            w.Order = AIBaseWiden.BlockOrder(rows, roles, block.ToString(), p.x, p.z, (cx, cy) => AIWayLayer.Memory.ChestRank(new int2(cx, cy)));
+            w.Placing = ChestPlacingBoard.Shared.Others(b.Id, AIAgent.Cur.Name, NowMs) > 0;
+            w.Roled = roles != null && roles.Roled; w.BaseId = b.Id; w.Judged = true;
+            return w;
         }
-        catch (Exception e) { AIPlayerSpikeMod.LogError("chestsort: widen chest check failed (as off)", e); return none; }
+        catch (Exception e) { AIPlayerSpikeMod.LogError("chestsort: widen chests failed (as not read)", e); return new WidenChestFacts(); }
+    }
+    /// <summary>The widen store makes a new chest: the base's '놓는 중' (the chest becomes [블록] in a base with roles).</summary>
+    internal static void WidenMakePicked(WidenChestFacts w)
+    {
+        if (!AITestSwitches.ChestSortActive || w == null || !w.Judged) return;
+        PlacingBegin(w.BaseId, w.Roled ? ChestGroup.Block : -1);
+    }
+    /// <summary>The widen store walks to the chest at (x, y) with its blocks: a spare becomes [블록], so no other member takes it for another use.</summary>
+    internal static void WidenStoring(WidenChestFacts w, int x, int y)
+    {
+        if (!AITestSwitches.ChestSortActive || w == null || !w.Judged || !w.Roled) return;
+        try
+        {
+            var t = _roles?.Get(w.BaseId);
+            if (t == null || !w.Keys.TryGetValue((x, y), out string key) || !t.Seen.Contains(key) || !AIChestSort.TakeSpare(t, key, ChestGroup.Block, Unix)) return;   // Seen: a chest the ledger has not taken in gets no role yet
+            AIPlayerSpikeMod.Log($"CHEST-ROLES {w.BaseId}: {key} → {t.Label(key)} (a spare the dug blocks go into)");
+            _rolesDirty = true; SaveRoles();
+        }
+        catch (Exception e) { AIPlayerSpikeMod.LogError("chestsort: widen spare role failed", e); }
+    }
+
+    // AIShare.Tick's line: SORT-AUDIT of the main base every 5 minutes
+    private static long _chestAuditMs;
+    public const long ChestAuditMs = 300_000;
+    private static void ChestAuditTick(World server)
+    {
+        using var prof = AIFrameProf.D("share", "audit");
+        long ms = NowMs;
+        if (!AITestSwitches.ChestSortActive || server == null || ms - _chestAuditMs < ChestAuditMs) return;
+        _chestAuditMs = ms;
+        try
+        {
+            if (!MainRoledRows(server, out string mainId, out var rows, out var roles)) return;
+            AIPlayerSpikeMod.Log(AIChestSort.AuditLine(mainId, AIChestSort.Audit(rows, roles, it => GroupOfName(server, it), it => StackOfName(server, it))));
+        }
+        catch (Exception e) { AIPlayerSpikeMod.LogError("chestsort: sort audit failed", e); }
     }
 
     // the world was left (AIPlayerSpikeMod's DisposeAll, beside AIShare.Clear): the static tables go — empty and unread while off, so no
     // log and nothing else changes then
     public static void ChestSortClear()
     {
-        ChestPlacingBoard.Shared.Clear(); ChestSkipRepeat.Shared.Clear(); ChestPassLog.Shared.Clear(); _chestSaid.Clear();
-        // K4: the world's roles (a change not saved yet is tried once more first), the placed g's, the rows' change marks
+        ChestPlacingBoard.Shared.Clear(); ChestSkipRepeat.Shared.Clear(); _chestSaid.Clear();
+        // K4: the world's roles (a change not saved yet is tried once more first), the placed g's
         if (_rolesDirty && _roles != null && _rolesWorld != null) SaveRoles();
-        _roles = null; _rolesWorld = null; _rolesDirty = false; _rolesMemoryOnly = false; _rolesRetryMs = 0; _placedG.Clear(); AIChestSortBase.Clear();
+        _roles = null; _rolesWorld = null; _rolesDirty = false; _rolesMemoryOnly = false; _rolesRetryMs = 0; _placedG.Clear();
         StoreRouteClear();   // K5: the frame cache, the said overflows, the host stores
-        SortClear();         // K7: the members' sort runs, the lease, the memos, the chests' touches
+        _chestAuditMs = 0; AIPlanner.UnusedTripClear();
         DeferClear();        // D-S1: the carried list in memory (its file stays)
+        _unusedRoomSaid.Clear();
     }
 
     // ---------------------------------------------------------------- K4 the roles (2-1 ~ 2-4)
@@ -314,12 +341,26 @@ public static partial class AIShare
             var st = Roles(); if (st == null) return null;
             MarkNear(rows);
             var t = st.Get(b.Id);
-            var r = AIChestRoles.Sync(t, rows, live, (x, y) => TakePlacedG(b.Id, x, y), it => GroupOfName(server, it), it => StackOfName(server, it), Unix);
+            AIFacilityBook.ChestRules(server, out var stands, out var kept);   // the facility ledger: which chests stand, which are its own though gone
+            var r = AIChestRoles.Sync(t, rows, live, (x, y) => TakePlacedG(b.Id, x, y), it => GroupOfName(server, it), it => StackOfName(server, it), Unix, stands, kept);
             if (r.Table != null && !ReferenceEquals(r.Table, t)) st.Bases[b.Id] = r.Table;   // review-k12 C9: Assign / OnAdded may give a new table
             if (r.Changed) { foreach (var l in r.Log) AIPlayerSpikeMod.Log($"CHEST-ROLES {b.Id}: {l}"); _rolesDirty = true; SaveRoles(); }
             return r.Table;
         }
         catch (Exception e) { AIPlayerSpikeMod.LogError("chestsort: roles failed (no roles)", e); return null; }
+    }
+    // a base chest moved to another tile (AIFacilityBook): its roles go with it (keys: the board's chest keys)
+    internal static void ChestMoved(string baseId, string from, string to)
+    {
+        if (!AITestSwitches.ChestSortActive) return;
+        try
+        {
+            var t = Roles()?.Get(baseId);
+            if (!AIChestRoles.Rename(t, from, to)) return;
+            AIPlayerSpikeMod.Log($"CHEST-ROLES {baseId}: moved {from} → {to} {t.Label(to)}");
+            _rolesDirty = true; SaveRoles();
+        }
+        catch (Exception e) { AIPlayerSpikeMod.LogError("chestsort: moved chest's roles failed", e); }
     }
     private static int TakePlacedG(string baseId, int x, int y)
     {
@@ -350,7 +391,7 @@ public static partial class AIShare
     {
         float3 p = AIBody.Pos(server, player);
         var b = StandingBase(p.x, p.z);
-        if (ScopeOfBase(b) != ChestSortScope.Full) { AIPlayerSpikeMod.Reply($"상자 용도: {b.Label}은(는) 용도 정리를 하지 않음(본 기지만; 상자 늘리기 막기는 함)"); return; }
+        if (ScopeOfBase(b) != ChestSortScope.Full) { AIPlayerSpikeMod.Reply($"상자 용도: {b.Label}은(는) 용도 정리를 하지 않음(본 기지만)"); return; }
         var rows = AIChestSortBase.Rows(b.Id, out bool live);
         var t = RolesFor(server, b, rows, live);
         string op = parts.Length > 3 ? parts[3] : "", at = parts.Length > 4 ? parts[4] : "";
@@ -394,7 +435,7 @@ public static partial class AIShare
             {
                 bool back = parts.Length > 5 && (parts[5] == "풀기" || parts[5] == "off");
                 t = AIChestRoles.SetUnused(t, rows, c.Key, !back, unix);
-                done = back ? $"{c.X},{c.Y} [안 씀] 풂(여분) — 그 안 장비는 정리가 장비 상자로" : $"{c.X},{c.Y}을(를) [안 씀] 상자로 정함 — 장비 아닌 물건은 정리가 용도 상자로";
+                done = back ? $"{c.X},{c.Y} [안 씀] 풂(여분) — 든 물건은 그대로 둠" : $"{c.X},{c.Y}을(를) [안 씀] 상자로 정함 — 이미 든 물건은 그대로 둠";
                 st.Bases[b.Id] = t;
             }
             else { AIPlayerSpikeMod.Reply("사용법: /ai 상자 용도 [뺌 x,y [풀기] | 정함 x,y 광물|블록|재료|음식|장비|설치물 | 다시]"); return; }
@@ -443,36 +484,22 @@ public static partial class AIShare
         return parts.Length >= 2 && int.TryParse(parts[0].Trim(), out x) && int.TryParse(parts[1].Trim(), out y);
     }
 
-    // ofPlan: the steps judged belong to the plan running now (its ended takes stay in the bag, D-K5b); false: a plan just received (not set)
-    private static ChestPlaceDecision Judge(World server, Entity player, ObjectID item, int count, float x, float y, bool craft, string source, IList<PlanStep> laterSteps, bool countRepeat, bool ofPlan = true, bool readOnly = false)
+    private static ChestPlaceDecision Judge(World server, ObjectID item, float x, float y, ChestStepKind step, string source, bool countRepeat)
     {
-        var none = new ChestPlaceDecision { Count = count };
+        var none = new ChestPlaceDecision();
         if (!AITestSwitches.ChestSortActive || server == null) return none;
         using var prof = AIFrameProf.S("chestsort.place");   // K7 (5-6): the place check's cost in the frame table (PERF), as basestock.*
         try
         {
             if (!IsChestItem(server, item)) return none;                    // 3-1: not a chest — as before
             if (!AIChestSortBase.BaseAt(x, y, out var b) || ScopeOfBase(b) == ChestSortScope.None) return none;   // SortScope None: outside every base — as before (review-k34 B2)
-            var rows = AIChestSortBase.Rows(b.Id, out bool live);
-            string me = AIAgent.Cur.Name; long now = NowMs;
-            // Read-only reads the current cached role table without syncing/saving (unsynced rows lag until a mutating check runs).
-            var roles = readOnly
-                ? (ScopeOfBase(b) == ChestSortScope.Full ? Roles(readOnly: true)?.Get(b.Id) : null)
-                : RolesFor(server, b, rows, live);   // K4: the main base's roles (an outpost: none — 3-1's no-roles rule)
-            if (ScopeOfBase(b) == ChestSortScope.Full && roles == null && _roles == null && NowMs < _rolesRetryMs) return none;
-            var f = new ChestPlaceFacts
+            long now = NowMs;
+            var d = AIChestSort.PlaceAllowed(new ChestPlaceFacts
             {
-                IsChest = true, InBase = true, Host = source == "host", Test = source == "test", Craft = craft, Count = count, Item = item.ToString(),
-                Chests = rows, Roles = roles, TableLive = live, BaseId = b.Id, Placing = ChestPlacingBoard.Shared.Others(b.Id, me, now),
-            };
-            f.UnusedWaiting = UnusedWaitBoard.Shared.Waiting(b.Id, now);   // 안 쓰는 물건 정리 X7a (결정 Q5 (a)): 안씀 pieces waiting for room
-            var d = AIChestSort.PlaceAllowed(f);
-            if (!readOnly)
-            {
-                if (d.Pass) { if (ChestPassLog.Shared.Pass(b.Id)) AIPlayerSpikeMod.Log(d.Log); }   // 17a: once per base until its table is Live
-                else ChestPassLog.Shared.Live(b.Id);
-            }
-            if (!readOnly && d.Checked && !d.Allow && countRepeat && d.Fact != null) { d.Fact = d.Fact.WithRepeat(ChestSkipRepeat.Shared.Note(b.Id, now)); d.Why = AIChestSort.FormatPlace(d.Fact); }
+                IsChest = true, InBase = true, Host = source == "host", Test = source == "test", Step = step, Item = item.ToString(),
+                BaseId = b.Id, Placing = ChestPlacingBoard.Shared.Others(b.Id, AIAgent.Cur.Name, now),
+            });
+            if (!d.Allow && countRepeat) { d.Fact = d.Fact.WithRepeat(ChestSkipRepeat.Shared.Note(b.Id, now)); d.Why = AIChestSort.FormatPlace(d.Fact); }
             return d;
         }
         catch (Exception e) { AIPlayerSpikeMod.LogError("chestsort: chest check failed (as before)", e); return none; }
@@ -508,13 +535,13 @@ public static partial class AIShare
             float3 p = AIBody.Pos(server, player);
             if (!AIChestSortBase.BaseAt(p.x, p.z, out var b)) { var sb = StandingBase(p.x, p.z); b = sb; }
             var rows = AIChestSortBase.Rows(b.Id, out bool live);
-            var d = Judge(server, player, ObjectID.InventoryChest, 1, b.X, b.Y, false, "host", null, false);
-            // 실기 live-result C2: the counts leave the keep chests out, as the judgement does (PlaceAllowed); their number said apart
+            var d = Judge(server, ObjectID.InventoryChest, b.X, b.Y, ChestStepKind.Place, "host", false);
+            // 실기 live-result C2: the counts leave the keep chests out; their number said apart
             var roles = live ? RolesFor(server, b, rows, live) : null;
             bool Kept(SortChest c) => roles != null && roles.Keep(c.Key);
             int empty = rows.FindAll(c => c.Empty && !Kept(c)).Count, unknown = rows.FindAll(c => !c.Opened && !Kept(c)).Count, kept = rows.FindAll(Kept).Count;
             string head = $"상자 놓기 검사 {b.Label}: 표 {(live ? "읽음" : "아직 못 읽음")}, 상자 {rows.Count}개(빈 {empty}·못 본 {unknown}{(kept > 0 ? $"·뺌 {kept}" : "")})";
-            string says = d.Pass ? "표를 아직 못 읽어 검사 없이 지나감" : !d.Checked ? "검사 안 함" : d.Allow ? "놓아도 됨 — " + d.Why : d.Why;
+            string says = !d.Checked ? "검사 안 함" : d.Allow ? "놓아도 됨" : d.Why;
             AIPlayerSpikeMod.Log($"CHEST-CHECK {AIAgent.Cur.Name}: {head} — {d.Log}");
             AIPlayerSpikeMod.Reply($"{head} — {says}");
         }

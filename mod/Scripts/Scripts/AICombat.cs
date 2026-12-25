@@ -241,6 +241,7 @@ public static partial class AIVitals
     // switched-off (yesno.off) question counts nothing (logged). The answer's "help": "grave" mark and decision set + follow
     // no longer decide; the mark is logged.
     static long UnixNow => DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+    public static bool HasHelpGrave() => AIDownLossRules.LatestHelpGrave(S.Losses) != null;
     public static void GraveHelpSaid(string decision, string say, bool marked)
     {
         if (string.IsNullOrWhiteSpace(say)) return;
@@ -1173,6 +1174,7 @@ public static partial class AIVitals
         try { AIGrave.OnDown(AIDownCause.FirstName(by)); } catch (Exception e) { AIPlayerSpikeMod.LogError("vitals: grave recovery down count failed", e); }
         S._hits.Clear();
         AIPlayerSpikeMod.Log(built.VitalsLogLine);
+        try { AIBrain.CombatScriptDownOutside(by, nearKind, pos); } catch (Exception e) { AIPlayerSpikeMod.LogError("vitals: the line of a down outside a round failed", e); }
         AIPlayerSpikeMod.Reply(built.ChatLine, ChatKind.Status);
         long downSeq = AITimelineSeq.Next();
         long downId = 0;

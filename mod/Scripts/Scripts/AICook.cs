@@ -613,6 +613,13 @@ public static partial class AICook
             if (AIInventory.Read(w, p, i, out var x) && x.amount > 0 && IsIngredient(w, x.objectID)) result.Add((i, x));
         return result;
     }
+    // the names of the cooking ingredients in the bag
+    internal static HashSet<string> BagIngredients(World w, Entity p)
+    {
+        var names = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var x in Ingredients(w, p)) names.Add(x.item.objectID.ToString());
+        return names;
+    }
     private static (int slot, ContainedObjectsBuffer item) Source(World w, Entity p, string selector, int skipSlot = -1)
     {
         var best = (-1, default(ContainedObjectsBuffer)); int n = -1;

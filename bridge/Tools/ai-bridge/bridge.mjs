@@ -89,6 +89,7 @@ async function start() {
 
   for (const k of [
     'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_PROFILE', 'ANTHROPIC_BASE_URL', 'ANTHROPIC_CUSTOM_HEADERS',
+    'CLAUDE_CODE_OAUTH_TOKEN',
     'OPENAI_API_KEY', 'OPENAI_BASE_URL', 'OPENAI_ORG_ID', 'OPENAI_PROJECT_ID', 'OPENAI_ADMIN_KEY', 'OPENAI_CUSTOM_HEADERS',
     'GEMINI_API_KEY', 'GOOGLE_API_KEY', 'XAI_API_KEY',
   ]) delete process.env[k];
@@ -106,10 +107,13 @@ async function start() {
     { createLasting },
     { createRoleCheck },
     { createFailRecheck, OFF_FILE: FAIL_RECHECK_OFF },
+    { createStrategy, MARK_ON: STRAT_ON, MARK_OFF: STRAT_OFF },
+    { createSurfaceMultiturn, MARK_ON: SURF_ON, MARK_OFF: SURF_OFF },
+    { createItemNames },
     { createLlm },
-    { configPath, readConfig, makeTable, cliName, waysOf, modelWarning, resolvePort },
-    { readSecrets, secretValue, secretStatus },
-    { bridgeHome, SETUP_DIR, resolveCliDir },
+    { configPath, readConfig, makeTable, cliName, waysOf, WAYS, modelWarning, resolvePort },
+    { readSecrets, secretValue },
+    { bridgeHome, SETUP_DIR, resolveRuntimeCliDir },
   ] = await Promise.all([
     import('node:http'),
     import('./memory.mjs'),
@@ -123,6 +127,9 @@ async function start() {
     import('./lasting.mjs'),
     import('./role-check.mjs'),
     import('./fail-recheck.mjs'),
+    import('./strategy.mjs'),
+    import('./surface-multiturn.mjs'),
+    import('./item-names.mjs'),
     import('./llm/index.mjs'),
     import('./llm/table.mjs'),
     import('./llm/secrets.mjs'),
@@ -214,7 +221,7 @@ async function start() {
     for (const line of formatCodexHelpers(o)) console.log(line);
   };
 
-  const llm = FAKE_CHAT ? null : createLlm({ table, secrets, home: HOME, cliDir: resolveCliDir(process.env, SETUP_DIR), log: llmLog });
+  const llm = FAKE_CHAT ? null : createLlm({ table, secrets, home: HOME, cliDir: resolveRuntimeCliDir(process.env, SETUP_DIR), log: llmLog });
   const call = FAKE_CHAT
     ? (member, system, turn, sec, o = {}) => FAKE_CHAT(member, system, turn, sec, o)
     : (member, system, turn, sec, o = {}) => llm.call({
@@ -223,6 +230,7 @@ async function start() {
       ...(o.turnPrefix ? { turnPrefix: o.turnPrefix } : {}),
       ...(o.cacheKeyHint ? { cacheKeyHint: o.cacheKeyHint } : {}),
       ...(o.noSeed ? { noSeed: true } : {}),
+      ...(o.session ? { session: o.session } : {}),
       system, turn, timeoutMs: Math.round(sec * 1000),
     });
 
@@ -239,7 +247,7 @@ async function start() {
       if (Array.isArray(o.calls)) { for (const c of o.calls) if (c.ok && c.ms) lat[o.member].push(c.ms); } else if (typeof o.ms === 'number') lat[o.member].push(o.ms);
     }
   } catch { /* no log yet */ }
-  const P90_DEFAULT = { claude: 10, codex: 15, 'anthropic-api': 10, 'openai-api': 10 };
+  const P90_DEFAULT = { claude: 10, codex: 15, 'anthropic-api': 10, 'openai-api': 10, 'gemini-api': 10 };
   function p90Sec(id) {
     const l = lat[id].slice(-20).filter((x) => x > 0).sort((a, b) => a - b);
     const v = l.length >= 5 ? l[Math.min(l.length - 1, Math.ceil(l.length * 0.9) - 1)] / 1000 : P90_DEFAULT[MEMBERS[id]?.cli];
@@ -344,7 +352,29 @@ async function start() {
   const { createSceneRecord } = await import('./scene-record.mjs');
   const sceneCliVersions = cliVersions ? { 'claude-cli': cliVersions['claude-cli'] ?? null, 'codex-cli': cliVersions['codex-cli'] ?? null } : null;
   const sceneRecord = createSceneRecord({ logsDir: LOGS, cfg, here: HERE, gameDir, game, cliVersions: sceneCliVersions });
-  const plan = createPlan({ MEMBERS, cfg, call, game, briefFor, busy, preflight, log, recallLog, lat, p90Sec, DEADLINE_SEC, selector, promptDump, front, lastJoin, nsobs, memRead, memTime: true, lasting, roleCheck, failRecheck, sceneRecord, onSideWarnings, multiMember });
+  const FAKE_STRATEGY = process.env.AI_BRIDGE_FAKE_STRATEGY ? (await import(pathToFileURL(path.resolve(process.env.AI_BRIDGE_FAKE_STRATEGY)).href)).default : null;
+  const strategyLlmCall = FAKE_STRATEGY
+    || (llm ? (o) => llm.call(o) : async () => ({ ok: false, error: 'spawn', detail: 'no strategy llm', text: '', usage: null }));
+  const memberNames = Object.fromEntries(Object.entries(MEMBERS).map(([id, m]) => [id, m.name]));
+  const strategy = createStrategy({ root: cfg.aiPlayers, logsDir: LOGS, home: HOME, cfg, table, names: memberNames, game, itemNames: createItemNames(game), llmCall: strategyLlmCall, wayReady: llm ? (w) => llm.wayStatus(w) : null });
+  if (!FAKE_CHAT && llm) {
+    const tableWays = new Set(waysOf(table));
+    const extraStratWays = [...new Set(
+      Object.keys(MEMBERS)
+        .filter((id) => strategy.on(id))
+        .map((id) => strategy.settings(id).way)
+        .filter((w) => WAYS.includes(w) && !tableWays.has(w)),
+    )];
+    if (extraStratWays.length) await llm.check(extraStratWays);
+  }
+  if (Object.keys(MEMBERS).some((id) => strategy.on(id))) {
+    console.log(`ai-bridge: upper strategy ON (${Object.keys(MEMBERS).filter((id) => strategy.on(id)).join(',')}; files ${STRAT_ON}/${STRAT_OFF} in ${LOGS})`);
+  }
+  const surface = createSurfaceMultiturn({ root: cfg.aiPlayers, logsDir: LOGS, home: HOME, cfg, table, briefRaw: briefMode(briefTpl, !!cfg.memoryIndex) });
+  if (Object.keys(MEMBERS).some((id) => surface.on(id))) {
+    console.log(`ai-bridge: surface multiturn ON (${Object.keys(MEMBERS).filter((id) => surface.on(id)).join(',')}; files ${SURF_ON}/${SURF_OFF} in ${LOGS})`);
+  }
+  const plan = createPlan({ MEMBERS, cfg, call, game, briefFor, busy, preflight, log, recallLog, lat, p90Sec, DEADLINE_SEC, selector, promptDump, front, lastJoin, nsobs, memRead, memTime: true, lasting, roleCheck, failRecheck, strategy, surface, sceneRecord, onSideWarnings, multiMember });
   const judgeLog = (o) => fs.appendFileSync(path.join(LOGS, 'judge.jsonl'), JSON.stringify({ t: new Date().toISOString(), ...o }) + '\n');
   const judge = createJudge({ MEMBERS, cfg, table, call, busy, preflight, log: judgeLog });
 
@@ -398,14 +428,7 @@ async function start() {
     console.log(`ai-bridge: ${id} (${m.way || m.cli} ${m.model || '-'} ${m.effort || '-'}) ready=${m.ok}${m.detail ? ' ' + m.detail : ''}`);
   }
   if (!FAKE_CHAT) {
-    if (h.version_warning) console.log(`ai-bridge: 경고: ${h.version_warning} — setup.cmd init 또는 setup.cmd verify`);
-    const tok = secretStatus(secrets).claude_token;
-    if (waysOf(table).includes('claude-cli') && tok.has && /^\d{4}-\d{2}-\d{2}$/.test(tok.saved)) {
-      const until = `${Number(tok.saved.slice(0, 4)) + 1}${tok.saved.slice(4)}`;
-      if (new Date(`${until}T00:00:00`).getTime() - Date.now() < 30 * 86400e3) {
-        console.log(`ai-bridge: 경고: claude 토큰 만료 예상(${until})이 30일 안 — setup.cmd login claude`);
-      }
-    }
+    if (h.version_warning) console.log(`ai-bridge: 경고: ${h.version_warning} — setup.cmd init`);
     for (const [g, entries] of [['characters', table.characters], ['roles', table.roles]]) {
       for (const [id, entry] of Object.entries(entries)) {
         const w = modelWarning(entry);
@@ -419,7 +442,7 @@ async function start() {
     process.exit(1);
   });
   server.listen(PORT, '127.0.0.1', () => {
-    if (!FAKE_CHAT && llm) llm.pruneSeeds();
+    if (!FAKE_CHAT && llm) llm.pruneSeeds({ protectThreadIds: strategy.activeCliSessionIds() });
     console.log(`ai-bridge listening on http://127.0.0.1:${server.address().port}`);
   });
 }

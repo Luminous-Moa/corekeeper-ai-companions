@@ -268,6 +268,7 @@ public sealed class AvoidRow
     public bool hasTile;       // the option has a destination tile (x, y)
     public int x, y;
     public bool progress;      // the builder marked it as moving the current goal forward
+    public bool headedGrave;   // the own grave this member is heading to (its recovery step, or its active escort's grave)
     public IReadOnlyList<(int x, int y)> route;
     public bool removed;       // out: left out
     public string note = "";   // out: the fact appended to a kept option inside a zone ("" none)
@@ -349,7 +350,7 @@ public static class AIAvoidRules
 
     // Filters move/goal options against avoid zones using polyline/segment crossings and GeneralMarginTiles
     // for non-destination choices; explicit destination progress rows are kept only when the destination tile
-    // itself is inside the zone and no outside progress alternative exists.
+    // itself is inside the zone and no outside progress alternative exists. The grave being headed to is always kept.
     public static string Apply(List<AvoidRow> rows, IReadOnlyList<AvoidZone> zones, float meX, float meY, bool destStep = false)
     {
         if (rows == null || zones == null || zones.Count == 0) return "";
@@ -366,7 +367,7 @@ public static class AIAvoidRules
         int dropped = 0, kept = 0;
         foreach (var (r, z) in inside)
         {
-            bool keep = destStep && r.progress && !outsideProgress && Inside(z, r.x, r.y);
+            bool keep = r.headedGrave || (destStep && r.progress && !outsideProgress && Inside(z, r.x, r.y));
             if (keep) { r.note = Fact(z); kept++; }
             else { r.removed = true; dropped++; }
         }

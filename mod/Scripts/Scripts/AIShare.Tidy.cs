@@ -16,9 +16,7 @@ public static partial class AIShare
         var plan = AIPlanner.Cur.Plan;
         string source = plan.Source ?? "";
         var needs = new TidyBagNeeds(rest, walk, TidyBagNeeds.Taken(plan, includeCurrent: false));
-        bool on = AITestSwitches.ChestSortActive;
-        var items = ReadTidyItems(w, p, needs, on, keepCarried: true, keepWiden: true);
-        if (on) StashOn(items, source);
+        var items = ReadTidyItems(w, p, needs, keepCarried: true, keepWiden: true);
 
         var failed = m.Tidy.FailedFor(source);
         var res = new List<PlanStep>();
@@ -29,21 +27,8 @@ public static partial class AIShare
         var reserve = new ChestSlotReserve();
         using (var mp = new AITunnel.MaterialPlans())
         {
-            foreach (var t in AIShareRules.TidyPlan(items, failed))
-            {
-                var spot = TidyChest(w, p, main, t, out var id, out var miss, mp, reserve);
-                if (spot == null)
-                {
-                    missed.Add(EventRecord.StorageTidyNoChest(t.Item, t.Put, AIShareBases.WordOf(SharedBases(), main), reason: miss.Words));
-                    missedBlocks.Add(miss);
-                    continue;
-                }
-                reserve.Reserve(spot, t.Item, t.Put, StackOf(id));
-                int keep = t.KeepFrom(AIInventory.Available(w, p, id));
-                res.Add(new PlanStep("store", t.Item, 0, spot.Key, keep: keep));
-            }
-            if (on)
-                res.AddRange(AIPlanner.UnusedSteps(w, p, "store", failed, missedBlocks, missed, out emitWaiting, mp, reserve));
+            foreach (var t in AIShareRules.TidyPlan(items, failed)) TidyItemSteps(w, p, main, t, mp, reserve, res, missed, missedBlocks);
+            res.AddRange(AIPlanner.UnusedSteps(w, p, "store", failed, missedBlocks, missed, out emitWaiting, mp, reserve));
         }
         block = ChestBlock.Combine(missedBlocks);
         if (res.Count > 0)
@@ -53,6 +38,29 @@ public static partial class AIShare
             emitWaiting?.Invoke();
         }
         return res;
+    }
+
+    // One item's steps, one per chest (ChestsPerItem at most): each takes what its chest has room for, the last one with no count (down to
+    // keep). What no chest takes is a missed event; its reason goes into missedBlocks only when no step was made.
+    private static void TidyItemSteps(World w, Entity p, ShareBase main, TidyPut t, AITunnel.MaterialPlans materialPlans, ChestSlotReserve reserve,
+        List<PlanStep> res, List<EventRecord> missed, List<ChestBlock> missedBlocks)
+    {
+        int left = t.Put, chests = 0;
+        ChestBlock miss = null;
+        while (left > 0 && chests < AIChestSort.ChestsPerItem)
+        {
+            var spot = TidyChest(w, p, main, t, t.Put - left, out var id, out miss, materialPlans, reserve);
+            if (spot == null) break;
+            int n = Math.Min(left, DepositRoom(spot, id));
+            reserve.Reserve(spot, n, StackOf(id));
+            left -= n;
+            chests++;
+            res.Add(new PlanStep("store", t.Item, left == 0 ? 0 : n, spot.Key, keep: t.KeepFrom(AIInventory.Available(w, p, id))) { KeepLock = t.Lock });
+        }
+        if (left <= 0) return;
+        string why = chests < AIChestSort.ChestsPerItem ? miss?.Words : $"{t.Item} {left}개는 상자 {AIChestSort.ChestsPerItem}곳에 나눠 넣고 남음";
+        missed.Add(EventRecord.StorageTidyNoChest(t.Item, left, AIShareBases.WordOf(SharedBases(), main), reason: why));
+        if (chests == 0) missedBlocks.Add(miss);
     }
 
     private static List<(int id, int n)> AvailWallBagOf(Dictionary<ObjectID, int> rawBag, string me, bool keepCarried)
@@ -71,65 +79,43 @@ public static partial class AIShare
 
     // Returns available wall blocks in the main bag (minus carried reserves) for DigFillDebt KeepCounts and Rows.
     internal static List<(int id, int n)> AvailWallBag(World w, Entity p, bool keepCarried = true)
-        => AvailWallBagOf(TidyBag(w, p, false), AIAgent.Cur?.Name ?? "", keepCarried);
+        => AvailWallBagOf(TidyBag(w, p, plainOnly: true), AIAgent.Cur?.Name ?? "", keepCarried);
 
-    private static List<TidyItem> ReadTidyItems(World w, Entity p, TidyBagNeeds needs, bool on, bool keepCarried,
-        bool keepWiden)
+    private static List<TidyItem> ReadTidyItems(World w, Entity p, TidyBagNeeds needs, bool keepCarried, bool keepWiden)
     {
         var items = new List<TidyItem>();
         string me = AIAgent.Cur.Name;
-        var rawBag = TidyBag(w, p, on);
-        var availWallBag = AvailWallBagOf(rawBag, me, keepCarried);
+        var plain = TidyBag(w, p, plainOnly: true);
+        var availWallBag = AvailWallBagOf(plain, me, keepCarried);
         string widNow = AIPlayerSpikeMod.WorldIdNow;
         bool debtReady = !string.IsNullOrEmpty(widNow) && AIDigFillDebtBook.EnsureWorld(widNow, UnityEngine.Time.realtimeSinceStartup);
-        Dictionary<int, int> debtKeep;
-        if (debtReady)
+        var debtKeep = debtReady ? DigFillDebt.Of(AIAgent.Cur?.Id ?? "").KeepCounts(availWallBag) : new Dictionary<int, int>();
+        int widenLeft = -1;
+        foreach (var kv in TidyBag(w, p, plainOnly: false))
         {
-            debtKeep = DigFillDebt.Of(AIAgent.Cur?.Id ?? "").KeepCounts(availWallBag);
-        }
-        else
-        {
-            // While the world's debt book is unconfirmed or unreadable, hold wall blocks from chest tidy so needed refill blocks are not stored away.
-            debtKeep = new Dictionary<int, int>(availWallBag.Count);
-            foreach (var wb in availWallBag)
-                if (wb.n > 0) debtKeep[wb.id] = (debtKeep.TryGetValue(wb.id, out int cur) ? cur : 0) + wb.n;
-        }
-        int widenLeft = -1, fillLeft = -1;   // crossfill X6: the 200 fill blocks shared over the bag's fill blocks
-        foreach (var kv in rawBag)
-        {
-            var row = TidyRowOf(w, kv, me, needs, on, keepCarried, keepWiden, debtKeep, ref widenLeft, ref fillLeft);
+            debtKeep.TryGetValue((int)kv.Key, out int debt);
+            // a wall kind with dug-out spots to refill is counted by its plain blocks (the refill places those): its variations stay with it
+            var row = TidyRowOf(w, kv.Key, debt > 0 ? plain[kv.Key] : kv.Value, me, needs, keepCarried, keepWiden, debt, ref widenLeft);
             if (row != null) items.Add(row);
         }
         return items;
     }
 
     // One bag item's tidy row (null: all of it is carried for the plan — nothing of it is free to put).
-    private static TidyItem TidyRowOf(World w, KeyValuePair<ObjectID, int> kv, string me, TidyBagNeeds needs, bool on, bool keepCarried, bool keepWiden,
-        Dictionary<int, int> debtKeep, ref int widenLeft, ref int fillLeft)
+    private static TidyItem TidyRowOf(World w, ObjectID id, int count, string me, TidyBagNeeds needs, bool keepCarried, bool keepWiden, int debt, ref int widenLeft)
     {
-        string it = kv.Key.ToString();
-        int available = kv.Value - (keepCarried ? AIBasePlan.Carried(me, it) : 0);
+        string it = id.ToString();
+        int available = count - (keepCarried ? AIBasePlan.Carried(me, it) : 0);
         if (keepCarried && available <= 0) return null;
-        var row = needs.Row(it, on ? KindOn(w, kv.Key) : KindOf(w, kv.Key), available, OwedAll(it), out _);
-        if (keepWiden) row.PlanNeed += AIBaseWiden.KeepShare(AIBasePlan.WidenKeep(me, kv.Key), available, ref widenLeft);
-        if (AIFillCrossGame.IsFillBlock(kv.Key)) row.FillKeep = AIBlockCarry.KeepShare(available, ref fillLeft);   // crossfill X6 (4-2): every tidy; the stash wins (KeepOf)
-        if (debtKeep.TryGetValue((int)kv.Key, out int dk) && dk > 0) row.DebtKeep = dk;
+        var row = needs.Row(it, KindOn(w, id), available, OwedCount(it), out _);
+        if (keepWiden) row.PlanNeed += AIBaseWiden.KeepShare(AIBasePlan.WidenKeep(me, id), available, ref widenLeft);
+        row.Lock = AIPlanner.LockKeep(it);
+        row.DebtKeep = Math.Max(0, debt);
         return row;
     }
 
-    // 5-1: the surplus table's kind of a bag item — the same split as AIBase.StorableKind (a storable material / block), a torch, a
-    // seed, food (heals, not a potion), a healing item; anything else stays in the bag (Other: -1)
-    private static ShareKind KindOf(World server, ObjectID id)
-    {
-        string n = id.ToString();
-        if (AIShareRules.KeepAlways(n, PugDatabase.GetObjectInfo(id, 0)?.objectType.ToString())) return ShareKind.Other;   // 실기 1판 D5
-        if (AIBase.StorableKind(server, id, 0)) { var info = PugDatabase.GetObjectInfo(id, 0); return info != null && info.objectType == ObjectType.PlaceablePrefab ? ShareKind.Block : ShareKind.Material; }
-        if (n.Contains("Torch")) return ShareKind.Torch;
-        if (AIFarm.IsSeed(server, id)) return ShareKind.Seed;
-        if (!string.IsNullOrEmpty(AIItems.HealInfo(server, id, 0))) return n.Contains("Potion") || n.Contains("Salve") || n.Contains("Bandage") ? ShareKind.Healing : ShareKind.Food;
-        return ShareKind.Other;
-    }
-    private static ShareChestSpot TidyChest(World w, Entity p, ShareBase main, TidyPut item, out ObjectID id, out ChestBlock block, AITunnel.MaterialPlans materialPlans, ChestSlotReserve reserve)
+    // skip: how many of the item go into the chests picked before this one
+    private static ShareChestSpot TidyChest(World w, Entity p, ShareBase main, TidyPut item, int skip, out ObjectID id, out ChestBlock block, AITunnel.MaterialPlans materialPlans, ChestSlotReserve reserve)
     {
         if (!Enum.TryParse(item.Item, out id))
         {
@@ -138,8 +124,8 @@ public static partial class AIShare
         }
         var m = M;
         var blocks = new ChestBlocks();
-        var spot = DepositChestInInternal(w, p, id, m.X, m.Y, main, materialPlans: materialPlans, maxRank: 2, blocks: blocks, reserve: reserve, mainOwnedOnly: true);
-        block = spot != null ? null : blocks.Summary(true, $"{item.Item} {item.Put}개 정리", DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+        var spot = DepositChestInInternal(w, p, id, m.X, m.Y, main, materialPlans: materialPlans, maxRank: 2, blocks: blocks, reserve: reserve, mainOwnedOnly: true, skip: skip);
+        block = spot != null ? null : blocks.Summary(true, $"{item.Item} {item.Put - skip}개 정리", DateTimeOffset.UtcNow.ToUnixTimeSeconds());
         if (block != null) AIPlayerSpikeMod.Log($"SHARE {AIAgent.Cur.Name}: {block.Words}");
         return spot;
     }

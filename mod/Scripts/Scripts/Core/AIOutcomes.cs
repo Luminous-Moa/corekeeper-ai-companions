@@ -583,6 +583,11 @@ public static class AIDownCause
         if (by != null) foreach (var b in by) parts.Add($"{b.Kind}:{b.Name.Replace(' ', '_').Replace(',', '_').Replace(']', '_').Replace(';', '_')} {b.Dmg}x{b.N}");
         return "by: [" + string.Join(", ", parts) + "]" + (string.IsNullOrEmpty(near) ? "" : "; near: " + near.Replace(' ', '_').Replace(';', '_'));
     }
+    // No combat round is open: the round line will not tell a down now (openFight: the fight whose round is owed, -1 none).
+    public static bool OutsideRound(int openFight, bool roundSaid) => openFight < 0 || roundSaid;
+    // the log line of such a down: the fields of the round line, what took the health, where
+    public static string OutsideLine(System.Collections.Generic.IList<DownBy> by, string downBy, int downBoss, float x, float z)
+        => $"COMBAT-SCRIPT down-outside downByBoss={downBoss} downBy={downBy} by={ByLog(by).Substring(4)} at=({x.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture)},{z.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture)})";
     private static readonly System.Text.RegularExpressions.Regex LineRx = new System.Text.RegularExpressions.Regex(@"^(\S+ \S+) DOWN #\d+ at \(([-\d.]+),([-\d.]+)\).*?cause: (.*?)(?:; running skill: |$)");
     public const int CauseMax = 240;
 

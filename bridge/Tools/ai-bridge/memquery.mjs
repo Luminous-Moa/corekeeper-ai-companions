@@ -1180,7 +1180,7 @@ function placePoint(ctx, place) {
   return { err: `place는 here·base·core·tile:x,y(타일 좌표)·area:이름 가운데 하나` };
 }
 
-const FARM_FOLD_SKIP_ACTS = new Set(['store', 'take', 'maintain.repair', 'maintain.upgrade', 'maintain.salvage']);
+const FARM_FOLD_SKIP_ACTS = new Set(['store', 'take', 'maintain.repair', 'maintain.reinforce', 'maintain.upgrade', 'maintain.salvage']);
 
 // Only the goal ends already inside this near result are candidates. Item or plan overlap keeps
 // a line in play, without asserting that the tasks belonged to the same order.

@@ -289,6 +289,9 @@ public static partial class AIBrain
             {
                 long ts = Stopwatch.GetTimestamp();
                 int g0 = GC.CollectionCount(0);
+                var part = AIFrameProf.Step();
+                try
+                {
                 switch (job.ObserveStage)
                 {
                     case 0:
@@ -345,6 +348,8 @@ public static partial class AIBrain
                         break;
                     }
                 }
+                }
+                finally { part.End("prep"); }
                 job.ObserveStage++;
                 // 검수 1 M4: the last stage only makes the steps (light): the same slice goes on into the build while the
                 // allowance lasts (only stages 0-2 end their slice), so the first build step is in the 4th frame, not the 5th
@@ -357,9 +362,14 @@ public static partial class AIBrain
             {
                 // 3-지연.md: each step is timed under the phase it started in (a slow one is a frame-profiler note)
                 string phase = AIFrameProf.Phase; long t0 = Stopwatch.GetTimestamp(); int g0 = GC.CollectionCount(0);
-                bool more = job.Steps != null && job.Steps.MoveNext();
-                bool through = false;   // 모드성능2 R2
-                while (more && job.Steps != null && !job.Disposed && R2Through(job) && job.Steps.Current == R2Split) { through = true; more = job.Steps.MoveNext(); }   // 모드성능2 R2 검수 M3: the run through is the one step timed below
+                bool more, through = false;   // 모드성능2 R2
+                var part = AIFrameProf.Step();
+                try
+                {
+                    more = job.Steps != null && job.Steps.MoveNext();
+                    while (more && job.Steps != null && !job.Disposed && R2Through(job) && job.Steps.Current == R2Split) { through = true; more = job.Steps.MoveNext(); }   // 모드성능2 R2 검수 M3: the run through is the one step timed below
+                }
+                finally { part.End("prep", phase); }
                 StepTimed(job, phase == AIFrameProf.Phase ? phase : phase + ">" + AIFrameProf.Phase, t0, g0);
                 if (!through) R2Learn(job.R2Next, (Stopwatch.GetTimestamp() - t0) * 1000.0 / Stopwatch.Frequency);   // 모드성능2 R2
                 if (job.Disposed || job.Steps == null || S.Preparation != job) break;

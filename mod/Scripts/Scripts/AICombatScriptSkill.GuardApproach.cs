@@ -1,4 +1,6 @@
-// Guard-breach approach executor for CombatScriptSkill (doors, natural walls, verified no-detour base walls).
+// A guard fight's target (whom to help against, the change of target, a help that failed, the quiet with nobody) and the guard-breach approach
+// executor (doors, natural walls, verified no-detour base walls) of CombatScriptSkill.
+// Lines: COMBAT-SCRIPT guard join (the hook) / guard switch / guard fail / guard quiet / guard promote / guard-stop / guard-breach …
 using System;
 using System.Collections.Generic;
 using PugTilemap;
@@ -14,8 +16,11 @@ public sealed partial class CombatScriptSkill
     private readonly AIWalkStep _gWalk = new AIWalkStep();
     private int _gWallIdx;
     private float _gApproachStartAt = -1f;
+    private float _gFrameAt = -1f, _gWaited;   // the approach's last frame, and the seconds of its time that went to dodging
     private float _gDigWallStartAt = -1f;
     private float _gDigProgressAt = -1f;
+    private int2 _gDigTile; private float _gDigLastAt = -1f;   // the wall the two clocks above are of, and its last frame under the pickaxe (-1: none)
+    private float _gEquipAt = -1f;   // since when the pickaxe is waited for
     private int _gDigLastHp = -1;
     private int _gPickSlot = -1;
     private int _gRestoreSlot = -1;
@@ -25,21 +30,308 @@ public sealed partial class CombatScriptSkill
     private SwungBaseWallRecord _gSwungBaseWall;
     private float _gWalkReplanAt = -99f;
 
-    private bool GuardApproachActive => _gPhase == GuardApproachPhase.Walk || _gPhase == GuardApproachPhase.DigEquip || _gPhase == GuardApproachPhase.DigSwing;
+    // a plan the melee body walks by, not walked to its end yet
+    private bool GuardApproachDue => _st.GuardOnly && !_st.Ranged && _guardPlan != null && _guardPlan.Kind != GuardWayKind.None && _guardPlan.Kind != GuardWayKind.Open && _gPhase != GuardApproachPhase.Done;
+    // an approach under way, from its plan on, the moment between two plans of it included (the phase starts over, its clock runs on)
+    private bool GuardApproachActive => _gPhase == GuardApproachPhase.Walk || _gPhase == GuardApproachPhase.DigEquip || _gPhase == GuardApproachPhase.DigSwing
+        || _gPhase == GuardApproachPhase.None && _gApproachStartAt >= 0f;
 
-    // Runs at the top of Fight before FleeOrder / NoThreatHurt / ManyShiftSeen / GuardOnlyStep.
-    // Confirms valid-tick Interact_HeldDown writes and settles swung base walls while preserving 1-frame lag markers.
+    // ---- whom a guard fight is about. The enemies to help against are the joined ones (CombatScriptState.GuardFoes) that are after a mate now and
+    // in my sight; the held one stays one of them for HoldOffTargetSeconds after it last was after a mate (an enemy lets its target go for a
+    // moment at the end of its attack), while it lives and is in my sight. They keep the fight on (_gMateThreat: one is after a mate this very
+    // frame — the mode's clock hears of nothing else), and only one of them is struck or walked to. The held enemy is always the one the
+    // weapon and the approach plan are for: the take and GuardSwitch alone set it while the guard fight lasts.
+    private readonly List<AICombatSense.Foe> _gHelp = new List<AICombatSense.Foe>();
+    private float _gHelpAt = -99f;
+    private bool _gMateThreat;
+    private float _gPromotedAt = -99f;   // when the fight turned to self-defence against the held enemy (GuardFollowPromotion)
+    private float _gQuietSince = -1f; private bool _gQuietAsked;
+
+    // How the many body of a guard fight gets on against the held enemy: its health and the nearest I have been to it since the last progress, and
+    // when that was.
+    private const float GuardNearerTiles = 0.5f;
+    private CombatEntityKey _gGainFoe = CombatEntityKey.Null; private int _gGainHp; private float _gGainNear, _gGainAt = -1f;
+
+    // One frame of it. Progress is my damage on that enemy or half a tile nearer to it, and its first frame; a mate's damage, another enemy's and
+    // hits on me are none. The no-progress clocks start over with it.
+    private void GuardProgress(World server, Entity player, AICombatSense.Foe held, float now)
+    {
+        var key = AIBrain.EntityKey(held.E);
+        bool gain = key != _gGainFoe || held.Hp < _gGainHp && DealtByMe(server, player, held, now) || held.Dist <= _gGainNear - GuardNearerTiles;
+        _gGainFoe = key; _gGainHp = held.Hp;
+        if (!gain) return;
+        _gGainNear = held.Dist; _gGainAt = now;
+        _st.RestartProgressClock(now);
+    }
+
+    // Whether the health this enemy has just lost is my doing: the game names me as the last to hit it; where it keeps no such name, a swing of
+    // mine at it has just started or a shot of mine at it is still followed.
+    private bool DealtByMe(World server, Entity player, AICombatSense.Foe foe, float now)
+    {
+        var em = server.EntityManager;
+        if (em.Exists(foe.E) && em.HasComponent<LastAttackerCD>(foe.E)) return AIJumpRead.Resolve(em, em.GetComponentData<LastAttackerCD>(foe.E).Value) == player;
+        return _st.LastMeleeSwingTarget == AIBrain.EntityKey(foe.E) && now - _st.LastMeleeSwingAt <= 0.45f || _shots.Exists(s => s.Target == foe.E);
+    }
+
+    // Read once a frame.
+    private List<AICombatSense.Foe> GuardHelpables(World server, Entity player, AICombatSense.Reads sense, float now)
+    {
+        if (_gHelpAt == now) return _gHelp;
+        _gHelpAt = now;
+        _gHelp.Clear(); _gMateThreat = false;
+        if (!_st.GuardOnly) return _gHelp;
+        foreach (var f in sense.Foes)
+        {
+            if (f.Hp <= 0 || !_st.GuardFoes.Contains(AIBrain.EntityKey(f.E))) continue;
+            bool held = f.E == AIBrain.CombatScriptHeld;
+            if (AIEdge.MateThreatInView(server, player, f.E, f.Pos, out _)) { _gMateThreat = true; if (held) _st.GuardHeldOnMateAt = now; }
+            else if (!held || now - _st.GuardHeldOnMateAt >= CombatScriptParams.Default.HoldOffTargetSeconds || !AIVision.CanSee(AIBody.Pos(server, player), f.Pos.xz)) continue;
+            _gHelp.Add(f);
+        }
+        return _gHelp;
+    }
+
+    // The enemy the body fights: the held one while it is one to help against, else the nearest that a change to passes. null: none — the held
+    // enemy is let go, the approach ends and the hand takes the weapon back.
+    private AICombatSense.Foe GuardSettle(World server, Entity player, AICombatSense.Reads sense, float now, out bool switched)
+    {
+        switched = false;
+        var help = GuardHelpables(server, player, sense, now);
+        AICombatSense.Foe held = help.Find(f => f.E == AIBrain.CombatScriptHeld);
+        while (held == null && help.Count > 0)
+        {
+            var next = help[0];
+            foreach (var f in help) if (f.Dist < next.Dist) next = f;
+            if (GuardSwitch(server, player, sense, next, now, "held-gone")) { held = next; switched = true; }
+        }
+        if (held != null)
+        {
+            _st.GuardFailFoe = CombatEntityKey.Null;
+            GuardQuietEnd(now, "help e=" + held.E.Index);
+            return held;
+        }
+        GuardLeaveHeld(server, now, "도울 적 없음");
+        AIBrain.CombatScriptSetHeld(Entity.Null);
+        if (_gTookHand && !_gRestoringWeapon) StartRestoreWeapon(server, player, now);
+        return null;
+    }
+
+    // The held enemy is left for another or for the quiet: its approach ends, and one that is no longer to help against starts clean the next time.
+    private void GuardLeaveHeld(World server, float now, string why)
+    {
+        StopGuardApproach(server, now, why, finalizeWall: true);
+        Entity held = AIBrain.CombatScriptHeld;
+        if (held != Entity.Null && !_gHelp.Exists(f => f.E == held)) AIBrain.CombatScriptGuardBreachCooldowns.ClearFoe(AIBrain.EntityKey(held));
+    }
+
+    // The one change of target of a guard fight: the approach under way ends, the new enemy passes the check, then its weapon and its plan come with
+    // it and what was the last enemy's is cleared. false: it did not pass — its help failed (dropped), the held enemy stays as it was.
+    private bool GuardSwitch(World server, Entity player, AICombatSense.Reads sense, AICombatSense.Foe foe, float now, string why)
+    {
+        GuardLeaveHeld(server, now, "표적 교체");
+        if (!GuardRecheck(server, player, sense, foe, now, out var eval))
+        {
+            GuardDrop(server, player, AIBrain.EntityKey(foe.E), foe.Name, breach: false, "표적 교체 심사 탈락: " + eval.Why, now);
+            return false;
+        }
+        int slotBefore = _st.WeaponSlot, from = AIBrain.CombatScriptHeld.Index;
+        AIBrain.CombatScriptGuardAssign(server, player, foe.E, eval);
+        if (_st.WeaponSlot != slotBefore) { _st.Wields++; _shSwapAt = now; _st.SwapAt = now; }
+        _armAt = -99f; _shKeepAt = -99f;   // the weapon is looked at again on the next frame (a bag pick into the hotbar)
+        if (_gTookHand) StartRestoreWeapon(server, player, now);
+        _guardPlan = eval.BreachPlan;
+        _gPhase = GuardApproachPhase.None;
+        _gWallIdx = 0; _gDigLastAt = -1f;
+        ClearFoeBoundState(now);
+        _st.GuardHeldOnMateAt = now;
+        _interimAt = -99f;
+        if (AIBrain.EntityKey(foe.E) != _st.GuardFirst) _st.GuardMany = true;
+        if (_st.GuardMany && _st.Category != CombatFightCategory.ManyRanged) AIBrain.CombatScriptWakeObserve();
+        AIPlayerSpikeMod.Log($"COMBAT-SCRIPT guard switch fight=#{_st.FightN} from=e{from} to=e{foe.E.Index} {foe.Name} why={why} arm={(_st.Ranged ? "ranged" : "melee")}:slot{_st.WeaponSlot} kite={(_st.RangedKiteOnly ? 1 : 0)} plan={(_guardPlan != null ? _guardPlan.Kind.ToString() : "-")} helpable={_gHelp.Count}");
+        return true;
+    }
+
+    // A joined enemy is checked again when the body turns to it: its weapon and way only, and the full entry check when one of its hits downs me
+    // now. The frame's entry check, when there is one, is the answer.
+    private bool GuardRecheck(World server, Entity player, AICombatSense.Reads sense, AICombatSense.Foe foe, float now, out CombatGuardEval eval)
+    {
+        if (AIBrain.CombatScriptGuardEvalNow(foe.E, out bool ok, out eval)) return ok;
+        var facts = AICombatRules.Of(server, player, foe, sense, _st, now, AIBrain.CombatScriptSeen(foe.E.Index));
+        bool oneHitDown = facts.Ok && facts.HitsICanTake <= CombatScriptParams.Default.OneHitDown;
+        var reach = AIEdge.ReachOf(server, player, AIEdge.EnemyTile(server, foe.Pos), foe.Id, foe.E);
+        return AICombatRules.EvaluateGuardHelp(server, player, foe.E, foe.Id, foe.Pos, foe.Dist, reach, now, AIBrain.CombatScriptRecoveryWait, out eval, recheckWhileGuarding: !oneHitDown);
+    }
+
+    // What belongs to one enemy: the bodies' memories (the way of a dodge under way), the no-progress clocks, the swings that missed, the way round,
+    // the shut line and the cell sought to shoot from. The fight's counts, its clocks and the shots in the air go on.
+    private void ClearFoeBoundState(float now)
+    {
+        _body.Reset(); _jm.Reset(); _st.CommitBody.ClearTransient(); _bodySaid = CombatBodyState.Idle;
+        _jKeepSince = -1f; _jKeepClearSince = -1f; _jApproachSince = -1f; _jDryBlockedSince = -1f; _st.JumpKeepingAway = false;
+        ResetFightOnClocks(now);
+        _st.MeleeMissTarget = CombatEntityKey.Null; _st.MeleeMissCount = 0; _st.MeleeMissRelocated = false; _st.MeleeMissRepositioning = false; _st.MeleeMissHoldUntil = -1f;
+        ClearLocalDetour();
+        _shKiteShutSince = -1f; _shShutSince = -1f; _st.LineShutFor = 0f; _shSeeking = false;
+    }
+
+
+    // The help against this enemy failed: it alone is held off (15 s; a failed breach counts, the second one cools it down and is told upward) and
+    // leaves the joined ones — it comes back by the entry check.
+    private void GuardDrop(World server, Entity player, CombatEntityKey foe, string foeName, bool breach, string why, float now)
+    {
+        if (foe.IsNull) return;
+        var P = CombatScriptParams.Default;
+        if (breach)
+        {
+            AIBrain.CombatScriptGuardBreachCooldowns.RecordFoeFailure(foe, now, GuardBreachParams.Default, out bool shouldReport);
+            if (shouldReport)
+            {
+                string text = $"동료 돕기 길 뚫기 2회 실패(대상 {foeName}, 사유: {why}) — 30초 쿨다운";
+                AIBrain.ReportCombatUpper(server, player, text, immediate: false);
+                AIPlayerSpikeMod.Log($"COMBAT-SCRIPT guard-breach foe-cooldown fight=#{_st.FightN} e={foe.Index} reported upward: '{text}'");
+            }
+        }
+        else AIBrain.CombatScriptGuardBreachCooldowns.NoteApproachHold(foe, now, P.GuardApproachHoldSeconds);
+        _st.GuardFoes.Remove(foe);
+        _gHelp.RemoveAll(f => AIBrain.EntityKey(f.E) == foe);
+        _st.GuardFailFoe = foe;
+        if (AIBrain.EntityKey(AIBrain.CombatScriptHeld) == foe) AIBrain.CombatScriptSetHeld(Entity.Null);
+        AIPlayerSpikeMod.Log($"COMBAT-SCRIPT guard fail fight=#{_st.FightN} e={foe.Index} kind={(breach ? "breach" : $"hold:{P.GuardApproachHoldSeconds:F0}s")} why='{why}' left={_gHelp.Count}");
+    }
+
+    // The help against one enemy ends here; the guard fight goes on with the next one or in the quiet. The input strikes nobody.
+    private BodyInput GuardFail(World server, Entity player, AICombatSense.Reads sense, CombatEntityKey foe, string foeName, bool breach, string why, float now)
+    {
+        GuardHelpables(server, player, sense, now);
+        StopGuardApproach(server, now, why, finalizeWall: true);
+        GuardDrop(server, player, foe, foeName, breach, why, now);
+        var next = GuardSettle(server, player, sense, now, out _);
+        return GuardQuietInput(server, player, sense, next, now);
+    }
+
+    // A frame of a guard fight that strikes nobody and walks up to nobody: nobody to help against now (target null), the frame of a change, or the
+    // wait for the many body. A passing boss comes first (the shots and the foretold attacks are weighed with it), then a shot to be walked out
+    // of, then a foretold attack; meanwhile the hand eats, or takes back or holds the weapon. _st.Dodging says whether this frame dodges.
+    private BodyInput GuardQuietInput(World server, Entity player, AICombatSense.Reads sense, AICombatSense.Foe target, float now)
+    {
+        if (target == null)
+        {
+            if (_gQuietSince < 0f) { _gQuietSince = now; AIPlayerSpikeMod.Log($"COMBAT-SCRIPT guard quiet fight=#{_st.FightN} start joined={_st.GuardFoes.Count} failed={_st.GuardFailFoe}"); }
+            // the mode's quiet window is over: looked at now, not at the next second
+            bool over = now - AICombatChoices.LastThreatAt >= AICombatMode.QuietSeconds;
+            if (over && !_gQuietAsked) AIBrain.CombatScriptWakeObserve();
+            _gQuietAsked = over;
+        }
+        _st.Stance = target == null ? "동료 돕기: 도울 적 살핌" : "동료 돕기: 표적 바꿈";
+        var bi = GuardHandInput(server, player, sense, target, now, out var eat);
+        if (TryPassByBossDodge(server, player, sense, eat, now, out var pass)) bi.move = pass.move;
+        else if (RangeDodgeOnce(server, player, now, sense, "guard", out float2 shotMove) && !_rLast.Waits && math.lengthsq(shotMove) > 1e-6f)
+        {
+            NoteLiveDodgeUsed("guard", sense.Hp);
+            bi.move = Walk(server, player, sense, shotMove, now, 3);
+        }
+        else if (AIBrain.TryReadNonCombatTellSidestep(server, player, sense, now, out float2 tellMove, out _, out _))
+        {
+            bi.move = Walk(server, player, sense, tellMove, now, 3);
+            if (!RangeKeepsClear(sense, bi.move)) { bi.move = float2.zero; StopWalk(); }   // the walk as it is turned, not as it was asked for
+        }
+        else StopWalk();
+        _st.Dodging = math.lengthsq(bi.move) > 1e-6f;
+        if (_st.Dodging) bi.face = bi.move;
+        return bi;
+    }
+
+    private void GuardQuietEnd(float now, string why)
+    {
+        if (_gQuietSince < 0f) return;
+        AIPlayerSpikeMod.Log($"COMBAT-SCRIPT guard quiet fight=#{_st.FightN} end after={AIFmt.F(now - _gQuietSince, 1)}s why={why}");
+        _gQuietSince = -1f;
+    }
+
+    // The hand of such a frame: the food while an eat runs, else the weapon (on its way back from the pickaxe too). No strike.
+    private BodyInput GuardHandInput(World server, Entity player, AICombatSense.Reads sense, AICombatSense.Foe target, float now, out EatOut eat)
+    {
+        eat = EatStep(server, player, sense, target, now);
+        var bi = BodyInput.Idle;
+        int slot = eat.Active ? eat.Slot : _gRestoringWeapon ? _gRestoreSlot : _st.WeaponSlot;
+        if (slot >= 0 && slot < 10) bi.slot = slot;
+        bi.primary = false;
+        bi.secondary = eat.Active && eat.Secondary;
+        if (target != null) bi.face = AIBody.DirTo(sense.Me, target.Pos.xz);
+        return bi;
+    }
+
+
+    // Runs at the top of Fight before FleeOrder / NoThreatHurt / ManyShiftSeen / GuardOnlyStep: a promotion the observation saw is followed,
+    // then confirms valid-tick Interact_HeldDown writes and settles swung base walls while preserving 1-frame lag markers.
     private void GuardApproachPreCheck(World server, Entity player, AICombatSense.Reads sense, AICombatSense.Foe target, float now)
     {
+        GuardFollowPromotion(server, player, now);
         if (_gSwungBaseWall != null)
         {
             AIGuardBreachAttribution.ObserveEmit(_gSwungBaseWall, AIBody.PrimaryEmitSeq, AIBody.PrimaryEmitAt);
             SettleSwungBaseWall(server, now, "precheck", forceFinalize: false);
         }
-        if (GuardApproachActive && (!_st.GuardOnly || _st.FleeOrder || _st.BossFlee))
+        if (!_st.GuardOnly || _st.FleeOrder || _st.BossFlee)
         {
-            AbortGuardApproach(server, player, now, "전투 상태 전환", restoreWeapon: !_st.FleeOrder && !_st.BossFlee);
+            if (GuardApproachActive) AbortGuardApproach(server, player, now, "전투 상태 전환", restoreWeapon: !_st.FleeOrder && !_st.BossFlee);
         }
+        else GuardApproachClock(now);
+    }
+
+    // The approach's 10 s run from the frame its plan is there, whatever that frame and the next ones go to.
+    private void GuardApproachClock(float now)
+    {
+        if (_gApproachStartAt >= 0f || !GuardApproachDue) return;
+        _gApproachStartAt = now; _gFrameAt = now; _gWaited = 0f;
+    }
+
+    // a door held open on the way through is never left halfway: neither a dodge nor a shot's line stops the approach then
+    private bool GuardHoldsDoor => _gPhase == GuardApproachPhase.Walk && _gWalk.HoldsDoor;
+
+    // The approach's frame in the many body. dodgeFirst: there is an attack to dodge or a shot to be walked out of now; the frame is the dodge's.
+    // While I stand clear of a shot the approach goes on, but takes no step into its line until it has passed (ShotLets).
+    private bool GuardApproachStep(World server, Entity player, float now, AICombatSense.Reads sense, AICombatSense.Foe target, EatOut eat, bool dodgeFirst, out BodyInput outIn)
+    {
+        outIn = BodyInput.Idle;
+        float dt = _gFrameAt >= 0f ? Math.Max(0f, now - _gFrameAt) : 0f;
+        if (dodgeFirst && !GuardHoldsDoor) return GuardApproachRestsFrame(server, player, sense, target, now, out outIn);
+        if (!GuardApproachTick(server, player, now, sense, target, eat, out outIn)) return false;
+        if (!dodgeFirst && GuardApproachActive && !GuardHoldsDoor && !ShotLets(server, player, sense, now, outIn.move)) { outIn.move = float2.zero; GuardApproachWaits(dt); }
+        return true;
+    }
+
+    // A frame the approach does not get (a dodge, the wait for the many body): its time is counted as waited. true: the approach's 10 s are over.
+    private bool GuardApproachRestsFrame(World server, Entity player, AICombatSense.Reads sense, AICombatSense.Foe target, float now, out BodyInput outIn)
+    {
+        outIn = BodyInput.Idle;
+        float dt = _gFrameAt >= 0f ? Math.Max(0f, now - _gFrameAt) : 0f;
+        _gFrameAt = now;
+        if (_gApproachStartAt < 0f) return false;
+        GuardApproachWaits(dt);
+        return GuardApproachOverdue(server, player, sense, target, now, out outIn);
+    }
+
+    // `dt` seconds went to a dodge: they count toward the approach's 10 s, but not as the way's own (_gWaited) nor against the walk, its door or the
+    // wall under the pickaxe, whose clocks move on by them.
+    private void GuardApproachWaits(float dt)
+    {
+        _gWaited += dt;
+        if (_gPhase == GuardApproachPhase.Walk) _gWalk.Waited(dt);
+        else if (_gPhase == GuardApproachPhase.DigEquip) _gEquipAt += dt;
+        else if (_gPhase == GuardApproachPhase.DigSwing) { _gDigWallStartAt += dt; _gDigProgressAt += dt; _gDigLastAt += dt; }
+    }
+
+    // The approach has taken its 10 s, dodges and all: the help against this enemy fails. As a failed breach only when the way took them by
+    // itself; with a part of them spent dodging the enemy is held off.
+    private bool GuardApproachOverdue(World server, Entity player, AICombatSense.Reads sense, AICombatSense.Foe target, float now, out BodyInput outIn)
+    {
+        outIn = BodyInput.Idle;
+        float limit = GuardBreachParams.Default.MaxApproachSeconds, took = now - _gApproachStartAt;
+        if (_gApproachStartAt < 0f || took <= limit) return false;
+        bool breach = took - _gWaited > limit;
+        FailGuardApproach(server, player, sense, target, now, breach ? "동료 돕기 접근 10초 초과" : $"동료 돕기 접근 10초 초과(비킴 {AIFmt.F(_gWaited, 1)}초)", out outIn, breach);
+        return true;
     }
 
     // Runs inside Fight and ManyFight right after EnsureEngageClock and EatStep so boss/promotion/end/eat are never bypassed.
@@ -48,6 +340,7 @@ public sealed partial class CombatScriptSkill
         outIn = BodyInput.Idle;
         var em = server.EntityManager;
         var GP = GuardBreachParams.Default;
+        _gFrameAt = now;
 
         if (_gRestoringWeapon)
         {
@@ -69,13 +362,12 @@ public sealed partial class CombatScriptSkill
             }
         }
 
-        if (!_st.GuardOnly || _st.Ranged || _guardPlan == null || _guardPlan.Kind == GuardWayKind.None || _guardPlan.Kind == GuardWayKind.Open || _gPhase == GuardApproachPhase.Done)
-            return false;
+        if (!GuardApproachDue) return false;
+        GuardApproachClock(now);
 
         if (_gPhase == GuardApproachPhase.None)
         {
-            if (_gApproachStartAt < 0f) _gApproachStartAt = now;
-            _gWallIdx = 0;
+            _gWallIdx = 0; _gDigLastAt = -1f;
             _gWalkReplanAt = now;
             AIPlayerSpikeMod.Log($"COMBAT-SCRIPT guard-breach plan fight=#{_st.FightN} e={(target != null ? target.E.Index : -1)} kind={_guardPlan.Kind} est={AIFmt.F(_guardPlan.EstimatedSeconds, 1)}s walls={_guardPlan.Walls.Count} firstDoor={(_guardPlan.FirstDoor.HasValue ? $"({_guardPlan.FirstDoor.Value.x},{_guardPlan.FirstDoor.Value.y})" : "-")}");
             if (_guardPlan.Walls.Count > 0)
@@ -92,11 +384,7 @@ public sealed partial class CombatScriptSkill
             _st.Stance = "동료 돕기: 접근";
         }
 
-        if (_gApproachStartAt >= 0f && now - _gApproachStartAt > GP.MaxApproachSeconds)
-        {
-            FailGuardApproach(server, player, target, now, "동료 돕기 접근 10초 초과", out outIn);
-            return true;
-        }
+        if (GuardApproachOverdue(server, player, sense, target, now, out outIn)) return true;
 
         if (_gPhase == GuardApproachPhase.Walk)
             return GuardApproachWalkStep(server, player, now, sense, target, eat, GP, out outIn);
@@ -176,9 +464,7 @@ public sealed partial class CombatScriptSkill
             if (hasWallsLeft)
             {
                 _gPhase = GuardApproachPhase.DigEquip;
-                _gDigWallStartAt = now;
-                _gDigProgressAt = now;
-                _gDigLastHp = -1;
+                _gEquipAt = now;
                 _st.Stance = "동료 돕기: 벽 파기";
                 return GuardApproachDigEquip(server, player, now, sense, target, eat, out outIn);
             }
@@ -194,11 +480,11 @@ public sealed partial class CombatScriptSkill
             AIPlayerSpikeMod.Log($"COMBAT-SCRIPT guard-breach door-failed fight=#{_st.FightN} door=({dt.x},{dt.y}) reason='{_gWalk.FailReason}'");
             if (TryReplanGuardApproach(server, player, target, now, "문 미개방/실패", out bool handedToOpen))
                 return ReplanOutput(sense, target, eat, handedToOpen, out outIn);
-            FailGuardApproach(server, player, target, now, "동료 돕기 문 미개방: " + _gWalk.FailReason, out outIn);
+            FailGuardApproach(server, player, sense, target, now, "동료 돕기 문 미개방: " + _gWalk.FailReason, out outIn);
             return true;
         }
 
-        FailGuardApproach(server, player, target, now, "동료 돕기 경로 실패: " + _gWalk.FailReason, out outIn);
+        FailGuardApproach(server, player, sense, target, now, "동료 돕기 경로 실패: " + _gWalk.FailReason, out outIn);
         return true;
     }
 
@@ -216,8 +502,7 @@ public sealed partial class CombatScriptSkill
         float2 axisFace = math.normalizesafe(new float2(wall.X - wall.StandX, wall.Y - wall.StandY));
         if (eat.Active)
         {
-            _gDigWallStartAt = now;
-            _gDigProgressAt = now;
+            _gEquipAt = now;
             outIn.slot = eat.Slot;
             outIn.secondary = eat.Secondary;
             outIn.primary = false;
@@ -229,7 +514,7 @@ public sealed partial class CombatScriptSkill
         var em = server.EntityManager;
         if (!AICombatArms.PeekPick(server, player, _st.MeleeSlot, _st.RangedSlot, out int pickSlot, out _))
         {
-            FailGuardApproach(server, player, target, now, "단일 칸 채굴 도구 없음", out outIn);
+            FailGuardApproach(server, player, sense, target, now, "단일 칸 채굴 도구 없음", out outIn);
             return true;
         }
         if (pickSlot >= 10)
@@ -237,7 +522,7 @@ public sealed partial class CombatScriptSkill
             int moved = AICombatArms.ToHotbar(server, player, pickSlot, _st.MeleeSlot, -1, out _, _st.RangedSlot);
             if (moved < 0)
             {
-                FailGuardApproach(server, player, target, now, "곡괭이 핫바 빈칸 없음", out outIn);
+                FailGuardApproach(server, player, sense, target, now, "곡괭이 핫바 빈칸 없음", out outIn);
                 return true;
             }
             pickSlot = moved;
@@ -247,9 +532,9 @@ public sealed partial class CombatScriptSkill
 
         if (!IsEquippedSingleTileBreachTool(em, player, _gPickSlot))
         {
-            if (now - _gDigWallStartAt > EquipTimeout)
+            if (now - _gEquipAt > EquipTimeout)
             {
-                FailGuardApproach(server, player, target, now, "곡괭이 장착 시간 초과", out outIn);
+                FailGuardApproach(server, player, sense, target, now, "곡괭이 장착 시간 초과", out outIn);
                 return true;
             }
             outIn.slot = _gPickSlot;
@@ -269,12 +554,12 @@ public sealed partial class CombatScriptSkill
             && (int)curObj == wall.WallObjId
             && AIWallData.EstimateMiningDamage(server, player, out _) <= red)
         {
-            if (now - _gDigWallStartAt > EquipTimeout)
+            if (now - _gEquipAt > EquipTimeout)
             {
                 AIBrain.CombatScriptGuardBreachCooldowns.MarkWall((wall.X, wall.Y), now, GuardBreachParams.Default);
                 if (TryReplanGuardApproach(server, player, target, now, "채굴력 반영 시간 초과", out bool handedToOpen))
                     return ReplanOutput(sense, target, eat, handedToOpen, out outIn);
-                FailGuardApproach(server, player, target, now, "채굴력 반영 시간 초과", out outIn);
+                FailGuardApproach(server, player, sense, target, now, "채굴력 반영 시간 초과", out outIn);
                 return true;
             }
             outIn.slot = _gPickSlot;
@@ -285,10 +570,12 @@ public sealed partial class CombatScriptSkill
             return true;
         }
 
+        // back at the wall I was digging (a dodge, a meal or a push took the pickaxe or me away): its clocks go on from where they stood
+        var tile = new int2(wall.X, wall.Y);
+        if (_gDigLastAt >= 0f && _gDigTile.Equals(tile)) { _gDigWallStartAt += now - _gDigLastAt; _gDigProgressAt += now - _gDigLastAt; }
+        else { _gDigTile = tile; _gDigWallStartAt = now; _gDigProgressAt = now; _gDigLastHp = -1; }
+        _gDigLastAt = now;
         _gPhase = GuardApproachPhase.DigSwing;
-        _gDigWallStartAt = now;
-        _gDigProgressAt = now;
-        _gDigLastHp = -1;
         return GuardApproachDigSwing(server, player, now, sense, target, eat, GuardBreachParams.Default, out outIn);
     }
 
@@ -310,6 +597,7 @@ public sealed partial class CombatScriptSkill
         {
             _gDigProgressAt = now;
             _gDigWallStartAt = now;
+            _gDigLastAt = now;
             outIn.slot = eat.Slot;
             outIn.secondary = eat.Secondary;
             outIn.primary = false;
@@ -360,11 +648,12 @@ public sealed partial class CombatScriptSkill
         if (!IsEquippedSingleTileBreachTool(em, player, _gPickSlot))
         {
             _gPhase = GuardApproachPhase.DigEquip;
-            _gDigWallStartAt = now;
+            _gEquipAt = now;
             return GuardApproachDigEquip(server, player, now, sense, target, eat, out outIn);
         }
 
         // Per-wall progress and cap timeouts.
+        _gDigLastAt = now;
         int curHp = AIWallData.TileEntityHealth(server, wallTile);
         if (_gDigLastHp < 0 || (curHp >= 0 && curHp < _gDigLastHp))
         {
@@ -376,7 +665,7 @@ public sealed partial class CombatScriptSkill
             AIBrain.CombatScriptGuardBreachCooldowns.MarkWall((wall.X, wall.Y), now, GP);
             if (TryReplanGuardApproach(server, player, target, now, "벽 채굴 진척 없음", out bool handedToOpen))
                 return ReplanOutput(sense, target, eat, handedToOpen, out outIn);
-            FailGuardApproach(server, player, target, now, "벽 채굴 진척 없음/초과", out outIn);
+            FailGuardApproach(server, player, sense, target, now, "벽 채굴 진척 없음/초과", out outIn);
             return true;
         }
 
@@ -413,7 +702,7 @@ public sealed partial class CombatScriptSkill
         {
             if (TryReplanGuardApproach(server, player, target, now, "벽 구성 변경", out bool handedToOpen))
                 return ReplanOutput(sense, target, eat, handedToOpen, out outIn);
-            FailGuardApproach(server, player, target, now, "벽 구성 변경으로 재계획 실패", out outIn);
+            FailGuardApproach(server, player, sense, target, now, "벽 구성 변경으로 재계획 실패", out outIn);
             return true;
         }
 
@@ -425,7 +714,7 @@ public sealed partial class CombatScriptSkill
             AIPlayerSpikeMod.Log($"COMBAT-SCRIPT guard-breach grade-upgrade fight=#{_st.FightN} tile=({wall.X},{wall.Y}) -> re-authorizing as BaseWall");
             if (TryReplanGuardApproach(server, player, target, now, "기지 벽 등급 승격 재허가", out bool handedToOpen))
                 return ReplanOutput(sense, target, eat, handedToOpen, out outIn);
-            FailGuardApproach(server, player, target, now, "기지 벽 등급 승격 재허가 거부", out outIn);
+            FailGuardApproach(server, player, sense, target, now, "기지 벽 등급 승격 재허가 거부", out outIn);
             return true;
         }
 
@@ -434,7 +723,7 @@ public sealed partial class CombatScriptSkill
             if (_st.GuardBaseWallsDug + _st.GuardBaseWallsReserved >= GP.MaxBaseWallsPerFight
                 || !AIDigFillDebtBook.CanWriteFor(AIPlayerSpikeMod.WorldIdNow))
             {
-                FailGuardApproach(server, player, target, now, "기지 벽 예산 초과 또는 영속 저장 불가", out outIn);
+                FailGuardApproach(server, player, sense, target, now, "기지 벽 예산 초과 또는 영속 저장 불가", out outIn);
                 return true;
             }
         }
@@ -449,7 +738,7 @@ public sealed partial class CombatScriptSkill
             AIBrain.CombatScriptGuardBreachCooldowns.MarkWall((wall.X, wall.Y), now, GP);
             if (TryReplanGuardApproach(server, player, target, now, "채굴 직전 안전 재검사 차단", out bool handedToOpen))
                 return ReplanOutput(sense, target, eat, handedToOpen, out outIn);
-            FailGuardApproach(server, player, target, now, "채굴 직전 안전 재검사 차단", out outIn);
+            FailGuardApproach(server, player, sense, target, now, "채굴 직전 안전 재검사 차단", out outIn);
             return true;
         }
 
@@ -565,8 +854,9 @@ public sealed partial class CombatScriptSkill
             return false;
         _gWalk.Stop();
         _guardPlan = ev.BreachPlan;
+        _guardPlan.Foe = AIBrain.EntityKey(target.E);
         _gPhase = GuardApproachPhase.None;
-        _gWallIdx = 0;
+        _gWallIdx = 0; _gDigLastAt = -1f;
         AIPlayerSpikeMod.Log($"COMBAT-SCRIPT guard-breach replan fight=#{_st.FightN} why='{why}' next={_guardPlan.Kind} walls={_guardPlan.Walls.Count}");
         return true;
     }
@@ -584,15 +874,18 @@ public sealed partial class CombatScriptSkill
         else
         {
             _gTookHand = false;
+            _gRestoringWeapon = false;
         }
     }
 
-    private void AbortGuardApproach(World server, Entity player, float now, string why, bool restoreWeapon)
+    // Ends the approach under way (or the search for its next plan): a swung base wall is settled — with finalizeWall settled or handed to the
+    // pending book now —, the door track let go, the plan dropped. That the pickaxe is in the hand stays known (_gTookHand) for the weapon's return.
+    private void StopGuardApproach(World server, float now, string why, bool finalizeWall)
     {
         if (_gSwungBaseWall != null)
         {
             AIGuardBreachAttribution.ObserveEmit(_gSwungBaseWall, AIBody.PrimaryEmitSeq, AIBody.PrimaryEmitAt);
-            SettleSwungBaseWall(server, now, "abort:" + why, forceFinalize: !restoreWeapon);
+            SettleSwungBaseWall(server, now, "abort:" + why, forceFinalize: finalizeWall);
         }
         if (GuardApproachActive)
         {
@@ -604,26 +897,21 @@ public sealed partial class CombatScriptSkill
         _gApproachStartAt = -1f;
         _guardPlan = null;
         AIBrain.CombatScriptClearGuardPlan();
+    }
+
+    private void AbortGuardApproach(World server, Entity player, float now, string why, bool restoreWeapon)
+    {
+        StopGuardApproach(server, now, why, finalizeWall: !restoreWeapon);
         if (restoreWeapon && _gTookHand) StartRestoreWeapon(server, player, now);
         else _gTookHand = false;
     }
 
-    private void FailGuardApproach(World server, Entity player, AICombatSense.Foe target, float now, string why, out BodyInput endOut)
+    // The breach approach itself failed: the enemy its plan goes to is the one that failed. breach false: it is no fault of the way.
+    private void FailGuardApproach(World server, Entity player, AICombatSense.Reads sense, AICombatSense.Foe target, float now, string why, out BodyInput failOut, bool breach = true)
     {
-        AbortGuardApproach(server, player, now, why, restoreWeapon: false);
-        var foeKey = target != null ? AIBrain.EntityKey(target.E) : _st.GuardTarget;
-        if (foeKey.Index >= 0)
-        {
-            AIBrain.CombatScriptGuardBreachCooldowns.RecordFoeFailure(foeKey, now, GuardBreachParams.Default, out bool shouldReport);
-            if (shouldReport)
-            {
-                string foeName = target != null ? target.Name : "적";
-                string text = $"동료 돕기 길 뚫기 2회 실패(대상 {foeName}, 사유: {why}) — 30초 쿨다운";
-                AIBrain.ReportCombatUpper(server, player, text, immediate: false);
-                AIPlayerSpikeMod.Log($"COMBAT-SCRIPT guard-breach foe-cooldown fight=#{_st.FightN} e={foeKey.Index} reported upward: '{text}'");
-            }
-        }
-        endOut = EndGuardHelp(why, suppressDeciderCall: true, failedFoe: target != null ? (Entity?)target.E : null);
+        var foe = _guardPlan != null && !_guardPlan.Foe.IsNull ? _guardPlan.Foe : AIBrain.EntityKey(target != null ? target.E : AIBrain.CombatScriptHeld);
+        string foeName = target != null && AIBrain.EntityKey(target.E) == foe ? target.Name : "적";
+        failOut = GuardFail(server, player, sense, foe, foeName, breach, why, now);
     }
 
     private void SettleSwungBaseWall(World server, float now, string exitWhy, bool forceFinalize)
@@ -668,6 +956,7 @@ public sealed partial class CombatScriptSkill
 
     private void GuardApproachCleanup(World server, float now)
     {
+        GuardQuietEnd(now, "skill-end");
         if (_gSwungBaseWall != null)
         {
             AIGuardBreachAttribution.ObserveEmit(_gSwungBaseWall, AIBody.PrimaryEmitSeq, AIBody.PrimaryEmitAt);

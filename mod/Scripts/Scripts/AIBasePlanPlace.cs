@@ -667,9 +667,26 @@ public static partial class AIBasePlanPlace
         if (!SlotOccupantItem(server, there)) return;
         int2 sz = AIPlaceSpot.SizeOf(there);
         if (AIBasePlanSlots.Fits(s, there.ToString(), sz.x, sz.y) == 0) return;
+        SeenThere(s, there);
+    }
+    static void SeenThere(BasePlanSlot s, ObjectID there)
+    {
         s.State = BasePlanSlot.Placed; s.Seen = there.ToString(); s.Unix = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
         _holds.ReleaseSlot(s.Id);
         AIBasePlan.SlotChanged($"{s.Id} ({s.X},{s.Y}) placed: {there} seen there");
+    }
+
+    /// <summary>The base facility that stands at (x, y) now (AIFacilityBook): the free design slot there that fits it is placed, one placed by
+    /// another facility is placed by this one, and what was kept of the other's owner and move goes.</summary>
+    internal static void Stands(ObjectID item, int x, int y)
+    {
+        if (!AIBasePlan.On) return;
+        Fresh();
+        int2 sz = AIPlaceSpot.SizeOf(item);
+        var s = AIBasePlanSlots.At(AIBasePlan.PlanSlots(out _, out _), item.ToString(), x, y, sz.x, sz.y);
+        if (s == null) return;
+        if (s.State == BasePlanSlot.Free && s.ForMove == "") SeenThere(s, item);
+        else if (s.State == BasePlanSlot.Placed && s.Seen != item.ToString()) { s.Seen = item.ToString(); s.PlacedBy = ""; s.Origin = ""; s.Moved = 0; AIBasePlan.SlotChanged($"{s.Id} ({s.X},{s.Y}) placed: {item} now"); }
     }
 
     /// <summary>PlaceSkill saw item placed with its corner at anchor: the design slot there (fitting it) placed by this member.</summary>

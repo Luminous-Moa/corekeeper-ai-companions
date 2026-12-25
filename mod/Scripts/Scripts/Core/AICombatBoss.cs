@@ -42,6 +42,27 @@ public enum BossSlimePhase : byte
     IdleAfterLanding = 4,
 }
 
+public enum BossAllowSource : byte
+{
+    None = 0,
+    SelfHunt = 1,
+    HostEngaged = 2,
+    AllyHunt = 3,
+}
+
+public enum BossHuntBlockReason : byte
+{
+    None = 0,
+    PatrolPassLimit = 1,
+    ConsecutiveDowns = 2,
+    RecoveryExhausted = 3,
+    Retreat = 4,
+    BossAbsent = 5,
+    AmbushTimeout = 6,
+    LocationUnknown = 7,
+    UnsupportedBoss = 8,
+}
+
 public struct BossSpec
 {
     public int ObjectId;
@@ -287,6 +308,20 @@ public static class AICombatBoss
     public const float StallBlockedSeconds = 3.0f;
     public const float StallOutsideSeconds = 4.0f;
     public const float StallNoProgressSeconds = 8.0f;
+    public const float CompanionHuntTooCloseTiles = 5.0f;
+    public const float CompanionHuntLateralMinTiles = 5.0f;
+    public const float CompanionHuntSafeMinTiles = 5.5f;
+    public const float CompanionHuntSafeMaxTiles = 14.0f;
+    public const float CompanionHuntLeaderMinTiles = 4.5f;
+    public const float CompanionHuntLeaderMaxTiles = 16.0f;
+    public const float CompanionHuntStandEngageDist = 12.0f;
+    public const float CompanionHuntStandMinTiles = 6.0f;
+    public const float CompanionHuntStandMaxTiles = 10.0f;
+    public const float CompanionHuntStandIdealTiles = 7.5f;
+    public const float CompanionNoAssistLateralMinTiles = 5.5f;
+    public const float CompanionNoAssistMobileMinTiles = 10.0f;
+    public const float CompanionNoAssistStationaryMinTiles = 12.0f;
+    public const float CompanionNoAssistFarSafeTiles = 25.0f;
 
     static readonly BossSpec[] SupportedSpecs = BuildSpecs();
     static readonly float[] Cos16 = BuildTrig(true);
@@ -465,8 +500,459 @@ public static class AICombatBoss
             && (s.BossTargetsHost || (s.HostInArena && s.HostHitRecently));
     }
 
-    public static bool BossAllowed(int objectId, bool hostEngaged, bool isHuntTarget)
-        => IsSupported(objectId) && (hostEngaged || isHuntTarget);
+    public static BossAllowSource EvaluateBossAllow(int objectId, bool hostEngaged, bool isHuntTarget, bool allyHunting = false)
+    {
+        if (!IsSupported(objectId)) return BossAllowSource.None;
+        if (isHuntTarget) return BossAllowSource.SelfHunt;
+        if (hostEngaged) return BossAllowSource.HostEngaged;
+        if (allyHunting) return BossAllowSource.AllyHunt;
+        return BossAllowSource.None;
+    }
+
+    public static bool BossAllowed(int objectId, bool hostEngaged, bool isHuntTarget, bool allyHunting = false)
+        => EvaluateBossAllow(objectId, hostEngaged, isHuntTarget, allyHunting) != BossAllowSource.None;
+
+    // Only human host engagement uses the 5s allow grace window; ally hunt assist and self hunt drop immediately.
+    public static bool BossAllowUsesGrace(BossAllowSource source)
+        => source == BossAllowSource.HostEngaged;
+
+    // Checks whether a live boss matches a followed teammate's active hunt target.
+    public static bool MatchesAllyHuntBoss(
+        int bossId, float bossX, float bossY,
+        bool allyActive, int allyBossId,
+        bool allyHasTarget, int allyTargetX, int allyTargetY,
+        float maxRadius)
+    {
+        if (!allyActive || !IsSupported(bossId)) return false;
+        if (allyBossId != 0 && allyBossId != bossId) return false;
+        if (IsMobileSingle(bossId))
+            return allyBossId == bossId;
+        if (allyHasTarget)
+        {
+            if (!IsFinite(bossX, bossY)) return false;
+            float dx = bossX - allyTargetX, dy = bossY - allyTargetY;
+            if (dx * dx + dy * dy > maxRadius * maxRadius) return false;
+        }
+        return allyBossId == bossId || allyHasTarget;
+    }
+
+    // Matches a boss against a hunt goal, enforcing any already-confirmed boss ID on coordinate-only hunts.
+    public static bool MatchesHuntTarget(
+        int goalBossId, int confirmedBossId,
+        bool hasTarget, float targetX, float targetY,
+        int bossId, float bossX, float bossY,
+        float maxRadius)
+    {
+        if (goalBossId != 0 && goalBossId != bossId) return false;
+        if (goalBossId == 0 && confirmedBossId != 0 && confirmedBossId != bossId) return false;
+        int effBossId = goalBossId != 0 ? goalBossId : confirmedBossId;
+        if (IsMobileSingle(bossId) && effBossId == bossId)
+            return true;
+        if (hasTarget)
+        {
+            if (!IsFinite(bossX, bossY) || !IsFinite(targetX, targetY)) return false;
+            float dx = bossX - targetX, dy = bossY - targetY;
+            if (dx * dx + dy * dy > maxRadius * maxRadius) return false;
+        }
+        return true;
+    }
+
+    // True when a hunt state is still active and eligible to receive a boss kill confirmation or propagation.
+    public static bool CanPropagateHuntKill(bool killed, bool retreated, string stalledWhy)
+        => !killed && !retreated && string.IsNullOrEmpty(stalledWhy);
+
+    public static StepWhy StepWhyForBossHuntBlock(BossHuntBlockReason reason)
+    {
+        switch (reason)
+        {
+            case BossHuntBlockReason.PatrolPassLimit: return StepWhy.BossFirepower;
+            case BossHuntBlockReason.ConsecutiveDowns:
+            case BossHuntBlockReason.RecoveryExhausted:
+            case BossHuntBlockReason.Retreat: return StepWhy.BossDefeat;
+            case BossHuntBlockReason.BossAbsent:
+            case BossHuntBlockReason.AmbushTimeout:
+            case BossHuntBlockReason.LocationUnknown: return StepWhy.BossMissing;
+            case BossHuntBlockReason.UnsupportedBoss: return StepWhy.BossUnsupported;
+            default: return StepWhy.None;
+        }
+    }
+
+    public static string NormalizeBossHuntEndOutcome(string outcome)
+    {
+        if (string.IsNullOrEmpty(outcome)) return "";
+        if (outcome == "completed") return "completed";
+        if (outcome == "blocked") return "blocked";
+        return "cancelled";
+    }
+
+    // Computes radial offset from a mobile boss's orbital corridor centered at anchor (Core-centered orbit when radius >= 10).
+    public static float CompanionOrbitalLateralOffset(float x, float y, float anchorX, float anchorY, out bool hasOrbitalAxis)
+    {
+        float radX = anchorX, radY = anchorY;
+        hasOrbitalAxis = Norm(ref radX, ref radY);
+        if (!hasOrbitalAxis) return Dist(x, y, anchorX, anchorY);
+        float anchorR = Dist(anchorX, anchorY, 0f, 0f);
+        if (anchorR >= 10f)
+            return Math.Abs(Dist(x, y, 0f, 0f) - anchorR);
+        return Math.Abs((x - anchorX) * radX + (y - anchorY) * radY);
+    }
+
+    private static float CompanionOrbitalSignedOffset(float x, float y, float anchorX, float anchorY, out bool hasOrbitalAxis)
+    {
+        float radX = anchorX, radY = anchorY;
+        hasOrbitalAxis = Norm(ref radX, ref radY);
+        if (!hasOrbitalAxis) return 0f;
+        float anchorR = Dist(anchorX, anchorY, 0f, 0f);
+        if (anchorR >= 10f)
+            return Dist(x, y, 0f, 0f) - anchorR;
+        return (x - anchorX) * radX + (y - anchorY) * radY;
+    }
+
+    // Active when the leader is waiting at ambush/intercept or close enough to the target spot to engage mobile-boss stand positioning.
+    public static bool ShouldUseCompanionMobileHuntStand(
+        bool leaderWaiting,
+        bool hasTarget,
+        float leaderX, float leaderY,
+        float targetX, float targetY)
+    {
+        if (leaderWaiting) return true;
+        return hasTarget && IsFinite(leaderX, leaderY) && IsFinite(targetX, targetY)
+            && Dist(leaderX, leaderY, targetX, targetY) <= CompanionHuntStandEngageDist;
+    }
+
+    // True when a companion following a mobile-boss hunter stands at a safe flanking distance off the orbital corridor centerline.
+    public static bool IsCompanionMobileHuntSafeStand(
+        float meX, float meY,
+        float leaderX, float leaderY,
+        bool hasTarget, float targetX, float targetY)
+    {
+        if (!IsFinite(meX, meY) || !IsFinite(leaderX, leaderY)) return false;
+        bool useTarget = hasTarget && IsFinite(targetX, targetY);
+        float anchorX = useTarget ? targetX : leaderX;
+        float anchorY = useTarget ? targetY : leaderY;
+        float maxAnchor = Math.Min(CompanionHuntSafeMaxTiles, BossSenseRange - 2f);
+        float dAnchor = Dist(meX, meY, anchorX, anchorY);
+        if (dAnchor < CompanionHuntSafeMinTiles || dAnchor > maxAnchor) return false;
+        float dLeader = Dist(meX, meY, leaderX, leaderY);
+        if (dLeader < CompanionHuntLeaderMinTiles || dLeader > CompanionHuntLeaderMaxTiles) return false;
+        float lateral = CompanionOrbitalLateralOffset(meX, meY, anchorX, anchorY, out bool hasOrbitalAxis);
+        if (hasOrbitalAxis && lateral < CompanionHuntLateralMinTiles) return false;
+        return true;
+    }
+
+    // True when a companion following a mobile-boss hunter stands too close to the leader or ambush tile.
+    public static bool IsCompanionMobileHuntTooClose(
+        float meX, float meY,
+        float leaderX, float leaderY,
+        bool hasTarget, float targetX, float targetY)
+    {
+        if (!IsFinite(meX, meY) || !IsFinite(leaderX, leaderY)) return false;
+        if (Dist(meX, meY, leaderX, leaderY) <= CompanionHuntTooCloseTiles) return true;
+        if (hasTarget && IsFinite(targetX, targetY) && Dist(meX, meY, targetX, targetY) <= CompanionHuntTooCloseTiles)
+            return true;
+        return false;
+    }
+
+    // True when a companion near the leader/target is not yet on a safe lateral stand and should step to a stand tile.
+    public static bool NeedsCompanionMobileHuntStandMove(
+        float meX, float meY,
+        float leaderX, float leaderY,
+        bool hasTarget, float targetX, float targetY)
+    {
+        if (!IsFinite(meX, meY) || !IsFinite(leaderX, leaderY)) return false;
+        if (IsCompanionMobileHuntSafeStand(meX, meY, leaderX, leaderY, hasTarget, targetX, targetY)) return false;
+        if (Dist(meX, meY, leaderX, leaderY) <= CompanionHuntSafeMaxTiles) return true;
+        if (hasTarget && IsFinite(targetX, targetY) && Dist(meX, meY, targetX, targetY) <= CompanionHuntStandEngageDist)
+            return true;
+        return false;
+    }
+
+    private static void TrackSideTop2(
+        int cx, int cy, float score,
+        ref bool has1, ref int x1, ref int y1, ref float s1,
+        ref bool has2, ref int x2, ref int y2, ref float s2)
+    {
+        if (!has1 || score > s1)
+        {
+            if (has1) { has2 = true; x2 = x1; y2 = y1; s2 = s1; }
+            has1 = true; x1 = cx; y1 = cy; s1 = score;
+        }
+        else if (!has2 || score > s2)
+        {
+            has2 = true; x2 = cx; y2 = cy; s2 = score;
+        }
+    }
+
+    private static int PackDiverseTopCandidates(
+        bool hasPos1, int px1, int py1, float ps1,
+        bool hasPos2, int px2, int py2, float ps2,
+        bool hasNeg1, int nx1, int ny1, float ns1,
+        bool hasNeg2, int nx2, int ny2, float ns2,
+        (int x, int y)[] results,
+        int maxCount)
+    {
+        int n = 0;
+        void Add(bool ok, int x, int y)
+        {
+            if (!ok || n >= maxCount || n >= results.Length) return;
+            for (int i = 0; i < n; i++)
+                if (results[i].x == x && results[i].y == y) return;
+            results[n++] = (x, y);
+        }
+        bool posFirst = hasPos1 && (!hasNeg1 || ps1 >= ns1);
+        if (posFirst)
+        {
+            Add(hasPos1, px1, py1);
+            Add(hasNeg1, nx1, ny1);
+            Add(hasPos2, px2, py2);
+            Add(hasNeg2, nx2, ny2);
+        }
+        else
+        {
+            Add(hasNeg1, nx1, ny1);
+            Add(hasPos1, px1, py1);
+            Add(hasNeg2, nx2, ny2);
+            Add(hasPos2, px2, py2);
+        }
+        return n;
+    }
+
+    // Picks up to maxCount walkable lateral stand tiles passing IsCompanionMobileHuntSafeStand, prioritizing the top candidate and opposite-side fallback.
+    public static int TryPickCompanionBossStandCandidates(
+        float meX, float meY,
+        float leaderX, float leaderY,
+        bool hasTarget, float targetX, float targetY,
+        Func<int, int, bool> isWalkable,
+        (int x, int y)[] results,
+        int maxCount = 4)
+    {
+        if (isWalkable == null || results == null || results.Length == 0 || maxCount <= 0
+            || !IsFinite(meX, meY) || !IsFinite(leaderX, leaderY))
+            return 0;
+        bool useTarget = hasTarget && IsFinite(targetX, targetY);
+        float anchorX = useTarget ? targetX : leaderX;
+        float anchorY = useTarget ? targetY : leaderY;
+        float[] radii = { 7f, 8f, 6f, 9f, 10f };
+        var seen = new HashSet<long>();
+        bool hasPos1 = false, hasPos2 = false, hasNeg1 = false, hasNeg2 = false;
+        int px1 = 0, py1 = 0, px2 = 0, py2 = 0, nx1 = 0, ny1 = 0, nx2 = 0, ny2 = 0;
+        float ps1 = float.NegativeInfinity, ps2 = float.NegativeInfinity, ns1 = float.NegativeInfinity, ns2 = float.NegativeInfinity;
+
+        for (int ri = 0; ri < radii.Length; ri++)
+        {
+            float r = radii[ri];
+            for (int ai = 0; ai < 16; ai++)
+            {
+                int cx = (int)Math.Round(anchorX + Cos16[ai] * r);
+                int cy = (int)Math.Round(anchorY + Sin16[ai] * r);
+                long key = ((long)cx << 32) ^ (uint)cy;
+                if (!seen.Add(key)) continue;
+                if (!IsCompanionMobileHuntSafeStand(cx, cy, leaderX, leaderY, hasTarget, targetX, targetY)) continue;
+                if (!isWalkable(cx, cy)) continue;
+                float dAnchor = Dist(cx, cy, anchorX, anchorY);
+                float signed = CompanionOrbitalSignedOffset(cx, cy, anchorX, anchorY, out bool hasOrbitalAxis);
+                float radialOffset = hasOrbitalAxis ? Math.Abs(signed) : dAnchor;
+                float dMe = Dist(meX, meY, cx, cy);
+                float score = radialOffset * 6f
+                    - Math.Abs(dAnchor - CompanionHuntStandIdealTiles) * 2f
+                    - dMe * 0.5f;
+                bool posSide = hasOrbitalAxis ? signed >= 0f : (ai < 8);
+                if (posSide)
+                    TrackSideTop2(cx, cy, score, ref hasPos1, ref px1, ref py1, ref ps1, ref hasPos2, ref px2, ref py2, ref ps2);
+                else
+                    TrackSideTop2(cx, cy, score, ref hasNeg1, ref nx1, ref ny1, ref ns1, ref hasNeg2, ref nx2, ref ny2, ref ns2);
+            }
+        }
+        return PackDiverseTopCandidates(hasPos1, px1, py1, ps1, hasPos2, px2, py2, ps2, hasNeg1, nx1, ny1, ns1, hasNeg2, nx2, ny2, ns2, results, maxCount);
+    }
+
+    // Picks the top walkable lateral stand tile passing IsCompanionMobileHuntSafeStand.
+    public static bool TryPickCompanionBossStandTile(
+        float meX, float meY,
+        float anchorX, float anchorY,
+        bool hasTarget, float targetX, float targetY,
+        Func<int, int, bool> isWalkable,
+        out int standX, out int standY)
+        => TryPickCompanionBossStandTile(meX, meY, anchorX, anchorY, hasTarget, targetX, targetY, isWalkable, out standX, out standY, anchorX, anchorY);
+
+    public static bool TryPickCompanionBossStandTile(
+        float meX, float meY,
+        float anchorX, float anchorY,
+        bool hasTarget, float targetX, float targetY,
+        Func<int, int, bool> isWalkable,
+        out int standX, out int standY,
+        float leaderX, float leaderY)
+    {
+        var buf = new (int x, int y)[1];
+        if (TryPickCompanionBossStandCandidates(meX, meY, leaderX, leaderY, hasTarget, targetX, targetY, isWalkable, buf, 1) > 0)
+        {
+            standX = buf[0].x;
+            standY = buf[0].y;
+            return true;
+        }
+        standX = 0;
+        standY = 0;
+        return false;
+    }
+
+    public const float CompanionNoAssistTargetNearTiles = 22f;
+
+    // True when a companion that cannot assist the leader's boss hunt is already outside the boss danger zone.
+    public static bool IsCompanionNoAssistSafe(
+        float meX, float meY,
+        float leaderX, float leaderY,
+        bool isMobile,
+        bool hasTarget, float targetX, float targetY)
+    {
+        if (!IsFinite(meX, meY) || !IsFinite(leaderX, leaderY)) return true;
+        bool useTarget = hasTarget && IsFinite(targetX, targetY);
+        float dLeader = Dist(meX, meY, leaderX, leaderY);
+        float dTarget = useTarget ? Dist(meX, meY, targetX, targetY) : dLeader;
+        if (isMobile)
+        {
+            float anchorX = useTarget ? targetX : leaderX;
+            float anchorY = useTarget ? targetY : leaderY;
+            float lateral = CompanionOrbitalLateralOffset(meX, meY, anchorX, anchorY, out bool hasOrbitalAxis);
+            if (hasOrbitalAxis && lateral < CompanionNoAssistLateralMinTiles)
+                return false;
+            if (dLeader >= CompanionNoAssistFarSafeTiles && dTarget >= CompanionNoAssistFarSafeTiles)
+                return true;
+            return dLeader >= CompanionNoAssistMobileMinTiles
+                && (!useTarget || dTarget >= CompanionNoAssistMobileMinTiles);
+        }
+        if (dLeader >= CompanionNoAssistFarSafeTiles && dTarget >= CompanionNoAssistFarSafeTiles)
+            return true;
+        return dLeader >= CompanionNoAssistStationaryMinTiles
+            && (!useTarget || dTarget >= CompanionNoAssistStationaryMinTiles);
+    }
+
+    // Determines whether a non-assisting companion should search for an escape tile and which local center to search around.
+    public static bool ShouldSearchCompanionNoAssistEscape(
+        float meX, float meY,
+        float leaderX, float leaderY,
+        bool isMobile,
+        bool hasTarget, float targetX, float targetY,
+        out bool useLocalAnchor, out float anchorX, out float anchorY)
+    {
+        useLocalAnchor = false;
+        anchorX = leaderX;
+        anchorY = leaderY;
+        if (!IsFinite(meX, meY) || !IsFinite(leaderX, leaderY)) return false;
+        if (IsCompanionNoAssistSafe(meX, meY, leaderX, leaderY, isMobile, hasTarget, targetX, targetY))
+            return false;
+
+        bool useTarget = hasTarget && IsFinite(targetX, targetY);
+        if (!useTarget)
+        {
+            if (Dist(meX, meY, leaderX, leaderY) > CompanionNoAssistTargetNearTiles)
+                return false;
+            useLocalAnchor = true;
+            anchorX = leaderX;
+            anchorY = leaderY;
+            return true;
+        }
+
+        float dLeaderTarget = Dist(leaderX, leaderY, targetX, targetY);
+        float dMeTarget = Dist(meX, meY, targetX, targetY);
+        float dMeLeader = Dist(meX, meY, leaderX, leaderY);
+        bool nearTarget = dMeTarget <= CompanionNoAssistFarSafeTiles;
+        bool leaderNearTarget = dLeaderTarget <= CompanionNoAssistFarSafeTiles;
+
+        if (isMobile)
+        {
+            float lateral = CompanionOrbitalLateralOffset(meX, meY, targetX, targetY, out bool hasAxis);
+            if (hasAxis && lateral < CompanionNoAssistLateralMinTiles)
+            {
+                bool useMe = !nearTarget || dMeTarget > 18f;
+                useLocalAnchor = useMe;
+                anchorX = useMe ? meX : targetX;
+                anchorY = useMe ? meY : targetY;
+                return true;
+            }
+        }
+
+        if (nearTarget || (leaderNearTarget && dMeLeader <= CompanionNoAssistTargetNearTiles))
+        {
+            useLocalAnchor = !nearTarget;
+            anchorX = nearTarget ? targetX : leaderX;
+            anchorY = nearTarget ? targetY : leaderY;
+            return true;
+        }
+        return false;
+    }
+
+    // Picks up to maxCount walkable outer tiles passing IsCompanionNoAssistSafe so a non-assisting companion can step out of danger before waiting.
+    public static int TryPickCompanionNoAssistSafeCandidates(
+        float meX, float meY,
+        float leaderX, float leaderY,
+        bool isMobile,
+        bool hasTarget, float targetX, float targetY,
+        Func<int, int, bool> isWalkable,
+        (int x, int y)[] results,
+        int maxCount = 4,
+        float searchCenterX = float.NaN,
+        float searchCenterY = float.NaN)
+    {
+        if (isWalkable == null || results == null || results.Length == 0 || maxCount <= 0
+            || !IsFinite(meX, meY) || !IsFinite(leaderX, leaderY))
+            return 0;
+        bool useTarget = hasTarget && IsFinite(targetX, targetY);
+        float anchorX = useTarget ? targetX : leaderX;
+        float anchorY = useTarget ? targetY : leaderY;
+        bool customCenter = IsFinite(searchCenterX, searchCenterY);
+        float centerX = customCenter ? searchCenterX : anchorX;
+        float centerY = customCenter ? searchCenterY : anchorY;
+        float[] radii = customCenter
+            ? (isMobile ? new[] { 8f, 10f, 12f, 15f } : new[] { 12f, 14f, 16f, 18f })
+            : (isMobile ? new[] { 11f, 13f, 15f, 17f } : new[] { 13f, 15f, 17f, 19f });
+        var seen = new HashSet<long>();
+        bool hasPos1 = false, hasPos2 = false, hasNeg1 = false, hasNeg2 = false;
+        int px1 = 0, py1 = 0, px2 = 0, py2 = 0, nx1 = 0, ny1 = 0, nx2 = 0, ny2 = 0;
+        float ps1 = float.NegativeInfinity, ps2 = float.NegativeInfinity, ns1 = float.NegativeInfinity, ns2 = float.NegativeInfinity;
+
+        for (int ri = 0; ri < radii.Length; ri++)
+        {
+            float r = radii[ri];
+            for (int ai = 0; ai < 16; ai++)
+            {
+                int cx = (int)Math.Round(centerX + Cos16[ai] * r);
+                int cy = (int)Math.Round(centerY + Sin16[ai] * r);
+                long key = ((long)cx << 32) ^ (uint)cy;
+                if (!seen.Add(key)) continue;
+                if (!IsCompanionNoAssistSafe(cx, cy, leaderX, leaderY, isMobile, hasTarget, targetX, targetY)) continue;
+                if (!isWalkable(cx, cy)) continue;
+                float dMe = Dist(meX, meY, cx, cy);
+                bool hasAxis = false;
+                float signed = isMobile ? CompanionOrbitalSignedOffset(cx, cy, anchorX, anchorY, out hasAxis) : 0f;
+                float lateralBonus = isMobile && hasAxis ? Math.Min(Math.Abs(signed), 12f) * 2f : 0f;
+                float score = lateralBonus - dMe * 1.5f;
+                bool posSide = hasAxis ? signed >= 0f : (ai < 8);
+                if (posSide)
+                    TrackSideTop2(cx, cy, score, ref hasPos1, ref px1, ref py1, ref ps1, ref hasPos2, ref px2, ref py2, ref ps2);
+                else
+                    TrackSideTop2(cx, cy, score, ref hasNeg1, ref nx1, ref ny1, ref ns1, ref hasNeg2, ref nx2, ref ny2, ref ns2);
+            }
+        }
+        return PackDiverseTopCandidates(hasPos1, px1, py1, ps1, hasPos2, px2, py2, ps2, hasNeg1, nx1, ny1, ns1, hasNeg2, nx2, ny2, ns2, results, maxCount);
+    }
+
+    // Component-wise max of combat-relevant stats (weaponLv, armorLv, hpMax) so pre-death snapshots survive grave drops.
+    public static ExpCond MaxCombatCond(ExpCond a, ExpCond b)
+    {
+        if (a == null && b == null) return null;
+        if (a == null) return new ExpCond { weaponLv = b.weaponLv, armorLv = b.armorLv, hpMax = b.hpMax };
+        if (b == null) return new ExpCond { weaponLv = a.weaponLv, armorLv = a.armorLv, hpMax = a.hpMax };
+        return new ExpCond
+        {
+            weaponLv = Math.Max(a.weaponLv, b.weaponLv),
+            armorLv = Math.Max(a.armorLv, b.armorLv),
+            hpMax = Math.Max(a.hpMax, b.hpMax),
+        };
+    }
+
+    // True when a character has upgraded combat gear or max HP relative to a give-up snapshot and is alive/recovered.
+    public static bool ShouldReleaseAttemptGiveUpOnUpgrade(ExpCond gaveUpCond, ExpCond nowCond, bool aliveAndRecovered)
+        => aliveAndRecovered && gaveUpCond != null && nowCond != null && ExpResolve.FightUpgradeDiff(gaveUpCond, nowCond).Count > 0;
 
     // True when at least one boss is in mine and every boss in mine is explicitly allowed.
     public static bool AllBossesAllowed(IReadOnlyList<CombatThreatInfo> mine)
@@ -478,6 +964,52 @@ public static class AICombatBoss
             if (!mine[i].Boss) continue;
             anyBoss = true;
             if (!mine[i].BossAllowed) return false;
+        }
+        return anyBoss;
+    }
+
+    // Returns the first disallowed boss index in mine, falling back to the first boss index when none is disallowed.
+    public static int FirstDisallowedBossIndex(IReadOnlyList<CombatThreatInfo> mine)
+    {
+        if (mine == null || mine.Count == 0) return -1;
+        int firstBoss = -1;
+        for (int i = 0; i < mine.Count; i++)
+        {
+            if (!mine[i].Boss) continue;
+            if (firstBoss < 0) firstBoss = i;
+            if (!mine[i].BossAllowed) return i;
+        }
+        return firstBoss;
+    }
+
+    // Returns the active host grace deadline among allowed bosses in mine (-1 when no host grace applies).
+    public static float BossHostGraceUntil(IReadOnlyList<CombatThreatInfo> mine, out bool hasHostGrace)
+    {
+        hasHostGrace = false;
+        float best = -1f;
+        if (mine == null) return best;
+        for (int i = 0; i < mine.Count; i++)
+        {
+            if (!mine[i].Boss || !mine[i].BossAllowed) continue;
+            if (mine[i].BossAllowHostGrace && mine[i].BossAllowHostGraceUntil > best)
+            {
+                hasHostGrace = true;
+                best = mine[i].BossAllowHostGraceUntil;
+            }
+        }
+        return best;
+    }
+
+    // True when every allowed boss in mine disallows the 5s grace window.
+    public static bool AllBossesNoGrace(IReadOnlyList<CombatThreatInfo> mine)
+    {
+        if (mine == null || mine.Count == 0) return false;
+        bool anyBoss = false;
+        for (int i = 0; i < mine.Count; i++)
+        {
+            if (!mine[i].Boss) continue;
+            anyBoss = true;
+            if (!mine[i].BossAllowed || !mine[i].BossAllowNoGrace) return false;
         }
         return anyBoss;
     }
@@ -1423,6 +1955,15 @@ public static class AICombatBoss
     }
 
     static readonly float[] PassByLatWeights = { 1.0f, 0.92f, 0.78f, 0.72f, 0.65f, 0.60f };
+    // the value of one pass-by way: clear of the body first, then the tiles gained aside, the free run, the way's own weight
+    static float PassByScore(float run, float latGain, float needClear, float weight)
+        => (latGain >= needClear ? 100f : 0f) + Math.Min(latGain, 6.0f) * 8f + Math.Min(run, 6.0f) * 2f + weight * 4f;
+    const float PassByStepLook = 0.7f;      // the walk's own look ahead (CombatScriptParams.StepLook)
+    const float PassByRoomLook = 7f;        // how far the other side's room is looked at (the walk map's half)
+    const float PassBySwapGain = 1f;        // the other side is wider only by more than a tile
+    const float PassByWayLook = 6.5f;       // how far aside a way is looked at: what the walk map shows from anywhere on my tile
+    static bool PassByStepOk(CombatGround g, float x, float y, float dx, float dy)
+        => g == null || !g.Built || g.StepOk(x, y, dx, dy, PassByStepLook, out _, out _, out _);
 
     static float DistPointToSegmentSqClosest(float px, float py, float ax, float ay, float bx, float by, out float cx, out float cy)
     {
@@ -1440,6 +1981,7 @@ public static class AICombatBoss
 
     // Shared pure lateral dodge for a non-target patrolling multi-segment boss (e.g., Ghorm).
     // Triggers only when the character intersects the head's travel corridor or a segment sweep circle / tail polyline.
+    // With a memory the side picked first is kept (PassByKeepSide); (0, 0) with true means stand. Without one every call picks anew.
     public static bool EvaluateNonTargetPassBy(
         float meX, float meY,
         float headX, float headY, float dirX, float dirY, bool hasDir,
@@ -1447,7 +1989,7 @@ public static class AICombatBoss
         IReadOnlyList<PassBySegment> segs,
         CombatGround g,
         out float moveX, out float moveY,
-        float backCorridorLen = 1.5f)
+        float backCorridorLen = 1.5f, PassByMemory mem = null)
     {
         moveX = 0f;
         moveY = 0f;
@@ -1468,6 +2010,8 @@ public static class AICombatBoss
         float nearestSegRadius = 2.5f;
         float segTanX = 0f, segTanY = 0f;
         bool hasSegTan = false;
+        float frontX = 0f, frontY = 0f;   // the unit way from the nearest segment to the one before it
+        bool hasFront = false, nearHead = false;
         if (segs != null)
         {
             for (int i = 0; i < segs.Count; i++)
@@ -1485,6 +2029,11 @@ public static class AICombatBoss
                     float tl = (float)Math.Sqrt(tx * tx + ty * ty);
                     if (tl > 1e-4f) { segTanX = tx / tl; segTanY = ty / tl; hasSegTan = true; }
                     else hasSegTan = false;
+                    nearHead = i == 0;
+                    frontX = i > 0 ? segs[i - 1].X - s.X : 0f; frontY = i > 0 ? segs[i - 1].Y - s.Y : 0f;
+                    float fl = (float)Math.Sqrt(frontX * frontX + frontY * frontY);
+                    hasFront = fl > 1e-4f;
+                    if (hasFront) { frontX /= fl; frontY /= fl; }
                 }
                 if (dSq <= r * r) hitSeg = true;
                 // Continuous tail polyline between adjacent segments closes gaps along the body.
@@ -1502,6 +2051,7 @@ public static class AICombatBoss
                         float tl = (float)Math.Sqrt(tx * tx + ty * ty);
                         if (tl > 1e-4f) { segTanX = tx / tl; segTanY = ty / tl; hasSegTan = true; }
                         else hasSegTan = false;
+                        nearHead = false; hasFront = hasSegTan; frontX = segTanX; frontY = segTanY;
                     }
                     if (linkSq <= r * r) hitSeg = true;
                 }
@@ -1539,6 +2089,23 @@ public static class AICombatBoss
             ? Math.Max(1.8f, Math.Min(6.0f, lineHalfW - perp + 0.9f))
             : Math.Max(1.8f, Math.Min(6.0f, nearestSegRadius - (float)Math.Sqrt(Math.Max(0f, nearestSegDistSq)) + 1.2f));
 
+        if (mem != null)
+        {
+            mem.InDanger();
+            mem.HeadX = headX; mem.HeadY = headY; mem.DirX = hasDir ? dirX : 0f; mem.DirY = hasDir ? dirY : 0f;
+            mem.Body = nearestSegDistSq < float.MaxValue ? (float)Math.Sqrt(nearestSegDistSq) : -1f;
+            // the boss's way here: the head's in its corridor, else toward the segment before the nearest one, else the head's or the seen move
+            bool byHead = useHeadAxis || !hasFront && nearHead && hasDir;
+            if (byHead || hasFront || hasSegTan)
+            {
+                float ax = byHead ? dirX : hasFront ? frontX : segTanX, ay = byHead ? dirY : hasFront ? frontY : segTanY;
+                float fromX = useHeadAxis ? headX : nearestSegX, fromY = useHeadAxis ? headY : nearestSegY;
+                PassByKeepSide(meX, meY, ax, ay, ax * (meY - fromY) - ay * (meX - fromX), needClear, g, mem, out moveX, out moveY);
+                PassByFillWays(meX, meY, ax, ay, ax * (meY - fromY) - ay * (meX - fromX), needClear, g, mem, moveX, moveY);
+                return true;
+            }
+        }
+
         float bestScore = float.NegativeInfinity;
         int bestIdx = -1;
         for (int k = 0; k < 6; k++)
@@ -1555,8 +2122,7 @@ public static class AICombatBoss
             cx /= cl; cy /= cl;
             float run = (g != null && g.Built) ? g.FreeRun(meX, meY, cx, cy, 6.0f) : 6.0f;
             float latGain = hasAxisDir ? Math.Abs(cx * (-axisDirY) + cy * axisDirX) * run : Math.Abs(cx * p1x + cy * p1y) * run;
-            bool clears = latGain >= needClear;
-            float score = (clears ? 100f : 0f) + Math.Min(latGain, 6.0f) * 8f + Math.Min(run, 6.0f) * 2f + PassByLatWeights[k] * 4f;
+            float score = PassByScore(run, latGain, needClear, PassByLatWeights[k]);
             if (score > bestScore)
             {
                 bestScore = score;
@@ -1570,6 +2136,126 @@ public static class AICombatBoss
         return true;
     }
 
+    // The pass-by way of a character with a memory. (ax, ay): the boss's way; lat: how far left of its line I stand (right: below 0).
+    // No side yet: the best way of both sides, its side kept. Else only the kept side's ways; the side changes when all of them are shut and
+    // the other side leaves me farther from the line even after crossing it, or when my walk does not move. Neither: against the boss's way,
+    // and with that shut too (0, 0): stand.
+    static void PassByKeepSide(float meX, float meY, float ax, float ay, float lat, float needClear, CombatGround g, PassByMemory mem, out float moveX, out float moveY)
+    {
+        if (mem.Side == 0)
+        {
+            if (PassByBest(meX, meY, ax, ay, lat, 0, needClear, g, out moveX, out moveY, out int side)) { mem.Pick(side, "first"); return; }
+        }
+        else
+        {
+            bool open = PassByBest(meX, meY, ax, ay, lat, mem.Side, needClear, g, out moveX, out moveY, out _);
+            if (!open || mem.Still)
+            {
+                int other = -mem.Side;
+                float off = lat * mem.Side;
+                float room = (g != null && g.Built ? g.FreeRun(meX, meY, -ay * other, ax * other, PassByRoomLook) : PassByRoomLook) - off;
+                if ((mem.Still || room > off + PassBySwapGain)
+                    && PassByBest(meX, meY, ax, ay, lat, other, needClear, g, out float ox, out float oy, out _))
+                {
+                    mem.Pick(other, open ? "stuck" : "wall");
+                    moveX = ox; moveY = oy;
+                    return;
+                }
+            }
+            if (open) return;
+        }
+        moveX = -ax; moveY = -ay;
+        if (!PassByStepOk(g, meX, meY, moveX, moveY)) { moveX = 0f; moveY = 0f; }
+    }
+
+    // PassByMemory.Ways: the pick, then — when it is one of the kept side's — the other ways of that side that are open as far aside as it takes to
+    // be past the body there: needClear, and from the other side of the line (lat) twice my distance from it more, as far as the map shows.
+    static void PassByFillWays(float meX, float meY, float ax, float ay, float lat, float needClear, CombatGround g, PassByMemory mem, float moveX, float moveY)
+    {
+        mem.Ways.Add((moveX, moveY));
+        int s = mem.Side; bool ofSide = false;
+        float need = lat * s < 0f ? Math.Min(PassByWayLook, needClear + 2f * Math.Abs(lat)) : needClear;
+        for (int k = 0; k < 6 && s != 0; k++)   // looked for among the three first, then the others
+        {
+            float along = k % 3 == 0 ? 0f : k % 3 == 1 ? -1f : 1f;
+            float cx = -ay * s + ax * along, cy = ax * s + ay * along, cl = (float)Math.Sqrt(cx * cx + cy * cy);
+            cx /= cl; cy /= cl;
+            bool pick = Math.Abs(cx - moveX) + Math.Abs(cy - moveY) < 1e-3f;
+            if (k < 3) ofSide |= pick;
+            else if (ofSide && !pick && PassByStepOk(g, meX, meY, cx, cy) && PassByGoesClear(g, meX, meY, cx, cy, Math.Abs(cy * ax - cx * ay), need)) mem.Ways.Add((cx, cy));
+        }
+    }
+
+    // aside: how much of a step on the way goes aside
+    static bool PassByGoesClear(CombatGround g, float x, float y, float dx, float dy, float aside, float needClear)
+        => g == null || !g.Built || g.FreeRun(x, y, dx, dy, needClear / aside + 0.25f) * aside >= needClear;   // FreeRun counts quarter tiles
+
+    // The way of a frame that passes a boss while other enemies' attacks are foretold (tells). ways: the pass-by pick and what else its side has
+    // (PassByMemory.Ways), all past the boss; can: whether a way may be walked now ((0, 0): stand). The way with the least damage in all: a way
+    // of the side takes the hits of the tells left on it (others: the least of them, -1 not reckoned), any other way the boss's one hit too.
+    // Even: the earlier of the side's ways, then the nearest to it. Both: none is left; Attack: a way not of the side; Boss: the rest. The side's ways alone when
+    // the boss's hit, or one of those left on its best way, is not reckoned. No way of the side can be walked: the one straight against its
+    // pick; that neither: own, without one false. shotCost: what the shots take on a way, part of what is left on it. own: the walk of the shots'
+    // own dodge ((0, 0): the stand clear of them), a way not of the side that comes before the others even with it (Shot).
+    public static bool PassByAmong(float meX, float meY, IReadOnlyList<(float x, float y)> ways, int bossHit, IReadOnlyList<AIHazardStep.NonCombatTellThreat> tells, float walk, float swingLeft, CombatGround g, Func<float, float, bool> can, CombatScriptParams P,
+        out float dx, out float dy, out int others, out PassByPick pick, Func<float, float, int> shotCost = null, (float x, float y)? own = null)
+    {
+        dx = 0f; dy = 0f; others = 0; pick = PassByPick.None;
+        bool any = false, reckoned = false;
+        for (int k = 0; k <= ways.Count; k++)
+        {
+            if (k == ways.Count && (any || k == 0)) break;
+            float x = k < ways.Count ? ways[k].x : -ways[0].x, y = k < ways.Count ? ways[k].y : -ways[0].y;
+            if (!can(x, y)) continue;
+            int left = AIHazardStep.Remains(meX, meY, x, y, walk, swingLeft, g, tells, P, out bool read) + (shotCost != null ? shotCost(x, y) : 0);
+            if (any && left >= others) continue;
+            any = true; dx = x; dy = y; others = left; reckoned = read;
+        }
+        if (!any)
+        {
+            if (own == null) return false;
+            dx = own.Value.x; dy = own.Value.y; others = -1; pick = PassByPick.Shot;
+            return true;
+        }
+        pick = others > 0 ? PassByPick.Boss : tells.Count > 0 ? PassByPick.Both : PassByPick.None;
+        if (!reckoned) others = -1;
+        if (bossHit <= 0 || others <= bossHit) return true;
+        float bx = dx, by = dy; int least = others - bossHit;   // what may be left of the tells for the boss's hit to be worth it
+        if (bx * bx + by * by < 1e-6f) bx = 1f;
+        for (int k = own != null ? -1 : 0; k < AICombatMany.Ways; k++)
+        {
+            float x, y;
+            if (k < 0) { x = own.Value.x; y = own.Value.y; }
+            else { AICombatMany.Way(bx, by, k, out x, out y); if (!can(x, y)) continue; }
+            int left = AIHazardStep.Remains(meX, meY, x, y, walk, swingLeft, g, tells, P) + (shotCost != null ? shotCost(x, y) : 0);
+            if (left < least) { least = left; dx = x; dy = y; pick = k < 0 ? PassByPick.Shot : PassByPick.Attack; }
+        }
+        return true;
+    }
+
+    // The best way of one side (only: +1 left, -1 right, 0 both) whose first step is open: straight aside, back aside, forward aside.
+    static bool PassByBest(float meX, float meY, float ax, float ay, float lat, int only, float needClear, CombatGround g, out float moveX, out float moveY, out int side)
+    {
+        moveX = 0f; moveY = 0f; side = 0;
+        int here = lat >= 0f ? 1 : -1;
+        float best = float.NegativeInfinity;
+        for (int k = 0; k < 6; k++)
+        {
+            int s = (k & 1) == 0 ? here : -here;
+            if (only != 0 && s != only) continue;
+            float along = k < 2 ? 0f : k < 4 ? -1f : 1f;
+            float cx = -ay * s + ax * along, cy = ax * s + ay * along;
+            float cl = (float)Math.Sqrt(cx * cx + cy * cy);
+            cx /= cl; cy /= cl;
+            if (!PassByStepOk(g, meX, meY, cx, cy)) continue;
+            float run = g != null && g.Built ? g.FreeRun(meX, meY, cx, cy, 6.0f) : 6.0f;
+            float score = PassByScore(run, Math.Abs(cy * ax - cx * ay) * run, needClear, PassByLatWeights[k]);
+            if (score <= best) continue;
+            best = score; moveX = cx; moveY = cy; side = s;
+        }
+        return side != 0;
+    }
+
     static float DistPointToSegmentSq(float px, float py, float ax, float ay, float bx, float by)
     {
         float abx = bx - ax, aby = by - ay;
@@ -1580,6 +2266,53 @@ public static class AICombatBoss
         float cx = ax + abx * t - px, cy = ay + aby * t - py;
         return cx * cx + cy * cy;
     }
+}
+
+// What the way of a frame that passes a boss gets out of: no other attack foretold, both, the other attacks, the boss, the shots by their own dodge.
+public enum PassByPick { None, Both, Attack, Boss, Shot }
+
+// The side one character's pass-by dodge has picked, kept over the frames and over every body that walks it. Frame() first in a frame, then
+// Asked and the pick; the body that sent the dodge's walk says so with Walked().
+public sealed class PassByMemory
+{
+    public const float ForgetSeconds = 1.0f;                     // no danger for longer: the next one picks anew
+    public const float StillSeconds = 0.3f, StillTiles = 0.1f;   // a walk that moved less than this in this time does not move
+    public int Side { get; private set; }     // of the boss's way: +1 left, -1 right, 0 none picked
+    public bool Still { get; private set; }   // the dodge's walk does not move
+    public long Asked;                        // the boss the next pick is about
+    public readonly List<(float x, float y)> Ways = new List<(float x, float y)>(4);   // this pick's ways, the pick first
+    // for the log: the changes of side since the first pick and why the side is this one, the boss at the last danger (Body: my distance
+    // to its nearest segment, -1 none read)
+    public int Swaps { get; private set; }
+    public string Why { get; private set; } = "-";   // first | wall | stuck
+    public float HeadX, HeadY, DirX, DirY, Body = -1f;
+    public string Text() => $"head=({AIFmt.F(HeadX, 1)},{AIFmt.F(HeadY, 1)}) dir=({AIFmt.F(DirX, 2)},{AIFmt.F(DirY, 2)}) body={(Body >= 0f ? AIFmt.F(Body, 2) : "-")} side={(Side > 0 ? "L" : Side < 0 ? "R" : "-")} swaps={Swaps} why={Why}";
+    // a line is due: the side changed since the caller's last one (said), `pick` changed (every 0.1 s at most), else once a second
+    public bool SayDue(float now, ref float at, ref int said, int pick = 0)
+    {
+        int side = Swaps * 3 + Side + 1, key = side * 8 + pick;
+        if (now - at < (key == said ? 1f : side == said / 8 ? 0.1f : 0f)) return false;
+        at = now; said = key;
+        return true;
+    }
+    long _boss;
+    int _frame = -1, _walkFrame = -2;
+    float _now, _dangerAt = -99f, _fromAt, _fromX, _fromY;
+
+    // Once a frame (a second call in the same frame changes nothing). Only a walk of the frame before counts as not moving.
+    public void Frame(int frame, float now, float x, float y)
+    {
+        if (frame == _frame) return;
+        _frame = frame; _now = now;
+        if (now - _dangerAt > ForgetSeconds) Forget();
+        float dx = x - _fromX, dy = y - _fromY;
+        if (_walkFrame != frame - 1 || dx * dx + dy * dy >= StillTiles * StillTiles) { _fromAt = now; _fromX = x; _fromY = y; }
+        Still = now - _fromAt >= StillSeconds - 1e-4f;
+    }
+    public void Walked(int frame, bool moved) => _walkFrame = moved ? frame : -2;
+    public void InDanger() { if (_boss != Asked) { Forget(); _boss = Asked; } _dangerAt = _now; Ways.Clear(); }
+    public void Pick(int side, string why) { if (Side != 0 && Side != side) Swaps++; Side = side; Why = why; _fromAt = _now; Still = false; }
+    public void Forget() { Side = 0; Swaps = 0; Why = "-"; }
 }
 
 public struct BossMemRecord

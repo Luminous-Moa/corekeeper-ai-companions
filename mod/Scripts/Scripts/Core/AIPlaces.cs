@@ -182,6 +182,9 @@ public static class AIPlaces
         return width > long.MaxValue / height ? long.MaxValue : width * height;
     }
 
+    /// <summary>Whether a step's where is a rect / line.</summary>
+    public static bool IsShapeWhere(string where) => Parse(where, out var r, out _) && r != null && r.IsShape;
+
     // 검수 B1: a place goal's count. No count (the bridge reads it as -1) or 0 is 1, as brief says; a shape's count is its
     // tiles (the count given is not used). null when taken, else why not.
     public static string PlaceCount(PlaceRef r, int count, out int n)
@@ -203,6 +206,19 @@ public static class AIPlaces
     // (StandWalkArrive, carried on the choice: AICandidate.digArrive); every other dig target keeps TunnelArrive.
     public const float TunnelArrive = 1.2f;
     public const float StandWalkArrive = StandArrive;
+    // The tiles to stand on to pick up a drop at (px, py) on tile (x, y), nearest to it first: the pickup reach covers it from where a walk
+    // there ends (DropArrive).
+    public static List<(int x, int y)> DropStands(int x, int y, float px, float py, float reach)
+    {
+        double D((int x, int y) t) => Math.Sqrt((t.x - px) * (t.x - px) + (t.y - py) * (t.y - py));
+        var l = new List<(int x, int y)>();
+        for (int dy = -1; dy <= 1; dy++) for (int dx = -1; dx <= 1; dx++) if (D((x + dx, y + dy)) <= reach - DropArriveLeast) l.Add((x + dx, y + dy));
+        l.Sort((a, b) => { int c = D(a).CompareTo(D(b)); return c != 0 ? c : a.y != b.y ? a.y.CompareTo(b.y) : a.x.CompareTo(b.x); });
+        return l;
+    }
+    public const float DropArriveLeast = 0.35f;
+    // how near its stand (standDist from the drop) a walk to a drop ends
+    public static float DropArrive(float standDist, float reach) => Math.Min(StandWalkArrive, Math.Max(DropArriveLeast, reach - standDist));
     public static float WalkArrive(float choiceArrive) => choiceArrive > 0f ? choiceArrive : TunnelArrive;
     // The walk ends before it moves (the body is already "there" for the walk) while the option's rule still says "not there":
     // the band in which offering and arriving disagree. Empty when the two distances are the same.
@@ -364,9 +380,11 @@ public static class AIPlaces
     }
 
     // 검수 F3: the fact a place goal is taken with when the bag holds fewer than it needs ("" when enough). shape: tiles
-    public static string ShortFact(string item, int have, int need, bool shape)
+    // ground: how many more the place can pick up on its way (not a shape)
+    public static string ShortFact(string item, int have, int need, bool shape, int ground = 0)
     {
-        if (need <= 0 || have >= need) return "";
+        if (need <= 0 || have + ground >= need) return "";
+        if (ground > 0) return $"가방에 {item} {have}개, 바닥에 {ground}개, {need}개 놓기 — {have + ground}개만 놓임";
         return shape ? $"가방에 {item} {have}개, 놓을 칸 {need}개 — {have}칸만 놓임" : $"가방에 {item} {have}개, {need}개 놓기 — {have}개만 놓임";
     }
 
@@ -451,6 +469,12 @@ public static class AIPlaces
         }
         return best;
     }
+
+    // Whether a press put the item down: the bag has fewer than before, or — for a facility (a chest, a pot, a crafting station, a power source) —
+    // the game took a placing of this player since the first press on the spot (its placing timer started anew: tookThen → tookNow) and a new one
+    // of the item stands there: the bag may have picked up another meanwhile. One another player put there first starts no timer of this one.
+    public static bool WentDown(int before, int have, bool facility, int presses, uint tookThen, uint tookNow, Func<bool> stands)
+        => have < before || facility && presses > 0 && tookNow != tookThen && stands();
 
     // the reason a water-only item has no spot in the window (no known water there) — the options' "none" sentence
     public static string WaterOnlyNote(string item, int waterSpots, int searchR) =>

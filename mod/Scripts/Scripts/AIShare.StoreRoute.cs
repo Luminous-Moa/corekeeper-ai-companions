@@ -6,8 +6,10 @@
 //   RoledDepositIn     4-1: DepositChestIn's one added line — the deposit / tidy / smelt-output chest by the roles (rank 0..5, keep never)
 //   ChestStoredRole    4-2 rank 3 (review-k12 B3): a confirmed store into a spare makes it the item's group's next chest (NoteStored's line)
 //   StoreScope / StoreRouteExpand / StoreRouteAgain / RouteStepRoomOk / CodeStoreRepick  4-3-2: the plan side's facts (AIPlanner.StoreRoute)
-//   HostStoreRoute / HostStoreBound / HostStoreNext  4-3-3 (N5, 재검수 B'5): the host's /ai goal 보관 <item> to its role chest, the rest after
-//   StoreRoledChests   4-3-3: the host's /ai goal 보관 with no item — every item to its role chest first (ScriptChestErrand)
+//   HostStoreRoute / HostStoreBound / HostStoreNext  4-3-3 (N5, 재검수 B'5): the host's /ai goal 보관 <item> to its role chest, the rest after (a
+//                      chest named: as asked; an area: its chests only)
+//   StoreRoledChests   4-3-3: the host's /ai goal 보관 with no item — every item to its role chest first (ScriptChestErrand);
+//                      StoreRoledChestsFor: the same for a goal's where (an area: the chests inside it only)
 //   SortFullAt / PrepStoreOk / QuickStackOff  3-7 1 · 4 and 4-3-4: no 'any chest' line into a sorted base (direct store, walk to a
 //                      remembered chest, the three quick stacks)
 using System;
@@ -83,13 +85,12 @@ public static partial class AIShare
     private static void ChestStoredRole(World world, int x, int y, ObjectID item, int n)
     {
         if (!AITestSwitches.ChestSortActive || n <= 0 || item == ObjectID.None) return;
-        SortTouch(x, y);   // K7 (5-4): a member's put explains the chest's change (not the host's)
         try
         {
             if (!AIChestSortBase.BaseAt(x, y, out var b) || !RoledOn(world, b, out var rows, out var roles, fresh: true)) return;
             var row = AIStoreRoute.RowAt(rows, x, y);
             int g = AIChestSortFacts.Group(world, item);
-            if (row == null || g < 1 || roles.Keep(row.Key) || !roles.Spare(row.Key)) return;
+            if (row == null || g < 1 || !roles.Seen.Contains(row.Key) || roles.Keep(row.Key) || !roles.Spare(row.Key)) return;   // Seen: a chest the ledger has not taken in gets no role yet
             if (AIChestSort.TakeSpare(roles, row.Key, g, Unix))
             { AIPlayerSpikeMod.Log($"CHEST-ROLES {b.Id}: {row.Key} → {roles.Label(row.Key)} ({item} {n} put into the spare)"); _rolesDirty = true; SaveRoles(); }
         }
@@ -97,8 +98,8 @@ public static partial class AIShare
     }
 
     // ---------------------------------------------------------------- 4-3 the store steps
-    // the base a store's where points at: chest:x,y / an area → that tile's base (none outside every base); base / base:area → the main base;
-    // none → the base I stand in, else the main base
+    // the base a store's where points at: chest:x,y → that tile's base, an area → the base of a chest I know in it, the main base's first
+    // (none outside every base); base / base:area → the main base; none → the base I stand in, else the main base
     internal static bool StoreBase(World server, Entity player, string where, out ShareBase b)
     {
         b = default;
@@ -117,7 +118,13 @@ public static partial class AIShare
             foreach (var sb in SharedBases()) if (!sb.Main && sb.X == px && sb.Y == py) { b = sb; return true; }
             return false;
         }
-        if (AIChestAreas.IsArea(where)) return AIChestAreas.Parse(where, out int2 min, out int size) && AIChestSortBase.BaseAt(min.x + size / 2f, min.y + size / 2f, out b);
+        if (AIChestAreas.IsArea(where))
+        {
+            bool found = false;
+            foreach (var c in AIBase.KnownChests())
+                if (!(found && b.Main) && AIChestAreas.Holds(where, c.tile) && AIChestSortBase.BaseAt(c.tile.x, c.tile.y, out var at) && (!found || at.Main)) { b = at; found = true; }
+            return found;
+        }
         return AIPlanCode.TileOf(where, out int x, out int y) && AIChestSortBase.BaseAt(x, y, out b);
     }
     // 8-1 27: the scope a store's where points at (None when off / outside every base)
@@ -130,23 +137,36 @@ public static partial class AIShare
     // 검수 review-k5 F2: an item word as the goal path reads it (AIBrain.TryItemPublic: the ObjectID name, any case, the other names) → the
     // ObjectID name the bag rows carry; null: not an item
     internal static string StoreItemName(string word) => !string.IsNullOrEmpty(word) && AIBrain.TryItemPublic(word, out ObjectID id, out _) && id != ObjectID.None ? id.ToString() : null;
+    // a store naming both an item and a bag slot, that slot not holding the item now
+    internal static bool StoreSlotLacksItem(World server, Entity player, PlanStep st)
+        => st.Do == "store" && st.Slot >= 0 && StoreItemName(st.Item) is string item && !(AIInventory.Read(server, player, st.Slot, out var x) && x.objectID.ToString() == item);
     // 검수 review2 B'3: what a store may put — one row per bag slot (a slot named: that slot; an item named: its slots, food too; none: what
     // AIBase.Storable stores), with its group and stack size
     internal static List<StoreItem> StoreItemsNow(World server, Entity player, StoreAsk ask)
     {
         var l = new List<StoreItem>();
-        StoreItem Row(ObjectID id, int n, int slot) { var f = AIChestSortFacts.Read(server, id); return new StoreItem { Item = id.ToString(), N = n, Stack = f.Stack, Group = AIChestSort.Group(f), Slot = slot }; }
+        void Add(int slot)
+        {
+            if (!AIInventory.Read(server, player, slot, out var x) || x.objectID == ObjectID.None) return;
+            var f = AIChestSortFacts.Read(server, x.objectID); int n = AIInventory.Quantity(x);
+            l.Add(new StoreItem { Item = x.objectID.ToString(), N = n, Stack = f.Stack, Group = AIChestSort.Group(f), Slot = slot, Parts = new List<StackPart> { new StackPart { Key = AIInventory.KeyOf(x), N = n } } });
+        }
         if (ask == null) return l;
-        if (ask.Slot >= 0) { if (AIInventory.Read(server, player, ask.Slot, out var x) && x.objectID != ObjectID.None) l.Add(Row(x.objectID, AIInventory.Quantity(x), ask.Slot)); return l; }
         ObjectID filter = ObjectID.None;
         if (!string.IsNullOrEmpty(ask.Item) && !AIBrain.TryItemPublic(ask.Item, out filter, out _)) return l;   // F2: the goal path's reading
-        foreach (var (slot, id, amount) in AIBase.Storable(server, player, filter)) l.Add(Row(id, amount, slot));
+        if (ask.Slot >= 0)   // a slot holding another item than the one asked gives nothing
+        {
+            if (filter == ObjectID.None || AIInventory.Read(server, player, ask.Slot, out var held) && held.objectID == filter) Add(ask.Slot);
+            return l;
+        }
+        foreach (var (slot, _, _) in AIBase.Storable(server, player, filter)) Add(slot);
         return l;
     }
     // 4-3-2 2: a store step (an LLM step, or a route step expanded again: moved = what it put) into role chests — null: not the sorted base
     // (an outpost, outside every base, off: as named). The result's Next says what the gate does (Run / OldPath / Blocked / Done)
     // avoid: a chest left out this time (a route step just blocked there — no way known, or its room was not as the table said)
-    internal static ExpandResult StoreRouteExpand(World server, Entity player, PlanStep st, int moved, out StoreAsk ask, string avoid = null, ICollection<string> avoidedChests = null, bool clearNamedKey = false, bool forceUnused = false)
+    // asked: the where of the step a route step came from (null: st's own) — an area: only the chests in it
+    internal static ExpandResult StoreRouteExpand(World server, Entity player, PlanStep st, int moved, out StoreAsk ask, string avoid = null, ICollection<string> avoidedChests = null, string asked = null)
     {
         ask = null;
         if (!AITestSwitches.ChestSortActive || st == null || server == null) return null;
@@ -154,16 +174,21 @@ public static partial class AIShare
         // 검수 review-k5 F2: the item read as the goal path reads it (TryItemPublic: case, other names) — one not read: as named (the goal says why)
         if (!string.IsNullOrEmpty(st.Item) && st.Item != "null" && st.Item != "none" && StoreItemName(st.Item) == null) return null;
         var f = RoledFacts(server, b, fresh: true);
-        ask = AIStoreRoute.AskOf(st, f.rows, moved, StoreItemName);
-        if (ask == null) return new ExpandResult { Status = ExpandStatus.NothingToStore, Named = st.Where ?? "" };
-        bool origUnused = forceUnused || (!clearNamedKey && ask.NamedKey != null && f.roles != null && f.roles.IsUnused(ask.NamedKey));
-        ask.ForceUnused = origUnused;
-        var rows = AIStoreRoute.FilterAvoided(f.rows, avoid, avoidedChests);
-        if (avoid != null || clearNamedKey) ask.NamedKey = null;
-        float3 p = AIBody.Pos(server, player);
-        return AIChestSort.Expand(ask, StoreItemsNow(server, player, ask), rows, f.roles, f.live, p.x, p.z, (cx, cy) => AIWayLayer.Memory.ChestRank(new int2(cx, cy)));
+        ask = AIStoreRoute.AskOf(st, moved, StoreItemName);
+        if (ask == null) return new ExpandResult { Status = ExpandStatus.NothingToStore };
+        return ExpandIn(server, player, asked ?? st.Where, ask, StoreItemsNow(server, player, ask), f, avoid, avoidedChests);
     }
-    // Expands remaining capped/overflow items into the same base while preserving avoided chests, [안 씀] origin constraint, and way-rank ordering.
+    // the expansion over the base's rows less the avoided chests, an area named: its chests only
+    private static ExpandResult ExpandIn(World server, Entity player, string asked, StoreAsk ask, List<StoreItem> items, (List<SortChest> rows, ChestRoleTable roles, bool live) f, string avoid, ICollection<string> avoidedChests)
+    {
+        var within = AIChestAreas.TilesOf(asked);
+        var rows = AIStoreRoute.FilterAvoided(f.rows, avoid, avoidedChests, within);
+        float3 p = AIBody.Pos(server, player);
+        var r = AIChestSort.Expand(ask, items, rows, f.roles, f.live, p.x, p.z, (cx, cy) => AIWayLayer.Memory.ChestRank(new int2(cx, cy)));
+        r.InArea = within != null;
+        return r;
+    }
+    // Expands remaining capped/overflow items into the same base while preserving avoided chests and way-rank ordering.
     internal static ExpandResult StoreRouteAgain(World server, Entity player, StoreRouteOrigin o, ExpandResult last)
     {
         if (!AITestSwitches.ChestSortActive || o?.Step == null || !AIStoreRoute.HasMore(last)) return null;
@@ -172,9 +197,7 @@ public static partial class AIShare
         var bag = StoreItemsNow(server, player, new StoreAsk { Item = o.Ask?.Item, Slot = o.Ask?.Slot ?? -1 });
         var items = AIStoreRoute.AgainItems(last, bag, o.Ask);
         if (items.Count == 0) return null;
-        var rows = AIStoreRoute.FilterAvoided(f.rows, null, o.AvoidedChests);
-        float3 p = AIBody.Pos(server, player);
-        return AIChestSort.Expand(new StoreAsk { Named = o.Ask?.Named ?? "", ForceUnused = o.OriginUnused }, items, rows, f.roles, f.live, p.x, p.z, (cx, cy) => AIWayLayer.Memory.ChestRank(new int2(cx, cy)));
+        return ExpandIn(server, player, o.Step.Where, new StoreAsk(), items, f, null, o.AvoidedChests);
     }
     // 4-3-2 3 (8-1 28): a route step's chest still takes what it puts (true when the table is not Live now: the step as planned)
     internal static bool RouteStepRoomOk(World server, Entity player, PlanStep st)
@@ -186,11 +209,12 @@ public static partial class AIShare
             var f = RoledFacts(server, b, fresh: true); if (!f.live) return true;
             int need = st.Count > 0 ? st.Count : AIInventory.Available(server, player, id) - Math.Max(0, st.Keep);
             if (need <= 0) return true;   // nothing to put: it ends at once as done
-            return AIStoreRoute.RoomFor(f.rows, st.Where, st.Item, AIChestSortFacts.Read(server, id).Stack, need);
+            return AIStoreRoute.RoomFor(f.rows, st.Where, st.Item, AIChestSortFacts.Read(server, id).Stack, need, AIInventoryMenu.StoreParts(server, player, id, st.Slot), new StackKey((int)id));
         }
         catch (Exception e) { AIPlayerSpikeMod.LogError("chestsort: route step room check failed (as planned)", e); return true; }
     }
-    // Re-picks a code store step's chest when full or when its current chest has a failure-memory rank > 0.
+    // The chest a code store step about to start goes to when its own is full, gone from the table or has a failure-memory rank > 0 (null: its
+    // own). count: the step's, or what the chest takes when that is less than what is to be put.
     internal static string CodeStoreRepick(World server, Entity player, PlanStep st, out int count, out bool skipNoAlt, out StepWhy skipWhy, bool tidyOnly = false)
     {
         count = st?.Count ?? 0;
@@ -209,20 +233,26 @@ public static partial class AIShare
             bool wayBlocked = AIWayLayer.Memory.ChestRank(new int2(x, y)) > 0;
             bool roledOn = RoledOn(server, b, out var rows, out _, fresh: true);
             bool chestMissing = roledOn && AIStoreRoute.RowAt(rows, x, y) == null;
-            bool roomOk = !roledOn || (!chestMissing && AIStoreRoute.RoomFor(rows, st.Where, st.Item, AIChestSortFacts.Read(server, id).Stack, 1));
-            if (!wayBlocked && roomOk) return null;
-            float3 p = AIBody.Pos(server, player);
-            int maxRank = wayBlocked && (!tidyOnly || roomOk) ? 0 : 2;
-            var spot = DepositChestInInternal(server, player, id, p.x, p.z, b, maxRank: maxRank, mainOwnedOnly: tidyOnly);
-            if (spot == null || spot.Key == st.Where)
+            int room = roledOn ? AIStoreRoute.RoomOf(rows, st.Where, st.Item, AIChestSortFacts.Read(server, id).Stack, AIInventoryMenu.StoreParts(server, player, id, st.Slot), new StackKey((int)id)) : int.MaxValue;
+            bool roomOk = room > 0;
+            string key = null;
+            if (wayBlocked || !roomOk)
             {
-                if (!roomOk) { skipNoAlt = true; skipWhy = chestMissing ? StepWhy.ChestUnknown : StepWhy.NoChestRoom; }
-                else if (wayBlocked && !tidyOnly) skipNoAlt = true;
-                if (skipNoAlt && skipWhy == StepWhy.None) skipWhy = StepWhy.ChestNoWay;
-                return null;
+                float3 p = AIBody.Pos(server, player);
+                int maxRank = wayBlocked && (!tidyOnly || roomOk) ? 0 : 2;
+                var spot = DepositChestInInternal(server, player, id, p.x, p.z, b, maxRank: maxRank, mainOwnedOnly: tidyOnly);
+                if (spot != null && spot.Key != st.Where) { key = spot.Key; room = DepositRoom(spot, id); }
+                else
+                {
+                    if (!roomOk) { skipNoAlt = true; skipWhy = chestMissing ? StepWhy.ChestUnknown : StepWhy.NoChestRoom; }
+                    else if (wayBlocked && !tidyOnly) { skipNoAlt = true; skipWhy = StepWhy.ChestNoWay; }
+                    if (skipNoAlt) return null;
+                }
             }
-            if (count > 0) count = Math.Max(1, Math.Min(count, DepositRoom(spot, id)));
-            return spot.Key;
+            int need = AIInventory.Available(server, player, id) - Math.Max(0, st.Keep);
+            if (st.Count > 0) need = Math.Min(need, st.Count);
+            if (room < need) count = room;
+            return key;
         }
         catch (Exception e) { AIPlayerSpikeMod.LogError("chestsort: code store re-pick failed (as planned)", e); return null; }
     }
@@ -247,13 +277,13 @@ public static partial class AIShare
     {
         string me = AIAgent.Cur?.Name ?? "";
         _hostStore.Remove(me);
-        if (!AITestSwitches.ChestSortActive) return true;
+        if (!AITestSwitches.ChestSortActive || !owedRouted && AIChestAreas.NamesChest(destination)) return true;   // a chest named: as asked
         try
         {
             var r = StoreRouteExpand(server, player, new PlanStep("store", item.ToString(), n, destination, keep, slot), 0, out _);
             if (r == null) return true;   // an outpost / outside every base: as named (2-4)
             var next = r.Next;
-            AIPlayerSpikeMod.Log($"STORE-ROUTE {me}: host store {item} {(n > 0 ? n.ToString() : "")} {destination}: {(next == ExpandNext.Run ? string.Join(", ", r.Steps.ConvertAll(s => $"{s.Item} {s.Count}{(s.Keep >= 0 ? " keep " + s.Keep : "")}→{s.Label} {s.X},{s.Y}")) : r.Unchanged ? "the chest named is its role chest" : r.Why)}");
+            AIPlayerSpikeMod.Log($"STORE-ROUTE {me}: host store {item} {(n > 0 ? n.ToString() : "")} {destination}: {(next == ExpandNext.Run ? string.Join(", ", r.Steps.ConvertAll(s => $"{s.Item} {s.Count}{(s.Keep >= 0 ? " keep " + s.Keep : "")}→{s.Label} {s.X},{s.Y}")) : r.Why)}");
             if (next == ExpandNext.Blocked && owedRouted) { AIPlayerSpikeMod.Reply("보관: " + OwedHostBlocked(server, player, item, n, keep, slot, r, destination)); return false; }   // merge-bs (HEAD 결정): held, the owed stays
             if (next == ExpandNext.Blocked)
             {
@@ -264,7 +294,7 @@ public static partial class AIShare
                 AIPlayerSpikeMod.Reply($"AI 목표 안 걸음: {why.Substring("store: ".Length)}", ChatKind.Status);
                 return false;
             }
-            if (next != ExpandNext.Run) return true;   // the old path (table not read, no roles), the chest named, nothing to put: as asked
+            if (next != ExpandNext.Run) return true;   // the old path (table not read, no roles), nothing to put: as asked
             AIStoreRoute.HostGoalOf(r.Steps[0], r.Steps.Count == 1, out destination, out n, out keep);
             var h = new HostStore { R = r, Item = item, Slot = slot };
             h.Next.AddRange(AIStoreRoute.HostNext(r));
@@ -309,7 +339,16 @@ public static partial class AIShare
     // chests next (live ⑥: Fiber ended '넣을 상자 없음' at a full outpost with room at the main base). false: the main base does not decide either
     public static bool StoreRoledChestsMain(World world, Entity player, List<ObjectID> items, out List<(AIBase.ChestMem m, ObjectID it)> picks, ChestBlocks blocks = null)
         => StoreRoledChestsOf(world, player, items, "base", out picks, blocks);
-    private static bool StoreRoledChestsOf(World world, Entity player, List<ObjectID> items, string where, out List<(AIBase.ChestMem m, ObjectID it)> picks, ChestBlocks blocks = null)
+    // The picks for a store goal's where: an area named — of that area's base, the chests inside the area only; the base words — the main
+    // base; else the base I stand in. false: the roles do not decide there
+    public static bool StoreRoledChestsFor(World world, Entity player, string where, List<ObjectID> items, out List<(AIBase.ChestMem m, ObjectID it)> picks, ChestBlocks blocks = null)
+    {
+        var within = AIChestAreas.TilesOf(where);
+        if (within != null) return StoreRoledChestsOf(world, player, items, where, out picks, blocks, within);
+        return AIInventory.IsBaseWhere(where) ? StoreRoledChestsMain(world, player, items, out picks, blocks) : StoreRoledChests(world, player, items, out picks, blocks);
+    }
+    // within: the only tiles a chest may be at (null: any of the base's)
+    private static bool StoreRoledChestsOf(World world, Entity player, List<ObjectID> items, string where, out List<(AIBase.ChestMem m, ObjectID it)> picks, ChestBlocks blocks = null, Func<int, int, bool> within = null)
     {
         picks = new List<(AIBase.ChestMem, ObjectID)>();
         if (!AITestSwitches.ChestSortActive || items == null) return false;
@@ -319,7 +358,7 @@ public static partial class AIShare
             float3 p = AIBody.Pos(world, player);
             foreach (var it in items)
             {
-                var spot = DepositChestInInternal(world, player, it, p.x, p.z, b, fresh: false, blocks: blocks);
+                var spot = DepositChestInInternal(world, player, it, p.x, p.z, b, fresh: false, blocks: blocks, within: within);
                 if (spot == null) continue;
                 var m = AIBase.KnownChests().Find(c => c.tile.x == spot.X && c.tile.y == spot.Y);
                 if (m != null) picks.Add((m, it));

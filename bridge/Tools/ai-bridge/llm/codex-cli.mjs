@@ -8,7 +8,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { run } from './run.mjs';
 import { result, validMs, runFailure, tail } from './result.mjs';
-import { platformProblem, localNoProxy, SETUP_DIR } from './home.mjs';
+import { platformProblem, SETUP_DIR } from './home.mjs';
 
 export const PLATFORM_PKG = '@openai/codex-win32-x64';
 export const EXE_IN_PKG = path.join('vendor', 'x86_64-pc-windows-msvc', 'bin', 'codex.exe');
@@ -44,9 +44,20 @@ export function codexSeedArgs({ model, effort, outFile }) {
   return codexArgs({ model, effort, outFile }).filter((a) => a !== '--ephemeral');
 }
 
-export function codexForkArgs({ model, effort, outFile, threadId }) {
+export function codexForkArgs({ model, effort, outFile, threadId, persist = false }) {
   return ['exec', 'fork', '-m', model, '-c', `model_reasoning_effort="${effort || 'low'}"`,
-    '--skip-git-repo-check', '--ignore-user-config', '--ephemeral',
+    '--skip-git-repo-check', '--ignore-user-config', ...(persist ? [] : ['--ephemeral']),
+    '--disable', 'shell_tool', '--disable', 'computer_use', '--disable', 'browser_use', '--disable', 'apps',
+    '-c', 'web_search="disabled"', '-c', 'windows.sandbox="unelevated"',
+    '-c', 'skills.include_instructions=false', '-c', 'skills.bundled.enabled=false',
+    '-c', 'include_permissions_instructions=false', '-c', 'include_collaboration_mode_instructions=false',
+    '-c', 'include_environment_context=false', '-c', 'include_apps_instructions=false', '-c', 'project_doc_max_bytes=0',
+    '--json', '-o', outFile, threadId, '-'];
+}
+
+export function codexResumeArgs({ model, effort, outFile, threadId }) {
+  return ['exec', 'resume', '-m', model, '-c', `model_reasoning_effort="${effort || 'low'}"`,
+    '--skip-git-repo-check', '--ignore-user-config',
     '--disable', 'shell_tool', '--disable', 'computer_use', '--disable', 'browser_use', '--disable', 'apps',
     '-c', 'web_search="disabled"', '-c', 'windows.sandbox="unelevated"',
     '-c', 'skills.include_instructions=false', '-c', 'skills.bundled.enabled=false',
@@ -76,12 +87,28 @@ export function deltaUsage(raw, seedUsage) {
   };
 }
 
+const THREAD_USAGE_MAX = 128;
 const seedCache = new Map();
 const inFlightSeeds = new Map();
+const threadUsageCache = new Map();   // `${resolvedHome}\0${threadId}` -> latest cumulative raw usage reported by Codex
 export function clearSeedCache() {
   seedCache.clear();
+  threadUsageCache.clear();
   for (const entry of inFlightSeeds.values()) entry.ac.abort();
   inFlightSeeds.clear();
+}
+
+const threadUsageKeyOf = (home, threadId) => `${path.resolve(String(home || ''))}\0${threadId}`;
+
+function rememberThreadUsage(home, threadId, rawUsage) {
+  if (!home || !threadId || !rawUsage) return;
+  const k = threadUsageKeyOf(home, threadId);
+  threadUsageCache.delete(k);
+  threadUsageCache.set(k, rawUsage);
+  while (threadUsageCache.size > THREAD_USAGE_MAX) {
+    const oldest = threadUsageCache.keys().next().value;
+    threadUsageCache.delete(oldest);
+  }
 }
 
 const seedKeyOf = (bin, home, model, effort, system) => {
@@ -157,8 +184,9 @@ async function ensureSeed({ key, bin, model, effort, system, deadline, signal, h
         if (r.timedOut || r.spawnErr) return { fallback: true };
         if (r.code === 0) {
           const threadId = threadIdOf(r.out);
-          if (!threadId) return { fallback: true };
-          const seed = { threadId, usage: usageOf(r.out) };
+          const seedUsage = usageOf(r.out);
+          if (!threadId || !seedUsage) return { fallback: true };
+          const seed = { threadId, usage: seedUsage };
           touchSeed(key, seed);
           return { seed };
         }
@@ -203,12 +231,16 @@ export function failureOf(text) {
   return null;
 }
 
-function parseRunResult(r, outFile, seedUsage = null) {
+function parseRunResult(r, outFile, seedUsage = null, rawUsage = usageOf(r.out), { cleanOut = false, overrideUsage = undefined } = {}) {
   const failed = runFailure(r, 'codex');
-  if (failed) return result(failed);
+  if (failed) {
+    if (cleanOut) { try { fs.rmSync(outFile, { force: true }); } catch { /* */ } }
+    return result(failed);
+  }
   let text = '';
   try { text = fs.readFileSync(outFile, 'utf8'); } catch { /* no answer file */ }
-  const usage = deltaUsage(usageOf(r.out), seedUsage);
+  if (cleanOut) { try { fs.rmSync(outFile, { force: true }); } catch { /* */ } }
+  const usage = overrideUsage !== undefined ? overrideUsage : deltaUsage(rawUsage, seedUsage);
   if (r.code === 0 && text.trim()) return result({ text, usage });
   // a failure: the events say why; stderr (codex's own log lines) only when they do not
   const why = errorOf(r.out);
@@ -219,49 +251,196 @@ function parseRunResult(r, outFile, seedUsage = null) {
   return { ...result({ ...f, raw }), usage };
 }
 
+function toLayerUsage(u) {
+  if (!u || typeof u !== 'object') return null;
+  const n = (x) => Number(x) || 0;
+  return {
+    input: n(u.input_tokens),
+    cached: n(u.cached_input_tokens),
+    cache_write: null,
+    output: n(u.output_tokens),
+    reasoning: n(u.reasoning_output_tokens),
+  };
+}
+
+// Reads the last token_count (both total_token_usage and last_token_usage) recorded in a persisted rollout file.
+function readRolloutUsagePair(home, threadId) {
+  if (!home || !threadId) return null;
+  const sessionsRoot = safeSubdir(home, 'codex-home', 'sessions');
+  if (!sessionsRoot) return null;
+  const listDesc = (dir, re) => {
+    try {
+      return fs.readdirSync(dir, { withFileTypes: true })
+        .filter((e) => !e.isSymbolicLink() && e.isDirectory() && re.test(e.name))
+        .map((e) => e.name)
+        .sort((a, b) => b.localeCompare(a))
+        .map((name) => path.join(dir, name));
+    } catch { return []; }
+  };
+  for (const yDir of listDesc(sessionsRoot, YEAR_DIR_RE)) {
+    for (const mDir of listDesc(yDir, TWO_DIGIT_DIR_RE)) {
+      for (const dDir of listDesc(mDir, TWO_DIGIT_DIR_RE)) {
+        let entries;
+        try { entries = fs.readdirSync(dDir, { withFileTypes: true }); } catch { continue; }
+        for (const e of entries) {
+          if (e.isSymbolicLink() || !e.isFile() || !ROLLOUT_FILE_RE.test(e.name)) continue;
+          if (!e.name.endsWith(`-${threadId}.jsonl`) && e.name !== `rollout-${threadId}.jsonl`) continue;
+          try {
+            const full = path.join(dDir, e.name);
+            const st = fs.lstatSync(full);
+            if (st.isSymbolicLink() || !st.isFile()) continue;
+            const lines = fs.readFileSync(full, 'utf8').split('\n');
+            for (let i = lines.length - 1; i >= 0; i--) {
+              const l = lines[i].trim();
+              if (!l || !l.includes('"token_count"')) continue;
+              let j; try { j = JSON.parse(l); } catch { continue; }
+              const info = j?.payload?.type === 'token_count' ? j.payload?.info : null;
+              if (info && typeof info === 'object' && (info.total_token_usage || info.last_token_usage)) {
+                return {
+                  total: toLayerUsage(info.total_token_usage),
+                  last: toLayerUsage(info.last_token_usage),
+                };
+              }
+            }
+          } catch { /* unreadable rollout file */ }
+        }
+      }
+    }
+  }
+  return null;
+}
+
+function getThreadUsage(home, threadId) {
+  if (!home || !threadId) return null;
+  const k = threadUsageKeyOf(home, threadId);
+  if (threadUsageCache.has(k)) {
+    const u = threadUsageCache.get(k);
+    rememberThreadUsage(home, threadId, u);
+    return u === 'unknown' ? { unknown: true, pair: null } : { unknown: false, usage: u };
+  }
+  const pair = readRolloutUsagePair(home, threadId);
+  if (pair?.total) {
+    rememberThreadUsage(home, threadId, pair.total);
+    return { unknown: false, usage: pair.total };
+  }
+  return { unknown: true, pair };
+}
+
+function syncThreadUsageAfterRun(home, threadId, rawUsage, exitCode) {
+  if (!home || !threadId) return;
+  if (rawUsage) rememberThreadUsage(home, threadId, rawUsage);
+  else if (exitCode === 0) rememberThreadUsage(home, threadId, 'unknown');
+}
+
 // One call in cwd (the call's own folder). Resolves {ok, text, usage, error, detail, detail_raw}; never throws.
 // bin: the binary, or [binary, ...arguments before the CLI's own] (tests run a node script that way).
-// proxy: a local recording proxy's address (setup's verify only): codex sends its requests there, uncompressed.
-// useSeed: reuse a per-(model,effort,system) seed session via `exec fork --ephemeral` so OpenAI caches the system prompt.
+// useSeed: reuse a per-(model,effort,system) seed session via `exec fork` so OpenAI caches the system prompt.
 // noSeed: skip ensureSeed even when useSeed is true (used by judge:* to avoid 45s seed overhead and /v1/plan seed eviction).
-export async function call({ bin = codexBin(), model, effort, system, turn, turnPrefix = '', noSeed = false, timeoutMs, signal, cwd, home, proxy, useSeed = false } = {}) {
+// session: {persist, resumeId} — Turn 1 opens a persisted thread (from seed fork or direct exec), Turn 2+ runs `exec resume`.
+export async function call({ bin = codexBin(), model, effort, system, turn, turnPrefix = '', noSeed = false, session = null, timeoutMs, signal, cwd, home, useSeed = false } = {}) {
   if (!validMs(timeoutMs)) return result({ error: 'spawn', detail: 'spawn: 시간 한도 없음' });
   if (!cwd || !home) return result({ error: 'spawn', detail: 'spawn: 호출 폴더 없음' });
   const missing = binProblem(bin);
   if (missing) return result({ error: 'spawn', detail: missing });
   if (signal?.aborted) return result({ error: 'aborted', detail: 'aborted: 호출이 취소됨' });
-  const outFile = path.join(cwd, 'reply.txt');
+  const resumeId = typeof session?.resumeId === 'string' ? session.resumeId.trim() : '';
+  const persist = !!(session?.persist || resumeId);
+  // Use a fresh per-call UUID output filename whenever `cwd` is a reused persistent session folder so stale replies can never collide.
+  const outFile = persist ? path.join(cwd, `reply-${crypto.randomUUID()}.txt`) : path.join(cwd, 'reply.txt');
+  const clearOut = () => {
+    try { fs.rmSync(outFile, { force: true }); return !fs.existsSync(outFile); }
+    catch { return !fs.existsSync(outFile); }
+  };
   const [exe, ...pre] = [].concat(bin);
-  const addEnv = { ...codexEnv({ home }), ...(proxy ? { NO_PROXY: localNoProxy() } : {}) };
+  const addEnv = codexEnv({ home });
   const deadline = Date.now() + timeoutMs;
   const effectiveTurn = turnPrefix ? `${turnPrefix}\n\n${turn}` : turn;
+  const withSid = (res, sid) => (persist ? { ...res, session_id: sid || null } : res);
+
+  if (resumeId) {
+    const prevState = getThreadUsage(home, resumeId);
+    const prevRaw = prevState?.unknown ? null : (prevState?.usage || null);
+    const preLastJson = prevState?.pair?.last ? JSON.stringify(prevState.pair.last) : '';
+    const preTotalJson = prevState?.pair?.total ? JSON.stringify(prevState.pair.total) : '';
+    const rArgs = codexResumeArgs({ model, effort, outFile, threadId: resumeId });
+    if (!clearOut()) return withSid(result({ error: 'spawn', detail: 'spawn: 이전 응답 파일을 지우지 못함' }), null);
+    const r = await run({ bin: exe, args: [...pre, ...rArgs], stdin: effectiveTurn, cwd, addEnv, timeoutMs, signal });
+    const rawUsage = usageOf(r.out);
+    const actualTid = threadIdOf(r.out);
+    const tidMatches = actualTid === resumeId;
+    let overrideUsage;
+    if (!prevRaw) {
+      let recoveredLast = null;
+      if (tidMatches && !prevState?.pair) {
+        const postPair = readRolloutUsagePair(home, resumeId);
+        if (postPair?.last && (JSON.stringify(postPair.last) !== preLastJson || JSON.stringify(postPair.total) !== preTotalJson)) {
+          recoveredLast = postPair.last;
+        }
+      }
+      overrideUsage = recoveredLast;
+    }
+    const res = parseRunResult(r, outFile, prevRaw, rawUsage, { cleanOut: true, overrideUsage });
+    if (tidMatches) syncThreadUsageAfterRun(home, resumeId, rawUsage, r.code);
+    if (res.ok && !tidMatches) {
+      rememberThreadUsage(home, resumeId, 'unknown');
+      return withSid({
+        ...result({ error: 'server', detail: 'server error: codex 세션 재개 ID가 일치하지 않음', raw: `expected ${resumeId}, got ${actualTid || 'none'}` }),
+        usage: null,
+      }, null);
+    }
+    return withSid(res, tidMatches ? resumeId : null);
+  }
 
   const runDirect = async (ms) => {
-    const args = codexArgs({ model, effort, outFile });
-    if (proxy) args.splice(1, 0, '-c', `openai_base_url="${proxy}/backend-api/codex"`, '--disable', 'enable_request_compression');
+    const args = persist ? codexSeedArgs({ model, effort, outFile }) : codexArgs({ model, effort, outFile });
+    if (!clearOut()) return withSid(result({ error: 'spawn', detail: 'spawn: 이전 응답 파일을 지우지 못함' }), null);
     const r = await run({ bin: exe, args: [...pre, ...args], stdin: system + SEPARATOR + effectiveTurn, cwd, addEnv, timeoutMs: ms, signal });
-    return parseRunResult(r, outFile);
+    const rawUsage = usageOf(r.out);
+    const res = parseRunResult(r, outFile, null, rawUsage, { cleanOut: persist });
+    if (!persist) return res;
+    const tid = threadIdOf(r.out);
+    if (res.ok && !tid) {
+      return withSid({
+        ...result({ error: 'server', detail: 'server error: codex 세션 ID를 받지 못함', raw: 'missing thread.started' }),
+        usage: res.usage,
+      }, null);
+    }
+    if (tid) syncThreadUsageAfterRun(home, tid, rawUsage, r.code);
+    return withSid(res, tid);
   };
 
-  if (useSeed && !noSeed && !proxy && typeof system === 'string' && system.length >= MIN_SEED_CHARS) {
+  if (useSeed && !noSeed && typeof system === 'string' && system.length >= MIN_SEED_CHARS) {
     const key = seedKeyOf(bin, home, model, effort, system);
     const ensured = await ensureSeed({ key, bin, model, effort, system, deadline, signal, home });
-    if (ensured.aborted) return result({ error: 'aborted', detail: 'aborted: 호출이 취소됨' });
-    if (ensured.timedOut) return result({ error: 'timeout', detail: 'timeout: codex 호출 시간 초과' });
-    if (ensured.fatal) return ensured.fatal;
+    if (ensured.aborted) return withSid(result({ error: 'aborted', detail: 'aborted: 호출이 취소됨' }), null);
+    if (ensured.timedOut) return withSid(result({ error: 'timeout', detail: 'timeout: codex 호출 시간 초과' }), null);
+    if (ensured.fatal) return withSid(ensured.fatal, null);
     const seed = ensured.seed;
     const remAfterSeed = deadline - Date.now();
     if (seed && remAfterSeed > 500) {
-      const fArgs = codexForkArgs({ model, effort, outFile, threadId: seed.threadId });
+      const fArgs = codexForkArgs({ model, effort, outFile, threadId: seed.threadId, persist });
+      if (!clearOut()) return withSid(result({ error: 'spawn', detail: 'spawn: 이전 응답 파일을 지우지 못함' }), null);
       const r = await run({ bin: exe, args: [...pre, ...fArgs], stdin: effectiveTurn, cwd, addEnv, timeoutMs: remAfterSeed, signal });
-      const res = parseRunResult(r, outFile, seed.usage);
-      if (res.ok || res.error === 'aborted' || res.error === 'timeout' || res.error === 'login' || res.error === 'limit') return res;
+      const rawUsage = usageOf(r.out);
+      const res = parseRunResult(r, outFile, seed.usage, rawUsage, { cleanOut: persist });
+      if (res.ok || res.error === 'aborted' || res.error === 'timeout' || res.error === 'login' || res.error === 'limit') {
+        if (!persist) return res;
+        const forkTid = threadIdOf(r.out);
+        if (res.ok && !forkTid) {
+          return withSid({
+            ...result({ error: 'server', detail: 'server error: codex 세션 ID를 받지 못함', raw: 'missing thread.started' }),
+            usage: res.usage,
+          }, null);
+        }
+        if (forkTid) syncThreadUsageAfterRun(home, forkTid, rawUsage, r.code);
+        return withSid(res, forkTid);
+      }
       if (seedCache.get(key) === seed) seedCache.delete(key);
-      try { fs.rmSync(outFile, { force: true }); } catch { /* */ }
+      clearOut();
     }
     const rem = deadline - Date.now();
-    if (signal?.aborted) return result({ error: 'aborted', detail: 'aborted: 호출이 취소됨' });
-    if (rem <= 500) return result({ error: 'timeout', detail: 'timeout: codex 호출 시간 초과' });
+    if (signal?.aborted) return withSid(result({ error: 'aborted', detail: 'aborted: 호출이 취소됨' }), null);
+    if (rem <= 500) return withSid(result({ error: 'timeout', detail: 'timeout: codex 호출 시간 초과' }), null);
     return runDirect(rem);
   }
 
@@ -340,6 +519,18 @@ export function pruneOldSeeds(home, options) {
   const keepCap = Number.isFinite(maxKeep) && maxKeep >= 0 ? Math.floor(maxKeep) : 20;
   const ageLimit = Number.isFinite(maxAgeMs) && maxAgeMs >= 0 ? maxAgeMs : 24 * 60 * 60 * 1000;
   const activeTids = new Set([...seedCache.values()].map((s) => s?.threadId).filter(Boolean));
+  const homePrefix = `${path.resolve(home)}\0`;
+  for (const k of threadUsageCache.keys()) {
+    if (k.startsWith(homePrefix)) {
+      const tid = k.slice(homePrefix.length);
+      if (tid) activeTids.add(tid);
+    }
+  }
+  if (opts.protectThreadIds && typeof opts.protectThreadIds[Symbol.iterator] === 'function') {
+    for (const rawTid of opts.protectThreadIds) {
+      if (typeof rawTid === 'string' && rawTid.trim()) activeTids.add(rawTid.trim());
+    }
+  }
   const hasInFlight = inFlightSeeds.size > 0;
   const activeSeedOuts = new Set([...inFlightSeeds.values()].map((e) => e?.seedOut).filter(Boolean));
 

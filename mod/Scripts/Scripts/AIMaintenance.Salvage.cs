@@ -137,7 +137,6 @@ public static partial class AIMaintenance
         string place = AIMaintenanceRules.SalvagePlace(AIInventory.IsCarried(world, player, slot), AIInventory.IsGear(world, player, slot), slot == AIInventory.HeldSlot(world, player), chosen);
         if (place != null) return place;
         if (!AIInventory.Read(world, player, slot, out item)) return "분해할 가방 칸을 읽을 수 없음";
-        if (AIShare.SortCarried(world, player, item.objectID)) return "정리 운반 중인 기지 공용 물건이라 분해하지 않음(곧 용도 상자에 넣음)";   // 상자분류정리 K7 review-k7 F2 (버리기 없음; off: never)
         string target = AIMaintenanceRules.SalvageTarget(goalItem, goalSlot, item.objectID.ToString(), slot, out string targetShape); if (target != null) { LastFailShape = targetShape; return target; }
         string last = LastTool(world, player, slot, item); if (last != null) return last;
         return SalvageKind(world, item);
@@ -280,7 +279,7 @@ public static partial class AIMaintenance
         // one salvage request per goal: after it was posted this goal never puts or posts again
         var ended = EndedFor(s, g);
         if (ended != null) { s.LastResult = ended.Fact + " 이 목표로는 다시 넣거나 분해하지 않음"; return null; }
-        if (s.Repair != null) { s.LastResult = PendingText(s.Repair) + "; 게시한 수리 요청 처리 확인 전 분해 없음"; return null; }
+        if (s.Repair != null) { s.LastResult = PendingText(s.Repair) + $"; 게시한 {AIMaintenanceRules.ModeWord(s.Repair.Request.Mode)} 요청 처리 확인 전 분해 없음"; return null; }
         if (s.Pending != null && s.Pending.Posted && QueueReady(world, player, s.Pending, false) != null) { s.LastResult = PendingText(s.Pending) + "; 자기 업그레이드/회수 요청 처리 확인 뒤 분해 가능"; return null; }
         var p = s.Salvage;
         if (p != null && (!p.PutConfirmed || p.PostedKind != "put")) { s.LastResult = SalvageText(p) + "; 게시한 분해대 요청의 처리·결과 확인 대기"; return null; }
@@ -381,7 +380,7 @@ public static partial class AIMaintenance
         var endedCheck = EndedFor(s, SalvageGoal());
         if (endedCheck != null) LastFailShape = (string.IsNullOrEmpty(endedCheck.FactShape) ? endedCheck.Fact : endedCheck.FactShape) + " 이 목표로는 다시 넣거나 분해하지 않음";
         var ended = EndedFor(s, SalvageGoal()); if (ended != null) return ended.Fact + " 이 목표로는 다시 넣거나 분해하지 않음";
-        if (s.Repair != null) return "기존 자기 수리 요청의 처리가 남아 있음";
+        if (s.Repair != null) return $"기존 자기 {AIMaintenanceRules.ModeWord(s.Repair.Request.Mode)} 요청의 처리가 남아 있음";
         if (s.Pending != null && s.Pending.Posted && QueueReady(world, player, s.Pending, false) != null) return "기존 자기 업그레이드/회수 요청의 처리가 남아 있음";
         if (!Station(world, player, request.Station, ObjectID.SalvageAndRepairStation, out var t, out _, out string reason) || math.any(t != request.Tile)) return reason ?? "선택 분해대 위치 변경";
         if (!SalvageInventory(world, request.Station, out _, out _, out reason)) return reason;

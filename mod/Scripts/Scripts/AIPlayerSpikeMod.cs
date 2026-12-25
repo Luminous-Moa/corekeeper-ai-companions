@@ -279,6 +279,7 @@ public partial class AIPlayerSpikeMod : IMod
         AIBaseAreaFlow.WorldMembers = () => { var on = AIWorldSettings.Members(AIPlayerSpikeMod.WorldId); var l = new List<(string, string)>(); foreach (var a in AIAgent.All) if (on.Contains(a.Id)) l.Add((a.Id, a.Name)); return l; };
         AIExpedition.ValuablePath = () => string.IsNullOrEmpty(WorldId) ? null : Path.Combine(AIMemory.CharDir(WorldId), ValuableStore.FileName);
         AIPlanner.AvoidPath = () => string.IsNullOrEmpty(WorldId) ? null : Path.Combine(AIMemory.CharDir(WorldId), AvoidStore.FileName);   // 실기 D7
+        AIPlanner.LockPath = () => string.IsNullOrEmpty(WorldId) ? null : Path.Combine(AIMemory.CharDir(WorldId), BagLockStore.FileName);
         // 기록 쪽 엮기 M2 L9 (2026-11-15): the world talk also on disk, AIPlayers/<world>/chat.jsonl (Core/AIChatLog AIChatFile),
         // only while this process hosts the world, through the shared record writer (its thread; never the main thread's IO)
         var chatFile = new AIChatFile
@@ -396,6 +397,7 @@ public partial class AIPlayerSpikeMod : IMod
             if (!string.IsNullOrEmpty(WorldIdNow)) AIDigFillDebtBook.EnsureWorld(WorldIdNow, Time.realtimeSinceStartup);
             try { using (AIFrameProf.Top("path")) AIPathWorker.Frame(server); } catch (Exception e) { LogError("path worker frame failed", e); }
             if (!string.IsNullOrEmpty(WorldIdNow)) try { AIFarmPlotBook.ObserveHostHoe(server); } catch (Exception e) { LogError("farm: host hoe observe failed", e); }
+            if (!string.IsNullOrEmpty(WorldIdNow)) try { AIFacilityDeath.Frame(server); } catch (Exception e) { LogError("facility death frame failed", e); }
         }
         // Every member has its own state machine; members that are off just sit in Stage.Disabled.
         // charsave 구현 3 (review G2): out of the hosted game every member leaves this frame — one records flush after the last
@@ -406,7 +408,10 @@ public partial class AIPlayerSpikeMod : IMod
             using (AIAgent.Enter(a))
             {
                 long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
+                // 3-지연.md: each character's whole tick is a top section of the frame profiler (any stage), with its state
+                if (!_profIds.TryGetValue(a.Name, out int pid)) _profIds[a.Name] = pid = AIFrameProf.Id("ai:" + a.Name, true);
                 AIFrameProf.EcsFirstOpen(true);   // waitdiag: this tick's first position read is timed as ecs.first
+                using (new AIFrameProf.Scope(pid))
                 try
                 {
                     Tick(hosted, server);
@@ -418,9 +423,6 @@ public partial class AIPlayerSpikeMod : IMod
                 }
                 AIFrameProf.EcsFirstOpen(false);
                 double tickMs = (System.Diagnostics.Stopwatch.GetTimestamp() - t0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
-                // 3-지연.md: each character's whole tick is a top section of the frame profiler (any stage), with its state
-                if (!_profIds.TryGetValue(a.Name, out int pid)) _profIds[a.Name] = pid = AIFrameProf.Id("ai:" + a.Name, true);
-                AIFrameProf.Add(pid, tickMs);
                 if (_stage == Stage.Walking)
                 {
                     a.TickMsSum += tickMs; a.TickN++; if (tickMs > a.TickMsMax) a.TickMsMax = tickMs;
@@ -504,7 +506,11 @@ public partial class AIPlayerSpikeMod : IMod
         }
         _stage = s;
         _stageSince = Time.realtimeSinceStartup;
+        if (s == Stage.Stopped) DropJoinReads();
     }
+
+    // What this join read ahead and nobody took goes (a join again starts its own).
+    private static void DropJoinReads() { AITravel.DropReadAhead(); AIExperience.DropReadAhead(); }
 
     private static bool InHostedGame(out World server)
     {
@@ -891,6 +897,7 @@ public partial class AIPlayerSpikeMod : IMod
         // travelload (2026-11-16, prep368.md A1): this member's travel-memory.json of the world is read and parsed on a pool
         // thread from here; its first use (AITravel.Ensure, often inside a decision preparation) takes it
         AITravel.ReadAhead();
+        AIExperience.ReadAhead();   // the experience files likewise (AIExperience.Rec takes them)
         AIBase.ReadAhead();   // mainfile A5: the world's bases (bases.json, else the first fill from the members' memory) likewise
 
         LogAllServerPlayers(server, "before the AI joins");
@@ -1396,7 +1403,7 @@ public partial class AIPlayerSpikeMod : IMod
         catch (Exception e) { LogError("scene log close failed", e); }
         try { AIShare.Withdraw(AIAgent.Cur.Name); } catch (Exception e) { LogError("share: withdraw failed", e); }   // 공용생활 (design.md 1-4): the member leaves, its claims go at once
         try { if (AIAgent.Cur != null) AIPlanner.CoopMemberLeft(AIAgent.Cur.Id, Time.realtimeSinceStartup); } catch (Exception e) { LogError("coop: member left failed", e); }
-        AITravel.DropReadAhead();   // travelload: a read ahead of this join not taken goes (a join again starts its own)
+        DropJoinReads();
         if (!OtherAgentInWorld()) AIPlanner.DropReadAhead();
         Log($"disposing thin world ({reason})");
         PumpEnabled = false; // the driver disposes ThinIf's queues on world disposal

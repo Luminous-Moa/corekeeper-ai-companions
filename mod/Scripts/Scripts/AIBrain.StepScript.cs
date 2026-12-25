@@ -514,6 +514,7 @@ public static partial class AIBrain
 
     private static void StepScriptApply(World server, Entity player, float now)
     {
+        using var prof = AIFrameProf.D("brain", "script.apply");
         if (AIDetonate.Waiting) return;   // 폭발 벽 2차 2-5 (F3): no pick of the look before the blast is applied while the brain waits
         ApplyDebtPick(server, player, now);
         foreach (var a in _stepAreas) if (a.Apply != null) a.Apply(server, player, now);
@@ -524,6 +525,7 @@ public static partial class AIBrain
 
     private static void StepScriptFrame(World server, Entity player, float now, bool running)
     {
+        using var prof = AIFrameProf.D("brain", "script.frame");
         var ds = DebtStateOf(MbWho); ds.Server = server; ds.Player = player;
         if (!running && !_needCall && S.Preparation == null && DebtWorkReady())
         { _needCall = true; _needReason = "놓인 벽 빚 메우기"; }

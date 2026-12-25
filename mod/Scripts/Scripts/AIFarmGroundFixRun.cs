@@ -170,7 +170,6 @@ public static class AIFarmGroundFixRun
         for (int i = AIInventory.MainStart(server, player); i < AIInventory.MainEnd(server, player); i++)
         {
             if (!AIInventory.Read(server, player, i, out var x) || x.objectID == ObjectID.None) continue;
-            if (AIShare.SortCarried(server, player, x.objectID)) continue;
             var info = PugDatabase.GetObjectInfo(x.objectID, x.variation);
             if (info == null || info.objectType != ObjectType.Shovel || PlayerController.ItemIsBroken(x.objectData)) continue;
             int dmg = ShovelDamage(server, x);

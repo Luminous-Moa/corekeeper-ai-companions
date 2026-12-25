@@ -21,7 +21,9 @@
 //   saw gone is read again at the next R1 / R2 instead of leaving the board.
 // - The table's row facts (Live, ReadMs, Missed, Seeded) stay in State (impl-k1.md 7.1), not on BoardChest; AIShare.BaseChestRows
 //   gives copies with them (G3).
-// - Cost: AIFrameProf "basestock.read" (R1 · R2) and "basestock.one" (R3).
+// - The facility ledger (AIFacilityBook): its rows' tiles are watched with the table's (NoteHold), its rows of a base keep the none-found
+//   safety on, and each base read is handed to it (Add), looked at once all are applied (Look).
+// - Cost: AIFrameProf "basestock.read" (R1 · R2; "facility.look" inside it) and "basestock.one" (R3).
 using System;
 using System.Collections.Generic;
 using Unity.Collections;
@@ -42,7 +44,7 @@ public static class AIBaseStockReader
 
     private static BoardChest Row(AIBase.ChestView v, int2 t)
     {
-        var r = new BoardChest { Key = AIPlaces.ObjectId("chest", v.id.ToString(), t.x, t.y), X = t.x, Y = t.y, Opened = true, Free = v.free, Slots = v.slots };
+        var r = new BoardChest { Key = AIPlaces.ObjectId("chest", v.id.ToString(), t.x, t.y), X = t.x, Y = t.y, Opened = true, Free = v.free, Slots = v.slots, Stacks = v.stacks };
         foreach (var kv in v.items) r.Items[kv.Key.ToString()] = kv.Value;
         return r;
     }
@@ -117,7 +119,8 @@ public static class AIBaseStockReader
         {
             var cams = EnablePoints(server);
             NoteHold(circles, cams, now);
-            Func<int, int, bool> tileMiss = (x, y) => AILoadArea.TileIn(circles, x, y, LoadRing.Immediate) && AILoadArea.EnableIn(cams, x, y) && Hold.Held($"tile:{x},{y}", now);
+            var tileMiss = TileMiss(circles, cams, now);
+            var facts = AIFacilityBook.Begin(server, now);
             foreach (var b in due)
             {
                 var was = State.Get(b.Id); bool wasStale = was != null && was.Stale, wasRead = was != null && was.Read;
@@ -125,13 +128,15 @@ public static class AIBaseStockReader
                 bool settled = Hold.Held("base:" + b.Id, now);
                 var rows = read[b.Id];
                 disabled.TryGetValue(b.Id, out int off);
-                var res = AIBaseStock.Apply(AIShare.Board, State, b.Id, rows, loaded, tileMiss, BaseOf, now, settled, off);
-                AIBaseStationSync.Apply(AIShare.Board, StationState, b.Id, stations[b.Id], loaded, tileMiss, BaseOf, now, settled, deferredBases.Contains(b.Id));
+                var res = AIBaseStock.Apply(AIShare.Board, State, b.Id, rows, loaded, tileMiss, BaseOf, now, settled, off, AIFacilityBook.Rows(facts, b.Id, FacilityKind.Chest));
+                var sres = AIBaseStationSync.Apply(AIShare.Board, StationState, b.Id, stations[b.Id], loaded, tileMiss, BaseOf, now, settled, deferredBases.Contains(b.Id), AIFacilityBook.Rows(facts, b.Id, FacilityKind.Station));
+                AIFacilityBook.Add(server, facts, b.Id, rows, stations[b.Id], settled, !res.Unloaded, !sres.Unloaded && !sres.Deferred);
                 if (!res.Unloaded) foreach (var r in rows) AIShare.Registry.ChestRead(r.Key);   // review R1
                 _disabledWas.TryGetValue(b.Id, out int offWas); _disabledWas[b.Id] = res.Unloaded ? offWas : off;
                 if (res.RevUp || res.Missed.Count > 0 || res.Unloaded != wasStale || !wasRead && !res.Unloaded || force || !res.Unloaded && off != offWas)
                     AIPlayerSpikeMod.Log($"{res.Log}{(res.NoneFound || res.Added.Count > 0 ? $" cams {CameraWords(server)}" : "")} [{why}{(Who != "" ? ", " + Who : "")}]");
             }
+            AIFacilityBook.Look(server, facts, tileMiss);
         }
         foreach (var id in slotIds)
             AIBaseStationSync.ApplyReportStates(AIShare.Board, StationState, id, slotReads[id], BaseOf, markFresh: isReport, existingOnly: !ids.Contains(id));
@@ -139,8 +144,13 @@ public static class AIBaseStockReader
     // the disabled count of each base's last read, so a read line shows when it changes (live-k5: S4 '(1 disabled)')
     private static readonly Dictionary<string, int> _disabledWas = new Dictionary<string, int>(StringComparer.Ordinal);
 
-    // '몇 초 이어진 뒤' (Core LoadHold): every base disk and every table row tile, looked at once a second (Watch, from AIShare.Tick) and
-    // at every read, inside an immediate circle and an enable circle (K5 결함 2B) or not
+    // a tile surely loaded: inside an immediate circle and an enable circle, held so (Hold) — only there is a thing not found a miss
+    private static Func<int, int, bool> TileMiss(List<LoadCircle> circles, List<(float X, float Y)> cams, long now) =>
+        (x, y) => AILoadArea.TileIn(circles, x, y, LoadRing.Immediate) && AILoadArea.EnableIn(cams, x, y) && Hold.Held($"tile:{x},{y}", now);
+    internal static Func<int, int, bool> TileMissNow(World server) => TileMiss(Circles(server), EnablePoints(server), NowMs);
+
+    // '몇 초 이어진 뒤' (Core LoadHold): every base disk, every table row tile and every facility ledger row tile, looked at once a second
+    // (Watch, from AIShare.Tick) and at every read, inside an immediate circle and an enable circle (K5 결함 2B) or not
     public static readonly LoadHold Hold = new LoadHold();
     private static long _watchAt;
     private static void NoteHold(List<LoadCircle> circles, List<(float X, float Y)> cams, long now)
@@ -148,9 +158,11 @@ public static class AIBaseStockReader
         foreach (var b in AIShare.SharedBases()) { var box = AIBaseArea.ShareBox(b); Hold.Note("base:" + b.Id, AILoadArea.BaseIn(circles, box, b.X, b.Y, AIShareRules.BaseChestRadius, LoadRing.Immediate) && AILoadArea.EnableBaseIn(cams, box, b.X, b.Y, AIShareRules.BaseChestRadius), now); }   // C8: a base with a range by its box
         foreach (var c in AIShare.Board.Chests.Values) if (BaseOf(c.X, c.Y) != null) Hold.Note($"tile:{c.X},{c.Y}", AILoadArea.TileIn(circles, c.X, c.Y, LoadRing.Immediate) && AILoadArea.EnableIn(cams, c.X, c.Y), now);
         foreach (var s in AIShare.Board.Stations.Values) if (BaseOf(s.X, s.Y) != null) Hold.Note($"tile:{s.X},{s.Y}", AILoadArea.TileIn(circles, s.X, s.Y, LoadRing.Immediate) && AILoadArea.EnableIn(cams, s.X, s.Y), now);
+        foreach (var o in AIFacilityBook.Standing()) if (BaseOf(o.X, o.Y) != null) Hold.Note($"tile:{o.X},{o.Y}", AILoadArea.TileIn(circles, o.X, o.Y, LoadRing.Immediate) && AILoadArea.EnableIn(cams, o.X, o.Y), now);
     }
     public static void Watch(World server)
     {
+        using var prof = AIFrameProf.D("basestock", "watch");
         if (server == null) return;
         RangeWatch();
         long now = NowMs;
@@ -190,8 +202,11 @@ public static class AIBaseStockReader
         return l;
     }
 
+    // Cattle carry a crafting component too: no facility, standing or dead.
+    internal static bool IsCattle(EntityManager em, Entity e) => em.HasComponent<CraftingCD>(e) && em.GetComponentData<CraftingCD>(e).craftingType == CraftingType.Cattle;
+
     // Queries active and disabled crafting or facility entities on the server, excluding players, destroyed entities, and cattle.
-    private static List<Entity> StationEntities(World server)
+    internal static List<Entity> StationEntities(World server)
     {
         var l = new List<Entity>();
         var seen = new HashSet<Entity>();
@@ -207,7 +222,7 @@ public static class AIBaseStockReader
             foreach (var e in ents)
             {
                 if (em.HasComponent<EntityDestroyedCD>(e) && em.IsComponentEnabled<EntityDestroyedCD>(e)) continue;
-                if (em.GetComponentData<CraftingCD>(e).craftingType == CraftingType.Cattle) continue;
+                if (IsCattle(em, e)) continue;
                 if (seen.Add(e)) l.Add(e);
             }
         var bufDesc = new EntityQueryDesc
@@ -221,7 +236,7 @@ public static class AIBaseStockReader
             foreach (var e in ents)
             {
                 if (em.HasComponent<EntityDestroyedCD>(e) && em.IsComponentEnabled<EntityDestroyedCD>(e)) continue;
-                if (em.HasComponent<CraftingCD>(e) && em.GetComponentData<CraftingCD>(e).craftingType == CraftingType.Cattle) continue;
+                if (IsCattle(em, e)) continue;
                 if (seen.Add(e)) l.Add(e);
             }
         var powerDesc = new EntityQueryDesc
@@ -242,10 +257,10 @@ public static class AIBaseStockReader
         return l;
     }
 
-    private enum StationClass { Defer, Reject, Accept }
+    internal enum StationClass { Defer, Reject, Accept }
 
     // Classifies station kinds once the game database is loaded; defers without caching while ObjectInfo or DB is unavailable.
-    private static StationClass TryClassifyStation(World server, ObjectID id, out bool process, out bool pot)
+    internal static StationClass TryClassifyStation(World server, ObjectID id, out bool process, out bool pot)
     {
         process = pot = false;
         if (id == ObjectID.None) return StationClass.Reject;

@@ -96,6 +96,11 @@ public static partial class AIBrain
     internal static bool? AppliedFollowBlocked => Goal.kind == GoalKind.Follow
         && _msRuns.TryGetValue(AIAgent.Cur.Id ?? "", out var run) && run.DecidedFollowRev == AIGoals.GoalRevision
         ? run.FollowBlocked : (bool?)null;
+    internal static bool MoveScriptRowExcluded(string key, float now)
+        => !string.IsNullOrEmpty(key)
+            && _msRuns.TryGetValue(AIAgent.Cur?.Id ?? "", out var run)
+            && run.St != null && run.GoalRev == AIGoals.GoalRevision
+            && run.St.Excluded(key, now);
     // 커밋 5 (설계 2-0): the rules want a way out (their PreferDig — the gather script's GatherScriptWayOut form)
     internal static bool MoveScriptWayOut => MoveScriptInCharge && _msRuns.TryGetValue(AIAgent.Cur.Id ?? "", out var r) && r.St != null && r.GoalRev == AIGoals.GoalRevision && r.St.PreferDig;
     // 커밋 5 (설계 2-0): the build makes the map verdict's digs for a goto / home / grave step with no walk to the destination
@@ -548,6 +553,7 @@ public static partial class AIBrain
                 r.PathBlocker = c.pathBlocker;
                 r.HostWatchWait = c.kind == "wait" && c.entity != Entity.Null;
                 r.OwnGrave = c.kind == "grave";
+                r.BossStand = c.bossStand;
             }
             if (c.kind == "explore" || c.kind == "travel_turn")
             {
@@ -571,7 +577,8 @@ public static partial class AIBrain
                     else
                     {
                         long key = ((long)c.tile.x << 32) ^ (uint)c.tile.y;
-                        if (c.digAvoidExplosive && prepared.Context.Plans.TryGetValue(NoExplosiveKey(key), out var round) && round.plan != null) r.Route = round.plan.path;
+                        if (c.digWalkOnly && prepared.Context.Plans.TryGetValue(WalkOnlyKey(key), out var walkPlanned) && walkPlanned.plan != null) r.Route = walkPlanned.plan.path;
+                        else if (c.digAvoidExplosive && prepared.Context.Plans.TryGetValue(NoExplosiveKey(key), out var round) && round.plan != null) r.Route = round.plan.path;
                         else if (prepared.Context.Plans.TryGetValue(key, out var planned) && planned.plan != null) r.Route = planned.plan.path;
                     }
                 }
@@ -629,12 +636,19 @@ public static partial class AIBrain
                 AIApproachRules.RowEnemies(true, new int2((int)math.round(host.X), (int)math.round(host.Y)), o, P.DangerTiles, out _, out bool targetOneHit);
                 f.FollowTargetOneHitEnemy = targetOneHit;
             }
+            f.HostStillSeconds = 0f;
             if (host.Known && !host.IsAi)
             {
                 f.HostStillSeconds = AITeammates.HostStillSeconds(now);
                 f.HostStillSince = AITeammates.HostStillSince;
                 f.NotifiedHostStillSince = run.NotifiedHostStillSince;
             }
+            f.HostHuntBoss = host.HostHuntBoss;
+            f.HostHuntMobile = host.HostHuntMobile;
+            f.HostHuntWaiting = host.HostHuntWaiting;
+            f.HostHuntAssistAllowed = host.HostHuntAssistAllowed;
+            f.HostHuntSafeStand = host.HostHuntSafeStand;
+            f.HostHuntStandKey = host.HostHuntStandKey ?? "";
             f.RunningHostWatch = cur is HostWatchSkill hw && host.Known && hw.Target == host.Entity;
             f.RunningIsDig = cur != null && cur.IsDigTunnel;
         }

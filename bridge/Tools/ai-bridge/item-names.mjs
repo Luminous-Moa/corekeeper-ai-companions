@@ -274,15 +274,37 @@ export function createItemNames(game) {
     });
   }
 
-  function decodeAnswer(a, maxQ = 3) {
+  function decodeAnswer(a, maxQ = 3, { stripStrategy = false } = {}) {
     const raw = a && typeof a === 'object' ? { ...a } : a;
-    if (raw && typeof raw === 'object') { delete raw.recall; delete raw.prefetch; delete raw.recall_keep; }
+    if (raw && typeof raw === 'object') {
+      delete raw.recall; delete raw.prefetch; delete raw.recall_keep;
+      if (stripStrategy) { delete raw.strategy_align; delete raw.strategy_signal; delete raw.strategy_note; }
+    }
     const answer = structuredClone(raw);
     const prefetch = Array.isArray(a?.prefetch) ? normalizeRecall(a.prefetch.slice(0, maxQ)) : null;
     const drops = [];
     let error = null;
-    if (!game || !answer) return { answer, raw, drops, error, prefetch };
+    if (!answer) return { answer, raw, drops, error, prefetch };
+    if (!game) { byItem('lock', (name) => ({ ok: true, id: name })); return { answer, raw, drops, error, prefetch }; }
 
+    // answer[key] ({ item: value }) with its names read by resolve, one entry an item
+    function byItem(key, resolve) {
+      const value = answer[key];
+      if (!value || typeof value !== 'object' || Array.isArray(value)) return;
+      const items = new Map();
+      const valid = v => typeof v === 'boolean' || (key === 'lock' && Number.isInteger(v) && v >= 0 && v <= 9999);
+      for (const [name, v] of Object.entries(value)) {
+        const r = resolve(name);
+        if (!r.ok) { drops.push(key + ' ' + explain(name, r)); continue; }
+        const id = key === 'lock' ? r.id.replace(/#v\d+$/, '') : r.id;   // a lock holds an item with all its variations
+        if (items.has(id)) {
+          if (!valid(items.get(id)) && valid(v)) items.set(id, v);
+          drops.push(key + ' ‘' + id + '’ 중복 품목 뺌');
+        } else items.set(id, v);
+      }
+      if (items.size) answer[key] = Object.fromEntries(items);
+      else delete answer[key];
+    }
     function convert(obj, field, path, required = false) {
       if (typeof obj?.[field] !== 'string') return true;
       const value = obj[field];
@@ -322,22 +344,7 @@ export function createItemNames(game) {
         if (!convert(answer.coop, 'item', 'coop')) delete answer.coop;
       }
     }
-    for (const key of ['valuable', 'stash']) {
-      const value = answer[key];
-      if (!value || typeof value !== 'object' || Array.isArray(value)) continue;
-      const items = new Map();
-      const valid = v => typeof v === 'boolean' || (key === 'stash' && Number.isInteger(v) && v >= 0 && v <= 9999);
-      for (const [name, v] of Object.entries(value)) {
-        const r = resolveOne(name);
-        if (!r.ok) drops.push(key + ' ' + explain(name, r));
-        else if (items.has(r.id)) {
-          if (!valid(items.get(r.id)) && valid(v)) items.set(r.id, v);
-          drops.push(key + ' ‘' + r.id + '’ 중복 품목 뺌');
-        } else items.set(r.id, v);
-      }
-      if (items.size) answer[key] = Object.fromEntries(items);
-      else delete answer[key];
-    }
+    for (const key of ['valuable', 'lock']) byItem(key, resolveOne);
     if (Array.isArray(answer.about)) {
       const keys = new Set();
       for (const value of answer.about) {

@@ -199,7 +199,7 @@ const checkTag = (c) => (!isObj(c) || !str(c.verdict) ? '' : ` (역할 검수: $
 // The block of one member's turn. state: the file as read (null: an empty world). names: member id -> in-game name.
 // notes: the lines of what the member's last answer did not get applied. checks: the role check's verdicts on what the
 // member's last answer added, which the member has not seen yet.
-export function blockText(state, { member, names = {}, nowMs = Date.now(), hostName = '', notes = [], checks = [] } = {}) {
+export function blockText(state, { member, names = {}, nowMs = Date.now(), hostName = '', notes = [], checks = [], omitProject = false } = {}) {
   const lines = ['오래 가는 것 (접속이 끝나도 남는다):'];
   const d = isObj(state?.direction) && str(state.direction.text) ? state.direction : null;
   if (!d) lines.push(`direction: ${DEFAULT_DIRECTION} (기본값)`);
@@ -219,8 +219,10 @@ export function blockText(state, { member, names = {}, nowMs = Date.now(), hostN
     .map((m) => `${names[m.id] || m.id} — ${m.open.map((it) => `${kindTag(it.kind)} ${it.text}`).join(', ')}`);
   if (mates.length) lines.push(`동료가 맡은 것: ${mates.join(' / ')}`);
   const p = isObj(state?.members?.[member]?.project) && str(state.members[member].project.text) ? state.members[member].project : null;
-  if (!p) lines.push('project: 없음');
-  else { const when = relAt(p.at, nowMs, '적음'); lines.push(`project: ${p.text}${when ? ` (${when})` : ''}`); }
+  if (!omitProject) {
+    if (!p) lines.push('project: 없음');
+    else { const when = relAt(p.at, nowMs, '적음'); lines.push(`project: ${p.text}${when ? ` (${when})` : ''}`); }
+  }
   if (notes.length) lines.push(`지난 답에서 반영하지 않은 것: ${notes.join(' / ')}`);
   if (checks.length) lines.push(`지난 답에 적은 standing의 역할 검수 결과(적은 대로 남아 있다): ${checks.join(' / ')}`);
   return lines.join('\n');
@@ -275,11 +277,11 @@ export function createLasting({ root, on = () => true, names = {}, logsDir = nul
     on: () => !!on(),
     usable: (world) => !!on() && WORLD_RE.test(String(world || '')),
     take: takeFields,
-    read({ world, member, nowMs = now(), hostName = '' }) {
+    read({ world, member, nowMs = now(), hostName = '', omitProject = false }) {
       const r = readState(root, world);
       if (!r.ok) return { block: '', skipWords: null, log: { shown: false, error: r.error } };
       const mine = notes.get(`${world}/${member}`) || [], told = checks.get(`${world}/${member}`) || [];
-      const block = blockText(r.state, { member, names, nowMs, hostName, notes: mine, checks: told });
+      const block = blockText(r.state, { member, names, nowMs, hostName, notes: mine, checks: told, omitProject });
       const me = r.state?.members?.[member];
       return { block, skipWords: skipWordsOf(r.state, member), log: { shown: true, chars: block.length, open: openOf(r.state, member).length, project: !!(isObj(me?.project) && me.project.text), ...(mine.length ? { notes: mine.length } : {}), ...(told.length ? { checks: told.length } : {}) } };
     },

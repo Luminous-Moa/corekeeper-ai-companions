@@ -7,7 +7,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { run } from './run.mjs';
 
-export const SECRET_NAMES = ['claude_token', 'anthropic_key', 'openai_key', 'celeris_key'];
+export const SECRET_NAMES = ['anthropic_key', 'openai_key', 'gemini_key', 'celeris_key'];
+// Legacy secret keys accepted only for removal/migration cleanup (never writable via putSecret).
+const LEGACY_SECRET_NAMES = ['claude_token'];
 
 export const secretsFile = (home) => path.join(home, 'secrets.dat');
 
@@ -67,9 +69,9 @@ export async function putSecret(home, name, value, { saved = today(), ...opts } 
   await writeSecrets(home, data, opts);
 }
 
-// Removes one secret; false when it was not there.
+// Removes one secret (or a legacy secret key during migration cleanup); false when it was not there.
 export async function dropSecret(home, name, opts = {}) {
-  checkName(name);
+  if (!SECRET_NAMES.includes(name) && !LEGACY_SECRET_NAMES.includes(name)) checkName(name);
   const data = await readSecrets(home, opts);
   if (!(name in data)) return false;
   delete data[name];
@@ -78,6 +80,8 @@ export async function dropSecret(home, name, opts = {}) {
 }
 
 export const secretValue = (data, name) => (typeof data?.[name]?.value === 'string' ? data[name].value : null);
+
+export const hasLegacyClaudeToken = (data) => !!secretValue(data, 'claude_token');
 
 // What may be shown about the store: per name, whether it is there and the day it was saved. Never a value.
 export function secretStatus(data) {
@@ -89,12 +93,12 @@ export function redact(s, values = []) {
   if (typeof s !== 'string') return s;
   let t = s;
   for (const v of [...values].filter((x) => typeof x === 'string' && x).sort((a, b) => b.length - a.length)) t = t.split(v).join('[redacted]');
-  return t.replace(/sk-ant-[\w-]{10,}/g, '[redacted]').replace(/sk-(proj-)?[\w-]{20,}/g, '[redacted]').replace(/Bearer\s+\S+/g, 'Bearer [redacted]')
+  return t.replace(/sk-ant-[\w-]{10,}/g, '[redacted]').replace(/sk-(proj-)?[\w-]{20,}/g, '[redacted]').replace(/AIza[0-9A-Za-z_-]{20,}/g, '[redacted]').replace(/Bearer\s+\S+/g, 'Bearer [redacted]')
     .replace(/eyJ[\w-]{10,}\.[\w-]{10,}\.[\w-]{10,}/g, '[redacted]');
 }
 
-// redact() bound to the values of a store object.
+// redact() bound to the values of a store object (including any unmigrated legacy secret).
 export const redactorOf = (data) => {
-  const values = SECRET_NAMES.map((n) => secretValue(data, n)).filter(Boolean);
+  const values = [...SECRET_NAMES, ...LEGACY_SECRET_NAMES].map((n) => secretValue(data, n)).filter(Boolean);
   return (s) => redact(s, values);
 };

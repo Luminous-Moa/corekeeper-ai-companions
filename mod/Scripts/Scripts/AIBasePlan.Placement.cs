@@ -343,6 +343,13 @@ public static partial class AIBasePlan
         if (_set != null) Save(null);
     }
 
+    /// <summary>The design slot at (x, y) of a base facility gone from there: kept free for that item alone (named), or no longer (AIBasePlanSlots.FacilitySlot).</summary>
+    internal static void FacilitySlot(string item, int x, int y, bool named)
+    {
+        var s = AIBasePlanSlots.FacilitySlot(PlanSlots(out _, out _), item, x, y, named);
+        if (s != null) SlotChanged($"{s.Id} ({s.X},{s.Y}) free, {(named ? "kept for " + item : $"no longer kept for {item}")}", freed: true);
+    }
+
     /// <summary>B9 (2.3 InMainBase): S4's Covers at a tile (inside, edge or moat) — null with basearea off or no range (the radius alone).</summary>
     public static bool? Covers(int x, int y) => AIBaseArea.On ? AIBaseArea.Covers(Main, x, y) : null;
 }

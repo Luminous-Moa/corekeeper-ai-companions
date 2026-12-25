@@ -19,7 +19,7 @@ public sealed class AIPerfWatch
         // parts outside planner.answer (pl.end.*: the answer's settling after Answer)
         "inv.errandpick", "inv.menumoves", "inv.menugoal", "chest.inview", "chest.pairscan",
         "scenes.pump", "records.pump", "basearea.frame", "replies.flush",
-        "pl.join", "pl.sharewalk", "pl.pause", "pl.next", "pl.deposit", "pl.bagtidy", "pl.salvwatch", "pl.orphan", "pl.gear", "pl.smelt", "pl.finds", "pl.craftscript", "pl.held",
+        "pl.join", "pl.sharewalk", "pl.pause", "pl.next", "pl.deposit", "pl.salvwatch", "pl.orphan", "pl.gear", "pl.smelt", "pl.finds", "pl.craftscript", "pl.held",
         "pl.end.owed", "pl.end.alerts", "pl.end.settle",
         // the base design moves' watch of their objects (AIBaseTidyWatch, in the world's one look a second)
         "baseplan.movewatch" };

@@ -129,6 +129,30 @@ public sealed partial class CombatScriptSkill
     private CombatFleeRoute _fRoute;
     private bool _fPending;   // 검수 3 M4: the last FleePlan found no leg only because the last way is still searched
 
+    // Clears running flight timers and path state when a plain boss flee transitions into boss combat assist.
+    internal void ResetFlightStateForAssist()
+    {
+        _fActive = false;
+        _fStartAt = -1f;
+        _fClearSince = -1f;
+        _fRangedWalk = false;
+        _fRangedWhy = "";
+        _fRangedFoe = Entity.Null;
+        _fDodging = false;
+        _fDodgedInDoor = false;
+        _fBack = false;
+        _fHomeWait = false;
+        if (_fWalk != null) { try { _fWalk.Stop(); } catch { } _fWalk = null; }
+        _fPath = null;
+        _fFollowWay = false;
+        _fPlans = 0;
+        _fRetries = 0;
+        _fWatch.Reset();
+        _fBody.Reset();
+        _st.FleePlanned = null;
+        StopWalk();
+    }
+
     // the enemy after me: the held one, or one that targets me (고침 A: the same pick at the engage, in Leave and in the body)
     internal static AICombatSense.Foe Chaser(AICombatSense.Reads sense, Entity held, AICombatSense.Foe fallback)
         => sense.Nearest(f => f.E == held || f.TargetsMe) ?? fallback;
@@ -321,8 +345,8 @@ public sealed partial class CombatScriptSkill
             AIPlayerSpikeMod.Log($"COMBAT-REACT fight=#{_st.FightN} frames={(_fPlanFrame >= 0 ? UnityEngine.Time.frameCount - _fPlanFrame : -1)} planned={(_fUsedPlanned ? 1 : 0)} planMs={_fPlanMs:F1} retreatMs={_fRetreatMs:F1} homeMs={_fHomeMs:F2} home={(_fHome == "" ? "-" : _fHome)}");
         }
 
-        float2 passMove = float2.zero; string passName = "";
-        bool bossPassBy = !_st.BossAllowed && AICombatBossRead.TryReadNonTargetPassByDodge(server, player, sense, now, out passMove, out _, out passName, includeNonAllowedTargets: true);
+        Entity passBoss = Entity.Null; string passName = "";
+        bool bossPassBy = !_st.BossAllowed && AICombatBossRead.TryReadNonTargetPassByDodge(server, player, sense, now, out _, out passBoss, out passName, includeNonAllowedTargets: true);
         // ---- the ends
         // 2a 실기 2 (user decision): the goal is the aggro drop — no enemy read has targeted or hit me for FleeAggroOffSeconds
         float lastAggro = -999f;
@@ -349,30 +373,17 @@ public sealed partial class CombatScriptSkill
         if (_st.BossFlee) CheckBossBlockedReport(server, player, sense, chaser ?? target, now);
         if (bossPassBy && now - _fStartAt < limit)
         {
-            float2 pbMove = Walk(server, player, sense, passMove, now, alts: 5);
-            if (rDodge && math.lengthsq(pbMove) > 1e-6f && !RangeKeepsClear(sense, pbMove))
-            {
-                float2 altMove = Walk(server, player, sense, -passMove, now, alts: 5);
-                if (math.lengthsq(altMove) > 1e-6f && RangeKeepsClear(sense, altMove)) pbMove = altMove;
-            }
-            if (math.lengthsq(pbMove) > 1e-6f)
-            {
-                _st.Dodging = true;
-                _st.Stance = "달아남: 보스 통과 비킴";
-                bool inDoor = _fWalk != null && _fWalk.InDoorStep;
-                if (!_fDodging) { _fDodging = true; _fDodgedInDoor = inDoor; _turn = 0; StopWalk(); }
-                else if (inDoor) _fDodgedInDoor = true;
-                var pb = BodyInput.Idle;
-                if (_st.WeaponSlot >= 0 && _st.WeaponSlot < 10) pb.slot = _st.WeaponSlot;
-                pb.move = pbMove;
-                pb.face = pbMove;
-                if (now - _passByLogAt >= 1.0f)
-                {
-                    _passByLogAt = now;
-                    AIPlayerSpikeMod.Log($"COMBAT-SCRIPT boss-passby fight=#{_st.FightN} boss={passName} at=({sense.Me.x:F1},{sense.Me.z:F1})");
-                }
-                return WithFleeEat(server, player, sense, now, pb);
-            }
+            _st.Dodging = true;
+            _st.Stance = "달아남: 보스 통과 비킴";
+            bool inDoor = _fWalk != null && _fWalk.InDoorStep;
+            if (!_fDodging) { _fDodging = true; _fDodgedInDoor = inDoor; _turn = 0; StopWalk(); }
+            else if (inDoor) _fDodgedInDoor = true;
+            // a frame with every way past the boss shut stands: the flight's own walk does not go on
+            var pb = BodyInput.Idle;
+            if (_st.WeaponSlot >= 0 && _st.WeaponSlot < 10) pb.slot = _st.WeaponSlot;
+            pb.move = PassByWalk(server, player, sense, now, passBoss, passName, "flee");
+            if (math.lengthsq(pb.move) > 1e-6f) pb.face = pb.move;
+            return WithFleeEat(server, player, sense, now, pb);
         }
         switch (AICombatFlee.EndStep(_fRangedWalk, rn != null || rDodge && _fRangedWalk, now - _fStartAt >= limit, aggroOff && !rDodge, clearDue && !rDodge))
         {

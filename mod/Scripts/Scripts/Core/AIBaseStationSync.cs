@@ -261,7 +261,8 @@ public static class AIBaseStationSync
         Func<int, int, string> baseOf,
         long now,
         bool settled,
-        bool classificationDeferred = false)
+        bool classificationDeferred = false,
+        int ledgerRows = 0)   // the base's stations the facility ledger has standing: with none found they keep the safety on as the board's rows do
     {
         var res = new BaseStationResult { Base = baseId ?? "" };
         if (board == null || st == null || baseOf == null) return res;
@@ -327,7 +328,7 @@ public static class AIBaseStationSync
             }
         }
 
-        bool rowsThere = CountBaseStations(board, s.Id, baseOf) > 0;
+        bool rowsThere = ledgerRows > 0 || CountBaseStations(board, s.Id, baseOf) > 0;
         if (found == 0 && rowsThere && settled) s.ZeroReads++;
         else s.ZeroReads = 0;
 

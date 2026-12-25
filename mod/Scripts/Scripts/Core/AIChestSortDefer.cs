@@ -29,6 +29,7 @@ public sealed class DeferFacts
 public sealed class DeferBook
 {
     private readonly Dictionary<string, List<(string item, int n)>> _rows = new Dictionary<string, List<(string item, int n)>>(StringComparer.Ordinal);
+    private readonly Dictionary<(string member, string item), int> _overLock = new Dictionary<(string member, string item), int>();   // how many of a row were carried while the item was locked (not in the file)
     public bool Has(string member) => _rows.TryGetValue(member ?? "", out var l) && l.Count > 0;
     public int Count(string member, string item) { if (_rows.TryGetValue(member ?? "", out var l)) foreach (var r in l) if (r.item == item) return r.n; return 0; }
     public List<(string item, int n)> Of(string member) => _rows.TryGetValue(member ?? "", out var l) ? new List<(string item, int n)>(l) : new List<(string item, int n)>();
@@ -41,9 +42,15 @@ public sealed class DeferBook
         l.RemoveAt(i); if (l.Count == 0) _rows.Remove(member ?? "");
         return true;
     }
-    public void Clear() => _rows.Clear();
-    // the same item carried again: its counts summed (the bag cuts it later)
-    public void Add(string member, IEnumerable<(string item, int n)> items)
+    public void Clear() { _rows.Clear(); _overLock.Clear(); }
+    // how many of a carried item go in though it is locked: those carried while it was locked, no more than are carried now
+    public int OverLock(string member, string item) => _overLock.TryGetValue((member ?? "", item), out int over) ? Math.Min(over, Count(member, item)) : 0;
+    // the item's lock changed: what was carried before goes by the lock
+    public void LockChanged(string member, string item) => _overLock.Remove((member ?? "", item));
+    // the member left the world: all it carries goes by the lock
+    public void MemberLeft(string member) { foreach (var key in new List<(string member, string item)>(_overLock.Keys)) if (key.member == (member ?? "")) _overLock.Remove(key); }
+    // the same item carried again: its counts summed (the bag cuts it later). locked: the item is locked now
+    public void Add(string member, IEnumerable<(string item, int n)> items, Func<string, bool> locked = null)
     {
         if (items == null) return;
         string m = member ?? "";
@@ -52,7 +59,8 @@ public sealed class DeferBook
         {
             if (string.IsNullOrEmpty(item) || n <= 0) continue;
             int i = l.FindIndex(r => r.item == item);
-            if (i >= 0) l[i] = (item, l[i].n + n); else l.Add((item, n));
+            if (i >= 0) l[i] = (item, l[i].n + n); else { l.Add((item, n)); _overLock.Remove((m, item)); }
+            if (locked != null && locked(item)) { _overLock.TryGetValue((m, item), out int over); _overLock[(m, item)] = over + n; }
         }
         if (l.Count == 0) _rows.Remove(m);
     }
@@ -77,11 +85,12 @@ public sealed class DeferBook
         if (n <= 0 || !_rows.TryGetValue(member ?? "", out var l)) return 0;
         int i = l.FindIndex(r => r.item == item); if (i < 0) return 0;
         int cut = Math.Min(n, l[i].n);
+        if (_overLock.TryGetValue((member ?? "", item), out int over)) _overLock[(member ?? "", item)] = Math.Max(0, over - cut);
         if (l[i].n - cut <= 0) l.RemoveAt(i); else l[i] = (item, l[i].n - cut);
         if (l.Count == 0) _rows.Remove(member ?? "");
         return cut;
     }
-    // the world's file: one line a row, member \t item \t count (K7 chest-sort-carry.txt's way)
+    // the world's file: one line a row, member \t item \t count
     public string Write()
     {
         var sb = new StringBuilder();
@@ -92,7 +101,7 @@ public sealed class DeferBook
     // a line not of that form (an item not starting with a letter, a count not above 0) is left out
     public void Load(string text)
     {
-        _rows.Clear();
+        Clear();
         foreach (var raw in (text ?? "").Split('\n'))
         {
             var p = raw.TrimEnd('\r').Split('\t');

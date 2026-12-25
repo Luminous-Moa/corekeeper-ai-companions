@@ -248,6 +248,7 @@ public static class AIBaseTidyWatch
         switch (AIBasePlanMove.MemberWaitNow(rec, m, h))
         {
             case AIBasePlanMove.MemberWaitAct.Hand:
+                AIBaseTidyRun.Off(m);
                 AIBasePlanMove.HandOver(m, x, AIBasePlanMove.HandBag0(h.N, AIBasePlanMove.Reserved(rec, m.Item, x, m)), unix);
                 AIBasePlan.MoveChanged($"BASEPLAN move {m.Id} {x} came in with it → carry (bag0 {m.Bag0})");
                 Say(x, AIBasePlanAsk.HandText(m.Item, m.Phase == "restore")); _handed.Add(x);
@@ -323,6 +324,7 @@ public static class AIBaseTidyWatch
             {
                 s = s ?? Read(server);
                 int bag = CountOf(s.Member(who)?.Bag, m.Item);
+                AIBaseTidyRun.Off(m);
                 AIBasePlanMove.HandOver(m, who, AIBasePlanMove.HandBag0(bag, AIBasePlanMove.Reserved(rec, m.Item, who, m)), unix);
                 AIBasePlan.MoveChanged($"BASEPLAN move {m.Id} picked up by {who} → carry (bag0 {m.Bag0})");
                 Say(who, AIBasePlanAsk.HandText(m.Item, m.Phase == "restore")); _handed.Add(who);
@@ -337,6 +339,7 @@ public static class AIBaseTidyWatch
                 var p = (who ?? "").Split(',');
                 if (p.Length != 2 || !int.TryParse(p[0], out int x) || !int.TryParse(p[1], out int y)) return Settled.NotNow;
                 s = s ?? Read(server);
+                AIBaseTidyRun.Off(m);
                 AIBasePlanMove.ChestWait(m, x, y, unix);
                 var b = new GoneCount();
                 foreach (var mb in s.Members) b.Bags[mb.Name] = AIBasePlanMove.Own(rec, m, mb.Name, CountOf(mb.Bag, m.Item));

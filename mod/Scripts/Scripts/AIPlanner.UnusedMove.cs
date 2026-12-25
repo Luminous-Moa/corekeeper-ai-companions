@@ -1,7 +1,7 @@
 // AIPlanner — 안 쓰는 물건 정리 X7a (2026-11-17-안쓰는물건정리 design.md 개정 3.4, 5-1 · 3-3; 묶음 ③): the marked bag gear moved, slot by slot —
 // the moves of this member's 안씀 / 나눔 marks (Core AIUnusedMove.BagMoves after GearJudged.Look's H4 rule), put in as the tidy's store steps
 // by AIShare.TidySteps ("store <item> 1 chest:x,y slot=<n>", kind tidy). 안씀 → the nearest [안 씀]
-// with room, else an empty spare made [안 씀] (3-3, one per base at a time), else waiting (Q5 (a): the place check may allow one chest);
+// with room, else an empty spare made [안 씀] (3-3, one per base at a time), else waiting;
 // 나눔 → the gear chest DepositChestIn picks (K5's roles; none: it stays, never [안 씀]). A move done: 안씀 — the mark ends; 나눔 — the
 // chest's piece is 씀(나눔) (SharedInto). Everything returns 'as before' (nothing) unless AITestSwitches.ChestSortActive.
 using System;
@@ -35,8 +35,8 @@ public static partial class AIPlanner
         if (!AITestSwitches.ChestSortActive || server == null) return none;
         try
         {
-            var j = UnusedJudged(); string me = AIAgent.Cur.Name ?? ""; long ms = UnusedNowMs;
-            if (!UnusedHasMarks(j, me)) { if (j != null) UnusedWaitBoard.Shared.Set(AIShareBases.Main(AIShare.SharedBases()).Id, me, 0, ms); return none; }   // 고침 2 (code-review-3 하-2): no mark left → nothing of mine waits
+            var j = UnusedJudged(); string me = AIAgent.Cur.Name ?? "";
+            if (!UnusedHasMarks(j, me)) return none;
             float3 at = AIBody.Pos(server, player);
             if (!AIShare.CanTidyAt(at.x, at.z)) return none;   // outside the main base tidy range the marks wait (5-1)
             var roles = AIShare.UnusedMainRoles(server, out string mainId);
@@ -72,7 +72,7 @@ public static partial class AIPlanner
                     blocked(p, misses.Summary(true, "나눔", UnixNow));
                     shareMissReported = true;
                 }
-                if (spot != null) reserve?.Reserve(spot, p.Item, 1, AIShare.StackOf(id));
+                if (spot != null) reserve?.Reserve(spot, 1, AIShare.StackOf(id));
                 return spot?.Key;
             };
             var deferred = new List<GearMoveDeferredNote>();
@@ -90,7 +90,6 @@ public static partial class AIPlanner
             if (ev.Count > 0) { foreach (var e in ev) AddEventRecord(EventRecord.StorageGearMarkCleared(e), force: true); _unusedWorld.Dirty = true; UnusedSave(); }
             var run = UMove;
             foreach (var d in deferred) if (run.Said.Add(AIUnusedMove.FormatDeferred(d))) AddEventRecord(EventRecord.StorageGearMoveDeferred(d), force: true);
-            if (mainId != null) UnusedWaitBoard.Shared.Set(mainId, me, waiting, ms);
             if (waiting > 0) unusedWaiting = waiting;
             else run.Said.RemoveWhere(s => s.StartsWith("wait:", StringComparison.Ordinal));
             if (moves.Count > 0) AIPlayerSpikeMod.Log($"UNUSED-MOVE {me} {label}: {string.Join(" · ", moves.ConvertAll(m => m.Text))}");
@@ -141,8 +140,8 @@ public static partial class AIPlanner
             {
                 if (run.Said.Add("wait:" + waiting + ":" + (hasUnusedChest ? "1" : "0")))
                 {
-                    AddEventRecord(EventRecord.StorageUnusedNoRoom(waiting, hasUnusedChest: hasUnusedChest), force: true);
-                    AIPlayerSpikeMod.Log($"UNUSED-MOVE {me}: {waiting} 안씀 piece(s) wait — no [안 씀] room, no empty spare (Q5 (a): one chest may be placed)");
+                    AddEventRecord(EventRecord.StorageUnusedNoRoom(waiting, hasUnusedChest: hasUnusedChest, inBag: true), force: true);
+                    AIPlayerSpikeMod.Log($"UNUSED-MOVE {me}: {waiting} 안씀 piece(s) wait — no [안 씀] room, no empty spare");
                 }
             };
         }

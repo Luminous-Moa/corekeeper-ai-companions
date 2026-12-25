@@ -51,12 +51,19 @@ public static class AIGoals
         return new GoalObsFact(comp, blocked, noChoice, s.CompletionTimelineSeq, s.BlockedTimelineSeq, s.CompletionUnix, s.BlockedUnix);
     }
 
-    internal static int PeekGoalRevision()
+    internal static AIGoal PeekGoal(AIAgent agent)
     {
-        var cur = AIAgent.Cur;
-        var s = cur != null && cur.Slots != null && AISlot.Goals < cur.Slots.Length ? cur.Slots[AISlot.Goals] as State : null;
+        var s = agent != null && agent.Slots != null && AISlot.Goals < agent.Slots.Length ? agent.Slots[AISlot.Goals] as State : null;
+        return s?.Goal;
+    }
+
+    internal static int PeekGoalRevision(AIAgent agent)
+    {
+        var s = agent != null && agent.Slots != null && AISlot.Goals < agent.Slots.Length ? agent.Slots[AISlot.Goals] as State : null;
         return s != null ? s.GoalRevision : 0;
     }
+
+    internal static int PeekGoalRevision() => PeekGoalRevision(AIAgent.Cur);
 
     internal static bool PeekHasRealGoal()
     {
@@ -119,6 +126,7 @@ public static class AIGoals
         }
         if (real) LastCleared = (Goal.source, e.Outcome, e.Cls, e.Why, e.By, e.Result == null ? AIPlanner.NoteCleared(Goal, e.Outcome, e.By, e.Said ?? e.Why, Time.realtimeSinceStartup, ordersBefore: e.Orders, byAnswer: e.ByAnswer, goalRev: goalRev, endSeq: endSeq, timelineSeq: timelineSeq, causeSeq: e.CauseSeq) : null, goalRev);
         if (real) AIExperience.GoalEnding(Goal, e);   // experience memory: this goal run ends (AIExperience.cs)
+        if (real && Goal.kind == GoalKind.Hunt) AIBossHunt.NoteGoalEnded(Goal, e.Outcome, e.Why, goalRev);
         if (real) AIFirstRepair.GoalEnding(Goal, e);   // 수리대 챙기기 (검수 중-A): a place SalvageAndRepairStation that ended blocked / exhausted counts — nothing with firstrepair.off
         // 목표 수 규칙 N1: every end but an overwrite is recorded here, once, with its outcome as it is (EndGoal comes here first)
         if (real && AIGoalCountSources.Current(out var cw, out var cp)) RecordEnded(cw, cp, Goal, e.Outcome, null, Time.realtimeSinceStartup, endSeq, timelineSeq);
@@ -173,13 +181,13 @@ public static class AIGoals
         }
         GoalKind kind;
         ObjectID item = ObjectID.None; string nm = ""; int n = 1;
-        // TEST ONLY (치트모드-전투보완 9, behind testcmds.on): /ai goal 정비 <repair|upgrade|recover|salvage> [ObjectID] [slot=N]
+        // TEST ONLY (치트모드-전투보완 9, behind testcmds.on): /ai goal 정비 <repair|reinforce|upgrade|recover|salvage> [ObjectID] [slot=N]
         // [where=station:<Facility>@x,y] — the upper LLM's "maintain" step as a host goal, checked by the same form and
         // world checks (AILifeGoalForm.Check, AIMaintenance.CheckGoal). Without the switch the word is not a goal word,
         // as before. No other goal word is touched.
         if (AITestRules.IsMaintainWord(a) && AIBody.TestCommandsOn)
         {
-            const string usage = "[시험용] 사용법: /ai goal 정비 <repair|upgrade|recover|salvage> [ObjectID] [slot=N] [where=station:<Facility>@x,y | station:<Facility>] (upgrade·salvage는 ObjectID와 slot=N 둘 다 필수; repair는 생략 시 60% 미만 자동, 상위 계획은 slots·all:true 복수 수리 지원)";
+            const string usage = "[시험용] 사용법: /ai goal 정비 <repair|reinforce|upgrade|recover|salvage> [ObjectID] [slot=N] [where=station:<Facility>@x,y | station:<Facility>] (reinforce·upgrade·salvage는 ObjectID와 slot=N 둘 다 필수; repair는 생략 시 60% 미만 자동, 상위 계획은 slots·all:true 복수 수리 지원)";
             var mw = new System.Collections.Generic.List<string>(); for (int i = 3; i < parts.Length; i++) mw.Add(parts[i]);
             if (!AITestRules.ParseMaintain(mw, out string mode, out string itemWord, out int mslot, out string mwhere, out string merr)) { AIPlayerSpikeMod.Reply($"{usage} — {merr}"); return; }
             if (itemWord != null && !TryItem(itemWord, out item, out nm)) { AIPlayerSpikeMod.Reply($"{usage} — 모르는 품목 '{itemWord}'"); return; }
@@ -231,7 +239,7 @@ public static class AIGoals
             { AIPlayerSpikeMod.Reply(ambErr ?? "사용법: /ai goal 만들기 <ObjectID|품목명> [N] [합계]"); return; }
             if (!AIHostItemNames.TryParseCountAndMode(parts, argStart, out n, out string craftCountIs, out string argErr))
             { AIPlayerSpikeMod.Reply(argErr); return; }
-            if (AITestSwitches.ChestSortActive && !HostChestOk(server, player, item, ref n, true, null)) return;
+            if (AITestSwitches.ChestSortActive && !HostChestOk(server, player, item, true, null)) return;
             SetGoal(server, player, GoalKind.Craft, item, nm, n, "host", null, -1, -1, countIs: craftCountIs);
             AIPlayerSpikeMod.Reply($"AI 목표: {Goal.Text}. {PickerWords(Goal.kind)} 행동을 고릅니다.", HostGoalKind);
             return;
@@ -261,7 +269,7 @@ public static class AIGoals
             }
             string bad = AIPlaceGoal.CheckPlace(server, player, item.ToString(), n, wh);
             if (bad != null) { AIPlayerSpikeMod.Reply($"AI place: {bad}"); return; }
-            if (AITestSwitches.ChestSortActive && !HostChestOk(server, player, item, ref n, false, wh)) return;
+            if (AITestSwitches.ChestSortActive && !HostChestOk(server, player, item, false, wh)) return;
             SetGoal(server, player, GoalKind.Place, item, nm, n, "host", wh, -1, -1, explicitWhere: hasWhereArg ? (bool?)null : false);
             AIPlayerSpikeMod.Reply($"AI 목표: {Goal.Text}.", HostGoalKind);
             return;
@@ -348,27 +356,24 @@ public static class AIGoals
 
     // 상자분류정리 K3 (3-2 · 3-6, 사용자 결정 N2: the host's own goal is checked too; chestsort.on only): /ai goal 만들기 / place of a chest —
     // skipped: no goal, the status words in the command's reply and the fact as a '호스트 요청' event for the next report (the LLM says why
-    // in chat; code writes no chat words); allowed: the count cut to 1. The place goal is checked again by its own ShareSkip (held there)
-    private static bool HostChestOk(World server, Entity player, ObjectID item, ref int n, bool craft, string where)
+    // in chat; code writes no chat words); allowed: as asked. The place goal is checked again by its own ShareSkip (held there)
+    private static bool HostChestOk(World server, Entity player, ObjectID item, bool craft, string where)
     {
         try
         {
             if (!AIShare.IsChestItem(server, item)) return true;
             int x, y;
             if (craft || !AIPlanCode.TileOf(where, out x, out y)) { var p = AIBody.Pos(server, player); var b = AIShare.StandingBase(p.x, p.z); x = b.X; y = b.Y; }
-            var d = AIShare.ChestPlaceCheckAt(server, player, x, y, craft, item, n, "host");
+            var d = AIShare.ChestPlaceCheckAt(server, x, y, craft, item, "host");
             if (!d.Checked) return true;
             AIPlayerSpikeMod.Log($"GOAL {AIAgent.Cur.Name}: host {(craft ? "craft" : "place")} {d.Log}");
             if (!d.Allow)
             {
-                AIShare.ChestTaken(d);   // review-k34 B1: a skip taken (a spare may take the group)
                 AIPlanner.AddEventRecord(EventRecord.StorageChestPlace(d.Fact, "host"), force: true);
                 AIPlanner.NoteChestHostEvent();
                 AIPlayerSpikeMod.Reply($"AI 목표 안 걸음: {d.Why}", ChatKind.Status);
                 return false;
             }
-            if (n > d.Count) n = Math.Max(1, d.Count);
-            if (craft) { AIPlanner.AddEventRecord(EventRecord.StorageChestPlace(d.Fact, "host"), force: true); AIPlanner.NoteChestHostEvent(); }
             AIShare.ChestTaken(d);   // the host's command taken: the mark (a place goal renews it in its own check)
             return true;
         }
@@ -432,6 +437,7 @@ public static class AIGoals
         if (kind == GoalKind.Goto || kind == GoalKind.Place) { g.where = AIPlaces.Parse(where, out var pr, out _) ? pr.ToString() : (where ?? ""); AIPlaceGoal.OnGoalSet(server, player, g, pr); }
         // 실기 D9: open the own grave; a left-out where becomes the latest tracked grave's tile (AIGrave)
         if (kind == GoalKind.Grave) { g.where = AILifeGoalForm.Text(where) ?? ""; AIGrave.OnGoalSet(server, player, g); }
+        ObjectID prevHuntBossId = Goal.kind == GoalKind.Hunt ? AIBossHunt.PeekCurrentBossId() : ObjectID.None;
         if (kind == GoalKind.Hunt) { g.item = item; g.itemName = itemName; g.where = AILifeGoalForm.Text(where) ?? ""; AIBossHunt.OnGoalSet(server, player, g); }
         if (kind == GoalKind.Store) { g.item = item; g.itemName = itemName; }   // optional: store only this kind
         if (AIGoalKinds.IsInventory(kind) || kind == GoalKind.Store)
@@ -459,6 +465,7 @@ public static class AIGoals
         AIExpedition.Observe(server, player); // flush the old work's last observed acquisition before replacing its identity
         if (Goal.IsReal) RecordEnded(server, player, Goal, "replaced", g.Text, now, replaceEndSeq, replaceEndSeq);
         if (Goal.IsReal) AIPlanner.NoteCleared(Goal, "replaced", EndBy.Replace, sameAim ? "같은 목표를 다시 받음" : $"새 목표: {g.Text}", now, sameAim, byAnswer: AIPlanner.IsAnswerSource(g.source), goalRev: S.GoalRevision, endSeq: replaceEndSeq, timelineSeq: replaceEndSeq, countChanged: countChanged);
+        if (prevGoal != null && prevGoal.kind == GoalKind.Hunt) AIBossHunt.NoteGoalEnded(prevGoal, "replaced", sameAim ? "같은 목표를 다시 받음" : $"새 목표: {g.Text}", prevGoalRev, prevHuntBossId, hasExplicitBossId: true);
         string prev = AIGoalCount.PrevNote(S.Ended, AIGoalKinds.Of(kind)?.WireName, item.ToString(), now);   // 검수 1 S10: after that row
         g.stepText = AIPlanner.StepTextOf(source);   // a plan step's goal: the plan's step now (ApplyStepExtras sets the step it started)
         Goal = g;
@@ -654,9 +661,9 @@ public static class AIGoals
             endProf1.Dispose();
             return true;
         }
-        if (Goal.kind == GoalKind.Hunt && !CompletionObserved && !AIBrain.InCombatNow && AIBossHunt.TryEndStalled(server, player, now, out string huntStall))
+        if (Goal.kind == GoalKind.Hunt && !CompletionObserved && !AIBrain.InCombatNow && AIBossHunt.TryEndStalled(server, player, now, out string huntStall, out StepWhy huntKind))
         {
-            EndBlocked(server, player, now, huntStall);
+            EndBlocked(server, player, now, huntStall, kind: huntKind);
             return true;
         }
         if (!MeasuredStep(Goal) || !CompletionObserved || AIBrain.InCombatNow) return false;   // re-review A: count-less farm/cook mode is unmeasured
@@ -812,7 +819,8 @@ public static class AIGoals
 
         var nextBlocked = GoalBlockedFact.Empty;
         bool inventoryDone = AIInventory.OwnsGoal(Goal) && AIInventory.GoalDone(server, player, out _);
-        if (Goal.IsReal && !inventoryDone && !facts.InventorySelectionPending && !facts.InCombat && !facts.FrontierPending && !facts.HasProgress && !AIBrain.DestApproachOn)
+        bool placed = Goal.kind == GoalKind.Place && AIPlaceGoal.PlacingDone;   // only what its chest held is left to pick up
+        if (Goal.IsReal && !inventoryDone && !placed && !facts.InventorySelectionPending && !facts.InCombat && !facts.FrontierPending && !facts.HasProgress && !AIBrain.DestApproachOn)
         {
             var completion = AIGoalKinds.Of(Goal.kind)?.Completion;
             if (completion == GoalCompletion.Feature)

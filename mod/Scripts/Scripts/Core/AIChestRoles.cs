@@ -4,9 +4,10 @@
 //   ChestRoleStore   2-1: one world's roles, by base id — AIPlayers/<world>/chest-roles.json (Write / Parse, ExpJson)
 //   Sync             2-2 · 2-3: the base's table rows → the roles — only on a fresh table whose rows are all Live: the first roles once
 //                    (Assign), then a new row (OnAdded, with the placing member's g when it was placed through the check) and a gone row
-//                    (OnRemoved); a change of contents alone changes no role (2-3 '바뀌지 않는 때')
+//                    (OnRemoved); a change of contents alone changes no role (2-3 '바뀌지 않는 때'). With the facility ledger (stands · kept): a
+//                    gone row the ledger still has keeps its roles, a new row counts only once the ledger has it standing
+//   Rename           a chest moved to another tile: its roles go with it
 //   SetKeep / HostSet / Again   the host's /ai 상자 용도 뺌 · 정함 · 다시 (U2)
-//   ChangeMark       5-4: a row's ChangedMs — the read time its contents were first seen different (no basestock field)
 using System;
 using System.Collections.Generic;
 using System.Globalization;
@@ -92,7 +93,9 @@ public static class AIChestRoles
 
     // 2-2 · 2-3: rows = the base's table rows; fresh = read and not stale; placedG(x, y) = the g a member's checked place left for that tile
     // (-1 none). Roles change only here, by host commands and by the check's spare take — never by contents.
-    public static ChestRoleSyncResult Sync(ChestRoleTable t, IList<SortChest> rows, bool fresh, Func<int, int, int> placedG, Func<string, int> groupOf, Func<string, int> stackOf, long unix)
+    // stands(key): the facility ledger has that chest standing; kept(key): it has it, standing or gone and not settled. Null: no ledger —
+    // the rows alone decide
+    public static ChestRoleSyncResult Sync(ChestRoleTable t, IList<SortChest> rows, bool fresh, Func<int, int, int> placedG, Func<string, int> groupOf, Func<string, int> stackOf, long unix, Func<string, bool> stands = null, Func<string, bool> kept = null)
     {
         var res = new ChestRoleSyncResult { Table = t };
         bool live = fresh && rows != null;
@@ -110,25 +113,57 @@ public static class AIChestRoles
         var gone = new List<string>(); foreach (var k in t.Seen) if (!now.Contains(k)) gone.Add(k);
         foreach (var k in new List<string>(t.Map.Keys)) if (!now.Contains(k) && !gone.Contains(k)) gone.Add(k);
         gone.Sort(StringComparer.Ordinal);
+        var held = new List<(string key, ChestRole role)>();   // gone from the table, still the ledger's: their roles stay
+        if (kept != null) foreach (var k in gone) if (kept(k)) held.Add((k, t.Get(k)));
+        gone.RemoveAll(k => held.Exists(h => h.key == k));
+        if (stands != null) { var known = new List<SortChest>(); foreach (var c in rows) if (t.Seen.Contains(c.Key) || stands(c.Key)) known.Add(c); rows = known; }
+        var ranks = held.Count > 0 && gone.Count > 0 ? RanksOf(t) : null;
         foreach (var k in gone) { string was = t.Label(k); t = AIChestSort.OnRemoved(t, rows, k, unix) ?? t; t.Seen.Remove(k); res.Changed = true; res.Log.Add($"gone {k} (was {was})"); }
+        if (ranks != null) KeepOrder(t, ranks);
         var added = new List<SortChest>(); foreach (var c in rows) if (!t.Seen.Contains(c.Key)) added.Add(c);
         added.Sort((a, b) => string.CompareOrdinal(a.Key, b.Key));
         foreach (var c in added)
         {
             int g = placedG?.Invoke(c.X, c.Y) ?? -1;
-            if (g == AIUnusedMove.PlacedMark)   // 안 쓰는 물건 정리 X7a (결정 Q5 (a)): placed for the 안씀 pieces waiting — it becomes [안 씀]
-            {
-                t = SetUnused(t, rows, c.Key, true, unix, "놓기"); t.Seen.Add(c.Key); res.Changed = true;
-                res.Log.Add($"added {c.Key} → {t.Label(c.Key)} (placed for [안 씀])");
-                continue;
-            }
             t = AIChestSort.OnAdded(t, rows, c.Key, g, groupOf, stackOf, unix) ?? t;
             t.Seen.Add(c.Key); res.Changed = true;
             res.Log.Add($"added {c.Key} → {t.Label(c.Key)}{(g >= 1 ? " (placed for " + ChestGroup.Short(g) + ")" : "")}");
         }
         Seen(t, rows);
+        foreach (var h in held) { t.Seen.Add(h.key); if (h.role != null) t.Map[h.key] = h.role; }
         res.Table = t;
         return res;
+    }
+    /// <summary>The chest of key from stands on another tile now (key to): its roles and its being seen go with it. False: nothing to
+    /// change, or a chest with roles of its own is there already.</summary>
+    public static bool Rename(ChestRoleTable t, string from, string to)
+    {
+        if (t == null || !t.Assigned || string.IsNullOrEmpty(from) || string.IsNullOrEmpty(to) || from == to) return false;
+        var role = t.Get(from); var there = t.Get(to);
+        if (role == null && !t.Seen.Contains(from) || there != null && (there.Keep || !there.Spare)) return false;
+        t.Map.Remove(from); t.Seen.Remove(from);
+        if (role != null) t.Map[to] = role;
+        t.Seen.Add(to);
+        return true;
+    }
+    static Dictionary<string, int[]> RanksOf(ChestRoleTable t)
+    {
+        var d = new Dictionary<string, int[]>(StringComparer.Ordinal);
+        foreach (var kv in t.Map) d[kv.Key] = (int[])kv.Value.R.Clone();
+        return d;
+    }
+    // each group's ranks 1, 2 … in the order they had before (was), a chest new to the group last: OnRemoved ranks the table's rows alone,
+    // the chests held for the ledger are ranked with them
+    static void KeepOrder(ChestRoleTable t, Dictionary<string, int[]> was)
+    {
+        for (int g = 1; g <= ChestGroup.Count; g++)
+        {
+            int Was(string key) => was.TryGetValue(key, out var r) && r[g] > 0 ? r[g] : int.MaxValue;
+            var same = new List<string>();
+            foreach (var kv in t.Map) if (!kv.Value.Keep && kv.Value.R[g] > 0) same.Add(kv.Key);
+            same.Sort((a, b) => { int d = Was(a).CompareTo(Was(b)); return d != 0 ? d : string.CompareOrdinal(a, b); });
+            for (int i = 0; i < same.Count; i++) t.Map[same[i]].R[g] = i + 1;
+        }
     }
     static void Seen(ChestRoleTable t, IList<SortChest> rows) { t.Seen.Clear(); foreach (var c in rows) if (c != null) t.Seen.Add(c.Key); }
 
@@ -148,7 +183,7 @@ public static class AIChestRoles
         return t;
     }
     // 안 쓰는 물건 정리 X3 (design 3-2 · 3-3): /ai 상자 용도 안씀 x,y [풀기] — a [안 씀] chest (a keep chest marked Unused: its roles go as 뺌's;
-    // a [뺌] chest becomes [안 씀]); 풀기: back as a spare (K7 then moves its gear to the gear chests). By "호스트" (X7a's code pick: by "code")
+    // a [뺌] chest becomes [안 씀]); 풀기: back as a spare. By "호스트" (X7a's code pick: by "code")
     public static ChestRoleTable SetUnused(ChestRoleTable t, IList<SortChest> rows, string key, bool on, long unix, string by = "호스트")
     {
         if (t == null || key == null) return t;
@@ -220,32 +255,4 @@ public static class AIChestRoles
         for (int g = 1; g <= ChestGroup.Count; g++) if (w == ChestGroup.Name(g) || w == ChestGroup.Short(g)) return g;
         return int.TryParse(w, NumberStyles.Integer, CultureInfo.InvariantCulture, out int n) && n >= 1 && n <= ChestGroup.Count ? n : 0;
     }
-}
-
-// 5-4: a row's ChangedMs without a basestock field — the contents' signature per key; when a read shows other contents than the last one
-// seen here, ChangedMs = that read's time (the table reads every 2 s, so it is the change time within one read even when this is asked
-// rarely; many changes between two asks: the newest read time — later, never earlier, than the change)
-public sealed class ChestChangeMark
-{
-    readonly Dictionary<string, (string sig, long changedMs)> _m = new Dictionary<string, (string, long)>(StringComparer.Ordinal);
-    public static string Sig(SortChest c)
-    {
-        if (c == null) return "";
-        var keys = new List<string>(c.Items.Keys); keys.Sort(StringComparer.Ordinal);
-        var sb = new StringBuilder(c.Opened ? "o" : "u").Append(c.Free.ToString(CultureInfo.InvariantCulture));
-        foreach (var k in keys) if (c.Items[k] > 0) sb.Append('|').Append(k).Append('=').Append(c.Items[k].ToString(CultureInfo.InvariantCulture));
-        return sb.ToString();
-    }
-    // the row as read at readMs: its ChangedMs (0 = not seen to change since it was first seen here)
-    public long Note(SortChest c, long readMs)
-    {
-        if (c == null) return 0;
-        string s = Sig(c);
-        if (!_m.TryGetValue(c.Key, out var e)) { _m[c.Key] = (s, 0); return 0; }
-        if (e.sig == s) return e.changedMs;
-        _m[c.Key] = (s, readMs); return readMs;
-    }
-    public void Forget(string key) => _m.Remove(key ?? "");
-    public void Clear() => _m.Clear();
-    public int Count => _m.Count;
 }

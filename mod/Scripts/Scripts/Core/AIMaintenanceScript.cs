@@ -21,6 +21,7 @@ public enum MaintRole
     None,
     Recover,
     Repair,
+    Reinforce,
     Upgrade,
     Salvage,
     UnusedTake,
@@ -61,6 +62,7 @@ public sealed class MaintScriptFacts : StepFacts
     public StepWhy BlockedKind;
     public bool MoveBlocked;
     public ChestBlock ScrapFailure;
+    public string ScrapFailureItem = AIRepairFacts.ScrapItemName;   // the item of ScrapFailure's errand
     public List<string> RelatedItems;
     public bool CheckDoneDeferred;
     public bool FilteredAllRows;
@@ -149,10 +151,12 @@ public struct RepairPin
         && AuxDataIndex == auxDataIndex;
 }
 
-// Single progress source of truth for repair goals (single and batch).
+// Single progress source of truth for the in-place goals: repair (single and batch) and reinforce (its one named slot).
 public sealed class GoalRepairState
 {
     public int GoalRev = -1;
+    public string Mode = "repair";
+    public string Word => AIMaintenanceRules.ModeWord(Mode);
     public bool IsBatch;
     public readonly List<RepairPin> Queue = new List<RepairPin>();
     public int Cursor;
@@ -262,7 +266,7 @@ public sealed class GoalRepairState
         var parts = new List<string>(DoneItems.Count);
         for (int i = 0; i < DoneItems.Count; i++)
             parts.Add($"슬롯 {DoneItems[i].Slot} {DoneItems[i].ItemId}");
-        return $"{DoneItems.Count}개 수리 완료({string.Join(", ", parts)})";
+        return $"{DoneItems.Count}개 {Word} 완료({string.Join(", ", parts)})";
     }
 
     public string SkippedChangedWords()
@@ -631,7 +635,7 @@ public static class AIMaintenanceScript
         if (rg == null)
         {
             blockKind = StepWhy.Stalled;
-            blockWhy = "수리 목표 상태를 초기화하지 못함";
+            blockWhy = "정비 목표 상태를 초기화하지 못함";
             return false;
         }
 
@@ -688,6 +692,12 @@ public static class AIMaintenanceScript
             if (pin.PendingRead)
             {
                 rg.ResolveCurrentPin(probe.ItemId, probe.Variation, probe.AuxDataIndex);
+                // the goal named its item: another one in the slot by now is not it
+                if (!string.IsNullOrEmpty(itemFilter) && !string.Equals(probe.ItemId, itemFilter, StringComparison.Ordinal))
+                {
+                    rg.SkipCurrentChanged();
+                    continue;
+                }
                 if (probe.AlreadyFull && !string.IsNullOrEmpty(probe.ItemId))
                 {
                     rg.SkipCurrentFull();
@@ -723,7 +733,7 @@ public static class AIMaintenanceScript
                 string prefix = rg.PartialDoneWords();
                 unconfirmedLimit = true;
                 blockKind = StepWhy.Stalled;
-                blockWhy = (prefix != "" ? prefix + ", " : "") + $"슬롯 {pin.Slot} {pin.ItemId} 수리 요청 뒤 내구도 변화 미확인 반복({retries}회)";
+                blockWhy = (prefix != "" ? prefix + ", " : "") + $"슬롯 {pin.Slot} {pin.ItemId} {rg.Word} 요청 뒤 내구도 변화 미확인 반복({retries}회)";
                 relatedItems = string.IsNullOrEmpty(pin.ItemId) ? null : new List<string> { pin.ItemId };
                 return false;
             }
@@ -738,7 +748,7 @@ public static class AIMaintenanceScript
         {
             string prefix = rg.PartialDoneWords();
             blockKind = StepWhy.Stalled;
-            blockWhy = (prefix != "" ? prefix + ", " : "") + rg.SkippedChangedWords() + " — 대상이 바뀌어 수리를 마칠 수 없음";
+            blockWhy = (prefix != "" ? prefix + ", " : "") + rg.SkippedChangedWords() + $" — 대상이 바뀌어 {rg.Word}를 마칠 수 없음";
             return false;
         }
         if (rg.Queue.Count == 0)
@@ -910,7 +920,7 @@ public sealed class MaintenanceScriptState : StepScriptState
         if (key == CommitRunKey)
         {
             wasNamedWalk = _commitRole == MaintRole.StationWalk
-                || ((_commitRole == MaintRole.Repair || _commitRole == MaintRole.Upgrade || _commitRole == MaintRole.Salvage) && walkFailure);
+                || ((_commitRole == MaintRole.Repair || _commitRole == MaintRole.Reinforce || _commitRole == MaintRole.Upgrade || _commitRole == MaintRole.Salvage) && walkFailure);
             ClearCommit();
         }
         if (status == 1)
@@ -1058,7 +1068,7 @@ public sealed class MaintenanceScriptState : StepScriptState
         {
             var tried = f.ScrapFailure;
             if (tried == null) return BlockPick(StepWhy.Stalled, rule, why, false, f.RelatedItems, facilityAccess);
-            return BlockPick(tried.Kind, rule, why + " — " + tried.Words, tried.MoveBlocked, new List<string> { "ScrapPart" });
+            return BlockPick(tried.Kind, rule, why + " — " + tried.Words, tried.MoveBlocked, new List<string> { f.ScrapFailureItem });
         }
 
         MaintPick BlockPick(StepWhy kind, string rule, string why, bool moveBlocked, List<string> related, bool facilityAccess = false)
@@ -1146,14 +1156,14 @@ public sealed class MaintenanceScriptState : StepScriptState
         {
             var rel = string.IsNullOrEmpty(f.UpgradePendingItem) ? null : new List<string> { f.UpgradePendingItem };
             string holdWhy = string.IsNullOrEmpty(f.UpgradePendingWhy)
-                ? "기존 미회수 강화 물품이 자기 업그레이드 칸에 남아 있음 — recover로 회수 뒤 다시 강화"
+                ? "기존 미회수 업그레이드 물품이 자기 업그레이드 칸에 남아 있음 — recover로 회수 뒤 다시 업그레이드"
                 : f.UpgradePendingWhy;
             return BlockPick(StepWhy.Stalled, "M-미회수잔류막힘", holdWhy, false, rel);
         }
 
         // 7. All repair queue slots already at full durability with zero repairs performed.
         if (f.AllSkippedFull)
-            return BlockPick(StepWhy.NothingToDo, "M-전부최대내구도", "수리 대상 장비가 모두 이미 최대 내구도임", false, null);
+            return BlockPick(StepWhy.NothingToDo, "M-전부최대내구도", f.Mode == "reinforce" ? AIMaintenanceRules.ReinforcedFullWords : "수리 대상 장비가 모두 이미 최대 내구도임", false, null);
 
         // 8. Transient target read failure.
         if (f.ReadFailed)
@@ -1168,7 +1178,7 @@ public sealed class MaintenanceScriptState : StepScriptState
             return BlockPick(f.BlockedKind, "M-사전막힘", f.BlockedWhy, f.MoveBlocked, f.RelatedItems, facilityAccess: f.MoveBlocked);
 
         // 10. Candidate selection in priority order.
-        if (PickMaintAction(rows, UsableAction, out int chosenIdx, out string chosenRule, out string chosenWhy, out string chosenTier))
+        if (PickMaintAction(rows, f.Mode, UsableAction, out int chosenIdx, out string chosenRule, out string chosenWhy, out string chosenTier))
             return Take(chosenIdx, chosenRule, chosenWhy, CatMaint, chosenTier);
 
         // 11. No usable candidate: retry on transient/replan/excluded/enemy-avoid conditions, otherwise block without model fallback.
@@ -1215,7 +1225,7 @@ public sealed class MaintenanceScriptState : StepScriptState
             facilityAccess: f.MoveBlocked);
     }
 
-    static bool PickMaintAction(IList<MaintRow> rows, Func<MaintRow, bool> usable,
+    static bool PickMaintAction(IList<MaintRow> rows, string mode, Func<MaintRow, bool> usable,
         out int index, out string rule, out string why, out string tier)
     {
         int foundIndex = -1;
@@ -1242,10 +1252,13 @@ public sealed class MaintenanceScriptState : StepScriptState
 
         bool ok = PickRole(MaintRole.Recover, "M-회수", "자기 업그레이드 칸 pending 물품 회수")
             || PickRole(MaintRole.Repair, "M-수리", "장비 일반 수리 실행")
-            || PickRole(MaintRole.Upgrade, "M-강화", "장비 단일 레벨 업그레이드 실행")
+            || PickRole(MaintRole.Reinforce, "M-강화", "장비 강화 실행")
+            || PickRole(MaintRole.Upgrade, "M-업그레이드", "장비 단일 레벨 업그레이드 실행")
             || PickRole(MaintRole.Salvage, "M-분해", "장비 분해 실행")
             || PickRole(MaintRole.UnusedTake, "M-안씀꺼내기", "[안 씀] 상자에서 분해할 장비 꺼냄")
-            || PickRole(MaintRole.ScrapFetch, "M-폐품꺼내기", "수리에 부족한 폐품 조각을 상자에서 꺼냄")
+            || (mode == "reinforce"
+                ? PickRole(MaintRole.ScrapFetch, "M-재료꺼내기", "강화에 부족한 재료를 상자에서 꺼냄")
+                : PickRole(MaintRole.ScrapFetch, "M-폐품꺼내기", "수리에 부족한 폐품 조각을 상자에서 꺼냄"))
             || PickRole(MaintRole.StationWalk, "M-시설이동", "기억한 정비 시설로 이동");
         index = foundIndex;
         rule = foundRule;

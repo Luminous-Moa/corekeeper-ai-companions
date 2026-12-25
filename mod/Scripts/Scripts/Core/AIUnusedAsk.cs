@@ -153,7 +153,7 @@ public sealed class GearRefusal
                 case GearRefuseKind.NotThisReport: return "이 보고 번호 아님";
                 case GearRefuseKind.NotThere: return "그 칸에 없음";
                 case GearRefuseKind.OtherPiece: return "다른 조각(내구도가 실을 때보다 높음)";
-                case GearRefuseKind.Guarded: return "손·고른 손·하나뿐인 도구·정리 운반 — keep만";
+                case GearRefuseKind.Guarded: return "손·고른 손·하나뿐인 도구 — keep만";
                 case GearRefuseKind.PlanUse: return PlanUse.Text + "가 씀 — keep만";
                 default: return "";
             }

@@ -28,6 +28,8 @@ public sealed class HazardStepSkill : AISkill
     private float _passByClearSince = -1f;
     private float _passByStartAt = -1f;
     private float3 _passByStartPos;
+    private float _passByLogAt = -99f;
+    private int _passBySaid = -1;
 
     private struct EatOut
     {
@@ -72,7 +74,9 @@ public sealed class HazardStepSkill : AISkill
             _passByStartAt = now;
             _passByStartPos = sense.Me;
             _passByClearSince = -1f;
-            AIPlayerSpikeMod.Log($"HAZARD-STEP boss-passby start boss={_passByName} goal={AIBrain.Goal.kind} at=({AIFmt.F(sense.Me.x, 1)},{AIFmt.F(sense.Me.z, 1)})");
+            _passByLogAt = -99f;
+            AICombatBossRead.PassByLineDue(now, ref _passByLogAt, ref _passBySaid, out string passBy);
+            AIPlayerSpikeMod.Log($"HAZARD-STEP boss-passby start boss={_passByName} goal={AIBrain.Goal.kind} at=({AIFmt.F(sense.Me.x, 1)},{AIFmt.F(sense.Me.z, 1)}) {passBy}");
             return true;
         }
         if (_tellStepMode)
@@ -117,7 +121,10 @@ public sealed class HazardStepSkill : AISkill
                 _passByClearSince = -1f;
                 var bi = BodyInput.Idle;
                 var g = AICombatSense.Ground(server, player, sense, now);
-                bi.move = CombatScriptSkill.WalkOnGround(ref _wk, server, g, sense.Me, dodgeMove, now, alts: 5);
+                bi.move = CombatScriptSkill.WalkOnGround(ref _wk, server, g, sense.Me, dodgeMove, now, alts: 1);
+                AICombatBossRead.NotePassByWalk(bi.move);
+                if (AICombatBossRead.PassByLineDue(now, ref _passByLogAt, ref _passBySaid, out string passBy))
+                    AIPlayerSpikeMod.Log($"HAZARD-STEP boss-passby boss={_passByName} at=({AIFmt.F(sense.Me.x, 1)},{AIFmt.F(sense.Me.z, 1)}) {passBy}");
                 if (math.lengthsq(bi.move) > 1e-6f) bi.face = bi.move;
                 bi.primary = false;
                 if (now - _passByStartAt < 8f) return bi;

@@ -354,7 +354,7 @@ public static class AITestRules
 
     // ------------------------------------------------------------------ 9. chest and maintenance test commands
 
-    // "/ai goal 정비 <repair|upgrade|recover|salvage> [ObjectID] [slot=N] [where=station:<Facility>@x,y]": words = the words
+    // "/ai goal 정비 <repair|reinforce|upgrade|recover|salvage> [ObjectID] [slot=N] [where=station:<Facility>@x,y]": words = the words
     // after 정비 / maintain. The goal itself is the upper LLM's "maintain" step (AIMaintenance); this is only the host form.
     public static bool IsMaintainWord(string word)
     {
@@ -364,9 +364,9 @@ public static class AITestRules
     public static bool ParseMaintain(IList<string> words, out string mode, out string item, out int slot, out string where, out string error)
     {
         mode = null; item = null; slot = -1; where = null; error = null;
-        if (words == null || words.Count == 0) { error = "mode(repair|upgrade|recover|salvage)가 없음"; return false; }
+        if (words == null || words.Count == 0) { error = "mode(repair|reinforce|upgrade|recover|salvage)가 없음"; return false; }
         string m = words[0].ToLowerInvariant();
-        if (!AIMaintenanceRules.Mode(m)) { error = $"모르는 mode '{words[0]}'(repair|upgrade|recover|salvage)"; return false; }
+        if (!AIMaintenanceRules.Mode(m)) { error = $"모르는 mode '{words[0]}'(repair|reinforce|upgrade|recover|salvage)"; return false; }
         mode = m;
         for (int i = 1; i < words.Count; i++)
         {
@@ -388,7 +388,7 @@ public static class AITestRules
         return true;
     }
 
-    // "maintcost <slot> [repair|upgrade]" (default upgrade): words = the words after maintcost.
+    // "maintcost <slot> [repair|reinforce|upgrade]" (default upgrade): words = the words after maintcost.
     public static bool ParseMaintCost(IList<string> words, out int slot, out string mode)
     {
         slot = -1; mode = "upgrade";
@@ -396,7 +396,7 @@ public static class AITestRules
         if (words.Count == 2)
         {
             string m = words[1].ToLowerInvariant();
-            if (m != "repair" && m != "upgrade") return false;
+            if (!AIMaintenanceRules.CostGoal(true, m)) return false;
             mode = m;
         }
         slot = v;

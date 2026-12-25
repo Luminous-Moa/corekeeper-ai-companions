@@ -2,10 +2,15 @@ using System;
 // Maintenance request and result rules. Game lookups and NetworkTick comparisons stay in AIMaintenance.
 public static class AIMaintenanceRules
 {
-    public const string Modes = "repair/upgrade/recover/salvage";
-    public static bool Mode(string mode) => mode == "repair" || mode == "upgrade" || mode == "recover" || mode == "salvage";
-    // The facility kind of a mode: repair and salvage are the SalvageAndRepairStation's two works, upgrade / recover the forge's.
-    public static string FacilityName(string mode) => mode == "repair" || mode == "salvage" ? "SalvageAndRepairStation" : "UpgradeForge";
+    public const string Modes = "repair/reinforce/upgrade/recover/salvage";
+    public static bool Mode(string mode) => InPlace(mode) || mode == "upgrade" || mode == "recover" || mode == "salvage";
+    // The modes that leave the item in its slot, post one RepairOrReinforce request and are confirmed by its durability.
+    public static bool InPlace(string mode) => AIMaintainPlace.InPlace(mode);
+    // The durability an in-place request makes: the maximum, or twice the maximum when reinforcing (InventoryUtility.RepairOrReinforce).
+    public static int TargetAmount(string mode, int max) => mode == "reinforce" ? 2 * max : max;
+    // The mode in the report's words (수리, 강화, 업그레이드 …).
+    public static string ModeWord(string mode) => AILifeWords.Mode("maintenance", mode);
+    public static string FacilityName(string mode) => AIMaintainPlace.Facility(mode);
     // a maintenance facility kind (the repair station, the upgrade forge): no recipe list, so no crafting station (AIPlaceGoal.IsCraftStation),
     // but a base facility the members use — the shared board carries it (AIShare.UploadMemory → team.base; s015-check 2026-11-15)
     public static bool IsFacility(string kind) => kind == FacilityName("repair") || kind == FacilityName("upgrade");
@@ -21,6 +26,12 @@ public static class AIMaintenanceRules
         => string.IsNullOrEmpty(item) || item == "null" || slot < 0
             ? "업그레이드(upgrade)는 item과 slot을 둘 다 지정해야 함(정확한 칸과 그 칸의 물건 이름)"
             : null;
+    public static string ReinforceForm(string item, int slot)
+        => string.IsNullOrEmpty(item) || item == "null" || slot < 0
+            ? "강화(reinforce)는 item과 slot을 둘 다 지정해야 함(정확한 칸과 그 칸의 물건 이름)"
+            : null;
+    public const string ReinforcedFullWords = "지정한 장비가 이미 최대로 강화됨";
+    public static string ReinforcedFull(int amount, int max) => $"{ReinforcedFullWords}(내구도 {amount}/최대 {max}, 강화 상한 {TargetAmount("reinforce", max)})";
 
     public static string Check(PlanStep step)
     {
@@ -81,6 +92,7 @@ public static class AIMaintenanceRules
         }
         if (where != null && !AILifeGoalForm.Facility(where, "station") && !BareStation(where)) return "정비 where는 station:<ObjectID>@x,y(아는 시설이 하나면 station:<ObjectID>)";
         if (mode == "upgrade") return UpgradeForm(item, step.Slot);
+        if (mode == "reinforce") return ReinforceForm(item, step.Slot);
         if (mode == "salvage" && !fromUnused && step.Slots == null) return SalvageForm(item, step.Slot);
         return null;
     }
@@ -456,6 +468,12 @@ public static class AIMaintenanceRules
 
     public static int RepairConfirmed(bool sameIdentity, int beforeAmount, int afterAmount, int expectedMax)
         => sameIdentity && expectedMax > 0 && beforeAmount < expectedMax && afterAmount == expectedMax ? 1 : 0;
+    // A reinforcement is seen when the durability rose above the maximum; wear since the request may have taken it below twice the maximum.
+    public static int ReinforceConfirmed(bool sameIdentity, int beforeAmount, int afterAmount, int max)
+        => sameIdentity && max > 0 && afterAmount > beforeAmount && afterAmount > max && afterAmount <= TargetAmount("reinforce", max) ? 1 : 0;
+    // expected: the durability the in-place request makes (TargetAmount).
+    public static int InPlaceConfirmed(string mode, bool sameIdentity, int beforeAmount, int afterAmount, int expected)
+        => mode == "reinforce" ? ReinforceConfirmed(sameIdentity, beforeAmount, afterAmount, expected / 2) : RepairConfirmed(sameIdentity, beforeAmount, afterAmount, expected);
 
     public static int UpgradeConfirmed(bool sameIdentity, int observedLevel, int expectedLevel, bool receivedMain)
         => sameIdentity && expectedLevel > 0 && observedLevel == expectedLevel && receivedMain ? 1 : 0;
@@ -545,13 +563,13 @@ public static class AIMaintenanceRules
     // the salvage sentence of C-2 went out in the first report of the new repair goal of B and held the place of its
     // "ScrapPart 1개 부족(main 0/1)". Whether the sentence goes in:
     //   - written under the goal revision of now: shown;
-    //   - a repair / upgrade maintenance goal runs (the modes that read a cost): judged again at once (ExactCandidate)
+    //   - a repair / reinforce / upgrade maintenance goal runs (the modes that read a cost): judged again at once (ExactCandidate)
     //     — then shown only if that judgement wrote it (a candidate found writes nothing: nothing old is shown);
     //   - no goal runs and the sentence is of the goal that just ended (its revision is one before now: the clear
     //     counts one): shown — the bridge takes that latest goal's shortage as the one of now (lackfix N1);
     //   - else (another goal, or older): not shown. The pending / repair / salvage records are shown apart, whatever the goal.
     public const int LastShow = 0, LastRecheck = 1, LastHide = 2;
-    public static bool CostGoal(bool maintenanceGoal, string mode) => maintenanceGoal && (mode == "repair" || mode == "upgrade");
+    public static bool CostGoal(bool maintenanceGoal, string mode) => maintenanceGoal && (InPlace(mode) || mode == "upgrade");
     public static int LastResultUse(int textRev, int goalRev, bool goalRuns, bool costGoal, bool rechecked)
     {
         if (textRev == goalRev) return LastShow;

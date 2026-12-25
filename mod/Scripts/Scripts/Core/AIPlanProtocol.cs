@@ -42,13 +42,15 @@ public sealed class PlanAnswer
     // "valuable": {"<ObjectID>": true|false} — kinds the upper LLM adds to / removes from the valuable set (2026-11-08).
     // Entries that are not booleans are left out; null when missing or not an object.
     public Dictionary<string, bool> Valuable;
-    // 안 쓰는 물건 정리 X2b (design.md 4-3): "stash": {"<ObjectID>": true | false | 0 … 9999} — what of each named item stays in the bag at
-    // this plan's tidies (AIBagStash.ValueOf: true 0, false all stay, n kept). Entries of a bad name or value go to StashBad (the planner
-    // names them in an event); null when missing or not an object
-    public Dictionary<string, int> Stash; public List<string> StashBad;
+    // "lock": {"<ObjectID>": true | false | 0 … 9999} — how many of each named item a store that names no item leaves in the bag
+    // (LockValueOf). Entries of a bad name or value go to LockBad (the planner names them in an event); null when missing or not an object
+    public Dictionary<string, int> Lock; public List<string> LockBad;
     // 안 쓰는 물건 정리 X6 (design.md 4-3, 결정 N3): "gear": {"u1": "keep" | "share" | "unused"} — the LLM's judgment of the gear pieces its report
     // numbered (lower case, spaces at the ends off). Entries of a bad key or value go to GearBad (named in an event); null when missing
     public Dictionary<string, string> Gear; public List<string> GearBad;
+    // "gone": {"f12": "forget"} — base facilities gone from their tile that are forgotten, by the number of their row in state.world.base_gone.
+    // Entries of a bad key or value go to GoneBad (named in an event); null when missing or not an object
+    public List<int> Gone; public List<string> GoneBad;
     // "step" (2026-11-08 목표계층): {"count": N} changes the current gather/craft step's quantity (StepCount, -2 when not a
     // positive integer), {"stop": true} ends the current step now. HasStep false when missing or not an object.
     public bool HasStep; public int StepCount = -1; public bool StepStop;
@@ -181,13 +183,13 @@ public static class AIPlanProtocol
                 p.Valuable = new Dictionary<string, bool>();
                 foreach (var kv in vm) if (kv.Value is bool b) p.Valuable[kv.Key] = b;
             }
-            if (a.TryGetValue("stash", out var stv) && stv is Dictionary<string, object> stm)   // 안 쓰는 물건 정리 X2b
+            if (a.TryGetValue("lock", out var lockv) && lockv is Dictionary<string, object> lockm)
             {
-                p.Stash = new Dictionary<string, int>(System.StringComparer.Ordinal); p.StashBad = new List<string>();
-                foreach (var kv in stm)
+                p.Lock = new Dictionary<string, int>(System.StringComparer.Ordinal); p.LockBad = new List<string>();
+                foreach (var kv in lockm)
                 {
-                    if (StashNameOk(kv.Key) && StashValueOf(kv.Value, out int keep)) p.Stash[kv.Key] = keep;
-                    else p.StashBad.Add(kv.Key);
+                    if (LockNameOk(kv.Key) && LockValueOf(kv.Value, out int keep)) p.Lock[kv.Key] = keep;
+                    else p.LockBad.Add(kv.Key);
                 }
             }
             if (a.TryGetValue("gear", out var gearv) && gearv is Dictionary<string, object> gearm)   // 안 쓰는 물건 정리 X6
@@ -197,6 +199,15 @@ public static class AIPlanProtocol
                 {
                     if (GearKeyOk(kv.Key) && GearValueOf(kv.Value, out string w)) p.Gear[kv.Key] = w;
                     else p.GearBad.Add(kv.Key);
+                }
+            }
+            if (a.TryGetValue("gone", out var gonev) && gonev is Dictionary<string, object> gonem)
+            {
+                p.Gone = new List<int>(); p.GoneBad = new List<string>();
+                foreach (var kv in gonem)
+                {
+                    if (GoneKeyOf(kv.Key, out int n) && GoneValueOk(kv.Value)) p.Gone.Add(n);
+                    else p.GoneBad.Add(kv.Key);
                 }
             }
             if (a.TryGetValue("step", out var sv2) && sv2 is Dictionary<string, object> sm)
@@ -306,10 +317,9 @@ public static class AIPlanProtocol
         return any ? pp : null;
     }
 
-    // 안 쓰는 물건 정리 X2b (design 4-3): a stash name is of the ObjectID form (as valuable: ^[A-Za-z][A-Za-z0-9_]{0,63}$); a value is true (0: all in),
-    // false (-1: none put in this plan) or a whole 0 … 9999 (kept). The bridge reads it alike (protocol.mjs stash); AIBagStash uses these
-    public const int StashAllStay = -1, StashMaxKeep = 9999, StashMax = 30;
-    public static bool StashNameOk(string n)
+    // a lock name is of the ObjectID form (as valuable: ^[A-Za-z][A-Za-z0-9_]{0,63}$); a value is true (AIBagLock.All: every one stays), false
+    // or 0 (unlocked) or a whole 1 … 9999 (that many stay). The bridge reads it alike (protocol.mjs lock)
+    public static bool LockNameOk(string n)
     {
         if (string.IsNullOrEmpty(n) || n.Length > 64 || !(n[0] >= 'A' && n[0] <= 'Z' || n[0] >= 'a' && n[0] <= 'z')) return false;
         foreach (char c in n) if (!(c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '_')) return false;
@@ -329,11 +339,20 @@ public static class AIPlanProtocol
         if (w == "keep" || w == "share" || w == "unused") return true;
         w = null; return false;
     }
-    public static bool StashValueOf(object v, out int keep)
+    // a gone key is ^f[0-9]{1,6}$; its value forget (case and spaces at the ends ignored). The bridge reads it alike (protocol.mjs gone)
+    public static bool GoneKeyOf(string k, out int n)
     {
-        keep = -2;
-        if (v is bool b) { keep = b ? 0 : StashAllStay; return true; }
-        if (v is double d && d >= 0 && d <= StashMaxKeep && d == System.Math.Floor(d)) { keep = (int)d; return true; }
+        n = 0;
+        if (k == null || k.Length < 2 || k.Length > 7 || k[0] != 'f') return false;
+        for (int i = 1; i < k.Length; i++) { if (k[i] < '0' || k[i] > '9') return false; n = n * 10 + (k[i] - '0'); }
+        return true;
+    }
+    public static bool GoneValueOk(object v) => (v as string)?.Trim().ToLowerInvariant() == "forget";
+    public static bool LockValueOf(object v, out int keep)
+    {
+        keep = 0;
+        if (v is bool b) { keep = b ? AIBagLock.All : 0; return true; }
+        if (v is double d && d >= 0 && d <= AIBagLock.MaxKeep && d == System.Math.Floor(d)) { keep = (int)d; return true; }
         return false;
     }
 

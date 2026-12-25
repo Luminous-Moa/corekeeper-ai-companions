@@ -34,6 +34,8 @@ public sealed partial class AIPlanQueue
     public bool Keeps => Active || IsHeld;
     public string KeepsSource => Active ? Source : Held?.Source;
     public List<PlanStep> KeepsSteps() => Active ? Steps() : Held != null ? new List<PlanStep>(Held.Steps) : new List<PlanStep>();
+    public void KeepsSteps(List<PlanStep> into) { if (Active) into.AddRange(_steps); else if (Held != null) into.AddRange(Held.Steps); }
+    public int KeepsIndexOf(PlanStep s) => Active ? _steps.IndexOf(s) : Held?.Steps.IndexOf(s) ?? -1;
     public int KeepsIndex => Active ? Index : Held?.Index ?? -1;
     // the walk record fits the plan it keeps (its claims are derived from it: AIShare's publish)
     public bool WalkFits(ShareWalk w) => Keeps && w != null && w.Fits(KeepsSource, KeepsSteps(), KeepsIndex);

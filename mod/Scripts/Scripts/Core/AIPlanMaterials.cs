@@ -96,6 +96,9 @@ public sealed class PlanWorld
     // the sum part of the base a station belongs to (station key, item) → "본 기지 상자 합 CopperOre 22" when that base's chests hold
     // more of item than the chests beside the station (null / "": no such words)
     public Func<string, string, string> StationBaseSum;
+    // (place where, item) → how many of item a place there picks up from the ground when the bag has none (AIPlaceGoal.GoDrop), and the
+    // base they lie in (a place name for the walk: what one step picks up is not there for the next)
+    public Func<string, string, (string place, int count)> Ground = (where, item) => ("", 0);
 }
 
 public sealed class PlanShortRow
@@ -376,6 +379,7 @@ public static class AIPlanMaterials
         void BagUse(string it, int n) { if (n > 0 && it != null) sw.LaterBagUse[it] = (sw.LaterBagUse.TryGetValue(it, out int u) ? u : 0) + n; }
         string HeldText(string it, int raw, int avail) => raw > avail ? $"(그중 남의 계획 몫 {raw - avail})" : "";
         var chests = new List<PlanChest>();
+        var picked = new Dictionary<string, int>(StringComparer.Ordinal);   // what its place steps pick up from the ground so far (w.Ground)
         var stored = new List<Stored>();   // what the plan's store steps put away so far, still there for a later take
         bool StoreFeeds(string storeWhere, string takeWhere, string it) => w.StoreFeeds != null && w.StoreFeeds(ExecutorWhere(storeWhere), ExecutorWhere(takeWhere), it);
         // what the earlier stores that feed this take put away, up to n (taken from them); fed: the sum this walk took so
@@ -524,12 +528,19 @@ public static class AIPlanMaterials
                 case "give": case "drop": case "place":
                 {
                     if (item == null) break;
-                    int want = Math.Max(1, s.Count), have = Get(bag, item), use = Math.Min(want, have);
-                    if (use < want) Short(i, s, item, want, have, $"가방 {have}");
-                    Add(bag, item, -use); BagUse(item, use);
+                    int want = Math.Max(1, s.Count), have = Get(bag, item), ground = 0; string gk = null;
+                    if (s.Do == "place" && have < want) { var g = w.Ground(s.Where, item); gk = Key(g.place, item); ground = Math.Max(0, g.count - Get(picked, gk)); }
+                    int use = Math.Min(want, have + ground);
+                    if (use < want) Short(i, s, item, want, have + ground, $"가방 {have}{(ground > 0 ? $", 바닥 {ground}" : "")}");
+                    if (use > have) Add(picked, gk, use - have);
+                    Add(bag, item, -Math.Min(use, have));
+                    // a rect / line places one on each of its tiles
+                    if (s.Do == "place" && AIPlaces.Parse(s.Where, out var at, out _) && at.IsShape) use = (int)Math.Min(AIPlaces.ShapeCount(at), have);
+                    BagUse(item, use);
                     break;
                 }
                 case "cook": case "maintain":
+                    if (!AIInventoryGoalForm.NoItem(s.Second)) sw.UnknownNeed.Add(s.Second);
                     if (item != null) sw.UnknownNeed.Add(item);   // 공용생활 I5: a step of unknown cost may use it — kept out of the tidy
                     break;
                 case "farm":

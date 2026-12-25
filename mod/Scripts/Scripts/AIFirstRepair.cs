@@ -66,6 +66,7 @@ public static partial class AIFirstRepair
             var me = AIAgent.Cur; string id = me?.Id ?? ""; float now = Time.realtimeSinceStartup;
             var f = new FirstRepairFacts { Trigger = trigger ?? "", GoalReal = goalReal, PlanActive = planActive };
             f.EverPlaced = AIPlacedObjectBook.EverPlaced(Item, out f.LedgerKnown);
+            f.LineOpen = AIFacilityBook.HasLine(Item);
             f.StationInMyBag = rs != null && rs.StationInMyBag;
             f.Mats = new List<FirstRepairMat>();
             if (rs?.BuildRecipe != null && rs.BuildRecipe.Count > 0)

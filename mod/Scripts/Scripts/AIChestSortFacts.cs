@@ -110,7 +110,7 @@ public static class AIChestSortFacts
     public static void Command(World server, Entity player, string[] parts)
     {
         string sub = parts.Length > 2 ? parts[2].ToLowerInvariant() : "";
-        if (sub != "facts" && sub != "사실") { AIPlayerSpikeMod.Reply(AITestSwitches.ChestSortActive ? "[시험용] /ai sort facts [물건] — 상자 분류(6갈래)에 쓰는 게임 사실. 다시 정리: /ai <멤버> sort now|plan|off" : "[시험용] /ai sort facts [물건] — 상자 분류(6갈래)에 쓰는 게임 사실. 정리 동작(now·plan·off)은 아직 없음"); return; }   // K7: the sort words only while it runs (off: as before)
+        if (sub != "facts" && sub != "사실") { AIPlayerSpikeMod.Reply("[시험용] /ai sort facts [물건] — 상자 분류(6갈래)에 쓰는 게임 사실"); return; }
         string bad = (int)ObjectCategoryTag.Ore != ChestTags.Ore || (int)ObjectCategoryTag.Wood != ChestTags.Wood || (int)ObjectCategoryTag.Stone != ChestTags.Stone
             || (int)ObjectCategoryTag.Sand != ChestTags.Sand || (int)ObjectCategoryTag.Seed != ChestTags.Seed || (int)ObjectCategoryTag.PetEgg != ChestTags.PetEgg
             || (int)TileType.ore != AIChestSort.TileOre ? " · 경고: ChestTags 번호가 게임 ObjectCategoryTag와 다름" : "";

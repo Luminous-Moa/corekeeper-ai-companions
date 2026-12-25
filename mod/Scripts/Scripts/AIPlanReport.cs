@@ -119,6 +119,7 @@ public static partial class AIPlanReport
             CoopAlerts = f.CoopAlertEvents,
             Me = f.Me,
             BagTidyDraft = f.BagTidyDraft,
+            BagLockText = f.BagLockText,
             ChatNameOf = id => AIAgent.ById(id)?.Name ?? id,
             Esc = AIReportStock.Esc,
             HpNoteOverride = hpNote,

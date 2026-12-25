@@ -13,6 +13,7 @@
     "claude-cli":    { "model": "claude-sonnet-5-5", "effort": "low" },
     "anthropic-api": { "model": "claude-sonnet-5-5", "effort": "low" },
     "codex-cli":     { "model": "gpt-6.1-terra",     "effort": "low" },
-    "openai-api":    { "model": "gpt-6.1-terra",     "effort": "low" }
+    "openai-api":    { "model": "gpt-6.1-terra",     "effort": "low" },
+    "gemini-api":    { "model": "gemini-4-helium",   "effort": "low" }
   }
 }

@@ -339,11 +339,11 @@ public static class AIFacilityNoPath
         => act == "craft" || act == "smelt.put" || act == "smelt.take"
             || act == "cook.put" || act == "cook.fill" || act == "cook.take"
             || act == "store" || act == "take"
-            || act == "maintain.repair" || act == "maintain.upgrade" || act == "maintain.salvage";
+            || AIMaintainPlace.IsAct(act);
 
     public static bool IsPlaceAct(string act)
         => act == "store" || act == "take"
-            || act == "maintain.repair" || act == "maintain.upgrade" || act == "maintain.salvage";
+            || AIMaintainPlace.IsAct(act);
 
     public static bool TryParseWhere(string act, string where, out int x, out int y)
         => TryParseWhere(act, where, out _, out x, out y);
@@ -375,14 +375,7 @@ public static class AIFacilityNoPath
         if (!where.StartsWith(prefix, StringComparison.Ordinal)) return false;
         int atPos = where.IndexOf('@');
         if (atPos <= prefix.Length || !IsIdentSpan(where, prefix.Length, atPos - prefix.Length)) return false;
-        if (act == "maintain.repair" || act == "maintain.salvage")
-        {
-            if (where.Substring(prefix.Length, atPos - prefix.Length) != "SalvageAndRepairStation") return false;
-        }
-        else if (act == "maintain.upgrade")
-        {
-            if (where.Substring(prefix.Length, atPos - prefix.Length) != "UpgradeForge") return false;
-        }
+        if (AIMaintainPlace.IsAct(act, out string mode) && where.Substring(prefix.Length, atPos - prefix.Length) != AIMaintainPlace.Facility(mode)) return false;
         int cPos = where.IndexOf(',', atPos + 1);
         if (cPos <= atPos + 1 || cPos >= where.Length - 1 || where.IndexOf(',', cPos + 1) >= 0) return false;
         if (!int.TryParse(where.Substring(atPos + 1, cPos - atPos - 1), System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out x)
@@ -410,7 +403,7 @@ public static class AIFacilityNoPath
     {
         if (!TryParseWhere(act, where, out string normWhere, out _, out _)) return "";
         if (act == "store" || act == "take") return $"chest|{normWhere}";
-        if (act == "maintain.repair" || act == "maintain.upgrade" || act == "maintain.salvage") return $"maintain|{normWhere}";
+        if (AIMaintainPlace.IsAct(act)) return $"maintain|{normWhere}";
         string cleanItem = AIActFact.ItemName(item);
         string cleanSecond = act == "cook.put" ? AIActFact.ItemName(second) : "";
         if (cleanItem == "" || (act == "cook.put" && cleanSecond == "")) return "";

@@ -25,6 +25,7 @@ internal static class AICombatChoices
     internal static bool On => S.On;
     internal static int N => S.N;
     internal static float AllKilledAt => S.AllKilledAt;
+    internal static float LastThreatAt => S.Last;
     internal static string Why => S.Why;
     internal static float BlockSince => S.BlockSince;
 
@@ -61,6 +62,13 @@ internal static class AICombatChoices
         else if (ev == CombatModeEvent.Exited)
             AIPlayerSpikeMod.Log($"COMBAT MODE #{s.N} exit ({where}): 3초 조용함 — no combat threat and no hit for {AIFmt.F(AICombatMode.QuietSeconds, 0)} s");
         return s.On;
+    }
+
+    // A threat seen between two observations: the quiet window counts from now.
+    internal static void NoteThreat(float now)
+    {
+        var s = S;
+        if (s.On && now > s.Last) s.Last = now;
     }
 
     // Ends the combat mode immediately when combat or self-defence closes.

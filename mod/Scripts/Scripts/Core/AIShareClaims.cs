@@ -36,10 +36,6 @@ public sealed class ShareOwed     // M1 · R3: in my bag, another's share or sur
     public int Count; public long SinceMs; public string Why = "";
     public string From = "";   // 공용 다기지 검수 L1: the station it came out of (NoteOwed's where; "" none known) — its deposit goes back to that station's base
     public bool Test;   // TEST ONLY: marked by /ai <member> share owe (never merged with a real entry; ClearTestOwed drops it)
-    // 상자분류정리 K7 (design 5-1 · 검수 A4): a sort carry — taken out of a base chest to go into its role chest, ForMember "" (the others see it
-    // coming, their counts with it stay), counted as not mine to use (OwedForOthers), never merged with a plain surplus row, never let go
-    // (DropSurplus), not in the words (OwedSummed: the sort's progress is not reported); only while chestsort is active (ClearSort)
-    public bool Sort;
     // 공용 용광로 순서 (4-6): moved out of a station for its owner by the order book (its ForMember) — a reservation held while the owner's
     // plan holds that result (SharePublish.Keep), never merged with an entry that is not one (only with smeltorder on)
     public bool FromOrder;
@@ -210,6 +206,9 @@ public sealed class ShareChestSpot
     public bool Known, Route, Opened;   // in my memory (AIBase.OwnChests; basestock.on: AIBase.KnownChests, a base chest is the table's), the executor knows a way, its contents were seen
     public bool Remembered = true;      // 기지 자원 동기화 #36 (G8, share-review-k2 K3 3): in this member's own memory (false: a base stock table chest only); first on an equal distance
     public int Free, Slots, HasItem;
+    public IReadOnlyDictionary<StackKey, int> Stacks;   // what its stacks still take (null: not known)
+    public IReadOnlyList<StackPart> Parts;              // the bag's slots of the item to put, in the order they are put (null: not known)
+    public StackKey Tail;                               // the item's plain stack: what is put beyond Parts
 }
 
 public sealed class ShareRegistry
@@ -495,14 +494,13 @@ public sealed class ShareRegistry
     // test: a TEST ONLY entry (/ai <member> share owe) — kept apart from the real ones so ClearTestOwed drops only it.
     // from (공용 다기지 검수 L1): the station it came out of — entries of different stations stay apart (each goes back to its own
     // station's base); the words show them summed (OwedSummed)
-    // sort (상자분류정리 K7): a sort carry row (ShareOwed.Sort; never merged with a row that is not one — 재검수 B'11)
-    public void AddOwed(string member, string item, int n, string forMember, string toChest, string why, long nowMs, bool test = false, string from = null, bool sort = false, bool fromOrder = false)
+    public void AddOwed(string member, string item, int n, string forMember, string toChest, string why, long nowMs, bool test = false, string from = null, bool fromOrder = false)
     {
         if (n <= 0 || string.IsNullOrEmpty(item)) return;
         forMember = forMember ?? ""; from = from ?? "";
-        var o = _owed.Find(x => x.Member == member && x.Item == item && x.ForMember == forMember && x.Test == test && x.From == from && x.Sort == sort && x.FromOrder == fromOrder);
+        var o = _owed.Find(x => x.Member == member && x.Item == item && x.ForMember == forMember && x.Test == test && x.From == from && x.FromOrder == fromOrder);
         if (o != null) { o.Count += n; if (!string.IsNullOrEmpty(toChest)) o.ToChest = toChest; if (!string.IsNullOrEmpty(why)) o.Why = why; return; }
-        _owed.Add(new ShareOwed { Member = member, Item = item, Count = n, ForMember = forMember, ToChest = toChest ?? "", Why = why ?? "", SinceMs = nowMs, Test = test, From = from, Sort = sort, FromOrder = fromOrder });
+        _owed.Add(new ShareOwed { Member = member, Item = item, Count = n, ForMember = forMember, ToChest = toChest ?? "", Why = why ?? "", SinceMs = nowMs, Test = test, From = from, FromOrder = fromOrder });
     }
     // TEST ONLY (/ai <member> share owe clear): member's test-marked entries go (what is left of them); the real ones stay.
     // Returns how many units were dropped.
@@ -517,8 +515,7 @@ public sealed class ShareRegistry
     public int OwedCount(string member, string item) { int n = 0; foreach (var o in _owed) if (o.Member == member && o.Item == item) n += o.Count; return n; }
     // impl-5-share-review K6: only what is another's share (ForMember set) — the part member must not use itself. Surplus (ForMember
     // "") is shared and member is a member too: it is only carried to a chest when it can be, never kept from member's own use.
-    // 상자분류정리 K7 (5-1): a sort carry too — it goes to its role chest, my plan does not use it
-    public int OwedForOthers(string member, string item) { int n = 0; foreach (var o in _owed) if (o.Member == member && o.Item == item && (o.ForMember != "" || o.Sort)) n += o.Count; return n; }
+    public int OwedForOthers(string member, string item) { int n = 0; foreach (var o in _owed) if (o.Member == member && o.Item == item && o.ForMember != "") n += o.Count; return n; }
     public List<ShareOwed> Owed(string member) => _owed.FindAll(o => o.Member == member);
     // 공용 다기지 검수 L1: member's owed for the words (team.members.owed, mine_owed, the shared rows, logs) — one per item and owner,
     // summed over the stations they came out of, in the ledger's order (the words as before the entries were kept per station)
@@ -527,7 +524,7 @@ public sealed class ShareRegistry
         var l = new List<ShareOwed>();
         foreach (var o in _owed)
         {
-            if (o.Member != member || o.Sort) continue;   // 상자분류정리 K7 (6장): a sort carry is not in the words (the sort's progress is not reported)
+            if (o.Member != member) continue;
             var s = l.Find(x => x.Item == o.Item && x.ForMember == o.ForMember && x.FromOrder == o.FromOrder);   // 공용 용광로 순서 4-6: an order move stays its own row
             if (s != null) { s.Count += o.Count; continue; }
             l.Add(new ShareOwed { Member = o.Member, Item = o.Item, ForMember = o.ForMember, Count = o.Count, ToChest = o.ToChest, Why = o.Why, SinceMs = o.SinceMs, Test = o.Test, From = o.From, FromOrder = o.FromOrder });
@@ -585,6 +582,28 @@ public sealed class ShareRegistry
         _owed.RemoveAll(o => o.Count <= 0);
         return over - left;
     }
+    // The order in which a confirmed store of item takes member's owed entries down (rank as StoreConfirmed's).
+    private List<ShareOwed> StoreOrder(string member, string item, Func<ShareOwed, int> rank)
+    {
+        var mine = _owed.FindAll(o => o.Member == member && o.Item == item);
+        var rk = new Dictionary<ShareOwed, int>(); foreach (var o in mine) rk[o] = rank == null ? 0 : rank(o);
+        // 공용 용광로 순서 4-6 (하1): an order move for its owner (FromOrder ForMember) first of all — its reservation; then as before
+        int Fo(ShareOwed o) => o.FromOrder && o.ForMember != "" ? 0 : 1;   // 고침 1 (하6): after the base rank — an order move goes back to its own base's chest first
+        mine.Sort((a, b) => rk[a] != rk[b] ? rk[a].CompareTo(rk[b]) : Fo(a) != Fo(b) ? Fo(a) - Fo(b) : (a.ForMember == "" ? 1 : 0) != (b.ForMember == "" ? 1 : 0) ? (a.ForMember == "" ? 1 : 0) - (b.ForMember == "" ? 1 : 0) : b.Count != a.Count ? b.Count - a.Count : a.SinceMs.CompareTo(b.SinceMs));
+        return mine;
+    }
+    // How many of item a store there gives back to others before it reaches surplus or an entry of another base (rank 2): what the first
+    // units stored are sure to be.
+    public int ReturnFirst(string member, string item, Func<ShareOwed, int> rank)
+    {
+        int n = 0;
+        foreach (var o in StoreOrder(member, item, rank))
+        {
+            if (o.ForMember == "" || rank != null && rank(o) >= 2) break;
+            n += o.Count;
+        }
+        return n;
+    }
     // A store of n of item into chest was confirmed. Only a chest of the shared base counts (review-2 3절). Another's share
     // goes first (more backed first: the larger entry), then surplus; what was another's becomes its DepositFor.
     // rank (공용 다기지 검수 L1): the lower first, before all the rest — the entries that go back to the chest's base, then those of no
@@ -592,11 +611,7 @@ public sealed class ShareRegistry
     public int StoreConfirmed(string member, string item, int n, string chest, bool inBase, long nowMs, Func<ShareOwed, int> rank = null)
     {
         if (!inBase || n <= 0) return 0;
-        var mine = _owed.FindAll(o => o.Member == member && o.Item == item);
-        var rk = new Dictionary<ShareOwed, int>(); foreach (var o in mine) rk[o] = rank == null ? 0 : rank(o);
-        // 공용 용광로 순서 4-6 (하1): an order move for its owner (FromOrder ForMember) first of all — its reservation; then as before
-        int Fo(ShareOwed o) => o.FromOrder && o.ForMember != "" ? 0 : 1;   // 고침 1 (하6): after the base rank — an order move goes back to its own base's chest first
-        mine.Sort((a, b) => rk[a] != rk[b] ? rk[a].CompareTo(rk[b]) : Fo(a) != Fo(b) ? Fo(a) - Fo(b) : (a.ForMember == "" ? 1 : 0) != (b.ForMember == "" ? 1 : 0) ? (a.ForMember == "" ? 1 : 0) - (b.ForMember == "" ? 1 : 0) : b.Count != a.Count ? b.Count - a.Count : a.SinceMs.CompareTo(b.SinceMs));
+        var mine = StoreOrder(member, item, rank);
         int left = n, done = 0;
         foreach (var o in mine)
         {
@@ -616,12 +631,17 @@ public sealed class ShareRegistry
     }
     public List<ShareDepositFor> DepositFor(string owner) => _depFor.FindAll(d => d.Owner == owner);
     // 검수 impl-2 B-1: member's deposit of item did not go — its surplus of it (ForMember "") is let go (stays in the bag as anyone's,
-    // the tidy may still store it); another's share stays owed. Returns how many were let go.
-    public int DropSurplus(string member, string item)
+    // the tidy may still store it); another's share stays owed. most: no more than that many; rows: of these entries only (null: all). Returns how many were let go.
+    public int DropSurplus(string member, string item, int most = int.MaxValue, List<ShareOwed> rows = null)
     {
         int n = 0;
-        foreach (var o in _owed) if (o.Member == member && o.Item == item && o.ForMember == "" && !o.Sort) n += o.Count;
-        _owed.RemoveAll(o => o.Member == member && o.Item == item && o.ForMember == "" && !o.Sort);   // 상자분류정리 K7 (5-1): a sort carry is never let go (the next deposit puts it)
+        foreach (var o in rows ?? _owed)
+        {
+            if (o.Member != member || o.Item != item || o.ForMember != "") continue;
+            int cut = Math.Min(most - n, o.Count);
+            o.Count -= cut; n += cut;
+        }
+        _owed.RemoveAll(o => o.Count <= 0);
         return n;
     }
     // 검수 impl-1 B3: each deposit of item with what of it its chest holds now — per chest, the earlier deposits first, no more
@@ -715,30 +735,7 @@ public sealed class ShareRegistry
     {
         for (int i = 0; i < _owed.Count; i++)
             for (int j = _owed.Count - 1; j > i; j--)
-                if (_owed[j].Member == _owed[i].Member && _owed[j].Item == _owed[i].Item && _owed[j].ForMember == _owed[i].ForMember && _owed[j].Test == _owed[i].Test && _owed[j].From == _owed[i].From && _owed[j].Sort == _owed[i].Sort && _owed[j].FromOrder == _owed[i].FromOrder) { _owed[i].Count += _owed[j].Count; _owed.RemoveAt(j); }
-    }
-    // ---- 상자분류정리 K7 (design 5-1 · 5-4): the sort's reads of the ledger (nothing here is used while chestsort is off: no Sort row is made)
-    // member's sort carry of item ("" / null: every item)
-    public int SortOwed(string member, string item = null) { int n = 0; foreach (var o in _owed) if (o.Sort && o.Member == member && (string.IsNullOrEmpty(item) || o.Item == item)) n += o.Count; return n; }
-    public List<ShareOwed> SortRows(string member) => _owed.FindAll(o => o.Sort && o.Member == member);
-    public bool HasSort { get { foreach (var o in _owed) if (o.Sort) return true; return false; } }
-    // review-k7 L1: a cheap mark of member's sort carry rows (changes when one is added, grows, shrinks or goes) — no allocation, every tick
-    public int SortSig(string member) { unchecked { int h = 17, n = 0; foreach (var o in _owed) if (o.Sort && o.Member == member) { n++; h = h * 31 + (o.Item ?? "").GetHashCode(); h = h * 31 + o.Count; } return h * 31 + n; } }
-    // chestsort turned off (재검수 B'12): every sort carry becomes a plain surplus row (merged with one of the same key); returns how many rows
-    // 안 쓰는 물건 정리 X7b (design 5-2 '맞지 않을 때 정리'): n of member's sort carry of item end (the carried piece changed: it is the member's
-    // own now, never deposited as a carry); returns how many went
-    public int DropSort(string member, string item, int n, long nowMs)
-    {
-        int done = 0;
-        foreach (var o in _owed) if (o.Sort && o.Member == member && o.Item == item && done < n) { int k = Math.Min(o.Count, n - done); o.Count -= k; done += k; }
-        _owed.RemoveAll(o => o.Sort && o.Count <= 0);
-        return done;
-    }
-    public int ClearSort()
-    {
-        int n = 0; foreach (var o in _owed) if (o.Sort) { o.Sort = false; n++; }
-        if (n > 0) MergeOwed();
-        return n;
+                if (_owed[j].Member == _owed[i].Member && _owed[j].Item == _owed[i].Item && _owed[j].ForMember == _owed[i].ForMember && _owed[j].Test == _owed[i].Test && _owed[j].From == _owed[i].From && _owed[j].FromOrder == _owed[i].FromOrder) { _owed[i].Count += _owed[j].Count; _owed.RemoveAt(j); }
     }
     // 5-4: where another member's take is under way — a take sent and not seen (InFlight) or a chest take the board does not show yet
     // (ChestTake); the wheres / chest keys as they were noted
@@ -963,13 +960,15 @@ public static class AIShareClaims
         }
         return best;
     }
-    // 검수 impl-2 L12: how many of an item a chest takes as last seen — a chest not opened: not known (RoomUnknown, as many as one take
-    // moves); opened: its free slots × stack + what its stacks of the item still take (count rounded up to whole stacks − count)
+    // how many of an item a chest takes as last seen — a chest not opened: not known (RoomUnknown, as many as one take moves); opened: the
+    // bag's slots in order (AIChestRoom.Fits), or with its stacks or those slots not known, its free slots × stack + what its count of the
+    // item leaves of whole stacks
     public const int RoomUnknown = 9999;
     public static int Room(ShareChestSpot c, int stack = RoomUnknown)
     {
         if (c == null) return 0;
         if (!c.Opened) return RoomUnknown;
+        if (c.Stacks != null && c.Parts != null) return AIChestRoom.Fits(c.Free, c.Stacks, c.Parts, c.Tail, stack);
         stack = Math.Max(1, stack);
         long free = (long)Math.Max(0, c.Free) * stack;
         int has = Math.Max(0, c.HasItem);

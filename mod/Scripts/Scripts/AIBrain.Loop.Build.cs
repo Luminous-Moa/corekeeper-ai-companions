@@ -310,7 +310,8 @@ public static partial class AIBrain
             var rows = new List<AvoidRow>(candidates.Count);
             foreach (var c in candidates)
             {
-                rows.Add(new AvoidRow { kind = c.kind ?? "", label = c.targetLabel ?? "", hasTile = c.hasTile, x = c.tile.x, y = c.tile.y, progress = c.progress });
+                bool headedGrave = c.kind == "grave" && (c.progress || AIPlanner.IsMyEscortGrave(c.tile.x, c.tile.y));
+                rows.Add(new AvoidRow { kind = c.kind ?? "", label = c.targetLabel ?? "", hasTile = c.hasTile, x = c.tile.x, y = c.tile.y, progress = c.progress, headedGrave = headedGrave });
                 var route = AvoidCandidateRoute(c, plans, trapped);
                 if (route != null) rows[rows.Count - 1].route = route;
             }

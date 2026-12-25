@@ -479,7 +479,7 @@ public static class AIBaseAreaAsk
         { "ElectronicsTable", "전자 작업대" }, { "AutomationTable", "자동화 작업대" }, { "FishingWorkBench", "낚시 작업대" }, { "CattleWorkbench", "가축 작업대" },
         { "KeyCraftingTable", "열쇠 작업대" }, { "BoatWorkbench", "배 작업대" }, { "MusicWorkbench", "악기 작업대" }, { "SolariteAnvil", "모루" },
         { "CookingPot", "요리솥" }, { "Sprinkler", "스프링클러" }, { "EggIncubator", "알 부화기" }, { "ElectricityGenerator", "발전기" },
-        { "FuryForge", "대장간" }, { "UpgradeForge", "강화 대장간" }, { "RailwayForge", "레일 대장간" }, { "SmelterKiln", "제련로" }, { "GlassSmelter", "유리 제련로" },
+        { "FuryForge", "대장간" }, { "UpgradeForge", "업그레이드 대장간" }, { "RailwayForge", "레일 대장간" }, { "SmelterKiln", "제련로" }, { "GlassSmelter", "유리 제련로" },
         { "Carpenter", "목공대" }, { "LoomSpinningWheel", "물레" }, { "Calendar", "달력" }, { "WashBasin", "세면대" }, { "Pedestal", "받침대" }, { "Torch", "횃불" },
     };
     static string KindWord(string kind) => kind == "chest" ? "상자" : kind == "station" ? "작업대류" : kind == "bed" ? "침대" : kind == "pot" ? "요리솥" : kind == "light" ? "횃불" : "놓은 물건";

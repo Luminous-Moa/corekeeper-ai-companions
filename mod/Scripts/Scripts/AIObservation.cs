@@ -70,7 +70,22 @@ public class AIObservation
 
     // 3-지연.md: timed for the frame profiler (AIFrameProf)
     public static AIObservation Take(World server, Entity player, bool withTiles, bool grid = false)
-    { using (AIFrameProf.S(withTiles ? "observe.tiles" : "observe")) return TakeImpl(server, player, withTiles, grid); }
+    {
+        using (AIFrameProf.S(withTiles ? "observe.tiles" : "observe"))
+        {
+            if (!AIFrameProf.AllocDetail || !SeenThisFrame(player)) return TakeImpl(server, player, withTiles, grid);
+            using (AIFrameProf.S("observe.again")) return TakeImpl(server, player, withTiles, grid);
+        }
+    }
+    // Only while the sections' bytes are counted: "observe.again" is the character's second and later observation of one frame
+    private static readonly Dictionary<Entity, int> _seenFrame = new Dictionary<Entity, int>();
+    private static bool SeenThisFrame(Entity player)
+    {
+        int now = UnityEngine.Time.frameCount;
+        bool again = _seenFrame.TryGetValue(player, out int f) && f == now;
+        _seenFrame[player] = now;
+        return again;
+    }
     private static AIObservation TakeImpl(World server, Entity player, bool withTiles, bool grid)
     {
         var em = server.EntityManager;
@@ -122,12 +137,12 @@ public class AIObservation
         {
             foreach (var e in ents)
             {
+                float3 p = em.GetComponentData<LocalTransform>(e).Position;
+                if (!AIVision.CanSee(o.pos, p.xz)) continue;
                 var h = em.GetComponentData<HealthCD>(e);
                 if (h.health <= 0) continue;
                 if (em.HasComponent<EntityDestroyedCD>(e) && em.IsComponentEnabled<EntityDestroyedCD>(e)) continue;
                 if (!AIEnemyFilter.IsHostileEnemy(em, e, player)) continue;
-                float3 p = em.GetComponentData<LocalTransform>(e).Position;
-                if (!AIVision.CanSee(o.pos, p.xz)) continue;
                 o.enemies.Add(new SeenEnemy
                 {
                     entity = e,
@@ -158,12 +173,13 @@ public class AIObservation
 
         // Placed/natural objects with a physics collider (things a player bumps into), excluding players, enemies,
         // dropped items and tiles.
-        using (var q = em.CreateEntityQuery(ComponentType.ReadOnly<ObjectDataCD>(), ComponentType.ReadOnly<LocalTransform>(), ComponentType.ReadOnly<PhysicsCollider>()))
+        using (var q = em.CreateEntityQuery(ComponentType.ReadOnly<ObjectDataCD>(), ComponentType.ReadOnly<LocalTransform>(), ComponentType.ReadOnly<PhysicsCollider>(),
+            ComponentType.Exclude<PlayerGhost>(), ComponentType.Exclude<EnemyCD>(), ComponentType.Exclude<PickUpItemCD>(), ComponentType.Exclude<TileCD>()))
         using (var ents = q.ToEntityArray(Allocator.Temp))
         {
             foreach (var e in ents)
             {
-                if (e == player || em.HasComponent<PlayerGhost>(e) || em.HasComponent<EnemyCD>(e) || em.HasComponent<PickUpItemCD>(e) || em.HasComponent<TileCD>(e)) continue;
+                if (e == player) continue;
                 float3 p = em.GetComponentData<LocalTransform>(e).Position;
                 if (!AIVision.CanSee(o.pos, p.xz)) continue;
                 bool breakable = em.HasComponent<HealthCD>(e) && em.GetComponentData<HealthCD>(e).health > 0 && !em.HasBuffer<CanCraftObjectsBuffer>(e)
@@ -189,12 +205,12 @@ public class AIObservation
         {
             foreach (var e in ents)
             {
+                float3 p = em.GetComponentData<LocalTransform>(e).Position;
+                if (!AIVision.CanSee(pos, p.xz)) continue;
                 var h = em.GetComponentData<HealthCD>(e);
                 if (h.health <= 0) continue;
                 if (em.HasComponent<EntityDestroyedCD>(e) && em.IsComponentEnabled<EntityDestroyedCD>(e)) continue;
                 if (!AIEnemyFilter.IsHostileEnemy(em, e, player)) continue;
-                float3 p = em.GetComponentData<LocalTransform>(e).Position;
-                if (!AIVision.CanSee(pos, p.xz)) continue;
                 var cur = new NearEnemy
                 {
                     id = em.HasComponent<ObjectDataCD>(e) ? em.GetComponentData<ObjectDataCD>(e).objectID : ObjectID.None,

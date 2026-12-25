@@ -8,9 +8,9 @@ import { fileURLToPath } from 'node:url';
 import { bridgeHome } from './home.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-export const WAYS = ['claude-cli', 'codex-cli', 'anthropic-api', 'openai-api'];
-const CLAUDE_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'], OPENAI_EFFORTS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh'];
-export const EFFORTS = { 'claude-cli': CLAUDE_EFFORTS, 'anthropic-api': CLAUDE_EFFORTS, 'codex-cli': OPENAI_EFFORTS, 'openai-api': OPENAI_EFFORTS };
+export const WAYS = ['claude-cli', 'codex-cli', 'anthropic-api', 'openai-api', 'gemini-api'];
+const CLAUDE_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'], OPENAI_EFFORTS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh'], GEMINI_EFFORTS = ['minimal', 'low', 'medium', 'high', 'xhigh'];
+export const EFFORTS = { 'claude-cli': CLAUDE_EFFORTS, 'anthropic-api': CLAUDE_EFFORTS, 'codex-cli': OPENAI_EFFORTS, 'openai-api': OPENAI_EFFORTS, 'gemini-api': GEMINI_EFFORTS };
 const FIELDS = ['way', 'model', 'effort'];
 export const MODEL_RE = /^[A-Za-z0-9][\w.:-]*$/;   // never a leading '-' (it would read as a CLI flag)
 
@@ -91,16 +91,38 @@ export const cliName = (way) => ({ 'claude-cli': 'claude', 'codex-cli': 'codex' 
 // The ways the table uses, each once.
 export const waysOf = (table) => [...new Set([...Object.values(table.characters), ...Object.values(table.roles)].map((e) => e.way))];
 
+// Valid ways used by active upperStrategy config (upperStrategy.way and upperStrategy.byMember[*].way), each once.
+export function upperStrategyWays(cfg, table = null, { stratOn } = {}) {
+  const u = cfg?.upperStrategy;
+  const on = typeof stratOn === 'boolean' ? stratOn : (u === true || (isObj(u) && u.on === true));
+  if (!on) return [];
+  const uObj = isObj(u) ? u : {};
+  const validMembers = table?.characters ? Object.keys(table.characters) : ['claude', 'gpt', 'gemini', 'grok'];
+  const validSet = new Set(validMembers);
+  const members = (Array.isArray(uObj.members) ? uObj.members : validMembers).filter((id) => validSet.has(id));
+  if (!members.length) return [];
+  const out = new Set();
+  const add = (w) => { if (typeof w === 'string' && WAYS.includes(w.trim())) out.add(w.trim()); };
+  for (const id of members) {
+    const mOvr = isObj(uObj.byMember?.[id]) ? uObj.byMember[id] : null;
+    add(mOvr?.way ?? uObj.way ?? table?.characters?.[id]?.way);
+  }
+  return [...out];
+}
+
 // Characters and roles share the way's default model and effort when setup omits the model.
 export function wayDefault(_group, _id, way, base = defaults()) {
   return { ...base.ways?.[way] };
 }
 
-// A model whose name does not look like the way's company (Anthropic ways: claude-…; OpenAI ways: not claude-…), as
-// one line; null when it looks right. A warning only: model names may change.
+// A model whose name does not look like the way's company (Anthropic: claude-…; Google: gemini-…; OpenAI: neither),
+// as one line; null when it looks right. A warning only: model names may change.
 export function modelWarning({ way, model } = {}) {
-  const claude = /^claude-/i.test(String(model || ''));
+  const m = String(model || '');
+  const claude = /^claude-/i.test(m);
+  const gemini = /^gemini-/i.test(m);
   if ((way === 'claude-cli' || way === 'anthropic-api') && !claude) return `${model}은 ${way}(Anthropic)의 모델 이름 같지 않음`;
-  if ((way === 'codex-cli' || way === 'openai-api') && claude) return `${model}은 ${way}(OpenAI)의 모델 이름 같지 않음`;
+  if ((way === 'codex-cli' || way === 'openai-api') && (claude || gemini)) return `${model}은 ${way}(OpenAI)의 모델 이름 같지 않음`;
+  if (way === 'gemini-api' && !gemini) return `${model}은 ${way}(Google)의 모델 이름 같지 않음`;
   return null;
 }

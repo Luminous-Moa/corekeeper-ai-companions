@@ -597,6 +597,10 @@
             "guid": "25a64d244ab4447ea92216104dbf9976"
         },
         {
+            "path": "Scripts/Scripts/Core/AIMaintainPlace.cs",
+            "guid": "4f7c5229bba14f63bcbfd6c1b5466b95"
+        },
+        {
             "path": "Scripts/Scripts/Core/AILowHpTell.cs",
             "guid": "eb5b0863652b445d814f40b8e823704c"
         },
@@ -905,6 +909,14 @@
             "guid": "7d4e9a12b6c34f08a51e2c89d0f36b41"
         },
         {
+            "path": "Scripts/Scripts/Core/AIFacilityLines.cs",
+            "guid": "5a741b5100854c4ba5d80ed07d53054b"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIFacilityLedger.cs",
+            "guid": "eb1c4db98d45473e9279d73e34220e6d"
+        },
+        {
             "path": "Scripts/Scripts/Core/AIFacilityAct.cs",
             "guid": "e65485c72144428ab7b0c1bff8a5a59c"
         },
@@ -1069,16 +1081,16 @@
             "guid": "6680d80f516c685c735b335bf1cf734a"
         },
         {
-            "path": "Scripts/Scripts/Core/AIChestSortIdle.cs",
-            "guid": "28addde839e04b5aa557e169780baabd"
-        },
-        {
             "path": "Scripts/Scripts/Core/AIChestSortDefer.cs",
             "guid": "d9cc80b6a2c24f78b65064e017c57789"
         },
         {
             "path": "Scripts/Scripts/Core/AIChestSort.cs",
             "guid": "eebf791fff902f753f4ec9b8dacc6232"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIChestRoom.cs",
+            "guid": "f6c938b7218d43ca97485870b1a292ad"
         },
         {
             "path": "Scripts/Scripts/Core/AIChestRoles.cs",
@@ -1345,8 +1357,8 @@
             "guid": "5a21cc6e0f224eeca39904027f60a789"
         },
         {
-            "path": "Scripts/Scripts/Core/AIBagStash.cs",
-            "guid": "ea23e3cf75506e75d4217586b62042f5"
+            "path": "Scripts/Scripts/Core/AIBagLock.cs",
+            "guid": "b65437a4504e49b5a826a55132062042"
         },
         {
             "path": "Scripts/Scripts/Core/AIAvoidZones.cs",
@@ -1541,10 +1553,6 @@
             "guid": "07e48a145c77d0c40a428f8fda6ba85a"
         },
         {
-            "path": "Scripts/Scripts/AIShare.ChestSortIdle.cs",
-            "guid": "65d5f11d4e6d4ebd917055277345b0ab"
-        },
-        {
             "path": "Scripts/Scripts/AIShare.ChestSortDefer.cs",
             "guid": "6bbc2c019daf45819204901baaf3fe96"
         },
@@ -1697,6 +1705,10 @@
             "guid": "eacbdfb4e0c30384fafdf18ce87ceeb3"
         },
         {
+            "path": "Scripts/Scripts/AIPlanner.Facility.cs",
+            "guid": "ae4717811ec349bfa75a01cf977027b7"
+        },
+        {
             "path": "Scripts/Scripts/AIPlanner.Events.cs",
             "guid": "7b4f91c2a83e4d509e126f3c8a5b401d"
         },
@@ -1727,6 +1739,10 @@
         {
             "path": "Scripts/Scripts/AIPlanner.BagTidy.cs",
             "guid": "3c82ad4253f609797fecfc37f78b95d6"
+        },
+        {
+            "path": "Scripts/Scripts/AIPlanner.BagLock.cs",
+            "guid": "e2504da037204809b498c900f1105800"
         },
         {
             "path": "Scripts/Scripts/AIPlaces.cs",
@@ -1983,6 +1999,14 @@
         {
             "path": "Scripts/Scripts/AIFarm.Acts.cs",
             "guid": "d00511aa1b5b32ec6837825b3c43734a"
+        },
+        {
+            "path": "Scripts/Scripts/AIFacilityDeath.cs",
+            "guid": "06bbd60935f1472e9f3675a016ba6629"
+        },
+        {
+            "path": "Scripts/Scripts/AIFacilityBook.cs",
+            "guid": "eac5ea25d77442629730d957c688e8d4"
         },
         {
             "path": "Scripts/Scripts/AIExperience.cs",

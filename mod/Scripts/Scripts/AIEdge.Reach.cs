@@ -221,7 +221,7 @@ public static partial class AIEdge
     public static bool? AssessThreatWithinRange(World server, Entity player, Entity e, ObjectID id, float3 pos, float dist, float range, out bool comes, out bool way)
     {
         comes = false; way = true;
-        // New entries require dist <= range; an active guard target continues beyond 8 tiles while in view and targeting a mate.
+        // New entries require dist <= range; an enemy that joined the guard fight continues beyond 8 tiles while in view and targeting a mate.
         bool keepingGuard = AIBrain.CombatScriptIsGuarding(e);
         if (dist <= AICombatBoss.BossSenseRange && AICombatBoss.IsSupported((int)id) && AICombatBossRead.IsBossAllowed(server, e, id, pos))
         {
@@ -270,21 +270,30 @@ public static partial class AIEdge
         if (!t && r.comes && !_maybeLogged.Contains(e.Index)) { _maybeLogged.Add(e.Index); if (_maybeLogged.Count > 256) _maybeLogged.Clear(); AIPlayerSpikeMod.Log($"EDGE threat {id} {dist:F1}: no combat — {(mine ? "targets this AI but no known way and no hit across" : "has not noticed this AI (not targeting it, not the one hitting it)")}"); }
         return t;
     }
-    // Checks whether an enemy targeting the host or an ally qualifies for mate-guard entry or maintenance.
-    private static bool GuardThreat(World server, Entity player, Entity e, ObjectID id, float3 pos, float dist, EnemyReach reach)
+    // The enemy targets the host or an ally now and is in my sight: what turns a mate-guard threat on and what keeps it (a target read
+    // that fails counts as no target).
+    internal static bool MateThreatInView(World server, Entity player, Entity e, float3 pos, out MateTarget mate)
     {
-        var mate = MateTarget.None;
+        mate = MateTarget.None;
         try { mate = TargetsMate(server, e, player); } catch (Exception) { return false; }
         if (mate == MateTarget.None) return false;
         bool inView = AIVision.CanSee(AIBody.Pos(server, player), pos.xz);
-        if (!AIBaseGuard.IsGuardThreat(mate, inView)) return false;
+        return AIBaseGuard.IsGuardThreat(mate, inView);
+    }
+
+    // Checks whether an enemy targeting the host or an ally qualifies for mate-guard entry or maintenance.
+    private static bool GuardThreat(World server, Entity player, Entity e, ObjectID id, float3 pos, float dist, EnemyReach reach)
+    {
+        if (!MateThreatInView(server, player, e, pos, out var mate)) return false;
         float now = Time.realtimeSinceStartup;
         if (AIWayLayer.Memory.InRespawnGrace(now)) return false;
         if (!AIBrain.CombatScriptIsGuarding(e))
         {
             if (AIBrain.CombatScriptGuardBreachCooldowns.IsApproachHeld(AIBrain.EntityKey(e), now))
                 return false;
-            if (!AICombatRules.EvaluateGuardHelp(server, player, e, id, pos, dist, reach, now, AIBrain.CombatScriptRecoveryWait, out var ev))
+            bool helps = AICombatRules.EvaluateGuardHelp(server, player, e, id, pos, dist, reach, now, AIBrain.CombatScriptRecoveryWait, out var ev);
+            AIBrain.CombatScriptNoteGuardEval(e, helps, ev);
+            if (!helps)
             {
                 var logKey = (e.Index, ev.Why ?? "");
                 if (_guardAvoidLogged.Count > 128) _guardAvoidLogged.Clear();

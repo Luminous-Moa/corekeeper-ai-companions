@@ -37,6 +37,14 @@ public sealed partial class CombatScriptSkill
         try { return AIChargeWatch.View(f.E, player, out chargeN); } catch { return null; }
     }
 
+    // Any non-boss charger's charge is on: its anticipation or its run.
+    internal static bool ChargeOn(AICombatSense.Foe f, Entity player)
+    {
+        if (!CommitKind(f) && !HasChargeDodge(f)) return false;
+        var v = CommitView(f, player, out _);
+        return v != null && (v.phase == ChargePhase.Anticipation || v.phase == ChargePhase.Charging);
+    }
+
     private BodyInput CommitFight(World server, Entity player, float now, AICombatSense.Reads sense, AICombatSense.Foe target, ChargeView v, int chargeN, EatOut eat, bool handReady, float swingLeft, float swingLen, bool hurt)
     {
         var CP = CommitProfileOf(target);

@@ -69,22 +69,45 @@ public sealed class AISectionWindow
 {
     private readonly double[] _ms, _max;
     private readonly int[] _n;
-    private readonly long[] _bytes;
+    private readonly long[] _bytes, _self;
+    private readonly int[] _an;
     public const int ShownMs = 12, ShownBytes = 8;
-    public AISectionWindow(int sections) { _ms = new double[sections]; _max = new double[sections]; _n = new int[sections]; _bytes = new long[sections]; }
+    public AISectionWindow(int sections) { _ms = new double[sections]; _max = new double[sections]; _n = new int[sections]; _bytes = new long[sections]; _self = new long[sections]; _an = new int[sections]; }
     public double Ms(int i) => _ms[i];
     public long Bytes(int i) => _bytes[i];
     public int N(int i) => _n[i];
     public double Max(int i) => _max[i];
     // one frame's table (the first count sections): its ms, calls and bytes add up; max keeps the frame's largest
-    public void AddFrame(int count, double[] ms, int[] n, long[] bytes)
+    public void AddFrame(int count, double[] ms, int[] n, long[] bytes, long[] self = null, int[] an = null)
     {
         for (int i = 0; i < count && i < _ms.Length; i++)
         {
             if (n[i] == 0) continue;
             _ms[i] += ms[i]; _n[i] += n[i]; if (ms[i] > _max[i]) _max[i] = ms[i];
             if (bytes != null && bytes[i] > 0) _bytes[i] += bytes[i];
+            if (self != null && self[i] > 0) _self[i] += self[i];
+            if (an != null) _an[i] += an[i];
         }
+    }
+    // "ALLOC 30s: mod=61.20MB (the selfs' sum) | self/all: cand.mem.veins 12.40/12.40(n 20), brain 0.30/40.10(n 900), … (heap)"
+    // self: outside the nested sections, so the selfs add up without counting a byte twice; every section whose bytes were asked for,
+    // n: the calls they were asked for in (a call with a collection in it has no bytes)
+    public string AllocLine(double secs, int count, string[] names, string allocSource)
+    {
+        var c = CultureInfo.InvariantCulture;
+        count = Math.Min(count, _self.Length);
+        long mod = 0; var by = new List<int>();
+        for (int i = 0; i < count; i++) { mod += _self[i]; if (_an[i] > 0) by.Add(i); }
+        by.Sort((a, b) => _self[b] != _self[a] ? _self[b].CompareTo(_self[a]) : string.CompareOrdinal(names[a], names[b]));
+        var sb = new StringBuilder();
+        sb.Append("ALLOC ").Append(secs.ToString("F0", c)).Append("s: mod=").Append((mod / 1048576.0).ToString("F2", c)).Append("MB | self/all: ");
+        for (int k = 0; k < by.Count; k++)
+        {
+            int i = by[k]; if (k > 0) sb.Append(", ");
+            sb.Append(names[i]).Append(' ').Append((_self[i] / 1048576.0).ToString("F2", c)).Append('/').Append((_bytes[i] / 1048576.0).ToString("F2", c)).Append("(n ").Append(_an[i]).Append(')');
+        }
+        if (by.Count == 0) sb.Append('-');
+        return sb.Append(" (").Append(allocSource).Append(')').ToString();
     }
     // "SECTIONS 30s: mod=148.2ms (top sections) | ms: brain 120.1(n 900, frame max 41.0), … | alloc: cand.mem.veins 12.40MB, … (heap)"
     public string LineAndReset(double secs, int count, string[] names, bool[] top, string allocSource)
@@ -116,7 +139,7 @@ public sealed class AISectionWindow
             if (byB.Count == 0) sb.Append('-');
             sb.Append(" (").Append(allocSource).Append(')');
         }
-        Array.Clear(_ms, 0, _ms.Length); Array.Clear(_max, 0, _max.Length); Array.Clear(_n, 0, _n.Length); Array.Clear(_bytes, 0, _bytes.Length);
+        Array.Clear(_ms, 0, _ms.Length); Array.Clear(_max, 0, _max.Length); Array.Clear(_n, 0, _n.Length); Array.Clear(_bytes, 0, _bytes.Length); Array.Clear(_self, 0, _self.Length); Array.Clear(_an, 0, _an.Length);
         return sb.ToString();
     }
 }

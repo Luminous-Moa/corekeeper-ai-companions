@@ -236,13 +236,12 @@ public static partial class AIInventoryMenu
             foreach (var m in pickedChests) foreach (var it in items) pairs.Add((m, it));
             return pairs;
         }
-        bool baseWord = AIInventory.IsBaseWhere(g.where);
-        if (baseWord ? AIShare.StoreRoledChestsMain(world, player, items, out var roled) : AIShare.StoreRoledChests(world, player, items, out roled))
+        if (AIShare.StoreRoledChestsFor(world, player, g.where, items, out var roled))
         {
             foreach (var r in roled) pairs.Add(r);
             return pairs;
         }
-        var chests = ScriptChestOrder(world, player, observation.pos.xz, g, false, default, baseWord, out bool mainNext);
+        var chests = ScriptChestOrder(world, player, observation.pos.xz, g, false, default, AIInventory.IsBaseWhere(g.where), out bool mainNext);
         foreach (var m in chests) foreach (var it in items) pairs.Add((m, it));
         if (mainNext && AIShare.StoreRoledChestsMain(world, player, items, out var mainPicks))
             foreach (var mp in mainPicks) pairs.Add(mp);

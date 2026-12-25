@@ -584,6 +584,28 @@ public static class AIBasePlanSlots
     }
 
     /// <summary>
+    /// The slot at (x, y) of a base facility gone from there. named: free and of that item alone (its own slot when it is placed again, no
+    /// other item's); else free, and a slot the design made generic of its kind again — a slot made for a facility that stood there (By
+    /// "seen") keeps its item. Null: no such slot, or nothing to change.
+    /// </summary>
+    public static BasePlanSlot FacilitySlot(IList<BasePlanSlot> slots, string item, int x, int y, bool named)
+    {
+        if (slots == null || string.IsNullOrEmpty(item)) return null;
+        foreach (var s in slots)
+        {
+            if (s.X != x || s.Y != y || s.ForMove != "" || s.State != BasePlanSlot.Free && s.State != BasePlanSlot.Placed) continue;
+            bool own = string.Equals(s.Item, item, StringComparison.OrdinalIgnoreCase), stood = s.State == BasePlanSlot.Placed;
+            if (named ? Fits(s, item, 1, 1) == 0 : !own && !(stood && s.Seen == item)) continue;
+            string name = named ? item : s.By == "seen" ? s.Item : KindOf(item) == "store" ? Chest : Station;
+            if (!stood && name == s.Item) continue;
+            s.Item = name;
+            s.State = BasePlanSlot.Free; s.Seen = ""; s.PlacedBy = ""; s.Origin = ""; s.Moved = 0;
+            return s;
+        }
+        return null;
+    }
+
+    /// <summary>
     /// The hook's answer (6.1 · 4.1 · 3판 2.4). Old: as before; Place · Walk: the slot; Wait: no pick now (the step waits); Defer: not placed
     /// now — the step ends blocked with its why ("자리가 생기면 놓음"), the planner plans again, the item left out of can_do.place.
     /// </summary>

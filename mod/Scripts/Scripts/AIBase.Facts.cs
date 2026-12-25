@@ -207,7 +207,7 @@ public static partial class AIBase
         }
 
         // bag_storable
-        var storable = Storable(server, player, ObjectID.None);
+        var storable = StorableKinds(server, player);
         storable.RemoveAll(x => !AIGraveRules.ReportListed(x.id.ToString()));
         var bagCounts = new Dictionary<string, int>(StringComparer.Ordinal);
         var bagOrder = new List<string>();

@@ -313,6 +313,7 @@ internal static class AIReportWorldGather
             PeerBaseLive = f.PeerBaseLive,
             Finds = f.FindAlertFacts ?? new FindEventFacts(),
             BaseBoundary = f.BoundaryFacts,
+            BaseGone = f.BaseGone,
             Host = new HostFacts { InWorld = f.HostInWorld, Distance = hostDist, Name = f.HostName ?? "", StillSeconds = f.HostStillSeconds },
             AvoidZones = f.AvoidZones ?? new List<AvoidZone>(),
             Places = places,

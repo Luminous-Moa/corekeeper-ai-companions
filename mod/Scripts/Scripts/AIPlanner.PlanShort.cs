@@ -118,6 +118,7 @@ public static partial class AIPlanner
             if (g.kind == GoalKind.Smelt) { AISmelt.StepProgressReadOnly(out int put, out int got); return g.mode == "take" ? got : put; }
             if (AIInventory.OwnsGoal(g)) return AIInventory.MovedForGoal(g);
             if ((g.kind == GoalKind.Gather || g.kind == GoalKind.Craft) && f.StepOk) return f.StepGot;
+            if (g.kind == GoalKind.Place && !AIPlaces.IsShapeWhere(st.Where)) return AIPlaceGoal.PlacedSinceStart(g.item);
             return 0;
         }
         catch { return 0; }
@@ -266,6 +267,7 @@ public static partial class AIPlanner
         w.Craft = (item, where) => CraftOf(item, where);
         w.Smelt = (output, where) => SmeltOf(output, where);
         w.Grave = where => GraveLost(where);
+        w.Ground = FacilityGround;
 
         // Share world (pure read-only)
         try

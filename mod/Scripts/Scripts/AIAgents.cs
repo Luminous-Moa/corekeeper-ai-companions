@@ -272,6 +272,8 @@ public static class AIPerf
             using (AIAgent.Enter(null)) AIPlayerSpikeMod.Log(AIFrameProf.Budget.LineAndReset(secs) + AIFrameProf.Budget.PacingTailAndReset() + AIFrameProf.Steps.TailAndReset());   // 모드성능2 R0: + the frame pacing, + the step size bands (P7)
             // 모드성능2 R0 G0: the window's collections and allocation, and the sections' ms and bytes (the mod's Σ by section)
             using (AIAgent.Enter(null)) AIPlayerSpikeMod.Log(AIFrameProf.GcLineAndReset(secs));
+            string alloc = AIFrameProf.AllocLine(secs);
+            if (alloc != null) using (AIAgent.Enter(null)) AIPlayerSpikeMod.Log(alloc);
             using (AIAgent.Enter(null)) AIPlayerSpikeMod.Log(AIFrameProf.SectionsLineAndReset(secs));
             string sync = AIFrameProf.PlanSyncLineAndReset(secs);
             if (sync != null) using (AIAgent.Enter(null)) AIPlayerSpikeMod.Log(sync);
@@ -404,7 +406,7 @@ public static class AIPerf
         }
         if (recDesc.Count > 0) AIFrameProf.HitchRecorders = FormatHitchRecorders;
         string recSummary = recDesc.Count > 0 ? string.Join(",", recDesc) : "none";
-        using (AIAgent.Enter(null)) AIPlayerSpikeMod.Log($"GCSTAT start: incremental={inc} sliceNs={slice} {AIFrameProf.AllocNote} frameAlloc={rec} rec={recSummary}");
+        using (AIAgent.Enter(null)) AIPlayerSpikeMod.Log($"GCSTAT start: incremental={inc} sliceNs={slice} {AIFrameProf.AllocNote} frameAlloc={rec} rec={recSummary} {MemNote()}");
     }
 
     private static void Begin(Unity.Entities.World server, float now)

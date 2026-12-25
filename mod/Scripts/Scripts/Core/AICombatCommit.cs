@@ -77,6 +77,7 @@ public sealed class CommitProfile
     public float Anticipation = AIChargeMath.Anticipation;
     public float LockAt = AIChargeMath.LockAt;
     public float ChargeSpeed = AIChargeMath.Speed;
+    public bool SpeedRead;                               // ChargeSpeed is this kind's own, not the default
     public float MaxRun = AIChargeMath.MaxRun;
     public float HitReach = AIChargeMath.HitReach;
     public float Vulnerable = AIChargeMath.Vulnerable;
@@ -100,7 +101,10 @@ public sealed class CommitProfile
             p.LockAt = Math.Max(0f, ca.tell.Value - 0.05f);
         }
         if (gm.walkTilesPerSec.HasValue && gm.walkTilesPerSec.Value > 0f && ca.chargeSpeedMultiplier.HasValue && ca.chargeSpeedMultiplier.Value > 0f)
+        {
             p.ChargeSpeed = gm.walkTilesPerSec.Value * ca.chargeSpeedMultiplier.Value;
+            p.SpeedRead = true;
+        }
         if (ca.active.HasValue && ca.active.Value >= 0f)
             p.MaxRun = ca.active.Value;
         if (ca.hitRadius.HasValue && ca.hitRadius.Value > 0f)

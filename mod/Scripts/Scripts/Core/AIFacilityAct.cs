@@ -10,7 +10,7 @@ public static class AIFacilityAct
         if (kind == GoalKind.Cook && (mode == "put" || mode == "fill" || mode == "take")) return "cook." + mode;
         if (kind == GoalKind.Store) return "store";
         if (kind == GoalKind.Take) return "take";
-        if (kind == GoalKind.Maintenance && (mode == "repair" || mode == "upgrade" || mode == "salvage")) return "maintain." + mode;
+        if (kind == GoalKind.Maintenance && AIMaintainPlace.Works(mode)) return AIMaintainPlace.Head + mode;
         return "";
     }
 
@@ -45,8 +45,7 @@ public static class AIFacilityAct
     }
 
     public static string MaintenanceStation(string mode)
-        => mode == "repair" || mode == "salvage" ? "SalvageAndRepairStation"
-            : mode == "upgrade" ? "UpgradeForge" : "";
+        => Act(GoalKind.Maintenance, mode) == "" ? "" : AIMaintainPlace.Facility(mode);
 
     public static bool ValidWhere(GoalKind kind, string mode, string where, out string normalized, out string targetType, out string targetName, out int x, out int y)
     {

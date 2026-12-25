@@ -166,6 +166,11 @@ public static class AIPlanShare
         => $"공용: 가방의 {item} {bag}개 중 {owed}개는 남의 몫(맡길 것) — 제작 버튼이 가방부터 써서 남의 몫을 쓰게 되니 공용 상자에 먼저 맡긴 뒤 만듦";
     public static string CraftDepositFirstShape(string item)
         => $"공용: 가방의 {item} #개 중 #개는 남의 몫(맡길 것) — 제작 버튼이 가방부터 써서 남의 몫을 쓰게 되니 공용 상자에 먼저 맡긴 뒤 만듦";
+    // The same for a maintenance request: the facility draws the bag first too.
+    public static string MaintainDepositFirstText(string item, long bag, int owed, string mode)
+        => $"공용: 가방의 {item} {bag}개 중 {owed}개는 남의 몫(맡길 것) — 시설이 가방부터 써서 남의 몫을 쓰게 되니 공용 상자에 먼저 맡긴 뒤 {AIMaintenanceRules.ModeWord(mode)}함";
+    public static string MaintainDepositFirstShape(string item, string mode)
+        => $"공용: 가방의 {item} #개 중 #개는 남의 몫(맡길 것) — 시설이 가방부터 써서 남의 몫을 쓰게 되니 공용 상자에 먼저 맡긴 뒤 {AIMaintenanceRules.ModeWord(mode)}함";
     // B-2 queue hook (impl-3 'dev-3a가 할 것' 2): while a press site wants the deposit first (AIShare.DepositFirstWanted, 10 s), the
     // running plan step gets the owed deposit (AIShare.DepositSteps(true), kind deposit) put in front of it — not before a code
     // deposit / tidy itself, not during a pause; once per step object (a deposit that did not help leaves
@@ -207,5 +212,5 @@ public static class AIPlanShare
     public static bool DrawsShared(PlanStep st) => st != null && (st.Do == "smelt" || st.Do == "take" || st.Do == "craft");
 
     public static PlanStep Copy(PlanStep st, int count)
-        => new PlanStep(st.Do, st.Item, count, st.Where, st.Keep, st.Slot, st.Mode, st.Second, st.MaxCount, st.MaxOrder) { CountIs = st.CountIs, Covered = st.Covered, WhereByCode = st.WhereByCode, Of = st.Origin };
+        => new PlanStep(st.Do, st.Item, count, st.Where, st.Keep, st.Slot, st.Mode, st.Second, st.MaxCount, st.MaxOrder) { CountIs = st.CountIs, Covered = st.Covered, WhereByCode = st.WhereByCode, KeepLock = st.KeepLock, Of = st.Origin };
 }

@@ -145,6 +145,7 @@ internal static class AIBodyPlans
         try
         {
             using (AIFrameProf.S("tunnel.job"))
+            using (AIFrameProf.D("job", t.Site))
                 while (!t.Job.Step(StepUnits) && sw.Elapsed.TotalMilliseconds < allowMs) { }
         }
         catch (Exception e)

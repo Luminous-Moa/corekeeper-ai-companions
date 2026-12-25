@@ -148,6 +148,7 @@ public static partial class AIPlanner
         w.Craft = (item, where) => CraftOf(item, where);
         w.Smelt = (output, where) => SmeltOf(output, where);
         w.Grave = where => GraveLost(where);
+        w.Ground = FacilityGround;
         ShareWorld(server, player, w, items, baseKeys, baseKeys?.Count >= 2 ? materialPlans : null);
         return w;
     }

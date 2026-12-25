@@ -4,7 +4,7 @@
 // with no goal.
 //   inside the base (4-1; 기지범위-판정-통일 2026-11-26: the one shared base judgement — the main base's judged range with its moat,
 //   else 20 tiles round it, AIShare.InMainBase; before it, the built base's shape, else 15 tiles round the base tile):
-//     the owed deposit, the chest sort, else stand. A held plan's give steps stay in the plan.
+//     the owed deposit, the marked chest gear on its way to [안 씀], else stand. A held plan's give steps stay in the plan.
 //   outside the base (4-3, HEAD 결정 — only what the user's decision 3 (가) allows): a visible ore of a raw material the
 //     plan was short of first, else another visible ore, else stand. Never a remembered ore, an exploration, a dig; no
 //     amount is set (the upper LLM's gather steps are not replaced); only ores within OreRangeTiles of where the idle work
@@ -12,7 +12,7 @@
 //   an answer with set or hold ends it at once (the new plan / the hold wins); keep and ask leave it going.
 //   공용생활 (share-design-craft-review R3 2b): inside the base the owed deposit (the 공용 ledger's store steps, AIShare.DepositSteps)
 //     goes first — what is in the bag of another's share goes to the shared chest; one that failed rests
-// Lines: "IDLE inbase=<y|n> by=base action=<wait|gather|deposit|sort> <item>".
+// Lines: "IDLE inbase=<y|n> by=base action=<wait|gather|deposit|unused> <item>".
 using System;
 using System.Collections.Generic;
 
@@ -68,31 +68,27 @@ public sealed class IdleFacts
     public Func<string, int> InBag = _ => 0;
     public IList<(int row, string item, bool remembered)> Ores = new List<(int, string, bool)>();
     // 공용생활 R3 2b: the owed deposit store steps at the base (AIPlanner.IdleDeposits; empty outside the base or with nothing owed)
-    public IList<(string item, int count, string where)> Deposits = new List<(string, int, string)>();
+    // slot: the exact bag slot (-1: by name)
+    public IList<(string item, int count, string where, int slot)> Deposits = new List<(string, int, string, int)>();
     public int WaitRow = -1;
     // 검수 반영 3: what the idle work started still runs (an ore being mined, an errand) and the build's
     // 'continue' row — kept, not picked again (the build never offers the running target itself)
     public bool RunningOwn; public int ContRow = -1;
-    // 상자분류정리 K7 (design 5-1 · 5-2, U3): inside the base the sort's next take (one misplaced item out of one base chest, for its role
-    // chest) — asked only when nothing comes before it (deposit → sort → wait), so its plan is made only then; null: no sort (off,
-    // or the sort says not now). SortTripOn: a trip has takes left and carries no gear — its next take goes before the deposit (one chest's
-    // takes, then their deposits); a carried gear goes into its chest at the next look (검수 B10)
-    public Func<IdleSortPick> SortTake;
-    public bool SortTripOn;
+    // inside the base, the next marked chest gear to take out for [안 씀] (null: none now) — asked only when nothing comes before it (deposit →
+    // unused → wait)
+    public Func<IdleUnusedPick> UnusedTake;
 }
 
-// 상자분류정리 K7: one take of the sort — Count of Item out of the chest From (its where, chest:x,y), for the role chest To
-public sealed class IdleSortPick { public string Item = "", From = "", To = ""; public int Count; public bool Gear;
-    public int Slot = -1, Variation = -1, Dur = -1; public string GearKey = "";   // 안 쓰는 물건 정리 X7b (5-2): a marked piece's chest slot and the three (-1: by name, as before)
-}
+// one marked gear piece to take out: Item in the chest From (its where, chest:x,y), its chest slot, variation, durability and ledger key
+public sealed class IdleUnusedPick { public string Item = "", From = "", GearKey = ""; public int Slot = -1, Variation, Dur; }
 
 public sealed class IdleDecision
 {
     public bool InBase; public string By = "";
-    public string Action = "wait";                 // wait | gather | deposit | sort | keep
+    public string Action = "wait";                 // wait | gather | deposit | unused | keep
     public int Row = -1; public string Item = "";
-    public int DepositCount; public string DepositWhere = "";   // 공용생활 R3 2b: the deposit's count and chest
-    public IdleSortPick Sort;                      // 상자분류정리 K7: the sort's take (action sort)
+    public int DepositCount; public string DepositWhere = ""; public int DepositSlot = -1;   // the deposit's count, chest and bag slot (-1: by name)
+    public IdleUnusedPick Unused;                  // the marked gear to take out (action unused)
     public string Line => $"IDLE inbase={(InBase ? "y" : "n")} by={By} action={Action}{(Item != "" ? " " + Item : "")}";
 }
 
@@ -164,7 +160,7 @@ public sealed class IdleWorkState
         {
             case "deposit": return $"맡기기 {_lastItem}→공용 상자";
             case "gather": return $"기지 밖 {_lastItem} 캐는 중";
-            case "sort": return "정리";   // 상자분류정리 K7 (6장): only the words '대기 작업: 정리' — the sort's progress is not reported
+            case "unused": return "안 쓰는 장비 모으기";
             default: return _lastIn ? "기지 안 기다림" : "기지 밖 기다림";
         }
     }
@@ -216,14 +212,11 @@ public static class AIIdleWork
         if (f.RunningOwn && f.ContRow >= 0 && !(low && !d.InBase)) { d.Action = "keep"; d.Row = f.ContRow; d.Item = ""; return d; }
         if (d.InBase)
         {
-            // 상자분류정리 K7: a sort trip with takes left (no gear carried) takes its next item out of the same chest before the deposits
-            if (f.SortTripOn && f.SortTake != null && !st.DepositRunning && SortPick(d, f)) return d;
             // 공용생활 R3 2b: another's share in the bag goes to the shared chest first
             if (!st.DepositRunning && st.DepositRestUntil <= f.Now && f.Deposits != null)
                 foreach (var x in f.Deposits)
-                    if (!string.IsNullOrEmpty(x.item) && x.count > 0 && f.InBag(x.item) > 0) { d.Action = "deposit"; d.Item = x.item; d.DepositCount = Math.Min(x.count, f.InBag(x.item)); d.DepositWhere = x.where ?? ""; return d; }
-            // 상자분류정리 K7 (5-2): deposit → sort → wait
-            if (f.SortTake != null && !st.DepositRunning && SortPick(d, f)) return d;
+                    if (!string.IsNullOrEmpty(x.item) && x.count > 0 && f.InBag(x.item) > 0) { d.Action = "deposit"; d.Item = x.item; d.DepositCount = Math.Min(x.count, f.InBag(x.item)); d.DepositWhere = x.where ?? ""; d.DepositSlot = x.slot; return d; }
+            if (f.UnusedTake != null && !st.DepositRunning && UnusedPick(d, f)) return d;
         }
         else if (!low)
         {
@@ -235,11 +228,11 @@ public static class AIIdleWork
         d.Action = "wait"; d.Row = f.WaitRow;
         return d;
     }
-    static bool SortPick(IdleDecision d, IdleFacts f)
+    static bool UnusedPick(IdleDecision d, IdleFacts f)
     {
-        IdleSortPick p = null;
-        try { p = f.SortTake(); } catch { p = null; }
-        if (p == null || string.IsNullOrEmpty(p.Item) || p.Count <= 0) return false;
-        d.Action = "sort"; d.Sort = p; d.Item = p.Item; return true;
+        IdleUnusedPick p = null;
+        try { p = f.UnusedTake(); } catch { p = null; }
+        if (p == null || string.IsNullOrEmpty(p.Item)) return false;
+        d.Action = "unused"; d.Unused = p; d.Item = p.Item; return true;
     }
 }

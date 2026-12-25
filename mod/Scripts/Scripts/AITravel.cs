@@ -22,20 +22,20 @@ public static class AITravel
         public bool ExitDirty;
         public long ExitPendingSeq;
         public int ExitSeq;
-        public readonly Dictionary<AITravelRules.Cell, bool> Map = new Dictionary<AITravelRules.Cell, bool>();
+        public Dictionary<AITravelRules.Cell, bool> Map = new Dictionary<AITravelRules.Cell, bool>();
         // Runtime observation sequence per newly seen cell; cells loaded via Fill are omitted and treated as seq 0.
         public readonly Dictionary<AITravelRules.Cell, int> FirstSeenSeq = new Dictionary<AITravelRules.Cell, int>();
         public int SeenSeq;
         public int ResetGen = 1;
         // Observed tiles with unbridged water over walkable ground; saved in why as '~' while Map keeps true.
-        public readonly HashSet<AITravelRules.Cell> OverGround = new HashSet<AITravelRules.Cell>();
+        public HashSet<AITravelRules.Cell> OverGround = new HashSet<AITravelRules.Cell>();
         // Remembered block reason (AIMapWhy codes) for blocked tiles in Map; saved as "why".
-        public readonly Dictionary<AITravelRules.Cell, byte> Why = new Dictionary<AITravelRules.Cell, byte>();
+        public Dictionary<AITravelRules.Cell, byte> Why = new Dictionary<AITravelRules.Cell, byte>();
         // Remembered tileset (0..90) for Wall and Root tiles in Map; saved as "mat".
-        public readonly Dictionary<AITravelRules.Cell, byte> Tileset = new Dictionary<AITravelRules.Cell, byte>();
-        public readonly ObservedGrid Grid = new ObservedGrid();   // the same cells in blocks, for the area analysis window
-        public readonly Dictionary<string, ExitRecord> Exits = new Dictionary<string, ExitRecord>(StringComparer.Ordinal);
-        public readonly AreaTracker Areas = new AreaTracker();
+        public Dictionary<AITravelRules.Cell, byte> Tileset = new Dictionary<AITravelRules.Cell, byte>();
+        public ObservedGrid Grid = new ObservedGrid();   // the same cells in blocks, for the area analysis window
+        public Dictionary<string, ExitRecord> Exits = new Dictionary<string, ExitRecord>(StringComparer.Ordinal);
+        public AreaTracker Areas = new AreaTracker();
         // the last area analysis (recomputed when the map changed and at most every AnalyzeSeconds)
         public AIAreaRules.Map Analysis; public Dictionary<int, int> Ids = new Dictionary<int, int>();
         public AITravelRules.Cell AnalysisCentre; public float NextAnalyze, NextOutside; public bool AnalysisDirty = true;
@@ -109,8 +109,15 @@ public static class AITravel
     // "TRAVEL loaded" line per member and world.
     public const string FileName = "travel-memory.json";
     public const int TakeWaitMs = -1;   // until the read ahead ends (the old read had no limit of its own); no main-thread read after a wait
-    private static readonly Dictionary<string, AIReadAhead<MemoryData>> _ahead = new Dictionary<string, AIReadAhead<MemoryData>>(StringComparer.Ordinal);   // member id -> its read ahead (main thread)
+    private static readonly Dictionary<string, AIReadAhead<State>> _ahead = new Dictionary<string, AIReadAhead<State>>(StringComparer.Ordinal);   // member id -> its read ahead (main thread)
     private static MemoryData Parse(string text) => JsonUtility.FromJson<MemoryData>(text);   // [ThreadSafe] (JSONSerializeModule FromJsonInternal)
+    // pool thread: the file's cells, exits and areas in a State of its own; TakeFilled moves them into the member's
+    private static State ParseFilled(string text) { var f = new State(); Fill(f, Parse(text)); return f; }
+    private static void TakeFilled(State s, State f)
+    {
+        s.Map = f.Map; s.OverGround = f.OverGround; s.Why = f.Why; s.Tileset = f.Tileset; s.Grid = f.Grid; s.MapRev += f.MapRev;
+        s.Exits = f.Exits; s.ExitSeq = f.ExitSeq; s.Areas = f.Areas;
+    }
 
     // the join: this member's travel memory of the world it joins, read ahead unless it is the one already held
     internal static void ReadAhead()
@@ -118,7 +125,7 @@ public static class AITravel
         string id = AIAgent.Cur.Id; _ahead.Remove(id);
         string world = AIPlayerSpikeMod.WorldId ?? "";
         if (string.IsNullOrEmpty(world) || (AIAgent.Cur.Slots[AISlot.Travel] as State)?.World == world) return;   // held: Ensure reads nothing
-        try { _ahead[id] = AIReadAhead<MemoryData>.Start(AIRecords.Writer, world, System.IO.Path.Combine(AIMemory.CharDir(world), FileName), Parse); }
+        try { _ahead[id] = AIReadAhead<State>.Start(AIRecords.Writer, world, System.IO.Path.Combine(AIMemory.CharDir(world), FileName), ParseFilled); }
         catch (Exception e) { AIPlayerSpikeMod.LogError("travel: the read ahead could not be started (the first use reads the file)", e); }
     }
     // the member left the world (AIPlayerSpikeMod.DisposeThinWorld): a read ahead not taken is dropped (its work ends unused)
@@ -126,7 +133,7 @@ public static class AITravel
 
     private static double Ms(long t0) => (System.Diagnostics.Stopwatch.GetTimestamp() - t0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
 
-    private static void Load(State s, AIReadAhead<MemoryData> ahead)
+    private static void Load(State s, AIReadAhead<State> ahead)
     {
         string why = ahead == null ? "no read ahead" : ahead.Key != s.World || !string.Equals(ahead.Path, s.Path, StringComparison.Ordinal) ? "the read ahead was of another world" : null;
         double waited = 0, writerMs, readMs = 0, parseMs = 0, applyMs = 0; long bytes = 0; bool present, aheadUsed = false;
@@ -137,8 +144,7 @@ public static class AITravel
             {
                 if (ahead.Error != null) AIPlayerSpikeMod.LogError("travel: remembered geometry could not be read", ahead.Error);
                 else
-                    try { long t2 = System.Diagnostics.Stopwatch.GetTimestamp(); Fill(s, ahead.Value); applyMs = Ms(t2); }
-                    catch (Exception e) { AIPlayerSpikeMod.LogError("travel: remembered geometry could not be read", e); }
+                { long t2 = System.Diagnostics.Stopwatch.GetTimestamp(); TakeFilled(s, ahead.Value); applyMs = Ms(t2); }
             }
         }
         else
@@ -164,15 +170,16 @@ public static class AITravel
                 catch (Exception e) { AIPlayerSpikeMod.LogError("travel: remembered geometry could not be read", e); }
             else readMs = Ms(t1);
         }
+        RequestTravelHooksFull();   // the whole-map records follow the containers only when asked to
         if (waited > 0) AIFrameProf.Add("travel.load.wait", waited);
         if (waited > AIRecords.SlowNoteMs) AIFrameProf.Note($"slow io travel.load waited {waited:F0}ms for the read ahead");
         string how = aheadUsed ? (waited > 0 ? $"read ahead, the main thread waited {waited:F1} ms for it" : "read ahead, done before the first use")
             : $"read on the main thread ({why}{(waited > 0 ? $", after waiting {waited:F1} ms" : "")})";
         AIPlayerSpikeMod.Log($"TRAVEL loaded for world {s.World}: cells {s.Map.Count}, exits {s.Exits.Count}, areas {s.Areas.Areas.Count}, {(present ? $"bytes {bytes}" : "no file")}; {how}; " +
-            $"wait {writerMs:F1} / read {readMs:F1} / parse {parseMs:F1} ms {(aheadUsed ? "(background)" : "(main thread)")}, apply {applyMs:F1} ms (main thread) ({s.Path})");
+            $"wait {writerMs:F1} / read {readMs:F1} / {(aheadUsed ? "parse and fill" : "parse")} {parseMs:F1} ms {(aheadUsed ? "(background)" : "(main thread)")}, apply {applyMs:F1} ms (main thread) ({s.Path})");
     }
 
-    // the old Ensure's fill of a parsed file (dde56ad2 AITravel.cs:64-87), the one fill of both ways
+    // the old Ensure's fill of a parsed file (dde56ad2 AITravel.cs:64-87), the one fill of both ways. Any thread: s alone is changed.
     private static void Fill(State s, MemoryData d)
     {
         if (d != null && d.xy != null && d.walk != null)
@@ -188,7 +195,6 @@ public static class AITravel
                 AIMapWhy.Note(s.Why, c, walk, why);
                 AIMapWhy.NoteTileset(s.Tileset, c, walk, why, AIMapWhy.TilesetAt(d.mat, d.walk, why, i));
             }
-        RequestTravelHooksFull();
         bool kinds = d?.exitKeys != null && d.exitKinds != null && d.exitKinds.Length == d.exitKeys.Length;
         if (d?.exitKeys != null)
             for (int i = 0; i < d.exitKeys.Length; i++)

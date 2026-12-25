@@ -526,6 +526,18 @@ public static class ExpResolve
                 if (e.toolLv >= 0 && later.toolLv > e.toolLv) { why = $"캐는 도구 레벨 {e.toolLv}→{later.toolLv}(더 파 들어갈 수 있음)"; return true; }
                 if (ds >= step) { why = $"그 뒤 새 땅 {ds}칸을 봄"; return true; }
                 break;
+            case "boss_firepower":
+            case "boss_defeat":
+            {
+                var up = FightUpgradeDiff(r.cDown ?? e, later);
+                if (up.Count > 0) { why = string.Join(", ", up); return true; }
+                break;
+            }
+            case "boss_missing":
+                if (ds >= step) { why = $"그 뒤 새 땅 {ds}칸을 봄"; return true; }
+                break;
+            case "boss_unsupported":
+                break;
         }
         why = ""; return false;
     }
@@ -542,8 +554,14 @@ public static class ExpResolve
                 }
             case "cannot_craft": return $"모자란 재료 {(craftMiss >= 0 ? craftMiss + "개" : "모름")}·제작대 {(craftSt == 2 ? "가까이 있음" : craftSt == 1 ? "기억함" : craftSt == 0 ? "모름" : "?")} 그대로";
             case "no_spot": return r.placeSlot == 0 && placeSlot == 0 ? "기지 설계에 놓을 자리가 아직 없음" : "그 뒤 새로 본 땅 없음";
+            case "no_place":
+            case "exhausted": return "그 뒤 새로 본 땅 없음";
             case "only_wait": return "잠깐 할 행동이 없던 상태";
-            default: return "그 뒤 새로 본 땅 없음";
+            case "boss_firepower":
+            case "boss_defeat": return "무기·방어구·체력 그대로";
+            case "boss_missing": return "그 뒤 새로 본 땅 없음";
+            case "boss_unsupported": return "아직 지원하지 않는 보스";
+            default: return "이전 상태 그대로";
         }
     }
 
@@ -580,18 +598,33 @@ public static class ExpResolve
         if (Measured(r, now, oreLater, craftMissLater, craftStLater, out why, placeSlotLater)) return ExpVerdict.Changed;
         string cls = Cls(r);
         if (cls == "tool_weak" && r.EndCond.toolLv >= 0 && now.toolLv >= 0) { why = Unchanged(r, now, craftMissLater, craftStLater, placeSlotLater); return ExpVerdict.Standing; }
+        bool hasSpecificBoss = !string.IsNullOrEmpty(r.item)
+            || (!string.IsNullOrEmpty(r.key) && r.key.StartsWith("hunt:", StringComparison.Ordinal) && r.key.Length > 5);
+        if (cls == "boss_unsupported" && hasSpecificBoss) { why = Unchanged(r, now, craftMissLater, craftStLater, placeSlotLater); return ExpVerdict.Standing; }
         double since = Math.Max(0, playNow - r.play1), wait = Wait(cls, streak);
         if (since >= wait) { string u = Unchanged(r, now, craftMissLater, craftStLater, placeSlotLater); why = $"{ExpReport.Dur(since)} 지남, {(StartsWithNewLand(u) ? u : "바뀐 것은 못 봄")}"; return ExpVerdict.Stale; }
         why = $"{Unchanged(r, now, craftMissLater, craftStLater, placeSlotLater)}, {ExpReport.Dur(wait - since)} 뒤 다시 볼 수 있음"; return ExpVerdict.Standing;
     }
 
-    public static List<string> FightDiff(ExpCond then, ExpCond now)
+    public static List<string> FightDiff(ExpCond then, ExpCond now) => FightDiff(then, now, upgradeOnly: false);
+
+    public static List<string> FightUpgradeDiff(ExpCond then, ExpCond now) => FightDiff(then, now, upgradeOnly: true);
+
+    private static List<string> FightDiff(ExpCond then, ExpCond now, bool upgradeOnly)
     {
         var r = new List<string>();
         if (then == null || now == null) return r;
-        if (then.weaponLv >= 0 && now.weaponLv >= 0 && then.weaponLv != now.weaponLv) r.Add($"무기 레벨 {then.weaponLv}→{now.weaponLv}");
-        if (then.armorLv >= 0 && now.armorLv >= 0 && then.armorLv != now.armorLv) r.Add($"방어구 레벨 {then.armorLv}→{now.armorLv}");
-        if (then.hpMax > 0 && now.hpMax > 0 && Math.Abs(now.hpMax - then.hpMax) >= Math.Max(10, then.hpMax / 10)) r.Add($"최대 체력 {then.hpMax}→{now.hpMax}");
+        if (then.weaponLv >= 0 && now.weaponLv >= 0 && (upgradeOnly ? now.weaponLv > then.weaponLv : then.weaponLv != now.weaponLv))
+            r.Add($"무기 레벨 {then.weaponLv}→{now.weaponLv}");
+        if (then.armorLv >= 0 && now.armorLv >= 0 && (upgradeOnly ? now.armorLv > then.armorLv : then.armorLv != now.armorLv))
+            r.Add($"방어구 레벨 {then.armorLv}→{now.armorLv}");
+        if (then.hpMax > 0 && now.hpMax > 0)
+        {
+            int minDelta = Math.Max(10, then.hpMax / 10);
+            int delta = now.hpMax - then.hpMax;
+            if (upgradeOnly ? delta >= minDelta : Math.Abs(delta) >= minDelta)
+                r.Add($"최대 체력 {then.hpMax}→{now.hpMax}");
+        }
         return r;
     }
 }
@@ -667,7 +700,8 @@ public static class ExpReport
         : c == "chest_no_way" ? "상자에 가는 길 막힘" : c == "chest_unknown" ? "상자 조작 원인 미확인"
         : c == "tool_weak" ? "도구 부족" : c == "no_source" ? "모을 곳 못 찾음" : c == "cannot_craft" ? "만들 방법 없음" : c == "only_wait" ? "할 행동 없음" : c == "no_place" ? "기지·상자에 갈 곳/넣을 곳 없음" : c == "exhausted" ? "탐험할 곳 없음"
         : c == "no_target" ? "받는 사람 없음" : c == "no_spot" ? "놓을 칸 없음" : c == "no_item" ? "가방에 없음" : c == "stalled" ? "진척 없음"
-        : c == "ground_mismatch" ? "땅이 씨앗과 안 맞음" : c == "held_tiles" ? "실패해 잠시 빼 둔 칸" : c == "wrong_where" ? "where 자리가 맞지 않음" : c == "root_covered" ? "큰 뿌리가 덮여 있음" : "";
+        : c == "ground_mismatch" ? "땅이 씨앗과 안 맞음" : c == "held_tiles" ? "실패해 잠시 빼 둔 칸" : c == "wrong_where" ? "where 자리가 맞지 않음" : c == "root_covered" ? "큰 뿌리가 덮여 있음"
+        : c == "boss_firepower" ? "보스전 화력 부족" : c == "boss_defeat" ? "보스전 패배" : c == "boss_missing" ? "보스 못 찾음" : c == "boss_unsupported" ? "미지원 보스" : "";
     // a run's time: by the real clock (AIClockWords, the memory block's form) when the report's real now and the run's end are known,
     // else the play time as before
     public static string When(ExpRun r, double playNow, long unixNow) => unixNow > 0 && r.t1 > 0 ? AIClockWords.Rel(r.t1, unixNow) : Ago(playNow, r.play1);
@@ -830,6 +864,7 @@ public static class ExpReport
         {
             verdict = ExpResolve.Judge(bl, now, playNow, oreLater, craftMissLater, craftStLater, out string why, out int streak, placeSlotLater);
             string ck = ClsKo(ExpResolve.Cls(bl[bl.Count - 1]));
+            if (string.IsNullOrEmpty(ck)) ck = "원인 미분류";
             string rep = streak > 1 ? $"; 바뀐 것 없이 연속 {streak}번" : "";
             if (verdict == ExpVerdict.Standing) parts.Add($"아직 풀리지 않은 막힘({ck}: {why}{rep})");
             else if (verdict == ExpVerdict.Changed) parts.Add($"막힘({ck}) 뒤 풀릴 만한 변화가 있음({why}) — 다시 해 볼 만함");
@@ -1087,6 +1122,19 @@ public sealed class ExpSlim
     public static string More(int n, string what) => $"({what} {n}개 더 있음 — 기억 검색으로)";
 }
 
+// What ExpRecorder.ReadFiles read of one character's folder, ready for the recorder. Filled by one thread, then handed over.
+public sealed class ExpLoadRead
+{
+    public long Next = 1; public double Play;
+    public ExpRun Open;                         // a run left open by a session that ended without its end
+    public readonly HashSet<string> Items = new HashSet<string>(), Bosses = new HashSet<string>(), Areas = new HashSet<string>();
+    public ExpBook Book = new ExpBook();        // in end order, its keys too
+    public FacilityNoPathBook FacilityNoPaths = new FacilityNoPathBook();
+    public bool Rebuild;                        // goals.jsonl must be written again
+    public bool EventsCut;                      // events.jsonl ended in a cut line
+    public readonly List<string> Notes = new List<string>();
+}
+
 // Writes the files and keeps the goal-run bookkeeping for one character in one world.
 public sealed class ExpRecorder
 {
@@ -1094,7 +1142,7 @@ public sealed class ExpRecorder
     public string Sess { get; private set; } = "";
     public bool Loaded { get; private set; }    // false: Load did not finish; nothing may be written
     public double Play;                         // play seconds (only while this character is in this world)
-    public readonly ExpBook Book = new ExpBook();
+    public ExpBook Book { get; private set; } = new ExpBook();   // replaced once, by the load
     public ExpRun Open;                         // the run going on now
     public object OpenToken;                    // the AIGoal object of that run (not saved)
     public readonly HashSet<string> Items = new HashSet<string>(), Bosses = new HashSet<string>(), Areas = new HashSet<string>();
@@ -1186,10 +1234,27 @@ public sealed class ExpRecorder
         // 구현 2 (review 6): a folder whose writes are still queued is not read (ids would be given twice); the caller turns
         // the memory off for this join
         if (!drained) throw new IOException("this folder's queued record writes did not finish in time; not read");
-        var notes = new List<string>();
+        Commit(ReadFiles(), staleCond);
+    }
+
+    // Load with the files read before (ReadFiles on a pool thread, after the queued writes of ReadPaths; none posted since).
+    public void Load(ExpLoadRead read, ExpCond staleCond)
+    {
+        Directory.CreateDirectory(Dir);
+        Commit(read, staleCond);
+    }
+
+    // The files ReadFiles reads that the writer is given by name (a rotated events file and the .bak are made inside their writes).
+    public string[] ReadPaths => new[] { EventsPath, GoalsPath, StatePath };
+
+    // Any thread: reads this folder's files and nothing else (no write, no log, none of the recorder's fields but Dir).
+    public ExpLoadRead ReadFiles()
+    {
+        var read = new ExpLoadRead();
+        var notes = read.Notes;
         ExpRun open = null;
         long next = 1; double play = 0;
-        var items = new HashSet<string>(); var bosses = new HashSet<string>(); var areas = new HashSet<string>();
+        var items = read.Items; var bosses = read.Bosses; var areas = read.Areas;
         var st = ReadState(StatePath);
         if (st == null && File.Exists(StatePath)) { notes.Add("exp_state.json unreadable"); st = ReadState(StateBak); if (st != null) notes.Add("used exp_state.json.bak"); }
         else if (st == null && File.Exists(StateBak)) { st = ReadState(StateBak); if (st != null) notes.Add("exp_state.json missing, used .bak"); }
@@ -1234,17 +1299,27 @@ public sealed class ExpRecorder
             if (lastStart != null && !book.Has(ExpJson.GetS(lastStart, "run"))) open = FromStart(lastStart);
             notes.Add("state rebuilt from the events");
         }
-        // everything read: commit
-        _next = next; Play = play;
-        foreach (var x in items) Items.Add(x); foreach (var x in bosses) Bosses.Add(x); foreach (var x in areas) Areas.Add(x);
         book.Sort();
-        foreach (var r in book.Rows) Book.Add(r);
-        RestoredFacilityNoPaths = RestoreFacilityNoPaths(tailEv, Book);
+        foreach (var r in book.Rows) read.Book.Add(r);   // the keys in end order too (a repaired run was added last)
+        read.FacilityNoPaths = RestoreFacilityNoPaths(tailEv, read.Book);
+        read.EventsCut = EndsCut(EventsPath);
+        read.Next = next; read.Play = play; read.Open = open; read.Rebuild = rebuild;
+        return read;
+    }
+
+    // Everything was read: the recorder takes it and writes the repairs (main thread).
+    private void Commit(ExpLoadRead read, ExpCond staleCond)
+    {
+        var notes = read.Notes; var open = read.Open;
+        _next = read.Next; Play = read.Play;
+        Items.UnionWith(read.Items); Bosses.UnionWith(read.Bosses); Areas.UnionWith(read.Areas);
+        Book = read.Book;
+        RestoredFacilityNoPaths = read.FacilityNoPaths;
         Sess = Guid.NewGuid().ToString("N").Substring(0, 8);
         Loaded = true;
         // 구현 2 (review 8): a line cut by a crash would swallow the next session's first line: the next one starts on its own
-        if (EndsCut(EventsPath)) { Writer.Append(EventsPath, "\n", AIRecordWriter.Utf8); notes.Add("events.jsonl ended in a cut line"); }
-        if (rebuild) WriteGoals();
+        if (read.EventsCut) { Writer.Append(EventsPath, "\n", AIRecordWriter.Utf8); notes.Add("events.jsonl ended in a cut line"); }
+        if (read.Rebuild) WriteGoals();
         if (open != null && !Book.Has(open.run))
         {
             Open = open; OpenToken = null;
@@ -1575,11 +1650,43 @@ public sealed class ExpRecorder
     // cause (down_by stays "원인 모름"), but the down is counted for it.
     // 기억 정비 R1 (2026-11-12): goal / doing / last — what it was doing at the down (d.goal: the goal's text or "없음";
     // d.doing: the running skill, else the last choice; d.last: the last choice). null: not known (written as before).
+    // Preserves the highest pre-down combat stats (weapon/armor/max HP) across consecutive downs in the same open run.
+    private static ExpCond MergeDownCond(ExpCond prev, ExpCond cur)
+    {
+        if (cur == null) return prev;
+        if (prev == null) return cur;
+        return new ExpCond
+        {
+            tool = cur.tool,
+            toolLv = cur.toolLv,
+            weapon = cur.weaponLv >= prev.weaponLv ? cur.weapon : prev.weapon,
+            weaponLv = Math.Max(prev.weaponLv, cur.weaponLv),
+            armorLv = Math.Max(prev.armorLv, cur.armorLv),
+            hpMax = Math.Max(prev.hpMax, cur.hpMax),
+            hunger = cur.hunger,
+            hand = cur.hand,
+            cell = cur.cell,
+            area = cur.area,
+            coreDist = cur.coreDist,
+            mates = cur.mates,
+            seen = cur.seen,
+            seenUnit = cur.seenUnit,
+            stations = cur.stations,
+            ore = cur.ore,
+        };
+    }
+
+    public void MergeOpenDownCond(ExpCond c)
+    {
+        if (Open == null || c == null) return;
+        Open.cDown = MergeDownCond(Open.cDown, c);
+    }
+
     public long Down(IList<string> enemies, string cause, ExpCond c, IList<DownBy> by = null, int[] tile = null, string near = "",
         string goal = null, string doing = null, string last = null)
     {
         string first = enemies != null && enemies.Count > 0 ? enemies[0] : "";
-        if (Open != null) { Open.downs++; Open.downBy.Add(by != null ? AIDownCause.FirstName(by) : first != "" ? first : "원인 모름"); Open.cDown = c; }
+        if (Open != null) { Open.downs++; Open.downBy.Add(by != null ? AIDownCause.FirstName(by) : first != "" ? first : "원인 모름"); Open.cDown = MergeDownCond(Open.cDown, c); }
         var ents = new List<string>();
         foreach (var e in enemies ?? new List<string>()) ents.Add("enemy:" + e);
         if (by != null)

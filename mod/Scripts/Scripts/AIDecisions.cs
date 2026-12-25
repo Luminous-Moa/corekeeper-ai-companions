@@ -196,6 +196,7 @@ public class AICandidate
     public bool digFillOnly;   // crossfill2 (사용자 결정 2026-11-25 "물러나기 할때도 … 메우면서 가는게 빠르면"): a walk that fills but never mines a wall (TunnelSkill.CloseWall = WallsClosed)
     public List<int2> digEdgeOk;   // 제작대-놓기 실게임 D1: a goto / place / home walk: the edge walls its option stated (null: no edge check)
     public bool placeStandOnly;   // place (단계 2 review G3): only from placeStand (the base door goes in from inside)
+    public bool bossStand;        // follow companion safe boss stand/escape candidate
     public List<int2> group;      // edgerepair (단계 3): every tile of the broken opening (the closing check)
 }
 
@@ -266,7 +267,7 @@ public static class AITestSwitches
     public static bool ChestSortDefer = true;
     private static string _chestSortDeferSaid;
     // Summary string for the SWITCH-FILE chestsort log line.
-    public const string ChestSortBuild = "K3~K7: 상자 늘리기·제작 막기 + 본 기지 상자 용도(chest-roles.json, 전초기지는 용도 없음) + 맡기기·store가 용도 상자로 + 보고 규칙 줄(빈 상자 수)·상자 용도 말 + 다시 정리(대기 작업·/ai <멤버> sort now|plan|off)";
+    public const string ChestSortBuild = "K3~K7: 다른 멤버가 놓는 중이면 상자 놓기·제작 건너뜀 + 본 기지 상자 용도(chest-roles.json, 전초기지는 용도 없음) + 맡기기·store가 용도 상자로 + 보고 머리(기지 상자가 찬 정도)·상자 용도 말";
     // AIWState.Init can run before the first Refresh reads chestsort.off.
     public static bool ChestSortActiveFromFiles()
     {

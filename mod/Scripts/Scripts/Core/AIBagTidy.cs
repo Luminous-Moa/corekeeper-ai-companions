@@ -1,26 +1,10 @@
-// Kept settings and confirmed storage results for the upper AI.
+// The gear questions' ledger and the confirmed storage results for the upper AI.
 using System;
 using System.Collections.Generic;
 
 public static partial class AIBagTidy
 {
     public const int StoredChars = 150;
-    public const int KeptChars = 200;
-    public sealed class KeptRow { public string Item = ""; public int Keep; public int LeftMinutes; }
-    public static string KeptRowText(KeptRow r) => $"{r.Item} {AIBagStash.ShortWords(r.Keep)}({Math.Max(1, r.LeftMinutes)}분)";
-    public static string KeptLine(IReadOnlyList<KeptRow> rows, int cap)
-    {
-        if (rows == null || rows.Count == 0) return "";
-        var parts = new List<string>(); int len = 0;
-        for (int i = 0; i < rows.Count; i++)
-        {
-            string t = KeptRowText(rows[i]); int add = (parts.Count > 0 ? 3 : 0) + t.Length;
-            if (parts.Count > 0 && len + add + (i < rows.Count - 1 ? 8 : 0) > cap) return string.Join(" · ", parts) + $" 외 {rows.Count - i}가지";
-            parts.Add(t); len += add;
-        }
-        return string.Join(" · ", parts);
-    }
-    public static string KeptJson(string line, Func<string, string> esc) => string.IsNullOrEmpty(line) ? "" : $"\"stash_kept\":\"{(esc == null ? line : esc(line))}\",";
     public const float SigSeconds = 1800f;
 
     // stored_special: "상자에 넣은 귀한 물건: <item> <n> → chest:<ID>@x,y · … (꺼내려면 take)", 150 chars at most ("" none)
@@ -37,44 +21,66 @@ public static partial class AIBagTidy
         }
         return head + string.Join(" · ", parts) + tail;
     }
-    // the event of a stash answer (4-3): "stash: A 전부·B 1개 남김 받음 / C 거절(장비는 gear로)"
-    public static string StashEvent(IList<(string item, int keep)> taken, IReadOnlyList<StashRefusal> refused)
-    {
-        var a = new List<string>(); if (taken != null) foreach (var t in taken) a.Add(t.keep == 0 ? $"{t.item} 전부" : t.keep < 0 ? $"{t.item} {AIBagStash.Words(t.keep)}" : $"{t.item} {t.keep}개 남김");
-        var r = new List<string>(); if (refused != null) foreach (var x in refused) if (x != null) r.Add($"{x.RawKey} 거절({x.Why})");
-        if (a.Count == 0 && r.Count == 0) return null;
-        return "stash: " + (a.Count > 0 ? string.Join("·", a) + " 받음" : "") + (a.Count > 0 && r.Count > 0 ? " / " : "") + string.Join(", ", r);
-    }
 }
 
-public enum StashRefuseKind { BadForm = 1, OverAnswerMax = 2, Gear = 3, OverLedgerMax = 4 }
-
-// One stash entry an answer had refused: the key as written, why, and the limit it went past (the two Over kinds).
-public sealed class StashRefusal
+public sealed class BagTidyLedger
 {
-    public string RawKey { get; }
-    public StashRefuseKind Kind { get; }
-    public int Limit { get; }
+    public static bool ShouldHold(string decision, bool host, bool holdStop, bool planActive, bool goalReal, bool idleActive)
+        => host && (decision == "hold" ? holdStop
+            : (decision == "keep" || decision == "ask") && !planActive && !goalReal && !idleActive);
 
-    public StashRefusal(string rawKey, StashRefuseKind kind, int limit = 0)
+    public static bool ShouldAskGear(bool atPlanEnd, bool hostPlan) => atPlanEnd && !hostPlan;
+
+    public string T1Plan = "";
+    public bool EndAsk;
+
+    // The report number and trigger coordinate retry of gear questions. AIUnusedAsked owns the signature.
+    public int AskReport = -1;
+    public bool RetryOnce;          // a dropped (가)·(나) report's lines go again in the very next retry report, once
+    // the trigger of the report that carries tidy_ask; a report not taken gives its lines back once to the very next report when that is
+    // a retry or the same trigger sent again (a bridge error, 409, a time-out send the same trigger again)
+    public string AskTrigger = "", RetryTrigger = "";
+    public void Asked(int report, string trigger)
     {
-        RawKey = rawKey ?? "";
-        Kind = kind;
-        Limit = limit;
+        AskTrigger = trigger ?? "";
+        AskReport = report;
     }
-
-    public string Why
+    public void AskTaken() => AskReport = -1;
+    // sameAgain: the same trigger is queued again for this report (a bridge error, 409, a time-out) — only then does the same trigger
+    // carry the lines; else only a retry report does
+    public void AskDropped(bool sameAgain = false)
     {
-        get
-        {
-            switch (Kind)
-            {
-                case StashRefuseKind.BadForm: return "이름·값 꼴이 아님";
-                case StashRefuseKind.Gear: return "장비는 gear로";
-                case StashRefuseKind.OverAnswerMax:
-                case StashRefuseKind.OverLedgerMax: return $"{Limit}개 넘음";
-                default: return "";
-            }
-        }
+        AskReport = -1; RetryOnce = true; RetryTrigger = sameAgain ? AskTrigger : "";
+    }
+    // the report being built reads the marks once (each is that report's only): which tidy_ask case it is — "가" (the LLM plan's end mark on
+    // plan_done / goal_done), "retry" (the very next report after one not taken: a retry, or the same trigger sent again), "나" (a periodic
+    // report while idle work or a standing hold runs), or null. Both marks are gone after any report
+    public string TakeAsk(string trigger, bool standing)
+    {
+        bool end = EndAsk; EndAsk = false;
+        bool retry = RetryOnce && (trigger == "retry" || trigger == RetryTrigger && RetryTrigger != ""); RetryOnce = false; RetryTrigger = "";
+        if (end && (trigger == "plan_done" || trigger == "goal_done")) return "가";
+        if (retry) return "retry";
+        if (trigger == "periodic" && standing) return "나";
+        return null;
+    }
+    // stored_special: the Special items a tidy put in (item → where it went); BAGTIDY-MISSING: every item a tidy put in, when (60 min)
+    public readonly SortedDictionary<string, string> Stored = new SortedDictionary<string, string>(StringComparer.Ordinal);
+    public readonly SortedDictionary<string, float> Puts = new SortedDictionary<string, float>(StringComparer.Ordinal);
+    public int PutSeq;
+    public readonly SortedDictionary<string, int> PutNo = new SortedDictionary<string, int>(StringComparer.Ordinal);
+    public void Put(string item, bool special, string where, float now)
+    {
+        if (string.IsNullOrEmpty(item)) return;
+        Puts[item] = now; PutNo[item] = ++PutSeq;
+        if (special) Stored[item] = where ?? "";
+    }
+    public const float MissingSeconds = 3600f;   // a '가방에 없음' within 60 minutes of a tidy put of it counts
+
+    public void Clear()
+    {
+        T1Plan = ""; EndAsk = false;
+        AskReport = -1; RetryOnce = false; RetryTrigger = ""; AskTrigger = "";
+        Stored.Clear(); Puts.Clear(); PutNo.Clear();
     }
 }

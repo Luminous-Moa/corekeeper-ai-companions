@@ -75,6 +75,21 @@ public static class AIChestAreas
         var p = where.Substring(6).Split(',');
         return p.Length == 2 && int.TryParse(p[0], out tile.x) && int.TryParse(p[1], out tile.y);
     }
+    // the area a where names ("area:x,y,s", or "base:area:x,y,s" without its "base:"); null: none, or one that does not read
+    public static string AreaOf(string where)
+    {
+        string area = where != null && where.StartsWith("base:", StringComparison.Ordinal) ? where.Substring(5) : where;
+        return Parse(area, out _, out _) ? area : null;
+    }
+    // the tiles of the area a where names; null: it names none
+    public static Func<int, int, bool> TilesOf(string where)
+    {
+        string area = AreaOf(where);
+        if (area == null) return null;
+        return (x, y) => Holds(area, new int2(x, y));
+    }
+    // the where names one chest (chest:<ID>@x,y too)
+    public static bool NamesChest(string where) => GoalChest(AIInventoryRules.ChestWhere(where), out _);
     public static bool Holds(string area, int2 tile) => Parse(area, out var min, out int size) && tile.x >= min.x && tile.x < min.x + size && tile.y >= min.y && tile.y < min.y + size;
     private static int FloorDiv(int a, int b) => a >= 0 ? a / b : -((-a + b - 1) / b);
     public static string Text<T>(Area<T> a, Func<T, int2> tile, float2 pos, bool choice = true) => AIReportStock.AreaText(Fact(a, tile, pos), choice);

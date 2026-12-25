@@ -39,7 +39,10 @@ public static class AICombatBossRead
         public int Downs;
         public bool GaveUp;
         public float GaveUpAt;
+        public ExpCond GaveUpCond;
+        public ExpCond LastAliveCond;
         public string Why = "";
+        public StepWhy WhyKind = StepWhy.None;
         public BossPatrolPassTracker PassTracker;
     }
 
@@ -63,8 +66,17 @@ public static class AICombatBossRead
     private static readonly Dictionary<(string agent, int entityIndex), float> _allowGraceUntil = new Dictionary<(string, int), float>();
     private static readonly Dictionary<(string agent, int entityIndex), float> _approachBlockedUntil = new Dictionary<(string, int), float>();
     private static readonly Dictionary<string, (float checkedAt, bool ok)> _recoveryRetryCache = new Dictionary<string, (float, bool)>(StringComparer.Ordinal);
+    private static readonly Dictionary<string, (float checkedAt, bool alive, bool aliveRecovered, ExpCond cond)> _combatCondCache = new Dictionary<string, (float, bool, bool, ExpCond)>(StringComparer.Ordinal);
+    private static readonly Dictionary<string, (float at, ExpCond cond)> _recentBossAliveCond = new Dictionary<string, (float, ExpCond)>(StringComparer.Ordinal);
 
     private static string AgentKey() => AIAgent.Cur != null ? (AIAgent.Cur.Id ?? "") : "";
+
+    private static AIAgent ResolveAgent(string agent)
+    {
+        if (AIAgent.Cur != null && string.Equals(AIAgent.Cur.Id ?? "", agent ?? "", StringComparison.Ordinal))
+            return AIAgent.Cur;
+        return string.IsNullOrEmpty(agent) ? AIAgent.Cur : AIAgent.Find(agent);
+    }
 
     private static void EnsureWorldState()
     {
@@ -76,7 +88,10 @@ public static class AICombatBossRead
         _allowGraceUntil.Clear();
         _approachBlockedUntil.Clear();
         _recoveryRetryCache.Clear();
+        _combatCondCache.Clear();
+        _recentBossAliveCond.Clear();
         _passByTrack.Clear();
+        _passByMem.Clear();
     }
 
     private static void SafeDisposeQuery(ref EntityQuery q)
@@ -312,6 +327,30 @@ public static class AICombatBossRead
     private struct PassByTrack { public int LastFrame; public float2 PrevPos; public float2 CurPos; }
     private static readonly Dictionary<(int idx, int ver), PassByTrack> _passByTrack = new Dictionary<(int, int), PassByTrack>();
     private static readonly List<AICombatBoss.PassBySegment> _passBySegScratch = new List<AICombatBoss.PassBySegment>(16);
+    // The picked side of each character's pass-by dodge: one for the non-combat step, the fight and the flight.
+    private static readonly Dictionary<string, PassByMemory> _passByMem = new Dictionary<string, PassByMemory>(StringComparer.Ordinal);
+
+    private static PassByMemory PassByMem()
+    {
+        string agent = AgentKey();
+        if (!_passByMem.TryGetValue(agent, out var mem)) _passByMem[agent] = mem = new PassByMemory();
+        return mem;
+    }
+
+    // The body that dodges a passing boss says each frame whether it sent a walk: only such a walk can count as not moving.
+    public static void NotePassByWalk(float2 move) => PassByMem().Walked(Time.frameCount, math.lengthsq(move) > 1e-6f);
+
+    // The ways of the pass-by dodge read last (TryReadNonTargetPassByDodge), its pick first.
+    public static IReadOnlyList<(float x, float y)> PassByWays => PassByMem().Ways;
+
+    // The fields of a pass-by line (the boss, my side and why): due when the side or `pick` changed since the caller's last line, else once a second.
+    public static bool PassByLineDue(float now, ref float at, ref int said, out string text, int pick = 0)
+    {
+        var mem = PassByMem();
+        bool due = mem.SayDue(now, ref at, ref said, pick);
+        text = due ? mem.Text() : "";
+        return due;
+    }
 
     private static float2 ReadPassByPrev(Entity seg, float2 curPos, int frame)
     {
@@ -330,6 +369,7 @@ public static class AICombatBossRead
 
     // Evaluates whether a non-target patrolling multi-segment boss (e.g., Ghorm) intersects the character's position
     // or travel sweep, returning a lateral sidestep direction without triggering boss combat or boss-flee reporting.
+    // The picked side is kept per character (PassByMemory). True with a zero dodgeMove: every way is shut, stand.
     public static bool TryReadNonTargetPassByDodge(
         World server, Entity player, AICombatSense.Reads sense, float now,
         out float2 dodgeMove, out Entity bossEntity, out string bossName,
@@ -343,7 +383,10 @@ public static class AICombatBossRead
         var em = server.EntityManager;
         float3 me = sense.Me;
         int frame = Time.frameCount;
-        CombatGround g = sense.Ground != null && sense.Ground.Built ? sense.Ground : AICombatSense.Ground(server, player, sense, now);
+        CombatGround g = null;   // the walk map of where I stand now, asked for only with such a boss near
+        var mem = PassByMem();
+        mem.Frame(frame, now, me.x, me.z);
+        if (sense.Hp <= 0) mem.Forget();
 
         for (int i = 0; i < sense.Foes.Count; i++)
         {
@@ -392,10 +435,13 @@ public static class AICombatBossRead
             float lineLen = AICombatBoss.GhormPatrolLineLen;
             float lineHalfW = AICombatBoss.GhormLineHalfW;
             float backCorridorLen = (spec.HasMultiSegments && _passBySegScratch.Count < 2) ? 18f : 2.5f;
+            if (g == null) g = AICombatSense.Ground(server, player, sense, now);
+            mem.Asked = AICombatSense.EntityKey(f.E);
             if (AICombatBoss.EvaluateNonTargetPassBy(
                 me.x, me.z, headPos.x, headPos.z, dir.x, dir.y, hasDir, lineLen, lineHalfW,
-                _passBySegScratch, g, out float mx, out float my, backCorridorLen))
+                _passBySegScratch, g, out float mx, out float my, backCorridorLen, mem))
             {
+                if (mem.Ways.Count == 0) mem.Ways.Add((mx, my));
                 dodgeMove = new float2(mx, my);
                 bossEntity = f.E;
                 bossName = f.Name ?? f.Id.ToString();
@@ -461,7 +507,9 @@ public static class AICombatBossRead
         rec.Downs = 0;
         rec.GaveUp = false;
         rec.GaveUpAt = 0f;
+        rec.GaveUpCond = null;
         rec.Why = "";
+        rec.WhyKind = StepWhy.None;
         rec.PassTracker.Reset();
     }
 
@@ -537,55 +585,202 @@ public static class AICombatBossRead
         return rec.Downs;
     }
 
+    private static void CopyCombatCond(ref ExpCond dst, ExpCond src)
+    {
+        if (src == null) return;
+        if (dst == null) dst = new ExpCond();
+        dst.weaponLv = src.weaponLv;
+        dst.armorLv = src.armorLv;
+        dst.hpMax = src.hpMax;
+    }
+
+    private static void MergeMaxCombatCondInPlace(ref ExpCond dst, ExpCond src)
+    {
+        if (src == null) return;
+        if (dst == null)
+        {
+            dst = new ExpCond { weaponLv = src.weaponLv, armorLv = src.armorLv, hpMax = src.hpMax };
+            return;
+        }
+        if (src.weaponLv > dst.weaponLv) dst.weaponLv = src.weaponLv;
+        if (src.armorLv > dst.armorLv) dst.armorLv = src.armorLv;
+        if (src.hpMax > dst.hpMax) dst.hpMax = src.hpMax;
+    }
+
+    // Returns the latest alive combat snapshot sampled during a recent boss fight (within 10s), or null.
+    public static ExpCond PeekRecentBossAliveCond(float now)
+    {
+        EnsureWorldState();
+        if (_recentBossAliveCond.TryGetValue(AgentKey(), out var entry) && now - entry.at <= 10f)
+            return entry.cond;
+        return null;
+    }
+
+    private static ExpCond ReadAgentCombatCond(string agent, float now, bool forceRefresh, out bool alive, out bool aliveRecovered)
+    {
+        bool hadCache = _combatCondCache.TryGetValue(agent, out var cached);
+        if (!forceRefresh && hadCache
+            && now >= cached.checkedAt && now - cached.checkedAt < 1.0f)
+        {
+            alive = cached.alive;
+            aliveRecovered = cached.aliveRecovered;
+            return cached.cond;
+        }
+        alive = false;
+        aliveRecovered = false;
+        ExpCond cond = null;
+        try
+        {
+            var server = Manager.ecs != null ? Manager.ecs.ServerWorld : null;
+            var targetAgent = ResolveAgent(agent);
+            Entity player = targetAgent != null ? AIPlayerSpikeMod.ServerPlayerOf(targetAgent) : Entity.Null;
+            if (server != null && server.IsCreated && player != Entity.Null)
+            {
+                var em = server.EntityManager;
+                if (em.Exists(player) && em.HasComponent<HealthCD>(player))
+                {
+                    var hc = em.GetComponentData<HealthCD>(player);
+                    int maxHp = AIExperience.MaxHp(em, player, hc);
+                    float hpFrac = maxHp > 0 ? (float)hc.health / maxHp : 0f;
+                    alive = hc.health > 0;
+                    aliveRecovered = alive && hpFrac >= RecoveryRetryMinHpFrac;
+                    cond = AIExperience.CurrentCombatCondForBoss(server, player, hadCache ? cached.cond : null);
+                }
+            }
+        }
+        catch
+        {
+            alive = false;
+            aliveRecovered = false;
+            cond = null;
+        }
+        if (_combatCondCache.Count > 32) _combatCondCache.Clear();
+        _combatCondCache[agent] = (now, alive, aliveRecovered, cond);
+        return cond;
+    }
+
+    private static ExpCond CaptureGiveUpCond(string agent, AttemptRecord rec, float now, bool preferPreDown)
+    {
+        ExpCond best = rec != null ? rec.LastAliveCond : null;
+        if (preferPreDown)
+        {
+            if (_recentBossAliveCond.TryGetValue(agent, out var recentAlive) && now - recentAlive.at <= 10f)
+                best = AICombatBoss.MaxCombatCond(best, recentAlive.cond);
+            try { best = AICombatBoss.MaxCombatCond(best, AIExperience.PeekOpenDownCond()); } catch { }
+            try { best = AICombatBoss.MaxCombatCond(best, AIVitals.LastDown?.Cond); } catch { }
+        }
+        var nowCond = ReadAgentCombatCond(agent, now, forceRefresh: true, out _, out _);
+        best = AICombatBoss.MaxCombatCond(best, nowCond);
+        return best;
+    }
+
+    private static void RefreshAttemptAliveCond(string agent, AttemptRecord rec, float now)
+    {
+        if (rec == null) return;
+        var cond = ReadAgentCombatCond(agent, now, forceRefresh: false, out bool alive, out _);
+        if (!alive || cond == null || cond.hpMax <= 0) return;
+        MergeMaxCombatCondInPlace(ref rec.LastAliveCond, cond);
+        ExpCond recent = _recentBossAliveCond.TryGetValue(agent, out var prev) ? prev.cond : null;
+        CopyCombatCond(ref recent, rec.LastAliveCond);
+        if (_recentBossAliveCond.Count > 32) _recentBossAliveCond.Clear();
+        _recentBossAliveCond[agent] = (now, recent);
+    }
+
+    private static bool TryReleaseAttemptOnUpgrade(string agent, AttemptRecord rec, float now, bool forceRefresh)
+    {
+        if (rec == null || !rec.GaveUp || rec.GaveUpCond == null) return false;
+        var nowCond = ReadAgentCombatCond(agent, now, forceRefresh, out _, out bool aliveRecovered);
+        if (!AICombatBoss.ShouldReleaseAttemptGiveUpOnUpgrade(rec.GaveUpCond, nowCond, aliveRecovered))
+            return false;
+        rec.Downs = 0;
+        rec.GaveUp = false;
+        rec.GaveUpAt = 0f;
+        rec.GaveUpCond = null;
+        CopyCombatCond(ref rec.LastAliveCond, nowCond);
+        rec.Why = "";
+        rec.WhyKind = StepWhy.None;
+        rec.PassTracker.Reset();
+        AIPlayerSpikeMod.Log($"COMBAT-SCRIPT boss attempt unlocked by gear/HP upgrade ({rec.BossId})");
+        return true;
+    }
+
     public static void NoteAttemptDown(ObjectID bossId, int2 arenaTile, Entity bossEntity = default)
     {
         EnsureWorldState();
-        var rec = GetOrCreateAttempt(AgentKey(), bossId, arenaTile, bossEntity);
+        string agent = AgentKey();
+        float now = Time.realtimeSinceStartup;
+        var rec = GetOrCreateAttempt(agent, bossId, arenaTile, bossEntity);
         if (AICombatBoss.HasCap((int)bossId, BossCapabilities.PatrolToEnrage)) rec.PassTracker.SawPatrol = false;
         rec.Downs++;
         if (rec.Downs >= AICombatBoss.GiveUpDowns)
         {
             rec.GaveUp = true;
-            rec.GaveUpAt = Time.realtimeSinceStartup;
+            rec.GaveUpAt = now;
+            rec.GaveUpCond = CaptureGiveUpCond(agent, rec, now, preferPreDown: true);
             rec.Why = "연속 2회 쓰러짐";
+            rec.WhyKind = AICombatBoss.StepWhyForBossHuntBlock(BossHuntBlockReason.ConsecutiveDowns);
+            try { AIBossHunt.NotifyBossRetreat(bossId, new float3(arenaTile.x, 0f, arenaTile.y), rec.Why, rec.WhyKind); }
+            catch (Exception e) { AIPlayerSpikeMod.LogError("boss consecutive down retreat notify failed", e); }
         }
     }
 
-    public static void MarkAttemptGaveUp(ObjectID bossId, int2 arenaTile, float now, string why, Entity bossEntity = default)
+    public static void MarkAttemptGaveUp(ObjectID bossId, int2 arenaTile, float now, string why, Entity bossEntity = default, StepWhy whyKind = StepWhy.BossDefeat)
     {
         EnsureWorldState();
-        var rec = GetOrCreateAttempt(AgentKey(), bossId, arenaTile, bossEntity);
+        string agent = AgentKey();
+        var rec = GetOrCreateAttempt(agent, bossId, arenaTile, bossEntity);
         rec.GaveUp = true;
         rec.GaveUpAt = now;
+        rec.GaveUpCond = CaptureGiveUpCond(agent, rec, now, preferPreDown: false);
         rec.Why = string.IsNullOrEmpty(why) ? "전투 지속 불가" : why;
+        rec.WhyKind = whyKind != StepWhy.None ? whyKind : AICombatBoss.StepWhyForBossHuntBlock(BossHuntBlockReason.Retreat);
     }
 
     public static bool IsAttemptGaveUp(ObjectID bossId, int2 arenaTile, float now, out string why, Entity bossEntity = default)
+        => IsAttemptGaveUp(bossId, arenaTile, now, out why, out _, bossEntity);
+
+    public static bool IsAttemptGaveUp(ObjectID bossId, int2 arenaTile, float now, out string why, out StepWhy whyKind, Entity bossEntity = default)
     {
         EnsureWorldState();
-        return IsAttemptGaveUpCore(AgentKey(), bossId, arenaTile, now, out why, bossEntity);
+        return IsAttemptGaveUpCore(AgentKey(), bossId, arenaTile, now, out why, out whyKind, bossEntity);
     }
 
-    private static bool IsAttemptGaveUpCore(string agent, ObjectID bossId, int2 arenaTile, float now, out string why, Entity bossEntity)
+    public static bool IsAttemptGaveUpForAgent(string agentId, ObjectID bossId, int2 arenaTile, float now, out string why)
+        => IsAttemptGaveUpForAgent(agentId, bossId, arenaTile, now, out why, out _);
+
+    public static bool IsAttemptGaveUpForAgent(string agentId, ObjectID bossId, int2 arenaTile, float now, out string why, out StepWhy whyKind)
+    {
+        EnsureWorldState();
+        return IsAttemptGaveUpCore(agentId ?? "", bossId, arenaTile, now, out why, out whyKind, Entity.Null);
+    }
+
+    private static bool IsAttemptGaveUpCore(string agent, ObjectID bossId, int2 arenaTile, float now, out string why, out StepWhy whyKind, Entity bossEntity)
     {
         why = "";
+        whyKind = StepWhy.None;
         var rec = FindAttempt(agent, bossId, arenaTile);
         if (rec == null) return false;
         SyncMobileBossEntity(rec, bossEntity);
         if (!rec.GaveUp) return false;
+        if (TryReleaseAttemptOnUpgrade(agent, rec, now, forceRefresh: false))
+            return false;
         if (rec.Downs >= AICombatBoss.GiveUpDowns)
         {
             why = string.IsNullOrEmpty(rec.Why) ? "연속 2회 쓰러짐" : rec.Why;
+            whyKind = rec.WhyKind != StepWhy.None ? rec.WhyKind : AICombatBoss.StepWhyForBossHuntBlock(BossHuntBlockReason.ConsecutiveDowns);
             return true;
         }
         if (now - rec.GaveUpAt >= RecoveryRetryCooldownSeconds && HasRecoveredForRetry(agent, now))
         {
             rec.GaveUp = false;
+            rec.GaveUpCond = null;
             rec.Why = "";
+            rec.WhyKind = StepWhy.None;
             rec.PassTracker.Reset();
             return false;
         }
         why = string.IsNullOrEmpty(rec.Why) ? "전투 지속 불가" : rec.Why;
+        whyKind = rec.WhyKind != StepWhy.None ? rec.WhyKind : AICombatBoss.StepWhyForBossHuntBlock(BossHuntBlockReason.Retreat);
         return true;
     }
 
@@ -603,47 +798,76 @@ public static class AICombatBossRead
         }
     }
 
-    // Clears patrol pass count and hysteresis when a new hunt starts while preserving active give-up cooldowns.
+    // Releases gear-upgraded give-ups and clears patrol pass hysteresis when a new hunt starts while preserving unchanged give-up blocks.
     public static void OnHuntGoalStarted(ObjectID bossId)
     {
-        if (bossId == ObjectID.None || !AICombatBoss.HasCap((int)bossId, BossCapabilities.PatrolToEnrage)) return;
+        if (bossId == ObjectID.None) return;
         EnsureWorldState();
         string agent = AgentKey();
+        float now = Time.realtimeSinceStartup;
+        bool hasPatrol = AICombatBoss.HasCap((int)bossId, BossCapabilities.PatrolToEnrage);
         if (AICombatBoss.IsMobileSingle((int)bossId))
         {
             var rec = FindAttempt(agent, bossId, int2.zero);
             if (rec != null)
-                rec.PassTracker.Reset();
+            {
+                TryReleaseAttemptOnUpgrade(agent, rec, now, forceRefresh: true);
+                if (hasPatrol) rec.PassTracker.Reset();
+            }
             return;
         }
         if (!_attempts.TryGetValue(agent, out var list)) return;
         for (int i = 0; i < list.Count; i++)
         {
-            if (list[i].BossId == bossId)
-                list[i].PassTracker.Reset();
+            if (list[i].BossId != bossId) continue;
+            TryReleaseAttemptOnUpgrade(agent, list[i], now, forceRefresh: true);
+            if (hasPatrol) list[i].PassTracker.Reset();
         }
     }
 
-    // Updates patrol/enrage tracking for the active boss frame.
+    private static void RefreshRecentBossAliveCond(string agent, float now)
+    {
+        var cond = ReadAgentCombatCond(agent, now, forceRefresh: false, out bool alive, out _);
+        if (!alive || cond == null) return;
+        ExpCond recent = _recentBossAliveCond.TryGetValue(agent, out var prev) ? prev.cond : null;
+        CopyCombatCond(ref recent, cond);
+        if (_recentBossAliveCond.Count > 32) _recentBossAliveCond.Clear();
+        _recentBossAliveCond[agent] = (now, recent);
+    }
+
+    // Updates patrol/enrage tracking and alive combat snapshot for the active boss frame.
     public static void OnBossFrame(ObjectID bossId, Entity bossEntity, in BossFrameIn frame, float effectiveDist)
     {
-        if (!frame.Spec.HasPatrolToEnrage) return;
         EnsureWorldState();
+        string agent = AgentKey();
         int2 arenaTile = NormalizeAttemptTile(bossId, AIBody.TileOf(new float3(frame.ArenaX, 0f, frame.ArenaY)));
+        AttemptRecord rec = FindAttempt(agent, bossId, arenaTile);
+        if (!frame.Spec.HasPatrolToEnrage)
+        {
+            if (rec != null) RefreshAttemptAliveCond(agent, rec, frame.Now);
+            else RefreshRecentBossAliveCond(agent, frame.Now);
+            return;
+        }
         if (frame.BossEnraged)
         {
-            var rec = GetOrCreateAttempt(AgentKey(), bossId, arenaTile, bossEntity);
+            if (rec == null) rec = GetOrCreateAttempt(agent, bossId, arenaTile, bossEntity);
+            RefreshAttemptAliveCond(agent, rec, frame.Now);
             rec.PassTracker.NoteEnraged();
             return;
         }
-        if (frame.Spec.PassReengageDist <= 0f) return;
-        bool isHuntTarget = false;
-        try { isHuntTarget = AIBossHunt.IsHuntTarget(bossId, new float3(frame.BossX, 0f, frame.BossY)); } catch { isHuntTarget = false; }
-        if (isHuntTarget)
+        if (frame.Spec.PassReengageDist > 0f)
         {
-            var rec = GetOrCreateAttempt(AgentKey(), bossId, arenaTile, bossEntity);
-            rec.PassTracker.NoteEngage(enraged: false, dist: effectiveDist, reengageDist: frame.Spec.PassReengageDist);
+            bool isHuntTarget = false;
+            try { isHuntTarget = AIBossHunt.IsHuntTarget(bossId, new float3(frame.BossX, 0f, frame.BossY)); } catch { isHuntTarget = false; }
+            if (isHuntTarget)
+            {
+                if (rec == null) rec = GetOrCreateAttempt(agent, bossId, arenaTile, bossEntity);
+                RefreshAttemptAliveCond(agent, rec, frame.Now);
+                rec.PassTracker.NoteEngage(enraged: false, dist: effectiveDist, reengageDist: frame.Spec.PassReengageDist);
+                return;
+            }
         }
+        if (rec != null) RefreshAttemptAliveCond(agent, rec, frame.Now);
     }
 
     private static bool NotePatrolPassOut(
@@ -674,10 +898,12 @@ public static class AICombatBossRead
         if (reachedLimit)
         {
             string bossLabel = !string.IsNullOrEmpty(spec.Name) ? spec.Name : bossId.ToString();
-            giveUpWhy = $"{bossLabel}이(가) {spec.PatrolPassLimit}번 지나가는 동안 분노 단계(체력 80% 미만)에 진입시키지 못함(원거리 무기·화력 부족)";
+            giveUpWhy = $"{bossLabel}이(가) {spec.PatrolPassLimit}번 지나가는 동안 분노 단계(체력 80% 미만)에 진입시키지 못함(화력·준비 부족)";
             rec.GaveUp = true;
             rec.GaveUpAt = now;
+            rec.GaveUpCond = CaptureGiveUpCond(AgentKey(), rec, now, preferPreDown: false);
             rec.Why = giveUpWhy;
+            rec.WhyKind = AICombatBoss.StepWhyForBossHuntBlock(BossHuntBlockReason.PatrolPassLimit);
             return true;
         }
         return false;
@@ -711,7 +937,7 @@ public static class AICombatBossRead
             AIPlayerSpikeMod.Log($"COMBAT-SCRIPT boss patrol pass limit ({phaseTag}) {bossId} fails={failCount} dist={effectiveDist:F1}: {giveUpWhy}");
             ClearAllowGrace(bossEntity);
             AIBrain.CombatScriptSuppressBossFleeReport(bossEntity, now);
-            try { AIBossHunt.NotifyBossRetreat(bossId, bossPos, giveUpWhy); } catch (Exception e) { AIPlayerSpikeMod.LogError("boss patrol retreat notify failed", e); }
+            try { AIBossHunt.NotifyBossRetreat(bossId, bossPos, giveUpWhy, AICombatBoss.StepWhyForBossHuntBlock(BossHuntBlockReason.PatrolPassLimit)); } catch (Exception e) { AIPlayerSpikeMod.LogError("boss patrol retreat notify failed", e); }
             return;
         }
         if (counted)
@@ -853,7 +1079,7 @@ public static class AICombatBossRead
         try
         {
             var server = Manager.ecs != null ? Manager.ecs.ServerWorld : null;
-            var cur = AIAgent.Cur;
+            var cur = ResolveAgent(agent);
             Entity player = cur != null ? AIPlayerSpikeMod.ServerPlayerOf(cur) : Entity.Null;
             if (server != null && server.IsCreated && player != Entity.Null)
             {
@@ -963,6 +1189,13 @@ public static class AICombatBossRead
         if (boss == Entity.Null) return;
         EnsureWorldState();
         _allowGraceUntil.Remove((AgentKey(), boss.Index));
+    }
+
+    public static float PeekAllowGraceUntil(Entity boss)
+    {
+        if (boss == Entity.Null) return -1f;
+        EnsureWorldState();
+        return _allowGraceUntil.TryGetValue((AgentKey(), boss.Index), out float until) ? until : -1f;
     }
 
     public static void MarkApproachBlocked(Entity boss, float now)
@@ -1234,15 +1467,51 @@ public static class AICombatBossRead
         }
     }
 
-    // Single allow gate combining hunt target, host engagement, attempt give-up state, and 5s grace window.
-    public static bool IsBossAllowed(World server, Entity boss, ObjectID bossId, float3 bossPos)
+    // Reads the active hunt status of the AI teammate currently followed by GoalKind.Follow.
+    public static bool TryReadFollowedAllyHunt(World server, out AIAgent leader, out BossHuntMemberStatus hunt)
     {
+        leader = null;
+        hunt = default;
+        var g = AIGoals.Goal;
+        if (g == null || g.kind != GoalKind.Follow) return false;
+        if (AITeammates.IsHostToken(g.where)) return false;
+        var agent = AIAgent.Find(g.where);
+        if (agent == null || ReferenceEquals(agent, AIAgent.Cur)) return false;
+        if (!AIPlayerSpikeMod.IsJoined(agent)) return false;
+        if (!AIBossHunt.TryReadMemberHunt(agent, out hunt) || !hunt.Active) return false;
+        leader = agent;
+        return true;
+    }
+
+    // Evaluates whether the AI teammate currently followed by this character is actively hunting this boss.
+    public static bool EvaluateAllyHunting(World server, ObjectID bossId, float3 bossPos)
+    {
+        if (!AICombatBoss.IsSupported((int)bossId)) return false;
+        if (!TryReadFollowedAllyHunt(server, out _, out var hunt)) return false;
+        return AICombatBoss.MatchesAllyHuntBoss(
+            (int)bossId, bossPos.x, bossPos.z,
+            hunt.Active, (int)hunt.BossId,
+            hunt.HasTarget, hunt.Target.x, hunt.Target.y,
+            AIBossHunt.TargetMatchRadius);
+    }
+
+    // Single allow gate combining hunt target, host engagement, ally hunt assist, attempt give-up state, and host-only 5s grace window.
+    public static bool IsBossAllowed(World server, Entity boss, ObjectID bossId, float3 bossPos)
+        => IsBossAllowed(server, boss, bossId, bossPos, out _, out _);
+
+    public static bool IsBossAllowed(World server, Entity boss, ObjectID bossId, float3 bossPos, out bool usesGrace)
+        => IsBossAllowed(server, boss, bossId, bossPos, out usesGrace, out _);
+
+    public static bool IsBossAllowed(World server, Entity boss, ObjectID bossId, float3 bossPos, out bool usesGrace, out float hostGraceUntil)
+    {
+        usesGrace = false;
+        hostGraceUntil = -1f;
         if (!AICombatBoss.IsSupported((int)bossId)) return false;
         EnsureWorldState();
         string agent = AgentKey();
         float now = Time.realtimeSinceStartup;
         int2 arenaTile = ResolveBossArenaTile(server, boss, bossPos);
-        if (IsAttemptGaveUpCore(agent, bossId, arenaTile, now, out _, boss))
+        if (IsAttemptGaveUpCore(agent, bossId, arenaTile, now, out _, out _, boss))
         {
             if (boss != Entity.Null) _allowGraceUntil.Remove((agent, boss.Index));
             return false;
@@ -1251,20 +1520,40 @@ public static class AICombatBossRead
         bool isHunt = false;
         try { isHunt = AIBossHunt.IsHuntTarget(bossId, bossPos); } catch { isHunt = false; }
         bool hostEngaged = !isHunt && EvaluateHostEngaged(server, boss, bossId);
-        bool allowedNow = AICombatBoss.BossAllowed((int)bossId, hostEngaged, isHunt);
+        bool allyHunting = !isHunt && !hostEngaged && EvaluateAllyHunting(server, bossId, bossPos);
+        var allowSource = AICombatBoss.EvaluateBossAllow((int)bossId, hostEngaged, isHunt, allyHunting);
 
         var key = (agent, boss.Index);
-        if (allowedNow)
+        if (allowSource != BossAllowSource.None)
         {
-            if (boss != Entity.Null)
+            if (AICombatBoss.BossAllowUsesGrace(allowSource))
             {
-                if (_allowGraceUntil.Count > 64) _allowGraceUntil.Clear();
-                _allowGraceUntil[key] = now + AllowGraceSeconds;
+                usesGrace = true;
+                hostGraceUntil = now + AllowGraceSeconds;
+                if (boss != Entity.Null)
+                {
+                    if (_allowGraceUntil.Count > 64) _allowGraceUntil.Clear();
+                    _allowGraceUntil[key] = hostGraceUntil;
+                }
+            }
+            else
+            {
+                if (boss != Entity.Null && _allowGraceUntil.TryGetValue(key, out float existingUntil) && now < existingUntil)
+                {
+                    usesGrace = true;
+                    hostGraceUntil = existingUntil;
+                }
             }
             return true;
         }
 
-        return boss != Entity.Null && _allowGraceUntil.TryGetValue(key, out float graceUntil) && now < graceUntil;
+        if (boss != Entity.Null && _allowGraceUntil.TryGetValue(key, out float graceUntil) && now < graceUntil)
+        {
+            usesGrace = true;
+            hostGraceUntil = graceUntil;
+            return true;
+        }
+        return false;
     }
 
     // Fills a BossFrameIn snapshot and reusable hazard buffer for the current frame.
@@ -1770,7 +2059,7 @@ public static class AICombatBossRead
                     if (!math.all(math.isfinite(dir)) || math.lengthsq(dir) < 1e-4f) continue;
                     dir = math.normalize(dir);
 
-                    float spd = 10f;
+                    float spd = 10f; bool spdRead = false;
                     if (em.HasComponent<MovementSpeedCD>(e))
                     {
                         float rawSpd = em.GetComponentData<MovementSpeedCD>(e).speed;
@@ -1778,7 +2067,7 @@ public static class AICombatBossRead
                         if (math.isfinite(rawSpd) && math.isfinite(mod))
                         {
                             float effSpd = rawSpd * mod;
-                            if (effSpd > 0.05f) spd = effSpd;
+                            if (effSpd > 0.05f) { spd = effSpd; spdRead = true; }
                         }
                     }
                     float dmgR = math.isfinite(projs[i].damageRadius) && projs[i].damageRadius > 0.05f ? projs[i].damageRadius : 0.5f;
@@ -1790,12 +2079,14 @@ public static class AICombatBossRead
                     }
                     dst.Add(new LiveProjectile
                     {
+                        Id = AICombatSense.EntityKey(e),
                         OwnerId = ownerId,
                         X = p.x,
                         Y = p.z,
                         DirX = dir.x,
                         DirY = dir.y,
                         Speed = spd,
+                        SpeedRead = spdRead,
                         Radius = dmgR,
                     });
                 }

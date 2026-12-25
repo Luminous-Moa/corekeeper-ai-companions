@@ -100,6 +100,7 @@ public static partial class AIBrain
         public float QuietSaidFor = -999f;  // e96808fd 실기 결함 3: the escape whose quiet after the fight was said
         public GuardBreachPlan GuardPlan;
         public readonly GuardBreachCooldowns GuardBreachCooldowns = new GuardBreachCooldowns();
+        public readonly Dictionary<Entity, (int frame, bool ok, CombatGuardEval eval)> GuardEvals = new Dictionary<Entity, (int, bool, CombatGuardEval)>();   // the mate-guard entry checks reckoned this frame
         public AISkill SuppressGuardEndSkill;
         public ObjectID BossAttemptId = ObjectID.None;
         public int2 BossAttemptArena;
@@ -109,6 +110,8 @@ public static partial class AIBrain
         public Entity EntryRangedFoe = Entity.Null;
         public int PrevEntryRangedFightN = -1;
         public Entity PrevEntryRangedFoe = Entity.Null;
+        public int AssistEndSuppressBossId = -1;
+        public float AssistEndSuppressUntil = -1f;
     }
     private static readonly Dictionary<string, CombatScriptRun> _cbRuns = new Dictionary<string, CombatScriptRun>(StringComparer.Ordinal);
     private static CombatScriptRun CbRun
@@ -129,10 +132,11 @@ public static partial class AIBrain
                 r.GapStartLogged = false; r.GapEndLogged = false; r.GapActiveSkill = "-";
                 r.RestartBurstTimes.Clear(); r.RestartBurstStrikes = 0; r.BurstCooldownUntil = -1f; r.BurstStopped = false; r.EmergencyWhy = "";
                 r.LastDowns = AIVitals.Downs;
-                r.GuardPlan = null; r.GuardBreachCooldowns.Clear(); r.SuppressGuardEndSkill = null;
+                r.GuardPlan = null; r.GuardBreachCooldowns.Clear(); r.GuardEvals.Clear(); r.SuppressGuardEndSkill = null;
                 r.BossAttemptId = ObjectID.None; r.BossAttemptArena = default; r.BossAttemptEntity = Entity.Null; r.HasBossAttempt = false;
                 r.EntryRangedFightN = -1; r.EntryRangedFoe = Entity.Null;
                 r.PrevEntryRangedFightN = -1; r.PrevEntryRangedFoe = Entity.Null;
+                r.AssistEndSuppressBossId = -1; r.AssistEndSuppressUntil = -1f;
                 AIApproachRules.ResetRangedQuiet();
                 r.UnwinnableReportAt.Clear();
                 r.St = new CombatScriptState((uint)Environment.TickCount ^ (uint)id.GetHashCode());
@@ -163,6 +167,49 @@ public static partial class AIBrain
         r.BossReportAt[boss.Index] = now;
     }
 
+    internal static void CombatScriptSuppressAssistEndFleeForBoss(int bossEntityIndex, float now)
+    {
+        if (bossEntityIndex < 0 || !_cbRuns.TryGetValue(AIAgent.Cur.Id ?? "", out var r)) return;
+        if (r.St != null) r.St.SuppressAssistEndFleeForBoss(bossEntityIndex);
+        r.AssistEndSuppressBossId = bossEntityIndex;
+        r.AssistEndSuppressUntil = now + AICombatScript.AssistEndSuppressSeconds;
+    }
+
+    internal static void CombatScriptClearHeldIfBoss(Entity boss)
+    {
+        if (!_cbRuns.TryGetValue(AIAgent.Cur.Id ?? "", out var r)) return;
+        if (r.Held == Entity.Null) return;
+        if (boss != Entity.Null && r.Held != boss) return;
+        r.Held = Entity.Null;
+        r.HeldHp = 0;
+        if (r.St != null && !r.St.BossFlee) r.St.HeldId = -1;
+    }
+
+    internal static void CombatScriptSetHeldBoss(Entity boss)
+    {
+        if (boss == Entity.Null || !_cbRuns.TryGetValue(AIAgent.Cur.Id ?? "", out var r)) return;
+        r.Held = boss;
+        r.HeldHp = 0;
+        if (r.St != null) r.St.HeldId = boss.Index;
+    }
+
+    private static bool CombatScriptIsBossEntity(EntityManager em, CombatScriptRun run, AICombatSense.Reads sense, Entity e)
+    {
+        if (e == Entity.Null) return false;
+        if (run != null && run.HasBossAttempt && run.BossAttemptEntity == e) return true;
+        if (sense != null && sense.By.TryGetValue(e, out var sf) && sf.Kind != null && sf.Kind.Boss) return true;
+        try
+        {
+            if (em.Exists(e))
+            {
+                ObjectID oid = em.HasComponent<ObjectDataCD>(e) ? em.GetComponentData<ObjectDataCD>(e).objectID : ObjectID.None;
+                return AICombatSense.IsBossEntity(em, e, oid);
+            }
+        }
+        catch { }
+        return false;
+    }
+
     internal static CombatEntityKey EntityKey(Entity e) => e == Entity.Null ? CombatEntityKey.Null : new CombatEntityKey(e.Index, e.Version);
 
     internal static bool CombatScriptRecoveryWait => _cbRuns.TryGetValue(AIAgent.Cur.Id ?? "", out var r) && r.RecoveryWait;
@@ -186,10 +233,27 @@ public static partial class AIBrain
         AIPlayerSpikeMod.Log("COMBAT-SCRIPT respawn-evacuate done — grace ended");
     }
 
+    // The enemy joined the guard fight that is on (whatever it does now).
     internal static bool CombatScriptIsGuarding(Entity e)
         => e != Entity.Null && AICombatChoices.On && _cbRuns.TryGetValue(AIAgent.Cur.Id ?? "", out var r)
            && r.St != null && ReferenceEquals(r.Brain, S) && r.St.FightN == AICombatChoices.N
-           && r.St.InCharge && r.St.GuardOnly && r.St.GuardTarget == EntityKey(e);
+           && r.St.InCharge && r.St.GuardOnly && r.St.GuardFoes.Contains(EntityKey(e));
+
+    // The entry check's answer for one enemy, good for the frame it was reckoned in: the threat reading, the observation and the body's change
+    // of target of one frame share it.
+    internal static void CombatScriptNoteGuardEval(Entity e, bool ok, CombatGuardEval eval)
+    {
+        if (!_cbRuns.TryGetValue(AIAgent.Cur.Id ?? "", out var r)) return;
+        if (r.GuardEvals.Count > 32) r.GuardEvals.Clear();
+        r.GuardEvals[e] = (Time.frameCount, ok, eval);
+    }
+    internal static bool CombatScriptGuardEvalNow(Entity e, out bool ok, out CombatGuardEval eval)
+    {
+        ok = false; eval = default;
+        if (!_cbRuns.TryGetValue(AIAgent.Cur.Id ?? "", out var r) || !r.GuardEvals.TryGetValue(e, out var g) || g.frame != Time.frameCount) return false;
+        ok = g.ok; eval = g.eval;
+        return true;
+    }
 
     internal static GuardBreachCooldowns CombatScriptGuardBreachCooldowns => CbRun.GuardBreachCooldowns;
 
@@ -503,6 +567,7 @@ public static partial class AIBrain
     // Handles non-combat damage-floor step-off and recovery; returns true when HazardStepSkill owns the frame.
     private static bool NonCombatHazardTick(World server, Entity player, float now)
     {
+        using var prof = AIFrameProf.D("brain", "hazard");
         try
         {
             if (AITestControl.Held || AIDetonate.Locked) return false;
@@ -619,44 +684,40 @@ public static partial class AIBrain
         }
     }
 
-    // Detects any nearby living non-blocked enemy currently in an active attack wind-up/strike/jump/charge covering my tile.
-    internal static bool TryReadNonCombatTellSidestep(World server, Entity player, AICombatSense.Reads sense, float now, out float2 dodgeMove, out int threatId, out string threatName)
+    // The attacks foretold near me by living enemies: a melee attack's circle, a jump's (where it lands; on the ground the landing is not set yet:
+    // where it stands), a charge's lane. covering: what the non-combat step asks — a melee attack only while its circle covers me, its strike too,
+    // and the pure chargers, all with nothing between. Else what a fight's dodge may walk into: every melee wind-up near, in it or not, also round
+    // a corner (the game's melee hit asks for no clear line: MeleeAttackStateSystem), and any charger that is no boss.
+    private static readonly List<AIHazardStep.NonCombatTellThreat> _tellScratch = new List<AIHazardStep.NonCombatTellThreat>(8);
+    internal static void ReadTells(Entity player, AICombatSense.Reads sense, bool covering, List<AIHazardStep.NonCombatTellThreat> into)
     {
-        dodgeMove = float2.zero;
-        threatId = -1;
-        threatName = "";
-        if (server == null || !server.IsCreated || sense == null || sense.Foes == null || sense.Foes.Count == 0) return false;
-
-        List<AIHazardStep.NonCombatTellThreat> threats = null;
-        string primaryName = "";
-        int primaryId = -1;
+        into.Clear();
         for (int i = 0; i < sense.Foes.Count; i++)
         {
             var f = sense.Foes[i];
-            if (f == null || f.Hp <= 0 || f.Blocked || f.Dist > 12f) continue;
+            if (f == null || f.Hp <= 0 || f.Blocked && covering || f.Dist > 12f) continue;
 
-            bool meleeTell = f.Dist <= 10f && (f.Phase == 1 || f.Phase == 2) && f.Zone > 0.3f && f.Dist <= f.Zone + 0.5f;
-            bool jumpTell = f.Dist <= 6.5f && (f.JumpPhase == CombatJumpPhase.Windup || f.JumpPhase == CombatJumpPhase.Air);
+            bool meleeTell = f.Dist <= 10f && f.Zone > 0.3f && (covering ? (f.Phase == 1 || f.Phase == 2) && f.Dist <= f.Zone + 0.5f : f.Phase == 1);
+            bool jumpTell = !f.Blocked && f.Dist <= 6.5f && (f.JumpPhase == CombatJumpPhase.Windup || f.JumpPhase == CombatJumpPhase.Air);
             ChargeView chargeView = null;
             bool chargeTell = false;
-            if (CombatScriptSkill.CommitKind(f))
+            if (!f.Blocked && (CombatScriptSkill.CommitKind(f) || !covering && CombatScriptSkill.HasChargeDodge(f)))
             {
                 chargeView = CombatScriptSkill.CommitView(f, player, out _);
                 chargeTell = chargeView != null
                     && (chargeView.phase == ChargePhase.Anticipation || chargeView.phase == ChargePhase.Charging)
                     && (chargeView.dir.x * chargeView.dir.x + chargeView.dir.y * chargeView.dir.y > 1e-4f);
             }
-            if (!meleeTell && !jumpTell && !chargeTell) continue;
-
-            if (threats == null) threats = new List<AIHazardStep.NonCombatTellThreat>(4);
             if (meleeTell)
             {
-                threats.Add(new AIHazardStep.NonCombatTellThreat
+                into.Add(new AIHazardStep.NonCombatTellThreat
                 {
                     EntityId = f.E.Index,
                     X = f.Pos.x,
                     Y = f.Pos.z,
                     Radius = f.Zone + 0.5f,
+                    Pad = 0.5f,
+                    Left = f.Phase == 1 && f.PhaseLeft >= 0f ? f.PhaseLeft : -1f,
                 });
             }
             if (jumpTell)
@@ -666,21 +727,25 @@ public static partial class AIBrain
                 float lx = useAirLand ? f.JumpLand.x : f.Pos.x;
                 float ly = useAirLand ? f.JumpLand.y : f.Pos.z;
                 float r = (f.Kind != null && f.Kind.JumpP != null ? f.Kind.JumpP.ClearTiles : 2.1f) + 0.6f;
-                threats.Add(new AIHazardStep.NonCombatTellThreat
+                float jumpLeft = f.JumpPhase == CombatJumpPhase.Air ? f.JumpStateLeft : f.JumpLeft;
+                into.Add(new AIHazardStep.NonCombatTellThreat
                 {
                     EntityId = f.E.Index,
                     X = lx,
                     Y = ly,
                     Radius = r,
+                    Pad = 0.6f,
+                    Left = jumpLeft >= 0f ? jumpLeft : -1f,
                 });
             }
             if (chargeTell)
             {
                 float cdl = (float)Math.Sqrt(chargeView.dir.x * chargeView.dir.x + chargeView.dir.y * chargeView.dir.y);
                 var cp = f.Kind != null ? f.Kind.CommitP : null;
-                float laneLen = (cp != null && cp.MaxRun > 1f ? cp.MaxRun : 8f) + 1.5f;
+                float laneLen = (cp != null && cp.SpeedRead ? AIChargeMath.RunLeft(chargeView, cp.ChargeSpeed, cp.MaxRun) : 8f) + 1.5f;   // tiles
                 float laneHalfW = (cp != null && cp.HitReach > 0.5f ? cp.HitReach : 1.5f) + 0.6f;
-                threats.Add(new AIHazardStep.NonCombatTellThreat
+                bool aims = chargeView.phase == ChargePhase.Anticipation && chargeView.phaseElapsed >= 0f;
+                into.Add(new AIHazardStep.NonCombatTellThreat
                 {
                     EntityId = f.E.Index,
                     X = chargeView.pos.x,
@@ -690,18 +755,30 @@ public static partial class AIBrain
                     DirY = chargeView.dir.y / cdl,
                     LaneLen = laneLen,
                     LaneHalfW = laneHalfW,
+                    Pad = 0.6f,
+                    Left = aims ? Math.Max(0f, CombatScriptSkill.CommitProfileOf(f).Anticipation - chargeView.phaseElapsed) : -1f,
                 });
             }
-            if (primaryId < 0) { primaryId = f.E.Index; primaryName = f.Name ?? f.Id.ToString(); }
         }
-        if (threats == null || threats.Count == 0) return false;
+    }
+
+    // Detects any nearby living non-blocked enemy currently in an active attack wind-up/strike/jump/charge covering my tile.
+    internal static bool TryReadNonCombatTellSidestep(World server, Entity player, AICombatSense.Reads sense, float now, out float2 dodgeMove, out int threatId, out string threatName)
+    {
+        dodgeMove = float2.zero;
+        threatId = -1;
+        threatName = "";
+        if (server == null || !server.IsCreated || sense == null || sense.Foes == null || sense.Foes.Count == 0) return false;
+
+        var threats = _tellScratch;
+        ReadTells(player, sense, true, threats);
+        if (threats.Count == 0) return false;
 
         CombatGround g = sense.Ground != null && sense.Ground.Built ? sense.Ground : AICombatSense.Ground(server, player, sense, now);
         if (!AIHazardStep.EvaluateNonCombatTellSidestep(sense.Me.x, sense.Me.z, threats, g, out float mx, out float my, out int chosenId))
             return false;
         dodgeMove = new float2(mx, my);
-        threatId = chosenId >= 0 ? chosenId : primaryId;
-        threatName = primaryName;
+        threatId = chosenId;
         for (int i = 0; i < sense.Foes.Count; i++)
         {
             var f = sense.Foes[i];
@@ -725,7 +802,10 @@ public static partial class AIBrain
                     var f = sense.Foes[j];
                     if (f.E.Index != foeId) continue;
                     if (AICombatRange.IsRangedRecHit(CombatScriptSkill.Shooter(f), f.RecIsShot, f.Dist, f.Zone, f.Phase))
+                    {
                         run.St.QueueRangeRecHit(foeId, recTick, sense.Now);
+                        sense.Trail.Keep(foeId, recTick, sense.Trail.At(sense.Now, sense.Me.x, sense.Me.z, foeId, AICombatSense.ShotOf(sense, f)));
+                    }
                     break;
                 }
             }
@@ -763,6 +843,7 @@ public static partial class AIBrain
     // Returns true when the combat script holds control and the brain tick ends here.
     private static bool CombatScriptTick(World server, Entity player, float now)
     {
+        using var prof = AIFrameProf.D("brain", "combat");
         CombatScriptRun run = null;
         try
         {
@@ -934,10 +1015,45 @@ public static partial class AIBrain
             HurtNow = hurtRecent, NoThreatCooling = now < run.NoThreatCooldownUntil, BurstStopped = burstHold,
         };
         bool wasReleased = st.Released && st.FightN == AICombatChoices.N, wasHeld = st.SafetyHeld && st.FightN == AICombatChoices.N;
+        bool wasBossAllowed = !newFight && st.BossAllowed;
         var o = AICombatScript.Hook(i, st, P,
             taking => CombatScriptObserve(server, player, now, run, taking),
             () => { _inCombat = AICombatChoices.Observe(server, true, now, "script"); if (_sd) _sdLastThreat = now; return AICombatChoices.On; },   // the light keep: no way-to-me reading; the no-goal self-defence episode is held with the fight
             () => CombatScriptTailDanger(sense, run));
+        if (o.CancelBossFleeToAssist)
+        {
+            if (run.Ep.FlightOn)
+                CombatScriptFlightEndAt(run, CombatFlightEnd.FoughtOn, "리더 보스 사냥 가세로 도주 종료", now, sense.Me.x, sense.Me.z, "hook bossAssist");
+            if (run.Ep.FlightKind == CombatFleeCause.Boss)
+                run.Ep.Fled = false;
+            if (AIBody.Current is CombatScriptSkill activeCombat && activeCombat.Status == SkillStatus.Running)
+                activeCombat.ResetFlightStateForAssist();
+        }
+        if ((wasBossAllowed && !st.BossAllowed) || o.BossAssistEnded)
+        {
+            var emDrop = server.EntityManager;
+            if (run.Held != Entity.Null && CombatScriptIsBossEntity(emDrop, run, sense, run.Held))
+            {
+                Entity prevBoss = run.Held;
+                run.Held = Entity.Null;
+                run.HeldHp = 0;
+                if (!st.BossFlee) st.HeldId = -1;
+                if (!st.BossFlee && !st.FleeOrder && !st.FleeRetry)
+                {
+                    run.Threats.Remove(prevBoss);
+                    bool hasNonBossThreat = false;
+                    foreach (var te in run.Threats)
+                    {
+                        if (!CombatScriptIsBossEntity(emDrop, run, sense, te)) { hasNonBossThreat = true; break; }
+                    }
+                    if (!hasNonBossThreat && AICombatChoices.On)
+                    {
+                        AICombatChoices.End("보스 교전 허용 해제");
+                        SyncCombatModeOff();
+                    }
+                }
+            }
+        }
         if (o.Observed)
         {
             // what brought this heavy observation: the events waiting, else the clock ("timer": once a second, or every 0.2 s while no threat is left) or the fight's first look
@@ -982,21 +1098,34 @@ public static partial class AIBrain
             AIPlayerSpikeMod.Log($"COMBAT-SCRIPT {(wasCharge ? "release" : "pass")} fight=#{st.FightN} why='{st.ReleaseWhy}' threats={run.Threats.Count} [{string.Join(", ", run.Names)}]");
         if (o.Unreleased && !o.Start)
             AIPlayerSpikeMod.Log($"COMBAT-SCRIPT leave-held fight=#{st.FightN} src=released light=[{(run.LeaveLight == "" ? "-" : run.LeaveLight)}] — the release is lifted and the fight observed (R2-I1); not taken at this observation{(o.Observed ? (o.HeldNow ? " (held by the safety valve)" : o.Waiting ? " (nobody targets this character now)" : o.ReleasedNow ? " (released again: " + st.ReleaseWhy + ")" : "") : "")}");
+        if (o.Start && st.BossAllowed && st.BossAllowedId >= 0 && run.AssistEndSuppressBossId == st.BossAllowedId)
+        {
+            run.AssistEndSuppressBossId = -1;
+            run.AssistEndSuppressUntil = -1f;
+        }
         if (o.LeaveTake)
         {
             AIPlayerSpikeMod.Log($"COMBAT-SCRIPT leave-held fight=#{st.FightN} src={(wasReleased ? "released" : wasHeld ? "held" : "escaped")} {run.LastPassWhy} → take body={(st.FleeOrder ? "flee" : st.FleeRetry ? "fleeRetry" : st.HoldNoStrike ? "hold" : "fightOn")} cat={AICombatHandoff.Word(st.Category)}{(st.RetreatToEnd ? " retreatToEnd=1" : "")} light=[{(run.LeaveLight == "" || !wasHeld && !wasReleased ? "-" : run.LeaveLight)}]"); run.LeaveLight = "";   // ace247e3 결함 3: the light check's values only for the take it brought (an escape / a boss: -)
             if (st.BossFlee)
             {
                 string bn = run.BossName ?? "?";
-                // 검수 1 S4: one report per boss per BossReportSeconds (a flight → targeted again → taken again does not report again)
                 int bossKey = run.BossId >= 0 ? run.BossId : st.HeldId;
-                bool report = AICombatScript.BossReportDue(run.BossReportAt.TryGetValue(bossKey, out float ra) ? ra : -999f, now, CombatScriptParams.Default);
-                if (report)
+                bool suppressedBySt = st.ConsumeAssistEndFleeSuppression(bossKey);
+                bool suppressedByRun = AICombatScript.TryConsumeAssistEndRunSuppression(ref run.AssistEndSuppressBossId, ref run.AssistEndSuppressUntil, bossKey, now);
+                if (o.BossAssistEnded || suppressedBySt || suppressedByRun)
                 {
-                    run.BossReportAt[bossKey] = now;
-                    try { AIPlanner.AddEventRecord(EventRecord.CombatBossFled(bn), force: false); } catch (Exception e) { AIPlayerSpikeMod.LogError("combat script: the boss report failed", e); }
+                    AIPlayerSpikeMod.Log($"COMBAT-SCRIPT boss assist end fight=#{st.FightN} e={st.HeldId} {bn} — leader hunt ended (suppressed solo boss-flee report)");
                 }
-                AIPlayerSpikeMod.Log($"COMBAT-SCRIPT bossflee fight=#{st.FightN} e={st.HeldId} {bn} — {(report ? $"reported upward: '보스 {bn}: 맞서지 않고 물러남' why=boss-flee" : "reported already (within " + CombatScriptParams.Default.BossReportSeconds.ToString("F0") + "s): not again")}");
+                else
+                {
+                    bool report = AICombatScript.BossReportDue(run.BossReportAt.TryGetValue(bossKey, out float ra) ? ra : -999f, now, CombatScriptParams.Default);
+                    if (report)
+                    {
+                        run.BossReportAt[bossKey] = now;
+                        try { AIPlanner.AddEventRecord(EventRecord.CombatBossFled(bn), force: false); } catch (Exception e) { AIPlayerSpikeMod.LogError("combat script: the boss report failed", e); }
+                    }
+                    AIPlayerSpikeMod.Log($"COMBAT-SCRIPT bossflee fight=#{st.FightN} e={st.HeldId} {bn} — {(report ? $"reported upward: '보스 {bn}: 맞서지 않고 물러남' why=boss-flee" : "reported already (within " + CombatScriptParams.Default.BossReportSeconds.ToString("F0") + "s): not again")}");
+                }
             }
         }
         if (o.CloseModeNoThreat)
@@ -1069,8 +1198,9 @@ public static partial class AIBrain
     }
 
     // ---- 2a-2: the events (design 5.3; Core/AICombatEvents.cs). A handler's exception is swallowed; one line per event.
+    // Every foe seen dead: the combat mode's own end says so (AICombatChoices.Observe). One enemy's death (st.KilledAt) is for the round line only.
     private static bool CombatScriptAllKilled(CombatScriptRun run, CombatScriptState st)
-        => st.KilledAt >= 0f && st.FightN == run.Ep.FightN || run.Ep.TakenAt >= 0f && AICombatChoices.AllKilledAt >= run.Ep.TakenAt;
+        => run.Ep.TakenAt >= 0f && AICombatChoices.AllKilledAt >= run.Ep.TakenAt;
     private static void CombatScriptTaken(CombatScriptRun run, CombatScriptState st, float now, float x, float y, string cutKey)
     {
         // 검수 S1: a stretch of an earlier fight still open (its skill ended as the hook's own restart at this takeover) is
@@ -1297,6 +1427,33 @@ public static partial class AIBrain
         AIPlayerSpikeMod.Log($"COMBAT-SCRIPT ground probe at ({sense.Me.x:F1},{sense.Me.z:F1}) tile ({t.x},{t.y}): open cells {g.OpenCount}/{(2 * g.Half + 1) * (2 * g.Half + 1)} of the {2 * g.Half + 1}x{2 * g.Half + 1} around; closed: tiles {tiles}, objects {objects}, doors {doors}; nearest closed [{string.Join(" ", near)}]; free runs (tiles, up to {g.Half}) {g.RunsText(sense.Me.x, sense.Me.z, g.Half)}; enemies in the sense {sense.Foes.Count}");
     }
 
+    // whether the kind a downBy= names is a boss (1): the game facts, the game's own mark, the bosses fought by their own body
+    private static int CombatScriptDownBoss(string downBy)
+    {
+        if (!Enum.TryParse(downBy, out ObjectID dk)) return 0;
+        bool factBoss = AIGameFacts.Monster((int)dk, 0, out var dgm) == GameFactsHit.Found && dgm != null && dgm.isBoss == true;
+        bool dbBoss = false;
+        try
+        {
+            bool worldReady = Manager.ecs != null
+                && ((Manager.ecs.ClientWorld != null && Manager.ecs.ClientWorld.IsCreated)
+                    || (Manager.ecs.ServerWorld != null && Manager.ecs.ServerWorld.IsCreated));
+            if (worldReady) dbBoss = PugDatabase.HasComponent<BossCD>(dk);
+        }
+        catch { }
+        return factBoss || dbBoss || AICombatBoss.IsSupported((int)dk) ? 1 : 0;
+    }
+
+    // A down (AIVitals, the frame it is seen) with no combat round open: its own line, since no round line will tell it. Log only — no
+    // report and no count of a boss attempt.
+    internal static void CombatScriptDownOutside(List<DownBy> by, string near, float3 pos)
+    {
+        bool ours = _cbRuns.TryGetValue(AIAgent.Cur.Id ?? "", out var run) && run.St != null && ReferenceEquals(run.Brain, S) && run.World == (AIPlayerSpikeMod.WorldId ?? "");
+        if (!AIDownCause.OutsideRound(ours ? run.OpenFight : -1, ours && run.RoundSaid)) return;
+        string word = AIDownCause.DownByWord(by, near);
+        AIPlayerSpikeMod.Log(AIDownCause.OutsideLine(by, word, CombatScriptDownBoss(word), pos.x, pos.z));
+    }
+
     // One summary per fight, including fights observed without a takeover.
     //   killed / secondsToKill   from the first brain frame that saw the fight to the enemy seen killed (the held enemy; for a
     //                            fight not taken: the combat mode's "every foe killed" end)
@@ -1312,8 +1469,8 @@ public static partial class AIBrain
     {
         if (run.RoundSaid) return;
         run.RoundSaid = true;
-        st.FlushPendingRangeRecHits((foeId, _) =>
-            AIPlayerSpikeMod.Log($"COMBAT-SCRIPT dodge kind=range end fight=#{st.FightN} e={foeId} #0 body=untracked moved=0 start=untracked pick=- forced=0 gap0=- gap=- hit=1 drop=0 hitGap=- hitAt=- earliest=- hp={sense.Hp} (shots {st.RangeShots}, hits {st.RangeHits})"));
+        st.FlushPendingRangeRecHits((foeId, recTick) =>
+            AIPlayerSpikeMod.Log($"COMBAT-SCRIPT dodge kind=range end fight=#{st.FightN} e={foeId} #0 body=untracked moved=0 start=untracked pick=- forced=0 gap0=- gap=- hit=1 drop=0 hitGap=- hitAt=- earliest=- {sense.Trail.Kept(foeId, recTick)} hp={sense.Hp} (shots {st.RangeShots}, hits {st.RangeHits})"));
         var m = sense.Measure;
         bool taken = st.TookAt >= 0f;
         float killedAt = st.KilledAt >= 0f ? st.KilledAt : AICombatChoices.AllKilledAt >= run.FightAt && run.FightAt >= 0f ? AICombatChoices.AllKilledAt : -1f;
@@ -1329,20 +1486,7 @@ public static partial class AIBrain
             {
                 var ld = AIVitals.LastDown;
                 if (AIVitals.Downs > run.Downs0 && ld != null) downBy = AIDownCause.DownByWord(ld.By, ld.Near);
-                if (Enum.TryParse(downBy, out ObjectID dk))
-                {
-                    bool factBoss = AIGameFacts.Monster((int)dk, 0, out var dgm) == GameFactsHit.Found && dgm != null && dgm.isBoss == true;
-                    bool dbBoss = false;
-                    try
-                    {
-                        bool worldReady = Manager.ecs != null
-                            && ((Manager.ecs.ClientWorld != null && Manager.ecs.ClientWorld.IsCreated)
-                                || (Manager.ecs.ServerWorld != null && Manager.ecs.ServerWorld.IsCreated));
-                        if (worldReady) dbBoss = PugDatabase.HasComponent<BossCD>(dk);
-                    }
-                    catch { }
-                    if (factBoss || dbBoss || AICombatBoss.IsSupported((int)dk)) downBoss = 1;
-                }
+                downBoss = CombatScriptDownBoss(downBy);
             }
             catch { }
         }
@@ -1427,7 +1571,7 @@ public static partial class AIBrain
             {
                 continue;
             }
-            if (supportedBoss && AICombatBossRead.IsBossAllowed(server, enemy.e, enemy.id, epos))
+            if (supportedBoss && AICombatBossRead.IsBossAllowed(server, enemy.e, enemy.id, epos, out bool bossUsesGrace, out float bossHostGraceUntil))
             {
                 bool targetsMeBoss = false;
                 try { targetsMeBoss = AIEdge.TargetsMe(server, enemy.e, player); } catch { }
@@ -1438,6 +1582,9 @@ public static partial class AIBrain
                     run.Threats.Add(enemy.e);
                     var bti = AICombatSense.ThreatOf(em, enemy.e, enemy.id);
                     bti.BossAllowed = true;
+                    bti.BossAllowNoGrace = !bossUsesGrace;
+                    bti.BossAllowHostGrace = bossUsesGrace && bossHostGraceUntil > 0f;
+                    bti.BossAllowHostGraceUntil = bti.BossAllowHostGrace ? bossHostGraceUntil : -1f;
                     bti.ObjectId = (int)enemy.id;
                     run.Mine.Add(bti);
                     run.MineEntity = enemy.e;
@@ -1470,7 +1617,7 @@ public static partial class AIBrain
             }
             bool pre = !targetsMe && AIApproachRules.IsPreStrike(enemy.e);
             if (targetsMe || pre) { run.Mine.Add(AICombatSense.ThreatOf(em, enemy.e, enemy.id)); run.MineEntity = enemy.e; run.MineFoes.Add(enemy.e); } else run.Others++;
-            if (!targetsMe && !pre && enemy.d <= range)
+            if (!targetsMe && !pre && (enemy.d <= range || CombatScriptIsGuarding(enemy.e)))   // a new one within the combat range, a joined one wherever it is seen
             {
                 try { if (AIEdge.TargetsMate(server, enemy.e, player) != MateTarget.None) guardFoes.Add((enemy.e, enemy.id, epos, enemy.d)); } catch { }
             }
@@ -1520,9 +1667,16 @@ public static partial class AIBrain
             guardFoes.Sort((a, b) => a.dist.CompareTo(b.dist));
             foreach (var g in guardFoes)
             {
-                var reachG = AIEdge.ReachOf(server, player, AIEdge.EnemyTile(server, g.pos), g.id, g.e);
-                if (!AICombatRules.EvaluateGuardHelp(server, player, g.e, g.id, g.pos, g.dist, reachG, now, run.RecoveryWait, out var eval)) continue;
-                CombatScriptAssignGuardTake(server, player, run, g.e, AICombatSense.ThreatOf(em, g.e, g.id), eval);
+                if (!CombatScriptGuardEntry(server, player, now, run, g.e, g.id, g.pos, g.dist, out var eval)) continue;
+                var threat = AICombatSense.ThreatOf(em, g.e, g.id);
+                if (guardTook)
+                {
+                    CombatScriptJoinGuard(run, g.e, g.dist, eval);
+                    run.Mine.Add(threat);
+                    run.St.GuardMany = true;
+                    continue;
+                }
+                CombatScriptAssignGuardTake(server, player, run, g.e, threat, eval);
                 guardTook = true; guardEval = eval;
                 if (fromNoThreat)
                 {
@@ -1530,12 +1684,15 @@ public static partial class AIBrain
                     run.St.NoThreatPromoting = false;
                     taking = true;
                 }
-                break;
             }
         }
+        else if (!taking && run.St.InCharge && run.St.GuardOnly)
+            CombatScriptObserveGuardFoes(server, player, now, run, guardFoes);
         run.Many = false; run.ManyRanged = false; run.ManySlot = -1; run.ManyWhy = "";
         bool anyBoss = AICombatScript.BossIndex(run.Mine) >= 0;
         bool bossAllowed = anyBoss && AICombatBoss.AllBossesAllowed(run.Mine);
+        bool bossAllowNoGrace = (bossAllowed && AICombatBoss.AllBossesNoGrace(run.Mine))
+            || (!bossAllowed && run.St != null && run.St.BossAllowNoGrace);
         var safety = AICombatScript.Safety(run.Mine, run.Others, taking, CombatScriptParams.Default, out string why);
         if (!anyBoss && (run.Mine.Count > 1 || AICombatScript.SingleGuessMany(run.Mine.Count, anyBoss, safety)))
         {
@@ -1552,6 +1709,11 @@ public static partial class AIBrain
                 run.Many = true; run.ManyRanged = hasRanged && CombatScriptParams.Default.ManyRangedOn; safety = CombatSafety.Ok;
                 why = run.ManyWhy = run.ManyRanged ? "1:1 비전용 종 — 공용 원거리 몸(⑥r)으로 맡음" : "1:1 비전용 종 — 공용 근접 몸(⑥m)으로 맡음";
             }
+        }
+        else if (!anyBoss && run.Mine.Count == 1 && run.St.GuardOnly && run.St.GuardMany)
+        {
+            // one enemy left to help against in a guard fight that had more, or began with another: the many body stays
+            run.Many = true; why = run.ManyWhy = "동료 돕기 — 처음 맡은 적 하나가 아님: 여럿 몸으로 이어 감";
         }
         bool noMelee = false;
         // Defer the weapon pick and engage decision until a retake is due.
@@ -1620,7 +1782,19 @@ public static partial class AIBrain
         var passAnswer = !pass ? CombatHandAnswer.None : fleeHealth ? CombatHandAnswer.None : AICombatHandoff.Answer(CombatHandBranch.NonHealthCannotFlee, cat);
         bool retreat = pass && flee && fleeHealth && AICombatFlee.RetreatFlight(run.HealthEscCountFoe, run.HealthEscFirstAt, run.HealthEscCount, run.St.HeldId, now, CombatScriptParams.Default);
         if (jumpFlee && !flee) passAnswer = AICombatHandoff.CannotFleeAnswer(cat, CombatScriptSkill.LastResortPick(server, player, run.St, now, run.St.CannotFleeWhy), run.St.BossFlee);
-        var obs = new CombatObserved { FightOn = AICombatChoices.On, FightN = AICombatChoices.N, Threats = run.Threats.Count, Mine = run.Mine.Count, Safety = safety, SafetyWhy = why, NoMelee = noMelee, Pass = pass, PassWhy = passWhy, Flee = flee, FleeHealth = fleeHealth, FleeUnwinnable = fleeUnwinnable, FleeFoeName = fleeFoeName, FleeEarlyHealth = flee && fleeHealth, BossAllowed = bossAllowed, PassAnswer = passAnswer, Category = cat, RetreatToEnd = retreat };
+        int obsBossIdx = bossAllowed ? AICombatScript.BossIndex(run.Mine) : -1;
+        bool obsHasBossId = obsBossIdx >= 0 && obsBossIdx < run.MineFoes.Count;
+        int obsBossEntityId = obsHasBossId ? run.MineFoes[obsBossIdx].Index : -1;
+        bool survivalFlee = run.St.FleePriorSurvival || run.St.FleeHealth || run.St.FleeEarlyHealth || run.St.FleeUnwinnable;
+        if (!taking && bossAllowed && obsHasBossId && !survivalFlee && (run.St.BossFlee || run.Held != run.MineFoes[obsBossIdx]))
+        {
+            run.Held = run.MineFoes[obsBossIdx];
+            run.HeldHp = 0;
+            run.St.HeldId = run.Held.Index;
+        }
+        bool bossAllowHostGrace = bossAllowed && obsBossIdx >= 0 && obsBossIdx < run.Mine.Count && run.Mine[obsBossIdx].BossAllowHostGrace;
+        float bossAllowHostGraceUntil = bossAllowHostGrace ? run.Mine[obsBossIdx].BossAllowHostGraceUntil : -1f;
+        var obs = new CombatObserved { FightOn = AICombatChoices.On, FightN = AICombatChoices.N, Threats = run.Threats.Count, Mine = run.Mine.Count, Safety = safety, SafetyWhy = why, NoMelee = noMelee, Pass = pass, PassWhy = passWhy, Flee = flee, FleeHealth = fleeHealth, FleeUnwinnable = fleeUnwinnable, FleeFoeName = fleeFoeName, FleeEarlyHealth = flee && fleeHealth, BossAllowed = bossAllowed, BossAllowNoGrace = bossAllowNoGrace, BossAllowHostGrace = bossAllowHostGrace, BossAllowHostGraceUntil = bossAllowHostGraceUntil, HasBossEntityId = obsHasBossId, BossEntityId = obsBossEntityId, PassAnswer = passAnswer, Category = cat, RetreatToEnd = retreat };
         return obs;
     }
 
@@ -1628,19 +1802,67 @@ public static partial class AIBrain
     {
         if (!taking && run.St.InCharge && run.St.GuardOnly && run.MineFoes.Count > 0)
         {
-            var prevGuardTarget = run.St.GuardTarget;
-            run.St.GuardOnly = false;
-            run.St.GuardTarget = CombatEntityKey.Null;
-            run.GuardPlan = null;
-            if (!run.MineFoes.Contains(run.Held)) CombatScriptSetHeld(CombatScriptNearestMine(run));
-            if (EntityKey(run.Held) != prevGuardTarget || run.MineFoes.Count > 1) run.St.RangedKiteOnly = false;
+            CombatScriptGuardPromote(run.MineFoes.Contains(run.Held) ? run.Held : CombatScriptNearestMine(run), run.MineFoes.Count);
             CombatScriptCheckNewThreatsFor(server, player, sense, run, run.MineFoes, now);
-            AIPlayerSpikeMod.Log($"COMBAT-SCRIPT guard promote fight=#{run.St.FightN} held=e{run.Held.Index} mine={run.MineFoes.Count}");
         }
         else if (!taking && run.St.InCharge && run.St.EngageStartedAt >= 0f && run.MineFoes.Count > 0)
         {
             CombatScriptCheckNewThreatsFor(server, player, sense, run, run.MineFoes, now);
         }
+    }
+
+    // The one change of a guard fight into self-defence, whoever sees it first (the observation, the body): it is held against `foe`, one of the
+    // `onMe` enemies that target this character. The ranged-only way stays only against the very enemy it was chosen for, alone. The body
+    // follows by CombatScriptState.GuardPromoted.
+    internal static void CombatScriptGuardPromote(Entity foe, int onMe)
+    {
+        if (!_cbRuns.TryGetValue(AIAgent.Cur.Id ?? "", out var run) || run.St == null) return;
+        if (run.Held != foe || onMe > 1) run.St.RangedKiteOnly = false;
+        run.St.EndGuard();
+        run.St.GuardPromoted = true;
+        run.GuardPlan = null;
+        CombatScriptSetHeld(foe);
+        AIPlayerSpikeMod.Log($"COMBAT-SCRIPT guard promote fight=#{run.St.FightN} to=e{foe.Index} onMe={onMe}");
+    }
+
+    // Whether one enemy after a mate may join (or start) the guard fight: this frame's answer when the threat reading already has one.
+    private static bool CombatScriptGuardEntry(World server, Entity player, float now, CombatScriptRun run, Entity e, ObjectID id, float3 pos, float dist, out CombatGuardEval eval)
+    {
+        if (CombatScriptGuardEvalNow(e, out bool ok, out eval)) return ok;
+        var reach = AIEdge.ReachOf(server, player, AIEdge.EnemyTile(server, pos), id, e);
+        ok = AICombatRules.EvaluateGuardHelp(server, player, e, id, pos, dist, reach, now, run.RecoveryWait, out eval);
+        CombatScriptNoteGuardEval(e, ok, eval);
+        return ok;
+    }
+
+    private static void CombatScriptJoinGuard(CombatScriptRun run, Entity e, float dist, CombatGuardEval eval)
+    {
+        if (!run.St.GuardFoes.Add(EntityKey(e))) return;
+        AIPlayerSpikeMod.Log($"COMBAT-SCRIPT guard join fight=#{run.St.FightN} e={e.Index} dist={AIFmt.F(dist, 1)} kite={(eval.RangedKiteOnly ? 1 : 0)} joined={run.St.GuardFoes.Count}");
+    }
+
+    // An observation of a guard fight in charge: an enemy after a mate that is not joined yet passes the entry check first; every joined one after
+    // a mate counts for the fight's category (run.Mine), none of them is one that targets this character (run.MineFoes).
+    private static void CombatScriptObserveGuardFoes(World server, Entity player, float now, CombatScriptRun run, List<(Entity e, ObjectID id, float3 pos, float dist)> guardFoes)
+    {
+        foreach (var g in guardFoes)
+        {
+            if (!run.St.GuardFoes.Contains(EntityKey(g.e)))
+            {
+                if (now < run.RespawnGraceUntil || !CombatScriptGuardEntry(server, player, now, run, g.e, g.id, g.pos, g.dist, out var eval)) continue;
+                CombatScriptJoinGuard(run, g.e, g.dist, eval);
+            }
+            run.Mine.Add(AICombatSense.ThreatOf(server.EntityManager, g.e, g.id));
+        }
+        if (run.Mine.Count > 1) run.St.GuardMany = true;
+    }
+
+    // The body's change of target in a guard fight: the held enemy, its weapon and its approach plan change together.
+    internal static void CombatScriptGuardAssign(World server, Entity player, Entity foe, CombatGuardEval eval)
+    {
+        if (!_cbRuns.TryGetValue(AIAgent.Cur.Id ?? "", out var run) || run.St == null) return;
+        CombatScriptSetHeld(foe);
+        CombatScriptGuardArm(server, player, run, foe, eval);
     }
 
     private static void CombatScriptAssignGuardTake(World server, Entity player, CombatScriptRun run, Entity foe, CombatThreatInfo threat, CombatGuardEval eval)
@@ -1649,9 +1871,17 @@ public static partial class AIBrain
         run.MineEntity = foe;
         run.MineFoes.Add(foe);
         run.Held = foe; run.HeldHp = 0; run.St.HeldId = foe.Index;
-        run.St.GuardOnly = true; run.St.GuardTarget = EntityKey(foe);
+        run.St.BeginGuard(EntityKey(foe));
+        run.St.SwitchBacks = 0;
+        CombatScriptGuardArm(server, player, run, foe, eval);
+    }
+
+    // The weapon mode and the approach plan the entry check chose for this enemy.
+    private static void CombatScriptGuardArm(World server, Entity player, CombatScriptRun run, Entity foe, CombatGuardEval eval)
+    {
         run.GuardPlan = eval.BreachPlan;
-        run.St.MeleeSlot = -1; run.St.RangedSlot = -1; run.St.Ranged = false; run.St.RangedLast = false; run.St.RangedWhy = ""; run.St.RangedRecoil = 0f; run.St.RangedFirst = false; run.St.RangedKiteOnly = false; run.St.SwitchBacks = 0;
+        if (run.GuardPlan != null) run.GuardPlan.Foe = EntityKey(foe);
+        run.St.MeleeSlot = -1; run.St.RangedSlot = -1; run.St.Ranged = false; run.St.RangedLast = false; run.St.RangedWhy = ""; run.St.RangedRecoil = 0f; run.St.RangedFirst = false; run.St.RangedKiteOnly = false;
         if (eval.UseRanged)
         {
             run.St.RangedSlot = eval.ArmSlot;
@@ -1831,7 +2061,7 @@ public static partial class AIBrain
         bool ask = st.LeaveAsk; st.LeaveAsk = false;
         if (safety == CombatSafety.NotYet || run.Mine.Count == 0) return none;
         // 검수 1 I4: a boss among those that target me comes before their count — the boss's flight (with its category as one)
-        int bossAt = AICombatScript.BossIndex(run.Mine);
+        int bossAt = AICombatBoss.FirstDisallowedBossIndex(run.Mine);
         bool boss = bossAt >= 0 && bossAt < run.MineFoes.Count;
         // While in charge, promote once when a boss joins (including while already fleeing/retrying).
         if (!taking && !(boss && st.FightN == AICombatChoices.N && !st.BossFlee)) return none;
@@ -1894,6 +2124,9 @@ public static partial class AIBrain
             FightOn = AICombatChoices.On, FightN = AICombatChoices.N, Threats = run.Threats.Count, Mine = run.Mine.Count, Safety = safety, SafetyWhy = "", Category = cat,
             LeaveNow = true, LeaveWhy = why, LeaveBoss = boss, LeaveAnswer = ans, RetreatToEnd = AICombatScript.LeaveRetreat(retreat, ans),   // 검수 1 I2
             FleeEarlyHealth = !boss, FleeUnwinnable = unw, FleeFoeName = unw ? (lc.Worst ?? "") : "",
+            BossAllowNoGrace = boss && !taking && st.BossAllowNoGrace,
+            HasBossEntityId = boss,
+            BossEntityId = boss ? run.MineFoes[bossAt].Index : -1,
         };
     }
 
@@ -2076,6 +2309,7 @@ public static partial class AIBrain
             if (st.BossAllowed && run.HasBossAttempt)
                 AICombatBossRead.NoteAttemptDown(run.BossAttemptId, run.BossAttemptArena, run.BossAttemptEntity);
             run.RecoveryWait = false; run.RecoveryFleeRepeats.Clear(); run.RestartBurstTimes.Clear(); run.RestartBurstStrikes = 0; run.BurstCooldownUntil = -1f; run.BurstStopped = false; run.LastDowns = AIVitals.Downs;
+            run.AssistEndSuppressBossId = -1; run.AssistEndSuppressUntil = -1f;
         }
         // 실기 뒤 고침 D: when this end releases the stretch, a flight still on ends now with the value the event's Why will
         // have (the mode's end while running = Escaped, a down = Down, the rest Dropped) — before the round line reads it

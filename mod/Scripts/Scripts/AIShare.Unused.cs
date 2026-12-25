@@ -22,6 +22,7 @@ public static partial class AIShare
         if (!AITestSwitches.ChestSortActive || mainId == null) return null;
         try
         {
+            if (rows != null && roles != null) rows = rows.FindAll(x => x != null && roles.Seen.Contains(x.Key));   // a chest the ledger has not taken in gets no role yet
             var c = AIUnusedMove.PickSpare(rows, roles, reserve); if (c == null) return null;
             string me = AIAgent.Cur.Name ?? "";
             if (!UnusedSpareBoard.Shared.Try(mainId, me, NowMs)) { AIPlayerSpikeMod.Log($"UNUSED-MOVE {me}: another member took a spare as [안 씀] within {UnusedSpareBoard.HoldMs / 1000} s — waits"); return null; }
@@ -35,32 +36,53 @@ public static partial class AIShare
         catch (Exception e) { AIPlayerSpikeMod.LogError("unused: the spare take failed", e); return null; }
     }
 
-    // 안 쓰는 물건 정리 X7b (design 3-3 · Q5 (a)): the sort is about to plan with marked chest pieces (marks) — no [안 씀] room: a spare becomes
-    // [안 씀] (the next look plans into it), else they wait (the place check's want, one event when the count changes). The count is the base's
-    // "chest" share of UnusedWaitBoard (the bag pieces are each member's)
-    private static int _unusedSortSaid = -1;
-    internal static void UnusedSortRoom(string baseId, List<SortChest> rows, ChestRoleTable roles, int marks)
+    // marks: the marked gear about to go into [안 씀]. No [안 씀] room: a spare becomes [안 씀] (the next look moves into it), else they wait (one
+    // event when the count changes). who: whose pieces these are — ChestMarks: the ones still in the base's chests; a member: the piece it carries there
+    internal const string ChestMarks = "chest";
+    private static readonly Dictionary<string, int> _unusedRoomSaid = new Dictionary<string, int>(StringComparer.Ordinal);   // by who
+    internal static void UnusedChestRoom(string baseId, List<SortChest> rows, ChestRoleTable roles, int marks, string who)
     {
         if (!AITestSwitches.ChestSortActive || baseId == null) return;
         try
         {
             int waiting = 0;
             if (marks > 0 && !AIUnusedMove.HasRoom(rows, roles) && UnusedTakeSpare(baseId, rows, roles) == null) waiting = marks;
-            UnusedWaitBoard.Shared.Set(baseId, "chest", waiting, NowMs);
             bool hasUnusedChest = waiting > 0 && AIUnusedMove.HasAnyUnusedChest(rows, roles);
             int saidKey = waiting > 0 ? waiting * 2 + (hasUnusedChest ? 1 : 0) : 0;
-            if (waiting > 0 && saidKey != _unusedSortSaid)
+            _unusedRoomSaid.TryGetValue(who, out int said);
+            if (waiting > 0 && saidKey != said)
             {
-                AIPlanner.AddEventRecord(EventRecord.StorageUnusedNoRoom(waiting, hasUnusedChest: hasUnusedChest), force: true);
-                AIPlayerSpikeMod.Log($"UNUSED-MOVE {AIAgent.Cur.Name}: {waiting} marked chest piece(s) wait — no [안 씀] room, no empty spare (Q5 (a))");
+                AIPlanner.AddEventRecord(EventRecord.StorageUnusedNoRoom(waiting, hasUnusedChest: hasUnusedChest, inBag: who != ChestMarks), force: true);
+                AIPlayerSpikeMod.Log($"UNUSED-MOVE {AIAgent.Cur.Name}: {waiting} marked piece(s) wait ({who}) — no [안 씀] room, no empty spare");
             }
-            _unusedSortSaid = saidKey;
+            _unusedRoomSaid[who] = saidKey;
         }
-        catch (Exception e) { AIPlayerSpikeMod.LogError("unused: the sort's [안 씀] room failed", e); }
+        catch (Exception e) { AIPlayerSpikeMod.LogError("unused: the [안 씀] room check failed", e); }
     }
 
-    // 2-7: this member's bag pieces — Guard: the hand, the chosen hands, the only usable pick / melee (counted as AIGearState reads the tools),
-    // a sort carry (the ledger's Sort rows); PlanUse: a step left of the running / stopped plan names it, or this plan's take took it out
+    // the main base's rows and roles while its table is Live and its roles are made. false: not so now
+    internal static bool MainRoledRows(World server, out string mainId, out List<SortChest> rows, out ChestRoleTable roles)
+    {
+        rows = null; roles = null;
+        var main = AIShareBases.Main(SharedBases()); mainId = main.Id;
+        return !string.IsNullOrEmpty(mainId) && RoledOn(server, main, out rows, out roles, fresh: true);
+    }
+    // what the takes of marked chest gear leave alone (AIUnusedMove.UnusedSkips)
+    internal static UnusedSkipFacts UnusedSkipFactsOf(World server, List<SortChest> rows)
+    {
+        string me = AIAgent.Cur.Name;
+        var sf = new UnusedSkipFacts { Rows = rows };
+        var wheres = new List<string>();
+        foreach (var m in Board.Members.Values) { if (m == null || m.Name == me) continue; wheres.AddRange(m.Wheres); if (!string.IsNullOrEmpty(m.GoalWhere)) wheres.Add(m.GoalWhere); }
+        sf.OtherWheres = wheres;
+        sf.Busy = Registry.BusyWheres(me, NowMs);
+        sf.Shares = Registry.ChestShares();
+        try { sf.OpenByOthers = AIInventory.OpenChestTilesOfOthers(server); } catch (Exception e) { AIPlayerSpikeMod.LogError("unused: open chests read failed", e); }
+        return sf;
+    }
+
+    // 2-7: this member's bag pieces — Guard: the hand, the chosen hands, the only usable pick / melee (counted as AIGearState reads the tools);
+    // PlanUse: a step left of the running / stopped plan names it, or this plan's take took it out
     internal static void UnusedGuards(World server, Entity me, string name, List<GearPiece> pieces)
     {
         var em = server.EntityManager;
@@ -71,7 +93,6 @@ public static partial class AIShare
         foreach (var g in tools) if (AIGearWear.Usable(g)) { if (g.Role == GearRole.Pick || g.Role == GearRole.MiningWeapon) picks++; else if (g.Role == GearRole.Melee) melees++; }
         var last = new HashSet<int>();
         foreach (var g in tools) if (AIGearWear.Usable(g) && ((g.Role == GearRole.Pick || g.Role == GearRole.MiningWeapon) && picks == 1 || g.Role == GearRole.Melee && melees == 1)) last.Add(g.Slot);
-        var carry = new HashSet<string>(StringComparer.Ordinal); foreach (var r in Registry.SortRows(name)) if (r.Count > 0) carry.Add(r.Item);
         var plan = AIPlanner.Cur.Plan; var left = new List<PlanStep>();
         if (plan.Active) { if (plan.Current != null) left.Add(plan.Current); left.AddRange(plan.Rest()); }
         if (plan.StoppedAt != null) left.Add(plan.StoppedAt);
@@ -83,7 +104,7 @@ public static partial class AIShare
         foreach (var p in pieces)
         {
             if (p.At != GearAt.Bag || p.Owner != name) continue;
-            p.Guard = p.Slot == held || p.Slot == chosenMine || p.Slot == chosenWeapon || last.Contains(p.Slot) || carry.Contains(p.Item);
+            p.Guard = p.Slot == held || p.Slot == chosenMine || p.Slot == chosenWeapon || last.Contains(p.Slot);
             p.PlanUse = AIUnusedGear.PlanUseOf(p, left, taken, pieces.Exists(q => q != p && q.Owner == name && q.At != GearAt.Chest && q.Item == p.Item && q.Usable));
         }
     }

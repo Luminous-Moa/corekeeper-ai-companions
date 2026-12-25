@@ -218,15 +218,8 @@ public sealed class CoopOpResult
 {
     public bool Ok;
     public string RejectReason = "";
-    public bool CapacityFull;
     public string RequestId = "";
     public CoopKind Kind;
-    public string RequestById = "";
-    public string RequestByName = "";
-    public string RequestWhere = "";
-    public bool HasGraveLink;
-    public int GraveX;
-    public int GraveY;
 
     public static CoopOpResult Accepted(CoopRequest req)
     {
@@ -235,30 +228,17 @@ public sealed class CoopOpResult
             Ok = true,
             RequestId = req != null ? req.Id : "",
             Kind = req != null ? req.Kind : CoopKind.Escort,
-            RequestById = req != null ? req.ById : "",
-            RequestByName = req != null ? req.ByName : "",
-            RequestWhere = req != null ? req.Where : "",
-            HasGraveLink = req != null && req.HasGraveLink,
-            GraveX = req != null ? req.GraveX : 0,
-            GraveY = req != null ? req.GraveY : 0,
         };
     }
 
-    public static CoopOpResult Rejected(string reason, CoopRequest req = null, bool capacityFull = false)
+    public static CoopOpResult Rejected(string reason, CoopRequest req = null)
     {
         return new CoopOpResult
         {
             Ok = false,
             RejectReason = reason ?? "",
-            CapacityFull = capacityFull,
             RequestId = req != null ? req.Id : "",
             Kind = req != null ? req.Kind : CoopKind.Escort,
-            RequestById = req != null ? req.ById : "",
-            RequestByName = req != null ? req.ByName : "",
-            RequestWhere = req != null ? req.Where : "",
-            HasGraveLink = req != null && req.HasGraveLink,
-            GraveX = req != null ? req.GraveX : 0,
-            GraveY = req != null ? req.GraveY : 0,
         };
     }
 }
@@ -310,31 +290,6 @@ public sealed class CoopView
     public bool Priority;
 }
 
-internal readonly struct CoopPrunedMeta
-{
-    public readonly string Id;
-    public readonly CoopKind Kind;
-    public readonly string ById;
-    public readonly string ByName;
-    public readonly string Where;
-    public readonly bool HasGraveLink;
-    public readonly int GraveX;
-    public readonly int GraveY;
-
-    public CoopPrunedMeta(string id, CoopKind kind, string byId, string byName,
-        string where = "", bool hasGraveLink = false, int graveX = 0, int graveY = 0)
-    {
-        Id = id ?? "";
-        Kind = kind;
-        ById = byId ?? "";
-        ByName = byName ?? "";
-        Where = where ?? "";
-        HasGraveLink = hasGraveLink;
-        GraveX = graveX;
-        GraveY = graveY;
-    }
-}
-
 public sealed class CoopBoardSnapshot
 {
     internal int NextId;
@@ -342,7 +297,7 @@ public sealed class CoopBoardSnapshot
     internal Dictionary<string, List<CoopAlertEvent>> PendingByMember;
     internal Dictionary<string, float> DeclineCooldowns;
     internal Dictionary<string, float> LastClosedByRequester;
-    internal Dictionary<string, CoopPrunedMeta> PrunedMeta;
+    internal HashSet<string> RefusedTold;
 }
 
 public sealed class AICoopBoard
@@ -352,7 +307,8 @@ public sealed class AICoopBoard
     private readonly Dictionary<string, List<CoopAlertEvent>> _pendingByMember = new Dictionary<string, List<CoopAlertEvent>>(StringComparer.Ordinal);
     private readonly Dictionary<string, float> _declineCooldowns = new Dictionary<string, float>(StringComparer.Ordinal);
     private readonly Dictionary<string, float> _lastClosedByRequester = new Dictionary<string, float>(StringComparer.Ordinal);
-    private readonly Dictionary<string, CoopPrunedMeta> _prunedMeta = new Dictionary<string, CoopPrunedMeta>(StringComparer.OrdinalIgnoreCase);
+    // Applications (member, op, request) whose refusal was already told.
+    private readonly HashSet<string> _refusedTold = new HashSet<string>(StringComparer.Ordinal);
 
     public IReadOnlyList<CoopRequest> Requests => _requests;
 
@@ -363,7 +319,7 @@ public sealed class AICoopBoard
         _pendingByMember.Clear();
         _declineCooldowns.Clear();
         _lastClosedByRequester.Clear();
-        _prunedMeta.Clear();
+        _refusedTold.Clear();
     }
 
     public CoopBoardSnapshot CaptureSnapshot()
@@ -375,7 +331,7 @@ public sealed class AICoopBoard
             PendingByMember = new Dictionary<string, List<CoopAlertEvent>>(_pendingByMember.Count, StringComparer.Ordinal),
             DeclineCooldowns = new Dictionary<string, float>(_declineCooldowns, StringComparer.Ordinal),
             LastClosedByRequester = new Dictionary<string, float>(_lastClosedByRequester, StringComparer.Ordinal),
-            PrunedMeta = new Dictionary<string, CoopPrunedMeta>(_prunedMeta, StringComparer.OrdinalIgnoreCase),
+            RefusedTold = new HashSet<string>(_refusedTold, StringComparer.Ordinal),
         };
         for (int i = 0; i < _requests.Count; i++) snap.Requests.Add(_requests[i].Clone());
         foreach (var kv in _pendingByMember)
@@ -404,9 +360,8 @@ public sealed class AICoopBoard
         foreach (var kv in snap.DeclineCooldowns) _declineCooldowns[kv.Key] = kv.Value;
         _lastClosedByRequester.Clear();
         foreach (var kv in snap.LastClosedByRequester) _lastClosedByRequester[kv.Key] = kv.Value;
-        _prunedMeta.Clear();
-        if (snap.PrunedMeta != null)
-            foreach (var kv in snap.PrunedMeta) _prunedMeta[kv.Key] = kv.Value;
+        _refusedTold.Clear();
+        if (snap.RefusedTold != null) _refusedTold.UnionWith(snap.RefusedTold);
     }
 
     public CoopRequest FindRequest(string requestId)
@@ -632,30 +587,13 @@ public sealed class AICoopBoard
         if (req == null)
         {
             string reqKey = (input.RequestId ?? "").Trim();
-            if (_prunedMeta.TryGetValue(reqKey, out var pruned))
-            {
-                return new CoopOpResult
-                {
-                    Ok = false,
-                    RejectReason = "이미 종료·정리된 협력 요청임",
-                    CapacityFull = true,
-                    RequestId = pruned.Id,
-                    Kind = pruned.Kind,
-                    RequestById = pruned.ById,
-                    RequestByName = pruned.ByName,
-                    RequestWhere = pruned.Where,
-                    HasGraveLink = pruned.HasGraveLink,
-                    GraveX = pruned.GraveX,
-                    GraveY = pruned.GraveY,
-                };
-            }
             if (IsPrunedPastRequestId(reqKey))
-                return CoopOpResult.Rejected("이미 종료·정리된 협력 요청임", null, capacityFull: true);
+                return CoopOpResult.Rejected("이미 종료·정리된 협력 요청임");
             return CoopOpResult.Rejected("해당 협력 요청을 찾을 수 없음");
         }
-        if (req.IsClosed) return CoopOpResult.Rejected("이미 닫힌 협력 요청", req, capacityFull: true);
+        if (req.IsClosed) return CoopOpResult.Rejected("이미 닫힌 협력 요청", req);
         if (req.Responses.TryGetValue(actorId, out var prevPartner) && prevPartner.State == CoopPeerState.Partner)
-            return CoopOpResult.Rejected("이미 확정된 파트너임", req, capacityFull: false);
+            return CoopOpResult.Rejected("이미 확정된 파트너임", req);
         if (string.Equals(actorId, req.ById, StringComparison.Ordinal))
             return CoopOpResult.Rejected("요청자 본인은 수락할 수 없음", req);
         if (!req.IsInvited(actorId))
@@ -671,9 +609,9 @@ public sealed class AICoopBoard
         if (req.Kind == CoopKind.Help)
         {
             if (req.State != CoopState.Open)
-                return CoopOpResult.Rejected("이미 모집이 마감된 도움 요청", req, capacityFull: true);
+                return CoopOpResult.Rejected("이미 모집이 마감된 도움 요청", req);
             if (req.PartnerCount() >= req.Need)
-                return CoopOpResult.Rejected("도움 요청 정원이 이미 찼음", req, capacityFull: true);
+                return CoopOpResult.Rejected("도움 요청 정원이 이미 찼음", req);
 
             var resp = prev ?? new CoopPeerResponse { MemberId = actorId };
             resp.MemberName = actorName;
@@ -696,9 +634,9 @@ public sealed class AICoopBoard
         else
         {
             if (req.State != CoopState.Open)
-                return CoopOpResult.Rejected("이미 출발했거나 닫힌 동행 요청", req, capacityFull: true);
+                return CoopOpResult.Rejected("이미 출발했거나 닫힌 동행 요청", req);
             if (prev != null && prev.State == CoopPeerState.Ready)
-                return CoopOpResult.Rejected("이미 참여 준비 완료 상태임", req, capacityFull: false);
+                return CoopOpResult.Rejected("이미 참여 준비 완료 상태임", req);
 
             var resp = prev ?? new CoopPeerResponse { MemberId = actorId };
             bool wasPropose = prev != null && prev.State == CoopPeerState.Propose;
@@ -1126,6 +1064,20 @@ public sealed class AICoopBoard
         return true;
     }
 
+    // The request is byId's active escort to the grave at (gx, gy).
+    private static bool IsActiveEscortGrave(CoopRequest req, string byId, int gx, int gy)
+        => req.State == CoopState.Active && req.Kind == CoopKind.Escort && req.HasGraveLink
+            && string.Equals(req.ById, byId, StringComparison.Ordinal)
+            && Math.Abs(req.GraveX - gx) <= 2 && Math.Abs(req.GraveY - gy) <= 2;
+
+    public bool IsActiveEscortGrave(string byId, int gx, int gy)
+    {
+        if (string.IsNullOrEmpty(byId)) return false;
+        for (int i = 0; i < _requests.Count; i++)
+            if (IsActiveEscortGrave(_requests[i], byId, gx, gy)) return true;
+        return false;
+    }
+
     public int OnGraveOpened(string byId, int gx, int gy, float now, long doneSeq)
     {
         if (string.IsNullOrEmpty(byId)) return 0;
@@ -1133,9 +1085,7 @@ public sealed class AICoopBoard
         for (int i = 0; i < _requests.Count; i++)
         {
             var req = _requests[i];
-            if (req.State != CoopState.Active || req.Kind != CoopKind.Escort || !req.HasGraveLink) continue;
-            if (!string.Equals(req.ById, byId, StringComparison.Ordinal)) continue;
-            if (Math.Abs(req.GraveX - gx) > 2 || Math.Abs(req.GraveY - gy) > 2) continue;
+            if (!IsActiveEscortGrave(req, byId, gx, gy)) continue;
 
             req.State = CoopState.Done;
             req.ClosedAt = now;
@@ -1290,7 +1240,6 @@ public sealed class AICoopBoard
             var req = _requests[i];
             if (req.IsClosed && now - req.ClosedAt > CoopParams.ClosedDisplayKeepSeconds)
             {
-                _prunedMeta[req.Id] = new CoopPrunedMeta(req.Id, req.Kind, req.ById, req.ByName, req.Where, req.HasGraveLink, req.GraveX, req.GraveY);
                 _requests.RemoveAt(i);
             }
         }
@@ -1489,6 +1438,24 @@ public sealed class AICoopBoard
         return list;
     }
 
+    // A refused accept / start is news to the member that applied, by the same alert as the other coop changes: told once for
+    // one request, and not when the member already holds what it applied for. True when told.
+    public bool TellRefused(string actorId, string actorName, CoopOpKind op, string requestId, string reason, float now)
+    {
+        if (string.IsNullOrEmpty(actorId) || (op != CoopOpKind.Accept && op != CoopOpKind.Start)) return false;
+        string id = (requestId ?? "").Trim().ToLowerInvariant();
+        if (id == "") return false;
+        var req = FindRequest(id);
+        string role = req != null ? ParticipantRole(req, actorId) : "";
+        if (op == CoopOpKind.Accept ? role == "partner" || role == "ready" : role != "" && req.Kind == CoopKind.Escort && req.State == CoopState.Active) return false;
+        if (!_refusedTold.Add(actorId + "|" + op + "|" + id)) return false;
+        string what = op == CoopOpKind.Accept ? "참가 신청" : "출발 확정";
+        bool stillOpen = req != null && req.State == CoopState.Open;
+        string text = $"[{id}] 내 {what}이 받아들여지지 않음: {reason}" + (stillOpen ? "" : " (이 요청에는 더 신청할 수 없음)");
+        EnqueueAlert(actorId, req ?? new CoopRequest { Id = id }, "refused", actorId, actorName, text, now, now);
+        return true;
+    }
+
     private void EnqueueAlert(
         string recipientId,
         CoopRequest req,
@@ -1602,13 +1569,13 @@ public sealed class CoopApplyTxn
     public List<CoopMemberInfo> Online;
     public List<CoopOpRequest> NonCommitOps = new List<CoopOpRequest>();
     public List<long> NonCommitDoneSeqs = new List<long>();
+    public List<CoopOpRequest> CommitOps = new List<CoopOpRequest>();
+    public List<(CoopOpKind op, string id, string reason)> RefusedOps = new List<(CoopOpKind op, string id, string reason)>();
 }
 
 // Pure bidirectional atomic apply and rollback for answer.coop paired with decision=set.
 public static class AICoopApply
 {
-    public const string CoRejectSetWhy = "요청 정원 마감으로 관련 목표 미실행";
-    public const string CoRejectStartWhy = "동행 출발 확정 실패로 관련 목표 미실행";
     public const string RollbackCommitWhy = "관련 목표가 접수되지 않아 수락/출발을 보류함";
 
     public delegate bool GraveResolver(string where, out int gx, out int gy);
@@ -1637,85 +1604,6 @@ public static class AICoopApply
             string norm = normalizeTargetWhere(w);
             if (!string.IsNullOrEmpty(norm) && !string.IsNullOrEmpty(memberName)
                 && string.Equals(norm, memberName, StringComparison.OrdinalIgnoreCase))
-                return true;
-        }
-        return false;
-    }
-
-    public static bool StepWhereMatchesPlace(string stepWhere, string reqWhere, bool hasGrave, int gx, int gy)
-    {
-        if (string.IsNullOrWhiteSpace(stepWhere)) return false;
-        string sw = stepWhere.Trim();
-        if (!string.IsNullOrWhiteSpace(reqWhere) && string.Equals(sw, reqWhere.Trim(), StringComparison.OrdinalIgnoreCase))
-            return true;
-        if (AIPlaces.Parse(sw, out var stepPlace, out _))
-        {
-            if (hasGrave && stepPlace.HasTile && stepPlace.X == gx && stepPlace.Y == gy)
-                return true;
-            if (!string.IsNullOrWhiteSpace(reqWhere) && AIPlaces.Parse(reqWhere.Trim(), out var reqPlace, out _))
-            {
-                if (string.Equals(stepPlace.ToString(), reqPlace.ToString(), StringComparison.OrdinalIgnoreCase))
-                    return true;
-                if (stepPlace.HasTile && reqPlace.HasTile && stepPlace.X == reqPlace.X && stepPlace.Y == reqPlace.Y)
-                    return true;
-            }
-        }
-        return false;
-    }
-
-    public static bool IsPlanDependentOnAny(
-        IList<PlanStep> steps,
-        int cut,
-        IList<CoopOpResult> capacityFullList,
-        Func<string, string> resolveMemberId,
-        Func<string, string> normalizeTargetWhere = null)
-    {
-        if (steps == null || steps.Count == 0 || capacityFullList == null || capacityFullList.Count == 0) return false;
-        int limit = cut > 0 ? Math.Min(cut, steps.Count) : steps.Count;
-        for (int r = 0; r < capacityFullList.Count; r++)
-        {
-            var res = capacityFullList[r];
-            if (res == null) continue;
-            for (int i = 0; i < limit; i++)
-            {
-                var st = steps[i];
-                if (st == null || string.IsNullOrEmpty(st.Do)) continue;
-                if (res.Kind == CoopKind.Help)
-                {
-                    if (string.Equals(st.Do, "give", StringComparison.OrdinalIgnoreCase)
-                        && StepWhereMatchesMember(st.Where, res.RequestById, res.RequestByName, resolveMemberId, normalizeTargetWhere))
-                        return true;
-                    if (string.Equals(st.Do, "goto", StringComparison.OrdinalIgnoreCase)
-                        && StepWhereMatchesPlace(st.Where, res.RequestWhere, false, 0, 0))
-                        return true;
-                }
-                if (res.Kind == CoopKind.Escort)
-                {
-                    if (string.Equals(st.Do, "follow", StringComparison.OrdinalIgnoreCase)
-                        && StepWhereMatchesMember(st.Where, res.RequestById, res.RequestByName, resolveMemberId, normalizeTargetWhere))
-                        return true;
-                    if (string.Equals(st.Do, "goto", StringComparison.OrdinalIgnoreCase)
-                        && StepWhereMatchesPlace(st.Where, res.RequestWhere, res.HasGraveLink, res.GraveX, res.GraveY))
-                        return true;
-                    if (string.Equals(st.Do, "recover_grave", StringComparison.OrdinalIgnoreCase)
-                        && StepWhereMatchesPlace(st.Where, res.RequestWhere, res.HasGraveLink, res.GraveX, res.GraveY))
-                        return true;
-                }
-            }
-        }
-        return false;
-    }
-
-    public static bool IsPlanDependentOnStart(IList<PlanStep> steps, int cut)
-    {
-        if (steps == null || steps.Count == 0) return false;
-        int limit = cut > 0 ? Math.Min(cut, steps.Count) : steps.Count;
-        for (int i = 0; i < limit; i++)
-        {
-            var st = steps[i];
-            if (st == null || string.IsNullOrEmpty(st.Do)) continue;
-            if (string.Equals(st.Do, "recover_grave", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(st.Do, "goto", StringComparison.OrdinalIgnoreCase))
                 return true;
         }
         return false;
@@ -1835,8 +1723,6 @@ public static class AICoopApply
         string actorName,
         IList<CoopInput> inputs,
         string decision,
-        IList<PlanStep> steps,
-        int cut,
         bool talkOnly,
         bool refusedAll,
         IReadOnlyList<CoopMemberInfo> online,
@@ -1846,13 +1732,8 @@ public static class AICoopApply
         GraveResolver tryResolveGrave,
         Func<long> nextSeq,
         Action<string> onReject,
-        Action<CoopOpKind, CoopOpResult> onApplied,
-        out bool coopRefusedSet,
-        out string coopRefusedWhy,
-        Func<string, string> normalizeTargetWhere = null)
+        Action<CoopOpKind, CoopOpResult> onApplied)
     {
-        coopRefusedSet = false;
-        coopRefusedWhy = null;
         if (board == null || string.IsNullOrEmpty(actorId) || inputs == null || inputs.Count == 0) return null;
 
         bool pairedWithSet = string.Equals(decision, "set", StringComparison.Ordinal);
@@ -1870,13 +1751,17 @@ public static class AICoopApply
             Online = onlineCopy,
         };
 
-        var capacityFullRejected = new List<CoopOpResult>();
-        bool startRejected = false;
+        void Refused(CoopOpKind op, string id, string reason)
+        {
+            if (board.TellRefused(txn.ActorId, txn.ActorName, op, id, reason, now)) txn.RefusedOps.Add((op, id, reason));
+        }
+
         for (int i = 0; i < limit; i++)
         {
             if (!TryBuildOp(inputs[i], resolveMemberId, validateItem, tryResolveGrave, out var opReq, out string buildErr))
             {
                 onReject?.Invoke(buildErr);
+                if (inputs[i] != null && AICoopBoard.TryParseOp(inputs[i].Op, out CoopOpKind badOp)) Refused(badOp, inputs[i].Id, buildErr);
                 continue;
             }
 
@@ -1884,6 +1769,7 @@ public static class AICoopApply
             if (isCommit && setAlreadyRefused)
             {
                 onReject?.Invoke(RollbackCommitWhy);
+                Refused(opReq.Op, opReq.RequestId, RollbackCommitWhy);
                 continue;
             }
 
@@ -1894,6 +1780,7 @@ public static class AICoopApply
                 if (mayCommit && isCommit)
                 {
                     txn.HasCommittedOp = true;
+                    txn.CommitOps.Add(opReq);
                 }
                 else
                 {
@@ -1905,35 +1792,8 @@ public static class AICoopApply
             else
             {
                 onReject?.Invoke($"coop {opReq.Op}: {res.RejectReason}");
-                if (opReq.Op == CoopOpKind.Accept && res.CapacityFull)
-                    capacityFullRejected.Add(res);
-                if (opReq.Op == CoopOpKind.Start)
-                {
-                    var existing = board.FindRequest(opReq.RequestId);
-                    bool alreadyActiveByActor = existing != null
-                        && existing.State == CoopState.Active
-                        && string.Equals(existing.ById, txn.ActorId, StringComparison.Ordinal)
-                        && existing.PartnerCount() > 0;
-                    if (!alreadyActiveByActor) startRejected = true;
-                }
+                Refused(opReq.Op, opReq.RequestId, res.RejectReason);
             }
-        }
-
-        if (pairedWithSet && !setAlreadyRefused)
-        {
-            if (capacityFullRejected.Count > 0
-                && IsPlanDependentOnAny(steps, cut, capacityFullRejected, resolveMemberId, normalizeTargetWhere))
-            {
-                coopRefusedSet = true;
-                coopRefusedWhy = CoRejectSetWhy;
-            }
-            else if (startRejected && IsPlanDependentOnStart(steps, cut))
-            {
-                coopRefusedSet = true;
-                coopRefusedWhy = CoRejectStartWhy;
-            }
-            if (coopRefusedSet && txn.HasCommittedOp)
-                RollbackCommit(board, txn, now, onReject);
         }
 
         return txn;
@@ -1952,6 +1812,10 @@ public static class AICoopApply
                 board.TryApply(txn.ActorId, txn.ActorName, txn.NonCommitOps[i], txn.Online, now, seq);
             }
         }
+        for (int i = 0; i < txn.RefusedOps.Count; i++)   // the restore took back their news too
+            board.TellRefused(txn.ActorId, txn.ActorName, txn.RefusedOps[i].op, txn.RefusedOps[i].id, txn.RefusedOps[i].reason, now);
+        for (int i = 0; i < txn.CommitOps.Count; i++)
+            board.TellRefused(txn.ActorId, txn.ActorName, txn.CommitOps[i].Op, txn.CommitOps[i].RequestId, RollbackCommitWhy, now);
         onReject?.Invoke(RollbackCommitWhy);
     }
 }

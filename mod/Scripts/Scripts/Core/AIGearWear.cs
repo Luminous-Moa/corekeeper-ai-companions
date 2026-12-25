@@ -9,7 +9,7 @@
 //   1 .. <30%     닳음    — 곧 부서짐 (the same 30% line as the upper-LLM trigger, the user's "30퍼센트 정도")
 //   30% .. <max   쓸 만함
 //   = max         새것
-//   > max         보강됨 (reinforced)
+//   > max         강화됨 (reinforced)
 // Items without DurabilityCD get no durability words at all (their amount is not durability: a lantern's 1, a stack's count).
 //
 // GearWatch (the triggers, user decision 2026-11-08 "내구도 30퍼센트 정도에서 하고 부서졌을때도 하고"): every mining tool and
@@ -62,6 +62,9 @@ public static partial class AIGearWear
         return amount == max ? WearLevel.Full : WearLevel.Reinforced;
     }
     public static WearLevel Level(GearItem g) => Level(g.Amount, g.Max);
+    // A weapon's damage at its durability: above the maximum the game uses WeaponDamageCD.GetDamage(true), ×1.15 rounded to the nearest (halves to even).
+    public static int WeaponDamage(int damage, int amount, int max)
+        => Level(amount, max) == WearLevel.Reinforced ? (int)Math.Round((double)(float)(damage * 1.15f), MidpointRounding.ToEven) : damage;
     public static int Percent(int amount, int max) => max <= 0 ? 0 : (int)Math.Max(0L, (long)amount * 100 / max);
     // 사용자 플레이 3 D (2부 2215~2218 Claude: it made a new WoodHelm (slot 12, 45/45) and CopperSword (slot 10, 250/250) and gave the old
     // ones of slots 2 (4/45, "곧 부서짐") and 3 (233/250) — the give rows went lowest slot first and the rule takes the first): the order
@@ -114,7 +117,7 @@ public static partial class AIGearWear
             case WearLevel.Worn: return $"닳음(내구도 {amount}/{max}, {Percent(amount, max)}%)";
             case WearLevel.Usable: return $"쓸 만함(내구도 {amount}/{max}, {Percent(amount, max)}%)";
             case WearLevel.Full: return $"새것(내구도 {amount}/{max})";
-            case WearLevel.Reinforced: return $"보강됨(내구도 {amount}/최대 {max}, 보강분 {amount - max})";
+            case WearLevel.Reinforced: return $"강화됨(내구도 {amount}/최대 {max}, 강화분 {amount - max})";
             default: return null;
         }
     }
@@ -140,7 +143,7 @@ public static partial class AIGearWear
             case WearLevel.Worn: return "닳음(내구도 #/#, #%) — 곧 부서짐";
             case WearLevel.Usable: return "쓸 만함(내구도 #/#, #%)";
             case WearLevel.Full: return "새것(내구도 #/#)";
-            case WearLevel.Reinforced: return "보강됨(내구도 #/최대 #, 보강분 #)";
+            case WearLevel.Reinforced: return "강화됨(내구도 #/최대 #, 강화분 #)";
             default: return null;
         }
     }
@@ -275,7 +278,7 @@ public static partial class AIGearWear
         return autoSelf && autoMatching == 1;
     }
 
-    // Returns true when the active goal or any remaining active plan step schedules a repair covering slot/itemId.
+    // Returns true when the active goal or any remaining active plan step schedules a repair or a reinforcement covering slot/itemId.
     // When activeRepairSlots is non-null, it is the live executor queue for the running repair goal and is authoritative for that goal.
     public static bool RepairPlanCovers(
         int slot,
@@ -305,7 +308,7 @@ public static partial class AIGearWear
         for (int i = Math.Max(0, fromIndex); i < planSteps.Count; i++)
         {
             var step = planSteps[i];
-            if (step == null || step.Do != "maintain" || step.Mode != "repair") continue;
+            if (step == null || step.Do != "maintain" || !AIMaintenanceRules.InPlace(step.Mode)) continue;
             if (RepairSelectorCovers(slot, itemId, step.All, step.Slot, step.Slots, step.Item, currentItems))
                 return true;
         }

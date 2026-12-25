@@ -153,7 +153,7 @@ public sealed class MaintenanceSkill : MaintenanceStationSkill, ILifeResult
     public int ConfirmedWork { get; private set; }
     public int ConfirmedReceived { get; private set; }
     public string ResultStage { get; private set; } = "미실행";
-    public MaintenanceSkill(MaintenanceRequest request) : base(request, request?.Mode == "repair" ? "장비 일반 수리" : request?.Mode == "recover" ? "자기 정비 물품 회수" : "장비 단일 레벨 업그레이드", "revalidate") { }
+    public MaintenanceSkill(MaintenanceRequest request) : base(request, request?.Mode == "repair" ? "장비 일반 수리" : request?.Mode == "reinforce" ? "장비 강화" : request?.Mode == "recover" ? "자기 정비 물품 회수" : "장비 단일 레벨 업그레이드", "revalidate") { }
     protected override bool NeedsStation => _request.Mode != "recover";   // recovery uses the player’s upgrade slot
     protected override BodyInput WorkTick(World world, Entity player, float now)
     {
@@ -201,7 +201,7 @@ public sealed class MaintenanceSkill : MaintenanceStationSkill, ILifeResult
             if (!upgrade)
             {
                 bool repaired = AIMaintenance.ConfirmRepair(world, player, _request, _pending, out var outcome);
-                ConfirmedWork = repaired ? 1 : 0; ResultStage = AIMaintenanceFacts.RenderRepairHead(repaired, lateObserver: false);
+                ConfirmedWork = repaired ? 1 : 0; ResultStage = AIMaintenanceFacts.RenderRepairHead(repaired, lateObserver: false, reinforce: _request.Mode == "reinforce");
                 Facts.Add(AIMaintenanceFacts.RenderRepairBody(outcome)); AIMaintenance.Complete(world, player, _pending, outcome, Run);
                 return Finish(SkillStatus.Done, AIMaintenanceFacts.RenderResult(outcome));
             }

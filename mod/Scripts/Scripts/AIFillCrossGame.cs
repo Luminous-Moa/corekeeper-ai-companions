@@ -52,8 +52,6 @@ public static class AIFillCrossGame
         catch (Exception e) { AIPlayerSpikeMod.Log($"GROUNDFIX: ground of {item} unreadable ({e.GetType().Name}); no"); }
         return false;
     }
-    /// <summary>A fill block of the 200 carried (design 4-1): a wall block that goes on water and makes ground (bridges not counted).</summary>
-    public static bool IsFillBlock(ObjectID item) => item != ObjectID.None && !IsBridge(item) && MakesGround(item) && AIPlaceSpot.CanGoOnWater(item);
     public static bool IsBridge(ObjectID item) { try { var info = PugDatabase.GetObjectInfo(item, 0); return info != null && AIPlaceGoal.TileGoesOnWater(info.tileType); } catch { return false; } }
 
     /// <summary>One bag item as a fill item, or null (no wall block that makes ground and no bridge). The water flag is the game's

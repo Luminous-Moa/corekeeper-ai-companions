@@ -3,7 +3,7 @@
 // bag, every joined AI member's bag and worn slots (all on the one server World), and, for the asking member, the main base's chests
 // ([안 씀] left out). Per piece: its kind (objectType), main value (weapon damage at its level · MiningIncrease · ArmorIncrease), level,
 // durability and the other effects it gives when equipped. This member's guarded pieces (the hand, the chosen hands, the only usable pick /
-// melee, a sort carry) and the plan's pieces are marked (AIShare.UnusedGuards). The rules are Core (AIUnusedGear, AIGearJudged); called only
+// melee) and the plan's pieces are marked (AIShare.UnusedGuards). The rules are Core (AIUnusedGear, AIGearJudged); called only
 // while AITestSwitches.ChestSortActive (off: nothing is read). /ai <member> unused facts shows what is read (PERF section unused.facts).
 using System;
 using System.Collections.Generic;
@@ -51,7 +51,7 @@ public static class AIUnusedGearFacts
             // unusedfix-8b (사용자 결정): the effects in the tooltip's words (the knowledge graph's conditions, AIGearWords; none known: the raw id+value),
             // hidden ones out, one description summed; the set tag and, with no effect, the use
             p.Effects = AIGearWords.Effects(conds, AIGearWords.Cond, EffectsMax);
-            if (p.ValueWord == "피해") { if (AIGameData.WeaponDamage(em, prefab, x.variation, out int dmg, out _)) p.Value = dmg; }
+            if (p.ValueWord == "피해") { if (AIGameData.WeaponDamage(em, prefab, x.variation, out int dmg, out _)) p.Value = AIGearWear.WeaponDamage(dmg, p.Amount, p.Max); }
             else if (main != ConditionID.None) p.Value = mainSeen ? mainSum : 0;
         }
         catch (Exception e) { AIPlayerSpikeMod.LogError($"unused: facts of {x.objectID} failed (no value)", e); }

@@ -485,6 +485,10 @@ public static class AIBaseTidyRun
         return s;
     }
 
+    // The move has its object off its tile (struck, picked up, found in a chest): the base facility ledger lets go of it there and then, and
+    // gets it again where it is put down (PlaceSkill's confirm). Called before the change of state; a carried one is off the ledger already
+    internal static void Off(BasePlanMove m) { if (AIBasePlanMove.FromItsTile(m)) AIPlacedObjectBook.Moved(m.EntX, m.EntY, m.Item); }
+
     // the host told once (a lost or stuck object, a neighbour hit, a duplicate): the member says it
     internal static void Tell(string line) { try { var a = AIAgent.Cur; if (a != null) AIPlanner.SayFor(a, line); } catch (Exception e) { AIPlayerSpikeMod.LogError("baseplan: move notice failed", e); } }
 }
@@ -562,7 +566,7 @@ public class BaseMoveSkill : AISkill
                     AIBasePlanMove.Restored(rec, m, m.Fail, unix);
                     AIBasePlan.MoveChanged($"BASEPLAN move {m.Id} restore: back on its tile, nothing to put back");
                     Status = SkillStatus.Done; Reason = "원래 칸에 그대로 있음"; return false;
-                case AIBasePlanMove.ResumeAct.Search: _ph = Ph.Search; _searchAt = now; m.Phase = m.Phase == "restore" ? "restore" : "search"; AIBasePlan.MoveChanged($"BASEPLAN move {m.Id} search (resume)"); return true;
+                case AIBasePlanMove.ResumeAct.Search: AIBaseTidyRun.Off(m); _ph = Ph.Search; _searchAt = now; m.Phase = m.Phase == "restore" ? "restore" : "search"; AIBasePlan.MoveChanged($"BASEPLAN move {m.Id} search (resume)"); return true;
                 default:
                     // not struck after all (the world went back, or cut before the first swing landed): a fresh start from the check
                     if (m.Phase == "restore") { AIBasePlanMove.Restored(rec, m, m.Fail, unix); AIBasePlan.MoveChanged($"BASEPLAN move {m.Id} restore: nothing struck"); Status = SkillStatus.Done; return false; }
@@ -660,7 +664,7 @@ public class BaseMoveSkill : AISkill
         int2 at = restore || t == null ? new int2(m.EntX, m.EntY) : new int2(t.X, t.Y);
         if (!restore && t == null) restore = true;
         m.Phase = restore ? "restore" : "place";
-        if (m.State != BasePlanMove.Carry) { m.State = BasePlanMove.Carry; m.Carrier = Me; }
+        if (m.State != BasePlanMove.Carry) { AIBaseTidyRun.Off(m); m.State = BasePlanMove.Carry; m.Carrier = Me; }
         _place = new PlaceSkill(_item, at) { StartTime = now, StartPos = AIBody.Pos(server, player) };
         _placeAt = now; _placeTile = at;
         AIBody.InventoryCounts(server, player).TryGetValue(_item, out _placeBag);
@@ -771,6 +775,7 @@ public class BaseMoveSkill : AISkill
                 // review-D 꼭5: right before every swing (in reach) the object is seen again — its item, its inside, the host
                 var em = server.EntityManager;
                 bool there = _ent != Entity.Null && em.Exists(_ent);
+                if (_broke && (!there || em.HasComponent<EntityDestroyedCD>(_ent) && em.IsComponentEnabled<EntityDestroyedCD>(_ent))) AIBaseTidyRun.Off(m);
                 if (!there && !_broke) { _ent = AIEdge.PlacedAt(server, new int2(m.EntX, m.EntY), out _); there = _ent != Entity.Null; }   // review-CD2 꼭4: something else put there
                 if (there)
                 {
@@ -813,6 +818,7 @@ public class BaseMoveSkill : AISkill
                 AIBody.InventoryCounts(server, player).TryGetValue(_item, out int bag);
                 if (bag > _bagBefore)
                 {
+                    AIBaseTidyRun.Off(m);
                     AIBasePlanMove.Picked(m, Me, unix); _pickedAt = now;   // a restore turned while struck stays restore (review-D 꼭3)
 
                     AIBasePlan.MoveChanged($"BASEPLAN move {m.Id} break → bag +1 ({why})");
@@ -826,6 +832,7 @@ public class BaseMoveSkill : AISkill
                     return Finish(SkillStatus.Failed, Carry(pick, "치기 실패: "));
                 }
                 // struck, not in the bag: 4.6 search
+                AIBaseTidyRun.Off(m);
                 _ph = Ph.Search; _searchAt = now; m.Phase = m.Phase == "restore" ? "restore" : "search";
                 AIBasePlan.MoveChanged($"BASEPLAN move {m.Id} not in the bag ({(done ? "done" : why)}) → search");
                 return BodyInput.Idle;
@@ -856,14 +863,12 @@ public class BaseMoveSkill : AISkill
                 if (ok && _ph == Ph.Place)
                 {
                     AIBasePlanMove.Placed(rec, m, unix);
-                    AIPlacedObjectBook.Moved(m.EntX, m.EntY, m.Item);   // TPC R1: the old tile's ledger row goes now
                     AIBasePlan.MoveChanged($"BASEPLAN move {m.Id} placed {m.To} origin={(m.Origin == BasePlanMove.OwnerUnknown ? "user" : "ai")}");
                     SaveChar(server, player, m, "basemove placed");
                     return Finish(SkillStatus.Done, $"{m.Item}을 설계 자리로 옮김");
                 }
                 if (ok)
                 {
-                    if (_movedFrom.HasValue) AIPlacedObjectBook.Moved(_movedFrom.Value.x, _movedFrom.Value.y, m.Item);   // TPC R2 B6: its row follows it (a safe or near tile)
                     if (m.Fail == "danger" && _movedFrom.HasValue) AIBasePlanMove.SafeDown(rec, m, _movedFrom.Value.x, _movedFrom.Value.y, unix);   // TPC R2 B6: dropped (safe), chosen again later
                     else AIBasePlanMove.Restored(rec, m, string.IsNullOrEmpty(m.Fail) ? "target" : m.Fail, unix);
                     AIBasePlan.MoveChanged($"BASEPLAN move {m.Id} restore ({m.EntX},{m.EntY}) → {m.State} {m.Fail}");
@@ -906,6 +911,7 @@ public class BaseMoveSkill : AISkill
                 if (bag > _bagBefore)
                 {
                     if (m.Phase == "seek") m.Bag0 = _bagBefore;   // a seek's pick-up: in the bag = more than before it
+                    AIBaseTidyRun.Off(m);
                     AIBasePlanMove.Picked(m, Me, unix); SaveChar(server, player, m, "basemove picked"); return StartPlace(server, player, now, m.Phase == "restore") ? BodyInput.Idle : Finish(SkillStatus.Failed, Reason);
                 }
                 if (_chests == null) _chests = new Dictionary<string, int>(StringComparer.Ordinal);   // no count before the strike (a restart): each chest's first count is its before

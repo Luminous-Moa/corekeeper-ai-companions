@@ -98,7 +98,7 @@ public static class AIGearState
             // 가방상자 실기결함 9: the damages in the planner's figures (mining Bare + bonus as AITunnel.PlannedDamage; the weapon's)
             int mine = 0, hit = 0;
             try { if (role != GearRole.Melee && role != GearRole.Armor && AITunnel.KnownBonus(world, x.objectID, x.variation, out int bonus, out _)) mine = AIHandCapabilities.Gross(AIMiningData.Bare, bonus); } catch { }
-            try { if (role != GearRole.Pick && role != GearRole.Armor && AIVitals.WeaponData(world, x.objectID, out int dmg, out _, x.variation)) hit = dmg; } catch { }
+            try { if (role != GearRole.Pick && role != GearRole.Armor && AIVitals.WeaponData(world, x.objectID, out int dmg, out _, x.variation)) hit = AIGearWear.WeaponDamage(dmg, x.amount, max); } catch { }
             result.Add(new GearItem(i, x.objectID.ToString(), x.variation, role, x.amount, max, i == held, mine, hit));
         }
         list = result;

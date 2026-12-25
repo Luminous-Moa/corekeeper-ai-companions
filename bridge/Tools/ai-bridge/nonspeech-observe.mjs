@@ -39,7 +39,7 @@ export const OPEN_STATES = new Set(['받음', '따름', '미룸', '막힘']);   
 export const END_STATE = '접속끝';   // an order the mod closed when the connection ended (trigger "session_end"; not open)
 // words of a way that could not be found (b2). '만들 방법 없음' (cannot_craft) has no '이' and stays out.
 export const PATH_RE = /no route|길 ?없음|길을 (?:못|찾지)|길찾기|갈 방법이 없|넣을 방법이 없|닿을 방법이 없|방법이 없음|경로 없음/i;
-const NOT_PATH_CLS = new Set(['no_source', 'only_wait', 'cannot_craft', 'tool_weak', 'bag_no_room', 'share_short', 'chest_unknown']);
+const NOT_PATH_CLS = new Set(['no_source', 'only_wait', 'cannot_craft', 'tool_weak', 'bag_no_room', 'share_short', 'chest_unknown', 'boss_firepower', 'boss_defeat', 'boss_missing', 'boss_unsupported']);
 const TAKE_RE = /\btake\s+([A-Za-z0-9_]+)\s+(\d+)\s+chest:(?:[A-Za-z0-9_]+@)?(-?\d+),(-?\d+)/g;
 const CAP = { keys: 8, targets: 8, prev: 12, later: 6, team: 6 };
 // a3: structural report fields from which station coordinates are extracted (never fact / index / prefetch text).
@@ -317,7 +317,7 @@ export const orderKey = (w) => (w.length <= 120 ? w : `${w.slice(0, 100)}…#${c
 // ---------------------------------------------------------------- scene (a)
 const pctOf = (st) => { const p = String(st).match(/(\d+)%/); if (p) return +p[1]; if (/^부서짐/.test(st)) return 0; const f = String(st).match(/(\d+)\/(?:최대 )?(\d+)/); return f && +f[2] > 0 ? Math.round((+f[1] / +f[2]) * 100) : null; };
 const kindByName = (n) => (/MiningPick|Pickaxe|Shovel|Hoe|FishingRod|WaterCan|Drill/.test(n) ? 'tool' : /Armor|Helm|Boots|Gloves|Pants|Breast|Necklace|Ring/.test(n) ? 'armor' : 'weapon');
-const GOOD = /^(쓸 만함|새것|보강됨)/;
+const GOOD = /^(쓸 만함|새것|강화됨|보강됨)/;   // 보강됨: the older logs' word for 강화됨
 // me.gear: "캐는 도구 2개 …: WoodMiningPick[슬롯 5] 쓸 만함(…) · …, CopperMiningPick[슬롯 6, 손] 닳음(…) / 근접 무기 …"; a part whose
 // items all broke starts "쓸 수 있는 캐는 도구 없음", and older logs say "곡괭이 n자루" for the same role
 export function gearRoles(gear) {

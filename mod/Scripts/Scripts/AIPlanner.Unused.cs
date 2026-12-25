@@ -156,9 +156,10 @@ public static partial class AIPlanner
         return draft;
     }
 
-    // ---- the answer's "gear" (Apply, beside the stash): held until the answer's end (a set may yet not be taken: the plan-limit re-ask)
+    // ---- the answer's "gear" (Apply, beside the lock): held until the answer's end (a set may yet not be taken: the plan-limit re-ask)
     private static void UnusedGearPending(PlanAnswer an, bool talkOnly)
     {
+        if (!AITestSwitches.ChestSortActive) return;
         var asked = S.UnusedAsked;
         asked.Pending = an?.Gear; asked.PendingBad = an?.GearBad; asked.PendingTalkOnly = talkOnly; asked.PendingReport = _reqReport;
     }

@@ -293,6 +293,9 @@ public static class AIHazardStep
         return p.y < cur.y;
     }
 
+    // One attack foretold near me: a circle (a melee attack, a jump's landing) or a lane (a charge). Pad: the spare that Radius / LaneHalfW have
+    // over what the attack reaches. Left: seconds until its preparation ends (a jump in the air: until it lands), -1 not read. Hit: its one hit
+    // on me as the fight reckons it, 0 not reckoned.
     public struct NonCombatTellThreat
     {
         public int EntityId;
@@ -301,6 +304,32 @@ public static class AIHazardStep
         public bool IsLane;
         public float DirX, DirY;
         public float LaneLen, LaneHalfW;
+        public float Pad, Left;
+        public int Hit;
+    }
+
+    // how far a sidestep walks that is `pen` tiles deep in a tell
+    static float TellStep(float pen) => Math.Max(1.0f, pen + 0.9f);
+
+    // What still hits me when I walk the unit way (wx, wy) ((0, 0): stand): the hits of the tells in whose reach I am then, added up. Then: when
+    // the tell's preparation ends, at `walk` tiles/s; that not read: a sidestep's length on (no step when I cannot walk). Only what is shut
+    // shortens the walk. A hit not reckoned counts as the largest one that is, with none reckoned as 1 (the sum is their number).
+    public static int Remains(float meX, float meY, float wx, float wy, float walk, float swingLeft, CombatGround g, IReadOnlyList<NonCombatTellThreat> tells, CombatScriptParams P)
+        => Remains(meX, meY, wx, wy, walk, swingLeft, g, tells, P, out _);
+    // read: every hit in the sum was reckoned
+    public static int Remains(float meX, float meY, float wx, float wy, float walk, float swingLeft, CombatGround g, IReadOnlyList<NonCombatTellThreat> tells, CombatScriptParams P, out bool read)
+    {
+        int largest = 1, sum = 0;
+        read = true;
+        for (int i = 0; i < tells.Count; i++) largest = Math.Max(largest, tells[i].Hit);
+        for (int i = 0; i < tells.Count; i++)
+        {
+            var t = tells[i];
+            float d = t.Left >= 0f ? walk * AICombatMany.WalkSeconds(t.Left, swingLeft, P) : walk > 0f ? TellStep(ThreatPenetration(meX, meY, t)) : 0f;
+            d = AICombatMany.OpenWalk(meX, meY, wx, wy, d, g);
+            if (ThreatPenetration(meX + wx * d, meY + wy * d, t) > t.Pad) { sum += t.Hit > 0 ? t.Hit : largest; read &= t.Hit > 0; }
+        }
+        return sum;
     }
 
     static readonly float[] TellAngles = { 0f, 45f, -45f, 90f, -90f, 135f, -135f, 180f };
@@ -357,7 +386,7 @@ public static class AIHazardStep
             float cx = baseX * cs - baseY * sn;
             float cy = baseX * sn + baseY * cs;
             float run = (g != null && g.Built) ? g.FreeRun(meX, meY, cx, cy, 4.0f) : 4.0f;
-            float step = Math.Min(run, Math.Max(1.0f, worstPen + 0.9f));
+            float step = Math.Min(run, TellStep(worstPen));
             float ex = meX + cx * step, ey = meY + cy * step;
 
             float maxEndPen = float.NegativeInfinity;

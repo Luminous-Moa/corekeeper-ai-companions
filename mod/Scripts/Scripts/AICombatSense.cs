@@ -113,6 +113,7 @@ public static class AICombatSense
         public CombatMeasure Measure = new CombatMeasure();
         internal readonly CombatShotOwners ShotOwners = new CombatShotOwners();   // the shooter of a damage record that names its projectile
         internal readonly List<(long tick, long attacker, long ownerNow)> ShotSlots = new List<(long, long, long)>();
+        internal readonly ShotTrail Trail = new ShotTrail();   // the enemies' projectiles in view (fed by the shots' dodge), for the lines of a hit
         public readonly CombatCost SenseCost = new CombatCost(), StepCost = new CombatCost(), ObserveCost = new CombatCost(), GroundCost = new CombatCost();
         public readonly CombatClock Clock = new CombatClock();
         public readonly CombatGround Ground = new CombatGround(CombatScriptParams.Default.GroundHalf);
@@ -585,6 +586,14 @@ public static class AICombatSense
         st.ShotOwners.Frame(st.ShotSlots);
     }
 
+    // the projectile of this enemy that its latest damage record on me names (0: it names the enemy, or none)
+    internal static long ShotOf(Reads st, Foe f)
+    {
+        long foe = EntityKey(f.E);
+        foreach (var s in st.ShotSlots) if (s.tick == f.RecTick && st.ShotOwners.Owner(s.tick, s.attacker) == foe) return s.attacker;
+        return 0L;
+    }
+
     // P2 (3.8): a cell where my walk is slower — the slime floor (groundSlime), walkable water that is not lava [짐작: the multiplier]
     public static bool SlowCell(AITileReader tr, int2 t)
     {
@@ -687,6 +696,33 @@ public static class AICombatSense
             AIPlayerSpikeMod.Log($"COMBAT-SCRIPT slow me={m:F2} cell={cell:F2} conds=[{text}] moveSpeedEffect={ms} walk={CombatScriptParams.Default.Walk * m * cell:F2} (3.8: the jump body's walk; 1.00 = none)");
         }
         st.MySlow = m; st.MySlowText = text; st.MySlowCell = cell;
+    }
+
+    // My real walk speed now, tiles/s (AICombatMany.RealWalk), as the game's PlayerVelocityCalculationSystem slows a walk: the summed movement
+    // effect (the slow floor under me is in it) and the slow-down while the held weapon is wound up; 0 while I am snared or stunned. -1: not read.
+    public static float RealWalk(World server, Entity player)
+    {
+        try
+        {
+            var em = server.EntityManager;
+            if (!em.HasBuffer<SummarizedConditionEffectsBuffer>(player)) return -1f;
+            int effect = EntityUtility.GetConditionEffectValue(ConditionEffect.MovementSpeed, player, em.World);
+            bool held = EntityUtility.GetConditionEffectValue(ConditionEffect.Snared, player, em.World) > 0 || EntityUtility.GetConditionEffectValue(ConditionEffect.Stunned, player, em.World) > 0;
+            float windup = 1f;
+            if (em.HasComponent<PlayerEquipment.EquipmentSlotCD>(player))
+            {
+                var slot = em.GetComponentData<PlayerEquipment.EquipmentSlotCD>(player);
+                bool slowed = slot.warmupTimer.isRunning;
+                if (!slowed && slot.windupTimer.isRunning && em.HasComponent<EquippedObjectCD>(player))
+                {
+                    Entity prefab = em.GetComponentData<EquippedObjectCD>(player).equipmentPrefab;
+                    slowed = prefab != Entity.Null && em.HasComponent<SecondaryUseCD>(prefab) && em.GetComponentData<SecondaryUseCD>(prefab).hasSecondaryUse;
+                }
+                if (slowed) windup = slot.windupMovementSpeedMultiplier;
+            }
+            return AICombatMany.RealWalk(effect, windup, CombatScriptParams.Default, held);
+        }
+        catch { return -1f; }
     }
 
     // What an enemy's zone is made of, for a line (made when a line needs it, not every frame — 구현 검수 1b-1 B3).

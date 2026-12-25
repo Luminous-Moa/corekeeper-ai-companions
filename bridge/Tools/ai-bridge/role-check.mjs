@@ -121,7 +121,7 @@ export function createRoleCheck({ on = () => true, call = null, lasting, logsDir
     settings: () => ({ ...set }),
     // loop: recallLoop's result (changed in place when the member's second answer is kept). chat(turn, sec): the member's
     // CLI as the loop called it. -> null (nothing to check) or { done(applied) }.
-    async run({ loop, chat, itemNames, protectedNames, baseTurn, budget = 0, recvAt, deadlineMs, p90Sec = 10, aborted = () => false, signal = null, member, name = member, world, key = `${world}/${member}`, report = {}, goalFacts = null, side = null, reportId = null, hostName = '' }) {
+    async run({ loop, chat, itemNames, protectedNames, stripStrategy = false, baseTurn, budget = 0, recvAt, deadlineMs, p90Sec = 10, aborted = () => false, signal = null, member, name = member, world, key = `${world}/${member}`, report = {}, goalFacts = null, side = null, reportId = null, hostName = '' }) {
       const first = loop?.answer;
       if (!first || loop.error || loop.nameError) return null;
       let items;
@@ -174,21 +174,23 @@ export function createRoleCheck({ on = () => true, call = null, lasting, logsDir
         const sec = lastCallSec((deadline - now()) / 1000);
         if (!sec || sec < p90Sec) { L.not_asked = 'no_time'; L.left_s = Math.round((deadline - now()) / 1000); return handle; }
         const display = s => itemNames ? itemNames.translateText(s, { protectedNames }) : s;
+        const followUp = reaskText(loop.raw ?? first, items, hostName, display).trimStart();
         const turn = composeTurn(baseTurn, loop.rounds || [], { searchesLeft: 0, budget, forceFinal: false }) + `\n${reaskText(loop.raw ?? first, items, hostName, display)}`;
         L.say_first = typeof first.say === 'string' ? first.say : undefined;
-        const r2 = await chat(turn, sec);
+        const r2 = await chat(turn, sec, { followUp });
         loop.calls.push({ ms: r2?.ms, ok: !!r2?.ok, timeoutSec: sec, chars: turn.length, usage: r2?.usage || null, role_reask: true });
         L.reasked = true; L.reask_ms = r2?.ms;
         if (gone()) return handle;
         const a2 = r2?.ok ? firstJson(r2.text) : null;
         // the second answer must pass the same shape check as any answer to the mod (on a copy, without the lasting fields);
         // if it does not, the first answer stays and the verdicts go into the next turn
-        const next = a2 && a2.decision !== 'recall' ? answerFields(a2, r2, loop.calls, itemNames) : null;
+        const next = a2 && a2.decision !== 'recall' ? answerFields(a2, r2, loop.calls, itemNames, 3, { stripStrategy }) : null;
         const probe = next && !next.nameError ? structuredClone(next.answer) : null;
         if (probe) takeFields(probe);
         const bad2 = probe ? shape(probe, [], []) : next?.nameError;
         if (!a2 || a2.decision === 'recall' || bad2) { L.reask_ok = false; L.reask_error = !r2?.ok ? String(r2?.detail || 'failed').slice(0, 200) : !a2 ? 'parse' : bad2 ? `shape: ${bad2}` : 'recall'; return handle; }
         L.reask_ok = true;
+        handle.followUp = followUp;
         Object.assign(loop, next);
         L.say_final = typeof a2.say === 'string' ? a2.say : undefined;
         return handle;

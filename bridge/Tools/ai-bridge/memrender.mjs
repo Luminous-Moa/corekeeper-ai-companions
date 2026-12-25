@@ -235,7 +235,7 @@ function mealLine(ctx, r) {
 }
 
 const FACILITY_FAIL_ACTS = new Set(['smelt.put', 'smelt.take', 'cook.fill', 'cook.take', 'craft']);
-const PLACE_FAIL_ACTS = new Set(['store', 'take', 'maintain.repair', 'maintain.upgrade', 'maintain.salvage']);
+const PLACE_FAIL_ACTS = new Set(['store', 'take', 'maintain.repair', 'maintain.reinforce', 'maintain.upgrade', 'maintain.salvage']);
 
 function actFailComplete(r) {
   if (!r || r.kind !== 'act' || r.res !== 'fail') return false;
@@ -356,7 +356,8 @@ export function outWord(outcome, cause, by = undefined) {
 const CLS_KO = { bag_no_room: '가방·파우치 공간 부족', share_short: '내 몫 부족', chest_no_way: '상자에 가는 길 막힘', chest_unknown: '상자 조작 원인 미확인',
   tool_weak: '도구 부족', no_source: '모을 곳 못 찾음', cannot_craft: '만들 방법 없음', only_wait: '할 행동 없음', no_place: '기지·상자에 갈 곳/넣을 곳 없음',
   no_target: '받는 사람 없음', no_spot: '놓을 칸 없음', no_item: '가방에 없음', stalled: '진척 없음', ground_mismatch: '땅이 씨앗과 안 맞음', held_tiles: '실패해 잠시 빼 둔 칸',
-  wrong_where: 'where 자리가 맞지 않음', root_covered: '큰 뿌리가 덮여 있음' };
+  wrong_where: 'where 자리가 맞지 않음', root_covered: '큰 뿌리가 덮여 있음',
+  boss_firepower: '보스전 화력 부족', boss_defeat: '보스전 패배', boss_missing: '보스 못 찾음', boss_unsupported: '미지원 보스' };
 // noEndTime (기억고침묶음 1, memTime on only): a row whose head is already the attempt's end time ("- 3시간 전 [r:…]") — the end place
 // only, its time not written twice
 const ACT_LABEL = { harvest: '수확', plant: '심기', water: '물주기', hoe: '일구기', fill: '물 채운 위치', groundfix: '바닥 변경' };

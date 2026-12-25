@@ -23,9 +23,8 @@ public static class AIChestSortBase
         {
             if (v == null || v.Row == null || v.Base != baseId) continue;
             var r = v.Row;
-            var c = new SortChest { Key = r.Key, X = r.X, Y = r.Y, Opened = r.Opened, Live = v.Live, Slots = r.Slots, Free = r.Free };
+            var c = new SortChest { Key = r.Key, X = r.X, Y = r.Y, Opened = r.Opened, Live = v.Live, Slots = r.Slots, Free = r.Free, Stacks = r.Stacks };
             foreach (var kv in r.Items) if (kv.Value > 0) c.Items[kv.Key] = kv.Value;
-            if (v.Live) c.ChangedMs = _changes.Note(c, v.ReadMs);   // K4 (5-4): ChangedMs from the read times, no basestock field
             l.Add(c);
         }
         return l;
@@ -42,14 +41,10 @@ public static class AIChestSortBase
         return st == null || !st.Read ? ChestTableAge.None : new ChestTableAge(true, st.ReadMs, nowMs);
     }
 
-    // K7 (5-7): ms since the base's last read (-1: never read)
+    // ms since the base's last read (-1: never read)
     public static long TableAgeMs(string baseId, long nowMs)
     {
         var st = AIBaseStockReader.State.Get(baseId);
         return st == null || !st.Read ? -1 : Math.Max(0, nowMs - st.ReadMs);
     }
-
-    // K4 (5-4): the contents seen per row key (Core ChestChangeMark) — the world's, cleared with it (AIShare.ChestSortClear)
-    private static readonly ChestChangeMark _changes = new ChestChangeMark();
-    public static void Clear() => _changes.Clear();
 }

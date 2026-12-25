@@ -1,7 +1,8 @@
 // AIPlanner — the plan queue's side of 상자분류정리 K5 (2026-11-16, work/2026-11/2026-11-15-상자분류정리/design.md 4-3 · 7-2 K5; the rules are
 // Core/AIStoreRoute.cs and AIChestSort.Expand, the facts AIShare.StoreRoute.cs). Role routing depends on ChestSortActive.
 // An explicit main-base tidy is expanded before role routing, regardless of the switch.
-//  - StoreRouteMark (Apply, beside ChestMarkPlan): the received LLM store steps into the main base marked; their where stays as written
+//  - StoreRouteMark (Apply, before CheckReason): the received LLM store steps into the main base marked (one naming a chest is done as named:
+//    not marked; one naming an area goes into the chests of that area only); their where stays as written
 //  - StoreRouteGate (StartNextStep · StartCurrentStep · StartMovedStep, right after ChestStepGate, before CheckGoal): a marked store is put
 //    into role chests — its place taken by route steps (kind route, "store <item> [n] chest:x,y"); no table / no roles → as named (no
 //    event, HEAD 결정); nothing to put → done; no chest takes it → it does not start (blocked, '넣을 상자 없음'). A route step's chest is looked
@@ -21,13 +22,13 @@ public static partial class AIPlanner
     // 재검수 B'5: the host store's next share is set as a host goal without a host_goal report (OnHostGoal returns at once while this is set)
     private static bool _hostGoOn;
 
-    // 4-3-2 1 (8-1 27): the received steps (not set yet) — an LLM store into the main base is marked, nothing else changes
+    // 4-3-2 1 (8-1 27): the received steps (not set yet) — an LLM store into the main base naming no chest is marked, nothing else changes
     private static void StoreRouteMark(World server, Entity player, List<PlanStep> steps)
     {
         if (!AITestSwitches.ChestSortActive || steps == null || steps.Count == 0) return;
         try
         {
-            int n = AIStoreRoute.Mark(steps, st => AIShare.StoreScope(server, player, st.Where));
+            int n = AIStoreRoute.Mark(steps, st => AIChestAreas.NamesChest(st.Where) ? ChestSortScope.None : AIShare.StoreScope(server, player, st.Where));
             if (n > 0) AIPlayerSpikeMod.Log($"STORE-ROUTE {AIAgent.Cur.Name}: report #{_reqReport} {n} store step(s) marked for the role chests (the where as written): {string.Join(" → ", steps.FindAll(s => s.StoreRoute).ConvertAll(s => s.Text))}");
         }
         catch (Exception e) { AIPlayerSpikeMod.LogError("planner: store route marks failed (the steps as given)", e); }
@@ -65,10 +66,35 @@ public static partial class AIPlanner
             TidyBagNeeds.ProtectLater(rest, walk, s =>
             {
                 if (s.Do == "use") return AIBrain.TryDeclaredItemPublic(s.Item, out _, out string name) ? name : null;
-                return S.Plan.KindOf(s.Origin) == null && AIBrain.TryItemPublic(s.Item, out ObjectID id, out _) ? id.ToString() : null;
-            });
+                return S.Plan.KindOf(s.Origin) == null ? StoreStepItem(server, player, s) : null;
+            }, () => AICook.BagIngredients(server, player));
         }
         return AIShare.TidySteps(server, player, rest, walk, out block);
+    }
+
+    // the item a store step names, or the one now in the slot it names; null: neither
+    private static string StoreStepItem(World server, Entity player, PlanStep st)
+    {
+        if (!AIInventoryGoalForm.NoItem(st.Item)) return AIShare.StoreItemName(st.Item);
+        return st.Slot >= 0 && AIInventory.Read(server, player, st.Slot, out var x) && x.objectID != ObjectID.None ? x.objectID.ToString() : null;
+    }
+
+    // the items the LLM's store steps of the plan put in, from the running (or held) step on: the item a step names, and for a step naming
+    // only a chest or an area every item such a store takes of the bag now
+    internal static HashSet<string> LlmStoreItems(World server, Entity player)
+    {
+        var items = new HashSet<string>(StringComparer.Ordinal);
+        if (!GoalSource.IsLlm(S.Plan.KeepsSource)) return items;
+        var steps = S.Plan.KeepsSteps();
+        for (int i = Math.Max(0, S.Plan.KeepsIndex); i < steps.Count; i++)
+        {
+            string kind = S.Plan.KindOf(steps[i]);
+            if (steps[i].Do != "store" || kind != null && kind != AIPlanCode.Route) continue;
+            if (StoreStepItem(server, player, steps[i]) is string item) items.Add(item);
+            else if (AIInventoryGoalForm.NoItem(steps[i].Item) && steps[i].Slot < 0 && (AIChestAreas.NamesChest(steps[i].Where) || AIChestAreas.AreaOf(steps[i].Where) != null))
+                foreach (var (_, id, _) in AIBase.Storable(server, player, ObjectID.None)) items.Add(id.ToString());
+        }
+        return items;
     }
 
     private static bool TidyGate(World server, Entity player, ref PlanStep st, float now)
@@ -103,21 +129,23 @@ public static partial class AIPlanner
     // 4-3-2 2 · 3: true when st was handled (the caller returns); st may come back as the first route step that starts now
     private static bool StoreRouteGate(World server, Entity player, ref PlanStep st, float now)
     {
-        if (!AITestSwitches.ChestSortActive || st == null || !S.Plan.Active) return false;
+        if (st == null || !S.Plan.Active) return false;
         try
         {
             string kind = S.Plan.KindOf(st);
+            if (LockRecheck(server, player, st, kind)) return true;
+            if (!AITestSwitches.ChestSortActive) return false;
+            if (!AIPlanShare.Soft(kind) && AIShare.StoreSlotLacksItem(server, player, st)) return false;   // not expanded: CheckGoal says why
             if (kind == AIPlanCode.Route) return RouteRecheck(server, player, ref st, now);
             if (AIPlanShare.Soft(kind)) { if (UnusedStepGate(server, player, st, out bool keepWhere)) return true; if (!keepWhere && CodeStoreRecheck(server, player, st, now)) return true; return false; }   // 안 쓰는 물건 정리 고침 2 (code-review-3 중-1 · 중-2): a gear move step — the four again, an 안씀 step never re-picked
             if (kind != null || !st.StoreRoute || !AIStoreRoute.Routable(st)) return false;
             if (S.Plan.IsFirst(st)) { if (!S.Plan.RouteLater(st)) RouteFlush(); return false; }   // 제작 Celeris K1: a step done first while the smelting runs stays the object the interleave holds — as named
             if (StoreDeferGate(server, player, st)) return true;   // 상자분류정리 D-S1: no where, outside every base → carried until the main base (the bag full: on below, the A path)
-            bool originNamed = AIStoreRoute.IsNamedChestWhere(st.Where);
             if (OwedStoreGate(server, player, st)) return true;   // basestock K5b N3 (merge-bs, the order D-S1 → N3 → K5): another's share — a base chest (where set, on below) or held
             var r = AIShare.StoreRouteExpand(server, player, st, 0, out var ask);
             if (r != null && r.Next == ExpandNext.Blocked && AIShare.OwedStoreIsRouted(st)) return OwedRouteBlocked(server, player, st, r);   // merge-bs (HEAD 결정): N3's base chest step with no room by the table — held, not failed
             if (r == null) { if (!S.Plan.RouteLater(st)) RouteFlush(); return false; }   // not the sorted base now: as named (F1: the waiting lines go)
-            return RouteAct(server, player, ref st, now, r, new StoreRouteOrigin { Step = st, Ask = ask, OriginNamed = originNamed, OriginUnused = originNamed && ask != null && ask.ForceUnused }, "into role chests");
+            return RouteAct(server, player, ref st, now, r, new StoreRouteOrigin { Step = st, Ask = ask }, "into role chests");
         }
         catch (Exception e) { AIPlayerSpikeMod.LogError("planner: store route gate failed (the step as before)", e); return false; }
     }
@@ -130,7 +158,7 @@ public static partial class AIPlanner
         switch (r.Next)
         {
             case ExpandNext.OldPath:
-                AIPlayerSpikeMod.Log($"{head}: {(r.Unchanged ? "its chest is the role chest — as named" : r.Why)}");   // HEAD 결정: no table / no roles → as named, no event
+                AIPlayerSpikeMod.Log($"{head}: {r.Why}");   // HEAD 결정: no table / no roles → as named, no event
                 if (!S.Plan.RouteLater(st)) RouteFlush();   // 검수 review-k5 F1: the lines that waited for this store go now
                 return false;
             case ExpandNext.Done:
@@ -159,6 +187,8 @@ public static partial class AIPlanner
             }
         }
     }
+    // the where of the store the running route step came from (null: no route step)
+    internal static string RouteAskedWhere() => S.Plan.OriginOf(S.Plan.Current)?.Step?.Where;
     private static string RouteTail(ExpandResult r)
     {
         var l = new List<string>();
@@ -182,33 +212,68 @@ public static partial class AIPlanner
         var o = S.Plan.OriginOf(st);
         bool avoided = o != null && o.AvoidedChests.Count > 0 && AIStoreRoute.TryTileKey(st.Where, out string tileKey) && o.AvoidedChests.Contains(tileKey);
         if (!avoided && AIShare.RouteStepRoomOk(server, player, st)) return false;
-        o = o ?? new StoreRouteOrigin { Step = st, OriginNamed = AIStoreRoute.IsNamedChestWhere(st.Where) };
-        var r = AIShare.StoreRouteExpand(server, player, st, 0, out var ask, avoidedChests: o.AvoidedChests, clearNamedKey: !o.OriginNamed, forceUnused: o.OriginUnused);
+        o = o ?? new StoreRouteOrigin { Step = st };
+        var r = AIShare.StoreRouteExpand(server, player, st, 0, out var ask, avoidedChests: o.AvoidedChests, asked: o.Step?.Where);
         if (r == null) return false;
         if (o.Ask == null) o.Ask = ask;
         return RouteAct(server, player, ref st, now, r, o, avoided ? "again (its chest failed earlier in this store)" : "again (its chest is full now)");
     }
-    // Re-picks a code store step's chest when full or way-blocked; returns true when skipped with no usable alternative.
+    // A tidy / deposit step of an item about to start: what it leaves in the bag follows the item's lock now. A route step of a store that
+    // named neither an item nor a slot puts nothing of an item locked now. true: nothing is left to put and the step was passed.
+    private static bool LockRecheck(World server, Entity player, PlanStep st, string kind)
+    {
+        bool bare = kind == AIPlanCode.Route && S.Plan.OriginOf(st)?.Step is PlanStep o && AIInventoryGoalForm.NoItem(o.Item) && o.Slot < 0;
+        if (kind != AIPlanShare.Tidy && kind != AIPlanShare.Deposit && !bare || st.Do != "store" || st.Slot >= 0) return false;
+        if (!AIBrain.TryItemPublic(st.Item, out ObjectID id, out _)) return false;
+        if (bare && LockKeep(id.ToString()) == 0) return false;
+        int bag = AIInventory.Available(server, player, id);
+        if (kind == AIPlanShare.Tidy)
+        {
+            int keep = LockKeep(id.ToString());
+            if (keep != AIBagLock.All)
+            {
+                st.Keep = Math.Max(0, st.Keep + keep - st.KeepLock);
+                st.KeepLock = keep;
+                int left = bag - st.Keep;
+                if (left > 0) { if (st.Count > left) st.Count = left; return false; }
+            }
+        }
+        else if (!bare)
+        {
+            if (LockKeep(id.ToString()) == 0 || !AIPlanCode.TileOf(st.Where, out int x, out int y)) return false;
+            st.Count = AIShare.LockCap(id.ToString(), st.Count > 0 ? st.Count : bag, bag, AIShareBases.IndexAt(AIShare.SharedBases(), x, y));
+            if (st.Count > 0) return false;
+        }
+        RoutePass(server, player, st, "잠근 만큼 남겨 넣을 것 없음");
+        return true;
+    }
+    // A code store step about to start: its chest again (AIShare.CodeStoreRepick), and when that takes only part, the rest as one more step
+    // into the same chest right after it. true: skipped with no usable chest.
     private static bool CodeStoreRecheck(World server, Entity player, PlanStep st, float now)
     {
         string kind = S.Plan.KindOf(st);
         string key = AIShare.CodeStoreRepick(server, player, st, out int count, out bool skipNoAlt, out StepWhy skipWhy, tidyOnly: kind == AIPlanShare.Tidy);
-        if (key == null)
+        if (skipNoAlt)
         {
-            if (skipNoAlt)
-            {
-                string why = skipWhy == StepWhy.NoChestRoom
-                    ? $"상자 {st.Where} 자리 부족으로 대체 상자 없음"
-                    : skipWhy == StepWhy.ChestUnknown
-                        ? $"상자 {st.Where}이(가) 기지 상자 목록에 없어 대체 상자 없음"
-                        : $"상자 {st.Where} 접근 실패 기록으로 대체 상자 없음";
-                SoftSkip(server, player, st, kind, why, skipWhy);
-                return true;
-            }
-            return false;
+            string why = skipWhy == StepWhy.NoChestRoom
+                ? $"상자 {st.Where} 자리 부족으로 대체 상자 없음"
+                : skipWhy == StepWhy.ChestUnknown
+                    ? $"상자 {st.Where}이(가) 기지 상자 목록에 없어 대체 상자 없음"
+                    : $"상자 {st.Where} 접근 실패 기록으로 대체 상자 없음";
+            SoftSkip(server, player, st, kind, why, skipWhy);
+            return true;
         }
-        AIPlayerSpikeMod.Log($"STORE-ROUTE {AIAgent.Cur.Name}: code step '{st.Text}' — chest repicked → {key}{(st.Count > 0 && count != st.Count ? $" (count {st.Count} → {count})" : "")}");
-        st.Where = key; if (st.Count > 0) st.Count = count;
+        string head = $"STORE-ROUTE {AIAgent.Cur.Name}: code step '{st.Text}'";
+        if (key != null) { st.Where = key; AIPlayerSpikeMod.Log($"{head} — chest repicked → {key}"); }
+        if (count != st.Count)
+        {
+            var rest = PlanStep.CopyOf(st);
+            if (st.Count > 0) rest.Count = st.Count - count;
+            st.Count = count;
+            S.Plan.InsertBefore(S.Plan.IndexOf(st) + 1, new List<PlanStep> { rest }, kind);
+            S._shareWalkDirty = true;
+            AIPlayerSpikeMod.Log($"{head} — its chest takes {count}, the rest after it: '{rest.Text}'");
+        }
         return false;
     }
 
@@ -225,13 +290,13 @@ public static partial class AIPlanner
         if (!AITestSwitches.ChestSortActive || c == null || S.Plan.KindOf(c) != null || !c.StoreRoute) return false;
         try
         {
+            if (AIShare.StoreSlotLacksItem(server, player, c)) return false;
             bool defer = AIShare.StoreDeferPick(server, player, c, AIPlanRules.IsHostTrigger(S.PlanTrigger)) == DeferPick.Defer;   // 상자분류정리 D-S1: carried — the start helper ends it on the next tick (as done / blocked)
             if (!defer && AIShare.OwedStoreTurn(server, player, c, S.Plan.KindOf(c), out _, out _) != OwedStorePick.AsBefore) return false;   // merge-bs: N3 before K5 (OwedStoreFirst takes it; ToBaseChest · Split · Held)
-            bool originNamed = AIStoreRoute.IsNamedChestWhere(c.Where);
             StoreAsk ask = null;
             var r = defer ? null : AIShare.StoreRouteExpand(server, player, c, 0, out ask);
             if (!defer && r == null) return false;
-            if (!defer && (r.Next == ExpandNext.Run || r.Next == ExpandNext.OldPath)) { var st = c; RouteAct(server, player, ref st, now, r, new StoreRouteOrigin { Step = c, Ask = ask, OriginNamed = originNamed, OriginUnused = originNamed && ask != null && ask.ForceUnused }, "into role chests (step 1)"); return false; }
+            if (!defer && (r.Next == ExpandNext.Run || r.Next == ExpandNext.OldPath)) { var st = c; RouteAct(server, player, ref st, now, r, new StoreRouteOrigin { Step = c, Ask = ask }, "into role chests (step 1)"); return false; }
             bool ran = DeferReceivedFirstStep(server, player, now,
                 "새 계획을 받았고 1단계 보관은 용도 상자 검사로 다음 틱에 정함 — 하던 목표를 끝냄",
                 "received plan: step 1 store routed next tick", "새 계획 1단계 보관 검사");
@@ -253,11 +318,11 @@ public static partial class AIPlanner
         {
             ExpandResult r = null; bool tried = o.Retries < AIStoreRoute.RetryMax;
             if (AIStoreRoute.TryTileKey(st.Where, out string failedTile)) o.AvoidedChests.Add(failedTile);
-            if (tried) { o.Retries++; r = AIShare.StoreRouteExpand(server, player, st, AIInventory.MovedOfLastGoal(), out _, st.Where, o.AvoidedChests, clearNamedKey: !o.OriginNamed, forceUnused: o.OriginUnused); }   // avoids all previously blocked chests of this origin
+            if (tried) { o.Retries++; r = AIShare.StoreRouteExpand(server, player, st, AIInventory.MovedOfLastGoal(), out _, st.Where, o.AvoidedChests, o.Step?.Where); }   // avoids all previously blocked chests of this origin
             if (r != null && r.Next == ExpandNext.Done) { AIPlayerSpikeMod.Log($"STORE-ROUTE {AIAgent.Cur.Name}: route step '{st.Text}' ended {trigger} with nothing left to put — done"); RoutePass(server, player, st, r.Why, origGoalRev); return true; }
             if (r == null || r.Next != ExpandNext.Run || !S.Plan.RouteReplace(S.Plan.Index, AIStoreRoute.StepsOf(r), o))
             {
-                AIPlayerSpikeMod.Log($"STORE-ROUTE {AIAgent.Cur.Name}: route step '{st.Text}' ended {trigger} ({Trim(why, 80)}); {(!tried ? $"expanded again {o.Retries} times already" : r == null ? "not the sorted base now" : r.Unchanged ? "the same chest again" : r.Why)} — the step stops as before");
+                AIPlayerSpikeMod.Log($"STORE-ROUTE {AIAgent.Cur.Name}: route step '{st.Text}' ended {trigger} ({Trim(why, 80)}); {(!tried ? $"expanded again {o.Retries} times already" : r == null ? "not the sorted base now" : r.Why)} — the step stops as before");
                 S.Plan.RouteTell(o); RouteFlush();
                 if (AIShare.OwedStoreIsRouted(o.Step)) return OwedRouteStepHeld(server, player, st, o.Step, origGoalRev);   // review-bs Q2: N3's step — held, not stopped
                 return false;
@@ -305,14 +370,14 @@ public static partial class AIPlanner
         try { if (replaced || !S.Plan.RouteWaiting()) RouteFlush(); }
         catch (Exception e) { AIPlayerSpikeMod.LogError("planner: store line flush failed", e); }
     }
-    // 4-3-5: the store: line of the originals waiting (one per plan; "" when every item went where it was named or into its role chest)
+    // 4-3-5: the store: line of the originals waiting (one per plan; "" when every item went into its role chest)
     private static void RouteFlush()
     {
         var l = S.Plan.RouteFlush();
         if (l.Count == 0) return;
         var snap = AIChestSort.StoreRouteSnap.From(l);
         string line = AIChestSort.FormatStoreRoute(snap, false);
-        AIPlayerSpikeMod.Log($"STORE-ROUTE {AIAgent.Cur.Name}: {l.Count} expansion(s) of this plan — {(line == "" ? "no event (every item where it was named or into its role chest)" : line)}");
+        AIPlayerSpikeMod.Log($"STORE-ROUTE {AIAgent.Cur.Name}: {l.Count} expansion(s) of this plan — {(line == "" ? "no event (every item into its role chest)" : line)}");
         if (!snap.IsEmpty) AddEventRecord(EventRecord.StorageStoreRouted(false, snap, S.Plan.Source), force: true);
     }
 

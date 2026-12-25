@@ -42,6 +42,7 @@ public static partial class AIPlanner
             if (r.EndSeq <= 0) r.EndSeq = AITimelineSeq.Next();
             if (r.TimelineSeq <= 0) r.TimelineSeq = r.EndSeq;
         }
+        if (r.Outcome == "blocked") r.Facility = FacilityFact(x.GoalDo, x.Ended?.Item, string.IsNullOrEmpty(x.Where) ? x.Ended?.Where : x.Where, x.Ended?.Mode);
         return r;
     }
 
@@ -127,7 +128,7 @@ public static partial class AIPlanner
                     if (HasWaitingRequest && S.Delivery.PlanSource != null && S.Delivery.PlanSource == S.Plan.Source) { S._planEndedSource = S.Plan.Source; S._owedPlanTrigger = trigger; }
                     AIPlayerSpikeMod.Log($"PLAN {AIAgent.Cur.Name}: plan of {S.Plan.Count} steps done{(S._owedPlanTrigger != null ? $" (report #{S.Delivery.ReportId} about it on the way: {trigger} owed, not sent)" : "")}");
                     if (S.Plan.Count > 1) AddEventRecord(EventRecord.PlanAllDone(S.Plan.Count, S.Plan.Source, r.Unix, r.GoalRev, causeSeq: r.TimelineSeq), force: true, preserveGoalRev: true);
-                    BagTidyPlanDone(S.Plan.Source);   // 안 쓰는 물건 정리 X2: the end report's tidy_ask mark (가), the plan's stash names end
+                    BagTidyPlanDone(S.Plan.Source);   // 안 쓰는 물건 정리 X2: the end report's tidy_ask mark (가)
                     S.Plan.Clear();
                     S._startCurrent = false; S._shareFrontPending = false;
                     break;

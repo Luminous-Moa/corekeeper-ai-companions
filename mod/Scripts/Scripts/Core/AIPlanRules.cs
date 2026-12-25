@@ -191,6 +191,21 @@ public static class AIPlanRules
         return false;
     }
 
+    // Autonomous set-refused answers that immediately queue a `retry` re-ask discard their premature first `say` so the
+    // character speaks only the settled action after re-asking. Host replies/order updates, problem reports, and grave-help
+    // situations keep immediate speech.
+    public static bool DropRefusedRetrySay(bool refusedAll, string trigger, string order, IDictionary<int, string> orders,
+        string problem, bool hasHelpGrave, bool helpGraveMarked,
+        int cut, bool goalReal, bool planActive, bool planNext, bool askedAgainAlready, bool pendingFree, bool owedPending = false)
+    {
+        if (!refusedAll || !pendingFree || owedPending) return false;
+        if (IsHostTrigger(trigger)) return false;
+        if (!string.IsNullOrEmpty(order) || (orders != null && orders.Count > 0)) return false;
+        if (!string.IsNullOrWhiteSpace(problem)) return false;
+        if (hasHelpGrave || helpGraveMarked) return false;
+        return RefusedAskAgain(cut, goalReal, planActive, planNext, askedAgainAlready, forHost: false);
+    }
+
     // 문구 BC L20 (2026-11-25; 검수 사소 5: the order said here, tested in core-tests): the next report's last_answer_rejected as the
     // handling of an answer starts it. The bridge's shape_dropped (what its shape check took out of the answer, one line a part;
     // null or "null": nothing) becomes "브리지가 답의 꼴이 틀린 부분을 뺌: …". Taken (refusedWhy null): that note alone —
@@ -205,14 +220,15 @@ public static class AIPlanRules
     }
 
     // The next report's last_answer_rejected for a cut plan: which steps were not taken and why.
-    public static string RefusedNote(IList<PlanStep> steps, int cut, string why)
+    public static string RefusedNote(IList<PlanStep> steps, int cut, string why, bool sayDropped = false)
     {
         if (steps == null || cut < 0 || cut >= steps.Count) return null;
         var left = new List<string>();
         for (int i = cut; i < steps.Count; i++) left.Add(steps[i].Text);
         string at = $"{cut + 1}단계 '{steps[cut].Text}'";
+        string tail = sayDropped ? "즉시 다시 물으므로 직전 say는 채팅에 나가지 않음" : "say와 order는 적용됨";
         return cut == 0
-            ? $"계획을 받지 않음(목표는 그대로): {at} — {why}. 받지 않은 단계: {string.Join(", ", left)}. say와 order는 적용됨"
+            ? $"계획을 받지 않음(목표는 그대로): {at} — {why}. 받지 않은 단계: {string.Join(", ", left)}. {tail}"
             : $"계획을 {cut}단계까지만 받음: {at}부터 받지 않음 — {why}. 받지 않은 단계: {string.Join(", ", left)}";
     }
 }
@@ -343,111 +359,36 @@ public sealed class AlertEventQueue<T> where T : class
     }
 }
 
-public enum ChestPlaceEventKind { Silent = 0, Allowed = 1, Skipped = 2, PlacingLost = 3 }
+public enum ChestPlaceEventKind { Silent = 0, Skipped = 2, PlacingLost = 3 }
 public enum ChestPlaceWho { Llm = 0, Host = 1, Test = 2 }
-public enum ChestSkipKind { None = 0, HasEmpty = 1, Unknown = 2, NoWant = 3, HasRoom = 4, UnclassifiedRoom = 5, OtherPlacing = 6 }
-public enum ChestAllowKind { None = 0, UnusedWait = 1, GroupFull = 2, AllFull = 3, UnclassifiedNeed = 4 }
 
-// Immutable structured fact for chest craft/place skip, allow, and placing-lost judgements.
+// Immutable structured fact for a chest craft / place passed over: another member is placing a chest at that base.
 public sealed class ChestSkipNote : IEventPayload
 {
-    private static readonly IReadOnlyList<(int X, int Y)> EmptyCoordsList = Array.AsReadOnly(new (int X, int Y)[0]);
     public static readonly ChestSkipNote Silent = new ChestSkipNote(ChestPlaceEventKind.Silent);
 
     public ChestPlaceEventKind Kind { get; }
     public ChestPlaceWho Who { get; }
-    public bool IsCraft { get; }
+    public ChestStepKind Step { get; }
     public string Item { get; }
-    public int Count { get; }
-    public ChestSkipKind SkipKind { get; }
-    public int EmptyTotal { get; }
-    public IReadOnlyList<(int X, int Y)> EmptyCoords { get; }
-    public bool EmptyMore { get; }
-    public int PlacingCount { get; }
-    public int UnknownCount { get; }
-    public ChestRoleFact RoomRole { get; }   // HasRoom: the role of the chest with room (None: a base with no roles)
-    public int RoomX { get; }
-    public int RoomY { get; }
-    public int RoomFree { get; }
-    public string RoomItem { get; }
-    public ChestAllowKind AllowKind { get; }
-    public int Group { get; }
-    public int UnusedWaiting { get; }
-    public int RoledEmpty { get; }
-    public string FullItem { get; }
     public int RepeatCount { get; }
-    public int FillPercent { get; }
-    public bool RoledBase { get; }
+    public int Placed { get; }              // the goal's chests already down, of Count
+    public int Count { get; }
     public bool IsSilent => Kind == ChestPlaceEventKind.Silent;
 
-    public ChestSkipNote(
-        ChestPlaceEventKind kind,
-        ChestPlaceWho who = ChestPlaceWho.Llm,
-        bool isCraft = false,
-        string item = "",
-        int count = 0,
-        ChestSkipKind skipKind = ChestSkipKind.None,
-        int emptyTotal = 0,
-        IReadOnlyList<(int X, int Y)> emptyCoords = null,
-        bool emptyMore = false,
-        int placingCount = 0,
-        int unknownCount = 0,
-        ChestRoleFact roomRole = null,
-        int roomX = 0,
-        int roomY = 0,
-        int roomFree = 0,
-        string roomItem = "",
-        ChestAllowKind allowKind = ChestAllowKind.None,
-        int group = -1,
-        int unusedWaiting = 0,
-        int roledEmpty = 0,
-        string fullItem = "",
-        int repeatCount = 0,
-        int fillPercent = -1,
-        bool roledBase = false)
+    public ChestSkipNote(ChestPlaceEventKind kind, ChestPlaceWho who = ChestPlaceWho.Llm, ChestStepKind step = ChestStepKind.Place, string item = "", int repeatCount = 0, int placed = 0, int count = 0)
     {
         Kind = kind;
         Who = who;
-        IsCraft = isCraft;
+        Step = step;
         Item = item ?? "";
-        Count = count;
-        SkipKind = skipKind;
-        EmptyTotal = emptyTotal;
-        if (emptyCoords == null || emptyCoords.Count == 0)
-        {
-            EmptyCoords = EmptyCoordsList;
-        }
-        else
-        {
-            var copy = new (int X, int Y)[emptyCoords.Count];
-            for (int i = 0; i < emptyCoords.Count; i++) copy[i] = emptyCoords[i];
-            EmptyCoords = Array.AsReadOnly(copy);
-        }
-        EmptyMore = emptyMore;
-        PlacingCount = placingCount;
-        UnknownCount = unknownCount;
-        RoomRole = roomRole ?? ChestRoleFact.None;
-        RoomX = roomX;
-        RoomY = roomY;
-        RoomFree = roomFree;
-        RoomItem = roomItem ?? "";
-        AllowKind = allowKind;
-        Group = group;
-        UnusedWaiting = unusedWaiting;
-        RoledEmpty = roledEmpty;
-        FullItem = fullItem ?? "";
         RepeatCount = repeatCount;
-        FillPercent = fillPercent;
-        RoledBase = roledBase;
+        Placed = placed;
+        Count = count;
     }
 
-    public ChestSkipNote WithRepeat(int repeatCount)
-    {
-        if (repeatCount < 2 || repeatCount == RepeatCount) return this;
-        return new ChestSkipNote(
-            Kind, Who, IsCraft, Item, Count, SkipKind, EmptyTotal, EmptyCoords, EmptyMore, PlacingCount,
-            UnknownCount, RoomRole, RoomX, RoomY, RoomFree, RoomItem, AllowKind, Group, UnusedWaiting, RoledEmpty, FullItem, repeatCount, FillPercent, RoledBase);
-    }
+    public ChestSkipNote WithRepeat(int repeatCount) =>
+        repeatCount < 2 || repeatCount == RepeatCount ? this : new ChestSkipNote(Kind, Who, Step, Item, repeatCount, Placed, Count);
 }
 
 public sealed class PlanStep
@@ -458,6 +399,7 @@ public sealed class PlanStep
     public int MaxCount; // gather only: explicit user ceiling; -1 is absent (Count remains a target)
     public int MaxOrder; // originating HostOrder id of the explicit ceiling; -1 asks for unambiguous resolution
     public int Keep, Slot; // inventory reserve and exact source slot; -1 when unspecified
+    public int KeepLock; // the part of Keep that is the item's lock (a code tidy step); not in Text
     public int[] Slots; // maintain repair/salvage: ordered explicit slots list; null when unspecified
     public bool All; // maintain repair: repair all items under auto-repair durability threshold
     public string From; // maintain salvage: "unused" for main-base [안 씀] chest batch salvage; null when unspecified
@@ -473,7 +415,7 @@ public sealed class PlanStep
     // that many seconds (-1 none, K4); By: who put it in ("craft-K3"); FromAbove: the upper side decided the trip (Q1 lines
     // 1 · 2 · 4 · C, no Q2). The planner copies them onto the goal (AIPlanner.ApplyStepExtras); defaults: a step as before
     public int MaxSeconds = -1; public string By; public bool FromAbove;
-    // Chest craft/place step skip mark: null = not marked; ChestSkipNote.Silent = passed over with prior judged step; else judged fact.
+    // Chest craft / place step skip mark: null = not marked; ChestSkipNote.Silent = a place whose chest craft was passed over; else judged fact.
     public ChestSkipNote ChestSkip;
     // 상자분류정리 K5 (design.md 4-3-2 1): an LLM store step into the main base (SortScope Full) marked when the plan comes — the where stays as
     // written (the report, the decision record and PlanResult show it); the step-start gate puts it into role chests. Not in Text
@@ -513,6 +455,7 @@ public sealed class PlanStep
         c.StoreRoute = src.StoreRoute;
         c.WhereByCode = src.WhereByCode;
         c.Covered = src.Covered;
+        c.KeepLock = src.KeepLock;
         c.Of = CopyOf(src.Of);
         return c;
     }
@@ -748,6 +691,21 @@ public sealed partial class AIPlanQueue
         _steps.InsertRange(index, steps);
         foreach (var st in steps) { ByCode.Add(st); CodeKind[st] = string.IsNullOrEmpty(kind) ? AIPlanCode.Prep : kind; }
         if (index < Index) Index += steps.Count;
+    }
+    // Takes out the code store steps right after the running one that are of its kind, item, bag slot and chest. How many.
+    public int DropSameStores()
+    {
+        var cur = Current; string kind = KindOf(cur);
+        if (kind == null || cur.Do != "store") return 0;
+        int n = 0;
+        while (HasNext)
+        {
+            var st = _steps[Index + 1];
+            if (KindOf(st) != kind || st.Do != cur.Do || st.Item != cur.Item || st.Slot != cur.Slot || st.Where != cur.Where) break;
+            _steps.RemoveAt(Index + 1); ByCode.Remove(st); CodeKind.Remove(st);
+            n++;
+        }
+        return n;
     }
     // P2's steps for one step of a Fill (f.Inserts) put in front of that step, and what they bring of a take's count marked on it
     // (PlanFillResult.Cover). false: the step is not in the plan (nothing put in)

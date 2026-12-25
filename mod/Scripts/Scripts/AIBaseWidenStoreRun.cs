@@ -1,7 +1,7 @@
 // AIBaseWidenStoreRun — 기지 넓히기 1차 X5 (plan-6 3.9 · 3.10 · HEAD 덧붙임; 4.2 X5): the game side of the store step. The rules are Core's
-// (AIBaseWiden.StorePick · WidenPlaceFacts · ChestSpot, AIChestSort.PlaceAllowed, AIHostUse.UseWait); this reads the base chests and acts.
+// (AIBaseWiden.StorePick · BlockOrder · ChestSpot, AIHostUse.UseWait); this reads the base chests and acts.
 //   Pick        the chest for the dug blocks: the base chests now (ChestsWhere, the contents read), which is the block chest (상자분류 on: the
-//               role [블록]; off: block_chest or the design's 블록 slot), PlaceAllowed with the widen's want (상자분류 on) → Core StorePick
+//               role [블록]; off: block_chest or the design's 블록 slot), their deposit order (상자분류 on) → Core StorePick
 //   Spot        a new block chest's tile (Core ChestSpot): within 6 of the block chest (or the base point), in the base, walkable, nothing on
 //               it, not beside a door, not the base point or its 4, not a design slot, not the job's door spots nor door_wait spots or their 4
 //   WaitOver    3.10 · A8: the host using the chest to put in — that chest only, 30 min at most (then put in: X0-7, said once)
@@ -45,25 +45,27 @@ public static class AIBaseWidenStoreRun
     /// <summary>A new chest could not be made or placed for the job: another base chest or the bag from now on (this session).</summary>
     internal static void NoMake(string id) => _noMake.Add(id ?? "");
 
-    internal static (string kind, string key) Pick(World server, Entity player, BasePlanDig d, ObjectID block, int n)
+    internal static (string kind, string key, AIShare.WidenChestFacts facts) Pick(World server, Entity player, BasePlanDig d, ObjectID block, int n)
     {
         bool sortOn = AITestSwitches.ChestSortActive;
-        HashSet<(int x, int y)> roleBlock = null; ChestPlaceDecision dec = null;
-        if (sortOn) dec = AIShare.WidenChestCheck(server, player, AIBase.ChestItem(server, player), block, n, out roleBlock);
+        var w = sortOn ? AIShare.WidenChests(server, player, block) : new AIShare.WidenChestFacts();
         var views = new List<StoreChestView>();
+        var parts = AIInventoryMenu.StoreParts(server, player, block);
+        var tail = new StackKey((int)block);
+        int stack = AIShare.StackOf(block);
         foreach (var c in AIBase.ChestsWhere(server, player, t => AIBasePlanPlace.InMain(t)))
         {
             var t = AIBody.TileOf(c.pos);
-            bool room = c.free > 0;
-            if (!room && c.items.ContainsKey(block)) room = PugDatabase.GetObjectInfo(block, 0)?.isStackable != false;
-            bool isBlock = sortOn && roleBlock != null && roleBlock.Count > 0 ? roleBlock.Contains((t.x, t.y)) : d.HasBlockChest && d.BlockChestX == t.x && d.BlockChestY == t.y || AIBasePlan.BlockSlotAt(t);
-            views.Add(new StoreChestView { Key = KeyOf(t), X = t.x, Y = t.y, Room = room, Empty = c.items.Count == 0, Block = isBlock, Dist = c.dist });
+            bool room = AIChestRoom.Fits(c.free, c.stacks, parts, tail, stack) > 0;
+            bool isBlock = w.BlockTiles.Count > 0 ? w.BlockTiles.Contains((t.x, t.y)) : d.HasBlockChest && d.BlockChestX == t.x && d.BlockChestY == t.y || AIBasePlan.BlockSlotAt(t);
+            int order = !w.Judged ? 0 : w.Order.TryGetValue((t.x, t.y), out int at) ? at : int.MaxValue;   // a chest the table does not have yet: after the others
+            views.Add(new StoreChestView { Key = KeyOf(t), X = t.x, Y = t.y, Room = room, Block = isBlock, Order = order, Dist = c.dist });
         }
         bool canMake = !_noMake.Contains(d.Id) && AIBase.ChestItem(server, player) != ObjectID.None;
-        var pick = AIBaseWiden.StorePick(views, n, sortOn, dec, canMake);
-        if (AIBaseWiden.StoreTakes(dec, pick)) AIShare.ChestTaken(dec);   // X13 (review-impl1 하7): taken only when used (no '놓는 중' from judging alone)
-        AIBasePlan.WidenChanged($"BASEWIDEN store {d.Id} {block} x{n}: {pick.kind} {pick.key}{(dec != null && dec.Checked ? $" (chestsort: {dec.Log})" : "")}");
-        return pick;
+        var pick = AIBaseWiden.StorePick(views, n, sortOn, w.Judged, w.Placing, canMake);
+        if (pick.kind == AIBaseWiden.StoreMake) AIShare.WidenMakePicked(w);
+        AIBasePlan.WidenChanged($"BASEWIDEN store {d.Id} {block} x{n}: {pick.kind} {pick.key}{(sortOn ? $" (chestsort: {(w.Judged ? w.Placing ? "another member is placing a chest" : "judged" : "table not read")})" : "")}");
+        return (pick.kind, pick.key, w);
     }
 
     /// <summary>plan-6 3.9 ChestSpot: a tile for a new block chest (null: none).</summary>
@@ -114,9 +116,9 @@ public static class AIBaseWidenStoreRun
 
 /// <summary>
 /// 기지 넓히기 1차 X5 (plan-6 3.9 · 3.10 · HEAD 덧붙임): the store step's one turn — the worker puts the dug wall blocks in its bag into the block
-/// chest (Core StorePick: 상자분류 on → its [블록] chest / an empty chest / one more chest if PlaceAllowed allows; off → the block chest / a new
+/// chest (Core StorePick: 상자분류 on → its [블록] chest / another chest with room / a new one when none has room; off → the block chest / a new
 /// one beside it (결정 19, Q1) / another base chest / the bag). A new chest: made by hand (X0-5) from the bag, placed by ChestSpot (the
-/// widen's PlaceSkill marked Judged — HEAD ④), its '놓는 중' kept (ChestPlacingBegin · ChestPlaced). The host using the chest: that chest
+/// widen's PlaceSkill marked Judged — HEAD ④), its '놓는 중' kept (WidenMakePicked · ChestPlaced). The host using the chest: that chest
 /// only waited for, 30 min at most (A8 UseWait: then put in — X0-7 a chest open on the host's screen takes it).
 /// </summary>
 public class BaseStoreSkill : BaseStepSkill
@@ -125,7 +127,7 @@ public class BaseStoreSkill : BaseStepSkill
     readonly HashSet<(int x, int y)> _takeTried = new HashSet<(int x, int y)>();   // 가방 남김 기본값 후속: the chests a chest item was taken from (once each a turn)
     Ph _ph = Ph.Next; AISkill _sub; ObjectID _block = ObjectID.None, _chestItem = ObjectID.None; float _touchAt, _waitAt = -1f;
     readonly List<ObjectID> _done = new List<ObjectID>();
-    int2 _spot; int _put, _steps;
+    int2 _spot, _chestAt; int _put, _steps;   // _chestAt: the chest the blocks go into
 
     public BaseStoreSkill(string jobId) : base(jobId, "store", "캔 블록 넣기") { }
 
@@ -149,6 +151,8 @@ public class BaseStoreSkill : BaseStepSkill
             var s = _sub; _sub = null; s.Cleanup(server);
             return Ended(server, player, d, s, s.Status == SkillStatus.Done, now);
         }
+        // the host has the picked chest open: only that is looked at until it is over, then the chest is picked again
+        if (_ph == Ph.Wait) { if (!HostDone(d)) return Wait(now); _ph = Ph.Next; }
         return Next(server, player, d, now);
     }
 
@@ -161,20 +165,20 @@ public class BaseStoreSkill : BaseStepSkill
 
     BodyInput Next(World server, Entity player, BasePlanDig d, float now)
     {
-        // the dug wall blocks in the bag (KeepFor gives 0 in store: T1 would tidy them too — this puts them in once, 결정 21)
+        // the dug wall blocks in the bag that are not locked (KeepFor gives 0 in store: T1 would tidy them too — this puts them in once, 결정 21)
         if (++_steps > 12) return Done(d);   // a safety cap on one turn (a chest that keeps no room, chests made one after another)
         _block = ObjectID.None; int n = 0;
-        foreach (var b in AIEdge.WallBlocks(server, player)) if (!_done.Contains(b.id) && AIBaseWidenSteps.IsWallItem(b.id)) { _block = b.id; n = b.n; break; }
+        foreach (var b in AIEdge.WallBlocks(server, player)) if (!_done.Contains(b.id) && AIBaseWidenSteps.IsWallItem(b.id) && AIPlanner.LockKeep(b.id.ToString()) == 0) { _block = b.id; n = b.n; break; }
         if (_block == ObjectID.None) return Done(d);
         var pick = AIBaseWidenStoreRun.Pick(server, player, d, _block, n);
         if (pick.kind == AIBaseWiden.StoreChest)
         {
             var ent = AIBaseWidenStoreRun.ChestAt(server, player, pick.key);
             if (ent == Entity.Null) { _done.Add(_block); return BodyInput.Idle; }
-            var ct = AIBaseWidenStoreRun.TileOfKey(pick.key);
-            if (!AIBaseWidenStoreRun.WaitOver(d, ct, AIBasePlan.Unix, AIHostUse.Using(AIBaseTidyRun.HostUse(), ct.x, ct.y, 1, 1)))
-                return Wait(now, $"호스트가 상자 ({ct.x},{ct.y})를 쓰는 중 — 그 상자만 기다림");
+            _chestAt = AIBaseWidenStoreRun.TileOfKey(pick.key);
+            if (!HostDone(d)) { _steps--; _ph = Ph.Wait; return Wait(now); }   // a wait is no try of the turn
             Sub(server, player, new StoreSkill(ent, _block), Ph.Store, now);
+            if (_sub != null) AIShare.WidenStoring(pick.facts, _chestAt.x, _chestAt.y);
             return BodyInput.Idle;
         }
         if (pick.kind == AIBaseWiden.StoreMake)
@@ -213,9 +217,10 @@ public class BaseStoreSkill : BaseStepSkill
     }
     static string why_(ObjectID id) => id == ObjectID.None ? "만들 수 있는 상자 없음" : "재료 부족";
 
-    BodyInput Wait(float now, string why)
+    bool HostDone(BasePlanDig d) => AIBaseWidenStoreRun.WaitOver(d, _chestAt, AIBasePlan.Unix, AIHostUse.Using(AIBaseTidyRun.HostUse(), _chestAt.x, _chestAt.y, 1, 1));
+    BodyInput Wait(float now)
     {
-        if (_waitAt < 0f || now - _waitAt > 60f) { _waitAt = now; Log($"store {_id}: {why}"); }
+        if (_waitAt < 0f || now - _waitAt > 60f) { _waitAt = now; Log($"store {_id}: 호스트가 상자 ({_chestAt.x},{_chestAt.y})를 쓰는 중 — 그 상자만 기다림"); }
         return BodyInput.Idle;
     }
 

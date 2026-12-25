@@ -231,14 +231,16 @@ public static partial class AIMaintenance
         }
     }
 
+    // The items still to be got (ToGet), as judged now.
     private static MaintenanceShortageFact BuildShortageFact(MaintenanceRequest request, LifeSelection chosen, long unix, int goalRev)
     {
         if (request == null || request.Costs == null) return null;
-        var items = new List<ShortageItemFact>();
+        var items = new List<ShortageItemFact>(); var bag = AIBody.MainCounts(request.World, request.Player);
         foreach (var c in request.Costs)
         {
-            if (c.Available >= c.Needed) continue;
-            items.Add(new ShortageItemFact { ItemId = c.Item.ToString(), Need = c.Needed, Have = c.Available, Lack = c.Needed - c.Available });
+            if (!c.ToGet) continue;
+            bag.TryGetValue(c.Item, out int inBag);
+            items.Add(new ShortageItemFact { ItemId = c.Item.ToString(), Need = c.Needed, Have = c.Available, Lack = c.Needed - c.Available, Bag = inBag });
         }
         if (items.Count == 0) return null;
         return new MaintenanceShortageFact

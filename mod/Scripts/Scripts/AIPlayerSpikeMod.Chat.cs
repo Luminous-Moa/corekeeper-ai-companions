@@ -153,14 +153,6 @@ public partial class AIPlayerSpikeMod
     // One command for the character in scope (AIAgent.Cur).
     private static void Dispatch(World server, string arg, string[] parts, int order)
     {
-        // 상자분류정리 K7 (design 5-2, review-k12 B6): /ai <member> sort now|plan|off is a host command while chestsort is active — not behind
-        // testcmds.on; off, and every other word after sort (facts): the test command below as before
-        if (arg == "sort" && AIShare.SortHostWord(parts))
-        {
-            if (_stage != Stage.Walking || _serverPlayer == Entity.Null) Reply($"AI {AiName}가 아직 들어와 있지 않습니다. ({StageText()})");
-            else AIShare.SortCommand(server, _serverPlayer, parts);
-            return;
-        }
         // a held member can always be released (hold off), also after the switch file is gone (검수 F2)
         if (AIBody.IsTestCommand(arg) && !AIBody.TestCommandsOn && !(arg == "hold" && AIAgent.Cur.Hold))
         {
@@ -251,8 +243,8 @@ public partial class AIPlayerSpikeMod
             case "unused":   // 안 쓰는 물건 정리 X5 (design 6장): /ai <member> unused facts [kind] — the gear facts read now (TEST: 실기 전 대조). Off (unused not active): the default branch as before
                 if (!AITestSwitches.ChestSortActive) goto default; if (_stage != Stage.Walking || _serverPlayer == Entity.Null) Reply($"AI {AiName}가 아직 들어와 있지 않습니다. ({StageText()})"); else AIUnusedGearFacts.Command(server, _serverPlayer, parts); break;
             case "상자":
-                // 상자분류정리 K3 (3-2 · 12장): /ai 상자 놓기 — whether one more chest may be placed at this base now (a host command, not a test
-                // one; a K7 'sort' never collides with it). Off (chestsort not active): the default branch as before
+                // 상자분류정리 K3 (3-2 · 12장): /ai 상자 놓기 — whether a chest placed at this base now would go or be passed over (a host command, not a test
+                // one). Off (chestsort not active): the default branch as before
                 if (!AITestSwitches.ChestSortActive) goto default;
                 if (order > 0 && parts.Length > 3 && parts[2] == "용도") break;   // K4: one roles change per world whichever members are named (/ai all 상자 용도 뺌 …)
                 if (_stage != Stage.Walking || _serverPlayer == Entity.Null) Reply($"AI {AiName}가 아직 들어와 있지 않습니다. ({StageText()})");

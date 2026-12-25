@@ -51,6 +51,7 @@ public static class AIActions
         ["cook"] = new AIAction { Make = c => AICook.Make(c), Stale = (w, p, c) => AICook.Stale(w, p, c) },
         ["cookwait"] = new AIAction { Make = c => new WaitSkill(c.waitSeconds) { Key = c.key }, Stale = (w, p, c) => AICook.Stale(w, p, c) },
         ["farmwait"] = new AIAction { Make = c => new WaitSkill(c.waitSeconds) { Key = c.key }, Stale = (w, p, c) => AIFarm.WaitStale(w, p, c) },
+        ["dropwait"] = new AIAction { Make = c => new WaitSkill(c.waitSeconds) { Key = c.key } },   // a place goal's facility on the ground, within reach: the game pulls it in (AIPlaceGoal.GoDrop)
         ["smelt"] = new AIAction { Make = c => AISmelt.Make(c), Stale = (w, p, c) => AISmelt.Stale(w, p, c) },   // 2026-11-08 자동 가공
         ["smeltwait"] = new AIAction { Make = c => AISmelt.Make(c), Stale = (w, p, c) => AISmelt.Stale(w, p, c) },
         ["sleep"] = new AIAction { Make = c => AIBed.Make(c), Stale = (w, p, c) => AIBed.Stale(w, p, c) },   // 2026-11-08 gap M2: a bed from the life tree
@@ -83,6 +84,7 @@ public static class AIActions
         if (s != null && !s.WorkKey.HasValue)
         {
             if (c.kind == "cookwait") s.WorkKey = FailureWorkKeyFact.Named(s.Key, "cookwait:#:#");
+            else if (c.kind == "dropwait") s.WorkKey = FailureWorkKeyFact.AtTile("dropwait:#,#", c.tile.x, c.tile.y);
             else if (c.kind == "farmwait") s.WorkKey = FailureWorkKeyFact.AtTile("farmwait:#,#", c.tile.x, c.tile.y);
             else if (c.kind == "grave" && s is GroundWaitSkill) s.WorkKey = FailureWorkKeyFact.AtTile(AIGrave.GroundKeyHead + "#,#", c.tile.x, c.tile.y);
         }

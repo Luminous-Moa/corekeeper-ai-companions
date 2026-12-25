@@ -72,8 +72,9 @@ public static class AIReadAheadFiles
 public sealed class AIReadAhead<T> where T : class
 {
     public readonly string Key, Path;
-    /// <summary>The writer's last post for the file when the read was started (0: none).</summary>
+    /// <summary>The writer's last post for the file (the latest over all the files of the work) when the read was started (0: none).</summary>
     public readonly long Seq;
+    private readonly string[] _more;   // the work's other files (null: Path alone)
     private readonly object _gate = new object();
     private bool _done;
 
@@ -88,13 +89,22 @@ public sealed class AIReadAhead<T> where T : class
 
     public bool Done { get { lock (_gate) return _done; } }
 
-    private AIReadAhead(string key, string path, long seq) { Key = key; Path = path; Seq = seq; }
+    private AIReadAhead(string key, string path, AIRecordWriter writer, string[] more = null) { Key = key; Path = path; _more = more; Seq = LastSeq(writer); }
+
+    // The writer's numbers grow over all files: the largest over these files changes when any of them is posted.
+    private long LastSeq(AIRecordWriter writer)
+    {
+        if (writer == null) return 0;
+        long seq = writer.LastSeq(Path);
+        if (_more != null) foreach (var p in _more) seq = Math.Max(seq, writer.LastSeq(p));
+        return seq;
+    }
 
     /// <summary>Main thread: the read starts on a pool thread (run: tests may hand another way to start it).</summary>
     public static AIReadAhead<T> Start(AIRecordWriter writer, string key, string path, Func<string, T> parse,
         int writerWaitMs = 5000, Func<string, bool> exists = null, AIReadAheadFiles.ReadText read = null, Action<Action> run = null)
     {
-        var a = new AIReadAhead<T>(key, path, writer != null ? writer.LastSeq(path) : 0);
+        var a = new AIReadAhead<T>(key, path, writer);
         exists = exists ?? File.Exists; read = read ?? AIReadAheadFiles.Disk;
         Action work = () => a.Work(writer, parse, writerWaitMs, exists, read);
         try
@@ -109,10 +119,11 @@ public sealed class AIReadAhead<T> where T : class
     /// <summary>mainfile (2026-11-16, 주스레드-파일작업): Start with the caller's own work after the writer's wait for path — a
     /// load of several files (AIBase: bases.json and, the first time, the members' memory files; AIExperience: the fight
     /// tally over events*.jsonl). Its result is Value (Present true); an exception it throws is Error and Back ("the read
-    /// failed (…)": TryTake false). The work runs on the pool thread: nothing of Unity, no log.</summary>
-    public static AIReadAhead<T> StartWork(AIRecordWriter writer, string key, string path, Func<T> work, int writerWaitMs = 5000, Action<Action> run = null)
+    /// failed (…)": TryTake false). The work runs on the pool thread: nothing of Unity, no log.
+    /// more: other files the work reads whose posts count as path's do (waited for before, refused at the take after).</summary>
+    public static AIReadAhead<T> StartWork(AIRecordWriter writer, string key, string path, Func<T> work, int writerWaitMs = 5000, Action<Action> run = null, string[] more = null)
     {
-        var a = new AIReadAhead<T>(key, path, writer != null ? writer.LastSeq(path) : 0);
+        var a = new AIReadAhead<T>(key, path, writer, more);
         Action w = () => a.OwnWork(writer, work, writerWaitMs);
         try
         {
@@ -206,7 +217,7 @@ public sealed class AIReadAhead<T> where T : class
     public bool TryTake(AIRecordWriter writer, int waitMs, out double waitedMs, out string why)
     {
         waitedMs = 0; why = null;
-        if (writer != null && writer.LastSeq(Path) != Seq) { why = "written since the read ahead"; return false; }
+        if (writer != null && LastSeq(writer) != Seq) { why = "written since the read ahead"; return false; }
         if (!Done)
         {
             long t0 = Stopwatch.GetTimestamp();
@@ -215,7 +226,7 @@ public sealed class AIReadAhead<T> where T : class
             if (!ended) { why = $"the read ahead did not end in {waitMs} ms"; return false; }
         }
         lock (_gate) { if (Back != null) { why = Back; return false; } }
-        if (writer != null && writer.LastSeq(Path) != Seq) { why = "written since the read ahead"; return false; }
+        if (writer != null && LastSeq(writer) != Seq) { why = "written since the read ahead"; return false; }
         return true;
     }
 }

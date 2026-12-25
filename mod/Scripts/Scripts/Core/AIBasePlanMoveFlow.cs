@@ -653,12 +653,18 @@ public static partial class AIBasePlanMove
     /// <summary>4.5 (고침 2 확인4, H25): the placing at (x, y) of item is a person's object being moved — a move in its place (the target
     /// slot's anchor) or restore (its own tile) phase, that item, origin unknown. Then PlaceSkill's four records are written as a
     /// person's (not this member's); anything else (the same item to another tile, an AI's object) as before.</summary>
-    public static bool MovedOrigin(BasePlanRecord r, int x, int y, string item)
+    public static bool MovedOrigin(BasePlanRecord r, int x, int y, string item) => Placing(r, x, y, item, m => m.Origin == BasePlanMove.OwnerUnknown);
+    /// <summary>The placing at (x, y) of item is a move's own (its target or its own tile), whoever's the object is.</summary>
+    public static bool PlacedByMove(BasePlanRecord r, int x, int y, string item) => Placing(r, x, y, item, m => true);
+    /// <summary>The move's object is on its own tile (EntX, EntY) or was taken off it just now: not carried or in a grave yet (a carried one's
+    /// tile can be another one it is to be put down on).</summary>
+    public static bool FromItsTile(BasePlanMove m) => m.State != BasePlanMove.Carry && m.State != BasePlanMove.Grave;
+    static bool Placing(BasePlanRecord r, int x, int y, string item, Func<BasePlanMove, bool> which)
     {
         if (r == null || string.IsNullOrEmpty(item)) return false;
         foreach (var m in r.Moves)
         {
-            if (m.Origin != BasePlanMove.OwnerUnknown || m.Item != item || !Held(m)) continue;
+            if (!which(m) || m.Item != item || !Held(m)) continue;
             if (m.Phase == "restore" && m.EntX == x && m.EntY == y) return true;
             if (m.Phase == "place") { var t = SlotOf(r, m.To); if (t != null && t.X == x && t.Y == y) return true; }
         }

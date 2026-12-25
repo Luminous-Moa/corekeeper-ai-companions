@@ -483,7 +483,6 @@ public static partial class AIFarm
             if (buf[i].objectID == ObjectID.None) continue;
             ObjectInfo info = PugDatabase.GetObjectInfo(buf[i].objectID, buf[i].variation);
             if (info == null || info.objectType != ObjectType.Hoe) continue;
-            if (AIShare.SortCarried(buf, buf[i].objectID)) continue;   // 상자분류정리 K7 review-k7b N2: a sort carry is no tool of mine (off: never)
             if (!PlayerController.ItemIsBroken(buf[i].objectData)) return buf[i].objectID;
         }
         return ObjectID.None;
@@ -502,7 +501,6 @@ public static partial class AIFarm
             if (buf[i].objectID == ObjectID.None) continue;
             ObjectInfo info = PugDatabase.GetObjectInfo(buf[i].objectID, buf[i].variation);
             if (info == null || info.objectType != ObjectType.WaterCan) continue;
-            if (AIShare.SortCarried(buf, buf[i].objectID)) continue;   // 상자분류정리 K7 review-k7b N2: a sort carry is no tool of mine (off: never)
             if (PlayerController.ItemIsBroken(buf[i].objectData)) continue;
             id = buf[i].objectID; water = buf[i].amount; slot = i;
             max = CanCapacity(server, id);
@@ -1162,7 +1160,6 @@ public static partial class AIFarm
         {
             if (!AIInventory.Read(w, p, i, out var x) || x.objectID == ObjectID.None) continue;
             var info = PugDatabase.GetObjectInfo(x.objectID, x.variation);
-            if (AIShare.SortCarried(w, p, x.objectID)) continue;   // 상자분류정리 K7 review-k7b N2: a sort carry is no tool of mine (off: never)
             if (info != null && info.objectType == ObjectType.Seeder && !PlayerController.ItemIsBroken(x.objectData)) result.Add(new SeedSlot { slot = i, item = x });
         }
         return result;

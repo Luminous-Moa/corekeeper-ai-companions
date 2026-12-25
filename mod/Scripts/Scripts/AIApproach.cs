@@ -36,6 +36,6 @@ public static class AIApproach
         }
     }
 
-    public static AICandidate WalkCandidate(int2 stand, string what, bool progress, WalkTargetKind walkTarget = WalkTargetKind.None) =>
-        new AICandidate { kind = "dig", key = $"dig:{stand.x},{stand.y}", tile = stand, digWall = false, digArrive = AIPlaces.StandWalkArrive, targetLabel = what, walkTarget = walkTarget, progress = progress };
+    public static AICandidate WalkCandidate(int2 stand, string what, bool progress, WalkTargetKind walkTarget = WalkTargetKind.None, bool walkOnly = false) =>
+        new AICandidate { kind = "dig", key = $"dig:{stand.x},{stand.y}", tile = stand, digWall = false, digWalkOnly = walkOnly, digArrive = AIPlaces.StandWalkArrive, targetLabel = what, walkTarget = walkTarget, progress = progress };
 }

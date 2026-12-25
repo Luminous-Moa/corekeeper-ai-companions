@@ -287,6 +287,8 @@ public static partial class AIPlanner
         return _coopBoard.SnapshotFor(memberId, now, MemberNameOf);
     }
 
+    internal static bool IsMyEscortGrave(int gx, int gy) => _coopBoard.IsActiveEscortGrave(AIAgent.Cur?.Id, gx, gy);
+
     internal static void OnCoopGraveOpened(string byId, int gx, int gy, float now)
     {
         if (string.IsNullOrEmpty(byId)) return;
@@ -380,17 +382,11 @@ public static partial class AIPlanner
         Entity player,
         List<CoopInput> inputs,
         string decision,
-        List<PlanStep> steps,
-        int cut,
         bool talkOnly,
         bool refusedAll,
-        float now,
-        out bool coopRefusedSet,
-        out string coopRefusedWhy)
+        float now)
     {
         _ansCoopTxn = null;
-        coopRefusedSet = false;
-        coopRefusedWhy = null;
         var cur = AIAgent.Cur;
         if (cur == null || inputs == null || inputs.Count == 0) return;
 
@@ -400,8 +396,6 @@ public static partial class AIPlanner
             cur.Name,
             inputs,
             decision,
-            steps,
-            cut,
             talkOnly,
             refusedAll,
             CollectOnlineMembers(),
@@ -411,10 +405,7 @@ public static partial class AIPlanner
             (string w, out int gx, out int gy) => TryResolveActiveGrave(server, w, out gx, out gy),
             AITimelineSeq.Next,
             NoteRejected,
-            (op, res) => AIPlayerSpikeMod.Log($"COOP {cur.Name}: {op} [{res.RequestId}] applied"),
-            out coopRefusedSet,
-            out coopRefusedWhy,
-            AITeammates.NormalizeTargetWhere);
+            (op, res) => AIPlayerSpikeMod.Log($"COOP {cur.Name}: {op} [{res.RequestId}] applied"));
         if (decision != "set") LinkEscortGrave(server);
     }
 

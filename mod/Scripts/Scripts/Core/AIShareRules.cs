@@ -1,4 +1,4 @@
-// AIShareRules — 공용생활(shared base life) rules that are one definition each: the 'surplus' table (단 한 곳), the claim
+// AIShareRules — 공용생활(shared base life) rules that are one definition each: the 'surplus' of a bag item (단 한 곳), the claim
 // scope knob, the constants, the draw check before a recipe button (M4) and the tidy plan
 // (2026-11-12 공용생활 설계 design.md 1-3-2 · 1-8 · 5, §11 N-2; session 코어키퍼-AI-캐릭터). Unity-free (core-tests SHARE · DRAW ·
 // TIDY); the game reads are in AIShare.cs.
@@ -20,9 +20,9 @@ public enum ClaimScopeKind { WholePlan, NextSteps, UntilNextUse }
 // draws from without walking (a chest with no way counts)
 public enum ShareSource { Now, Station, Near }
 
-// 5-1: what kind of thing a bag item is, for the surplus table (the same split as AIBase.StorableKind).
-// 안 쓰는 물건 정리 X1 (design.md 2-1): Special — the grave item, unique crafting parts, key items, pets (while chest sorting is active; off they
-// are Other through KeepAlways, as before). At the end, so the other kinds keep their numbers.
+// 5-1: what kind of thing a bag item is (the same split as AIBase.StorableKind).
+// 안 쓰는 물건 정리 X1 (design.md 2-1): Special — the grave item, unique crafting parts, key items, pets. At the end, so the other kinds keep
+// their numbers.
 public enum ShareKind { Material, Block, Food, Torch, Seed, Healing, Tool, Weapon, Armor, Accessory, Station, Chest, Explosive, Other, Special }
 
 // One item's counts against the shared stock for one member (1-5, 1-7). UsableNow / UsableWithComing are the pool no
@@ -53,10 +53,8 @@ public sealed class TidyItem
     public string Item = ""; public ShareKind Kind;
     public int Bag, PlanNeed, Owed;
     public bool NeedUnknown;     // a later step of unknown cost may use it (maintain upgrade, repair of unknown cost, cook): stays in the bag (I5)
-    public bool On; public int Stash = AIBagStash.NoStash;
-    // crossfill X6 (2026-11-24 물건너기 설계 4-2 · 12절): the fill blocks' share of the 200 carried (0: none) — a keep the default
-    // gives way to: the LLM's stash wins over it (12절 3), the plan's need and the widen keep come on top
-    public int FillKeep;
+    // the item's lock: 0 none, AIBagLock.All every one stays, n that many stay on top of the plan's need, what is owed and DebtKeep
+    public int Lock;
     // Wall blocks reserved for pending dig-fill debt rows.
     public int DebtKeep;
 }
@@ -79,18 +77,29 @@ public readonly struct TidyBagNeeds
         return AIShareRules.PlanTaken(ended);
     }
 
-    // Only the private walk calculated for this tidy may be adjusted here.
-    public static void ProtectLater(IList<PlanStep> rest, ShareWalk walk, Func<PlanStep, string> itemId)
+    // Only the private walk calculated for this tidy may be adjusted here. itemId: the item a use / store step names, a store naming only a
+    // slot the item in it (null: none); ingredients: the bag's cooking ingredients.
+    public static void ProtectLater(IList<PlanStep> rest, ShareWalk walk, Func<PlanStep, string> itemId, Func<IEnumerable<string>> ingredients)
     {
         foreach (var step in rest)
         {
-            if (step == null || (step.Do != "use" && step.Do != "store") || AIInventoryGoalForm.NoItem(step.Item)) continue;
+            if (step == null) continue;
+            if (PicksIngredient(step)) { walk.UnknownNeed.UnionWith(ingredients()); continue; }
+            if (step.Do != "use" && step.Do != "store" || AIInventoryGoalForm.NoItem(step.Item) && (step.Do == "use" || step.Slot < 0)) continue;
             if (step.Do == "use" && AIInventoryGoalForm.Check(step) != null) continue;
             string item = itemId(step);
             if (string.IsNullOrEmpty(item)) continue;
             if (step.Do == "store" || step.Slot >= 0) walk.UnknownNeed.Add(item);
             else walk.LaterBagUse[item] = (walk.LaterBagUse.TryGetValue(item, out int n) ? n : 0) + 1;
         }
+    }
+
+    // a cook step that puts an ingredient it does not name (fill takes one, put two; no mode may put)
+    private static bool PicksIngredient(PlanStep s)
+    {
+        string mode = AILifeGoalForm.Text(s.Mode);
+        if (s.Do != "cook" || mode == "take" || mode == "wait") return false;
+        return AIInventoryGoalForm.NoItem(s.Item) || mode != "fill" && AIInventoryGoalForm.NoItem(s.Second);
     }
 
     public TidyItem Row(string item, ShareKind kind, int bag, int owed, out int took)
@@ -109,6 +118,7 @@ public sealed class TidyPut
 {
     public string Item = "";
     public int Keep, Put;
+    public int Lock;   // the part of Keep that is the item's lock
     public int KeepFrom(int total) => Math.Max(Keep, total - Put);
 }
 
@@ -170,59 +180,21 @@ public static class AIShareRules
     // (T1 · T2) is the one shared base radius — the deposit chests' own (was 12: a member working 12–20 tiles out kept its owed long)
     public const float TidyRadius = BaseChestRadius;
 
-    // ---- 5-1: '남는 자원' — the one definition. Material / Block: none kept beyond the plan; Food 5, Torch 10 kept; -1 = all stay in the bag
-    public static readonly Dictionary<ShareKind, int> KeepInBag = new Dictionary<ShareKind, int>
-    {
-        [ShareKind.Material] = 0, [ShareKind.Block] = 0, [ShareKind.Food] = 5, [ShareKind.Torch] = 10,
-        [ShareKind.Seed] = -1, [ShareKind.Healing] = -1, [ShareKind.Tool] = -1, [ShareKind.Weapon] = -1, [ShareKind.Armor] = -1, [ShareKind.Accessory] = -1,
-        [ShareKind.Station] = -1, [ShareKind.Chest] = -1, [ShareKind.Explosive] = -1, [ShareKind.Other] = -1,
-    };
-    public static int Keep(ShareKind k) => KeepInBag.TryGetValue(k, out int v) ? v : -1;
-    // 안 쓰는 물건 정리 X1 (design.md 2-1, 결정 N1·음식·횃불·N4·N5): the table while chest sorting is active — the defaults only, for what the LLM
-    // did not name: materials and blocks in (as before), torches in (0: "횃불도 들고다니게 하지 마"), the grave item, unique parts, key
-    // items and pets in (Special 0: "상자에 정리"), food stays (-1: "코드로 강제하긴 좀 그렇네"). 가방 남김 기본값 (사용자 결정 2026-11-24
-    // "씨앗 상자 폭탄 그 밖까지 전부 가방에 남기지 않도록 하자"): seeds, chests, explosives and Other in too (0, were -1). What stays
-    // unless the LLM names it: food, healing items and stations (-1); gear by its own answer
-    public static readonly Dictionary<ShareKind, int> KeepInBagOn = new Dictionary<ShareKind, int>
-    {
-        [ShareKind.Material] = 0, [ShareKind.Block] = 0, [ShareKind.Food] = -1, [ShareKind.Torch] = 0, [ShareKind.Special] = 0,
-        [ShareKind.Seed] = 0, [ShareKind.Healing] = -1, [ShareKind.Tool] = -1, [ShareKind.Weapon] = -1, [ShareKind.Armor] = -1, [ShareKind.Accessory] = -1,
-        [ShareKind.Station] = -1, [ShareKind.Chest] = 0, [ShareKind.Explosive] = 0, [ShareKind.Other] = 0,
-    };
-    public static int KeepOn(ShareKind k) => KeepInBagOn.TryGetValue(k, out int v) ? v : -1;
-    // gear is judged by the gear answer (묶음 ②, N3), never by stash: it stays in the bag here whatever the stash says
+    // gear is moved by the gear answer (묶음 ②, N3) only: a store that names no item leaves it in the bag
     public static bool IsGearKind(ShareKind k) => k == ShareKind.Tool || k == ShareKind.Weapon || k == ShareKind.Armor || k == ShareKind.Accessory;
-    // N4 · N5: the grave item and unique crafting parts (the old KeepAlways), key items (ObjectType KeyItem) and pets (Pet)
-    public static bool IsSpecial(string item, string objectType) => KeepAlways(item, objectType) || objectType == "KeyItem" || objectType == "Pet";
+    // N4 · N5: the grave item (a player's grave got back as an item), the unique crafting pieces (quest / boss parts, ObjectType
+    // UniqueCraftingComponent), key items (KeyItem) and pets (Pet)
+    public static bool IsSpecial(string item, string objectType)
+        => item == AIGraveRules.GraveItem || objectType == "UniqueCraftingComponent" || objectType == "KeyItem" || objectType == "Pet";
 
-    // what of one item stays in the bag there, before the plan's need and what is owed (-1: all of it). Not On: the old table. The
-    // LLM's stash wins over every default (n kept, true = 0, false = all stay) — never over the plan's need, what is owed or what is
-    // carried (taken out before: SurplusOf, the bag count)
-    public static int KeepOf(TidyItem t)
-    {
-        if (t == null) return -1;
-        if (!t.On) return WithFill(Keep(t.Kind), t);
-        if (IsGearKind(t.Kind)) return -1;
-        if (t.Stash != AIBagStash.NoStash) return t.Stash < 0 ? -1 : t.Stash;
-        return WithFill(KeepOn(t.Kind), t);
-    }
-    // crossfill X6: a kept kind keeps at least the fill blocks' share (none: the keep as before; -1 all stay stays)
-    static int WithFill(int keep, TidyItem t) => keep < 0 || t.FillKeep <= 0 ? keep : Math.Max(keep, t.FillKeep);
+    // ---- 5-1: '남는 자원' — the one definition
+    // what of one item stays in the bag before the plan's need and what is owed (-1: all of it): gear all, else its lock
+    public static int KeepOf(TidyItem t) => t == null || IsGearKind(t.Kind) ? -1 : t.Lock;
+    // what of it a store that names no item puts in: none when a later step may use it at an unknown cost or all of it stays
     public static int SurplusOf(TidyItem t)
     {
         int keep = KeepOf(t);
-        return t.NeedUnknown || keep < 0 ? 0 : Math.Max(0, t.Bag - Math.Max(0, t.Owed) - Math.Max(0, t.PlanNeed) - keep - Math.Max(0, t.DebtKeep));
-    }
-    // 실기 1판 D5 (seg-k-sp-l1-try2 t=1795.7: the T1 tidy put PlayerGrave 1 into the shared chest): what is never surplus whatever
-    // its storable kind — the grave item (a player's grave got back as an item; the base's own tidy stores it, AIBase.StorableKind)
-    // and the unique crafting pieces (quest / boss parts, ObjectType UniqueCraftingComponent): ShareKind.Other, all stay in the bag
-    public static bool KeepAlways(string item, string objectType) => item == AIGraveRules.GraveItem || objectType == "UniqueCraftingComponent";
-    // what of one bag item goes into a shared chest: none when a later step may use it at an unknown cost or the kind stays
-    // in the bag; else the bag less what is owed (deposited apart), what the plan still needs and what the kind keeps
-    public static int Surplus(ShareKind k, int bag, int planNeed, int owed, bool needUnknown)
-    {
-        int keep = Keep(k);
-        return needUnknown || keep < 0 ? 0 : Math.Max(0, bag - Math.Max(0, owed) - Math.Max(0, planNeed) - keep);
+        return keep < 0 || t.NeedUnknown ? 0 : Math.Max(0, t.Bag - Math.Max(0, t.Owed) - Math.Max(0, t.PlanNeed) - keep - Math.Max(0, t.DebtKeep));
     }
 
     // 5-1 (G3): what the rest of the plan needs of item in the bag — the most of what later steps take from the bag
@@ -257,11 +229,10 @@ public static class AIShareRules
         foreach (var t in bag)
         {
             if (t == null || string.IsNullOrEmpty(t.Item) || failed != null && failed.Contains(t.Item)) continue;
-            bool useNew = t.On || t.FillKeep > 0 || t.DebtKeep > 0;
-            int put = useNew ? SurplusOf(t) : Surplus(t.Kind, t.Bag, t.PlanNeed, t.Owed, t.NeedUnknown);
+            int put = SurplusOf(t);
             if (put <= 0) continue;
-            // keep = what stays in the bag: the plan's need, the kind's keep, owed, and wall debt keep
-            res.Add(new TidyPut { Item = t.Item, Keep = Math.Max(0, t.PlanNeed) + Math.Max(0, useNew ? KeepOf(t) : Keep(t.Kind)) + Math.Max(0, t.Owed) + Math.Max(0, t.DebtKeep), Put = put });
+            // keep = what stays in the bag: the plan's need, the lock, owed, and wall debt keep
+            res.Add(new TidyPut { Item = t.Item, Keep = Math.Max(0, t.PlanNeed) + t.Lock + Math.Max(0, t.Owed) + Math.Max(0, t.DebtKeep), Put = put, Lock = t.Lock });
         }
         res.Sort((a, b) => string.CompareOrdinal(a.Item, b.Item));
         return res;

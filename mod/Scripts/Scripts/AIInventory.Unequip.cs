@@ -90,17 +90,24 @@ public static partial class AIInventory
         kind = UnequipBlockKind.NoRoom;
     }
 
+    // the slot of entity that item goes into: the first it stacks on, else the first empty one (-1: none). room: how many that slot takes
     internal static int Destination(World world, Entity entity, ContainedObjectsBuffer item, bool mainOnly, out int room)
     {
         room = 0; var em = world.EntityManager;
         if (!em.Exists(entity) || !em.HasBuffer<InventoryBuffer>(entity) || !em.HasBuffer<ContainedObjectsBuffer>(entity)) return -1;
         var inventories = em.GetBuffer<InventoryBuffer>(entity, true); int start = mainOnly ? MainStart(world, entity) : inventories.Length > 0 ? inventories[0].startIndex : 0;
         int end = mainOnly ? MainEnd(world, entity) : inventories.Length > 0 ? inventories[0].startIndex + inventories[0].size : 0;
+        int empty = -1;
         for (int i = start; i < end; i++)
         {
-            if (Read(world, entity, i, out var existing) && (room = SlotRoom(world, entity, i, item, existing)) > 0) return i;
+            if (!Read(world, entity, i, out var existing)) continue;
+            int n = SlotRoom(world, entity, i, item, existing);
+            if (n <= 0 || existing.objectID == ObjectID.None && empty >= 0) continue;
+            room = n;
+            if (existing.objectID != ObjectID.None) return i;
+            empty = i;
         }
-        return -1;
+        return empty;
     }
     internal static bool HasStoreRoom(World world, Entity chest, ContainedObjectsBuffer item) =>
         item.objectID != ObjectID.None && Destination(world, chest, item, false, out int room) >= 0 && room > 0;
@@ -227,7 +234,7 @@ public static partial class AIInventory
         return null;
     }
 
-    private const int MaxStackAmount = 9999;
+    internal const int MaxStackAmount = 9999;
 
     private static bool TryFindWritableInventory(DynamicBuffer<InventoryBuffer> inventories, int slot, out int invIdx)
     {
@@ -252,6 +259,9 @@ public static partial class AIInventory
         if (existing.objectID == ObjectID.None) return stack ? MaxStackAmount : 1;
         return stack && Identity(existing, item) ? System.Math.Max(0, MaxStackAmount - existing.amount) : 0;
     }
+
+    // what must be the same for two slots to stack (Identity's values)
+    internal static StackKey KeyOf(ContainedObjectsBuffer x) => new StackKey((int)x.objectID, x.variation, x.auxDataIndex);
 
     private static int CarriedDestination(World world, Entity player, ContainedObjectsBuffer item, out int room)
     {

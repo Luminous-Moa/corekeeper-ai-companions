@@ -77,7 +77,7 @@ export function readGearFacts(gearFacts) {
         slot: int(x.shortages.slot, -1),
         list: x.shortages.list
           .filter((s) => isObj(s) && typeof s.item === 'string' && s.item)
-          .map((s) => ({ item: s.item, need: int(s.need, 0), have: int(s.have, 0), lack: int(s.lack, 0) })),
+          .map((s) => ({ item: s.item, need: int(s.need, 0), have: int(s.have, 0), lack: int(s.lack, 0), bag: int(s.bag, int(s.have, 0)) })),
       } : null;
       const firstRepair = {
         shown: !!x.first_repair.shown,

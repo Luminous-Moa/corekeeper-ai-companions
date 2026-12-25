@@ -8,11 +8,8 @@ public enum StorageEventKind
     BaseWidenStoreNoChest = 1,
     DepositWaitFailed = 2,
     ChestPlaceSkipped = 3,
-    ChestPlaceAllowed = 4,
     ChestPlacingLost = 5,
     StationPlaceReduced = 6,
-    StashPlanRefused = 7,
-    StashApplied = 8,
     OwedStoreHeld = 9,
     OwedStoreSplitHeld = 10,
     DepositOwedPending = 11,
@@ -23,8 +20,6 @@ public enum StorageEventKind
     GearMarkCleared = 16,
     GearAnswerApplied = 17,
     UnusedChestGone = 18,
-    UnusedCarryChanged = 19,
-    UnusedCarryStored = 20,
     GearMoveDeferred = 21,
     UnusedNoRoom = 22,
     GearStepSkipped = 23,
@@ -32,14 +27,14 @@ public enum StorageEventKind
     TidyMoved = 25,
     TidyFailed = 26,
     TidySpecialMissing = 27,
-    StashPlanKept = 28,
     DeferLetGo = 29,
     DepositNoChest = 30,
     DepositOverflow = 31,
     StoreNoRoom = 32,
     TidyNoChest = 33,
     UnusedChestAssigned = 34,
-    TidyQuickStack = 35
+    TidyQuickStack = 35,
+    LockRefused = 36
 }
 
 public sealed class BaseWidenStoreNoChestPayload : IEventPayload
@@ -109,26 +104,13 @@ public sealed class StationPlaceReducedPayload : IEventPayload
     }
 }
 
-public sealed class StashAppliedPayload : IEventPayload
+public sealed class LockRefusedPayload : IEventPayload
 {
-    private static readonly IReadOnlyList<(string RawKey, int Keep)> EmptyTaken = Array.AsReadOnly(new (string, int)[0]);
+    public IReadOnlyList<LockRefusal> Refused { get; }
 
-    public IReadOnlyList<(string RawKey, int Keep)> Taken { get; }
-    public IReadOnlyList<StashRefusal> Refused { get; }
-
-    public StashAppliedPayload(IReadOnlyList<(string RawKey, int Keep)> taken, IReadOnlyList<StashRefusal> refused)
+    public LockRefusedPayload(IReadOnlyList<LockRefusal> refused)
     {
-        if (taken == null || taken.Count == 0)
-        {
-            Taken = EmptyTaken;
-        }
-        else
-        {
-            var copy = new (string, int)[taken.Count];
-            for (int i = 0; i < taken.Count; i++) copy[i] = (taken[i].RawKey ?? "", taken[i].Keep);
-            Taken = Array.AsReadOnly(copy);
-        }
-        Refused = EventLists.Of(refused, new StashRefusal("", StashRefuseKind.BadForm));
+        Refused = EventLists.Of(refused, new LockRefusal("", LockRefuseKind.BadForm));
     }
 }
 
@@ -241,7 +223,7 @@ public sealed class StoreRoutedPayload : IEventPayload
     public StoreRoutedPayload(bool isHost, AIChestSort.StoreRouteSnap snap)
     {
         IsHost = isHost;
-        Snap = snap ?? new AIChestSort.StoreRouteSnap(false, "", ChestRoleFact.None, false, false, null, null, 0);
+        Snap = snap ?? new AIChestSort.StoreRouteSnap(false, false, null, null, 0);
     }
 }
 
@@ -303,41 +285,17 @@ public sealed class UnusedChestGonePayload : IEventPayload
     }
 }
 
-public sealed class UnusedCarryChangedPayload : IEventPayload
-{
-    public string Item { get; }
-
-    public UnusedCarryChangedPayload(string item)
-    {
-        Item = item ?? "";
-    }
-}
-
-public sealed class UnusedCarryStoredPayload : IEventPayload
-{
-    public string Item { get; }
-    public string DestWhere { get; }
-    public string PlannedChest { get; }
-    public bool MatchedPlanned { get; }
-
-    public UnusedCarryStoredPayload(string item, string destWhere, string plannedChest, bool matchedPlanned)
-    {
-        Item = item ?? "";
-        DestWhere = destWhere ?? "";
-        PlannedChest = plannedChest ?? "";
-        MatchedPlanned = matchedPlanned;
-    }
-}
-
 public sealed class UnusedNoRoomPayload : IEventPayload
 {
     public int WaitingCount { get; }
     public bool HasUnusedChest { get; }
+    public bool InBag { get; }   // the pieces are in the member's bag (else in the base's chests)
 
-    public UnusedNoRoomPayload(int waitingCount, bool hasUnusedChest = false)
+    public UnusedNoRoomPayload(int waitingCount, bool hasUnusedChest = false, bool inBag = false)
     {
         WaitingCount = waitingCount;
         HasUnusedChest = hasUnusedChest;
+        InBag = inBag;
     }
 }
 
@@ -410,18 +368,6 @@ public sealed class TidySpecialMissingPayload : IEventPayload
     public TidySpecialMissingPayload(string item)
     {
         Item = item ?? "";
-    }
-}
-
-public sealed class StashPlanKeptPayload : IEventPayload
-{
-    public string Item { get; }
-    public int KeptCount { get; }
-
-    public StashPlanKeptPayload(string item, int keptCount)
-    {
-        Item = item ?? "";
-        KeptCount = keptCount;
     }
 }
 
@@ -532,9 +478,7 @@ public sealed partial class EventRecord
     public static EventRecord StorageChestPlace(ChestSkipNote note, string causeId = "", long unix = 0, int goalRev = 0)
     {
         var n = note ?? ChestSkipNote.Silent;
-        StorageEventKind sub = n.Kind == ChestPlaceEventKind.Allowed ? StorageEventKind.ChestPlaceAllowed
-            : n.Kind == ChestPlaceEventKind.PlacingLost ? StorageEventKind.ChestPlacingLost
-            : StorageEventKind.ChestPlaceSkipped;
+        StorageEventKind sub = n.Kind == ChestPlaceEventKind.PlacingLost ? StorageEventKind.ChestPlacingLost : StorageEventKind.ChestPlaceSkipped;
         return new EventRecord(EventKind.StorageEvent, unix: unix, goalRev: goalRev, causeId: causeId ?? "", subKind: (int)sub, payload: n);
     }
 
@@ -556,16 +500,8 @@ public sealed partial class EventRecord
             subKind: (int)StorageEventKind.StationPlaceReduced,
             payload: new StationPlaceReducedPayload(stationKind, origCount, newCount, newIdleStations));
 
-    public static EventRecord StorageStashPlanRefused(int answerReport, long unix = 0, int goalRev = 0)
-        => new EventRecord(EventKind.StorageEvent, unix: unix, goalRev: goalRev, answerReport: answerReport, subKind: (int)StorageEventKind.StashPlanRefused);
-
-    public static EventRecord StorageStashApplied(
-        int answerReport,
-        IReadOnlyList<(string RawKey, int Keep)> taken,
-        IReadOnlyList<StashRefusal> refused,
-        long unix = 0,
-        int goalRev = 0)
-        => new EventRecord(EventKind.StorageEvent, unix: unix, goalRev: goalRev, answerReport: answerReport, subKind: (int)StorageEventKind.StashApplied, payload: new StashAppliedPayload(taken, refused));
+    public static EventRecord StorageLockRefused(int answerReport, IReadOnlyList<LockRefusal> refused, long unix = 0, int goalRev = 0)
+        => new EventRecord(EventKind.StorageEvent, unix: unix, goalRev: goalRev, answerReport: answerReport, subKind: (int)StorageEventKind.LockRefused, payload: new LockRefusedPayload(refused));
 
     public static EventRecord StorageOwedStoreHeld(OwedStoreHeldFact fact, string causeId = "", long unix = 0, int goalRev = 0)
         => new EventRecord(EventKind.StorageEvent, unix: unix, goalRev: goalRev, causeId: causeId ?? "", subKind: (int)StorageEventKind.OwedStoreHeld, payload: fact ?? OwedStoreHeldFact.Error);
@@ -602,17 +538,11 @@ public sealed partial class EventRecord
     public static EventRecord StorageUnusedChestGone(string item, int slot, long unix = 0, int goalRev = 0)
         => new EventRecord(EventKind.StorageEvent, unix: unix, goalRev: goalRev, subKind: (int)StorageEventKind.UnusedChestGone, payload: new UnusedChestGonePayload(item, slot));
 
-    public static EventRecord StorageUnusedCarryChanged(string item, long unix = 0, int goalRev = 0)
-        => new EventRecord(EventKind.StorageEvent, unix: unix, goalRev: goalRev, subKind: (int)StorageEventKind.UnusedCarryChanged, payload: new UnusedCarryChangedPayload(item));
-
-    public static EventRecord StorageUnusedCarryStored(string item, string destWhere, string plannedChest, bool matchedPlanned, long unix = 0, int goalRev = 0)
-        => new EventRecord(EventKind.StorageEvent, unix: unix, goalRev: goalRev, subKind: (int)StorageEventKind.UnusedCarryStored, payload: new UnusedCarryStoredPayload(item, destWhere, plannedChest, matchedPlanned));
-
     public static EventRecord StorageGearMoveDeferred(GearMoveDeferredNote note, long unix = 0, int goalRev = 0)
         => new EventRecord(EventKind.StorageEvent, unix: unix, goalRev: goalRev, subKind: (int)StorageEventKind.GearMoveDeferred, payload: note ?? new GearMoveDeferredNote(GearDeferKind.ShareNoRoom, "", -1));
 
-    public static EventRecord StorageUnusedNoRoom(int waitingCount, long unix = 0, int goalRev = 0, bool hasUnusedChest = false)
-        => new EventRecord(EventKind.StorageEvent, unix: unix, goalRev: goalRev, subKind: (int)StorageEventKind.UnusedNoRoom, payload: new UnusedNoRoomPayload(waitingCount, hasUnusedChest));
+    public static EventRecord StorageUnusedNoRoom(int waitingCount, long unix = 0, int goalRev = 0, bool hasUnusedChest = false, bool inBag = false)
+        => new EventRecord(EventKind.StorageEvent, unix: unix, goalRev: goalRev, subKind: (int)StorageEventKind.UnusedNoRoom, payload: new UnusedNoRoomPayload(waitingCount, hasUnusedChest, inBag));
 
     public static EventRecord StorageGearStepSkipped(string item, int slot, AIUnusedMove.StepWhy stepWhy, bool bagRead, long unix = 0, int goalRev = 0)
         => new EventRecord(EventKind.StorageEvent, unix: unix, goalRev: goalRev, subKind: (int)StorageEventKind.GearStepSkipped, payload: new GearStepSkippedPayload(item, slot, stepWhy, bagRead));
@@ -628,9 +558,6 @@ public sealed partial class EventRecord
 
     public static EventRecord StorageTidySpecialMissing(string item, long unix = 0, int goalRev = 0)
         => new EventRecord(EventKind.StorageEvent, unix: unix, goalRev: goalRev, subKind: (int)StorageEventKind.TidySpecialMissing, payload: new TidySpecialMissingPayload(item));
-
-    public static EventRecord StorageStashPlanKept(string item, int keptCount, long unix = 0, int goalRev = 0)
-        => new EventRecord(EventKind.StorageEvent, unix: unix, goalRev: goalRev, subKind: (int)StorageEventKind.StashPlanKept, payload: new StashPlanKeptPayload(item, keptCount));
 
     public static EventRecord StorageDeferLetGo(string item, long unix = 0, int goalRev = 0)
         => new EventRecord(EventKind.StorageEvent, unix: unix, goalRev: goalRev, subKind: (int)StorageEventKind.DeferLetGo, payload: new DeferLetGoPayload(item));
@@ -668,7 +595,6 @@ public static partial class AIReportEvents
                 return p == null ? "" : $"대기 중 맡기기 못 함 — {p.CleanedReason}(가방의 남의 몫은 그대로, 다음 기회에 맡김)";
             }
             case StorageEventKind.ChestPlaceSkipped:
-            case StorageEventKind.ChestPlaceAllowed:
             case StorageEventKind.ChestPlacingLost:
             {
                 var p = ev.Payload as ChestSkipNote;
@@ -679,16 +605,8 @@ public static partial class AIReportEvents
                 var p = ev.Payload as StationPlaceReducedPayload;
                 return p == null ? "" : AIShareBoard.FormatPlaceReduced(p.StationKind, p.OrigCount, p.NewCount, ev.AnswerReport, p.NewIdleStations);
             }
-            case StorageEventKind.StashPlanRefused:
-                return "stash: 계획이 거절되어 지정도 받지 않음";
-            case StorageEventKind.StashApplied:
-            {
-                var p = ev.Payload as StashAppliedPayload;
-                if (p == null) return "";
-                var taken = new List<(string item, int keep)>(p.Taken.Count);
-                for (int i = 0; i < p.Taken.Count; i++) taken.Add((p.Taken[i].RawKey, p.Taken[i].Keep));
-                return AIBagTidy.StashEvent(taken, p.Refused) ?? "";
-            }
+            case StorageEventKind.LockRefused:
+                return ev.Payload is LockRefusedPayload locks ? LockRefusal.Line(locks.Refused) : "";
             case StorageEventKind.OwedStoreHeld:
             {
                 var p = ev.Payload as OwedStoreHeldFact;
@@ -758,19 +676,6 @@ public static partial class AIReportEvents
                 var p = ev.Payload as UnusedChestGonePayload;
                 return p == null ? "" : $"unused: {p.Item} 상자 칸 {p.Slot} 표시 지움 — 그 칸에도 같은 상자 다른 칸에도 없음";
             }
-            case StorageEventKind.UnusedCarryChanged:
-            {
-                var p = ev.Payload as UnusedCarryChangedPayload;
-                return p == null ? "" : $"unused: {p.Item} 운반 중 바뀜 — 넣지 못함(표시 지움, 정리 운반 끝)";
-            }
-            case StorageEventKind.UnusedCarryStored:
-            {
-                var p = ev.Payload as UnusedCarryStoredPayload;
-                if (p == null) return "";
-                return p.MatchedPlanned
-                    ? $"unused: {p.Item} → [안 씀] {p.DestWhere} 옮김(상자 장비 판단대로)"
-                    : $"unused: {p.Item} → {p.DestWhere} 넣음([안 씀] {p.PlannedChest} 아님 — 그 상자에 자리가 없었음)";
-            }
             case StorageEventKind.GearMoveDeferred:
             {
                 var p = ev.Payload as GearMoveDeferredNote;
@@ -779,7 +684,7 @@ public static partial class AIReportEvents
             case StorageEventKind.UnusedNoRoom:
             {
                 var p = ev.Payload as UnusedNoRoomPayload;
-                return p == null ? "" : AIUnusedMove.WaitEvent(p.WaitingCount, p.HasUnusedChest);
+                return p == null ? "" : AIUnusedMove.WaitEvent(p.WaitingCount, p.HasUnusedChest, p.InBag);
             }
             case StorageEventKind.GearStepSkipped:
             {
@@ -812,11 +717,6 @@ public static partial class AIReportEvents
             {
                 var p = ev.Payload as TidySpecialMissingPayload;
                 return p == null ? "" : $"tidy: 상자에 넣었던 {p.Item}이(가) 본 기지 상자에서 안 보임 — 넣은 귀한 물건 목록에서 뺌";
-            }
-            case StorageEventKind.StashPlanKept:
-            {
-                var p = ev.Payload as StashPlanKeptPayload;
-                return p == null ? "" : $"stash: {p.Item} {p.KeptCount} 남김 — 남은 단계가 씀";
             }
             case StorageEventKind.DeferLetGo:
             {

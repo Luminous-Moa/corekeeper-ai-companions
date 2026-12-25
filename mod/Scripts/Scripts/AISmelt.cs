@@ -436,6 +436,7 @@ public static partial class AISmelt
     // the others' stations are theirs to publish (and the take re-splits by the look, SmeltTakeFresh).
     internal static long ShareLookSig()
     {
+        using var prof = AIFrameProf.D("share", "look");
         var s = S; long h = 0;
         var g = AIGoals.Goal;
         string takeKey = g != null && g.kind == GoalKind.Smelt && g.mode == "take" ? ActiveStationKeyOrGoal(g) : "";

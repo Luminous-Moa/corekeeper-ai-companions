@@ -16,20 +16,54 @@ export const cacheKey = (system, turnPrefix = '', cacheKeyHint = '') => {
   return 'ckai-' + crypto.createHash('sha256').update(src, 'utf8').digest('hex').slice(0, 16);
 };
 
-// The request body (exported for the tests and for verify).
-export function body({ model, effort, system, turn, turnPrefix = '', cacheKeyHint = '' }) {
-  const userContent = turnPrefix
-    ? [
-      { type: 'input_text', text: turnPrefix, prompt_cache_breakpoint: { mode: 'explicit' } },
-      { type: 'input_text', text: turn },
-    ]
-    : [{ type: 'input_text', text: turn }];
+// The request body (exported for the tests).
+// With `mode: 'explicit'`, OpenAI disables implicit caching and writes up to 4 explicit breakpoints per request:
+// stateless calls keep 1 breakpoint on `developer` (2 with `turnPrefix`), while persistent multi-turn sessions also mark
+// the current user turn so each newly sent turn is cached immediately instead of being billed uncached now + cache-write next turn.
+export function body({ model, effort, system, turn, turnPrefix = '', cacheKeyHint = '', session = null }) {
+  const history = Array.isArray(session?.messages)
+    ? session.messages.filter((m) => m && (m.role === 'user' || m.role === 'assistant') && typeof m.content === 'string')
+    : [];
+  const persistSession = Boolean(session?.persist || history.length);
+  const bp = { prompt_cache_breakpoint: { mode: 'explicit' } };
+  let input;
+  if (history.length) {
+    let lastUserIdx = -1;
+    for (let i = history.length - 1; i >= 0; i--) {
+      if (history[i].role === 'user') { lastUserIdx = i; break; }
+    }
+    const priorItems = history.map((m, idx) => (m.role === 'user'
+      ? {
+        role: 'user',
+        content: [{
+          type: 'input_text',
+          text: m.content,
+          ...(idx === lastUserIdx ? bp : {}),
+        }],
+      }
+      : { role: 'assistant', content: m.content }));
+    const effectiveTurn = turnPrefix ? `${turnPrefix}\n\n${turn}` : turn;
+    input = [
+      { role: 'developer', content: [{ type: 'input_text', text: system, ...bp }] },
+      ...priorItems,
+      { role: 'user', content: [{ type: 'input_text', text: effectiveTurn, ...bp }] },
+    ];
+  } else {
+    const turnItem = persistSession ? { type: 'input_text', text: turn, ...bp } : { type: 'input_text', text: turn };
+    const userContent = turnPrefix
+      ? [
+        { type: 'input_text', text: turnPrefix, ...bp },
+        turnItem,
+      ]
+      : [turnItem];
+    input = [
+      { role: 'developer', content: [{ type: 'input_text', text: system, ...bp }] },
+      { role: 'user', content: userContent },
+    ];
+  }
   return {
     model, store: false,
-    input: [
-      { role: 'developer', content: [{ type: 'input_text', text: system, prompt_cache_breakpoint: { mode: 'explicit' } }] },
-      { role: 'user', content: userContent },
-    ],
+    input,
     ...(effort ? { reasoning: { effort } } : {}),
     prompt_cache_options: { mode: 'explicit', ttl: '30m' },
     prompt_cache_key: cacheKey(system, turnPrefix, cacheKeyHint),
@@ -67,14 +101,14 @@ export async function ready({ key, cliDir = SETUP_DIR } = {}) {
 }
 
 // One call. Resolves {ok, text, usage, error, detail, detail_raw}; never throws. fetch: tests only.
-export async function call({ model, effort, system, turn, turnPrefix = '', cacheKeyHint = '', timeoutMs, signal, key, cliDir = SETUP_DIR, fetch } = {}) {
+export async function call({ model, effort, system, turn, turnPrefix = '', cacheKeyHint = '', session = null, timeoutMs, signal, key, cliDir = SETUP_DIR, fetch } = {}) {
   const Client = await loadSdk('openai', cliDir);
   const bad = before({ Client, key, timeoutMs, who: WHO, keyCmd: KEY_CMD, envVar: 'OPENAI_CUSTOM_HEADERS' });
   if (bad) return result(bad, key);
   const lim = limits(timeoutMs, signal);
   let r;
   try {
-    r = await client(Client, key, fetch).responses.create(body({ model, effort, system, turn, turnPrefix, cacheKeyHint }), { signal: lim.signal, timeout: timeoutMs });
+    r = await client(Client, key, fetch).responses.create(body({ model, effort, system, turn, turnPrefix, cacheKeyHint, session }), { signal: lim.signal, timeout: timeoutMs });
   } catch (e) {
     return result(fromThrown(e, { who: WHO, keyCmd: KEY_CMD, Client, timedOut: lim.timedOut(), aborted: lim.aborted() }), key);
   }
