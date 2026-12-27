@@ -22,7 +22,7 @@ public static partial class AIPlanner
     {
         var mark = S.JoinStart;
         if (!mark.Owed || now - mark.At < AIJoinStart.SettleSeconds) return;
-        var go = AIJoinStart.Decide(mark, now, JoinStartOn, Auto, _req != null, S._lastPlanAt >= 0f, out string why);
+        var go = AIJoinStart.Decide(mark, now, JoinStartOn, Auto, _req != null || AIPlanRules.IsHostTrigger(_pendingTrigger), S._lastPlanAt >= 0f, out string why);
         if (go == AIJoinStart.Go.None || go == AIJoinStart.Go.Wait) return;
         mark.Clear();
         string name = AIAgent.Cur.Name;

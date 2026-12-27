@@ -46,7 +46,7 @@ public static class AIJoinStart
     /// <summary>What the owed start does now. Every answer but None and Wait decides it (the caller clears the mark).</summary>
     /// <param name="switchOn">no joinstart.off</param>
     /// <param name="auto">auto is on already (the host's command came first)</param>
-    /// <param name="requestOnTheWay">a report is on the way (the host spoke first)</param>
+    /// <param name="requestOnTheWay">a report is on the way, or the host's words wait for one (the host spoke first)</param>
     /// <param name="reportedThisJoin">a report was sent since the join began</param>
     public static Go Decide(Mark mark, float now, bool switchOn, bool auto, bool requestOnTheWay, bool reportedThisJoin, out string why)
     {

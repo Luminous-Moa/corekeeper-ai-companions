@@ -86,6 +86,25 @@ public class TunnelSkill : AISkill
         : null;
     private readonly AIFillCross.KindFails _kindFails = new AIFillCross.KindFails();
     private ObjectID _childObj, _fillBlock; private bool _childMine;
+    internal override bool TryGetActiveDigFillMine(out int wallObj, out int2 tile)
+    {
+        wallObj = 0; tile = default;
+        if (!_childMine || !(_child is MineSkill ms) || ms.Status != SkillStatus.Running) return false;
+        ObjectID obj = ms.WallObj != ObjectID.None ? ms.WallObj : _childObj;
+        wallObj = (int)obj;
+        tile = _childTarget;
+        return obj != ObjectID.None;
+    }
+    internal override bool HasDugCellFor(int obj, float2 pos, float radius = 2.5f)
+    {
+        if (obj == 0 || _fw.Dug.Count == 0) return false;
+        for (int i = 0; i < _fw.Dug.Count; i++)
+        {
+            var c = _fw.Dug[i];
+            if (c.Obj == obj && math.distance(pos, new float2(c.X, c.Y)) <= radius) return true;
+        }
+        return false;
+    }
     private bool _initAllowEdge; private List<int2> _initEdgeOk;
     private string _who = "";
     private string _originWorld = "";
@@ -101,30 +120,8 @@ public class TunnelSkill : AISkill
     public override bool IsDigTunnel => !IsFastWalk && !WalkOnly;
     public override bool IsWalkOnly => WalkOnly;
     public override bool CanDigOrFill => !WalkOnly && !_fastWalk;
-    // Stops any further digging or planning while allowing active door-closing and dug-cell refills to finish.
-    public bool NoNewDig { get; private set; }
-    public void HaltNewDig(World server)
-    {
-        if (NoNewDig) return;
-        NoNewDig = true;
-        if (_fastWalk) return;
-        DropTicket(ref _pending, _pendingAsk0);
-        DropTicket(ref _ahead, _aheadAsk0);
-        if (_segWalk.Active && !_segWalk.HoldsDoor)
-        {
-            _segWalk.Stop();
-            _segHoldSlot = -1;
-        }
-        if (_child != null && !_fillChild && !_child.HoldsDoor)
-        {
-            NoteBrokenMineChild(server, _child, false);
-            try { _child.Cleanup(server); } catch { }
-            _child = null;
-            _childMine = false;
-            _crossChild = false;
-        }
-    }
     public override bool HoldsDoor => _segWalk.HoldsDoor || (_child != null && _child.HoldsDoor);
+    public override bool Searching => _segWalk.Active && _segWalk.Walk.Searching || _child != null && _child.Searching;
     internal bool FillMode => _fw.FillMode;
     public bool FillPending => _fw.Pending(_childMine);
     // True only when already-dug placed-wall cells are queued or actively being refilled.
@@ -159,6 +156,82 @@ public class TunnelSkill : AISkill
     public static TunnelSkill FastWalk(int2 target, string what, float tolerance = AIFarDest.OldTolerance, bool allowBlockedTarget = false, bool withNavTail = true)
         => new TunnelSkill(target, what, tolerance, allowBlockedTarget, withNavTail);
 
+    // ---- the walk to a far edge of the seen map (AIFarExplore): FastWalk along a route already found, FarExploreRules.LegTiles of it at a time, the next leg
+    // taken up before this one ends. It keeps out of the danger zones the route was found round (AIFarExplore.Zones) and never walks through one
+    private readonly List<int2> _farRoute;
+    private int _farAt, _farLeg;   // the route's tile nearest the body, and the one walked to now
+    private float _farLegAt;       // the next leg is looked for from then on (it could not be walked to a moment ago)
+    public bool IsFarWalk => _farRoute != null;
+    internal int FarLeft => _farRoute.Count - 1 - _farAt;
+    private readonly HashSet<int2> _farWalked;   // the tiles the body stood on, over every leg and door
+    internal IReadOnlyCollection<int2> FarWalked => _farWalked;
+    // what is left of the route, from the tile nearest the body on
+    internal List<int2> FarRouteLeft() => _farRoute.GetRange(_farAt, _farRoute.Count - _farAt);
+
+    private TunnelSkill(List<int2> route, string what) : this(route[route.Count - 1], what, AIFarDest.OldTolerance, false, true)
+    {
+        _farRoute = route; _farWalked = new HashSet<int2>();
+        SetWorkKey($"{MoveRunState.FarKeyHead}{_target.x},{_target.y}", FailureWorkKeyFact.AtTile(MoveRunState.FarKeyHead + "#,#", _target.x, _target.y));
+    }
+    public static TunnelSkill FarWalk(List<int2> route, string what) => new TunnelSkill(route, what);
+
+    private bool StartFar(World server, Entity player, float now)
+    {
+        AIFarExplore.Started(Key);
+        _segWalk.Walk.ZonesOverride = () => AIFarExplore.Zones(server, player);
+        _farAt = math.max(0, MoveRunState.NearestRouteIndex(_farRoute, AIEdge.StandTile(server, AIBody.Pos(server, player)), out _));
+        return StartLeg(server, player, now);
+    }
+    private bool StartLeg(World server, Entity player, float now)
+    {
+        _farLeg = NextLeg(server, player);
+        bool ok = _segWalk.Start(server, player, _farRoute[_farLeg], _what, _fastTol, _allowBlockedTarget, now, out string startFact, out string failReason);
+        Facts.Add(startFact);
+        if (!ok) Finish(SkillStatus.Failed, failReason, SkillEnd.NoPath);
+        return ok;
+    }
+    private int NextLeg(World server, Entity player)
+    {
+        var zones = AIFarExplore.Zones(server, player); int2 me = AIEdge.StandTile(server, AIBody.Pos(server, player));
+        return FarExploreRules.LegIndex(_farRoute, _farAt, t => !AITravel.KnownWalkable(t) || AIEdge.PassDoorTile(t), t => AITravelRules.AvoidTileBlocked(zones, t.x, t.y, me.x, me.y));
+    }
+    private BodyInput TickFar(World server, Entity player, float now)
+    {
+        int last = _farRoute.Count - 1;
+        int2 me = AIEdge.StandTile(server, AIBody.Pos(server, player));
+        _farWalked.Add(me);
+        for (int i = _farAt, best = int.MaxValue, to = math.min(last, _farLeg + FarExploreRules.LegNextTiles); i <= to; i++)
+        {
+            int d = math.abs(_farRoute[i].x - me.x) + math.abs(_farRoute[i].y - me.y);
+            if (d <= best) { best = d; _farAt = i; }
+        }
+        if (_farLeg < last && _farLeg - _farAt <= FarExploreRules.LegNextTiles && now >= _farLegAt)
+        {
+            int next = NextLeg(server, player);
+            if (_segWalk.Retarget(server, _farRoute[next], now)) _farLeg = next; else _farLegAt = now + 0.25f;
+        }
+        var res = _segWalk.Step(server, player, now, withNavTail: _withNavTail);
+        if (_segWalk.Walk.ThroughZones)
+        {
+            _segWalk.Stop();
+            return Finish(SkillStatus.Failed, "위험 구역을 피해 가는 길이 막힘", SkillEnd.NoPath);
+        }
+        if (res.Status == WalkStatus.Arrived)
+        {
+            Facts.Add(res.ArrivedFact);
+            if (_farLeg >= last) { _farAt = last; return Finish(SkillStatus.Done, res.ArrivedReason); }
+            _farAt = _farLeg;
+            StartLeg(server, player, now);
+            return BodyInput.Idle;
+        }
+        if (res.Status == WalkStatus.Failed)
+        {
+            Facts.Add(res.FailFact);
+            return FinishWalkFail(_segWalk.Walk, "", _withNavTail ? $" (길찾기 {_segWalk.Mode})" : "");
+        }
+        return res.Input;
+    }
+
     public bool Retarget(World server, int2 target, float now)
     {
         if (!_fastWalk || !_segWalk.Retarget(server, target, now)) return false;
@@ -171,6 +244,7 @@ public class TunnelSkill : AISkill
 
     public override bool Start(World server, Entity player, float now)
     {
+        if (_farRoute != null) return StartFar(server, player, now);
         if (_fastWalk)
         {
             if (!_segWalk.Start(server, player, _target, _what, _fastTol, _allowBlockedTarget, now, out string startFact, out string failReason))
@@ -761,12 +835,6 @@ public class TunnelSkill : AISkill
 
     private bool NextStep(World server, Entity player, float now, TunnelPlan plan)
     {
-        if (NoNewDig)
-        {
-            if (TryFill(server, player, now, true)) return true;
-            Finish(SkillStatus.Done, Summary(server, player, "원거리 파기 중단 마무리"));
-            return false;
-        }
         if (RetargetBeside(server, player)) plan = null;   // crossfill2 검수 I4: the end moved beside an object — planned again to it
         if (TargetDone(server, player, out string doneWhy, plan))
         {
@@ -1359,30 +1427,8 @@ public class TunnelSkill : AISkill
 
     public override BodyInput Tick(World server, Entity player, float now)
     {
+        if (_farRoute != null) return TickFar(server, player, now);
         if (_fastWalk) return TickFast(server, player, now, false);
-        if (NoNewDig)
-        {
-            DropTicket(ref _pending, _pendingAsk0);
-            DropTicket(ref _ahead, _aheadAsk0);
-            if (_segWalk.Active && !_segWalk.HoldsDoor)
-            {
-                _segWalk.Stop();
-                _segHoldSlot = -1;
-            }
-            if (_child != null && !_fillChild && !_child.HoldsDoor)
-            {
-                NoteBrokenMineChild(server, _child, false);
-                try { _child.Cleanup(server); } catch { }
-                _child = null;
-                _childMine = false;
-                _crossChild = false;
-            }
-            if (!HasRunningStep)
-            {
-                NextStep(server, player, now, null);
-                if (!HasRunningStep) return BodyInput.Idle;
-            }
-        }
         if (!WalkOnly && !UserCommand && AIBrain.DestApproachWalkOnlyForBody && !_fillChild)
         {
             if (_child != null && (_crossChild || _child is MineSkill || _child is RootSkill || _child is BreakSkill))
@@ -1412,7 +1458,7 @@ public class TunnelSkill : AISkill
             }
         }
         // Segment travel drift and no-gain watch stay active across in-window full routes and approved confirmed detours.
-        if (!NoNewDig && _trip != null && _trip.Stop == null)
+        if (_trip != null && _trip.Stop == null)
         {
             int2 st = AIEdge.StandTile(server, pos);
             bool confirmed = _plan != null && !_plan.partial && _plan.front.ConfirmedDetour;
@@ -1448,7 +1494,7 @@ public class TunnelSkill : AISkill
             if (!NextStep(server, player, now, null)) return BodyInput.Idle;
             if (!HasRunningStep) return BodyInput.Idle;   // 모드성능 S5: waits for its plan
         }
-        if (!NoNewDig) MaybeAhead(server, player);   // 모드성능 S5: the next plan measured ahead of the segment's end
+        MaybeAhead(server, player);   // 모드성능 S5: the next plan measured ahead of the segment's end
         if (_segWalk.Active)
         {
             FastWalkStepResult res;
@@ -1577,6 +1623,7 @@ public class TunnelSkill : AISkill
 
     public override string Progress(World server, Entity player)
     {
+        if (_farRoute != null) return $"{_what} ({_target.x},{_target.y})까지 약 {FarLeft}걸음 남음";
         if (_fastWalk) return _segWalk.Progress(server, player);
         float d = math.distance(AIBody.Pos(server, player).xz, (float2)_target);
         // progressfix (2026-11-13): no route search here. The walls left and the hazard are those of the plan this skill

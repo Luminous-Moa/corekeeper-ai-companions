@@ -149,6 +149,13 @@ public sealed class FollowStateMachine
         ClearSavedFailure();
     }
 
+    // `dt` seconds the body stood while its way was searched: neither the no-way grace nor the last approach counts them.
+    public void Paused(float dt)
+    {
+        if (_noWaySince >= 0f) _noWaySince += dt;
+        _lastApproachAt += dt;
+    }
+
     public void ClearSavedFailure()
     {
         _savedReason = "";

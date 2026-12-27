@@ -5,7 +5,9 @@
 //            first flight (health or other): a way the code chose that crosses it is left out until the gate opens.
 //            first flight from a boss or unwinnable foe, or the second at the spot (any reason): left out DeferSeconds, then the gate.
 //            third and later: left out until the spot is forgotten (LifeSeconds after its last flight). Second and later are said upward.
-//            forgotten: LifeSeconds after its last flight, a fight there ended 'all killed', the world changed.
+//            forgotten: LifeSeconds after its last flight, a fight there ended 'all killed', the main base grew over it, the world changed.
+//   base     (Core/AIWayMemory.Danger.cs) a flight or a down inside the main base makes no spot, and a spot outside holds no way to a place inside it;
+//            an exit (a walk that goes on from the place) is held as outside.
 //   gate     open at GateHp of actual HP when no HoT is active and recovery wait is clear (or no healing food exists), or GateHpLow when no food fits R3.
 // AskFled is the one judgement of a way: a named walk (who Named) is never held; a destination step's way only while a deferral runs.
 using System;
@@ -33,7 +35,9 @@ public sealed partial class AIWayMemory
     public void ExpireFled(float now, FightSpotParams F, long unix = 0)
     {
         if (_fled.Count == 0) return;
-        foreach (var s in _fled.ToArray()) if (now - s.Ev.Fled.LastAt > F.LifeSeconds) Let(s, "time", now, unix);
+        foreach (var s in _fled.ToArray())
+            if (now - s.Ev.Fled.LastAt > F.LifeSeconds) Let(s, "time", now, unix);
+            else if (InBase(s.Ev.Fled.X, s.Ev.Fled.Y)) Let(s, "base", now, unix);   // the base grew over it
     }
 
     // one Released of the combat script (any goal: a flight while gathering counts when the walk comes back to exploring)
@@ -50,10 +54,11 @@ public sealed partial class AIWayMemory
         else if (r.Fled) NoteFlight(r.FlightX, r.FlightY, r.FlightKind, r.At, F, unix);
     }
 
-    // Records a combat down spot with a 120s deferral without incrementing Flights or raising repeat-flight speech.
+    // Records a combat down spot with a 120s deferral without incrementing Flights or raising repeat-flight speech. null: in the main base.
     public WayFail NoteDown(float x, float y, float now, FightSpotParams F, long unix = 0)
     {
         ExpireFled(now, F, unix);
+        if (InBase(x, y)) return null;
         WayFail s = null;
         foreach (var o in _fled) if (Dist(o.Ev.Fled.X, o.Ev.Fled.Y, x, y) <= F.Tiles && (s == null || Dist(o.Ev.Fled.X, o.Ev.Fled.Y, x, y) < Dist(s.Ev.Fled.X, s.Ev.Fled.Y, x, y))) s = o;
         bool fresh = s == null;
@@ -95,6 +100,7 @@ public sealed partial class AIWayMemory
     public WayFail NoteFlight(float x, float y, CombatFleeCause kind, float now, FightSpotParams F, long unix = 0)
     {
         ExpireFled(now, F, unix);
+        if (InBase(x, y)) return null;
         WayFail s = null;
         foreach (var o in _fled) if (Dist(o.Ev.Fled.X, o.Ev.Fled.Y, x, y) <= F.Tiles && (s == null || Dist(o.Ev.Fled.X, o.Ev.Fled.Y, x, y) < Dist(s.Ev.Fled.X, s.Ev.Fled.Y, x, y))) s = o;
         bool fresh = s == null;
@@ -250,10 +256,11 @@ public sealed partial class AIWayMemory
     }
 
     // Read-only danger-zone check blocking both entry into and staying inside any active fled/down spot.
-    public bool PeekDanger(float meX, float meY, float rowX, float rowY, bool gateNow, float now, FightSpotParams F, out string why, out WayFail spot, IReadOnlyList<int2> route = null)
+    // goesOn: the row is an exit, so the walk does not end at it (Home does not free it).
+    public bool PeekDanger(float meX, float meY, float rowX, float rowY, bool gateNow, float now, FightSpotParams F, out string why, out WayFail spot, IReadOnlyList<int2> route = null, bool goesOn = false)
     {
         why = ""; spot = null;
-        if (_fled.Count == 0) return false;
+        if (_fled.Count == 0 || !goesOn && Home(rowX, rowY)) return false;
         bool blockedDefer = false;
         float blockedLeft = 0f;
         foreach (var s in _fled)
@@ -273,11 +280,11 @@ public sealed partial class AIWayMemory
         return spot != null;
     }
 
-    // Read-only point check: returns true when (x, y) itself sits inside any active fled/down spot.
+    // Read-only point check: returns true when (x, y) itself sits inside any active fled/down spot and not in the main base.
     public bool HasActiveDangerAt(float x, float y, bool gateNow, float now, FightSpotParams F, out string why, out WayFail spot)
     {
         why = ""; spot = null;
-        if (_fled.Count == 0) return false;
+        if (_fled.Count == 0 || Home(x, y)) return false;
         bool blockedDefer = false;
         float blockedLeft = 0f;
         foreach (var s in _fled)
@@ -327,12 +334,12 @@ public sealed partial class AIWayMemory
     }
 
     // Checks whether target lies inside a live deferred lethal fled zone (Unwinnable or Boss) while this character
-    // is outside the base radius, using radius + resumePad hysteresis while already waiting.
+    // is outside the base radius, using radius + resumePad hysteresis while already waiting. A target in the main base: never.
     public bool HasLethalFledNear(float targetX, float targetY, float meX, float meY, float now, float radius, float resumePad, bool waiting, out int spotId, out string why)
     {
         spotId = 0;
         why = "";
-        if (_fled.Count == 0 || radius <= 0f) return false;
+        if (_fled.Count == 0 || radius <= 0f || Home(targetX, targetY)) return false;
         float checkR = waiting ? radius + Math.Max(0f, resumePad) : radius;
         WayFail best = null;
         float bestLeft = -1f;

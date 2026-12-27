@@ -4,7 +4,7 @@
 //     the host's — that goal; 3. the plan is held at its blocked step (AIPlanHold) —
 //     the held step and the rest. The steps code put in (P2 · C5, the queue's ByCode set) are left out of O.
 //   N: the answer's steps as written — before the cut of the steps it cannot take and before P2 puts steps in.
-//   dropped: the steps of O with no step of N alike — the same do · item · where · mode (the count may differ). A step of O
+//   dropped: the steps of O with no step of N alike — the same do · item · where · mode · set (the count may differ). A step of O
 //     alike only to a step of the cut tail is not dropped (it is in last_answer_rejected).
 // The report carries them under the top-level key plan_dropped (right after plan) until the plan that dropped them ends or
 // stops: the report built once that plan is no longer active is the last; it is cleared when that report's answer is taken
@@ -19,7 +19,7 @@ public static class AIPlanDropped
 
     static string N(string s) => string.IsNullOrEmpty(s) || s == "null" ? "" : s;
     public static bool Alike(PlanStep a, PlanStep b)
-        => a != null && b != null && N(a.Do) == N(b.Do) && N(a.Item) == N(b.Item) && N(a.Where) == N(b.Where) && N(a.Mode) == N(b.Mode);
+        => a != null && b != null && N(a.Do) == N(b.Do) && N(a.Item) == N(b.Item) && N(a.Where) == N(b.Where) && N(a.Mode) == N(b.Mode) && (a.GearSet ?? "") == (b.GearSet ?? "");
 
     // dropped: the steps of o (without those in byCode) that no step of n is alike to; codeSkipped: steps of o left out as the
     // code's; cutSkipped: steps of o alike only to a step at or after cut (cut < 0 or ≥ n.Count: nothing was cut)
@@ -100,7 +100,7 @@ public sealed partial class PlanDroppedNote
             for (int i = 0; i < src.Steps.Count; i++)
             {
                 var orig = src.Steps[i];
-                var cloned = PlanStep.CopyOf(orig);
+                var cloned = PlanStep.CopyOf(orig); AISlotPins.Draw(cloned);
                 steps.Add(cloned);
                 if (orig != null && ReferenceEquals(orig, src.Running)) copy.Running = cloned;
             }

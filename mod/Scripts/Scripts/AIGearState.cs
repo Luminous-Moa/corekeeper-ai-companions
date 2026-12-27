@@ -86,8 +86,7 @@ public static class AIGearState
         int held = em.HasComponent<EquippedObjectCD>(player) ? em.GetComponentData<EquippedObjectCD>(player).equippedSlotIndex : -1;
         var buf = em.GetBuffer<ContainedObjectsBuffer>(player, true);
         var armor = new HashSet<int>();
-        foreach (var s in AIInventory.GearSlots(world, player))
-            if (s.name == "head" || s.name == "chest" || s.name == "legs") armor.Add(s.slot);
+        foreach (var s in AIInventory.SlotsFor(world, player, SlotAct.ArmorAlert)) armor.Add(s.slot);
         for (int i = 0; i < buf.Length; i++)
         {
             var x = buf[i];

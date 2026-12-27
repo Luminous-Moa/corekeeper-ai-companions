@@ -59,6 +59,7 @@ public static class AICombatSense
         public float RangeMax;             // TPC 실기 결함 1: its ranged reach from the record (0 none)
         public RangeProfile RangeP;        // R 몸 (설계 3.3 R): the range attack's shot from the record (null: none)
         public bool BurnShot;              // its shot burns (AICombatFacts.BurnShotKind)
+        public bool IsRanged => Range || Beam || Mortar || RangeMax > 0f;
     }
 
     public sealed class Foe
@@ -66,10 +67,12 @@ public static class AICombatSense
         public Entity E; public ObjectID Id; public string Name = ""; public KindInfo Kind;
         public float3 Pos; public int Hp; public float Dist;
         public int Phase; public float PhaseLeft = -1f, CooldownLeft = -1f; public bool HitDone, State0;
-        public bool TargetsMe, Blocked; public float SlowAt = -99f; public bool SlowRead;
+        public bool TargetsMe, DirectTargetsMe, TargetsMate, Blocked; public float SlowAt = -99f; public bool SlowRead;
         public bool RangedAttackingMe; public float RangedAttackAt = -999f;
         public float TargetsMeAt = -999f; // realtime it last targeted me (1b-2: it drops and takes up its target many times a fight)
+        public float TargetsMateAt = -999f; // realtime it last targeted the host or an ally player
         public float HitMeAt = -999f;     // realtime of its last hit on me (my health dropped on its attack, or the game's damage record named it)
+        public float ConfirmedHitMeAt = -999f; // realtime of its last game-confirmed hit on me (damage record or owned projectile)
         public double TellEndAt = double.NaN; public float3 TellEndPos; int _lastPhase;   // the game time its last wind-up ended, and where it stood then
         public long RecTick = -1;         // the tick of the game's latest damage record on me by it
         public bool RecIsShot;            // whether the latest damage record on me came from a projectile owned by this foe
@@ -99,6 +102,7 @@ public static class AICombatSense
         public readonly Dictionary<Entity, Foe> By = new Dictionary<Entity, Foe>();
         public int Frame = -1; public float Now; public double T; public long Tick; public float TickRate;
         public float3 Me; public int Hp = -1, PrevHp = -1, PrevMax = 0, Drop; public bool HurtNow; public float BodyRadiusRead, BodyRadius; public bool BodyAssumed;   // PrevMax: 검수 중-B, the max with conditions of the last read (0 none)
+        public float ProjHitLagSec;
         public float LastHurtAt = -999f;
         public int TestHpTo = -1, TestHpFrame = -1;   // 2b 실기 낮-4: the test command 'hp' set this health on this frame (NoteTestHp)
         // P2 (3.8, R2-I5): my walk multiplier from my slow conditions (read every BuffReadSeconds), what it was made of
@@ -197,6 +201,10 @@ public static class AICombatSense
         if (e != Entity.Null && em.Exists(e) && em.HasComponent<BossCD>(e)) return true;
         return id != ObjectID.None && AICombatHandoff.IsBossName(id.ToString());
     }
+
+    // Single check for a non-boss enemy standing inside the main base.
+    internal static bool IsNonBossInBase(EntityManager em, Entity e, ObjectID id, float3 pos)
+        => AIWayLayer.Memory.InBase(pos.x, pos.z) && !IsBossEntity(em, e, id);
 
     // What an enemy kind attacks with and its melee numbers, read once per (id, variation) from an entity of it.
     public static KindInfo KindOf(EntityManager em, Entity e, ObjectID id)
@@ -336,16 +344,24 @@ public static class AICombatSense
             RangeKnown = k.RangeP != null && k.RangeP.Straight && AIRangeRead.StraightOf(em, e) };
     }
 
+    internal struct TileFireCellReader : AICombatFire.IFireCellReader
+    {
+        private readonly AITileReader _tr;
+        public TileFireCellReader(AITileReader tr) => _tr = tr;
+        public FireCell Read(int x, int y)
+        {
+            _tr.Read(new int2(x, y), out var cl);
+            return cl.ShutsLine ? FireCell.Wall : FireCell.Clear;
+        }
+    }
+
     // Checks whether any wall tile blocks the straight DDA line between me and enemy (shared with Shoot.cs wall tile set).
-    private static bool Blocked(AITileReader tr, float2 me, float2 enemy)
+    internal static bool Blocked(AITileReader tr, float2 me, float2 enemy)
     {
         int myX = AICombatFire.CellOf(me.x), myY = AICombatFire.CellOf(me.y);
         int eX = AICombatFire.CellOf(enemy.x), eY = AICombatFire.CellOf(enemy.y);
-        return AICombatFire.LineShut(me.x, me.y, enemy.x, enemy.y, myX, myY, eX, eY, (x, y) =>
-        {
-            tr.Read(new int2(x, y), out var cl);
-            return cl.ShutsLine ? FireCell.Wall : FireCell.Clear;
-        }, out _, out _, out _);
+        var reader = new TileFireCellReader(tr);
+        return AICombatFire.LineShut(me.x, me.y, enemy.x, enemy.y, myX, myY, eX, eY, ref reader, out _, out _, out _);
     }
 
     // The read of this frame (once per frame per character; the hook and the skill both ask).
@@ -412,6 +428,9 @@ public static class AICombatSense
         st.Me = em.GetComponentData<LocalTransform>(player).Position;
         st.BodyRadiusRead = em.HasComponent<CombatRadiusCD>(player) ? em.GetComponentData<CombatRadiusCD>(player).radius : 0f;
         st.BodyRadius = AICombatScript.BodyRadius(st.BodyRadiusRead, P, out st.BodyAssumed);
+        bool hasInterpDelay = em.HasComponent<ClientInput>(player);
+        byte interpDelay = hasInterpDelay ? em.GetComponentData<ClientInput>(player).deterministicInterpolationDelay : (byte)0;
+        st.ProjHitLagSec = AICombatRange.ProjectileHitLagSeconds(hasInterpDelay, interpDelay, st.TickRate, P.VictimHitDelay);
         int hp = 1, maxNow = 0;
         if (em.HasComponent<HealthCD>(player))
         {
@@ -450,17 +469,19 @@ public static class AICombatSense
                         st.Me, trs[i].Position, d);
                 // ace247e3 실기 결함 2 (held #5: escaped by the aggro end 15.8 tiles from the take, shot from 12 tiles a second later — the
                 // Shaman was past the sense's 12 tiles, so RangedNear could not see it): a ranged kind is read to RangedSenseTiles
-                if (d > P.SenseTiles && !(d <= P.RangedSenseTiles && RangedKindAt(em, ents[i])) && !bossInRange && !AIBrain.CombatScriptIsGuarding(ents[i])) continue;
+                if (d > P.SenseTiles && !(d <= P.RangedSenseTiles && RangedKindAt(em, ents[i])) && !bossInRange && !AIBrain.CombatScriptIsGuarding(ents[i]) && !(d <= P.RangedSenseTiles && AIBrain.CombatScriptIsBaseFoe(ents[i]))) continue;
                 var e = ents[i];
                 if (!AIEnemyFilter.IsHostileEnemy(em, e, player)) continue;
                 int ehp = em.GetComponentData<HealthCD>(e).health;
                 if (ehp <= 0) continue;
+                bool newlyAdded = false;
                 if (!st.By.TryGetValue(e, out var f))
                 {
                     var id = em.HasComponent<ObjectDataCD>(e) ? em.GetComponentData<ObjectDataCD>(e).objectID : ObjectID.None;
                     f = new Foe { E = e, Id = id, Name = id.ToString(), Kind = KindOf(em, e, id) };
                     try { if (em.HasComponent<LevelCD>(e)) f.Level = em.GetComponentData<LevelCD>(e).level; } catch { }   // P1a (3.5.1-2 ④)
                     st.By[e] = f; st.Foes.Add(f);
+                    newlyAdded = true;
                     if (st.FirstFoeAt < 0f) st.FirstFoeAt = now;
                     st.AddEvent("new:" + id);
                 }
@@ -499,7 +520,10 @@ public static class AICombatSense
                 StateID curState = StateID.Idle;
                 try { hasTarget = AIEdge.TryReadTarget(em, e, out tgt, out curState); } catch { }
                 bool readTarget = hasTarget && tgt == player;
+                f.DirectTargetsMe = readTarget;
                 f.TargetsMe = readTarget;
+                f.TargetsMate = hasTarget && tgt != Entity.Null && tgt != player && em.Exists(tgt) && em.HasComponent<PlayerGhost>(tgt);
+                if (f.TargetsMate) f.TargetsMateAt = now;
                 if (AICombatScript.HitTargetsMe(f.TargetsMe, f.HitMeAt > -900f ? now - f.HitMeAt : -1f, P)) f.TargetsMe = true;
                 f.RangedAttackingMe = readTarget && AIEdge.IsRangedAttackState(em, e, curState);
                 if (f.RangedAttackingMe) f.RangedAttackAt = now;
@@ -531,6 +555,12 @@ public static class AICombatSense
                     }
                     f.RecTick = latest;
                     f.RecIsShot = latestShot;
+                    if (newlyAdded && st.Drop > 0 && latest >= 0 && st.Tick > 0 && st.Tick >= latest)
+                    {
+                        float ageSec = st.TickRate > 0f ? (st.Tick - latest) / st.TickRate : (st.Tick - latest) / 20f;
+                        if (ageSec <= AIBaseGuard.HurtSeconds)
+                            f.ConfirmedHitMeAt = now - ageSec;
+                    }
                 }
                 else f.RecIsShot = false;
                 if (f.TargetsMe) f.TargetsMeAt = now;
@@ -554,6 +584,15 @@ public static class AICombatSense
             st.Samples.Add(new CombatFoeSample { Id = f.E.Index, Name = f.Name, Phase = f.Phase, PhaseLeft = f.PhaseLeft, Anticipation = f.Kind.Anticipation, AttackLen = f.Kind.AttackLen, HitDone = f.HitDone, State0 = f.State0, X = f.Pos.x, Y = f.Pos.z, Zone = f.Zone, ZoneOf = f.TellStarts ? ZoneOf(f, st) : null, RecTick = f.RecTick });   // the zone's text only on the frame its tell line is made
         }
         st.Measure.Frame(new CombatMeSample { T = st.T, Tick = st.Tick, TickRate = st.TickRate, Hp = hp, HpIsHit = st.HurtNow && !suppressDropHeuristic, X = st.Me.x, Y = st.Me.z, DotTick = st.ActiveDotTick }, st.Samples);
+        if (st.Drop > 0 && st.Measure.FrameRecHits.Count > 0)
+        {
+            for (int ri = 0; ri < st.Measure.FrameRecHits.Count; ri++)
+            {
+                int hitId = st.Measure.FrameRecHits[ri].foeId;
+                foreach (var f in st.Foes)
+                    if (f.E.Index == hitId) f.ConfirmedHitMeAt = now;
+            }
+        }
         if (st.Measure.LastHitFoe >= 0)
         {
             foreach (var f in st.Foes) if (f.E.Index == st.Measure.LastHitFoe) { f.HitMeAt = now; AIApproachRules.CheckStuckPassHitRelease(f.E, now); }
@@ -611,7 +650,7 @@ public static class AICombatSense
             var id = em.HasComponent<ObjectDataCD>(e) ? em.GetComponentData<ObjectDataCD>(e).objectID : ObjectID.None;
             if (id == ObjectID.None) return false;
             var k = KindOf(em, e, id);
-            return k.Known && (k.Range || k.Beam || k.Mortar || k.RangeMax > 0f);
+            return k.Known && k.IsRanged;
         }
         catch { return false; }
     }
@@ -782,7 +821,11 @@ public static class AICombatSense
                     if (doors != null && doors.TryGetValue(t, out var dv)) return dv.IsOpen ? CombatGround.Open : CombatGround.Door;
                     if (objects != null && objects.Contains(t)) return CombatGround.Object;
                     return CombatGround.Open;
-                }, (x, y) => SlowCell(tr, new int2(x, y)));   // P2 (3.8): the slime floor and shallow water (not lava)
+                }, (x, y) => SlowCell(tr, new int2(x, y)), (x, y) =>
+                {
+                    tr.Read(new int2(x, y), out var cl);
+                    return cl.ShutsLine;
+                });
             }
         }
         catch (Exception e)

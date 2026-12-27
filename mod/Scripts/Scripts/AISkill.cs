@@ -25,7 +25,6 @@ public struct BodyInput
     public int usePress;     // 코어-안전지대 단계 2: the id of an "interact with object" press (E: InteractWithObject_Pressed,
                              // a door). A new id makes the body send the bit for one whole ServerTick (AIBody.UseBitFor);
                              // the skill sees it sent when AIBody.UseDone reaches its id (6-문-여닫기.md 4.3)
-    public int presetAsk;    // 2026-11-08 B3: 1..3 = switch to equipment preset presetAsk-1 (ClientInput.equipmentPresetIndex); 0 = keep
     public int nudge;        // 검수 M1 (25-문단계멈춰서기): `move` is a settle correction with this id: the body sends it for exactly
                              // one server tick (AIBody.NudgeFor, TickNudge; 0 = an ordinary move)
     public int rotatePress;  // farmflow C3 (farmrange-design-34.md 2.1): the id of a rotate press (Rotate_Pressed: a farm tool's size
@@ -59,6 +58,8 @@ public abstract class AISkill
     public FailureWorkKeyFact WorkKey;
     public string Tag = "";   // candidate group set at skill start (e.g. "explore:동" for an explore walk)
     public virtual bool SuppressFailureReport => false;
+    /// <summary>The body stands because its way is still being searched (AIWalkStep.Searching): no time of the limits on getting there.</summary>
+    public virtual bool Searching => false;
     public virtual bool SuppressEndDeciderCall => false;
     public SkillStatus Status = SkillStatus.Running;
     public string Reason = "";
@@ -76,6 +77,8 @@ public abstract class AISkill
     public virtual bool IsWalkOnly => false;
     public virtual bool CanDigOrFill => false;
     public virtual bool HoldsDoor => false;
+    internal virtual bool TryGetActiveDigFillMine(out int wallObj, out int2 tile) { wallObj = 0; tile = default; return false; }
+    internal virtual bool HasDugCellFor(int obj, float2 pos, float radius = 2.5f) => false;
     // True when started directly by a host chat command.
     public bool UserCommand;
     // Returns false (and sets Status/Reason) when the start conditions are not met.

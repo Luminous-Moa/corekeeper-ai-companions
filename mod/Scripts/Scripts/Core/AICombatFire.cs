@@ -160,8 +160,50 @@ public static class AICombatFire
         return string.Join(" | ", l);
     }
 
-    // ---- 4.1: the cells a segment crosses (cell = floor(p + 0.5)); visit returns false to stop. Both cells at an exact corner.
-    public static void Cells(float ax, float ay, float bx, float by, Func<int, int, bool> visit)
+    public interface IFireCellReader
+    {
+        FireCell Read(int x, int y);
+    }
+
+    private interface ICellVisitor
+    {
+        bool Visit(int x, int y);
+    }
+
+    private struct FuncCellVisitor : ICellVisitor
+    {
+        private readonly Func<int, int, bool> _fn;
+        public FuncCellVisitor(Func<int, int, bool> fn) => _fn = fn;
+        public bool Visit(int x, int y) => _fn == null || _fn(x, y);
+    }
+
+    private struct FuncFireCellReader : IFireCellReader
+    {
+        private readonly Func<int, int, FireCell> _fn;
+        public FuncFireCellReader(Func<int, int, FireCell> fn) => _fn = fn;
+        public FireCell Read(int x, int y) => _fn != null ? _fn(x, y) : FireCell.Clear;
+    }
+
+    private struct LineShutVisitor<TReader> : ICellVisitor where TReader : struct, IFireCellReader
+    {
+        public TReader Reader;
+        public int MyX, MyY, TX, TY;
+        public bool Hit;
+        public int HX, HY;
+        public FireCell Why;
+
+        public bool Visit(int x, int y)
+        {
+            if (x == MyX && y == MyY || x == TX && y == TY) return true;
+            var c = Reader.Read(x, y);
+            if (c != FireCell.Clear) { Hit = true; HX = x; HY = y; Why = c; return false; }
+            return true;
+        }
+    }
+
+    // Shared zero-allocation DDA traversal (cell = floor(p + 0.5)), visiting both cells at an exact corner.
+    private static void WalkCells<TVisitor>(float ax, float ay, float bx, float by, ref TVisitor visitor)
+        where TVisitor : struct, ICellVisitor
     {
         float qx = ax + 0.5f, qy = ay + 0.5f, rx = bx + 0.5f, ry = by + 0.5f;
         int x = (int)Math.Floor(qx), y = (int)Math.Floor(qy), ex = (int)Math.Floor(rx), ey = (int)Math.Floor(ry);
@@ -170,34 +212,44 @@ public static class AICombatFire
         float tdx = sx != 0 ? 1f / Math.Abs(dx) : float.PositiveInfinity, tdy = sy != 0 ? 1f / Math.Abs(dy) : float.PositiveInfinity;
         float tmx = sx > 0 ? (x + 1 - qx) * tdx : sx < 0 ? (qx - x) * tdx : float.PositiveInfinity;
         float tmy = sy > 0 ? (y + 1 - qy) * tdy : sy < 0 ? (qy - y) * tdy : float.PositiveInfinity;
-        if (!visit(x, y)) return;
+        if (!visitor.Visit(x, y)) return;
         for (int guard = 0; guard < 256 && (x != ex || y != ey); guard++)
         {
             if (Math.Abs(tmx - tmy) < 1e-5f)
             {
                 if (tmx > 1f) break;
-                if (!visit(x + sx, y) || !visit(x, y + sy)) return;
+                if (!visitor.Visit(x + sx, y) || !visitor.Visit(x, y + sy)) return;
                 x += sx; y += sy; tmx += tdx; tmy += tdy;
             }
             else if (tmx < tmy) { if (tmx > 1f) break; x += sx; tmx += tdx; }
             else { if (tmy > 1f) break; y += sy; tmy += tdy; }
-            if (!visit(x, y)) return;
+            if (!visitor.Visit(x, y)) return;
         }
+    }
+
+    // Visits every cell crossed by the segment (cell = floor(p + 0.5)); visit returns false to stop early.
+    public static void Cells(float ax, float ay, float bx, float by, Func<int, int, bool> visit)
+    {
+        var v = new FuncCellVisitor(visit);
+        WalkCells(ax, ay, bx, by, ref v);
+    }
+
+    // Zero-allocation DDA line check; returns true with the first shut cell (skipping my cell and target cell).
+    public static bool LineShut<TReader>(float ax, float ay, float bx, float by, int myX, int myY, int tX, int tY, ref TReader reader, out int hx, out int hy, out FireCell why)
+        where TReader : struct, IFireCellReader
+    {
+        var v = new LineShutVisitor<TReader> { Reader = reader, MyX = myX, MyY = myY, TX = tX, TY = tY };
+        WalkCells(ax, ay, bx, by, ref v);
+        reader = v.Reader;
+        hx = v.HX; hy = v.HY; why = v.Why;
+        return v.Hit;
     }
 
     // the first shut cell of one line (my cell and the target's left out); false: clear
     public static bool LineShut(float ax, float ay, float bx, float by, int myX, int myY, int tX, int tY, Func<int, int, FireCell> cell, out int hx, out int hy, out FireCell why)
     {
-        int fx = 0, fy = 0; FireCell w = FireCell.Clear; bool shut = false;
-        Cells(ax, ay, bx, by, (x, y) =>
-        {
-            if (x == myX && y == myY || x == tX && y == tY) return true;
-            var c = cell != null ? cell(x, y) : FireCell.Clear;
-            if (c == FireCell.Clear) return true;
-            fx = x; fy = y; w = c; shut = true; return false;
-        });
-        hx = fx; hy = fy; why = w;
-        return shut;
+        var reader = new FuncFireCellReader(cell);
+        return LineShut(ax, ay, bx, by, myX, myY, tX, tY, ref reader, out hx, out hy, out why);
     }
     public static string CellWord(FireCell c) => c == FireCell.Wall ? "wall" : c == FireCell.Door ? "door" : c == FireCell.Object ? "object" : c == FireCell.Unread ? "unread" : c == FireCell.Learned ? "learned" : "clear";
 

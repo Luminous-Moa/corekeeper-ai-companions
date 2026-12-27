@@ -1,4 +1,4 @@
-// AIVitals.Facts — read-only report snapshot builder for HP, fights, downs, losses and grave asks (Core/AIReportVitals).
+// AIVitals.Facts — read-only report snapshot builder for HP, fights, downs, losses and grave asks (Core/AIReportVitals), and the key a down's records share.
 // Reads only pre-captured ReportFacts values, ECS health/condition components, and AIVitals.State; never calls AIExperience or DownLogFor.
 using System;
 using System.Collections.Generic;
@@ -10,6 +10,16 @@ public static partial class AIVitals
     internal static void TrackHp(int hp, float now) => AIReportVitals.TrackHp(ref S._hpSeen, ref S._hpSince, hp, now);
     internal static int BurnDotNow => AIAgent.Cur != null ? S.BurnDotNow : 0;
     internal static void SetBurnDotNow(int dot) { if (AIAgent.Cur != null) S.BurnDotNow = dot > 0 ? dot : 0; }
+
+    /// <summary>The last down's event was written under this key.</summary>
+    internal static void NameDown(string key) { if (S._downLoss != null) S._downLoss.Key = key; }
+
+    /// <summary>The key of the down that left this grave; null: not known in this connection.</summary>
+    internal static string DownKeyOf(Entity grave)
+    {
+        foreach (var t in TrackedGraves()) if (t.grave == grave) return t.loss.Key;
+        return null;
+    }
 
     internal static int MaxActiveDotValue(EntityManager em, Entity player)
     {

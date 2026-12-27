@@ -270,6 +270,8 @@ public sealed class GearCaseFact
 {
     public string ItemId = "";
     public string PlaceKind = "";
+    public string PlaceWords = "";   // the slot's own words (a preset not worn); "" the words of PlaceKind
+    public bool OfSet;               // a slot of a preset that holds a gear set
     public int Slot = -1, Amount, Max;
     public bool Armor;
     public int RepairScrap = -1;
@@ -302,6 +304,7 @@ public sealed class MaintenanceSlotFact
     public bool PutConfirmed, Upgraded, TakeConfirmed, Posted;
     public string Observation = "", Lost = "", AutoNote = "";
     public int RetainRunId;
+    public string Leftover;   // the gear left in the own upgrade slot, in words (null: a request's own record)
 }
 
 public sealed class MaintenanceStateSnapshot
@@ -328,6 +331,7 @@ public sealed class UnusedGearDraft
     public List<string> AskedKeys = new List<string>();
     public string Sig = "";
     public int Chars;
+    public bool Short;   // one line per piece asked about, nothing compared: KindOrder holds "short" alone, KeptByKind that one list
 }
 
 public sealed class UnusedGearSnapshot
@@ -338,6 +342,7 @@ public sealed class UnusedGearSnapshot
     public List<int> CutByKind = new List<int>();
     public List<string> AskedKeys = new List<string>();
     public Dictionary<string, int> BrokenRepairCosts = new Dictionary<string, int>(StringComparer.Ordinal);
+    public bool Short;
 }
 
 public sealed class BagTidyDraft
@@ -386,6 +391,8 @@ public sealed class MeBodyFacts
     public string BagOutside { get; }
     public IReadOnlyList<MeBagDeferEntry> BagDefer { get; }
     public IReadOnlyList<StoredSpecialEntry> StoredSpecial { get; }
+    public int BagFree { get; }
+    public int BagTotal { get; }
 
     public MeBodyFacts(
         int hunger,
@@ -394,7 +401,9 @@ public sealed class MeBodyFacts
         IReadOnlyList<(string Item, int Count)> bagItems,
         string bagOutside,
         IReadOnlyList<MeBagDeferEntry> bagDefer,
-        IReadOnlyList<StoredSpecialEntry> storedSpecial)
+        IReadOnlyList<StoredSpecialEntry> storedSpecial,
+        int bagFree = 0,
+        int bagTotal = 0)
     {
         Hunger = hunger;
         CoreDist = coreDist;
@@ -403,6 +412,8 @@ public sealed class MeBodyFacts
         BagOutside = bagOutside ?? "";
         BagDefer = CopyDefer(bagDefer);
         StoredSpecial = CopyStored(storedSpecial);
+        BagFree = bagFree;
+        BagTotal = bagTotal;
     }
 
     private static IReadOnlyList<(string Item, int Count)> CopyBag(IReadOnlyList<(string Item, int Count)> src)
@@ -438,10 +449,13 @@ public sealed class ReportGearFacts
     public GearInventorySnapshot Inventory = new GearInventorySnapshot();
     public RepairStationSnapshot RepairStation = new RepairStationSnapshot();
     public MaintainOptionsSnapshot MaintainOptions = new MaintainOptionsSnapshot();
+    public List<ReinforcePieceFact> ReinforceOptions;   // null or empty: the report has no reinforce_options
     public MaintenanceStateSnapshot Maintenance = new MaintenanceStateSnapshot();
     public FirstRepairSnapshot FirstRepair = new FirstRepairSnapshot();
     public UnusedGearSnapshot UnusedGear;
     public GearSlotHistorySnapshot SlotHistory;
+    public DeepGearFacts Deep;   // for the member's deep thought only: in the bridge's side value, never in the report text (null: no ledger or bag read)
+    public GearCalcFacts Calc;   // … and what its gear calculator reads (null: the deep thought off, or not read)
 }
 
 public static class AIReportGear
@@ -726,7 +740,8 @@ public static class AIReportGear
             cases.Add(new GearCase
             {
                 Id = c.ItemId ?? "",
-                Place = PlaceText(c.PlaceKind, c.Slot),
+                Place = string.IsNullOrEmpty(c.PlaceWords) ? PlaceText(c.PlaceKind, c.Slot) : c.PlaceWords,
+                OfSet = c.OfSet,
                 Amount = c.Amount,
                 Max = c.Max,
                 Armor = c.Armor,
@@ -751,7 +766,7 @@ public static class AIReportGear
                 samples = ", " + string.Join("·", f.MaintainOptions.UnusedSalvageSamples)
                     + (f.MaintainOptions.UnusedSalvageCount > f.MaintainOptions.UnusedSalvageSamples.Count ? " 등" : "");
             }
-            lines.Add($"[안 씀] 상자 분해 후보: {f.MaintainOptions.UnusedSalvageCount}개(예상 ScrapPart +{f.MaintainOptions.UnusedSalvageScrap}{samples}) — maintain salvage from:\"unused\"로 꺼내 분해");
+            lines.Add($"본 기지 상자의 안 씀 장비 분해 후보: {f.MaintainOptions.UnusedSalvageCount}개(예상 ScrapPart +{f.MaintainOptions.UnusedSalvageScrap}{samples}) — maintain salvage from:\"unused\"로 꺼내 분해");
         }
         return lines;
     }
@@ -790,6 +805,7 @@ public static class AIReportGear
         if (p == null) return null;
         string posted = p.Posted ? "요청 처리 대기 중" : "게시된 요청 없음";
         string lost = string.IsNullOrEmpty(p.Lost) ? "" : " " + RenderLost(p);
+        if (p.Leftover != null) return $"네 업그레이드 칸에 {p.Leftover}이(가) 남아 있음 — 어디서든 maintain recover로 가방에 꺼낼 수 있고, 꺼내기 전에는 다른 장비를 업그레이드할 수 없음{(string.IsNullOrEmpty(p.Observation) ? "" : ". " + p.Observation)}{lost}";
         // A reinforcement stays in its slot and changes no level: only where it is and how far its request got.
         if (p.Mode == "reinforce") return $"진행 중 정비({AIMaintenanceRules.ModeWord(p.Mode)}, {p.Where}, 칸 {p.SourceSlot}): {posted}. {p.Observation}{lost}";
         return $"진행 중 정비({p.Mode}, {p.Where}, 원래 슬롯 {p.SourceSlot}): 투입 {(p.PutConfirmed ? "양쪽 확인" : "미확인")}, 레벨 변화 {(p.Upgraded ? "확인" : "미확인")}, 가방 회수 {(p.TakeConfirmed ? "확인" : "미확인")}, {posted}. {p.Observation}{lost}";
@@ -904,6 +920,31 @@ public static class AIReportGear
         return res;
     }
 
+    // Selects at most AIUnusedAsk.GearMax pieces for the question that compares nothing: by kind, within it as UnusedOrder.
+    public static UnusedGearDraft SelectShortGear(GearFacts f, Func<GearPiece, bool> ask)
+    {
+        var res = new UnusedGearDraft { Facts = f, Short = true };
+        var list = f.Pieces.FindAll(p => ask(p));
+        list.Sort((a, b) => { int d = string.CompareOrdinal(a.Kind, b.Kind); return d != 0 ? d : UnusedOrder(a, b); });
+        if (list.Count > AIUnusedAsk.GearMax) list.RemoveRange(AIUnusedAsk.GearMax, list.Count - AIUnusedAsk.GearMax);
+        if (list.Count == 0) return res;
+        res.KindOrder.Add("short"); res.KeptByKind.Add(list); res.CutByKind.Add(0);
+        var sig = new List<string>();
+        foreach (var p in list)
+        {
+            res.Asked.Add(p); res.AskedKeys.Add(p.Key); res.Chars += ShortGearLine(p, res.Asked.Count, f.Me, null).Length;
+            sig.Add(p.Key + ":" + AIUnusedGear.DurWord(p.Amount, p.Max));
+        }
+        sig.Sort(StringComparer.Ordinal);
+        res.Sig = string.Join(",", sig);
+        return res;
+    }
+    private static string ShortGearLine(GearPiece p, int u, string me, Func<GearPiece, string> repairOf)
+    {
+        bool priced = repairOf != null && p.Max > 0 && p.Amount <= 0;
+        return AIUnusedGear.PieceText(p, u, me, false, -1, priced, priced ? repairOf(p) : null) + (p.Value < 0 && p.Effects.Count == 0 && p.Use == "" ? " (용도 정보 없음)" : "");
+    }
+
     // Renders the already-selected unused-gear lines with repair words from RepairStationSnapshot without re-cutting LineChars.
     public static List<string> UnusedGearLines(ReportGearFacts f)
     {
@@ -912,6 +953,17 @@ public static class AIReportGear
         if (u?.Facts == null || u.KindOrder == null || u.KindOrder.Count == 0) return lines;
         var ctx = ToRepairCtx(f.RepairStation);
         var askedKeys = new HashSet<string>(u.AskedKeys ?? new List<string>(), StringComparer.Ordinal);
+        Func<GearPiece, string> repairOf = p =>
+        {
+            if (p == null || p.Max <= 0 || p.Amount > 0) return "";
+            int cost = u.BrokenRepairCosts != null && u.BrokenRepairCosts.TryGetValue(p.Key, out int c) ? c : -1;
+            return AIRepairFacts.Words(AIRepairFacts.PickCost(cost, AIGearWords.Repair(p.Item)), ctx);
+        };
+        if (u.Short)
+        {
+            foreach (var p in u.KeptByKind[0]) lines.Add(ShortGearLine(p, lines.Count + 1, u.Facts.Me, repairOf));
+            return lines;
+        }
         int seq = 0;
         for (int ki = 0; ki < u.KindOrder.Count && ki < u.KeptByKind.Count; ki++)
         {
@@ -924,12 +976,6 @@ public static class AIReportGear
             var items = LevelCounts(all);
             var asked = new HashSet<GearPiece>();
             foreach (var p in keep) if (askedKeys.Contains(p.Key)) asked.Add(p);
-            Func<GearPiece, string> repairOf = p =>
-            {
-                if (p == null || p.Max <= 0 || p.Amount > 0) return "";
-                int cost = u.BrokenRepairCosts != null && u.BrokenRepairCosts.TryGetValue(p.Key, out int c) ? c : -1;
-                return AIRepairFacts.Words(AIRepairFacts.PickCost(cost, AIGearWords.Repair(p.Item)), ctx);
-            };
             lines.Add(RenderUnusedKindLine(u.Facts, kind, all, keep, asked, seq, items, best, cut, repairOf));
             foreach (var p in keep) if (asked.Contains(p)) seq++;
         }
@@ -956,6 +1002,8 @@ public static class AIReportGear
             }
         }
         sb.Append("},");
+        if (m.BagTotal > 0)
+            sb.Append("\"bag_free\":\"").Append(m.BagFree).Append('/').Append(m.BagTotal).Append("\",");
         if (!string.IsNullOrEmpty(m.BagOutside))
             sb.Append("\"bag_outside\":\"").Append(E(m.BagOutside)).Append("\",");
         if (m.BagDefer != null && m.BagDefer.Count > 0)
@@ -996,7 +1044,7 @@ public static class AIReportGear
         return $"\"tidy_ask\":{{\"gear\":[{string.Join(",", quoted)}]}},";
     }
 
-    private static int UnusedOrder(GearPiece a, GearPiece b)
+    internal static int UnusedOrder(GearPiece a, GearPiece b)
     {
         int d = b.Value.CompareTo(a.Value); if (d != 0) return d;
         d = b.Effects.Count.CompareTo(a.Effects.Count); if (d != 0) return d;
@@ -1129,6 +1177,17 @@ public static class AIReportGear
         var fr = f.FirstRepair ?? new FirstRepairSnapshot();
         string frField = AIFirstRepairRules.FieldOf(fr.Form);
         sb.Append($",\"first_repair\":{{\"shown\":{B(frField != "")},\"field\":{S(frField)}}}");
+        if (f.Deep != null)
+        {
+            string L(long n) => n.ToString(CultureInfo.InvariantCulture);
+            string Lines(List<DeepGearLine> l) => string.Join(",", l.ConvertAll(x => $"{{\"id\":\"g{N(x.N)}\",\"item\":{ExpJson.S(x.Item)},\"text\":{ExpJson.S(x.Text)}" + (x.Judged > 0 ? ",\"judged\":" + L(x.Judged) : "") + "}"));   // a text has its second line
+            var dg = f.Deep; string first = dg.First ? ",\"first\":true" : "";
+            sb.Append($",\"deep\":{{\"seen\":{L(dg.Seen)},\"at\":{L(dg.At)},\"next\":{N(dg.Next)},\"applied\":{L(dg.Applied)}{first},\"new\":[{Lines(dg.New)}],\"bag\":{{\"line\":{ExpJson.S(dg.BagLine)},\"items\":[{Lines(dg.Bag)}]}}");
+            if (dg.Stock != null) sb.Append($",\"stock\":{{\"line\":{ExpJson.S(dg.Stock.Line)},\"pieces\":{N(dg.Stock.Pieces)},\"items\":[{Lines(dg.Stock.Items)}]}}");
+            if (dg.Sets != null) sb.Append($",\"sets\":{{\"lines\":{ExpJson.Arr(dg.Sets.Lines)},\"book\":{dg.Sets.Book},\"refused\":{ExpJson.Arr(dg.Sets.Refused)}}}");
+            sb.Append('}');
+        }
+        if (f.Calc != null) sb.Append(",\"calc\":").Append(f.Calc.Json(esc));
         sb.Append('}');
         return sb.ToString();
     }

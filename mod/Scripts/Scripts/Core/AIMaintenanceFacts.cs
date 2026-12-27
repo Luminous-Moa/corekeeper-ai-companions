@@ -310,6 +310,7 @@ public enum MaintenanceDoneKind
 public sealed class MaintenanceGoalDoneFact
 {
     private static readonly (int Slot, string ItemId)[] EmptySlots = new (int, string)[0];
+    private static readonly (int Slot, string ItemId, string Why)[] EmptyNotDone = new (int, string, string)[0];
     public static readonly MaintenanceGoalDoneFact Empty = new MaintenanceGoalDoneFact(MaintenanceDoneKind.NotDone);
 
     public MaintenanceDoneKind Kind { get; }
@@ -317,6 +318,8 @@ public sealed class MaintenanceGoalDoneFact
     public (int Slot, string ItemId)[] SkippedFull { get; }
     public string ReportNote { get; }
     public int ScrapGained { get; }
+    public bool Reinforce { get; }   // BatchRepairDone: the pieces were reinforced
+    public (int Slot, string ItemId, string Why)[] NotDone { get; }   // the pieces the goal left out
 
     public bool IsDone => Kind == MaintenanceDoneKind.BatchRepairDone
         || Kind == MaintenanceDoneKind.SingleRepairDone
@@ -329,13 +332,17 @@ public sealed class MaintenanceGoalDoneFact
         IReadOnlyList<(int Slot, string ItemId)> doneItems = null,
         IReadOnlyList<(int Slot, string ItemId)> skippedFull = null,
         string reportNote = "",
-        int scrapGained = 0)
+        int scrapGained = 0,
+        bool reinforce = false,
+        (int Slot, string ItemId, string Why)[] notDone = null)
     {
         Kind = kind;
         DoneItems = CopySlotItems(doneItems);
         SkippedFull = CopySlotItems(skippedFull);
         ReportNote = reportNote ?? "";
         ScrapGained = scrapGained;
+        Reinforce = reinforce;
+        NotDone = notDone ?? EmptyNotDone;
     }
 
     private static (int Slot, string ItemId)[] CopySlotItems(IReadOnlyList<(int Slot, string ItemId)> src)
@@ -355,7 +362,16 @@ public sealed class MaintenanceGoalDoneFact
             && a.ScrapGained == b.ScrapGained
             && string.Equals(a.ReportNote, b.ReportNote, StringComparison.Ordinal)
             && SlotItemsEquals(a.DoneItems, b.DoneItems)
-            && SlotItemsEquals(a.SkippedFull, b.SkippedFull);
+            && SlotItemsEquals(a.SkippedFull, b.SkippedFull)
+            && a.Reinforce == b.Reinforce
+            && NotDoneEquals(a.NotDone, b.NotDone);
+    }
+
+    private static bool NotDoneEquals((int Slot, string ItemId, string Why)[] a, (int Slot, string ItemId, string Why)[] b)
+    {
+        if (a.Length != b.Length) return false;
+        for (int i = 0; i < a.Length; i++) if (a[i] != b[i]) return false;
+        return true;
     }
 
     private static bool SlotItemsEquals((int Slot, string ItemId)[] a, (int Slot, string ItemId)[] b)
@@ -457,6 +473,10 @@ public static class AIMaintenanceFacts
     public static string RenderUpgradeHead(bool upgraded)
         => upgraded ? "정확한 레벨 변화와 main 가방 회수1 확인" : "업그레이드 안 된 원본 main 회수1 확인; upgrade 성공 아님";
 
+    // Gear left in the own upgrade slot: its name in the report's words, and the words of its take.
+    public static string LeftoverName(string itemId, int level) => level > 0 ? $"{itemId}(레벨 {level})" : itemId;
+    public static string LeftoverTaken(string name) => $"네 업그레이드 칸에 남아 있던 {name}을(를) 가방으로 꺼냄 확인";
+
     public static string RenderSalvageBody(MaintenanceResultFact r)
     {
         if (r == null) return "";
@@ -527,12 +547,26 @@ public static class AIMaintenanceFacts
         return string.Join(", ", parts);
     }
 
+    // "못 한 것 2개: 슬롯 6 IronAxe(까닭), …" — "" when there is none
+    public static string NotDoneWords((int Slot, string ItemId, string Why)[] items)
+    {
+        if (items.Length == 0) return "";
+        var parts = new string[items.Length];
+        for (int i = 0; i < items.Length; i++) parts[i] = $"슬롯 {items[i].Slot} {items[i].ItemId}({items[i].Why})";
+        return $"못 한 것 {items.Length}개: {string.Join(", ", parts)}";
+    }
+
     public static string RenderGoalDone(MaintenanceGoalDoneFact f)
     {
         if (f == null || !f.IsDone) return "";
         string note = f.ReportNote ?? "";
         switch (f.Kind)
         {
+            case MaintenanceDoneKind.BatchRepairDone when f.Reinforce:
+            {
+                string left = NotDoneWords(f.NotDone);
+                return $"{f.DoneItems.Length}개 강화 완료({FormatSlotItems(f.DoneItems)})" + (left == "" ? "" : ", " + left) + ". " + note;
+            }
             case MaintenanceDoneKind.BatchRepairDone:
             {
                 string doneWords = f.DoneItems.Length == 0 ? "" : $"{f.DoneItems.Length}개 수리 완료({FormatSlotItems(f.DoneItems)})";

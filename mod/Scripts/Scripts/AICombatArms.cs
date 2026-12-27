@@ -18,6 +18,89 @@ using Unity.Entities;
 
 public static class AICombatArms
 {
+    public const int BareHandBaseDamage = 10;
+
+    // Classifies hotbar slots safe for bare-hand primary attack: 0 empty, 1 broken weapon, 2 NonUsable, 3 Eatable/PlaceablePrefab, -1 unsafe/active tool.
+    private static int BareHandSlotKind(ContainedObjectsBuffer it)
+    {
+        if (it.objectID == ObjectID.None) return 0;
+        var info = PugDatabase.GetObjectInfo(it.objectID, it.variation);
+        if (info == null) return -1;
+        if (PlayerController.ItemIsBroken(it.objectData) && AIHandCapabilities.IsWeapon(info.objectType.ToString())) return 1;
+        if (info.objectType == ObjectType.NonUsable) return 2;
+        if (info.objectType == ObjectType.Eatable || info.objectType == ObjectType.PlaceablePrefab) return 3;
+        return -1;
+    }
+
+    // True when hotbar slot holds an empty or primary-attack-safe item that executes a bare-hand punch.
+    public static bool IsBareHandSlot(World server, Entity player, int slot)
+    {
+        var em = server.EntityManager;
+        if (slot < 0 || slot >= 10 || !em.Exists(player) || !em.HasBuffer<ContainedObjectsBuffer>(player)) return false;
+        var buf = em.GetBuffer<ContainedObjectsBuffer>(player, true);
+        return slot < buf.Length && BareHandSlotKind(buf[slot]) >= 0;
+    }
+
+    // Scans hotbar 0..9 once for an empty hand slot (preferring held) and the safest full-bag punch fallback.
+    private static void ScanBareHandSlots(DynamicBuffer<ContainedObjectsBuffer> buf, int held, int keepRangedSlot, out int emptySlot, out int fallbackSlot)
+    {
+        emptySlot = -1;
+        fallbackSlot = -1;
+        int hotEnd = Math.Min(10, buf.Length);
+        if (held >= 0 && held < hotEnd && held != keepRangedSlot && buf[held].objectID == ObjectID.None)
+        {
+            emptySlot = held;
+            return;
+        }
+        int bestKind = int.MaxValue;
+        for (int i = 0; i < hotEnd; i++)
+        {
+            if (i == keepRangedSlot) continue;
+            int k = BareHandSlotKind(buf[i]);
+            if (k == 0)
+            {
+                emptySlot = i;
+                return;
+            }
+            if (k > 0 && (k < bestKind || (k == bestKind && i == held)))
+            {
+                bestKind = k;
+                fallbackSlot = i;
+            }
+        }
+    }
+
+    // Read-only lookup for a hotbar slot usable for bare-hand combat without moving items.
+    public static int PeekBareHand(World server, Entity player, int keepRangedSlot = -1)
+    {
+        var em = server.EntityManager;
+        if (!em.Exists(player) || !em.HasBuffer<ContainedObjectsBuffer>(player)) return -1;
+        var buf = em.GetBuffer<ContainedObjectsBuffer>(player, true);
+        int held = AIBody.HeldHotbarSlot(em, player);
+        ScanBareHandSlots(buf, held, keepRangedSlot, out int emptySlot, out int fallbackSlot);
+        if (emptySlot >= 0) return emptySlot;
+        int end = AIBody.MainEnd(em, player, buf.Length);
+        int freed = AIBody.PeekFreeHand(em, player, buf, end, out _, keepRangedSlot);
+        return freed >= 0 ? freed : fallbackSlot;
+    }
+
+    // Secures a hotbar slot for bare-hand combat: empty slot, freeing one via AIBody.FreeHand, or safe full-bag fallback.
+    public static int PickBareHand(World server, Entity player, int keepRangedSlot, out string name)
+    {
+        name = "";
+        var em = server.EntityManager;
+        if (!em.Exists(player) || !em.HasBuffer<ContainedObjectsBuffer>(player)) return -1;
+        var buf = em.GetBuffer<ContainedObjectsBuffer>(player);
+        int held = AIBody.HeldHotbarSlot(em, player);
+        ScanBareHandSlots(buf, held, keepRangedSlot, out int emptySlot, out int fallbackSlot);
+        if (emptySlot >= 0) { name = "맨손"; return emptySlot; }
+        int end = AIBody.MainEnd(em, player, buf.Length);
+        int freed = AIBody.FreeHand(em, player, buf, end, out _, out _, keepRangedSlot);
+        int picked = freed >= 0 ? freed : fallbackSlot;
+        if (picked >= 0) { name = "맨손"; return picked; }
+        return -1;
+    }
+
     // ---- the carried items (hotbar 0-9 and the main bag) that are weapons or tools, one entry per slot
     public static List<CombatArm> Read(World server, Entity player, CombatScriptState st, bool hotbarOnly = false)
     {
@@ -82,7 +165,7 @@ public static class AICombatArms
         var red = ReductionOf(server, foe);
         int foeHp = foe != null ? foe.Hp : 0;
         var P = CombatScriptParams.Default;
-        int k = AICombatDecide.PickWeapon(arms, foeHp, me, red, P, out why);
+        int k = AICombatDecide.PickWeapon(arms, foeHp, me, red, P, out why, AIGearSets.WeaponNow);
         list = AICombatDecide.ArmsText(arms, foeHp, me, red, P);
         if (k < 0) return -1;
         name = arms[k].Id;
@@ -178,6 +261,47 @@ public static class AICombatArms
     public static bool Spare(World server, Entity player, int notSlot)
     {
         foreach (var a in Read(server, player, null)) if (a.Slot != notSlot && AICombatDecide.MeleeArm(a.Type, a.Broken)) return true;
+        return false;
+    }
+
+    private static readonly Dictionary<ObjectType, byte> _usableTypeCache = new Dictionary<ObjectType, byte>();
+
+    private static byte UsableTypeOf(ObjectType ot)
+    {
+        if (_usableTypeCache.TryGetValue(ot, out byte kind)) return kind;
+        string s = ot.ToString();
+        kind = AICombatDecide.MeleeArm(s, broken: false) ? (byte)1
+            : s == "RangeWeapon" ? (byte)2
+            : (byte)0;
+        _usableTypeCache[ot] = kind;
+        return kind;
+    }
+
+    // Zero-allocation check for whether the hotbar or main bag carries at least one unbroken melee or ranged weapon candidate.
+    public static bool HasAnyUsableWeapon(World server, Entity player)
+    {
+        var em = server.EntityManager;
+        if (!em.Exists(player) || !em.HasBuffer<ContainedObjectsBuffer>(player)) return false;
+        var buf = em.GetBuffer<ContainedObjectsBuffer>(player, true);
+        int end = AIBody.MainEnd(em, player, buf.Length);
+        var P = CombatScriptParams.Default;
+        for (int k = 0; k < end; k++)
+        {
+            var it = buf[k];
+            if (it.objectID == ObjectID.None || PlayerController.ItemIsBroken(it.objectData)) continue;
+            var info = PugDatabase.GetObjectInfo(it.objectID, it.variation);
+            if (info == null) continue;
+            byte kind = UsableTypeOf(info.objectType);
+            if (kind == 1) return true;
+            if (kind == 2)
+            {
+                var a = RangedKind(server, it.objectID, it.variation, "RangeWeapon");
+                a.Slot = k;
+                a.Broken = false;
+                a.Durability = it.amount;
+                if (AICombatFire.RangedOk(a, out _) && !AICombatFire.Worn(a, P)) return true;
+            }
+        }
         return false;
     }
 

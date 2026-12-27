@@ -193,7 +193,7 @@ internal static class AIHomePath
     internal enum Kind { Ready, Unreachable, Capped, Wait }
     internal struct Leg
     {
-        public Kind Kind; public List<(int x, int y)> Way; public bool Reached; public string Why; public double Ms;
+        public Kind Kind; public List<(int x, int y)> Way; public int Total; public bool Reached; public string Why; public double Ms;
         public string Word => Kind == Kind.Ready ? "ready" : Kind == Kind.Unreachable ? "unreach" : Kind == Kind.Capped ? "capped" : "wait";
     }
     public const string CappedWhy = "이번 검색 예산 안에 열린 길을 찾지 못함(탐색 상한, 길 없음은 미확정)";   // the walk-only plan's capped reason (AITunnel)
@@ -205,7 +205,7 @@ internal static class AIHomePath
     {
         var s = S; float now = Time.realtimeSinceStartup;
         var sw = Stopwatch.StartNew();
-        var r = new Leg { Kind = Kind.Wait, Way = new List<(int x, int y)>() };
+        var r = new Leg { Kind = Kind.Wait, Way = new List<(int x, int y)>(), Total = AIHomeMap.None };
         try
         {
             s.AskAt = now;
@@ -215,7 +215,7 @@ internal static class AIHomePath
             var map = s.Slots.Ask((me.x, me.y), (rp.x, rp.y), out bool far);
             if (!far && !hadNear) Began(s, "ask");
             if (!map.Idle) map.Step(QueryWork);
-            var a = map.Leg((me.x, me.y), maxTiles, r.Way, out _, out r.Reached);
+            var a = map.Leg((me.x, me.y), maxTiles, r.Way, out int total, out r.Reached);
             if ((a == AIHomeMap.Answer.Unreachable || a == AIHomeMap.Answer.Capped) && ChangesWaiting(s)) a = AIHomeMap.Answer.NotReady;   // 검수 2 L2
             if (a == AIHomeMap.Answer.Capped && !far) a = AIHomeMap.Answer.NotReady;   // (a near map is small: beyond it is no answer)
             switch (a)
@@ -232,7 +232,7 @@ internal static class AIHomePath
                         r.Why = $"집 거리 지도의 다리 칸 ({p.x},{p.y})이 지금 막힘";
                         return r;
                     }
-                    _ready++; r.Kind = Kind.Ready; return r;
+                    _ready++; r.Kind = Kind.Ready; r.Total = total; return r;
                 case AIHomeMap.Answer.Unreachable:
                     _unreach++; r.Kind = Kind.Unreachable; r.Why = "열린 아는 길 없음"; return r;
                 case AIHomeMap.Answer.Capped:
@@ -254,6 +254,20 @@ internal static class AIHomePath
             if (r.Kind == Kind.Wait) _wait++;
         }
     }
+    // Returns an O(1) finalized graph-distance reader to the retreat point when the home map leg is ready.
+    internal static Func<int, int, int> DistReader(int2 me, int2 rp, in Leg home, out int startTotal)
+    {
+        startTotal = AIHomeMap.None;
+        if (home.Kind != Kind.Ready || home.Total == AIHomeMap.None) return null;
+        var s = S;
+        if (s.Slots == null || s.World != (AIPlayerSpikeMod.WorldId ?? "")) return null;
+        var m = s.Slots.For((me.x, me.y), (rp.x, rp.y), out _);
+        if (m == null || !m.HasSource) return null;
+        int front = m.Frontier;
+        startTotal = home.Total;
+        return (x, y) => { int d = m.DistAt(x, y); return d != AIHomeMap.None && d <= front ? d : AIHomeMap.None; };
+    }
+
     // the map answers this tile now (no work on the spot): the flight's upgrade check, every frame while it waits
     internal static bool ReadyFor(int2 me, int2 rp)
     {
@@ -285,7 +299,7 @@ internal static class AIPathWorker
     private static readonly AIPathLanes Lanes = new AIPathLanes();
     internal static readonly AIPathWindow Window = new AIPathWindow();
     private static readonly bool[] _waited = new bool[AIPathLanes.LaneCount];
-    private struct Work { public AIAgent A; public bool Body; }
+    private struct Work { public AIAgent A; public bool Body, Far; }
     private static readonly List<Work> _combat = new List<Work>(), _walk = new List<Work>(), _bg = new List<Work>();
 
     internal static void Frame(World server)
@@ -304,6 +318,9 @@ internal static class AIPathWorker
                 catch (Exception e) { AIPlayerSpikeMod.LogError("path worker: body work check failed", e); }
                 try { if (AIHomePath.HasWork(now, out bool combat)) (combat ? _combat : _bg).Add(new Work { A = a }); }
                 catch (Exception e) { AIPlayerSpikeMod.LogError("path worker: work check failed", e); }
+                // the search for a far edge of the seen map (AIFarExplore), in the background whatever the member does
+                try { if (AIFarExplore.HasWork(server, AIPlayerSpikeMod.ServerPlayerOf(a), now)) _bg.Add(new Work { A = a, Far = true }); }
+                catch (Exception e) { AIPlayerSpikeMod.LogError("path worker: far search check failed", e); }
             }
         }
         bool over = false;
@@ -328,6 +345,7 @@ internal static class AIPathWorker
             using (AIAgent.Enter(w.A))
             {
                 if (w.Body) ms = AIBodyPlans.Work(share);
+                else if (w.Far) ms = AIFarExplore.Work(share);
                 else ms = AIHomePath.Work(server, AIPlayerSpikeMod.ServerPlayerOf(w.A), share, lane == AIPathLane.Combat);
             }
             Lanes.Used(lane, ms);

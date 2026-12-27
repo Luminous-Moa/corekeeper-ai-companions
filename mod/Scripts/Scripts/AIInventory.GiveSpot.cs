@@ -72,6 +72,25 @@ public static partial class AIInventory
 public sealed partial class InventorySkill
 {
     public bool PreSendSightLost { get; private set; }
+    internal bool IsGiveMode => _move != null && _move.mode == "give";
+    internal bool IsGiveTo(Entity recipient) => _sent && _move != null && _move.mode == "give" && recipient != Entity.Null && _move.recipient == recipient;
+    internal bool TryMatchActiveGiveFloor(Entity floor, out Entity recipient)
+    {
+        recipient = Entity.Null;
+        if (!_sent || Status != SkillStatus.Running || _move == null || _move.mode != "give"
+            || _floor == Entity.Null || _floor != floor || _move.recipient == Entity.Null) return false;
+        recipient = _move.recipient;
+        return true;
+    }
+    internal override bool TryGetActiveDigFillMine(out int wallObjId, out int2 tile)
+    {
+        if (_errandWalk != null) return _errandWalk.TryGetActiveDigFillMine(out wallObjId, out tile);
+        wallObjId = 0;
+        tile = default;
+        return false;
+    }
+    internal override bool HasDugCellFor(int wallObjId, float2 posXZ, float radius = 2.5f) =>
+        _errandWalk != null && _errandWalk.HasDugCellFor(wallObjId, posXZ, radius);
     private float2 _walkTargetPos;
     private readonly AIGiveSpot.Stepper _spot = new AIGiveSpot.Stepper();
 
@@ -169,6 +188,16 @@ public abstract partial class InventoryDeliveryWatchSystem : SystemBase
     private readonly List<InventorySkill> _watching = new List<InventorySkill>();
     internal void Watch(InventorySkill skill) { if (!_watching.Contains(skill)) _watching.Add(skill); }
     internal void Forget(InventorySkill skill) { _watching.Remove(skill); }
+    internal bool TryGetActiveGiveRecipient(Entity floor, out Entity recipient)
+    {
+        recipient = Entity.Null;
+        if (floor == Entity.Null || _watching.Count == 0) return false;
+        for (int i = 0; i < _watching.Count; i++)
+        {
+            if (_watching[i].TryMatchActiveGiveFloor(floor, out recipient)) return true;
+        }
+        return false;
+    }
     protected sealed override void OnUpdate()
     {
         if (_watching.Count == 0) return;
@@ -194,6 +223,7 @@ public sealed partial class InventoryDeliveryObservationSystem : InventoryDelive
 // Capture the sender's block target before auto-pickup replaces it with the receiver.
 [DisableAutoCreation]
 [UpdateInGroup(typeof(Unity.NetCode.PredictedSimulationSystemGroup))]
+[UpdateBefore(typeof(FacilityPickupSuppressPreSystem))]
 [UpdateBefore(typeof(PickUpItemSystem))]
 public sealed partial class InventoryDeliverySourceObservationSystem : InventoryDeliveryWatchSystem
 {

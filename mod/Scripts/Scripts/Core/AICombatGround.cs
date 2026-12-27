@@ -16,9 +16,20 @@ public sealed class CombatGround
     // P2 (전투 전종 설계 3.8): the slow cells — walkable, but the walk is slower there (slime floor, shallow water). A layer of its
     // own: the open / closed answer of a cell (StepOk, FreeRun) is the same as before, the jump body weighs a slow cell
     readonly bool[] _slow, _slowTmp;
+    readonly bool[] _shut, _shutTmp;
     public int SlowCount { get; private set; }
 
-    public CombatGround(int half = 7) { Half = Math.Max(1, half); _n = 2 * Half + 1; _c = new byte[_n * _n]; _tmp = new byte[_n * _n]; _slow = new bool[_n * _n]; _slowTmp = new bool[_n * _n]; }
+    public CombatGround(int half = 7)
+    {
+        Half = Math.Max(1, half);
+        _n = 2 * Half + 1;
+        _c = new byte[_n * _n];
+        _tmp = new byte[_n * _n];
+        _slow = new bool[_n * _n];
+        _slowTmp = new bool[_n * _n];
+        _shut = new bool[_n * _n];
+        _shutTmp = new bool[_n * _n];
+    }
 
     public static int TileOf(float v) => (int)Math.Round(v);
     public static string WhyWord(byte w) => w == Open ? "open" : w == Tile ? "tile" : w == Object ? "object" : w == Door ? "door" : "outside";
@@ -28,17 +39,21 @@ public sealed class CombatGround
 
     // cell(x, y) gives Open / Tile / Object / Door for one tile. A read that throws leaves the map as it was (no half-filled
     // map) and the exception goes on to the caller, who calls Failed.
-    public void Build(float x, float y, float now, Func<int, int, byte> cell, Func<int, int, bool> slow = null)
+    public void Build(float x, float y, float now, Func<int, int, byte> cell, Func<int, int, bool> slow = null, Func<int, int, bool> lineShut = null)
     {
         int cx = TileOf(x), cy = TileOf(y), ns = 0;
         for (int j = 0; j < _n; j++)
             for (int i = 0; i < _n; i++)
             {
-                _tmp[j * _n + i] = cell(cx - Half + i, cy - Half + j);
-                bool s = slow != null && _tmp[j * _n + i] == Open && slow(cx - Half + i, cy - Half + j);
-                _slowTmp[j * _n + i] = s; if (s) ns++;
+                int tx = cx - Half + i, ty = cy - Half + j;
+                int idx = j * _n + i;
+                byte c = cell(tx, ty);
+                _tmp[idx] = c;
+                bool s = slow != null && c == Open && slow(tx, ty);
+                _slowTmp[idx] = s; if (s) ns++;
+                _shutTmp[idx] = c != Open && (lineShut == null || c == Object || c == Door || lineShut(tx, ty));
             }
-        Array.Copy(_tmp, _c, _c.Length); Array.Copy(_slowTmp, _slow, _slow.Length); SlowCount = ns;
+        Array.Copy(_tmp, _c, _c.Length); Array.Copy(_slowTmp, _slow, _slow.Length); Array.Copy(_shutTmp, _shut, _shut.Length); SlowCount = ns;
         Cx = cx; Cy = cy; At = now; Built = true; Builds++; LastFailed = false;
     }
     // a read failed: not tried again before the next period (not on every frame); what was read before stays in use
@@ -53,6 +68,13 @@ public sealed class CombatGround
         return _c[j * _n + i];
     }
     public bool IsOpen(int tx, int ty) => Cell(tx, ty) == Open;
+    // Returns whether this tile blocks straight shots (false outside the local grid).
+    public bool IsLineShut(int tx, int ty)
+    {
+        int i = tx - Cx + Half, j = ty - Cy + Half;
+        if (!Built || i < 0 || j < 0 || i >= _n || j >= _n) return false;
+        return _shut[j * _n + i];
+    }
     // P2: an open cell where the walk is slower (false outside the map)
     public bool IsSlow(int tx, int ty)
     {

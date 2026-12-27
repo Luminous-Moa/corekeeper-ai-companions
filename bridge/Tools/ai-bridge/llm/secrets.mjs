@@ -7,7 +7,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { run } from './run.mjs';
 
-export const SECRET_NAMES = ['anthropic_key', 'openai_key', 'gemini_key', 'celeris_key'];
+export const SECRET_NAMES = ['anthropic_key', 'openai_key', 'gemini_key', 'celeris_key', 'liquid_key'];
 // Legacy secret keys accepted only for removal/migration cleanup (never writable via putSecret).
 const LEGACY_SECRET_NAMES = ['claude_token'];
 

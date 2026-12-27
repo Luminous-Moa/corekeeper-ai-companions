@@ -24,6 +24,7 @@ public sealed class FourZoneInput
     public MeBodyFacts Me;
     public BagTidyDraft BagTidyDraft;
     public string BagLockText;
+    public IReadOnlyList<string> GearSets;   // a line per gear set (null or empty: the member has none)
     public Func<string, string> ChatNameOf;
     public Func<string, string> Esc;
     public string HpNoteOverride;
@@ -1357,10 +1358,16 @@ public static class AIReportFourZone
         string maintOpt = TrimTrailingComma(AIReportGear.MaintainOptionsField(input.Gear, esc));
         if (!string.IsNullOrEmpty(maintOpt)) parts.Add(maintOpt);
 
+        string reinforceOpt = TrimTrailingComma(AIReinforceOptions.Field(input.Gear?.ReinforceOptions, esc));
+        if (!string.IsNullOrEmpty(reinforceOpt)) parts.Add(reinforceOpt);
+
         string firstRepair = TrimTrailingComma(AIReportGear.FirstRepairField(input.Gear, esc));
         if (!string.IsNullOrEmpty(firstRepair)) parts.Add(firstRepair);
 
         parts.Add("\"inventory_actions\":" + AIReportStock.InventoryActionsJson(input.Stock, esc));
+
+        string gearSets = GearSetsField(input.GearSets, esc);
+        if (gearSets != "") parts.Add(gearSets);
 
         string bagTidy = TrimTrailingComma(AIReportGear.BagTidyJson(input.BagTidyDraft, input.Gear, esc));
         if (!string.IsNullOrEmpty(bagTidy)) parts.Add(bagTidy);
@@ -1374,6 +1381,14 @@ public static class AIReportFourZone
         if (!string.IsNullOrEmpty(openReq)) parts.Add(openReq);
 
         return "{" + string.Join(",", parts) + "}";
+    }
+
+    private static string GearSetsField(IReadOnlyList<string> lines, Func<string, string> esc)
+    {
+        if (lines == null || lines.Count == 0) return "";
+        var rows = new List<string>();
+        for (int i = 0; i < lines.Count; i++) rows.Add($"\"{E(esc, lines[i])}\"");
+        return "\"gear_sets\":[" + string.Join(",", rows) + "]";
     }
 
     private static string RenderWorld(FourZoneInput input, TeamRenderResult team, Func<string, string> esc, out string baseFields)

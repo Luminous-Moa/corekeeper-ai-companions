@@ -248,6 +248,7 @@ public sealed class GatherPick : MovePick
     public float HandAskAt = -1f;
     public string ReplanReasonHead = "", ReplanReasonTail = "";
     public bool Blocked;   // R5t: the step ends blocked
+    public bool BagFull;   // R5: the bag takes no more of the goal item, nothing is picked
 }
 
 // The seed, the interrupts' state, what was picked, the failure memory, the clocks and the counts are the frame's
@@ -896,20 +897,21 @@ public sealed partial class GatherScriptState : MoveScriptState
         }
         // 검수 1-3: in the danger state a place within DangerTiles of an enemy is left out for AvoidSeconds (also after the
         // enemy is out of view), a place beside a one-hit enemy at any health
-        int avoided = 0;
+        int avoided = 0, avoidedHome = 0;
         foreach (var r in rows)
         {
             if (r.Kind == "retreat" || r.Kind == "away" || r.Kind == "eat" || r.Kind == "continue" || r.Kind == "wait") continue;
             if (DeadEndExit(r)) { Defer(r.ExKey, now + P.LoopExcludeSeconds, DeferKind.ShapeDeadEnd, WalkHaltWords.DeadEndShort); if (r.ExKey == CommitKey) ResetCommit(); continue; }
             bool nearEnemy = RowNearEnemy(r, P);
             bool nearFight = Careful && r.FightDist >= 0f && r.FightDist <= P.FightAvoidTiles;
-            if (nearFight && !nearEnemy && !string.IsNullOrEmpty(r.ExKey) && !_fightOut.ContainsKey(r.ExKey))
+            bool enemyKept = nearEnemy && !r.InBase;
+            if (nearFight && !enemyKept && !string.IsNullOrEmpty(r.ExKey) && !_fightOut.ContainsKey(r.ExKey))
                 _fightOut[r.ExKey] = _defer.TryGetRaw(r.ExKey, out var pe) ? pe : default;
             if (nearEnemy || nearFight)
             {
-                Defer(r.ExKey, now + P.AvoidSeconds, nearEnemy ? DeferKind.EnemyNear : DeferKind.FightNear, nearEnemy ? "적 근처" : FightWhy);
+                if (nearFight && !enemyKept) { Defer(r.ExKey, now + P.AvoidSeconds, DeferKind.FightNear, FightWhy); avoided++; }
+                else if (LeaveOutNearEnemy(r, now, P.AvoidSeconds)) avoided++; else avoidedHome++;
                 if (r.ExKey == CommitKey) ResetCommit();
-                avoided++;
             }
         }
         own = running && f.RunningKey == CommitRunKey && cont >= 0;
@@ -922,7 +924,8 @@ public sealed partial class GatherScriptState : MoveScriptState
         // is shut or its deferral runs (AIWayMemory.AskFled, the move rules' one judgement); the gate of this look reads R3's foods
         var FP = FightSpotParams.Default; bool gate = false;
         bool Placed(GatherRow r) => r.Kind == "explore" || r.Kind == "travel_turn" || r.HasPos;
-        string SpotOut(GatherRow r) => Way.FledSpots.Count == 0 || !Placed(r) ? "" : (Way.AskFled(WayChooser.Code, false, f.X, f.Y, r.X, r.Y, gate, now, FP, out string sw, r.Route).Skip ? sw : "");
+        bool ToHome(GatherRow r) => r.Kind != "explore" && r.Kind != "travel_turn" && Way.Home(r.X, r.Y);   // an exit goes on from its place
+        string SpotOut(GatherRow r) => Way.FledSpots.Count == 0 || !Placed(r) || ToHome(r) ? "" : (Way.AskFled(WayChooser.Code, false, f.X, f.Y, r.X, r.Y, gate, now, FP, out string sw, r.Route).Skip ? sw : "");
         if (Way.FledSpots.Count > 0)
         {
             Way.ExpireFled(now, FP, Unix(now));
@@ -1005,12 +1008,13 @@ public sealed partial class GatherScriptState : MoveScriptState
         if (interrupt != null) { if (IsRetreatRule(interrupt.Rule)) DropHead("위급해 물러남", now, false, P); return interrupt; }
 
         if (avoided > 0) noFood += $" 위급 상태라 적 근처 {avoided}곳은 {P.AvoidSeconds:F0}초 뺌(방금 싸운 자리 근처 포함).";
+        noFood += AvoidedInBaseSay(avoidedHome);
         // ---- 검수 1-5: the bag takes no more of the goal item — mining on gains nothing: said upward as a fact, the body stops
         // (For non-explorable targets absent in view, prefer reporting absence over bag-full.)
         if (f.BagFull && !(f.NoExplore && !f.NoExploreVisible && !f.More))
         {
             if (f.More) return MoreBagFull(wait, pick, Take, stepNote);   // gathermore
-            pick.Nothing = true; pick.Notes = " 가방이 가득 차 목표 물건이 더 들어오지 않음." + noRetreat + noFood;
+            pick.Nothing = true; pick.BagFull = true; pick.Notes = " 가방이 가득 차 목표 물건이 더 들어오지 않음." + noRetreat + noFood;
             string bwhy = "가방이 가득 차 목표 물건이 더 들어오지 않음 — 캐기를 멈추고 위쪽 재계획을 기다림";
             ResetCommit();
             if (wait >= 0) return Take(wait, "R5-가방가득", bwhy, null, "");
@@ -1302,13 +1306,5 @@ public sealed class GatherCombatHold
         Releases++;
         _away?.Invoke(m);
         _place?.Invoke(m, r.At, r.X, r.Y);
-    }
-    // the fight's place kept by the brain: the later note wins (a Released can come after frames the brain noted itself — a
-    // stale stretch released at the next fight's takeover, a replaced brain state); an earlier one changes nothing
-    public static bool Later(ref float at, ref float x, ref float y, float newAt, float newX, float newY)
-    {
-        if (!(newAt > at)) return false;
-        at = newAt; x = newX; y = newY;
-        return true;
     }
 }

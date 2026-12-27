@@ -237,12 +237,16 @@ public static class AIGraveRules
     // step ends saying what came. The code never goes back by itself.
     public const float GroundArriveTiles = 1f;     // at the ground items when this near the grave tile (the wait starts)
     public const float GroundStandTiles = 0.4f;    // the wait walks on to the tile's middle, then stands
-    public static string GroundDoneText(int x, int y, IDictionary<string, int> visit, IDictionary<string, int> missingNow, string why)
+    public static string GroundDoneText(int x, int y, IDictionary<string, int> visit, IDictionary<string, int> missingNow, string why, IDictionary<string, int> groundLeftNow = null)
     {
         string at = AIPlaces.TileId(x, y);
         if (missingNow == null || missingNow.Count == 0) return $"바닥에 남은 내 물건 회수 — 다 돌아옴(이번에 주운 것: {CountText(visit)})";
-        if (Units(visit) > 0) return $"바닥에 남은 내 물건 회수 — 일부만 돌아옴, 다 회수 아님(이번에 주운 것: {CountText(visit)} / 아직 {at} 근처 바닥: {CountText(missingNow)}) — {why}";
-        return $"바닥에 남은 내 물건 회수 — 하나도 못 들어옴(아직 {at} 근처 바닥: {CountText(missingNow)}) — {why}";
+        bool hasGround = groundLeftNow == null || groundLeftNow.Count > 0;
+        string rest = hasGround
+            ? $"아직 {at} 근처 바닥: {CountText(groundLeftNow ?? missingNow)}"
+            : $"바닥에 남은 것 없음, 아직 미회수: {CountText(missingNow)}";
+        if (Units(visit) > 0) return $"바닥에 남은 내 물건 회수 — 일부만 돌아옴, 다 회수 아님(이번에 주운 것: {CountText(visit)} / {rest}) — {why}";
+        return $"바닥에 남은 내 물건 회수 — 하나도 못 들어옴({rest}) — {why}";
     }
     public const string GroundFullWhy = "가방 꽉 참(자리 없음) — 가방을 비우고 다시 recover_grave하면 주울 수 있음";
 

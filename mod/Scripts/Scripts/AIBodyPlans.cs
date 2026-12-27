@@ -4,9 +4,11 @@
 //   - a job is begun with a little work on the spot (SpotMs: a near target is answered at once, as before) and then stepped by
 //     the worker each frame in its lane: the combat lane when the member is in a fight (or the job says so; first, it may borrow
 //     the preparations' share), else the walk lane (after the combat lane, before the background home maps), in Path(T)
+//   - a walk's tile search (AIWalkStep: IWalkSearch) runs the same way, in the same lanes and budget
 //   - the owner reads Done / Result; while it waits it keeps what it did (the walk on its leg, its previous verdict) or holds
 //   - a job dropped (Cancel) is abandoned; one that threw is Failed (the owner falls back to its old way)
-// The window bounds every job (AITunnel.PlanBatch: ≤ 81² tiles), so one job is a few frames at most.
+// The window bounds every PlanJob (AITunnel.PlanBatch: ≤ 81² tiles), so one is a few frames at most; a walk's search ends when it has
+// its path or has looked at every tile the walk can reach.
 // Lines: the PATH 30 s line's tail "body jobs= spot= waitF(p50/max)= ms= max= fails= cancelled=".
 using System;
 using System.Collections.Generic;
@@ -21,16 +23,19 @@ internal static class AIBodyPlans
     internal sealed class Ticket
     {
         public AITunnel.PlanJob Job;
+        public IWalkSearch Walk;     // a walk's tile search (AIWalkStep) in place of Job
         public string Site;          // the call site's name (the PATH tail, TUNNEL-SEG)
         public int2 Start, Target;
         public bool Combat;          // the combat lane whatever the member's state
         public int BeganFrame, Frames;
         public int FightN = -1;
-        public float BeganAt;        // 검수 3 M3: its age (a named job not taken goes after NamedMaxSeconds)
+        public float AskedAt;        // when it was begun or last asked for (a named job no one asks for goes after NamedMaxSeconds)
         public double Ms;
         public bool Failed, Cancelled;
         public string Error = "";
-        public bool Done => Failed || Cancelled || Job == null || Job.IsCompleted;
+        public bool Done => Failed || Cancelled || (Walk != null ? Walk.Done : Job == null || Job.IsCompleted);
+        public bool Step(int units) => Walk != null ? Walk.Step(units) : Job.Step(units);
+        public void Abandon() { if (Walk != null) Walk.Abandon(); else Job?.Abandon(); }
         public TunnelPlan Result => Failed || Cancelled || Job == null ? null : Job.Result;
         public string Reason => Failed ? Error : Job?.Reason ?? "";
         public string ReasonShape => Failed ? Error : Job?.ReasonShape ?? "";
@@ -60,7 +65,12 @@ internal static class AIBodyPlans
     // a job for the current member (AIAgent.Cur); spotMs of work now, the rest on the worker
     internal static Ticket Begin(string site, AITunnel.PlanJob job, int2 start, int2 target, bool combat = false, double spotMs = -1)
     {
-        var t = new Ticket { Job = job, Site = site, Start = start, Target = target, Combat = combat, BeganFrame = Time.frameCount, BeganAt = Time.realtimeSinceStartup };
+        return Begin(new Ticket { Job = job, Site = site, Start = start, Target = target, Combat = combat, BeganFrame = Time.frameCount, AskedAt = Time.realtimeSinceStartup }, spotMs);
+    }
+    internal static Ticket Begin(string site, IWalkSearch walk, int2 start, int2 target, bool combat)
+        => Begin(new Ticket { Walk = walk, Site = site, Start = start, Target = target, Combat = combat, BeganFrame = Time.frameCount, AskedAt = Time.realtimeSinceStartup }, -1);
+    private static Ticket Begin(Ticket t, double spotMs)
+    {
         _jobs++;
         Run(t, spotMs < 0 ? SpotMs : spotMs);
         if (t.Done) { _spot++; Ended(t); }
@@ -68,11 +78,19 @@ internal static class AIBodyPlans
         return t;
     }
     // a member's job kept by name (the static call sites: the flight's last way, the move rules' round, the base stop check)
-    // 검수 3 M3: the table stays small — a named job older than NamedMaxSeconds that no one took (its call site moved on: the tile is
-    // no longer asked, the member walked off) is dropped (cancelled if it still runs) and at most NamedMax are kept (the oldest go);
+    // 검수 3 M3: the table stays small — a named job no one asked for in NamedMaxSeconds (its call site moved on: the tile is
+    // no longer asked, the member walked off) is dropped (cancelled if it still runs) and past NamedMax the finished ones go, the longest unasked first;
     // a finished job leaves the table when taken, so its search (PlanBatch: the tile facts read) is not held on
     internal const float NamedMaxSeconds = 10f; internal const int NamedMax = 32;
-    internal static Ticket Named(string name) { var s = S; Sweep(s, false); return s.Named.TryGetValue(name, out var t) ? t : null; }
+    internal static Ticket Named(string name) { var s = S; Sweep(s, false); if (!s.Named.TryGetValue(name, out var t)) return null; t.AskedAt = Time.realtimeSinceStartup; return t; }
+    // Whether a walk gets from one tile to the other, asked again until it is known (null: still looked for). The asker lets the name go
+    // (SetNamed null) once it has used the answer, so the next question is about the tiles then.
+    internal static bool? Connected(string name, int2 from, int2 to, Func<int2, bool> allowed)
+    {
+        var t = Named(name);
+        if (t == null) SetNamed(name, t = Begin(name, AITravel.KnownConnected(from, to, allowed), from, to, false));
+        return t.Done ? !t.Failed && !t.Cancelled && ((ConnectedSearch)t.Walk).Joined : (bool?)null;
+    }
     internal static void SetNamed(string name, Ticket t) { var s = S; if (t == null) s.Named.Remove(name); else { s.Named[name] = t; Sweep(s, s.Named.Count > NamedMax); } }
     // every member's named jobs whose name begins with prefix (the move rules' round verdicts cleared: their jobs go with them)
     internal static void DropNamedAll(string prefix)
@@ -93,14 +111,15 @@ internal static class AIBodyPlans
         if (!force && now - s.SweptAt < 1f) return;
         s.SweptAt = now;
         _drop.Clear();
-        foreach (var kv in s.Named) if (kv.Value == null || now - kv.Value.BeganAt > NamedMaxSeconds) _drop.Add(kv.Key);
+        foreach (var kv in s.Named) if (kv.Value == null || now - kv.Value.AskedAt > NamedMaxSeconds) _drop.Add(kv.Key);
         foreach (var k in _drop) { CancelIn(s, s.Named[k]); s.Named.Remove(k); }
         _drop.Clear();
         while (s.Named.Count > NamedMax)
         {
             string old = null; float at = float.MaxValue;
-            foreach (var kv in s.Named) if (kv.Value.BeganAt < at) { at = kv.Value.BeganAt; old = kv.Key; }
-            CancelIn(s, s.Named[old]); s.Named.Remove(old);
+            foreach (var kv in s.Named) if (kv.Value.Done && kv.Value.AskedAt < at) { at = kv.Value.AskedAt; old = kv.Key; }
+            if (old == null) break;   // all still running
+            s.Named.Remove(old);
         }
     }
     internal static void Reset()
@@ -111,7 +130,7 @@ internal static class AIBodyPlans
             var t = s.Jobs[i];
             if (t == null || t.Done) continue;
             t.Cancelled = true;
-            try { t.Job.Abandon(); } catch (Exception) { }
+            try { t.Abandon(); } catch (Exception) { }
         }
         s.Jobs.Clear();
         foreach (var kv in s.Named)
@@ -119,7 +138,7 @@ internal static class AIBodyPlans
             var t = kv.Value;
             if (t == null || t.Done) continue;
             t.Cancelled = true;
-            try { t.Job.Abandon(); } catch (Exception) { }
+            try { t.Abandon(); } catch (Exception) { }
         }
         s.Named.Clear();
     }
@@ -128,7 +147,7 @@ internal static class AIBodyPlans
     {
         if (t == null || t.Done) return;
         t.Cancelled = true; _cancelled++;
-        try { t.Job.Abandon(); } catch (Exception) { }
+        try { t.Abandon(); } catch (Exception) { }
         s.Jobs.Remove(t);
     }
     private static void Ended(Ticket t)
@@ -144,14 +163,14 @@ internal static class AIBodyPlans
         t.Frames++;
         try
         {
-            using (AIFrameProf.S("tunnel.job"))
+            using (AIFrameProf.S(t.Walk != null ? "walk.job" : "tunnel.job"))
             using (AIFrameProf.D("job", t.Site))
-                while (!t.Job.Step(StepUnits) && sw.Elapsed.TotalMilliseconds < allowMs) { }
+                while (!t.Step(StepUnits) && sw.Elapsed.TotalMilliseconds < allowMs) { }
         }
         catch (Exception e)
         {
             t.Failed = true; t.Error = "경로 계산 실패: " + e.GetType().Name; _fails++;
-            try { t.Job.Abandon(); } catch (Exception) { }
+            try { t.Abandon(); } catch (Exception) { }
             AIPlayerSpikeMod.LogError($"body plan ({t.Site}) to ({t.Target.x},{t.Target.y}) failed", e);
         }
         double ms = sw.Elapsed.TotalMilliseconds;

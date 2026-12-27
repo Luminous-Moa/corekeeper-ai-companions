@@ -130,8 +130,8 @@ public static class AIChestStock
     // a chest the share count leaves out of the walking stock (AIShare.ReachStockOf)
     public static bool NoWayAt(int x, int y) => AIChestWay.Of(new int2(x, y)).NoWay;
 
-    // Captures one report snapshot with precomputed visibility, goal-target, just-looked, cached role, and active know scope.
-    internal static ReportSnap SnapForReport(HashSet<int2> visibleTiles, HashSet<int2> targetedTiles, bool hasLooked, int2 lookedTile)
+    // Captures one report snapshot with precomputed visibility, goal-target, just-looked, cached role, boss reward flag, and active know scope.
+    internal static ReportSnap SnapForReport(World server, HashSet<int2> visibleTiles, HashSet<int2> targetedTiles, bool hasLooked, int2 lookedTile)
     {
         var s = Now();
         var chests = new List<StockChest>(s.Chests.Count);
@@ -148,6 +148,7 @@ public static class AIChestStock
                 InView = visibleTiles != null && visibleTiles.Contains(tile),
                 JustLooked = hasLooked && c0.X == lookedTile.x && c0.Y == lookedTile.y,
                 GoalTargeted = targetedTiles != null && targetedTiles.Contains(tile),
+                BossReward = AIBagLedger.HasBossRewardAt(server, c0.X, c0.Y),
                 Items = new Dictionary<string, int>(c0.Items, StringComparer.Ordinal),
             };
             chests.Add(copy);

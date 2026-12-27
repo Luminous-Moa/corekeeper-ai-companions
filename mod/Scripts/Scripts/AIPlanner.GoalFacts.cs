@@ -30,14 +30,15 @@ public static partial class AIPlanner
                 if (!haveNowDict.ContainsKey(k)) haveNowDict[k] = AIGoals.TryItemPublic(e.Item, out ObjectID rid, out _) ? AIGoalCountSources.Total(server, player, rid) : 0;
             }
         }
+        var at = AIMaintenance.SlotsShown(cg);
         return GoalFacts.CloneSnapshot(new GoalFacts
         {
             NowT = f.NowT, Unix = f.Unix,
             GoalGround = AIReportGoalGroundGather.Capture(server, player, f, f.GroundInput),
-            Real = cg.IsReal, Source = cg.source, Text = cg.Text, Mode = cg.mode, Second = cg.second, Where = cg.where, Note = cg.note, CountIs = cg.countIs, From = cg.from,
-            Count = cg.count, MaxCount = cg.maxCount, MaxOrder = cg.maxOrder, Slot = cg.slot, StartTime = cg.startTime,
-            Slots = AIMaintenanceScript.CopySlots(cg.slots), All = cg.all,
-            RepairSlots = cg.IsReal && cg.kind == GoalKind.Maintenance && cg.mode == "repair" && (cg.slots != null || cg.all)
+            Real = cg.IsReal, Source = cg.source, Text = cg.RefAt(at.slot, at.slots).Text, Mode = cg.mode, Second = cg.second, Where = cg.where, Note = cg.note, CountIs = cg.countIs, From = cg.from,
+            Count = cg.count, MaxCount = cg.maxCount, MaxOrder = cg.maxOrder, Slot = at.slot, StartTime = cg.startTime,
+            Slots = AIMaintenanceScript.CopySlots(at.slots), All = cg.all,
+            RepairSlots = cg.IsReal && cg.kind == GoalKind.Maintenance && AIMaintenanceRules.BatchInPlace(cg.mode, cg.slots, cg.all)
                 ? AIMaintenanceScript.CopySlots(f.MaintRepairSlots)
                 : null,
             By = !cg.IsReal ? "none" : GoalSource.IsHost(cg.source) ? "host" : GoalSource.IsLlm(cg.source) ? "me" : cg.source,

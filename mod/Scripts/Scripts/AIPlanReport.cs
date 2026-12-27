@@ -1,5 +1,5 @@
 // AIPlanReport builds the upper LLM's JSON from each character's report state.
-// replay.mjs reads the "PLANNER: report #n sent" line.
+// Tools/ai-bridge/nsobs-agg.mjs reads the "PLANNER: report #n sent" line.
 using System;
 using System.Collections.Generic;
 using System.Text;
@@ -120,6 +120,7 @@ public static partial class AIPlanReport
             Me = f.Me,
             BagTidyDraft = f.BagTidyDraft,
             BagLockText = f.BagLockText,
+            GearSets = f.GearSets,
             ChatNameOf = id => AIAgent.ById(id)?.Name ?? id,
             Esc = AIReportStock.Esc,
             HpNoteOverride = hpNote,

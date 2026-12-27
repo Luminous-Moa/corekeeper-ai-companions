@@ -55,6 +55,7 @@ public struct CombatEngageFacts
     public bool RangedKiteOk;        // safe ranged one-hit kiting conditions met (straight-shot ranged arm, open line, avoidable non-ranged non-boss foe)
     public bool OtherThreats;        // true when another active threat besides this target remains
     public bool ImminentHit;         // true when an incoming attack is about to land before a 1-swing finish can complete
+    public bool BaseFight;           // true when fighting a non-boss main-base foe (latched per entity)
 }
 
 public struct CombatEscapeFacts
@@ -76,6 +77,9 @@ public struct CombatEscapeFacts
     public string OverlapWhy;
     public bool ExitClosing;         // multi-threat only: surrounding threats are closing the last open escape direction
     public string ExitClosingWhy;
+    public bool DangerReopened;      // true when a <=2-hit cannot-flee probe found a valid exit route this tick
+    public bool BaseFight;           // true when fighting a non-boss main-base foe (latched per entity)
+    public bool NoDamage;            // true when current weapon/bare-hand deals zero damage to target
 }
 
 // P1a (전투 전종 설계 3.5.1-3): the leave check of a fight the script does not hold (made by S/AICombatRules.cs) — the worst threat,
@@ -165,6 +169,12 @@ public static class AICombatDecide
     // Decides whether to help against a foe targeting only the host or a teammate.
     public static CombatCall GuardRule(in CombatEngageFacts f, CombatScriptParams P)
     {
+        if (f.BaseFight)
+        {
+            if (f.Boss) return Leave("boss", "보스", false);
+            if (f.NoDamage) return Leave("no-damage", "내 무기 피해가 들어가지 않음", false);
+            return Fight("guard-help-base", "본 기지 안 — 호스트·동료를 노리는 적을 무조건 도움");
+        }
         bool ok = !f.Boss && f.HasWeapon && !f.NoDamage && f.HitsICanTake != int.MaxValue
             && (f.RecoveryWait ? RecoveryAllows(f.HitsICanTake, f.MaxHpHitsICanTake, f.HpRatio, P) : f.HitsICanTake >= P.GuardMinHitsICanTake);
         if (ok) return Fight("guard-help", "호스트·동료를 노리는 적을 도움");
@@ -203,8 +213,9 @@ public static class AICombatDecide
 
     // Returns whether a pure mate-guard helper should stop due to one-hit danger immediately, or low hits-to-down after minimum engage time.
     // Under rangedKiteOnly, only the one-hit exception is governed by RangedOneHitCanKeep; existing 2-hit 10s stop remains enforced.
-    public static bool GuardHelpStop(int worstHitsICanTake, float engageElapsed, CombatScriptParams P, bool rangedKiteOnly = false)
+    public static bool GuardHelpStop(int worstHitsICanTake, float engageElapsed, CombatScriptParams P, bool rangedKiteOnly = false, bool baseFight = false)
     {
+        if (baseFight) return false;
         if (worstHitsICanTake == int.MaxValue) return false;
         if (rangedKiteOnly && worstHitsICanTake <= P.OneHitDown) return false;
         return worstHitsICanTake <= P.OneHitDown || (engageElapsed >= P.MinEngageSeconds && worstHitsICanTake <= P.EscapeMaxHitsToLeave);
@@ -213,11 +224,12 @@ public static class AICombatDecide
     // Decides whether to engage a threat based on weapon, boss, damage, mate-guard, pursuit, one-hit-down, and recovery wait rules.
     public static CombatCall EngageRule(in CombatEngageFacts f, CombatScriptParams P)
     {
-        if (!f.HasWeapon) return f.OtherArms ? new CombatCall { Decided = true, Fight = false, NoFlee = true, Rule = "no-melee", Why = "근접 무기·쓸 도구 없음(원거리 무기만 있음)" } : Leave("no-weapon", "쓸 무기가 없음(근접 무기·쓸 도구·원거리 무기 모두 없음, 가방 포함)", false);
+        if (!f.HasWeapon && !f.BaseFight) return f.OtherArms ? new CombatCall { Decided = true, Fight = false, NoFlee = true, Rule = "no-melee", Why = "근접 무기·쓸 도구 없음(원거리 무기만 있음)" } : Leave("no-weapon", "쓸 무기가 없음(근접 무기·쓸 도구·원거리 무기 모두 없음, 가방 포함)", false);
         if (f.Boss && f.BossAllowed) return Fight("boss-allowed", "허용된 보스전");
         if (f.Boss) return Leave("boss", "보스", false);
         if (f.NoDamage) return Leave("no-damage", "내 무기 피해가 들어가지 않음", false);
         if (f.OnlyOthers) return GuardRule(f, P);
+        if (f.BaseFight) return Fight("base-fight", "본 기지 안 적 — 무조건 교전");
         if (f.HitsToKill == 1 && !f.OtherThreats && !f.ImminentHit) return Fight("one-swing", "한 타면 잡음");
         if (f.CannotFlee) return Fight("cannot-flee", "달아날 수 없음");
         if (f.Pursued) return Fight("ranged-pursuit", "달아나는 동안 원거리 추격자의 탄에 쓰러짐 — 남아 싸움");
@@ -255,6 +267,8 @@ public static class AICombatDecide
     public static CombatCall EscapeRule(in CombatEscapeFacts f, CombatScriptParams P)
     {
         if (f.Threats <= 0) return Fight("no-threat", "위협 적 0");
+        if (f.BaseFight)
+            return f.NoDamage ? Leave("no-damage", "내 공격 피해가 들어가지 않음", false) : CombatCall.None;
         if (f.WeaponBroken && !f.OtherWeapon) return Leave("weapon-broken", "무기가 부서졌고 바꿀 근접 무기·도구가 없음(가방 포함)", false);
         if (f.TargetHitsToKill == 1 && (!f.OthersIn || f.SumHitsToKill <= 1) && !f.ImminentHit) return Fight("one-swing-left", "대상이 한 타 남음");
         if (f.CannotFlee) return Fight("cannot-flee", "달아날 수 없음");
@@ -266,8 +280,12 @@ public static class AICombatDecide
         bool multiThreat = f.OthersIn || f.Threats >= 2;
         if (multiThreat && f.OverlapFatal && !f.RangedKiteSafe)
             return Leave("overlap-fatal", string.IsNullOrEmpty(f.OverlapWhy) ? "다수 공격 중첩 치명 위험 — 즉시 도주" : f.OverlapWhy, true);
-        if (multiThreat && f.ExitClosing && !f.RangedKiteSafe)
+        if (multiThreat && f.ExitClosing && !f.RangedKiteSafe
+            && f.WorstHitsICanTake != int.MaxValue && f.WorstHitsICanTake <= P.EscapeMaxHitsToLeave)
             return Leave("exit-closing", string.IsNullOrEmpty(f.ExitClosingWhy) ? "포위 악화·마지막 퇴로 상실 위험 — 즉시 도주" : f.ExitClosingWhy, true);
+        if (f.DangerReopened && !f.RangedKiteSafe
+            && f.WorstHitsICanTake != int.MaxValue && f.WorstHitsICanTake <= P.EscapeMaxHitsToLeave)
+            return Leave("cannot-flee-reopened", $"위험 체력({f.WorstHitsICanTake}대 버팀) 중 탈출로 재개방 — 즉시 도주", true);
         if (f.HasEngageClock && f.EngageElapsed < P.MinEngageSeconds)
             return CombatCall.None;
         if (f.HasEngageClock && !f.RangedKiteSafe && f.WorstHitsICanTake <= P.EscapeMaxHitsToLeave && f.WorstHitsICanTake != int.MaxValue)
@@ -318,10 +336,10 @@ public static class AICombatDecide
     }
     // 3.5.1-3 (B1-d): the target's swings left by a READ-ONLY weapon pick (nothing is moved): the pick's swing at the spread's low
     // end; no candidate → int.MaxValue (no weapon is a leave by itself)
-    public static int PeekHitsToKill(IReadOnlyList<CombatArm> arms, int foeHp, in CombatMyEffects me, in CombatDealtIn reduction, CombatScriptParams P, out int slot)
+    public static int PeekHitsToKill(IReadOnlyList<CombatArm> arms, int foeHp, in CombatMyEffects me, in CombatDealtIn reduction, CombatScriptParams P, out int slot, string first = null)
     {
         slot = -1;
-        int k = PickWeapon(arms, foeHp, me, reduction, P, out _);
+        int k = PickWeapon(arms, foeHp, me, reduction, P, out _, first);
         if (k < 0) return int.MaxValue;
         slot = arms[k].Slot;
         var d = ArmSwing(arms[k], me, reduction);
@@ -602,7 +620,17 @@ public static class AICombatDecide
     // deals nothing by the reckoning is not picked while another is there; one whose damage cannot be reckoned (no base,
     // nothing seen) comes after every reckoned one. Ties: the weapon held now (no swap for nothing), a melee weapon before a
     // tool, the hotbar before the bag, the larger swing, the lower slot. -1: no candidate.
-    public static int PickWeapon(IReadOnlyList<CombatArm> arms, int foeHp, in CombatMyEffects me, in CombatDealtIn reduction, CombatScriptParams P, out string why)
+    // first: the item picked before the rest (the worn gear set's weapon); none of it, or it deals nothing here: the rest as ever.
+    public static int PickWeapon(IReadOnlyList<CombatArm> arms, int foeHp, in CombatMyEffects me, in CombatDealtIn reduction, CombatScriptParams P, out string why, string first = null)
+    {
+        if (!string.IsNullOrEmpty(first))
+        {
+            int k = PickAmong(arms, foeHp, me, reduction, P, out why, first);
+            if (k >= 0 && !ArmSwing(arms[k], me, reduction).NoDamage) return k;
+        }
+        return PickAmong(arms, foeHp, me, reduction, P, out why, null);
+    }
+    static int PickAmong(IReadOnlyList<CombatArm> arms, int foeHp, in CombatMyEffects me, in CombatDealtIn reduction, CombatScriptParams P, out string why, string only)
     {
         why = "후보 없음";
         if (arms == null || arms.Count == 0) return -1;
@@ -611,7 +639,7 @@ public static class AICombatDecide
         for (int k = 0; k < arms.Count; k++)
         {
             var a = arms[k];
-            if (!MeleeArm(a.Type, a.Broken)) continue;
+            if (!MeleeArm(a.Type, a.Broken) || only != null && a.Id != only) continue;
             var d = ArmSwing(a, me, reduction);
             int hits = d.NoDamage ? int.MaxValue : AICombatFacts.HitsToKill(hp, d.PerSwingLow);
             float sec = hits == int.MaxValue ? float.PositiveInfinity : hits * (a.SwingSeconds > 0f ? a.SwingSeconds : P.SwingSeconds);

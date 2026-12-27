@@ -14,6 +14,7 @@ using System.Text;
 public sealed class DownLoss
 {
     public int Down;                 // AIVitals.Downs of that down
+    public string Key;               // the down event's key in the experience record, "<session>.<event id>" (null: not written)
     public float At;                 // when it happened (realtime seconds)
     public long Unix;                // wall-clock UTC seconds shared with BuildDown
     public int X, Z;                 // where the member fell (tile)
@@ -35,7 +36,8 @@ public sealed class DownLoss
     // 가방 꽉 참 (2026-11-23): the grave's tile when missing items could not come in for a full bag (one sort done) — they lie
     // on the ground near it (dropped at the opening); null otherwise
     public string MissingFullNear;
-    public string MissingWhy;         // 실기 c972ecc8 결함 3: the reason said with it (null: AIGraveRules.BagFullWhy)
+    public string MissingWhy;
+    public Dictionary<string, Dictionary<string, int>> PickedBy;
 }
 
 public static class AIDownLossRules
@@ -48,7 +50,87 @@ public static class AIDownLossRules
     // record after 3 reports (#11–#13, the answers storing / salvaging to free the bag) before any decision about the ground.
     // 600 s = about twice the time seen on the ground, a bound so a stale fact goes in the end.
     public const float GroundShownFor = 600f;
-    public static bool GroundLeft(DownLoss l) => l != null && l.MissingFullNear != null && l.Missing != null && l.Missing.Count > 0;
+    public const float PickedShownFor = 300f;
+
+    public static bool HasPickedBy(DownLoss l) => l != null && l.PickedBy != null && l.PickedBy.Count > 0;
+
+    // Computes items still lying on the ground after subtracting items picked up by others.
+    public static Dictionary<string, int> RemainingOnGround(DownLoss l)
+    {
+        var rem = new Dictionary<string, int>(StringComparer.Ordinal);
+        if (l == null || l.MissingFullNear == null || l.Missing == null || l.Missing.Count == 0) return rem;
+        Dictionary<string, int> pickedAll = null;
+        if (l.PickedBy != null)
+        {
+            foreach (var by in l.PickedBy.Values)
+            {
+                if (by == null) continue;
+                foreach (var pkv in by)
+                {
+                    if (pkv.Value <= 0) continue;
+                    if (pickedAll == null) pickedAll = new Dictionary<string, int>(StringComparer.Ordinal);
+                    pickedAll[pkv.Key] = (pickedAll.ContainsKey(pkv.Key) ? pickedAll[pkv.Key] : 0) + pkv.Value;
+                }
+            }
+        }
+        foreach (var kv in l.Missing)
+        {
+            if (kv.Value <= 0) continue;
+            int picked = pickedAll != null && pickedAll.ContainsKey(kv.Key) ? pickedAll[kv.Key] : 0;
+            int left = kv.Value - picked;
+            if (left > 0) rem[kv.Key] = left;
+        }
+        return rem;
+    }
+
+    public static bool GroundLeft(DownLoss l) => l != null && l.MissingFullNear != null && RemainingOnGround(l).Count > 0;
+
+    public static void NotePickedBy(DownLoss l, string pickerName, IDictionary<string, int> items)
+    {
+        if (l == null || string.IsNullOrEmpty(pickerName) || items == null) return;
+        foreach (var kv in items)
+        {
+            if (string.IsNullOrEmpty(kv.Key) || kv.Value <= 0) continue;
+            if (l.PickedBy == null) l.PickedBy = new Dictionary<string, Dictionary<string, int>>(StringComparer.Ordinal);
+            if (!l.PickedBy.TryGetValue(pickerName, out var map))
+                l.PickedBy[pickerName] = map = new Dictionary<string, int>(StringComparer.Ordinal);
+            map.TryGetValue(kv.Key, out int prev);
+            map[kv.Key] = prev + kv.Value;
+        }
+    }
+
+    // Settles items returned from a picker across down records (oldest first).
+    public static Dictionary<string, int> ReturnFromPicker(IList<DownLoss> list, string pickerName, string itemId, int count)
+    {
+        var settled = new Dictionary<string, int>(StringComparer.Ordinal);
+        if (list == null || string.IsNullOrEmpty(pickerName) || string.IsNullOrEmpty(itemId) || count <= 0) return settled;
+        int left = count;
+        for (int i = 0; i < list.Count && left > 0; i++)
+        {
+            var l = list[i];
+            if (l?.PickedBy == null || !l.PickedBy.TryGetValue(pickerName, out var by) || !by.TryGetValue(itemId, out int held) || held <= 0)
+                continue;
+            int take = Math.Min(left, held);
+            left -= take;
+            int remHeld = held - take;
+            if (remHeld <= 0) by.Remove(itemId);
+            else by[itemId] = remHeld;
+            if (by.Count == 0) l.PickedBy.Remove(pickerName);
+            if (l.PickedBy.Count == 0) l.PickedBy = null;
+            if (l.Missing != null && l.Missing.TryGetValue(itemId, out int miss) && miss > 0)
+            {
+                int rm = Math.Min(take, miss);
+                l.Missing[itemId] = miss - rm;
+                if (l.Missing[itemId] <= 0) l.Missing.Remove(itemId);
+                if (l.Recovered != null)
+                    l.Recovered[itemId] = (l.Recovered.TryGetValue(itemId, out int r) ? r : 0) + rm;
+                if (l.Missing.Count == 0) { l.MissingFullNear = null; l.MissingWhy = null; }
+            }
+            settled.TryGetValue(itemId, out int cur);
+            settled[itemId] = cur + take;
+        }
+        return settled;
+    }
 
     // What the bag lost: every item whose count went down (before - after > 0).
     public static Dictionary<string, int> Lost(IDictionary<string, int> before, IDictionary<string, int> after)
@@ -224,7 +306,40 @@ public static class AIDownLossRules
     }
 
     // Drops the gone graves reported long enough.
-    public static void Prune(List<DownLoss> list, float now) => list.RemoveAll(l => l.Gone && now - l.GoneAt > (GroundLeft(l) ? GroundShownFor : GoneShownFor));
+    public static void Prune(List<DownLoss> list, float now)
+        => list.RemoveAll(l => l.Gone && now - l.GoneAt > (GroundLeft(l) ? GroundShownFor : HasPickedBy(l) ? PickedShownFor : GoneShownFor));
+
+    static string PickedByJson(Dictionary<string, Dictionary<string, int>> pickedBy, Func<string, string> esc)
+    {
+        var sb = new StringBuilder("[");
+        var names = new List<string>(pickedBy.Keys); names.Sort(StringComparer.Ordinal);
+        bool any = false;
+        for (int i = 0; i < names.Count; i++)
+        {
+            var who = names[i];
+            var map = pickedBy[who];
+            if (map == null || map.Count == 0) continue;
+            if (any) sb.Append(',');
+            any = true;
+            sb.Append($"{{\"who\":\"{esc(who)}\",\"items\":{Counts(map, esc)}}}");
+        }
+        return sb.Append(']').ToString();
+    }
+
+    static string PickedByJson(IReadOnlyList<(string Who, IReadOnlyDictionary<string, int> Items)> pickedBy, Func<string, string> esc)
+    {
+        var sb = new StringBuilder("[");
+        bool any = false;
+        for (int i = 0; i < pickedBy.Count; i++)
+        {
+            var entry = pickedBy[i];
+            if (entry.Items == null || entry.Items.Count == 0) continue;
+            if (any) sb.Append(',');
+            any = true;
+            sb.Append($"{{\"who\":\"{esc(entry.Who)}\",\"items\":{CountsReadOnly(entry.Items, esc)}}}");
+        }
+        return sb.Append(']').ToString();
+    }
 
     // The report's "lost_on_down": [] when nothing is owed. fell_at and grave.at are place identifiers (tile:x,y,
     // AIPlaces.TileId; 검수 작은 것 7), so they can be given as recover_grave's / goto's where as they are.
@@ -239,17 +354,15 @@ public static class AIDownLossRules
             var keys = new List<string>(l.Items.Keys); keys.Sort(StringComparer.Ordinal);
             for (int k = 0; k < keys.Count; k++) { if (k > 0) sb.Append(','); sb.Append($"\"{esc(keys[k])}\":{l.Items[keys[k]]}"); }
             sb.Append("},");
-            // ③: after this member's opening, what came back and what did not ({} none)
             if (l.Recovered != null) sb.Append($"\"recovered\":{Counts(l.Recovered, esc)},\"missing\":{Counts(l.Missing, esc)},");
-            // 실기 c972ecc8 결함 2: whether all came back, in words beside the counts (#11, #15: a part read as "다 회수")
             if (l.Recovered != null) sb.Append($"\"recovery\":\"{esc(RecoveryText(l))}\",");
-            if (l.Recovered != null && l.MissingFullNear != null) sb.Append($"\"missing_why\":\"{esc(l.MissingWhy ?? AIGraveRules.BagFullWhy)}\",\"missing_on_ground_near\":\"{esc(l.MissingFullNear)}\",");
+            if (l.Recovered != null && GroundLeft(l)) sb.Append($"\"missing_why\":\"{esc(l.MissingWhy ?? AIGraveRules.BagFullWhy)}\",\"missing_on_ground_near\":\"{esc(l.MissingFullNear)}\",");
+            if (HasPickedBy(l)) sb.Append($"\"picked_by\":{PickedByJson(l.PickedBy, esc)},");
             if (!l.GraveFound) sb.Append("\"grave\":null");
             else
             {
                 string seen = l.GraveSeen < 0f ? "null" : ((int)(now - l.GraveSeen)).ToString();
                 string state = l.Gone ? "없어짐(그 자리에서 더는 보이지 않음)" : "남아 있음(마지막으로 본 때 기준)";
-                // 무덤 회수 되풀이: only from RecoverWarn (the report is unchanged otherwise); the place's sum, none when gone
                 string note = RecoverNote(list, l, out int rn);
                 string rec = note == "" ? "" : $",\"recover_downs\":{rn},\"recover_note\":\"{esc(note)}\"";
                 sb.Append($"\"grave\":{{\"at\":\"{AIPlaces.TileId(l.GraveX, l.GraveZ)}\",\"seen_ago_s\":{seen},\"state\":\"{esc(state)}\"{rec}}}");
@@ -275,6 +388,8 @@ public static class AIDownLossRules
                 if (l.HasMissingFullNear)
                     sb.Append($"\"missing_why\":\"{esc(l.MissingWhy ?? AIGraveRules.BagFullWhy)}\",\"missing_on_ground_near\":\"{esc(l.MissingFullNear)}\",");
             }
+            if (l.PickedBy != null && l.PickedBy.Count > 0)
+                sb.Append($"\"picked_by\":{PickedByJson(l.PickedBy, esc)},");
             if (!l.GraveFound) sb.Append("\"grave\":null");
             else
             {
@@ -337,32 +452,33 @@ public static class AIDownLossRules
         l.MissingWhy = l.MissingFullNear != null ? why : null;
     }
 
-    // 실기 c972ecc8 결함 2: the record's recovery in words ("다 돌아옴" / "일부만 돌아옴 — 다 회수 아님, 못 들어온 것: …").
     public static string RecoveryText(DownLoss l)
     {
         if (l == null || l.Recovered == null) return "";
         if (l.Missing == null || l.Missing.Count == 0) return "다 돌아옴";
-        if (l.Recovered.Count == 0) return $"하나도 못 들어옴 — 못 들어온 것: {AIGraveRules.CountText(l.Missing)}{(l.MissingFullNear != null ? $"(바닥 {l.MissingFullNear} 근처)" : "")}";   // 합본실기 결함 3
-        return $"일부만 돌아옴 — 다 회수 아님, 못 들어온 것: {AIGraveRules.CountText(l.Missing)}{(l.MissingFullNear != null ? $"(바닥 {l.MissingFullNear} 근처)" : "")}";
+        string tail = GroundLeft(l) ? $"(바닥 {l.MissingFullNear} 근처)" : "";
+        if (l.Recovered.Count == 0) return $"하나도 못 들어옴 — 못 들어온 것: {AIGraveRules.CountText(l.Missing)}{tail}";
+        return $"일부만 돌아옴 — 다 회수 아님, 못 들어온 것: {AIGraveRules.CountText(l.Missing)}{tail}";
     }
 
-    // 실기 c972ecc8 결함 1: items picked up again from the ground — a gain of a missing item while this member was within
-    // AIGraveRules.GroundPickupTiles of the record's grave moves from missing to recovered (at most what is missing); gain is
-    // used up as it is given (one gain to one record). Missing none left: the ground note goes (the report's 120 s rule again).
+    // Credits ground pickup gains up to the actual remaining ground balance (Missing minus PickedBy).
     public static Dictionary<string, int> GroundPickup(DownLoss l, Dictionary<string, int> gain)
     {
         var moved = new Dictionary<string, int>();
         if (!GroundLeft(l) || gain == null) return moved;
-        foreach (var k in new List<string>(l.Missing.Keys))
+        var rem = RemainingOnGround(l);
+        foreach (var kv in rem)
         {
+            string k = kv.Key;
             if (!gain.TryGetValue(k, out int g) || g <= 0) continue;
-            int m = Math.Min(g, l.Missing[k]);
+            int m = Math.Min(g, kv.Value);
+            if (m <= 0) continue;
             gain[k] = g - m;
             l.Missing[k] -= m; if (l.Missing[k] <= 0) l.Missing.Remove(k);
             l.Recovered[k] = (l.Recovered.TryGetValue(k, out int r) ? r : 0) + m;
             moved[k] = m;
         }
-        if (l.Missing.Count == 0) { l.MissingFullNear = null; l.MissingWhy = null; }
+        if (l.Missing.Count == 0) { l.MissingFullNear = null; l.MissingWhy = null; l.PickedBy = null; }
         return moved;
     }
 }
@@ -385,7 +501,19 @@ public static class AIGroundPool
     public static Dictionary<string, int> Missing(IEnumerable<DownLoss> pool)
     {
         var d = new Dictionary<string, int>();
-        if (pool != null) foreach (var l in pool) if (l?.Missing != null) foreach (var kv in l.Missing) d[kv.Key] = (d.TryGetValue(kv.Key, out int c) ? c : 0) + kv.Value;
+        if (pool != null)
+            foreach (var l in pool)
+                if (l?.Missing != null)
+                    foreach (var kv in l.Missing) d[kv.Key] = (d.TryGetValue(kv.Key, out int c) ? c : 0) + kv.Value;
+        return d;
+    }
+    public static Dictionary<string, int> RemainingOnGround(IEnumerable<DownLoss> pool)
+    {
+        var d = new Dictionary<string, int>();
+        if (pool != null)
+            foreach (var l in pool)
+                foreach (var kv in AIDownLossRules.RemainingOnGround(l))
+                    d[kv.Key] = (d.TryGetValue(kv.Key, out int c) ? c : 0) + kv.Value;
         return d;
     }
     // 중요1: a gain with the body at (mx,mz): the ground-left records within range, nearest first, then the oldest

@@ -14,6 +14,8 @@ public static partial class AIMaintenance
         public bool PutConfirmed { get; private set; }
         public bool TakeConfirmed { get; private set; }
         public bool Upgraded;
+        // The gear found in the own upgrade slot with no request of this session behind it, in words; null: a request's own record.
+        public string Leftover { get; private set; }
         public NetworkTick PostedTick { get; private set; }
         public bool Posted { get; private set; }
         public int PostedRev { get; private set; } = -1;
@@ -52,6 +54,11 @@ public static partial class AIMaintenance
         public float AutoLetGoAt;
         public float AutoFailAt;
         public string AutoLastFail = "", AutoNote = "";
+        public JudgedEntry Mark;   // a salvage: the gear ledger's record of the item put (null: none)
+
+        // The record of gear the own upgrade slot holds: it is there, and nothing is known of its level change or its costs.
+        internal static Pending InSlot(long run, MaintenanceRequest request, string name)
+            => new Pending { Run = run, Request = request, Current = request.BeforeItem, PutConfirmed = true, Leftover = name };
 
         internal void RecordPost(NetworkTick tick, InventoryChangeData change, string kind)
         {

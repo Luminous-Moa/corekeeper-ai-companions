@@ -94,25 +94,25 @@ function memOf(ctx, recvAt, travel) {
   };
 }
 
-// o (plan.mjs): {body, recvAt, member, name, ctx, joinEnd, memTime, memoryIndex, select: {on, error, switches, recall, hostName,
-// log}, blocks: {index, pf, front, recentGame, lastjoin, lastjoinIn, failCarried, searchNote, lasting, resultChain}, out: {brief, turn, sys_hash}}
+// o (plan.mjs): {body, recvAt, member, name, ctx, joinEnd, memTime, select: {on, error, switches, recall, hostName,
+// log}, blocks: {pf, front, recentGame, lastjoin, lastjoinIn, failCarried, searchNote, lasting, resultChain}, out: {brief, turn, sys_hash}}
 // Preserves raw body fields intact.
 export function sceneOf(o, bridge, { travel = false } = {}) {
   const { body, recvAt, ctx, blocks: b, select: s } = o;
   const { mem_state, mem_cut } = memOf(ctx, recvAt, travel);
   const widened = !!ctx?.widened;
-  const frozen = [b.front && 'front', widened && b.index && 'index', widened && b.pf && 'pf', widened && b.recentGame && 'recentGame'].filter(Boolean);
+  const frozen = [b.front && 'front', widened && b.pf && 'pf', widened && b.recentGame && 'recentGame'].filter(Boolean);
   return {
     v: 2, at: new Date(recvAt).toISOString(), recvAt, member: o.member, name: o.name, world: body.world, report_id: body.report_id,
     goal_rev: body.goal_rev, trigger: body.report?.wake?.trigger,
     bridge,
     body,
-    select_in: { on: s.on, error: s.error, switches: s.switches, memoryIndex: o.memoryIndex, memTime: o.memTime, joinEnd: o.joinEnd, links: { ...LINKS },
+    select_in: { on: s.on, error: s.error, switches: s.switches, memTime: o.memTime, joinEnd: o.joinEnd, links: { ...LINKS },
       view0: ctx ? viewToJson(ctx.view0 === undefined ? ctx.view : ctx.view0) : null, widened_at_memory: widened, hostName: s.hostName,
       memSrc: ctx?.memSrc ?? null, dbSince: ctx?.dbSince ?? null, lastKinds: s.log?.last_kinds || [], lastLeft: s.log?.last_left ?? 0,
       prefetchedFlag: !!(b.pf || b.front), recall: s.recall, canRecall: typeof s.canRecall === 'boolean' ? s.canRecall : !!s.recall, ...(typeof s.multiMember === 'boolean' ? { multiMember: s.multiMember } : {}), nowSec: recvAt / 1000, reportUnix: Number.isFinite(body.report_unix) ? body.report_unix : null },
     mem_state,
-    blocks: { index: b.index || '', pf: b.pf || '', front: b.front || '', recentGame: b.recentGame || '', lastjoin: b.lastjoin || '', failCarried: b.failCarried || '', searchNote: b.searchNote || '', ...(b.strategy ? { strategy: b.strategy } : {}), ...(b.strategy_system_tail ? { strategy_system_tail: b.strategy_system_tail } : {}), lasting: b.lasting || '', resultChain: b.resultChain || '' },
+    blocks: { pf: b.pf || '', front: b.front || '', recentGame: b.recentGame || '', lastjoin: b.lastjoin || '', failCarried: b.failCarried || '', searchNote: b.searchNote || '', ...(b.strategy ? { strategy: b.strategy } : {}), ...(b.strategy_system_tail ? { strategy_system_tail: b.strategy_system_tail } : {}), lasting: b.lasting || '', resultChain: b.resultChain || '' },
     lastjoin_in: b.lastjoinIn || null,
     out: { brief: o.out.brief, turn: o.out.turn, sys_hash: o.out.sys_hash, select_log: s.log, ...(o.surface ? { surface: o.surface } : {}) },
     mem_cut,

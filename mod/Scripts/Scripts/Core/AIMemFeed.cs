@@ -145,9 +145,10 @@ public sealed class AIMemFeed : IExpSink
     // ------------------------------------------------------------------ observations (AIMemory / AIBase / AIKnowledge)
 
     // One look at a chest. aspect contents (via opened / reread / placed), presence (in view), absence (its tile without
-    // it). items: kind name and amount as read (complete: the whole inventory was read).
+    // it). items: kind name and amount as read (complete: the whole inventory was read). run: the goal run open then (null: none, or a look
+    // in passing).
     public void Chest(string instanceKey, string kindName, int kindId, int x, int y, string aspect, string via, bool complete, long utc,
-        int slots = -1, int free = -1, IList<KeyValuePair<string, int>> items = null, IList<int> itemIds = null)
+        int slots = -1, int free = -1, IList<KeyValuePair<string, int>> items = null, IList<int> itemIds = null, string run = null)
     {
         var b = Batch("chest", out bool own);
         var sb = new StringBuilder();
@@ -161,7 +162,7 @@ public sealed class AIMemFeed : IExpSink
         }
         sb.Append('}');
         string kind = aspect == "contents" ? (via == "reread" ? "chest_reread" : via == "placed" ? "chest_placed" : "chest_opened") : aspect == "presence" ? "chest_seen" : "chest_gone";
-        var e = new AIMemEvent { Member = Member, Source = "mem", Kind = kind, Src = "game", OccurredUtc = utc, KnownUtc = utc, PayloadSchema = "mem.chest/1", PayloadJson = sb.ToString() };
+        var e = new AIMemEvent { Member = Member, Source = "mem", Kind = kind, Run = string.IsNullOrEmpty(run) ? null : run, Src = "game", OccurredUtc = utc, KnownUtc = utc, PayloadSchema = "mem.chest/1", PayloadJson = sb.ToString() };
         if (!string.IsNullOrEmpty(kindName)) e.Ents.Add("item:" + kindName);
         int ev = b.Add(e);
         var c = new AIMemChest { Member = Member, InstanceKey = instanceKey, KindName = kindName, KindId = kindId, X = x, Y = y, Aspect = aspect, Via = via, Complete = complete, ObservedUtc = utc, Slots = slots, Free = free, EventIndex = ev };
@@ -272,12 +273,14 @@ public sealed class AIMemFeed : IExpSink
 
     // 기억 SQLite B4 W4 W5 (design v2 3.2 W4 W5): ore / water tiles or farm plots of one mark as this tick saw them — one
     // event: tiles_changed (the changed items listed) when anything changed, else tiles_seen (the count only, v2 하3) — and its
-    // AIMemMarks. Nothing when there is no item.
-    public void Marks(string mark, IList<AIMemMarks.Item> items, long utc)
+    // AIMemMarks. Nothing when there is no item. run: the goal run open then, on a change only. why: their marks end as "gone" though this
+    // member did not see the ore go — "immune": the wall cannot be damaged, no longer ore to gather; "shared": a teammate saw it go.
+    public void Marks(string mark, IList<AIMemMarks.Item> items, long utc, string run = null, string why = null)
     {
         if (items == null || items.Count == 0) return;
         var b = Batch("tiles", out bool own);
         var sb = new StringBuilder("{\"mark\":").Append(AIMemJson.S(mark));
+        if (why != null) sb.Append(",\"why\":").Append(AIMemJson.S(why));
         int seen = 0, changed = 0;
         foreach (var i in items) if (i.State == "seen") seen++; else changed++;
         if (changed > 0)
@@ -293,7 +296,7 @@ public sealed class AIMemFeed : IExpSink
             sb.Append(']');
         }
         sb.Append(",\"seen\":").Append(I(seen)).Append('}');
-        int ev = b.Add(new AIMemEvent { Member = Member, Source = "mem", Kind = changed > 0 ? "tiles_changed" : "tiles_seen", Src = "game", OccurredUtc = utc, KnownUtc = utc, PayloadSchema = "mem.tiles/1", PayloadJson = sb.ToString() });
+        int ev = b.Add(new AIMemEvent { Member = Member, Source = "mem", Kind = changed > 0 ? "tiles_changed" : "tiles_seen", Run = changed > 0 && !string.IsNullOrEmpty(run) ? run : null, Src = "game", OccurredUtc = utc, KnownUtc = utc, PayloadSchema = "mem.tiles/1", PayloadJson = sb.ToString() });
         var m = new AIMemMarks { Member = Member, Mark = mark, ObservedUtc = utc, EventIndex = ev };
         m.Items.AddRange(items);
         b.Add(m);

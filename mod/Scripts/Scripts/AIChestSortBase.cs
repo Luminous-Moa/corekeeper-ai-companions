@@ -23,7 +23,7 @@ public static class AIChestSortBase
         {
             if (v == null || v.Row == null || v.Base != baseId) continue;
             var r = v.Row;
-            var c = new SortChest { Key = r.Key, X = r.X, Y = r.Y, Opened = r.Opened, Live = v.Live, Slots = r.Slots, Free = r.Free, Stacks = r.Stacks };
+            var c = new SortChest { Key = r.Key, X = r.X, Y = r.Y, Opened = r.Opened, Live = v.Live, Fresh = v.Fresh, Slots = r.Slots, Free = r.Free, Stacks = r.Stacks };
             foreach (var kv in r.Items) if (kv.Value > 0) c.Items[kv.Key] = kv.Value;
             l.Add(c);
         }

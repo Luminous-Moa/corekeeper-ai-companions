@@ -33,6 +33,8 @@ public struct CombatJumpIn
     public bool NoStrike;                                    // the hold (the health flight's rest, no melee weapon)
     public bool DodgeOnly;                                   // the flight asks only for the dodge
     public bool AllowSoftTrade;                              // one-shot relaxation of slow-floor pre-retreat for eligible JumpKind fights
+    public bool SafeRetreat;                                 // low-hit cannot-flee defensive mode: keep away unless Landed && inReach
+    public float SwingReachOverride;                         // > 0 overrides J.SwingReach for this frame
 }
 
 public struct CombatJumpOut
@@ -172,8 +174,9 @@ public static class AICombatJump
     public static bool CanAllowSoftTrade(
         bool guardOnly, bool alreadyUsedInFight, bool singleThreat, bool hasUncertainDot,
         int myHp, int myMaxHp, int dotNow, int oneHitHigh, int hitsToKillLow,
-        int approachSlowFails, CombatScriptParams P, bool immediateOnSlow = false)
+        int approachSlowFails, CombatScriptParams P, bool immediateOnSlow = false, bool baseFight = false)
     {
+        if (baseFight) return true;
         if (guardOnly || alreadyUsedInFight || !singleThreat || hasUncertainDot) return false;
         if (!immediateOnSlow && approachSlowFails < P.JumpSoftTradeFails) return false;
         int effHp = myHp - Math.Max(0, dotNow);
@@ -265,8 +268,32 @@ public static class AICombatJump
             m.State = o.State;
             return o;
         }
+        float swingReach = i.SwingReachOverride > 0f ? i.SwingReachOverride : J.SwingReach;
+        if (i.SafeRetreat)
+        {
+            float needRun = CombatScriptParams.Default.CornerRun;
+            AICombatBody.PickDodge(i.Ground, i.Me.x, i.Me.y, -face.x, -face.y, needRun, out float rx, out float ry, out _);
+            bool hasRoom = i.Ground == null || !i.Ground.Built || i.Ground.FreeRun(i.Me.x, i.Me.y, rx, ry, needRun + 0.25f) >= needRun - 1e-3f;
+            if (hasRoom)
+            {
+                bool safeInReach = dist <= swingReach && AICombatBody.MeleeLineClear(i.Ground, i.Me.x, i.Me.y, i.Foe.x, i.Foe.y);
+                o.GateOpen = toAir > J.StopBeforeAir && !i.NoStrike;
+                if (i.Phase == CombatJumpPhase.Landed && safeInReach && o.GateOpen)
+                {
+                    o.State = CombatJumpState.Strike;
+                    o.Primary = i.HandReady;
+                }
+                else
+                {
+                    o.State = CombatJumpState.KeepAway;
+                    if (dist < J.KeepOut) { o.MoveX = rx; o.MoveY = ry; }
+                }
+                m.State = o.State;
+                return o;
+            }
+        }
         // ---- Strike / Approach
-        bool inReach = dist <= J.SwingReach && AICombatBody.MeleeLineClear(i.Ground, i.Me.x, i.Me.y, i.Foe.x, i.Foe.y);
+        bool inReach = dist <= swingReach && AICombatBody.MeleeLineClear(i.Ground, i.Me.x, i.Me.y, i.Foe.x, i.Foe.y);
         o.GateOpen = toAir > J.StopBeforeAir && !i.NoStrike;
         bool holdPlace = i.Now - m.OffSlowAt < J.RelocateHold;   // 결함 3: just off the slow floor — no approach back onto it yet
         // When standing on dry ground and approaching a tough jumper, avoid stepping blindly into slow ground at the edge.
@@ -291,7 +318,7 @@ public static class AICombatJump
             m.State = o.State;
             return o;
         }
-        if (!holdPlace && (!inReach || dist > J.SwingReach - J.ApproachInside && i.SwingLeft <= 0f))
+        if (!holdPlace && (!inReach || dist > swingReach - J.ApproachInside && i.SwingLeft <= 0f))
         {
             o.MoveX = face.x; o.MoveY = face.y;
         }

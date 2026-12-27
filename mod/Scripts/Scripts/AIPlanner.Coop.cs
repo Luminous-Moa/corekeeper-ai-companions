@@ -144,11 +144,15 @@ public static partial class AIPlanner
     private static bool SupersededCoopAlert(CoopAlertEvent ev, string memberId)
     {
         var req = _coopBoard.FindRequest(ev.RequestId);
-        if (ev.EventKind == "opened") return req?.State != CoopState.Open;
-        if (ev.EventKind == "notified")
+        if (ev.EventKind == "opened") return req == null || !req.CanAcceptMore();
+        if (ev.EventKind == "notified" || ev.EventKind == "grave_opened" || ev.EventKind == "revived")
             return req == null || req.State != CoopState.Active
                 || (!string.Equals(req.ById, memberId, StringComparison.Ordinal) && !req.IsPartner(memberId));
-        return (ev.EventKind == "started" || ev.EventKind == "accepted" || ev.EventKind == "proposed")
+        if (ev.EventKind == "chat_wake")
+            return req == null || req.State != CoopState.Active
+                || (!string.Equals(req.ById, memberId, StringComparison.Ordinal) && !req.IsPartner(memberId))
+                || !IsPureHeldWatch(AIAgent.ById(memberId));
+        return (ev.EventKind == "accepted" || ev.EventKind == "proposed")
             && req?.IsClosed == true;
     }
 
@@ -289,13 +293,21 @@ public static partial class AIPlanner
 
     internal static bool IsMyEscortGrave(int gx, int gy) => _coopBoard.IsActiveEscortGrave(AIAgent.Cur?.Id, gx, gy);
 
-    internal static void OnCoopGraveOpened(string byId, int gx, int gy, float now)
+    internal static void OnCoopGraveOpened(string byId, int gx, int gy, float now, string graveKey = "", bool confirmedOpened = true)
     {
         if (string.IsNullOrEmpty(byId)) return;
         long seq = AITimelineSeq.Next();
-        int completed = _coopBoard.OnGraveOpened(byId, gx, gy, now, seq);
+        string byName = MemberNameOf(byId);
+        var notified = new List<string>();
+        int completed = _coopBoard.OnGraveOpened(byId, gx, gy, now, seq, byName, graveKey, confirmedOpened, notified);
         if (completed > 0)
-            AIPlayerSpikeMod.Log($"COOP {MemberNameOf(byId)}: auto-completed {completed} escort request(s) via grave opened at ({gx},{gy})");
+            AIPlayerSpikeMod.Log($"COOP {byName}: auto-completed {completed} escort request(s) via grave opened at ({gx},{gy})");
+        if (notified.Count > 0)
+        {
+            for (int i = 0; i < notified.Count; i++)
+                WakeCoopTick(notified[i], byId);
+            AIPlayerSpikeMod.Log($"COOP {byName}: notified {notified.Count} escort participant(s) about own grave at ({gx},{gy})");
+        }
     }
 
     internal static void OnCoopItemDelivered(string fromId, string toId, string itemId, int count, float now)
@@ -306,6 +318,15 @@ public static partial class AIPlanner
         int completed = _coopBoard.OnItemDelivered(fromId, fromName, toId, itemId, count, now, seq);
         if (completed > 0)
             AIPlayerSpikeMod.Log($"COOP {fromName}: auto-completed {completed} help request(s) via give {itemId}x{count} -> {MemberNameOf(toId)}");
+        AIAgent toAgent = AIAgent.ById(toId);
+        if (toAgent != null)
+        {
+            using (AIAgent.Enter(toAgent))
+            {
+                AIVitals.NoteReturnedFromPicker(fromName, itemId, count);
+                AIGrave.NoteExternalBagGain(itemId, count);
+            }
+        }
     }
 
     internal static void OnCoopAnswerApplied(string actorId, long timelineSeqAtGather, float now)
@@ -405,7 +426,8 @@ public static partial class AIPlanner
             (string w, out int gx, out int gy) => TryResolveActiveGrave(server, w, out gx, out gy),
             AITimelineSeq.Next,
             NoteRejected,
-            (op, res) => AIPlayerSpikeMod.Log($"COOP {cur.Name}: {op} [{res.RequestId}] applied"));
+            (op, res) => AIPlayerSpikeMod.Log($"COOP {cur.Name}: {op} [{res.RequestId}] applied"),
+            why => AIPlayerSpikeMod.Log($"COOP {cur.Name}: refused notice sent ({why})"));
         if (decision != "set") LinkEscortGrave(server);
     }
 
@@ -414,8 +436,13 @@ public static partial class AIPlanner
         var txn = _ansCoopTxn;
         _ansCoopTxn = null;
         if (txn == null || !txn.HasCommittedOp) return;
-        AICoopApply.RollbackCommit(_coopBoard, txn, now, NoteRejected);
-        AIPlayerSpikeMod.Log($"COOP {txn.ActorName}: rolled back accept/start commitment because paired set goal was not accepted");
+        AICoopApply.RollbackCommit(
+            _coopBoard,
+            txn,
+            now,
+            NoteRejected,
+            why => AIPlayerSpikeMod.Log($"COOP {txn.ActorName}: rollback refused notice sent ({why})"));
+        AIPlayerSpikeMod.Log($"COOP {txn.ActorName}: rolled back accept commitment because paired set goal was not accepted");
     }
 
     internal static string CheckFollowGoal(World server, Entity player, string where)
@@ -448,12 +475,95 @@ public static partial class AIPlanner
     internal static void OnCoopDown(string id, float now)
     {
         if (string.IsNullOrEmpty(id)) return;
+        _coopBoard.OnMemberDown(id, now);
         foreach (var req in _coopBoard.Requests)
         {
             if (req.State != CoopState.Active) continue;
             if (req.ById != id && !req.IsPartner(id)) continue;
             WakeCoopTick(req.ById, id);
             foreach (var pid in req.Partners()) WakeCoopTick(pid, id);
+        }
+    }
+
+    internal static void OnCoopRevived(string id, float now)
+    {
+        if (string.IsNullOrEmpty(id)) return;
+        var recipients = _coopBoard.OnMemberRevived(id, MemberNameOf(id), now);
+        for (int i = 0; i < recipients.Count; i++)
+            WakeCoopTick(recipients[i], id);
+    }
+
+    private static bool IsPureHeldWatch(AIAgent peer)
+    {
+        if (peer == null || !AIPlayerSpikeMod.IsJoined(peer)) return false;
+        var st = peer.Peek<State>(AISlot.Planner);
+        if (st == null || !st.HeldWatch || st.Plan.Active || st.Plan.IsHeld || st.Idle.Active) return false;
+        using (AIAgent.Enter(peer))
+        {
+            var goal = AIGoals.Goal;
+            if (goal != null && goal.IsReal) return false;
+            if (AIBrain.InCombatNow) return false;
+            var cur = AIBody.Current;
+            if (cur != null && cur.Status == SkillStatus.Running && !WayNotes.IsWaitKey(cur.Key))
+                return false;
+        }
+        return true;
+    }
+
+    private static void OnCoopChatSaid(string speakerId, string speakerName, float now)
+    {
+        if (string.IsNullOrEmpty(speakerId)) return;
+        var woken = _coopBoard.TryEnqueueChatWake(speakerId, speakerName, (pid, reqId) =>
+        {
+            var peer = AIAgent.ById(pid);
+            if (!IsPureHeldWatch(peer)) return false;
+            var st = peer.Peek<State>(AISlot.Planner);
+            return st != null && !st.CoopAlert.HasPending;
+        }, now);
+        for (int i = 0; i < woken.Count; i++)
+            WakeCoopTick(woken[i], speakerId);
+    }
+
+    private static void OnCoopPeerLeftHold(string memberId)
+    {
+        if (!string.IsNullOrEmpty(memberId))
+            _coopBoard.OnMemberLeftHold(memberId);
+    }
+
+    internal static bool SharesActiveEscortWith(string aId, string bId)
+    {
+        if (string.IsNullOrEmpty(aId) || string.IsNullOrEmpty(bId) || string.Equals(aId, bId, StringComparison.Ordinal))
+            return false;
+        var requests = _coopBoard.Requests;
+        for (int i = 0; i < requests.Count; i++)
+        {
+            var req = requests[i];
+            if (req.State != CoopState.Active || req.Kind != CoopKind.Escort) continue;
+            bool aIn = string.Equals(req.ById, aId, StringComparison.Ordinal) || req.IsPartner(aId);
+            if (!aIn) continue;
+            bool bIn = string.Equals(req.ById, bId, StringComparison.Ordinal) || req.IsPartner(bId);
+            if (bIn) return true;
+        }
+        return false;
+    }
+
+    private readonly struct CoopChatWakeScope : IDisposable
+    {
+        private readonly string _speakerId;
+        private readonly string _speakerName;
+        private readonly float _now;
+
+        public CoopChatWakeScope(string speakerId, string speakerName, float now)
+        {
+            _speakerId = speakerId;
+            _speakerName = speakerName;
+            _now = now;
+        }
+
+        public void Dispose()
+        {
+            if (!string.IsNullOrEmpty(_speakerId))
+                OnCoopChatSaid(_speakerId, _speakerName, _now);
         }
     }
 

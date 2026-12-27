@@ -423,29 +423,41 @@ public static partial class AIBrain
             foreach (var c in list)
                 if (c.kind == "dig" && c.exploreDig == 0 && !c.digBlind)
                 {
-                    if (AheadPeek(c.tile, walkOnly: false, noExplosive: false, out var p0) && p0 != null && AIWallRisk.RouteText(p0, q => q.RiskText(server)) != "")
-                        foreach (var step in AheadPlan(c.tile, noExplosive: true)) yield return step;
-                    try
-                    {
-                        var plan = PlanC(server, player, c.tile, out _);
-                        string risk = AIWallRisk.RouteText(plan, p => p.RiskText(server));
-                        if (risk != "")
-                        {
-                            var round = PlanC(server, player, c.tile, out _, noExplosive: true);
-                            AIPlaceGoal.LogChangedBy($"avoidexp:{c.tile.x},{c.tile.y}", round != null ? $"ok {round.path.Count}/{round.walls.Count}" : "none",
-                                $"TUNNEL avoid-explosive {(round == null ? "none" : AIDetonateRules.AvoidWayOk(round.path.Count, plan.path.Count) ? "ok" : "too-long")} target=({c.tile.x},{c.tile.y}){(round != null ? $" path {round.path.Count} walls {round.walls.Count} (the plain way {plan.path.Count} / {plan.walls.Count})" : "")}");
-                            // 검수 반영 2: only a way round at most AvoidExtraTiles longer than the plain one (else the option keeps its hazard fact)
-                            if (round != null && AIDetonateRules.AvoidWayOk(round.path.Count, plan.path.Count)) { c.digAvoidExplosive = true; risk = ""; }
-                        }
-                        c.digExplosive = risk != "";
-                        TunnelSkill.TripMemoryNote(server, c.tile);   // reading the member's trip record lets it go when its release condition is met
-                    }
-                    catch (Exception e) { AIPlayerSpikeMod.LogError("brain: wall risk failed", e); }
+                    foreach (var step in EvaluateDigWallRiskSteps(c)) yield return step;
                     yield return 0;
                 }
             AddCommonControls(list, Window(server, player));
             complete(list);
             yield return 0;
+        }
+
+        private IEnumerable<int> EvaluateDestWalkRiskSteps(List<AICandidate> list)
+        {
+            if (list == null) yield break;
+            foreach (var c in list)
+                if (c != null && c.kind == "dig" && c.progress && c.exploreDig == 0 && !c.digOut && !c.bossStand && !c.digBlind)
+                    foreach (var step in EvaluateDigWallRiskSteps(c)) yield return step;
+        }
+
+        private IEnumerable<int> EvaluateDigWallRiskSteps(AICandidate c)
+        {
+            if (AheadPeek(c.tile, walkOnly: false, noExplosive: false, out var p0) && p0 != null && AIWallRisk.RouteText(p0, q => q.RiskText(server)) != "")
+                foreach (var step in AheadPlan(c.tile, noExplosive: true)) yield return step;
+            try
+            {
+                var plan = PlanC(server, player, c.tile, out _);
+                string risk = AIWallRisk.RouteText(plan, p => p.RiskText(server));
+                if (risk != "")
+                {
+                    var round = PlanC(server, player, c.tile, out _, noExplosive: true);
+                    AIPlaceGoal.LogChangedBy($"avoidexp:{c.tile.x},{c.tile.y}", round != null ? $"ok {round.path.Count}/{round.walls.Count}" : "none",
+                        $"TUNNEL avoid-explosive {(round == null ? "none" : AIDetonateRules.AvoidWayOk(round.path.Count, plan.path.Count) ? "ok" : "too-long")} target=({c.tile.x},{c.tile.y}){(round != null ? $" path {round.path.Count} walls {round.walls.Count} (the plain way {plan.path.Count} / {plan.walls.Count})" : "")}");
+                    if (round != null && AIDetonateRules.AvoidWayOk(round.path.Count, plan.path.Count)) { c.digAvoidExplosive = true; risk = ""; }
+                }
+                c.digExplosive = risk != "";
+                TunnelSkill.TripMemoryNote(server, c.tile);
+            }
+            catch (Exception e) { AIPlayerSpikeMod.LogError("brain: wall risk failed", e); }
         }
     }
 }

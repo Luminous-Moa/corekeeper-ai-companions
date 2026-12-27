@@ -54,6 +54,7 @@ public partial class AIPlayerSpikeMod : IMod
     {
         public Stage _stage = Stage.WaitingForHostedGame;
         public float _stageSince;
+        public float _readsWaitedFrom = -1f;   // since when the join waits only for its reads (-1: it does not)
         public float _countdownStart;
         public float _countdownDelay = StartDelaySeconds;
         public World _thinWorld;
@@ -223,7 +224,17 @@ public partial class AIPlayerSpikeMod : IMod
         LogQ.Inline = on;
     }
 
+    private static volatile bool _verboseLog;
+    public static bool VerboseLog => _verboseLog;
+    internal static void SetVerboseLog(bool on) => _verboseLog = on;
+
     public static void Log(string msg)
+    {
+        if (!_verboseLog) return;
+        LogInfo(msg);
+    }
+
+    public static void LogInfo(string msg)
     {
         // 3-지연.md: their time and count go to the frame profiler ("log" is now the main thread's part: making the line
         // and the post; the write itself is the writer thread's, in the LOGQ 30 s line)
@@ -268,8 +279,9 @@ public partial class AIPlayerSpikeMod : IMod
 
     public void EarlyInit()
     {
-        Log("EarlyInit: mod loaded. In a world this process hosts, the AI joins only if it is turned on for that world " +
-            "(chat: /ai on | /ai off | /ai). Default is off.");
+        try { _verboseLog = File.Exists(Path.Combine(Application.persistentDataPath, "AIPlayers", "log.on")); } catch { _verboseLog = false; }
+        LogInfo("EarlyInit: mod loaded. In a world this process hosts, the AI joins only if it is turned on for that world " +
+            $"(chat: /ai on | /ai off | /ai). Default is off. Verbose log: {(_verboseLog ? "ON (AIPlayers/log.on)" : "OFF (create AIPlayers/log.on for full logs)")}.");
         AIReportRelevance.Info = ReportItemFacts;
         AIHandCapabilities.RegisterMiningWeaponCheck(AIMiningData.TryCheckMiningWeapon);
         AITunnel.ExtraDataMiningBonus = AIMiningData.DataMiningBonus;
@@ -280,6 +292,7 @@ public partial class AIPlayerSpikeMod : IMod
         AIExpedition.ValuablePath = () => string.IsNullOrEmpty(WorldId) ? null : Path.Combine(AIMemory.CharDir(WorldId), ValuableStore.FileName);
         AIPlanner.AvoidPath = () => string.IsNullOrEmpty(WorldId) ? null : Path.Combine(AIMemory.CharDir(WorldId), AvoidStore.FileName);   // 실기 D7
         AIPlanner.LockPath = () => string.IsNullOrEmpty(WorldId) ? null : Path.Combine(AIMemory.CharDir(WorldId), BagLockStore.FileName);
+        AIGearSets.SetPath = () => string.IsNullOrEmpty(WorldId) ? null : Path.Combine(AIMemory.CharDir(WorldId), GearSetBook.FileName);
         // 기록 쪽 엮기 M2 L9 (2026-11-15): the world talk also on disk, AIPlayers/<world>/chat.jsonl (Core/AIChatLog AIChatFile),
         // only while this process hosts the world, through the shared record writer (its thread; never the main thread's IO)
         var chatFile = new AIChatFile
@@ -347,6 +360,7 @@ public partial class AIPlayerSpikeMod : IMod
 
     public void Shutdown()
     {
+        LogInfo("Shutdown: unloading mod");
         AIHandCapabilities.RegisterMiningWeaponCheck(null);
         AITunnel.ExtraDataMiningBonus = null;
         AITunnel.PlanBatch.FrameClock = null;
@@ -398,6 +412,8 @@ public partial class AIPlayerSpikeMod : IMod
             try { using (AIFrameProf.Top("path")) AIPathWorker.Frame(server); } catch (Exception e) { LogError("path worker frame failed", e); }
             if (!string.IsNullOrEmpty(WorldIdNow)) try { AIFarmPlotBook.ObserveHostHoe(server); } catch (Exception e) { LogError("farm: host hoe observe failed", e); }
             if (!string.IsNullOrEmpty(WorldIdNow)) try { AIFacilityDeath.Frame(server); } catch (Exception e) { LogError("facility death frame failed", e); }
+            if (!string.IsNullOrEmpty(WorldIdNow)) try { AIBagLedger.Frame(server); } catch (Exception e) { LogError("bag ledger frame failed", e); }
+            if (!string.IsNullOrEmpty(WorldIdNow)) try { AIFacilityPickup.Frame(server, Manager.ecs != null ? Manager.ecs.ClientWorld : null); } catch (Exception e) { LogError("facility pickup frame failed", e); }
         }
         // Every member has its own state machine; members that are off just sit in Stage.Disabled.
         // charsave 구현 3 (review G2): out of the hosted game every member leaves this frame — one records flush after the last
@@ -441,6 +457,7 @@ public partial class AIPlayerSpikeMod : IMod
         try { using (AIFrameProf.Top("ui.hint")) AIChatHint.Frame(hosted); } catch (Exception e) { LogError("chat hint failed", e); }   // hint only in our own world (검수 작은 지적 5)
         try { using (AIFrameProf.Top("ui.chat")) AIChatScreenLayer.Frame(hosted); } catch (Exception e) { LogError("chat screen layer failed", e); }
         try { using (AIFrameProf.Top("ui.panel")) AIInfoPanel.Frame(hosted, server); } catch (Exception e) { LogError("AI info UI failed", e); }
+        try { AIPlanner.BridgeProbeFrame(Time.realtimeSinceStartup); } catch (Exception e) { LogError("bridge probe failed", e); }
         if (hosted)
         {
             using (AIFrameProf.Top("replies.flush")) FlushReplies();
@@ -491,6 +508,8 @@ public partial class AIPlayerSpikeMod : IMod
         // the world's talk goes with the world (검수 F5); the line numbers keep counting, so "new" stays right
         AIPlanner.Chat.Clear();
         AIPlanner.ResetCoop();
+        AIBaseTidyRun.ForgetUntold();
+        AIMemory.ForgetWords();
         AITeammates.ResetHostStill();
         bool flushed = AIDigFillDebtBook.FlushForLeaving(reason, clearAfter: true);
         PendingBaseWallBook.ClearAll(reason);
@@ -506,7 +525,33 @@ public partial class AIPlayerSpikeMod : IMod
         }
         _stage = s;
         _stageSince = Time.realtimeSinceStartup;
+        S._readsWaitedFrom = -1f;
         if (s == Stage.Stopped) DropJoinReads();
+        if (s == Stage.Stopped) try { AIPlanner.DropRequestForStopped(); } catch (Exception e) { LogError("dropping the stopped character's report failed", e); }
+    }
+
+    // Whether everything this member reads at its join (started in Step1) is there: it acts only then, so no first use waits for a file.
+    private static bool JoinReadsReady(float now)
+    {
+        var l = new List<string>();
+        void Look(string name, bool ok, string again)
+        {
+            if (again != null) Log($"JOIN-READ {AiName}: {name} read again ({again})");
+            if (!ok) l.Add(name);
+        }
+        Look("travel memory", AITravel.ReadAheadSettled(out string t), t);
+        Look("experience", AIExperience.ReadAheadSettled(out string e), e);
+        Look("world bases", AIBase.BasesSettled(WorldId), null);
+        Look("finds told and unused gear", AIPlanner.ReadAheadSettled(out string p), p);
+        var s = S;
+        if (l.Count > 0)
+        {
+            if (s._readsWaitedFrom < 0f) { s._readsWaitedFrom = now; Log($"JOIN-READ {AiName}: stands until its memory is read ({string.Join(", ", l)})"); }
+            return false;
+        }
+        if (s._readsWaitedFrom >= 0f) Log($"JOIN-READ {AiName}: its memory is read, {now - s._readsWaitedFrom:F1} s later");
+        s._readsWaitedFrom = -1f;
+        return true;
     }
 
     // What this join read ahead and nobody took goes (a join again starts its own).
@@ -559,7 +604,7 @@ public partial class AIPlayerSpikeMod : IMod
                 WorldId = wid;
                 var members = AIWorldSettings.Members(wid);
                 bool on = members.Contains(AIAgent.Cur.Id);
-                Log($"local player is in a hosted world (server world '{server.Name}', client world '{Manager.ecs.ClientWorld.Name}', world id={wid}). " +
+                LogInfo($"local player is in a hosted world (server world '{server.Name}', client world '{Manager.ecs.ClientWorld.Name}', world id={wid}). " +
                     $"AI '{AiName}' ({AIAgent.Cur.Id}) in this world: {(on ? "ON" : "OFF")} (members [{string.Join(",", members)}], setting {AIWorldSettings.PathFor(wid)}{(AIWorldSettings.Exists(wid) ? "" : ", absent = default off")}). " +
                     $"Chat command patch {(ChatPatched ? "installed" : "NOT installed")}.");
                 if (on)
@@ -593,7 +638,7 @@ public partial class AIPlayerSpikeMod : IMod
 
             case Stage.PlayerSpawned:
                 // Let the spawn-from-core animation finish before judging movement.
-                if (now - _stageSince >= 5f)
+                if (now - _stageSince >= 5f && JoinReadsReady(now))
                 {
                     // The server applies the inventory one frame after spawning; by now it is in place.
                     AICharacterStore.LogInventories(server, _serverPlayer);
@@ -639,7 +684,7 @@ public partial class AIPlayerSpikeMod : IMod
     {
         _countdownStart = Time.realtimeSinceStartup;
         _countdownDelay = delay;
-        Log($"AI '{AiName}' will join in {delay}s");
+        LogInfo($"AI '{AiName}' will join in {delay}s");
         SetStage(Stage.CountingDown);
         // scene replay S0 formal run: the W field table before the first observation, its type caches in the background
         try { if (AISceneLog.On) AIWState.Prewarm(); } catch (Exception e) { LogError("scenes: prewarm failed", e); }
@@ -716,7 +761,7 @@ public partial class AIPlayerSpikeMod : IMod
             if (conn != Entity.Null && sem.Exists(conn) && !sem.HasComponent<NetworkStreamRequestDisconnect>(conn))
             {
                 sem.AddComponentData(conn, new NetworkStreamRequestDisconnect { Reason = NetworkStreamDisconnectReason.ConnectionClose });
-                Log($"AI leave: requested server-side disconnect of the AI connection {conn}");
+                LogInfo($"AI leave: requested server-side disconnect of the AI connection {conn}");
             }
         }
         catch (Exception e)
@@ -1066,7 +1111,7 @@ public partial class AIPlayerSpikeMod : IMod
                 var pos = sem.GetComponentData<LocalTransform>(player).Position;
                 var pg = sem.GetComponentData<PlayerGhost>(player);
                 var cust = sem.GetComponentData<PlayerCustomizationCD>(player);
-                Log($"STEP 1 OK: SECOND PLAYER SPAWNED on server: entity={player} pos={pos} playerIndex={pg.playerIndex} " +
+                LogInfo($"STEP 1 OK: SECOND PLAYER SPAWNED on server: entity={player} pos={pos} playerIndex={pg.playerIndex} " +
                     $"playerGuid={pg.playerGuid} name='{cust.customization.name}' onlineName='{pg.onlineName}' renamePatchHits={RenamePatchHits}");
                 RenameWindowOpen = false;
                 bool guidOk = pg.playerGuid.Equals(AiGuidHolder.playerGuid);
@@ -1212,7 +1257,8 @@ public partial class AIPlayerSpikeMod : IMod
         _walkStart = Time.realtimeSinceStartup;
         _walkStartPos = sem.GetComponentData<LocalTransform>(_serverPlayer).Position;
         AIBody.Reset();
-        Log($"STEP 3: input executor ready at {_walkStartPos}: idle = stand still; skills via /ai look|inv|goto|mine|attack|stop; old walking pattern via /ai walktest");
+        LogInfo($"STEP 3: input executor ready at {_walkStartPos}");
+        Log("STEP 3: idle = stand still; skills via /ai look|inv|goto|mine|attack|stop; old walking pattern via /ai walktest");
         AIPlanner.MarkJoined();   // 접속 끝 지시 처리 (2026-11-15): this join reached Walking; its Reset writes session_end
         AIPlanner.JoinStartOwed();   // the member starts on its own once the join has settled (AIPlanner.JoinStart.cs)
         SetStage(Stage.Walking);
@@ -1254,6 +1300,8 @@ public partial class AIPlayerSpikeMod : IMod
             using (AIFrameProf.S("save")) AICharacterStore.SaveFromServer(server, _serverPlayer, "periodic");
         }
 
+        try { AIInventory.WatchSlots(server, _serverPlayer); }
+        catch (Exception e) { LogError("slot watch failed", e); }
         try { using (AIFrameProf.S("brain")) AIBrain.Tick(server, _serverPlayer, now); }
         catch (Exception e) { LogError("brain tick failed", e); }
         ClientInput ci;
@@ -1405,7 +1453,7 @@ public partial class AIPlayerSpikeMod : IMod
         try { if (AIAgent.Cur != null) AIPlanner.CoopMemberLeft(AIAgent.Cur.Id, Time.realtimeSinceStartup); } catch (Exception e) { LogError("coop: member left failed", e); }
         DropJoinReads();
         if (!OtherAgentInWorld()) AIPlanner.DropReadAhead();
-        Log($"disposing thin world ({reason})");
+        LogInfo($"disposing thin world ({reason})");
         PumpEnabled = false; // the driver disposes ThinIf's queues on world disposal
         var w = _thinWorld;
         _thinWorld = null;
@@ -1420,7 +1468,7 @@ public partial class AIPlayerSpikeMod : IMod
                 ClientServerBootstrap.ThinClientWorlds.Remove(w);
                 w.Dispose();
             }
-            Log("thin world disposed");
+            LogInfo("thin world disposed");
         }
         catch (Exception e)
         {

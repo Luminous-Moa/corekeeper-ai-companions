@@ -44,7 +44,8 @@ internal static class AISlot
     public const int BodyPlans = 25;       // AIBodyPlans (모드성능 S5: the body's route searches on the path worker)
     public const int BaseInside = 26;      // AIBaseInside (기지안-판정-기지범위: the last retreat point)
     public const int BossHunt = 27;        // AIBossHunt (boss hunting goal state)
-    public const int Count = 28;
+    public const int FarExplore = 28;      // AIFarExplore (walking to a far edge of the seen map)
+    public const int Count = 29;
 }
 
 public sealed class AIAgent
@@ -768,9 +769,13 @@ public static class AITeammates
     }
 
     // SQLite B will use this query for AIMemFeed.NearbyNow when recording goal-end evidence. It must leave observation state untouched.
-    public static System.Collections.Generic.List<string> NearbyNames(Unity.Entities.World server, Unity.Entities.Entity player, float maxDist)
+    public static System.Collections.Generic.List<string> NearbyNames(Unity.Entities.World server, Unity.Entities.Entity player, float maxDist) => NearbyNames(server, player, maxDist, out _);
+
+    // onScreen: everyone on this character's screen in the same look, however far, those who are down too
+    internal static System.Collections.Generic.List<string> NearbyNames(Unity.Entities.World server, Unity.Entities.Entity player, float maxDist, out System.Collections.Generic.List<string> onScreen)
     {
         var names = new System.Collections.Generic.List<string>();
+        onScreen = new System.Collections.Generic.List<string>();
         var em = server.EntityManager;
         if (!em.Exists(player)) return names;
         var me = em.GetComponentData<Unity.Transforms.LocalTransform>(player).Position;
@@ -785,8 +790,11 @@ public static class AITeammates
         }
         seen.Sort((a, b) => a.dist.CompareTo(b.dist));
         foreach (var sp in seen)
-            if (sp.dist <= maxDist && !(sp.maxHealth > 0 && sp.health <= 0))
-                names.Add(sp.name + (sp.isAi ? "(AI)" : "(호스트)"));
+        {
+            string name = sp.name + (sp.isAi ? "(AI)" : "(호스트)");
+            onScreen.Add(name);
+            if (sp.dist <= maxDist && !(sp.maxHealth > 0 && sp.health <= 0)) names.Add(name);
+        }
         return names;
     }
 
@@ -885,6 +893,7 @@ public class FollowSkill : AISkill
     private int _lastTunnelCrossFilled;
     private Unity.Mathematics.int2? _recheckBlockedAim;
     private int _recheckMapRev = -1;
+    private float _tickAt, _searched;   // _searched: the seconds the body stood while its way was searched
 
     public override bool IsWalkSkill => false;
     public override bool CanDigOrFill => true;
@@ -961,19 +970,6 @@ public class FollowSkill : AISkill
         }
         target = default;
         return false;
-    }
-
-    private static float FarNoDigTiles => MoveRunParams.For(AIAgent.Cur?.Id).FollowFarNoDigTiles;
-    private static bool FarNoDig(float d) => AIBrain.Goal.kind == GoalKind.Follow && d > FarNoDigTiles;
-
-    private BodyInput FinishFarNoDig(float d)
-    {
-        Stop = WalkStop.None;
-        StopFacts = null;
-        string reason = $"{_name}이(가) {d:F0}칸 밖에 있어 벽을 파지 않음";
-        string shape = $"{_name}이(가) #칸 밖에 있어 벽을 파지 않음";
-        NoteWalk(WalkFailWords.Of("", reason, null, null, "", NavFail.None, null, "", shape));
-        return Finish(SkillStatus.Failed, Failure, SkillEnd.NoPath);
     }
 
     // Finalizes all NoPath grace-expired and 30s no-progress endings in one place with a non-null WalkFailWords.
@@ -1105,12 +1101,6 @@ public class FollowSkill : AISkill
     private BodyInput StartTunnelStep(Unity.Entities.World server, Unity.Entities.Entity player, float now, Unity.Mathematics.float3 me, Unity.Mathematics.float3 hostPos, float d, out bool finished)
     {
         finished = false;
-        if (FarNoDig(d))
-        {
-            Cleanup(server);
-            finished = true;
-            return FinishFarNoDig(d);
-        }
         if (!ResolveTunnelTarget(server, player, hostPos, me, out var target))
         {
             if (_state.InNoWay)
@@ -1205,12 +1195,15 @@ public class FollowSkill : AISkill
         _recheckBlockedAim = null;
         _recheckMapRev = -1;
         _state.Reset(now, (me.x, me.z));
+        _tickAt = now; _searched = 0f;
         Facts.Add($"follow {_name} at ({p.x:F1},{p.z:F1})");
         return true;
     }
 
     public override BodyInput Tick(Unity.Entities.World server, Unity.Entities.Entity player, float now)
     {
+        if (_child != null && _child.Searching) { _state.Paused(now - _tickAt); _searched += now - _tickAt; }
+        _tickAt = now;
         if (!Where(server, out var p))
         {
             Cleanup(server);
@@ -1225,17 +1218,6 @@ public class FollowSkill : AISkill
             return Finish(SkillStatus.Failed, $"{_name}이(가) 화면 밖으로 감");
         }
 
-        if (!Holding && AIBrain.Goal != null && AIBrain.Goal.kind == GoalKind.Follow)
-        {
-            var way = AIWayLayer.Memory.Of();
-            if (way != null && FollowSafetyRules.CheckTargetDanger(way, p.x, p.z, me.x, me.z, now,
-                    FightSpotParams.Default.Tiles, waiting: false, targetOneHitEnemy: false, out _, out string dangerWhy))
-            {
-                Cleanup(server);
-                return Finish(SkillStatus.Done, $"안전 거리 유지: {dangerWhy}");
-            }
-        }
-
         if (_state.NoteProgress(now, (me.x, me.z), (p.x, p.z)))
             _recheckBlockedAim = null;
         if (_child != null && !_child.IsFastWalk
@@ -1245,16 +1227,6 @@ public class FollowSkill : AISkill
             _lastTunnelCrossFilled = _child.CrossFilled;
             _recheckBlockedAim = null;
             _state.NoteWorkProgress(now, (me.x, me.z));
-        }
-
-        if (_child != null && !_child.IsFastWalk && FarNoDig(d))
-        {
-            if (!Holding || _child.Status != SkillStatus.Running)
-            {
-                Cleanup(server);
-                return FinishFarNoDig(d);
-            }
-            _child.HaltNewDig(server);
         }
 
         if (d <= 2.5f && !Holding)
@@ -1267,7 +1239,7 @@ public class FollowSkill : AISkill
             Cleanup(server);
             return FinishNoWay(d, is30sLimit: false);
         }
-        var lim30 = _state.Check30s(now, StartTime, Holding);
+        var lim30 = _state.Check30s(now, StartTime + _searched, Holding);
         if (lim30 == Limit30Result.FailNoPath)
         {
             Cleanup(server);
@@ -1361,11 +1333,6 @@ public class FollowSkill : AISkill
         }
 
         var bi = _child.Tick(server, player, now);
-        if (_child.Status != SkillStatus.Running && !_child.IsFastWalk && FarNoDig(d) && _child.End != SkillEnd.Down)
-        {
-            Cleanup(server);
-            return FinishFarNoDig(d);
-        }
         if (_child.Status == SkillStatus.Failed)
             return HandleChildFailed(server, player, now, me, _child);
         return bi;

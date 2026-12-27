@@ -58,6 +58,7 @@ public static partial class AIBase
         public int slots, free;
         public Dictionary<ObjectID, int> items = new Dictionary<ObjectID, int>();
         public IReadOnlyDictionary<StackKey, int> stacks;   // what its stacks still take (null: not known; never saved)
+        public IReadOnlyList<(string Item, int Variation, int State)> odd;   // a table copy's BoardChest.Odd (never saved)
     }
     private sealed class State
     {
@@ -176,11 +177,9 @@ public static partial class AIBase
     // bases are read off the main thread and saved on the record writer thread. The read (bases.json, else its .tmp, else the
     // first fill from every member folder's memory.json — AIWorldBaseLoad.Load with System.IO as before) runs on a pool thread
     // (AIReadAhead.StartWork, after the writer's posts of bases.json), started at the join (ReadAhead, AIPlayerSpikeMod.Step1)
-    // or else at the cache's load. The cache's load of a world's first read takes it and waits for it while it runs (as the
-    // old read waited; at most BasesTakeWaitMs); its lines are logged then, in their order, and a save it made (a first fill, a
+    // or else at the cache's load. The cache's load takes it once it ended (Pending meanwhile); its lines are logged then, in their order, and a save it made (a first fill, a
     // lost file's core) is posted to the writer. A read that failed (Load null, or the read ahead's own reason) is the core
-    // meanwhile (the cache's failure count and RetrySeconds); the retry's read is taken once it ended (AIWorldBaseCache.Pending
-    // meanwhile) — never waited for, no file touched on the main thread while the bases are not read. The cache's saves are
+    // meanwhile (the cache's failure count and RetrySeconds) — never waited for, no file touched on the main thread while the bases are not read. The cache's saves are
     // posts (always "saved" for the cache); a post that fails comes back to BasesNotSaved → WorldBaseCache.SaveFailed.
     private static readonly AIWorldBaseCache WorldBaseCache = new AIWorldBaseCache(
         TakeBasesRead,
@@ -207,11 +206,12 @@ public static partial class AIBase
         return set;
     }
     // the world's bases are read (not the stand-in of a failed read): only then may they change and be saved
+    // the join: read, or found unreadable for now (the core stands in and the cache reads again later)
+    internal static bool BasesSettled(string w) => string.IsNullOrEmpty(w) || BasesLoaded(w) || WorldBaseCache.ReadFailures(w) > 0;
     internal static bool BasesLoaded(string w) { Bases(); return WorldBaseCache.IsLoaded(w); }   // S4 C5 검수 낮음 1: AIBaseArea waits for it (T1)
     private static int _mainMoveVersion;
     internal static int MainMoveVersion => _mainMoveVersion;
     public static string BasesPath(string worldId) => System.IO.Path.Combine(Application.persistentDataPath, "AIPlayers", worldId, AIWorldBaseSet.FileName);
-    public const int BasesTakeWaitMs = 10000;   // mainfile A5: the first read of a world waits this long at most (then the core, read again later)
     private static long _basesLastPost, _basesRetrySeq;   // mainfile A5: the writer's number of the last post / of a retried save (its "saved on a retry" line once it is on disk)
     private static string _basesRetryWorld;
 
@@ -228,17 +228,14 @@ public static partial class AIBase
         try { _basesAhead = StartBasesRead(w, WorldBaseCache.ReadFailures(w) < AIWorldBaseCache.StrictTries); }
         catch (Exception e) { AIPlayerSpikeMod.LogError("BASE: the read ahead of the world's bases could not be started (the first use starts it)", e); }
     }
-    // the cache's load (AIWorldBaseCache.Ensure, on the main thread): the read ahead of the world taken — the first read of a
-    // world waits for it, a retry after a failed read is taken only once it ended (Pending meanwhile: the core, no failure counted)
+    // the cache's load (AIWorldBaseCache.Ensure, on the main thread): the read ahead of the world taken once it
+    // ended (Pending meanwhile: the core, no failure counted)
     private static AIWorldBaseSet TakeBasesRead(string w, bool strict)
     {
-        int fails = WorldBaseCache.ReadFailures(w);
         if (_basesAhead == null || _basesAhead.Key != w) _basesAhead = StartBasesRead(w, strict);
-        var ra = _basesAhead;
-        if (fails > 0 && !ra.Done) return AIWorldBaseCache.Pending;   // a retry: taken once it ended
-        _basesAhead = null;
-        bool taken = ra.TryTake(AIRecords.Writer, fails > 0 ? 0 : BasesTakeWaitMs, out double waited, out string why);
-        if (waited > 0) AIFrameProf.Add("rec.wait", waited);
+        if (!AIReadAhead<BasesRead>.Settle(ref _basesAhead, AIRecords.Writer, out _)) return AIWorldBaseCache.Pending;   // still read, or read again
+        var ra = _basesAhead; _basesAhead = null;
+        bool taken = ra.TryTake(AIRecords.Writer, 0, out _, out string why);
         var got = taken ? ra.Value : null;
         if (got != null) foreach (var line in got.Lines) AIPlayerSpikeMod.Log(line);
         else AIPlayerSpikeMod.Log($"BASE: world bases of {BasesPath(w)} not read ({why}); the core for now, nothing kept or saved, read again later");
@@ -447,7 +444,7 @@ public static partial class AIBase
         if (!em.Exists(chest)) return null;
         var v = View(server, chest, float3.zero);
         if (v == null) return null;
-        AIBaseStockReader.ReadView(v, placed ? "placed" : "opened");
+        AIBaseStockReader.ReadView(v, server, placed ? "placed" : "opened");
         var t = AIBody.TileOf(v.pos);
         AIChestWay.Found(t);   // opened: the chest was reached
         AIWayLayer.Memory.ReleaseChestToolSealAll(t);
@@ -805,7 +802,7 @@ public static partial class AIBase
         var r = v.Row;
         if (!AIBaseStock.KindOf(r.Key, out string kind) || !IdOf(kind, out ObjectID id)) return null;
         var c = new ChestMem { id = id, tile = new int2(r.X, r.Y), placed = mem != null && mem.placed, seenUnix = mem != null ? mem.seenUnix : r.SeenMs / 1000,
-            openedUnix = r.Opened ? Math.Max(1L, r.OpenedMs / 1000) : 0, slots = r.Slots, free = r.Free, fromTable = true, tableLive = v.Live, tableStale = v.Stale, tableFresh = v.Fresh, stacks = r.Stacks };
+            openedUnix = r.Opened ? Math.Max(1L, r.OpenedMs / 1000) : 0, slots = r.Slots, free = r.Free, fromTable = true, tableLive = v.Live, tableStale = v.Stale, tableFresh = v.Fresh, stacks = r.Stacks, odd = r.Odd };
         foreach (var kv in r.Items) if (kv.Value > 0 && IdOf(kv.Key, out ObjectID iid)) c.items[iid] = kv.Value;
         return c;
     }
@@ -1617,6 +1614,67 @@ public static class AIFood
         _hunger[key] = res;
         if (res > 0) AIPlayerSpikeMod.Log($"FOOD: {id} (variation {variation}) fills hunger +{res}{(string.IsNullOrEmpty(AIItems.HealInfo(server, id, variation)) ? "" : ", " + AIItems.HealInfo(server, id, variation))}");
         return res;
+    }
+
+    // Reads hunger restoration and whether consuming this item gives instant HP or instant mana recovery.
+    public static void ConsumeRestoreFlags(World server, ObjectID id, int variation, out int hungerAdd, out bool instantHp, out bool instantMana)
+    {
+        hungerAdd = HungerAdd(server, id, variation);
+        instantHp = false;
+        instantMana = false;
+        if (hungerAdd <= 0 || server == null || !server.IsCreated || id == ObjectID.None) return;
+        try
+        {
+            if (AICook.IsCookedFood(server, id, variation))
+            {
+                foreach (var kv in AICook.Effects(server, id, variation, true))
+                {
+                    if (kv.Value <= 0) continue;
+                    if (kv.Key == ConditionID.HealthAddition || kv.Key == ConditionID.HealthAdditionPercentage) instantHp = true;
+                    else if (kv.Key == ConditionID.ManaAdditionPercentage) instantMana = true;
+                }
+            }
+            else
+            {
+                var conds = AIItems.ConsumedConditions(server, id, variation);
+                if (conds == null) return;
+                for (int i = 0; i < conds.Count; i++)
+                {
+                    var c = conds[i];
+                    if (c.value <= 0) continue;
+                    if (c.id == ConditionID.HealthAddition || c.id == ConditionID.HealthAdditionPercentage) instantHp = true;
+                    else if (c.id == ConditionID.ManaAdditionPercentage) instantMana = true;
+                }
+            }
+        }
+        catch { }
+    }
+
+    // Returns true when multi-count use of a hunger food should complete early at full hunger with no remaining instant HP/mana benefit.
+    public static bool ShouldStopUseOnFullHunger(World server, Entity player, ObjectID id, int variation, int consumedSoFar, int goalCount)
+    {
+        if (goalCount <= 1 || consumedSoFar < 1 || server == null || !server.IsCreated) return false;
+        var em = server.EntityManager;
+        if (!em.Exists(player) || !em.HasComponent<HungerCD>(player)) return false;
+        int hunger = em.GetComponentData<HungerCD>(player).hunger;
+        if (hunger < DirectStepRules.MaxHunger) return false;
+        ConsumeRestoreFlags(server, id, variation, out int hungerAdd, out bool instantHp, out bool instantMana);
+        if (hungerAdd <= 0) return false;
+        int hp = 0, maxHp = 0;
+        if (em.HasComponent<HealthCD>(player))
+        {
+            var h = em.GetComponentData<HealthCD>(player);
+            hp = h.health;
+            maxHp = AIExperience.MaxHp(em, player, h);
+        }
+        int mana = 0, maxMana = 0;
+        if (em.HasComponent<ManaCD>(player))
+        {
+            var m = em.GetComponentData<ManaCD>(player);
+            mana = m.mana;
+            maxMana = m.maxMana;
+        }
+        return DirectStepRules.ShouldStopUseOnFullHunger(goalCount, consumedSoFar, hungerAdd, hunger, instantHp, hp, maxHp, instantMana, mana, maxMana);
     }
 
     // Hunger food in the bag (hotbar included, cursor slot not): one entry per kind, most hunger per item first.

@@ -6,7 +6,8 @@ using Unity.Transforms;
 
 public sealed partial class CombatScriptSkill
 {
-    private readonly BossHazard[] _bossHazards = new BossHazard[32];
+    private readonly BossHazard[] _bossHazards = new BossHazard[48];
+    private BossAllowSource _bossAllowSource;
     private bool _bossStarted;
     private bool _bossFrameDiagLogged;
     private BossAction _bossSaid = BossAction.None;
@@ -52,6 +53,7 @@ public sealed partial class CombatScriptSkill
         _bossFrameDiagLogged = false;
         _bossSaid = BossAction.None;
         _bossAllowCheckAt = -99f;
+        _bossAllowSource = BossAllowSource.None;
         _bossPrioLineEntity = Entity.Null;
         _st.BossBody.Reset();
     }
@@ -61,7 +63,7 @@ public sealed partial class CombatScriptSkill
         var P = CombatScriptParams.Default;
         var em = server.EntityManager;
         _bossPlayer = player;
-        var boss = ResolveBossFoe(server, player, sense, target, now, out bool resolvedAllowChecked, out bool resolvedAllowed, out bool resolvedUsesGrace, out float resolvedHostGraceUntil);
+        var boss = ResolveBossFoe(server, player, sense, target, now, out bool resolvedAllowChecked, out bool resolvedAllowed, out bool resolvedUsesGrace, out float resolvedHostGraceUntil, out BossAllowSource resolvedAllowSource);
 
         if (boss == null || boss.Hp <= 0)
         {
@@ -112,7 +114,7 @@ public sealed partial class CombatScriptSkill
             _st.BossAllowNoGrace = false;
             _st.BossAllowGraceUntil = -1f;
             _st.BossAllowedId = -1;
-            return Leave(server, player, sense, boss, "미지원 보스 — 물러남", now);
+            return Leave(server, player, sense, boss, "미지원 보스 — 물러남", now, bossRetreat: true);
         }
 
         if (!_bossStarted)
@@ -133,9 +135,10 @@ public sealed partial class CombatScriptSkill
             _bossAllowCheckAt = now;
             bool stillAllowed = resolvedAllowChecked
                 ? resolvedAllowed
-                : AICombatBossRead.IsBossAllowed(server, boss.E, boss.Id, boss.Pos, out resolvedUsesGrace, out resolvedHostGraceUntil);
+                : AICombatBossRead.IsBossAllowed(server, boss.E, boss.Id, boss.Pos, out resolvedUsesGrace, out resolvedHostGraceUntil, out resolvedAllowSource);
             if (!stillAllowed)
             {
+                BossAllowSource droppedSource = _bossAllowSource;
                 ResetBossTargetState();
                 _st.BossAllowed = false;
                 _st.BossAllowNoGrace = false;
@@ -143,10 +146,11 @@ public sealed partial class CombatScriptSkill
                 _st.BossAllowedId = -1;
                 AIBrain.CombatScriptClearHeldIfBoss(boss.E);
                 AICombatBossRead.ClearAllowGrace(boss.E);
-                AIBrain.CombatScriptSuppressAssistEndFleeForBoss(boss.E.Index, now);
+                if (droppedSource == BossAllowSource.AllyHunt)
+                    AIBrain.CombatScriptSuppressAssistEndFleeForBoss(boss.E.Index, now);
                 if (!AICombatBossRead.IsAttemptGaveUp(boss.Id, _bossArenaTile, now, out _, boss.E))
                     AICombatBossRead.ClearAttempt(boss.Id, _bossArenaTile);
-                AIPlayerSpikeMod.Log($"COMBAT-SCRIPT boss assist end fight=#{_st.FightN} {boss.Name}: leader hunt/host engagement ended");
+                AIPlayerSpikeMod.Log($"COMBAT-SCRIPT boss assist end fight=#{_st.FightN} {boss.Name}: leader hunt/host engagement ended (src={droppedSource})");
                 if (!boss.TargetsMe && !hurt)
                 {
                     StopWalk();
@@ -154,8 +158,10 @@ public sealed partial class CombatScriptSkill
                     AIBrain.SyncCombatModeOff();
                     return EndSelf(CombatSelfEnd.ModeEnded, "보스 동행 교전 종료");
                 }
-                return Leave(server, player, sense, boss, "보스 동행 교전 종료", now);
+                return Leave(server, player, sense, boss, "보스 동행 교전 종료", now, bossRetreat: true);
             }
+            _bossAllowSource = resolvedAllowSource;
+            AIBrain.CombatScriptNoteBossAllowSource(boss.E.Index, resolvedAllowSource);
             if (resolvedUsesGrace && resolvedHostGraceUntil > now)
             {
                 _st.BossAllowNoGrace = false;
@@ -213,7 +219,7 @@ public sealed partial class CombatScriptSkill
 
         var ground = GroundNow(server, player, sense, now);
         AICombatBossRead.FillBossFrame(
-            server, sense, boss, spec, _st.BossBody, now, _bossHazards,
+            server, player, sense, boss, spec, _st.BossBody, now, _bossHazards,
             out int hazCount, out bool hasPriority, out var priority, out Entity priorityEntity, out var frame,
             meleeOnly: !hasRanged && hasMelee);
 
@@ -250,15 +256,27 @@ public sealed partial class CombatScriptSkill
             var bossLine = FireNow(server, player, sense, boss, now);
             frame.BossLineOpen = bossLine.Open;
         }
+        else if (!frame.HasAimPoint)
+        {
+            frame.BossLineOpen = !boss.Blocked;
+        }
         else
         {
-            frame.BossLineOpen = frame.HasAimPoint && frame.AimLineOpen;
+            frame.BossLineOpen = frame.AimLineOpen;
         }
         if (hasPriority && hasRanged)
         {
             if (!priority.IsHealingOrb && sense.By.TryGetValue(priorityEntity, out var pf))
                 priority.LineOpen = BossPriorityLineOpen(server, player, sense, pf, now);
-            frame.Priority = priority;
+            if (!priority.IsHealingOrb && !hasMelee && !priority.LineOpen)
+            {
+                hasPriority = false;
+                frame.HasPriority = false;
+            }
+            else
+            {
+                frame.Priority = priority;
+            }
         }
 
         var bo = AICombatBoss.Step(frame, ground, _st.BossBody, P);
@@ -273,8 +291,8 @@ public sealed partial class CombatScriptSkill
         {
             float curArenaDist = arenaBound ? math.distance(sense.Me.xz, new float2(frame.ArenaX, frame.ArenaY)) : 0f;
             bool invulnOrHeal = frame.PhaseInvulnerable || frame.WantEatNow || eat.Active;
-            bool lineBlocked = frame.HasAimPoint ? !frame.AimLineOpen : boss.Blocked;
-            if (AICombatBoss.CheckStall(now, curArenaDist, frame.Spec.SafeRadius, bo.AllWaysBlocked, hpProgress, invulnOrHeal, lineBlocked, _st.BossBody, out string stallWhy))
+            bool lineBlocked = frame.HasAimPoint ? !frame.AimLineOpen : !frame.BossLineOpen;
+            if (AICombatBoss.CheckStall(now, curArenaDist, frame.Spec.SafeRadius, bo.AllWaysBlocked, hpProgress, invulnOrHeal, lineBlocked, _st.BossBody, out BossStallKind stallKind, out string stallWhy))
             {
                 AICombatBossRead.OnBossStallExit(em, boss.Id, boss.E, effBossDist, now);
                 ResetBossTargetState();
@@ -283,8 +301,18 @@ public sealed partial class CombatScriptSkill
                 _st.BossAllowGraceUntil = -1f;
                 _st.BossAllowedId = -1;
                 AICombatBossRead.MarkApproachBlocked(boss.E, now);
-                AIPlayerSpikeMod.Log($"COMBAT-SCRIPT boss stall exit fight=#{_st.FightN} {boss.Name}: {stallWhy} arenaDist={curArenaDist:F1} safeR={frame.Spec.SafeRadius:F1}");
-                return Leave(server, player, sense, boss, "보스 접근 정체 — " + stallWhy, now);
+                AIPlayerSpikeMod.Log($"COMBAT-SCRIPT boss stall exit fight=#{_st.FightN} {boss.Name}: kind={stallKind} {stallWhy} arenaDist={curArenaDist:F1} safeR={frame.Spec.SafeRadius:F1}");
+                if (stallKind == BossStallKind.OutsideApproach
+                    && !boss.DirectTargetsMe
+                    && !AICombatBossRead.BossHitMeRecently(boss.E, now))
+                {
+                    AIBrain.CombatScriptClearHeldIfBoss(boss.E);
+                    StopWalk();
+                    AICombatChoices.End("보스방 밖 접근 정체 — 이동 복귀");
+                    AIBrain.SyncCombatModeOff();
+                    return EndSelf(CombatSelfEnd.ModeEnded, "보스방 밖 접근 정체 — 이동 복귀");
+                }
+                return Leave(server, player, sense, boss, "보스 접근 정체 — " + stallWhy, now, bossRetreat: true);
             }
         }
 
@@ -350,7 +378,9 @@ public sealed partial class CombatScriptSkill
 
         float arenaMax = math.max(frame.Spec.SafeRadius, frame.Spec.ResetRadius - 0.5f);
         float2 want = new float2(bo.MoveX, bo.MoveY);
-        if (math.lengthsq(want) > 1e-6f) bi.move = WalkBoss(server, player, sense, want, now, arenaBound, new float2(frame.ArenaX, frame.ArenaY), arenaMax);
+        bool inHazard = AICombatBoss.CountHazardsAt(sense.Me.x, sense.Me.z, _bossHazards, hazCount) > 0;
+        bool allowOutwardEscape = (bo.Action == BossAction.EvadeHazard && inHazard) || bo.IsLocalDetour;
+        if (math.lengthsq(want) > 1e-6f) bi.move = WalkBoss(server, player, sense, want, now, arenaBound, new float2(frame.ArenaX, frame.ArenaY), arenaMax, allowOutwardEscape: allowOutwardEscape);
         else StopWalk();
 
         return bi;
@@ -372,71 +402,87 @@ public sealed partial class CombatScriptSkill
     }
 
     private AICombatSense.Foe FindNextAllowedBoss(
-        World server, AICombatSense.Reads sense, AICombatSense.Foe target, Entity exclude,
-        out bool usesGrace, out float hostGraceUntil)
+        World server, Entity player, AICombatSense.Reads sense, AICombatSense.Foe target, Entity exclude, float now,
+        out bool usesGrace, out float hostGraceUntil, out BossAllowSource allowSource)
     {
         usesGrace = false;
         hostGraceUntil = -1f;
+        allowSource = BossAllowSource.None;
+        bool CanSwitchTo(AICombatSense.Foe cand)
+        {
+            if (exclude == Entity.Null) return true;
+            float d = AICombatBossRead.EffectiveBossDist(server.EntityManager, cand.E, cand.Id, sense.Me, cand.Pos, cand.Dist);
+            return AICombatBossRead.CanEnterBossProactive(server, player, cand.E, cand.Id, cand.Pos, d, cand.DirectTargetsMe, AICombatBossRead.BossHitMeRecently(cand.E, now));
+        }
         var held = AIBrain.CombatScriptHeld;
         if (held != Entity.Null && held != exclude && sense.By.TryGetValue(held, out var hf) && hf.Hp > 0
-            && AICombatBoss.IsSupported((int)hf.Id) && AICombatBossRead.IsBossAllowed(server, hf.E, hf.Id, hf.Pos, out usesGrace, out hostGraceUntil))
+            && AICombatBoss.IsSupported((int)hf.Id) && AICombatBossRead.IsBossAllowed(server, hf.E, hf.Id, hf.Pos, out usesGrace, out hostGraceUntil, out allowSource)
+            && CanSwitchTo(hf))
             return hf;
         if (target != null && target.E != exclude && target.Hp > 0 && AICombatBoss.IsSupported((int)target.Id)
-            && AICombatBossRead.IsBossAllowed(server, target.E, target.Id, target.Pos, out usesGrace, out hostGraceUntil))
+            && AICombatBossRead.IsBossAllowed(server, target.E, target.Id, target.Pos, out usesGrace, out hostGraceUntil, out allowSource)
+            && CanSwitchTo(target))
             return target;
         AICombatSense.Foe best = null;
         float bestDist = float.MaxValue;
         bool bestGrace = false;
         float bestGraceUntil = -1f;
+        BossAllowSource bestSource = BossAllowSource.None;
         foreach (var kv in sense.By)
         {
             var f = kv.Value;
             if (f == null || f.E == exclude || f.Hp <= 0 || !AICombatBoss.IsSupported((int)f.Id)) continue;
             if (f.Dist >= bestDist) continue;
-            if (!AICombatBossRead.IsBossAllowed(server, f.E, f.Id, f.Pos, out bool ug, out float gu)) continue;
+            if (!AICombatBossRead.IsBossAllowed(server, f.E, f.Id, f.Pos, out bool ug, out float gu, out BossAllowSource src)) continue;
+            if (!CanSwitchTo(f)) continue;
             best = f;
             bestDist = f.Dist;
             bestGrace = ug;
             bestGraceUntil = gu;
+            bestSource = src;
         }
         usesGrace = bestGrace;
         hostGraceUntil = bestGraceUntil;
+        allowSource = bestSource;
         return best;
     }
 
-    private void CommitBossSwitchTarget(AICombatSense.Foe next)
+    private void CommitBossSwitchTarget(AICombatSense.Foe next, BossAllowSource allowSource)
     {
         if (next == null) return;
         _st.BossAllowedId = next.E.Index;
+        _bossAllowSource = allowSource;
         AIBrain.CombatScriptSetHeldBoss(next.E);
+        AIBrain.CombatScriptNoteBossAllowSource(next.E.Index, allowSource);
     }
 
     private AICombatSense.Foe ResolveBossFoe(
         World server, Entity player, AICombatSense.Reads sense, AICombatSense.Foe target, float now,
-        out bool allowChecked, out bool allowed, out bool usesGrace, out float hostGraceUntil)
+        out bool allowChecked, out bool allowed, out bool usesGrace, out float hostGraceUntil, out BossAllowSource allowSource)
     {
         allowChecked = false;
         allowed = false;
         usesGrace = false;
         hostGraceUntil = -1f;
+        allowSource = BossAllowSource.None;
         if (sense == null) return null;
         if (_bossEntity != Entity.Null)
         {
             bool targetMismatch = _st.BossAllowedId >= 0 && _bossEntity.Index != _st.BossAllowedId;
             if (sense.By.TryGetValue(_bossEntity, out var cur) && cur.Hp > 0 && AICombatBoss.IsSupported((int)cur.Id))
             {
-                bool curAllowed = !targetMismatch && AICombatBossRead.IsBossAllowed(server, cur.E, cur.Id, cur.Pos, out usesGrace, out hostGraceUntil);
+                bool curAllowed = !targetMismatch && AICombatBossRead.IsBossAllowed(server, cur.E, cur.Id, cur.Pos, out usesGrace, out hostGraceUntil, out allowSource);
                 if (curAllowed)
                 {
                     allowChecked = true;
                     allowed = true;
                     return cur;
                 }
-                var alt = FindNextAllowedBoss(server, sense, target, exclude: _bossEntity, out usesGrace, out hostGraceUntil);
+                var alt = FindNextAllowedBoss(server, player, sense, target, exclude: _bossEntity, now, out usesGrace, out hostGraceUntil, out allowSource);
                 if (alt != null)
                 {
                     ResetBossTargetState();
-                    CommitBossSwitchTarget(alt);
+                    CommitBossSwitchTarget(alt, allowSource);
                     allowChecked = true;
                     allowed = true;
                     return alt;
@@ -450,12 +496,12 @@ public sealed partial class CombatScriptSkill
                 ResetBossTargetState();
                 return null;
             }
-            var nextAllowed = FindNextAllowedBoss(server, sense, target, exclude: _bossEntity, out usesGrace, out hostGraceUntil);
+            var nextAllowed = FindNextAllowedBoss(server, player, sense, target, exclude: _bossEntity, now, out usesGrace, out hostGraceUntil, out allowSource);
             if (_bossSawAlive)
             {
                 if (nextAllowed == null) return null;
                 HandleBossGone(server, player, server.EntityManager, now, preserveAllowedForSwitch: true);
-                CommitBossSwitchTarget(nextAllowed);
+                CommitBossSwitchTarget(nextAllowed, allowSource);
                 allowChecked = true;
                 allowed = true;
                 return nextAllowed;
@@ -463,16 +509,16 @@ public sealed partial class CombatScriptSkill
             ResetBossTargetState();
             if (nextAllowed != null)
             {
-                CommitBossSwitchTarget(nextAllowed);
+                CommitBossSwitchTarget(nextAllowed, allowSource);
                 allowChecked = true;
                 allowed = true;
             }
             return nextAllowed;
         }
-        var picked = FindNextAllowedBoss(server, sense, target, exclude: Entity.Null, out usesGrace, out hostGraceUntil);
+        var picked = FindNextAllowedBoss(server, player, sense, target, exclude: Entity.Null, now, out usesGrace, out hostGraceUntil, out allowSource);
         if (picked != null)
         {
-            CommitBossSwitchTarget(picked);
+            CommitBossSwitchTarget(picked, allowSource);
             allowChecked = true;
             allowed = true;
         }
@@ -536,7 +582,7 @@ public sealed partial class CombatScriptSkill
         _st.BossAllowNoGrace = false;
         _st.BossAllowGraceUntil = -1f;
         _st.BossAllowedId = -1;
-        return Leave(server, player, sense, boss, "보스전 포기 — " + reason, now, health: true);
+        return Leave(server, player, sense, boss, "보스전 포기 — " + reason, now, health: true, bossRetreat: true);
     }
 
     private void HandleBossGone(World server, Entity player, EntityManager em, float now, bool preserveAllowedForSwitch = false)
@@ -574,6 +620,7 @@ public sealed partial class CombatScriptSkill
             AICombatBossRead.ClearAttempt(_bossId, _bossArenaTile);
             AICombatBossRead.ClearAllowGrace(_bossEntity);
             AICombatBossRead.ClearApproachBlocked(_bossEntity);
+            AICombatBossRead.ClearHostEngagement(_bossEntity);
             AIWayLayer.Memory.ClearBossFledNear(_bossLastPos.x, _bossLastPos.z, 35f);
             AIPlayerSpikeMod.Log($"COMBAT-SCRIPT boss killed fight=#{_st.FightN} {_bossId} at ({_bossLastPos.x:F1},{_bossLastPos.z:F1})");
             Entity expPlayer = player != Entity.Null ? player : _bossPlayer;
@@ -582,7 +629,14 @@ public sealed partial class CombatScriptSkill
         }
         else if (despawned)
         {
+            AICombatBossRead.ClearHostEngagement(_bossEntity);
             AIPlayerSpikeMod.Log($"COMBAT-SCRIPT boss despawned (DontDropLootCD) fight=#{_st.FightN} {_bossId} — not counted as kill");
+        }
+        else if (deadOrGone)
+        {
+            AICombatBossRead.ClearHostEngagement(_bossEntity);
+            if (downedSinceSeen)
+                AICombatBossRead.OnBossGone(server, em, _bossId, _bossEntity, playerDied: true, _bossLastDist, now);
         }
         else if (downedSinceSeen)
         {
@@ -628,6 +682,8 @@ public sealed partial class CombatScriptSkill
         }
         else if (_bossId != ObjectID.None && _bossEntity != Entity.Null && AIVitals.Downs <= _bossDownsAtSeen)
         {
+            if (!em.Exists(_bossEntity) || !em.HasComponent<HealthCD>(_bossEntity) || em.GetComponentData<HealthCD>(_bossEntity).health <= 0)
+                AICombatBossRead.ClearHostEngagement(_bossEntity);
             if (_bossPlayer != Entity.Null && em.Exists(_bossPlayer))
                 AICombatBossRead.OnBossCleanup(em, _bossId, _bossEntity, AIBody.Pos(server, _bossPlayer), now);
         }

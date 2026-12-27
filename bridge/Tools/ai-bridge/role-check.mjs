@@ -6,14 +6,13 @@
 //
 // One decision:
 //   1. the answer adds no standing item (lasting.fresh): nothing here runs.
-//   2. the checker is called once for all the new items, with a short time limit.
+//   2. the checker is called once for all the new items, with a short time limit (timeoutSec).
 //   3. every verdict 가능: the answer goes on as it is.
 //   4. a verdict 일부 or 불가능: the member is asked once more — its first answer, the verdicts, "write the answer
 //      again" — and the answer that comes back is the decision's answer (loop.answer / loop.last / loop.prefetch are
 //      replaced, the call is added to loop.calls). Its standing is taken as written: no second check, nothing is refused.
-//   5. no time for that call (recall-loop.mjs lastCallSec, and at least the member's p90), or the call failed, came
-//      back as a recall or did not pass the answer's shape check (protocol.mjs shape): the first answer stays, and the
-//      verdicts go into the member's next turn (lasting.checked).
+//   5. that call failed, came back as a recall or did not pass the answer's shape check (protocol.mjs shape): the first
+//      answer stays, and the verdicts go into the member's next turn (lasting.checked).
 //   6. the checker failed, timed out or could not be read: the first answer stays; the log says why.
 // After lasting.mjs applied the answer (done): an item that was kept with the words a 일부 / 불가능 verdict was about gets
 // that verdict stored on it (lasting.mark: the block shows it at the end of its line).
@@ -21,7 +20,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { answerFields, composeTurn, firstJson, lastCallSec } from './recall-loop.mjs';
+import { answerFields, composeTurn, firstJson } from './recall-loop.mjs';
 import { sameWords, takeFields } from './lasting.mjs';
 import { shape } from './protocol.mjs';
 
@@ -30,8 +29,6 @@ export const LIST_FILE = path.join(HERE, 'role-check-list.md');
 export const LOG_FILE = 'role-check.jsonl';
 export const DEFAULTS = { timeoutSec: 12 };
 const CFG_KEYS = ['model', 'effort', 'timeoutSec'];
-export const MIN_CHECK_SEC = 3;     // under this much time for the checker: no check
-const MARGIN_SEC = 3;               // kept before the deadline (the loop's marginSec)
 const VERDICTS = ['가능', '일부', '불가능'];
 
 const TASK = [
@@ -119,9 +116,9 @@ export function createRoleCheck({ on = () => true, call = null, lasting, logsDir
   return {
     on: () => typeof call === 'function' && !!lasting && !!on() && !!set.model,
     settings: () => ({ ...set }),
-    // loop: recallLoop's result (changed in place when the member's second answer is kept). chat(turn, sec): the member's
+    // loop: recallLoop's result (changed in place when the member's second answer is kept). chat(turn, {followUp}): the member's
     // CLI as the loop called it. -> null (nothing to check) or { done(applied) }.
-    async run({ loop, chat, itemNames, protectedNames, stripStrategy = false, baseTurn, budget = 0, recvAt, deadlineMs, p90Sec = 10, aborted = () => false, signal = null, member, name = member, world, key = `${world}/${member}`, report = {}, goalFacts = null, side = null, reportId = null, hostName = '' }) {
+    async run({ loop, chat, itemNames, protectedNames, stripStrategy = false, baseTurn, aborted = () => false, signal = null, member, name = member, world, key = `${world}/${member}`, report = {}, goalFacts = null, side = null, reportId = null, hostName = '' }) {
       const first = loop?.answer;
       if (!first || loop.error || loop.nameError) return null;
       let items;
@@ -154,15 +151,12 @@ export function createRoleCheck({ on = () => true, call = null, lasting, logsDir
         },
       };
       try {
-        const deadline = recvAt + deadlineMs;
-        const limit = Math.min(set.timeoutSec, (deadline - now()) / 1000 - MARGIN_SEC);
-        if (limit < MIN_CHECK_SEC) { L.not_asked = 'no_time_check'; return handle; }
         let list;
         try { list = fs.readFileSync(listFile, 'utf8'); } catch (e) { L.check_error = `list: ${String(e.message || e).slice(0, 120)}`; return handle; }
         if (typeof call !== 'function') { L.check_error = '호출 없음'; return handle; }
         if (gone()) return handle;
         const t0 = now();
-        const r = await call(systemText(list), turnText(name, items), Math.floor(limit * 1000), { model: set.model, effort: set.effort, ...(signal ? { signal } : {}) });
+        const r = await call(systemText(list), turnText(name, items), Math.floor(set.timeoutSec * 1000), { model: set.model, effort: set.effort, ...(signal ? { signal } : {}) });
         L.check_ms = typeof r?.ms === 'number' ? r.ms : now() - t0;
         if (gone()) return handle;
         if (!r?.ok) { L.check_error = String(r?.err || 'failed').slice(0, 200); return handle; }
@@ -170,21 +164,19 @@ export function createRoleCheck({ on = () => true, call = null, lasting, logsDir
         if (!vs) { L.check_error = 'parse'; L.check_raw = String(r.text || '').slice(0, 300); return handle; }
         items.forEach((it, i) => Object.assign(it, vs[i]));
         if (items.every((it) => it.verdict === '가능')) { L.not_asked = 'all_ok'; return handle; }
-        // ---- the member once more, when one more call fits before the deadline
-        const sec = lastCallSec((deadline - now()) / 1000);
-        if (!sec || sec < p90Sec) { L.not_asked = 'no_time'; L.left_s = Math.round((deadline - now()) / 1000); return handle; }
+        // ---- the member once more
         const display = s => itemNames ? itemNames.translateText(s, { protectedNames }) : s;
         const followUp = reaskText(loop.raw ?? first, items, hostName, display).trimStart();
-        const turn = composeTurn(baseTurn, loop.rounds || [], { searchesLeft: 0, budget, forceFinal: false }) + `\n${reaskText(loop.raw ?? first, items, hostName, display)}`;
+        const turn = composeTurn(baseTurn, loop.rounds || []) + `\n${reaskText(loop.raw ?? first, items, hostName, display)}`;
         L.say_first = typeof first.say === 'string' ? first.say : undefined;
-        const r2 = await chat(turn, sec, { followUp });
-        loop.calls.push({ ms: r2?.ms, ok: !!r2?.ok, timeoutSec: sec, chars: turn.length, usage: r2?.usage || null, role_reask: true });
+        const r2 = await chat(turn, { followUp });
+        loop.calls.push({ ms: r2?.ms, ok: !!r2?.ok, chars: turn.length, usage: r2?.usage || null, role_reask: true });
         L.reasked = true; L.reask_ms = r2?.ms;
         if (gone()) return handle;
         const a2 = r2?.ok ? firstJson(r2.text) : null;
         // the second answer must pass the same shape check as any answer to the mod (on a copy, without the lasting fields);
         // if it does not, the first answer stays and the verdicts go into the next turn
-        const next = a2 && a2.decision !== 'recall' ? answerFields(a2, r2, loop.calls, itemNames, 3, { stripStrategy }) : null;
+        const next = a2 && a2.decision !== 'recall' ? answerFields(a2, r2, loop.calls, itemNames, { stripStrategy }) : null;
         const probe = next && !next.nameError ? structuredClone(next.answer) : null;
         if (probe) takeFields(probe);
         const bad2 = probe ? shape(probe, [], []) : next?.nameError;

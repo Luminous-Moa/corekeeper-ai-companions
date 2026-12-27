@@ -255,9 +255,11 @@ public static partial class AIBrain
     private static bool IsAutoBagTidyRunning()
         => AIBody.Current is BagTidySkill bt && bt.IsAuto && bt.Status == SkillStatus.Running;
 
+    internal static bool AutoBagTidyRunningNow() => IsAutoBagTidyRunning();
+
     internal static bool GoalHasPinnedSlot(AIGoal g)
     {
-        if (g == null) return false;
+        if (g == null || g.kind == GoalKind.Maintenance && g.mode == "salvage") return false;   // a salvage follows its pieces
         if ((AIInventory.OwnsGoal(g) || g.kind == GoalKind.Maintenance) && g.slot >= 0) return true;
         if (g.kind == GoalKind.Maintenance && g.slots != null)
             for (int i = 0; i < g.slots.Length; i++) if (g.slots[i] >= 0) return true;
@@ -266,7 +268,7 @@ public static partial class AIBrain
 
     internal static bool GoalPinsSlot(AIGoal g, int slot)
     {
-        if (g == null || slot < 0) return false;
+        if (g == null || slot < 0 || g.kind == GoalKind.Maintenance && g.mode == "salvage") return false;
         if ((AIInventory.OwnsGoal(g) || g.kind == GoalKind.Maintenance) && g.slot == slot) return true;
         if (g.kind == GoalKind.Maintenance && g.slots != null)
             for (int i = 0; i < g.slots.Length; i++) if (g.slots[i] == slot) return true;
@@ -296,6 +298,14 @@ public static partial class AIBrain
         if (g != null && (g.kind == GoalKind.Grave || GoalHasPinnedSlot(g))) return false;
         if (CraftScriptDirectBusy()) return false;
         if ((carriedFull ?? ReadCarriedBagFull(server, player)) != true) return false;
+        if (AIMaintenance.Waiting(server, player)) return false;
+        float3 mePos = AIBody.Pos(server, player);
+        if (HasUnguardedRangedHazardAt(server, player, mePos.xz, now, out _))
+            return false;
+        if (AICombatBossRead.HasActiveCombatBossNear(server, mePos))
+            return false;
+        if (AIContinuousHazard.IsPointInHazard(server, mePos.xz, null, useNonCombatRadius: true, checkWallOcclusion: true))
+            return false;
         const string why = "가방 가득 참 자동 정렬";
         CancelPendingChoices(why);
         StepScriptDropPicks(why);
@@ -405,6 +415,7 @@ public static partial class AIBrain
         if (_wasDown)
         {
             _wasDown = false;
+            AIPlanner.OnCoopRevived(AIAgent.Cur?.Id, now);
             _seenEnemies.Clear();
             S._seenGraves.Clear();
             S._reflexStart = false;

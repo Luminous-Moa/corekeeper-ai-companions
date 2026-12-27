@@ -1,6 +1,8 @@
 // AIReportEvents.World — immutable BaseWorld, Combat, and ShareClaim event payloads, factories, and pure renderers.
 // Unity-free (LangVersion 8.0).
 using System;
+using System.Collections.Generic;
+using System.Collections.ObjectModel;
 using System.Globalization;
 
 public enum BaseWorldEventKind
@@ -9,7 +11,8 @@ public enum BaseWorldEventKind
     DigFillNoBlock = 2,
     DigFillDropped = 3,
     HostDoorLeftOpen = 4,
-    BasePlanSlotOpen = 5
+    BasePlanSlotOpen = 5,
+    OtherGravePicked = 6
 }
 
 public enum HostDoorOpenWhyKind
@@ -107,6 +110,28 @@ public sealed class BasePlanSlotOpenPayload : IEventPayload
     }
 }
 
+public sealed class OtherGravePickedPayload : IEventPayload
+{
+    public string OwnerName { get; }
+    public int GraveX { get; }
+    public int GraveY { get; }
+    public IReadOnlyDictionary<string, int> Items { get; }
+
+    public OtherGravePickedPayload(string ownerName, int graveX, int graveY, IDictionary<string, int> items)
+    {
+        OwnerName = ownerName ?? "";
+        GraveX = graveX;
+        GraveY = graveY;
+        var copy = new Dictionary<string, int>(StringComparer.Ordinal);
+        if (items != null)
+        {
+            foreach (var kv in items)
+                if (!string.IsNullOrEmpty(kv.Key) && kv.Value > 0) copy[kv.Key] = kv.Value;
+        }
+        Items = new ReadOnlyDictionary<string, int>(copy);
+    }
+}
+
 public sealed class BossFledPayload : IEventPayload
 {
     public string BossName { get; }
@@ -122,12 +147,14 @@ public sealed class UnwinnableFledPayload : IEventPayload
     public string FoeName { get; }
     public int X { get; }
     public int Y { get; }
+    public bool InBase { get; }
 
-    public UnwinnableFledPayload(string foeName, int x, int y)
+    public UnwinnableFledPayload(string foeName, int x, int y, bool inBase = false)
     {
         FoeName = foeName ?? "";
         X = x;
         Y = y;
+        InBase = inBase;
     }
 }
 
@@ -195,11 +222,14 @@ public sealed partial class EventRecord
     public static EventRecord BaseWorldPlanSlotOpen(string item, bool redesigned, long unix = 0, int goalRev = 0)
         => new EventRecord(EventKind.BaseWorldEvent, unix: unix, goalRev: goalRev, subKind: (int)BaseWorldEventKind.BasePlanSlotOpen, payload: new BasePlanSlotOpenPayload(item, redesigned));
 
+    public static EventRecord BaseWorldGravePicked(string ownerName, int graveX, int graveY, IDictionary<string, int> items, long unix = 0, int goalRev = 0)
+        => new EventRecord(EventKind.BaseWorldEvent, unix: unix, goalRev: goalRev, subKind: (int)BaseWorldEventKind.OtherGravePicked, payload: new OtherGravePickedPayload(ownerName, graveX, graveY, items));
+
     public static EventRecord CombatBossFled(string bossName, long unix = 0, int goalRev = 0)
         => new EventRecord(EventKind.CombatEvent, unix: unix, goalRev: goalRev, subKind: (int)CombatEventKind.BossFled, payload: new BossFledPayload(bossName));
 
-    public static EventRecord CombatUnwinnableFled(string foeName, int x, int y, long unix = 0, int goalRev = 0)
-        => new EventRecord(EventKind.CombatEvent, unix: unix, goalRev: goalRev, subKind: (int)CombatEventKind.UnwinnableFled, payload: new UnwinnableFledPayload(foeName, x, y));
+    public static EventRecord CombatUnwinnableFled(string foeName, int x, int y, long unix = 0, int goalRev = 0, bool inBase = false)
+        => new EventRecord(EventKind.CombatEvent, unix: unix, goalRev: goalRev, subKind: (int)CombatEventKind.UnwinnableFled, payload: new UnwinnableFledPayload(foeName, x, y, inBase));
 
     public static EventRecord CombatSelfDefence(SelfDefenceFact fact, long unix = 0, int goalRev = 0)
         => new EventRecord(EventKind.CombatEvent, unix: unix, goalRev: goalRev, subKind: (int)CombatEventKind.SelfDefence, payload: fact ?? new SelfDefenceFact(false, 0, "", 0f));
@@ -271,6 +301,11 @@ public static partial class AIReportEvents
                     ? $"기지 재설계로 {p.Item} 놓을 자리가 생김"
                     : $"기지 설계에 {p.Item} 놓을 자리가 비었음";
             }
+            case BaseWorldEventKind.OtherGravePicked:
+            {
+                var p = ev.Payload as OtherGravePickedPayload;
+                return p == null || p.Items.Count == 0 ? "" : AIGravePickupNotice.FormatEventText(p.OwnerName, p.GraveX, p.GraveY, p.Items);
+            }
             default:
                 return "";
         }
@@ -298,7 +333,9 @@ public static partial class AIReportEvents
             case CombatEventKind.UnwinnableFled:
             {
                 var p = ev.Payload as UnwinnableFledPayload;
-                return p == null ? "" : $"({p.X},{p.Y}) 근처에서 감당 못 할 강적{(string.IsNullOrEmpty(p.FoeName) ? "" : $"({p.FoeName})")}을 만나 물러남({FightSpotParams.Default.DeferSeconds:F0}초 회피)";
+                if (p == null) return "";
+                string suffix = p.InBase ? "" : $"({FightSpotParams.Default.DeferSeconds:F0}초 회피)";
+                return $"({p.X},{p.Y}) 근처에서 감당 못 할 강적{(string.IsNullOrEmpty(p.FoeName) ? "" : $"({p.FoeName})")}을 만나 물러남{suffix}";
             }
             default:
                 return "";

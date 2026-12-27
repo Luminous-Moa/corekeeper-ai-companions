@@ -1,25 +1,22 @@
 import {
-  BIOME_KO, EXTRA_KINDS, FIND_NAMES, TELL_ONLY_FIND_IDS, HEARD_FIND, HEARD_SHOW, JOSA, LINKS, RARE_FIND_IDS, TALK_KINDS, byDist, cellCenter, dist, distToCell,
-  downFirst, downFoes, goalAt, heardArea, heardExtra, heardFrom, heardIn, heardOrder, heardRows,
-  heardTo, lc, measuredGot, orderChains, orderLinker, queryOrders, planSteps, playAt, playerRelations, realOf, squash, talkNames
+  BIOME_KO, FIND_NAMES, TELL_ONLY_FIND_IDS, JOSA, LINKS, RARE_FIND_IDS, TALK_KINDS, byDist, cellCenter, dist, distToCell,
+  downFirst, downFoes, fightsUnsure, goalAt, heardArea, heardExtra, heardFrom, heardIn, heardOrder, heardRows,
+  heardTo, itemName, lc, measuredGot, orderChains, orderLinker, queryOrders, planSteps, playAt, playerRelations, squash, talkNames
 } from './memderive.mjs';
 import {
-  BASE_DEAD, HEARD_KIND, MINOR, OUT_KO, WIDE_CAP, WIDE_SHARE, ago, areaName, atPlay, atTime, realAtPlay, byText, indexText, playerSection,
-  compactLines, evLine, header, heardLine, heardSection, heardWhen,
-  heardWindow, keepKind, keepPlace, keyName, knownBase, knownNote, memName, more, objName, oneMeal, runLine,
+  BASE_DEAD, OUT_KO, SECTION, ago, areaName, atPlay, atTime, realAtPlay, byText, indexText, playerSection,
+  evLine, firstSeenPlaces, gapText, header, heardLine, heardSection, heardWhen,
+  heardWindow, keyName, kindCounts, kindGroups, knownBase, knownNote, memName, objName, oneMeal, rowLine, runLine, storedLine,
   score, sec, shortName, unixAgo, avoidSection, chestLine, chestSection, isBaseChest, baseChestCountNote, BASE_CHEST_INSIDE_NOTE,
-  CHEST_SEEN_MAX, CHEST_SEEN_CHARS, basePlaceLabel, baseChestFreshness, collectCappedRows, liveBaseCountNote, liveBaseChestLine, liveBaseChestSection,
+  basePlaceLabel, baseChestFreshness, liveBaseCountNote, liveBaseChestLine, liveBaseChestSection,
   exitSections, farmSection, waterSection,
   clockAbs, clockRel, heardUnix, nowMs, timeOn, yearDate, sinceNote, DB_ASIDE
 } from './memrender.mjs';
 
 import * as kg from '../knowledge/kg.mjs';
-import { itemQueryFields } from './item-names.mjs';
+import { findQueryFields, gradeMark, itemQueryFields } from './item-names.mjs';
 import { createHash, randomUUID } from 'node:crypto';
 
-// Character budgets remain available to replay callers.
-export const LIMITS = { index: Infinity, prefetch: Infinity, query: Infinity, search: Infinity };
-export { CAPS } from './memrender.mjs';
 export const isSpatialOn = () => !!LINKS.spatial;
 
 function baseObjKey(ctx, itemId) {
@@ -42,7 +39,6 @@ function partitionLiveBase(entries, xy, chestOf = (x) => x) {
   return { acc, nw, ordered: [...acc, ...nw] };
 }
 
-const newChestCap = () => ({ rows: CHEST_SEEN_MAX, chars: CHEST_SEEN_CHARS });
 const outpostIdsOf = (chests) => [...new Set(chests.filter((c) => c.base && c.base !== 'base').map((c) => c.base))];
 
 const CANONICAL_ROLE_WORDS = new Set(['광물', '재료', '음식', '블록', '설치물', '장비', '안씀', '뺌']);
@@ -133,6 +129,9 @@ function resolveTarget0(ctx, q) {
   if (/^b:\d+$/.test(q) && ctx.game?.nodes[q]) return { keys: [`area:${ctx.game.nodes[q].name}`] };
   if (/^(p|player):/.test(q)) return { keys: [hostKey(ctx, `p:${q.replace(/^(p|player):/, '').replace(/\s*\([^)]*\)\s*$/, '').trim()}`)] };
   if (/^tile:-?\d+,-?\d+$/.test(q) || /^(g|e|r):/.test(q)) return { keys: [q] };
+  // a place as the report names it: "boss:SlimeBoss@3,4" is that thing, "chest:3,4" that tile
+  { const at = /^chest:(?:[^@]*@)?(-?\d+),(-?\d+)$/.exec(q); if (at) return { keys: [`tile:${at[1]},${at[2]}`] }; }
+  { const m = /^(?:boss|ore|station|pot|chest):([^@]+)(?:@.*)?$/.exec(q); if (m) return resolveTarget0(ctx, m[1].trim()); }
   if (/^(tile|cell):/.test(q)) return { keys: [], err: `좌표는 tile:x,y(정수 타일 좌표) 꼴로` };
   const ql = lc(q);
   const keys = [];
@@ -155,8 +154,9 @@ function resolveTarget0(ctx, q) {
   return { keys: [], err: `'${q}'를 이 캐릭터의 기억·본 것에서 찾지 못함${sug.length ? `. 비슷한 것: ${sug.map((k) => `${k} ${keyName(ctx, k)}`).join(', ')}` : ''}` };
 }
 
-// ---------------------------------------------------------------- the index the LLM always sees
+// ---------------------------------------------------------------- the list of what it lived: an about without a target
 
+const BOSS_KINDS = ['boss_seen', 'boss_kill', 'boss_left', 'boss_absent'], DOWN_KINDS = ['down', 'down_loss', 'down_back'];
 export function memoryIndex(ctx) {
   const store = ctx.store;
   const enemies = new Map(), places = new Map(), mates = new Map(), foods = new Map();
@@ -180,7 +180,7 @@ export function memoryIndex(ctx) {
       for (const f of r.foods || []) foods.set(f.key, (foods.get(f.key) || 0) + f.n);
     } else if (r.kind === 'order') {
       hasOrders = true;
-    } else if (r.kind === 'boss_seen' || r.kind === 'boss_kill') {
+    } else if (BOSS_KINDS.includes(r.kind)) {
       if (r.boss) bump(enemies, r.boss, r, (o) => { o.boss = true; });
     }
     if (r.kind === 'fight') { const a = store.area(r); if (a) bump(places, `area:${a.area}`, r, (o) => { o.fights = (o.fights || 0) + 1; if (a.est) o.fightsEst = (o.fightsEst || 0) + 1; }); else noAreaFights++; }
@@ -207,7 +207,7 @@ export function memoryIndex(ctx) {
 // t is not read at all (the bytes of before). Returns null (no t), {err} or {from, to (unix, both inclusive), text, notes}.
 const T_ABS = /^\s*(\d{1,2})\s*\/\s*(\d{1,2})(?:\s+(\d{1,2}):(\d{2}))?\s*$/, T_UNIX = /^\s*\d{9,11}(?:\.\d+)?\s*$/;
 const T_REL = /오늘|어제|그제|그저께|내일|지금|방금|아까|이따|어젯|오전|오후|아침|저녁|밤|새벽|전|후|today|yesterday|now|ago/i;
-const T_HOW = 't는 [시작, 끝] 절대 시각 둘(하나만 쓰면 [그것, 그것]으로 읽음) — "11/16 13:45"(그 분), "11/16"(그날 하루), 유닉스 초. 예: {"q":"when","t":["11/16 09:00","11/16 12:00"]}, 그날 하루는 "t":["11/16"]. 오늘·어제·지금 같은 낱말은 받지 않음 — 절대 시각으로(목차 머리의 지금 시각 참고)';
+const T_HOW = 't는 [시작, 끝] 절대 시각 둘(하나만 쓰면 [그것, 그것]으로 읽음) — "11/16 13:45"(그 분), "11/16"(그날 하루), 유닉스 초. 예: {"q":"when","t":["11/16 09:00","11/16 12:00"]}, 그날 하루는 "t":["11/16"]. 오늘·어제·지금 같은 낱말은 받지 않음 — 절대 시각으로(결과 머리의 지금 시각 참고)';
 // unix seconds: a number or digits, 9~11 digits before the point (1e8 <= u < 1e11) — a number out of it ([90, 30], ms) is
 // refused like any other form (review-7 중1)
 const T_UNIX_MIN = 1e8, T_UNIX_MAX = 1e11;
@@ -258,20 +258,19 @@ function qAbout(ctx, q, opts) {
   // silently: err 'arg' with the query that does it (ABOUT_NO_T)
   const tr = tRange(ctx, q);
   if (tr?.err) return { text: tr.err, hits: 0, err: 'arg' };
+  // no target: everything it met (enemies, places, people)
+  if (!String(q.target ?? '').trim()) { const text = memoryIndex(ctx); return { text, hits: text.split('\n').filter((l) => l.startsWith(' ')).length }; }
   const t = resolveTarget(ctx, q.target);
   if (!t.keys.length) return { text: t.err, hits: 0, err: 'target' };
   if (tr) { const no = t.keys.find((k) => /^(tile|g|e|r):/.test(k)); if (no) return { text: ABOUT_NO_T(no, q.t), hits: 0, err: 'arg' }; }
   if (tr) opts = { ...opts, visible: r => inT(tr, r.t) };
   const parts = [], b1 = [];   // B1: the sections of every key, after all the old parts
-  let hits = 0, tUnk = 0, tPlayer = 0, farmKey;
+  let hits = 0, tUnk = 0, tPlayer = 0;
   const tf = (l, tOf) => { if (!tr) return l; tUnk += l.filter((x) => !(tOf(x) > 0)).length; return l.filter((x) => inT(tr, tOf(x))); };
   for (const k of t.keys) {
     let linked;
     if (k.startsWith('tile:')) linked = qNear(ctx, { place: k }, opts);
-    else if (k.startsWith('g:')) {
-      linked = qGoal(ctx, { key: k }, null, opts);
-      if (t.keys.length === 1 && typeof q.target === 'string' && q.target.trim() === k) farmKey = linked.farmKey;
-    }
+    else if (k.startsWith('g:')) linked = qGoal(ctx, { key: k }, null, opts);
     else if (k.startsWith('e:') || k.startsWith('r:')) linked = qFollow(ctx, { id: k }, opts);
     else if (k.startsWith('p:')) {
       const name = k.slice(2);
@@ -293,12 +292,12 @@ function qAbout(ctx, q, opts) {
           return [{ g, t: row.t, play: row.play, rs, chained: rs.filter(u => opts.links().chained.has(u.run)).length,
             candidates: keep(a.candidates || [], u => u.t1), plans: keep(a.plans, p => p.t) }];
         }).sort((a, b) => b.play - a.play);
-        R = { ...R, ask, give: keep(R.give, tOf), together: keep(R.together, tOf), talk: keep(R.talk, tOf), marked: keep(R.marked, tOf), episodes: ep, fights: ep.flat() };
-        const all = [...R.ask, ...R.give, ...R.together, ...R.talk, ...R.marked, ...R.fights];
+        R = { ...R, ask, give: keep(R.give, tOf), together: keep(R.together, tOf), talk: keep(R.talk, tOf), marked: keep(R.marked, tOf), near: keep(R.near, tOf), beside: keep(R.beside, tOf), unsure: R.unsure.filter((r) => inT(tr, r.t)), episodes: ep, fights: ep.flat() };
+        const all = [...R.ask, ...R.give, ...R.together, ...R.talk, ...R.marked, ...R.near, ...R.beside, ...R.fights];
         R.last = all.length ? Math.max(...all.map(x => x.play)) : -1;
         if (all.length) R.lastT = Math.max(...all.map(tOf));
         heard = keep(heard, (x) => heardUnix(x.h));
-        if (!all.length && !heard.length) { parts.push(`${k} ${name}${R.isHost ? '(호스트)' : ''}: 이 구간에 겪은 일 0개(부탁받은 일·주고받은 것·함께 한 일·나눈 말·함께 싸움·들은 말 모두 이 구간에 없음)`); continue; }
+        if (!all.length && !heard.length) { parts.push(`${k} ${name}${R.isHost ? '(호스트)' : ''}: 이 구간에 겪은 일 0개(부탁받은 일·주고받은 것·함께 한 일·나눈 말·함께 싸움${R.nearKept ? '·곁에서 한 일' : ''}·들은 말 모두 이 구간에 없음)`); continue; }
       }
       linked = playerSection(ctx, k, R, heard, opts);
     }
@@ -312,61 +311,114 @@ function qAbout(ctx, q, opts) {
     // I4: the host's words / instructions that named it (an object this character may see: resolveTarget gave it)
     const named = ctx.store.named(k).filter((r) => !evs.includes(r));
     evs = tf([...evs, ...named], (r) => r.t);
-    let estFights = 0;
-    if (k.startsWith('area:')) { const a = k.slice(5); const extra = tf(ctx.store.rows().filter((r) => r.kind === 'fight' && !r.area && ctx.store.area(r)?.area === a), (r) => r.t); estFights = extra.length; evs = [...evs, ...extra]; }
-    const runsAbout = tf([...ctx.store.runs()].filter((u) => k === ctx.store.objKey(u.item)), (u) => (u.t1 > 0 ? u.t1 : u.t0));
+    // an area: its events without an area of their own too (their place's area, or the area of their 16-tile cell) — an estimate.
+    // Talk is not: where it was said is not what it is about
+    const est = new Set();
+    if (k.startsWith('area:')) {
+      const a = k.slice(5), inEvs = new Set(evs);
+      for (const r of tf(oneMeal(ctx, ctx.store.rows().filter((r) => !r.area && !TALK_KINDS.includes(r.kind) && r.kind !== 'goal_start' && r.kind !== 'goal_continue' && !inEvs.has(r) && ctx.store.area(r)?.area === a)), (r) => r.t)) est.add(r);
+      evs = [...evs, ...est];
+    }
+    const estFights = [...est].filter((r) => r.kind === 'fight').length;
+    // the attempts aimed at it, and those that did something with it (put, took, made …)
+    const isIt = (name) => !!name && ctx.store.objKey(itemName(name)) === k;
+    const runsAbout = tf([...ctx.store.runs()].filter((u) => isIt(u.item) || (u.acts || []).some((a) => isIt(a.item))), (u) => (u.t1 > 0 ? u.t1 : u.t0));
+    const aimed = runsAbout.filter((u) => isIt(u.item)).length;
     hits += evs.length + runsAbout.length;
     const fights = evs.filter((r) => r.kind === 'fight'), downsAll = evs.filter((r) => r.kind === 'down');
     // 쓰러진 원인: a down with its causes on record counts for an enemy only when the enemy is among them (it is still listed)
     const downs = k.startsWith('area:') ? downsAll : downsAll.filter((r) => !r.by || r.near === k || r.by.some((b) => b.key === k));
     const nearest = downs.filter((r) => downFirst(r) === k).length, blew = downsAll.filter((r) => r.by && r.by.some((b) => b.kind === 'explosion' && b.key === k)).length;
-    const hpNote = k.startsWith('o:') && ctx.game?.nodes[k]?.hp ? `(체력 ${ctx.game.nodes[k].hp})` : '';
+    const hp = k.startsWith('o:') && ctx.game && ctx.view ? kg.healthText(ctx.game, k, ctx.view) : '', hpNote = hp ? `(${hp})` : '';
     const last = evs.length ? atPlay(ctx, Math.max(...evs.map((r) => r.play))) : '-';   // (기억고침묶음 1: memTime on — real)
-    let sum = `${k} ${keyName(ctx, k)}${hpNote}: `;
-    if (k.startsWith('area:')) sum += `쓰러짐 ${downs.length} · 싸움 ${fights.length}${estFights ? `(그중 장소 추정 ${estFights})` : ''} · 기록 ${evs.length} · 마지막 ${last}`;
+    const title = `${k} ${keyName(ctx, k)}${ctx.view?.open.has(k) ? gradeMark(ctx.game?.nodes[k]) : ''}`;
+    let sum = `${title}${hpNote}: `;
+    if (k.startsWith('area:')) sum += `쓰러짐 ${downs.length} · 싸움 ${fights.length}${estFights ? `(그중 장소 추정 ${estFights})` : ''} · 기록 ${evs.length} · 마지막 ${last}${unsureNote(ctx, tr)}`;
     else {
       // 먹은음식-기억: the meals with it (count of this food only) and what known.json says it saw / held
       const MS = ctx.store.meals(), eats = evs.filter((r) => r.kind === 'eat'), ate = eats.reduce((a, r) => a + (MS.of.get(r)?.foods || r.foods || []).filter((f) => f.key === k).reduce((x, f) => x + f.n, 0), 0);
-      sum += `싸움 ${fights.length}(쓰러짐 있던 싸움 ${fights.filter((f) => f.downs).length}) · 쓰러질 때 근처 ${downs.length - blew}, 가장 가까운 적 ${nearest}${blew ? ` · 이것의 폭발로 쓰러짐 ${blew}` : ''}${runsAbout.length ? ` · 이것을 목표로 한 시도 ${runsAbout.length}` : ''}${eats.length ? ` · 먹음 ${eats.length}번(${ate}개)` : ''} · 마지막 ${last}`;
+      sum += `싸움 ${fights.length}(쓰러짐 있던 싸움 ${fights.filter((f) => f.downs).length}) · 쓰러질 때 근처 ${downs.length - blew}, 가장 가까운 적 ${nearest}${blew ? ` · 이것의 폭발로 쓰러짐 ${blew}` : ''}${aimed ? ` · 이것을 목표로 한 시도 ${aimed}` : ''}${runsAbout.length > aimed ? ` · 이것으로 무엇을 한 시도 ${runsAbout.length - aimed}` : ''}${eats.length ? ` · 먹음 ${eats.length}번(${ate}개)` : ''} · 마지막 ${last}`;
     }
     const seen = knownNote(ctx, k, findPlaces(ctx, k));
-    if (seen) sum += ` · ${seen}`;
-    // B1b L10: the character's own words / decisions / problem reports that named it (the latest SELF_SHOW, the rest
-    // counted); B1a: where it is remembered now and the chests it was in — sections after all the old parts. (Those
+    const untold = gotUntold(ctx, k) ? ' · 출처 기록 없음' : '';
+    sum += `${seen ? ` · ${seen}` : ''}${untold}`;
+    // B1b L10: the character's own words / decisions / problem reports that named it ;
+    // B1a: where it is remembered now and the chests it was in — sections after all the old parts. (Those
     // events are never in evs: selfNamed leaves out the event's own keys and about keys, and byNamed is the host's only.)
     const self = LINKS.text ? ctx.store.selfNamed(k).sort((a, b) => b.play - a.play || b.id - a.id) : [];
-    const mine = [...sec(`내 말 · ${k} ${shortName(ctx, k)} — 이것이 나온 내가 한 말·판단·문제 보고 ${self.length}(관찰 아님, 최근 것부터${more(self.length, SELF_SHOW, `{"q":"find","text":"${shortName(ctx, k)}"} 또는 {"q":"when","ago_min":[분,분],"kind":"plan_result|chat|problem"}`)})`, self.slice(0, SELF_SHOW).map((r) => evLine(ctx, r))), ...spatialAbout(ctx, k)];
-    hits += self.length + b1Count(mine) - Math.min(self.length, SELF_SHOW);
+    const mine = [...sec(`내 말 · ${k} ${shortName(ctx, k)} — 이것이 나온 내가 한 말·판단·문제 보고 ${self.length}(관찰 아님, 최근 것부터)`, self.map((r) => evLine(ctx, r))), ...bossChest(ctx, k), ...spatialAbout(ctx, k)];
+    hits += b1Count(mine);
     // B4: what it heard others say naming it (an object) or said where it is (an area: by the speaker's tile, the area its
     // own records give that cell) — B1 sections after this key's own (never in the old parts or their counts)
     const heard = !ctx.heard ? [] : k.startsWith('area:') ? heardRows(ctx, (h) => heardArea(ctx, h) === k.slice(5)) : (ctx.heard.named.get(k) || []);
     hits += heard.length;
     b1.push(...mine, ...heardSection(ctx, k.startsWith('area:') ? `${k} ${keyName(ctx, k)} — 말한 자리가 이 지역(말한 이의 타일을 내 기록의 같은 16칸 묶음 지역으로 추정)` : `${k} ${shortName(ctx, k)} — 이것이 나온 말`, heard));
     b1.push(...nearbySection(ctx, runsAbout));   // B11: the people near at those attempts' ends (a DbStore only)
-    if (!evs.length && !runsAbout.length) { parts.push(tr ? `${k} ${keyName(ctx, k)}: 이 구간에 사건 기록 없음${noneSince(ctx)}${seen ? ` · ${seen}` : ''}` : seen ? `${k} ${keyName(ctx, k)}: 사건 기록 없음${noneSince(ctx)} · ${seen}` : `${k} ${keyName(ctx, k)}: 기록 없음(${sinceNote(ctx) ? `${sinceNote(ctx)} — ` : ''}겪지 않았다는 뜻이지 안전하다는 뜻은 아님)`); continue; }
-    // I7: an area key on a third of all events (the one area played in) — the main lines and the rest counted
-    const wide = k.startsWith('area:') && evs.length > WIDE_CAP && ctx.store.count(k) > WIDE_SHARE * ctx.store.meta().count;   // the key's share of all events (goal starts included)
+    if (!evs.length && !runsAbout.length) { parts.push(tr ? `${title}: 이 구간에 사건 기록 없음${noneSince(ctx)}${seen ? ` · ${seen}` : ''}${untold}` : seen ? `${title}: 사건 기록 없음${noneSince(ctx)} · ${seen}${untold}` : `${title}: 기록 없음(${sinceNote(ctx) ? `${sinceNote(ctx)} — ` : ''}겪지 않았다는 뜻이지 안전하다는 뜻은 아님)`); continue; }
     // aboutdup (2026-11-18): an attempt aimed at it was shown twice — its goal_end event line ("[e:N] 언제 [r:…] …", in
     // evs: the end event carries the item) and its attempt line ("[r:…] …" + the placing note). The event line holds the
     // whole attempt line (evLine goal_end = runLine of the same run) plus its e: id and its time, so it stays and takes
     // the placing note; the attempt line is kept only for an attempt whose end event is not among those lines (an end
-    // without the item in its ents; the wide area list, which lists only some events, keeps them all as before).
+    // without the item in its ents).
     const endEv = new Map(evs.filter((r) => r.kind === 'goal_end').map((r) => [r.id, r]));
-    const runOf = new Map(wide ? [] : runsAbout.filter((u) => endEv.has(u.ev) && ctx.store.run(endEv.get(u.ev).run) === u).map((u) => [u.ev, u]));
-    const evLines = wide ? compactLines(ctx, ranked(ctx, evs), '이 지역은 거의 모든 기록에 붙음 — 좁히려면 {"q":"near","place":"tile:x,y"} 또는 {"q":"when","ago_min":[분,분],"kind":"종류"}', WIDE_CAP, keepPlace, { read: opts }) : ranked(ctx, evs).map((r) => (runOf.has(r.id) ? `${evLine(ctx, r, opts)}${placedNote(ctx, runOf.get(r.id))}` : evLine(ctx, r, opts)));
+    const runOf = new Map(runsAbout.filter((u) => endEv.has(u.ev) && ctx.store.run(endEv.get(u.ev).run) === u).map((u) => [u.ev, u]));
+    const draw = (r) => `${rowLine(ctx, r, opts)}${runOf.has(r.id) ? placedNote(ctx, runOf.get(r.id)) : ''}${est.has(r) ? ' (장소 추정)' : ''}`;
+    const evLines = k.startsWith('area:') ? kindGroups(ctx, evs, draw) : ranked(ctx, evs).map(draw);
     const lines = [...evLines, ...runsAbout.filter((u) => !runOf.has(u.ev)).sort((a, b) => b.play1 - a.play1).map((u) => `${runLine(ctx, u, false, opts)}${placedNote(ctx, u)}`)];
     parts.push(`${sum}\n${lines.join('\n')}`);
   }
   if (tr) parts.unshift(`(${tHead(tr, tUnk, ctx)} — ${tPlayer === t.keys.length ? 'p: 대상은 칸마다(들은 말 포함) 이 구간의 것만' : `사건·시도 줄만 이 구간, 끝의 [ ] 칸은 그대로${tPlayer ? '; p: 대상은 칸마다(들은 말 포함) 이 구간의 것만' : ''}`})`);
-  return { text: parts.join('\n'), hits, b1, ...(farmKey ? { farmKey } : {}) };
+  return { text: parts.join('\n'), hits, b1 };
+}
+
+// a thing this character has had, with no record of where any of it came from (nothing here guesses it)
+function gotUntold(ctx, k) {
+  if (!/^[on]:/.test(k)) return false;
+  const l = ctx.store.byKey(k);
+  return !l.some((r) => r.kind === 'item_from' && r.item === k) && (l.some((r) => r.kind === 'item_first' && r.item === k) || !!ctx.store.known()?.held?.has(+k.slice(2)));
+}
+
+// the old boss fights left out of every place (their place is not known), said where a place is asked for
+function unsureNote(ctx, tr = null) {
+  const l = fightsUnsure(ctx.store).filter((r) => !tr || inT(tr, r.t));
+  if (!l.length) return '';
+  const keys = [...new Set(l.map((r) => ctx.store.objKey(r.boss)))];
+  return ` · 자리가 불확실한 옛 보스 싸움 ${l.length}개는 어느 자리에도 넣지 않음 — ${keys.map((k) => `{"q":"about","target":"${k}"}`).join('·')}`;
+}
+
+// about a boss: the chest it leaves (the game graph) and what this character has of it — where it first got one, where it was
+// around when it first saw one, the chests that hold one now. Only of a boss it has seen itself and a chest open to it.
+function bossChest(ctx, k) {
+  const g = ctx.game, n = g?.nodes[k];
+  if (!n || !ctx.view || n.type !== 'Creature' || !kg.factsOpen(g, k, ctx.view)) return [];
+  const ids = [n.facts?.special?.boss, ...(n.variants || []).map((v) => v.facts?.boss)].map((b) => b?.chestOnDeath?.id).filter(Number.isFinite);
+  return [...new Set(ids)].map((id) => `o:${id}`).filter((c) => g.nodes[c] && kg.factsOpen(g, c, ctx.view)).flatMap((c) => {
+    const got = ctx.store.byKey(c).filter((r) => r.kind === 'item_first').map((r) => evLine(ctx, r));
+    const seen = knownBase(ctx, c), around = firstSeenPlaces(ctx, c);
+    const lines = [...got, ...(seen ? [`${seen}${around ? ` — ${around}` : ''}`] : [])];
+    return [...sec(`처치 상자 · ${objName(ctx, c)} ${c}`, lines.length ? lines : ['얻거나 본 기록 없음'], true), ...bossNamed(ctx, c), ...spatialAbout(ctx, c)];
+  });
+}
+// the things that bear the boss's name (as its chest does), where this character first got each, and what else it first got there
+// at that moment. From its own records and the names alone: the drop table stays closed to a character.
+function bossNamed(ctx, chest) {
+  const nodes = ctx.game.nodes, name = String(nodes[chest].ko || '').replace(/의?\s*상자$/, '').trim();
+  if (name.length < 2) return [];
+  const firsts = ctx.store.rows().filter((r) => r.kind === 'item_first' && r.tile);
+  const named = firsts.filter((r) => r.item === chest || String(nodes[r.item]?.ko || '').includes(name));
+  const lines = named.map((r) => {
+    const also = firsts.filter((o) => !named.includes(o) && Math.abs(o.t - r.t) <= 2 && o.tile[0] === r.tile[0] && o.tile[1] === r.tile[1]);
+    return r.item === chest && !also.length ? '' : `${evLine(ctx, r)}${also.length ? ` · 그때 그 자리에서 함께 처음 얻음: ${also.map((o) => objName(ctx, o.item)).join(', ')}` : ''}`;
+  }).filter(Boolean);
+  return lines.length ? sec(`'${name}' 이름이 든 물건을 처음 얻은 자리`, lines, true) : [];
 }
 
 // 기억고침묶음 5 (나): about's targets that t does not filter — said, with the query that answers it (t is never dropped silently).
-// tile: is near's (a place: what is there now and what happened there, no time field); g: is goal's (the attempts of a goal —
+// tile: is near's (a place: what is there now and what happened there); g: is goal's (the attempts of a goal —
 // those of a time are when's goal ends); e: / r: are one record each (its time is on its line)
 function ABOUT_NO_T(k, t) {
   const tv = JSON.stringify(t);
-  const how = k.startsWith('tile:') ? `그 자리는 t 없이 {"q":"about","target":"${k}"}나 {"q":"near","place":"${k}"}, 그때 일은 {"q":"when","t":${tv}}`
+  const how = k.startsWith('tile:') ? `그 자리의 그때 일은 {"q":"near","place":"${k}","t":${tv}}, 전 기간은 t 없이 {"q":"about","target":"${k}"}`
     : k.startsWith('g:') ? `그 목표의 그때 시도는 {"q":"when","t":${tv},"kind":"goal"}(그 구간 모든 목표의 끝 — 이 키의 줄을 골라 봄), 전 기간은 t 없이 {"q":"goal","key":"${k}"}`
     : `t 없이 {"q":"follow","id":"${k}"}로 봄(때는 그 줄에 있음), 그때 일은 {"q":"when","t":${tv}}`;
   return `about ${k}: 이 대상은 시각(t)으로 거를 수 없음${/^[er]:/.test(k) ? '(한 기록)' : ''} — ${how}`;
@@ -378,16 +430,16 @@ function ABOUT_NO_T(k, t) {
 export const GOAL_VERBS = Object.freeze({
   gather: ['always', []], explore: ['none', ['탐험', 'explore']], follow: ['none', ['따라와', 'follow']], craft: ['always', ['만들기', 'craft']],
   store: ['when', ['보관', 'store']], home: ['when', ['기지로', 'home']], farm: ['when', ['농사', '밭', 'farm']], cook: ['when', ['요리', 'cook']],
-  goto: ['when', ['가기', 'goto']], place: ['when', ['놓기', 'place']], equip: ['always', ['장착', 'equip']], unequip: ['when', ['벗기', 'unequip']],
+  goto: ['when', ['가기', 'goto']], place: ['when', ['놓기', 'place']], equip: ['when', ['장착', 'equip']], unequip: ['when', ['벗기', 'unequip']],
   hold: ['always', ['들기', 'hold']], take: ['always', ['꺼내기', 'take']], drop: ['always', ['내려놓기', 'drop']], give: ['always', ['건네기', 'give']],
   maintain: ['when', []], smelt: ['when', []], recover_grave: ['none', ['무덤', 'recover_grave']], sleep: ['none', []], use: ['always', []],
-  look: ['none', []], sort_chest: ['none', []], hunt: ['when', ['사냥', '보스', 'hunt']],
+  look: ['none', []], sort_chest: ['none', []], hunt: ['when', ['사냥', '보스', 'hunt']], pickup: ['none', []],
 });
 export const GOAL_VERB_ALIAS = Object.freeze({ hoe: 'farm', stash: 'store', mine: 'gather' });
 // 2차 검수 반영 (review-2 중요-1, HEAD 2026-11-25): the verbs whose goal takes no item in the mod (AIGoalKinds GoalItemMode.None;
 // goalkey.test checks it) — only to these does a verb word's key drop its item as a last guess (hoe:CopperHoe → farm). store and
 // the other item-taking verbs never do (store without an item is '모두 넣기', another goal: stash:Furnace is not g:store)
-export const GOAL_ITEMLESS = Object.freeze(['explore', 'follow', 'home', 'farm', 'cook', 'goto', 'recover_grave', 'sleep', 'look', 'sort_chest']);
+export const GOAL_ITEMLESS = Object.freeze(['explore', 'follow', 'home', 'farm', 'cook', 'goto', 'recover_grave', 'sleep', 'look', 'sort_chest', 'pickup']);
 const verbOf = (w) => (GOAL_VERBS[w] ? w : GOAL_VERB_ALIAS[w] || Object.keys(GOAL_VERBS).find((v) => GOAL_VERBS[v][1].includes(w)) || null);
 // a goal key with no attempt, no attempt going on and no plan: the keys it may have meant, each kept only when it has a
 // record — (1) a verb that takes no item (or this value is not an item name): the verb alone (explore:160,31 → explore);
@@ -453,28 +505,22 @@ function qGoal(ctx, q, fixedFrom = null, opts = {}) {
   // I3: attempts of this goal one after another with only short other work between (a pickaxe made, a grave opened):
   // one piece of work cut by what came in between (구리 25 시도 7개). Shown as groups, each group's first attempt opened.
   const groups = goalGroups(ctx, list);
-  // 검색 결과 보강 (2026-11-12): the latest GOAL_DETAIL attempts and the first one also show what happened inside them
-  // (runDetail); the others stay one line each, as before.
-  const detail = new Set([...list.slice(0, GOAL_DETAIL), list.at(-1), ...groups.map((g) => g.runs[0])].filter(Boolean));
-  const link = detail.size || goingOn ? opts.links() : null;
+  // every attempt also shows what happened inside it (runDetail)
+  const link = list.length || goingOn ? opts.links() : null;
   const multiFarm = list.length > 1 && /^farm(:|$)/.test(key);
   const read = { ...opts, single: list.length === 1, multiFarm };
   if (q.before != null) read.visible = r => beforeOk(ctx, r.t, r.play, +q.before);
   const farmActsOf = (u) => (u.acts || []).filter((a) => String(a.act || '').startsWith('farm.'));
   const missing = multiFarm ? list.filter((u) => !farmActsOf(u).length).length : 0;
   const unknown = multiFarm ? list.filter((u) => farmActsOf(u).some((a) => a.okUnknown)).length : 0;
-  const more = list.length > detail.size ? ` · 시작·지시·쓰러짐은 최근 ${GOAL_DETAIL}개와 처음 시도${groups.length ? '·묶음의 첫 시도' : ''}만` : '';
-  const sum = `g:${key}: 시도 ${list.length}${goingOn ? '+진행 중 1' : ''}(${Object.entries(by).map(([o, n]) => `${OUT_KO[o] || o} ${n}`).join(', ')}), 최신 먼저${more}${missing ? ` · 동작 기록 미상 ${missing}건` : ''}${unknown ? ` · 성공 수 미상 ${unknown}건` : ''}`;
+  const sum = `g:${key}: 시도 ${list.length}${goingOn ? '+진행 중 1' : ''}(${Object.entries(by).map(([o, n]) => `${OUT_KO[o] || o} ${n}`).join(', ')}), 최신 먼저${missing ? ` · 동작 기록 미상 ${missing}건` : ''}${unknown ? ` · 성공 수 미상 ${unknown}건` : ''}`;
   const gl = groups.map((g) => `묶음: 이어서 한 시도 ${g.runs.length}번(${atPlay(ctx, g.runs[0].play0 || g.runs[0].play1)}~${atPlay(ctx, g.runs.at(-1).play1)}${g.got > 0 ? `, 얻은 수 합 ${g.got}` : ''}${g.between.length ? `, 사이에 끼어든 일 ${g.between.join('·')}` : ''}) ${g.runs.map((u) => `r:${u.run}`).join(',')}`);
   const lines = [...gl, ...(goingOn ? [`- 진행 중 [r:${goingOn.run}] ${key}×${goingOn.count ?? '?'} · 시작 ${atTime(ctx, goingOn.t, goingOn.play)}`, ...runDetail(ctx, { run: goingOn.run, key }, link)] : []),
     // (기억고침묶음 1: memTime on — the head is the end's real time, not written twice)
-    ...list.flatMap((u) => [`- ${atTime(ctx, u.t1, u.play1)} ${runLine(ctx, u, true, read)}`, ...(detail.has(u) ? runDetail(ctx, u, link, q.before) : [])])];
+    ...list.flatMap((u) => [`- ${atTime(ctx, u.t1, u.play1)} ${runLine(ctx, u, true, read)}`, ...runDetail(ctx, u, link, q.before)])];
   // B1b L11: the decisions whose plan held this goal (not the ones already shown as an attempt's '· 판단')
-  const pl = planLines(ctx, key, new Set([...detail, ...(goingOn ? [{ run: goingOn.run }] : [])].map((u) => link?.plan.get(u.run) || link?.candidatePlan.get(u.run)).filter(Boolean)), q.before);
-  const farmKey = opts.collectFarmKey && !fixedFrom && list.length && typeof q.key === 'string'
-    && q.key.replace(/^g:/, '') === key && /^farm(?::[A-Za-z0-9_]+)?$/.test(key);
-  return { text: `${sum}\n${lines.join('\n')}${relatedHarvest(ctx, fixedFrom || key, list, q.before, opts)}`, hits: list.length + (goingOn ? 1 : 0) + pl.n, b1: [...pl.lines, ...nearbySection(ctx, list)],
-    ...(farmKey ? { farmKey: key } : {}) };
+  const pl = planLines(ctx, key, new Set([...list, ...(goingOn ? [{ run: goingOn.run }] : [])].map((u) => link?.plan.get(u.run) || link?.candidatePlan.get(u.run)).filter(Boolean)), q.before);
+  return { text: `${sum}\n${lines.join('\n')}${relatedHarvest(ctx, fixedFrom || key, list, q.before, opts)}`, hits: list.length + (goingOn ? 1 : 0) + pl.n, b1: [...pl.lines, ...nearbySection(ctx, list)] };
 }
 
 // 기억 SQLite B11 (design 2.4, N5; design-v3 3.4-3): the people near at the end of each shown attempt, as the B1 family 곁 at
@@ -487,10 +533,25 @@ function nearbySection(ctx, runs) {
   return sec(`곁 · 보인 시도 ${runs.length}개의 끝날 때 곁(10타일 안, 그때 기준)`, vals.map(([u, v]) => (!v || !v.known ? `r:${u.run} 곁 기록 없음` : `r:${u.run} 끝날 때 곁: ${v.names.length ? v.names.join('·') : '아무도 없음'}`)));
 }
 
-// B1b L11 (2026-11-15): the decisions whose plan held a goal (byPlanKey), the latest GOAL_PLANS of them, the rest counted
+// The chests this character looked into or saw gone and the ores it saw new or gone while an attempt was open (DbStore.touched; the
+// files keep none of it). Said as seen: what it did in the attempt is the attempt's own lines. A chest or a tile looked at
+// again counts once, as last seen.
+const CHEST_SEEN = { chest_opened: '열어 봄', chest_reread: '다시 봄', chest_placed: '놓음', chest_gone: '없어진 것을 봄(누가 치웠는지 모름)' };
+function touchedSection(ctx, run) {
+  if (!(LINKS.spatial || LINKS.text || LINKS.heard) || typeof ctx.store.touched !== 'function') return [];
+  const last = new Map(), name = (n) => (n ? keyName(ctx, ctx.store.objKey(n)) : '');
+  const put = (key, line) => { last.delete(key); last.set(key, line); };
+  for (const { kind, d } of ctx.store.touched(run)) {
+    if (kind === 'tiles_changed') {
+      if (d.mark === 'ore') for (const [x, y, state, what] of d.changes || []) put(`ore:${x},${y}`, `광석 tile:${x},${y} ${name(what) || '이름 모르는 광석'} · ${state === 'gone' ? '없어진 것을 봄(누가 캤는지 모름)' : '새로 봄'}`);
+    } else put(`chest:${d.tile}`, `상자 tile:${d.tile.join(',')} ${name(d.chest)} · ${CHEST_SEEN[kind]}${Array.isArray(d.items) ? `(든 것 ${d.items.map(([n, c]) => `${name(n)}×${c}`).join('·') || '없음'})` : ''}`);
+  }
+  return sec(`이어짐 · 이 시도 중 상자·광석 ${last.size}`, [...last.values()]);
+}
+
+// B1b L11 (2026-11-15): the decisions whose plan held a goal (byPlanKey)
 // — the decision and its why. 검수 하-4: the decisions not taken (set-refused, dropped, failed) are among them, each line
 // says its result. shown: plan events already on the page (an attempt's '· 판단').
-const GOAL_PLANS = 3;
 // goal's before (minutes): by the play clock; 기억고침묶음 1 — memTime on, by the real clock for a record with a real time (as
 // its line shows it), the play clock otherwise
 const beforeOk = (ctx, t, play, min) => (timeOn(ctx) && t > 0 ? t <= nowMs(ctx) / 1000 - min * 60 : play <= ctx.play - min * 60);
@@ -500,8 +561,7 @@ function planLines(ctx, key, shown, before) {
   if (before != null && Number.isFinite(+before)) ps = ps.filter((r) => beforeOk(ctx, r.t, r.play, +before));
   if (!ps.length) return { lines: [], n: 0 };
   ps.sort((a, b) => b.play - a.play || b.id - a.id);
-  const [doW, item] = key.split(':');
-  return { n: ps.length, lines: sec(`계획 · g:${key} — 이 목표가 계획에 든 판단 ${ps.length}(받지 않은 판단도 결과와 함께, 최근 것부터${shown.size ? ", 위 시도의 '· 판단' 말고" : ''}${more(ps.length, GOAL_PLANS, `{"q":"find","text":"${item ? `${doW} ${item}` : doW}"}`)})`, ps.slice(0, GOAL_PLANS).map((r) => evLine(ctx, r))) };
+  return { n: ps.length, lines: sec(`계획 · g:${key} — 이 목표가 계획에 든 판단 ${ps.length}(받지 않은 판단도 결과와 함께, 최근 것부터${shown.size ? ", 위 시도의 '· 판단' 말고" : ''})`, ps.map((r) => evLine(ctx, r))) };
 }
 
 // ---------------------------------------------------------------- inside one goal attempt (검색 결과 보강, 2026-11-12)
@@ -509,9 +569,6 @@ function planLines(ctx, key, shown, before) {
 // the downs on the way, the instruction it came from. runDetail shows those under the attempt, from links the records
 // already have: the run's own events (byRun) and the instruction -> answer -> goal links of orderLinker (the same rule
 // the about-player query uses). Nothing is guessed from time alone.
-const SELF_SHOW = 5;   // B1b L10: the character's own lines naming a thing, shown in about (latest first)
-const GOAL_DETAIL = 3;   // attempts (latest first) shown with their inside, besides the first attempt
-const DETAIL_DOWNS = 3;  // downs of one attempt written out; the rest counted, with the follow query that lists them
 
 // Only detailed recall qualifies the associations. The table of contents and
 // recipe selection continue to use their own existing orderLinker results.
@@ -735,9 +792,7 @@ function runDetail(ctx, u, link, before = null) {
     out.push(`  · ${label} ${evLine(ctx, o)}`);
   } else if (link?.uncertain.has(u.run)) out.push('  · 부탁별 귀속 미확정');
   if (p && visible(p)) out.push(`  · ${link.candidatePlan.has(u.run) ? '같은 보고(단계 미확정)' : '판단'} ${evLine(ctx, p)}`);
-  const downs = evs.filter((r) => r.kind === 'down');
-  for (const r of downs.slice(0, DETAIL_DOWNS)) out.push(`  · ${evLine(ctx, r)}`);
-  if (downs.length > DETAIL_DOWNS) out.push(`  · 그 밖 쓰러짐 ${downs.length - DETAIL_DOWNS}번({"q":"follow","id":"r:${u.run}","rel":"down"})`);
+  for (const r of evs) if (r.kind === 'down') out.push(`  · ${evLine(ctx, r, { visible })}`);
   const fights = evs.filter((r) => r.kind === 'fight');
   if (fights.length) out.push(`  · 싸움 ${fights.length}번({"q":"follow","id":"r:${u.run}","rel":"fight"})`);
   return out;
@@ -798,13 +853,12 @@ function placedNote(ctx, u) {
 //
 // B1 sections (검수 review-B1 상-1, 2026-11-15): what B1 adds to a result is never mixed into the old lines. It comes
 // after all of them, at the very end of the query's result, as sections — a header line "[<family> · <what>]" and one
-// entry per line "- …", the most useful first (nearest / latest); what is left out is counted in the header. Families:
+// entry per line "- …", the most useful first (nearest / latest). Families:
 // 지금 기억 (the spatial memory), 내 말 (its own words that named a thing), 계획 (the decisions' plan text), and B4's
 // 들은 말 (the world talk it only heard) and 채팅창 알림 (the game's / the mod's lines in the chat window) — memall
 // 2026-11-15: the heard lines follow the same rule (heardSection, heardWindow). The old result is then the result up to
 // the first such header, byte for byte; the front end's cap can count entries per section.
 
-const CHEST_SHOW = 8, EXIT_SHOW = 6, FIND_EXITS = 10, POINT_SHOW = 3;
 // The outcomes of a taken exit (AITravel Halt texts and exit outcomes) that are kept, in two kinds:
 // - 막힌 길 (the way chosen while exploring did not go through): the outcomes C# ExpBlocked.Outcomes (AIExpCore.cs) counts
 //   as blocked, but the dead end (the second kind below) — "고른 출구가 사라짐" (AITravel: the exit not seen in the analysis
@@ -859,6 +913,7 @@ function findPlaces(ctx, k) {
   if (!ctx._findsKept) return null;
   return S ? S.finds.filter((p) => p.key === k).length : 0;
 }
+const placedBy = (p) => (p.placed ? ', 내가 놓음' : '');
 // a find's name: the game's (as memName), else the look of the two the graph leaves unnamed (FIND_NAMES)
 const findName = (ctx, k) => (ctx.game?.nodes[k]?.ko || ctx.game?.nodes[k]?.en ? memName(ctx, k) : FIND_NAMES[k] || memName(ctx, k));
 const findShort = (ctx, k) => ctx.game?.nodes[k]?.ko || FIND_NAMES[k] || memName(ctx, k);
@@ -898,14 +953,10 @@ function spatialNear(ctx, xy, rad, sel = null) {
       const baseInR = liveBase.filter(inR).sort(byDist(xy));
       const outposts = outpostIdsOf(liveBase);
       if (sel) {
-        const cap = newChestCap();
-        if (outside.length) out.push(...chestSection(ctx, outside, xy, cap, true));
-        if (baseInR.length) {
-          if (ctx.baseChestRecallMode === 'narrow') out.push(liveBaseCountNote(baseInR, outposts));
-          else out.push(...liveBaseChestSection(ctx, baseInR, xy, cap, '지금 기억 · 기지 상자', outposts));
-        }
+        if (outside.length) out.push(...chestSection(ctx, outside, xy, true));
+        if (baseInR.length) out.push(...liveBaseChestSection(ctx, baseInR, xy));
       } else {
-        if (outside.length) out.push(...sec(`지금 기억 · 상자 ${outside.length}개(가까운 순${more(outside.length, CHEST_SHOW, '더 작은 radius, 또는 물건으로 {"q":"find","text":"물건 이름"}')})`, outside.slice(0, CHEST_SHOW).map((c) => chestLine(ctx, c, xy))));
+        if (outside.length) out.push(...sec(`지금 기억 · 상자 ${outside.length}개(가까운 순)`, outside.map((c) => chestLine(ctx, c, xy))));
         if (baseInR.length) out.push(liveBaseCountNote(baseInR, outposts));
       }
     } else if (S) {
@@ -913,7 +964,7 @@ function spatialNear(ctx, xy, rad, sel = null) {
       if (sel) out.push(...chestSection(ctx, ch, xy));
       else {
         const outside = ch.filter((c) => !isBaseChest(ctx, c)), baseCount = ch.length - outside.length;
-        if (outside.length) out.push(...sec(`지금 기억 · 상자 ${outside.length}개(가까운 순${more(outside.length, CHEST_SHOW, '더 작은 radius, 또는 물건으로 {"q":"find","text":"물건 이름"}')})`, outside.slice(0, CHEST_SHOW).map((c) => chestLine(ctx, c, xy))));
+        if (outside.length) out.push(...sec(`지금 기억 · 상자 ${outside.length}개(가까운 순)`, outside.map((c) => chestLine(ctx, c, xy))));
         if (baseCount > 0) out.push(baseChestCountNote(baseCount));
       }
     }
@@ -926,7 +977,7 @@ function spatialNear(ctx, xy, rad, sel = null) {
   if (on('blocked') || on('dead_end')) {
     const blocked = on('blocked') ? S.blocked.filter(inR).sort(byDist(xy)) : [];
     const dead = on('dead_end') ? S.dead.filter(inR).sort(byDist(xy)) : [];
-    out.push(...exitSections(blocked, dead, xy, '가까운 순', EXIT_SHOW, '더 작은 radius', rad <= BASE_DEAD));
+    out.push(...exitSections(ctx, blocked, dead, xy, '가까운 순', rad <= BASE_DEAD));
   }
   if (on('avoid')) {
     const zs = S.avoid.filter((z) => dist(xy, z.x, z.y) <= rad + z.r).sort(byDist(xy));
@@ -934,17 +985,19 @@ function spatialNear(ctx, xy, rad, sel = null) {
   }
   if (on('visited') && S.seen.size) {
     const key = `${Math.floor(xy[0])},${Math.floor(xy[1])}`;
-    const here = S.seen.has(key) ? '본 적 있음' : '본 적 없음';
-    const inCells = (set) => {
-      let n = 0;
-      for (const k of set) {
-        const comma = k.indexOf(',');
-        const cx = Number(k.slice(0, comma)), cy = Number(k.slice(comma + 1));
-        if (dist(xy, cx, cy) <= rad) n++;
-      }
-      return n;
-    };
-    out.push(...sec('지금 기억 · 가 본 적(타일 기준, 때는 남지 않음)', [`이 자리 ${here} · 둘레 칸 가운데 본 ${inCells(S.seen)}`]));
+    const at = ctx.store.cellTimes?.();   // when each tile was first seen (a store that keeps it)
+    const first = (k) => at?.get(`seen|${k}`) || 0;
+    let n = 0, a = 0, b = 0;
+    for (const k of S.seen) {
+      const comma = k.indexOf(',');
+      if (dist(xy, Number(k.slice(0, comma)), Number(k.slice(comma + 1))) > rad) continue;
+      n++;
+      const t = first(k);
+      if (t && (!a || t < a)) a = t;
+      if (t > b) b = t;
+    }
+    const here = !S.seen.has(key) ? '본 적 없음' : `본 적 있음(${first(key) ? `처음 ${clockAbs(first(key))}` : '때 모름'})`;
+    out.push(...sec('지금 기억 · 가 본 적(타일 기준)', [`이 자리 ${here} · 둘레 칸 가운데 본 ${n.toLocaleString('en-US')}${n ? `(${a ? `처음 본 때 ${clockAbs(a)}${b > a ? `~${clockAbs(b)}` : ''}` : '때 모름'})` : ''}`]));
   }
   return out;
 }
@@ -966,21 +1019,17 @@ function spatialAbout(ctx, k) {
     const insideAll = S.chests.map((c) => ({ c, n: c.items.filter((x) => x.key === k).reduce((a, x) => a + x.n, 0) })).filter((x) => x.n > 0).sort((a, b) => byDist(xy)(a.c, b.c));
     const inside = insideAll.filter((x) => !isBaseChest(ctx, x.c)), insideBase = insideAll.length - inside.length;
     out.push(
-      ...sec(`지금 기억 · ${nm} 기억한 자리 ${at.length}곳(${fp.name}에서 가까운 순${more(at.length, POINT_SHOW, `{"q":"near","place":"tile:x,y"}`)})`, at.slice(0, POINT_SHOW).map((p) => (p.kind === 'find' ? `tile:${p.x},${p.y}(거리 ${Math.round(dist(xy, p.x, p.y))}${findSize(p)}, 처음 본 때 ${unixAgo(ctx, p.first)}, 마지막으로 본 때 ${unixAgo(ctx, p.seen)}${findHit(ctx, p)}${findTell(p)})` : `tile:${p.x},${p.y}(거리 ${Math.round(dist(xy, p.x, p.y))}, 마지막으로 본 때 ${unixAgo(ctx, p.seen)})`))),
-      ...sec(`지금 기억 · ${nm} 기억한 이 상자 ${cs.length}개(${fp.name}에서 가까운 순${more(cs.length, CHEST_SHOW, `{"q":"near","place":"tile:x,y"}`)})`, cs.slice(0, CHEST_SHOW).map((c) => chestLine(ctx, c, xy))),
+      ...sec(`지금 기억 · ${nm} 기억한 자리 ${at.length}곳(${fp.name}에서 가까운 순)`, at.map((p) => (p.kind === 'find' ? `tile:${p.x},${p.y}(거리 ${Math.round(dist(xy, p.x, p.y))}${findSize(p)}, 처음 본 때 ${unixAgo(ctx, p.first)}, 마지막으로 본 때 ${unixAgo(ctx, p.seen)}${findHit(ctx, p)}${findTell(p)})` : `tile:${p.x},${p.y}(거리 ${Math.round(dist(xy, p.x, p.y))}, 마지막으로 본 때 ${unixAgo(ctx, p.seen)}${placedBy(p)})`))),
+      ...sec(`지금 기억 · ${nm} 기억한 이 상자 ${cs.length}개(${fp.name}에서 가까운 순)`, cs.map((c) => chestLine(ctx, c, xy))),
       ...(liveBase === null && csBase > 0 ? [baseChestCountNote(csBase)] : []),
       ...sec(`지금 기억 · ${nm} — 이것이 든 상자 ${inside.length}곳(합 ${inside.reduce((a, x) => a + x.n, 0)}개, 안을 본 때의 내용, ${fp.name}에서 가까운 순)`, inside.map(({ c, n }) => `tile:${c.x},${c.y} ${shortName(ctx, c.key)}에 ${n}개(거리 ${Math.round(dist(xy, c.x, c.y))}, 안을 본 때 ${unixAgo(ctx, c.opened)})`)),
       ...(liveBase === null && insideBase > 0 ? [BASE_CHEST_INSIDE_NOTE] : []),
     );
   }
   if (liveBase !== null) {
-    const cap = newChestCap();
     const outposts = outpostIdsOf(liveBase);
     const baseOwn = liveBase.filter((c) => baseObjKey(ctx, c.id) === k).sort(byDist(xy));
-    if (baseOwn.length) {
-      if (ctx.baseChestRecallMode === 'narrow') out.push(liveBaseCountNote(baseOwn, outposts));
-      else out.push(...liveBaseChestSection(ctx, baseOwn, xy, cap, `지금 기억 · ${nm} 기지 상자`, outposts));
-    }
+    if (baseOwn.length) out.push(...liveBaseChestSection(ctx, baseOwn, xy, `지금 기억 · ${nm} 기지 상자`));
     const baseHold = [];
     for (const c of liveBase) {
       if (c.opened !== true || !c.items) continue;
@@ -994,23 +1043,14 @@ function spatialAbout(ctx, k) {
       const { acc, nw, ordered } = partitionLiveBase(baseHold, xy, (x) => x.c);
       const accSum = acc.reduce((a, x) => a + x.n, 0);
       const nwSum = nw.reduce((a, x) => a + x.n, 0);
-      const summary = `[기지 상자 보유 ${shortName(ctx, k)} — 접근 가능 ${acc.length}곳 합 ${accSum}개${nw.length ? `, 가는 길 없음 ${nw.length}곳 합 ${nwSum}개` : ''} — 상세는 {"q":"about","target":"${k}"}]`;
-      if (ctx.baseChestRecallMode === 'narrow') {
-        out.push(summary);
-      } else {
-        const rows = collectCappedRows(ordered, cap, ({ c, n }) => {
-          const place = basePlaceLabel(c.base);
-          const roleTag = c.role?.tag ? `${c.role.tag} ` : '';
-          const idText = c.key || `chest:${c.id || 'InventoryChest'}@${c.x},${c.y}`;
-          return `${place} ${roleTag}${idText}에 ${n}개(거리 ${Math.round(dist(xy, c.x, c.y))}, ${baseChestFreshness(ctx, c)}${c.noway ? ', 가는 길 없음' : ''})`;
-        });
-        if (!rows.length) {
-          out.push(summary);
-        } else {
-          const head = `지금 기억 · ${nm} — 기지 상자 보유 ${ordered.length}곳(접근 가능 ${acc.length}곳 합 ${accSum}개${nw.length ? `, 가는 길 없음 ${nw.length}곳 합 ${nwSum}개` : ''}, ${fp.name}에서 가까운 순)`;
-          out.push(...sec(head, rows));
-        }
-      }
+      const rows = ordered.map(({ c, n }) => {
+        const place = basePlaceLabel(c.base);
+        const roleTag = c.role?.tag ? `${c.role.tag} ` : '';
+        const idText = c.key || `chest:${c.id || 'InventoryChest'}@${c.x},${c.y}`;
+        return `${place} ${roleTag}${idText}에 ${n}개(거리 ${Math.round(dist(xy, c.x, c.y))}, ${baseChestFreshness(ctx, c)}${c.noway ? ', 가는 길 없음' : ''})`;
+      });
+      const head = `지금 기억 · ${nm} — 기지 상자 보유 ${ordered.length}곳(접근 가능 ${acc.length}곳 합 ${accSum}개${nw.length ? `, 가는 길 없음 ${nw.length}곳 합 ${nwSum}개` : ''}, ${fp.name}에서 가까운 순)`;
+      out.push(...sec(head, rows));
     }
   }
   return out;
@@ -1069,24 +1109,23 @@ function spatialFind(ctx, t, inc) {
         const outside = ps.filter((p) => !isBaseChest(ctx, p)), baseCount = ps.length - outside.length;
         if (outside.length) {
           const last = maxOf(outside, (p) => p.seen);
-          out.push(...sec(`지금 기억 · 기억한 ${memName(ctx, k)} ${k} ${outside.length}곳(${fp.name}에서 가까운 순${more(outside.length, CHEST_SHOW, `{"q":"near","place":"tile:x,y"}`)}) · 마지막으로 본 때 ${unixAgo(ctx, last)}`,
-            outside.slice(0, CHEST_SHOW).map((p) => chestLine(ctx, p, xy))));
+          out.push(...sec(`지금 기억 · 기억한 ${memName(ctx, k)} ${k} ${outside.length}곳(${fp.name}에서 가까운 순) · 마지막으로 본 때 ${unixAgo(ctx, last)}`,
+            outside.map((p) => chestLine(ctx, p, xy))));
         }
         baseChestTotal += baseCount;
         continue;
       }
       const last = maxOf(ps, (p) => p.seen);
-      out.push(...sec(`지금 기억 · 기억한 ${ps[0].kind === 'find' ? findName(ctx, k) : memName(ctx, k)} ${k} ${ps.length}곳(${fp.name}에서 가까운 순${more(ps.length, POINT_SHOW, `{"q":"near","place":"tile:x,y"}`)}) · 마지막으로 본 때 ${unixAgo(ctx, last)}`,
-        ps.slice(0, POINT_SHOW).map((p) => `tile:${p.x},${p.y}(거리 ${Math.round(dist(xy, p.x, p.y))}${p.kind === 'find' ? findTell(p) : ''})`)));
+      out.push(...sec(`지금 기억 · 기억한 ${ps[0].kind === 'find' ? findName(ctx, k) : memName(ctx, k)} ${k} ${ps.length}곳(${fp.name}에서 가까운 순) · 마지막으로 본 때 ${unixAgo(ctx, last)}`,
+        ps.map((p) => `tile:${p.x},${p.y}(거리 ${Math.round(dist(xy, p.x, p.y))}${p.kind === 'find' ? findTell(p) : placedBy(p)})`)));
     }
     if (liveBase === null && baseChestTotal > 0) out.push(baseChestCountNote(baseChestTotal));
     const insideAll = S.chests.map((c) => ({ c, it: c.items.filter((x) => nameHit(x.key)) })).filter((x) => x.it.length).sort((a, b) => byDist(xy)(a.c, b.c));
     const inside = insideAll.filter((x) => !isBaseChest(ctx, x.c)), insideBase = insideAll.length - inside.length;
-    out.push(...sec(`지금 기억 · 상자 안 ${inside.length}곳(안을 본 때의 내용, ${fp.name}에서 가까운 순${more(inside.length, CHEST_SHOW)})`, inside.slice(0, CHEST_SHOW).map(({ c, it }) => `tile:${c.x},${c.y} ${shortName(ctx, c.key)}에 ${it.map((x) => `${shortName(ctx, x.key)} ${x.key}×${x.n}`).join(', ')}(거리 ${Math.round(dist(xy, c.x, c.y))}, 안을 본 때 ${unixAgo(ctx, c.opened)})`)));
+    out.push(...sec(`지금 기억 · 상자 안 ${inside.length}곳(안을 본 때의 내용, ${fp.name}에서 가까운 순)`, inside.map(({ c, it }) => `tile:${c.x},${c.y} ${shortName(ctx, c.key)}에 ${it.map((x) => `${shortName(ctx, x.key)} ${x.key}×${x.n}`).join(', ')}(거리 ${Math.round(dist(xy, c.x, c.y))}, 안을 본 때 ${unixAgo(ctx, c.opened)})`)));
     if (liveBase === null && insideBase > 0) out.push(BASE_CHEST_INSIDE_NOTE);
   }
   if (liveBase !== null) {
-    const cap = newChestCap();
     const outposts = outpostIdsOf(liveBase);
     const baseChestKindHit = chestObjectHit || liveBase.some((c) => { const k = baseObjKey(ctx, c.id); return k && nameHit(k); });
     if (baseChestKindHit && liveBase.length) out.push(liveBaseCountNote(liveBase, outposts));
@@ -1105,17 +1144,7 @@ function spatialFind(ctx, t, inc) {
     }
     if (baseHits.length) {
       const { acc, nw, ordered } = partitionLiveBase(baseHits, xy, (x) => x.c);
-      const summary = `[기지 상자 안 일치 ${ordered.length}곳(접근 가능 ${acc.length}곳${nw.length ? `, 가는 길 없음 ${nw.length}곳` : ''}) — 상세는 {"q":"find","text":${JSON.stringify(t)}}]`;
-      if (ctx.baseChestRecallMode === 'narrow') {
-        out.push(summary);
-      } else {
-        const rows = collectCappedRows(ordered, cap, ({ c, it }) => liveBaseChestLine(ctx, c, xy, it));
-        if (!rows.length) {
-          out.push(summary);
-        } else {
-          out.push(...sec(`지금 기억 · 기지 상자 안 ${ordered.length}곳(접근 가능 ${acc.length}곳${nw.length ? `, 가는 길 없음 ${nw.length}곳` : ''}, ${fp.name}에서 가까운 순)`, rows));
-        }
-      }
+      out.push(...sec(`지금 기억 · 기지 상자 안 ${ordered.length}곳(접근 가능 ${acc.length}곳${nw.length ? `, 가는 길 없음 ${nw.length}곳` : ''}, ${fp.name}에서 가까운 순)`, ordered.map(({ c, it }) => liveBaseChestLine(ctx, c, xy, it))));
     }
 
     // Exact canonical role-word match against live base chests' actual role.tag words.
@@ -1123,11 +1152,7 @@ function spatialFind(ctx, t, inc) {
     if (roleMatch) {
       const matchedChests = liveBase.filter((c) => chestRoleTokens(c).includes(roleMatch.token)).sort(byDist(xy));
       if (matchedChests.length) {
-        if (ctx.baseChestRecallMode === 'narrow') {
-          out.push(liveBaseCountNote(matchedChests, outposts));
-        } else {
-          out.push(...liveBaseChestSection(ctx, matchedChests, xy, cap, `지금 기억 · 기지 상자 [${roleMatch.display}]`, outposts));
-        }
+        out.push(...liveBaseChestSection(ctx, matchedChests, xy, `지금 기억 · 기지 상자 [${roleMatch.display}]`));
       }
     }
   }
@@ -1136,7 +1161,7 @@ function spatialFind(ctx, t, inc) {
     if (S.farm.length && memWord(t, 'farm')) out.push(...farmSection(ctx, S.farm, xy));
     const word = memWord(t, 'blocked'), latest = (a, b) => b.seq - a.seq;
     const bl = (word ? [...S.blocked] : S.blocked.filter((e) => inc(e.outcome))).sort(latest), de = (word ? [...S.dead] : S.dead.filter((e) => inc(e.outcome))).sort(latest);
-    if (bl.length || de.length) out.push(...exitSections(bl, de, xy, `최근에 겪은 것부터, 거리는 ${fp.name}에서`, FIND_EXITS, '{"q":"near","place":"tile:x,y"}로 그 둘레'));
+    if (bl.length || de.length) out.push(...exitSections(ctx, bl, de, xy, `최근에 겪은 것부터, 거리는 ${fp.name}에서`));
     const zs = (memWord(t, 'avoid') ? [...S.avoid] : S.avoid.filter((z) => inc(z.why))).sort(byDist(xy));
     out.push(...avoidSection(ctx, zs, xy));
   }
@@ -1180,59 +1205,33 @@ function placePoint(ctx, place) {
   return { err: `place는 here·base·core·tile:x,y(타일 좌표)·area:이름 가운데 하나` };
 }
 
-const FARM_FOLD_SKIP_ACTS = new Set(['store', 'take', 'maintain.repair', 'maintain.reinforce', 'maintain.upgrade', 'maintain.salvage']);
-
-// Only the goal ends already inside this near result are candidates. Item or plan overlap keeps
-// a line in play, without asserting that the tasks belonged to the same order.
-function farmFold(ctx, evs, key) {
-  const priority = new Set(), counted = new Set(), items = new Set(), plans = new Set();
-  if (key.includes(':')) items.add(key.slice(5));
-  const candidates = [];
-  let harvest = false;
-  for (const r of evs) {
-    if (r.kind !== 'goal_end') continue;
-    const u = ctx.store.run(r.run);
-    if (!u || typeof u.key !== 'string' || u.key !== r.key || u.ev !== r.id) continue;
-    const [verb, item] = u.key.split(':');
-    if (!Object.hasOwn(GOAL_VERBS, verb)) continue;
-    const ids = [item, u.item, ...(u.acts || []).filter((a) => !FARM_FOLD_SKIP_ACTS.has(a.act)).map((a) => a.item)].filter(Boolean);
-    const plan = u.sess && /^llm:[^#\s]+#\d+$/.test(u.srcRaw) ? u.sess + '|' + u.srcRaw : '';
-    if (verb === 'farm') {
-      priority.add(r);
-      if (u.acts?.some((a) => a.act === 'farm.harvest')) harvest = true;
-      for (const id of ids) items.add(id);
-      if (plan) plans.add(plan);
-    } else if (plan && ids.length) candidates.push({ r, ids, plan });
-  }
-  if (!harvest || !items.size || !plans.size) return null;
-  for (const { r, ids, plan } of candidates) {
-    if (!plans.has(plan) && !ids.some((id) => items.has(id))) counted.add(r);
-  }
-  return counted.size ? { priority, counted } : null;
-}
-
 function qNear(ctx, q, opts) {
-  const { nearFarmKey } = opts;
   const pt = placePoint(ctx, q.place);
   if (pt.err) return { text: pt.err, hits: 0, err: 'place' };
+  // t: the events and heard lines of that range; the [ ] sections are the memory as it is now
+  const tr = tRange(ctx, q);
+  if (tr?.err) return { text: tr.err, hits: 0, err: 'arg' };
+  if (tr) opts = { ...opts, visible: (r) => inT(tr, r.t) };
+  let tUnk = 0;
+  const inTime = (t) => { if (!tr) return true; if (!(t > 0)) { tUnk++; return false; } return inT(tr, t); };
   const rad = q.radius != null && Number.isFinite(+q.radius) && +q.radius >= 0 ? +q.radius : 32;
   const inside = [];
   for (const r of ctx.store.rows()) {
     if (opts.followKinds && !opts.followKinds.has(r.kind)) continue;
-    // a line of talk or a host instruction (chat / order) counts only with the place recorded on it (2026-11-11 기억 연결:
-    // the mod writes it from then on); older ones have none and stay out, as before (no place guessed from the other
-    // events of their run). The upper LLM's own decisions (plan_result) are not listed by place.
-    // (review-M2 M-1: a zone set / cleared with a tile is listed where the zone is — the cleared ones are in no memory file)
-    if (!['down', 'fight', 'boss_seen', 'boss_kill', 'base_set', 'area_enter', 'goal_end', 'eat'].includes(r.kind) && !((r.kind === 'chat' || r.kind === 'order') && r.cell) && !(LINKS.heard && (r.kind === 'avoid_set' || r.kind === 'avoid_clear') && r.tile)) continue;
-    if (pt.area) { const a = ctx.store.area(r); if (a?.area === pt.area) inside.push(r); continue; }
+    // every kind with a place. Talk (chat, order, plan_result) counts only with the place recorded on it: none is guessed
+    // from the other events of its run
+    if (TALK_KINDS.includes(r.kind) && !r.cell) continue;
+    if (!LINKS.heard && (r.kind === 'avoid_set' || r.kind === 'avoid_clear')) continue;
+    if (pt.area) { const a = ctx.store.area(r); if (a?.area === pt.area && inTime(r.t)) inside.push(r); continue; }
     const pl = ctx.store.place(r);
     if (!pl) continue;
     const d = pl.tile ? Math.hypot(pl.tile[0] - pt.xy[0], pl.tile[1] - pt.xy[1]) : distToCell(pt.xy[0], pt.xy[1], pl.cell[0], pl.cell[1]);
-    if (d <= rad) inside.push(r);
+    if (d <= rad && inTime(r.t)) inside.push(r);
   }
   const extra = [];
   if (pt.xy) {
     const ores = new Map(), sts = [];
+    const mine = new Set(((LINKS.spatial && spatial(ctx)?.stations) || []).filter((p) => p.placed).map((p) => `${p.id}|${p.x},${p.y}`));
     for (const point of ctx.store.memPoints()) {
       const { kind, id, x, y } = point;
       if (point.fromPotMemory || kind === 'chest' || !(Math.hypot(x - pt.xy[0], y - pt.xy[1]) <= rad)) continue;
@@ -1240,7 +1239,7 @@ function qNear(ctx, q, opts) {
         ores.set(id, (ores.get(id) || 0) + 1);
       } else {
         const key = 'o:' + id, node = ctx.game?.nodes[key];
-        if (!node || node.ko || node.en) sts.push(memName(ctx, key) + ' 타일 ' + x + ',' + y);
+        if (!node || node.ko || node.en) sts.push(`${memName(ctx, key)} 타일 ${x},${y}${mine.has(`${id}|${x},${y}`) ? ' 내가 놓음' : ''}`);
       }
     }
     if (ores.size) extra.push(`기억한 광석: ${[...ores].map(([id, n]) => `${memName(ctx, `o:${id}`)} ${n}곳`).join(', ')}`);
@@ -1248,22 +1247,18 @@ function qNear(ctx, q, opts) {
   }
   // near show (2026-11-18 near-선택조회): sh null = no show, everything as before (byte for byte); else sel = the sections asked
   const sh = nearShow(q.show), sel = sh?.names || null;
-  const b1 = pt.xy ? spatialNear(ctx, pt.xy, rad, sel && new Set(NEAR_SPATIAL.filter((k) => sel.has(k)))) : [];   // B1a: after all the old lines (검수 하-7: with or without memory.json)
-  { const one = oneMeal(ctx, inside); inside.length = 0; inside.push(...one); }   // 먹은음식-기억: one line per meal
+  const now = pt.xy ? spatialNear(ctx, pt.xy, rad, sel && new Set(NEAR_SPATIAL.filter((k) => sel.has(k)))) : [];   // the memory as it is now: before the events
   const by = {}, est = {};
   for (const r of inside) { by[r.kind] = (by[r.kind] || 0) + 1; if (ctx.store.place(r)?.est || (pt.area && !r.area)) est[r.kind] = (est[r.kind] || 0) + 1; }
   // B4: heard lines said in the circle (the speaker's tile) or in the area (the cell's area by its own records)
-  const heard = heardRows(ctx, (h) => (pt.area ? heardArea(ctx, h) === pt.area : !!h.tile && Math.hypot(h.tile[0] - pt.xy[0], h.tile[1] - pt.xy[1]) <= rad));
+  const heard = heardRows(ctx, (h) => (pt.area ? heardArea(ctx, h) === pt.area : !!h.tile && Math.hypot(h.tile[0] - pt.xy[0], h.tile[1] - pt.xy[1]) <= rad) && inTime(heardUnix(h)));
   let sum = `${pt.name}${pt.area ? '' : ` 둘레 ${rad}타일`}: ${Object.entries(by).map(([k, n]) => `${k} ${n}${est[k] ? `(장소 추정 ${est[k]})` : ''}`).join(', ') || `기록 없음(${sinceNote(ctx) ? `${sinceNote(ctx)} — ` : ''}겪지 않았다는 뜻이지 안전하다는 뜻은 아님)`}`;
-  // show: the events of the kinds asked (events = all, the rules of now); a minor kind asked by name (fight, area) keeps
-  // its latest WIDE_CAP as lines (review 고칠 점 6: never the KEEP_MAX 100 lines of fights), the rest counted as now —
-  // outside the KEEP_MAX ranking (검수 1: with goal asked too, the goal ends filled the 100 and no fight line was left)
-  let evs = inside, ext = extra, named = null, notes = [];
+  // show: the events of the kinds asked (events = all)
+  let evs = inside, ext = extra;
+  const notes = [];
   if (sel) {
     const kinds = new Set([...sel].flatMap((k) => NEAR_EVENTS[k] || [])), all = sel.has('events');
     evs = inside.filter((r) => all || kinds.has(r.kind));
-    named = new Set();
-    for (const k of MINOR) if (kinds.has(k)) for (const r of evs.filter((x) => x.kind === k).sort((a, b) => b.play - a.play).slice(0, WIDE_CAP)) named.add(r);
     ext = extra.filter((l) => (l.startsWith('기억한 광석') && sel.has('ore')) || (l.startsWith('기억한 제작대') && sel.has('station')));
     // the summary keeps every kind's count; it says which sections are shown and, for each event kind left out, when the
     // last one was (review 고칠 점 7: "is it worth a look again" without the lines)
@@ -1272,16 +1267,20 @@ function qNear(ctx, q, opts) {
     const left = Object.keys(by).filter((k) => last[k] != null);
     sum += ` · 고른 칸만(show): ${[...sel].join(', ')} — 다른 칸은 뺌(보려면 show에 더하거나 show 없이 다시)${left.length ? `; 뺀 사건의 마지막 때: ${left.map((k) => `${k} ${atPlay(ctx, last[k])}`).join(', ')}` : ''}${!LINKS.spatial && NEAR_SPATIAL.some((k) => sel.has(k)) ? ' (지금 기억 칸 꺼짐)' : ''}`;
   }
+  if (tr) notes.push(`(${tHead(tr, tUnk, ctx)} — 사건 줄과 들은 말만 이 구간, [지금 기억] 칸은 그대로)`);
+  // the sections of the memory as it is now are kept by tile, not by area
+  const noArea = pt.area && sel ? NEAR_SPATIAL.filter((k) => sel.has(k)) : [];
+  if (noArea.length) notes.push(`(${noArea.join('·')}: 지역으로는 이 칸을 셀 수 없음 — place를 base나 tile:x,y로)`);
+  if (!sel || sel.has('events') || sel.has('fight')) sum += unsureNote(ctx, tr);
   if (sh?.read.length) notes.push(`(show를 고쳐 읽음: ${sh.read.join(', ')})`);
   if (sh?.unknown.length) notes.push(`(show의 ${sh.unknown.map((x) => `'${x}'`).join(', ')}는 모르는 칸 — 뺌${sel ? '' : ', 남는 칸이 없어 모든 칸을 냄'}; 쓸 수 있는 것: ${NEAR_SHOW.join(', ')})`);
-  // I7: many events in the circle (the base and its surroundings) — the main ones, the rest counted
-  const fold = nearFarmKey && sel?.has('goal') && !sel.has('events') && !sh.unknown.length && evs.length > WIDE_CAP
-    && (q.radius == null || (Number.isFinite(+q.radius) && +q.radius >= 0)) ? farmFold(ctx, evs, nearFarmKey) : null;
-  const lines = [...notes, ...ext, ...compactLines(ctx, ranked(ctx, evs), '더 작은 radius 또는 {"q":"when","ago_min":[분,분],"kind":"종류"}', WIDE_CAP, keepKind, sel ? { named, dropEmpty: true, fold, read: opts } : { read: opts })];
-  // B4: the heard lines as B1 sections, after the B1a ones (hits: the B1a entries and every heard line)
-  const nB1 = b1Count(b1), heardOn = !sel || sel.has('heard');
-  if (heardOn) b1.push(...heardSection(ctx, pt.area ? `${pt.name} — 말한 자리가 이 지역(내 기록의 같은 16칸 묶음 지역으로 추정)` : `${pt.name} 둘레 ${rad}타일 — 말한 자리가 이 둘레`, heard));
-  const r = { text: `${sum}\n${lines.join('\n')}`.trim(), hits: evs.length + ext.length + nB1 + (heardOn ? heard.length : 0), b1 };
+  const draw = (r) => `${evLine(ctx, r, opts)}${pt.area && !r.area ? ' (장소 추정)' : ''}`;
+  const heardOn = !sel || sel.has('heard');
+  const saidIn = pt.area ? `${pt.name} — 말한 자리가 이 지역(내 기록의 같은 16칸 묶음 지역으로 추정)` : `${pt.name} 둘레 ${rad}타일 — 말한 자리가 이 둘레`;
+  // the heard lines (the people's and the notices apart) take their turn among the event kinds
+  const said = heardOn ? [['heard', heard.filter((h) => !h.notice)], ['notice', heard.filter((h) => h.notice)]].filter(([, hs]) => hs.length).map(([kind, hs]) => ({ kind, n: hs.length, lines: heardSection(ctx, saidIn, hs) })) : [];
+  const lines = [...notes, ...ext, ...now, ...kindGroups(ctx, evs, draw, said)];
+  const r = { text: `${sum}\n${lines.join('\n')}`.trim(), hits: evs.length + ext.length + b1Count(now) + (heardOn ? heard.length : 0) };
   return sel ? { ...r, show: [...sel] } : r;
 }
 
@@ -1291,17 +1290,17 @@ function qNear(ctx, q, opts) {
 // and when's kind write them (goal_end, chat, …), the Korean names; plural s. Unknown values are dropped and said; none
 // left (or [] / '') = no show: everything, as before.
 export const NEAR_SPATIAL = ['chest', 'station', 'ore', 'find', 'water', 'farm', 'blocked', 'dead_end', 'avoid', 'visited'];   // find: 희귀 자연 채집물 (2026-11-23)
-const NEAR_EVENTS = { down: ['down'], fight: ['fight', 'boss_seen', 'boss_kill'], goal: ['goal_end'], talk: ['chat', 'order'], eat: ['eat'], area: ['area_enter'], avoid: ['avoid_set', 'avoid_clear'], base_set: ['base_set'] };
-export const NEAR_SHOW = [...NEAR_SPATIAL, 'down', 'fight', 'goal', 'talk', 'eat', 'area', 'base_set', 'events', 'heard'];
+const NEAR_EVENTS = { item: ['item_first', 'item_from'], act: ['act'], down: DOWN_KINDS, back_up: ['back_up'], fight: ['fight', ...BOSS_KINDS], goal: ['goal_end'], start: ['goal_start', 'goal_continue'], plan: ['plan_result'], problem: ['problem'], talk: ['chat', 'order'], eat: ['eat'], area: ['area_enter'], avoid: ['avoid_set', 'avoid_clear'], base_set: ['base_set'] };
+export const NEAR_SHOW = [...NEAR_SPATIAL, 'item', 'act', 'down', 'back_up', 'fight', 'goal', 'start', 'plan', 'problem', 'talk', 'eat', 'area', 'base_set', 'events', 'heard'];
 const SHOW_ALIAS = {
-  goal_end: 'goal', goal_start: 'goal', chat: 'talk', order: 'talk', area_enter: 'area', boss_seen: 'fight', boss_kill: 'fight', boss: 'fight',
+  item_first: 'item', item_from: 'item', plan_result: 'plan', goal_end: 'goal', goal_start: 'start', goal_continue: 'start', chat: 'talk', order: 'talk', area_enter: 'area', boss_seen: 'fight', boss_kill: 'fight', boss_left: 'fight', boss_absent: 'fight', boss: 'fight', down_loss: 'down', down_back: 'down',
   avoid_set: 'avoid', avoid_clear: 'avoid', notice: 'heard', deadend: 'dead_end', 'dead-end': 'dead_end', event: 'events',
   상자: 'chest', 제작대: 'station', 광석: 'ore', 물: 'water', 물가: 'water', 밭: 'farm', 막힌길: 'blocked', 막다른길: 'dead_end', 피할곳: 'avoid',
   가본적: 'visited', 쓰러짐: 'down', 싸움: 'fight', 목표: 'goal', 말: 'talk', 지시: 'talk', 먹음: 'eat', 지역: 'area', 사건: 'events', 들은말: 'heard',
-  채팅창알림: 'heard', 기지정함: 'base_set', 채집물: 'find', 희귀: 'find', 희귀채집물: 'find',
+  채팅창알림: 'heard', 기지정함: 'base_set', 처음얻음: 'item', 얻은것: 'item', 행동: 'act', 다시일어남: 'back_up', 시작: 'start', 판단: 'plan', 문제보고: 'problem', 채집물: 'find', 희귀: 'find', 희귀채집물: 'find',
 };
 // the Korean names written with a space, read as one word before the split at spaces
-const SHOW_SPACED = /막힌 길|막다른 길|피할 곳|가 본 적|가본 적|들은 말|채팅창 알림|기지 정함|희귀 채집물/g;
+const SHOW_SPACED = /막힌 길|막다른 길|피할 곳|가 본 적|가본 적|들은 말|채팅창 알림|기지 정함|처음 얻음|얻은 것|다시 일어남|문제 보고|희귀 채집물/g;
 export function nearShow(v) {
   if (v == null || v === '' || (Array.isArray(v) && !v.length)) return null;
   const toks = (Array.isArray(v) ? v : [v]).flatMap((x) => String(x ?? '').replace(SHOW_SPACED, (m) => m.replace(/\s/g, '')).split(/[,·|\s]+/)).map((x) => x.trim()).filter(Boolean);
@@ -1317,6 +1316,9 @@ export function nearShow(v) {
   if (!toks.length) return null;
   return { names: names.size ? names : null, unknown, read };
 }
+
+// the order things happened in: an event settled later than it was seen is written after others that came later
+const byTime = (a, b) => a.play - b.play || a.id - b.id;
 
 function qWhen(ctx, q, opts) {
   // B12 (memTime on): t — the events and heard lines of that real-time range (with ago_min too: both); without ago_min the
@@ -1345,7 +1347,7 @@ function qWhen(ctx, q, opts) {
   if (kinds) { const known = whenKnown(ctx), bad = kinds.filter((k) => !known.has(k)); if (bad.length) return { text: `when의 kind ${bad.map((x) => `'${x}'`).join(', ')}: 이런 종류는 없음. 쓸 수 있는 것: ${WHEN_KIND_HELP}`, hits: 0, err: 'arg' }; }
   let tUnk = 0;
   const inTr = !tr ? () => true : (t) => { if (!(t > 0)) { tUnk++; return false; } return inT(tr, t); };
-  const list = oneMeal(ctx, ctx.store.rows().filter((r) => inAgo(r) && r.kind !== 'session_start' && r.kind !== 'session_end' && (!kinds || kinds.includes(r.kind)) && inTr(r.t)));
+  const list = oneMeal(ctx, ctx.store.rows().filter((r) => inAgo(r) && r.kind !== 'session_start' && r.kind !== 'session_end' && (!kinds || kinds.includes(r.kind)) && inTr(r.t))).sort(byTime);
   opts = { ...opts, visible: r => inAgo(r) && (!tr || inT(tr, r.t)) };
   // B4: the heard lines of the window (not with a kind filter that does not name "heard"), in time order, apart
   // (kind "heard": the people's lines, "notice": the chat window's notices — then every kind, the game's and the command
@@ -1356,8 +1358,9 @@ function qWhen(ctx, q, opts) {
   const inWin = !tr ? inAgoH : (h, x) => inAgoH(h, x) && inT(tr, h.t);
   const heard = [...heardRows(ctx, (h, x) => inWin(h, x) && (!kinds || kinds.includes(x.notice ? 'notice' : 'heard'))), ...(kinds?.includes('notice') ? heardExtra(ctx, inWin) : [])].sort(heardOrder).reverse();
   const span = !real ? `${ago(ctx.play, from)}~${ago(ctx.play, to)}` : `${clockRel(rFrom, nowMs(ctx))}~${clockRel(rTo, nowMs(ctx))}(실제 시각)`;
-  const sum = !tr ? `${span}: 사건 ${list.length}개, 시간순`
-    : `${tHead(tr, tUnk, ctx)}${Number.isFinite(from) ? ` · ${span}과 겹치는 것` : ''}: 사건 ${list.length}개, 시간순`;
+  const n = `사건 ${list.length}개${list.length ? `(${kindCounts(list)})` : ''}, 시간순`;
+  const sum = !tr ? `${span}: ${n}`
+    : `${tHead(tr, tUnk, ctx)}${Number.isFinite(from) ? ` · ${span}과 겹치는 것` : ''}: ${n}`;
   // 검색 결과 보강 (2026-11-12): what it was doing as the window began — the start of the goal attempt going on then,
   // which lies before the window. Not with a kind filter (the question then is about those kinds only). (B12 t: the play at
   // the range's start, when the records know it; 기억고침묶음 1: the real window's start too)
@@ -1365,28 +1368,22 @@ function qWhen(ctx, q, opts) {
   const gAt = !tr ? from1 : Math.max(Number.isFinite(from) ? from1 : -Infinity, playAt(ctx, tr.from)?.play ?? -Infinity);
   const g = kinds ? null : goalAt(ctx, gAt);
   const pre = g ? [`(이 구간 앞에 시작해 이어지던 목표) ${evLine(ctx, g)}`] : [];
-  // I7: a window without a kind and many lines — the main ones in time order, the rest counted
-  const body = kinds ? list.map((r) => evLine(ctx, r, opts)) : compactLines(ctx, list, '종류만 보려면 같은 구간에 "kind":"fight|plan_result|chat" 등, 또는 더 좁은 ago_min', WIDE_CAP, keepKind, { read: opts });
-  // without a kind (a wide window: the main events are compacted too), the latest HEARD_SHOW of each section and the rest
-  // counted with the query that lists them all; with "kind":"heard" / "notice", every one
-  // (review-B4 L-4: a notice window that reaches back past the oldest game / command notice kept says how many are gone;
-  // memsmallfix review 하-2: the oldest kept in the file, before the Q4 filter — not the oldest one it was there for)
-  const lostW = (() => { if (!kinds?.includes('notice') || !ctx.heard || !ctx.heard.lost()) return 0; const t0 = ctx.heard.extraFrom(), r0 = real ? rFrom : realOf(ctx, from), f = tr ? Math.max(tr.from, Number.isFinite(from) ? r0 ?? -Infinity : -Infinity) : r0; return t0 != null && f != null && f < t0 ? ctx.heard.lost() : 0; })();
-  const hl = heardWindow(ctx, heard, kinds ? HEARD_KIND : HEARD_SHOW, lostW);
+  const body = list.map((r) => rowLine(ctx, r, opts));
+  const hl = heardWindow(ctx, heard);
   // the heard lines: B1 sections after the old text as it was (its last line too: empty when no event was in the window)
   return { text: `${sum}\n${[...pre, ...body].join('\n')}`, hits: list.length + heard.length, b1: hl };
 }
 
 // 기억고침묶음 3: when's kind names — the records' own event kinds (as written, and any kind the store holds), heard / notice, and
 // near's event sections (NEAR_EVENTS, read by fixFields into the kinds they mean)
-const WHEN_OWN = ['down', 'fight', 'boss_seen', 'boss_kill', 'goal_start', 'goal_end', 'goal_continue', 'area_enter', 'base_set', 'item_first', 'plan_result', 'eat', 'back_up', 'chat', 'order', 'problem', 'avoid_set', 'avoid_clear', 'heard', 'notice'];
-const WHEN_KIND_HELP = 'down, fight, goal, talk, eat, area, avoid, base_set, events(거르지 않음), heard(들은 말), notice(채팅창 알림) — near의 사건 칸 이름. 기록의 종류 이름(goal_end, goal_start, chat, order, plan_result, item_first, boss_seen …)도 됨';
+const WHEN_OWN = [...DOWN_KINDS, 'fight', ...BOSS_KINDS, 'goal_start', 'goal_end', 'goal_continue', 'area_enter', 'base_set', 'item_first', 'item_from', 'plan_result', 'eat', 'back_up', 'chat', 'order', 'problem', 'act', 'avoid_set', 'avoid_clear', 'heard', 'notice'];
+const WHEN_KIND_HELP = 'item, act, down, back_up, fight, goal, start, plan, problem, talk, eat, area, avoid, base_set, events(거르지 않음), heard(들은 말), notice(채팅창 알림) — near의 사건 칸 이름. 기록의 종류 이름(goal_end, goal_start, chat, order, plan_result, item_first, boss_seen …)도 됨';
 function whenKnown(ctx) { const k = new Set(WHEN_OWN); for (const r of ctx.store.rows()) k.add(r.kind); return k; }
 // the value of when's kind read (fixFields): a near event section name -> the kinds it means (NEAR_EVENTS; "fight" = fight and the
 // boss lines, as near shows them), "events" -> no kind at all, a name with an obvious meaning (plural s, the Korean names of
 // near's sections, boss, event) -> that one; each reading said (vnotes). A name not known is left as it is (qWhen: err 'arg').
 // (검수 반영 사소-6: '말' could be talk or heard — not read; '지시' is order alone; 'boss' the boss lines alone)
-const WHEN_ALIAS = { boss: 'boss_seen|boss_kill', event: 'events', 쓰러짐: 'down', 싸움: 'fight', 목표: 'goal', 대화: 'talk', 지시: 'order', 먹음: 'eat', 지역: 'area', 사건: 'events', 들은말: 'heard', 채팅창알림: 'notice', 알림: 'notice', 피할곳: 'avoid', 기지정함: 'base_set', 판단: 'plan_result' };
+const WHEN_ALIAS = { boss: BOSS_KINDS.join('|'), event: 'events', 쓰러짐: 'down', 싸움: 'fight', 목표: 'goal', 대화: 'talk', 지시: 'order', 먹음: 'eat', 지역: 'area', 사건: 'events', 들은말: 'heard', 채팅창알림: 'notice', 알림: 'notice', 피할곳: 'avoid', 기지정함: 'base_set', 판단: 'plan_result' };
 function whenKindRead(v, notes) {
   const toks = String(v).replace(/들은 말|채팅창 알림|피할 곳|기지 정함/g, (m) => m.replace(/\s/g, '')).split(/[|,·\s]+/).map((x) => x.trim()).filter(Boolean);
   const out = []; let all = false;
@@ -1400,6 +1397,30 @@ function whenKindRead(v, notes) {
     for (const k of ks) if (!out.includes(k)) out.push(k);
   }
   return all ? null : out.join('|');
+}
+
+// the decisions that followed an instruction and the attempts it set, or the instruction a decision followed: only what the
+// records tie together (runLinks) — the same report number alone does not
+function orderLinks(ctx, r, read) {
+  if (r.kind !== 'order' && r.kind !== 'plan_result') return [];
+  const link = read.links();
+  if (r.kind === 'plan_result') return [...link.groups.values()].filter((g) => g.plans.includes(r)).map((g) => `이 판단이 따른 지시: ${evLine(ctx, g.orders[0])}`);
+  const g = link.owner.get(r);
+  return [...(g?.plans || []).map((p) => `이 지시를 따른 판단: ${evLine(ctx, p)}`), ...(g?.rs || []).map((u) => `이 지시로 한 시도: ${runLine(ctx, u, false, read)}`)];
+}
+// the events right before and after one (goal starts left out: their ends say it), and the fight before them when none is among them
+const AROUND = 3;
+function around(ctx, r, read) {
+  const rows = [...ctx.store.rows()].sort(byTime), i = rows.indexOf(r), ok = (x) => x.kind !== 'goal_start', before = [], after = [];
+  for (let j = i - 1; j >= 0 && before.length < AROUND; j--) if (ok(rows[j])) before.unshift(rows[j]);
+  for (let j = i + 1; j < rows.length && after.length < AROUND; j++) if (ok(rows[j])) after.push(rows[j]);
+  if (![...before, ...after].some((x) => x.kind === 'fight')) {
+    const from = before.length ? rows.indexOf(before[0]) : i;
+    for (let j = from - 1; j >= 0; j--) if (rows[j].kind === 'fight') { before.unshift(rows[j]); break; }
+  }
+  const one = (x, s) => { const gap = x.t > 0 && r.t > 0 ? Math.abs(x.t - r.t) : 0; return `${gap ? gapText(s * gap) : s < 0 ? '바로 앞' : '바로 뒤'} ${evLine(ctx, x, read)}`; };
+  const l = [...before.map((x) => one(x, -1)), ...after.map((x) => one(x, 1))];
+  return l.length ? ['[앞뒤 사건] 더 가려면 끝 사건을 다시 follow', ...l] : [];
 }
 
 function qFollow(ctx, q, opts) {
@@ -1422,6 +1443,8 @@ function qFollow(ctx, q, opts) {
     const lines = [evLine(ctx, r, read), ...r.keys.map((k) => `이어짐: ${k} ${keyName(ctx, k)}`), ...(r.about || []).map((k) => `다룬 것: ${k} ${keyName(ctx, k)}`),
       ...(r.named || []).filter((k) => al.has(k)).map((k) => `말에 나온 것: ${k} ${keyName(ctx, k)}`)];
     if (r.run && showEnd) lines.push(`목표 시도: r:${r.run} ${ctx.store.run(r.run) ? runLine(ctx, ctx.store.run(r.run), false, read) : '(진행 중이거나 끝 기록 없음)'}`);
+    if (!kinds) lines.push(...orderLinks(ctx, r, read), ...around(ctx, r, read));
+    if (!kinds) { const s = storedLine(ctx, r, ctx.store.raw(r.id), read); if (s) lines.push(s); }
     // B1b: names in its own words (L10; what it may see only) and the goals of the plan (L11, {"q":"goal","key":"g:…"}
     // opens each), as sections after the old lines
     const sn = LINKS.text ? (r.selfNamed || []).filter((k) => al.has(k)) : [], pk = LINKS.text ? r.planKeys || [] : [];
@@ -1450,8 +1473,10 @@ function qFollow(ctx, q, opts) {
     if (instruction) lines.push(`(${link.uncertain.has(u.run) ? '실행 중 종료된 지시, 실적 귀속 미확정' : '이 시도의 지시'}) ${evLine(ctx, instruction)}`);
     else if (link?.uncertain.has(u.run)) lines.push('(부탁별 귀속 미확정)');
     for (const r of acts) lines.push(evLine(ctx, r, read));
+    const end = !kinds && u?.ev != null ? ctx.store.row(u.ev) : null, s = end ? storedLine(ctx, end, ctx.store.raw(end.id), read) : '';
+    if (s) lines.push(s);
     if (talk.length) lines.push(`[그 시도 중에 한 말·판단 ${talk.length} — 그 시도에 관한 말이라는 뜻은 아님]`, ...talk.map((r) => evLine(ctx, r, read)));
-    return { text: lines.join('\n'), hits: l.length, b1: nearbySection(ctx, u && showEnd ? [u] : []) };
+    return { text: lines.join('\n'), hits: l.length, b1: [...nearbySection(ctx, u && showEnd ? [u] : []), ...(kinds ? [] : touchedSection(ctx, m[1]))] };
   }
   // B4: one heard line ([h:<sess>.<seq>] of the 들은 말 sections): the line, who said it to whom, the names in it
   if (ctx.heard && (m = id.match(/^h:(.+)$/))) {
@@ -1471,7 +1496,7 @@ function qFollow(ctx, q, opts) {
   if (t.keys[0].startsWith('tile:')) return qNear(ctx, { place: t.keys[0] }, opts);
   // memory relations only: game relations of an o: node are shown by the game query
   const l = oneMeal(ctx, t.keys.flatMap((k) => ctx.store.byKey(k)).filter((r) => !rel || rel.includes(r.kind) || (rel.includes('goal') && r.kind === 'goal_end')));
-  return { text: `${t.keys.map((k) => `${k} ${keyName(ctx, k)}`).join(', ')}의 기억 관계 ${l.length}개(최신 먼저)\n${[...l].sort((a, b) => b.play - a.play).map((r) => evLine(ctx, r, opts)).join('\n')}`, hits: l.length };
+  return { text: `${t.keys.map((k) => `${k} ${keyName(ctx, k)}`).join(', ')}의 기억 관계 ${l.length}개(최신 먼저)\n${[...l].sort((a, b) => b.play - a.play).map((r) => rowLine(ctx, r, opts)).join('\n')}`, hits: l.length };
 }
 
 const oneLine = text => text.replace(/\s+/g, ' ').trim();
@@ -1508,7 +1533,7 @@ function firstFindTitle(ctx, lines) {
   return '';
 }
 
-function qGame(ctx, q, { autoSpeech = false, ruleHistory, onGameResult } = {}) {
+function qGame(ctx, q, { ruleHistory, onGameResult } = {}) {
   if (!ctx.game) return { text: '게임 자료 없음: game 질의를 할 수 없음', hits: 0, err: 'nodata' };
   const op = q.op;
   if (!['how', 'uses', 'station', 'find', 'rule'].includes(op)) return { text: 'game의 op는 how(얻는 법)·uses(쓰임·효과·세트·업그레이드)·station(제작대 목록)·find(이름·장착 칸·효과 낱말·세트로 찾기)·rule(게임 규칙: 스폰·기지 안전·적 길·벽 부수기, target은 낱말)', hits: 0, err: 'arg' };
@@ -1517,13 +1542,12 @@ function qGame(ctx, q, { autoSpeech = false, ruleHistory, onGameResult } = {}) {
   if (op === 'rule') {   // general game rules: open to every character, target optional (none: the list)
     const lines = kg.rule(ctx.game, target, view, { compactMiss: true });
     if (!lines.length) {
-      if (autoSpeech) return { text: '이 낱말에 맞는 공개 규칙 없음', hits: 0 };
       const last = ruleHistory?.last;
       const prior = last ? ` 직전 성공 '${last.target}'${last.title ? ` (첫 제목 ‘${last.title}’)` : ''}.` : '';
       return { text: `게임 규칙 '${oneLine(target)}' 0건.${prior} 목차는 game.rule의 target을 비워서 조회.`, hits: 0 };
     }
     const hits = lines.filter((l) => l.startsWith('r:')).length;
-    if (!autoSpeech && target && hits) {
+    if (target && hits) {
       const key = lines[0].split(' ')[0];
       const title = oneLine(ctx.game.nodes[key]?.title || '');
       const visible = publicGameText(ctx, target);
@@ -1537,38 +1561,35 @@ function qGame(ctx, q, { autoSpeech = false, ruleHistory, onGameResult } = {}) {
   target = target.split(/([,，、])/).map((x) => x.replace(/^(\s*)n:\s*(?=\S)/, '$1')).join('');
   if (op === 'find') {   // names, equipment slots, effect words, sets (kg.search); open things only
     const r = kg.search(ctx.game, target, view);
-    if (!autoSpeech && onGameResult && r.hits && publicGameText(ctx, target)) {
+    if (onGameResult && r.hits && publicGameText(ctx, target)) {
       const title = firstFindTitle(ctx, r.lines);
       onGameResult(gameResult(op, target, r.lines, `${r.hits}건${title ? ` · 첫 결과 ${title}` : ''}`));
     }
     return { text: r.lines.join('\n'), hits: r.hits };
   }
   const answer = ({ key, lines, ...r }) => {
-    if (!autoSpeech && onGameResult && key && lines.length && ctx.game.nodes[key]) {
+    if (onGameResult && key && lines.length && ctx.game.nodes[key]) {
       const recipe = op === 'how' && lines.find(l => l.startsWith('만드는 곳:'));
       const summary = `${objName(ctx, key)} · ${recipe || lines[0]}`;
       if (publicGameText(ctx, summary)) onGameResult(gameResult(op, key, lines, summary));
     }
     return r;
   };
-  // several targets in one query ("o:8672, o:8758" or names with commas): each one's answer, up to GAME_MULTI
+  // several targets in one query ("o:8672, o:8758" or names with commas): each one's answer
   const targets = target.split(/[,，、]/).map((x) => x.trim()).filter(Boolean);
   // station too (2026-11-12: 'station "구리 작업대, 구리 모루"' was one name and failed); the same thing named twice
   // ("빨강 슬라임,AggressiveSlimeBlob") is answered once
   if (targets.length > 1) {
-    const listMax = Math.max(3, Math.floor(kg.QUERY_LINES / Math.min(targets.length, GAME_MULTI)));
     const seen = new Set();
-    const rs = targets.slice(0, GAME_MULTI).map((t) => gameOne(ctx, op, t, view, listMax)).filter((r) => { const h = r.text.split('\n')[0]; if (seen.has(h)) return false; seen.add(h); return true; }).map(answer);
-    if (targets.length > GAME_MULTI) rs.push({ text: `(대상 ${targets.length}개 가운데 앞의 ${GAME_MULTI}개만 함)`, hits: 0 });
+    const rs = targets.map((t) => gameOne(ctx, op, t, view)).filter((r) => { const h = r.text.split('\n')[0]; if (seen.has(h)) return false; seen.add(h); return true; }).map(answer);
     return { text: rs.map((r) => r.text).join('\n'), hits: rs.reduce((a, r) => a + r.hits, 0), err: rs.every((r) => r.err) ? rs[0].err : undefined };
   }
   return answer(gameOne(ctx, op, target, view));
 }
-const GAME_MULTI = 6;
 // (반영 확인 1: not '본 적 없는 것' — the character may have said the thing itself, e.g. 폭발벽 in play2)
 const closedText = (target) => `'${target}'를 하나로 정하지 못함 (열린 것 가운데 없음)\n이 캐릭터의 열린 게임 지식에 없음(열리지 않음)`;
 
-function gameOne(ctx, op, target, view, listMax = kg.LIST_MAX) {
+function gameOne(ctx, op, target, view) {
   if (op !== 'station') {
     const set = kg.namedSet(ctx.game, target, view);
     if (set) return { text: kg.setLine(ctx.game, set, view), hits: 1 };
@@ -1586,7 +1607,7 @@ function gameOne(ctx, op, target, view, listMax = kg.LIST_MAX) {
   if (!k && op !== 'station' && kg.isListWord(ctx.game, target)) {
     // a slot or set word, not a name ('반지' with uses, trial 2026-11-09): answer as find does. Names that match
     // several things keep the list of similar names below (review 2026-11-10: '광석').
-    const r = kg.search(ctx.game, target, view, { max: listMax });
+    const r = kg.search(ctx.game, target, view);
     if (r.hits) return { text: [`'${target}'는 이름 하나가 아니라 목록으로 답함(find와 같음)`, ...r.lines].join('\n'), hits: r.hits };
   }
   // a rule word ('강화', '업그레이드'): point at the rules too (review: 'uses 강화' gave '강화된 공업용 상자' only)
@@ -1616,19 +1637,20 @@ function qFind(ctx, q, opts) {
   if (tr) opts = { ...opts, visible: r => inT(tr, r.t) };
   // spaces do not matter (2026-11-12: "구리검" finds "구리 검" and the other way round)
   const ts = squash(t), inc = (x) => { const s = lc(x); return s.includes(t) || (!!ts && squash(s).includes(ts)); };
+  // an attempt: why it ended, for whom, and the things and places of what it did
+  const runWords = (r) => { const u = r.kind === 'goal_end' ? ctx.store.run(r.run) : null; return u ? [u.cause, u.to, ...(u.acts || []).flatMap((a) => [a.item, a.item && keyName(ctx, ctx.store.objKey(itemName(a.item))), a.where])] : []; };
   const m2off = (r) => !LINKS.heard && (r.kind === 'avoid_set' || r.kind === 'avoid_clear');   // (memall: off = f1e55448, which read no fields of them)
-  const hit = (r) => [r.text, r.from, r.cause, m2off(r) ? null : r.why, r.say, r.reason, r.key, r.goal, r.kind, m2off(r) ? null : r.what].some((x) => x && inc(x)) || r.keys.some((k) => inc(keyName(ctx, k))) || (r.about || []).some((k) => inc(keyName(ctx, k)));
+  const hit = (r) => [r.text, r.from, r.cause, m2off(r) ? null : r.why, r.say, r.reason, r.key, r.goal, r.kind, m2off(r) ? null : r.what, ...runWords(r)].some((x) => x && inc(x)) || r.keys.some((k) => inc(keyName(ctx, k))) || (r.about || []).some((k) => inc(keyName(ctx, k)));
   let tUnk = 0;
   const l = oneMeal(ctx, ctx.store.rows().filter(!tr ? hit : (r) => { if (!hit(r)) return false; if (!(r.t > 0)) { tUnk++; return false; } return inT(tr, r.t); }));
   const said = l.filter((r) => (r.src === 'llm' || r.kind === 'plan_result') && !(r.kind === 'chat' && r.role === 'host')), obs = l.filter((r) => !said.includes(r));
   const b1 = spatialFind(ctx, t, inc), nB1 = b1Count(b1);   // B1a: the spatial memory the words name, as sections after all the old lines
   // B4: heard lines with the word (in the words, or the speaker / the members it was said to), latest first, as B1
   // sections after the B1a ones; the game's notices too (a word asked for), never the answers to /ai commands
-  // (the latest HEARD_FIND: a common word is in hundreds of heard lines, unlike the character's own events)
   const hw = (h) => inc(h.text) || inc(h.from) || h.toNames.some(inc);
   const heard = [...heardRows(ctx, hw), ...heardExtra(ctx, (h) => inc(h.text), ['game'])].sort(heardOrder);
-  b1.push(...heardSection(ctx, `'${String(q.text).replace(/\s+/g, ' ')}' 낱말이 든 것`, heard, HEARD_FIND, '더 좁은 낱말, 또는 {"q":"about","target":"p:말한 이"}·{"q":"when","ago_min":[분,분],"kind":"heard"}', heard.some((x) => x.notice && EXTRA_KINDS.includes(x.h.noticeKind)) ? ctx.heard.lost() : 0));
-  return { text: `${tr ? `(${tHead(tr, tUnk, ctx)} — 사건 줄만 이 구간, 끝의 [ ] 칸은 그대로)\n` : ''}'${q.text}': 관찰 ${obs.length}, 전에 한 말 ${said.length}\n${[...ranked(ctx, obs), ...ranked(ctx, said)].map((r) => evLine(ctx, r, opts)).join('\n')}`, hits: l.length + nB1 + heard.length, b1 };
+  b1.push(...heardSection(ctx, `'${String(q.text).replace(/\s+/g, ' ')}' 낱말이 든 것`, heard));
+  return { text: `${tr ? `(${tHead(tr, tUnk, ctx)} — 사건 줄만 이 구간, 끝의 [ ] 칸은 그대로)\n` : ''}'${q.text}': 관찰 ${obs.length}, 전에 한 말 ${said.length}\n${[...ranked(ctx, obs), ...ranked(ctx, said)].map((r) => rowLine(ctx, r, opts)).join('\n')}`, hits: l.length + nB1 + heard.length, b1 };
 }
 
 const Q = { about: qAbout, goal: qGoal, near: qNear, when: qWhen, follow: qFollow, game: qGame, find: qFind };
@@ -1639,7 +1661,7 @@ export const QUERY_NAMES = Object.keys(Q);
 const FIELD_ALIAS = {
   ...itemQueryFields,
   near: { place: ['target', 'tile', 'at', 'where', 'key'], radius: ['r', 'range', 'dist', 'distance'], show: ['sections', 'include', 'only', 'kinds', 'kind'] },   // show: near-선택조회
-  find: { text: ['target', 'query', 'word', 'key', 'name', 'q2'] },
+  find: findQueryFields,
   when: { ago_min: ['ago', 'minutes', 'min', 'range', 'ago_mins'] },
 };
 function fixFields(q) {
@@ -1671,160 +1693,153 @@ function withB1(r) {
   return b1.length ? { ...o, text: `${o.text}${o.text.endsWith('\n') || !o.text ? '' : '\n'}${b1.join('\n')}` } : o;
 }
 
-// One query -> {text, hits, err}. Never throws. sections false (memall: the front's old path while memFrontNew is off):
-// the old result only, without the B1 / B4 sections — the text the result had before them, byte for byte (memgraph-compat)
-// 기억 SQLite B11 (N2, design 2.5; U10: runQueries keeps only text and its log fields, so lines is never serialised): with
-// ctx.memTime === true (B12's switch; never true before it) the result carries lines — every event, attempt and heard line
-// drawn ({text, kind, id|run|h, t, play}; near's show filter applies by itself: a line not drawn is not there)
+// One query -> {text, hits, err}. Never throws.
 export function runQuery(ctx, q, opts = {}) {
-  if (ctx?.memTime !== true) return runQuery0(ctx, q, opts);
-  const before = ctx._lines; ctx._lines = [];
-  try { const r = runQuery0(ctx, q, opts); return { ...r, lines: ctx._lines }; }
-  finally { ctx._lines = before; }
-}
-function runQuery0(ctx, q, opts = {}) {
   if (q?._nameError) return { text: typeof q._nameError === 'string' ? q._nameError : '품목 이름을 확인할 수 없음', hits: 0, err: 'name' };
   if (!opts.links) opts = recallOptions(ctx, opts);
-  // A goal may be prepared before an earlier near. Each result is capped
+  // A goal may be prepared before an earlier near. Each result is paged
   // independently, so a completion in one cannot consume another's note.
   let storeNoted = false;
   opts = { ...opts, firstStore() { if (storeNoted) return false; storeNoted = true; return true; } };
-  const { sections = true } = opts;
   try {
     if (!q || typeof q !== 'object' || Array.isArray(q)) return { text: '질의는 {"q": 이름, ...} 꼴의 객체', hits: 0, err: 'shape' };
     const f = Q[q.q];
     if (!f) return { text: `모르는 q '${q.q}'. 쓸 수 있는 것: ${QUERY_NAMES.join(', ')}`, hits: 0, err: 'q' };
     const fx = fixFields(q);
     const r0 = f === qGoal ? qGoal(ctx, fx.q, null, opts) : f(ctx, fx.q, opts);
-    const r = sections ? withB1(r0) : (({ b1, ...o }) => o)(r0 || {});
+    const r = withB1(r0);
     // (기억고침묶음 3 (다): a value read another way is said on its own line, after the field names')
     const head = `${fx.notes.length ? `(칸 이름을 고쳐 읽음: ${fx.notes.join(', ')})\n` : ''}${fx.vnotes.length ? `(값을 고쳐 읽음: ${fx.vnotes.join(', ')})\n` : ''}`;
     return head ? { ...r, text: `${head}${r.text}`, ...(fx.notes.length ? { fixed: fx.notes } : {}), ...(fx.vnotes.length ? { fixed_values: fx.vnotes } : {}) } : r;
   } catch (e) { return { text: `질의를 처리하지 못함: ${String(e.message || e)}`, hits: 0, err: 'error' }; }
 }
 
-// 기억 SQLite B11 (design 2.6; design-v3 3.4-5): the sentences for the new fields (곁, 이어짐), put nowhere yet (the first-call
-// instructions and brief.md are not changed). B12 (D9, design-v3 3.5): t — put into the when line of the first-call
-// instructions (front.mjs QUERY_SYS_1111 / QUERY_SYS_ALL) and of brief.md (bridge.mjs) while memTime is on only (withTimeHelp)
-export const QUERY_HELP = Object.freeze({
-  nearby: 'goal·about·follow r: 결과 끝의 [곁 · …] 섹션: 보인 시도마다 끝날 때 10타일 안에 있던 사람(호스트는 "(호스트)"), "아무도 없음", 기록이 없으면 "곁 기록 없음".',
-  follow_links: 'follow e: 결과 끝의 [이어짐 · …] 섹션: 그 사건이 다룬 피할 곳과 그 사건이 속한 시도 끝의 곁.',
-  t: '실제 시각 구간으로 좁히려면 when·about·find에 "t": ["11/16 09:00", "11/16 12:00"]를 더한다(ago_min 없이 t만 써도 된다). t는 절대 시각만 받는다: "11/16 13:45"(그 분), "11/16"(그날 하루), 유닉스 초. 값 하나만 쓰면(["11/16"]) 그 분·그날 하루 전체다. 오늘·어제·지금 같은 낱말은 받지 않으니 목차 머리의 지금 시각을 보고 날짜로 쓴다. 결과 줄의 때는 실제 시각 기준이다: 83분 전·3시간 전(오늘), 어제 23:10, 11/14 20:05. when의 ago_min·goal의 before도 지금 실제 시각에서 잰다',
-});
-// the t sentence after the when line of an instruction text (the first line starting with `start`); the text unchanged when
-// that line is not there (a test checks every place has it)
-export function withTimeHelp(text, start) {
-  const i = text.indexOf(`\n${start}`);
-  if (i < 0) return text;
-  const e = text.indexOf('\n', i + 1);
-  return `${text.slice(0, e < 0 ? text.length : e)}. ${QUERY_HELP.t}${e < 0 ? '' : text.slice(e)}`;
+// How the queries are written: the one text of it, in the front's system text, brief.md and strategy-brief.md
+// ({{query_guide}}). The verbs and the sections are the tables' own.
+const GUIDE_MARK = '{{query_guide}}';
+export function queryGuide() {
+  const verbs = Object.keys(GOAL_VERBS), bare = verbs.filter((v) => GOAL_VERBS[v][0] === 'none');
+  return `질의(JSON 객체. 여럿을 한 배열로):
+- {"q": "about", "target": "글러치 상자"}: 그 적·물건·장소와 겪은 일 전부. target은 이름이나 키(o:3050, area:Larva, tile:-80,112). 이름이 여럿에 걸리면 비슷한 이름을 알려 주니 그 가운데 하나로 다시 묻는다. 물건이면 처음 얻은 자리와 얻은 출처(무엇에게서 떨어졌는지, 어느 상자에서 꺼냈는지, 어디서 만들었는지)와 든 상자, 광석·제작대면 기억한 자리와 마지막으로 본 때, 보스면 만난 자리, 쓰러진 자리, 가 보니 없던 자리와 처치 상자가 나오고, 내 말·판단·들은 말에 나온 것도 붙는다. target을 비우면 겪은 적·장소·사람의 목록이 나온다
+- {"q": "about", "target": "p:이름"}: 그 사람(캐릭터 이름만 써도 된다)과 겪은 일. 부탁받은 일(그 사람이 실제로 한 말 → 세운 목표 → 결과), 주고받은 것, 함께 한 일, 나눈 말, 함께 싸움, 곁에서 한 일, 곁에 있던 일, 들은 말로 나뉜다
+- {"q": "goal", "key": "g:gather:구리 광석"}: 그 목표를 해 본 시도(전 기간)와 막힌 까닭, 그 목표를 계획에 넣은 판단. "before": n을 더하면 n분 전보다 앞의 것만. 동사: ${verbs.join('·')}(물건 없이 쓰는 것: ${bare.map((v) => `g:${v}`).join(', ')}). 앞서 건넸는지는 g:give:구리 검처럼 묻는다
+- {"q": "near", "place": "base", "radius": 32, "show": ["chest", "station"]}: 그 둘레의 기억. place는 here·base·core·tile:x,y·area:이름. show에 적은 칸만 나오고, 빼면 모든 칸이 나온다. 지금 기억 칸: chest(상자와 안을 본 때의 내용), station(제작대), ore(광석), find(희귀 자연 채집물), water(물가), farm(밭), blocked(가 보고 막혔던 길), dead_end(막다른 길), avoid(피할 곳), visited(가 본 적이 있는지). 사건 칸: ${NEAR_SHOW.slice(NEAR_SPATIAL.length).join('·')}(item은 처음 얻음과 얻은 출처, act는 행동, talk는 나눈 말과 지시, heard는 들은 말, events는 사건 전부)
+- {"q": "when", "ago_min": [90, 30]} 또는 {"q": "when", "t": ["12/20 13:00", "12/20 14:00"]}: 그때의 사건과 들은 말. "kind"로 종류를 고른다(near의 사건 칸 이름. heard는 들은 말만, notice는 채팅창 알림만). t는 날짜와 시각이고, 차례에 적힌 지금 시각을 보고 쓴다. "12/20" 하나면 그날 하루다. about·near·find에도 t를 더해 때를 좁힐 수 있다
+- {"q": "follow", "id": "e:12"}: 그 기록에 이어진 것. e:사건, r:시도, h:들은 말. 앞뒤 사건, 속한 시도와 지시, 저장된 값 전부가 나온다
+- {"q": "find", "text": "낱말"}: 그 말이 든 사건·까닭·들은 말, 그 물건이 든 상자, 기억한 자리. '막혔던 곳'·'물'·'밭'·'피할 곳'으로 지금 기억의 그 칸도 찾는다
+- {"q": "game", "op": "how", "target": "나무 활"}: 이 캐릭터가 본 범위의 게임 지식. op: how(얻는 법·재료·만드는 곳), uses(쓰임·효과·몬스터 정보), station(그 제작대에서 만드는 것. 제작대 하나만), find(이름·장착 칸·효과 낱말·세트로 찾기: '반지', '근접 무기'), rule(게임 규칙. target은 낱말, 비우면 목차). target은 이름이나 o:키이고 쉼표로 여럿을 쓴다
+결과가 길면 쪽으로 나뉜다. 끝 줄에 전체 줄 수와 이 쪽의 때가 있고, 같은 질의에 "page": 2를 더하면 다음 쪽이다.`;
 }
+export const withQueryGuide = (text) => String(text).replace(GUIDE_MARK, () => queryGuide());
 
 // memsql 읽기 기본 켬 (design (d)): "(11/25 02:07부터)" after a "no record" when the database answers (ctx.dbSince), else nothing
 const noneSince = (ctx) => (ctx.dbSince ? `(${sinceNote(ctx)})` : '');
 
-// A typed goal result is the only source of the focus key. Keep the answers in their original
-// slots so a near before its goal gets the same evidence without running any query twice.
-function farmQueries(ctx, selected, opts) {
-  let near = -1;
-  const goals = [];
-  for (const [i, q] of selected.entries()) {
-    if (!q || q.t != null || q.before != null || q.ago_min != null) return null;
-    if (q.q === 'game') continue;
-    if (q.q === 'near' && near < 0) near = i;
-    else if (q.q === 'goal' || q.q === 'about') goals.push(i);
-    else return null;
+// one line of a result with its records' marks (ctx._mark) taken off: its text, whether it holds a record, where each record with
+// an id stands in it (recs), their real times and the failure events among them
+function readMarks(l, tag, end) {
+  const out = { text: '', rec: false, recs: [], ts: [], fails: [] };
+  let pos = 0;
+  for (;;) {
+    const a = l.indexOf(tag, pos), m = a < 0 ? null : /^([\d.]+):(\d+):([^|]*)\|/.exec(l.slice(a + tag.length, a + tag.length + 200)), b = m ? l.indexOf(end, a) : -1;
+    if (b < 0) { out.text += l.slice(pos); return out; }
+    out.text += l.slice(pos, a);
+    const from = out.text.length;
+    out.text += l.slice(a + tag.length + m[0].length, b);
+    if (m[3]) out.recs.push({ id: m[3], from, to: out.text.length });
+    out.rec = true;
+    if (+m[1] > 0) out.ts.push(+m[1]);
+    if (+m[2] > 0 && !out.fails.includes(+m[2])) out.fails.push(+m[2]);
+    pos = b + end.length;
   }
-  if (near < 0 || !goals.length) return null;
-  const results = [];
-  for (const i of goals) results[i] = runQuery(ctx, selected[i], { ...opts, collectFarmKey: true });
-  const key = results[goals[0]].farmKey;
-  if (key && goals.every((i) => results[i].farmKey === key)) {
-    results[near] = runQuery(ctx, selected[near], { ...opts, nearFarmKey: key });
-  }
-  return results;
 }
 
-function stripFailRefMarks(text, refTag, refEnd) {
-  const lines = text.split('\n');
-  const lineRefs = new Map();
-  const ids = new Set();
-  const out = [];
-  for (let i = 0; i < lines.length; i++) {
-    const l = lines[i];
-    if (!l.includes(refTag)) { out.push(l); continue; }
-    let clean = '', pos = 0;
-    const rowIds = [];
-    while (true) {
-      const a = l.indexOf(refTag, pos);
-      if (a < 0) { clean += l.slice(pos); break; }
-      clean += l.slice(pos, a);
-      const idStart = a + refTag.length;
-      const colon = l.indexOf(':', idStart);
-      const b = colon >= 0 ? l.indexOf(refEnd, colon + 1) : -1;
-      if (colon < 0 || b < 0) { clean += l.slice(a); break; }
-      const id = Number(l.slice(idStart, colon));
-      if (Number.isSafeInteger(id) && id > 0) { rowIds.push(id); ids.add(id); }
-      clean += l.slice(colon + 1, b);
-      pos = b + refEnd.length;
-    }
-    out.push(clean);
-    if (rowIds.length) lineRefs.set(i, [...new Set(rowIds)]);
+// A result's lines -> its pages. A result of at most PAGE_CHARS is one; a longer one is split between lines, its top (the notices
+// and the summary) on every page and a last line that says how much there is, this page's times and how to read on. No line is dropped.
+// A page that begins inside a section begins with that section's head again, GOES_ON after it.
+export const PAGE_CHARS = 30000;
+export const GOES_ON = ' (앞쪽에서 이어짐)';
+function pagesOf(ctx, lines) {
+  const size = (l) => l.reduce((a, x) => a + x.text.length + 1, 0);
+  if (size(lines) - 1 <= PAGE_CHARS) return [lines];
+  let h = 0;
+  const notices = () => { while (h < lines.length && !lines[h].rec && lines[h].text.startsWith('(')) h++; };
+  notices(); if (!lines[h].rec) { h++; notices(); }
+  const top = lines.slice(0, h), room = PAGE_CHARS - size(top), pages = [];
+  let left = 0, section = null;
+  const put = (l) => { pages.at(-1).push(l); left -= l.text.length + 1; };
+  for (const l of lines.slice(h)) {
+    if (!l.rec && !/^(- |\s)/.test(l.text)) section = null;   // a line of no section, or the next head
+    if (!pages.length || l.text.length + 1 > left) { pages.push([]); left = room; if (section) put({ ...section, text: section.text + GOES_ON }); }
+    put(l);
+    if (!l.rec && SECTION.test(l.text)) section = l;
   }
-  return { text: out.join('\n'), lineRefs, ids };
-}
-
-// Query count is a call-budget policy; result text is never cut to a character budget.
-export function runQueries(ctx, queries, { maxQ = 3, sections = true, autoSpeech = false, foldFarmGoals = false, wantTiles = false, farmSummaries = null, ruleHistory = {}, onGameResult } = {}) {
-  const list = Array.isArray(queries) ? queries : [];
-  const log = [], parts = [];
-  if (!list.length) return { text: 'recall은 질의 객체 1~3개의 배열(예: [{"q":"about","target":"o:3050"}])', log: [{ q: null, err: 'empty', hits: 0, chars: 0 }], failRefs: [], partRefs: [] };
-  const head = header(ctx);
-  const selected = list.slice(0, maxQ), opts = recallOptions(ctx, { sections, autoSpeech, wantTiles, ruleHistory, onGameResult });
-  const refTag = `\u0000FR:${randomUUID()}:`;
-  const refEnd = '\u0000/FR';
-  opts.markFailRef = (id, line) => `${refTag}${id}:${line}${refEnd}`;
-  // Only the renderer's new farm progress is excluded from the failure evidence. Keep its offsets
-  // through the query's own joins, even when a host message has exactly the same words.
-  let marker, offset = head.length;
-  const spans = [];
-  const partRefs = [];
-  const failIdSet = new Set();
-  if (farmSummaries) {
-    opts.markFarm = value => {
-      marker ??= randomUUID();
-      return marker + value + marker;
-    };
-    opts.unmarkFarm = line => marker ? line.replaceAll(marker, '') : line;
-  }
-  const prepared = autoSpeech && foldFarmGoals ? farmQueries(ctx, selected, opts) : null;
-  selected.forEach((q, i) => {
-    const r = prepared?.[i] ?? runQuery(ctx, q, opts);
-    const title = `(${i + 1}) ${JSON.stringify(q?._nameError ? { ...q, _nameError: undefined } : q)}\n`;
-    const stripped = stripFailRefMarks(r.text, refTag, refEnd);
-    let t = stripped.text;
-    for (const id of stripped.ids) failIdSet.add(id);
-    const shifted = new Map();
-    for (const [li, rowIds] of stripped.lineRefs) shifted.set(li + 1, rowIds);
-    partRefs.push(shifted);
-    if (marker && t.includes(marker)) {
-      const pieces = t.split(marker);
-      let pos = offset + 1 + title.length;
-      for (const [j, piece] of pieces.entries()) {
-        if (j % 2) spans.push([pos, pos + piece.length]);
-        pos += piece.length;
-      }
-      t = pieces.join('');
-    }
-    parts.push(title + t);
-    offset += 1 + title.length + t.length;
-    log.push({ q: q?.q ?? null, target: q?.target ?? q?.key ?? q?.place ?? q?.id ?? q?.text ?? null, hits: r.hits, chars: t.length, err: r.err || null, ...(r.show ? { show: r.show } : {}) });   // show: the sections a near gave (near-선택조회 규칙 6)
+  return pages.map((p, i) => {
+    let a = Infinity, b = 0;
+    for (const l of p) for (const t of l.ts) { if (t < a) a = t; if (t > b) b = t; }
+    const when = b > 0 && timeOn(ctx) ? ` · 이 쪽의 때 ${clockAbs(a)}~${clockAbs(b)}` : '';
+    const next = i + 1 < pages.length ? ` · 이어 보기는 같은 질의에 "page":${i + 2}` : ' · 마지막 쪽';
+    return [...top, ...p, { text: `(모두 ${lines.length.toLocaleString('en-US')}줄 · ${i + 1}/${pages.length}쪽${when}${next} · 좁히기는 kind·show·t·radius)`, rec: false, recs: [], ts: [], fails: [] }];
   });
-  if (list.length > maxQ) parts.push(`(질의 ${list.length}개 가운데 앞의 ${maxQ}개만 함. 한 번에 ${maxQ}개까지)`);
-  const text = `${head}\n${parts.join('\n')}`;
-  if (spans.length) farmSummaries.push({ text, spans });
-  const failRefs = [...failIdSet].map((id) => ({ id }));
-  return { text, log, failRefs, partRefs };
+}
+
+// Puts blocks ({name, text}) one after another into room characters, sep characters between them -> {text, sent} each. One that
+// does not fit is not sent; a line naming it stands in its place. A block with parts (its records, text = all of them joined
+// by line breaks) and stop(n) (the line after its first n records: how far it went and how to read on) gives as many as fit
+// in a page (PAGE_CHARS).
+export function fitRoom(blocks, room = Infinity, sep = 1) {
+  let used = 0;
+  return blocks.map(({ name, text, parts, stop }) => {
+    const left = parts ? Math.min(room - used, PAGE_CHARS) : room - used;
+    let out = text, sent = text.length <= left;
+    if (!sent && parts) {
+      let n = 0, size = 0;
+      while (n < parts.length - 1 && size + parts[n].length + 1 + stop(n + 1).length <= left) size += parts[n++].length + 1;
+      if (n) { sent = true; out = [...parts.slice(0, n), stop(n)].join('\n'); }
+    }
+    if (!sent) out = `(남은 자리가 모자라 싣지 않음: ${name}. 더 좁게 물으면 실린다)`;
+    used += out.length + sep;
+    return { text: out, sent };
+  });
+}
+
+// The queries of one round -> {text, log, items, failRefs}. Each query gives one page ("page": n, 1 without it). room: how many
+// characters the caller can still take (fitRoom). number: the queries are numbered from it and every line of their results is
+// numbered too ("3.2 …"); without it a query's number stands in its title only. What was delivered is said by
+// items alone, one a query: {q (as run, page too), hits, err, page, pages, sent, lines: [{text, t, recs, fails}]} — the lines of the
+// page as sent, each with its record's real time (null: none), its records ({id, from, to} in the text) and the failure events in it.
+export function runQueries(ctx, queries, { room = Infinity, number = 0, wantTiles = false, ruleHistory = {}, onGameResult } = {}) {
+  const list = Array.isArray(queries) ? queries : [];
+  if (!list.length) return { text: 'recall은 질의 객체의 배열(예: [{"q":"about","target":"o:3050"}])', log: [{ q: null, err: 'empty', hits: 0, chars: 0 }], items: [], failRefs: [] };
+  const head = header(ctx), items = [], log = [], parts = [];
+  let game = [];   // the game results of the query being run: handed on only when all of it is sent
+  const opts = recallOptions(ctx, { wantTiles, ruleHistory, onGameResult: onGameResult && ((r) => game.push(r)) });
+  const tag = `\u0000R:${randomUUID()}:`, end = '\u0000/R';
+  const results = [];
+  const markBefore = ctx._mark;
+  ctx._mark = (text, t, id, fail) => text.split('\n').map((l, i) => `${tag}${t > 0 ? t : 0}:${fail}:${i ? '' : id}|${l}${end}`).join('\n');   // (words may hold line breaks)
+  try {
+    list.forEach((q, i) => {
+      game = [];
+      const r = runQuery(ctx, q, opts);
+      const lines = r.text.split('\n').map((l) => readMarks(l, tag, end));
+      const asked = q?._nameError ? { ...q, _nameError: undefined } : q, json = JSON.stringify(asked);
+      const pages = pagesOf(ctx, lines), page = q?.page == null || q.page === '' ? 1 : Number(q.page);
+      let hits = r.hits, err = r.err || null, body = pages[page - 1];
+      if (!body) { hits = 0; err = 'arg'; game = []; body = [{ text: `page ${JSON.stringify(q.page)}은 없음: 이 질의의 결과는 모두 ${pages.length}쪽(1부터)`, rec: false, recs: [], ts: [], fails: [] }]; }
+      results.push({ q, asked, json, body, hits, err, page, pages, show: r.show, game, chars: body.reduce((n, l) => n + l.text.length + 1, -1),
+        text: number ? [`${number + i}) ${json}`, ...body.map((l, j) => `${number + i}.${j + 1} ${l.text}`)].join('\n') : [`(${i + 1}) ${json}`, ...body.map((l) => l.text)].join('\n') });
+    });
+  } finally { ctx._mark = markBefore; }
+  for (const [i, fit] of fitRoom(results.map((x) => ({ name: x.json, text: x.text })), room - head.length - 1).entries()) {
+    const { q, asked, body, hits, err, page, pages, show, chars } = results[i], { sent } = fit;
+    items.push({ q: asked, hits, err, page, pages: pages.length, sent, lines: sent ? body.map((l) => ({ text: l.text, t: l.ts.length ? Math.max(...l.ts) : null, recs: l.recs, fails: l.fails })) : [] });
+    log.push({ q: q?.q ?? null, target: q?.target ?? q?.key ?? q?.place ?? q?.id ?? q?.text ?? null, hits, chars, err, ...(pages.length > 1 ? { page, pages: pages.length } : {}), ...(sent ? {} : { sent: false }), ...(show ? { show } : {}) });   // show: the sections a near gave (near-선택조회 규칙 6)
+    parts.push(fit.text);
+    if (sent && pages.length === 1) for (const g of results[i].game) onGameResult(g);
+  }
+  const failRefs = [...new Set(items.flatMap((x) => x.lines.flatMap((l) => l.fails)))].map((id) => ({ id }));
+  return { text: `${head}\n${parts.join('\n')}`, log, items, failRefs };
 }
 
 // ---------------------------------------------------------------- prefetch: freeze "here" and relative times at the
@@ -1832,7 +1847,7 @@ export function runQueries(ctx, queries, { maxQ = 3, sections = true, autoSpeech
 // 기억고침묶음 1: realNow (unix seconds; plan.mjs gives it while memTime is on only) — when's ago_min frozen to the real window
 // too (real: [from, to]), read only while memTime is on (qWhen); absent: as before
 export function freezeQueries(queries, { tile, play, realNow }) {
-  return (Array.isArray(queries) ? queries : []).slice(0, 3).map((q) => {
+  return (Array.isArray(queries) ? queries : []).map((q) => {
     if (!q || typeof q !== 'object') return q;
     const c = { ...q };
     if (c.q === 'near' && (c.place == null || c.place === 'here') && tile) c.place = `tile:${tile[0]},${tile[1]}`;

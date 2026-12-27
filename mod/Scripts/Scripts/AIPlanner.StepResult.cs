@@ -55,7 +55,6 @@ public static partial class AIPlanner
         bool ended = done || r.GoesOn;   // not a block for the host instruction it carried, nor for the idle work after a plan's end
         bool inPlan = S.Plan.Owns(r.Source);
         float now = Time.realtimeSinceStartup;
-        using var settleUnusedScope = BeginSettleUnusedScope();
         if (inPlan)
         {
             AIShare.OwedStoreEnded(S.Plan.Current, done);   // K5b N3: a store of another's share into a base chest ended — its watch ends
@@ -117,6 +116,7 @@ public static partial class AIPlanner
                     break;
                 case SettleStep.Advance:
                     if (done && PauseNow(server, player, r, trigger, now)) return;
+                    if (S.Plan.Current?.Do == AIGoalKinds.Of(GoalKind.Pickup).WireName) FacilityReleaseSpills(S.Plan.Index + 1);
                     AIPlayerSpikeMod.Log($"PLAN {AIAgent.Cur.Name}: step {S.Plan.Index + 1}/{S.Plan.Count} '{S.Plan.Current?.Text}' {r.Outcome} ({trigger}); next '{S.Plan.Rest()[0].Text}' without a call");
                     S._shareWalkDirty |= r.Path == StepPath.SoftFail || r.Path == StepPath.EmptyPass;
                     S._planNext = true;
@@ -130,6 +130,7 @@ public static partial class AIPlanner
                     if (S.Plan.Count > 1) AddEventRecord(EventRecord.PlanAllDone(S.Plan.Count, S.Plan.Source, r.Unix, r.GoalRev, causeSeq: r.TimelineSeq), force: true, preserveGoalRev: true);
                     BagTidyPlanDone(S.Plan.Source);   // 안 쓰는 물건 정리 X2: the end report's tidy_ask mark (가)
                     S.Plan.Clear();
+                    FacilityReleaseSpills();
                     S._startCurrent = false; S._shareFrontPending = false;
                     break;
                 case SettleStep.IdleStart:
@@ -210,6 +211,7 @@ public static partial class AIPlanner
         AIPlayerSpikeMod.Log($"PLAN {AIAgent.Cur.Name}: held at step {S.Plan.Index + 1}/{S.Plan.Count} '{text}' (nth {n}); the rest waits for the answer ({S.Plan.Rest().Count} steps)");
         if (!S.Plan.WalkFits(AIShare.MyWalk)) PublishShareWalk(server, player);
         S.Plan.Hold(r, now);
+        FacilityReleaseSpills();
         UpdateEndedInIntervalAfterHold(r);
         S._planNext = false;
         S._startCurrent = false;
@@ -223,8 +225,21 @@ public static partial class AIPlanner
         if (S.Idle.Active) S.Idle.Stop("붙잡힌 단계를 다시 함");
         S._c5Used.Remove(held);
         S.Plan.ResumeHeld();
+        FacilityClaimSpills(S.Plan.Source);
         S._planNext = true;
+        // it wears a gear set the bag completes: the fill comes first, after an idle deposit that runs (StartNextStep waits for both)
+        if (AIGearSets.PickOnly(held) && AIGearSets.CanReady(server, player, held.GearSet) && (AIPlanRules.IsHostTrigger(S.PlanTrigger) || !AIBrain.IsIdleDepositInFlight()))
+            FillGearSetNow(server, player, now);
         AIPlayerSpikeMod.Log($"PLAN {AIAgent.Cur.Name}: resumes held step {S.Plan.Index + 1}/{S.Plan.Count} '{held?.Text}' (next tick; {by})");
+    }
+
+    // The idle work's run ends (a door it passed is still closed) and the first gear swap goes out, so AIGearSets.Filling holds the step from here.
+    private static void FillGearSetNow(World server, Entity player, float now)
+    {
+        AIBrain.CancelPendingChoices("gear set fill");
+        AIBrain.StepScriptDropPicks("gear set fill");
+        AIBody.Stop(server, player, now, "세팅 채우기");
+        AIGearSets.FillNow(server, player, now);
     }
 
     // Resumes a delayed keep when due, unless another real goal is running or a finished answer awaits processing.
@@ -273,6 +288,7 @@ public static partial class AIPlanner
             IdleStart(server, player, $"{held?.Text}: 받아들임", true, endReport: false);   // no end report goes (the IDLE line says so)
             return HeldAnswerOutcome.AcceptedClosed;
         }
+        FacilityClaimSpills(S.Plan.Source, S.Plan.Index + 1);
         S._planNext = true;
         AIPlayerSpikeMod.Log($"PLAN {AIAgent.Cur.Name}: accepts held step {S.Plan.Index + 1}/{S.Plan.Count} '{held?.Text}' (report #{_reqReport}); next '{S.Plan.Rest()[0].Text}' on the next tick");
         return HeldAnswerOutcome.AcceptedNext;

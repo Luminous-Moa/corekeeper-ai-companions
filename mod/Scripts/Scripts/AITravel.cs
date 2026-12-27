@@ -128,6 +128,15 @@ public static class AITravel
         try { _ahead[id] = AIReadAhead<State>.Start(AIRecords.Writer, world, System.IO.Path.Combine(AIMemory.CharDir(world), FileName), ParseFilled); }
         catch (Exception e) { AIPlayerSpikeMod.LogError("travel: the read ahead could not be started (the first use reads the file)", e); }
     }
+    // the join waits for it before the member acts (AIPlayerSpikeMod.JoinReadsReady)
+    internal static bool ReadAheadSettled(out string why)
+    {
+        why = null; string id = AIAgent.Cur.Id;
+        if (!_ahead.TryGetValue(id, out var a)) return true;
+        bool ok = AIReadAhead<State>.Settle(ref a, AIRecords.Writer, out why);
+        _ahead[id] = a;
+        return ok;
+    }
     // the member left the world (AIPlayerSpikeMod.DisposeThinWorld): a read ahead not taken is dropped (its work ends unused)
     internal static void DropReadAhead() => _ahead.Remove(AIAgent.Cur.Id);
 
@@ -146,6 +155,11 @@ public static class AITravel
                 else
                 { long t2 = System.Diagnostics.Stopwatch.GetTimestamp(); TakeFilled(s, ahead.Value); applyMs = Ms(t2); }
             }
+        }
+        else if (ahead != null && ahead.GaveUp)
+        {
+            present = true; writerMs = ahead.WriterMs; readMs = ahead.ReadMs;
+            AIPlayerSpikeMod.LogError("travel: remembered geometry could not be read", ahead.Error);
         }
         else
         {
@@ -293,7 +307,7 @@ public static class AITravel
                     if (tsChanged) { if (AISceneLog.On) AIWState.Note("AITravel.State.Tileset", key, s.Tileset.TryGetValue(key, out byte storedTs) ? (object)storedTs : null); }
                     if (mapChanged || ogChanged) { s.Grid.Set(key, walk && !og); s.AnalysisDirty = true; if (s.HomeChanges.Count < HomeChangesMax) s.HomeChanges.Add(key); else s.HomeOverflow = true; }
                     if (mapChanged || ogChanged || whyChanged || tsChanged) { s.Dirty = true; s.MapRev++; }
-                    if (memSql) AIMemSql.Cell(key.X, key.Y);
+                    if (memSql && !hadKey) AIMemSql.Cell(key.X, key.Y);
                 }
             if (memSql) AIMemSql.FlushCells(DateTimeOffset.UtcNow.ToUnixTimeSeconds());
         }
@@ -464,30 +478,22 @@ public static class AITravel
         };
     }
 
-    internal static List<int2> KnownPath(int2 start, int2 goal, Func<int2, bool> allowed = null, float tolerance = 0f, Func<int2, bool> openToo = null, Func<int2, int2, bool> edgeAllowed = null)
+    // One try of a walk's search over this member's observed map (Core/AIWalkSearch.cs).
+    internal static WalkTry WalkTryOf(int2 start, int2 goal, Func<int2, bool> allowed, float tolerance, Func<int2, bool> openToo = null, (int x, int y, int r)[] avoidZones = null, Func<int2, int2, bool> edgeAllowed = null)
     {
         var s = Ensure();
         Func<AITravelRules.Cell, bool> openTooCell = openToo == null ? (Func<AITravelRules.Cell, bool>)null : p => openToo(Tile(p));
-        Func<AITravelRules.Cell, AITravelRules.Cell, bool> edgeCell = edgeAllowed == null ? (Func<AITravelRules.Cell, AITravelRules.Cell, bool>)null : (a, b) => edgeAllowed(Tile(a), Tile(b));
-        var path = AITravelRules.KnownPathToward(Cell(start), Cell(goal), s.Map, WrapPathAllowed(s, allowed, openTooCell), tolerance, openTooCell, AITravelRules.WalkMaxCells, edgeCell, out _, out _);
-        return path == null ? null : path.ConvertAll(Tile);
+        return new WalkTry
+        {
+            Start = Cell(start), Goal = Cell(goal), Observed = s.Map, Allowed = WrapPathAllowed(s, allowed, openTooCell), OpenToo = openTooCell, Tolerance = tolerance, AvoidZones = avoidZones,
+            EdgeAllowed = edgeAllowed == null ? (Func<AITravelRules.Cell, AITravelRules.Cell, bool>)null : (a, b) => edgeAllowed(Tile(a), Tile(b)),
+        };
     }
-    internal static List<int2> KnownPathAvoiding(int2 start, int2 goal, Func<int2, bool> allowed, float tolerance, Func<int2, bool> openToo, (int x, int y, int r)[] avoidZones, out bool usedFallback)
-        => KnownPathAvoiding(start, goal, allowed, tolerance, openToo, avoidZones, null, out usedFallback);
-    internal static List<int2> KnownPathAvoiding(int2 start, int2 goal, Func<int2, bool> allowed, float tolerance, Func<int2, bool> openToo, (int x, int y, int r)[] avoidZones, Func<int2, int2, bool> edgeAllowed, out bool usedFallback)
+    // the search whether a walk over observed open tiles that `allowed` lets through gets from one tile to the other
+    internal static ConnectedSearch KnownConnected(int2 from, int2 to, Func<int2, bool> allowed)
     {
-        var s = Ensure();
-        Func<AITravelRules.Cell, bool> openTooCell = openToo == null ? (Func<AITravelRules.Cell, bool>)null : p => openToo(Tile(p));
-        Func<AITravelRules.Cell, AITravelRules.Cell, bool> edgeCell = edgeAllowed == null ? (Func<AITravelRules.Cell, AITravelRules.Cell, bool>)null : (a, b) => edgeAllowed(Tile(a), Tile(b));
-        var path = AITravelRules.KnownPathTowardAvoiding(Cell(start), Cell(goal), s.Map, WrapPathAllowed(s, allowed, openTooCell), tolerance, openTooCell, avoidZones, AITravelRules.WalkMaxCells, edgeCell, out usedFallback, out _, out _);
-        return path == null ? null : path.ConvertAll(Tile);
-    }
-    internal static List<int2> KnownPathToward(int2 start, int2 goal, Func<int2, bool> allowed, float tolerance, Func<int2, bool> openToo, int maxCells, out bool capped, out int dequeued)
-    {
-        var s = Ensure();
-        Func<AITravelRules.Cell, bool> openTooCell = openToo == null ? (Func<AITravelRules.Cell, bool>)null : p => openToo(Tile(p));
-        var path = AITravelRules.KnownPathToward(Cell(start), Cell(goal), s.Map, WrapPathAllowed(s, allowed, openTooCell), tolerance, openTooCell, maxCells, out capped, out dequeued);
-        return path == null ? null : path.ConvertAll(Tile);
+        var s = Ensure(); var open = WrapPathAllowed(s, allowed, null);
+        return new ConnectedSearch(Cell(from), Cell(to), c => s.Map.TryGetValue(c, out bool w) && w && (open == null || open(c)));
     }
     internal static bool CanApproach(int2 at, int2 goal, float tolerance)
         => AITravelRules.Approach(Cell(at), Cell(goal), tolerance, Ensure().Map, null);
@@ -734,6 +740,26 @@ public static class AITravel
     {
         var s = Ensure();
         return AITravelRules.ClosedByWalk(Cell(at), c => s.Map.TryGetValue(c, out bool w) ? (w ? 1 : 0) : -1, AITravelRules.ClosedMaxCells, out cells);
+    }
+
+    // Read-only check for whether walking from `at` can reach unobserved ground without triggering a new Judge look.
+    internal static bool PeekWalkOpen(int2 at, out bool walkOpen)
+    {
+        var s = Ensure();
+        if (s.Map.Count == 0) { walkOpen = true; return true; }
+        var cell = Cell(at);
+        int edgeVer = AIEdge.PlanMutationVer;
+        int nonewGen = _nonewGen;
+        foreach (var j in s.Judges)
+        {
+            if (j.Look != null && j.Rev == s.MapRev && j.EdgeVer == edgeVer && j.NoNewGen == nonewGen && j.At.Equals(cell))
+            {
+                walkOpen = j.Look.Walk.New || !j.Look.WalkComplete;
+                return true;
+            }
+        }
+        walkOpen = !ClosedSpace(at, out _);
+        return true;
     }
     // The fact part of an exit text: the latest result recorded on any gate cell of the exit taken outward, else what the
     // observed map says.

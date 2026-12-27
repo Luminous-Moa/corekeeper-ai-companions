@@ -161,7 +161,7 @@ public static class AIBaseStock
     // the row a read makes: opened, read now, by no member (design.md 1-1: SeenBy "", SeenMs = OpenedMs = ReadMs)
     public static BoardChest RowOf(BoardChest read, long nowMs)
     {
-        var r = new BoardChest { Key = read.Key ?? "", X = read.X, Y = read.Y, Opened = true, Free = read.Free, Slots = read.Slots, Stacks = read.Stacks, SeenBy = "", SeenMs = nowMs, OpenedMs = nowMs };
+        var r = new BoardChest { Key = read.Key ?? "", X = read.X, Y = read.Y, Opened = true, Free = read.Free, Slots = read.Slots, Stacks = read.Stacks, Odd = read.Odd, SeenBy = "", SeenMs = nowMs, OpenedMs = nowMs };
         if (read.Items != null) foreach (var kv in read.Items) if (kv.Value > 0) r.Items[kv.Key] = kv.Value;
         return r;
     }
@@ -460,7 +460,7 @@ public static class AIBaseStock
         {
             var c = b.Chests[k]; string id = baseOf(c.X, c.Y);
             if (id == null) continue;
-            var copy = new BoardChest { Key = c.Key, X = c.X, Y = c.Y, Opened = c.Opened, Free = c.Free, Slots = c.Slots, Stacks = c.Stacks, SeenBy = c.SeenBy, SeenMs = c.SeenMs, OpenedMs = c.OpenedMs };
+            var copy = new BoardChest { Key = c.Key, X = c.X, Y = c.Y, Opened = c.Opened, Free = c.Free, Slots = c.Slots, Stacks = c.Stacks, Odd = c.Odd, SeenBy = c.SeenBy, SeenMs = c.SeenMs, OpenedMs = c.OpenedMs };
             foreach (var kv in c.Items) copy.Items[kv.Key] = kv.Value;
             var m = st?.Row(k); var s = st?.Get(id);
             bool fresh = m != null && m.Live && m.Missed == 0 && s != null && s.Read && !s.Stale && m.ReadMs >= s.ReadMs;

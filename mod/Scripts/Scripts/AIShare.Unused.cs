@@ -7,22 +7,30 @@ using Unity.Entities;
 
 public static partial class AIShare
 {
-    // the main base's id (null: none, or not sorted) and its roles as the roled picks read them (null: not made / not Live)
-    internal static ChestRoleTable UnusedMainRoles(World server, out string mainId)
+    // the main base's id (null: none, or not sorted), its roles as the roled picks read them (null: not made / not Live) and its table's rows (null: no base)
+    internal static ChestRoleTable UnusedMainRoles(World server, out string mainId) => UnusedMainRoles(server, out mainId, out _);
+    internal static ChestRoleTable UnusedMainRoles(World server, out string mainId, out List<SortChest> rows)
     {
-        mainId = null; var bases = SharedBases(); int i = bases.FindIndex(b => b.Main);
+        mainId = null; rows = null; var bases = SharedBases(); int i = bases.FindIndex(b => b.Main);
         if (i < 0 || ScopeOfBase(bases[i]) != ChestSortScope.Full) return null;
         mainId = bases[i].Id;
-        return RoledFacts(server, bases[i], fresh: true).roles;
+        var f = RoledFacts(server, bases[i], fresh: true); rows = f.rows;
+        return f.roles;
     }
     // 안 쓰는 물건 정리 X7a (design 3-3, 검수 B4 · B11): an 안씀 piece and no [안 씀] chest with room — an empty spare of the main base becomes
-    // [안 씀] (AIUnusedMove.PickSpare's order; by "code"), one per base at a time (UnusedSpareBoard). null: none, or another member holds the base
+    // [안 씀] (AIUnusedMove.PickSpare's order; by "code"), one per base at a time (UnusedSpareBoard); never one a member's plan or goal goes to, mine
+    // too, nor one in another's hands (AIUnusedMove.UnusedSkips). null: none, or another member holds the base
     internal static SortChest UnusedTakeSpare(string mainId, List<SortChest> rows, ChestRoleTable roles, ChestSlotReserve reserve = null)
     {
         if (!AITestSwitches.ChestSortActive || mainId == null) return null;
         try
         {
-            if (rows != null && roles != null) rows = rows.FindAll(x => x != null && roles.Seen.Contains(x.Key));   // a chest the ledger has not taken in gets no role yet
+            if (rows != null && roles != null)
+            {
+                var inUse = new HashSet<string>(StringComparer.Ordinal);
+                AIUnusedMove.UnusedSkips(UnusedSkipFactsOf(M.Server, rows, mine: true), inUse, new HashSet<string>(StringComparer.Ordinal), null);
+                rows = rows.FindAll(x => x != null && roles.Seen.Contains(x.Key) && !inUse.Contains(x.Key));   // a chest the ledger has not taken in gets no role yet
+            }
             var c = AIUnusedMove.PickSpare(rows, roles, reserve); if (c == null) return null;
             string me = AIAgent.Cur.Name ?? "";
             if (!UnusedSpareBoard.Shared.Try(mainId, me, NowMs)) { AIPlayerSpikeMod.Log($"UNUSED-MOVE {me}: another member took a spare as [안 씀] within {UnusedSpareBoard.HoldMs / 1000} s — waits"); return null; }
@@ -67,13 +75,13 @@ public static partial class AIShare
         var main = AIShareBases.Main(SharedBases()); mainId = main.Id;
         return !string.IsNullOrEmpty(mainId) && RoledOn(server, main, out rows, out roles, fresh: true);
     }
-    // what the takes of marked chest gear leave alone (AIUnusedMove.UnusedSkips)
-    internal static UnusedSkipFacts UnusedSkipFactsOf(World server, List<SortChest> rows)
+    // what the takes of marked chest gear leave alone (AIUnusedMove.UnusedSkips). mine: the places this member's own plan and goal go to as well
+    internal static UnusedSkipFacts UnusedSkipFactsOf(World server, List<SortChest> rows, bool mine = false)
     {
         string me = AIAgent.Cur.Name;
         var sf = new UnusedSkipFacts { Rows = rows };
         var wheres = new List<string>();
-        foreach (var m in Board.Members.Values) { if (m == null || m.Name == me) continue; wheres.AddRange(m.Wheres); if (!string.IsNullOrEmpty(m.GoalWhere)) wheres.Add(m.GoalWhere); }
+        foreach (var m in Board.Members.Values) { if (m == null || !mine && m.Name == me) continue; wheres.AddRange(m.Wheres); if (!string.IsNullOrEmpty(m.GoalWhere)) wheres.Add(m.GoalWhere); }
         sf.OtherWheres = wheres;
         sf.Busy = Registry.BusyWheres(me, NowMs);
         sf.Shares = Registry.ChestShares();
@@ -93,13 +101,7 @@ public static partial class AIShare
         foreach (var g in tools) if (AIGearWear.Usable(g)) { if (g.Role == GearRole.Pick || g.Role == GearRole.MiningWeapon) picks++; else if (g.Role == GearRole.Melee) melees++; }
         var last = new HashSet<int>();
         foreach (var g in tools) if (AIGearWear.Usable(g) && ((g.Role == GearRole.Pick || g.Role == GearRole.MiningWeapon) && picks == 1 || g.Role == GearRole.Melee && melees == 1)) last.Add(g.Slot);
-        var plan = AIPlanner.Cur.Plan; var left = new List<PlanStep>();
-        if (plan.Active) { if (plan.Current != null) left.Add(plan.Current); left.AddRange(plan.Rest()); }
-        if (plan.StoppedAt != null) left.Add(plan.StoppedAt);
-        if (plan.HeldStep != null) left.Add(plan.HeldStep);   // a held plan keeps its steps' gear
-        left.AddRange(plan.HeldRest());
-        if (plan.StoppedRest != null) left.AddRange(plan.StoppedRest);
-        left = AIUnusedGear.FilterPlanStepsForUse(left, plan.KindOf);
+        var left = AIPlanner.GearStepsLeft(false);
         var taken = PlanTakenNow();
         foreach (var p in pieces)
         {

@@ -194,7 +194,8 @@ public sealed class AvoidChange
     // The event's d. Times (user decision "시간도 무조건 남겨야 해"): the event line has t (unix) and play; d adds clock (the
     // local ISO time of the change), set (unix: when the zone was set — now for a new one) and, for a clear, held_s (how
     // long it was in force). zones: how many zones the list has after the change; report: the plan report it answered.
-    public static string Json(AvoidChange c, int zonesAfter, int report, long nowUnix, string clock)
+    // spot: the d parts of where the character stood and who was near (,"me":[x,y],"with":[…]).
+    public static string Json(AvoidChange c, int zonesAfter, int report, long nowUnix, string clock, string spot = "")
     {
         var z = c.Zone ?? new AvoidZone();
         bool tile = AIPlaces.Parse(z.At ?? "", out var pr, out _) && pr.HasTile;
@@ -205,7 +206,7 @@ public sealed class AvoidChange
         sb.Append(",\"set\":").Append(z.SetUnix.ToString(CultureInfo.InvariantCulture));
         if (c.Kind == ClearKind) sb.Append(",\"held_s\":").Append(Math.Max(0L, nowUnix - z.SetUnix).ToString(CultureInfo.InvariantCulture));
         if (c.Was != null) sb.Append(",\"was\":{\"r\":").Append(c.Was.R).Append(",\"why\":").Append(ExpJson.S(c.Was.Why)).Append(",\"set\":").Append(c.Was.SetUnix.ToString(CultureInfo.InvariantCulture)).Append('}');
-        sb.Append(",\"zones\":").Append(zonesAfter).Append(",\"report\":").Append(report).Append(",\"clock\":").Append(ExpJson.S(clock ?? ""));
+        sb.Append(",\"zones\":").Append(zonesAfter).Append(",\"report\":").Append(report).Append(",\"clock\":").Append(ExpJson.S(clock ?? "")).Append(spot);
         return sb.Append('}').ToString();
     }
 }

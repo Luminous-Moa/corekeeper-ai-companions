@@ -49,7 +49,7 @@ export const SWITCHES = { cut: ['selectCut', 'select-cut.off'], facts: ['selectF
 const KEEP_CALLS = 2;   // an answer's goal kinds bring their usage sections for this many next calls
 const DO_KIND = { unequip: 'equip', hold: 'equip', drop: 'equip', give: 'equip' };
 
-// briefRaw: brief.md with the [[index]] marks resolved and {{name}} still in it. logsDir: where the mark files are.
+// briefRaw: brief.md with its query guide in (memquery.mjs withQueryGuide) and {{name}} still in it. logsDir: where the mark files are.
 export function createSelector({ game = null, briefRaw, cfg = {}, logsDir = null, table = loadTable(), split = null, multiMember: defaultMultiMember = false }) {
   const S = split || splitBrief(briefRaw);
   const last = new Map();   // world/member -> {kinds, left}

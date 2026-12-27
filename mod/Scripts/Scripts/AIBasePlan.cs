@@ -124,6 +124,7 @@ public static partial class AIBasePlan
                 string m = _pendingJudge; _pendingJudge = null;
                 if (_set != null) TestJudge(m == "" ? null : m); else AIPlayerSpikeMod.Reply("[시험용] 기지 설계 판단 안 함: base-plan.json이 새 버전이라 읽지 않음");
             }
+            AIBaseTidyRun.TellUntold();
             if (on && _set != null && now >= _lookAt && AIBase.BasesLoaded(_world))
             {
                 _lookAt = now + LookSec;

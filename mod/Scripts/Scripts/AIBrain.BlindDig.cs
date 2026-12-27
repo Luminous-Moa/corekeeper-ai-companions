@@ -16,13 +16,13 @@ public static partial class AIBrain
 
     internal static int BlindMaxFills(bool fromWatch) => Math.Max(0, BlindParams(fromWatch).DigBlindMaxFills);
 
-    internal static bool BlindFenceFallbackWanted => MoveRunState.IsDest(Goal.kind) || (DestApproachOn && !DestApproachWalkOnly);
+    internal static bool BlindFenceFallbackWanted => MoveRunState.IsDest(Goal.kind) || (DestApproachOn && !DestApproachWalkOnly) || Goal.kind == GoalKind.Follow;
 
-    internal static bool ExploreBlindWanted(List<AICandidate> lCraft, bool judgedNow)
+    internal static bool ExploreBlindWanted(List<AICandidate> lCraft, bool judgedNow, World server = null, Entity player = default)
     {
         var p = MoveRunParams.For(AIAgent.Cur.Id);
         if (p.DigBlindMaxWalls <= 0 && p.DigBlindMaxFills <= 0) return false;
-        if (MoveScriptInCharge && (Goal.kind == GoalKind.Explore || (MoveRunState.IsDest(Goal.kind) || (DestApproachOn && !DestApproachWalkOnly)) && MoveScriptDestDigs(lCraft) || Goal.kind == GoalKind.Follow && judgedNow)) return true;
+        if (MoveScriptInCharge && (Goal.kind == GoalKind.Explore || (MoveRunState.IsDest(Goal.kind) || (DestApproachOn && !DestApproachWalkOnly)) && MoveScriptDestDigs(lCraft, server, player) || Goal.kind == GoalKind.Follow && judgedNow)) return true;
         if (GatherScriptInCharge && judgedNow) return true;
         return false;
     }
@@ -36,7 +36,7 @@ public static partial class AIBrain
         float posX = mePos.HasValue ? mePos.Value.x : me.x;
         float posY = mePos.HasValue ? mePos.Value.y : me.y;
         float tnow = now >= 0f ? now : UnityEngine.Time.realtimeSinceStartup;
-        var fledZones = AIWayLayer.Memory.ActiveFledZones(tnow, posX, posY, destOrFollow);
+        var fledZones = Goal.kind == GoalKind.Follow ? null : AIWayLayer.Memory.ActiveFledZones(tnow, posX, posY, destOrFollow);
         var avoidZones = AIPlanner.AvoidZonesNow();
         List<(float x, float y, float r)> blindAvoidZones = null;
         if (avoidZones != null && avoidZones.Count > 0)
@@ -54,9 +54,10 @@ public static partial class AIBrain
             hasDest = MoveDest(server, player, out dest, out _);
             useFence = hasDest;
         }
-        else if (Goal.kind == GoalKind.Follow && followHost.Known && !followHost.Visible)
+        else if (Goal.kind == GoalKind.Follow && followHost.Known && !followHost.Near)
         {
             hasDest = true;
+            useFence = true;
             dest = new int2((int)math.round(followHost.X), (int)math.round(followHost.Y));
         }
         float fence = -1f;
@@ -64,7 +65,7 @@ public static partial class AIBrain
         {
             float bodyLine = math.distance((float2)me, (float2)dest);
             fence = _msRuns.TryGetValue(AIAgent.Cur.Id ?? "", out var run) && run.St != null && run.GoalRev == AIGoals.GoalRevision
-                ? run.St.BuildFence(dest.x, dest.y, bodyLine, P) : MoveBlindRules.FenceLine(bodyLine, bodyLine, P);
+                ? run.St.BuildFence(dest.x, dest.y, bodyLine, P, isFollow: Goal.kind == GoalKind.Follow) : MoveBlindRules.FenceLine(bodyLine, bodyLine, P);
         }
         for (int i = 0; i < ends.Count; i++)
         {

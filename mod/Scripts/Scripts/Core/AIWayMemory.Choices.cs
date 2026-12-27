@@ -46,8 +46,8 @@ public sealed partial class AIWayMemory
         bool plainDig = candKind == "dig" && !digOut && exploreDig == 0;
         bool chestWalk = walkTarget == WalkTargetKind.Chest;
         if (goalKind == GoalKind.Follow) return candKind == "follow" && progress;
-        if (goalKind == GoalKind.Goto || goalKind == GoalKind.Home || goalKind == GoalKind.Grave || goalKind == GoalKind.Hunt)
-            return progress && (candKind == "grave" || plainDig);
+        if (goalKind == GoalKind.Goto || goalKind == GoalKind.Home || goalKind == GoalKind.Grave || goalKind == GoalKind.Hunt || goalKind == GoalKind.Pickup)
+            return progress && (candKind == "grave" || candKind == "dropwait" || plainDig);
         if (goalKind == GoalKind.Farm)
             return HasFarmCoordWhere(goalWhere) && progress && (candKind == "farm" || candKind == "farmwait" || candKind == "root" || (plainDig && !chestWalk));
         if (goalKind == GoalKind.Maintenance)

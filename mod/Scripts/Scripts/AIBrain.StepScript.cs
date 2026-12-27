@@ -64,7 +64,7 @@ public static partial class AIBrain
             InCharge = () => CraftScriptInCharge || IdleInCharge,
             SuppressAfterBuildCheck = () => (CraftScriptInCharge && Goal.kind == GoalKind.Cook
                 && _csRuns.TryGetValue(MbWho, out var c) && c.Pending && c.Decision != null && !c.Decision.Blocked)
-                || (CraftScriptInCharge && (Goal.kind == GoalKind.Sleep || Goal.kind == GoalKind.Look || Goal.kind == GoalKind.SortChest)),
+                || (CraftScriptInCharge && (Goal.kind == GoalKind.Sleep || Goal.kind == GoalKind.Look || Goal.kind == GoalKind.SortChest || AIGearSets.PickWaits(Goal))),
             HasPendingPick = () => _csRuns.TryGetValue(MbWho, out var c) && (c.Pending || c.Pick != null),
             HasSafetyPick = () => _csRuns.TryGetValue(MbWho, out var c) && c.Pending && IsSafetyPick(c.Pick),
             LastRule = () => _csRuns.TryGetValue(MbWho, out var c) ? (c.St?.LastRule ?? "") : "",
@@ -87,7 +87,7 @@ public static partial class AIBrain
             Heartbeat = () => MoveScriptInCharge, HeartbeatSeconds = MoveScriptHeartbeatSeconds, HeartbeatWhy = "이동탐험 스크립트 점검",
             InCharge = () => MoveScriptInCharge,
             KeepGoalDirect = () => MoveScriptInCharge,
-            SuppressAfterBuildCheck = () => Goal.kind == GoalKind.Follow,
+            SuppressAfterBuildCheck = () => Goal.kind == GoalKind.Follow || (Goal.kind == GoalKind.Goto && !DestApproachOn && _msRuns.TryGetValue(MbWho, out var m) && m.SuppressAfterBuildRev == Revision),
             HasPendingPick = () => _msRuns.TryGetValue(MbWho, out var m) && (m.Pending || m.Pick != null),
             HasSafetyPick = () => _msRuns.TryGetValue(MbWho, out var m) && m.Pending && IsSafetyPick(m.Pick),
             LastRule = () => _msRuns.TryGetValue(MbWho, out var m) ? (m.St?.LastRule ?? "") : "",
@@ -477,7 +477,7 @@ public static partial class AIBrain
                 }
         var cur = AIBody.Current;
         if (cur == null || cur.Status != SkillStatus.Running || string.IsNullOrEmpty(cur.Key)) return null;
-        var place = WayNotes.PlaceOfKey(cur.Key);
+        var place = WayNotes.PlaceOfKey(cur is AIGatherSkill group && group.NowKey != "" ? group.NowKey : cur.Key);   // a gather group: the member worked on now
         if (place.Kind == WayPlaceKind.Tile) return new int2(place.X, place.Y);
         if (WayNotes.ErrandChestTile(cur.Key, out int ex, out int ey)) return new int2(ex, ey);
         if (cands != null && cur.Key.StartsWith("inventory:give:", StringComparison.Ordinal))
@@ -489,6 +489,27 @@ public static partial class AIBrain
                     if (rt.HasValue) return rt;
                 }
         }
+        return null;
+    }
+
+    private static bool TryLiveBodyPos(World server, Entity player, AIObservation o, out float3 pos)
+    {
+        if (server != null && server.IsCreated && player != Entity.Null && server.EntityManager.Exists(player) && server.EntityManager.HasComponent<LocalTransform>(player))
+        {
+            pos = AIBody.Pos(server, player);
+            return true;
+        }
+        if (o != null) { pos = o.pos; return true; }
+        pos = float3.zero;
+        return false;
+    }
+
+    private static List<int2> RunningPlannedRoute(World server, Entity player, AIObservation o, AISkill cur)
+    {
+        if (cur is TunnelSkill far && far.IsFarWalk) return far.FarRouteLeft();
+        if (cur is TunnelSkill tw && !tw.IsFastWalk && tw.PlanNow is TunnelPlan wp && wp.path != null && wp.path.Count >= 2
+            && TryLiveBodyPos(server, player, o, out float3 pos))
+            return MoveRunState.RemainingRoute(wp.path, AIEdge.StandTile(server, pos));
         return null;
     }
 
@@ -680,6 +701,9 @@ public static partial class AIBrain
             catch (Exception e) { AIPlayerSpikeMod.LogError("step script: hot/food read failed", e); }
         }
         f.DotPending = AIVitals.BurnDotNow;
-        AIWayLayer.Memory.MarkDangerRows(o.pos.x, o.pos.z, f.Now, f, cands, rows, exemptGoal: Goal.kind == GoalKind.Hunt, runningDest: RunningWalkTarget(server, cands), candTile: c => CandidateDangerTile(server, c));
+        var runningDest = RunningWalkTarget(server, cands);
+        TryLiveBodyPos(server, player, o, out float3 livePos);
+        AIWayLayer.Memory.MarkDangerRows(livePos.x, livePos.z, f.Now, f, cands, rows, exemptGoal: Goal.kind == GoalKind.Hunt || Goal.kind == GoalKind.Follow, runningDest: runningDest, candTile: c => CandidateDangerTile(server, c));
+        MarkUnguardedRangedDangerRows(server, player, f.Now, f, cands, rows, exemptGoal: Goal.kind == GoalKind.Hunt, runningDest: runningDest, candTile: c => CandidateDangerTile(server, c));
     }
 }

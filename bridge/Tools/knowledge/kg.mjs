@@ -15,7 +15,7 @@
 // each item's effects on its line, so a few queries compare a whole slot.
 //
 // Usage:
-//   node kg.mjs uses|how|station|find <name|id|text> [--as <member> [--world <id>] | --known <known.json>] [--json] [--max <n>]
+//   node kg.mjs uses|how|station|find <name|id|text> [--as <member> [--world <id>] | --known <known.json>] [--json]
 //   node kg.mjs rule [words|rule id]
 //   node kg.mjs prefill --as <member> [--world <id>] [--out <file>]   memory.json -> known.json (same rule as the mod)
 import fs from 'node:fs';
@@ -309,6 +309,21 @@ const dmgRange = (d) => { const y = Math.max(1, Math.trunc(0.1 * Math.abs(d))); 
 // One line of combat numbers. Weapons: what the item tooltip shows, so open to a character that sees the item
 // (e.g. on a seen station's recipe list). Creatures: open once the character has seen the creature (user decision
 // 2026-11-10: what was seen at least once is open to the upper LLM); one never seen stays developer view only.
+// The health a character reads (view.players: people in the world now, view.hpSeen: k -> {max, t} it saw itself). The game's
+// rule (ScaleHealthByPlayerCountSystem, build 26332184): a thing with healthPerPlayerScaling has its health raised by the
+// number of players; the graph has the health of one player on normal difficulty. '' when its facts are not open.
+export function healthText(g, k, view) {
+  const n = g.nodes[k];
+  if (!n?.hp || !factsOpen(g, k, view)) return '';
+  const seen = view?.hpSeen?.get(k), at = seen?.t > 0 ? new Date(seen.t * 1000) : null, two = (x) => String(x).padStart(2, '0');
+  const own = seen ? `직접 본 최대 ${seen.max}${at ? `, ${at.getMonth() + 1}/${at.getDate()} ${two(at.getHours())}:${two(at.getMinutes())}` : ''}` : '';
+  const share = [n.facts?.behaviour, ...(n.variants || []).map((v) => v.facts)].map((f) => f?.healthPerPlayerScaling).find(Number.isFinite);
+  if (!share) return `체력 ${n.hp}${own ? ` · ${own}` : ''}`;
+  const now = view?.players > 0 ? `지금 ${view.players}명이면 ${scaledHealth(n.hp, share, view.players)}` : `기본 ${n.hp}(혼자일 때)`;
+  return `체력 ${now} · ${own || '직접 본 값 없음'} · 보통 난이도 기준`;
+}
+export const scaledHealth = (hp, share, players) => Math.round((hp * (players > 1 ? players ** 0.6 : 1) - hp) * share + hp);
+
 export function stats(g, k, view) {
   const n = g.nodes[k];
   if (!n) return null;
@@ -330,7 +345,8 @@ export function stats(g, k, view) {
   if ((n.role || []).includes('creature') && (n.hp || n.atk || n.speed)) {
     if (view && !view.seen?.has(k)) return null;
     const p = [], a = n.atk || {}, at = [], iv = [];
-    if (n.hp) p.push(`체력 ${n.hp}`);
+    const hp = healthText(g, k, view);
+    if (hp) p.push(hp);
     if (n.red) p.push(`방어 ${n.red}`);
     if (a.melee) at.push(`근접 ${a.melee}`);
     if (a.touch) at.push(`접촉 ${a.touch}`);
@@ -431,7 +447,7 @@ export function effects(g, k, view, when = 'equip', level = null) {
 
 export const slotName = (g, s) => g.nodes[`s:${s}`]?.ko || s;
 // a set without a common name: its first piece's name ("드루이드라의 반지 등")
-const setName = (g, s) => g.nodes[s]?.ko || `${(() => { const p = inE(g, s, 'set_piece')[0]; return p ? (g.nodes[p[1]]?.ko || g.nodes[p[1]]?.name) : '#' + (g.nodes[s]?.id ?? s); })()} 등`;
+export const setName = (g, s) => g.nodes[s]?.ko || `${(() => { const p = inE(g, s, 'set_piece')[0]; return p ? (g.nodes[p[1]]?.ko || g.nodes[p[1]]?.name) : '#' + (g.nodes[s]?.id ?? s); })()} 등`;
 const setOpen = (g, s, view) => !view || inE(g, s, 'set_piece').some((e) => view.open.has(e[1]));
 export function namedSet(g, text, view) {
   const t = norm(text);
@@ -456,7 +472,7 @@ export function setLine(g, s, view, { short = false } = {}) {
   return `세트 ${setName(g, s)}${short ? '' : `(${pieces.join('·')})`}: ${setBonusText(g, s)}`;
 }
 
-const shortDesc = (s, max = 60) => (s && s.length > max ? `${s.slice(0, max - 1)}…` : s || '');
+const shortDesc = (s, max) => (s && s.length > max ? `${s.slice(0, max - 1)}…` : s || '');
 const PET_TYPE = { Melee: '근접 공격 펫', Range: '원거리 공격 펫', Buff: '주인 강화 펫' };
 
 // Detail lines for uses/how of an equipment item or pet: set, upgrade, slots, pet, hatching, description.
@@ -501,7 +517,7 @@ export function gearDetail(g, k, view) {
   if (from.length) lines.push(`부화: ${from.join(', ')}을(를) 쓰면 나옴`);
   const to = outE(g, k, 'hatches_into').filter((e) => visible(view, e)).map((e) => nameOf(g, e[2]));
   if (to.length) lines.push(`부화하면: ${to.join(', ')}`);
-  if (n.desc && (!outE(g, k, 'gives').length || n.pet || n.inv)) lines.push(`설명: ${shortDesc(n.desc, 120)}`);
+  if (n.desc && (!outE(g, k, 'gives').length || n.pet || n.inv)) lines.push(`설명: ${n.desc}`);
   return lines;
 }
 
@@ -620,17 +636,16 @@ function fullSet(g, text, view) {
 }
 
 // Healing things open to the view: foods whose eating heals (most first), then equipment with a healing effect.
-function healList(g, objs, view, part, max) {
+function healList(g, objs, view, part) {
   const healOf = (k, when) => outE(g, k, 'gives').filter((e) => e[3].when === when && visible(view, e) && isHealCond(g, e[2]) && e[3].v > 0);
   const foods = objs.filter((k) => healOf(k, 'eat').length)
     .sort((a, b) => Math.max(...healOf(b, 'eat').map((e) => e[3].v)) - Math.max(...healOf(a, 'eat').map((e) => e[3].v)));
   const gear = objs.filter((k) => g.nodes[k].slot && healOf(k, 'equip').length);
   const lines = [`'${part}' = 체력을 채우는 것(최대 체력이 아님. 최대 체력은 '최대 체력'으로 찾음)`];
   lines.push(`  먹으면 체력이 차는 것: ${foods.length}개(열린 것)${foods.length ? ', 회복 많은 순' : ''}`);
-  for (const k of foods.slice(0, max)) lines.push(`    ${k} ${nameOf(g, k)} — 먹으면: ${effects(g, k, view, 'eat').join(', ')}`);
-  if (foods.length > max) lines.push(`    …${foods.length - max}개 더`);
+  for (const k of foods) lines.push(`    ${k} ${nameOf(g, k)} — 먹으면: ${effects(g, k, view, 'eat').join(', ')}`);
   lines.push(`  장비 효과로 체력이 차는 것: ${gear.length}개(열린 것)`);
-  for (const k of gear.slice(0, Math.max(3, Math.floor(max / 2)))) lines.push(`    ${gearLine(g, k, view, { slot: true })}`);
+  for (const k of gear) lines.push(`    ${gearLine(g, k, view, { slot: true })}`);
   return { lines, hits: foods.length + gear.length };
 }
 // words that ask for nothing in particular (ignored rather than searched as names)
@@ -658,8 +673,6 @@ function effectMatch(g, c, w) {
 }
 const isEffectWord = (g, w) => !!EFFECT_WORDS[w] || HEAL_WORDS.has(w) || Object.keys(g.nodes).some((c) => c.startsWith('c:') && g.nodes[c].ko && effectMatch(g, c, w));
 
-export const LIST_MAX = 15;
-
 // A target that asks for a list (a slot, set or effect word, possibly with stop words), not one thing's name.
 export function isListWord(g, text) {
   const t = norm(text);
@@ -677,18 +690,12 @@ export function isListWord(g, text) {
 //   '반지' -> open rings, highest item level first, each with its effects; '반지 치명' -> rings with a crit effect,
 //   strongest first; '근접 무기', '무기', '방어구'; '세트' or '그림자 세트' -> set bonuses; '공허 곤봉, 태양석 검' -> both.
 // A part that is no slot word and is part of open names is a name search (as before). Returns {lines, hits}.
-// One query's item lines in all (comma parts share it), so a query stays prompt-sized: a 2-search play trial with
-// "반지, 목걸이, 보조손, 가방, 펫, 랜턴, 주머니" gave 21k characters in one search before this cap.
-export const QUERY_LINES = 24, QUERY_PARTS = 6;
-export function search(g, text, view, { max = LIST_MAX } = {}) {
-  const all = String(text || '').split(/[,，、]/).map(norm).filter(Boolean);
-  const parts = all.slice(0, QUERY_PARTS);
-  const per = parts.length > 1 ? Math.max(3, Math.min(max, Math.floor(QUERY_LINES / parts.length))) : max;
+export function search(g, text, view) {
+  const parts = String(text || '').split(/[,，、]/).map(norm).filter(Boolean);
   const lines = [];
   let hits = 0;
-  if (all.length > parts.length) lines.push(`(쉼표로 나눈 ${all.length}개 가운데 앞의 ${QUERY_PARTS}개만 찾음: 나머지는 다음 질의로)`);
   for (const part of parts) {
-    const r = searchPart(g, part, view, per);
+    const r = searchPart(g, part, view);
     hits += r.hits;
     if (parts.length > 1) lines.push(`[${part}]`);
     lines.push(...r.lines);
@@ -696,7 +703,7 @@ export function search(g, text, view, { max = LIST_MAX } = {}) {
   return { lines, hits };
 }
 
-function searchPart(g, part, view, max) {
+function searchPart(g, part, view) {
   const open = (k) => k.startsWith('o:') && (!view || view.open.has(k));
   const objs = Object.keys(g.nodes).filter(open);
   let slots = slotsFor(g, part), names = [], effs = [], ignored = [], setMode = false;
@@ -704,7 +711,7 @@ function searchPart(g, part, view, max) {
   if (!slots && !objs.some(named)) {   // a name still comes first (an open thing called so is what is meant)
     const fs = fullSet(g, part, view);   // '구리 풀세트', '구리 한 벌'
     if (fs) return fs;
-    if (isHealPhrase(part)) return healList(g, objs, view, part, max);   // '체력 회복', '회복템'
+    if (isHealPhrase(part)) return healList(g, objs, view, part);   // '체력 회복', '회복템'
   }
   if (!slots && SET_WORDS.has(part)) setMode = true;
   else if (!slots) {
@@ -715,7 +722,7 @@ function searchPart(g, part, view, max) {
     if (!byName.length && !part.startsWith('효과 ') && squash(part).length >= 2 && !part.includes(' ') && !isEffectWord(g, part) && !SET_WORDS.has(part))
       byName = objs.filter((k) => namesOf(g.nodes[k]).some((x) => wordsRun(x, squash(part))));
     if (byName.length) {
-      const r = nameList(g, byName, view, part, max);
+      const r = nameList(g, byName, view, part);
       // the word is also an effect: say how to ask for that (only then, so names of other things stay as before)
       if (!part.includes(' ') && !NON_COMBAT.test(part) && isEffectWord(g, part) && objs.some((k) => outE(g, k, 'gives').some((e) => e[3].when === 'equip' && goodMatch(g, e[2], e[3].v, part))))
         r.lines.push(`(이름으로 찾음. 장비 효과로 찾으려면 '효과 ${part}' 또는 '반지 ${part}'처럼 칸과 함께)`);
@@ -723,7 +730,7 @@ function searchPart(g, part, view, max) {
     }
     // one effect word with no name hit ('치명'): the items with that effect
     const w = part.replace(/^효과 /, '');
-    if (!w.includes(' ') && isEffectWord(g, w) && objs.some((k) => outE(g, k, 'gives').some((e) => e[3].when === 'equip' && effectMatch(g, e[2], w)))) return effectList(g, objs, view, null, [w], '장비 전체', max);
+    if (!w.includes(' ') && isEffectWord(g, w) && objs.some((k) => outE(g, k, 'gives').some((e) => e[3].when === 'equip' && effectMatch(g, e[2], w)))) return effectList(g, objs, view, null, [w], '장비 전체');
     // words: slots (two-word phrases first), set, effects, else names
     const toks = part.split(' ');
     for (let i = 0; i < toks.length; i++) {
@@ -749,7 +756,7 @@ function searchPart(g, part, view, max) {
   const withNote = (r) => { if (ignored.length) r.lines[0] += ` (모르는 낱말이라 뺌: ${ignored.join(' ')})`; return r; };
   manaQuery = effs.some((w) => HEAL_WORDS.has(w)) && part.split(' ').includes('마나');   // ('마나 회복': see OLD_HEAL_TEXT)
   try {
-  if (setMode) return withNote(listSets(g, view, { names, effs, slots, max: Math.max(max, 8) }));
+  if (setMode) return withNote(listSets(g, view, { names, effs, slots }));
   let ks = objs.filter((k) => {
     const n = g.nodes[k];
     if (slots && !slots.includes(n.slot)) return false;
@@ -757,11 +764,9 @@ function searchPart(g, part, view, max) {
     return true;
   });
   const title = [slots ? [...new Set(slots)].map((s) => slotName(g, s)).join('·') : null, names.length ? `이름 '${names.join(' ')}'` : null].filter(Boolean).join(', ') || '전체';
-  if (effs.length) return withNote(effectList(g, ks, view, slots, effs, title, max));
-  // pets: short lines and no levels to sort by: the whole list (17 in 1.3)
-  if (slots && slots.every((s) => s === 'Creature_Pet')) max = Math.max(max, 20);
+  if (effs.length) return withNote(effectList(g, ks, view, slots, effs, title));
   if (!slots && !names.length) return { lines: [`'${part}': 열린 것 가운데 없음${ignored.length ? `(모르는 낱말: ${ignored.join(' ')})` : ''} (장비는 칸·효과로도 찾음: 반지, 근접 무기, 반지 치명, 세트)`], hits: 0 };
-  return withNote(listItems(g, ks, view, { max, title, slotCol: !slots || slots.length > 1 }));
+  return withNote(listItems(g, ks, view, { title, slotCol: !slots || slots.length > 1 }));
   } finally { manaQuery = false; }
 }
 
@@ -775,7 +780,7 @@ function goodMatch(g, c, v, w) {
 
 // Items among ks with every effect word (an answering effect each), highest item level first (values of different
 // units are not summed into one score); then the sets whose bonus has them.
-function effectList(g, ks, view, slots, effs, title, max) {
+function effectList(g, ks, view, slots, effs, title) {
   const hasAll = (k, all) => {
     let got = 0;
     for (const w of effs) {
@@ -792,42 +797,37 @@ function effectList(g, ks, view, slots, effs, title, max) {
     && effs.every((w) => outE(g, s, 'set_bonus').some((e) => goodMatch(g, e[2], e[3].v, w)))
     && (!slots || inE(g, s, 'set_piece').some((e) => slots.includes(g.nodes[e[1]]?.slot))));
   const r = listItems(g, scored.sort((a, b) => b[1] - a[1] || (g.nodes[b[0]].lv ?? -1) - (g.nodes[a[0]].lv ?? -1) || (g.nodes[b[0]].rarity ?? 0) - (g.nodes[a[0]].rarity ?? 0)).map(([k]) => k), view,
-    { max, title: `${title} 가운데 효과 '${effs.join(anyOf ? '·' : ' ')}'${anyOf ? '(모두 가진 것은 없어 하나라도 가진 것, 많이 가진 것 먼저)' : ''}, 아이템 레벨 높은 순`, slotCol: !slots || slots.length > 1, sorted: true });
-  if (setHits.length) r.lines.push(`효과 '${effs.join(' ')}'를 주는 세트 ${setHits.length}개:`, ...setHits.slice(0, Math.min(6, max)).map((s) => `  ${setLine(g, s, view)}`), ...(setHits.length > Math.min(6, max) ? [`  (세트 ${setHits.length - Math.min(6, max)}개 더: '세트 ${effs.join(' ')}'로 봄)`] : []));
+    { title: `${title} 가운데 효과 '${effs.join(anyOf ? '·' : ' ')}'${anyOf ? '(모두 가진 것은 없어 하나라도 가진 것, 많이 가진 것 먼저)' : ''}, 아이템 레벨 높은 순`, slotCol: !slots || slots.length > 1, sorted: true });
+  if (setHits.length) r.lines.push(`효과 '${effs.join(' ')}'를 주는 세트 ${setHits.length}개:`, ...setHits.map((s) => `  ${setLine(g, s, view)}`));
   r.hits += setHits.length;
   return r;
 }
 
 // A name search: things that are not equipment as before (every open one, "key name"); equipment with its line.
-function nameList(g, ks, view, part, max) {
+function nameList(g, ks, view, part) {
   const gear = ks.filter((k) => g.nodes[k].slot), other = ks.filter((k) => !g.nodes[k].slot);
   const lines = [];
   if (other.length) lines.push(`찾음(열린 것만): ${other.map((k) => `${k} ${nameOf(g, k)}`).join(', ')}`);
-  if (gear.length) lines.push(...listItems(g, gear, view, { max, title: `그 가운데 장비${other.length ? '' : `(이름에 '${part}')`}`, slotCol: true }).lines);
+  if (gear.length) lines.push(...listItems(g, gear, view, { title: `그 가운데 장비${other.length ? '' : `(이름에 '${part}')`}`, slotCol: true }).lines);
   return { lines, hits: ks.length };
 }
 
-function listItems(g, ks, view, { max, title, slotCol, sorted = false }) {
+function listItems(g, ks, view, { title, slotCol, sorted = false }) {
   if (!ks.length) return { lines: [`${title}: 열린 것 가운데 없음`], hits: 0 };
   const lvOf = (k) => g.nodes[k].lv ?? -1;
   const list = sorted ? ks : [...ks].sort((a, b) => lvOf(b) - lvOf(a) || (g.nodes[b].rarity ?? 0) - (g.nodes[a].rarity ?? 0) || (g.nodes[b].wdmg ?? 0) - (g.nodes[a].wdmg ?? 0));
   const gear = list.some((k) => g.nodes[k].lv >= 0);
-  const shown = list.slice(0, max);
   const lines = [`${title}: ${list.length}개(열린 것)${gear ? (sorted ? '' : ', 아이템 레벨 높은 순') : ''}`];
-  lines.push(...shown.map((k) => `  ${g.nodes[k].slot || stats(g, k, view) ? gearLine(g, k, view, { slot: slotCol }) : `${k} ${nameOf(g, k)}`}`));
-  if (list.length > max) {
-    const rest = list.slice(max), lv = rest.map(lvOf).filter((x) => x >= 0);
-    lines.push(`  …${rest.length}개 더${lv.length ? `(레벨 ${Math.min(...lv)}~${Math.max(...lv)})` : ''}${gear ? ": 효과 낱말로 좁히기(예: '반지 치명', '반지 근접') 또는 이름으로" : ''}`);
-  }
+  lines.push(...list.map((k) => `  ${g.nodes[k].slot || stats(g, k, view) ? gearLine(g, k, view, { slot: slotCol }) : `${k} ${nameOf(g, k)}`}`));
   // the sets of the listed items, once each
-  const sets = [...new Set(shown.flatMap((k) => outE(g, k, 'set_piece').filter((e) => visible(view, e)).map((e) => e[2])))];
+  const sets = [...new Set(list.flatMap((k) => outE(g, k, 'set_piece').filter((e) => visible(view, e)).map((e) => e[2])))];
   if (sets.length) lines.push(`  세트 효과(같은 세트 조각을 함께 입으면): ${sets.map((s) => setLine(g, s, view, { short: true })?.replace(/^세트 /, '')).filter(Boolean).join(' | ')}`);
   // two ring slots: whether the same ring twice counts (game rule, open to everyone)
-  if (shown.some((k) => g.nodes[k].slot === 'Equipment_Ring') && g.nodes['r:gear-stack']) lines.push(`  규칙 r:gear-stack: ${g.nodes['r:gear-stack'].text}`);
+  if (list.some((k) => g.nodes[k].slot === 'Equipment_Ring') && g.nodes['r:gear-stack']) lines.push(`  규칙 r:gear-stack: ${g.nodes['r:gear-stack'].text}`);
   return { lines, hits: list.length };
 }
 
-function listSets(g, view, { names, effs, slots, max }) {
+function listSets(g, view, { names, effs, slots }) {
   const ss = Object.keys(g.nodes).filter((s) => s.startsWith('set:') && setOpen(g, s, view)).filter((s) => {
     const pieces = inE(g, s, 'set_piece').map((e) => g.nodes[e[1]]);
     if (names.length && !names.every((w) => norm(g.nodes[s].ko).includes(w) || pieces.some((p) => [p.ko, p.name, p.en].some((x) => x && norm(x).includes(w))))) return false;
@@ -838,8 +838,7 @@ function listSets(g, view, { names, effs, slots, max }) {
   const lvOf = (s) => Math.max(-1, ...inE(g, s, 'set_piece').map((e) => g.nodes[e[1]]?.lv ?? -1));
   ss.sort((a, b) => lvOf(b) - lvOf(a));
   const lines = [`세트${names.length ? ` '${names.join(' ')}'` : ''}${effs.length ? ` 효과 '${effs.join(' ')}'` : ''}: ${ss.length}개(조각을 하나라도 본 것, 조각 레벨 높은 순)`];
-  lines.push(...ss.slice(0, max).map((s) => `  Lv${lvOf(s)} ${setLine(g, s, view)}`));
-  if (ss.length > max) lines.push(`  …${ss.length - max}개 더: 효과 낱말로 좁히기(예: '세트 피해')`);
+  lines.push(...ss.map((s) => `  Lv${lvOf(s)} ${setLine(g, s, view)}`));
   return { lines, hits: ss.length };
 }
 
@@ -847,7 +846,6 @@ function listSets(g, view, { names, effs, slots, max }) {
 // Hand-written game rules (spawning, base safety, enemy paths, wall breaking). Open to every character: they are
 // general game knowledge the user asked the upper LLMs to be able to look up. Each line carries how it is known.
 
-const RULE_MAX = 3;   // rules shown with how/uses of one object; the rest through the rule query
 export function ruleLevel(g, level) {
   const names = g.sources?.rules?.levels || {};
   return String(level || 'estimate').split('+').map((x) => names[x] || x).join('+');
@@ -860,13 +858,7 @@ export const ruleLine = (g, k, view) => { const r = g.nodes[k]; return `[${ruleL
 export const ruleKeys = (g, view) => Object.keys(g.nodes).filter((k) => k.startsWith('r:') && !(view && g.nodes[k].facts && !g.nodes[k].open));
 const RULE_BUNDLE_KO = { damage: '피해 계산', tile: '환경·타일', farm: '농사·생물', item: '아이템 사용', base: '설치물·기지' };
 
-function rulesOf(g, k) {
-  const rs = inE(g, k, 'rule_about').map((e) => e[1]);
-  if (!rs.length) return [];
-  const lines = rs.slice(0, RULE_MAX).map((r) => `규칙 ${r}: ${ruleLine(g, r)}`);
-  if (rs.length > RULE_MAX) lines.push(`규칙 ${rs.length - RULE_MAX}개 더: ${rs.slice(RULE_MAX).join(', ')} (rule 질의로 봄)`);
-  return lines;
-}
+const rulesOf = (g, k) => inE(g, k, 'rule_about').map((e) => `규칙 ${e[1]}: ${ruleLine(g, e[1])}`);
 
 // Rules matching the words of text (any word, in topics, text or id), most matched words first. No text or no hit:
 // the list of rules (id and first topics) so the asker can pick.
@@ -907,7 +899,7 @@ export function rule(g, text, view, { compactMiss = false } = {}) {
     return [k, s];
   }).filter(([, s]) => s > 0).sort((a, b) => b[1] - a[1]);
   if (!scored.length) return compactMiss ? [] : [`'${text}': 맞는 규칙 없음`, ...index()];
-  return scored.slice(0, 6).map(([k]) => `${k} ${ruleLine(g, k, view)}`).concat(scored.length > 6 ? [`(맞는 규칙 ${scored.length - 6}개 더: ${scored.slice(6).map(([k]) => k).join(', ')})`] : []);
+  return scored.map(([k]) => `${k} ${ruleLine(g, k, view)}`);
 }
 
 // Cooked dishes (2026-11-12 기억정비). The game data has no ingredient list for a dish: what comes out of a cooking
@@ -959,7 +951,7 @@ export function how(g, k, view) {
   if (!lines.length) {
     lines.push(n ? '(아는 얻는 법 없음)' : '(그래프에 없음)');
     // nothing known of how to get it: the game's own description (as uses gives it) often says where it comes from
-    if (view && n?.desc) lines.push(`설명: ${shortDesc(n.desc, 120)}`);
+    if (view && n?.desc) lines.push(`설명: ${n.desc}`);
   }
   lines.push(...rulesOf(g, k));
   return lines;
@@ -972,13 +964,13 @@ export function uses(g, k, view) {
   if (st) lines.push(st);
   const as = outE(g, k, 'ingredient').filter((e) => visible(view, e))
     .map((e) => `${nameOf(g, e[2])} ×${e[3].n} 필요 @${where(g, e[2], view).join('/') || '?'}`);
-  if (as.length) lines.push(`재료로 쓰임(${as.length}): ${as.slice(0, 15).join(' / ')}${as.length > 15 ? ' …' : ''}`);
+  if (as.length) lines.push(`재료로 쓰임(${as.length}): ${as.join(' / ')}`);
   lines.push(...gearDetail(g, k, view));
   const eat = effects(g, k, view, 'eat');
   if (eat.length) lines.push(`먹으면: ${eat.join(', ')}`);
   lines.push(...factLines(g, k, view));   // game facts of this object (2026-11-10 정보추출)
   const mines = inE(g, k, 'mineable_by').filter((e) => visible(view, e)).map((e) => `${nameOf(g, e[1])} 약 ${e[3].hits}타`);
-  if (mines.length) lines.push(`캘 수 있는 벽(계산): ${mines.slice(0, 12).join(', ')}${mines.length > 12 ? ' …' : ''}`);
+  if (mines.length) lines.push(`캘 수 있는 벽(계산): ${mines.join(', ')}`);
   const rec = inE(g, k, 'crafted_at');
   if (rec.length) lines.push(`제작대: 레시피 ${rec.filter((e) => visible(view, e)).length}개 (station 명령으로 목록)`);
   if (!view) {
@@ -1055,7 +1047,7 @@ async function main() {
   }
   let out;
   if (cmd === 'rule') out = rule(g, q, view);   // rules are open to every character, except the unverified extracted ones
-  else if (cmd === 'find') out = search(g, q, view, { max: +args.max || LIST_MAX }).lines;
+  else if (cmd === 'find') out = search(g, q, view).lines;
   else if (cmd !== 'station' && namedSet(g, q, view)) out = [setLine(g, namedSet(g, q, view), view)];
   else {
     const k = resolve(g, q, view);

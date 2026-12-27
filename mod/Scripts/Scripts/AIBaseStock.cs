@@ -42,11 +42,27 @@ public static class AIBaseStockReader
     // which base a tile is of: the one base judgement (AIShareBases.InBase through Core AIBaseStock.BaseOf = IndexAt's order); null: none
     public static string BaseOf(int x, int y) => AIBaseStock.BaseOf(AIShare.SharedBases(), null, x, y);
 
-    private static BoardChest Row(AIBase.ChestView v, int2 t)
+    private static BoardChest Row(World server, AIBase.ChestView v, int2 t)
     {
-        var r = new BoardChest { Key = AIPlaces.ObjectId("chest", v.id.ToString(), t.x, t.y), X = t.x, Y = t.y, Opened = true, Free = v.free, Slots = v.slots, Stacks = v.stacks };
+        var r = new BoardChest { Key = AIPlaces.ObjectId("chest", v.id.ToString(), t.x, t.y), X = t.x, Y = t.y, Opened = true, Free = v.free, Slots = v.slots, Stacks = v.stacks, Odd = Odd(server, v) };
         foreach (var kv in v.items) r.Items[kv.Key.ToString()] = kv.Value;
         return r;
+    }
+    // the chest's gear that is upgraded, reinforced or broken, a row for each piece (null: none)
+    private static List<(string Item, int Variation, int State)> Odd(World server, AIBase.ChestView v)
+    {
+        if (v.free >= v.slots) return null;
+        List<(string Item, int Variation, int State)> l = null;
+        var buf = server.EntityManager.GetBuffer<ContainedObjectsBuffer>(v.entity, true);
+        for (int i = v.start; i < v.start + v.slots && i < buf.Length; i++)
+        {
+            var x = buf[i]; if (x.objectID == ObjectID.None) continue;
+            var info = PugDatabase.GetObjectInfo(x.objectID, x.variation);
+            if (info == null || !AIChestSort.IsGearType((int)info.objectType)) continue;
+            int state = AIGearCalc.State(x.amount, AIGearState.MaxDurability(x));
+            if (x.variation > 0 || state != 0) (l = l ?? new List<(string Item, int Variation, int State)>()).Add((x.objectID.ToString(), x.variation, state));
+        }
+        return l;
     }
 
     // ---- R1 · R2
@@ -93,7 +109,7 @@ public static class AIBaseStockReader
                 if (id == null || !ids.Contains(id)) continue;   // G5: the buffer only of a chest of a base being read
                 var v = AIBase.View(server, e, float3.zero);
                 if (v == null) continue;
-                read[id].Add(Row(v, t));
+                read[id].Add(Row(server, v, t));
                 if (em.HasComponent<Disabled>(e)) { disabled.TryGetValue(id, out int dn); disabled[id] = dn + 1; }
             }
         }
@@ -149,6 +165,23 @@ public static class AIBaseStockReader
         (x, y) => AILoadArea.TileIn(circles, x, y, LoadRing.Immediate) && AILoadArea.EnableIn(cams, x, y) && Hold.Held($"tile:{x},{y}", now);
     internal static Func<int, int, bool> TileMissNow(World server) => TileMiss(Circles(server), EnablePoints(server), NowMs);
 
+    private static Func<int, int, bool> SpillAreaSure(List<LoadCircle> circles, List<(float X, float Y)> cams, long now)
+    {
+        const int R = AIFacilityLines.GroundTiles;
+        return (x, y) => AILoadArea.RectIn(circles, x - R, y - R, x + R, y + R, LoadRing.Immediate)
+            && AILoadArea.EnableRectIn(cams, x - R, y - R, x + R, y + R)
+            && Hold.Held($"spill:{x},{y}", now);
+    }
+    internal static Func<int, int, bool> SpillAreaSureNow(World server) => SpillAreaSure(Circles(server), EnablePoints(server), NowMs);
+    internal static Func<int, int, bool> SpillAreaLiveNow(World server)
+    {
+        const int R = AIFacilityLines.GroundTiles;
+        var circles = Circles(server);
+        var cams = EnablePoints(server);
+        return (x, y) => AILoadArea.RectIn(circles, x - R, y - R, x + R, y + R, LoadRing.Immediate)
+            && AILoadArea.EnableRectIn(cams, x - R, y - R, x + R, y + R);
+    }
+
     // '몇 초 이어진 뒤' (Core LoadHold): every base disk, every table row tile and every facility ledger row tile, looked at once a second
     // (Watch, from AIShare.Tick) and at every read, inside an immediate circle and an enable circle (K5 결함 2B) or not
     public static readonly LoadHold Hold = new LoadHold();
@@ -159,11 +192,19 @@ public static class AIBaseStockReader
         foreach (var c in AIShare.Board.Chests.Values) if (BaseOf(c.X, c.Y) != null) Hold.Note($"tile:{c.X},{c.Y}", AILoadArea.TileIn(circles, c.X, c.Y, LoadRing.Immediate) && AILoadArea.EnableIn(cams, c.X, c.Y), now);
         foreach (var s in AIShare.Board.Stations.Values) if (BaseOf(s.X, s.Y) != null) Hold.Note($"tile:{s.X},{s.Y}", AILoadArea.TileIn(circles, s.X, s.Y, LoadRing.Immediate) && AILoadArea.EnableIn(cams, s.X, s.Y), now);
         foreach (var o in AIFacilityBook.Standing()) if (BaseOf(o.X, o.Y) != null) Hold.Note($"tile:{o.X},{o.Y}", AILoadArea.TileIn(circles, o.X, o.Y, LoadRing.Immediate) && AILoadArea.EnableIn(cams, o.X, o.Y), now);
+        const int spillR = AIFacilityLines.GroundTiles;
+        foreach (var (sx, sy) in AIFacilityBook.SpillTiles())
+        {
+            bool areaIn = AILoadArea.RectIn(circles, sx - spillR, sy - spillR, sx + spillR, sy + spillR, LoadRing.Immediate)
+                && AILoadArea.EnableRectIn(cams, sx - spillR, sy - spillR, sx + spillR, sy + spillR);
+            Hold.Note($"spill:{sx},{sy}", areaIn, now);
+            Hold.Note($"tile:{sx},{sy}", AILoadArea.TileIn(circles, sx, sy, LoadRing.Immediate) && AILoadArea.EnableIn(cams, sx, sy), now);
+        }
     }
     public static void Watch(World server)
     {
         using var prof = AIFrameProf.D("basestock", "watch");
-        if (server == null) return;
+        if (server == null || !AIBase.BasesLoaded(AIPlayerSpikeMod.WorldId)) return;   // where the bases are is not read yet
         RangeWatch();
         long now = NowMs;
         if (now - _watchAt < 1000 && now >= _watchAt) return;
@@ -320,7 +361,7 @@ public static class AIBaseStockReader
     }
 
     // ---- R3a · R3b · R3c: one chest, at once
-    public static void ReadView(AIBase.ChestView v, string why)
+    public static void ReadView(AIBase.ChestView v, World server, string why)
     {
         if (v == null) return;
         try
@@ -329,7 +370,7 @@ public static class AIBaseStockReader
             {
                 var t = AIBody.TileOf(v.pos);
                 if (BaseOf(t.x, t.y) == null) return;
-                var row = Row(v, t);
+                var row = Row(server, v, t);
                 var res = AIBaseStock.ApplyOne(AIShare.Board, State, row, BaseOf, NowMs);
                 AIShare.Registry.ChestRead(row.Key);   // review R1
                 if (res.Log != "") AIPlayerSpikeMod.Log($"{res.Log} [{why}{(Who != "" ? ", " + Who : "")}]");
@@ -343,7 +384,7 @@ public static class AIBaseStockReader
         AIBase.ChestView v = null;
         try { if (server.EntityManager.Exists(chest)) v = AIBase.View(server, chest, float3.zero); }
         catch (Exception e) { AIPlayerSpikeMod.LogError("basestock: one chest view failed", e); return; }
-        ReadView(v, why);
+        ReadView(v, server, why);
     }
     public static void ReadChests(World server, List<Entity> chests, string why)
     {

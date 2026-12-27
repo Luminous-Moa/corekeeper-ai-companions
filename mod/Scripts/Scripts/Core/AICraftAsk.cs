@@ -178,7 +178,8 @@ public static class K1Later
             else if (s.Do == "equip" || s.Do == "hold" || s.Do == "unequip")
             {
                 row.NeedsOutput = item == O;
-                if (Has(item)) { row.CanNow = true; row.Why = InBag(item); row.MadeBefore = row.Why != "가방에 있음"; Here("제자리", K1Params.ShortStepSeconds); }
+                if (s.Do == "equip" && item == null) { row.CanNow = false; row.Why = "제 차례에 갈아입음"; }   // a whole gear set
+                else if (Has(item)) { row.CanNow = true; row.Why = InBag(item); row.MadeBefore = row.Why != "가방에 있음"; Here("제자리", K1Params.ShortStepSeconds); }
                 else { row.CanNow = false; row.Why = $"가방에 {item} 없음"; }
             }
             else if (s.Do == "give" || s.Do == "drop" || s.Do == "store")

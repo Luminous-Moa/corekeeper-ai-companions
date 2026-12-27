@@ -21,6 +21,7 @@ public static partial class AIBrain
         public float X, Y, Dist;
         public bool HostHuntBoss, HostHuntMobile, HostHuntWaiting, HostHuntAssistAllowed, HostHuntSafeStand;
         public string HostHuntStandKey;
+        public string DestWhy;
     }
 
     // Resolves the current follow target (human host or named AI teammate) once per candidate build.
@@ -191,30 +192,8 @@ public static partial class AIBrain
                         }
                         if (reader != null && reader.Ok)
                         {
-                            var tileCache = new Dictionary<long, (bool open, bool hasWall)>(96);
-                            (bool open, bool hasWall) ReadCached(int cx, int cy)
-                            {
-                                long ck = ((long)cx << 32) ^ (uint)cy;
-                                if (tileCache.TryGetValue(ck, out var hit)) return hit;
-                                reader.Read(new int2(cx, cy), out var cell);
-                                bool open = cell.Walkable && !cell.HasWall && !(cell.HasWater && !cell.HasBridge);
-                                var val = (open, cell.HasWall);
-                                tileCache[ck] = val;
-                                return val;
-                            }
-                            bool IsOpenTile(int cx, int cy) => ReadCached(cx, cy).open;
-                            bool IsClearLine(int cx, int cy)
-                            {
-                                if (!IsOpenTile(cx, cy)) return false;
-                                float2 dest = new float2(cx, cy);
-                                float len = math.distance(o.pos.xz, dest);
-                                for (float d = 0.75f; d < len - 0.25f; d += 0.75f)
-                                {
-                                    float2 p = math.lerp(o.pos.xz, dest, d / math.max(len, 0.01f));
-                                    if (ReadCached((int)math.round(p.x), (int)math.round(p.y)).hasWall) return false;
-                                }
-                                return true;
-                            }
+                            bool IsOpenTile(int cx, int cy) => AIHomeCost.Live(server, reader, new int2(cx, cy), o.pos, null) >= 0;
+                            bool IsClearLine(int cx, int cy) => IsOpenTile(cx, cy) && !AICombatSense.Blocked(reader, o.pos.xz, new float2(cx, cy));
 
                             var standCands = new (int x, int y)[4];
                             var triedCands = new HashSet<long>();
@@ -270,37 +249,39 @@ public static partial class AIBrain
                 string k = "follow:" + p.entity.Index;
                 if (k == curKey) continue;
                 bool isTarget = Goal.kind == GoalKind.Follow && _followHost.Known && p.entity == _followHost.Entity;
-                // Records walls along a failed follow route so mine/break/root choices mark them as path blockers.
-                if (isTarget && AIWayLayer.Choices.WayLost(k))
+                // Records walls along a failed follow route and offers shared destination approach when direct follow is blocked.
+                bool wayLost = isTarget && AIWayLayer.Choices.WayLost(k);
+                bool directBlocked = isTarget && (wayLost || MoveScriptRowExcluded(k, Time.realtimeSinceStartup) || MoveScriptFollowVisibleCapped());
+                if (directBlocked)
                 {
                     int2 ht = AIBody.TileOf(p.pos);
                     foreach (var step in PreparePlan(server, player, ht)) yield return step;
-                    var bp = PlanC(server, player, ht, out _);
-                    if (bp != null) foreach (var w in bp.walls) if (!S._pathBlockers.Contains((w.p.x, w.p.y))) S._pathBlockers.Add((w.p.x, w.p.y));
-                    S._pathBlockerGoal = "따라가기";
-                    AIPlayerSpikeMod.Log($"BRAIN: follow way to ({ht.x},{ht.y}) failed; blocked cells on the dig route: {(bp == null ? "no route" : bp.walls.Count.ToString())}");
-                }
-                lFollow.Add(new AICandidate { kind = "follow", key = k, entity = p.entity, tile = AIBody.TileOf(p.pos), targetLabel = p.name, progress = isTarget,
-                    offScreen = isTarget });
-            }
-            // Off-screen follow target (host or named AI teammate) — walks toward live position (or last seen) with the same blocker facts.
-            if (Goal.kind == GoalKind.Follow && _followHost.Known && !_followHost.Visible
-                && AITeammates.Target(server, player, Goal.where, out Entity te, out float3 tp, out string tn, out bool _, out bool live, out float seenAt))
-            {
-                string k = "follow:" + te.Index;
-                float hd = math.distance(o.pos.xz, tp.xz);
-                int2 ht = AIBody.TileOf(tp);
-                if (k != curKey && hd > 3f)
-                {
-                    if (AIWayLayer.Choices.WayLost(k))
+                    if (wayLost)
                     {
-                        foreach (var step in PreparePlan(server, player, ht)) yield return step;
                         var bp = PlanC(server, player, ht, out _);
                         if (bp != null) foreach (var w in bp.walls) if (!S._pathBlockers.Contains((w.p.x, w.p.y))) S._pathBlockers.Add((w.p.x, w.p.y));
                         S._pathBlockerGoal = "따라가기";
-                        AIPlayerSpikeMod.Log($"BRAIN: follow way to the off-screen target ({ht.x},{ht.y}) failed; blocked cells on the dig route: {(bp == null ? "no route" : bp.walls.Count.ToString())}");
+                        AIPlayerSpikeMod.Log($"BRAIN: follow way to ({ht.x},{ht.y}) failed; blocked cells on the dig route: {(bp == null ? "no route" : bp.walls.Count.ToString())}");
                     }
-                    lFollow.Add(new AICandidate { kind = "follow", key = k, entity = te, tile = ht, targetLabel = tn, progress = true, offScreen = true, lastKnown = live ? (float3?)null : tp });
+                    string walkWhy = AIPlaceGoal.WalkTo(server, player, curKey, ht, p.name, "따라가려고", lFollow);
+                    _followHost.DestWhy = walkWhy ?? "";
+                    if (_buildingJob != null) _buildingJob.FollowHost = _followHost;
+                }
+                lFollow.Add(new AICandidate { kind = "follow", key = k, entity = p.entity, tile = AIBody.TileOf(p.pos), targetLabel = p.name, progress = isTarget,
+                    offScreen = false });
+            }
+            // Off-screen follow target uses the shared destination walk route.
+            if (Goal.kind == GoalKind.Follow && _followHost.Known && !_followHost.Visible
+                && AITeammates.Target(server, player, Goal.where, out Entity te, out float3 tp, out string tn, out bool _, out bool live, out float seenAt))
+            {
+                float hd = math.distance(o.pos.xz, tp.xz);
+                int2 ht = AIBody.TileOf(tp);
+                if (hd > 3f)
+                {
+                    foreach (var step in PreparePlan(server, player, ht)) yield return step;
+                    string walkWhy = AIPlaceGoal.WalkTo(server, player, curKey, ht, tn, "따라가려고", lFollow);
+                    _followHost.DestWhy = walkWhy ?? "";
+                    if (_buildingJob != null) _buildingJob.FollowHost = _followHost;
                 }
             }
             yield return 0;

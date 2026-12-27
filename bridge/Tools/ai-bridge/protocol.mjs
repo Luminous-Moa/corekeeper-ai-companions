@@ -8,17 +8,24 @@ import { recallSummary } from './recall-loop.mjs';
 // Shape check only (the mod checks the facts). An "order" outside the five values is removed from the answer, and so is
 // an "orders" entry; each removal is told (drops → shape_dropped).
 export const ORDER_VALUES = ['follow', 'defer', 'drop', 'done', 'answered'];
-const GOAL_DO = ['gather', 'explore', 'follow', 'craft', 'store', 'home', 'farm', 'cook', 'goto', 'place', 'equip', 'unequip', 'hold', 'take', 'drop', 'give', 'maintain', 'smelt', 'recover_grave', 'sleep', 'use', 'look', 'sort_chest', 'hunt'];
+const GOAL_DO = ['gather', 'explore', 'follow', 'craft', 'store', 'home', 'farm', 'cook', 'goto', 'place', 'equip', 'unequip', 'hold', 'take', 'drop', 'give', 'maintain', 'smelt', 'recover_grave', 'sleep', 'use', 'look', 'sort_chest', 'hunt', 'pickup'];
 // look / sort_chest: the where's four forms (Core/AIChestPoint.cs Parse) — chest:x,y · chest:<ID>@x,y · area:x,y,size · base:area:x,y,size;
 // a number has no plus sign, no leading zero, at most nine digits; a size is 1 or more
 const CHEST_POINT_DO = ['look', 'sort_chest'];
-// the keys a look / sort_chest goal may carry: every other key whose value is not a JSON null is refused — a wrong type, '', the text
-// 'null' and a key this check does not know alike. count_is stands apart (countIsShape drops it from every verb but gather / craft,
-// never a refusal). The mod reads the same table (Core/AIPlanProtocol.cs ChestPointOtherField; the shared cases:
-// test/fixtures/chest-point-shape.json)
 const CHEST_POINT_KEYS = ['do', 'where', 'count_is'];
+const WHERE_ONLY_DO = ['look', 'sort_chest', 'pickup'];
+const WHERE_ONLY_KEYS = CHEST_POINT_KEYS;
 const CP_N = '(?:0|-?[1-9]\\d{0,8})';
 const CHEST_POINT_WHERE = new RegExp(`^(?:chest:(?:[A-Za-z][A-Za-z0-9_]*@)?${CP_N},${CP_N}|(?:base:)?area:${CP_N},${CP_N},[1-9]\\d{0,8})$`);
+function parseTileWhere(str) {
+  if (typeof str !== 'string') return null;
+  const t = str.trim();
+  const m = /^tile:([+-]?\d+),([+-]?\d+)$/.exec(t);
+  if (!m) return null;
+  const x = Number(m[1]), y = Number(m[2]);
+  if (!Number.isInteger(x) || !Number.isInteger(y) || x < -2147483648 || x > 2147483647 || y < -2147483648 || y > 2147483647) return null;
+  return { x, y, norm: t };
+}
 const INVENTORY_DO = ['equip', 'unequip', 'hold', 'take', 'drop', 'give'];
 // 목표 수 규칙 (2026-11-12, goalcount-design.md 2-1 F8·R1): count_is is "total" / "more" on a gather / craft step only.
 // Anything else is removed from that step (never a reason to drop the answer) and named in warn for the bridge log
@@ -26,7 +33,7 @@ const INVENTORY_DO = ['equip', 'unequip', 'hold', 'take', 'drop', 'give'];
 export const COUNT_IS = ['total', 'more'];
 export const BASE_ACTIONS = ['move_main', 'add_outpost', 'remove_outpost', 'area_stop', 'area_start', 'area_redo'];   // 제작쪽 실기결함 2: the answer's "base" (Core/AIWorldBases.cs); area_stop · area_start: the base range recognition stopped / started; area_redo: judged again with the host's words (note) (Core/AIBaseAreaStop.cs)
 export const BASE_NOTE_MAX = 120;   // area_redo's note: the gist of the host's words, cut to this
-export const COOP_OPS = ['open', 'accept', 'propose', 'decline', 'start', 'done', 'cancel', 'notify'];
+export const COOP_OPS = ['open', 'accept', 'propose', 'decline', 'notify', 'done', 'cancel'];
 export const COOP_KINDS = ['escort', 'help'];
 export const COOP_MAX = 2;
 export const COOP_TEXT_MAX = 100;
@@ -35,10 +42,9 @@ const COOP_KEYS = {
   accept: ['op', 'id', 'note'],
   propose: ['op', 'id', 'note', 'to'],
   decline: ['op', 'id', 'note'],
-  start: ['op', 'id', 'to'],
+  notify: ['op', 'id', 'note', 'to'],
   done: ['op', 'id', 'note'],
   cancel: ['op', 'id', 'note'],
-  notify: ['op', 'id', 'note', 'to'],
 };
 export const PLAN_PREF_TEXT_MAX = 100;   // plan_pref entry text: trimmed and cut to this many code points
 const PLAN_PREF_KEYS = ['clear', 'remove', 'set', 'add', 'redesign'];
@@ -52,9 +58,19 @@ function countIsShape(g, warn, at) {
   delete g.count_is;
   if (raw != null && warn) warn.push({ at, do: g.do, value: raw });
 }
+// An explore's angle (0..359, north 0, clockwise) goes to the mod as its where; one that is not such a number is taken out and named in warn.
+function angleShape(g, warn, at) {
+  if (!Object.hasOwn(g, 'angle')) return;
+  const raw = g.angle;
+  delete g.angle;
+  if (g.do !== 'explore' || raw === null) return;
+  if (Number.isInteger(raw) && raw >= 0 && raw <= 359) g.where = `angle:${raw}`;
+  else if (warn) warn.push({ at, do: g.do, field: 'angle', value: raw });
+}
 export function goalShape(g, warn, at = 'goal') {
   if (!g || !GOAL_DO.includes(g.do)) return 'bad goal.do';
   countIsShape(g, warn, at);
+  angleShape(g, warn, at);
   if (g.max_count != null) {
     if (g.do !== 'gather') return 'max_count is only for an explicit gather ceiling';
     if (!Number.isInteger(g.max_count) || g.max_count < 1 || g.max_count > 2147483647) return 'max_count must be a positive integer';
@@ -64,7 +80,7 @@ export function goalShape(g, warn, at = 'goal') {
     if (!Number.isInteger(g.max_order) || g.max_order < 1 || g.max_order > 2147483647) return 'max_order must be a positive HostOrder integer id';
     if (g.max_count == null) return 'max_order requires max_count';
   }
-  if (CHEST_POINT_DO.includes(g.do)) for (const k of Object.keys(g)) if (!CHEST_POINT_KEYS.includes(k) && g[k] != null) return g.do + ' takes where only';
+  if (WHERE_ONLY_DO.includes(g.do)) for (const k of Object.keys(g)) if (!WHERE_ONLY_KEYS.includes(k) && g[k] != null) return g.do + ' takes where only';
   for (const k of ['mode', 'second']) {
     if (g[k] === null || g[k] === '' || (g.do === 'explore' && g[k] === 'null')) delete g[k];
     else if (g[k] != null && typeof g[k] !== 'string') return k + ' must be a string';
@@ -87,6 +103,13 @@ export function goalShape(g, warn, at = 'goal') {
     if (g.from === null) delete g.from;
     else if (g.from !== undefined) return 'from is only for maintain salvage';
   }
+  // a gear set's name: equip with an item puts it into that set, with none it wears the set
+  if (g.set === null) delete g.set;
+  else if (g.set !== undefined) {
+    if (g.do !== 'equip') return 'set is only for equip';
+    if (typeof g.set !== 'string' || !g.set.trim()) return 'equip set must be a nonempty string';
+    if ((typeof g.item !== 'string' || !g.item || g.item === 'null') && (g.where && g.where !== 'null' || g.slot != null)) return 'equip with set and no item takes set only';
+  }
   if (g.do === 'maintain') {
     if (!['repair', 'reinforce', 'upgrade', 'recover', 'salvage'].includes(g.mode)) return 'maintain mode must be repair/reinforce/upgrade/recover/salvage';
     if (Object.hasOwn(g, 'from') && g.from === null) delete g.from;
@@ -107,12 +130,12 @@ export function goalShape(g, warn, at = 'goal') {
     if (Object.hasOwn(g, 'all') && g.all === null) delete g.all;
     else if (g.all !== undefined) {
       if (typeof g.all !== 'boolean') return 'maintain all must be a boolean';
-      if (g.mode !== 'repair') return 'maintain all is only for repair';
+      if (g.mode !== 'repair' && g.mode !== 'reinforce') return 'maintain all is only for repair/reinforce';
       if (g.all === false) delete g.all;
     }
     if (Object.hasOwn(g, 'slots') && g.slots === null) delete g.slots;
     else if (g.slots !== undefined) {
-      if (g.mode !== 'repair' && g.mode !== 'salvage') return 'maintain slots is only for repair/salvage';
+      if (g.mode !== 'repair' && g.mode !== 'reinforce' && g.mode !== 'salvage') return 'maintain slots is only for repair/reinforce/salvage';
       if (!Array.isArray(g.slots) || g.slots.length === 0 || g.slots.length > 64) return 'maintain slots must be an array of 1..64 nonnegative integers';
       const seenSlots = new Set();
       for (const s of g.slots) {
@@ -129,12 +152,13 @@ export function goalShape(g, warn, at = 'goal') {
       if (g.from != null) return 'maintain salvage cannot specify both slots and from';
     }
     if (g.all === true) {
-      if (g.slot != null) return 'maintain repair cannot specify slot with all';
-      if (g.slots != null) return 'maintain repair cannot specify both slots and all';
-      if (Object.hasOwn(g, 'count') && g.count != null) return 'maintain repair cannot specify count with all';
+      if (g.slot != null) return `maintain ${g.mode} cannot specify slot with all`;
+      if (g.slots != null) return `maintain ${g.mode} cannot specify both slots and all`;
+      if (Object.hasOwn(g, 'count') && g.count != null) return `maintain ${g.mode} cannot specify count with all`;
     }
-    if ((g.mode === 'reinforce' || g.mode === 'upgrade') && (!g.item || g.item === 'null' || g.slot == null)) return `maintain ${g.mode} needs both item and slot`;
-    // 분해: 단건(item + slot), 가방 복수(slots), [안 씀] 상자 일괄(from:"unused" + 선택 item/count)
+    if ((g.mode === 'upgrade' || g.mode === 'reinforce' && g.slots == null && g.all !== true) && (!g.item || g.item === 'null' || g.slot == null))
+      return g.mode === 'upgrade' ? 'maintain upgrade needs both item and slot' : 'maintain reinforce needs both item and slot, or slots, or all:true';
+    // 분해: 단건(item + slot), 가방 복수(slots), 본 기지 상자의 안 씀 장비 일괄(from:"unused" + 선택 item/count)
     if (g.mode === 'salvage') {
       if (g.from === 'unused') {
         if (g.slot != null) return 'maintain salvage cannot specify slot with from';
@@ -199,12 +223,18 @@ export function goalShape(g, warn, at = 'goal') {
   if (g.do === 'use') {
     for (const k of ['where', 'keep', 'slots', 'all']) if (g[k] != null) return 'use does not accept where/keep/slots/all';
     if (typeof g.item !== 'string' || !g.item || g.item === 'null') return 'use needs item';
-    if (g.count != null && g.count !== 1) return 'use count must be 1';
+    if (g.count != null && (!Number.isInteger(g.count) || g.count < 1 || g.count > 2147483647)) return 'use count must be positive integer';
     if (g.slot != null && (!Number.isInteger(g.slot) || g.slot < 0 || g.slot > 2147483647)) return 'use slot must be a nonnegative integer';
   }
   // look: open one chest and read it (nothing moved). sort_chest: open one chest and ask its sort. A where naming one chest or one
   // chest area (the mod picks one chest of an area), nothing else (the other keys: CHEST_POINT_KEYS above)
   if (CHEST_POINT_DO.includes(g.do) && (typeof g.where !== 'string' || !CHEST_POINT_WHERE.test(g.where))) return g.do + ' needs where: chest:x,y, chest:<ID>@x,y, area:x,y,size or base:area:x,y,size';
+  if (g.do === 'pickup') {
+    if (typeof g.where !== 'string' || !g.where.trim()) return 'pickup needs where: tile:x,y';
+    const tile = parseTileWhere(g.where);
+    if (!tile) return 'pickup where must be tile:x,y';
+    g.where = tile.norm;
+  }
   if (g.do === 'hunt') {
     for (const k of ['count', 'keep', 'slot', 'slots', 'all']) {
       if (Object.hasOwn(g, k)) {
@@ -232,10 +262,9 @@ export function goalShape(g, warn, at = 'goal') {
     if (hasItem && !ITEM_NAME.test(g.item)) return 'hunt item must be a valid ObjectID name';
     if (hasWhere) {
       const boss = /^boss:([A-Za-z][A-Za-z0-9_]{0,63})@([+-]?\d+),([+-]?\d+)$/.exec(g.where);
-      const tile = /^tile:([+-]?\d+),([+-]?\d+)$/.exec(g.where);
+      const tile = parseTileWhere(g.where);
       if (!boss && !tile) return 'hunt where must be boss:<ObjectID>@x,y or tile:x,y';
-      const coords = boss ? [boss[2], boss[3]] : [tile[1], tile[2]];
-      if (coords.some(x => Number(x) < -2147483648 || Number(x) > 2147483647)) return 'hunt where must be boss:<ObjectID>@x,y or tile:x,y';
+      if (boss && [boss[2], boss[3]].some(x => Number(x) < -2147483648 || Number(x) > 2147483647)) return 'hunt where must be boss:<ObjectID>@x,y or tile:x,y';
       if (boss && hasItem && boss[1].toLowerCase() !== g.item.toLowerCase()) return 'hunt item and where boss mismatch';
     }
   }
@@ -248,7 +277,8 @@ export function goalShape(g, warn, at = 'goal') {
     if (g.where != null && typeof g.where !== 'string') return 'inventory where must be a string';
     for (const k of ['count', 'keep', 'slot']) if (g[k] != null && (!Number.isInteger(g[k]) || g[k] < 0 || g[k] > 2147483647)) return 'inventory ' + k + ' must be an integer in 0..2147483647';
     if (g.do !== 'store' && g.keep != null) return 'keep is only for store';
-    if (!['store', 'unequip'].includes(g.do) && typeof g.item !== 'string') return g.do + ' needs item';
+    if (g.do === 'equip' && typeof g.item !== 'string' && (g.set == null || g.item != null)) return 'equip needs item or set';
+    if (!['store', 'unequip', 'equip'].includes(g.do) && typeof g.item !== 'string') return g.do + ' needs item';
     if (g.do === 'unequip' && typeof g.item !== 'string' && typeof g.where !== 'string' && g.slot == null) return 'unequip needs item or equipment slot';
     if (g.do === 'give' && (typeof g.where !== 'string' || !g.where.trim())) return 'give needs recipient in where';
     if (['equip', 'unequip', 'hold'].includes(g.do) && g.count != null && g.count !== 1) return 'equipment action count must be 1';
@@ -700,7 +730,7 @@ export function shape(a, warn, drops) {
               e.note = trimCap(e.note, label, 'note');
             }
           }
-          if (op === 'propose' || op === 'start' || op === 'notify') {
+          if (op === 'propose' || op === 'notify') {
             if (e.to === null) delete e.to;
             else if (e.to !== undefined) {
               const to = parseTo(e.to);
@@ -729,16 +759,18 @@ export const cliErr = (d, err = null) => (err && LLM_ERRORS.has(err) ? err : /ti
 // off and shadow never have it (the reply's keys as before).
 // shapeDropped (문구 BC L20): what shape() took out of this answer's parts (its drops joined); only with an answer
 // that goes to the mod. The mod adds it to the next report's timeline my_decision.effects(answer_partial_rejected). Absent otherwise (the reply's keys as before).
-export function envelope({ error, member, cli, r, totalMs, body, answer, bad, loop, brief, lastTurnChars, usage, index, pfUsed, memdbNote, shapeDropped }) {
+// deep: the member's deep thought's gear judgments for the mod's ledger (strategy.mjs deepReply), beside an error too. Absent when null.
+export function envelope({ error, member, cli, r, totalMs, body, answer, bad, loop, brief, lastTurnChars, usage, pfUsed, memdbNote, shapeDropped, deep }) {
   return {
     ok: !error, member, cli, model: r.model, effort: r.effort, ms: totalMs, report_id: body.report_id, goal_rev: body.goal_rev,
     answer: error ? null : answer, raw: String(r.text || '').slice(0, 1500), error,
     detail: error ? (loop.error && loop.error !== 'cli' ? loop.detail : bad || String(r.detail || '').slice(0, 300)) : null,
     prompt_chars: brief.length + lastTurnChars, turn_chars: lastTurnChars, answer_chars: String(r.text || '').length, usage, usage_last: r.usage,
     stderr_api_override: /api key|API_KEY/i.test(r.detail || ''),
-    calls: loop.calls.length, searches: loop.searches, index_chars: index.length, prefetch_used: !!pfUsed,
+    calls: loop.calls.length, searches: loop.searches, prefetch_used: !!pfUsed,
     ...(memdbNote ? { memdb_note: memdbNote } : {}),
     ...(!error && shapeDropped ? { shape_dropped: shapeDropped } : {}),
+    ...(deep ? { deep } : {}),
     recall_summary: recallSummary(loop.rounds, !!pfUsed),   // last: the mod reads it with its by-hand Field()
   };
 }

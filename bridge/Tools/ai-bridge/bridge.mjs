@@ -4,13 +4,16 @@
 //   user config.json). Secrets are decrypted once at start from <AI_BRIDGE_HOME>\secrets.dat via DPAPI; API-key
 //   environment variables are stripped at start and child CLIs run in isolated config folders.
 // - One plan per member at a time (409 busy); different members run concurrently. Memory recall (recall-loop.mjs)
-//   and prompt assembly (assemble.mjs, select.mjs) run inside each /v1/plan deadline (DEADLINE_SEC).
+//   and prompt assembly (assemble.mjs, select.mjs) run inside /v1/plan. The answer has no time limit; the mod closing the
+//   connection cancels the calls it is waiting for.
 // - API (127.0.0.1:8331):
 //   GET  /v1/health            -> {ok, members: {<id>: {...}}, busy, cli_versions?, version_warning?}
 //   POST /v1/plan  {member, world, report_id, goal_rev, report} -> {ok, ms, answer|null, raw, error, ..., recall_summary}
 //   POST /v1/judge {member, world, kind:"base_area"|"base_plan"|"farm_plan", base:{id,x,y}, map_text, map_hash, prompt_rev, host_notes?, prefix_text?, timeout_sec?, system_mode?}
 //                  -> {ok, ms, kind, world, base, map_hash, prompt_rev, answer|null, raw, error, ...}
-// - Logs: logs/plan.jsonl, logs/judge.jsonl, logs/recall.jsonl, logs/prompts/ (when dump is on).
+//   POST /v1/explore-dir {v:1, member, world, ask_id, limit_ms, ask, me, reason, needs, last, far, ores}
+//                  -> {ok:true, ask_id, dir:0..7, why, ms, way, model} or {ok:false, ask_id, error, detail} (the mod closing the connection ends the call)
+// - Logs: logs/plan.jsonl, logs/judge.jsonl, logs/explore-dir.jsonl, logs/recall.jsonl, logs/prompts/ (when dump is on).
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -45,33 +48,6 @@ export function httpGuard(req) {
   return null;
 }
 
-export function readTailLines(file, maxBytes = 2 * 1024 * 1024, maxLines = 2000) {
-  if (maxBytes <= 0 || maxLines <= 0) return [];
-  let fd;
-  try { fd = fs.openSync(file, 'r'); }
-  catch (err) {
-    if (err.code === 'ENOENT') return [];
-    throw err;
-  }
-  try {
-    const { size } = fs.fstatSync(fd);
-    if (!size) return [];
-    const offset = Math.max(0, size - maxBytes);
-    const buf = Buffer.alloc(size - offset);
-    let read = 0;
-    while (read < buf.length) {
-      const n = fs.readSync(fd, buf, read, buf.length - read, offset + read);
-      if (!n) break;
-      read += n;
-    }
-    const lines = buf.toString('utf8', 0, read).split(/\r?\n/);
-    if (offset) lines.shift(); // The first line may start inside a UTF-8 character.
-    return lines.filter(Boolean).slice(-maxLines);
-  } finally {
-    fs.closeSync(fd);
-  }
-}
-
 const isMain = () => {
   if (!process.argv[1]) return false;
   const a = path.resolve(process.argv[1]), b = fileURLToPath(import.meta.url);
@@ -96,7 +72,7 @@ async function start() {
 
   const [
     { default: http },
-    { AIPLAYERS, findGame, withTimeHelp },
+    { AIPLAYERS, findGame, withQueryGuide },
     { createPreflight },
     { createPlan },
     { createSelector },
@@ -110,6 +86,7 @@ async function start() {
     { createStrategy, MARK_ON: STRAT_ON, MARK_OFF: STRAT_OFF },
     { createSurfaceMultiturn, MARK_ON: SURF_ON, MARK_OFF: SURF_OFF },
     { createItemNames },
+    { createExploreDir },
     { createLlm },
     { configPath, readConfig, makeTable, cliName, waysOf, WAYS, modelWarning, resolvePort },
     { readSecrets, secretValue },
@@ -130,6 +107,7 @@ async function start() {
     import('./strategy.mjs'),
     import('./surface-multiturn.mjs'),
     import('./item-names.mjs'),
+    import('./explore-dir.mjs'),
     import('./llm/index.mjs'),
     import('./llm/table.mjs'),
     import('./llm/secrets.mjs'),
@@ -138,7 +116,6 @@ async function start() {
 
   const HERE = path.dirname(fileURLToPath(import.meta.url));
   const HOME = bridgeHome();
-  const DEADLINE_SEC = 120;
 
   const NAMES = { claude: 'Claude', gpt: 'ChatGPT', gemini: 'Gemini', grok: 'Grok' };
 
@@ -159,9 +136,7 @@ async function start() {
   const cfg = {
     judgeEffort: { base_plan: 'high' },
     judgeTimeoutSecByKind: { base_plan: 240 },
-    memoryIndex: true,
     recall: true,
-    recallBudget: { claude: 2, gpt: 2, gemini: 2, grok: 2 },
     prefetchTtlMin: 30,
     promptSelect: true,
     selectCut: true,
@@ -207,10 +182,8 @@ async function start() {
     if (celKey && !process.env.CELERIS_API_KEY) process.env.CELERIS_API_KEY = celKey;
   }
 
-  const briefTpl = fs.readFileSync(path.join(HERE, 'brief.md'), 'utf8');
-  const briefMode0 = (t, withIndex) => t.replace(/\[\[index\]\]([\s\S]*?)\[\[\/index\]\]/g, withIndex ? '$1' : '').replace(/\[\[noindex\]\]([\s\S]*?)\[\[\/noindex\]\]/g, withIndex ? '' : '$1');
-  const briefMode = (t, withIndex) => withTimeHelp(briefMode0(t, withIndex), '- when ago_min:');
-  const briefFor = (id) => briefMode(briefTpl, !!cfg.memoryIndex).split('{{name}}').join(MEMBERS[id].name);
+  const briefRaw = withQueryGuide(fs.readFileSync(path.join(HERE, 'brief.md'), 'utf8'));
+  const briefFor = (id) => briefRaw.split('{{name}}').join(MEMBERS[id].name);
   const LOGS = process.env.AI_BRIDGE_LOGS ? path.resolve(process.env.AI_BRIDGE_LOGS) : path.join(HOME, 'logs');
   fs.mkdirSync(LOGS, { recursive: true });
   const logFile = path.join(LOGS, 'plan.jsonl');
@@ -222,37 +195,23 @@ async function start() {
   };
 
   const llm = FAKE_CHAT ? null : createLlm({ table, secrets, home: HOME, cliDir: resolveRuntimeCliDir(process.env, SETUP_DIR), log: llmLog });
+  // o.timeoutSec: only for a call that has a limit of its own (/v1/judge); without it run.mjs ends a process that hangs.
   const call = FAKE_CHAT
-    ? (member, system, turn, sec, o = {}) => FAKE_CHAT(member, system, turn, sec, o)
-    : (member, system, turn, sec, o = {}) => llm.call({
+    ? (member, system, turn, o = {}) => FAKE_CHAT(member, system, turn, o)
+    : (member, system, turn, o = {}) => llm.call({
       tag: o.tag ?? member, ...table.characters[member], ...(o.effort ? { effort: o.effort } : {}),
       ...(o.signal ? { signal: o.signal } : {}),
       ...(o.turnPrefix ? { turnPrefix: o.turnPrefix } : {}),
       ...(o.cacheKeyHint ? { cacheKeyHint: o.cacheKeyHint } : {}),
       ...(o.noSeed ? { noSeed: true } : {}),
       ...(o.session ? { session: o.session } : {}),
-      system, turn, timeoutMs: Math.round(sec * 1000),
+      ...(o.timeoutSec !== undefined ? { timeoutMs: Math.round(o.timeoutSec * 1000) } : {}),
+      system, turn,
     });
 
   const { game, dir: gameDir, looked: gameLooked } = findGame(cfg.kgData || undefined);
   console.log(game ? `ai-bridge: game graph ${gameDir} (${Object.keys(game.nodes).length} nodes, build ${game.game?.steamBuildId ?? '?'})`
     : `ai-bridge: game graph NOT FOUND (looked in ${gameLooked.join(' ; ')}): no game queries, object names only. Set kgData in config.json`);
-
-  // Latency p90 per member from the last 20 calls of the member's current way.
-  const lat = Object.fromEntries(Object.keys(MEMBERS).map((id) => [id, []]));
-  try {
-    for (const l of readTailLines(logFile)) {
-      let o; try { o = JSON.parse(l); } catch { continue; }
-      if (!o.member || !Object.hasOwn(MEMBERS, o.member) || !o.ok || o.cli !== MEMBERS[o.member].cli) continue;
-      if (Array.isArray(o.calls)) { for (const c of o.calls) if (c.ok && c.ms) lat[o.member].push(c.ms); } else if (typeof o.ms === 'number') lat[o.member].push(o.ms);
-    }
-  } catch { /* no log yet */ }
-  const P90_DEFAULT = { claude: 10, codex: 15, 'anthropic-api': 10, 'openai-api': 10, 'gemini-api': 10 };
-  function p90Sec(id) {
-    const l = lat[id].slice(-20).filter((x) => x > 0).sort((a, b) => a - b);
-    const v = l.length >= 5 ? l[Math.min(l.length - 1, Math.ceil(l.length * 0.9) - 1)] / 1000 : P90_DEFAULT[MEMBERS[id]?.cli];
-    return Number.isFinite(v) && v > 0 ? v : 10;
-  }
 
   const busy = new Set();
   const sideWarnings = new Map();
@@ -280,7 +239,7 @@ async function start() {
 
   let selector = null;
   try {
-    selector = createSelector({ game, briefRaw: briefMode(briefTpl, !!cfg.memoryIndex), cfg, logsDir: LOGS, multiMember });
+    selector = createSelector({ game, briefRaw, cfg, logsDir: LOGS, multiMember });
     console.log(`ai-bridge: prompt selection ${selector.on() ? 'ON' : 'off'} ${JSON.stringify(selector.switches())} (config promptSelect / selectCut / selectFacts / selectBrief, or the files prompt-select.off / select-cut.off / select-facts.off / select-brief.off in ${LOGS}); brief split ${selector.brief.ok ? 'ok' : 'NOT USED — ' + selector.brief.why}${selector.brief.notes.length ? ' / ' + selector.brief.notes.join(' / ') : ''}`);
   } catch (e) { console.log(`ai-bridge: prompt selection NOT STARTED (${String(e.message || e).slice(0, 200)}): every call sends everything`); }
   const dumpDir = path.join(LOGS, 'prompts');
@@ -294,17 +253,10 @@ async function start() {
     fs.writeFileSync(path.join(dumpDir, name), [...head, '===== BRIEF =====', o.brief, '===== TURN =====', o.turn, ''].join('\n'));
   };
 
-  const frontCall = llm ? async (system, turn, ms, o) => {
-    const r = await llm.call({
-      tag: 'role:front', ...table.roles.front,
-      ...(o ? { model: o.model || table.roles.front.model, effort: o.effort || table.roles.front.effort, ...(o.signal ? { signal: o.signal } : {}) } : {}),
-      system, turn, timeoutMs: ms,
-    });
-    return { ...r, err: r.ok ? '' : r.detail };
-  } : null;
-  const front = createFront({ cfg, logsDir: LOGS, members: MEMBERS, call: frontCall });
+  const frontOpen = llm ? (member, world, system) => llm.open({ tag: 'role:front', ...table.roles.front, system, dir: path.join(HOME, 'front-work', `${world}-${member}`) }) : null;
+  const front = createFront({ cfg, logsDir: LOGS, members: MEMBERS, open: frontOpen });
   { const fs0 = front.status(), fSt = llm ? llm.status('role:front') : { ready: false, detail: 'fake' };
-    console.log(`ai-bridge: memory front ${front.on() ? 'ON' : 'off'} (default on; env MEM_FRONT=0, config memFront:false or file mem-front.off in ${LOGS} turns it off), chat lines ${front.chatOn() ? 'on' : 'off'} (MEM_FRONT_CHAT=0 / memFrontChat / mem-front-chat.off), cap per section by count (${Object.entries(fs0.count_n || {}).map(([k, v]) => `${k} ${v}`).join(', ')}; MEM_FRONT_N), one entry ${fs0.entry_max} chars, safety net ${fs0.safe_max} chars${fs0.gate_decision ? ', gate input with the latest decision (MEM_FRONT_GATE_DECISION)' : ''}, Celeris key ${fs0.key ? 'found' : 'NOT FOUND (the gate counts every host line as needed)'}, front LLM ${fSt.ready ? `${fSt.way} ${fSt.model} ready` : `NOT READY (${fSt.detail || 'no llm'})`}, gate ${fs0.gate_n} calls averaged (MEM_FRONT_GATE_N / memFrontGateN), need at past>=${fs0.past_t} or game>=${fs0.game_t} (memFrontPastT / memFrontGameT), input ${fs0.gate_who} (memFrontGateWho), gate chat ${fs0.gate_chat} lines (memFrontGateChat), reuse ${fs0.reuse_s} s (memFrontReuseSec)`); }
+    console.log(`ai-bridge: memory front ${front.on() ? 'ON' : 'off'} (default on; env MEM_FRONT=0, config memFront:false or file mem-front.off in ${LOGS} turns it off), chat lines ${front.chatOn() ? 'on' : 'off'} (MEM_FRONT_CHAT=0 / memFrontChat / mem-front-chat.off)${fs0.gate_decision ? ', gate input with the latest decision (MEM_FRONT_GATE_DECISION)' : ''}, Celeris key ${fs0.key ? 'found' : 'NOT FOUND (the gate counts every host line as needed)'}, front LLM ${fSt.ready ? `${fSt.way} ${fSt.model} ready` : `NOT READY (${fSt.detail || 'no llm'})`}, gate ${fs0.gate_n} calls averaged (MEM_FRONT_GATE_N / memFrontGateN), need at past>=${fs0.past_t} or game>=${fs0.game_t} (memFrontPastT / memFrontGameT), input ${fs0.gate_who} (memFrontGateWho), gate chat ${fs0.gate_chat} lines (memFrontGateChat)`); }
 
   const lastJoin = {
     on: () => !fs.existsSync(path.join(LOGS, 'last-join-orders.off'))
@@ -356,7 +308,14 @@ async function start() {
   const strategyLlmCall = FAKE_STRATEGY
     || (llm ? (o) => llm.call(o) : async () => ({ ok: false, error: 'spawn', detail: 'no strategy llm', text: '', usage: null }));
   const memberNames = Object.fromEntries(Object.entries(MEMBERS).map(([id, m]) => [id, m.name]));
-  const strategy = createStrategy({ root: cfg.aiPlayers, logsDir: LOGS, home: HOME, cfg, table, names: memberNames, game, itemNames: createItemNames(game), llmCall: strategyLlmCall, wayReady: llm ? (w) => llm.wayStatus(w) : null });
+  const itemNames = createItemNames(game);
+  const strategy = createStrategy({
+    root: cfg.aiPlayers, logsDir: LOGS, home: HOME, cfg, table, names: memberNames, game, itemNames,
+    llmCall: strategyLlmCall,
+    wayReady: llm ? (w) => llm.wayStatus(w) : null,
+    wayRecheck: (!FAKE_CHAT && llm) ? (w) => preflight.recheckWay(w) : null,
+    lastingOn: () => lasting.on(),
+  });
   if (!FAKE_CHAT && llm) {
     const tableWays = new Set(waysOf(table));
     const extraStratWays = [...new Set(
@@ -367,16 +326,25 @@ async function start() {
     )];
     if (extraStratWays.length) await llm.check(extraStratWays);
   }
-  if (Object.keys(MEMBERS).some((id) => strategy.on(id))) {
-    console.log(`ai-bridge: upper strategy ON (${Object.keys(MEMBERS).filter((id) => strategy.on(id)).join(',')}; files ${STRAT_ON}/${STRAT_OFF} in ${LOGS})`);
+  const activeStratMembers = Object.keys(MEMBERS).filter((id) => strategy.on(id));
+  if (activeStratMembers.length) {
+    const stratDesc = activeStratMembers.map((id) => {
+      const s = strategy.status(id);
+      return `${id}:${s.way}/${s.model}(${s.effort})${s.ready ? '' : `[not-ready:${s.detail || s.error}]`}`;
+    }).join(', ');
+    console.log(`ai-bridge: upper strategy ON (${stratDesc}; files ${STRAT_ON}/${STRAT_OFF} in ${LOGS})`);
   }
-  const surface = createSurfaceMultiturn({ root: cfg.aiPlayers, logsDir: LOGS, home: HOME, cfg, table, briefRaw: briefMode(briefTpl, !!cfg.memoryIndex) });
+  const surface = createSurfaceMultiturn({ root: cfg.aiPlayers, logsDir: LOGS, home: HOME, cfg, table, briefRaw });
   if (Object.keys(MEMBERS).some((id) => surface.on(id))) {
     console.log(`ai-bridge: surface multiturn ON (${Object.keys(MEMBERS).filter((id) => surface.on(id)).join(',')}; files ${SURF_ON}/${SURF_OFF} in ${LOGS})`);
   }
-  const plan = createPlan({ MEMBERS, cfg, call, game, briefFor, busy, preflight, log, recallLog, lat, p90Sec, DEADLINE_SEC, selector, promptDump, front, lastJoin, nsobs, memRead, memTime: true, lasting, roleCheck, failRecheck, strategy, surface, sceneRecord, onSideWarnings, multiMember });
+  const plan = createPlan({ MEMBERS, cfg, call, game, briefFor, busy, preflight, log, recallLog, selector, promptDump, front, lastJoin, nsobs, memRead, memTime: true, lasting, roleCheck, failRecheck, strategy, surface, sceneRecord, onSideWarnings, multiMember });
   const judgeLog = (o) => fs.appendFileSync(path.join(LOGS, 'judge.jsonl'), JSON.stringify({ t: new Date().toISOString(), ...o }) + '\n');
   const judge = createJudge({ MEMBERS, cfg, table, call, busy, preflight, log: judgeLog });
+  const exploreLog = (o) => fs.appendFileSync(path.join(LOGS, 'explore-dir.jsonl'), JSON.stringify({ t: new Date().toISOString(), ...o }) + '\n');
+  const exploreDir = createExploreDir({ llm: llm || { call: async () => ({ ok: false, error: 'spawn', detail: 'no llm', text: '', usage: null }) }, table, strategy, itemNames, names: memberNames, log: exploreLog });
+  { const e = table.roles.exploreDir, st = llm ? llm.status('role:exploreDir') : { ready: false, detail: 'fake' };
+    console.log(`ai-bridge: explore direction ${e.way} ${e.model} ${e.effort} ${st.ready ? 'ready' : `NOT READY (${st.detail})`}, log explore-dir.jsonl in ${LOGS}`); }
 
   const server = http.createServer(async (req, res) => {
     const send = (status, o) => { res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' }); res.end(JSON.stringify(o)); };
@@ -414,6 +382,16 @@ async function start() {
         finished = true;
         return send(status, out);
       }
+      if (req.method === 'POST' && req.url === '/v1/explore-dir') {
+        const parts = [];
+        for await (const c of req) parts.push(typeof c === 'string' ? Buffer.from(c) : c);
+        let body = null;
+        try { body = JSON.parse(Buffer.concat(parts).toString('utf8')); } catch { /* not JSON: refused as no body */ }
+        const reqAc = new AbortController();
+        res.on('close', () => { if (!res.writableEnded) reqAc.abort(); });
+        const { status, out } = await exploreDir(body, { signal: reqAc.signal });
+        return send(status, out);
+      }
       const nf = errNotFound();
       send(nf.status, nf.out);
     } catch (e) {
@@ -425,7 +403,13 @@ async function start() {
   const h = health();
   for (const id of startMembers) {
     const m = h.members[id];
-    console.log(`ai-bridge: ${id} (${m.way || m.cli} ${m.model || '-'} ${m.effort || '-'}) ready=${m.ok}${m.detail ? ' ' + m.detail : ''}`);
+    const stratPart = strategy.on(id)
+      ? (() => {
+        const s = strategy.status(id);
+        return ` | upper ${s.way} ${s.model} ${s.effort} upper_ready=${s.ready}${!s.ready && s.detail ? ` (${s.detail})` : ''}`;
+      })()
+      : '';
+    console.log(`ai-bridge: ${id} (${m.way || m.cli} ${m.model || '-'} ${m.effort || '-'}) ready=${m.ok}${m.detail ? ' ' + m.detail : ''}${stratPart}`);
   }
   if (!FAKE_CHAT) {
     if (h.version_warning) console.log(`ai-bridge: 경고: ${h.version_warning} — setup.cmd init`);
@@ -435,14 +419,24 @@ async function start() {
         if (w) console.log(`ai-bridge: 경고: ${g}.${id}: ${w}`);
       }
     }
+    for (const id of activeStratMembers) {
+      const s = strategy.status(id);
+      if (s.ready) {
+        const w = modelWarning(s);
+        if (w) console.log(`ai-bridge: 경고: upperStrategy.${id}: ${w}`);
+      }
+    }
   }
-  log({ event: 'start', members: startMembers, health: h, game_graph: gameDir, memory_index: !!cfg.memoryIndex, recall: !!cfg.recall, prompt_select: !!selector?.on(), prompt_select_switches: selector?.switches() || null, prompt_select_brief: selector?.brief || null, mem_front: front.on(), mem_front_chat: front.chatOn(), mem_front_status: front.status(), characters: table.characters, roles: table.roles, cli_versions: h.cli_versions || null });
+  log({ event: 'start', members: startMembers, health: h, game_graph: gameDir, recall: !!cfg.recall, prompt_select: !!selector?.on(), prompt_select_switches: selector?.switches() || null, prompt_select_brief: selector?.brief || null, mem_front: front.on(), mem_front_chat: front.chatOn(), mem_front_status: front.status(), characters: table.characters, roles: table.roles, cli_versions: h.cli_versions || null });
   server.on('error', (e) => {
     console.error(e?.code === 'EADDRINUSE' ? `ai-bridge: 포트 ${PORT}이 이미 사용 중입니다 — 브리지가 이미 켜져 있는지 확인하세요.` : `ai-bridge: 서버 시작 실패: ${e?.message || e}`);
     process.exit(1);
   });
   server.listen(PORT, '127.0.0.1', () => {
     if (!FAKE_CHAT && llm) llm.pruneSeeds({ protectThreadIds: strategy.activeCliSessionIds() });
+    // a front conversation is not used past the bridge that opened it: the CLI's records of the earlier ones go
+    const cliProjects = path.join(HOME, 'claude-config', 'projects');
+    try { for (const d of fs.readdirSync(cliProjects)) if (d.includes('-front-work-')) fs.rmSync(path.join(cliProjects, d), { recursive: true, force: true }); } catch { /* none yet, or held */ }
     console.log(`ai-bridge listening on http://127.0.0.1:${server.address().port}`);
   });
 }

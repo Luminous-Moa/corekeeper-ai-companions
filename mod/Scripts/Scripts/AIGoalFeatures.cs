@@ -25,8 +25,8 @@ public static class AIGoalFeatures
         if (AIGoals.Goal.kind == GoalKind.Cook) { try { dest.AddRange(AICook.Candidates(server, player, o, curKey)); } catch (Exception e) { AIPlayerSpikeMod.LogError("brain: cook candidates failed", e); } }
         // 2026-11-08 자동 가공: walk to the station, put the material in, take this character's results out, wait beside it
         if (AIGoals.Goal.kind == GoalKind.Smelt) { try { dest.AddRange(AISmelt.Candidates(server, player, o)); } catch (Exception e) { AIPlayerSpikeMod.LogError("brain: smelt candidates failed", e); } }
-        // goto / place goals (제작대-놓기): walk to the place, the place options there, a rect / line in order
-        if (AIGoals.Goal.kind == GoalKind.Goto || AIGoals.Goal.kind == GoalKind.Place) { try { dest.AddRange(AIPlaceGoal.Candidates(server, player, o, curKey)); } catch (Exception e) { AIPlayerSpikeMod.LogError("brain: place goal candidates failed", e); } }
+        // goto / place / pickup goals: walk to the place, the place options there, a rect / line in order, or spill ground pickup
+        if (AIGoals.Goal.kind == GoalKind.Goto || AIGoals.Goal.kind == GoalKind.Place || AIGoals.Goal.kind == GoalKind.Pickup) { try { dest.AddRange(AIPlaceGoal.Candidates(server, player, o, curKey)); } catch (Exception e) { AIPlayerSpikeMod.LogError("brain: place goal candidates failed", e); } }
         // Offers reachable own graves in view (any goal) and walks to an unseen or unreachable recover_grave target.
         try { dest.AddRange(AIGrave.Candidates(server, player, o, curKey, canReach)); } catch (Exception e) { AIPlayerSpikeMod.LogError("brain: grave candidates failed", e); }
         if (AIGoals.Goal.kind == GoalKind.Hunt) { try { dest.AddRange(AIBossHunt.Candidates(server, player, o, curKey)); } catch (Exception e) { AIPlayerSpikeMod.LogError("brain: boss hunt candidates failed", e); } }
@@ -93,6 +93,15 @@ public static class AIGoalFeatures
         }
     }
 
+    public static bool TryEndTargetLost(World server, Entity player, GoalKind kind, float now, out string why, out StepWhy stepWhy, out IReadOnlyList<string> relatedItems)
+    {
+        why = "";
+        stepWhy = StepWhy.None;
+        relatedItems = null;
+        if (kind == GoalKind.Goto) return AIPlaceGoal.TryEndGotoTargetLost(server, player, out why, out stepWhy, out relatedItems);
+        return false;
+    }
+
     public static string StallNote(World server, Entity player, GoalKind kind)
     {
         if ((kind == GoalKind.Sleep || kind == GoalKind.Use) && AIBrain.CraftScriptDirectBusy()) return "";
@@ -103,6 +112,7 @@ public static class AIGoalFeatures
         if (kind == GoalKind.Smelt) return AISmelt.StallNote(server, player);
         if (kind == GoalKind.Grave) return AIGrave.StallNote(server, player);   // 실기 D9
         if (kind == GoalKind.Hunt) return AIBossHunt.StallNote(server, player);
+        if (kind == GoalKind.Pickup) return AIPlaceGoal.WaitingForBagTidy ? "" : $"바닥 내용물을 주울 방법이 없음 — {AIPlaceGoal.StallNote(server, player)}";
         // a sleep goal: why no bed is chosen (AIBed.SleepBed); nothing while its sleep skill runs
         if (kind == GoalKind.Sleep) { if (AIBody.Current is SleepSkill) return ""; AIBed.SleepBed(server, player, out string noBed); return noBed ?? ""; }
         return kind == GoalKind.Goto ? $"갈 방법이 없음 — {AIPlaceGoal.StallNote(server, player)}"

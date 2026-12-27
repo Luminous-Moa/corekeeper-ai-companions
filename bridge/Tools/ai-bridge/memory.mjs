@@ -1,4 +1,4 @@
-import { HEARD_MATCH_S, LINKS, heardNow, heardOrder, talkNames } from './memderive.mjs';
+import { HEARD_MATCH_S, LINKS, heardOrder, talkNames } from './memderive.mjs';
 import { AIPLAYERS, FileStore, MemIndex } from './memstore.mjs';
 import { isSideBundle } from './sidefacts.mjs';
 import { readVitalsFacts, tileOf } from './vitalsfacts.mjs';
@@ -7,8 +7,8 @@ import path from 'node:path';
 // The bridge's memory entry point. All decision consumers use the store-backed API.
 export { AIPLAYERS, asStore, findGame, withMemoryStore } from './memstore.mjs';
 export { linksFollow, orderLinker, planGoalKeys, talkNames } from './memderive.mjs';
-export { B1_HEAD, ago, atTime, nowMs, runLine, tagUnix, clockU1, clockRel } from './memrender.mjs';
-export { QUERY_HELP, freezeQueries, isSpatialOn, memoryIndex, runQueries, sentenceNames, withTimeHelp } from './memquery.mjs';
+export { B1_HEAD, SECTION, ago, atTime, nowMs, runLine, clockAbs, clockU1, clockRel } from './memrender.mjs';
+export { fitRoom, freezeQueries, isSpatialOn, memoryIndex, queryGuide, runQueries, withQueryGuide } from './memquery.mjs';
 
 let heardWarned = '';
 
@@ -56,9 +56,7 @@ function heardOf(ctx) {
   let ex = null;
   const extra = () => ex || (ex = raw.extra().map((l) => row(l, false)).sort(heardOrder));
   // nothing heard (an empty file, only its own lines): null, as without the file — every result stays as before
-  // extraFrom: the real time of the oldest game / command notice the file keeps (before the Q4 filter: what lost() counts
-  // is older than it, whoever was in the world)
-  const v = list.length || raw.extraCount ? { list, named, extra, extraFrom: raw.extraFrom, now: heardNow(ctx, raw.lastT), lost: raw.lost } : null;
+  const v = list.length || raw.extraCount ? { list, named, extra } : null;
   heardCache.set(raw, { play: ctx.play, game: ctx.game, v });
   return v;
 }
@@ -77,6 +75,72 @@ export function contextOf(store, { world, member, game, tile = null }, project =
   if (!heard) { ctx.heard = null; return ctx; }
   // Heard read errors lose heard lines only and keep the decision context usable.
   try { ctx.heard = heardOf(ctx); } catch (e) { ctx.heard = null; const why = String(e?.message || e).slice(0, 200); if (heardWarned !== why) { heardWarned = why; console.error(`[memgraph] heard lines not read: ${why}`); } }
+  return ctx;
+}
+
+// The join a character's record is in: its last session, and the last end of a session written (rows left out of recall too).
+const JOIN_BOUNDARY_CACHE = new WeakMap();
+
+export function extractJoinBoundary(store) {
+  if (typeof store?.rows !== 'function') return { hasStore: false, joinSess: '', sessionEndId: null, allRows: [] };
+  const allRows = store.rows() || [];
+  const excludedRows = store.observationRows?.()?.excluded || (typeof store.filtered === 'function' ? store.filtered() : []);
+  const lastRowId = allRows.length ? (allRows.at(-1)?.id ?? allRows.length) : 0;
+  const lastExclId = Array.isArray(excludedRows) && excludedRows.length ? (excludedRows.at(-1)?.id ?? excludedRows.length) : 0;
+  const lastSess = allRows.length ? String(allRows.at(-1)?.sess || '') : '';
+  const cached = JOIN_BOUNDARY_CACHE.get(store);
+  if (cached && cached.rowsLen === allRows.length && cached.lastRowId === lastRowId
+    && cached.exclLen === (Array.isArray(excludedRows) ? excludedRows.length : 0)
+    && cached.lastExclId === lastExclId && cached.joinSess === lastSess) {
+    return { hasStore: true, joinSess: cached.joinSess, sessionEndId: cached.sessionEndId, allRows };
+  }
+  let sessionEndId = 0;
+  for (let i = allRows.length - 1; i >= 0; i--) {
+    const row = allRows[i];
+    if (row?.kind === 'session_end' && Number.isInteger(row.id)) {
+      if (row.id > sessionEndId) sessionEndId = row.id;
+      break;
+    }
+  }
+  if (Array.isArray(excludedRows)) {
+    for (let i = excludedRows.length - 1; i >= 0; i--) {
+      const row = excludedRows[i];
+      if (row?.kind === 'session_end' && Number.isInteger(row.id)) {
+        if (row.id > sessionEndId) sessionEndId = row.id;
+        break;
+      }
+    }
+  }
+  JOIN_BOUNDARY_CACHE.set(store, {
+    rowsLen: allRows.length,
+    lastRowId,
+    exclLen: Array.isArray(excludedRows) ? excludedRows.length : 0,
+    lastExclId,
+    joinSess: lastSess,
+    sessionEndId,
+  });
+  return { hasStore: true, joinSess: lastSess, sessionEndId, allRows };
+}
+
+// How many people are in the world as the report says it: this character, its team, the host, and anyone else on the screen.
+// null without a report.
+function playersOf(report) {
+  const w = report?.state?.world;
+  if (!w) return null;
+  const team = (w.team?.members || []).map((m) => m.name), others = (w.visible_players || []).filter((p) => p?.name && !team.includes(p.name) && p.name !== w.host?.name);
+  return 1 + team.length + (w.host?.in_world ? 1 : 0) + others.length;
+}
+// the largest health of each boss as last seen: key -> {max, t}
+function hpSeenOf(store) {
+  const m = new Map();
+  for (const r of store.rows({ kinds: ['boss_seen', 'boss_kill'] })) if (r.boss && r.max > 0 && !(m.get(r.boss)?.t > r.t)) m.set(r.boss, { max: r.max, t: r.t });
+  return m;
+}
+
+// What the health lines of the game graph read: how many play, the boss health seen. (A copy: the view is shared between decisions.)
+export function withHealth(ctx, players = null) {
+  const hpSeen = hpSeenOf(ctx.store);
+  if (ctx.view && (players || hpSeen.size)) ctx.view = { ...ctx.view, players, hpSeen };
   return ctx;
 }
 
@@ -107,7 +171,7 @@ export function createMemoryOpener(viewForCall, project, read = null) {
           c.widened = true;
         } catch { /* keep the file's last usable view */ }
       }
-      return c;
+      return withHealth(c, playersOf(report));
     };
     // fileCut: the files' index of this decision (rows and last id), beside a database context (scene-record.mjs keeps it)
     const fileCut = (c) => { if (c) c.fileCut = { count: index.ev.length, lastId: index.ev.at(-1)?.id ?? null }; return c; };

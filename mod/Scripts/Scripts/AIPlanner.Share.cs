@@ -145,10 +145,8 @@ public static partial class AIPlanner
     {
         try
         {
-            if (!S.Plan.Active || !AIBrain.Goal.IsReal || !S.Plan.Owns(AIBrain.Goal.source) || S._planNext || S._startCurrent) return false;
+            if (!DepositFirstStep(out var st)) return false;
             if (!AIShare.DepositFirstWanted(out string item)) return false;
-            var st = S.Plan.Current;
-            if (!AIPlanShare.DepositFirstBefore(true, st, S.Plan.KindOf(st), S.Plan.Paused != null, S._depFirstUsed)) return false;
             if (AIPlanShare.DepositFirstDefer(from, AIBrain.InCombatNow)) return false;   // 검수 7-5: not in a fight (the next tick looks again; nothing used up)
             if (now - S._depFirstAt < 2f) return false;
             S._depFirstAt = now;
@@ -168,6 +166,16 @@ public static partial class AIPlanner
         }
         catch (Exception e) { AIPlayerSpikeMod.LogError("planner: deposit first before the running step failed", e); return false; }
     }
+
+    // The running plan step a deposit may still go before (st); false: no plan step runs, or this one had its deposit.
+    private static bool DepositFirstStep(out PlanStep st)
+    {
+        st = S.Plan.Current;
+        return S.Plan.Active && AIBrain.Goal.IsReal && S.Plan.Owns(AIBrain.Goal.source) && !S._planNext && !S._startCurrent
+            && AIPlanShare.DepositFirstBefore(true, st, S.Plan.KindOf(st), S.Plan.Paused != null, S._depFirstUsed);
+    }
+    // Whether DepositFirstRecheck may put a deposit before the running step here and now; looks only.
+    internal static bool CanDepositFirst(World server, Entity player) => DepositFirstStep(out _) && AtAnyBase(server, player);
 
     // ---- the share walk (R7 · R8 · R4 · R3 3, design.md 10절 1~4): the plan walk is the one count of what this plan draws of shared stock
 

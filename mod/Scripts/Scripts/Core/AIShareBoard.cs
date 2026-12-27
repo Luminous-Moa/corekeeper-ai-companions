@@ -40,6 +40,7 @@ public sealed class BoardChest
     public bool Opened; public int Free, Slots;
     public Dictionary<string, int> Items = new Dictionary<string, int>(StringComparer.Ordinal);
     public IReadOnlyDictionary<StackKey, int> Stacks;   // what its stacks still take, per stack key (null: not known)
+    public IReadOnlyList<(string Item, int Variation, int State)> Odd;   // its gear that is upgraded, reinforced (1) or broken (-1) (null: none, or not known)
     public string SeenBy = ""; public long SeenMs, OpenedMs;
 }
 // One member as the others see it (members row of team).
@@ -59,6 +60,9 @@ public sealed class ShareBoard
     public readonly Dictionary<string, BoardStation> Stations = new Dictionary<string, BoardStation>(StringComparer.Ordinal);
     public readonly Dictionary<string, BoardChest> Chests = new Dictionary<string, BoardChest>(StringComparer.Ordinal);
     public readonly Dictionary<string, long> Gone = new Dictionary<string, long>(StringComparer.Ordinal);
+    public readonly HashSet<string> ImmuneOres = new HashSet<string>(StringComparer.Ordinal);
+    public int OreGoneVersion { get; private set; }
+    public bool HasOreGone { get; private set; }
     public readonly Dictionary<string, BoardMember> Members = new Dictionary<string, BoardMember>(StringComparer.Ordinal);
     // 상자분류정리 K6 (design.md 6장): the chest roles' words for the next team field (AIShare.ChestSortTeamPrep sets it before each report,
     // only while chestsort is active); null = team.base as before, byte for byte
@@ -120,14 +124,52 @@ public sealed class ShareBoard
         }
         Chests[c.Key] = c;
     }
-    // a member saw it gone (AIMemory / AIBase forgot it): out, until a newer sighting
+    // Marks a tile key as gone until a newer sighting; tracks ore-gone version on first insertion per ore key.
     public void MarkGone(string key, long ms)
     {
         if (string.IsNullOrEmpty(key)) return;
-        Gone[key] = Math.Max(ms, Gone.TryGetValue(key, out long g) ? g : long.MinValue);
+        bool existed = Gone.TryGetValue(key, out long prev);
+        Gone[key] = existed ? Math.Max(ms, prev) : ms;
         if (Stations.TryGetValue(key, out var s) && s.SeenMs <= ms) Stations.Remove(key);
         if (Chests.TryGetValue(key, out var c) && c.SeenMs <= ms) Chests.Remove(key);
+        if (key.StartsWith("ore:", StringComparison.Ordinal))
+        {
+            HasOreGone = true;
+            if (!existed) OreGoneVersion++;
+        }
     }
+
+    public void MarkOreGone(string key, long ms, bool immune)
+    {
+        if (string.IsNullOrEmpty(key)) return;
+        bool wasImmune = ImmuneOres.Contains(key);
+        bool existed = Gone.ContainsKey(key);
+        if (immune) ImmuneOres.Add(key);
+        else ImmuneOres.Remove(key);
+        MarkGone(key, ms);
+        if (existed && wasImmune && !immune && key.StartsWith("ore:", StringComparison.Ordinal))
+            OreGoneVersion++;
+    }
+
+    public bool ClearOreGone(string key)
+    {
+        if (string.IsNullOrEmpty(key)) return false;
+        bool removed = Gone.Remove(key);
+        bool removedImm = ImmuneOres.Remove(key);
+        if (!removed && !removedImm) return false;
+        if (HasOreGone)
+        {
+            bool any = false;
+            foreach (var k in Gone.Keys)
+            {
+                if (k.StartsWith("ore:", StringComparison.Ordinal)) { any = true; break; }
+            }
+            HasOreGone = any;
+        }
+        return true;
+    }
+
+    public bool IsOreImmuneGone(string key) => !string.IsNullOrEmpty(key) && ImmuneOres.Contains(key);
     public BoardChest OpenedAt(int x, int y)
     {
         foreach (var chest in Chests.Values) if (chest.Opened && chest.X == x && chest.Y == y) return chest;
@@ -213,7 +255,7 @@ public sealed class ShareBoard
 
     public void PutMember(BoardMember m) { if (m != null && !string.IsNullOrEmpty(m.Name)) Members[m.Name] = m; }
     public void RemoveMember(string name) { if (name != null) Members.Remove(name); }
-    public void Clear() { Stations.Clear(); Chests.Clear(); Gone.Clear(); Members.Clear(); }
+    public void Clear() { Stations.Clear(); Chests.Clear(); Gone.Clear(); Members.Clear(); ImmuneOres.Clear(); HasOreGone = false; OreGoneVersion++; }
     public List<BoardStation> StationsOfKind(string kind)
     {
         var l = new List<BoardStation>();

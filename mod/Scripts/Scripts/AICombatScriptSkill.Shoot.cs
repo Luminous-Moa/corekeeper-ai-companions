@@ -259,7 +259,7 @@ public sealed partial class CombatScriptSkill
         var a = AICombatArms.RangedAt(server, player, s);
         string bad = ""; bool ok = s >= 0 && (_st.RangedLast ? AICombatFire.LastResortOk(a, P) || a.Type == "RangeWeapon" && !a.Broken && a.Read : AICombatFire.RangedOk(a, out bad)), worn = ok && AICombatFire.Worn(a, P);
         // R2 검수 S4: the last resort — once 'cannot flee' is over, the flight is asked again every LastResortRecheckSeconds
-        if (_st.RangedLast && !_st.CannotFlee(now) && now - _shLrAt >= P.LastResortRecheckSeconds)
+        if (!_st.BaseFight && _st.RangedLast && !_st.CannotFlee(now) && now - _shLrAt >= P.LastResortRecheckSeconds)
         {
             _shLrAt = now;
             if (!AICombatRules.CannotFleeNow(sense, _st, now, true) && FleeCanStart(server, player, sense, target, _st, now, true))
@@ -327,7 +327,24 @@ public sealed partial class CombatScriptSkill
     private bool ToMelee(World server, Entity player, AICombatSense.Foe target, float now, string why)
     {
         if (_st.RangedKiteOnly) return false;
-        if (_st.MeleeSlot < 0) _st.MeleeSlot = AICombatArms.Pick(server, player, target, _st, now, out _, out _, out _);
+        if (_st.MeleeSlot < 0)
+        {
+            int picked = AICombatArms.Pick(server, player, target, _st, now, out _, out _, out _);
+            if (picked >= 0)
+            {
+                _st.MeleeSlot = picked;
+                _st.BareHand = false;
+            }
+            else if (AllowBareHand(target))
+            {
+                int bslot = AICombatArms.PickBareHand(server, player, _st.RangedSlot, out _);
+                if (bslot >= 0)
+                {
+                    _st.MeleeSlot = bslot;
+                    _st.BareHand = true;
+                }
+            }
+        }
         if (_st.MeleeSlot < 0) return false;
         _st.Ranged = false; _st.Wields++; _shSwapAt = now; _st.SwapAt = now; _st.MeleeWhy = why ?? ""; _body.Reset(); _bodySaid = CombatBodyState.Idle; _armAt = -99f;
         AIPlayerSpikeMod.Log($"COMBAT-SCRIPT wield fight=#{_st.FightN} to=melee why={why} slot{_st.RangedSlot}->slot{_st.MeleeSlot} wields={_st.Wields} (원거리 R1: {(why.StartsWith("reach", StringComparison.Ordinal) ? "3.2 ① the way is open" : why.StartsWith("noProgress", StringComparison.Ordinal) ? "design-2c 8.2-4" : "4.5 the ranged weapon is worn / gone")})");
@@ -520,7 +537,7 @@ public sealed partial class CombatScriptSkill
     }
 
     // ---- the fighting body with the ranged weapon (Fight comes here after the doors, the weapon, the escape rows and the eat)
-    private BodyInput ShootFight(World server, Entity player, float now, AICombatSense.Reads sense, AICombatSense.Foe target, EatOut eat, bool hurt, bool commit)
+    private BodyInput ShootFight(World server, Entity player, float now, AICombatSense.Reads sense, AICombatSense.Foe target, EatOut eat, bool hurt, bool commit, bool safeCombat = false)
     {
         var P = CombatScriptParams.Default;
         var em = server.EntityManager;
@@ -552,6 +569,7 @@ public sealed partial class CombatScriptSkill
         bool first = _st.RangedWhy == "first" && _st.MeleeSlot >= 0;
         bool slow = target.Kind != null && AICombatFire.KeepsOff(target.Kind.Chase, P.Walk, Shooter(target) || target.Kind.Range || target.Kind.RangeMax > 0f, P);
         float keepMin = (slow || _st.RangedKiteOnly) && _st.RangedWhy != "unreachable" ? AICombatFire.KeepMin(false, false, target.Zone, 0f, P) : 0f;
+        if (safeCombat) keepMin = Math.Max(keepMin, target.Zone + P.RetryKeepPad);
         float sinceShot = now - _shLastShotAt;
         float swingRest = 0f; try { AIMotion.Swing(server, player, out swingRest, out _, out _); } catch { }
         // design-2c 5.5: the change to melee — within SwitchTiles of the running shot (its swap waits the common cooldown, R0 M6)
@@ -567,16 +585,17 @@ public sealed partial class CombatScriptSkill
             if (mw != "" && ToMelee(server, player, target, now, mw)) return bi;
         }
         // design-2c 6: the line shut 3 s and the enemy not 1 tile nearer — a cell to shoot from, within 4 steps
-        var seek = LineSeek(server, player, sense, target, line, keepMin, now);
+        if (safeCombat) _shSeeking = false;
+        var seek = safeCombat ? false : LineSeek(server, player, sense, target, line, keepMin, now);
         var aim = target.Pos.xz - sense.Me.xz;
         var bin = new CombatBodyIn
         {
             Now = now, MeX = sense.Me.x, MeY = sense.Me.z, HasTarget = true, FoeX = target.Pos.x, FoeY = target.Pos.z,
             Foe = AICombatSense.ReadOf(target, sense, now), Zone = target.Zone, TargetsMe = target.TargetsMe,
-            SwingLen = P.ShotLen, ShotLeft = Math.Max(cdLeft, swingRest), HandReady = handReady, Ground = GroundNow(server, player, sense, now), NoStrike = _st.FleeRetry || _st.FleePending(now), NoApproach = _st.HoldNoStrike,   // 검수 r1-1 S6: the hold shoots where it stands (design-2c 8.3), never closes in; R2 (R0 M6): ShotLeft waits the common attack cooldown too (the sword → bow 0.3 s)
+            SwingLen = P.ShotLen, ShotLeft = Math.Max(cdLeft, swingRest), HandReady = handReady, Ground = GroundNow(server, player, sense, now), NoStrike = _st.FleeRetry || _st.FleePending(now), NoApproach = _st.HoldNoStrike || safeCombat,
             Ranged = true, LineOpen = line.Open, ShootMax = _st.Fire.Max(P),
             FoeReach = target.Kind != null ? target.Kind.Reach : -1f, FoeChase = target.Kind != null && target.Kind.Chase > 0f ? target.Kind.Chase : P.FoeChaseFallback,
-            ApproachFar = Shooter(target), MinShotTiles = first ? AICombatFire.FirstShotMin(chase, reach, P) : 0f, KeepMin = keepMin,   // ⑦r keeps its range (2~15): walked in to ShootMax, obliquely (RangeOver)
+            ApproachFar = Shooter(target) || (_st.BaseFight && _st.RangedWhy != "unreachable"), MinShotTiles = first ? AICombatFire.FirstShotMin(chase, reach, P) : 0f, KeepMin = keepMin,   // ⑦r keeps its range (2~15): walked in to ShootMax, obliquely (RangeOver)
             RecoilBlocked = !AICombatFire.RecoilClear(GroundNow(server, player, sense, now), sense.Me.x, sense.Me.z, aim.x, aim.y, _st.RangedRecoil, P),
         };
         var o = AICombatBody.Step(bin, _body, P);
@@ -589,7 +608,7 @@ public sealed partial class CombatScriptSkill
                 if (TryKiteBreakLeave(server, player, sense, target, "원거리 카이팅 궁지", weaponLost: false, now, out var cornerOut))
                     return cornerOut;
             }
-            else if (_st.MeleeSlot >= 0 && ToMelee(server, player, target, now, "cornered")) return bi;
+            else if ((_st.MeleeSlot >= 0 || AllowBareHand(target)) && ToMelee(server, player, target, now, "cornered")) return bi;
         }
         // design-2c 6: walking to the cell the line opens from (a dodge comes first; no shot on the way — the line is shut)
         if (seek && o.State != CombatBodyState.Dodge) { var to = new float2(_shSeekX, _shSeekY) - sense.Me.xz; o.MoveX = to.x; o.MoveY = to.y; o.Primary = false; o.State = CombatBodyState.Approach; o.ShotWhy = "lineseek"; }
@@ -611,6 +630,7 @@ public sealed partial class CombatScriptSkill
         bi.secondary = eat.Active && eat.Secondary;
         var want = new float2(o.MoveX, o.MoveY);
         if (math.lengthsq(want) > 1e-6f) bi.move = Walk(server, player, sense, want, now); else StopWalk();
+        GuardFinalRangeHold(sense, target, o.State == CombatBodyState.Dodge, ref bi.move);
         return bi;
     }
 
@@ -678,7 +698,7 @@ public sealed partial class CombatScriptSkill
                     if (TryKiteBreakLeave(server, player, sense, target, "원거리 카이팅(점프) 궁지", weaponLost: false, now, out var jCornerOut))
                         return jCornerOut;
                 }
-                else if (_st.MeleeSlot >= 0 && ToMelee(server, player, target, now, "cornered")) return bi;
+                else if ((_st.MeleeSlot >= 0 || AllowBareHand(target)) && ToMelee(server, player, target, now, "cornered")) return bi;
             }
         }
         bool keep = !o.Dodging && (!o.CanClear && target.Dist < J.KeepOut || band);
@@ -689,9 +709,10 @@ public sealed partial class CombatScriptSkill
         bi.primary = why == "" && !eat.Active;
         Aim(ref bi, sense, target);
         bi.secondary = eat.Active && eat.Secondary;
-        var want = o.Dodging ? new float2(o.MoveX, o.MoveY) : keep ? sense.Me.xz - target.Pos.xz : float2.zero;
+        var want = o.Dodging ? new float2(o.MoveX, o.MoveY) : keep ? sense.Me.xz - target.Pos.xz : (_st.BaseFight && _st.RangedWhy != "unreachable" && why == "far") ? target.Pos.xz - sense.Me.xz : float2.zero;
         if (math.lengthsq(want) > 1e-6f) { bi.move = Walk(server, player, sense, want, now, o.Dodging ? 3 : 5); if (o.Dodging && math.lengthsq(bi.move) > 1e-6f) bi.face = bi.move; }
         else StopWalk();
+        ApplyLiveRangeOverFinal(server, player, sense, target, now, "shoot-jump", o.Dodging, ref bi);
         SlowCellLine(sense, now, math.lengthsq(bi.move) > 1e-6f);
         return bi;
     }

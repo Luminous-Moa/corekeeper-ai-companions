@@ -29,7 +29,7 @@ public static partial class AIInventory
 
     internal static string UnequipAlready(World world, Entity player, ObjectID item, string where, int slot = -1)
     {
-        var gears = GearSlots(world, player);
+        var gears = SlotsFor(world, player, SlotAct.Wear);
         if (gears.Count == 0) return HandStepDone.UnequipMet(false, "", where, slot, null);
         if (slot >= 0 && !Read(world, player, slot, out _)) return HandStepDone.UnequipMet(false, "", where, slot, null);
         var worn = new List<HandItem>();
@@ -47,7 +47,7 @@ public static partial class AIInventory
         kind = UnequipBlockKind.None;
         why = "";
         if (g == null || g.kind != GoalKind.Unequip) return;
-        var gears = GearSlots(world, player);
+        var gears = SlotsFor(world, player, SlotAct.Wear);
         if (gears.Count == 0 || !world.EntityManager.HasBuffer<ContainedObjectsBuffer>(player))
         {
             kind = UnequipBlockKind.Unreadable;
@@ -115,6 +115,7 @@ public static partial class AIInventory
     internal static int MenuMaximum(World world, Entity player, AIInventoryMove move)
     {
         int maximum = Quantity(move.beforeFrom);
+        if (move.mode == "use") return maximum;
         if (move.UsesSingleSlotQuantity) return 1;
         if (move.IsBagAmountMove)
         {
@@ -141,12 +142,15 @@ public static partial class AIInventory
            && (original.count <= 0 || move.count <= MenuRequestedCount(original));
 
     private static int GoalSourceSlot(World world, AIInventoryMove move)
+        => move.mode != "take" || move.from < 0 ? move.from : ChestLocalSlot(world, move.fromEntity, move.from);
+
+    // a chest's buffer slot counted from the chest's first one, as a goal and the gear ledger name it (-1: not known)
+    internal static int ChestLocalSlot(World world, Entity chest, int slot)
     {
-        if (move.mode != "take" || move.from < 0) return move.from;
         var em = world.EntityManager;
-        if (!em.Exists(move.fromEntity) || !em.HasBuffer<InventoryBuffer>(move.fromEntity)) return -1;
-        var inv = em.GetBuffer<InventoryBuffer>(move.fromEntity, true);
-        return inv.Length > 0 ? move.from - inv[0].startIndex : -1;
+        if (slot < 0 || !em.Exists(chest) || !em.HasBuffer<InventoryBuffer>(chest)) return -1;
+        var inv = em.GetBuffer<InventoryBuffer>(chest, true);
+        return inv.Length > 0 ? slot - inv[0].startIndex : -1;
     }
 
     internal static bool TryTakeSlot(World world, Entity chest, int slot, ObjectID item, out int count)
@@ -213,11 +217,10 @@ public static partial class AIInventory
             if (!Read(world, player, m.from, out var now)) return FailureReasonFact.Fixed("넣을 물품의 칸을 읽지 못함");
             if (now.objectID != m.beforeFrom.objectID || Quantity(now) < m.count)
             { kind = ErrandFailKind.NoItem; return FailureReasonFact.Fixed("넣을 수량보다 가방 물품이 적음"); }
-            if (!now.EqualsExact(m.beforeFrom) || !(IsCarried(world, player, m.from) || IsGear(world, player, m.from)))
+            if (!now.EqualsExact(m.beforeFrom) || !IsCarried(world, player, m.from))
                 return FailureReasonFact.Fixed("넣을 물품의 칸/상태가 바뀜");
-            if (IsGear(world, player, m.from)) { var capacity = CapacityAfterRemovalFact(world, player, m.from); if (capacity.HasValue) return capacity; }
         }
-        if (m.mode == "errand_equip" && !GearSlots(world, player).Exists(x => x.name == m.destination)) return FailureReasonFact.Fixed("고른 착용 칸이 지금 활성 장비에 없음");
+        if (m.mode == "errand_equip" && !SlotsFor(world, player, SlotAct.Wear).Exists(x => x.name == m.destination)) return FailureReasonFact.Fixed("고른 착용 칸이 지금 활성 장비에 없음");
         // 가방상자 검수 2 s7: the hotbar room is known before the walk (the bag now), so it is not found only at the chest
         if (m.mode == "errand_hold" && ChestHoldSlot(world, player, m.errandItem) < 0) return FailureReasonFact.Fixed("핫바에 빈 칸이 없고 남은 칸이 손에 든 물품·장비·도구뿐이라 맞바꾸지 않음(핫바 칸 하나를 비우면 됨)");
         if (m.mode == "errand_take")
@@ -275,6 +278,75 @@ public static partial class AIInventory
 
     internal static bool CarriedHasRoomFor(World world, Entity player, ContainedObjectsBuffer item)
         => CarriedDestination(world, player, item, out _) >= 0;
+
+    // Simulates placing taken materials into carried slots (main bag + pouches) and checks whether the full craft output fits in the main bag.
+    internal static bool CraftBagFitsTakes(World world, Entity player, ObjectID outputId, IReadOnlyList<(ObjectID id, int count)> takes, int outputCount = 1)
+    {
+        if (outputId == ObjectID.None) return true;
+        var em = world.EntityManager;
+        if (!em.Exists(player) || !em.HasBuffer<InventoryBuffer>(player) || !em.HasBuffer<ContainedObjectsBuffer>(player)) return false;
+        var carried = CarriedSlots(world, player);
+        if (carried.Count == 0) return false;
+        int mainStart = MainStart(world, player), mainEnd = MainEnd(world, player);
+        var sim = new ContainedObjectsBuffer[carried.Count];
+        var isMain = new bool[carried.Count];
+        for (int i = 0; i < carried.Count; i++)
+        {
+            int slot = carried[i];
+            isMain[i] = slot >= mainStart && slot < mainEnd;
+            Read(world, player, slot, out sim[i]);
+        }
+        if (takes != null)
+        {
+            for (int t = 0; t < takes.Count; t++)
+            {
+                var (matId, cnt) = takes[t];
+                if (matId == ObjectID.None || cnt <= 0) continue;
+                int rem = cnt;
+                var sample = new ContainedObjectsBuffer { objectData = new ObjectDataCD { objectID = matId, amount = 1 } };
+                for (int i = 0; i < sim.Length && rem > 0; i++)
+                {
+                    if (sim[i].objectID == ObjectID.None) continue;
+                    int room = SlotRoom(world, player, carried[i], sample, sim[i]);
+                    if (room <= 0) continue;
+                    int add = math.min(rem, room);
+                    sim[i].objectData.amount += add;
+                    rem -= add;
+                }
+                for (int i = 0; i < sim.Length && rem > 0; i++)
+                {
+                    if (sim[i].objectID != ObjectID.None) continue;
+                    int room = SlotRoom(world, player, carried[i], sample, sim[i]);
+                    if (room <= 0) continue;
+                    int add = math.min(rem, room);
+                    sim[i] = new ContainedObjectsBuffer { objectData = new ObjectDataCD { objectID = matId, amount = add } };
+                    rem -= add;
+                }
+                if (rem > 0) return false;
+            }
+        }
+        int outRem = math.max(1, outputCount);
+        var output = new ContainedObjectsBuffer { objectData = new ObjectDataCD { objectID = outputId, amount = 1 } };
+        for (int i = 0; i < sim.Length && outRem > 0; i++)
+        {
+            if (!isMain[i] || sim[i].objectID == ObjectID.None) continue;
+            int room = SlotRoom(world, player, carried[i], output, sim[i]);
+            if (room <= 0) continue;
+            int add = math.min(outRem, room);
+            sim[i].objectData.amount += add;
+            outRem -= add;
+        }
+        for (int i = 0; i < sim.Length && outRem > 0; i++)
+        {
+            if (!isMain[i] || sim[i].objectID != ObjectID.None) continue;
+            int room = SlotRoom(world, player, carried[i], output, sim[i]);
+            if (room <= 0) continue;
+            int add = math.min(outRem, room);
+            sim[i] = new ContainedObjectsBuffer { objectData = new ObjectDataCD { objectID = outputId, amount = add } };
+            outRem -= add;
+        }
+        return outRem <= 0;
+    }
 
     internal static bool CarriedHasRoomForTake(World world, Entity player, ObjectID item, Entity visibleChest)
         => CarriedHasRoomForTake(world, player, item, visibleChest, -1, -1);
@@ -351,15 +423,26 @@ public static partial class AIInventory
         return true;
     }
 
-    private static string CheckEquipType(World world, Entity player, ObjectID item, int slot)
+    // The slots an equip puts into: the worn gear (preset -1), or the parts of that preset.
+    internal static List<(string name, int slot, ObjectType type, SlotKind kind, int preset)> EquipSlots(World world, Entity player, int preset)
+        => preset == -1 ? SlotsFor(world, player, SlotAct.Wear) : PresetSlots(world, player, preset);
+    // The gear set whose slot holds the item (null: none).
+    private static string InSetWhy(World world, Entity player, ObjectID item)
+    {
+        foreach (var s in SlotsFor(world, player, SlotAct.WearSet))
+            if (AIGearSets.HasSet(s.preset) && Read(world, player, s.slot, out var a) && a.objectID == item) return $"가방에 없음. '{AIGearSets.NameOf(s.preset)}' 세팅의 {GearParts.Name(s.name)} 칸에 있음";
+        return null;
+    }
+    private static string CheckEquipType(World world, Entity player, ObjectID item, int slot, int preset)
     {
         for (int i = MainStart(world, player); i < MainEnd(world, player); i++)
         {
             if ((slot < 0 || slot == i) && Read(world, player, i, out var a) && a.objectID == item)
             {
                 var info = Info(a);
-                return info != null && !GearSlots(world, player).Exists(x => x.type == info.objectType)
-                    ? AIInventoryGoalForm.EquipTypeMismatch(item.ToString()) : null;
+                if (info == null || EquipSlots(world, player, preset).Exists(x => x.type == info.objectType)) return null;
+                return preset != -1 && SlotsFor(world, player, SlotAct.Wear).Exists(x => x.type == info.objectType)
+                    ? $"'{item}'은(는) 세팅에 넣는 부위의 장비가 아님(set 없이 equip)" : AIInventoryGoalForm.EquipTypeMismatch(item.ToString());
             }
         }
         return null;
@@ -379,5 +462,25 @@ public static partial class AIInventory
             }
         }
         return AIInventoryRules.UseHotbarRank(move.from == move.to, destEmpty, destProtected);
+    }
+
+    // Collects worn gear slots and empty functional gear slots (excluding vanity_*) in a single pass.
+    public static void GearSlotFacts(World world, Entity player, out List<StockWornSlotFact> worn, out List<string> empty)
+    {
+        worn = new List<StockWornSlotFact>();
+        empty = new List<string>();
+        foreach (var s in SlotsFor(world, player, SlotAct.Wear))
+        {
+            if (!Read(world, player, s.slot, out var item)) continue;
+            if (item.objectID != ObjectID.None) worn.Add(AIGearState.WornSlot(s.name, s.slot, item, Quantity(item)));
+            else if (!s.name.StartsWith("vanity_", StringComparison.Ordinal)) empty.Add(s.name);
+        }
+    }
+
+    // the worn slots as values (the words: AIReportStock.WornText)
+    public static List<StockWornSlotFact> WornFacts(World world, Entity player)
+    {
+        GearSlotFacts(world, player, out var worn, out _);
+        return worn;
     }
 }

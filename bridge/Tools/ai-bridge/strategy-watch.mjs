@@ -4,7 +4,7 @@
 //   - Lifecycle follows memo `supersedes`, goal-bound `scope: "goal"` (`goal_id`), and optional `expires_play_sec`.
 //   - Re-asks Sonnet at most once per active memo within a surface session before the HTTP reply reaches the mod,
 //     automatically discarding the first answer's `say` when replaced.
-import { answerFields, composeTurn, firstJson, lastCallSec } from './recall-loop.mjs';
+import { answerFields, composeTurn, firstJson } from './recall-loop.mjs';
 import { takeFields } from './lasting.mjs';
 import { shape } from './protocol.mjs';
 import { BIOME_KO } from './memderive.mjs';
@@ -13,7 +13,7 @@ import { displayKo, normKey } from './item-names.mjs';
 export const VALID_WATCH_DO = new Set([
   'gather', 'craft', 'smelt', 'store', 'take', 'give', 'drop', 'place',
   'equip', 'unequip', 'hold', 'use', 'farm', 'cook', 'goto', 'home',
-  'maintain', 'explore', 'follow', 'recover_grave', 'sleep', 'look', 'sort_chest', 'hunt',
+  'maintain', 'explore', 'follow', 'recover_grave', 'sleep', 'look', 'sort_chest', 'hunt', 'pickup',
 ]);
 
 const isObj = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
@@ -115,27 +115,23 @@ export function parseRawWatch(raw) {
 }
 
 // Normalizes a parsed watch against verified game/spatial/person keys and binds goal/time lifecycle metadata.
-export function normalizeMemoWatch(parsedWatch, memoNormLinks, normalizeLinksFn, linkEnv, { goalId = null, playSec = 0, sanitizeFn = (x) => x } = {}) {
+export function normalizeMemoWatch(parsedWatch, normalizeLinksFn, linkEnv, { goalId = null, playSec = 0 } = {}) {
   if (!isObj(parsedWatch)) return null;
   const isMatchableKey = (k) => k.startsWith('o:') || k.startsWith('cell:') || k.startsWith('area:') || k.startsWith('p:');
-  const explicitKeys = parsedWatch.targets?.length
+  const keys = parsedWatch.targets?.length
     ? normalizeLinksFn(parsedWatch.targets, linkEnv).filter(isMatchableKey)
     : [];
   // When Opus explicitly named targets that all failed verification (e.g. unseen spoiler item), drop the watch rather than broadening it.
-  if (parsedWatch.targets?.length && !explicitKeys.length) return null;
-  const fallbackKeys = !parsedWatch.targets?.length
-    ? (memoNormLinks || []).filter(isMatchableKey)
-    : [];
-  const keys = [...new Set(explicitKeys.length ? explicitKeys : fallbackKeys)];
+  if (parsedWatch.targets?.length && !keys.length) return null;
   const doList = Array.isArray(parsedWatch.do) ? parsedWatch.do.filter((d) => VALID_WATCH_DO.has(d)) : [];
   if (!doList.length && !keys.length) return null;
 
   const scope = (parsedWatch.scope === 'goal' && goalId) ? 'goal' : 'always';
-  const cleanNote = parsedWatch.note ? cut(sanitizeFn(parsedWatch.note), 200) : '';
+  const note = str(parsedWatch.note);
   const out = {
     ...(doList.length ? { do: doList } : {}),
     ...(keys.length ? { keys } : {}),
-    ...(cleanNote ? { note: cleanNote } : {}),
+    ...(note ? { note } : {}),
     scope,
     ...(scope === 'goal' && goalId ? { goal_id: goalId } : {}),
     ...(parsedWatch.ttlMin > 0 ? { expires_play_sec: Math.round((Number(playSec) || 0) + parsedWatch.ttlMin * 60) } : {}),
@@ -174,18 +170,22 @@ export function formatWatchTag(watch, keyLabelFn = (k) => k, { active = null, pl
   return parts.join(' | ');
 }
 
-// Renders only active watch memos overlapping the current turn's seed keys so Opus can merge/supersede same-key watches at zero idle cost.
+// What a Deep-Thought memo is, said wherever a memo's words are shown.
+export const MEMO_NOTE = '당시 내 기록, 관찰 사실 아님';
+
+// Renders active watch memos that are goal-scoped, target-unrestricted, or overlap the current turn's seed keys so Opus can merge/supersede watches.
 export function renderRelatedWatches(activeMemosList, seedKeys, { currentGoalId = null, playSec = null, keyLabelFn = (k) => k } = {}) {
   if (!Array.isArray(activeMemosList) || !activeMemosList.length) return '';
   const related = activeMemosList.filter((m) => {
     if (!isWatchActive(m, { currentGoalId, playSec })) return false;
     if (m.watch.scope === 'goal' && m.watch.goal_id === currentGoalId) return true;
+    if (!m.watch.keys?.length) return true;
     if (!seedKeys?.size) return false;
     const allKeys = [...(m.watch.keys || []), ...(m.links || [])];
     return allKeys.some((k) => seedKeys.has(k));
   });
   if (!related.length) return '';
-  const lines = ['현재 상황·목표와 맞물려 걸려 있는 재확인 조건(바뀌거나 합칠 것은 새 메모의 supersedes로 갱신 가능):'];
+  const lines = ['현재 상황·목표와 맞물려 걸려 있는 재확인 조건(' + MEMO_NOTE + ' · 바뀌거나 합칠 것은 새 메모의 supersedes로 갱신 가능):'];
   for (const m of related) {
     lines.push(`- ${m.id} [${formatWatchTag(m.watch, keyLabelFn)}]: ${cut(m.text, 140)}`);
   }
@@ -420,7 +420,7 @@ export function extractAnswerStepTargets(answer, {
         if (stepDo === 'goto' && targetBase) cursorCell = targetBase;
       } else if (parsedWhere.cells.length) {
         for (const c of parsedWhere.cells) addCellWithArea(keys, c);
-        if (parsedWhere.destCell && (stepDo === 'goto' || stepDo === 'explore' || stepDo === 'gather' || stepDo === 'hunt')) {
+        if (parsedWhere.destCell && (stepDo === 'goto' || stepDo === 'explore' || stepDo === 'gather' || stepDo === 'hunt' || stepDo === 'pickup')) {
           cursorCell = parsedWhere.destCell;
         }
       } else {
@@ -481,7 +481,7 @@ export function buildWatchFollowUp(firstRawOrAnswer, matchedMemos, reportId, { k
   return [
     `방금 고른 답: ${firstText}`,
     '',
-    '이 행동·대상과 연결해 남겨 둔 심층 경험 메모가 있다:',
+    `이 행동·대상과 연결해 남겨 둔 심층 메모가 있다(${MEMO_NOTE}):`,
     ...memoLines,
     '앞선 답은 아직 게임에 전해지지 않았고, 이번에 다시 쓰는 답만 전해진다.',
     `지금 현장 상황과 호스트 부탁을 함께 보아 방금 답을 그대로 진행할지, 다른 행동·대상이나 피할 곳(avoid)으로 조정할지 판단해 말(say)과 부탁 처리(order·orders)가 있으면 포함하여 보고 #${reportId}의 최종 답 JSON 하나만 전체로 다시 쓴다(decision은 set·keep·hold·ask 가운데 하나로 적는다).`,
@@ -506,14 +506,14 @@ function isHostReplyOrOrderAnswer(report, answer) {
   return false;
 }
 
-export function createStrategyWatch({ strategy, game = null, now = () => Date.now() } = {}) {
+export function createStrategyWatch({ strategy, game = null } = {}) {
   // Per `${world}/${member}` tracking of memos already re-asked in the current surface session so Sonnet is not nagged twice in one session.
   const sessionAsked = new Map();
 
   return {
     async run({
-      loop, chat, itemNames = null, protectedNames = [], stripStrategy = true, baseTurn = '', budget = 0,
-      recvAt = now(), deadlineMs = 90_000, p90Sec = 4, aborted = () => false,
+      loop, chat, itemNames = null, protectedNames = [], stripStrategy = true, baseTurn = '',
+      aborted = () => false,
       world, member, key, ctx = null, report = null, reportId, goalRev = null, currentGoalId = null,
       sessionTag = '', memberNames = {}, hostName = '',
     }) {
@@ -559,29 +559,22 @@ export function createStrategyWatch({ strategy, game = null, now = () => Date.no
       };
 
       log.matched = matched.map((m) => m.id);
-      const sec = lastCallSec((recvAt + deadlineMs - now()) / 1000);
-      if (!sec || sec < p90Sec) {
-        log.not_asked = 'no_time';
-        discardUnvettedFirstSay();
-        return { log };
-      }
-
       const keyLabelFn = (k) => (strategy.keyLabel ? strategy.keyLabel(k) : k);
       const rawFollowUp = buildWatchFollowUp(loop.raw ?? first, matched, reportId, { keyLabelFn });
       const followUp = itemNames?.enabled
         ? itemNames.translateText(rawFollowUp, { protectedNames, protectQuotes: false })
         : rawFollowUp;
-      const turn0 = composeTurn(baseTurn, loop.rounds || [], { searchesLeft: 0, budget, forceFinal: false });
+      const turn0 = composeTurn(baseTurn, loop.rounds || []);
       const fullTurn = `${turn0}\n\n${followUp}`;
 
-      const r2 = await chat(fullTurn, sec, { followUp });
-      loop.calls.push({ ms: r2?.ms, ok: !!r2?.ok, timeoutSec: sec, chars: followUp.length, usage: r2?.usage || null, strategy_watch_reask: true });
+      const r2 = await chat(fullTurn, { followUp });
+      loop.calls.push({ ms: r2?.ms, ok: !!r2?.ok, chars: followUp.length, usage: r2?.usage || null, strategy_watch_reask: true });
       log.reasked = true;
       log.reask_ms = r2?.ms ?? null;
       if (aborted()) return { log };
 
       const a2 = r2?.ok ? firstJson(r2.text) : null;
-      const next = a2 && a2.decision !== 'recall' ? answerFields(a2, r2, loop.calls, itemNames, 3, { stripStrategy }) : null;
+      const next = a2 && a2.decision !== 'recall' ? answerFields(a2, r2, loop.calls, itemNames, { stripStrategy }) : null;
       const probe = next && !next.nameError ? structuredClone(next.answer) : null;
       if (probe) takeFields(probe);
       const bad2 = probe ? shape(probe, [], []) : next?.nameError;

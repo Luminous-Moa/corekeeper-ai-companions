@@ -62,6 +62,7 @@ public sealed class StockChestRow
     public bool InView;
     public bool JustLooked;
     public bool GoalTargeted;
+    public bool BossReward;
     public bool OutsideActive => AIStockScope.IsOutsideReportChest(BaseId, InView, JustLooked, GoalTargeted);
     // True when the chest belongs to the active prompt surface (any base chest in team.base, or an active outside chest).
     // Remains true in >40 area-summary mode because area summary lines still represent those active chests.
@@ -114,6 +115,7 @@ public sealed class StockChestIdRow
     public StockChestIdKind Kind;
     public string ObjectId = "";
     public bool Opened;
+    public bool BossReward;
     public int AreaCount;
     public bool Main;
     public int X, Y, Dist;
@@ -147,6 +149,7 @@ public sealed class StockInventoryFacts
 {
     public List<StockBagSlotFact> BagSlots = new List<StockBagSlotFact>();
     public List<StockWornSlotFact> Worn = new List<StockWornSlotFact>();
+    public List<string> EmptyGearSlots = new List<string>();
     // the equipment line after the worn slots as AIInventory.EquipmentTail says it: presets, pouches, the bag gate, a give's receipt,
     // the inventory skill's last check
     public string EquipmentTail = "";
@@ -163,6 +166,8 @@ public sealed class StockPlaceChestRow
     public int AreaCount;
     public bool InMain;
     public long SeenUnix;
+    public bool BossReward;
+    public bool Opened;
     public string SealTag = "";
 }
 
@@ -260,12 +265,13 @@ public static class AIReportStock
         if (c == null) return "";
         string rolePrefix = string.IsNullOrEmpty(c.RoleTag) ? "" : c.RoleTag + " ";
         string head = $"{rolePrefix}{c.Id} ({c.X},{c.Y}) {c.Dist.ToString("F0", CultureInfo.InvariantCulture)}칸: ";
-        if (!c.Opened || c.OpenedUnix == 0) return head + "안을 아직 못 봄";
+        if (!c.Opened || c.OpenedUnix == 0) return head + (c.BossReward ? "처치 보상, 아직 안 열어 봄" : "안을 아직 못 봄");
         string ago = Ago(c.OpenedUnix, nowUnix);
         string when = c.FromTable
             ? AIBaseStock.ContentsWords(ago, c.TableLive, c.TableStale)
             : $"{ago}에 {(c.Reread ? "열지 않고 다시 읽었을 때(근처 레시피 버튼 사용 뒤)" : "열었을 때")}";
-        return head + $"{when} 빈 칸 {c.Free}/{c.Slots}, 든 것 {ItemsText(c.Items)}";
+        string bossPrefix = c.BossReward ? "처치 보상, " : "";
+        return head + $"{bossPrefix}{when} 빈 칸 {c.Free}/{c.Slots}, 든 것 {ItemsText(c.Items)}";
     }
 
     public static ChestPeerSealFact FindPeerSeal(IList<ChestPeerSealFact> seals, int x, int y)
@@ -562,13 +568,13 @@ public static class AIReportStock
         return $"상자 묶음 {a.Id} — 타일 ({a.MinX},{a.MinY})~({a.MinX + a.Size - 1},{a.MinY + a.Size - 1})의 상자 {a.Count}개, 가장 가까운 것 {near:F0}칸{(choice ? ". 고르면 그 안의 상자를 봄" : "")}";
     }
 
-    // a chest_ids row's desc: "CopperChest[, 안 열어 봄]" / "구역 상자 n개" / "본 기지 (x,y) d칸"
+    // a chest_ids row's desc: "CopperChest[, 처치 보상][, 안 열어 봄]" / "구역 상자 n개" / "본 기지 (x,y) d칸"
     public static string ChestIdDesc(StockChestIdRow r)
     {
         if (r == null) return "";
         if (r.Kind == StockChestIdKind.Area) return $"구역 상자 {r.AreaCount}개";
         if (r.Kind == StockChestIdKind.Base) return AIBasePick.Desc(r.Main, r.X, r.Y, r.Dist);
-        string desc = r.ObjectId + (!r.Opened ? ", 안 열어 봄" : "");
+        string desc = r.ObjectId + (r.BossReward ? ", 처치 보상" : "") + (!r.Opened ? ", 안 열어 봄" : "");
         if (!string.IsNullOrEmpty(r.SealTag)) desc += ", " + r.SealTag;
         return desc;
     }
@@ -597,23 +603,35 @@ public static class AIReportStock
             foreach (var s in worn)
             {
                 if (s == null) continue;
-                string st = WornState(s);
-                parts.Add($"{s.Name}[{s.Slot}]={s.Item}(변형 {s.Variation}, {(st == null ? "" : st + ", ")}개수 {s.Count})");
+                parts.Add(WornPiece(s));
             }
         return "착용: " + (parts.Count > 0 ? string.Join(", ", parts) : "없음");
     }
 
-    public static string EquipmentText(StockInventoryFacts inv) => inv == null ? "" : WornText(inv.Worn) + (inv.EquipmentTail ?? "");
+    // "head[42]=CopperHelm(변형 0, …, 개수 1)"
+    public static string WornPiece(StockWornSlotFact s)
+    {
+        string st = WornState(s);
+        return $"{s.Name}[{s.Slot}]={s.Item}(변형 {s.Variation}, {(st == null ? "" : st + ", ")}개수 {s.Count})";
+    }
 
-    // a places chest line: "chest:… 공용 상자, 3칸[, 기지 안][, 2분 전에 봄]" / "chest:… 공용 상자, 32칸 — area:… 구역의 상자 45개 중 가장 가까운 것[, 기지 안]"
+    public static string EmptyGearText(IList<string> empty)
+        => empty != null && empty.Count > 0 ? " · 빈 칸: " + string.Join(", ", empty) : "";
+
+    public static string EquipmentText(StockInventoryFacts inv)
+        => inv == null ? "" : WornText(inv.Worn) + EmptyGearText(inv.EmptyGearSlots) + (inv.EquipmentTail ?? "");
+
+    // a places chest line: "chest:… 공용 상자|처치 보상 상자, 3칸[, 기지 안][, 아직 안 열어 봄][, 2분 전에 봄]"
     public static string PlaceChestText(StockPlaceChestRow r, long nowUnix)
     {
         if (r == null) return "";
         float dist = r.Dist;
         if (r.IsChestArea) return $"{r.Key} 공용 상자, {dist:F0}칸 — {r.AreaId} 구역의 상자 {r.AreaCount}개 중 가장 가까운 것{(r.InMain ? ", 기지 안" : "")}";
+        string label = r.BossReward ? "처치 보상 상자" : "공용 상자";
+        string unopened = r.BossReward && !r.Opened ? ", 아직 안 열어 봄" : "";
         string ago = r.SeenUnix > 0 ? $", {Ago(r.SeenUnix, nowUnix)}에 봄" : "";
         string seal = !string.IsNullOrEmpty(r.SealTag) ? ", " + r.SealTag : "";
-        return $"{r.Key} 공용 상자, {dist:F0}칸{(r.InMain ? ", 기지 안" : "")}{ago}{seal}";
+        return $"{r.Key} {label}, {dist:F0}칸{(r.InMain ? ", 기지 안" : "")}{unopened}{ago}{seal}";
     }
 
     public static int FarmSeedsCount(ReportStockFacts f) => f?.FarmSeedsInChests ?? 0;
@@ -814,6 +832,7 @@ public static class AIReportStock
                   .Append(",\"prompt_visible\":").Append(c.PromptVisible ? "true" : "false")
                   .Append(",\"role\":");
                 AppendRoleJson(sb, c.Role);
+                if (c.BossReward) sb.Append(",\"boss_reward\":true");
                 if ((!string.IsNullOrEmpty(c.BaseId) || c.GoalTargeted) && c.Opened)
                 {
                     sb.Append(",\"items\":");

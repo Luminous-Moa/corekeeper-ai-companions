@@ -570,16 +570,17 @@ public static partial class AIBaseWiden
     public static void Rest(WidenState s, string member, long unix) => s.SetMemberFails(member, ("", 0, 0, unix + RestSeconds));
     /// <summary>
     /// 고침2 보강 (HEAD 2026-11-20): the host spoke to this member and its answer is not in yet — a host instruction 받음 (received) counts as the
-    /// host's work, but only for the answer's stale limit (AIPlanRules.PauseMaxSeconds 180 s; the bridge call times out at 150 s) after it came:
-    /// an answer that never comes never keeps the member out for good. now: the realtime clock HostOrder.At is on.
+    /// host's work while a report of this member is on its way (reportOut), however long its answer takes. With none on its way it counts for
+    /// AIPlanRules.PauseMaxSeconds (180 s) after it came: an instruction no report carries never keeps the member out for good.
+    /// now: the realtime clock HostOrder.At is on.
     /// 고침3 (HEAD): also no longer once an answer of this member's upper LLM came to a report that carried it (answeredSeq: the planner's
     /// AnsweredOrderSeq — an order in the answer or not). No new list (every look).
     /// </summary>
-    public static bool HostAsked(AIHostOrders orders, float now, int answeredSeq = 0)
+    public static bool HostAsked(AIHostOrders orders, float now, int answeredSeq = 0, bool reportOut = false)
     {
         if (orders == null) return false;
         var all = orders.All;
-        for (int i = 0; i < all.Count; i++) { var o = all[i]; if (o.State == "받음" && o.Id > answeredSeq && now - o.At < AIPlanRules.PauseMaxSeconds) return true; }
+        for (int i = 0; i < all.Count; i++) { var o = all[i]; if (o.State == "받음" && o.Id > answeredSeq && (reportOut || now - o.At < AIPlanRules.PauseMaxSeconds)) return true; }
         return false;
     }
     /// <summary>
@@ -588,7 +589,7 @@ public static partial class AIBaseWiden
     /// instruction it follows (따름, the order's Source = that source), or an instruction received and not answered yet (HostAsked). An upper-LLM
     /// goal of its own (no instruction carried), an instruction put off (미룸), stuck (막힘) or closed: not.
     /// </summary>
-    public static bool HostWorkOf(bool goalReal, string goalSource, bool planActive, string planSource, AIHostOrders orders, float now, int answeredSeq)
+    public static bool HostWorkOf(bool goalReal, string goalSource, bool planActive, string planSource, AIHostOrders orders, float now, int answeredSeq, bool reportOut = false)
     {
         if (goalReal && goalSource == "host") return true;
         if (orders == null) return false;
@@ -599,7 +600,7 @@ public static partial class AIBaseWiden
             if (o.State != "따름" || string.IsNullOrEmpty(o.Source)) continue;
             if (goalReal && o.Source == goalSource || planActive && o.Source == planSource) return true;
         }
-        return HostAsked(orders, now, answeredSeq);
+        return HostAsked(orders, now, answeredSeq, reportOut);
     }
     /// <summary>
     /// 고침1 (사용자 결정 2026-11-20 "기다려중인 멤버를 만들지 마"): the host's '/ai &lt;멤버&gt; stop' — the job this member works is let go (it stays

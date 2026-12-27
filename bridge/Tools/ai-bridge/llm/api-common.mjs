@@ -5,7 +5,7 @@ import path from 'node:path';
 import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
 import { SETUP_DIR, insideSetup } from './home.mjs';
-import { validMs } from './result.mjs';
+import { badLimit, BAD_LIMIT } from './result.mjs';
 
 const loaded = new Map();
 // The SDK's client class from <cliDir>/node_modules, or null when it is not installed there.
@@ -38,10 +38,10 @@ export function fromThrown(e, { who, keyCmd, Client, timedOut, aborted }) {
   return { error: 'server', detail: `server error: ${who}에 닿지 못함`, raw };
 }
 
-// Checks before any request: the limit is usable, the environment's header variable (envVar) names no header the SDK
+// Checks before any request: a given time limit is usable, the environment's header variable (envVar) names no header the SDK
 // sets itself, the SDK is installed, the key is there. null when all are.
 export function before({ Client, key, timeoutMs, who, keyCmd, envVar }) {
-  if (!validMs(timeoutMs)) return { error: 'spawn', detail: 'spawn: 시간 한도 없음' };
+  if (badLimit(timeoutMs)) return { error: 'spawn', detail: `spawn: ${BAD_LIMIT}` };
   const clash = envVar && envHeaderClash(envVar);
   if (clash) return { error: 'spawn', detail: `spawn: 환경변수 ${envVar}가 SDK 머리(${clash})를 바꿈 — 지우고 다시 시작` };
   if (!Client) return { error: 'spawn', detail: `spawn: ${who} SDK 없음 — setup.cmd init` };
@@ -49,11 +49,15 @@ export function before({ Client, key, timeoutMs, who, keyCmd, envVar }) {
   return null;
 }
 
-// The time limit and the caller's signal as one signal; tells afterwards which one fired.
+// The time limit (when the call has one; else the SDK's own) and the caller's signal as the SDK's request options; tells
+// afterwards which one fired.
 export function limits(timeoutMs, signal) {
-  const t = AbortSignal.timeout(timeoutMs);
-  const all = signal ? AbortSignal.any([t, signal]) : t;
-  return { signal: all, timedOut: () => t.aborted && !signal?.aborted, aborted: () => !!signal?.aborted };
+  const t = timeoutMs === undefined ? null : AbortSignal.timeout(timeoutMs);
+  const all = [t, signal].filter(Boolean);
+  return {
+    options: { ...(all.length ? { signal: AbortSignal.any(all) } : {}), ...(t ? { timeout: timeoutMs } : {}) },
+    timedOut: () => !!t?.aborted && !signal?.aborted, aborted: () => !!signal?.aborted,
+  };
 }
 
 const envHeaderNames = (name, env) => String(env[name] || '').split('\n').map((l) => (l.includes(':') ? l.slice(0, l.indexOf(':')).trim() : '')).filter(Boolean);

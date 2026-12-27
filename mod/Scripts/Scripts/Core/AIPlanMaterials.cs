@@ -99,6 +99,14 @@ public sealed class PlanWorld
     // (place where, item) → how many of item a place there picks up from the ground when the bag has none (AIPlaceGoal.GoDrop), and the
     // base they lie in (a place name for the walk: what one step picks up is not there for the next)
     public Func<string, string, (string place, int count)> Ground = (where, item) => ("", 0);
+    // Optional craft far-chest hooks (null preserves legacy behavior in unit tests):
+    // CraftAnchorTile resolves (item, where) to the craft tile when where omits coordinates (null or "hand");
+    // CraftIsHand reports whether (item, where) crafts by hand (moves away from initial 10-tile chests when walking to a far chest);
+    // CraftChestAllowed restricts far chests to the craft's own base; CraftBagFits checks carried + main-bag output room for totalOutput.
+    public Func<string, string, (int x, int y)?> CraftAnchorTile;
+    public Func<string, string, bool> CraftIsHand;
+    public Func<PlanStep, PlanChest, bool> CraftChestAllowed;
+    public Func<PlanStep, IReadOnlyList<(string item, int count)>, int, bool> CraftBagFits;
 }
 
 public sealed class PlanShortRow
@@ -219,6 +227,10 @@ public sealed class PlanWalkResult
     public ShareBudget ShareLeft;
     // impl-5-share-review S2 (C): each station's share ("station|output") left after the walked steps' own takes — what P2 may still take
     public readonly Dictionary<string, int> StationRest = new Dictionary<string, int>(StringComparer.Ordinal);
+    // Remaining chest stock after walked takes, per-step craft bag stock, and uncommitted shared near-chest draws for short craft calls.
+    public List<PlanChest> ChestRest = new List<PlanChest>();
+    public readonly Dictionary<(int step, string item), int> CraftBagAtStep = new Dictionary<(int, string), int>();
+    public readonly Dictionary<(int step, string item), int> CraftUncommittedNear = new Dictionary<(int, string), int>();
 }
 
 public enum PlanInsertWhyKind { InStation = 1, Smelt = 2, Chest = 3 }
@@ -335,8 +347,23 @@ public static class AIPlanMaterials
         var p = where.Substring(at + 1).Split(',');
         return p.Length == 2 && int.TryParse(p[0], NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out x) && int.TryParse(p[1], NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out y);
     }
-    static bool Far(PlanChest c, string station, float range)
-        => !StationTile(station, out int x, out int y) || Math.Sqrt((c.X - x) * (double)(c.X - x) + (c.Y - y) * (double)(c.Y - y)) > range;
+    public static string CraftNearWhere(string where, int? anchorX, int? anchorY)
+    {
+        if (StationTile(where, out _, out _)) return where;
+        if (anchorX.HasValue && anchorY.HasValue) return $"tile:{anchorX.Value},{anchorY.Value}";
+        return where ?? "";
+    }
+    static bool Far(PlanChest c, PlanStep at, string station, PlanWorld w)
+    {
+        int x, y;
+        if (!StationTile(station, out x, out y))
+        {
+            var anchor = at != null && at.Do == "craft" && w.CraftAnchorTile != null ? w.CraftAnchorTile(at.Item, at.Where) : null;
+            if (!anchor.HasValue) return true;
+            x = anchor.Value.x; y = anchor.Value.y;
+        }
+        return Math.Sqrt((c.X - x) * (double)(c.X - x) + (c.Y - y) * (double)(c.Y - y)) > w.ChestRange;
+    }
     static bool IsTotal(PlanStep s, PlanWorld w) => AIGoalCount.Resolve(s.CountIs, w.Host(s.Do)) == AIGoalCount.Total;
 
     // ---- P1: the walk. stepBase: the plan step number of steps[0] (the share walk walks the plan from the running step);
@@ -376,7 +403,7 @@ public static class AIPlanMaterials
             Drew(i, it, t - fromOut, ShareDraw.Near, where ?? "", ShareSource.Near);
             return t;
         }
-        void BagUse(string it, int n) { if (n > 0 && it != null) sw.LaterBagUse[it] = (sw.LaterBagUse.TryGetValue(it, out int u) ? u : 0) + n; }
+        void BagUse(string it, int n) { if (n > 0 && it != null) sw.LaterBagUse[it] = AIShareRules.SatAdd(sw.LaterBagUse.TryGetValue(it, out int u) ? u : 0, n); }
         string HeldText(string it, int raw, int avail) => raw > avail ? $"(그중 남의 계획 몫 {raw - avail})" : "";
         var chests = new List<PlanChest>();
         var picked = new Dictionary<string, int>(StringComparer.Ordinal);   // what its place steps pick up from the ground so far (w.Ground)
@@ -394,7 +421,7 @@ public static class AIPlanMaterials
             }
             return fed;
         }
-        foreach (var c in w.Chests) chests.Add(new PlanChest { Key = c.Key, X = c.X, Y = c.Y, Items = new Dictionary<string, int>(c.Items, StringComparer.Ordinal) });
+        foreach (var c in w.Chests) chests.Add(new PlanChest { Key = c.Key, X = c.X, Y = c.Y, Active = c.Active, Items = new Dictionary<string, int>(c.Items, StringComparer.Ordinal) });
         var deficit = new Dictionary<string, int>(StringComparer.Ordinal); var deficitFrom = new Dictionary<string, int>(StringComparer.Ordinal);
         int Total(string item) => Math.Max(0, Get(bag, item) - Get(off, item));
         bool est = false;
@@ -431,18 +458,31 @@ public static class AIPlanMaterials
                     bool total = IsTotal(s, w);
                     int n = total ? AIGoalCount.NeedToAdd(AIGoalCount.Total, s.Count, Total(item), 0) : Math.Max(0, s.Count);
                     if (n <= 0) break;
+                    string craftWhere = s.Where ?? "";
+                    if (!StationTile(s.Where, out _, out _) && w.CraftAnchorTile != null)
+                    {
+                        var anchor = w.CraftAnchorTile(item, s.Where);
+                        if (anchor.HasValue) craftWhere = $"tile:{anchor.Value.x},{anchor.Value.y}";
+                    }
                     int per = Math.Max(1, cost.OutPerCall), calls = (n + per - 1) / per, can = calls;
-                    foreach (var c in cost.Costs) can = Math.Min(can, c.amount <= 0 ? calls : (Get(bag, c.item) + NearAvail(s.Where, c.item)) / c.amount);
+                    foreach (var c in cost.Costs) can = Math.Min(can, c.amount <= 0 ? calls : (Get(bag, c.item) + NearAvail(craftWhere, c.item)) / c.amount);
                     can = Math.Max(0, can);
                     foreach (var c in cost.Costs)
                     {
-                        int need = calls * c.amount, inBag = Get(bag, c.item), rawNear = Get(near, Key(s.Where, c.item)), byStation = NearAvail(s.Where, c.item);
+                        int need = calls * c.amount, inBag = Get(bag, c.item), rawNear = Get(near, Key(craftWhere, c.item)), byStation = NearAvail(craftWhere, c.item);
+                        res.CraftBagAtStep[(i, c.item)] = inBag;
+                        int use = can * c.amount, fromBag = Math.Min(use, inBag);
+                        int committedNear = use - fromBag;
+                        int outNear = OutNear(craftWhere, c.item);
+                        int committedSharedNear = Math.Max(0, committedNear - outNear);
+                        int totalNearUsedIfFull = Math.Min(byStation, Math.Max(0, need - inBag));
+                        int totalSharedNearIfFull = Math.Max(0, totalNearUsedIfFull - outNear);
+                        res.CraftUncommittedNear[(i, c.item)] = Math.Max(0, totalSharedNearIfFull - committedSharedNear);
                         if (AIStockJudge.Short(need, inBag, byStation))
                             Short(i, s, c.item, need, inBag + byStation, $"가방 {inBag}, {AIStockScope.NearCraftLabel} {rawNear}{HeldText(c.item, rawNear, byStation)}{(StationShareText(share, added, c.item) is string st && st != "" ? ", " + st : "")}{(cost.Estimated ? ", 레시피 추정" : "")}",
                                 total ? "" : $"이 단계에서 더 만들 수 {n} — 가방에 이미 {Total(item)}");
-                        int use = can * c.amount, fromBag = Math.Min(use, inBag);
                         Add(bag, c.item, -fromBag); BagUse(c.item, fromBag);
-                        NearDraw(i, s.Where, c.item, use - fromBag);
+                        NearDraw(i, craftWhere, c.item, committedNear);
                     }
                     est = false;
                     int made = Math.Min(n, can * per);
@@ -565,6 +605,7 @@ public static class AIPlanMaterials
             }
         }
         foreach (var kv in share) res.StationRest[kv.Key] = kv.Value;   // S2 (C): what each station still holds after the plan's own takes
+        res.ChestRest = chests;
         // a short step whose shortage does not reach a later step: "k단계는 다 못 함, 뒤 단계 재료는 충분" (개정 4)
         foreach (var d in res.Direct)
             if (!res.Chained.Exists(c => c.FromStep == d.Step) && !res.NotAllButEnough.Contains(d.Step) && d.Step < steps.Count - 1) res.NotAllButEnough.Add(d.Step);
@@ -661,16 +702,185 @@ public static class AIPlanMaterials
                 }
             }
             // a chest out of the station's range (any chest for give / drop / place: the bag is all they use). A chest whose way was not
-            // found lately (실기 craftbase-1 s7) comes after the chests with a way (a past failure only orders; the take step tries it and
-            // ends blocked if it fails) — r.NoRoute says what is taken from such a chest
-            if (need > 0)
+            // found lately comes after the chests with a way (a past failure only orders; the take step tries it and ends blocked if it fails).
+            if (need > 0 && at.Do == "craft")
+            {
+                var craftCost = w.Craft(at.Item, at.Where);
+                if (craftCost != null && craftCost.Costs.Count > 0 && !craftCost.Estimated)
+                {
+                    var directAt = new Dictionary<string, PlanShortRow>(StringComparer.Ordinal);
+                    foreach (var d in walk.Direct)
+                    {
+                        if (d.Step != row.Step || d.Estimated) continue;
+                        directAt[d.Item] = d;
+                    }
+                    var chainedAt = new Dictionary<string, PlanShortRow>(StringComparer.Ordinal);
+                    foreach (var ch in walk.Chained)
+                        if (ch.Step == row.Step) chainedAt[ch.Item] = ch;
+                    int wantCalls = 1;
+                    foreach (var cc in craftCost.Costs)
+                    {
+                        if (cc.amount > 0 && directAt.TryGetValue(cc.item, out var dr))
+                        {
+                            wantCalls = Math.Max(1, dr.Need / cc.amount);
+                            break;
+                        }
+                    }
+                    bool isHand = (w.CraftIsHand != null && w.CraftIsHand(at.Item, at.Where)) || at.Where == "hand";
+                    var simFb = fb?.Copy();
+                    var simUsedRaw = new Dictionary<string, int>(usedRaw, StringComparer.Ordinal);
+                    var simStationRest = new Dictionary<string, int>(walk.StationRest, StringComparer.Ordinal);
+                    if (!isHand && simFb != null && w.ShareHeld != null)
+                    {
+                        for (int ci = 0; ci < craftCost.Costs.Count; ci++)
+                        {
+                            string mat = craftCost.Costs[ci].item;
+                            if (w.ShareHeld(mat) && walk.CraftUncommittedNear.TryGetValue((row.Step, mat), out int uncommitted) && uncommitted > 0)
+                                simFb.Take(mat, uncommitted, ShareSource.Near);
+                        }
+                    }
+                    var neededMats = new List<(string item, int shortAmt)>();
+                    bool onlyBlocked = false;
+                    int rowSmeltCovered = Math.Max(0, row.Missing - need);
+                    for (int ci = 0; ci < craftCost.Costs.Count; ci++)
+                    {
+                        var cc = craftCost.Costs[ci];
+                        if (cc.amount <= 0) continue;
+                        int needAll = wantCalls * cc.amount;
+                        int haveHere;
+                        if (isHand)
+                            haveHere = walk.CraftBagAtStep.TryGetValue((row.Step, cc.item), out int bagAt) ? bagAt : 0;
+                        else if (directAt.TryGetValue(cc.item, out var dr)) haveHere = dr.Have;
+                        else if (chainedAt.TryGetValue(cc.item, out var cr)) haveHere = cr.Have;
+                        else haveHere = needAll;
+                        int remMat = Math.Max(0, needAll - haveHere);
+                        if (cc.item == row.Item)
+                        {
+                            remMat = Math.Max(0, remMat - rowSmeltCovered);
+                        }
+                        else if (remMat > 0)
+                        {
+                            var matSc = w.Smelt(cc.item, null);
+                            if (matSc != null)
+                            {
+                                string stKey = Key(matSc.Station, cc.item);
+                                int inSt = Math.Max(0, simStationRest.TryGetValue(stKey, out int sr) ? sr : Get(w.StationShare, stKey));
+                                bool stSh = Shared(matSc.Station);
+                                bool matLim = simFb != null && w.ShareHeld != null && w.ShareHeld(cc.item);
+                                if (matLim && stSh) inSt = Math.Min(inSt, simFb.Left(cc.item, ShareSource.Station, matSc.Station));
+                                if (inSt > 0)
+                                {
+                                    int k = Math.Min(remMat, inSt);
+                                    remMat -= k;
+                                    simStationRest[stKey] = Math.Max(0, inSt - k);
+                                    if (matLim && stSh) simFb.Take(cc.item, k, ShareSource.Station, matSc.Station);
+                                }
+                                if (remMat > 0)
+                                {
+                                    int nearAll = Get(w.NearStation, Key(matSc.Station, matSc.Input));
+                                    int nearOut = w.NearShared == null || nearAll <= 0 ? 0 : Math.Max(0, nearAll - Math.Min(nearAll, Math.Max(0, w.NearShared(matSc.Input, matSc.Station, nearAll))));
+                                    bool inpLim = simFb != null && w.ShareHeld != null && w.ShareHeld(matSc.Input);
+                                    int nearIn = inpLim ? nearOut + Math.Min(nearAll - nearOut, simFb.Left(matSc.Input, ShareSource.Near)) : nearAll;
+                                    int bagIn = Math.Max(0, Get(w.BagMaterial, matSc.Input) - (w.Owed != null && w.Owed.TryGetValue(matSc.Input, out int ow) ? ow : 0));
+                                    int raw = Math.Max(0, bagIn + nearIn - Get(simUsedRaw, Key(matSc.Station, matSc.Input)));
+                                    int k = Math.Min(remMat, raw / Math.Max(1, matSc.Per));
+                                    if (k > 0)
+                                    {
+                                        remMat -= k;
+                                        Add(simUsedRaw, Key(matSc.Station, matSc.Input), k * Math.Max(1, matSc.Per));
+                                        if (inpLim) simFb.Take(matSc.Input, Math.Max(0, k * Math.Max(1, matSc.Per) - bagIn - nearOut), ShareSource.Near);
+                                    }
+                                }
+                            }
+                        }
+                        if (remMat <= 0) continue;
+                        if (only != null && cc.item != only) { onlyBlocked = true; break; }
+                        neededMats.Add((cc.item, remMat));
+                    }
+                    if (!onlyBlocked && neededMats.Count > 0)
+                    {
+                        var chestPool = walk.ChestRest != null ? walk.ChestRest : w.Chests;
+                        var wayFirst = new List<(PlanChest chest, bool hasRoute)>();
+                        List<PlanChest> noWayChests = null;
+                        foreach (var c in chestPool)
+                        {
+                            if (!c.Active) continue;
+                            if (!Far(c, at, station, w)) continue;
+                            if (w.CraftChestAllowed != null && !w.CraftChestAllowed(at, c)) continue;
+                            bool hasAnyNeeded = false;
+                            for (int ni = 0; ni < neededMats.Count; ni++)
+                            {
+                                if (Get(c.Items, neededMats[ni].item) > 0) { hasAnyNeeded = true; break; }
+                            }
+                            if (!hasAnyNeeded) continue;
+                            bool ok = w.ChestRoute == null || w.ChestRoute(c);
+                            if (ok) wayFirst.Add((c, true));
+                            else (noWayChests ?? (noWayChests = new List<PlanChest>())).Add(c);
+                        }
+                        if (noWayChests != null)
+                            foreach (var c in noWayChests) wayFirst.Add((c, false));
+
+                        var simChestUsed = new Dictionary<string, int>(StringComparer.Ordinal);
+                        var picks = new List<(PlanChest chest, bool hasRoute, string item, int count)>();
+                        var takeTotals = new List<(string item, int count)>();
+                        bool canAll = true;
+                        for (int ni = 0; ni < neededMats.Count; ni++)
+                        {
+                            string matItem = neededMats[ni].item;
+                            int shortAll = neededMats[ni].shortAmt;
+                            int rem = shortAll;
+                            foreach (var entry in wayFirst)
+                            {
+                                if (rem <= 0) break;
+                                var c = entry.chest;
+                                string ck = Key(c.Key, matItem);
+                                int avail = Math.Max(0, Get(c.Items, matItem) - Get(simChestUsed, ck));
+                                if (avail <= 0) continue;
+                                bool chShared = Shared("chest:" + c.Key);
+                                int takeN = Math.Min(rem, avail);
+                                if (simFb != null && w.ShareHeld != null && w.ShareHeld(matItem) && chShared)
+                                    takeN = Math.Min(takeN, simFb.Left(matItem, ShareSource.Now));
+                                if (takeN <= 0) continue;
+                                picks.Add((c, entry.hasRoute, matItem, takeN));
+                                Add(simChestUsed, ck, takeN);
+                                rem -= takeN;
+                                if (simFb != null && w.ShareHeld != null && w.ShareHeld(matItem) && chShared)
+                                    simFb.Take(matItem, takeN, ShareSource.Now);
+                            }
+                            if (rem > 0) { canAll = false; break; }
+                            takeTotals.Add((matItem, shortAll));
+                        }
+                        int totalOutput = Math.Max(1, (int)Math.Min(int.MaxValue, (long)wantCalls * Math.Max(1, craftCost.OutPerCall)));
+                        if (canAll && picks.Count > 0 && (w.CraftBagFits == null || w.CraftBagFits(at, takeTotals, totalOutput)))
+                        {
+                            foreach (var p in picks)
+                            {
+                                if (!p.hasRoute && noRoute.Add(p.chest.Key + "|" + p.item)) r.NoRoute.Add(NoWayAt(p.chest, p.item));
+                                bool chShared = Shared("chest:" + p.chest.Key);
+                                prep.Add(new PlanStep("take", p.item, p.count, "chest:" + p.chest.Key));
+                                if (Lim(p.item) && chShared) fb.Take(p.item, p.count, ShareSource.Now);
+                                why.Add(PlanInsertWhyPart.Chest(p.chest.Key, p.count));
+                            }
+                            if (only == null)
+                            {
+                                for (int ti = 0; ti < takeTotals.Count; ti++)
+                                    tried.Add(takeTotals[ti].item + "|" + System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(at));
+                            }
+                            need = 0;
+                        }
+                    }
+                    if (prep.Count == 0 && w.Smelt(row.Item, null) == null)
+                        r.ShortRaw.Add(row.Item);
+                }
+            }
+            else if (need > 0 && at.Do != "craft")
             {
                 var wayFirst = new List<(PlanChest chest, bool hasRoute)>();
                 List<PlanChest> noWayChests = null;
                 foreach (var c in w.Chests)
                 {
                     if (!c.Active) continue;
-                    if (!anyChest && !Far(c, station, w.ChestRange)) continue;
+                    if (!anyChest && !Far(c, at, station, w)) continue;
                     if (Get(c.Items, row.Item) <= 0) continue;
                     bool ok = w.ChestRoute == null || w.ChestRoute(c);
                     if (ok) wayFirst.Add((c, true));

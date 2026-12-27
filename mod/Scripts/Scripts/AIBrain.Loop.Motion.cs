@@ -175,6 +175,12 @@ public static partial class AIBrain
         }
         else if (cur == null) SwitchIdle++;
         Apply(server, player, now, c);
+        // the move rules' retreat outside a fight, once it runs: at once or after the hold for the motion's boundary
+        if (MoveScriptInCharge && (c.kind == "retreat" || c.kind == "away") && AIBody.Current != null && AIBody.Current.Status == SkillStatus.Running && StepScriptState.IsRetreatKey(AIBody.Current.Key))
+        {
+            try { AIFarExplore.NoteRetreat(server, player, now); }
+            catch (System.Exception e) { AIPlayerSpikeMod.LogError("far exploration: retreat note failed", e); }
+        }
     }
 
     // ------------------------------------------------------------------ self-defence (no goal)

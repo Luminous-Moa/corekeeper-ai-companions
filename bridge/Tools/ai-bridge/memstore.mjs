@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import * as kg from '../knowledge/kg.mjs';
 import { bridgeHome } from './llm/home.mjs';
 import {
-  BIOME_KO, EXTRA_KINDS, HEARD_ROLES, NOTICE_KEEP, OMIT_KINDS, TALK_KINDS, areaOf, cellOf, heardRow, hostName, mealsOf, observedCount, placeOf, planGoalKeys, roundEven, talkNames
+  BIOME_KO, EXTRA_KINDS, HEARD_ROLES, OMIT_KINDS, TALK_KINDS, areaOf, cellOf, heardRow, hostName, lossesOf, mealsOf, observedCount, oldBossFight, placeOf, planGoalKeys, roundEven, talkNames
 } from './memderive.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -138,7 +138,9 @@ export class MemIndex {
     if (e == null || typeof e.id !== 'number' || this.ids.has(e.id)) return;
     this.ids.add(e.id);
     const d = e.d || {};
-    const r = { id: e.id, kind: e.kind, t: +e.t || 0, play: +e.play || 0, run: e.run || null, src: e.src || 'game', sess: e.sess || '', report: d.report ?? null, keys: [], cell: null, tile: null, area: '', c: null, est: false };
+    // an event settled later than it was seen (a fight's end, a boss lost or fallen, an area entered) says when: d.at is its time
+    const at = d.at && typeof d.at === 'object' && +d.at.t > 0 && +d.at.play >= 0 ? d.at : null;
+    const r = { id: e.id, kind: e.kind, t: at ? +at.t : +e.t || 0, play: at ? +at.play : +e.play || 0, run: e.run || null, src: e.src || 'game', sess: e.sess || '', report: d.report ?? null, keys: [], cell: null, tile: null, area: '', c: null, est: false };
     for (const x of e.ents || []) {
       const i = x.indexOf(':'); const t = x.slice(0, i), v = x.slice(i + 1);
       if (t === 'enemy' || t === 'item') r.keys.push(this.objKey(v));
@@ -146,6 +148,9 @@ export class MemIndex {
       else if (t === 'cell') { const [a, b] = v.split(',').map(Number); if (Number.isFinite(a) && Number.isFinite(b)) r.cell = [a, b]; }
       else if (t === 'player') r.keys.push(`p:${v}`);
     }
+    // who was there ("Gemini(AI)"; [] nobody, no field: not known): d.with, or the names the database's rows give (e.with)
+    const near = Array.isArray(e.with) ? e.with : Array.isArray(d.with) ? d.with : null;
+    if (near) r.with = near;
     // What the answer said it is about (d.about of a chat / order / plan_result, the upper LLM's "about" keys; 2026-11-11
     // 기억 연결): kept apart in r.about and found through byEnt like a key. An area named there is what the words are
     // about, never where the event happened (r.area / r.cell stay as the ents gave them); a player named there was
@@ -183,7 +188,8 @@ export class MemIndex {
           if (typeof d.near === 'string' && d.near && r.by.every((b) => b.kind === 'unknown')) r.near = this.objKey(d.near);
         }
         break;
-      case 'fight': r.enemies = Object.entries(d.enemies || {}).map(([n, k]) => [this.objKey(n), k]); r.with = d.with || []; r.downs = d.downs | 0; r.secs = +d.secs || 0; r.boss = d.boss || ''; r.damage = d.damage; r.endHp = d.end_hp; r.maxHp = d.max_hp; r.fell = d.fell || null;
+      case 'fight': r.enemies = Object.entries(d.enemies || {}).map(([n, k]) => [this.objKey(n), k]); r.with = near || []; r.start = tileOf(d.start); r.bossTile = tileOf(d.boss_tile); r.downs = d.downs | 0; r.secs = +d.secs || 0; r.boss = d.boss || ''; r.damage = d.damage; r.endHp = d.end_hp; r.maxHp = d.max_hp; r.fell = d.fell || null;
+        if (r.c && +d.c_at?.t > r.t) r.c.late = Math.round(+d.c_at.t - r.t);   // the conditions were read this long after it was last engaged
         for (const w of r.with) if (/\(호스트\)$/.test(w)) this.seeHost(w.replace(/\(호스트\)$/, ''));
         break;
       case 'problem': r.text = String(d.text || ''); break;   // the upper LLM's problem report (자연어 명령)
@@ -194,9 +200,21 @@ export class MemIndex {
         break;
       case 'session_end': r.reason = String(d.reason || ''); r.closed = d.closed | 0; r.orders = Array.isArray(d.orders) ? d.orders : []; r.lastReport = d.last_report ?? null; break;   // 접속 끝 (only while joinEnd)
       case 'chat': r.from = String(d.from || ''); r.role = d.role || ''; r.text = String(d.text || ''); r.to = d.to || []; r.all = !!d.all; r.trigger = d.trigger || ''; r.host = d.host || ''; if (r.role === 'host') this.seeHost(r.from); this.seeHost(r.host); break;   // a line of talk (호스트-기억)
-      case 'boss_seen': case 'boss_kill': r.boss = this.objKey(d.boss); r.with = d.with || []; break;
-      case 'area_enter': r.first = !!d.first; r.with = d.with || []; break;
-      case 'item_first': r.item = this.objKey(d.item); break;
+      // (tile: the boss's own; a kill's is the place it died. foe: the boss's mark, the same in every character's records)
+      case 'boss_seen': case 'boss_kill': case 'boss_left': case 'boss_absent': r.boss = this.objKey(d.boss); r.with = near || []; r.hp = d.hp; r.max = d.max; r.first = !!d.first;
+        r.me = tileOf(d.me); r.lastTile = tileOf(d.last_tile); r.seen = d.seen ?? null; r.foe = str(d.foe); r.meAt = +d.me_at?.t || 0; break;   // meAt: my place and the people are of this time, not of the kill's
+      case 'area_enter': r.first = !!d.first; r.with = near || []; r.from = String(d.from || ''); break;
+      case 'item_first': r.item = this.objKey(d.item); r.count = d.count; break;
+      // an item that came from a confirmed source (the mod's AIItemSource). src: k enemy · boss · break · chest · make · grave, key its thing (null:
+      // made by hand, a grave), who the grave's owner, via 'chest' = out of the boss's chest; tile (above) the source's place, null when not known
+      case 'item_from': { const x = d.src && typeof d.src === 'object' ? d.src : {}, name = str(x.name), grave = x.k === 'grave';
+        r.item = this.objKey(d.item); r.count = d.count; r.from = { k: str(x.k), key: name && name !== 'hand' && !grave ? this.objKey(name) : null, who: grave ? name : '', via: str(x.via) }; r.me = tileOf(d.me); r.foe = str(d.foe); break; }
+      case 'back_up': r.hp = d.hp; break;
+      // what a down's grave held at the stand-up (lost: null = not known), and what came back out of it: at its opening (had · back ·
+      // fell) or picked up from the ground. down · open: the keys ("<session>.<event>") of the down and of the opening
+      case 'down_loss': r.down = str(d.down); r.grave = d.grave === true; r.lost = countsOf(d.lost); r.me = tileOf(d.me); break;
+      case 'down_back': r.down = str(d.down); r.open = str(d.open); r.how = str(d.how); r.had = countsOf(d.had); r.back = countsOf(d.back) || {}; r.fell = countsOf(d.fell); r.me = tileOf(d.me); break;
+      case 'session_start': break;
       // 먹은음식-기억 (2026-11-12): one eat, written at once (the mod's AIMealLog: d.item, n, add, hunger, var, tile).
       // Meals (eats within MEAL_GAP) are made when read (mealsOf). The first version of the mod (1ddfaee4) wrote one event
       // per closed meal (d.foods, d.play0): still read — its time is d.play0, and r.late marks that its t is later.
@@ -208,7 +226,7 @@ export class MemIndex {
         if (Number.isFinite(+d.play0) && +d.play0 > 0 && +d.play0 <= r.play) { r.play = +d.play0; r.late = true; }
         break;
       }
-      case 'base_set': r.by = d.by || ''; r.with = d.with || []; r.host = d.host || ''; r.which = d.which || ''; this.seeHost(r.host); break;   // which (제작쪽 실기결함 2): main · main_core · outpost · outpost_removed; '' before
+      case 'base_set': r.by = d.by || ''; r.with = near || []; r.host = d.host || ''; r.which = d.which || ''; this.seeHost(r.host); break;   // which (제작쪽 실기결함 2): main · main_core · outpost · outpost_removed; '' before
       // M2 L8 (2026-11-15, review-M2 M-1): the upper LLM's answer changed the avoid list (AIPlanner.ApplyAvoid): one zone
       // set (avoid_set; was = the zone before when it changed) or cleared (avoid_clear; held_s = how long it was on). d.tile
       // (above) is its place when the zone has one (core has none).
@@ -232,10 +250,17 @@ export class MemIndex {
         this.byKey.get(d.key).push(d.run);
         break;
       }
-      default: break;
+      default: r.d = d;   // a kind this file does not know: shown as written
     }
-    if (r.c && r.play >= this.lastCondPlay) { this.lastCond = r.c; this.lastCondPlay = r.play; }
-    if (r.play > this.maxPlay) this.maxPlay = r.play;
+    // an old boss fight: where, with whom and how long are kept apart, never on the row itself
+    if (oldBossFight(e)) {
+      r.unsure = { cell: r.cell, area: r.area, with: r.with, secs: r.secs };
+      r.cell = r.tile = null; r.area = ''; r.with = []; r.secs = 0;
+      r.keys = r.keys.filter((k) => !/^(area|p):/.test(k));
+    }
+    const wrote = at ? +e.play || 0 : r.play;   // (the conditions and the play clock are of the writing)
+    if (r.c && wrote >= this.lastCondPlay) { this.lastCond = r.c; this.lastCondPlay = wrote; }
+    if (wrote > this.maxPlay) this.maxPlay = wrote;
     const idx = this.ev.length;
     this.ev.push(r);
     for (const k of new Set([...r.keys, ...r.about])) { if (!this.byEnt.has(k)) this.byEnt.set(k, []); this.byEnt.get(k).push(idx); }
@@ -249,7 +274,7 @@ export class MemIndex {
     }
     // B1b L10 (2026-11-15): the same name finding on the character's own words (chat role me), a decision's why / say and a
     // problem report's text / say — apart from the host's (bySelfNamed): what it said is not what it met, and not an
-    // observation (qAbout shows them as its own words, the latest few)
+    // observation (qAbout shows them as its own words)
     // (memall: built whatever LINKS.text — the switch follows the front per decision, the index is kept between them; the
     // queries read these only with LINKS.text on)
     if ((e.kind === 'chat' && r.role === 'me') || e.kind === 'plan_result' || e.kind === 'problem') {
@@ -362,10 +387,10 @@ export function _chatReadSizes(chunk = 8 << 20, lineMax = 4 << 20) { CHAT_CHUNK 
 export function chatTake(c, l) {
   if (!l.trim()) return;
   // the game's notices and the answers to /ai commands (v2; maybe one per item picked up, the file is never rotated):
-  // kept as text, the latest NOTICE_KEEP, read only when asked for (extraOf). The C# writes the key compact, and a
+  // kept as text, read only when asked for (extraOf). The C# writes the key compact, and a
   // quote inside a text value is escaped, so the token is the field itself.
   if (l.includes('"notice_kind":"memsql"')) return;   // B10: the memory database's own notes (OMIT_KINDS)
-  if (l.includes('"notice_kind":"game"') || l.includes('"notice_kind":"command"')) { c.extra.push(l); if (c.extra.length > NOTICE_KEEP * 2) c.extraLost = (c.extraLost || 0) + c.extra.splice(0, c.extra.length - NOTICE_KEEP).length; return; }
+  if (l.includes('"notice_kind":"game"') || l.includes('"notice_kind":"command"')) { c.extra.push(l); return; }
   const h = chatLine(l, c.ids);
   if (!h) return;
   if (OMIT_KINDS.includes(h.noticeKind)) { c.ids.delete(h.id); return; }   // (written another way)
@@ -389,10 +414,7 @@ export function chatClass(l) {
 }
 export function chatApply(c, kind, pay) {
   if (kind === 1) { if (!c.ids.has(pay.id)) { c.ids.add(pay.id); c.lines.push(pay); } return; }
-  if (kind === 2 || (kind === 4 && !c.ids.has(pay[0]))) {
-    c.extra.push(kind === 2 ? pay : pay[1]);
-    if (c.extra.length > NOTICE_KEEP * 2) c.extraLost = (c.extraLost || 0) + c.extra.splice(0, c.extra.length - NOTICE_KEEP).length;
-  }
+  if (kind === 2 || (kind === 4 && !c.ids.has(pay[0]))) c.extra.push(kind === 2 ? pay : pay[1]);
 }
 // one line of the file -> the line as read, or null (broken, a repeated id, an unknown role). v1 (5e601a3d, no v): in_talk,
 // and a host line had a mention.
@@ -411,11 +433,11 @@ export function chatLine(l, ids) {
     noticeKind: role === 'notice' ? String(o.notice_kind || '') : '', source: String(o.source || ''), gameType: o.game && typeof o.game === 'object' ? String(o.game.type || '') : '',
     to: arr(o.to), toNames: arr(o.to_names), toAll: !!o.to_all, text: o.text, tile: Array.isArray(o.tile) && o.tile.length === 2 && o.tile.every(Number.isFinite) ? [o.tile[0], o.tile[1]] : null };
 }
-// the kept game / command notices as read lines (the latest NOTICE_KEEP), once per file length
+// the game / command notices as read lines, once per file length
 export function extraOf(c) {
   if (c._extra && c._extra.n === c.extra.length && c._extra.first === c.extra[0]) return c._extra.lines;
   const ids = new Set(), lines = [];
-  for (const l of c.extra.slice(-NOTICE_KEEP)) { const h = chatLine(l, ids); if (h && h.notice) lines.push(h); }
+  for (const l of c.extra) { const h = chatLine(l, ids); if (h && h.notice) lines.push(h); }
   c._extra = { n: c.extra.length, first: c.extra[0], lines };
   return lines;
 }
@@ -484,6 +506,8 @@ function readState({ root, world, member, game, index }, withKnown = true) {
 
 // ---------------------------------------------------------------- the interaction record (the mod's AIActLog, Core/AIActFact.cs)
 const str = (v) => (v == null ? '' : String(v));
+// {thing: how many}; null when it was not written
+const countsOf = (c) => (c && typeof c === 'object' && !Array.isArray(c) ? Object.fromEntries(Object.entries(c).filter(([, n]) => n > 0)) : null);
 const tileOf = (t) => (Array.isArray(t) && t.length >= 2 && Number.isFinite(+t[0]) && Number.isFinite(+t[1]) ? [+t[0], +t[1]] : null);
 // an act event's d -> the row's fields
 export function actOf(d) {
@@ -594,12 +618,9 @@ function fileHeard(store, file) {
   let ex = null;
   const v = {
     lines, lastT, extraCount: c.extra.length,
-    // the game / command notices it was there for (the latest NOTICE_KEEP the file keeps), in the file's order
+    // the game / command notices it was there for, in the file's order
     extra: () => ex || (ex = extraOf(c).map((h, n) => ({ h, n, x: heardRow(who, h, false, n) })).filter(({ x }) => !x.away).map(({ h, n, x }) => ({ h, n, play: x.play }))),
-    // the real time of the oldest kept game / command notice (whoever was in the world: what lost() counts is older)
-    extraFrom: () => { let m = null; for (const h of extraOf(c)) if (h.t > 0 && (m == null || h.t < m)) m = h.t; return m; },
-    lost: () => (c.extraLost || 0) + Math.max(0, c.extra.length - NOTICE_KEEP),
-    // every kept game / command notice, whoever was there (B11 재검수: the hold / on / off windows of H6)
+    // every game / command notice, whoever was there (B11 재검수: the hold / on / off windows of H6)
     notices: () => extraOf(c),
   };
   heardCache.set(rows, { member, lines: c.lines, n: c.lines.length, x: c.extra.length, x0: c.extra[0], ev: rows.length, v });
@@ -698,6 +719,22 @@ export class FileStore {
     for (; m.n < ev.length; m.n++) { const r = ev[m.n]; if (!m.map.has(r.id)) m.map.set(r.id, r); }
     return m.map.get(id) ?? null;
   }
+  // the event's own fields (d) as written in events*.jsonl: read from the files each time, null when not there
+  raw(id) {
+    if (!this.row(id)) return null;
+    let names = [];
+    try { names = fs.readdirSync(this.index.dir).filter((f) => /^events(-.*)?\.jsonl$/.test(f)); } catch { return null; }
+    const at = Buffer.from(`"id":${id}`);
+    for (const f of names) {
+      const b = fs.readFileSync(path.join(this.index.dir, f));
+      for (let i = b.indexOf(at); i >= 0; i = b.indexOf(at, i + 1)) {
+        if (b[i + at.length] >= 0x30 && b[i + at.length] <= 0x39) continue;   // a longer number
+        const end = b.indexOf(0x0a, i);
+        try { const e = JSON.parse(b.subarray(b.lastIndexOf(0x0a, i) + 1, end < 0 ? b.length : end).toString('utf8').replace(/^\uFEFF/, '')); if (e.id === id) return e.d || {}; } catch { /* not a whole line */ }
+      }
+    }
+    return null;
+  }
   #indexed(map, key) { return (map.get(key) || []).map(i => this.index.ev[i]); }
   byKey(k) { return this.#indexed(this.index.byEnt, k); }
   keys(prefix = '') { return [...this.index.byEnt.keys()].filter(k => k.startsWith(prefix)); }
@@ -720,6 +757,7 @@ export class FileStore {
   bases() { return this.state.bases; }
   memPoints() { return this.points ??= filePoints(this.mem()); }
   meals() { return mealsOf(this); }
+  losses() { return lossesOf(this); }
   exits() { return readTravel(path.join(this.dir, 'travel-memory.json')); }
   // (B13 R2: when the files read were saved — unix s, 0 none; travel-memory.json's from readTravel's stat before its read)
   savedAt(name) { if (name === 'memory.json') return this.state.memSaved || 0; if (name === 'travel-memory.json') return readTravelData(path.join(this.dir, name)).mt / 1000; return 0; }
@@ -746,8 +784,8 @@ export class FileStore {
   }
   // B7a (design-v3 3.1-3): the world talk lines this member was there for — null without the world talk file, else
   // {lines [{h, n, play}] (h the line as read, n its place in the file, play this member's play then; file order),
-  // lastT (the latest line's t, whoever heard it), extraCount (game / command notices kept), extra() (those it was there
-  // for, as lines), extraFrom() (the t of the oldest kept one), lost() (the ones no longer kept)}. Its own words and the
+  // lastT (the latest line's t, whoever heard it), extraCount (game / command notices), extra() (those it was there
+  // for, as lines)}. Its own words and the
   // host lines to it are in the list: heardOf leaves them out.
   heard() { return fileHeard(this, this.state.chatFile ?? path.join(path.dirname(this.dir), 'chat.jsonl')); }
   // B7a (design-v3 3.1-4): the base points (files for every store) — {world: bases.json {main, outposts} as written, or

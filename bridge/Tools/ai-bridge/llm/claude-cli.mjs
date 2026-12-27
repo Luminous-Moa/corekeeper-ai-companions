@@ -6,7 +6,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { run } from './run.mjs';
-import { result, validMs, runFailure, tail } from './result.mjs';
+import { result, badLimit, BAD_LIMIT, runFailure, tail } from './result.mjs';
 import { platformProblem, SETUP_DIR } from './home.mjs';
 
 export const BIN_REL = path.join('node_modules', '@anthropic-ai', 'claude-code', 'bin', 'claude.exe');
@@ -65,7 +65,7 @@ export function failureOf(text) {
 // bin: the binary, or [binary, ...arguments before the CLI's own] (tests run a node script that way).
 // turnPrefix: when non-empty, appended to system.md so Claude Code CLI's 5m system prompt cache covers it across rounds.
 export async function call({ bin = claudeBin(), model, effort, system, turn, turnPrefix = '', session = null, timeoutMs, signal, cwd, home } = {}) {
-  if (!validMs(timeoutMs)) return result({ error: 'spawn', detail: 'spawn: 시간 한도 없음' });
+  if (badLimit(timeoutMs)) return result({ error: 'spawn', detail: `spawn: ${BAD_LIMIT}` });
   if (!cwd || !home) return result({ error: 'spawn', detail: 'spawn: 호출 폴더 없음' });
   const missing = binProblem(bin);
   if (missing) return result({ error: 'spawn', detail: missing });

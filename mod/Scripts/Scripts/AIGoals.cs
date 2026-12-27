@@ -45,7 +45,7 @@ public static class AIGoals
         if (s == null) return GoalObsFact.Empty;
         var comp = s.CompletionFact ?? GoalCompletionFact.Empty;
         var blocked = s.BlockedFact ?? GoalBlockedFact.Empty;
-        var noChoice = blocked.IsEmpty && s.Goal != null && (s.Goal.kind == GoalKind.Place || s.Goal.kind == GoalKind.Goto)
+        var noChoice = blocked.IsEmpty && s.Goal != null && (s.Goal.kind == GoalKind.Place || s.Goal.kind == GoalKind.Goto || s.Goal.kind == GoalKind.Pickup)
             ? AIPlaceGoal.PeekNoChoice(s.Goal.kind)
             : PlaceNoChoiceFact.Empty;
         return new GoalObsFact(comp, blocked, noChoice, s.CompletionTimelineSeq, s.BlockedTimelineSeq, s.CompletionUnix, s.BlockedUnix);
@@ -389,8 +389,8 @@ public static class AIGoals
         => SetGoal(server, player, kind, item, itemName, count, source, where, -1, -1);
 
     // countIs (목표 수 규칙): a gather / craft step's "total" / "more"; null or anything else = the default of who sets it
-    // (AIGoalCount.Resolve: the host's goal more, the upper LLM's total)
-    public static void SetGoal(World server, Entity player, GoalKind kind, ObjectID item, string itemName, int count, string source, string where, int keep, int slot, string mode = null, string second = null, int maxCount = -1, int maxOrder = -1, string countIs = null, bool? explicitWhere = null, int[] slots = null, bool all = false, string from = null)
+    // (AIGoalCount.Resolve: the host's goal more, the upper LLM's total). pins: the pieces a salvage step's slots mean (null: those in them now)
+    public static void SetGoal(World server, Entity player, GoalKind kind, ObjectID item, string itemName, int count, string source, string where, int keep, int slot, string mode = null, string second = null, int maxCount = -1, int maxOrder = -1, string countIs = null, bool? explicitWhere = null, int[] slots = null, bool all = false, string from = null, List<SlotPin> pins = null, string gearSet = null)
     {
         float now = Time.realtimeSinceStartup;
         var g = new AIGoal { startTime = now, kind = kind, source = source, mode = AILifeGoalForm.Text(mode) ?? "", second = AILifeGoalForm.Text(second) ?? "" };
@@ -398,6 +398,7 @@ public static class AIGoals
         g.maxCount = kind == GoalKind.Gather ? maxCount : -1;
         g.maxOrder = maxOrder;
         if (kind == GoalKind.Gather) g.where = AILifeGoalForm.Text(where) ?? "";
+        if (kind == GoalKind.Explore) g.where = FarExploreRules.GoalAngle(where) is int toward ? FarExploreRules.AngleHead + toward : "";
         if (kind == GoalKind.Follow) g.where = AITeammates.NormalizeTargetWhere(where);
         if (kind == GoalKind.Cook && g.second != "" && TryItemPublic(g.second, out ObjectID secondId, out _)) g.second = secondId.ToString();
         if (kind == GoalKind.Gather || kind == GoalKind.Craft || kind == GoalKind.Place)
@@ -422,8 +423,8 @@ public static class AIGoals
             // 검수 1 M1: "station:UpgradeForge" names the one known forge's tile (the goal line and the report say the place); with
             // several or none known it stays the kind and any station of that kind is the goal's (AIMaintenanceRules.WhereMatches)
             g.where = AIMaintenance.GoalWhere(server, player, g.mode, g.where);
-            // 분해 검수 고칠 것 3: the exact item in the slot now is the one this goal salvages (the same name there later is not)
-            AIMaintenance.PinSalvage(server, player, g);
+            // 분해 검수 고칠 것 3: the exact piece the slot means now is the one this goal salvages (the same name there later is not)
+            AIMaintenance.PinSalvage(server, player, g, pins);
             // 가방상자 실기결함 2: a slot-only goal names the item the slot holds now, so a later change of the slot (the AI wore
             // that helm and the old one came into the slot) never makes it maintain another piece (AIMaintenanceRules.SlotItemChanged)
             if (slot >= 0 && item == ObjectID.None && g.mode != "recover" && AIInventory.Read(server, player, slot, out var atSlot) && atSlot.objectID != ObjectID.None)
@@ -434,7 +435,7 @@ public static class AIGoals
         if (kind == GoalKind.Smelt)
         { g.item = item; g.itemName = itemName; g.count = math.max(0, count); g.where = AILifeGoalForm.Text(where) ?? ""; AISmelt.OnGoalSet(server, player, g); }
         // 제작대-놓기: the place of a goto / place goal (no where = base for place); a shape's count is its tiles
-        if (kind == GoalKind.Goto || kind == GoalKind.Place) { g.where = AIPlaces.Parse(where, out var pr, out _) ? pr.ToString() : (where ?? ""); AIPlaceGoal.OnGoalSet(server, player, g, pr); }
+        if (kind == GoalKind.Goto || kind == GoalKind.Place || kind == GoalKind.Pickup) { g.where = AIPlaces.Parse(where, out var pr, out _) ? pr.ToString() : (where ?? ""); AIPlaceGoal.OnGoalSet(server, player, g, pr); }
         // 실기 D9: open the own grave; a left-out where becomes the latest tracked grave's tile (AIGrave)
         if (kind == GoalKind.Grave) { g.where = AILifeGoalForm.Text(where) ?? ""; AIGrave.OnGoalSet(server, player, g); }
         ObjectID prevHuntBossId = Goal.kind == GoalKind.Hunt ? AIBossHunt.PeekCurrentBossId() : ObjectID.None;
@@ -442,6 +443,7 @@ public static class AIGoals
         if (kind == GoalKind.Store) { g.item = item; g.itemName = itemName; }   // optional: store only this kind
         if (AIGoalKinds.IsInventory(kind) || kind == GoalKind.Store)
         { g.item = item; g.itemName = itemName; g.count = math.max(0, count); g.where = (kind == GoalKind.Store || kind == GoalKind.Take ? AIInventoryRules.ChestWhere(where) : where) ?? ""; g.keep = keep; g.slot = slot; }   // 실기3 결함 5: a chest where in one form
+        if (kind == GoalKind.Equip) g.gearSet = gearSet ?? "";
         if (kind == GoalKind.Store && g.item == ObjectID.None && slot >= 0)
         {
             g.item = AIBody.SlotItem(server, player, slot, out _);
@@ -453,6 +455,7 @@ public static class AIGoals
         int prevGoalRev = S.GoalRevision;
         bool prevDirect = prevGoal != null && prevGoal.IsReal && AIBrain.IsDirectGoal(prevGoal.kind);
         bool sameDirectAim = prevDirect && SameAim(prevGoal, g);
+        int carriedUseDone = sameDirectAim && prevGoal.kind == GoalKind.Use ? Math.Max(0, AIInventory.MovedForGoal(prevGoal)) : 0;
         bool prevDirectRunning = false;
         DirectEndKind handoffEnd = DirectEndKind.None;
         string handoffEndReason = "";
@@ -478,10 +481,11 @@ public static class AIGoals
         _sd = false; // a goal replaces a self-defence episode
         AIBrain.ResetIdleEngagement();   // 2026-11-08: a set goal follows the ordinary rules; idle state starts fresh
         Revision++; S.GoalRevision++;
-        if (g.kind == GoalKind.Maintenance) AIMaintenance.OnGoalSet(server, player, g);
+        if (g.kind == GoalKind.Maintenance) AIMaintenance.OnGoalSet(server, player, g, pins);
         AIBrain.OnGoalObservationChanged();
         AILife.OnGoalChanged();
         if (AIInventory.OwnsGoal(g)) AIInventory.GoalSet(server, player, g);
+        if (carriedUseDone > 0 && g.kind == GoalKind.Use) AIInventory.CarryUseProgress(g, carriedUseDone);
         AIBrain.CancelPendingChoices("new goal");
         AIBrain.StepScriptDropPicks("new goal");
         if (sameDirectAim && (prevDirectRunning || handoffEnd != DirectEndKind.None))
@@ -510,7 +514,7 @@ public static class AIGoals
     // the same goal set again: the values its words are made of (AIGoalText) are the same
     private static bool SameAim(AIGoal a, AIGoal b)
         => a.kind == b.kind && a.item == b.item && a.count == b.count && a.where == b.where && a.mode == b.mode && a.second == b.second
-           && a.slot == b.slot && a.all == b.all && (a.from ?? "") == (b.from ?? "") && AIMaintenanceScript.SameRepairSlots(a.slots, b.slots)
+           && a.slot == b.slot && a.all == b.all && (a.from ?? "") == (b.from ?? "") && a.gearSet == b.gearSet && AIMaintenanceScript.SameRepairSlots(a.slots, b.slots)
            && a.keep == b.keep && a.maxCount == b.maxCount && a.maxOrder == b.maxOrder && a.groundVisit == b.groundVisit;
 
     // The /ai goal confirmation line (합의 4): the host goal is reported to the upper LLM (host_goal, whatever the mode) and
@@ -664,6 +668,12 @@ public static class AIGoals
         if (Goal.kind == GoalKind.Hunt && !CompletionObserved && !AIBrain.InCombatNow && AIBossHunt.TryEndStalled(server, player, now, out string huntStall, out StepWhy huntKind))
         {
             EndBlocked(server, player, now, huntStall, kind: huntKind);
+            return true;
+        }
+        if (!CompletionObserved && !AIBrain.InCombatNow
+            && AIGoalFeatures.TryEndTargetLost(server, player, Goal.kind, now, out string lostWhy, out StepWhy lostKind, out var lostItems))
+        {
+            EndBlocked(server, player, now, lostWhy, kind: lostKind, moveBlocked: false, relatedItems: lostItems);
             return true;
         }
         if (!MeasuredStep(Goal) || !CompletionObserved || AIBrain.InCombatNow) return false;   // re-review A: count-less farm/cook mode is unmeasured
@@ -820,7 +830,8 @@ public static class AIGoals
         var nextBlocked = GoalBlockedFact.Empty;
         bool inventoryDone = AIInventory.OwnsGoal(Goal) && AIInventory.GoalDone(server, player, out _);
         bool placed = Goal.kind == GoalKind.Place && AIPlaceGoal.PlacingDone;   // only what its chest held is left to pick up
-        if (Goal.IsReal && !inventoryDone && !placed && !facts.InventorySelectionPending && !facts.InCombat && !facts.FrontierPending && !facts.HasProgress && !AIBrain.DestApproachOn)
+        bool tidyWait = (Goal.kind == GoalKind.Place || Goal.kind == GoalKind.Pickup) && AIPlaceGoal.WaitingForBagTidy;
+        if (Goal.IsReal && !inventoryDone && !placed && !tidyWait && !facts.InventorySelectionPending && !facts.InCombat && !facts.FrontierPending && !facts.HasProgress && !AIBrain.DestApproachOn)
         {
             var completion = AIGoalKinds.Of(Goal.kind)?.Completion;
             if (completion == GoalCompletion.Feature)
@@ -899,6 +910,7 @@ public static class AIGoals
     public static void EndGoal(World server, Entity player, float now, StepEndIn x, EndOrder order, string stopReason)
     {
         if (x.Path == StepPath.Finished) AIFarm.AreaVerdictFor(Goal, ref x);   // a count-less range farm step: done n/n, or blocked with the tiles not done
+        if (x.Path == StepPath.Finished) AIGearSets.NoteHand(server, player, Goal);
         if (x.FromGoal && x.Path != StepPath.CannotStart && x.Path != StepPath.Orphaned) x.Done = EndingDone(server, player, Goal);
         var r = AIPlanner.DecideNow(x);
         ClearGoal(r.ToGoalEnd());

@@ -45,6 +45,9 @@ public struct CombatBodyIn
     public float MinShotTiles, KeepMin;          // a kind that keeps its own range (a straight shooter, ⑦r): beyond ShootMax walk in to it (the skill turns it oblique)
     public float ShootMax, ShotLeft, FoeReach, FoeChase;
     public bool BlindGuess;           // guessed melee target with no readable attack component (melee=0): open strike gate when next < 0
+    public bool SafeRetreat;          // low-hit cannot-flee defensive mode: suppress approach/bait-in when open retreat exists
+    public float SwingReachOverride;  // > 0 overrides P.SwingReach for this frame (e.g. bare-hand hitbox reach)
+    public float StrikeMinOverride;   // > 0 overrides P.StrikeMinTiles for this frame
 }
 
 public struct CombatBodyOut
@@ -105,6 +108,20 @@ public static class AICombatBody
         AICombatScript.Turn(awayX, awayY, pick, out dx, out dy);
     }
 
+    // Evaluates whether a foe's melee attack is active (wind-up or post-wind-up hit-pending window) and can land.
+    public static bool MeleeAttackDanger(in CombatFoeRead r, CombatScriptParams P, out bool tell, out bool pending, out float hitIn, out float immuneLeft)
+    {
+        float window = P.VictimHitDelay + P.HitWindowPad;
+        tell = r.Phase == 1;
+        pending = r.Phase != 1 && r.SinceTellEnd >= 0f && r.SinceTellEnd < window;
+        hitIn = tell
+            ? Math.Max(0f, r.PhaseLeft) + P.VictimHitDelay
+            : pending ? Math.Max(0f, P.VictimHitDelay - r.SinceTellEnd) : float.PositiveInfinity;
+        immuneLeft = r.HitMeAgo >= 0f && r.HitMeAgo < P.HitAgainSeconds ? P.HitAgainSeconds - r.HitMeAgo : 0f;
+        bool cannotLand = immuneLeft > 0f && hitIn <= immuneLeft;
+        return (tell || pending) && !cannotLand;
+    }
+
     public static CombatBodyOut Step(in CombatBodyIn i, CombatBodyMemory m, CombatScriptParams P)
     {
         var o = new CombatBodyOut { NextSrc = "", NextTell = -1f };
@@ -119,14 +136,7 @@ public static class AICombatBody
         o.FaceX = ux; o.FaceY = uy;
         var r = i.Foe;
 
-        // ---- danger: its wind-up runs, or the hit of the attack is still to come. Within a second of its last hit on me
-        // its attack cannot land (the game's rule; measured: never two hits in one attack) — that hit is no danger.
-        float window = P.VictimHitDelay + P.HitWindowPad;
-        bool tell = r.Phase == 1, pending = r.Phase != 1 && r.SinceTellEnd >= 0f && r.SinceTellEnd < window;
-        float hitIn = tell ? Math.Max(0f, r.PhaseLeft) + P.VictimHitDelay : pending ? Math.Max(0f, P.VictimHitDelay - r.SinceTellEnd) : float.PositiveInfinity;
-        float immuneLeft = r.HitMeAgo >= 0f && r.HitMeAgo < P.HitAgainSeconds ? P.HitAgainSeconds - r.HitMeAgo : 0f;
-        bool cannotLand = immuneLeft > 0f && hitIn <= immuneLeft;
-        if ((tell || pending) && !cannotLand)
+        if (MeleeAttackDanger(r, P, out bool tell, out _, out _, out float immuneLeft))
         {
             // Its attack is on. Inside its zone + pad: the frame the wind-up is seen, let go and walk away (no waiting for a danger
             // test to turn true — review 3). Outside that: STAND there until the hit's time is over — never walk toward an enemy
@@ -162,12 +172,41 @@ public static class AICombatBody
         bool open = !i.NoStrike && (foeNotOnMe || blindOpen || (next >= 0f && lead >= gate));
         o.Gate = gate; o.NextTell = next; o.Lead = lead; o.NextSrc = foeNotOnMe ? "notTargetingMe" : blindOpen ? "blindGuess" : src; o.GateOpen = open;
 
+        float swingReach = i.SwingReachOverride > 0f ? i.SwingReachOverride : P.SwingReach;
+        float strikeMin = i.StrikeMinOverride > 0f ? i.StrikeMinOverride : P.StrikeMinTiles;
+
+        if (i.SafeRetreat)
+        {
+            PickDodge(i.Ground, i.MeX, i.MeY, -ux, -uy, P.CornerRun, out float rx, out float ry, out int ralt);
+            bool hasRoom = i.Ground == null || !i.Ground.Built || i.Ground.FreeRun(i.MeX, i.MeY, rx, ry, P.CornerRun + 0.25f) >= P.CornerRun - 1e-3f;
+            if (hasRoom)
+            {
+                m.Approaching = false;
+                bool lineClear = MeleeLineClear(i.Ground, i.MeX, i.MeY, i.FoeX, i.FoeY);
+                bool inReach = d <= swingReach && lineClear;
+                if (open && inReach)
+                {
+                    Set(m, CombatBodyState.Strike, i.Now);
+                    o.Primary = i.HandReady;
+                    if (d < strikeMin) { o.MoveX = rx; o.MoveY = ry; o.DodgeAlt = ralt; }
+                }
+                else
+                {
+                    Set(m, CombatBodyState.Bait, i.Now);
+                    o.Primary = false;
+                    if (d < i.Zone + P.RetryKeepPad) { o.MoveX = rx; o.MoveY = ry; o.DodgeAlt = ralt; }
+                }
+                o.State = m.State;
+                return o;
+            }
+        }
+
         if (open)
         {
             // approach to a little inside swing reach, then strike; require unobstructed melee line (blocks diagonal wall-corner whiffs)
             bool lineClear = MeleeLineClear(i.Ground, i.MeX, i.MeY, i.FoeX, i.FoeY);
-            bool inReach = d <= P.SwingReach && lineClear;
-            if (!inReach) m.Approaching = true; else if (d <= P.SwingReach - P.ApproachInside) m.Approaching = false;
+            bool inReach = d <= swingReach && lineClear;
+            if (!inReach) m.Approaching = true; else if (d <= swingReach - P.ApproachInside) m.Approaching = false;
             if (!inReach)
             {
                 Set(m, CombatBodyState.Approach, i.Now);
@@ -178,7 +217,7 @@ public static class AICombatBody
                 Set(m, CombatBodyState.Strike, i.Now);
                 o.Primary = i.HandReady;
                 if (m.Approaching) { o.MoveX = ux; o.MoveY = uy; }
-                else if (d < P.StrikeMinTiles) { o.MoveX = -ux; o.MoveY = -uy; }   // it crowds me: give ground while striking (too near there is no way out in time)
+                else if (d < strikeMin) { o.MoveX = -ux; o.MoveY = -uy; }   // it crowds me: give ground while striking (too near there is no way out in time)
             }
         }
         else

@@ -24,9 +24,11 @@ public class MineSkill : AISkill
     private bool _wallOre;
     private int _hp, _reduction;
     private ObjectID _wallObj;
+    internal ObjectID WallObj => _wallObj;
     private readonly AIWalkStep _walk = new AIWalkStep();
     public override bool CanDigOrFill => true;
     public override bool HoldsDoor => _walk.HoldsDoor;
+    public override bool Searching => _walk.Searching;
     private enum Phase { Approach, Equip, Swing }
     private Phase _phase;
     private float _phaseStart;
@@ -96,6 +98,7 @@ public class MineSkill : AISkill
         if (_slot < 0) { Status = SkillStatus.Failed; Reason = AIBody.CanHold(server, player, true, out _, out string noHold, wallReduction: _reduction) ? "손에 들 빈 칸이나 곡괭이가 없음" : noHold; return false; }
         _hand = new AIHandLease(server, player, _slot, true);
         _invBefore = AIBody.InventoryCounts(server, player);
+        AIDeathWatch.Breaking(_target, TileType.wall);
         _slotSince = AIBody.HeldSlot == _slot ? now - 1f : now;
         Facts.Add($"target=({_target.x},{_target.y}) wall={(Tileset)_wallTileset} obj={_wallObj} hp={_hp} reduction={_reduction} ore={_wallOre} stand=({_stand.x},{_stand.y}) tool={_tool} slot={_slot}");
         _walk.Start(server, player, _stand, AIMineAim.Arrive, now);

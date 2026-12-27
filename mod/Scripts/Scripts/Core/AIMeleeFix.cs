@@ -29,14 +29,26 @@ public static class AIKeepAwayPick
 
     public static bool InZone(int x, int y, IList<KeepAwayFoe> foes)
     {
-        foreach (var f in foes) { float dx = x - f.x, dy = y - f.y; if (dx * dx + dy * dy < f.r * f.r) return true; }
+        if (foes == null) return false;
+        for (int i = 0; i < foes.Count; i++)
+        {
+            var f = foes[i];
+            float dx = x - f.x, dy = y - f.y;
+            if (dx * dx + dy * dy < f.r * f.r) return true;
+        }
         return false;
     }
 
     static float Nearest(float x, float y, IList<KeepAwayFoe> foes)
     {
         float near = float.MaxValue;
-        foreach (var f in foes) { float dx = x - f.x, dy = y - f.y; near = Math.Min(near, (float)Math.Sqrt(dx * dx + dy * dy)); }
+        if (foes != null)
+            for (int i = 0; i < foes.Count; i++)
+            {
+                var f = foes[i];
+                float dx = x - f.x, dy = y - f.y;
+                near = Math.Min(near, (float)Math.Sqrt(dx * dx + dy * dy));
+            }
         return near;
     }
 

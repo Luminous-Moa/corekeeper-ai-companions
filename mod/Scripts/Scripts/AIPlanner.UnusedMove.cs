@@ -1,9 +1,9 @@
 // AIPlanner — 안 쓰는 물건 정리 X7a (2026-11-17-안쓰는물건정리 design.md 개정 3.4, 5-1 · 3-3; 묶음 ③): the marked bag gear moved, slot by slot —
-// the moves of this member's 안씀 / 나눔 marks (Core AIUnusedMove.BagMoves after GearJudged.Look's H4 rule), put in as the tidy's store steps
+// the moves of this member's 안씀 / 나눔 marks (Core AIUnusedMove.BagMoves after GearJudged.Look), put in as the tidy's store steps
 // by AIShare.TidySteps ("store <item> 1 chest:x,y slot=<n>", kind tidy). 안씀 → the nearest [안 씀]
 // with room, else an empty spare made [안 씀] (3-3, one per base at a time), else waiting;
-// 나눔 → the gear chest DepositChestIn picks (K5's roles; none: it stays, never [안 씀]). A move done: 안씀 — the mark ends; 나눔 — the
-// chest's piece is 씀(나눔) (SharedInto). Everything returns 'as before' (nothing) unless AITestSwitches.ChestSortActive.
+// 나눔 → the gear chest DepositChestIn picks (K5's roles; none: it stays, never [안 씀]). The confirmed
+// store moves the record into the chest (AIPlanner.UnusedCarry.cs UnusedMovedIn); a step done only says so. Everything returns 'as before' (nothing) unless AITestSwitches.ChestSortActive.
 using System;
 using System.Collections.Generic;
 using Unity.Entities;
@@ -45,8 +45,7 @@ public static partial class AIPlanner
             bool unusedOk = roles != null && live && rows != null;
             var f = AIUnusedGearFacts.Read(server, player, false, out _);
             if (f.Unread.Contains(f.Me)) blocked?.Invoke(null, ChestBlock.Unknown("정리할 장비 상태를 확인하지 못함"));
-            long unix = UnusedUnix;
-            var ev = j.LookNotes(f.Pieces, f.Me, false, null, unix, f.NotRead);
+            var ev = j.LookNotes(f.LedgerPieces(), f.Me, f.ChestsRead, UnusedUnix, f.Unread);
             UnusedRoom unusedRoom = null;
             Func<SortChest> unusedTo = null;
             if (unusedOk)
@@ -87,7 +86,8 @@ public static partial class AIPlanner
                 },
                 shareRankSkipped: () => shareMissReported);
             if (!unusedOk) waiting = 0;   // the roles not read: no [안 씀] judged — nothing waits for a chest
-            if (ev.Count > 0) { foreach (var e in ev) AddEventRecord(EventRecord.StorageGearMarkCleared(e), force: true); _unusedWorld.Dirty = true; UnusedSave(); }
+            foreach (var e in ev) AddEventRecord(EventRecord.StorageGearMarkCleared(e), force: true);
+            if (j.TakeChanged()) { _unusedWorld.Dirty = true; UnusedSave(); }
             var run = UMove;
             foreach (var d in deferred) if (run.Said.Add(AIUnusedMove.FormatDeferred(d))) AddEventRecord(EventRecord.StorageGearMoveDeferred(d), force: true);
             if (waiting > 0) unusedWaiting = waiting;
@@ -155,13 +155,15 @@ public static partial class AIPlanner
         if (!run.Steps.TryGetValue(st, out var mv)) return;
         run.Steps.Remove(st);
         if (mv.Value == Judge.Share && !string.IsNullOrEmpty(st.Where)) mv.To = st.Where;   // 고침 2 (code-review-3 중-2): a 나눔 step re-picked to another gear chest — said and looked for where it went
-        UnusedMoved(server, player, mv);
+        UnusedMoved(mv);
     }
 
     // 고침 2 (code-review-3 중-1 · 중-2, HEAD 결정): the start gate of a gear move's tidy step (StoreRouteGate, before CodeStoreRecheck) — the four
-    // and the guards again (Core AIUnusedMove.StepCheck); not the same → not put, the mark settled by the H4 rule (GearJudged.Look: followed /
+    // and the guards again (Core AIUnusedMove.StepCheck); not the same → not put, the mark settled by the ledger (GearJudged.Look: followed /
     // taken back / gone), a guarded piece's mark goes (as BagMoves), a plan's piece waits; an 안씀 step whose [안 씀] is full now → not put, the
-    // mark stays, never re-picked (keepWhere: CodeStoreRecheck is not asked for an 안씀 step). true: the step passed over (the caller returns)
+    // mark stays, never re-picked (keepWhere: CodeStoreRecheck is not asked for an 안씀 step); the piece judged otherwise since the step was made → not put;
+    // the chest it goes to became [안 씀] (a 나눔 step) or is it no more (an 안씀 step) → not put, the mark stays.
+    // true: the step passed over (the caller returns)
     internal static bool UnusedStepGate(World server, Entity player, PlanStep st, out bool keepWhere)
     {
         keepWhere = false;
@@ -175,17 +177,21 @@ public static partial class AIPlanner
             bool read = !f.Unread.Contains(f.Me);
             var now = read ? f.Pieces.Find(p => p.At == GearAt.Bag && p.Owner == f.Me && p.Slot == mv.Slot) : null;
             bool room = true;
-            if (mv.Value == Judge.Unused) { AIShare.UnusedMainRoles(server, out string mainId); room = mainId != null && AIUnusedMove.RoomAt(AIChestSortBase.Rows(mainId, out _), mv.ToKey); }
+            var roles = AIShare.UnusedMainRoles(server, out _, out var rows);
+            if (mv.Value == Judge.Unused) room = AIUnusedMove.RoomAt(rows, mv.ToKey);
             var why = read ? AIUnusedMove.StepCheck(mv, now, room) : AIUnusedMove.StepWhy.Gone;
+            var j = UnusedJudged();
+            if (why == AIUnusedMove.StepWhy.Go && j != null && j.Get(mv.Key)?.Value != mv.Value) why = AIUnusedMove.StepWhy.Decided;
+            if (why == AIUnusedMove.StepWhy.Go && roles != null && AIPlanCode.TileOf(st.Where, out int tx, out int ty) && AIStoreRoute.RowAt(rows, tx, ty) is SortChest to
+                && roles.IsUnused(to.Key) != (mv.Value == Judge.Unused)) why = AIUnusedMove.StepWhy.RoleChanged;
             if (why == AIUnusedMove.StepWhy.Go) return false;
             run.Steps.Remove(st);
-            var j = UnusedJudged();
             if (j != null && read)
             {
-                var ev = j.LookNotes(f.Pieces, f.Me, false, null, UnusedUnix, f.NotRead);
+                var ev = j.LookNotes(f.LedgerPieces(), f.Me, f.ChestsRead, UnusedUnix, f.Unread);
                 if (why == AIUnusedMove.StepWhy.Guarded && j.Get(mv.Key)?.Value == mv.Value) { j.Forget(mv.Key); ev.Add(new GearMarkClearedNote(GearClearReason.Guarded, mv.Item, true, mv.Slot)); }
                 foreach (var e in ev) AddEventRecord(EventRecord.StorageGearMarkCleared(e), force: true);
-                if (ev.Count > 0) { _unusedWorld.Dirty = true; UnusedSave(); }
+                if (j.TakeChanged()) { _unusedWorld.Dirty = true; UnusedSave(); }
             }
             AddEventRecord(EventRecord.StorageGearStepSkipped(mv.Item, mv.Slot, why, read), force: true);
             AIPlayerSpikeMod.Log($"UNUSED-MOVE {f.Me}: step '{st.Text}' passed over at its start — {why}{(read ? "" : " (my bag not read)")}");
@@ -197,32 +203,12 @@ public static partial class AIPlanner
         catch (Exception e) { AIPlayerSpikeMod.LogError("unused: the gear step's start check failed (the step as planned, its chest kept)", e); keepWhere = true; return false; }
     }
 
-    private static void UnusedMoved(World server, Entity player, GearMove mv)
+    // the store was confirmed before this (UnusedMovedIn): the ledger has it. A piece on its way from a chest was said there
+    private static void UnusedMoved(GearMove mv)
     {
-        string me = AIAgent.Cur?.Name ?? "";
-        try
-        {
-            var j = UnusedJudged(); if (j == null) return;
-            var e = j.Get(mv.Key);
-            if (e == null || e.Value != mv.Value) { AIPlayerSpikeMod.Log($"UNUSED-MOVE {me}: {mv.Text} done — its record changed meanwhile, left"); return; }
-            long unix = UnusedUnix; string tile = AIPlanCode.TileOf(mv.To, out int x, out int y) ? $"{x},{y}" : mv.To;
-            if (mv.Value == Judge.Unused)
-            {
-                j.Forget(mv.Key);
-                AddEventRecord(EventRecord.StorageGearMoved(mv.Item, mv.Slot, tile, false), force: true);
-            }
-            else
-            {
-                var f = AIUnusedGearFacts.Read(server, player, true, out var unusedChests);
-                StoreSettleUnused(server, player, f, unusedChests);
-                var cp = AIUnusedMove.SharedPiece(f.Pieces, x, y, mv.Item, mv.Variation, mv.Dur, j);
-                if (cp != null) j.SharedInto(mv.Key, cp, AIUnusedGear.KindBest(f.Pieces, cp.Kind), unix); else j.Forget(mv.Key);
-                AddEventRecord(EventRecord.StorageGearMoved(mv.Item, mv.Slot, tile, true), force: true);
-                if (cp == null) AIPlayerSpikeMod.Log($"UNUSED-MOVE {me}: {mv.Item} shared into {tile} but no piece of it found there — the bag record goes (no 씀(나눔))");
-            }
-            _unusedWorld.Dirty = true; UnusedSave();
-            AIPlayerSpikeMod.Log($"UNUSED-MOVE {me}: {mv.Text} done");
-        }
-        catch (Exception ex) { AIPlayerSpikeMod.LogError("unused: the move's ledger failed", ex); }
+        if (mv.Moving) return;
+        string tile = AIPlanCode.TileOf(mv.To, out int x, out int y) ? $"{x},{y}" : mv.To;
+        AddEventRecord(EventRecord.StorageGearMoved(mv.Item, mv.Slot, tile, mv.Value == Judge.Share), force: true);
+        AIPlayerSpikeMod.Log($"UNUSED-MOVE {AIAgent.Cur?.Name ?? ""}: {mv.Text} done");
     }
 }

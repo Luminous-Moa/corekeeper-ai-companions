@@ -1,8 +1,8 @@
 // run.mjs — one child process of the LLM layer. The child's environment is built from a whitelist (nothing else of the
 // bridge's environment reaches it) plus the variables its way adds; stdin is written once (a child that ends before it
-// reads is not a crash); a time limit or an AbortSignal kills the whole process tree; the call resolves exactly once,
-// at the latest graceMs after the kill or after the child's exit even when 'close' never comes (a grandchild that
-// outlives the tree kill can hold the pipes open). Never throws.
+// reads is not a crash); the time limit (HANG_MS for a caller that has none) or an AbortSignal kills the whole process
+// tree; the call resolves exactly once, at the latest graceMs after the kill or after the child's exit even when 'close'
+// never comes (a grandchild that outlives the tree kill can hold the pipes open). Never throws.
 import { spawn } from 'node:child_process';
 import path from 'node:path';
 
@@ -44,16 +44,21 @@ export function killTree(child) {
   } catch { /* already gone */ }
 }
 
-const validMs = (ms) => typeof ms === 'number' && Number.isFinite(ms) && ms > 0;
+// A child still running after this long is taken as hung. It is no limit on an answer: the CLIs end by themselves when
+// their connection dies, and the longest answer so far took 88 s.
+export const HANG_MS = 30 * 60000;
+// A call's time limit (ms) is optional; one that is given has to be a usable number.
+export const badLimit = (ms) => ms !== undefined && !(typeof ms === 'number' && Number.isFinite(ms) && ms > 0);
+export const BAD_LIMIT = '시간 한도가 올바르지 않음';
 
 // One child. Resolves {code, out, err, ms, timedOut, aborted, noClose, spawnError}:
 //   code: exit code (null when killed), out / err: stdout / stderr as UTF-8 text,
 //   timedOut: the limit killed it, aborted: the signal killed it (or was already aborted: then nothing ran),
 //   noClose: the call ended without 'close', spawnError: why the child did not start (null when it did).
-export function run({ bin, args = [], stdin = '', cwd, addEnv = {}, parentEnv = process.env, timeoutMs, signal, graceMs = 2000 } = {}) {
+export function run({ bin, args = [], stdin = '', cwd, addEnv = {}, parentEnv = process.env, timeoutMs = HANG_MS, signal, graceMs = 2000 } = {}) {
   const t0 = Date.now();
   const base = { code: null, out: '', err: '', ms: 0, timedOut: false, aborted: false, noClose: false, spawnError: null };
-  if (!validMs(timeoutMs)) return Promise.resolve({ ...base, spawnError: '시간 한도 없음' });
+  if (badLimit(timeoutMs)) return Promise.resolve({ ...base, spawnError: BAD_LIMIT });
   if (signal?.aborted) return Promise.resolve({ ...base, aborted: true });
   return new Promise((resolve) => {
     const outs = [], errs = [];

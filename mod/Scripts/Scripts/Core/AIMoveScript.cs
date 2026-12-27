@@ -158,7 +158,7 @@ public sealed class ExploreAsk
     public bool DigMode;
     public bool DestDigOrder;
     public bool NearestKnownExit;
-    public bool NoDig;
+    public bool NoKnownExit;                  // no known exit is walked here (a far destination is still looked for: the move area)
 }
 
 // What NewGroundNear tells (커밋 2b, 채집 손 규칙 설계 A1): the nearest new ground on foot, or none.
@@ -372,7 +372,6 @@ public abstract partial class MoveScriptState : StepScriptState
         {
             var r = rows[i];
             if (!ask.Usable(r)) continue;
-            if (ask.NoDig && r.Kind == "dig") continue;
             if (r.Kind == "dig" && (r.DigMark == AIExploreJudge.DigNew || r.Blind))
             {
                 bool judgeNew = !r.Blind && r.DigMark == AIExploreJudge.DigNew;
@@ -447,7 +446,7 @@ public abstract partial class MoveScriptState : StepScriptState
                 }
             }
         }
-        if (known.Count > 0 && KnownExitPicks < P.KnownExitTries)
+        if (!ask.NoKnownExit && known.Count > 0 && KnownExitPicks < P.KnownExitTries)
         {
             KnownExitPicks++;
             int k = ask.NearestKnownExit && ask.Dest.HasValue

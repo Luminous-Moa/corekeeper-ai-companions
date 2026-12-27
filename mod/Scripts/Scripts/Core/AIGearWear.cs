@@ -280,6 +280,7 @@ public static partial class AIGearWear
 
     // Returns true when the active goal or any remaining active plan step schedules a repair or a reinforcement covering slot/itemId.
     // When activeRepairSlots is non-null, it is the live executor queue for the running repair goal and is authoritative for that goal.
+    // A reinforcement of all takes the main gear only: which pieces is known from its queue once it runs, so before that it covers none.
     public static bool RepairPlanCovers(
         int slot,
         string itemId,
@@ -291,7 +292,8 @@ public static partial class AIGearWear
         IList<PlanStep> planSteps,
         int fromIndex,
         int[] activeRepairSlots = null,
-        IList<GearItem> currentItems = null)
+        IList<GearItem> currentItems = null,
+        bool goalReinforces = false)
     {
         if (goalIsRepair)
         {
@@ -299,7 +301,7 @@ public static partial class AIGearWear
             {
                 for (int i = 0; i < activeRepairSlots.Length; i++) if (activeRepairSlots[i] == slot) return true;
             }
-            else if (RepairSelectorCovers(slot, itemId, goalAll, goalSlot, goalSlots, goalItem, currentItems))
+            else if (!(goalReinforces && goalAll) && RepairSelectorCovers(slot, itemId, goalAll, goalSlot, goalSlots, goalItem, currentItems))
             {
                 return true;
             }
@@ -309,6 +311,7 @@ public static partial class AIGearWear
         {
             var step = planSteps[i];
             if (step == null || step.Do != "maintain" || !AIMaintenanceRules.InPlace(step.Mode)) continue;
+            if (step.Mode == "reinforce" && step.All) continue;
             if (RepairSelectorCovers(slot, itemId, step.All, step.Slot, step.Slots, step.Item, currentItems))
                 return true;
         }

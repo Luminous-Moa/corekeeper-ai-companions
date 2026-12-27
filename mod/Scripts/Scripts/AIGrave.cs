@@ -137,7 +137,7 @@ public static class AIGrave
     // The down record of a grave (null: none): the grave entity is matched first; by tile only when the record has no entity,
     // then the nearest record not gone yet. includeGone (무덤 회수 착각, the opening just done): a record the vitals already
     // saw gone still matches by tile.
-    private static DownLoss LostRecord(List<(DownLoss loss, Entity grave)> tracked, Entity grave, int2 tile, bool includeGone)
+    internal static DownLoss LostRecord(List<(DownLoss loss, Entity grave)> tracked, Entity grave, int2 tile, bool includeGone)
     {
         foreach (var t in tracked) if (t.grave != Entity.Null && t.grave == grave) return t.loss;
         int best = -1; float bestDist = float.MaxValue;
@@ -243,10 +243,10 @@ public static class AIGrave
     // The grave skill's end after its pickup wait: the down record takes what came back and what did not (the report's
     // lost_on_down), and for the step's grave the completion counts from the bag right before the hit. full: ended for a
     // full bag after the one sort (the record says it with the grave's tile); tidy: the sort's end ("" none).
-    public static void Opened(Entity grave, float3 gravePos, Dictionary<string, int> lost, Dictionary<ObjectID, int> beforeHit, Dictionary<ObjectID, int> now, string why, bool full = false, string tidy = "", float goneAt = -1f)
+    public static bool Opened(Entity grave, float3 gravePos, Dictionary<string, int> lost, Dictionary<ObjectID, int> beforeHit, Dictionary<ObjectID, int> now, string why, bool full = false, string tidy = "", float goneAt = -1f)
         => Opened(grave, gravePos, lost, Named(beforeHit), Named(now), why, full, tidy, true, null, goneAt);
     // final: the wait is over (false: a cut skill's note so far, the step waits on)
-    private static void Opened(Entity grave, float3 gravePos, Dictionary<string, int> lost, Dictionary<string, int> beforeHit, Dictionary<string, int> now, string why, bool full, string tidy, bool final, string fullWhy = null, float goneAt = -1f)
+    private static bool Opened(Entity grave, float3 gravePos, Dictionary<string, int> lost, Dictionary<string, int> beforeHit, Dictionary<string, int> now, string why, bool full, string tidy, bool final, string fullWhy = null, float goneAt = -1f)
     {
         try
         {
@@ -270,6 +270,7 @@ public static class AIGrave
             }
             string near = full && miss.Count > 0 ? AIPlaces.TileId(tile.x, tile.y) : null;
             AIDownLossRules.NoteOpened(l, rec, miss, near, fullWhy);
+            string groundNear = l != null ? (AIDownLossRules.GroundLeft(l) ? l.MissingFullNear : null) : near;
             for (int i = 0; shares != null && i < co.Count; i++)
             {
                 var cl = AIDownLossRules.KnownItems(co[i]);
@@ -293,11 +294,12 @@ public static class AIGrave
                     AIPlayerSpikeMod.Log($"GRAVE: the opening at ({tile.x},{tile.y}) also took in what lay on the ground for down #{gl.Down} — {AIGraveRules.CountText(moved)}; missing now {AIGraveRules.CountText(gl.Missing)}");
             }
             var s = S;
-            if (s.Found && s.Grave == grave) { s.OpenedGrave = grave; s.BagBeforeHit = beforeHit; s.Lost = lost; s.FullNear = near; if (final) { s.PickupOver = true; s.FinalRec = rec; } }
-            AIPlayerSpikeMod.Log($"GRAVE: opened ({tile.x},{tile.y}) — pickup wait {(final ? "over" : "cut")} ({why}); bag sort {(tidy == "" ? "none" : tidy)}{(near != null ? $"; bag full — missing left on the ground near {near}" : "")}; recovered {AIGraveRules.CountText(rec)}; missing {(lost == null ? "모름(쓰러짐 기록 없음)" : AIGraveRules.CountText(miss))}{(l == null ? "; no down record to note it on" : "")}{(s.OpenedGrave == grave ? "; the step's grave" : "")}");
-            if (AIAgent.Cur != null) AIPlanner.OnCoopGraveOpened(AIAgent.Cur.Id, tile.x, tile.y, UnityEngine.Time.realtimeSinceStartup);
+            if (s.Found && s.Grave == grave) { s.OpenedGrave = grave; s.BagBeforeHit = beforeHit; s.Lost = lost; s.FullNear = groundNear; if (final) { s.PickupOver = true; s.FinalRec = rec; } }
+            AIPlayerSpikeMod.Log($"GRAVE: opened ({tile.x},{tile.y}) — pickup wait {(final ? "over" : "cut")} ({why}); bag sort {(tidy == "" ? "none" : tidy)}{(groundNear != null ? $"; bag full — missing left on the ground near {groundNear}" : "")}; recovered {AIGraveRules.CountText(rec)}; missing {(lost == null ? "모름(쓰러짐 기록 없음)" : AIGraveRules.CountText(miss))}{(l == null ? "; no down record to note it on" : "")}{(s.OpenedGrave == grave ? "; the step's grave" : "")}");
+            if (AIAgent.Cur != null) AIPlanner.OnCoopGraveOpened(AIAgent.Cur.Id, tile.x, tile.y, UnityEngine.Time.realtimeSinceStartup, AIDownLossRules.GraveId(grave.Index, grave.Version).ToString(), confirmedOpened: true);
+            return groundNear != null;
         }
-        catch (Exception e) { AIPlayerSpikeMod.LogError("grave: opened note failed", e); }
+        catch (Exception e) { AIPlayerSpikeMod.LogError("grave: opened note failed", e); return false; }
     }
 
     // 실기 c972ecc8 결함 1 (AIBody.Tick, alive, every 0.25 s): items left on the ground for a full bag picked up again — a gain
@@ -312,6 +314,7 @@ public static class AIGrave
         var ground = new List<DownLoss>();
         foreach (var t in AIVitals.TrackedGraves()) if (AIDownLossRules.GroundLeft(t.loss)) ground.Add(t.loss);
         if (ground.Count == 0) { s.GroundBag = null; return; }
+        if (AIInventory.HasIncomingGive(player)) return;
         var bag = Named(AIBody.InventoryCounts(server, player));
         var prev = s.GroundBag; s.GroundBag = bag;
         if (prev == null) return;
@@ -325,6 +328,17 @@ public static class AIGrave
         float3 mp = AIBody.Pos(server, player); int2 me = AIBody.TileOf(mp);
         foreach (var (l, moved, d) in AIGroundPool.Credit(ground, me.x, me.y, gain, AIGraveRules.GroundPickupTiles))   // 검수4 중요1: nearest first
             AIPlayerSpikeMod.Log($"GRAVE: picked up from the ground near ({l.GraveX},{l.GraveZ}) at {d:F1} tiles — {AIGraveRules.CountText(moved)}; missing now {AIGraveRules.CountText(l.Missing)}{(l.MissingFullNear == null ? " (ground note cleared)" : "")}");
+    }
+
+    // Adjusts the ground-pickup baseline for items credited through direct give delivery.
+    internal static void NoteExternalBagGain(string itemId, int count)
+    {
+        var s = S;
+        if (s.GroundBag != null && !string.IsNullOrEmpty(itemId) && count > 0)
+        {
+            s.GroundBag.TryGetValue(itemId, out int prev);
+            s.GroundBag[itemId] = prev + count;
+        }
     }
 
     // 검수4 중요3: by AIGroundPool.CoBroken — the time from the step's grave's going (goneAt), not the wait's end
@@ -493,9 +507,10 @@ public static class AIGrave
         var em = server.EntityManager;
         if (s.Found && !Alive(em, s.Grave))
         {
+            RefreshFullNear(s);
             Base(s, out var before, out var lost);
-            var recNow = s.OpenedGrave == s.Grave && s.PickupOver && s.FinalRec != null ? s.FinalRec : AIGraveRules.Recovered(lost, before, Named(AIBody.InventoryCounts(server, player)));   // 검수2 중요A
-            s.LastWhy = recNow.Count == 0 ? AIGraveRules.GoneNothingText(s.Target.x, s.Target.y, lost) + AIGraveRules.FullSuffix(s.FullNear) : "";   // 검수1 중요2
+            var recNow = s.OpenedGrave == s.Grave && s.PickupOver && s.FinalRec != null ? s.FinalRec : AIGraveRules.Recovered(lost, before, Named(AIBody.InventoryCounts(server, player)));
+            s.LastWhy = recNow.Count == 0 ? AIGraveRules.GoneNothingText(s.Target.x, s.Target.y, lost) + AIGraveRules.FullSuffix(s.FullNear) : "";
             return res;
         }
         if (!seenStepGrave)
@@ -516,14 +531,34 @@ public static class AIGrave
 
     // ------------------------------------------------------------------ completion and stall (AIGoalFeatures)
 
+    private static void RefreshFullNear(State s)
+    {
+        if (string.IsNullOrEmpty(s.FullNear)) return;
+        var l = LostRecord(AIVitals.TrackedGraves(), s.Grave, s.Target, true);
+        if (l != null && !AIDownLossRules.GroundLeft(l)) s.FullNear = null;
+    }
+
     public static bool GoalDone(World server, Entity player, out string note)
     {
         note = "";
         var s = S;
-        if (s.GroundMode)   // 여러 번 회수 (A안): ends when the visit's wait is over, whatever came
+        if (s.GroundMode)
         {
-            if (!s.GroundOver) { note = AIBody.Current is GroundWaitSkill ? "바닥에 남은 내 물건 줍기를 기다림" : $"바닥에 남은 내 물건 ({s.Target.x},{s.Target.y})으로 감"; return false; }
-            note = AIGraveRules.GroundDoneText(s.Target.x, s.Target.y, s.GroundVisit, AIGroundPool.Missing(s.GroundPool), s.GroundWhy);
+            if (!s.GroundOver)
+            {
+                if (AIGroundPool.RemainingOnGround(s.GroundPool).Count == 0)
+                {
+                    var curMiss = AIGroundPool.Missing(s.GroundPool);
+                    var visitNow = GroundVisitDiff(s.GroundStart, curMiss);
+                    GroundVisitOver(visitNow, curMiss.Count == 0 ? "잃은 물건이 다 돌아옴" : "바닥에 남은 물건 없음");
+                }
+                else
+                {
+                    note = AIBody.Current is GroundWaitSkill ? "바닥에 남은 내 물건 줍기를 기다림" : $"바닥에 남은 내 물건 ({s.Target.x},{s.Target.y})으로 감";
+                    return false;
+                }
+            }
+            note = AIGraveRules.GroundDoneText(s.Target.x, s.Target.y, s.GroundVisit, AIGroundPool.Missing(s.GroundPool), s.GroundWhy, AIGroundPool.RemainingOnGround(s.GroundPool));
             return true;
         }
         if (!s.Found) return false;
@@ -536,7 +571,8 @@ public static class AIGrave
         // 검수2 중요A: an opening whose wait is over counts its settled result (a down after it, a store, the sort change the bag)
         bool settled = gone && s.OpenedGrave == s.Grave && s.PickupOver && s.FinalRec != null;
         bool done = settled ? AIGraveRules.DoneFrom(lost, s.FinalRec, out note) : AIGraveRules.Done(s.Found, gone, lost, before, Named(AIBody.InventoryCounts(server, player)), out note);
-        string full = s.OpenedGrave == s.Grave ? AIGraveRules.FullSuffix(s.FullNear) : "";   // 가방 꽉 참 (검수1 중요2: also when nothing came)
+        RefreshFullNear(s);
+        string full = s.OpenedGrave == s.Grave ? AIGraveRules.FullSuffix(s.FullNear) : "";
         // 합본실기 18147729 결함 3: the wait is over and nothing came back — the step ends saying so (was left open, '일부')
         if (!done && settled && AIGraveRules.LostKnown(lost)) { done = true; note = AIGraveRules.NoneBackText(lost); }
         if (done) note += full;
@@ -576,24 +612,32 @@ public static class AIGrave
         return AIPlaceGoal.WalkTo(server, player, curKey, s.Target, $"바닥에 남은 내 물건 ({s.Target.x},{s.Target.y})", "바닥에 남은 물건을 주우려고", res);
     }
     internal static DownLoss GroundRecord() => S.GroundRec;
-    internal static Dictionary<string, int> GroundPoolMissing() => AIGroundPool.Missing(S.GroundPool);   // 검수4 중요1: the whole place
-    internal static Dictionary<string, int> GroundStartMissing() => S.GroundStart;   // what was on the ground when the step was set (this visit counts from it)
+    internal static Dictionary<string, int> GroundPoolMissing() => AIGroundPool.Missing(S.GroundPool);
+    internal static Dictionary<string, int> GroundPoolRemaining() => AIGroundPool.RemainingOnGround(S.GroundPool);
+    internal static Dictionary<string, int> GroundStartMissing() => S.GroundStart;
+    internal static Dictionary<string, int> GroundVisitDiff(IDictionary<string, int> start, IDictionary<string, int> curMissing)
+    {
+        var visit = new Dictionary<string, int>();
+        if (start == null) return visit;
+        foreach (var kv in start)
+        {
+            int left = curMissing != null && curMissing.TryGetValue(kv.Key, out int c) ? c : 0;
+            if (kv.Value > left) visit[kv.Key] = kv.Value - left;
+        }
+        return visit;
+    }
     internal static int2 GroundTile() => S.Target;
     internal static void GroundVisitOver(Dictionary<string, int> visit, string why)
     {
         var s = S;
         s.GroundOver = true; s.GroundVisit = visit; s.GroundWhy = why;
-        // 확인실기 9377b6a7: room and nothing picked up — nothing lies there; the ground notes go (no more visits offered)
         int cleared = AIGroundPool.VisitEmpty(s.GroundPool, AIGraveRules.Units(visit), why == AIGraveRules.GroundFullWhy);
         if (cleared > 0) AIPlayerSpikeMod.Log($"GRAVE: nothing lay near ({s.Target.x},{s.Target.y}) with room in the bag — the ground note of {cleared} record(s) cleared");
-        AIPlayerSpikeMod.Log($"GRAVE: back at the ground items near ({s.Target.x},{s.Target.y}) — over ({why}); this visit {AIGraveRules.CountText(visit)}; still on the ground {AIGraveRules.CountText(AIGroundPool.Missing(s.GroundPool))} ({s.GroundPool?.Count ?? 0} record(s) at the place)");
+        AIPlayerSpikeMod.Log($"GRAVE: back at the ground items near ({s.Target.x},{s.Target.y}) — over ({why}); this visit {AIGraveRules.CountText(visit)}; still on the ground {AIGraveRules.CountText(AIGroundPool.RemainingOnGround(s.GroundPool))} ({s.GroundPool?.Count ?? 0} record(s) at the place)");
         AIGoals.CheckSoon();
     }
 }
 
-// 여러 번 회수 (사용자 결정 2026-11-23 A안): standing at a ground-left record's grave tile for the auto pickup. The record's
-// missing moves by AIGrave.GroundTick (a gain within GroundPickupTiles of the tile); this skill walks onto the tile, stands and
-// ends by AIGraveRules.PickupNext over what was missing when it started (no second sort: tidied — a full bag ends at once).
 public sealed class GroundWaitSkill : AISkill
 {
     private Dictionary<string, int> _start; private int _units; private float _riseAt = -1f, _from;
@@ -601,26 +645,31 @@ public sealed class GroundWaitSkill : AISkill
     public GroundWaitSkill(string key, int2 tile) { Name = "바닥에 남은 내 물건 줍기"; SetWorkKey(key, FailureWorkKeyFact.AtTile(AIGrave.GroundKeyHead + "#,#", tile.x, tile.y)); }
     public override bool Start(World server, Entity player, float now)
     {
-        var st = AIGrave.GroundStartMissing();   // 검수4 중요1: the place's pool when the step was set
+        var st = AIGrave.GroundStartMissing();
         _start = st != null ? new Dictionary<string, int>(st) : new Dictionary<string, int>();
         _from = now;
-        Facts.Add($"남은 것: {AIGraveRules.CountText(_start)}");
+        Facts.Add($"남은 것: {AIGraveRules.CountText(AIGrave.GroundPoolRemaining())}");
         return true;
     }
     public override BodyInput Tick(World server, Entity player, float now)
     {
         var cur = AIGrave.GroundPoolMissing();
-        var visit = new Dictionary<string, int>();
-        foreach (var kv in _start) { int left = cur.TryGetValue(kv.Key, out int c) ? c : 0; if (kv.Value > left) visit[kv.Key] = kv.Value - left; }
+        var rem = AIGrave.GroundPoolRemaining();
+        var visit = AIGrave.GroundVisitDiff(_start, cur);
         int units = AIGraveRules.Units(visit);
         if (_riseAt < 0f || units > _units) { _units = units; _riseAt = now; }
-        bool room = AIGrave.RoomForMissing(server, player, _start, visit);
+        bool room = rem.Count > 0 ? AIGrave.RoomForMissing(server, player, rem, null) : true;
         var step = AIGraveRules.PickupNext(_start, visit, room, true, now - _from, now - _riseAt, out string why);
+        if (step == AIGraveRules.PickupStep.Wait && rem.Count == 0)
+        {
+            step = AIGraveRules.PickupStep.Over;
+            why = cur.Count == 0 ? "잃은 물건이 다 돌아옴" : "바닥에 남은 물건 없음";
+        }
         if (step != AIGraveRules.PickupStep.Wait)
         {
             if (why == AIGraveRules.BagFullWhy) why = AIGraveRules.GroundFullWhy;
             AIGrave.GroundVisitOver(visit, why);
-            return Finish(SkillStatus.Done, AIGraveRules.GroundDoneText(AIGrave.GroundTile().x, AIGrave.GroundTile().y, visit, cur, why));
+            return Finish(SkillStatus.Done, AIGraveRules.GroundDoneText(AIGrave.GroundTile().x, AIGrave.GroundTile().y, visit, cur, why, rem));
         }
         float3 me = AIBody.Pos(server, player); var t = AIGrave.GroundTile();
         float2 to = (float2)t - me.xz; float d = math.length(to);

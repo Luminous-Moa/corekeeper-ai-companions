@@ -333,6 +333,11 @@ public static class AIWorldBaseLoad
                 io.Log?.Invoke($"BASE: world bases read from {path}.tmp (a save cut short): {fromTmp.Text()}");
                 return fromTmp;
             }
+            if (io.Exists(path + ".old") && AIWorldBaseSet.TryRead(io.Read(path + ".old"), out var fromOld))
+            {
+                io.Log?.Invoke($"BASE: world bases read from {path}.old (a save cut short): {fromOld.Text()}");
+                return fromOld;
+            }
             // 제작쪽 BaseFact 정리 (2026-11-13): the members' memory.json seeds the bases only the very first time (no bases.json
             // ever). Once the world had its own file, a member's old record (a removal clears none of them) must not bring an
             // old host base back: a lost file is the core, said in the log.

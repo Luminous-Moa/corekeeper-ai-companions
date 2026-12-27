@@ -411,7 +411,7 @@ public static partial class AIBrain
     // Advances the no-closer timer on every brain frame while destination approach is steering movement.
     internal static void DestApproachFrame(World server, Entity player, float now)
     {
-        if (!DestApproachOwnsBody || !TryGetActiveDestApproach(out var st))
+        if (!DestApproachOwnsBody || MoveScriptPeerGraveWaiting || !TryGetActiveDestApproach(out var st))
         {
             DestApproachAway(AIAgent.Cur?.Id);
             return;
@@ -663,6 +663,8 @@ public static partial class AIBrain
             case GoalKind.Place:
                 return AIPlaceGoal.EvaluatePlaceApproach(server, player, obs, Goal, stickyTargetKey,
                     CraftScriptPlaceFails(), CraftScriptParams.For(AIAgent.Cur.Id).PlaceTileFails);
+            case GoalKind.Pickup:
+                return AIPlaceGoal.EvaluatePickupApproach(server, player, obs, Goal, stickyTargetKey);
             case GoalKind.Cook:
                 return AICook.EvaluateCookApproach(server, player, obs, Goal, stickyTargetKey, hasPlanWait, IsDestApproachExhausted,
                     () => HasBagPlaceSpotAlternative(server, player, ObjectID.CookingPot));

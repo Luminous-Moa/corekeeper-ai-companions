@@ -11,7 +11,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as kg from '../knowledge/kg.mjs';
-import { displayKo } from './item-names.mjs';
+import { displayKo, LEGENDARY } from './item-names.mjs';
 import { listItems } from './select-report.mjs';
 import { withMemoryStore, orderLinker, runLine, atTime } from './memory.mjs';
 import { makeSideBundle, isSideBundle } from './sidefacts.mjs';
@@ -211,7 +211,10 @@ const modTexts = (r) => [
 //   named: what the mod's wording names, structured craft_needed shortages omitted via obs_facts, and what the host said — the object itself only (kg.widenView named)
 export function reportKeys(game, r, goalFacts = null, eventsFacts = null, obsFacts = null, validatedSide = null) {
   const body = r?.state?.body || {}, world = r?.state?.world || {};
-  const craft = world.can_do?.craft && typeof world.can_do.craft === 'object' && !Array.isArray(world.can_do.craft) ? Object.keys(world.can_do.craft) : [];
+  const craft = [
+    ...(world.can_do?.craft && typeof world.can_do.craft === 'object' && !Array.isArray(world.can_do.craft) ? Object.keys(world.can_do.craft) : []),
+    ...(world.can_do?.craft_short && typeof world.can_do.craft_short === 'object' && !Array.isArray(world.can_do.craft_short) ? Object.keys(world.can_do.craft_short) : []),
+  ];
   const seen = [...idsIn(game, J([body.me?.bag, body.me?.hand, body.inventory_actions])), ...idsIn(game, J([world.places, world.smelt_stations, world.chests, world.can_do?.stations_in_view, world.can_do?.smelt, body.lost_on_down, craft]))];
   // (a monster is never opened by its name: what the character saw of it is in known.json)
   const notMonster = (k) => game.nodes[k]?.type !== 'Creature' && !(game.nodes[k]?.role || []).includes('creature');
@@ -783,7 +786,6 @@ export function currentShortages(game, r, goalFacts = null, gearFacts = null, va
 // The bag's things that the salvage rule's conditions seem to cover (r:salvage-scrap: not stacking, with an item level,
 // not legendary), from inventory_actions.bag_slots — broken ones first, then kinds held more than once, then the rest.
 // Not the slot the running repair / reinforce / upgrade goal is about.
-const LEGENDARY = 4;
 export function salvageable(game, r, goalFacts = null, gearFacts = null, validatedSide = null) {
   const S0 = isSideBundle(validatedSide) ? validatedSide : null;
   const ni = nameIndex(game), slots = Array.isArray(r?.state?.body?.inventory_actions?.bag_slots) ? r.state.body.inventory_actions.bag_slots : [];

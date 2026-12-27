@@ -21,6 +21,7 @@ public sealed class GearCase
     public string Id = "", Place = "";        // CopperHelm, "머리 착용" / "슬롯 12"
     public int Amount, Max;
     public bool Armor;                        // worn armor: taken off before a salvage
+    public bool OfSet;                        // … a gear set's: another one is put in its place first
     public int RepairScrap = -1;              // ① ScrapPart of a repair (-1 not known: not repairable)
     public bool RepairByGame;                 // read from the game at a station (else the formula)
     public string RepairAt = "";              // the repair station's where ("" none known)
@@ -95,7 +96,7 @@ public static partial class AIGearCompare
             }
         }
         else sb.Append("①수리 대상 아님");
-        if (g.SalvageScrap >= 0) sb.Append($" ③이것 분해{(g.Armor ? "(먼저 벗음)" : "")} 뒤 새로: ScrapPart +{g.SalvageScrap}{(g.SalvageBack == "" ? "" : ", " + g.SalvageBack)}");
+        if (g.SalvageScrap >= 0) sb.Append($" ③이것 분해{(!g.Armor ? "" : g.OfSet ? "(먼저 다른 것으로 갈아 끼움)" : "(먼저 벗음)")} 뒤 새로: ScrapPart +{g.SalvageScrap}{(g.SalvageBack == "" ? "" : ", " + g.SalvageBack)}");
         if (g.NewCost != "") sb.Append($" ④새로 {g.NewCost}{(g.NewAt == "" ? "" : " @" + g.NewAt)}");
         if (g.RepairAt == "" && !string.IsNullOrEmpty(buildStation)) sb.Append($" ⑤수리대 짓기 {buildStation}");
         return sb.ToString();

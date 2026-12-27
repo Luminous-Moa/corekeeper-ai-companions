@@ -7,7 +7,7 @@
 //        0 = broken). lvl= and dur= are refused on a stackable item (a stack's variation is not a level) and lvl= above
 //        the game's max level (LevelScaling.GetMaxLevel) is refused.
 //   /ai <member> equip <ObjectID> [lvl=N] [dur=N]
-//        into the gear slot of its kind (AIInventory.GearSlots + SlotAllows: the game's ItemMatchesSlot pairs; the
+//        into the gear slot of its kind (AIInventory.SlotsFor + SlotAllows: the game's ItemMatchesSlot pairs; the
 //        first empty one, never a vanity slot). Armor, accessories and the off hand are written into the slot (the
 //        game sums the worn conditions from the slot buffer, SummarizeConditionsSystem); a bag, pouch, lantern or pet
 //        is given into the bag and swapped in by the game's own request (UIInputAction.InventoryChange / Create.Swap),
@@ -93,7 +93,7 @@ public static class AITestGear
         if (info == null) { AIPlayerSpikeMod.Reply($"[시험용] {id} 정보 없음"); return; }
         var em = server.EntityManager;
         var buf = em.GetBuffer<ContainedObjectsBuffer>(player);
-        var slots = AIInventory.GearSlots(server, player);
+        var slots = AIInventory.SlotsFor(server, player, SlotAct.Wear);
         var gear = new List<(string name, string type, bool empty)>();
         foreach (var g in slots) gear.Add((g.name, g.type.ToString(), g.slot >= 0 && g.slot < buf.Length && buf[g.slot].objectID == ObjectID.None));
         int pick = AITestRules.EquipSlot(info.objectType.ToString(), gear);

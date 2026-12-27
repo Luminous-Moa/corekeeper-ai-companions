@@ -237,6 +237,26 @@ public sealed class ExpEndExtra
     }
 }
 
+// One observed moment of a character: the real time, the play time, where it stood, its goal run open then and the people there. An
+// event settled later than it was seen (a fight's end, a boss lost or fallen, an area settled) is written with this moment: d.at (the
+// event's own t stays when it was written), d.tile, d.with and its run.
+public sealed class ExpMoment
+{
+    public long T;
+    public double Play;
+    public int[] Tile;                  // null: not known
+    public string Run;                  // null: no goal run open
+    public IList<string> With;          // within 10 tiles, alive, nearest first ("Gemini(AI)", "Luminous(호스트)"); null: not looked
+    public IList<string> OnScreen;      // everyone on its screen, the same names; null: not looked
+
+    public string AtJson() => AtJson(T, Play);
+    public static string AtJson(long t, double play) => TimeJson("at", t, play);
+    public static string TimeJson(string key, long t, double play) => $",\"{key}\":{{\"t\":{t},\"play\":{ExpJson.N(Math.Round(play, 1))}}}";
+    // the d parts of a tile and of the people near; "" when not known. An empty list says it was looked at and nobody was there
+    public static string TileJson(string key, int[] tile) => tile == null ? "" : $",\"{key}\":[{tile[0]},{tile[1]}]";
+    public static string WithJson(IList<string> with) => with == null ? "" : $",\"with\":{ExpJson.Arr(with)}";
+}
+
 // 기록 쪽 엮기 M2 (2026-11-15, design work/2026-11/2026-11-15-기억앞단-전호출 5-1 L7·L8·L9; user decision "시간도 무조건
 // 남겨야 해"): every line of the new records carries both clocks — "t" (unix seconds, the clock of every event's t) and
 // "clock" (the same moment as local ISO 8601 time with its offset and milliseconds, "2026-11-15T15:40:12.345+09:00") — and
@@ -1467,6 +1487,9 @@ public sealed class ExpRecorder
         Prof?.Invoke("exp.goals", Ms(t0));
     }
 
+    /// <summary>What another record names an event of this session by: "<session>.<event id>".</summary>
+    public string KeyOf(long id) => $"{Sess}.{id}";
+
     public long Event(string kind, string run, IEnumerable<string> ents, string src, string dJson)
     {
         if (!Loaded) throw new InvalidOperationException("experience memory not loaded");
@@ -1551,16 +1574,17 @@ public sealed class ExpRecorder
     // prevEnd (기억 정비 R2·R4): the values the game side read for the run this one ends (replaced / unknown).
     // MemSink: the replaced run's end and the new run's start (their events and runs) are one database batch
     // whereSplits: the where is part of what the run is — the same key set again with another where ends the open run and starts one
-    public ExpRun GoalStart(object token, object prevToken, string key, string kind, string item, int count, string sourceRaw, ExpCond c, int startCount = -1, string to = null, ExpEndExtra prevEnd = null, string mode = null, string where = null, bool whereSplits = false, long prevEndSeq = 0, long prevTimelineSeq = 0)
+    // spot: the d parts of where the character stands and who is near (,"tile":[x,y],"with":[…]), on the goal_start / goal_continue
+    public ExpRun GoalStart(object token, object prevToken, string key, string kind, string item, int count, string sourceRaw, ExpCond c, int startCount = -1, string to = null, ExpEndExtra prevEnd = null, string mode = null, string where = null, bool whereSplits = false, long prevEndSeq = 0, long prevTimelineSeq = 0, string spot = "")
     {
         var sink = MemSink;
-        if (sink == null) return GoalStartRun(token, prevToken, key, kind, item, count, sourceRaw, c, startCount, to, prevEnd, mode, where, whereSplits, prevEndSeq, prevTimelineSeq);
+        if (sink == null) return GoalStartRun(token, prevToken, key, kind, item, count, sourceRaw, c, startCount, to, prevEnd, mode, where, whereSplits, prevEndSeq, prevTimelineSeq, spot);
         sink.Begin("goal");
-        try { return GoalStartRun(token, prevToken, key, kind, item, count, sourceRaw, c, startCount, to, prevEnd, mode, where, whereSplits, prevEndSeq, prevTimelineSeq); }
+        try { return GoalStartRun(token, prevToken, key, kind, item, count, sourceRaw, c, startCount, to, prevEnd, mode, where, whereSplits, prevEndSeq, prevTimelineSeq, spot); }
         finally { sink.End(); }
     }
 
-    private ExpRun GoalStartRun(object token, object prevToken, string key, string kind, string item, int count, string sourceRaw, ExpCond c, int startCount, string to, ExpEndExtra prevEnd, string mode, string where, bool whereSplits, long prevEndSeq, long prevTimelineSeq)
+    private ExpRun GoalStartRun(object token, object prevToken, string key, string kind, string item, int count, string sourceRaw, ExpCond c, int startCount, string to, ExpEndExtra prevEnd, string mode, string where, bool whereSplits, long prevEndSeq, long prevTimelineSeq, string spot)
     {
         string src = (sourceRaw ?? "").StartsWith("llm") ? "llm" : "host";
         if (Open != null)
@@ -1572,7 +1596,7 @@ public sealed class ExpRecorder
                 if (src != Open.source) { Open.source = src; Open.sourceRaw = sourceRaw ?? ""; }   // the latest setter (a host goal stays a host goal)
                 if (mode != null) Open.mode = mode;
                 if (where != null) Open.where = where;   // the same goal set again elsewhere: the run goes on with its new where
-                Event("goal_continue", Open.run, Ents(Open, c), src, $"{{\"key\":{ExpJson.S(key)},\"count\":{count},\"source\":{ExpJson.S(sourceRaw)}{ExpRun.ModeWhereJson(mode, where)}}}");
+                Event("goal_continue", Open.run, Ents(Open, c), src, $"{{\"key\":{ExpJson.S(key)},\"count\":{count},\"source\":{ExpJson.S(sourceRaw)}{ExpRun.ModeWhereJson(mode, where)}{spot}}}");
                 MemSink?.GoalRun("continue", Open.run, key, Open.kind, Open.item, Open.to, Open.source, Open.sourceRaw, count);
                 SaveState();
                 return Open;
@@ -1592,7 +1616,7 @@ public sealed class ExpRecorder
         long id = _next;   // the goal_start event's id names the run
         r.run = $"{Sess}.{id}";
         r.ev0 = Event("goal_start", r.run, Ents(r, c), src == "llm" ? "llm" : "host",
-            $"{{\"key\":{ExpJson.S(key)},\"count\":{count},\"start\":{startCount},\"source\":{ExpJson.S(sourceRaw)}{ExpRun.ModeWhereJson(mode, where)},{(r.to != "" ? "\"to\":" + ExpJson.S(r.to) + "," : "")}\"c\":{(c ?? new ExpCond()).ToJson()}}}");
+            $"{{\"key\":{ExpJson.S(key)},\"count\":{count},\"start\":{startCount},\"source\":{ExpJson.S(sourceRaw)}{ExpRun.ModeWhereJson(mode, where)}{spot},{(r.to != "" ? "\"to\":" + ExpJson.S(r.to) + "," : "")}\"c\":{(c ?? new ExpCond()).ToJson()}}}");
         MemSink?.GoalRun("start", r.run, key, kind, r.item, r.to, r.source, r.sourceRaw, count);
         Open = r; OpenToken = token;
         SaveState();
@@ -1683,7 +1707,7 @@ public sealed class ExpRecorder
     }
 
     public long Down(IList<string> enemies, string cause, ExpCond c, IList<DownBy> by = null, int[] tile = null, string near = "",
-        string goal = null, string doing = null, string last = null)
+        string goal = null, string doing = null, string last = null, IList<string> with = null)
     {
         string first = enemies != null && enemies.Count > 0 ? enemies[0] : "";
         if (Open != null) { Open.downs++; Open.downBy.Add(by != null ? AIDownCause.FirstName(by) : first != "" ? first : "원인 모름"); Open.cDown = MergeDownCond(Open.cDown, c); }
@@ -1697,10 +1721,11 @@ public sealed class ExpRecorder
             }
         if (c != null && c.cell != "") ents.Add("cell:" + c.cell);
         if (c != null && c.area != "") ents.Add("area:" + c.area);
+        ents.Add("down:" + KeyOf(_next));
         string more = (by != null ? $",\"by\":{AIDownCause.ByJson(by, ExpJson.S)}" : "") + (tile != null && tile.Length == 2 ? $",\"tile\":[{tile[0]},{tile[1]}]" : "")
             + (!string.IsNullOrEmpty(near) ? $",\"near\":{ExpJson.S(near)}" : "")
             + (goal != null ? $",\"goal\":{ExpJson.S(goal)}" : "") + (doing != null ? $",\"doing\":{ExpJson.S(doing)}" : "")
-            + (!string.IsNullOrEmpty(last) ? $",\"last\":{ExpJson.S(last)}" : "");
+            + (!string.IsNullOrEmpty(last) ? $",\"last\":{ExpJson.S(last)}" : "") + ExpMoment.WithJson(with);
         long id = Event("down", Open?.run, ents, "game", $"{{\"cause\":{ExpJson.S(cause)},\"enemies\":{ExpJson.Arr(enemies)}{more},\"c\":{(c ?? new ExpCond()).ToJson()}}}");
         SaveState();
         return id;

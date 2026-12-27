@@ -60,12 +60,16 @@ internal sealed class ReportFacts
     public List<PlaceBossFact> BossPlaces;
     public List<string> HuntTargets;
     public bool CanSleep;   // can_do.sleep: a visible bed that is mine or free (AIBed.SleepBed)
+    public bool CanExplore = true;
+    public string ExploreNote = "";
     public BagTidyDraft BagTidyDraft;
     public IReadOnlyList<AvoidZone> AvoidZones;
     public string BagLockText;
+    public List<string> GearSets;   // a line per gear set (null: none)
     public MemoryFacts MemoryCounts;
     public List<AICraft.Station> Near;
     public List<CanDoCraftGroupFact> CraftGroups;
+    public string CraftScope = "";
     public List<(ObjectID id, int count)> PlaceEntries;
     public List<string> NearStationKeys;
     public int CraftMore, PlaceMore;
@@ -99,6 +103,7 @@ internal sealed class ReportFacts
     public HashSet<string> ChestFoodItems;
     public RepairStationSnapshot RepairStation;
     public MaintainOptionsSnapshot MaintainOptions;
+    public List<ReinforcePieceFact> ReinforceOptions;
     public FirstRepairSnapshot FirstRepair;
     public List<(ObjectID id, int variation, int count, int hunger, string heal)> BagFood;
     public int BagSafeEdibleCount;
@@ -130,6 +135,8 @@ internal sealed class ReportFacts
     public Entity LiveRepairStation = Entity.Null;
     public int2 LiveRepairTile;
     public ReportGearFacts Gear;
+    public DeepGearFacts DeepGear;
+    public GearCalcFacts GearCalc;
     public ReportStockFacts Stock;
     public ReportVitalsFacts Vitals;
     public ReportWorldFacts World;
@@ -160,7 +167,9 @@ internal static class AIReportGather
         AIObservation o,
         List<(string Item, int Count)> bagItems,
         string bagOutside,
-        List<(string item, int n, string where)> storedSpecial)
+        List<(string item, int n, string where)> storedSpecial,
+        int bagFree,
+        int bagTotal)
     {
         List<StoredSpecialEntry> stored = null;
         if (storedSpecial != null && storedSpecial.Count > 0)
@@ -176,7 +185,9 @@ internal static class AIReportGather
             bagItems,
             bagOutside,
             AIShare.CaptureDeferCarry(),
-            stored);
+            stored,
+            bagFree,
+            bagTotal);
     }
 
     internal static ReportFacts Run(World server, Entity player, string trigger, out int reportId)
@@ -192,6 +203,7 @@ internal static class AIReportGather
         F.InvAll = AIBody.InventoryCounts(server, player);
         var bagItems = new List<(string Item, int Count)>();
         foreach (var kv in AIBody.MainCounts(server, player)) bagItems.Add((kv.Key.ToString(), kv.Value));
+        var (bagFree, bagTotal) = AIBody.MainBagSlots(server, player);
         string bagOutside = AIBagText.OutsideLine(AIBody.OutsideMain(server, player), AIInventory.MainStart(server, player), AIInventory.MainEnd(server, player));
         Lap.Mark("rg.obs");
         var knownItems = AIKnowledge.KnownItems(server, player, F.OTiles, F.InvAll);
@@ -245,16 +257,18 @@ internal static class AIReportGather
         F.TakenEvents = AIPlanner.TakeEventsForReport();   // take the current batch before gathering new events
         F.TakenFailures = AIPlanner.TakeRecentFailuresFacts(F.Unix, F.NowT);
         var storedSpecial = AIShare.StoredSpecialGather();
-        F.Me = CaptureMeBody(F.O, bagItems, bagOutside, storedSpecial);
+        F.Me = CaptureMeBody(F.O, bagItems, bagOutside, storedSpecial, bagFree, bagTotal);
         F.DownEntries = AIVitals.RecentDownEntries(int.MaxValue);
         AIVitals.PruneLosses(F.NowT);
         F.BagTidyDraft = AIPlanner.BagTidyGather(server, player, trigger, F.ReportId);
+        F.DeepGear = AIPlanner.DeepGearGather(server, player);
         AIVitals.SettleAsks(F.Unix);
         F.AvoidZones = AIPlanner.AvoidZonesNow();
         F.BagLockText = AIPlanner.BagLockText();
+        F.GearSets = AIGearSets.ReportLines(server, player);
         F.MemoryCounts = AIMemory.CaptureReportCounts();
         Lap.Mark("rg.me");
-        Craft(F);
+        CaptureNearStations(F);
         F.NearStationKeys = AIReportWorldGather.CaptureNearStationKeys(F.Near);
         Lap.Mark("rg.craft");
         F.PlaceEntries = AIPlaces.CapChars(AIPlaceGoal.BagPlaceableEntries(server, player), e => $"{e.id}:{e.count}", AIPlanReport.PlaceChars, out F.PlaceMore);
@@ -286,6 +300,20 @@ internal static class AIReportGather
         F.HuntTargets = AIReportWorldGather.HuntTargetsFromBossPlaces(F.BossPlaces);
         try { F.CanSleep = AIBed.SleepBed(server, player, out _) != null; }
         catch (Exception e) { AIPlayerSpikeMod.LogError("planner: sleep can_do failed", e); }
+        try
+        {
+            int2 meTile = AIBody.TileOf(F.O.pos);
+            AITravel.PeekWalkOpen(meTile, out bool walkOpen);
+            AIBrain.ReadExploreDigCapability(server, player, out bool canDig, out int mineDmg);
+            bool noTarget = AIBrain.IsRecentExploreNoTargetStillValid(meTile, AITravel.MapRev, AIEdge.PlanMutationVer, mineDmg);
+            F.CanExplore = ExploreCanDoRules.Evaluate(walkOpen, canDig, noTarget, out F.ExploreNote);
+        }
+        catch (Exception e)
+        {
+            AIPlayerSpikeMod.LogError("planner: explore can_do failed", e);
+            F.CanExplore = true;
+            F.ExploreNote = "";
+        }
         Lap.Mark("rg.cando");
         F.SentChestHostGen = S._chestHostGen;
         AIShare.ChestSortTeamPrep(server, S.ChestHostEvent);
@@ -295,7 +323,7 @@ internal static class AIReportGather
         var visibleChestTiles = AIChestStock.VisibleChestTiles(server, player);
         var targetedTiles = CollectTargetedChestTiles(out var targetedTakes);
         bool hasLooked = AIBase.JustLooked(F.Unix, out int2 lookedTile);
-        F.StockSnap = AIChestStock.SnapForReport(visibleChestTiles, targetedTiles, hasLooked, lookedTile);
+        F.StockSnap = AIChestStock.SnapForReport(server, visibleChestTiles, targetedTiles, hasLooked, lookedTile);
         var targetedList = new List<(int x, int y)>(targetedTiles.Count);
         foreach (var t in targetedTiles) targetedList.Add((t.x, t.y));
         targetedList.Sort((a, b) => a.x != b.x ? a.x.CompareTo(b.x) : a.y.CompareTo(b.y));
@@ -318,6 +346,14 @@ internal static class AIReportGather
             if (!AIBrain.TryItemPublic(b.Kind, out ObjectID bid, out _) || bid == ObjectID.None) continue;
             planStations.Add(new AIMemory.Station { id = bid, tile = new int2(b.X, b.Y), seenUnix = b.SeenMs / 1000 });
         }
+        float2 stationRefPos = F.O.pos.xz;
+        planStations.Sort((a, b) =>
+        {
+            int dc = math.distancesq(stationRefPos, (float2)a.tile).CompareTo(math.distancesq(stationRefPos, (float2)b.tile));
+            if (dc != 0) return dc;
+            int xc = a.tile.x.CompareTo(b.tile.x);
+            return xc != 0 ? xc : a.tile.y.CompareTo(b.tile.y);
+        });
         F.MemoryStations = memStations;
         F.PlanStations = planStations;
         var sharedStations = new List<AIMemory.Station>();
@@ -365,6 +401,7 @@ internal static class AIReportGather
         }
         F.RepairStation = AIMaintenance.GatherRepairStation(server, player, F.InvAll, out F.LiveRepairStation, out F.LiveRepairTile);
         F.MaintainOptions = AIMaintenance.GatherMaintainOptionsData(server, player, F);
+        F.ReinforceOptions = AIMaintenance.GatherReinforceOptions(server, player, F);
         F.FirstRepair = AIFirstRepair.ReportGather(server, player, trigger, F.ReportId, AIBrain.Goal.IsReal, S.Plan.Active, S.Orders, F.RepairStation);
         Lap.Mark("rg.base");
         string meId = AIAgent.Cur?.Id ?? "";
@@ -383,6 +420,7 @@ internal static class AIReportGather
         CaptureBaseChestCookIngredients(server, F);
         F.FailRefs = CaptureFailRefs(F);
         Lap.Mark("rg.nopath");
+        Craft(F);
         F.PlacesSnap = AIReportWorldGather.CapturePlaces(server, F);
         F.ExperienceSnap = Experience(F);
         Lap.Mark("rg.exp");
@@ -399,6 +437,7 @@ internal static class AIReportGather
         F.BuiltPausedAt = S.Plan.Paused != null ? S._pausedAt : 0f;
         F.GroundInput = AIReportGoalGroundGather.Prepare(server, player, F);
         F.Goal = AIPlanner.GoalFactsGather(server, player, F);   // reads only: the goal, the last result, the plan and the orders as Render draws them (Core/AIReportGoal)
+        F.GearCalc = AIPlanner.GearCalcGather(server, player, F);   // reads only: after the chest snapshot and the fight records it reads
         F.Gear = AIMaintenance.GearFactsGather(server, player, F);   // reads only: gear, repair station and maintenance snapshots for Render (Core/AIReportGear)
         F.Stock = AIBase.StockFactsGather(server, player, F);   // reads only: chest, base, station, inventory and seed facts for Render and body.stock v2 (Core/AIReportStock)
         AIPlanner.PlanShortGather(server, player, F);   // reads only: current material shortage for report.plan.short while active or held
@@ -530,27 +569,9 @@ internal static class AIReportGather
         return result;
     }
 
-    // can_do.craft: ready and pinned recipes keep full material lines; material-short recipes collapse to a station name summary
-    private static void Craft(ReportFacts F)
+    private static void CaptureNearStations(ReportFacts F)
     {
         World server = F.Server; Entity player = F.Player;
-        var rows = new List<(string where, string item, int have)>();
-        var lines = new Dictionary<string, CraftRecipeLine>(StringComparer.Ordinal);
-        var fullMap = new Dictionary<string, bool>(StringComparer.Ordinal);
-        var idByName = new Dictionary<string, ObjectID>(StringComparer.Ordinal);
-        var pinned = F.PinnedCanDo;
-        void Row(string where, ObjectID cid)
-        {
-            string name = cid.ToString();
-            var m = AICraft.Materials(server, player, cid, 1, F.InvAll);
-            int have = AICraft.HasMaterials(m) ? 2 : m.Exists(x => x.have > 0) ? 1 : 0;
-            bool isFull = have == 2 || m.Count == 0 || (pinned != null && pinned.Contains(name));
-            rows.Add((where, name, have));
-            idByName[name] = cid;
-            if (!lines.ContainsKey(name)) lines[name] = new CraftRecipeLine { Item = cid.ToString(), Mats = m.ConvertAll(x => (x.id.ToString(), x.need, x.have)) };
-            if (!fullMap.ContainsKey(name) || isFull) fullMap[name] = isFull;
-        }
-        foreach (var cid in AICraft.HandRecipes(server, player)) Row("손", cid);
         F.Near = AICraft.StationsInView(server, player);
         var powerNear = AIPlaceGoal.PowerFacilitiesInView(server, player);
         if (powerNear.Count > 0)
@@ -561,25 +582,226 @@ internal static class AIReportGather
                 if (nearTiles.Add(AIBody.TileOf(powerNear[i].pos))) F.Near.Add(powerNear[i]);
             F.Near.Sort((a, b) => a.dist.CompareTo(b.dist));
         }
-        // a cooking pot's recipe entry (CookedSoup) is not crafted: cooking is the cook goal (AICook); nor are an auto process
-        // station's (furnace) results: they go to can_do.smelt (AISmelt)
-        foreach (var st in F.Near) { if (AICook.IsPotItem(server, st.id) || !AICraft.PrefabManual(server, st.id)) continue; foreach (var r in st.recipes) Row(st.id.ToString(), r); }
+    }
+
+    // can_do.craft: computes real one-call button costs and available stock (bag + 10-tile button chests + same-base reachable shared chests)
+    private static void Craft(ReportFacts F)
+    {
+        World server = F.Server; Entity player = F.Player;
+        var rows = new List<(string where, string item, int have)>();
+        var lines = new Dictionary<(string where, string item), CraftRecipeLine>();
+        var fullMap = new Dictionary<(string where, string item), bool>();
+        var bestHave = new Dictionary<(string where, string item), (int have, long availSum)>();
+        var scopeBaseByKey = new Dictionary<(string where, string item), string>();
+        var idByName = new Dictionary<string, ObjectID>(StringComparer.Ordinal);
+        var pinned = F.PinnedCanDo;
+
+        int2 playerTile = AIBody.TileOf(F.O.pos);
+        string me = AIAgent.Cur?.Name ?? "";
+        long reportNowMs = F.NowUtc.ToUnixTimeMilliseconds();
+        var basePartsById = new Dictionary<string, StockPart>(StringComparer.Ordinal);
+        if (F.StockSnap?.Parts != null)
+        {
+            for (int i = 0; i < F.StockSnap.Parts.Count; i++)
+            {
+                var p = F.StockSnap.Parts[i];
+                if (p != null && p.Scope.StartsWith("base:", StringComparison.Ordinal))
+                    basePartsById[p.Scope.Substring(5)] = p;
+            }
+        }
+        var nearCache = new Dictionary<(int x, int y, bool isHand), StockPart>();
+        var baseIdCache = new Dictionary<(int x, int y), string>();
+        var farBaseCache = new Dictionary<(int x, int y, string baseId), Dictionary<string, int>>();
+        var owedCache = new Dictionary<string, int>(StringComparer.Ordinal);
+        var heldCache = new Dictionary<string, bool>(StringComparer.Ordinal);
+        var nearShareCache = new Dictionary<string, ShareCount>(StringComparer.Ordinal);
+        var craftShareEvals = new Dictionary<string, ReportItemShare>(StringComparer.Ordinal);
+        List<ReportSmeltStation> reportStations = null;
+        var costCtx = AICraft.CaptureButtonCostContext(server, player);
+
+        StockPart GetNear(int2 tile, string whereKey, bool isHand)
+        {
+            var nk = (tile.x, tile.y, isHand);
+            if (nearCache.TryGetValue(nk, out var p)) return p;
+            return nearCache[nk] = AIChestStock.Near(tile, whereKey, isHand ? AIStockScope.NearKind.Hand : AIStockScope.NearKind.Craft);
+        }
+        string GetBaseId(int2 tile)
+        {
+            var bk = (tile.x, tile.y);
+            if (baseIdCache.TryGetValue(bk, out string id)) return id;
+            return baseIdCache[bk] = AIChestStock.BaseIdAt(tile.x, tile.y) ?? "";
+        }
+        Dictionary<string, int> GetFarBaseCounts(int2 tile, string bid, StockPart bp)
+        {
+            if (bp == null || string.IsNullOrEmpty(bid)) return null;
+            var fk = (tile.x, tile.y, bid);
+            if (farBaseCache.TryGetValue(fk, out var counts)) return counts;
+            counts = new Dictionary<string, int>(StringComparer.Ordinal);
+            for (int ci = 0; ci < bp.In.Count; ci++)
+            {
+                var c = bp.In[ci];
+                if (c == null || c.Way.NoWay) continue;
+                double dx = c.X - tile.x, dy = c.Y - tile.y;
+                if (Math.Sqrt(dx * dx + dy * dy) <= AICraft.CraftChestRange) continue;
+                foreach (var kv in c.Items)
+                    if (kv.Value > 0) counts[kv.Key] = (counts.TryGetValue(kv.Key, out int cur) ? cur : 0) + kv.Value;
+            }
+            return farBaseCache[fk] = counts;
+        }
+        int GetOwed(string mat)
+        {
+            if (owedCache.TryGetValue(mat, out int n)) return n;
+            try { n = AIShare.OwedCount(mat); } catch { n = 0; }
+            return owedCache[mat] = n;
+        }
+        bool IsHeld(string mat)
+        {
+            if (heldCache.TryGetValue(mat, out bool h)) return h;
+            try { h = AIShare.HeldByOthers(mat); } catch { h = false; }
+            return heldCache[mat] = h;
+        }
+        ShareCount GetUsableNear(string mat)
+        {
+            if (nearShareCache.TryGetValue(mat, out var sc)) return sc;
+            try { sc = AIShare.UsableNear(mat); } catch { sc = default; }
+            return nearShareCache[mat] = sc;
+        }
+        ReportItemShare GetReportEval(string mat)
+        {
+            if (F.ReportShareEvals != null && F.ReportShareEvals.TryGetValue(mat, out var cached) && cached != null) return cached;
+            if (craftShareEvals.TryGetValue(mat, out var local)) return local;
+            if (reportStations == null) reportStations = AIShareClaims.StationsFromFacts(F.SmeltStationFacts);
+            try { local = AIShare.EvaluateReportItemForReport(me, mat, reportStations, reportNowMs, includeOutsideBase: false); }
+            catch { local = null; }
+            return craftShareEvals[mat] = local;
+        }
+
+        void Row(string where, Entity stationEntity, int2 anchorTile, bool isHand, ObjectID cid)
+        {
+            string name = cid.ToString();
+            if (!AICraft.TryUnitButtonCosts(server, player, stationEntity, cid, in costCtx, out _, out var unitCosts)
+                || unitCosts == null || unitCosts.Count == 0)
+                return;
+            var nearPart = GetNear(anchorTile, isHand ? CraftStepRecipe.Hand : where, isHand);
+            string baseId = GetBaseId(anchorTile);
+            basePartsById.TryGetValue(baseId, out StockPart basePart);
+            var farCounts = GetFarBaseCounts(anchorTile, baseId, basePart);
+
+            var mats = new List<(string Id, int Need, int Have)>(unitCosts.Count);
+            bool allMet = true;
+            bool anyHave = false;
+            long availSum = 0;
+            for (int i = 0; i < unitCosts.Count; i++)
+            {
+                ObjectID matId = unitCosts[i].id;
+                int need = unitCosts[i].need;
+                string mat = matId.ToString();
+                F.InvAll.TryGetValue(matId, out int bagRaw);
+                int bagMine = Math.Max(0, bagRaw - GetOwed(mat));
+                int nearRaw = nearPart != null ? nearPart.Count(mat) : 0;
+                int farRaw = farCounts != null && farCounts.TryGetValue(mat, out int fr) ? fr : 0;
+                int nearAvail, farAvail;
+                if (!IsHeld(mat))
+                {
+                    nearAvail = nearRaw;
+                    farAvail = farRaw;
+                }
+                else
+                {
+                    int nearShared = 0;
+                    if (nearRaw > 0) { try { nearShared = AIShare.NearShared(mat, anchorTile.x, anchorTile.y, nearRaw); } catch { nearShared = nearRaw; } }
+                    int nearOutside = Math.Max(0, nearRaw - nearShared);
+                    var nearShare = GetUsableNear(mat);
+                    var dn = new DrawNeed { Item = mat, Need = need, Bag = 0, NearChests = nearRaw, NearOutside = nearOutside };
+                    nearAvail = (int)Math.Min(int.MaxValue, AIShareRules.DrawAvailable(dn, nearShare));
+                    int nearSharedUsed = Math.Max(0, nearAvail - nearOutside);
+                    if (basePart != null && farRaw > 0)
+                    {
+                        var eval = GetReportEval(mat);
+                        int walkMine = eval != null && eval.Valid ? eval.Count.MineChestNow : farRaw;
+                        int farCap = AIRepairFacts.FarShare(walkMine, nearShare.MineChestNow, nearSharedUsed, out _);
+                        farAvail = Math.Min(farRaw, farCap);
+                    }
+                    else
+                    {
+                        farAvail = 0;
+                    }
+                }
+                int avail = (int)Math.Min(int.MaxValue, (long)bagMine + nearAvail + farAvail);
+                if (avail < need) allMet = false;
+                if (avail > 0) anyHave = true;
+                availSum += avail;
+                mats.Add((mat, need, avail));
+            }
+            int have = allMet ? 2 : anyHave ? 1 : 0;
+            bool isFull = have == 2 || (pinned != null && pinned.Contains(name));
+            rows.Add((where, name, have));
+            idByName[name] = cid;
+            var key = (where, name);
+            if (!bestHave.TryGetValue(key, out var prev) || have > prev.have || (have == prev.have && availSum > prev.availSum))
+            {
+                bestHave[key] = (have, availSum);
+                lines[key] = new CraftRecipeLine { Item = name, Mats = mats };
+                fullMap[key] = isFull;
+                scopeBaseByKey[key] = baseId;
+            }
+        }
+
+        foreach (var cid in AICraft.HandRecipes(server, player)) Row("손", Entity.Null, playerTile, true, cid);
+        if (F.Near != null)
+        {
+            foreach (var st in F.Near)
+            {
+                if (AICook.IsPotItem(server, st.id) || !AICraft.PrefabManual(server, st.id)) continue;
+                int2 stTile = AIBody.TileOf(st.pos);
+                foreach (var r in st.recipes) Row(st.id.ToString(), st.entity, stTile, false, r);
+            }
+        }
         var groups = AIPlaces.CraftGroups(rows, AIPlanReport.CraftMax, out int craftMore);
-        groups = AIPlaces.CapGroups(groups, x => fullMap[x] ? lines[x].Text : x, AIPlanReport.CraftChars, ref craftMore);
+        groups = AIPlaces.CapGroups(groups, (w, x) => fullMap[(w, x)] ? lines[(w, x)].Text : x, AIPlanReport.CraftChars, ref craftMore);
         F.CraftMore = craftMore;
         F.CraftIds = new List<ObjectID>();
         F.CraftGroups = new List<CanDoCraftGroupFact>();
+        var usedBaseIds = new HashSet<string>(StringComparer.Ordinal);
+        bool usedOutside = false;
         foreach (var gr in groups)
         {
             var group = new CanDoCraftGroupFact { Where = gr.where };
             foreach (var x in gr.items)
             {
-                if (fullMap[x]) group.Items.Add(lines[x]);
+                var key = (gr.where, x);
+                if (fullMap[key]) group.Items.Add(lines[key]);
                 else group.ShortItems.Add(x);
                 if (idByName.TryGetValue(x, out ObjectID cid)) F.CraftIds.Add(cid);
+                if (scopeBaseByKey.TryGetValue(key, out string bid) && !string.IsNullOrEmpty(bid)) usedBaseIds.Add(bid);
+                else usedOutside = true;
             }
             F.CraftGroups.Add(group);
         }
+        F.CraftScope = FormatCraftScope(F.SharedBases, usedBaseIds, usedOutside, F.CraftGroups.Count > 0);
+    }
+
+    private static string FormatCraftScope(IList<ShareBase> bases, HashSet<string> usedBaseIds, bool usedOutside, bool hasAny)
+    {
+        if (!hasAny) return "";
+        if (usedBaseIds.Count == 0) return "기지 밖: 가방·주변 10칸 상자";
+        if (!usedOutside && usedBaseIds.Count == 1)
+        {
+            string bid = "";
+            foreach (var id in usedBaseIds) { bid = id; break; }
+            bool isMain = false;
+            if (bases != null)
+            {
+                for (int i = 0; i < bases.Count; i++)
+                    if (bases[i].Id == bid) { isMain = bases[i].Main; break; }
+            }
+            return isMain
+                ? "기지 안(본 기지): 가방·본 기지 공용 상자 가용 몫"
+                : $"기지 안(전초기지 {bid}): 가방·해당 기지 공용 상자 가용 몫";
+        }
+        return usedOutside
+            ? "기지 안 제작대는 해당 기지 공용 상자 가용 몫, 기지 밖은 가방·주변 10칸 상자"
+            : "기지 안: 가방·각 제작대 소속 기지 공용 상자 가용 몫";
     }
 
     // experience memory (AIExperience / AIExpCore): recent goal runs and the goals that can be chosen now, keyed by what can_do offers
@@ -602,6 +824,7 @@ internal static class AIReportGather
             }
         }
         if (F.CanSleep) expKeys.Add(AIGoalKinds.Of(GoalKind.Sleep).WireName);
+        if (AIFacilityBook.HasOpenSpill()) expKeys.Add(AIGoalKinds.Of(GoalKind.Pickup).WireName);
         return F.Slim ? AIExperience.CaptureReport(server, player, expKeys, F.Unix, new ExpSlim { PinKeys = AIPlanReport.SlimPinKeys() }) : AIExperience.CaptureReport(server, player, expKeys, F.Unix);
     }
 

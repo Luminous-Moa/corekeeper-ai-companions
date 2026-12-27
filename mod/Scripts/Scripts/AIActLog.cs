@@ -31,6 +31,7 @@ public static class AIActLog
             var st = S; if (st == null) return;
             var run = AIExperience.OpenRun(w, p);
             f.Key = run?.key ?? "";
+            AIExperience.ActAround(w, p, f);
             st.Hold(s, run?.run, new Held { W = w, P = p, Fact = f });
         }
         catch (Exception e) { AIPlayerSpikeMod.LogError("actlog: hold failed", e); }

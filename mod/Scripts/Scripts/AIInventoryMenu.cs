@@ -40,7 +40,7 @@ public static partial class AIInventoryMenu
         for (int i = AIInventory.MainStart(world, player); i < AIInventory.MainEnd(world, player); i++) Add(player, i, i < 10 ? "핫바 " + i : "가방 " + i);
         // 2026-11-08 B1: the separate inventories of worn pouches (game puts matching pickups there first).
         foreach (var pouch in AIInventory.Pouches(world, player)) for (int i = pouch.start; i < pouch.end; i++) Add(player, i, $"파우치{pouch.pouch + 1} 칸 {i}");
-        foreach (var gear in AIInventory.GearSlots(world, player)) Add(player, gear.slot, $"현재 착용 {gear.name} 슬롯 {gear.slot}");
+        foreach (var gear in AIInventory.SlotsFor(world, player, SlotAct.Wear)) Add(player, gear.slot, $"현재 착용 {gear.name} 슬롯 {gear.slot}");
         return result;
     }
     // 검수 2 N-F4 (2026-11-10): on the take side the goal item is a need from chests only for a goal that takes it out of a
@@ -142,7 +142,7 @@ public static partial class AIInventoryMenu
         if (mode == "errand_take" && goalKind && inWhere) move.goal = g;
         move.unconfirmedNamed = frame.unconfirmedNamed;
         move.errandExactSlot = frame.errandExactSlot;
-        if (frame.errandSlot >= 0) { move.errandSlot = frame.errandSlot; move.errandVariation = frame.errandVariation; move.errandDur = frame.errandDur; move.key += ":s" + frame.errandSlot; }   // X7b: that very slot
+        if (frame.errandSlot >= 0) { move.errandSlot = frame.errandSlot; move.errandVariation = frame.errandVariation; move.errandDur = frame.errandDur; move.key += ":s" + frame.errandSlot + (frame.errandDur >= 0 ? ":n" + frame.errandDur : ""); }   // that very slot and piece: another piece that comes to the slot is another errand
         var stale = AIInventory.StaleFact(world, player, move, out var kind);
         if (stale.HasValue) { block = ChestBlock.FromErrand(kind, stale.Value.Text); return null; }
         block = null;
@@ -191,7 +191,7 @@ public static partial class AIInventoryMenu
         foreach (var item in Items(world, player))
         {
             if (item.value.objectID != g.item || !AIInventory.IsCarried(world, player, item.slot)) continue;
-            foreach (var move in AIInventory.MenuMoves(world, player, player, item.slot, g.kind == GoalKind.Hold ? "hold" : "equip", Entity.Null, Entity.Null, "", 1))
+            foreach (var move in AIInventory.MenuMoves(world, player, player, item.slot, g.kind == GoalKind.Hold ? "hold" : "equip", Entity.Null, Entity.Null, "", 1, AIGearSets.PresetOf(g.gearSet)))
             {
                 if (move.goal == null || move.key == currentKey) continue;
                 int rank = move.from == move.to ? 0 : move.beforeTo.objectID == ObjectID.None ? 1 : 2;
@@ -204,7 +204,7 @@ public static partial class AIInventoryMenu
     private static AICandidate GoalUnequipDirectLeaf(World world, Entity player, string currentKey, AIGoal g)
     {
         AIInventoryMove best = null; int bestRank = int.MaxValue;
-        var gears = AIInventory.GearSlots(world, player);
+        var gears = AIInventory.SlotsFor(world, player, SlotAct.Wear);
         foreach (var item in Items(world, player))
         {
             var gear = gears.Find(x => x.slot == item.slot);

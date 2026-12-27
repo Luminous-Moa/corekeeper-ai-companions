@@ -33,7 +33,7 @@ export function addonText(extra, { cut = true, facts = true, brief = true } = {}
   return `${t.trim()}\n`;
 }
 
-// tpl: brief.md after the [[index]] marks are resolved, {{name}} still in it.
+// tpl: brief.md with its query guide in (memquery.mjs withQueryGuide), {{name}} still in it.
 export function splitBrief(tpl, map = readJson(path.join(HERE, 'brief-sections.json')), extra = fs.readFileSync(path.join(HERE, 'brief-select.md'), 'utf8')) {
   const whole = String(tpl).replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').trimEnd();
   const lines = whole.split('\n');
@@ -88,7 +88,7 @@ const J = (v) => (v == null ? '' : typeof v === 'string' ? v : JSON.stringify(v)
 const STALL = ['goal_stalled', 'plan_step_failed', 'retry'];
 
 // Conditional sections whose subject is clearly absent from this report (farm and cook stay while work exists).
-// recall: when the turn carries the memory index or allows recall, the recall section stays.
+// recall: when the decision may recall, the recall section stays.
 const isMaintStep = (x) => !!x && (x.do === 'maintain' || x.item === 'SalvageAndRepairStation' || x.item === 'ScrapPart');
 function hostSpeechWords(r) {
   const parts = [];

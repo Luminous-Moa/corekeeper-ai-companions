@@ -90,7 +90,7 @@ public readonly struct TidyBagNeeds
             string item = itemId(step);
             if (string.IsNullOrEmpty(item)) continue;
             if (step.Do == "store" || step.Slot >= 0) walk.UnknownNeed.Add(item);
-            else walk.LaterBagUse[item] = (walk.LaterBagUse.TryGetValue(item, out int n) ? n : 0) + 1;
+            else walk.LaterBagUse[item] = AIShareRules.SatAdd(walk.LaterBagUse.TryGetValue(item, out int n) ? n : 0, Math.Max(1, step.Count));
         }
     }
 
@@ -201,6 +201,8 @@ public static class AIShareRules
     // (laterBagUse, from the plan walk) and the count of a later total gather / craft of it. taken (사용자 결정 D-K5b 2026-11-15,
     // live-k5/cause.md 3-4 (나)): what this plan's ended take steps took of it out of chests (PlanTaken; the T1 tidy) — kept on top:
     // a plan whose take is its last step means to have it in the bag, whether the host asked or the member chose it.
+    internal static int SatAdd(int a, int b) => (int)Math.Min(int.MaxValue, (long)Math.Max(0, a) + Math.Max(0, b));
+
     public static int PlanNeed(string item, int laterBagUse, IList<PlanStep> rest, int taken = 0)
     {
         int n = Math.Max(0, laterBagUse);
@@ -208,7 +210,7 @@ public static class AIShareRules
             foreach (var s in rest)
                 if (s != null && s.Item == item && (s.Do == "gather" || s.Do == "craft") && s.Count > 0 && AIGoalCount.Resolve(s.CountIs, false) == AIGoalCount.Total)
                     n = Math.Max(n, s.Count);
-        return n + Math.Max(0, taken);
+        return SatAdd(n, Math.Max(0, taken));
     }
     // D-K5b: by item, what the ended steps' chest takes (do take) moved into the bag — each its count (a move count left out is 1,
     // brief.md 가방·장비 목표, as P1's want); a smelt / cook take is no chest take
@@ -217,7 +219,7 @@ public static class AIShareRules
         var d = new Dictionary<string, int>(StringComparer.Ordinal);
         if (ended == null) return d;
         foreach (var s in ended)
-            if (s != null && s.Do == "take" && !string.IsNullOrEmpty(s.Item)) d[s.Item] = (d.TryGetValue(s.Item, out int n) ? n : 0) + Math.Max(1, s.Count);
+            if (s != null && s.Do == "take" && !string.IsNullOrEmpty(s.Item)) d[s.Item] = SatAdd(d.TryGetValue(s.Item, out int n) ? n : 0, Math.Max(1, s.Count));
         return d;
     }
 

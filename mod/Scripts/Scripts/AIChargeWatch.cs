@@ -230,6 +230,30 @@ public static class AIChargeWatch
 
     // ---- per character
 
+    // Zero-allocation read of an active charge anticipation/charging lane for nearby side-tell dodging.
+    internal static bool TryGetActiveChargeLane(Entity brute, CommitProfile cp, out float posX, out float posY, out float dirX, out float dirY, out float laneLen, out float laneHalfW, out float leftSec)
+    {
+        posX = posY = dirX = dirY = laneLen = laneHalfW = 0f;
+        leftSec = -1f;
+        if (!_brutes.TryGetValue(brute, out var b)) return false;
+        if (b.phase != ChargePhase.Anticipation && b.phase != ChargePhase.Charging) return false;
+        var d = b.dir.xz;
+        float dl2 = math.lengthsq(d);
+        if (dl2 <= 1e-6f) return false;
+        float inv = math.rsqrt(dl2);
+        dirX = d.x * inv; dirY = d.y * inv;
+        posX = b.pos.x; posY = b.pos.z;
+        float el = Seconds(_tick - b.phaseTick);
+        var prof = cp ?? b.profile ?? CommitProfile.Brute;
+        float runLeft = prof.SpeedRead
+            ? AIChargeMath.RunLeft(b.phase, el, prof.ChargeSpeed, prof.MaxRun)
+            : 8f;
+        laneLen = runLeft + 1.5f;
+        laneHalfW = (prof.HitReach > 0.5f ? prof.HitReach : 1.5f) + 0.6f;
+        leftSec = b.phase == ChargePhase.Anticipation ? math.max(0f, prof.Anticipation - el) : 0f;
+        return true;
+    }
+
     // The view of one charger for this character (null if not a tracked charger).
     public static ChargeView View(Entity brute, Entity player, out int chargeN)
     {

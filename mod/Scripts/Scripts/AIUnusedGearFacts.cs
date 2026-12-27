@@ -1,10 +1,10 @@
 // AIUnusedGearFacts — 안 쓰는 물건 정리 X5 (2026-11-17-안쓰는물건정리 design.md 개정 3.4, 6장 · 2-7; 묶음 ②): the game reads of the gear facts —
 // every gear piece slot by slot (kept apart from the base stock table's reads, 검수 3-2: its ReadOne is not touched): this member's
 // bag, every joined AI member's bag and worn slots (all on the one server World), and, for the asking member, the main base's chests
-// ([안 씀] left out). Per piece: its kind (objectType), main value (weapon damage at its level · MiningIncrease · ArmorIncrease), level,
-// durability and the other effects it gives when equipped. This member's guarded pieces (the hand, the chosen hands, the only usable pick /
-// melee) and the plan's pieces are marked (AIShare.UnusedGuards). The rules are Core (AIUnusedGear, AIGearJudged); called only
-// while AITestSwitches.ChestSortActive (off: nothing is read). /ai <member> unused facts shows what is read (PERF section unused.facts).
+// (the [안 씀] ones apart: GearFacts.UnusedPieces, for the ledger only). Per piece: its kind (objectType), main value (weapon damage at its
+// level · MiningIncrease · ArmorIncrease), level, durability and the other effects it gives when equipped. This member's guarded pieces (the hand, the
+// chosen hands, the only usable pick / melee) and the plan's pieces are marked (AIShare.UnusedGuards). The rules are Core (AIUnusedGear,
+// AIGearJudged); called only while AITestSwitches.ChestSortActive (off: nothing is read). /ai <member> unused facts shows what is read (PERF section unused.facts).
 using System;
 using System.Collections.Generic;
 using System.Text;
@@ -16,7 +16,6 @@ using Unity.Transforms;
 public static class AIUnusedGearFacts
 {
     const int EffectsMax = 3;
-    static readonly HashSet<string> WornNames = new HashSet<string>(StringComparer.Ordinal) { "head", "chest", "legs", "necklace", "ring1", "ring2", "offhand", "lantern", "bag" };
 
     // one item → a piece (null: none or not gear)
     internal static GearPiece Piece(World server, ContainedObjectsBuffer x)
@@ -59,7 +58,7 @@ public static class AIUnusedGearFacts
     }
 
     // what one look sees: this member's bag (guards and plan uses marked), every joined AI member's bag and worn slots, and (chests) the main
-    // base's chests but [안 씀]. unusedChests: the [안 씀] chests' keys (their pieces' records go, GearJudged.Look)
+    // base's chests, the pieces in [안 씀] apart (GearFacts.UnusedPieces). unusedChests: the [안 씀] chests' keys
     internal static GearFacts Read(World server, Entity me, bool chests, out List<string> unusedChests)
     {
         unusedChests = new List<string>();
@@ -74,7 +73,19 @@ public static class AIUnusedGearFacts
                 catch (Exception e) { f.Unread.Add(a.Name); AIPlayerSpikeMod.LogError($"unused: {a.Name}'s gear not read (모름)", e); }
             }
             AIShare.UnusedGuards(server, me, f.Me, f.Pieces);
-            if (chests) Chests(server, f.Pieces, unusedChests, f.UnreadChests);
+            if (chests) Chests(server, f, unusedChests);
+        }
+        return f;
+    }
+    // this member's bag and worn slots only (guards and plan uses marked), and that chest's slots when one is given
+    internal static GearFacts ReadMine(World server, Entity me, Entity chest, out List<string> unusedChests)
+    {
+        unusedChests = new List<string>();
+        var f = new GearFacts { Me = AIAgent.Cur.Name ?? "" };
+        using (AIFrameProf.S("unused.facts.mine"))
+        {
+            if (Member(server, me, f.Me, f.Pieces)) AIShare.UnusedGuards(server, me, f.Me, f.Pieces); else f.Unread.Add(f.Me);
+            if (chest != Entity.Null) Chest(server, chest, AIShare.UnusedMainRoles(server, out _), f, unusedChests);
         }
         return f;
     }
@@ -83,26 +94,17 @@ public static class AIUnusedGearFacts
     {
         var em = server.EntityManager;
         if (pl == Entity.Null || !em.Exists(pl) || !em.HasBuffer<ContainedObjectsBuffer>(pl)) return false;
-        var worn = new Dictionary<int, string>();
-        foreach (var s in AIInventory.GearSlots(server, pl)) if (s.slot >= 0) worn[s.slot] = s.name;
         var buf = em.GetBuffer<ContainedObjectsBuffer>(pl, true);
-        int start = AIInventory.MainStart(server, pl), end = AIInventory.MainEnd(server, pl);
-        for (int i = start; i < end && i < buf.Length; i++)
+        foreach (var s in AIInventory.SlotsFor(server, pl, SlotAct.Ledger))
         {
-            if (worn.ContainsKey(i)) continue;
-            var p = Piece(server, buf[i]); if (p == null) continue;
-            p.At = GearAt.Bag; p.Owner = name; p.Slot = i; into.Add(p);
-        }
-        foreach (var kv in worn)
-        {
-            if (!WornNames.Contains(kv.Value) || kv.Key >= buf.Length) continue;
-            var p = Piece(server, buf[kv.Key]); if (p == null) continue;
-            p.At = GearAt.Worn; p.Owner = name; p.Slot = kv.Key; into.Add(p);
+            if (s.slot < 0 || s.slot >= buf.Length) continue;
+            var p = Piece(server, buf[s.slot]); if (p == null) continue;
+            p.At = s.kind == SlotKind.Hotbar || s.kind == SlotKind.Bag ? GearAt.Bag : GearAt.Worn; p.Owner = name; p.Slot = s.slot; into.Add(p);
         }
         return true;
     }
-    // the main base's chests, slot by slot (Disabled ones too, as the base stock reader), [안 씀] left out
-    static void Chests(World server, List<GearPiece> into, List<string> unusedChests, HashSet<string> unread)
+    // the main base's chests (Disabled ones too, as the base stock reader)
+    static void Chests(World server, GearFacts f, List<string> unusedChests)
     {
         var roles = AIShare.UnusedMainRoles(server, out string mainId);
         if (mainId == null) return;
@@ -114,17 +116,28 @@ public static class AIUnusedGearFacts
             {
                 var t = AIBody.TileOf(em.GetComponentData<LocalTransform>(e).Position);
                 if (AIBaseStockReader.BaseOf(t.x, t.y) != mainId) continue;
-                var v = AIBase.View(server, e, float3.zero);
-                if (v == null) { if (em.HasComponent<ObjectDataCD>(e)) unread.Add(AIPlaces.ObjectId("chest", em.GetComponentData<ObjectDataCD>(e).objectID.ToString(), t.x, t.y)); continue; }   // 고침 2 (하-1): not read — its marks are left
-                string key = AIPlaces.ObjectId("chest", v.id.ToString(), t.x, t.y);
-                if (roles != null && roles.IsUnused(key)) { unusedChests.Add(key); continue; }
-                var buf = em.GetBuffer<ContainedObjectsBuffer>(e, true);
-                for (int i = v.start; i < v.start + v.slots && i < buf.Length; i++)
-                {
-                    var p = Piece(server, buf[i]); if (p == null) continue;
-                    p.At = GearAt.Chest; p.Chest = key; p.X = t.x; p.Y = t.y; p.Slot = i - v.start; into.Add(p);
-                }
+                Chest(server, e, roles, f, unusedChests);
             }
+    }
+    // one chest, slot by slot, that of [안 씀] into UnusedPieces. ChestsRead gets it when read; not with the roles not known (whether it is [안 씀] is
+    // not known then)
+    static void Chest(World server, Entity e, ChestRoleTable roles, GearFacts f, List<string> unusedChests)
+    {
+        var v = AIBase.View(server, e, float3.zero);
+        if (v == null) return;
+        var t = AIBody.TileOf(v.pos);
+        string key = AIPlaces.ObjectId("chest", v.id.ToString(), t.x, t.y);
+        bool unused = roles != null && roles.IsUnused(key);
+        if (unused) unusedChests.Add(key);
+        if (roles != null) f.ChestsRead.Add(key);
+        if (roles != null && roles.Keep(key) && !unused) f.LeftOut.Add(key);
+        var into = unused ? f.UnusedPieces : f.Pieces;
+        var buf = server.EntityManager.GetBuffer<ContainedObjectsBuffer>(e, true);
+        for (int i = v.start; i < v.start + v.slots && i < buf.Length; i++)
+        {
+            var p = Piece(server, buf[i]); if (p == null) continue;
+            p.At = GearAt.Chest; p.Chest = key; p.X = t.x; p.Y = t.y; p.Slot = i - v.start; p.InUnused = unused; into.Add(p);
+        }
     }
 
     // /ai <member> unused facts [kind] — what the reader sees (실기 전 대조, design 6장), and the lines this member would be asked now

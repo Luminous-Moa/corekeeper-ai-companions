@@ -5,7 +5,7 @@ import { redact } from './secrets.mjs';
 
 export const DETAIL_MAX = 120, RAW_MAX = 600;
 
-export const validMs = (ms) => typeof ms === 'number' && Number.isFinite(ms) && ms > 0;
+export { badLimit, BAD_LIMIT } from './run.mjs';
 const clip = (s, n) => (s.length > n ? s.slice(0, n - 1) + '…' : s);
 
 // One call's result (index.mjs adds ms, way, model, effort). key: the secret the call had, masked in both texts.

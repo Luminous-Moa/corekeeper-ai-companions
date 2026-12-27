@@ -24,6 +24,7 @@ public sealed class StockChest        // one known chest of the snapshot
     public string Tag = "";           // the chest's role tag ("[장비]"; "" when none)
     public ChestRoleFact Role = ChestRoleFact.None;
     public bool InView, JustLooked, GoalTargeted;
+    public bool BossReward;
     public Dictionary<string, int> Items = new Dictionary<string, int>(StringComparer.Ordinal);   // internal names → count
     public ChestWay Way;              // AIChestWay.Of(tile)
 }

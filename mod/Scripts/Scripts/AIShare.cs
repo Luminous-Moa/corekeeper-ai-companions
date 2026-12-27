@@ -121,7 +121,7 @@ public static partial class AIShare
         AIPlayerSpikeMod.Log($"SHARE {member}: withdrawn (left the world)");
     }
     // the world was left (DisposeAll): everything goes
-    public static void Clear() { OrderSignalForget(); Registry.Clear(); Board.Clear(); _mine.Clear(); AIBaseStockReader.State.Clear(); AIBaseStockReader.StationState.Clear(); AIBaseStockReader.Hold.Clear(); Order.Clear(); AIFacilityBook.Clear(); }
+    public static void Clear() { _boardWorld = ""; OrderSignalForget(); Registry.Clear(); Board.Clear(); _mine.Clear(); AIBaseStockReader.State.Clear(); AIBaseStockReader.StationState.Clear(); AIBaseStockReader.Hold.Clear(); Order.Clear(); AIFacilityBook.Clear(); AIFacilityPickup.Clear(); }
 
     // dev-3a's plan walk hands its record over (design.md 10절 1); the next Tick derives the claims from it. 검수 impl-1 A4:
     // the record is used only while it fits the plan now (ShareWalk.Fits: source, step count, the steps' words, the

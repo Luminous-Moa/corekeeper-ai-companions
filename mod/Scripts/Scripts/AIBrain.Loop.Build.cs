@@ -296,6 +296,31 @@ public static partial class AIBrain
         return count;
     }
 
+    // Returns true if a single candidate would be removed by active avoid zones.
+    internal static bool IsAvoidZoneBlocked(World server, Entity player, AICandidate c)
+    {
+        if (c == null || server == null || player == Entity.Null) return false;
+        try
+        {
+            var zones = AIPlanner.AvoidZonesNow();
+            if (zones.Count == 0) return false;
+            float3 pos = AIBody.Pos(server, player);
+            bool destStep = MoveRunState.IsDest(Goal.kind) || Goal.kind == GoalKind.Follow;
+            var plans = _building?.Plans;
+            bool trapped = _building != null && _building.Trapped;
+            bool followMateInView = Goal.kind == GoalKind.Follow && _buildingJob != null
+                && _buildingJob.FollowHost.Known && _buildingJob.FollowHost.Visible && _buildingJob.FollowHost.Alive;
+            bool headedGrave = c.kind == "grave" && (c.progress || AIPlanner.IsMyEscortGrave(c.tile.x, c.tile.y) || followMateInView);
+            var row = new AvoidRow { kind = c.kind ?? "", label = c.targetLabel ?? "", hasTile = c.hasTile, x = c.tile.x, y = c.tile.y, progress = c.progress, headedGrave = headedGrave };
+            var route = AvoidCandidateRoute(c, plans, trapped);
+            if (route != null) row.route = route;
+            var rows = new List<AvoidRow>(1) { row };
+            AIAvoidRules.Apply(rows, zones, pos.x, pos.z, destStep);
+            return rows[0].removed;
+        }
+        catch (Exception e) { AIPlayerSpikeMod.LogError("brain: single avoid-zone check failed", e); return false; }
+    }
+
     // Filters move and goal candidates against active avoid zones using current position and planned routes.
     private static List<AICandidate> AvoidZones(World server, Entity player, List<AICandidate> candidates)
     {
@@ -304,13 +329,15 @@ public static partial class AIBrain
             var zones = AIPlanner.AvoidZonesNow();
             if (zones.Count == 0) return candidates;
             float3 pos = AIBody.Pos(server, player);
-            bool destStep = MoveRunState.IsDest(Goal.kind);
+            bool destStep = MoveRunState.IsDest(Goal.kind) || Goal.kind == GoalKind.Follow;
             var plans = _building?.Plans;
             bool trapped = _building != null && _building.Trapped;
+            bool followMateInView = Goal.kind == GoalKind.Follow && _buildingJob != null
+                && _buildingJob.FollowHost.Known && _buildingJob.FollowHost.Visible && _buildingJob.FollowHost.Alive;
             var rows = new List<AvoidRow>(candidates.Count);
             foreach (var c in candidates)
             {
-                bool headedGrave = c.kind == "grave" && (c.progress || AIPlanner.IsMyEscortGrave(c.tile.x, c.tile.y));
+                bool headedGrave = c.kind == "grave" && (c.progress || AIPlanner.IsMyEscortGrave(c.tile.x, c.tile.y) || followMateInView);
                 rows.Add(new AvoidRow { kind = c.kind ?? "", label = c.targetLabel ?? "", hasTile = c.hasTile, x = c.tile.x, y = c.tile.y, progress = c.progress, headedGrave = headedGrave });
                 var route = AvoidCandidateRoute(c, plans, trapped);
                 if (route != null) rows[rows.Count - 1].route = route;

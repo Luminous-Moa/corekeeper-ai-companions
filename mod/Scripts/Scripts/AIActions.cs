@@ -19,6 +19,7 @@ public static class AIActions
         ["explore"] = new AIAction { Make = c => AITravel.Make(c), Stale = (w, p, c) => AITravel.Stale(w, p, c) },
         ["travel"] = new AIAction { Make = c => AITravel.Make(c), Stale = (w, p, c) => AITravel.Stale(w, p, c) },
         ["travel_turn"] = new AIAction { Stale = (w, p, c) => AITravel.Stale(w, p, c) },
+        ["farwalk"] = new AIAction { Make = c => TunnelSkill.FarWalk(c.farRoute, c.targetLabel), Stale = (w, p, c) => AIFarExplore.Stale(w, p, c) },
         ["gather_group"] = new AIAction { Make = c => AIGathering.Make(c), Stale = (w, p, c) => AIGathering.Stale(w, p, c) },
         ["follow"] = new AIAction { Make = c => new FollowSkill(c.entity, string.IsNullOrEmpty(c.targetLabel) ? "호스트" : c.targetLabel, c.offScreen, c.lastKnown) },   // N2: off screen
         ["wait"] = new AIAction { Make = c => c.entity != Unity.Entities.Entity.Null ? (AISkill)new HostWatchSkill(c.entity, c.targetLabel) : new WaitSkill(AIBrain.Settings().waitSeconds) { Key = string.IsNullOrEmpty(c.key) ? "wait" : c.key } },

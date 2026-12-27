@@ -4,19 +4,21 @@
 // rebuilds, so the order of the parts lives here only. Nothing here reads files, the memory or the clock beyond what select
 // reads from the values it is given; nothing here logs.
 //
-//   assemble({ selector, body, brief, blocks, index, searchNote, lasting, resultChain, itemNames }, select)
+//   assemble({ selector, body, brief, blocks, searchNote, lasting, resultChain, itemNames }, select)
 //     selector    select.mjs createSelector(...) or null (no selection)
 //     body        the body the turn is built from when the selection is off or failed ({report_id, goal_rev, report, …})
 //     brief       the whole brief (the slim one for a slim report) — kept when the selection is off or failed
 //     blocks      {pf, front, recentGame, lastjoin, failCarried}: the prefetched blocks, in that order in the turn ('' / undefined: none)
-//     index, searchNote, lasting: reportTurn's parts as they are
-//     select      select()'s inputs but the prefetched flag: {pk, report, view, name, hostName, recall, mem, nowSec, stock, …}
+//     searchNote, lasting: reportTurn's parts as they are
+//     select      select()'s inputs but the prefetched flag: {pk, report, view, name, hostName, recall, mem, nowSec, stock, …};
+//                 nowSec is also the time on the turn's first line
 //   -> { brief, turn, prefetched, sel, selErr, error, turnBody, facts }
 // The selection's prefetched flag is what the prefetch and the memory front gave (blocks.pf, blocks.front): the join-end
 // block and the carried failures come after it. With the brief split (select brief.split) the varying part leads the turn
 // and the report-number line goes to its end. Any exception of the selection: everything as with the selection off, sel
 // null, selErr the stack's head (the log's), error the exception itself.
 import { reportTurn } from './recall-loop.mjs';
+import { clockAbs } from './memory.mjs';
 import { supplyFacts } from './departure.mjs';
 import { stripSoloCoop } from './select-brief.mjs';
 
@@ -63,7 +65,7 @@ function reportNoWayChestsOf(side, report, sel, facts) {
   return [...out];
 }
 
-export function assemble({ selector = null, body, brief, blocks = {}, index = '', searchNote = '', strategy = '', lasting = '', resultChain = '', itemNames = null }, select = {}) {
+export function assemble({ selector = null, body, brief, blocks = {}, searchNote = '', strategy = '', lasting = '', resultChain = '', itemNames = null }, select = {}) {
   let sel = null, selErr = '', error = null, turnBody = body, facts = '', lead = '', numberLast = false, out = brief;
   if (selector?.on()) {
     try {
@@ -81,12 +83,13 @@ export function assemble({ selector = null, body, brief, blocks = {}, index = ''
   const outFacts = [facts, supplyFacts(activeSide, select), resultChain].filter(Boolean).join('\n\n');
   // Only the copies sent to the model use display names. Observation reads the originals.
   let displayTurnBody = turnBody;
-  const parts = { index, prefetched, searchNote, facts: outFacts, lead, numberLast, strategy, lasting };
+  const parts = { time: select.nowSec > 0 ? clockAbs(select.nowSec, true) : '', prefetched, searchNote, facts: outFacts, lead, numberLast, strategy, lasting };
   if (itemNames?.enabled) {
     const protectedNames = new Set([...itemNames.protectedNames(body.report), select.hostName, select.name].filter(Boolean));
     out = itemNames.translateText(out, { protectedNames: [], protectQuotes: false });
-    displayTurnBody = { ...turnBody, report: itemNames.translateReport(turnBody.report, { protectedNames }) };
-    for (const key of ['index', 'prefetched', 'searchNote', 'facts', 'lead', 'strategy']) {
+    const baseLines = itemNames.baseGradeLines({}, itemNames.baseGrades(activeSide?.stock) || {});
+    displayTurnBody = { ...turnBody, report: itemNames.translateReport(turnBody.report, { protectedNames, baseLines }) };
+    for (const key of ['prefetched', 'searchNote', 'facts', 'lead', 'strategy']) {
       parts[key] = itemNames.translateText(parts[key], { protectedNames, protectQuotes: key !== 'lead' });
     }
   }

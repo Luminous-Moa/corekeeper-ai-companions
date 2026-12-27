@@ -44,42 +44,87 @@ public static class AIGatheringRules
         int n = candidates.Count;
         var result = new List<List<T>>();
         if (n == 0) return result;
-        var fam = new string[n]; var xs = new int[n]; var ys = new int[n];
-        var cells = new Dictionary<long, List<int>>(n);
-        for (int i = 0; i < n; i++)
+        var fam = new string[n];
+        var w = TakeWalk(n);
+        for (int i = 0; i < n; i++) { var c = candidates[i]; fam[i] = family(c); w.Xs[i] = x(c); w.Ys[i] = y(c); }
+        w.Run(n, fam);
+        for (int k = 0; k < n; k++)
         {
-            var c = candidates[i];
-            fam[i] = family(c); xs[i] = x(c); ys[i] = y(c);
-            long k = CellKey(xs[i], ys[i]);
-            if (!cells.TryGetValue(k, out var l)) cells[k] = l = new List<int>(1);
-            l.Add(i);   // ascending: i grows
+            int i = w.Order[k];
+            if (w.Group[i] == result.Count) result.Add(new List<T>());
+            result[w.Group[i]].Add(candidates[i]);
         }
-        var seen = new bool[n];
-        var near = new List<int>();
-        var pending = new Queue<int>();
-        for (int i = 0; i < n; i++)
-        {
-            if (seen[i]) continue;
-            var cluster = new List<T>();
-            pending.Enqueue(i); seen[i] = true;
-            while (pending.Count > 0)
-            {
-                int at = pending.Dequeue(); cluster.Add(candidates[at]);
-                near.Clear();
-                for (long dx = -1; dx <= 1; dx++)
-                    for (long dy = -1; dy <= 1; dy++)
-                    {
-                        long cx = xs[at] + dx, cy = ys[at] + dy;
-                        if (cx < int.MinValue || cx > int.MaxValue || cy < int.MinValue || cy > int.MaxValue) continue;
-                        if (!cells.TryGetValue(CellKey((int)cx, (int)cy), out var l)) continue;
-                        foreach (int j in l) if (!seen[j] && string.Equals(fam[at], fam[j])) near.Add(j);
-                    }
-                near.Sort();
-                foreach (int j in near) { seen[j] = true; pending.Enqueue(j); }
-            }
-            result.Add(cluster);
-        }
+        _walk = w;
         return result;
+    }
+
+    // The group of each candidate only (the index its group has in Components), for callers that need no lists.
+    public static int[] ComponentIds<T>(IList<T> candidates, Func<T, int> family, Func<T, int> x, Func<T, int> y)
+    {
+        int n = candidates.Count;
+        var fam = new int[n];   // the families on the way in, the groups on the way out
+        if (n == 0) return fam;
+        var w = TakeWalk(n);
+        for (int i = 0; i < n; i++) { var c = candidates[i]; fam[i] = family(c); w.Xs[i] = x(c); w.Ys[i] = y(c); }
+        w.Run(n, fam);
+        Array.Copy(w.Group, fam, n);
+        _walk = w;
+        return fam;
+    }
+
+    [ThreadStatic] private static GroupWalk _walk;
+    private static GroupWalk TakeWalk(int n) { var w = _walk ?? new GroupWalk(); _walk = null; w.Room(n); return w; }
+
+    // The grouping itself: Order lists the candidates group after group (each group in its walk's order), Group gives each its group.
+    private sealed class GroupWalk
+    {
+        public int[] Xs = Array.Empty<int>(), Ys = Array.Empty<int>(), Group = Array.Empty<int>(), Order = Array.Empty<int>();
+        private int[] _next = Array.Empty<int>();                                      // the next candidate in the same cell
+        private readonly Dictionary<long, int> _cells = new Dictionary<long, int>();   // a cell's last candidate
+        private readonly List<int> _near = new List<int>();
+
+        public void Room(int n)
+        {
+            if (Xs.Length >= n) return;
+            int size = Math.Max(n, Xs.Length * 2);
+            Xs = new int[size]; Ys = new int[size]; Group = new int[size]; Order = new int[size]; _next = new int[size];
+        }
+
+        public void Run<F>(int n, F[] family)
+        {
+            var same = EqualityComparer<F>.Default;
+            _cells.Clear();
+            for (int i = 0; i < n; i++)
+            {
+                long k = CellKey(Xs[i], Ys[i]);
+                _next[i] = _cells.TryGetValue(k, out int last) ? last : -1;
+                _cells[k] = i;
+                Group[i] = -1;
+            }
+            int groups = 0, tail = 0;
+            for (int i = 0; i < n; i++)
+            {
+                if (Group[i] >= 0) continue;
+                int head = tail;
+                Order[tail++] = i; Group[i] = groups;
+                while (head < tail)
+                {
+                    int at = Order[head++];
+                    _near.Clear();
+                    for (long dx = -1; dx <= 1; dx++)
+                        for (long dy = -1; dy <= 1; dy++)
+                        {
+                            long cx = Xs[at] + dx, cy = Ys[at] + dy;
+                            if (cx < int.MinValue || cx > int.MaxValue || cy < int.MinValue || cy > int.MaxValue) continue;
+                            if (!_cells.TryGetValue(CellKey((int)cx, (int)cy), out int j)) continue;
+                            for (; j >= 0; j = _next[j]) if (Group[j] < 0 && same.Equals(family[at], family[j])) _near.Add(j);
+                        }
+                    _near.Sort();
+                    foreach (int j in _near) { Group[j] = groups; Order[tail++] = j; }
+                }
+                groups++;
+            }
+        }
     }
     private static long CellKey(int x, int y) => ((long)x << 32) ^ (uint)y;
 

@@ -32,6 +32,55 @@ public sealed class PlacedObject
     public long Unix, Moved;
 }
 
+public sealed class FacilitySpill
+{
+    public int N, X, Y;
+    public string Item = "";
+    public long At;
+    public Dictionary<string, int> Items = new Dictionary<string, int>(StringComparer.Ordinal);
+    public string ClaimBy = "", ClaimSrc = "";
+    public string LastWhy = "", LastBy = "";
+    public Dictionary<string, object> Extra;
+    static readonly string[] Known = { "n", "x", "y", "item", "at", "items", "claim", "last" };
+
+    public void Write(StringBuilder sb)
+    {
+        sb.Append("{\"n\":").Append(I(N)).Append(",\"x\":").Append(I(X)).Append(",\"y\":").Append(I(Y))
+          .Append(",\"item\":").Append(ExpJson.S(Item)).Append(",\"at\":").Append(L(At)).Append(",\"items\":{");
+        if (Items != null)
+        {
+            var names = new List<string>(Items.Keys); names.Sort(StringComparer.Ordinal);
+            for (int i = 0; i < names.Count; i++) sb.Append(i > 0 ? "," : "").Append(ExpJson.S(names[i])).Append(':').Append(I(Items[names[i]]));
+        }
+        sb.Append("},\"claim\":");
+        if (ClaimBy == "") sb.Append("null"); else sb.Append("{\"m\":").Append(ExpJson.S(ClaimBy)).Append(",\"src\":").Append(ExpJson.S(ClaimSrc)).Append('}');
+        sb.Append(",\"last\":");
+        if (LastWhy == "") sb.Append("null"); else sb.Append("{\"why\":").Append(ExpJson.S(LastWhy)).Append(",\"m\":").Append(ExpJson.S(LastBy)).Append('}');
+        BPJson.Extra(sb, Extra);
+        sb.Append('}');
+    }
+
+    public static FacilitySpill Read(object o)
+    {
+        if (!(o is Dictionary<string, object> d) || !Int(d, "n", out int n) || n < 1 || !Int(d, "x", out int x) || !Int(d, "y", out int y)) return null;
+        string item = ExpJson.GetS(d, "item");
+        if (item == "") return null;
+        if (!d.TryGetValue("items", out var iv) || !(iv is Dictionary<string, object> held)) return null;
+        var items = new Dictionary<string, int>(StringComparer.Ordinal);
+        foreach (var kv in held) if (kv.Value is double v && v >= 1) items[kv.Key] = (int)v;
+        if (items.Count == 0) return null;
+        var s = new FacilitySpill { N = n, X = x, Y = y, Item = item, At = ExpJson.GetL(d, "at"), Items = items };
+        if (ExpJson.GetO(d, "claim") is Dictionary<string, object> c) { s.ClaimBy = ExpJson.GetS(c, "m"); s.ClaimSrc = ExpJson.GetS(c, "src"); }
+        if (ExpJson.GetO(d, "last") is Dictionary<string, object> l) { s.LastWhy = ExpJson.GetS(l, "why"); s.LastBy = ExpJson.GetS(l, "m"); }
+        s.Extra = BPJson.Unknown(d, Known);
+        return s;
+    }
+
+    static bool Int(Dictionary<string, object> d, string k, out int v) { v = 0; return d.TryGetValue(k, out var o) && AIBasePlanSet.Num(o, out v); }
+    static string I(int v) => v.ToString(CultureInfo.InvariantCulture);
+    static string L(long v) => v.ToString(CultureInfo.InvariantCulture);
+}
+
 public sealed class AIPlacedObjects
 {
     public const int Version = 1;
@@ -45,6 +94,7 @@ public sealed class AIPlacedObjects
     public int Count => _rows.Count;
     public IEnumerable<PlacedObject> Rows => _rows.Values;
     public readonly List<FacilityGone> Gone = new List<FacilityGone>();   // by number
+    public readonly List<FacilitySpill> Spills = new List<FacilitySpill>();   // chest contents remaining on ground after recovery
     public int Next;   // 0: no line yet
     public readonly Dictionary<string, FacilityLooked> Looked = new Dictionary<string, FacilityLooked>(StringComparer.Ordinal);
     public PlacedObject At(int x, int y) => _rows.TryGetValue((x, y), out var o) ? o : null;
@@ -73,15 +123,22 @@ public sealed class AIPlacedObjects
     {
         if (_rows.TryGetValue((x, y), out var o)) _rows[(x, y)] = new PlacedObject { X = x, Y = y, Item = o.Item, By = o.By, Origin = Unknown, Unix = o.Unix, Moved = o.Moved };
     }
+    internal int NextId()
+    {
+        int n = Math.Max(1, Next);
+        Next = n + 1;
+        return n;
+    }
     /// <summary>A line for the facility of row o, gone from its tile.</summary>
     public FacilityGone Open(PlacedObject o, string state, long at, string who, Dictionary<string, int> items)
     {
-        int n = Math.Max(1, Next); Next = n + 1;
+        int n = NextId();
         var g = new FacilityGone { N = n, X = o.X, Y = o.Y, Item = o.Item, By = o.By, Origin = o.Origin, Unix = o.Unix, State = state, At = at, Who = who ?? "", Items = items };
         Gone.Add(g);
         return g;
     }
     public bool Close(FacilityGone g) => Gone.Remove(g);
+    public bool CloseSpill(FacilitySpill s) => Spills.Remove(s);
     /// <summary>The rows as they are now, for a reader on another thread or of one moment (a row is replaced, never changed).</summary>
     public AIPlacedObjects RowsNow()
     {
@@ -178,6 +235,12 @@ public sealed class AIPlacedObjects
             for (int i = 0; i < Gone.Count; i++) { sb.Append(i > 0 ? ",\n" : "\n"); Gone[i].Write(sb); }
             sb.Append("\n]");
         }
+        if (Spills.Count > 0)
+        {
+            sb.Append(",\"spills\":[");
+            for (int i = 0; i < Spills.Count; i++) { sb.Append(i > 0 ? ",\n" : "\n"); Spills[i].Write(sb); }
+            sb.Append("\n]");
+        }
         if (Next > 0) sb.Append(",\"next\":").Append(I(Next));
         if (Looked.Count > 0)
         {
@@ -203,7 +266,7 @@ public sealed class AIPlacedObjects
         if (d == null || !(d.TryGetValue("v", out var vv) && vv is double v && v == Math.Floor(v))) return AIBasePlanSet.ReadResult.Unreadable;
         if (v > Version) return AIBasePlanSet.ReadResult.Future;
         if (v < 1 || !(d.TryGetValue("objects", out var ov) && ov is List<object> ol)) return AIBasePlanSet.ReadResult.Unreadable;
-        var b = new AIPlacedObjects { Extra = BPJson.Unknown(d, "v", "objects", "gone", "next", "looked") };
+        var b = new AIPlacedObjects { Extra = BPJson.Unknown(d, "v", "objects", "gone", "spills", "next", "looked") };
         for (int i = 0; i < ol.Count; i++)
         {
             if (!(ol[i] is List<object> r) || r.Count < 7 || !AIBasePlanSet.Num(r[0], out int x) || !AIBasePlanSet.Num(r[1], out int y) || !(r[2] is string item) || item == ""
@@ -231,6 +294,16 @@ public sealed class AIPlacedObjects
                 if (b.Next <= g.N) b.Next = g.N + 1;
             }
         b.Gone.Sort((p, q) => p.N.CompareTo(q.N));
+        if (d.TryGetValue("spills", out var sv) && sv is List<object> sl)
+            for (int i = 0; i < sl.Count; i++)
+            {
+                var s = FacilitySpill.Read(sl[i]);
+                if (s == null || b.Gone.Exists(o => o.N == s.N) || b.Spills.Exists(o => o.N == s.N))
+                { warnings?.Add($"spills[{i}]: 줄 꼴이 아니거나 같은 번호 — 버림"); continue; }
+                b.Spills.Add(s);
+                if (b.Next <= s.N) b.Next = s.N + 1;
+            }
+        b.Spills.Sort((p, q) => p.N.CompareTo(q.N));
         foreach (var kv in ExpJson.GetO(d, "looked") ?? new Dictionary<string, object>())
         {
             if (!(kv.Value is Dictionary<string, object> l) || !l.TryGetValue("x", out var lx) || !AIBasePlanSet.Num(lx, out int x) || !l.TryGetValue("y", out var ly) || !AIBasePlanSet.Num(ly, out int y))

@@ -11,7 +11,7 @@
 // ents: item:<ObjectID name> only (no cell / area key, as item_first; 기억 정비 R4). d: item, n (count eaten: 1, or what
 // one inventory "use" took), add (hunger one gives, game data; 0 none), hunger (read as the count went down: the game
 // may add this eat's hunger in the same or the next tick; -1 not known), var (only for a variation: cooked dishes),
-// tile [x,y] (only when known).
+// tile [x,y] (only when known), with (the people near; only when they were looked at).
 using System.Collections.Generic;
 using System.Text;
 
@@ -19,11 +19,11 @@ public static class AIMealLog
 {
     public static List<string> Ents(string item) => string.IsNullOrEmpty(item) ? new List<string>() : new List<string> { "item:" + item };
 
-    public static string Json(string item, int variation, int n, int add, int hunger, int[] tile)
+    public static string Json(string item, int variation, int n, int add, int hunger, int[] tile, IList<string> with = null)
     {
         var sb = new StringBuilder("{\"item\":").Append(ExpJson.S(item ?? "")).Append(",\"n\":").Append(n).Append(",\"add\":").Append(add).Append(",\"hunger\":").Append(hunger);
         if (variation != 0) sb.Append(",\"var\":").Append(variation);
         if (tile != null && tile.Length == 2) sb.Append(",\"tile\":[").Append(tile[0]).Append(',').Append(tile[1]).Append(']');
-        return sb.Append('}').ToString();
+        return sb.Append(ExpMoment.WithJson(with)).Append('}').ToString();
     }
 }

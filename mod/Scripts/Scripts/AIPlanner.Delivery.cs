@@ -34,6 +34,7 @@ internal sealed class InFlightReport
     public int ChatSeenTarget;            // Gather 시점 ChatFacts.MaxSeq (= Chat.LastSeq)
     public int ChestHostGenSnapshot;      // Gather 시점 S._chestHostGen
     public int DownGoalGenSnapshot;       // Gather 시점 S.DownGoalGen
+    public Dictionary<int, SlotPin> BagShown;   // Gather 시점 내 가방·파우치 칸마다 든 것 (null: 못 읽음)
     public bool BuiltHeld;                // Gather 시점 S.Plan.IsHeld
     public string BuiltHeldSource;        // Gather 시점 S.Plan.Held.Source
     public float BuiltHeldAt;             // Gather 시점 S.Plan.Held.At
@@ -72,7 +73,7 @@ public static partial class AIPlanner
             _pendingTrigger = want;
             if (_pendingTrigger == want) { S._pendingIsReask = isReask; S._pendingIsBackoff = isBackoff; }
         }
-        AIPlayerSpikeMod.Log($"PLANNER: upper LLM unavailable ({why}); auto stays on, asking again in {retryIn:F0}s");
+        AIPlayerSpikeMod.LogInfo($"PLANNER: upper LLM unavailable ({why}); auto stays on, asking again in {retryIn:F0}s");
         if (!S._downTold || first) { S._downTold = true; AIPlayerSpikeMod.Reply($"[{AIAgent.Cur.Name}] 위쪽 LLM을 지금 쓸 수 없음({Trim(why, 80)}). {retryIn / 60f:F0}분 뒤 다시 묻습니다. 그동안 목표가 없으면 제자리에서 기다립니다.", ChatKind.Error); }
     }
 
@@ -98,6 +99,83 @@ public static partial class AIPlanner
         RestoreTrigger(d.Trigger, d.IsReask, d.IsBackoff);
         SettleDelivery(SettleMode.Lost);
         AIPlayerSpikeMod.Log($"PLANNER: request dropped ({why}); trigger '{_pendingTrigger}' waits for the release");
+    }
+
+    // The character stopped (Stage.Stopped): nobody reads its answer any more. The cut connection ends the bridge's call too.
+    internal static void DropRequestForStopped()
+    {
+        if (S.Delivery == null) return;
+        Dropped++;
+        SettleDelivery(SettleMode.Lost);
+        AIPlayerSpikeMod.Log("PLANNER: request dropped (the character stopped)");
+    }
+
+    // ---- the bridge while reports wait. A report has no time limit; a bridge that hangs keeps the connection open, so while
+    // some member's report has waited ProbeAfter seconds one probe for the whole game asks /v1/health every ProbeEvery seconds.
+    // ProbeFailsToCut probes in a row without a reply: every waiting report is cut and ends as "bridge not reachable" (Answer).
+    private const float ProbeAfter = 10f, ProbeEvery = 10f;
+    private const int ProbeTimeout = 10, ProbeFailsToCut = 2;
+    private static UnityWebRequest _probe;
+    private static float _probeAt = -ProbeEvery;
+    private static int _probeFails;
+
+    // Once per frame for the whole game (AIPlayerSpikeMod.Update), outside any character's scope.
+    internal static void BridgeProbeFrame(float now)
+    {
+        if (!ReportWaits(now, ProbeAfter))
+        {
+            if (_probe != null) EndProbe();
+            _probeAt = -ProbeEvery; _probeFails = 0;
+            return;
+        }
+        if (_probe != null)
+        {
+            if (!_probe.isDone) return;
+            bool silent = _probe.result == UnityWebRequest.Result.ConnectionError;   // any HTTP reply: the bridge is alive
+            string err = _probe.error;
+            EndProbe();
+            _probeFails = silent ? _probeFails + 1 : 0;
+            if (silent) AIPlayerSpikeMod.LogInfo($"PLANNER: bridge probe {_probeFails}/{ProbeFailsToCut} without a reply ({err})");
+            if (_probeFails >= ProbeFailsToCut) { _probeFails = 0; CutWaitingReports(); return; }
+        }
+        if (now - _probeAt < ProbeEvery) return;
+        _probeAt = now;
+        _probe = UnityWebRequest.Get(BridgeUrl + "/v1/health");
+        _probe.timeout = ProbeTimeout;
+        _probe.SendWebRequest();
+    }
+
+    private static void EndProbe()
+    {
+        try { if (!_probe.isDone) _probe.Abort(); _probe.Dispose(); } catch { }
+        _probe = null;
+    }
+
+    private static UnityWebRequest WaitingRequestOf(AIAgent a)
+    {
+        var d = a.Peek<State>(AISlot.Planner)?.Delivery;
+        return d != null && d.Dispatched && d.Req != null && !d.Req.isDone ? d.Req : null;
+    }
+
+    // Whether some member's report has waited longer than this many seconds.
+    private static bool ReportWaits(float now, float longer)
+    {
+        foreach (var a in AIAgent.All)
+            if (WaitingRequestOf(a) != null && now - a.Peek<State>(AISlot.Planner).Delivery.StartAt > longer) return true;
+        return false;
+    }
+
+    // The aborted requests are done (ConnectionError, no HTTP code): each member's next tick handles its own (Answer).
+    private static void CutWaitingReports()
+    {
+        int n = 0;
+        foreach (var a in AIAgent.All)
+        {
+            var req = WaitingRequestOf(a);
+            if (req == null) continue;
+            req.Abort(); n++;
+        }
+        AIPlayerSpikeMod.LogInfo($"PLANNER: the bridge does not reply; {n} waiting report(s) cut");
     }
 
     // TEST ONLY (AITestControl /ai upper off): drops any in-flight report AND pending trigger/events/host instructions.
@@ -188,6 +266,12 @@ public static partial class AIPlanner
         }
     }
 
+    // One member's report is built in a frame: the others' wait for the next frames as pending triggers (a host line to
+    // every member, /ai on for all, a fight that ends for several).
+    private static int _reportFrame = -1;
+    private static string _reportBy;
+    private static bool ReportTurnTaken => _reportFrame == Time.frameCount && _reportBy != AIAgent.Cur.Id;
+
     // 3-지연.md: timed for the frame profiler (AIFrameProf): building and sending the upper-LLM report in the game
     private static void Report(World server, Entity player, string trigger)
     { RouteFlushIdle(); using (AIFrameProf.S("planner.report")) ReportImpl(server, player, trigger); }
@@ -219,6 +303,14 @@ public static partial class AIPlanner
         }
         if (HasWaitingRequest) { _pendingTrigger = trigger; if (_pendingTrigger == trigger) { S._pendingIsReask = isReask; S._pendingIsBackoff = isBackoff; } return; }
         if (S._down != null && Time.realtimeSinceStartup < _retryAt) { _pendingTrigger = trigger; if (_pendingTrigger == trigger) { S._pendingIsReask = isReask; S._pendingIsBackoff = isBackoff; } AIPlayerSpikeMod.Log($"PLANNER: report '{trigger}' kept for the retry in {_retryAt - Time.realtimeSinceStartup:F0}s ({S._down})"); return; }
+        if (ReportTurnTaken)
+        {
+            HoldTrigger(trigger, isReask, isBackoff);
+            _retryAt = Time.realtimeSinceStartup;
+            AIPlayerSpikeMod.Log($"PLANNER: report '{trigger}' waits for the next frame ({_reportBy}'s was built in this one); waiting '{_pendingTrigger}'");
+            return;
+        }
+        _reportFrame = Time.frameCount; _reportBy = AIAgent.Cur.Id;
         if (S.Inbox.HasPending)
         {
             string w = S.Inbox.Pending.Kind;
@@ -236,6 +328,7 @@ public static partial class AIPlanner
         try
         {
             int chatSeenBefore = S._chatSeen;
+            AIInventory.WatchSlots(server, player);   // BagShown's new pins take no move that was made before
             var built = BuildReport(server, player, trigger, out rid);
             string report = built.ReportJson;
             float reportMs = (float)rsw.Elapsed.TotalMilliseconds;
@@ -255,7 +348,7 @@ public static partial class AIPlanner
             req.uploadHandler = new UploadHandlerRaw(Encoding.UTF8.GetBytes(body));
             req.downloadHandler = new DownloadHandlerBuffer();
             req.SetRequestHeader("Content-Type", "application/json");
-            req.timeout = 150;
+            req.timeout = 0;   // no limit: a closed connection ends the request at once, BridgeProbeFrame cuts it when the bridge is silent
             long needBarrier = AIRecords.Writer.Barrier();
             long heldAtTicks = System.Diagnostics.Stopwatch.GetTimestamp();
             bool held = !AIRecords.Writer.IsDone(needBarrier);
@@ -290,6 +383,7 @@ public static partial class AIPlanner
                 ChatSeenTarget = built.ChatFacts?.MaxSeq ?? chatSeenBefore,
                 ChestHostGenSnapshot = built.SentChestHostGen,
                 DownGoalGenSnapshot = built.DownGoalGenSnapshot,
+                BagShown = BagSlotsNow(server, player),
                 BuiltHeld = built.BuiltHeld,
                 BuiltHeldSource = built.BuiltHeldSource,
                 BuiltHeldAt = built.BuiltHeldAt,
@@ -455,6 +549,17 @@ public static partial class AIPlanner
             {
                 RestoreTrigger(CoopTrigger, d.IsReask, d.IsBackoff);
                 if (_pendingTrigger == CoopTrigger) _retryAt = AIBrain.InCombatNow ? now + 2f : now;
+            }
+            return;
+        }
+        if (d.Trigger == GravePickupTrigger && (!Watching || AIBrain.InCombatNow || S.Inbox.HasPending))
+        {
+            bool hasPending = S.Inbox.HasPending;
+            SettleDelivery(SettleMode.Lost, now);
+            if (Watching && !hasPending)
+            {
+                RestoreTrigger(GravePickupTrigger, d.IsReask, d.IsBackoff);
+                if (_pendingTrigger == GravePickupTrigger) _retryAt = now + 2f;
             }
             return;
         }

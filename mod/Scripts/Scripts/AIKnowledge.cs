@@ -248,6 +248,9 @@ public static class AIKnowledge
         return res;
     }
 
+    // the kinds this member has seen (object numbers)
+    internal static ICollection<int> SeenKinds() { Ensure(); return S.seen.Keys; }
+
     // B13 다섯 번째 실기 (AIMemSql.AttachSnapshot, reads only): this member's kinds / tiles noted new in this play, if its knowledge is
     // loaded for that world
     internal static bool PlayKnown(string world, out List<(int id, bool held, long t)> kinds, out List<(string tile, long t)> tiles)

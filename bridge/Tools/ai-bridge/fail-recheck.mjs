@@ -3,7 +3,7 @@
 // Both include the host's words the member followed and any correction whose success can be attributed to it.
 import fs from 'node:fs';
 import path from 'node:path';
-import { answerFields, composeTurn, firstJson, lastCallSec } from './recall-loop.mjs';
+import { answerFields, composeTurn, firstJson } from './recall-loop.mjs';
 import { takeFields } from './lasting.mjs';
 import { shape, goalShape } from './protocol.mjs';
 import { readFarmPlots } from './memstore.mjs';
@@ -178,7 +178,7 @@ export function answerSteps(answer) {
       const copy = structuredClone(g);
       if (goalShape(copy)) return [];
       const item = copy.item === 'null' ? '' : itemName(copy.item);
-      const needsItem = copy.do === 'take' || (copy.do === 'maintain' && (copy.mode === 'reinforce' || copy.mode === 'upgrade' || (copy.mode === 'salvage' && !copy.slots && copy.from !== 'unused')));
+      const needsItem = copy.do === 'take' || (copy.do === 'maintain' && ((copy.mode === 'reinforce' && !copy.slots && copy.all !== true) || copy.mode === 'upgrade' || (copy.mode === 'salvage' && !copy.slots && copy.from !== 'unused')));
       if (needsItem && !item) return [];
       const rawWhere = copy.where == null ? '' : String(copy.where);
       const where = (copy.do === 'store' || copy.do === 'take') ? (normalizeChestWhere(rawWhere) || rawWhere) : rawWhere;
@@ -1584,9 +1584,9 @@ const stepsOf = (a) => ({ goal: a?.goal ?? null, plan: a?.plan ?? null });
 
 // on(): the switch (config failRecheck.on and logs/fail-recheck.off, read on every call); members: the members asked (null: all).
 // One decision (run): a set answer with farm or named facility work -> its failure groups (failGroups) -> those not in this decision's
-// prompt -> asked once more when one more call fits (lastCallSec >= the member's p90), else the facts go into the member's next turn
-// (carried: once, within CARRY_TTL_MS, in the bridge's memory only). The second answer replaces the first only when it is an answer
-// (no recall) that passes the answer's shape check; else the first stays and the facts go to the next turn. Never throws.
+// prompt -> asked once more. The second answer replaces the first only when it is an answer (no recall) that passes the answer's shape
+// check; else (the call failed too) the first stays and the facts go into the member's next turn (carried: once, within CARRY_TTL_MS, in
+// the bridge's memory only). Never throws.
 export function createFailRecheck({ on = () => true, logAnswer = () => false, members = null, logsDir = null, now = () => Date.now() }) {
   const shouldLogAnswer = typeof logAnswer === 'function' ? logAnswer : () => false;
   const carry = new Map();   // world/member -> {atMs, nowSec, hostName, memberNames, world, member, hasPeer, ownFull, entries}
@@ -1758,7 +1758,7 @@ export function createFailRecheck({ on = () => true, logAnswer = () => false, me
       try { return ctx?.store ? resultHostChain({ store: ctx.store, report, goalFacts, side, nowSec, hostName }) : ''; }
       catch { return ''; }
     },
-    async run({ loop, chat, itemNames, protectedNames, stripStrategy = false, baseTurn, budget = 0, recvAt, deadlineMs, p90Sec = 10, aborted = () => false, member, world, key = `${world}/${member}`, ctx = null, reportId = null, trigger, hostName = '', shown = null, noPathLive = null, peerBaseLive = null, memberNames = null, getPeerStores = null }) {
+    async run({ loop, chat, itemNames, protectedNames, stripStrategy = false, baseTurn, aborted = () => false, member, world, key = `${world}/${member}`, ctx = null, reportId = null, trigger, hostName = '', shown = null, noPathLive = null, peerBaseLive = null, memberNames = null, getPeerStores = null }) {
       const first = loop?.answer;
       if (!first || loop.error || loop.nameError || first.decision !== 'set' || !ctx?.store) return null;
       const firstProbe = structuredClone(first);
@@ -1823,7 +1823,7 @@ export function createFailRecheck({ on = () => true, logAnswer = () => false, me
       };
       const gone = () => { if (!aborted()) return false; loop.error = 'aborted'; loop.detail = '모드가 연결을 끊음'; delete loop.answer; L.not_asked = L.not_asked || 'aborted'; return true; };
       try {
-        const turn0 = composeTurn(baseTurn, loop.rounds || [], { searchesLeft: 0, budget, forceFinal: false });
+        const turn0 = composeTurn(baseTurn, loop.rounds || []);
         const seen = new Set(groups.filter(g => isShown(g)));
         const seenIds = new Set();
         const seenUnique = new Set();
@@ -1850,23 +1850,16 @@ export function createFailRecheck({ on = () => true, logAnswer = () => false, me
         const facts = renderFacts(left, { store: ctx.store, nowSec, hostName, world, member, display }).text;
         L.facts_chars = facts.length; L.asked_groups = left.map((g) => g.key);
         L.facts_text = facts;   // the block as the member reads it (fail-recheck.jsonl only; the prompt dump keeps the first turn)
-        const deadline = recvAt + deadlineMs;
-        const sec = lastCallSec((deadline - now()) / 1000);
-        if (!sec || sec < p90Sec) {
-          L.not_asked = 'no_time'; L.left_s = Math.round((deadline - now()) / 1000);
-          carry.set(key, makeCarry(left, { store: ctx.store, nowSec, hostName, memberNames, world, member })); L.next_turn = true;
-          return handle;
-        }
         const followUp = reaskText(loop.raw ?? first, facts).trimStart();
         const turn = `${turn0}\n${reaskText(loop.raw ?? first, facts)}`;
-        const r2 = await chat(turn, sec, { followUp });
-        loop.calls.push({ ms: r2?.ms, ok: !!r2?.ok, timeoutSec: sec, chars: turn.length, usage: r2?.usage || null, fail_reask: true });
+        const r2 = await chat(turn, { followUp });
+        loop.calls.push({ ms: r2?.ms, ok: !!r2?.ok, chars: turn.length, usage: r2?.usage || null, fail_reask: true });
         L.reasked = true; L.reask_ms = r2?.ms;
         handle.peerAsked = left.some((g) => g.source === 'peer');
         if (gone()) return handle;
         const a2 = r2?.ok ? firstJson(r2.text) : null;
         // the second answer passes the same shape check as any answer to the mod (on a copy, without the lasting fields)
-        const next = a2 && a2.decision !== 'recall' ? answerFields(a2, r2, loop.calls, itemNames, 3, { stripStrategy }) : null;
+        const next = a2 && a2.decision !== 'recall' ? answerFields(a2, r2, loop.calls, itemNames, { stripStrategy }) : null;
         const probe = next && !next.nameError ? structuredClone(next.answer) : null;
         if (probe) takeFields(probe);
         const bad2 = probe ? shape(probe, [], []) : next?.nameError;

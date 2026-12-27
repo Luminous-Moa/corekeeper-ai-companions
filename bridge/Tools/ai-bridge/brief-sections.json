@@ -26,8 +26,10 @@
     { "id": "b.f.body", "kind": "always", "start": "- state.body:", "lines": 3 },
     { "id": "b.f.hunger_note", "kind": "field", "fixed": true, "group": "fields", "follows": ["state.body.hunger_note"], "start": "- state.body.hunger_note:", "lines": 1 },
     { "id": "b.f.maintain_options", "kind": "field", "fixed": true, "group": "fields", "follows": ["state.body.maintain_options"], "start": "- state.body.maintain_options:", "lines": 1 },
+    { "id": "b.f.reinforce_options", "kind": "field", "fixed": true, "group": "fields", "follows": ["state.body.reinforce_options"], "start": "- state.body.reinforce_options(있을 때):", "lines": 1 },
     { "id": "b.f.first_repair", "kind": "field", "group": "fields", "follows": ["state.body.first_repair_station", "state.body.repair_station_note"], "start": "- state.body.first_repair_station(있을 때) / repair_station_note(있을 때):", "lines": 1 },
     { "id": "b.f.inv", "kind": "field", "fixed": true, "group": "fields", "follows": ["state.body.inventory_actions"], "start": "- state.body.inventory_actions:", "lines": 1 },
+    { "id": "b.f.gear_sets", "kind": "field", "group": "fields", "follows": ["state.body.gear_sets"], "start": "- state.body.gear_sets(있을 때):", "lines": 1 },
     { "id": "b.f.lost_on_down", "kind": "field", "group": "fields", "follows": ["state.body.lost_on_down"], "start": "- state.body.lost_on_down(있을 때):", "lines": 1 },
     { "id": "b.f.open_requests", "kind": "field", "group": "fields", "follows": ["state.body.open_requests"], "start": "- state.body.open_requests(있을 때):", "lines": 1 },
     { "id": "b.f.base", "kind": "always", "start": "- state.world.base:", "lines": 1 },
@@ -89,7 +91,7 @@
     { "id": "b.r.inventory", "kind": "sel", "fixed": true, "group": "rules", "start": "- 가방·장비 목표는", "lines": 1 },
     { "id": "b.r.lowhp", "kind": "sel", "fixed": true, "group": "rules", "start": "- 체력이 낮고", "lines": 2 },
     { "id": "b.lasting", "kind": "always", "start": "## 오래 가는 것" },
-    { "id": "b.recall", "kind": "sel", "fixed": true, "group": "recall", "start": "## 기억 찾아보기", "lines": 19 },
+    { "id": "b.recall", "kind": "sel", "fixed": true, "group": "recall", "start": "## 기억 찾아보기", "lines": 20 },
     { "id": "b.tail", "kind": "always", "start": "작업량·계획 길이", "lines": 1 }
   ]
 }

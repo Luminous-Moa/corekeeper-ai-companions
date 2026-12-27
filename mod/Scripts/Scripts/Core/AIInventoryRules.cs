@@ -13,6 +13,28 @@ public readonly struct InventoryStamp
     public bool Exact(InventoryStamp other) => SameObject(other) && State == other.State && Version == other.Version;
 }
 
+// One member's bag at the last two looks, one entry per slot, and where the pieces that changed slots between them went.
+public sealed class SlotLook
+{
+    public int Turn;   // up by one at each look that saw a change
+    public InventoryStamp[] Was, Now;
+    public readonly Dictionary<int, int> To = new Dictionary<int, int>();   // old slot -> new slot, this turn only
+    public SlotPin Returned; public int ReturnedTo;   // AIInventory.PinReturned, while it runs: the pin of a piece taken back into the bag, and its slot
+    // A piece moved when its slot changed and exactly it stands in another slot that changed (the nearest one). mine: the slots a piece may move to
+    public void FindMoves(Func<int, bool> mine)
+    {
+        for (int i = 0; i < Was.Length; i++)
+        {
+            if (Was[i].Id == 0 || Was[i].Exact(Now[i])) continue;
+            int best = -1;
+            for (int j = 0; j < Now.Length; j++)
+                if (j != i && Now[j].Id != 0 && Now[j].Exact(Was[i]) && !Now[j].Exact(Was[j]) && !To.ContainsValue(j)
+                    && (best < 0 || Math.Abs(j - i) < Math.Abs(best - i)) && mine(j)) best = j;
+            if (best >= 0) To[i] = best;
+        }
+    }
+}
+
 public sealed class InventorySwapProgress
 {
     public readonly InventoryStamp BeforeFrom, BeforeTo;

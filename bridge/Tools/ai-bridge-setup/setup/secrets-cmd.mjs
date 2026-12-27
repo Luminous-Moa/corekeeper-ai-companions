@@ -12,7 +12,7 @@ import { gatesOpen, makeHome, cleanSecret, storeLine, cliDirOf } from './common.
 
 const claudeBinOf = (ctx) => ctx.bins.claude || C.claudeBin(cliDirOf(ctx));
 const codexBinOf = (ctx) => ctx.bins.codex || X.codexBin(cliDirOf(ctx));
-const KEYS = { anthropic: 'anthropic_key', openai: 'openai_key', gemini: 'gemini_key', celeris: 'celeris_key' };
+const KEYS = { anthropic: 'anthropic_key', openai: 'openai_key', gemini: 'gemini_key', celeris: 'celeris_key', liquid: 'liquid_key' };
 export const FORGET = { claude: 'claude', ...KEYS };
 
 // login claude: official `claude auth login` in the bridge's dedicated CLAUDE_CONFIG_DIR, then `claude auth status`.
@@ -63,7 +63,7 @@ export async function login(ctx, [what, ...rest]) {
   return what === 'claude' ? loginClaude(ctx) : loginCodex(ctx, rest);
 }
 
-// key anthropic|openai|gemini|celeris: the key pasted hidden and stored (not tried against the service).
+// key anthropic|openai|gemini|celeris|liquid: the key pasted hidden and stored (not tried against the service).
 export async function key(ctx, [what]) {
   if (!KEYS[what]) { ctx.out(`쓰는 법: setup.cmd key ${Object.keys(KEYS).join(' | ')}`); return 1; }
   if (!gatesOpen(ctx)) return 2;
@@ -73,7 +73,7 @@ export async function key(ctx, [what]) {
     const k = cleanSecret(v);
     if (k.length >= 10) {
       try { await putSecret(ctx.home, KEYS[what], k, { saved: ctx.today() }); } catch (e) { ctx.out(storeLine(ctx, e)); return 1; }
-      ctx.out(`${what} 키 저장됨(받은 날 ${ctx.today()}).`);
+      ctx.out(`${what} 키 저장됨(받은 날 ${ctx.today()}). 브리지가 켜져 있으면 다시 시작해 주세요.`);
       return 0;
     }
     ctx.out(i < 2 ? '키 꼴이 아닙니다(10자 이상). 다시 붙여 넣으세요.' : '키 꼴이 세 번 맞지 않아 그만둠.');
@@ -81,7 +81,7 @@ export async function key(ctx, [what]) {
   return 1;
 }
 
-// forget claude|anthropic|openai|gemini|celeris: logs out claude (and cleans any legacy claude_token) or drops one key.
+// forget claude|anthropic|openai|gemini|celeris|liquid: logs out claude (and cleans any legacy claude_token) or drops one key.
 export async function forget(ctx, [what]) {
   if (!FORGET[what]) { ctx.out(`쓰는 법: setup.cmd forget ${Object.keys(FORGET).join(' | ')}`); return 1; }
   if (what === 'claude') {

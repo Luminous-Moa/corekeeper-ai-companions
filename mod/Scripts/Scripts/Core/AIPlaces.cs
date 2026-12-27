@@ -53,7 +53,7 @@ public sealed class PlaceLine
     internal string FmtExtra;
 }
 
-public static class AIPlaces
+public static partial class AIPlaces
 {
     public const int MaxShapeTiles = int.MaxValue;       // §2.11: the cap of one rect / line (as gather's count)
     public const int PlacesMax = int.MaxValue;           // §2.6: lines of the report's places list
@@ -547,7 +547,7 @@ public static class AIPlaces
     }
 
     // can_do.craft groups kept within maxChars (the group names and the item texts); what does not fit is counted in more
-    public static List<(string where, List<string> items)> CapGroups(List<(string where, List<string> items)> groups, Func<string, string> textOf, int maxChars, ref int more)
+    public static List<(string where, List<string> items)> CapGroups(List<(string where, List<string> items)> groups, Func<string, string, string> textOf, int maxChars, ref int more)
     {
         var res = new List<(string, List<string>)>(); int used = 0;
         foreach (var g in groups)
@@ -556,7 +556,7 @@ public static class AIPlaces
             int head = g.where.Length + 6;
             foreach (var x in g.items)
             {
-                int len = (textOf(x) ?? "").Length + 3 + (items.Count == 0 ? head : 0);
+                int len = (textOf != null ? textOf(g.where, x) : x ?? "").Length + 3 + (items.Count == 0 ? head : 0);
                 if (used + len <= maxChars) { items.Add(x); used += len; } else more++;
             }
             if (items.Count > 0) res.Add((g.where, items));
@@ -692,27 +692,32 @@ public static class AIPlaces
         return res;
     }
 
-    // can_do.craft grouped by where it is made (§2.8): items in the order given (hand first, then stations nearest first),
-    // each item once (its first place); in a group the ones with all materials first, then some, then none; at most
-    // `max` in all, the rest counted in more.
+    // can_do.craft grouped by where it is made: each item keeps the place with the highest material readiness (2 > 1 > 0, ties keep first);
+    // within each group ready items come first, then partial, then none; at most `max` in all, the rest counted in more.
     public static List<(string where, List<string> items)> CraftGroups(List<(string where, string item, int have)> rows, int max, out int more)
     {
         more = 0;
-        var seen = new HashSet<string>();
+        var best = new Dictionary<string, (string where, int have, int idx)>(StringComparer.Ordinal);
         var order = new List<string>();
-        var g = new Dictionary<string, List<(string text, int have, int i)>>();
-        int idx = 0;
-        foreach (var r in rows)
+        var whereSeen = new HashSet<string>(StringComparer.Ordinal);
+        for (int i = 0; i < rows.Count; i++)
         {
-            if (!seen.Add(r.item)) continue;
-            if (!g.TryGetValue(r.where, out var l)) { g[r.where] = l = new List<(string, int, int)>(); order.Add(r.where); }
-            l.Add((r.item, r.have, idx++));
+            var r = rows[i];
+            if (whereSeen.Add(r.where)) order.Add(r.where);
+            if (!best.TryGetValue(r.item, out var cur) || r.have > cur.have)
+                best[r.item] = (r.where, r.have, i);
+        }
+        var g = new Dictionary<string, List<(string text, int have, int i)>>(StringComparer.Ordinal);
+        foreach (var kv in best)
+        {
+            if (!g.TryGetValue(kv.Value.where, out var l)) g[kv.Value.where] = l = new List<(string, int, int)>();
+            l.Add((kv.Key, kv.Value.have, kv.Value.idx));
         }
         var res = new List<(string, List<string>)>();
         int total = 0;
         foreach (var w in order)
         {
-            var l = g[w];
+            if (!g.TryGetValue(w, out var l)) continue;
             l.Sort((a, b) => a.have != b.have ? b.have.CompareTo(a.have) : a.i.CompareTo(b.i));   // have: 2 all, 1 some, 0 none
             var items = new List<string>();
             foreach (var x in l) { if (total < max) { items.Add(x.text); total++; } else more++; }

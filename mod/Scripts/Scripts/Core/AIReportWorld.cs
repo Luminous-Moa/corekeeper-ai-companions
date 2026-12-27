@@ -534,6 +534,7 @@ public sealed class CanDoCoreFacts
     public List<string> Gather = new List<string>();
     public List<CanDoCraftGroupFact> CraftGroups = new List<CanDoCraftGroupFact>();
     public int CraftMore;
+    public string CraftScope = "";
     public List<CanDoPlaceFact> Place = new List<CanDoPlaceFact>();
     public int PlaceMore;
     public List<string> StationsInView = new List<string>();
@@ -542,6 +543,8 @@ public sealed class CanDoCoreFacts
     public bool CanCook;
     public List<string> Hunt = new List<string>();
     public bool CanSleep;   // a visible bed that is mine or free
+    public bool CanExplore = true;
+    public string ExploreNote = "";
 }
 
 public sealed class PlaceOutpostFact
@@ -1503,9 +1506,6 @@ public static class AIReportWorld
         return true;
     }
 
-    public static string ShortCraftLine(IList<string> shortItems)
-        => shortItems == null || shortItems.Count == 0 ? "" : "재료 부족: " + string.Join(", ", shortItems);
-
     private static readonly Func<string, string> StandardEsc = AIReportStock.Esc;
 
     public static string CanDoObject4Zone(ReportWorldFacts w, bool canRecoverGrave, Func<string, string> esc)
@@ -1524,10 +1524,13 @@ public static class AIReportWorld
             }
             sb.Append("],");
         }
-        sb.Append('"').Append(AIGoalKinds.Of(GoalKind.Explore).WireName).Append("\":true,");
+        sb.Append('"').Append(AIGoalKinds.Of(GoalKind.Explore).WireName).Append("\":").Append(c.CanExplore ? "true," : "false,");
+        if (!c.CanExplore && !string.IsNullOrEmpty(c.ExploreNote))
+            sb.Append("\"explore_note\":\"").Append(E(esc, c.ExploreNote)).Append("\",");
         sb.Append('"').Append(AIGoalKinds.Of(GoalKind.Follow).WireName).Append("\":true,");
         sb.Append('"').Append(AIGoalKinds.Of(GoalKind.Goto).WireName).Append("\":true,");
         sb.Append('"').Append(AIGoalKinds.Of(GoalKind.Craft).WireName).Append("\":{");
+        bool hasShortGroups = false;
         if (c.CraftGroups != null)
         {
             bool firstGroup = true;
@@ -1535,54 +1538,68 @@ public static class AIReportWorld
             {
                 var g = c.CraftGroups[gi];
                 if (g == null) continue;
+                if (g.ShortItems != null && g.ShortItems.Count > 0) hasShortGroups = true;
+                if (g.Items == null || g.Items.Count == 0) continue;
                 if (!firstGroup) sb.Append(',');
                 firstGroup = false;
                 sb.Append('"').Append(E(esc, g.Where)).Append("\":[");
-                int written = 0;
-                if (g.Items != null)
+                for (int ii = 0; ii < g.Items.Count; ii++)
                 {
-                    for (int ii = 0; ii < g.Items.Count; ii++)
+                    if (ii > 0) sb.Append(',');
+                    var line = g.Items[ii];
+                    if (pieceSafeEsc)
                     {
-                        if (written > 0) sb.Append(',');
-                        written++;
-                        var line = g.Items[ii];
-                        if (pieceSafeEsc)
+                        sb.Append('"');
+                        if (line != null)
                         {
-                            sb.Append('"');
-                            if (line != null)
+                            sb.Append(E(esc, line.Item)).Append(": ");
+                            if (line.Mats == null || line.Mats.Count == 0)
                             {
-                                sb.Append(E(esc, line.Item)).Append(": ");
-                                if (line.Mats == null || line.Mats.Count == 0)
+                                sb.Append("재료 정보 없음");
+                            }
+                            else
+                            {
+                                for (int mi = 0; mi < line.Mats.Count; mi++)
                                 {
-                                    sb.Append("재료 정보 없음");
-                                }
-                                else
-                                {
-                                    for (int mi = 0; mi < line.Mats.Count; mi++)
-                                    {
-                                        if (mi > 0) sb.Append(", ");
-                                        var m = line.Mats[mi];
-                                        sb.Append(E(esc, m.Id)).Append(' ').Append(m.Have).Append('/').Append(m.Need);
-                                    }
+                                    if (mi > 0) sb.Append(", ");
+                                    var m = line.Mats[mi];
+                                    sb.Append(E(esc, m.Id)).Append(' ').Append(m.Have).Append('/').Append(m.Need);
                                 }
                             }
-                            sb.Append('"');
                         }
-                        else
-                        {
-                            sb.Append('"').Append(E(esc, line?.Text ?? "")).Append('"');
-                        }
+                        sb.Append('"');
                     }
-                }
-                if (g.ShortItems != null && g.ShortItems.Count > 0)
-                {
-                    if (written > 0) sb.Append(',');
-                    sb.Append('"').Append(E(esc, ShortCraftLine(g.ShortItems))).Append('"');
+                    else
+                    {
+                        sb.Append('"').Append(E(esc, line?.Text ?? "")).Append('"');
+                    }
                 }
                 sb.Append(']');
             }
         }
         sb.Append("},");
+        if (hasShortGroups)
+        {
+            sb.Append("\"craft_short\":{");
+            bool firstShort = true;
+            for (int gi = 0; gi < c.CraftGroups.Count; gi++)
+            {
+                var g = c.CraftGroups[gi];
+                if (g == null || g.ShortItems == null || g.ShortItems.Count == 0) continue;
+                if (!firstShort) sb.Append(',');
+                firstShort = false;
+                sb.Append('"').Append(E(esc, g.Where)).Append("\":[");
+                for (int si = 0; si < g.ShortItems.Count; si++)
+                {
+                    if (si > 0) sb.Append(',');
+                    sb.Append('"').Append(E(esc, g.ShortItems[si])).Append('"');
+                }
+                sb.Append(']');
+            }
+            sb.Append("},");
+        }
+        if (!string.IsNullOrEmpty(c.CraftScope))
+            sb.Append("\"craft_scope\":\"").Append(E(esc, c.CraftScope)).Append("\",");
         if (c.CraftMore > 0) sb.Append("\"craft_more\":").Append(c.CraftMore).Append(',');
         sb.Append('"').Append(AIGoalKinds.Of(GoalKind.Place).WireName).Append("\":[");
         if (c.Place != null)
@@ -1740,16 +1757,22 @@ public static class AIReportWorld
         var c = w?.CanDo ?? new CanDoCoreFacts();
         var gather = c.Gather ?? new List<string>();
         var craftParts = new List<string>();
+        var craftShortParts = new List<string>();
         if (c.CraftGroups != null)
         {
             foreach (var g in c.CraftGroups)
             {
                 if (g == null) continue;
-                var items = g.Items ?? new List<CraftRecipeLine>();
-                var rendered = items.ConvertAll(x => $"\"{E(esc, x?.Text ?? "")}\"");
+                if (g.Items != null && g.Items.Count > 0)
+                {
+                    var rendered = g.Items.ConvertAll(x => $"\"{E(esc, x?.Text ?? "")}\"");
+                    craftParts.Add($"\"{E(esc, g.Where)}\":[{string.Join(",", rendered)}]");
+                }
                 if (g.ShortItems != null && g.ShortItems.Count > 0)
-                    rendered.Add($"\"{E(esc, ShortCraftLine(g.ShortItems))}\"");
-                craftParts.Add($"\"{E(esc, g.Where)}\":[{string.Join(",", rendered)}]");
+                {
+                    var shortRendered = g.ShortItems.ConvertAll(x => $"\"{E(esc, x)}\"");
+                    craftShortParts.Add($"\"{E(esc, g.Where)}\":[{string.Join(",", shortRendered)}]");
+                }
             }
         }
         var placeParts = (c.Place ?? new List<CanDoPlaceFact>()).ConvertAll(p => $"\"{E(esc, $"{p.Item}:{p.Count}")}\"");
@@ -1764,10 +1787,13 @@ public static class AIReportWorld
 
         return $"\"can_do\":{{"
             + $"\"{AIGoalKinds.Of(GoalKind.Gather).WireName}\":[{string.Join(",", gather.ConvertAll(x => $"\"{x}\""))}],"
-            + $"\"{AIGoalKinds.Of(GoalKind.Explore).WireName}\":true,"
+            + $"\"{AIGoalKinds.Of(GoalKind.Explore).WireName}\":{(c.CanExplore ? "true" : "false")},"
+            + (!c.CanExplore && !string.IsNullOrEmpty(c.ExploreNote) ? $"\"explore_note\":\"{E(esc, c.ExploreNote)}\"," : "")
             + $"\"{AIGoalKinds.Of(GoalKind.Follow).WireName}\":true,"
             + $"\"{AIGoalKinds.Of(GoalKind.Goto).WireName}\":true,"
             + $"\"{AIGoalKinds.Of(GoalKind.Craft).WireName}\":{{{string.Join(",", craftParts)}}},"
+            + (craftShortParts.Count > 0 ? $"\"craft_short\":{{{string.Join(",", craftShortParts)}}}," : "")
+            + (!string.IsNullOrEmpty(c.CraftScope) ? $"\"craft_scope\":\"{E(esc, c.CraftScope)}\"," : "")
             + $"\"craft_more\":{c.CraftMore},"
             + $"\"{AIGoalKinds.Of(GoalKind.Place).WireName}\":[{string.Join(",", placeParts)}],"
             + $"\"place_more\":{c.PlaceMore},"

@@ -352,6 +352,7 @@ internal static class AIReportWorldGather
                 Gather = f.Gather ?? new List<string>(),
                 CraftGroups = f.CraftGroups ?? new List<CanDoCraftGroupFact>(),
                 CraftMore = f.CraftMore,
+                CraftScope = f.CraftScope ?? "",
                 Place = placeList,
                 PlaceMore = f.PlaceMore,
                 StationsInView = f.NearStationKeys ?? new List<string>(),
@@ -360,6 +361,8 @@ internal static class AIReportWorldGather
                 CanCook = f.CookSnap != null && f.CookSnap.CanCook,
                 Hunt = f.HuntTargets ?? new List<string>(),
                 CanSleep = f.CanSleep,
+                CanExplore = f.CanExplore,
+                ExploreNote = f.ExploreNote ?? "",
             },
         };
     }

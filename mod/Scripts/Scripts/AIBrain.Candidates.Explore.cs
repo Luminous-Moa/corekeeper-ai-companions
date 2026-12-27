@@ -317,7 +317,7 @@ public static partial class AIBrain
         private bool _judgedNow;
         private string BlindDigWhy()
         {
-            if (!_judgedNow || !AIBrain.ExploreBlindWanted(lCraft, _judgedNow)) return null;
+            if (!_judgedNow || !AIBrain.ExploreBlindWanted(lCraft, _judgedNow, server, player)) return null;
             if (JudgeWalk.New) return "열린 길 밖의 안 본 땅으로 뚫고 나아감";
             if (lDigExplore.Exists(c => c.exploreDig != 0)) return "가까운 파기 외에 더 먼 안 본 땅 끝으로 나아감";
             return "걸어서 갈 새 곳도, 지도 판정의 파는 길(본 땅까지 벽·메우기 4칸·30칸 안)도 없음";
@@ -396,11 +396,9 @@ public static partial class AIBrain
                 }
             }
             AIBrain.MoveCommonJudgeTrapped(trapped, judged: true);
-            (int x, int y)? toward = Goal.kind == GoalKind.Follow && _followHost.Known && !_followHost.Visible
-                ? ((int)math.round(_followHost.X), (int)math.round(_followHost.Y))
-                : Goal.kind == GoalKind.Gather && AIBrain.GatherScriptInCharge
-                    ? AIBrain.GatherExploreToward(lRemember, o.pos.xz, Time.realtimeSinceStartup)
-                    : ((int, int)?)null;
+            (int x, int y)? toward = Goal.kind == GoalKind.Gather && AIBrain.GatherScriptInCharge
+                ? AIBrain.GatherExploreToward(lRemember, o.pos.xz, Time.realtimeSinceStartup)
+                : ((int, int)?)null;
             var picked = AIExploreJudge.Pick(digs, wayOut, look.Walk.New, d =>
             {
                 string k = AIExploreJudge.DigKey(d);
@@ -454,7 +452,12 @@ public static partial class AIBrain
                 catch (Exception e) { AIPlayerSpikeMod.LogError("brain: closed-space check failed", e); }
             }
             // Observed-map judge digs (within wall/fill limit and step radius); frontier dig-out runs afterward to supply longer-range unseen ends alongside them.
-            AIBrain.MoveCommonJudgeTrapped(false);   // 이동 갇힘 파나감: not trapped until this build's verdict says so (JudgeDigs below; none ran: as before)
+            AIBrain.MoveCommonJudgeTrapped(false);
+            if (AIBrain.MoveScriptInCharge)
+            {
+                foreach (var step in EvaluateDestWalkRiskSteps(lCraft)) yield return step;
+                foreach (var step in EvaluateDestWalkRiskSteps(lFollow)) yield return step;
+            }
             if (AIExploreJudge.DigsOffered(Goal.kind == GoalKind.Explore, digOutWhy != null))
             {
                 try { using (AIFrameProf.S("cand.judge")) JudgeDigs(digOutWhy != null || AIBrain.MoveScriptWayOut); }
@@ -478,7 +481,7 @@ public static partial class AIBrain
             }
             // 이동탐험 커밋 5 (설계 2-0): a goto / home / grave step the move rules are in charge of, with no walk to the destination
             // in this build (or the rules want a way out) — the same dig choices, for digging toward the destination
-            else if (AIBrain.MoveScriptDestDigs(lCraft))
+            else if (AIBrain.MoveScriptDestDigs(lCraft, server, player))
             {
                 try { using (AIFrameProf.S("cand.judge")) JudgeDigs(AIBrain.MoveScriptWayOut); }
                 catch (Exception e) { AIPlayerSpikeMod.LogError("brain: explore judge (move rules) failed", e); }
@@ -489,8 +492,11 @@ public static partial class AIBrain
                 catch (Exception e) { AIPlayerSpikeMod.LogError("brain: explore judge (follow rules) failed", e); }
             }
             S._blindPending = false; S._blindNote = ""; S._blindOpen = false;
-            string digOutTargetWhy = digOutWhy ?? BlindDigWhy();
+            // an exploration's far walk is not let go for a dig: the ends to dig to are not searched while it runs
+            string digOutTargetWhy = cur is TunnelSkill walking && walking.IsFarWalk && Goal.kind == GoalKind.Explore && !AIBrain.DestApproachOn ? null : digOutWhy ?? BlindDigWhy();
             foreach (var step in DigOutSteps(digOutTargetWhy, digOutWhy != null)) yield return step;
+            try { AIFarExplore.AddRow(server, player, lDigExplore, curKey); }
+            catch (Exception e) { AIPlayerSpikeMod.LogError("brain: far exploration row failed", e); }
             yield return 0;
         }
     }

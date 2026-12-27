@@ -3,7 +3,7 @@
 // carries effort. Implicit caching is automatic on Gemini 2.5+/4 models (no explicit cache creation call).
 // Credentials and endpoint are passed directly in code so environment variables (GEMINI_API_KEY, GOOGLE_API_KEY) never
 // influence the request; the key is sent in the x-goog-api-key header (never in the URL) and masked in all error text.
-import { result, validMs } from './result.mjs';
+import { result, badLimit, BAD_LIMIT } from './result.mjs';
 
 export const BASE_URL = 'https://generativelanguage.googleapis.com/v1beta';
 const WHO = 'Gemini API', KEY_CMD = 'setup.cmd key gemini';
@@ -87,12 +87,12 @@ function classifyHttpError(status, statusText, rawText) {
 
 // One call. Resolves {ok, text, usage, error, detail, detail_raw}; never throws. fetch: tests only.
 export async function call({ model, effort, system, turn, turnPrefix = '', session = null, timeoutMs, signal, key, fetch: fetchFn = globalThis.fetch } = {}) {
-  if (!validMs(timeoutMs)) return result({ error: 'spawn', detail: 'spawn: 시간 한도 없음' }, key);
+  if (badLimit(timeoutMs)) return result({ error: 'spawn', detail: `spawn: ${BAD_LIMIT}` }, key);
   if (typeof key !== 'string' || !key) return result({ error: 'login', detail: `not logged in: ${WHO} 키 없음 — ${KEY_CMD}` }, key);
   if (typeof fetchFn !== 'function') return result({ error: 'spawn', detail: `spawn: ${WHO} fetch 없음` }, key);
   const ac = new AbortController();
   let timedOut = false;
-  const timer = setTimeout(() => {
+  const timer = timeoutMs === undefined ? null : setTimeout(() => {
     timedOut = true;
     ac.abort(new DOMException('The operation was aborted due to timeout', 'TimeoutError'));
   }, Math.min(timeoutMs, 2147483647));

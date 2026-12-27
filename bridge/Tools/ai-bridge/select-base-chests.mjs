@@ -31,6 +31,7 @@ export const BASE_CHEST_DO = new Set([
   'maintain',
   'sort_chest',
   'look',
+  'pickup',
 ]);
 
 const EXPAND_GROUPS = new Set(['mineral', 'material', 'food']);

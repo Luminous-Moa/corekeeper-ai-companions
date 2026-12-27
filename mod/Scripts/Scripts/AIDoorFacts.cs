@@ -50,7 +50,10 @@ public static class AIDoorFacts
         if (em.HasComponent<SwapColliderCD>(e) && em.GetComponentData<SwapColliderCD>(e).swap)
             return true;
         if (em.HasComponent<ChangeVariationWhenContainingObjectCD>(e))
-            return od.variation == em.GetComponentData<ChangeVariationWhenContainingObjectCD>(e).variationToChangeTo;
+        {
+            var cv = em.GetComponentData<ChangeVariationWhenContainingObjectCD>(e);
+            return AIDoorPass.IsContainingObjectDoorOpen(od.variation, cv.variationToChangeTo, cv.reinstantiateToNewObjectId != ObjectID.None);
+        }
         return AIDoorPass.IsOpen(od.variation);
     }
 
@@ -137,8 +140,11 @@ public static class AIDoorFacts
         return res;
     }
 
-    // Full ECS door facts per tile within Chebyshev radius (last entity per tile).
+    // Full ECS door facts per tile within Chebyshev radius (last entity per tile), filtered by viewer sight when provided.
     public static Dictionary<int2, DoorFact> InWindowFactsLastByTile(World server, int2 center, int radius)
+        => InWindowFactsLastByTile(server, center, radius, null);
+
+    public static Dictionary<int2, DoorFact> InWindowFactsLastByTile(World server, int2 center, int radius, float3? viewerPos)
     {
         var res = new Dictionary<int2, DoorFact>();
         var em = server.EntityManager;
@@ -149,15 +155,16 @@ public static class AIDoorFacts
                 {
                     int2 t = AIBody.TileOf(em.GetComponentData<LocalTransform>(e).Position);
                     if (math.abs(t.x - center.x) > radius || math.abs(t.y - center.y) > radius) continue;
+                    if (viewerPos.HasValue && !AIVision.CanSee(viewerPos.Value, (float2)t)) continue;
                     var od = em.GetComponentData<ObjectDataCD>(e);
                     res[t] = ReadFact(em, e, t, od);
                 }
         return res;
     }
 
-    public static DoorFact? FirstAt(World server, int2 tile) => FirstAt(server, tile, false, null);
+    public static DoorFact? FirstAt(World server, int2 tile) => FirstAt(server, tile, false, null, null, default);
 
-    public static DoorFact? FirstAt(World server, int2 tile, bool withCircuit, int2? reachFrom = null)
+    public static DoorFact? FirstAt(World server, int2 tile, bool withCircuit, int2? reachFrom = null, float3? viewerPos = null, Entity player = default)
     {
         var em = server.EntityManager;
         using (var q = em.CreateEntityQuery(ComponentType.ReadOnly<ObjectDataCD>(), ComponentType.ReadOnly<LocalTransform>()))
@@ -168,8 +175,25 @@ public static class AIDoorFacts
                 float3 p = em.GetComponentData<LocalTransform>(e).Position;
                 if (!math.all(AIBody.TileOf(p) == tile)) continue;
                 var od = em.GetComponentData<ObjectDataCD>(e);
+                if (withCircuit && viewerPos.HasValue && !AIVision.CanSee(viewerPos.Value, (float2)tile))
+                {
+                    return new DoorFact
+                    {
+                        Entity = e,
+                        Id = od.objectID,
+                        Tile = tile,
+                        Variation = od.variation,
+                        Kind = ClassifyKind(em, e),
+                        IsOpen = false,
+                        IsPowered = false,
+                        IsActivating = false,
+                        IsIndestructible = false,
+                        CircuitInspected = true,
+                        CircuitNote = "시야 밖이라 상태·회로 미확인",
+                    };
+                }
                 var fact = ReadFact(em, e, tile, od);
-                if (withCircuit) InspectCircuit(server, ref fact, reachFrom);
+                if (withCircuit) InspectCircuit(server, ref fact, reachFrom, viewerPos, player);
                 return fact;
             }
         return null;
@@ -192,11 +216,19 @@ public static class AIDoorFacts
         return openDoors;
     }
 
-    // Traverses connected circuit tiles/entities (up to ElectricityMaxSpreadLength) to locate proximity auto triggers
-    // and collect factual circuit clues (switches, power sources, protection) without operating any switch.
-    public static void InspectCircuit(World server, ref DoorFact fact, int2? reachFrom = null)
+    private delegate bool TileWalkCheck(int2 tile, out bool hitObjBlock);
+
+    // Traverses connected circuit tiles/entities in view (up to ElectricityMaxSpreadLength) to locate proximity auto triggers
+    // and collect factual circuit clues without peeking unobserved tiles or operating any switch.
+    public static void InspectCircuit(World server, ref DoorFact fact, int2? reachFrom = null, float3? viewerPos = null, Entity player = default)
     {
         fact.CircuitInspected = true;
+        bool InView(int2 tile) => !viewerPos.HasValue || AIVision.CanSee(viewerPos.Value, (float2)tile);
+        if (!InView(fact.Tile))
+        {
+            fact.CircuitNote = "시야 밖이라 상태·회로 미확인";
+            return;
+        }
         if (fact.Kind == DoorKind.KeyLocked)
         {
             fact.CircuitNote = fact.IsIndestructible ? "열쇠·장치 잠금, 보호 구역" : "열쇠·장치 잠금";
@@ -224,6 +256,7 @@ public static class AIDoorFacts
                     if (em.HasComponent<EntityDestroyedCD>(e) && em.IsComponentEnabled<EntityDestroyedCD>(e)) continue;
                     int2 t = AIBody.TileOf(em.GetComponentData<LocalTransform>(e).Position);
                     if (math.abs(t.x - fact.Tile.x) > maxDist || math.abs(t.y - fact.Tile.y) > maxDist) continue;
+                    if (!InView(t)) continue;
                     if (!elecByTile.TryGetValue(t, out var list)) elecByTile[t] = list = new List<Entity>(1);
                     list.Add(e);
                 }
@@ -239,6 +272,7 @@ public static class AIDoorFacts
                     if (em.HasComponent<EntityDestroyedCD>(e) && em.IsComponentEnabled<EntityDestroyedCD>(e)) continue;
                     var conn = em.GetComponentData<ElectricityConnectionCD>(e);
                     if (math.abs(conn.position.x - fact.Tile.x) > maxDist || math.abs(conn.position.y - fact.Tile.y) > maxDist) continue;
+                    if (!InView(conn.position)) continue;
                     if (!connByTile.TryGetValue(conn.position, out var prev) || (conn.prioritize && !prev.prioritize))
                         connByTile[conn.position] = conn;
                 }
@@ -252,10 +286,11 @@ public static class AIDoorFacts
                 {
                     var e = pents[i];
                     if (em.HasComponent<EntityDestroyedCD>(e) && em.IsComponentEnabled<EntityDestroyedCD>(e)) continue;
-                    if (em.GetComponentData<PseudoTileCD>(e).tileType != TileType.circuitPlate) continue;
                     int2 t = AIBody.TileOf(em.GetComponentData<LocalTransform>(e).Position);
-                    if (math.abs(t.x - fact.Tile.x) <= maxDist && math.abs(t.y - fact.Tile.y) <= maxDist)
-                        pseudoCircuits.Add(t);
+                    if (math.abs(t.x - fact.Tile.x) > maxDist || math.abs(t.y - fact.Tile.y) > maxDist) continue;
+                    if (!InView(t)) continue;
+                    if (em.GetComponentData<PseudoTileCD>(e).tileType != TileType.circuitPlate) continue;
+                    pseudoCircuits.Add(t);
                 }
             }
 
@@ -272,6 +307,7 @@ public static class AIDoorFacts
 
             bool hasUnreachTrig = false;
             int2 unreachTrigTile = default;
+            bool trigBlockedByObj = false;
 
             bool hasSwitch = false;
             int2 switchTile = default;
@@ -281,12 +317,43 @@ public static class AIDoorFacts
             bool hasSource = false;
             int2 sourceTile = default;
 
+            bool circuitStoppedAtViewEdge = false;
+
+            HashSet<int2> blockedInView = null;
+            if (player != Entity.Null)
+            {
+                try { blockedInView = AIObjects.BlockedInView(server, player, out _); }
+                catch { blockedInView = null; }
+            }
+            var shut = new HashSet<int2> { fact.Tile };
+            var openDoors = new HashSet<int2>();
+            var nearDoors = InWindowFactsLastByTile(server, fact.Tile, 16, viewerPos);
+            foreach (var kv in nearDoors)
+            {
+                if (!kv.Value.IsOpen) shut.Add(kv.Key);
+                else openDoors.Add(kv.Key);
+            }
+            bool CanWalk(int2 tile, out bool hitObjBlock)
+            {
+                hitObjBlock = false;
+                if (shut.Contains(tile)) return false;
+                bool inView = InView(tile);
+                bool liveWalk = inView && tr.Walkable(tile);
+                bool liveObjBlocked = inView && blockedInView != null && blockedInView.Contains(tile)
+                    && !openDoors.Contains(tile)
+                    && (!reachFrom.HasValue || !math.all(tile == reachFrom.Value));
+                if (inView && liveWalk && liveObjBlocked) hitObjBlock = true;
+                bool obsWalk = !inView && AITravel.KnownWalkable(tile);
+                return AIDoorPass.CanWalkTriggerReachTile(inView, liveWalk, liveObjBlocked, obsWalk);
+            }
+
             HashSet<int2> reachSet = null;
             List<int2> approachTiles = null;
+            bool floodUncertain = false;
             if (reachFrom.HasValue)
             {
-                reachSet = LocalReachWithoutDoor(tr, server, reachFrom.Value, fact.Tile);
-                approachTiles = CollectApproachTiles(tr, fact.Tile, reachFrom.Value, reachSet);
+                reachSet = LocalReachWithoutDoor(reachFrom.Value, fact.Tile, viewerPos, InView, CanWalk, shut, out floodUncertain);
+                approachTiles = CollectApproachTiles(CanWalk, fact.Tile, reachFrom.Value, reachSet);
             }
 
             // Direction order matches Pug.Automation.ElectricityDirection: East(0), North(1), South(2), West(3); opposite is 3 - k.
@@ -314,7 +381,7 @@ public static class AIDoorFacts
                                 float3 rawPos = em.GetComponentData<LocalTransform>(e).Position + nb.offset;
                                 int2 rawTile = AIBody.TileOf(rawPos);
                                 float rad = math.max(0.50f, nb.radius);
-                                if (TryPickTriggerStand(tr, rawPos.xz, rawTile, rad, fact.Tile, reachSet, approachTiles, out int2 standTile))
+                                if (TryPickTriggerStand(CanWalk, rawPos.xz, rawTile, rad, fact.Tile, reachSet, approachTiles, out int2 standTile, out bool thisTrigObjBlocked))
                                 {
                                     float score = math.distance((float2)standTile, (float2)fact.Tile);
                                     if (score < bestTrigScore)
@@ -327,10 +394,14 @@ public static class AIDoorFacts
                                             : math.clamp(rad - math.distance((float2)standTile, rawPos.xz), 0.40f, 0.65f);
                                     }
                                 }
-                                else if (!hasUnreachTrig)
+                                else
                                 {
-                                    hasUnreachTrig = true;
-                                    unreachTrigTile = rawTile;
+                                    if (!hasUnreachTrig)
+                                    {
+                                        hasUnreachTrig = true;
+                                        unreachTrigTile = rawTile;
+                                    }
+                                    if (thisTrigObjBlocked) trigBlockedByObj = true;
                                 }
                             }
                         }
@@ -369,6 +440,11 @@ public static class AIDoorFacts
                         && curConn.direction == (ElectricityDirectionMask)(1 << k))
                         continue;
                     int2 nt = cur.t + dirs[k];
+                    if (!InView(nt))
+                    {
+                        circuitStoppedAtViewEdge = true;
+                        continue;
+                    }
                     if (visited.Contains(nt)) continue;
                     bool hasNtConn = connByTile.TryGetValue(nt, out var ntConn);
                     if (hasNtConn && ntConn.direction != ElectricityDirectionMask.All
@@ -388,14 +464,14 @@ public static class AIDoorFacts
                 fact.TriggerRadius = bestTrigRadius;
             }
 
-            var parts = new List<string>(4);
-            parts.Add(fact.IsPowered ? "전원 켜짐" : "전원 꺼짐");
-            if (hasReachTrig) parts.Add($"근접 감지기 ({bestTrigTile.x},{bestTrigTile.y})");
-            else if (hasUnreachTrig) parts.Add($"근접 감지기 ({unreachTrigTile.x},{unreachTrigTile.y}) 반대쪽");
-            if (hasSwitch) parts.Add($"연결된 스위치 ({switchTile.x},{switchTile.y}) {(switchOff ? "꺼짐" : "켜짐")}");
-            else if (!fact.IsPowered) parts.Add(hasSource ? $"전원 ({sourceTile.x},{sourceTile.y})" : "연결된 전원 없음");
-            if (fact.IsIndestructible) parts.Add("보호 구역");
-            fact.CircuitNote = string.Join(", ", parts);
+            bool unreachUncertain = floodUncertain || trigBlockedByObj || (blockedInView != null && blockedInView.Contains(unreachTrigTile));
+            fact.CircuitNote = AIDoorPass.FormatAutoCircuitNote(
+                fact.IsPowered, fact.IsIndestructible,
+                hasReachTrig, bestTrigTile.x, bestTrigTile.y,
+                hasUnreachTrig, unreachTrigTile.x, unreachTrigTile.y, unreachUncertain,
+                hasSwitch, switchTile.x, switchTile.y, switchOff,
+                hasSource, sourceTile.x, sourceTile.y,
+                circuitStoppedAtViewEdge);
         }
         catch (Exception e)
         {
@@ -414,23 +490,28 @@ public static class AIDoorFacts
         return false;
     }
 
-    private static HashSet<int2> LocalReachWithoutDoor(AITileReader tr, World server, int2 from, int2 doorTile)
+    private static HashSet<int2> LocalReachWithoutDoor(
+        int2 from, int2 doorTile, float3? viewerPos, Func<int2, bool> inView, TileWalkCheck canWalk, HashSet<int2> shut, out bool floodUncertain)
     {
-        var shut = new HashSet<int2> { doorTile };
-        var nearDoors = InWindowFactsLastByTile(server, doorTile, 12);
-        foreach (var kv in nearDoors)
-            if (!kv.Value.IsOpen) shut.Add(kv.Key);
-
         int minX = math.min(from.x, doorTile.x) - 8;
         int maxX = math.max(from.x, doorTile.x) + 8;
         int minY = math.min(from.y, doorTile.y) - 8;
         int maxY = math.max(from.y, doorTile.y) + 8;
+        if (viewerPos.HasValue)
+        {
+            var vr = AIVision.ViewRect(viewerPos.Value);
+            minX = math.min(minX, vr.X0);
+            maxX = math.max(maxX, vr.X1);
+            minY = math.min(minY, vr.Y0);
+            maxY = math.max(maxY, vr.Y1);
+        }
 
+        floodUncertain = false;
         var reached = new HashSet<int2>();
         var q = new Queue<int2>();
         if (!shut.Contains(from)) { reached.Add(from); q.Enqueue(from); }
         int2[] dirs = { new int2(1, 0), new int2(-1, 0), new int2(0, 1), new int2(0, -1) };
-        int limit = 450;
+        int limit = 900;
         while (q.Count > 0 && reached.Count < limit)
         {
             var cur = q.Dequeue();
@@ -439,11 +520,16 @@ public static class AIDoorFacts
                 int2 nt = cur + dirs[i];
                 if (nt.x < minX || nt.x > maxX || nt.y < minY || nt.y > maxY) continue;
                 if (reached.Contains(nt) || shut.Contains(nt)) continue;
-                if (!tr.Walkable(nt)) continue;
+                if (!canWalk(nt, out bool hitObj))
+                {
+                    if (hitObj || (!inView(nt) && !AITravel.Known(nt))) floodUncertain = true;
+                    continue;
+                }
                 reached.Add(nt);
                 q.Enqueue(nt);
             }
         }
+        if (reached.Count >= limit) floodUncertain = true;
         return reached;
     }
 
@@ -451,23 +537,24 @@ public static class AIDoorFacts
         => elec.blocksElectricity
            || (elec.blocksElectricityOnSpecificVariation && od.variation == elec.blocksElectricityOnSpecificVariationValue);
 
-    private static List<int2> CollectApproachTiles(AITileReader tr, int2 doorTile, int2 reachFrom, HashSet<int2> reachSet)
+    private static List<int2> CollectApproachTiles(TileWalkCheck canWalk, int2 doorTile, int2 reachFrom, HashSet<int2> reachSet)
     {
         var list = new List<int2>(4);
         int2[] card = { new int2(1, 0), new int2(-1, 0), new int2(0, 1), new int2(0, -1) };
         for (int i = 0; i < card.Length; i++)
         {
             int2 n = doorTile + card[i];
-            if (tr.Walkable(n) && (reachSet == null || reachSet.Contains(n)))
+            if (canWalk(n, out _) && (reachSet == null || reachSet.Contains(n)))
                 list.Add(n);
         }
-        if (math.distance((float2)reachFrom, (float2)doorTile) <= 2.2f && !math.all(reachFrom == doorTile) && tr.Walkable(reachFrom) && !list.Contains(reachFrom))
+        if (math.distance((float2)reachFrom, (float2)doorTile) <= 2.2f && !math.all(reachFrom == doorTile) && canWalk(reachFrom, out _) && !list.Contains(reachFrom))
             list.Add(reachFrom);
         return list;
     }
 
-    private static bool LineWalkable(AITileReader tr, int2 from, int2 to, int2 doorTile, HashSet<int2> reachSet)
+    private static bool LineWalkable(TileWalkCheck canWalk, int2 from, int2 to, int2 doorTile, HashSet<int2> reachSet, out bool hitObjBlock)
     {
+        hitObjBlock = false;
         if (math.all(from == to)) return true;
         float dist = math.distance((float2)from, (float2)to);
         int steps = math.max(1, (int)math.ceil(dist / 0.25f));
@@ -476,30 +563,45 @@ public static class AIDoorFacts
             float t = i / (float)steps;
             int2 c = new int2((int)math.round(math.lerp(from.x, to.x, t)), (int)math.round(math.lerp(from.y, to.y, t)));
             if (math.all(c == doorTile)) return false;
-            if (!tr.Walkable(c)) return false;
+            if (!canWalk(c, out bool stepObj))
+            {
+                if (stepObj) hitObjBlock = true;
+                return false;
+            }
             if (reachSet != null && !reachSet.Contains(c)) return false;
         }
         return true;
     }
 
-    private static bool TryPickTriggerStand(AITileReader tr, float2 rawPosXZ, int2 rawTile, float radius, int2 doorTile, HashSet<int2> reachSet, List<int2> approachTiles, out int2 standTile)
+    private static bool TryPickTriggerStand(
+        TileWalkCheck canWalk, float2 rawPosXZ, int2 rawTile, float radius, int2 doorTile, HashSet<int2> reachSet, List<int2> approachTiles, out int2 standTile, out bool trigBlockedByObj)
     {
         standTile = rawTile;
+        trigBlockedByObj = false;
+        bool anyObjBlock = false;
         bool DirectReachable(int2 u)
         {
-            if (math.all(u == doorTile) || !tr.Walkable(u)) return false;
+            if (math.all(u == doorTile)) return false;
+            if (!canWalk(u, out bool tileObj))
+            {
+                if (tileObj) anyObjBlock = true;
+                return false;
+            }
             if (reachSet != null && !reachSet.Contains(u)) return false;
             if (approachTiles != null)
             {
                 if (approachTiles.Count == 0) return false;
                 for (int i = 0; i < approachTiles.Count; i++)
-                    if (LineWalkable(tr, approachTiles[i], u, doorTile, reachSet)) return true;
+                {
+                    if (LineWalkable(canWalk, approachTiles[i], u, doorTile, reachSet, out bool lineObj)) return true;
+                    if (lineObj) anyObjBlock = true;
+                }
                 return false;
             }
             return true;
         }
         if (math.distance((float2)rawTile, rawPosXZ) <= math.max(0.50f, radius - 0.15f) && DirectReachable(rawTile)) return true;
-        if (radius <= 0.7f) return false;
+        if (radius <= 0.7f) { trigBlockedByObj = anyObjBlock; return false; }
         int r = (int)math.floor(math.min(4f, radius - 0.15f));
         float best = float.MaxValue;
         bool found = false;
@@ -512,6 +614,7 @@ public static class AIDoorFacts
                 float dDoor = math.distance((float2)u, (float2)doorTile);
                 if (dDoor < best) { best = dDoor; standTile = u; found = true; }
             }
+        trigBlockedByObj = !found && anyObjBlock;
         return found;
     }
 }

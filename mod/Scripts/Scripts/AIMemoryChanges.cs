@@ -13,8 +13,11 @@ internal sealed class AIMemoryChanges
     internal readonly List<(int2 tile, ObjectID? before, ObjectID? after)> Ores = new List<(int2, ObjectID?, ObjectID?)>();
     // every ore wall in view this tick, changed or not (the database's last_seen, its kind and tileset)
     internal readonly List<(int2 tile, ObjectID ore, int tileset)> OresSeen = new List<(int2, ObjectID, int)>();
-    // Immune ore walls seen in view this tick that were not already in _ores (clears legacy present rows in SQLite once per session).
-    internal readonly List<(int2 tile, ObjectID ore)> ImmuneOres = new List<(int2, ObjectID)>();
+    // Ore walls in view that cannot be damaged. known: the memory held the ore until this tick; else its present row in the database, if
+    // there is one, is cleared once per session. The ore is still there: it is not one that went.
+    internal readonly List<(int2 tile, ObjectID ore, bool known)> ImmuneOres = new List<(int2, ObjectID, bool)>();
+    // Remembered ores forgotten because a teammate saw them go: this member did not see it itself.
+    internal readonly List<(int2 tile, ObjectID ore)> SharedGoneOres = new List<(int2, ObjectID)>();
     // Absence follows two visible misses; an entity is available only on a sighting.
     internal readonly List<(int2 tile, ObjectID kind, Entity entity)> StationsSeen = new List<(int2, ObjectID, Entity)>();
     internal readonly List<(int2 tile, ObjectID kind)> StationsGone = new List<(int2, ObjectID)>();
@@ -25,6 +28,12 @@ internal sealed class AIMemoryChanges
     // (two scans with the footprint in view without it)
     internal readonly List<(int2 tile, ObjectID kind, int2 size)> FindsSeen = new List<(int2, ObjectID, int2)>();
     internal readonly List<(int2 tile, ObjectID kind)> FindsGone = new List<(int2, ObjectID)>();
+
+    // A remembered ore seen no longer there, or seen in a wall that cannot be damaged.
+    internal void LostOre(int2 tile, ObjectID ore, bool immune)
+    {
+        if (immune) ImmuneOres.Add((tile, ore, true)); else Ores.Add((tile, ore, null));
+    }
 
     // An owned pot may also be a crafting station. The two memories still update independently.
     internal void SawStation(int2 tile, ObjectID kind, Entity entity)

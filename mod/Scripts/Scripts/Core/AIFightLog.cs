@@ -1,8 +1,8 @@
 // AIFightLog — what the upper LLM is told about fights (자연어 명령, 2026-11-05 user decisions 3·4). Unity-free
 // (Tools/core-tests). The fight itself (hit, dodge, retreat, eat) is the action model's; the upper LLM decides what to
 // do after it. One log per character:
-//   - every fight AIExperience records (an enemy within 7 tiles on screen, ended when none for 5 s) with its enemies,
-//     the enemies that fell in view (who hit them is not known), downs, damage taken, health at the end;
+//   - every fight AIExperience records (one stretch of being engaged: AIFightSpan) with its enemies, the enemies that fell in
+//     it (who hit them is not known), downs, damage taken, health when it was last engaged;
 //   - a tally per enemy kind over the character's whole record in this world (fights, fights with a down), filled
 //     from the saved fight events once and then from each new fight.
 // ShouldReport: a fight that ended below half health or with a down calls the upper LLM once (fight_end); other
@@ -14,9 +14,9 @@ using System.Text;
 public sealed class FightRecord
 {
     public long Id;
-    public long Unix;                                  // wall-clock UTC seconds when it ended (0 for legacy records)
+    public long Unix;                                  // wall-clock UTC seconds when it was last engaged (0 for legacy records)
     public long TimelineSeq;                           // process-wide sequence when recorded (0 for legacy records)
-    public float At;                                   // when it ended (the caller's clock)
+    public float At;                                   // when it was last engaged (the caller's clock)
     public Dictionary<string, int> Enemies = new Dictionary<string, int>();   // kind -> most seen at once
     public Dictionary<string, int> Fell = new Dictionary<string, int>();      // kind -> fell in view during the fight
     public int Downs, Damage, EndHp, MaxHp;
@@ -182,24 +182,26 @@ public sealed class AIFightLog
             fell = "쓰러진 적 " + string.Join(", ", fellParts) + "(누가 쳤는지 모름)";
         }
         string past = string.Join(", ", pastParts);
-        return $"{(int)(now - at)}초 전 끝, {secs:F0}초: {foes}. {fell}. 나 쓰러짐 {downs}번, 받은 피해 {damage}, 끝 체력 {endHp}/{maxHp}{(downs > 0 ? "(다시 일어난 뒤)" : "")}. 이 월드 전적: {past}";
+        return $"{(int)(now - at)}초 전 끝, {secs:F0}초: {foes}. {fell}. 나 쓰러짐 {downs}번, 받은 피해 {damage}, 끝 체력 {endHp}/{maxHp}. 이 월드 전적: {past}";
     }
 }
 
 // mainfile (2026-11-16, 주스레드-파일작업 sweep.md C13 / 6): the per-kind tally's first read — every events*.jsonl of the
 // character's folder, the "fight" lines' enemy kinds and whether the fight had a down — the loop AIExperience.FightsOf ran
 // on the main thread, here so the join's read ahead (ReadOff, on a pool thread) and the old way (Read) are one code. The
-// files are opened for reading with ReadWrite | Delete sharing: the writer may append or rotate events.jsonl meanwhile.
+// files are opened for reading with ReadWrite | Delete sharing: the writer may append or rotate events.jsonl meanwhile. The same pass
+// gives the pair of every saved item_from line (AIItemSource.KeyOf).
 public sealed class FightTallyRead
 {
     public readonly List<(List<string> kinds, bool down)> Fights = new List<(List<string>, bool)>();
+    public readonly List<string> Items = new List<string>();   // the item_from pairs
     public System.Exception Error;   // what stopped the read (the fights before it are kept, as the old loop kept its counts)
 }
 public static class AIFightTally
 {
-    // count(kinds, down) for every saved fight line (a cut line: ExpJson.Parse gives null, skipped); the number counted. An
+    // count(kinds, down) for every saved fight line, item(pair) for every saved item_from line (a cut line: ExpJson.Parse gives null, skipped); the number counted. An
     // exception (an IO error) stops it: error, and the fights counted before it stay counted.
-    public static int Read(string dir, System.Action<IEnumerable<string>, bool> count, out System.Exception error)
+    public static int Read(string dir, System.Action<IEnumerable<string>, bool> count, out System.Exception error, System.Action<string> item = null)
     {
         int n = 0; error = null;
         try
@@ -212,9 +214,11 @@ public static class AIFightTally
                         string line;
                         while ((line = rd.ReadLine()) != null)
                         {
-                            if (line.IndexOf("\"kind\":\"fight\"", System.StringComparison.Ordinal) < 0) continue;
+                            bool from = item != null && line.IndexOf("\"kind\":\"item_from\"", System.StringComparison.Ordinal) >= 0;
+                            if (!from && line.IndexOf("\"kind\":\"fight\"", System.StringComparison.Ordinal) < 0) continue;
                             var ev = ExpJson.Parse(line) as Dictionary<string, object>;
                             var d = ExpJson.GetO(ev, "d");
+                            if (from) { string pair = d == null ? null : AIItemSource.KeyOf(d); if (pair != null) item(pair); continue; }
                             var enemies = ExpJson.GetO(d, "enemies");
                             if (enemies == null) continue;
                             bool down = d.TryGetValue("downs", out var dv) && dv is double dd && dd > 0;
@@ -234,20 +238,27 @@ public static class AIFightTally
     }
 
     // On a pool thread (AIReadAhead.StartWork): Read into a list. An IO error, or the set of events files changing during
-    // the read (a rotation: a file might be read twice or not at all), reads again (tries in all), then throws (the first
-    // use reads the old way on the main thread). Any other error is kept in Error (logged at the take, as the old read).
+    // the read (a rotation: a file might be read twice or not at all), reads again (tries in all). An error that stays is
+    // kept in Error, with the fights read before it (logged at the take).
     public static FightTallyRead ReadOff(string dir, int tries = 3, System.Action afterRead = null)   // afterRead: tests (a rotation during the read)
     {
         for (int i = 1; ; i++)
         {
-            string before = Names(dir);
             var r = new FightTallyRead();
-            Read(dir, (k, down) => r.Fights.Add((new List<string>(k), down)), out r.Error);
-            afterRead?.Invoke();
+            bool same = false;
+            try
+            {
+                string before = Names(dir);
+                Read(dir, (k, down) => r.Fights.Add((new List<string>(k), down)), out r.Error, r.Items.Add);
+                afterRead?.Invoke();
+                same = Names(dir) == before;
+            }
+            catch (System.Exception e) when (e is System.IO.IOException || e is System.UnauthorizedAccessException) { r.Error = e; }
             bool io = r.Error is System.IO.IOException || r.Error is System.UnauthorizedAccessException;
-            bool same = !io && Names(dir) == before;
-            if (same) return r;
-            if (i >= tries) throw io ? r.Error : new System.IO.IOException("the events files changed while they were read");
+            if (same && !io) return r;
+            if (i < tries) continue;
+            if (!io) r.Error = new System.IO.IOException("the events files changed while they were read");
+            return r;
         }
     }
 }

@@ -61,7 +61,7 @@ public static class AICharacterStore
     // is made by the writer when missing. A write that fails for good marks the character dirty (saved again sooner).
     private static void Write(State st, string path, CharacterData cd)
     {
-        if (st._save.OnDirty == null) st._save.OnDirty = p => AIPlayerSpikeMod.Log($"AI character: writing {p} failed for good; the file on disk is as it was, saved again in {(int)st._save.AgainSecs} s");
+        if (st._save.OnDirty == null) st._save.OnDirty = p => AIPlayerSpikeMod.LogError($"AI character: writing {p} failed for good; the file on disk is as it was, saved again in {(int)st._save.AgainSecs} s");
         st._save.Post(AIRecords.Writer, path, JsonUtility.ToJson(cd, true));
     }
 
@@ -100,7 +100,7 @@ public static class AICharacterStore
             // the previous world's last save failed: the data in memory is newer than that file, written again (and tracked, F4)
             if (st._save.Dirty && st._current != null && st._path != null && !SamePath(st._path, path))
             {
-                if (st._prev.OnDirty == null) st._prev.OnDirty = p => AIPlayerSpikeMod.Log($"AI character: {p} stays older than its last save (writing it again failed); tried again at the next join");
+                if (st._prev.OnDirty == null) st._prev.OnDirty = p => AIPlayerSpikeMod.LogError($"AI character: {p} stays older than its last save (writing it again failed); tried again at the next join");
                 st._prevJson = JsonUtility.ToJson(st._current, true);
                 st._prev.Post(w, st._path, st._prevJson);
                 AIPlayerSpikeMod.Log($"AI character: the last save of {st._path} failed; written again from memory ({Summary(st._current)})");
@@ -575,7 +575,7 @@ public static class AICharacterStore
             ObjectInfo wi = PugDatabase.GetObjectInfo(w);
             for (int i = 0; i < buf.Length; i++)
             {
-                if (buf[i].objectID != ObjectID.None) continue;
+                if (buf[i].objectID != ObjectID.None || !AIInventory.Can(server, player, i, SlotAct.Whole)) continue;
                 var s = buf[i];
                 s.objectData = new ObjectDataCD { objectID = w, amount = wi != null ? wi.initialAmount : 1 };
                 s.auxDataIndex = 0;
@@ -629,7 +629,7 @@ public static class AICharacterStore
             var buf = em.GetBuffer<ContainedObjectsBuffer>(player);
             for (int i = 1; i < buf.Length; i++)
             {
-                if (buf[i].objectID != ObjectID.None) continue;
+                if (buf[i].objectID != ObjectID.None || !AIInventory.Can(server, player, i, SlotAct.Whole)) continue;
                 var slot = buf[i];
                 slot.objectData = new ObjectDataCD { objectID = id, amount = amount };
                 slot.auxDataIndex = 0;

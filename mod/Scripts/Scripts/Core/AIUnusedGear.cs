@@ -56,6 +56,7 @@ public sealed class GearPiece
     public string Repair = "";               // unusedfix-8c: a broken one's repair facts for the asking member (AIRepairFacts.Words; "" none)
     public GearAt At; public string Owner = "";   // the member (bag / worn); "" for a chest piece
     public string Chest = ""; public int X, Y;    // a chest piece: its key and tile
+    public bool InUnused;                    // a chest piece in an [안 씀] chest (GearFacts.UnusedPieces)
     public int Slot = -1;
     public bool Guard;                       // 2-7 검수 A5: never asked, any value refused (the hand, the chosen hand, the only usable pick / melee)
     public GearPlanUse PlanUse = GearPlanUse.None;   // 2-7 M4: what of a plan uses it (the step's verb and item, or this plan's take): asked, keep only
@@ -70,10 +71,15 @@ public sealed class GearFacts
     public string Me = "";
     public List<string> Members = new List<string>();
     public HashSet<string> Unread = new HashSet<string>(StringComparer.Ordinal);   // members whose slots could not be read (모름)
-    public HashSet<string> UnreadChests = new HashSet<string>(StringComparer.Ordinal);   // 고침 2 (code-review-3 하-1): chests not read this time (their marks are left)
-    // members and chests not read: GearJudged.Look leaves their records (never taken as gone)
-    public HashSet<string> NotRead { get { var s = new HashSet<string>(Unread, StringComparer.Ordinal); s.UnionWith(UnreadChests); return s; } }
+    public HashSet<string> ChestsRead = new HashSet<string>(StringComparer.Ordinal);   // the main base's chests whose slots were read (an empty one too) with its roles known
+    // may p be asked about and judged: a chest piece only when its chest counts as read
+    public bool Judgeable(GearPiece p) => p.At != GearAt.Chest || ChestsRead.Contains(p.Chest);
+    public HashSet<string> LeftOut = new HashSet<string>(StringComparer.Ordinal);   // the chests the host left out of the sorting
+    // a piece in a general chest of the base that is sorted
+    public bool Sorted(GearPiece p) => p.At == GearAt.Chest && ChestsRead.Contains(p.Chest) && !LeftOut.Contains(p.Chest);
     public List<GearPiece> Pieces = new List<GearPiece>();
+    public List<GearPiece> UnusedPieces = new List<GearPiece>();   // the gear in the [안 씀] chests: never compared nor asked about, only the ledger's
+    public List<GearPiece> LedgerPieces() { var l = new List<GearPiece>(Pieces); l.AddRange(UnusedPieces); return l; }
 }
 
 public sealed class GearLines
@@ -81,6 +87,7 @@ public sealed class GearLines
     public List<string> Lines = new List<string>();
     public List<GearPiece> Asked = new List<GearPiece>();   // u1 … in order
     public string Sig = "";
+    public bool Short;   // nothing compared (AIReportGear.SelectShortGear)
     public int Chars { get { int n = 0; foreach (var l in Lines) n += l.Length; return n; } }
 }
 
@@ -135,8 +142,8 @@ public static class AIUnusedGear
         if (!IsMaintainBagUse(st) || p == null) return false;
         if (string.Equals(st.From ?? "", "unused", StringComparison.Ordinal)) return false;
         bool hasItem = HasNamedItem(st);
-        if (st.Slots != null && st.Slots.Length > 0) return Array.IndexOf(st.Slots, p.Slot) >= 0;
-        if (st.Slot >= 0) return st.Slot == p.Slot && (!hasItem || SameItem(st.Item, p.Item));
+        if (st.Slots != null && st.Slots.Length > 0) return AISlotPins.Names(st, p.Slot);
+        if (st.Slot >= 0) return AISlotPins.Names(st, p.Slot) && (!hasItem || SameItem(st.Item, p.Item));
         if (string.Equals(st.Mode ?? "", "repair", StringComparison.OrdinalIgnoreCase))
         {
             if (st.All || !hasItem) return (!hasItem || SameItem(st.Item, p.Item)) && AIMaintenanceScript.NeedsAutoRepair(p.Amount, p.Max);
@@ -281,8 +288,8 @@ public static class AIUnusedGear
         p.At == GearAt.Chest
             ? (chestGroupCount > 1 ? $"[상자 {p.X},{p.Y} 칸 {p.Slot} 등 ×{chestGroupCount}]" : $"[상자 {p.X},{p.Y} 칸 {p.Slot}]")
             : p.Owner == me ? (p.At == GearAt.Worn ? "[내 착용]" : $"[내 가방 칸 {p.Slot}]") : $"[{p.Owner} {(p.At == GearAt.Worn ? "착용" : "가방")}]";
-    // one piece: "u1 CopperMiningPick 캐기 +40 내구 12% [상자 -5,-1 칸 2]" (+ Lv when the same item comes at other levels, effects, the marks)
-    public static string PieceText(GearPiece p, int u, string me, bool showLevel, int best, bool hasRepairOverride = false, string repairOverride = null, int chestGroupCount = 1)
+    // one piece: "u1 CopperMiningPick 캐기 +40 내구 12% [상자 -5,-1 칸 2]" (+ Lv when the same item comes at other levels, effects, the marks); where false: without the place
+    public static string PieceText(GearPiece p, int u, string me, bool showLevel, int best, bool hasRepairOverride = false, string repairOverride = null, int chestGroupCount = 1, bool where = true)
     {
         var sb = new StringBuilder();
         if (u > 0) sb.Append('u').Append(u).Append(' ');
@@ -293,7 +300,7 @@ public static class AIUnusedGear
         if (p.Effects.Count > 0) sb.Append(" {").Append(string.Join(AIGearWords.Join, p.Effects)).Append('}');
         if (p.Set != "") sb.Append(' ').Append(p.Set);
         if (p.Value < 0 && p.Effects.Count == 0 && p.Use != "") sb.Append(" (용도: ").Append(p.Use).Append(')');   // unusedfix-8b (KG): no value, no effect — its use
-        sb.Append(' ').Append(Where(p, me, chestGroupCount));
+        if (where) sb.Append(' ').Append(Where(p, me, chestGroupCount));
         if (best >= 0 && p.Value == best && p.Usable) sb.Append(' ').Append(Best);
         if (p.PlanUse.Any) sb.Append(' ').Append(PlanUses);
         return sb.ToString();

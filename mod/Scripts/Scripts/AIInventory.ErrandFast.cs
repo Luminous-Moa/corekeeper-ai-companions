@@ -10,28 +10,26 @@ public sealed partial class InventorySkill
 
     private bool GoalTake => _move.mode == "errand_take" && !_move.silentFailure && _errandGoal?.kind == GoalKind.Take;
 
-    // Re-verifies main-base ownership, [안 씀] role, exact chest slot, and exact item stamp right before taking for batch salvage.
-    private string ErrandSalvageVerify(World world)
+    // Re-verifies main-base ownership, exact chest slot, and exact item stamp right before taking for batch salvage (whether the piece may be taken: KeptNow).
+    // Another piece or none in the slot: the chest's records are matched, so the next pick names the slots as they are.
+    private string ErrandSalvageVerify(World world, Entity player)
     {
-        if (!AITestSwitches.ChestSortActive) return "상자 분류 정리가 꺼져 있어 [안 씀] 상자에서 꺼내지 않음";
+        if (!AITestSwitches.ChestSortActive) return "상자 분류 정리가 꺼져 있어 안 씀 장비를 꺼내지 않음";
         var roles = AIShare.UnusedMainRoles(world, out string mainId);
-        if (mainId == null || roles == null) return "본 기지 상자 용도 표를 읽을 수 없음([안 씀] 확인 불가)";
-        if (AIBaseStockReader.BaseOf(_move.errandTile.x, _move.errandTile.y) != mainId) return "[안 씀] 상자가 본 기지 소속이 아님";
-        string chestKey = AIPlaces.ObjectId("chest", _move.errandChest.ToString(), _move.errandTile.x, _move.errandTile.y);
-        if (!roles.IsUnused(chestKey)) return "상자의 [안 씀] 용도가 해제되어 꺼내지 않음";
+        if (mainId == null || roles == null) return "본 기지 상자 용도 표를 읽을 수 없어 꺼내지 않음";
+        if (AIBaseStockReader.BaseOf(_move.errandTile.x, _move.errandTile.y) != mainId) return "상자가 본 기지 소속이 아님";
         var em = world.EntityManager;
-        if (_errandBox == Entity.Null || !em.Exists(_errandBox) || !em.HasBuffer<InventoryBuffer>(_errandBox)) return "열어 본 [안 씀] 상자를 읽을 수 없음";
+        if (_errandBox == Entity.Null || !em.Exists(_errandBox) || !em.HasBuffer<InventoryBuffer>(_errandBox)) return "열어 본 상자를 읽을 수 없음";
         var inv = em.GetBuffer<InventoryBuffer>(_errandBox, true);
-        if (inv.Length == 0 || _move.errandSlot < 0 || _move.errandSlot >= inv[0].size) return "지정한 [안 씀] 상자 칸이 유효하지 않음";
+        if (inv.Length == 0 || _move.errandSlot < 0 || _move.errandSlot >= inv[0].size) return "지정한 상자 칸이 유효하지 않음";
         int absSlot = inv[0].startIndex + _move.errandSlot;
-        if (!AIInventory.Read(world, _errandBox, absSlot, out var cur) || cur.objectID == ObjectID.None)
-            return $"지정한 [안 씀] 상자 {_move.errandSlot}번 칸이 비어 있음";
-        if (!_move.salvageStamp.Exact(AIInventory.Stamp(cur)))
-            return $"지정한 [안 씀] 상자 {_move.errandSlot}번 칸의 물건이 바뀌어 꺼내지 않음";
-        return null;
+        string why = !AIInventory.Read(world, _errandBox, absSlot, out var cur) || cur.objectID == ObjectID.None ? $"지정한 상자 {_move.errandSlot}번 칸이 비어 있음"
+            : !_move.salvageStamp.Exact(AIInventory.Stamp(cur)) ? $"지정한 상자 {_move.errandSlot}번 칸의 물건이 바뀌어 꺼내지 않음" : null;
+        if (why != null) AIPlanner.UnusedMatch(world, player, _errandBox);
+        return why;
     }
 
-    // Avoids HeldSlot and ChosenSlots (read-only) and prefers non-hotbar main-bag slots when taking [안 씀] items to salvage.
+    // Avoids HeldSlot and ChosenSlots (read-only) and prefers non-hotbar main-bag slots when taking 안 씀 gear to salvage.
     private static List<AIInventoryMove> FilterSalvageTakeTargets(World world, Entity player, List<AIInventoryMove> targets)
     {
         int held = AIInventory.HeldSlot(world, player);
@@ -152,6 +150,24 @@ public sealed partial class InventorySkill
     private SkillStatus _useEndStatus;
     private string _useEndReason = "", _useEndReasonShape = "";
 
+    // right before a chest put or take, a drop or a give of gear is sent: the ledger's records at the slots its confirmation will name (Completed);
+    // right before a sort of the bag or a chest: the records of the pieces about to change slots. What was read (null: nothing matched)
+    private GearFacts MatchGear(World world, Entity player)
+    {
+        bool sortBag = _move.mode == "sort_bag", sortChest = _move.mode == "sort_chest";
+        if (!sortBag && !sortChest)
+        {
+            if (!_move.IsChestTransfer && !_move.IsFloorMove) return null;
+            var info = AIInventory.Info(_move.beforeFrom);
+            if (!_move.salvageTake && (info == null || !AIChestSort.IsGearType((int)info.objectType))) return null;
+        }
+        return AIPlanner.UnusedMatch(world, player, sortChest || _move.IsChestTransfer ? _move.chest : Entity.Null);
+    }
+
+    // right after MatchGear (matched: what it read, null: nothing matched): why the batch salvage's take leaves the piece (null: it is taken)
+    private string KeptNow(World world, GearFacts matched)
+        => _move.salvageTake ? AIShare.SalvageKeptAt(world, _move.chest, _move.from, _move.beforeFrom.objectID, _move.beforeFrom.variation, matched) : null;
+
     private static bool QueueObservedOrFallback(World world, Entity player, InventoryChangeData change, out Unity.NetCode.NetworkTick postedTick)
     {
         if (AICraft.QueueInventoryChange(world, player, change, out postedTick, out _)) return true;
@@ -159,29 +175,41 @@ public sealed partial class InventorySkill
         return AICraft.QueueInventoryChange(world, player, change);
     }
 
-    private void MarkUseCompleted(World world, Entity player, string reason)
+    internal void RebindDirectUseGoal(AIGoal g)
     {
-        if (_useCompletedMarked || world == null || !world.IsCreated || _move == null) return;
-        _useCompletedMarked = true;
-        AIInventory.Completed(world, player, _move, reason);
+        if (DirectUse && g != null && g.kind == GoalKind.Use) _move.goal = g;
     }
 
-    private bool UseSwapDisplaced => DirectUse && _move.from != _move.to && _move.beforeTo.objectID != ObjectID.None;
+    private void MarkUseCompleted(World world, Entity player, string reason)
+    {
+        if (world == null || !world.IsCreated || _move == null) return;
+        int delta = math.max(0, ConfirmedWork - _useCommittedWork);
+        if (_useCompletedMarked && delta <= 0) return;
+        _useCompletedMarked = true;
+        _useCommittedWork += delta;
+        AIInventory.Completed(world, player, _move, reason, delta, earlyDone: DirectUseEarlyDone);
+    }
 
-    // The displaced item lies in the source slot, and the hotbar slot holds the used item or nothing.
+    // Restores after swap if hotbar originally held another item, or if an originally empty hotbar still holds remaining stack.
+    private bool UseSwapNeedsRestore(ContainedObjectsBuffer nowTo)
+        => DirectUse && _move.from != _move.to
+            && (_move.beforeTo.objectID != ObjectID.None || nowTo.objectID != ObjectID.None);
+
+    // The displaced item (or empty slot) lies in the source slot, and the hotbar slot holds the used item or nothing.
     private bool UseSwapInPlace(ContainedObjectsBuffer from, ContainedObjectsBuffer to)
-        => AIInventory.Identity(from, _move.beforeTo) && (to.objectID == ObjectID.None || AIInventory.Identity(to, _move.beforeFrom));
+        => (_move.beforeTo.objectID == ObjectID.None ? from.objectID == ObjectID.None : AIInventory.Identity(from, _move.beforeTo))
+            && (to.objectID == ObjectID.None || AIInventory.Identity(to, _move.beforeFrom));
 
     // A use cut off or failed asks once for the swap back when its hotbar swap is in place or still waits to be processed
     // (the server processes one request a tick in order, so the swap back runs after it). The result is not awaited.
     private void RestoreOnCut(World world)
     {
-        if (!UseSwapDisplaced || _useRestore || Status == SkillStatus.Done || !_sent || world == null || !world.IsCreated) return;
+        if (!DirectUse || _move.from == _move.to || _useRestore || Status == SkillStatus.Done || !_sent || world == null || !world.IsCreated) return;
         Entity player = _usePlayer != Entity.Null ? _usePlayer : _move.toEntity;
         if (!AIInventory.Read(world, player, _move.from, out var from) || !AIInventory.Read(world, player, _move.to, out var to)) return;
         bool waiting = _postedTick.IsValid && !AICraft.UIActionSettled(world, player, _postedTick)
             && from.EqualsExact(_move.beforeFrom) && to.EqualsExact(_move.beforeTo);
-        if (!waiting && !UseSwapInPlace(from, to)) return;
+        if (!waiting && !(UseSwapNeedsRestore(to) && UseSwapInPlace(from, to))) return;
         _useRestore = QueueObservedOrFallback(world, player, Create.Swap(player, player, _move.from, _move.to), out _);
         string note = _useRestore ? " · 원래 핫바로 되돌리기 요청함" : " · 원래 핫바로 되돌리기 요청을 넣지 못함";
         if (Status == SkillStatus.Failed) SetFailure(ResolveFailure().WithSuffix(note));
@@ -191,8 +219,9 @@ public sealed partial class InventorySkill
     private void CleanupUseRestore(World world)
     {
         RestoreOnCut(world);
-        if (!DirectUse || _useCompletedMarked || world == null || !world.IsCreated || _move == null) return;
-        if (!_useMarkCompleted && ConfirmedWork <= 0) return;
+        if (!DirectUse || world == null || !world.IsCreated || _move == null) return;
+        if (_useCompletedMarked && ConfirmedWork <= _useCommittedWork) return;
+        if (!_useMarkCompleted && ConfirmedWork <= _useCommittedWork) return;
         Entity player = _usePlayer != Entity.Null ? _usePlayer : _move.toEntity;
         string doneReason = !string.IsNullOrEmpty(_useEndReason) ? _useEndReason : Reason ?? "";
         if (!string.IsNullOrEmpty(_swapNote) && !doneReason.Contains(_swapNote)) doneReason += " · " + _swapNote;
@@ -221,9 +250,10 @@ public sealed partial class InventorySkill
     private BodyInput EndUse(World world, Entity player, float now, SkillStatus status, string reason, string reasonShape = null, bool markCompleted = false)
     {
         _usePlayer = player;
-        if (UseSwapDisplaced
+        if (DirectUse && _move.from != _move.to
             && AIInventory.Read(world, player, _move.from, out var nowFrom)
             && AIInventory.Read(world, player, _move.to, out var nowToBefore)
+            && UseSwapNeedsRestore(nowToBefore)
             && UseSwapInPlace(nowFrom, nowToBefore))
         {
             var swapBack = Create.Swap(player, player, _move.from, _move.to);
@@ -233,7 +263,7 @@ public sealed partial class InventorySkill
                 _useMarkCompleted = markCompleted;
                 _useRestoreFromBefore = nowFrom;
                 _useRestoreToBefore = nowToBefore;
-                _useRestoreSameId = nowToBefore.objectID != ObjectID.None && AIInventory.Identity(nowToBefore, nowFrom);
+                _useRestoreSameId = nowToBefore.objectID != ObjectID.None && nowFrom.objectID != ObjectID.None && AIInventory.Identity(nowToBefore, nowFrom);
                 _useRestoreTick = restoreTick;
                 _useRestoreAt = now;
                 _useEndStatus = status;
@@ -263,7 +293,7 @@ public sealed partial class InventorySkill
             }
             else
             {
-                restored = AIInventory.Identity(nowTo, _move.beforeTo)
+                restored = MatchesRestoreSlot(nowTo, _move.beforeTo)
                     && MatchesRestoreSlot(nowFrom, _useRestoreToBefore);
             }
         }
@@ -312,5 +342,147 @@ public sealed partial class InventorySkill
         return settled
             ? _move.ObservedAmount(world, settled: true, sharedSource: _move.fromEntity != player, sharedDestination: _move.toEntity != player)
             : _move.ObservedAmount(world);
+    }
+
+    private BodyInput FinishScanSettle(World world, Entity player, float now, bool direct)
+    {
+        if (now - _scanDoneAt < 0.2f) return new BodyInput { slot = _move.to };
+        string u = $"{_move.beforeFrom.objectID} 사용 확인: {(direct ? "사용 입력 뒤 " : "")}같은 물품 수량 {_useBefore}→{_scanDoneCount}";
+        if (!direct) ConfirmedWork = _useBefore - _scanDoneCount;
+        ResultStage = "사용(소비) 확인";
+        if (!direct) { AIInventory.Completed(world, player, _move, u); return Finish(SkillStatus.Done, u); }
+        return EndUse(world, player, now, SkillStatus.Done, u, markCompleted: true);
+    }
+
+    private void NoteUseSwap(World world, Entity player)
+    {
+        if (_move.from == _move.to) return;
+        string from = AIInventory.SlotName(world, player, _move.from);
+        string fromShape = AIInventory.SlotNameShape(world, player, _move.from);
+        _swapNote = $"핫바 교환 확인: {AIInventory.Text(_move.beforeFrom)} {from} → 핫바 {_move.to}"
+            + (_move.beforeTo.objectID == ObjectID.None ? "(빈 칸)" : $", 밀려난 {AIInventory.Text(_move.beforeTo)} → {from}");
+        _swapNoteShape = $"핫바 교환 확인: {AIInventory.TextShape(_move.beforeFrom)} {fromShape} → 핫바 #"
+            + (_move.beforeTo.objectID == ObjectID.None ? "(빈 칸)" : $", 밀려난 {AIInventory.TextShape(_move.beforeTo)} → {fromShape}");
+        Facts.Add(_swapNote);
+    }
+
+    private BodyInput? TryEarlyDoneOnFullHunger(World world, Entity player, float now, string item)
+    {
+        int goalTarget = math.max(1, _move.goal?.count ?? _useTarget);
+        int totalDone = math.max(0, AIInventory.MovedForGoal(_move.goal) - _useCommittedWork) + ConfirmedWork;
+        if (totalDone >= goalTarget) return null;
+        if (!AIFood.ShouldStopUseOnFullHunger(world, player, _move.beforeFrom.objectID, _move.beforeFrom.variation, totalDone, goalTarget)) return null;
+        DirectUseEarlyDone = true;
+        string earlyUsed = $"{item} {totalDone}/{goalTarget}회 사용 후 중단(배고픔 100 도달)";
+        string earlyShape = $"{item} #/#회 사용 후 중단(배고픔 100 도달)";
+        ResultStage = "사용(소비) 확인";
+        return EndUse(world, player, now, SkillStatus.Done, earlyUsed, earlyShape, markCompleted: true);
+    }
+
+    private BodyInput DirectUseTick(World world, Entity player, float now)
+    {
+        if (_useStart < 0f) { _useStart = now; _useTarget = math.max(1, _move.count); }
+        if (_scanDoneAt >= 0f) return FinishScanSettle(world, player, now, true);
+        var info = AIInventory.Info(_move.beforeFrom);
+        bool instrument = info?.objectType == ObjectType.Instrument;
+        bool cast = !instrument && AIInventory.CastWithoutConsuming(world, _move.beforeFrom);
+        bool scan = !instrument && !cast && AIInventory.ScanItem(world, _move.beforeFrom);
+        if (scan) DirectUseScanItem = true;
+        string item = _move.beforeFrom.objectID.ToString();
+        int count = AIInventory.MatchingCount(world, player, _move.beforeFrom);
+        bool held = AIInventory.Read(world, player, _move.to, out var there);
+        bool target = held && AIInventory.Identity(there, _move.beforeFrom);
+
+        if (UseInputSent && !instrument && !cast && count >= 0 && count < _useBefore)
+        {
+            int delta = _useBefore - count;
+            UseInputSent = false;
+            _pressSlot = -1;
+            ConfirmedWork += delta;
+            if (scan)
+            {
+                _scanDoneAt = now;
+                _scanDoneCount = count;
+                ResultStage = "사용(소비) 확인; 지도 마커 반영 대기";
+                return new BodyInput { slot = _move.to };
+            }
+            if (info?.objectType == ObjectType.Eatable)
+                AIExperience.Ate(world, player, _move.beforeFrom.objectID, _move.beforeFrom.variation, delta);
+            Facts.Add($"{item} 사용 확인({ConfirmedWork}/{_useTarget}): 수량 {_useBefore}→{count}");
+            int prevBefore = _useBefore;
+            _useBefore = count;
+            if (TryEarlyDoneOnFullHunger(world, player, now, item) is BodyInput earlyAfterConsume) return earlyAfterConsume;
+            if (ConfirmedWork >= _useTarget || !target)
+            {
+                string used = _useTarget > 1
+                    ? $"{item} 사용 확인: 사용 입력 뒤 같은 물품 수량 감소 누적 {ConfirmedWork}/{_useTarget}회(남은 {count})"
+                    : $"{item} 사용 확인: 사용 입력 뒤 같은 물품 수량 {prevBefore}→{count}";
+                ResultStage = "사용(소비) 확인";
+                return EndUse(world, player, now, SkillStatus.Done, used, markCompleted: true);
+            }
+            _useStart = now;
+            _useReleaseUntil = now + UseRepeatReleaseSeconds;
+            ResultStage = $"사용(소비) 진행 중({ConfirmedWork}/{_useTarget}회)";
+            return new BodyInput { slot = _move.to };
+        }
+
+        if (_useReleaseUntil >= 0f)
+        {
+            if (!target)
+            {
+                if (!instrument && !cast && !scan && ConfirmedWork > 0 && TryEarlyDoneOnFullHunger(world, player, now, item) is BodyInput earlySlotEmpty) return earlySlotEmpty;
+                string used = $"{item} 사용 확인: 사용 입력 뒤 같은 물품 수량 감소 누적 {ConfirmedWork}/{_useTarget}회(칸 소진)";
+                ResultStage = "사용(소비) 확인";
+                return EndUse(world, player, now, SkillStatus.Done, used, markCompleted: true);
+            }
+            if (now < _useReleaseUntil) return new BodyInput { slot = _move.to };
+            _useReleaseUntil = -1f;
+        }
+
+        if (!instrument && !cast && !scan && ConfirmedWork > 0 && !UseInputSent
+            && TryEarlyDoneOnFullHunger(world, player, now, item) is BodyInput earlyBeforeNext)
+            return earlyBeforeNext;
+
+        float t = now - _useStart;
+        if (!UseInputSent && !target)
+        {
+            if (ConfirmedWork > 0)
+            {
+                string used = $"{item} 사용 확인: 사용 입력 뒤 같은 물품 수량 감소 누적 {ConfirmedWork}/{_useTarget}회(칸 소진)";
+                ResultStage = "사용(소비) 확인";
+                return EndUse(world, player, now, SkillStatus.Done, used, markCompleted: true);
+            }
+            return EndUse(world, player, now, SkillStatus.Failed, $"사용 입력 전에 핫바 {_move.to}의 {item}이 사라지거나 바뀜(지금 {(held ? AIInventory.Text(there) : "읽을 수 없음")}) — 사용 입력 없음", $"사용 입력 전에 핫바 #의 {item}이 사라지거나 바뀜(지금 {(held ? AIInventory.TextShape(there) : "읽을 수 없음")}) — 사용 입력 없음");
+        }
+        if (t > (instrument ? 0.9f : 8f))
+        {
+            int goalTarget = math.max(1, _move.goal?.count ?? _useTarget);
+            int totalDone = math.max(0, AIInventory.MovedForGoal(_move.goal) - _useCommittedWork) + ConfirmedWork;
+            string partial = totalDone > 0 ? $"({totalDone}/{goalTarget}회 사용 확인 뒤 실패)" : "";
+            if (!UseInputSent)
+                return EndUse(world, player, now, SkillStatus.Failed, $"{UseNotSent}{partial} — {item}의 {(instrument ? "연주 입력 시간(0.4~0.6초)" : "8초")} 안에 실제 사용 입력이 나가지 않음", $"{UseNotSent} — {item}의 {(instrument ? "연주 입력 시간(#~#초)" : "#초")} 안에 실제 사용 입력이 나가지 않음", markCompleted: ConfirmedWork > 0);
+            string unknown = instrument ? $"{item} 연주 입력(주 사용)을 보냄 — 소리·연주 결과는 관측하지 못해 확인된 결과 없음"
+                : cast ? $"{item} 사용 입력(보조 사용 유지)을 보냄 — 쓰고도 줄지 않는 물품이라 수량으로 결과를 볼 수 없어 확인된 결과 없음"
+                : count < 0 ? $"{item} 사용 입력을 보냈으나 8초까지 같은 물품 수량을 읽지 못해 결과를 확인하지 못함" : null;
+            if (unknown != null)
+            {
+                ResultStage = "사용 입력 전송; 결과 미확인";
+                Facts.Add(unknown);
+                return EndUse(world, player, now, ConfirmedWork > 0 ? SkillStatus.Failed : SkillStatus.Done, ConfirmedWork > 0 ? $"{unknown} {partial}" : unknown, markCompleted: ConfirmedWork > 0);
+            }
+            if (scan)
+                return EndUse(world, player, now, SkillStatus.Failed, $"사용 입력 뒤 8초 동안 {item} 수량 감소 없음{partial} — 탐지기·소환 우상은 성공하면 1개 소모; 찾을 대상이 없거나, 맞는 바이옴이 아니거나, 시전되지 않았을 수 있음", $"사용 입력 뒤 #초 동안 {item} 수량 감소 없음 — 탐지기·소환 우상은 성공하면 #개 소모; 찾을 대상이 없거나, 맞는 바이옴이 아니거나, 시전되지 않았을 수 있음", markCompleted: ConfirmedWork > 0);
+            return EndUse(world, player, now, SkillStatus.Failed, $"사용 입력 뒤 8초 동안 수량 감소를 관측하지 못함({item} {_useBefore}→{count}){partial} — 재사용 대기, 지금 쓸 수 없는 상태일 수 있음", $"사용 입력 뒤 #초 동안 수량 감소를 관측하지 못함({item} #→#) — 재사용 대기, 지금 쓸 수 없는 상태일 수 있음", markCompleted: ConfirmedWork > 0);
+        }
+        if (t > 4f)
+        {
+            if (!UseInputSent) ObserveOnce("inventory-use-unsent", "사용 입력을 아직 보내지 못함");
+            else if (!cast) ObserveOnce("inventory-use-sent-pending", "사용 입력 후 수량 감소를 아직 확인하지 못함");
+        }
+        // First input waits 0.4s for hotbar slot settle; repeat inputs in the same hotbar slot press immediately after the release gap.
+        float settleDelay = ConfirmedWork > 0 ? 0f : 0.4f;
+        bool press = target && (instrument ? t > 0.4f && t < 0.6f : t > settleDelay) && (instrument || cast || UseInputSent || count > 0);
+        if (press) { _pressSlot = _move.to; _pressPrimary = instrument; _pressCount = count; }
+        return new BodyInput { slot = _move.to, primary = press && instrument, secondary = press && !instrument };
     }
 }

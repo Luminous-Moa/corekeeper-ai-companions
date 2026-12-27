@@ -480,12 +480,18 @@ public static class AIDetonate
         int ePathIdx = plan.path != null ? plan.path.IndexOf(e) : -1;
         int2? pathPrev = ePathIdx > 0 ? (int2?)plan.path[ePathIdx - 1] : null;
         Func<(int x, int y), bool> standOk = c => cellInView(c) && AIEdge.StandOk(tr, new int2(c.x, c.y), blocked, shut);
+        bool looking = false;   // whether a stand can be walked to is still looked for
+        var known = new Dictionary<string, bool>();   // the answers of this look
         Func<(int x, int y), bool> reachable = c =>
         {
             var t = new int2(c.x, c.y);
             if (math.all(meTile == t)) return true;
             if (pathPrev.HasValue && math.all(t == pathPrev.Value)) return true;
-            return AITravel.KnownPath(meTile, t, n => (AITravel.KnownWalkable(n) || AIEdge.PassDoorTile(n)) && !blocked.Contains(n) && (!shut.Contains(n) || AIEdge.PassDoorTile(n)), 0f) != null;
+            string name = $"stand:{t.x},{t.y}";
+            if (known.TryGetValue(name, out bool told)) return told;
+            var way = AIBodyPlans.Connected(name, meTile, t, n => (AITravel.KnownWalkable(n) || AIEdge.PassDoorTile(n)) && !blocked.Contains(n) && (!shut.Contains(n) || AIEdge.PassDoorTile(n)));
+            if (way.HasValue) known[name] = way.Value; else looking = true;
+            return way == true;
         };
         Func<(int x, int y), bool> retreatWalkable = c =>
             cellInView(c) && AIEdge.StandOk(tr, new int2(c.x, c.y), blocked, shut);
@@ -493,6 +499,7 @@ public static class AIDetonate
             (e.x, e.y), standOk, reachable,
             c => AIDetonateRules.PickRetreat(c, retreatWalkable, cl, dSafe, AIDetonateRules.MaxRetreatTiles, avoid),
             pos.x, pos.z, out _, out _);
+        if (looking && !hasRetreat) { why = "설 자리로 걸어갈 수 있는지 아직 살피는 중"; return false; }
         bool hasStand = hasRetreat;
         if (!hasStand)
         {
@@ -502,6 +509,7 @@ public static class AIDetonate
                 if (standOk((n.x, n.y)) && reachable((n.x, n.y))) { hasStand = true; break; }
             }
         }
+        if (!looking) foreach (var name in known.Keys) AIBodyPlans.SetNamed(name, null);   // used: asked anew at the next look
         if (!AIDetonateRules.ScriptRowPrecheck(true, firstWallIsExplosive, hasStand, hasRetreat, clusterOutOfView, perimeterInView, out why))
             return false;
         clusterKey = AIDetonateRules.ClusterKey(cl);

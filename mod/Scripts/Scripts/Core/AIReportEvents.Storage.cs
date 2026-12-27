@@ -34,7 +34,9 @@ public enum StorageEventKind
     TidyNoChest = 33,
     UnusedChestAssigned = 34,
     TidyQuickStack = 35,
-    LockRefused = 36
+    LockRefused = 36,
+    DeepGearDecided = 37,
+    DeepStockDecided = 38
 }
 
 public sealed class BaseWidenStoreNoChestPayload : IEventPayload
@@ -270,6 +272,28 @@ public sealed class GearAnswerAppliedPayload : IEventPayload
             Taken = Array.AsReadOnly(copy);
         }
         Refused = EventLists.Of(refused, new GearRefusal("", GearRefuseKind.BadForm));
+    }
+}
+
+// the deep thought's judgments put into the ledger at once
+public sealed class DeepGearDecidedPayload : IEventPayload
+{
+    public IReadOnlyList<DeepGearTaken> Taken { get; }
+
+    public DeepGearDecidedPayload(IReadOnlyList<DeepGearTaken> taken)
+    {
+        Taken = EventLists.Of(taken, new DeepGearTaken("", Judge.Use, false, ""));
+    }
+}
+
+// … and of the gear in the base's chests: how many of each item stay
+public sealed class DeepStockDecidedPayload : IEventPayload
+{
+    public IReadOnlyList<DeepStockTaken> Taken { get; }
+
+    public DeepStockDecidedPayload(IReadOnlyList<DeepStockTaken> taken)
+    {
+        Taken = EventLists.Of(taken, new DeepStockTaken("", 0, 0));
     }
 }
 
@@ -535,6 +559,12 @@ public sealed partial class EventRecord
         int goalRev = 0)
         => new EventRecord(EventKind.StorageEvent, unix: unix, goalRev: goalRev, answerReport: answerReport, subKind: (int)StorageEventKind.GearAnswerApplied, payload: new GearAnswerAppliedPayload(taken, refused));
 
+    public static EventRecord StorageDeepGearDecided(IReadOnlyList<DeepGearTaken> taken, long unix = 0, int goalRev = 0)
+        => new EventRecord(EventKind.StorageEvent, unix: unix, goalRev: goalRev, subKind: (int)StorageEventKind.DeepGearDecided, payload: new DeepGearDecidedPayload(taken));
+
+    public static EventRecord StorageDeepStockDecided(IReadOnlyList<DeepStockTaken> taken, long unix = 0, int goalRev = 0)
+        => new EventRecord(EventKind.StorageEvent, unix: unix, goalRev: goalRev, subKind: (int)StorageEventKind.DeepStockDecided, payload: new DeepStockDecidedPayload(taken));
+
     public static EventRecord StorageUnusedChestGone(string item, int slot, long unix = 0, int goalRev = 0)
         => new EventRecord(EventKind.StorageEvent, unix: unix, goalRev: goalRev, subKind: (int)StorageEventKind.UnusedChestGone, payload: new UnusedChestGonePayload(item, slot));
 
@@ -671,6 +701,10 @@ public static partial class AIReportEvents
                 for (int i = 0; i < p.Taken.Count; i++) taken[i] = (p.Taken[i].U, p.Taken[i].Judge, p.Taken[i].RawWord);
                 return AIUnusedAsk.FormatEvent(taken, p.Refused) ?? "";
             }
+            case StorageEventKind.DeepGearDecided:
+                return ev.Payload is DeepGearDecidedPayload deep ? AIDeepGear.FormatDecided(deep.Taken) : "";
+            case StorageEventKind.DeepStockDecided:
+                return ev.Payload is DeepStockDecidedPayload stock ? AIDeepGear.FormatStock(stock.Taken) : "";
             case StorageEventKind.UnusedChestGone:
             {
                 var p = ev.Payload as UnusedChestGonePayload;

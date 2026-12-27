@@ -79,6 +79,7 @@ public class AIGoal
     public int maxOrder = -1;        // originating HostOrder id, resolved explicitly or from a unique carried order
     public int keep = -1;            // store: leave this many in the main inventory; -1 = no reserve
     public int slot = -1;            // a selected main/gear slot, -1 = no slot specified
+    public string gearSet = "";      // equip: the gear set it names (AIGearSets); with no item the set itself is worn
     public int[] slots;              // maintain repair/salvage: ordered explicit slot list; null when unspecified
     public bool all;                 // maintain repair: repair all items below auto-repair durability threshold
     public string from = "";         // maintain salvage: "unused" for main-base [안 씀] chest batch salvage; "" when unspecified
@@ -96,7 +97,9 @@ public class AIGoal
     public string stepText = "";     // a plan step's goal: the step's words with the code's mark, as plan.now shows it (AIPlanner.SetStepText); "" outside a plan
     public bool byCode;              // true when this goal came from a code-inserted plan step
     // the values the goal's words are drawn from, now (Core/AIGoalText): an event keeps them, not the words
-    public GoalRefFact Ref => new GoalRefFact(kind, item.ToString(), item != ObjectID.None, itemName, count, maxCount, maxOrder, keep, slot, slots, all, where, mode, second, groundVisit, from);
+    public GoalRefFact Ref => RefAt(slot, slots);
+    // the same with other slot numbers (where the goal's pieces are now)
+    public GoalRefFact RefAt(int slot, int[] slots) => new GoalRefFact(kind, item.ToString(), item != ObjectID.None, itemName, count, maxCount, maxOrder, keep, slot, slots, all, where, mode, second, groundVisit, from, gearSet);
     public string Text => AIGoalText.Format(Ref);
     // a goal someone chose (host or upper LLM)
     public bool IsReal => kind != GoalKind.None && kind != GoalKind.Free;
@@ -192,6 +195,7 @@ public class AICandidate
     public bool toolShort;           // mine: the estimated damage does not exceed the wall's reduction
     public string craftWalk = "";    // dig to a remembered station: CraftRole.CheckWalk (look again) or CraftRole.StationWalk (craft there)
     public string seenAgo = "";      // remembered ore: elapsed time since last observed
+    public List<int2> farRoute;   // farwalk: the way over remembered ground to a far edge of the seen map (AIFarExplore)
     public bool digWalkOnly;   // 기지 설계 review-b9-fix 꼭 2: offered on a walk-only way (no wall to break) — every plan of the walk keeps to one (TunnelSkill.WalkOnly)
     public bool digFillOnly;   // crossfill2 (사용자 결정 2026-11-25 "물러나기 할때도 … 메우면서 가는게 빠르면"): a walk that fills but never mines a wall (TunnelSkill.CloseWall = WallsClosed)
     public List<int2> digEdgeOk;   // 제작대-놓기 실게임 D1: a goto / place / home walk: the edge walls its option stated (null: no edge check)
@@ -251,6 +255,8 @@ public class HostWatchSkill : AISkill
 //   logsync.on   - (logbg 구현 2) the mod's Player.log lines are written on the main thread at once, as before logbg —
 //                    for hunting a crash (no line waits in the queue when the process dies); the frame waits for the disk
 //                    again. Read with or without testcmds.on. Default (no file): the log writer thread.
+//   log.on       - enables verbose AIPlayerSpikeMod.Log lines in Player.log. Default (no file): errors and core
+//                    lifecycle/bridge LogInfo lines only. Read with or without testcmds.on.
 public static class AITestSwitches
 {
     // the interaction record (AIActLog): false while AIPlayers/actlog.off exists — no act event, no mode / where / acts on the goal lines,
@@ -403,6 +409,9 @@ public static class AITestSwitches
         bool logSync = false;
         try { logSync = File.Exists(Path.Combine(Dir, "logsync.on")); } catch { }
         if (logSync != _logSync) { _logSync = logSync; AIPlayerSpikeMod.SetLogSync(logSync); AIPlayerSpikeMod.Log($"SWITCH-FILE log sync: {(logSync ? "ON (logsync.on: every mod line goes to Player.log on the main thread at once, as before logbg; the frame waits for the disk again)" : "OFF (the mod's lines go to Player.log from the log writer thread)")}"); }
+        bool logVerbose = false;
+        try { logVerbose = File.Exists(Path.Combine(Dir, "log.on")); } catch { }
+        if (logVerbose != AIPlayerSpikeMod.VerboseLog) { AIPlayerSpikeMod.SetVerboseLog(logVerbose); AIPlayerSpikeMod.LogInfo($"SWITCH-FILE verbose log: {(logVerbose ? "ON (log.on: full mod logs written to Player.log)" : "OFF (Player.log keeps errors and core lifecycle/bridge lines only)")}"); }
         // 보고 줄이기 M1: reportslim.off / reportslim.on (off wins, then on, else ReportSlimDefaultOn = on);
         // a line for the first state and at every change
         bool rsOn = ReportSlimDefaultOn, rsOnFile = false, rsOffFile = false;

@@ -109,6 +109,7 @@ public sealed class DownLossFact
     public bool HasMissingFullNear;
     public string MissingFullNear = "";
     public string MissingWhy;
+    public IReadOnlyList<(string Who, IReadOnlyDictionary<string, int> Items)> PickedBy;
     public bool GraveFound, GraveGone;
     public string GraveState = "";
     public int GraveX, GraveZ, RecoverDowns;
@@ -128,6 +129,21 @@ public sealed class DownLossFact
             int agoSeconds = nowUnix > 0 && l.Unix > 0
                 ? (int)Math.Max(0L, nowUnix - l.Unix)
                 : (int)(nowT - l.At);
+            bool groundLeft = AIDownLossRules.GroundLeft(l);
+            IReadOnlyList<(string Who, IReadOnlyDictionary<string, int> Items)> pickedBy = null;
+            if (l.PickedBy != null && l.PickedBy.Count > 0)
+            {
+                var whoKeys = new List<string>(l.PickedBy.Keys);
+                whoKeys.Sort(StringComparer.Ordinal);
+                var snap = new List<(string, IReadOnlyDictionary<string, int>)>(whoKeys.Count);
+                for (int j = 0; j < whoKeys.Count; j++)
+                {
+                    var map = l.PickedBy[whoKeys[j]];
+                    if (map != null && map.Count > 0)
+                        snap.Add((whoKeys[j], AIReportVitals.CopyMap(map)));
+                }
+                if (snap.Count > 0) pickedBy = Array.AsReadOnly(snap.ToArray());
+            }
             list.Add(new DownLossFact
             {
                 Down = l.Down,
@@ -141,9 +157,10 @@ public sealed class DownLossFact
                 HasRecovery = l.Recovered != null,
                 Recovered = l.Recovered != null ? AIReportVitals.CopyMap(l.Recovered) : null,
                 Missing = l.Recovered != null ? AIReportVitals.CopyMap(l.Missing) : null,
-                HasMissingFullNear = l.MissingFullNear != null,
-                MissingFullNear = l.MissingFullNear ?? "",
-                MissingWhy = l.MissingWhy,
+                HasMissingFullNear = groundLeft,
+                MissingFullNear = groundLeft ? (l.MissingFullNear ?? "") : "",
+                MissingWhy = groundLeft ? l.MissingWhy : null,
+                PickedBy = pickedBy,
                 GraveFound = l.GraveFound,
                 GraveGone = l.Gone,
                 GraveState = !l.GraveFound ? "" : (l.Gone ? "없어짐(그 자리에서 더는 보이지 않음)" : "남아 있음(마지막으로 본 때 기준)"),

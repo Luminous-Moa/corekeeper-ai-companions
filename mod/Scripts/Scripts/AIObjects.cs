@@ -32,6 +32,10 @@ public static class AIObjects
     internal static bool IsDestroyed(EntityManager em, Entity e)
         => em.HasComponent<EntityDestroyedCD>(e) && em.IsComponentEnabled<EntityDestroyedCD>(e);
 
+    // A thing of the game that is there with its components: a networked one taken out of the world still Exists for a while, with nothing
+    // but the network's cleanup mark on it, and reading a component of it throws.
+    internal static bool IsThere(EntityManager em, Entity e) => em.Exists(e) && em.HasComponent<ObjectDataCD>(e);
+
     // Identifies living, non-destroyed EnemyCD entities that cannot move on their own.
     internal static bool IsImmobileEnemy(EntityManager em, Entity e)
     {

@@ -78,6 +78,7 @@ public class StepRow
     public float Dist;
     public float EnemyDist = -1f;      // from the choice's place to the nearest enemy in view (-1 none)
     public bool OneHitEnemy;           // an enemy kind that downed the character in one hit is within DangerTiles of the choice's place
+    public bool InBase;                // the choice's place is in the main base or touches it (filled with EnemyDist)
     public bool InHotZone;             // destination or path enters an active danger zone
     public string HotZoneWhy = "";     // human-readable reason for the active danger zone block
     public int HotZoneSpotId = -1;     // active danger spot id blocking this row (-1 none)
@@ -161,7 +162,18 @@ public abstract class StepScriptState
 
     // Per-goal deferral table: choices temporarily left out until a deadline.
     protected readonly StepDeferTable _defer = new StepDeferTable();
-    public bool Excluded(string exKey, float now) => _defer.ContainsActive(exKey, now);
+    public bool Excluded(string exKey, float now) => _defer.ContainsActive(exKey, now) || now == _outNowAt && exKey != null && _outNow.Contains(exKey);
+    readonly HashSet<string> _outNow = new HashSet<string>(StringComparer.Ordinal); float _outNowAt = -1f;
+    // a place near an enemy in view: left out for `seconds` — inside the main base at this look only, nothing is kept (AIWayMemory.Danger)
+    // true: kept
+    protected bool LeaveOutNearEnemy(StepRow r, float now, float seconds)
+    {
+        if (!r.InBase) { Defer(r.ExKey, now + seconds, DeferKind.EnemyNear, "적 근처"); return true; }
+        if (now != _outNowAt) { _outNow.Clear(); _outNowAt = now; }
+        if (!string.IsNullOrEmpty(r.ExKey)) _outNow.Add(r.ExKey);
+        return false;
+    }
+    protected static string AvoidedInBaseSay(int n) => n > 0 ? $" 기지 안 적 근처 {n}곳은 적이 보이는 동안만 뺌." : "";
     public int ExcludedCount(float now) => _defer.ActiveCount(now);
     public string ExcludedText(float now, int max = 4) => _defer.FormatActive(now, k => WayNotes.PlaceSay(k), max);
     protected bool TryGetDefer(string exKey, float now, out StepDeferEntry entry) => _defer.TryGet(exKey, now, out entry);

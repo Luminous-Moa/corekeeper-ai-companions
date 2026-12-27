@@ -29,13 +29,86 @@ public static class AIFacilityBook
     static Dictionary<string, HashSet<string>> _includes;   // facility → the lower ones whose work it does (null: not read yet)
     static readonly List<FacilityDrop> Drops = new List<FacilityDrop>();   // the drops round the lines' tiles, as the last look read them
     static readonly HashSet<Entity> PutBack = new HashSet<Entity>();   // the drops handed out as the contents of a chest put back: no other chest's
+    static readonly Dictionary<(int x, int y), long> RecentlyClosedSpills = new Dictionary<(int x, int y), long>();
+    const long RecentClosedSpillTtlMs = 120_000;
     sealed class Drop : FacilityDrop { public Entity E; }
 
     // the world's bases and the main base's range are read: which base a tile is of can be told
     static bool BasesKnown => AIBase.BasesLoaded(AIPlayerSpikeMod.WorldId) && (!AIBaseArea.On || AIBaseArea.Loaded);
     static AIPlacedObjects Ledger() => AIPlacedObjectBook.Ledger(AIPlayerSpikeMod.WorldId);
+    internal static Entity EntityOf(FacilityDrop d) => d is Drop own ? own.E : Entity.Null;
+    internal static bool PeekBasesKnown() => BasesKnown;
+    internal static AIPlacedObjects PeekLedger() => Ledger();
     /// <summary>The world left: what the looks remembered goes (the ledger is the file's).</summary>
-    public static void Clear() { Rules.Clear(); Drops.Clear(); PutBack.Clear(); }
+    public static void Clear() { Rules.Clear(); Drops.Clear(); PutBack.Clear(); RecentlyClosedSpills.Clear(); }
+
+    static void NoteRecentlyClosedSpill(int x, int y, long nowMs)
+    {
+        var expired = new List<(int x, int y)>();
+        foreach (var kv in RecentlyClosedSpills)
+            if (nowMs < kv.Value || nowMs - kv.Value > RecentClosedSpillTtlMs) expired.Add(kv.Key);
+        foreach (var k in expired) RecentlyClosedSpills.Remove(k);
+        RecentlyClosedSpills[(x, y)] = nowMs;
+    }
+
+    internal static bool WasRecentlyClearedSpill(int x, int y, long nowMs)
+        => RecentlyClosedSpills.TryGetValue((x, y), out long at) && nowMs >= at && nowMs - at <= RecentClosedSpillTtlMs;
+
+    internal static List<(int x, int y)> SpillTiles()
+    {
+        var l = new List<(int x, int y)>();
+        var book = Ledger();
+        if (book == null) return l;
+        foreach (var s in book.Spills) l.Add((s.X, s.Y));
+        return l;
+    }
+
+    internal static bool HasOpenSpill() { var book = Ledger(); return book != null && book.Spills.Count > 0; }
+    internal static FacilitySpill MatchSpill(int x, int y) { var book = Ledger(); return book?.Spills.Find(s => s.X == x && s.Y == y); }
+
+    internal static List<FacilitySpill> OverlappingSpills(int x, int y, string member)
+    {
+        var list = new List<FacilitySpill>();
+        var book = Ledger();
+        if (book == null) return list;
+        FacilitySpill exact = null;
+        int span = AIFacilityLines.GroundTiles * 2;
+        foreach (var s in book.Spills)
+        {
+            if (Math.Abs(s.X - x) > span || Math.Abs(s.Y - y) > span) continue;
+            if (s.ClaimBy != "" && s.ClaimBy != member) continue;
+            if (s.X == x && s.Y == y) exact = s;
+            else list.Add(s);
+        }
+        if (exact != null) list.Insert(0, exact);
+        return list;
+    }
+
+    internal static bool IsSpillSureForPlayer(World server, Entity player, int x, int y)
+    {
+        if (server == null) return false;
+        if (AIBaseStockReader.SpillAreaSureNow(server)(x, y)) return true;
+        if (player == Entity.Null || !server.EntityManager.Exists(player)) return false;
+        int2 me = AIBody.TileOf(AIBody.Pos(server, player));
+        return math.max(math.abs(me.x - x), math.abs(me.y - y)) <= AIFacilityLines.GroundTiles
+            && AIBaseStockReader.SpillAreaLiveNow(server)(x, y);
+    }
+
+    internal static bool IsExcludedGroundDrop(World server, FacilityDrop d)
+    {
+        if (!Alive(server, d, out float3 at)) return true;
+        if (AIBasePlan.MoveDropAt(AIBody.TileOf(at), IdOf(d.Item))) return true;
+        if (d is Drop own && AIDeathWatch.Told(server, own.E, out var org) && org != null
+            && (org.Grave != Entity.Null || org.From?.K == "grave"))
+            return true;
+        return false;
+    }
+
+    internal static bool CanCarryDrop(World server, Entity player, FacilityDrop d, out float3 at)
+    {
+        if (!Alive(server, d, out at, out var sample)) return false;
+        return AIInventory.CarriedHasRoomFor(server, player, sample);
+    }
 
     // ------------------------------------------------------------------ the game data
 
@@ -92,6 +165,8 @@ public static class AIFacilityBook
         {
             Book = book, NowMs = nowMs, Unix = nowMs / 1000, Includes = includes, Items = AIFacilityLedger.ItemsOf(book),
             BaseOf = AIBaseStockReader.BaseOf, KindOf = item => KindOf(server, IdOf(item)),
+            SpillSure = AIBaseStockReader.SpillAreaSureNow(server),
+            ExcludeDrop = d => IsExcludedGroundDrop(server, d),
             Dead = AIFacilityDeath.Lately(), LastItems = LastItems, ReadGround = tiles => ReadGround(server, tiles),
         };
         foreach (var b in AIShare.SharedBases()) f.Points[b.Id] = (b.X, b.Y);
@@ -192,7 +267,7 @@ public static class AIFacilityBook
                 var ev = Rules.Look(f, out bool changed);
                 if (changed) AIPlacedObjectBook.Changed(f.Book);
                 Drops.Clear();
-                if (f.Book.Gone.Count > 0) Drops.AddRange(f.Ground);
+                if (f.Book.Gone.Count > 0 || f.Book.Spills.Count > 0) Drops.AddRange(f.Ground);
                 Follow(ev);
                 foreach (var (id, why) in Rules.Unlooked) AIPlayerSpikeMod.Log($"FACILITY base {id}{RangeWords(id)}: read for {AIFacilityLedger.UnlookedMs / 1000}s with no first look — {why}; its facilities are not kept track of until then");
             }
@@ -228,6 +303,7 @@ public static class AIFacilityBook
             if (f != null)
             {
                 f.TileSure = AIBaseStockReader.TileMissNow(server);
+                f.PlaceSrc = AIGoals.Goal?.source ?? "";
                 Bags(server, f);
                 HashSet<(int x, int y, string item)> here = null;
                 string me = AIAgent.Cur?.Name ?? "";
@@ -236,10 +312,38 @@ public static class AIFacilityBook
                 if (back != null)
                 {
                     PutBack.RemoveWhere(d => !server.EntityManager.Exists(d));
-                    var its = AIFacilityLines.ContentsOf(book, f.Ground, back, d => d is Drop o && PutBack.Contains(o.E));
-                    its.RemoveAll(d => !Alive(server, d, out float3 at) || AIBasePlan.MoveDropAt(AIBody.TileOf(at), IdOf(d.Item)));
+                    var its = AIFacilityLines.AttributedGroundForCandidate(book, f.Ground, back.X, back.Y, back.Items, d => (d is Drop o && PutBack.Contains(o.E)) || IsExcludedGroundDrop(server, d));
                     foreach (var d in its) PutBack.Add(((Drop)d).E);
                     AIPlaceGoal.NoteChestBack(item, back, its);
+                }
+                else
+                {
+                    var spillEv = events.Find(e => e.Kind == FacilityChange.SpillOpened && e.X == x && e.Y == y);
+                    if (spillEv != null)
+                    {
+                        var sp = book.Spills.Find(s => s.N == spillEv.N);
+                        if (sp != null && sp.Items != null && sp.Items.Count > 0)
+                        {
+                            PutBack.RemoveWhere(d => !server.EntityManager.Exists(d));
+                            var its = AIFacilityLines.AttributedGroundForCandidate(book, f.Ground, sp.X, sp.Y, sp.Items, d => (d is Drop o && PutBack.Contains(o.E)) || IsExcludedGroundDrop(server, d));
+                            foreach (var d in its) PutBack.Add(((Drop)d).E);
+                            var synth = new FacilityEvent
+                            {
+                                Kind = FacilityChange.Stands,
+                                N = sp.N,
+                                Item = sp.Item,
+                                Base = spillEv.Base,
+                                X = sp.X,
+                                Y = sp.Y,
+                                ToX = sp.X,
+                                ToY = sp.Y,
+                                Chest = true,
+                                ByMember = true,
+                                Items = sp.Items,
+                            };
+                            AIPlaceGoal.NoteChestBack(item, synth, its);
+                        }
+                    }
                 }
             }
         }
@@ -252,10 +356,15 @@ public static class AIFacilityBook
         string words = "";
         try
         {
+            var book = Ledger();
             var ground = ReadGround(server, chests.ConvertAll(e => (e.X, e.Y)));
             foreach (var e in chests)
             {
-                string t = AIFacilityLines.ChestBack(e, ground, Bag(server, AIPlayerSpikeMod.ServerPlayerOf(AIAgent.Cur), new HashSet<string>(e.Items.Keys, StringComparer.Ordinal)));
+                if (e.Items == null || e.Items.Count == 0) continue;
+                var mineGround = book != null
+                    ? AIFacilityLines.AttributedGroundForCandidate(book, ground, e.X, e.Y, e.Items, d => IsExcludedGroundDrop(server, d))
+                    : ground.FindAll(d => !IsExcludedGroundDrop(server, d));
+                string t = AIFacilityLines.ChestBack(e, mineGround, Bag(server, AIPlayerSpikeMod.ServerPlayerOf(AIAgent.Cur), new HashSet<string>(e.Items.Keys, StringComparer.Ordinal)));
                 if (t != "") words += " · " + t;
             }
         }
@@ -269,10 +378,13 @@ public static class AIFacilityBook
     {
         if (events == null) return;
         var book = Ledger();
+        long nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         foreach (var e in events)
         {
             AIPlayerSpikeMod.Log("FACILITY " + e.Text);
-            if (e.Kind == FacilityChange.Moved && e.Chest) AIShare.ChestMoved(e.Base, AIPlaces.ObjectId("chest", e.Item, e.X, e.Y), AIPlaces.ObjectId("chest", e.Item, e.ToX, e.ToY));
+            if (e.Kind == FacilityChange.SpillOpened) RecentlyClosedSpills.Remove((e.X, e.Y));
+            else if (e.Kind == FacilityChange.SpillCleared) NoteRecentlyClosedSpill(e.X, e.Y, nowMs);
+            else if (e.Kind == FacilityChange.Moved && e.Chest) AIShare.ChestMoved(e.Base, AIPlaces.ObjectId("chest", e.Item, e.X, e.Y), AIPlaces.ObjectId("chest", e.Item, e.ToX, e.ToY));
         }
         foreach (var e in events)
         {
@@ -335,7 +447,7 @@ public static class AIFacilityBook
         try
         {
             var book = Ledger();
-            if (book == null || book.Gone.Count == 0) return null;
+            if (book == null || (book.Gone.Count == 0 && book.Spills.Count == 0)) return null;
             using (AIFrameProf.S("facility.report"))
             {
                 var f = Told(server, book);
@@ -371,21 +483,232 @@ public static class AIFacilityBook
         return Rules.Blocked(f, need, () => here ?? (here = StandingNow(server)));
     }
 
-    /// <summary>The current member's plan src was taken with these place steps left.</summary>
-    internal static void Claim(string src, List<FacilityPlace> places)
+    /// <summary>The current member's plan src was taken with these place and pickup steps left.</summary>
+    internal static void Claim(string src, List<FacilityPlace> places, List<FacilityPickup> pickups = null)
     {
         var book = Ledger();
-        if (book == null || book.Gone.Count == 0 || places.Count == 0 || !BasesKnown) return;
-        Saved(book, AIFacilityLines.Claim(book, AIAgent.Cur?.Name ?? "", src, places, AIBaseStockReader.BaseOf));
+        if (book == null) return;
+        string me = AIAgent.Cur?.Name ?? "";
+        var ev = new List<FacilityEvent>();
+        if (book.Gone.Count > 0 && places != null && places.Count > 0 && BasesKnown)
+            ev.AddRange(AIFacilityLines.Claim(book, me, src, places, AIBaseStockReader.BaseOf));
+        if (book.Spills.Count > 0 && pickups != null && pickups.Count > 0)
+            ev.AddRange(AIFacilityLines.ClaimSpills(book, me, src, pickups, AIBaseStockReader.BaseOf));
+        Saved(book, ev);
     }
-    /// <summary>The current member's answer forgets line n; places: the place steps of its plan from now on. Null: done, else why nothing changed.</summary>
-    internal static string Answer(int n, List<FacilityPlace> places)
+    /// <summary>Re-claims open spills for member's resumed plan pickup steps.</summary>
+    internal static void ClaimSpillsOnly(string src, List<FacilityPickup> pickups)
+    {
+        var book = Ledger();
+        if (book == null || book.Spills.Count == 0 || pickups == null || pickups.Count == 0) return;
+        Saved(book, AIFacilityLines.ClaimSpills(book, AIAgent.Cur?.Name ?? "", src, pickups, AIBaseStockReader.BaseOf));
+    }
+    /// <summary>Immediately releases spill claims owned by member outside member's active plan.</summary>
+    internal static void ReleaseSpillsFor(string member, FacilityPlan plan)
+    {
+        var book = Ledger();
+        if (book == null || book.Spills.Count == 0 || string.IsNullOrEmpty(member)) return;
+        var ev = new List<FacilityEvent>();
+        AIFacilityLedger.ReleaseSpillsFor(book, member, plan, AIBaseStockReader.BaseOf, ev);
+        Saved(book, ev);
+    }
+    /// <summary>The current member's answer forgets line n; places/pickups: the steps of its plan from now on. Null: done, else why nothing changed.</summary>
+    internal static string Answer(int n, List<FacilityPlace> places, List<FacilityPickup> pickups = null)
     {
         var book = Ledger();
         if (book == null) return $"gone {AIFacilityLines.Key(n)}: 시설 대장을 지금 읽을 수 없음";
-        string why = AIFacilityLines.Answer(book, n, AIAgent.Cur?.Name ?? "", places, AIBaseStockReader.BaseOf, out var forgot);
+        string why = AIFacilityLines.Answer(book, n, AIAgent.Cur?.Name ?? "", places, pickups, AIBaseStockReader.BaseOf, out var forgot);
         if (forgot != null) Saved(book, new List<FacilityEvent> { forgot });
         return why;
+    }
+
+    /// <summary>Returns attributed ground drops physically within GroundTiles of (x, y) across unclaimed or member-claimed spills.</summary>
+    internal static List<FacilityDrop> SpillDropsFor(World server, int x, int y, string member)
+    {
+        var book = Ledger();
+        if (server == null || book == null || book.Spills.Count == 0) return new List<FacilityDrop>();
+        var ground = ReadGround(server, new List<(int x, int y)> { (x, y) });
+        return AIFacilityLines.SpillDropsInRange(book, ground, x, y, member, d => IsExcludedGroundDrop(server, d));
+    }
+
+    /// <summary>Returns live attributed ground drops for the given put-back chests, deduplicated by entity.</summary>
+    internal static List<FacilityDrop> LiveContentsDrops(World server, List<FacilityEvent> chests)
+    {
+        var res = new List<FacilityDrop>();
+        var book = Ledger();
+        if (server == null || book == null || chests == null || chests.Count == 0) return res;
+        var centers = new List<(int x, int y)>();
+        foreach (var ce in chests) if (!centers.Contains((ce.X, ce.Y))) centers.Add((ce.X, ce.Y));
+        var ground = ReadGround(server, centers);
+        if (ground.Count == 0) return res;
+        Dictionary<int, List<FacilityDrop>> attr = null;
+        var seen = new HashSet<Entity>();
+        foreach (var ce in chests)
+        {
+            var sp = book.Spills.Find(s => s.X == ce.X && s.Y == ce.Y);
+            List<FacilityDrop> list;
+            if (sp != null)
+            {
+                if (attr == null) attr = AIFacilityLines.AttributeSpillDrops(book, ground, d => IsExcludedGroundDrop(server, d));
+                list = attr.TryGetValue(sp.N, out var mine) ? mine : null;
+            }
+            else
+            {
+                list = AIFacilityLines.ContentsOf(book, ground, ce, d => IsExcludedGroundDrop(server, d));
+            }
+            if (list == null) continue;
+            foreach (var d in list)
+            {
+                var e = EntityOf(d);
+                if (e != Entity.Null && !seen.Add(e)) continue;
+                res.Add(d);
+            }
+        }
+        return res;
+    }
+
+    /// <summary>Syncs spill lines after normal ContentsGoing end: closes confirmed-empty spills and keeps claims owned by remaining active pickup steps.</summary>
+    internal static void SyncSpillsAfterContents(World server, List<FacilityEvent> chests)
+        => SyncSpillsAfterContents(server, AIAgent.Cur != null ? AIPlayerSpikeMod.ServerPlayerOf(AIAgent.Cur) : Entity.Null, chests);
+
+    internal static void SyncSpillsAfterContents(World server, Entity player, List<FacilityEvent> chests)
+    {
+        try
+        {
+            var book = Ledger();
+            if (server == null || book == null || book.Spills.Count == 0 || chests == null || chests.Count == 0) return;
+            string me = AIAgent.Cur?.Name ?? "";
+            var plan = !string.IsNullOrEmpty(me) ? AIPlanner.FacilityPlanOf(me) : null;
+            string activeSrc = plan?.ActiveSource ?? "";
+            var activePickups = plan?.ActivePickups;
+            var centers = new List<(int x, int y)>();
+            foreach (var ce in chests) if (!centers.Contains((ce.X, ce.Y))) centers.Add((ce.X, ce.Y));
+            var ground = ReadGround(server, centers);
+            var attr = AIFacilityLines.AttributeSpillDrops(book, ground, d => IsExcludedGroundDrop(server, d));
+            var ev = new List<FacilityEvent>();
+            foreach (var ce in chests)
+            {
+                var s = book.Spills.Find(sp => sp.X == ce.X && sp.Y == ce.Y);
+                if (s == null) continue;
+                bool sure = IsSpillSureForPlayer(server, player, s.X, s.Y);
+                int left = attr.TryGetValue(s.N, out var mine) ? mine.Count : 0;
+                if (sure && left == 0)
+                {
+                    book.CloseSpill(s);
+                    ev.Add(new FacilityEvent
+                    {
+                        Kind = FacilityChange.SpillCleared,
+                        N = s.N,
+                        Item = s.Item,
+                        Base = AIBaseStockReader.BaseOf(s.X, s.Y) ?? "",
+                        X = s.X,
+                        Y = s.Y,
+                        ToX = s.X,
+                        ToY = s.Y,
+                        Chest = true,
+                        Who = me,
+                        Why = "contents picked up",
+                    });
+                }
+                else if (activeSrc != "" && activePickups != null && activePickups.Exists(pk => pk.X == s.X && pk.Y == s.Y)
+                    && (s.ClaimBy == "" || s.ClaimBy == me))
+                {
+                    if (s.ClaimBy != me || s.ClaimSrc != activeSrc || s.LastWhy != "")
+                    {
+                        s.ClaimBy = me;
+                        s.ClaimSrc = activeSrc;
+                        s.LastWhy = "";
+                        ev.Add(new FacilityEvent
+                        {
+                            Kind = FacilityChange.SpillClaim,
+                            N = s.N,
+                            Item = s.Item,
+                            Base = AIBaseStockReader.BaseOf(s.X, s.Y) ?? "",
+                            X = s.X,
+                            Y = s.Y,
+                            ToX = s.X,
+                            ToY = s.Y,
+                            Chest = true,
+                            Who = me,
+                        });
+                    }
+                }
+                else if (s.ClaimBy == me)
+                {
+                    s.ClaimBy = "";
+                    s.ClaimSrc = "";
+                    s.LastWhy = "";
+                    ev.Add(new FacilityEvent
+                    {
+                        Kind = FacilityChange.SpillUnclaim,
+                        N = s.N,
+                        Item = s.Item,
+                        Base = AIBaseStockReader.BaseOf(s.X, s.Y) ?? "",
+                        X = s.X,
+                        Y = s.Y,
+                        ToX = s.X,
+                        ToY = s.Y,
+                        Chest = true,
+                        Who = me,
+                        Why = "",
+                    });
+                }
+            }
+            Saved(book, ev);
+        }
+        catch (Exception e) { AIPlayerSpikeMod.LogError("facility: spill sync after contents failed", e); }
+    }
+
+    /// <summary>Closes target spill and overlapping unclaimed/self-claimed spills whose areas are loaded and empty.</summary>
+    internal static void CloseEmptySpills(World server, Entity player, int x, int y, string member, bool targetConfirmedEmpty = false)
+    {
+        try
+        {
+            var book = Ledger();
+            if (server == null || book == null || book.Spills.Count == 0) return;
+            var spills = OverlappingSpills(x, y, member);
+            if (spills.Count == 0) return;
+            var toClose = new List<FacilitySpill>();
+            var others = new List<FacilitySpill>();
+            foreach (var s in spills)
+            {
+                if (!IsSpillSureForPlayer(server, player, s.X, s.Y)) continue;
+                if (targetConfirmedEmpty && s.X == x && s.Y == y) toClose.Add(s);
+                else others.Add(s);
+            }
+            if (others.Count > 0)
+            {
+                var centers = others.ConvertAll(s => (s.X, s.Y));
+                var ground = ReadGround(server, centers);
+                var attr = AIFacilityLines.AttributeSpillDrops(book, ground, d => IsExcludedGroundDrop(server, d));
+                foreach (var s in others)
+                {
+                    int left = attr.TryGetValue(s.N, out var mine) ? mine.Count : 0;
+                    if (left == 0) toClose.Add(s);
+                }
+            }
+            var ev = new List<FacilityEvent>();
+            foreach (var s in toClose)
+            {
+                book.CloseSpill(s);
+                ev.Add(new FacilityEvent
+                {
+                    Kind = FacilityChange.SpillCleared,
+                    N = s.N,
+                    Item = s.Item,
+                    Base = AIBaseStockReader.BaseOf(s.X, s.Y) ?? "",
+                    X = s.X,
+                    Y = s.Y,
+                    ToX = s.X,
+                    ToY = s.Y,
+                    Chest = true,
+                    Who = member,
+                    Why = "no drops left on ground",
+                });
+            }
+            Saved(book, ev);
+        }
+        catch (Exception e) { AIPlayerSpikeMod.LogError("facility: close empty spills failed", e); }
     }
     static void Saved(AIPlacedObjects book, List<FacilityEvent> events)
     {
@@ -406,13 +729,24 @@ public static class AIFacilityBook
         return l;
     }
     /// <summary>Whether that drop still lies there, and where (that one thing read again).</summary>
-    internal static bool Alive(World server, FacilityDrop d, out float3 at)
+    internal static bool Alive(World server, FacilityDrop d, out float3 at) => Alive(server, d, out at, out _);
+
+    internal static bool Alive(World server, FacilityDrop d, out float3 at, out ContainedObjectsBuffer sample)
     {
-        at = default;
+        at = default; sample = default;
         if (server == null || !(d is Drop own)) return false;
         var em = server.EntityManager; var e = own.E;
-        if (!em.Exists(e) || !em.HasComponent<PickUpItemCD>(e) || !em.HasComponent<LocalTransform>(e) || em.GetComponentData<PickUpItemCD>(e).state == PickUpItemState.HasBeenPickedUp) return false;
-        if (!AIBody.InventoryCounts(server, e).ContainsKey(IdOf(d.Item))) return false;
+        if (!em.Exists(e) || !em.HasComponent<PickUpItemCD>(e) || !em.HasComponent<LocalTransform>(e)
+            || !em.HasBuffer<ContainedObjectsBuffer>(e)
+            || em.GetComponentData<PickUpItemCD>(e).state == PickUpItemState.HasBeenPickedUp) return false;
+        var wantId = IdOf(d.Item);
+        var buf = em.GetBuffer<ContainedObjectsBuffer>(e, true);
+        bool found = false;
+        for (int i = 0; i < buf.Length; i++)
+        {
+            if (buf[i].objectID == wantId && AIInventory.Quantity(buf[i]) > 0) { sample = buf[i]; found = true; break; }
+        }
+        if (!found) return false;
         at = em.GetComponentData<LocalTransform>(e).Position;
         return true;
     }

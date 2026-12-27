@@ -20,12 +20,14 @@ public sealed class CoopDeliveryMark
     internal readonly string RequestId;
     internal readonly bool? Near;
     internal readonly CoopNoticeTracker.NearTrack NearTrack;
+    internal readonly int NearVersion;
 
-    internal CoopDeliveryMark(string requestId, bool? near, CoopNoticeTracker.NearTrack nearTrack)
+    internal CoopDeliveryMark(string requestId, bool? near, CoopNoticeTracker.NearTrack nearTrack, int nearVersion)
     {
         RequestId = requestId;
         Near = near;
         NearTrack = nearTrack;
+        NearVersion = nearVersion;
     }
 }
 
@@ -51,6 +53,7 @@ public sealed class CoopNoticeTracker
     internal sealed class NearTrack
     {
         public bool IsNear;
+        public int Version;
         public Occurrence Arrival;
     }
 
@@ -58,6 +61,15 @@ public sealed class CoopNoticeTracker
         new Dictionary<(string, string, string, string), Occurrence>();
     private Dictionary<(string, string, string), NearTrack> _near =
         new Dictionary<(string, string, string), NearTrack>();
+
+    public static bool IsSelfWaitingForArrival(CoopProgressView self)
+        => self != null && !self.Unknown && !self.Down
+           && (self.Wait == "hold"
+               || (string.IsNullOrEmpty(self.GoalVerb) && string.IsNullOrEmpty(self.Wait)));
+
+    public static bool IsPeerBasePrepVerb(string verb)
+        => verb == "store" || verb == "take" || verb == "maintain"
+            || verb == "craft" || verb == "cook" || verb == "farm";
 
     public void Clear()
     {
@@ -76,7 +88,7 @@ public sealed class CoopNoticeTracker
         {
             view.Priority = false;
             if (view.State != "active" && view.State != "open") continue;
-            if (view.Role != "requester" && view.Role != "partner" && view.Role != "ready") continue;
+            if (view.Role != "requester" && view.Role != "partner") continue;
 
             bool active = view.State == "active";
             bool escort = view.Kind == "escort";
@@ -100,7 +112,7 @@ public sealed class CoopNoticeTracker
 
                 var pKey = (view.Id, memberId, peer.MemberId);
 
-                // Proximity arrival (<= 8 tiles enter, > 12 tiles re-arm).
+                // Proximity arrival (<= 8 tiles enter, > 28 tiles re-arm).
                 _near.TryGetValue(pKey, out var nt);
                 if (peer.Unknown || !peer.Dist.HasValue)
                 {
@@ -117,27 +129,25 @@ public sealed class CoopNoticeTracker
                     {
                         nt = new NearTrack { IsNear = enterNear };
                         nextNear[pKey] = nt;
-                        marks.Add(new CoopDeliveryMark(view.Id, markNear, nt));
+                        marks.Add(new CoopDeliveryMark(view.Id, markNear, nt, nt.Version));
                     }
                     else
                     {
                         nextNear[pKey] = nt;
-                        marks.Add(new CoopDeliveryMark(view.Id, markNear, nt));
                         if (!active)
                         {
                             nt.Arrival = null;
                         }
                         else
                         {
-                            bool suppressNear = (self != null && self.FollowingId == peer.MemberId)
-                                || (self != null && (self.GoalVerb == "goto" || self.GoalVerb == "recover_grave")
-                                    && peer.FollowingId == memberId);
+                            bool suppressNear = !IsSelfWaitingForArrival(self) || IsPeerBasePrepVerb(peer.GoalVerb);
 
                             if (nt.IsNear)
                             {
                                 if (exitNear)
                                 {
                                     nt.IsNear = false;
+                                    nt.Version++;
                                     nt.Arrival = null;
                                 }
                                 else if (nt.Arrival != null && !nt.Arrival.Told)
@@ -153,6 +163,7 @@ public sealed class CoopNoticeTracker
                             else if (enterNear)
                             {
                                 nt.IsNear = true;
+                                nt.Version++;
                                 if (suppressNear)
                                 {
                                     nt.Arrival = null;
@@ -165,6 +176,7 @@ public sealed class CoopNoticeTracker
                                 }
                             }
                         }
+                        marks.Add(new CoopDeliveryMark(view.Id, markNear, nt, nt.Version));
                     }
                 }
             }
@@ -222,17 +234,15 @@ public sealed class CoopNoticeTracker
         foreach (var mark in shown.Marks)
         {
             if (mark.NearTrack != null && mark.Near.HasValue
+                && mark.NearVersion == mark.NearTrack.Version
                 && (mark.NearTrack.Arrival == null || mark.NearTrack.Arrival.Told))
             {
-                if (mark.Near.Value)
+                if (mark.NearTrack.IsNear != mark.Near.Value)
                 {
-                    mark.NearTrack.IsNear = true;
+                    mark.NearTrack.IsNear = mark.Near.Value;
+                    mark.NearTrack.Version++;
                 }
-                else
-                {
-                    mark.NearTrack.IsNear = false;
-                    mark.NearTrack.Arrival = null;
-                }
+                if (!mark.Near.Value) mark.NearTrack.Arrival = null;
             }
         }
     }

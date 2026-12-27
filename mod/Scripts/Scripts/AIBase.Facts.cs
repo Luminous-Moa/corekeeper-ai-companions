@@ -95,6 +95,7 @@ public static partial class AIBase
                 InView = sc.InView,
                 JustLooked = sc.JustLooked,
                 GoalTargeted = sc.GoalTargeted,
+                BossReward = sc.BossReward,
                 Way = way,
             };
             foreach (var kv in mem.items)
@@ -221,7 +222,8 @@ public static partial class AIBase
             stock.BagStorable.Add(new StockBagStorable { Item = name, Count = bagCounts[name] });
 
         // inventory_actions (single source chest_ids from f.StockSnap.Chests + WorldBases)
-        var inv = new StockInventoryFacts { Worn = AIInventory.WornFacts(server, player), EquipmentTail = AIInventory.EquipmentTail(server, player) };
+        AIInventory.GearSlotFacts(server, player, out var worn, out var emptyGear);
+        var inv = new StockInventoryFacts { Worn = worn, EmptyGearSlots = emptyGear, EquipmentTail = AIInventory.EquipmentTail(server, player) };
         int mainStart = AIInventory.MainStart(server, player), mainEnd = AIInventory.MainEnd(server, player);
         for (int i = mainStart; i < mainEnd; i++)
         {
@@ -235,7 +237,7 @@ public static partial class AIBase
         if (idAreas == null)
         {
             foreach (var c in chestIdCandidates)
-                stock.ChestIds.Add(new StockChestIdRow { Id = $"chest:{c.X},{c.Y}", Kind = StockChestIdKind.Chest, ObjectId = c.Id, Opened = c.Opened, SealTag = AIReportStock.SealTagOf(c.Way) });
+                stock.ChestIds.Add(new StockChestIdRow { Id = $"chest:{c.X},{c.Y}", Kind = StockChestIdKind.Chest, ObjectId = c.Id, Opened = c.Opened, BossReward = c.BossReward, SealTag = AIReportStock.SealTagOf(c.Way) });
         }
         else
         {
@@ -303,6 +305,8 @@ public static partial class AIBase
                     Dist = c.Dist,
                     InMain = inMain,
                     SeenUnix = c.SeenUnix,
+                    BossReward = c.BossReward,
+                    Opened = c.Opened,
                     SealTag = AIReportStock.SealTagOf(c.Way),
                 });
             }

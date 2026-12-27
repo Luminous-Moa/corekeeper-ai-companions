@@ -50,7 +50,6 @@ public static partial class AIMemSql
     {
         public AIMemFeed feed;
         public bool observing;
-        public readonly HashSet<long> cellsSeen = new HashSet<long>();
         public readonly List<int> newSeen = new List<int>();
         public readonly HashSet<int> kindsSeen = new HashSet<int>(), kindsHeld = new HashSet<int>();
         public readonly HashSet<string> tilesKnown = new HashSet<string>(), dropsKnown = new HashSet<string>();
@@ -91,6 +90,18 @@ public static partial class AIMemSql
             if (_writer == null || _off) return false;
             var a = AIAgent.Cur;
             return a != null && _world == AIPlayerSpikeMod.WorldId && _members.ContainsKey(a.Id);
+        }
+    }
+
+    // True when SQLite is enabled (not disabled via memsql.off or stopped) but has not attached for this member yet.
+    internal static bool PendingAttach
+    {
+        get
+        {
+            if (_off || On) return false;
+            if (_writer != null && (_writer.Refused != null || _writer.Off)) return false;
+            try { return !AIFileFlags.Exists(Path.Combine(Root, OffFile)); }
+            catch { return true; }
         }
     }
 

@@ -12,7 +12,7 @@
 //   an answer with set or hold ends it at once (the new plan / the hold wins); keep and ask leave it going.
 //   공용생활 (share-design-craft-review R3 2b): inside the base the owed deposit (the 공용 ledger's store steps, AIShare.DepositSteps)
 //     goes first — what is in the bag of another's share goes to the shared chest; one that failed rests
-// Lines: "IDLE inbase=<y|n> by=base action=<wait|gather|deposit|unused> <item>".
+// Lines: "IDLE inbase=<y|n> by=base action=<wait|gather|deposit|set|unused> <item>".
 using System;
 using System.Collections.Generic;
 
@@ -75,8 +75,10 @@ public sealed class IdleFacts
     // 'continue' row — kept, not picked again (the build never offers the running target itself)
     public bool RunningOwn; public int ContRow = -1;
     // inside the base, the next marked chest gear to take out for [안 씀] (null: none now) — asked only when nothing comes before it (deposit →
-    // unused → wait)
+    // set → unused → wait)
     public Func<IdleUnusedPick> UnusedTake;
+    // inside the base, the next chest piece a gear set lacks (null: none now) — asked before UnusedTake
+    public Func<IdleUnusedPick> SetTake;
 }
 
 // one marked gear piece to take out: Item in the chest From (its where, chest:x,y), its chest slot, variation, durability and ledger key
@@ -85,10 +87,10 @@ public sealed class IdleUnusedPick { public string Item = "", From = "", GearKey
 public sealed class IdleDecision
 {
     public bool InBase; public string By = "";
-    public string Action = "wait";                 // wait | gather | deposit | unused | keep
+    public string Action = "wait";                 // wait | gather | deposit | set | unused | keep
     public int Row = -1; public string Item = "";
     public int DepositCount; public string DepositWhere = ""; public int DepositSlot = -1;   // the deposit's count, chest and bag slot (-1: by name)
-    public IdleUnusedPick Unused;                  // the marked gear to take out (action unused)
+    public IdleUnusedPick Unused;                  // the chest gear to take out (action set / unused)
     public string Line => $"IDLE inbase={(InBase ? "y" : "n")} by={By} action={Action}{(Item != "" ? " " + Item : "")}";
 }
 
@@ -160,6 +162,7 @@ public sealed class IdleWorkState
         {
             case "deposit": return $"맡기기 {_lastItem}→공용 상자";
             case "gather": return $"기지 밖 {_lastItem} 캐는 중";
+            case "set": return "세팅 장비 꺼내기";
             case "unused": return "안 쓰는 장비 모으기";
             default: return _lastIn ? "기지 안 기다림" : "기지 밖 기다림";
         }
@@ -216,7 +219,7 @@ public static class AIIdleWork
             if (!st.DepositRunning && st.DepositRestUntil <= f.Now && f.Deposits != null)
                 foreach (var x in f.Deposits)
                     if (!string.IsNullOrEmpty(x.item) && x.count > 0 && f.InBag(x.item) > 0) { d.Action = "deposit"; d.Item = x.item; d.DepositCount = Math.Min(x.count, f.InBag(x.item)); d.DepositWhere = x.where ?? ""; d.DepositSlot = x.slot; return d; }
-            if (f.UnusedTake != null && !st.DepositRunning && UnusedPick(d, f)) return d;
+            if (!st.DepositRunning && (ChestPick(d, "set", f.SetTake) || ChestPick(d, "unused", f.UnusedTake))) return d;
         }
         else if (!low)
         {
@@ -228,11 +231,11 @@ public static class AIIdleWork
         d.Action = "wait"; d.Row = f.WaitRow;
         return d;
     }
-    static bool UnusedPick(IdleDecision d, IdleFacts f)
+    static bool ChestPick(IdleDecision d, string action, Func<IdleUnusedPick> take)
     {
         IdleUnusedPick p = null;
-        try { p = f.UnusedTake(); } catch { p = null; }
+        try { p = take?.Invoke(); } catch { p = null; }
         if (p == null || string.IsNullOrEmpty(p.Item)) return false;
-        d.Action = "unused"; d.Unused = p; d.Item = p.Item; return true;
+        d.Action = action; d.Unused = p; d.Item = p.Item; return true;
     }
 }

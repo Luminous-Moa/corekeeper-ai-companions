@@ -29,7 +29,22 @@ public sealed class PlanReply
     public string MemDbNoteRaw;      // top-level "memdb_note" (기억 SQLite B10): the bridge's note on its memory database read, only when it changed; null otherwise
     public string ShapeDroppedRaw;   // top-level "shape_dropped" (문구 BC L20): what the bridge's shape check took out of the answer (protocol.mjs shape: one line a part); null when nothing
     public PlanAnswer Answer;        // top-level "answer" when it is an object
+    public DeepReply Deep;           // top-level "deep" when it is an object: the member's deep thought's judgments of its gear (beside an error too); null: none
 }
+
+// The reply's "deep": {"on":true,"seen":{"at":<s>,"next":<n>},"gear":[{"at":<ms>,"pieces":[{"id":"g412","item":"…","do":"keep","why":"…"}]}]}
+//   On    the member's deep thought is on
+//   Seen  the list it last saw: when it was made and the ledger's next number then (0: none)
+//   Gear  its judgments not yet told as applied, a batch per turn; with "stock":{"at":<s>,"keep":[{"id":"g88","item":"…","n":2}]} when it said how many of
+//         an item stay in the base's chests (at: when the list it saw was made); with "sets":"{\"sets\":[…]}" when it wrote its gear sets, the whole
+//         list as a text (GearSetBook.Receive)
+//   Angle the direction it set for exploring, "explore_angle":{"v":90,"at":<ms>} (null: none — not set, or no angle in the value)
+public sealed class DeepReply { public bool On; public long SeenAt; public int SeenNext; public List<DeepBatch> Gear = new List<DeepBatch>(); public int? Angle; public long AngleAt; }
+public sealed class DeepBatch { public long At; public List<DeepPieceAnswer> Pieces = new List<DeepPieceAnswer>(); public long StockAt; public List<DeepStockAnswer> Stock = new List<DeepStockAnswer>(); public string Sets; }   // Sets null: none
+// one piece: its ledger number, the item it was shown as, keep / share / unused, the deep thought's words
+public sealed class DeepPieceAnswer { public int N; public string Item = "", Do = "", Why = ""; }
+// one item of the base's chests: the ledger number that stood for it, its name, how many of it stay
+public sealed class DeepStockAnswer { public int N, Keep; public string Item = ""; }
 
 public sealed class PlanAnswer
 {
@@ -77,7 +92,9 @@ public sealed class PlanAnswer
     public bool GoalAll, GoalSlotsInvalid, GoalAllInvalid, GoalAllGiven, GoalCountGiven;
     public string GoalFrom;
     public bool GoalFromInvalid;
-    public bool GoalOtherField;   // look / sort_chest: the goal carried a field these verbs do not take (ChestPointOtherField)
+    public string GoalGearSet;   // equip: the gear set it names ("set")
+    public bool GoalGearSetInvalid;
+    public bool GoalOtherField;   // look / sort_chest / pickup: the goal carried a field these verbs do not take (WhereOnlyOtherField)
     public int GoalMaxCount = -1;
     public int GoalMaxOrder = -1;
     public string GoalCountIs;   // 목표 수 규칙: gather / craft "total" / "more"; null = left out or not one of the two (AIGoalCount)
@@ -144,6 +161,7 @@ public static class AIPlanProtocol
         r.RecallSummaryRaw = Raw(d, "recall_summary");
         r.MemDbNoteRaw = Raw(d, "memdb_note");
         r.ShapeDroppedRaw = Raw(d, "shape_dropped");
+        r.Deep = ReadDeep(d);
         if (d.TryGetValue("answer", out var av) && av is Dictionary<string, object> a)
         {
             var p = new PlanAnswer { Decision = Raw(a, "decision"), Say = Raw(a, "say"), Why = Raw(a, "why"), Order = Raw(a, "order"), Problem = Raw(a, "problem") };
@@ -167,8 +185,9 @@ public static class AIPlanProtocol
                 p.GoalSlots = GoalOptionalIntArray(g, "slots", out p.GoalSlotsInvalid);
                 p.GoalAll = GoalOptionalBool(g, "all", out p.GoalAllGiven, out p.GoalAllInvalid);
                 p.GoalFrom = GoalOptionalString(g, "from", out p.GoalFromInvalid);
+                p.GoalGearSet = GearSetName(g, out p.GoalGearSetInvalid);
                 p.GoalCountGiven = g.ContainsKey("count");
-                p.GoalOtherField = ChestPointOtherField(g);
+                p.GoalOtherField = WhereOnlyOtherField(g);
                 p.GoalMaxCount = ExplicitMaxCount(g);
                 p.GoalMaxOrder = ExplicitPositive(g, "max_order");
                 p.GoalCountIs = AIGoalCount.Counted(p.GoalDo) ? AIGoalCount.Normalize(Raw(g, "count_is")) : null;   // 목표 수 규칙
@@ -263,8 +282,9 @@ public static class AIPlanProtocol
                         step.Slots = GoalOptionalIntArray(st, "slots", out step.SlotsInvalid);
                         step.All = GoalOptionalBool(st, "all", out step.AllGiven, out step.AllInvalid);
                         step.From = GoalOptionalString(st, "from", out step.FromInvalid);
+                        step.GearSet = GearSetName(st, out step.GearSetInvalid);
                         step.CountGiven = st.ContainsKey("count");
-                        step.OtherField = ChestPointOtherField(st);
+                        step.OtherField = WhereOnlyOtherField(st);
                         if (AIGoalCount.Counted(step.Do)) step.CountIs = AIGoalCount.Normalize(Raw(st, "count_is"));
                     }
                     p.Plan.Add(step);
@@ -276,6 +296,43 @@ public static class AIPlanProtocol
             r.Answer = p;
         }
         return r;
+    }
+
+    private static DeepReply ReadDeep(Dictionary<string, object> d)
+    {
+        var o = ExpJson.GetO(d, "deep"); if (o == null) return null;
+        var r = new DeepReply { On = o.TryGetValue("on", out var on) && on is bool b && b };
+        var seen = ExpJson.GetO(o, "seen");
+        if (seen != null) { r.SeenAt = ExpJson.GetL(seen, "at"); r.SeenNext = ExpJson.GetI(seen, "next"); }
+        if (o.TryGetValue("gear", out var gv) && gv is List<object> gear)
+            foreach (var x in gear)
+            {
+                if (!(x is Dictionary<string, object> g)) continue;
+                var batch = new DeepBatch { At = ExpJson.GetL(g, "at") };
+                if (g.TryGetValue("pieces", out var pv) && pv is List<object> pieces)
+                    foreach (var y in pieces)
+                        if (y is Dictionary<string, object> p && GearNumberOf(ExpJson.GetS(p, "id"), out int n) && GearValueOf(p.TryGetValue("do", out var dv) ? dv : null, out string w))
+                            batch.Pieces.Add(new DeepPieceAnswer { N = n, Item = ExpJson.GetS(p, "item"), Do = w, Why = ExpJson.GetS(p, "why") });
+                var stock = ExpJson.GetO(g, "stock");
+                if (stock != null && stock.TryGetValue("keep", out var kv) && kv is List<object> keep)
+                {
+                    batch.StockAt = ExpJson.GetL(stock, "at");
+                    foreach (var y in keep)
+                        if (y is Dictionary<string, object> k && GearNumberOf(ExpJson.GetS(k, "id"), out int number) && ExpJson.TryInt32(k.TryGetValue("n", out var cv) ? cv : null, out int count) && count >= 0)
+                            batch.Stock.Add(new DeepStockAnswer { N = number, Item = ExpJson.GetS(k, "item"), Keep = count });
+                }
+                if (g.TryGetValue("sets", out var sv) && sv is string sets) batch.Sets = sets;
+                r.Gear.Add(batch);
+            }
+        var angle = ExpJson.GetO(o, "explore_angle");
+        if (angle != null && ExpJson.TryInt32(angle.TryGetValue("v", out var av) ? av : null, out int degrees) && degrees >= 0 && degrees <= 359) { r.Angle = degrees; r.AngleAt = ExpJson.GetL(angle, "at"); }
+        return r;
+    }
+    // "g412" → 412
+    static bool GearNumberOf(string id, out int n)
+    {
+        n = 0;
+        return id != null && id.Length > 1 && id[0] == 'g' && int.TryParse(id.Substring(1), NumberStyles.None, CultureInfo.InvariantCulture, out n) && n > 0;
     }
 
     private static PlanPrefInput ReadPlanPref(Dictionary<string, object> d)
@@ -454,18 +511,15 @@ public static class AIPlanProtocol
         if (Direct(action)) return DirectText(d, key);
         return action == "maintain" ? Selector(d, key) : Raw(d, key);
     }
-    // sleep / use / look / sort_chest read their fields strictly: a field of the wrong type stays distinguishable from one left out
-    private static bool Direct(string action) => action == "sleep" || action == "use" || action == "look" || action == "sort_chest";
+    // sleep / use / look / sort_chest / pickup read their fields strictly: a field of the wrong type stays distinguishable from one left out
+    private static bool Direct(string action) => action == "sleep" || action == "use" || action == "look" || action == "sort_chest" || action == "pickup";
 
-    // look / sort_chest take a where and nothing else. A goal or plan step of theirs carries another field when any key but do,
-    // where and count_is has a value that is not a JSON null — a wrong type, "", the text "null" and a key this reader does not
-    // know alike. count_is stands apart: it is dropped from every verb but gather / craft and is never a refusal. The bridge
-    // reads the same table (protocol.mjs CHEST_POINT_KEYS; the shared cases: Tools/ai-bridge/test/fixtures/chest-point-shape.json).
-    public static bool ChestPointOtherField(Dictionary<string, object> d)
+    // look / sort_chest / pickup take a where and nothing else (any non-null key outside do, where, count_is is rejected).
+    public static bool WhereOnlyOtherField(Dictionary<string, object> d)
     {
         if (d == null) return false;
         string action = Raw(d, "do");
-        if (action != "look" && action != "sort_chest") return false;
+        if (action != "look" && action != "sort_chest" && action != "pickup") return false;
         foreach (var kv in d) if (kv.Value != null && kv.Key != "do" && kv.Key != "where" && kv.Key != "count_is") return true;
         return false;
     }
@@ -513,6 +567,14 @@ public static class AIPlanProtocol
         invalid = false;
         if (d == null || !d.TryGetValue(key, out var value) || value == null) return null;
         if (value is string text) return text;
+        invalid = true;
+        return null;
+    }
+    // "set": a gear set's name with its ends trimmed; an empty one is as wrong as a value that is no text
+    private static string GearSetName(Dictionary<string, object> d, out bool invalid)
+    {
+        string name = GoalOptionalString(d, "set", out invalid)?.Trim();
+        if (name != "") return name;
         invalid = true;
         return null;
     }

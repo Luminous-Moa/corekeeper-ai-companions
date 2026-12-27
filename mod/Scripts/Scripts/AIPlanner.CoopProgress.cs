@@ -11,18 +11,11 @@ public static partial class AIPlanner
         bool hasMePos = TryReadMemberSpatial(server, memberId, out float3 myPos, out _);
         foreach (var view in views)
         {
-            if (view.Role != "requester" && view.Role != "ready" && view.Role != "partner") continue;
+            if (view.Role != "requester" && view.Role != "partner") continue;
             var req = _coopBoard.FindRequest(view.Id);
             if (req == null || req.IsClosed) continue;
 
-            bool active = req.State == CoopState.Active;
-            bool escort = req.Kind == CoopKind.Escort;
-            var peers = escort && !active ? new List<string>() : req.Partners();
-            if (escort && !active)
-            {
-                foreach (var response in req.Responses.Values)
-                    if (response.State == CoopPeerState.Ready) peers.Add(response.MemberId);
-            }
+            var peers = req.Partners();
             if (peers.Count == 0 || (memberId != req.ById && !peers.Contains(memberId))) continue;
 
             view.Progress.Add(ReadCoopProgress(server, req, req.ById, memberId, hasMePos, myPos));

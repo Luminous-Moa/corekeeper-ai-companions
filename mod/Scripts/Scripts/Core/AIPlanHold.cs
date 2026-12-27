@@ -28,13 +28,19 @@ public sealed partial class AIPlanQueue
     public PlanStep HeldStep => Held == null || Held.Index < 0 || Held.Index >= Held.Steps.Count ? null : Held.Steps[Held.Index];
     // the step the next StartNextStep starts again without moving on (keep on a held step): only while it is still Current
     public PlanStep RestartStep { get; private set; }
-    public void ClearRestart() => RestartStep = null;
+    public int RestartDone { get; private set; }
+    public void ClearRestart() { RestartStep = null; RestartDone = 0; }
 
     // what the plan keeps, read by the places that keep it: the running plan, else the held one
     public bool Keeps => Active || IsHeld;
     public string KeepsSource => Active ? Source : Held?.Source;
     public List<PlanStep> KeepsSteps() => Active ? Steps() : Held != null ? new List<PlanStep>(Held.Steps) : new List<PlanStep>();
-    public void KeepsSteps(List<PlanStep> into) { if (Active) into.AddRange(_steps); else if (Held != null) into.AddRange(Held.Steps); }
+    // added one by one: List.AddRange may make an array of its own
+    public void KeepsSteps(List<PlanStep> into)
+    {
+        var from = Active ? _steps : Held?.Steps;
+        if (from != null) for (int i = 0; i < from.Count; i++) into.Add(from[i]);
+    }
     public int KeepsIndexOf(PlanStep s) => Active ? _steps.IndexOf(s) : Held?.Steps.IndexOf(s) ?? -1;
     public int KeepsIndex => Active ? Index : Held?.Index ?? -1;
     // the walk record fits the plan it keeps (its claims are derived from it: AIShare's publish)
@@ -56,15 +62,19 @@ public sealed partial class AIPlanQueue
         if (!Active) return;
         InterleaveStop();
         Held = new PlanHeld { Source = Source, Steps = new List<PlanStep>(_steps), Index = Index, Result = r, At = now, Done = r != null && r.Done > 0 ? r.Done : 0 };
-        _steps.Clear(); Source = null; Index = -1; Paused = null; RestartStep = null;
+        _steps.Clear(); Source = null; Index = -1; Paused = null; RestartStep = null; RestartDone = 0;
     }
 
     // keep: the plan runs again with the held step as Current, marked to start again on the next StartNextStep
     public void ResumeHeld()
     {
         if (Held == null) return;
+        int done = (int)System.Math.Max(0L, System.Math.Min(int.MaxValue, Held.Done));
         Restore();
         RestartStep = Current;
+        RestartDone = done;
+        if (done > 0 && Current != null && Current.Do == "use")
+            Current.UseDone = System.Math.Max(Current.UseDone, done);
     }
 
     // keep on the held step: true — it waits, still held, until Held.ResumeAt (AIPlanHoldRules.ResumeAt); false — it starts
@@ -96,7 +106,7 @@ public sealed partial class AIPlanQueue
     {
         if (Held == null) return;
         StoppedAt = HeldStep; StoppedRest = HeldRest(); StoppedWhy = why; StoppedSource = Held.Source; StoppedDone = HeldDone();
-        Held = null; RestartStep = null;
+        Held = null; RestartStep = null; RestartDone = 0;
     }
 
     public List<PlanStep> HeldRest()
@@ -127,7 +137,7 @@ public sealed partial class AIPlanQueue
         PlanStep Map(PlanStep st)
         {
             if (st == null) return null;
-            if (!map.TryGetValue(st, out var c)) map[st] = c = PlanStep.CopyOf(st);
+            if (!map.TryGetValue(st, out var c)) { map[st] = c = PlanStep.CopyOf(st); AISlotPins.Draw(c); }
             return c;
         }
         List<PlanStep> MapList(List<PlanStep> list)

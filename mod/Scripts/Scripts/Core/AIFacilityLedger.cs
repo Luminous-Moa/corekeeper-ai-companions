@@ -114,6 +114,9 @@ public sealed class FacilityFacts
     public Func<int, int, string> BaseOf;                  // tile → base id (null: outside every base)
     public Func<string, FacilityKind> KindOf;
     public Func<int, int, bool> TileSure;                  // the tile is surely loaded
+    public Func<int, int, bool> SpillSure;                 // spill area (±4 tiles) is surely loaded (null: TileSure fallback)
+    public Func<FacilityDrop, bool> ExcludeDrop;           // drop excluded from spill attribution (moved / grave / dead)
+    public string PlaceSrc = "";                           // current plan source for member place recovery claim
     public Dictionary<string, HashSet<string>> Includes;   // facility → the lower ones it does the work of
     public HashSet<string> Items = new HashSet<string>(StringComparer.Ordinal);    // the items counted below
     public Dictionary<string, int> Host;                   // the host's bag (null: not read)
@@ -139,7 +142,7 @@ public sealed class FacilityFacts
     }
 }
 
-public enum FacilityChange { Moved, Host, Wait, Stands, Cleared, Forgot, Claim, Unclaim }
+public enum FacilityChange { Moved, Host, Wait, Stands, Cleared, Forgot, Claim, Unclaim, SpillOpened, SpillCleared, SpillForgot, SpillClaim, SpillUnclaim }
 
 public sealed class FacilityEvent
 {
@@ -183,14 +186,18 @@ public sealed class AIFacilityLedger
     readonly Dictionary<string, Lack> _lack = new Dictionary<string, Lack>(StringComparer.Ordinal);   // item → the host holds fewer than its lines
     readonly Dictionary<(string baseId, FacilityKind kind), long> _readAt = new Dictionary<(string baseId, FacilityKind kind), long>();   // the last whole and trusted read
     readonly Dictionary<int, FacilityDeath> _deathOf = new Dictionary<int, FacilityDeath>();   // line → its facility seen dying (the reader's own object)
+    readonly Dictionary<int, Sight> _spillEmpty = new Dictionary<int, Sight>();   // spill line → consecutive empty ground looks
     sealed class Wanting { public long First, Last; public bool Told; }
     readonly Dictionary<string, Wanting> _wanting = new Dictionary<string, Wanting>(StringComparer.Ordinal);   // base with no first look yet → since when it is read
     long _lookedMs;
 
+    public static bool IsSpillChange(FacilityChange kind) => kind == FacilityChange.SpillOpened || kind == FacilityChange.SpillCleared
+        || kind == FacilityChange.SpillForgot || kind == FacilityChange.SpillClaim || kind == FacilityChange.SpillUnclaim;
+
     public void Clear() { Forget(); _deathOf.Clear(); _wanting.Clear(); }
     /// <summary>The bases the last look tells of: read for UnlookedMs with no first look, and why (each base once).</summary>
     public readonly List<(string baseId, string why)> Unlooked = new List<(string baseId, string why)>();
-    void Forget() { _missing.Clear(); _stands.Clear(); _lack.Clear(); _readAt.Clear(); _lookedMs = 0; }
+    void Forget() { _missing.Clear(); _stands.Clear(); _lack.Clear(); _readAt.Clear(); _spillEmpty.Clear(); _lookedMs = 0; }
 
     // ------------------------------------------------------------------ the ledger read
 
@@ -235,7 +242,7 @@ public sealed class AIFacilityLedger
         changed |= DropOutside(f, ev);
         foreach (var b in f.Bases)
         {
-            if (Looked(f, b.Id)) { Watch(b, f); Settle(b, f, ev); }
+            if (Looked(f, b.Id)) { Watch(b, f, ev); Settle(b, f, ev); }
             else
             {
                 ForgetBase(b.Id);
@@ -245,17 +252,23 @@ public sealed class AIFacilityLedger
         }
         PutAway(f, ev);
         DropNotNeeded(f, ev);
+        SettleSpills(f, ev);
         Release(f, ev);
+        ReleaseSpills(f, ev);
         foreach (int n in new List<int>(_deathOf.Keys)) if (!f.Book.Gone.Exists(g => g.N == n)) _deathOf.Remove(n);
         changed |= ev.Count > 0;
         return ev;
     }
 
-    // the tiles whose ground this look or placing may ask of: the lines' and the rows' seen empty so far
+    // the tiles whose ground this look or placing may ask of: gone lines, open spills, empty rows, and recent dead chests
     void NoteTiles(FacilityFacts f)
     {
         foreach (var g in f.Book.Gone) f.Watched.Add((g.X, g.Y));
+        foreach (var s in f.Book.Spills) f.Watched.Add((s.X, s.Y));
         f.Watched.AddRange(_missing.Keys);
+        if (f.Dead != null)
+            foreach (var d in f.Dead)
+                if (!d.Back && f.KindOf(d.Item) == FacilityKind.Chest) f.Watched.Add((d.X, d.Y));
     }
 
     // a line whose tile is in no base goes; a base no longer there is forgotten (looked at anew when it comes back)
@@ -297,7 +310,7 @@ public sealed class AIFacilityLedger
     }
 
     // null: done (the base is marked looked at), else why not
-    static string FirstLook(FacilityLookBase b, FacilityFacts f, List<FacilityEvent> ev)
+    string FirstLook(FacilityLookBase b, FacilityFacts f, List<FacilityEvent> ev)
     {
         if (!f.Points.TryGetValue(b.Id, out var at)) return "its base point is not known";
         if (!b.Settled) return "its whole range is not loaded at once";
@@ -314,7 +327,12 @@ public sealed class AIFacilityLedger
         foreach (var s in b.Seen)
         {
             var line = f.Book.Gone.Find(g => g.Item == s.item && g.X == s.x && g.Y == s.y);
-            if (line != null) { f.Book.Close(line); ev.Add(Stood(f, b.Id, s.item, line.N, line.X, line.Y, s.x, s.y)); }
+            if (line != null)
+            {
+                f.Book.Close(line);
+                ev.Add(Stood(f, b.Id, s.item, line.N, line.X, line.Y, s.x, s.y));
+                MaybeOpenSpill(f, b.Id, s.item, line.X, line.Y, line.Items, "", "", ev);
+            }
             if (f.Book.At(s.x, s.y) == null) f.Book.Stand(s.x, s.y, s.item, f.Unix);
         }
         f.Book.Looked[b.Id] = new FacilityLooked { X = at.x, Y = at.y, Unix = f.Unix };
@@ -322,7 +340,7 @@ public sealed class AIFacilityLedger
     }
 
     // the rows of the base with nothing of their item there, and what stands there without a row, counted
-    void Watch(FacilityLookBase b, FacilityFacts f)
+    void Watch(FacilityLookBase b, FacilityFacts f, List<FacilityEvent> ev)
     {
         var here = new HashSet<(int x, int y, string item)>(b.Seen);
         var still = new HashSet<(int x, int y)>();
@@ -334,7 +352,12 @@ public sealed class AIFacilityLedger
             if (here.Contains((o.X, o.Y, o.Item)))
             {
                 var died = DeathAt(f, o.X, o.Y, o.Item) ?? m?.Death;
-                if (died != null && died.Item == o.Item && !died.Back) PutDown(f, o.Item, o.X, o.Y, f.NowMs, died);   // the host put one back on its tile
+                if (died != null && died.Item == o.Item && !died.Back)
+                {
+                    var chestItems = kind == FacilityKind.Chest ? (died.Items ?? m?.Items ?? f.LastItems(o.X, o.Y, o.Item)) : null;
+                    PutDown(f, o.Item, o.X, o.Y, f.NowMs, died);   // the host put one back on its tile
+                    if (chestItems != null && chestItems.Count > 0) MaybeOpenSpill(f, b.Id, o.Item, o.X, o.Y, chestItems, "", "", ev);
+                }
                 continue;
             }
             if (kind == FacilityKind.None || !f.TileSure(o.X, o.Y)) continue;
@@ -413,14 +436,23 @@ public sealed class AIFacilityLedger
                 left.Remove(t); _stands.Remove((t.x, t.y, item)); put.Add((t.x, t.y, item));
                 ev.Add(Stood(f, b.Id, item, n, fromX, fromY, t.x, t.y));
             }
-            void TakeLine((int x, int y) t, FacilityGone g) { f.Book.Close(g); Take(t, g.N, g.X, g.Y, null); }
+            void TakeLine((int x, int y) t, FacilityGone g)
+            {
+                f.Book.Close(g);
+                Take(t, g.N, g.X, g.Y, null);
+                MaybeOpenSpill(f, b.Id, item, g.X, g.Y, g.Items, "", "", ev);
+            }
             void TakeLines(string state) { while (left.Count > 0 && Line(f, b.Id, item, lying, l => l.State == state) is FacilityGone g) TakeLine(left[0], g); }
             // 1
             foreach (var t in left.ToArray()) if (f.Book.Gone.Find(l => l.Item == item && l.X == t.x && l.Y == t.y) is FacilityGone own) TakeLine(t, own);
             // 2
             TakeLines(FacilityGone.Host);
             var gone = empty.ConvertAll(r => (o: f.Book.At(r.x, r.y), m: _missing[r])); int taken = Math.Min(left.Count, gone.Count);
-            for (int i = 0; i < taken; i++) Take(left[0], 0, gone[i].o.X, gone[i].o.Y, gone[i].m.Death);
+            for (int i = 0; i < taken; i++)
+            {
+                Take(left[0], 0, gone[i].o.X, gone[i].o.Y, gone[i].m.Death);
+                MaybeOpenSpill(f, b.Id, item, gone[i].o.X, gone[i].o.Y, gone[i].m.Death?.Items ?? gone[i].m.Items, "", "", ev);
+            }
             foreach (var r in empty) { f.Book.Remove(r.x, r.y); _missing.Remove(r); }
             gone.RemoveRange(0, taken); var held = Held(f, gone);
             foreach (var (o, m) in gone) judged.Add((o, m, held.Contains(o), lying.Contains((o.X, o.Y))));
@@ -607,6 +639,139 @@ public sealed class AIFacilityLedger
         }
     }
 
+    // ------------------------------------------------------------------ chest spills after recovery
+
+    static bool IsSpillSure(FacilityFacts f, int x, int y) =>
+        f.SpillSure != null ? f.SpillSure(x, y) : f.TileSure != null && f.TileSure(x, y);
+
+    static bool IsSpillOpenLoaded(FacilityFacts f, int x, int y) =>
+        (f.SpillSure != null && f.SpillSure(x, y)) || (f.TileSure != null && f.TileSure(x, y));
+
+    FacilitySpill MaybeOpenSpill(FacilityFacts f, string baseId, string item, int fromX, int fromY, Dictionary<string, int> items, string claimBy, string claimSrc, List<FacilityEvent> ev)
+    {
+        if (items == null || items.Count == 0 || f.KindOf(item) != FacilityKind.Chest) return null;
+        if (IsSpillOpenLoaded(f, fromX, fromY) && AIFacilityLines.AttributedGroundForCandidate(f.Book, f.Ground, fromX, fromY, items, f.ExcludeDrop).Count == 0)
+            return null;
+        return OpenSpill(f, baseId, item, fromX, fromY, items, claimBy, claimSrc, ev);
+    }
+
+    FacilitySpill OpenSpill(FacilityFacts f, string baseId, string item, int fromX, int fromY, Dictionary<string, int> items, string claimBy, string claimSrc, List<FacilityEvent> ev)
+    {
+        var existing = f.Book.Spills.Find(s => s.X == fromX && s.Y == fromY);
+        if (existing != null)
+        {
+            foreach (var kv in items)
+            {
+                if (kv.Value <= 0) continue;
+                existing.Items.TryGetValue(kv.Key, out int cur);
+                if (kv.Value > cur) existing.Items[kv.Key] = kv.Value;
+            }
+            existing.At = f.Unix;
+            _spillEmpty.Remove(existing.N);
+            if (!string.IsNullOrEmpty(claimBy) && (existing.ClaimBy == "" || existing.ClaimBy == claimBy))
+            {
+                existing.ClaimBy = claimBy;
+                existing.ClaimSrc = claimSrc ?? "";
+                existing.LastWhy = "";
+            }
+            var me = Event(FacilityChange.SpillOpened, existing.N, existing.Item, baseId ?? f.BaseAt(fromX, fromY) ?? "", fromX, fromY, f);
+            me.Who = claimBy ?? "";
+            ev.Add(me);
+            return existing;
+        }
+        var copy = new Dictionary<string, int>(StringComparer.Ordinal);
+        foreach (var kv in items) if (kv.Value > 0) copy[kv.Key] = kv.Value;
+        if (copy.Count == 0) return null;
+        var created = new FacilitySpill
+        {
+            N = f.Book.NextId(),
+            X = fromX,
+            Y = fromY,
+            Item = item,
+            At = f.Unix,
+            Items = copy,
+            ClaimBy = claimBy ?? "",
+            ClaimSrc = string.IsNullOrEmpty(claimBy) ? "" : (claimSrc ?? ""),
+        };
+        f.Book.Spills.Add(created);
+        var e = Event(FacilityChange.SpillOpened, created.N, item, baseId ?? f.BaseAt(fromX, fromY) ?? "", fromX, fromY, f);
+        e.Who = claimBy ?? "";
+        ev.Add(e);
+        return created;
+    }
+
+    // Closes open spill lines whose ±4 tile area is surely loaded and shows zero attributed ground drops for ConfirmLooks/ConfirmMs.
+    void SettleSpills(FacilityFacts f, List<FacilityEvent> ev)
+    {
+        foreach (int n in new List<int>(_spillEmpty.Keys))
+            if (!f.Book.Spills.Exists(s => s.N == n)) _spillEmpty.Remove(n);
+        if (f.Book.Spills.Count == 0) return;
+        var attr = AIFacilityLines.AttributeSpillDrops(f.Book, f.Ground, f.ExcludeDrop);
+        foreach (var s in new List<FacilitySpill>(f.Book.Spills))
+        {
+            if (!IsSpillSure(f, s.X, s.Y)) { _spillEmpty.Remove(s.N); continue; }
+            int count = attr.TryGetValue(s.N, out var list) ? list.Count : 0;
+            if (count > 0) { _spillEmpty.Remove(s.N); continue; }
+            if (!_spillEmpty.TryGetValue(s.N, out var sight)) _spillEmpty[s.N] = sight = new Sight { Item = s.Item, First = f.NowMs };
+            sight.Looks++;
+            if (!sight.Ready(f.NowMs)) continue;
+            _spillEmpty.Remove(s.N);
+            f.Book.CloseSpill(s);
+            var e = Event(FacilityChange.SpillCleared, s.N, s.Item, f.BaseAt(s.X, s.Y) ?? "", s.X, s.Y, f);
+            e.Why = "no drops left on ground";
+            ev.Add(e);
+        }
+    }
+
+    static void ReleaseSpills(FacilityFacts f, List<FacilityEvent> ev)
+    {
+        if (f.PlanOf == null || f.Book.Spills.Count == 0) return;
+        var members = new SortedSet<string>(StringComparer.Ordinal);
+        foreach (var s in f.Book.Spills) if (s.ClaimBy != "") members.Add(s.ClaimBy);
+        foreach (var member in members)
+            ReleaseSpillsFor(f.Book, member, f.PlanOf(member), f.BaseAt, ev);
+    }
+
+    /// <summary>Releases spill claims owned by member that are not held by member's currently running plan.</summary>
+    public static void ReleaseSpillsFor(AIPlacedObjects book, string member, FacilityPlan plan, Func<int, int, string> baseOf, List<FacilityEvent> ev)
+    {
+        if (book == null || string.IsNullOrEmpty(member) || ev == null || book.Spills.Count == 0) return;
+        string activeSrc = plan?.ActiveSource ?? "";
+        var owned = book.Spills.FindAll(s => s.ClaimBy == member);
+        if (owned.Count == 0) return;
+        var kept = new HashSet<FacilitySpill>();
+        if (activeSrc != "")
+        {
+            var samePlan = owned.FindAll(s => s.ClaimSrc == activeSrc);
+            if (plan.ActivePickups != null && plan.ActivePickups.Count > 0)
+                foreach (var k in AIFacilityLines.AssignSpills(samePlan, plan.ActivePickups, s => true)) kept.Add(k);
+            if (plan.ActiveContentsTiles != null && plan.ActiveContentsTiles.Count > 0)
+                foreach (var s in samePlan)
+                    if (plan.ActiveContentsTiles.Contains((s.X, s.Y))) kept.Add(s);
+        }
+        foreach (var s in owned)
+        {
+            if (kept.Contains(s)) continue;
+            s.ClaimBy = s.ClaimSrc = "";
+            s.LastWhy = FacilityGone.Ended;
+            s.LastBy = member;
+            ev.Add(new FacilityEvent
+            {
+                Kind = FacilityChange.SpillUnclaim,
+                N = s.N,
+                Item = s.Item,
+                Base = baseOf != null ? (baseOf(s.X, s.Y) ?? "") : "",
+                X = s.X,
+                Y = s.Y,
+                ToX = s.X,
+                ToY = s.Y,
+                Chest = true,
+                Who = member,
+                Why = FacilityGone.Ended,
+            });
+        }
+    }
+
     // ------------------------------------------------------------------ a member placed one
 
     /// <summary>
@@ -624,12 +789,20 @@ public sealed class AIFacilityLedger
         bool looked = Looked(f, id);
         var o = f.Book.At(x, y);
         bool back = o != null && o.Item == item;
+        _missing.TryGetValue((x, y), out var prevMissing);
+        var died = DeathAt(f, x, y, item);
+        bool hadBreak = (died != null && !died.Back) || (prevMissing != null && prevMissing.Item == item);
+        Dictionary<string, int> backChestItems = null;
+        if (!byMove && back && looked && hadBreak && f.KindOf(item) == FacilityKind.Chest)
+            backChestItems = died?.Items ?? prevMissing?.Death?.Items ?? prevMissing?.Items ?? f.LastItems(x, y, item);
         if (!note()) return ev;
-        var died = DeathAt(f, x, y, item); if (died != null) died.Back = true;   // not the host's
+        if (died != null) died.Back = true;   // not the host's
         if (looked && o != null && !back && f.KindOf(o.Item) != FacilityKind.None && !standing().Contains((x, y, o.Item))) Displaced(o, id, f, standing(), ev);
         _missing.Remove((x, y)); _stands.Remove((x, y, item));
         if (!looked) return ev;
         string was = back ? o.Origin : null;   // whose the one it stands for was
+        if (!byMove && back && backChestItems != null && backChestItems.Count > 0)
+            MaybeOpenSpill(f, id, item, x, y, backChestItems, member, f.PlaceSrc, ev);
         if (!byMove && !back)
         {
             var lying = Lying(f, item);
@@ -648,11 +821,20 @@ public sealed class AIFacilityLedger
             else if (from.HasValue)
             {
                 _missing.TryGetValue(from.Value, out var m); _missing.Remove(from.Value);
+                var fromDeath = m?.Death ?? DeathAt(f, from.Value.x, from.Value.y, item);
+                if (fromDeath != null) fromDeath.Back = true;
                 was = f.Book.At(from.Value.x, from.Value.y).Origin;
-                f.Book.Remove(from.Value.x, from.Value.y); e = Stood(f, id, item, 0, from.Value.x, from.Value.y, x, y); e.Items = m?.Death?.Items ?? m?.Items;
-                bags = m?.Death?.Members;
+                f.Book.Remove(from.Value.x, from.Value.y); e = Stood(f, id, item, 0, from.Value.x, from.Value.y, x, y);
+                e.Items = fromDeath?.Items ?? m?.Items ?? (f.KindOf(item) == FacilityKind.Chest ? f.LastItems(from.Value.x, from.Value.y, item) : null);
+                bags = fromDeath?.Members;
             }
-            if (e != null) { e.ByMember = true; if (bags != null && bags.TryGetValue(member, out var then)) e.BagThen = then; ev.Add(e); }
+            if (e != null)
+            {
+                e.ByMember = true;
+                if (bags != null && bags.TryGetValue(member, out var then)) e.BagThen = then;
+                ev.Add(e);
+                MaybeOpenSpill(f, id, item, e.X, e.Y, e.Items, member, f.PlaceSrc, ev);
+            }
         }
         if (!byMove && was != null && was != AIPlacedObjects.Ai) f.Book.NotOurs(x, y);
         DropNotNeeded(f, ev);
@@ -672,6 +854,7 @@ public sealed class AIFacilityLedger
         _stands.Remove((to.Value.x, to.Value.y, o.Item));
         f.Book.Stand(to.Value.x, to.Value.y, o.Item, f.Unix);
         ev.Add(Stood(f, baseId, o.Item, 0, o.X, o.Y, to.Value.x, to.Value.y));
+        MaybeOpenSpill(f, baseId, o.Item, o.X, o.Y, m.Death?.Items ?? m.Items, "", "", ev);
     }
     (int x, int y)? EmptyRow(FacilityFacts f, string baseId, string item, int x, int y, HashSet<(int x, int y, string item)> standing)
     {
@@ -738,6 +921,7 @@ public sealed class AIFacilityLedger
     public static FacilitySlotAct OldSlot(AIPlacedObjects book, FacilityEvent e, out string there)
     {
         there = "";
+        if (IsSpillChange(e.Kind)) return FacilitySlotAct.None;
         if (!(e.Opened || e.Taken || e.Kind == FacilityChange.Moved || (e.Kind == FacilityChange.Cleared || e.Kind == FacilityChange.Forgot) && e.N > 0)) return FacilitySlotAct.None;
         there = book?.At(e.X, e.Y)?.Item ?? "";
         return there != "" ? FacilitySlotAct.Stands : e.Taken ? FacilitySlotAct.None : e.Opened ? FacilitySlotAct.Keep : FacilitySlotAct.LetGo;

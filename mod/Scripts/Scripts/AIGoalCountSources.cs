@@ -1,6 +1,6 @@
 // 목표 수 규칙 (2026-11-12, goalcount-design.md 3-1): the world side of AIGoalCount.Have — one collector the program's
 // completion (AIGoals) and the craft side's plan walk (P1) both call, so the two always count the same.
-//  - bag: the player's whole buffer (AICraft.PlayerItems, any variation), each slot marked worn gear (AIInventory.IsGear),
+//  - bag: the player's whole buffer (AICraft.PlayerItems, any variation), each slot marked worn gear (SlotAct.OnBody),
 //    broken (PlayerController.ItemIsBroken) and cursor (CraftingCD.outputSlotIndex).
 //  - craft chests: the chests a craft button takes from (AICraft.ChestMaterialCount = the CraftChests set), so
 //    Have.Material equals AICraft.MaterialCount.
@@ -19,7 +19,7 @@ public static class AIGoalCountSources
         if (!em.Exists(player)) return res;
         int cursor = em.HasComponent<CraftingCD>(player) ? em.GetComponentData<CraftingCD>(player).outputSlotIndex : -1;
         var gear = new HashSet<int>();
-        foreach (var g in AIInventory.GearSlots(server, player)) gear.Add(g.slot);
+        foreach (var g in AIInventory.SlotsFor(server, player, SlotAct.OnBody)) gear.Add(g.slot);
         foreach (var x in AICraft.PlayerItems(server, player, id))
             res.Add(new AIGoalCount.BagItem
             {

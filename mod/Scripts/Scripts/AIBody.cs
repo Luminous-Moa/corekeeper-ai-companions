@@ -428,12 +428,15 @@ public static partial class AIBody
         try { AIMemory.Observe(server, player, now); } catch (Exception e) { AIPlayerSpikeMod.LogError("memory: observe failed", e); }
         try { RootPull.Frame(server, player, now); } catch (Exception e) { AIPlayerSpikeMod.LogError("root pull: frame failed", e); }   // rootfast: the cut roots' drops landing, their late note and timing lines
         try { using (AIFrameProf.S("vitals")) AIVitals.Tick(server, player, now); } catch (Exception e) { AIPlayerSpikeMod.LogError("vitals: tick failed", e); }
+        try { AIInventory.WatchSlots(server, player); } catch (Exception e) { AIPlayerSpikeMod.LogError("inventory: slot watch failed", e); }
+        try { AIGearSets.Tick(server, player, now); } catch (Exception e) { AIPlayerSpikeMod.LogError("gear sets: tick failed", e); }
         try { using (AIFrameProf.S("planner")) AIPlanner.Tick(server, player, now); } catch (Exception e) { AIPlayerSpikeMod.LogError("planner: tick failed", e); }
         try { using (AIFrameProf.S("share")) AIShare.Tick(server, player, now); } catch (Exception e) { AIPlayerSpikeMod.LogError("share: tick failed", e); }   // 공용생활 (design.md 1-6, M6): publish right after the planner
 
         // Discard frame input if the skill that produced it was stopped, replaced, or moved into a closing tail during this tick.
         if (AIWalkStepRules.ShouldDropFrameInput(ranSkill != null, ReferenceEquals(Current, ranSkill), Current != null && Current.Status == SkillStatus.Running, ranTail, S.tailOn))
             bi = BodyInput.Idle;
+        bi.move = AIBrain.FilterNonCombatProjectileTailMove(server, player, bi.move, now);
         bi.move = AIDetonate.FilterMove(server, player, bi.move, now);   // 폭발 벽 R2: no step into an open blast zone's reach
         return Emit(server, player, bi, now);
     }
@@ -468,6 +471,10 @@ public static partial class AIBody
         s._secHeldPrev = held;
     }
 
+    // The equipment preset every input asks for (-1: not read yet); only AIGearSets asks for another one.
+    internal static int PresetSent => S._preset;
+    internal static void AskPreset(int preset) { S._preset = preset; }
+
     // The one ClientInput of this tick from the body's input (press wait, face, slot, buttons, camera).
     private static ClientInput Emit(World server, Entity player, BodyInput bi, float now)
     {
@@ -491,10 +498,9 @@ public static partial class AIBody
         ci.aimDirection = _lastFace;
         ci.wasAiming = bi.aim;
         ci.equippedSlotIndex = (byte)_slot;
-        // 2026-11-08 B3: ClientInput.equipmentPresetIndex sets ActiveEquipmentPresetCD every input (SelectedEquipmentChange
-        // System). It was always 0 before; keep the current preset and change it only on a chosen preset switch.
-        { var emP = server.EntityManager; if (S._preset < 0 && emP.Exists(player) && emP.HasComponent<ActiveEquipmentPresetCD>(player)) S._preset = emP.GetComponentData<ActiveEquipmentPresetCD>(player).Value; }   // merge fix: Tick was split into Emit (ae09acf)
-        if (bi.presetAsk > 0) S._preset = bi.presetAsk - 1;
+        // ClientInput.equipmentPresetIndex sets ActiveEquipmentPresetCD every input (SelectedEquipmentChangeSystem): the preset
+        // the body wore first, else the one AIGearSets asked for.
+        if (S._preset < 0 && AIInventory.TryActivePreset(server, player, out int preset)) S._preset = preset;
         ci.equipmentPresetIndex = (byte)math.max(0, S._preset);
         var em = server.EntityManager;
         if (em.Exists(player) && em.HasComponent<LocalTransform>(player))
@@ -715,6 +721,8 @@ public static partial class AIBody
         "chestscan", "maintcost", "maintlost",
         // 분해대 되찾기 실기 꾸밈 (2026-11-26): an item put into the salvage station and left there (AIMaintenance.TestPut.cs)
         "salvput",
+        // the gear sets (AIGearSets.Command): load <name> of AIPlayers/scripts, show, clear
+        "gearset",
         // 폭발 벽 터뜨리기 1차 (2026-11-12)
         "detonate", "detprobe",
         // 원거리 R0 측정 (2026-11-23): AIRangeProbe
@@ -1217,12 +1225,18 @@ public static partial class AIBody
         return -1;
     }
 
+    // Read-only lookup matching FreeHand: finds a swappable hotbar slot and an empty bag slot without moving items.
+    internal static int PeekFreeHand(EntityManager em, Entity player, DynamicBuffer<ContainedObjectsBuffer> buf, int end, out int bagSlot, int keep = -1)
+    {
+        bagSlot = BagEmpty(buf, end);
+        return bagSlot < 0 ? -1 : AIHandCapabilities.LastSwapTarget(buf.Length, i => SwapTarget(em, player, buf, i, keep));
+    }
+
     // A hotbar item (not a pick or weapon) into an empty bag slot, so an empty hand slot exists (bare hands).
-    private static int FreeHand(EntityManager em, Entity player, DynamicBuffer<ContainedObjectsBuffer> buf, int end, out string what, out string swap, int keep = -1)
+    internal static int FreeHand(EntityManager em, Entity player, DynamicBuffer<ContainedObjectsBuffer> buf, int end, out string what, out string swap, int keep = -1)
     {
         what = "맨손"; swap = "";
-        int j = BagEmpty(buf, end);
-        int h = j < 0 ? -1 : AIHandCapabilities.LastSwapTarget(buf.Length, i => SwapTarget(em, player, buf, i, keep));   // V6 6: not the held item, not gear; farmfix R3: not the kept slot
+        int h = PeekFreeHand(em, player, buf, end, out int j, keep);   // V6 6: not the held item, not gear; farmfix R3: not the kept slot
         if (j < 0 || h < 0) return -1;
         var a = buf[h];
         AIQuickStack.SwapSlots(em, player, buf, h, j);
@@ -1493,6 +1507,21 @@ public static partial class AIBody
         return d;
     }
 
+    // Read-only count of empty and total slots in the main bag range (AIInventory.MainStart..MainEnd).
+    internal static (int free, int total) MainBagSlots(World server, Entity player)
+    {
+        var em = server.EntityManager;
+        if (!em.HasBuffer<ContainedObjectsBuffer>(player)) return (0, 0);
+        var buf = em.GetBuffer<ContainedObjectsBuffer>(player, true);
+        int start = math.max(0, math.min(AIInventory.MainStart(server, player), buf.Length));
+        int end = math.max(0, math.min(AIInventory.MainEnd(server, player), buf.Length));
+        if (end <= start) return (0, 0);
+        int free = 0;
+        for (int i = start; i < end; i++)
+            if (buf[i].objectID == ObjectID.None) free++;
+        return (free, end - start);
+    }
+
     // N8: things in the other slots that are neither worn gear (the 착용 line says those) nor a pouch's (counted there),
     // e.g. what the test command give put past the bag: (item, count, slot)
     internal static List<(string item, int count, int slot)> OutsideMain(World server, Entity player)
@@ -1501,10 +1530,13 @@ public static partial class AIBody
         var em = server.EntityManager;
         if (!em.HasBuffer<ContainedObjectsBuffer>(player)) return l;
         int len = em.GetBuffer<ContainedObjectsBuffer>(player, true).Length;
+        var ofSets = new HashSet<int>();   // the slots of a preset that holds a gear set
+        foreach (var g in AIInventory.SlotsFor(server, player, SlotAct.WearSet)) if (AIGearSets.HasSet(g.preset)) ofSets.Add(g.slot);
         for (int i = 0; i < len; i++)
         {
             if (AIInventory.IsMain(server, player, i) || !AIInventory.Read(server, player, i, out var item) || item.objectID == ObjectID.None) continue;
-            if (AIInventory.IsGear(server, player, i) || AIInventory.IsPouch(server, player, i)) continue;
+            if (AIInventory.Can(server, player, i, SlotAct.Wear) || AIInventory.IsPouch(server, player, i)) continue;
+            if (ofSets.Contains(i)) continue;
             l.Add((item.objectID.ToString(), AIInventory.Quantity(item), i));
         }
         return l;

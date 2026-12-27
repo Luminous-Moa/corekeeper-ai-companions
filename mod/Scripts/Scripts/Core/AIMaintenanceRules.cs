@@ -6,6 +6,8 @@ public static class AIMaintenanceRules
     public static bool Mode(string mode) => InPlace(mode) || mode == "upgrade" || mode == "recover" || mode == "salvage";
     // The modes that leave the item in its slot, post one RepairOrReinforce request and are confirmed by its durability.
     public static bool InPlace(string mode) => AIMaintainPlace.InPlace(mode);
+    // An in-place goal over several pieces: the slots it names, or every piece of its kind.
+    public static bool BatchInPlace(string mode, int[] slots, bool all) => InPlace(mode) && (slots != null && slots.Length > 0 || all);
     // The durability an in-place request makes: the maximum, or twice the maximum when reinforcing (InventoryUtility.RepairOrReinforce).
     public static int TargetAmount(string mode, int max) => mode == "reinforce" ? 2 * max : max;
     // The mode in the report's words (수리, 강화, 업그레이드 …).
@@ -19,16 +21,18 @@ public static class AIMaintenanceRules
     public static int GoalCountFor(string mode, string from, int count) => IsUnusedSalvage(mode, from) ? (count > 0 ? count : -1) : CountFor(count);
 
     public const string SlotsItemExclusiveWhy = "maintain repair에서 slots와 item은 함께 쓸 수 없음 — slots 또는 item 중 하나만 남기세요";
+    public const string ReinforceSlotsItemExclusiveWhy = "maintain reinforce에서 slots와 item은 함께 쓸 수 없음 — slots 또는 item 중 하나만 남기세요";
     public const string SalvageSlotsItemExclusiveWhy = "maintain salvage에서 slots와 item은 함께 쓸 수 없음 — slots 또는 item 중 하나만 남기세요";
     public const string AutoRepairThresholdHint = "(내구도 60% 이상 장비는 slot 또는 slots로 직접 지정)";
     public static string NoAutoRepairTargetWords => "수리 대상 장비가 없음" + AutoRepairThresholdHint;
+    public const string NoReinforceTargetWords = "강화할 장비가 없음(주무기·주 곡괭이·입은 방어구·방패가 없거나 이미 강화됨; 다른 장비는 item과 slot, 또는 slots로 지정)";
     public static string UpgradeForm(string item, int slot)
         => string.IsNullOrEmpty(item) || item == "null" || slot < 0
             ? "업그레이드(upgrade)는 item과 slot을 둘 다 지정해야 함(정확한 칸과 그 칸의 물건 이름)"
             : null;
     public static string ReinforceForm(string item, int slot)
         => string.IsNullOrEmpty(item) || item == "null" || slot < 0
-            ? "강화(reinforce)는 item과 slot을 둘 다 지정해야 함(정확한 칸과 그 칸의 물건 이름)"
+            ? "강화(reinforce)는 item과 slot을 둘 다 지정하거나, slots 또는 all:true로 지정해야 함"
             : null;
     public const string ReinforcedFullWords = "지정한 장비가 이미 최대로 강화됨";
     public static string ReinforcedFull(int amount, int max) => $"{ReinforcedFullWords}(내구도 {amount}/최대 {max}, 강화 상한 {TargetAmount("reinforce", max)})";
@@ -59,10 +63,10 @@ public static class AIMaintenanceRules
         if (item == AILifeGoalForm.InvalidSelector || where == AILifeGoalForm.InvalidSelector) return "정비 item/where는 문자열이어야 함";
         if (step.SlotsInvalid) return "정비 slots는 1..64개의 중복 없는 0 이상 정수 배열이어야 함";
         if (step.AllInvalid) return "정비 all은 true/false 불리언이어야 함";
-        if (mode != "repair")
+        if (!InPlace(mode))
         {
-            if (step.All || step.AllGiven) return "정비 all은 repair 모드에서만 가능";
-            if (mode != "salvage" && step.Slots != null) return "정비 slots는 repair/salvage 모드에서만 가능";
+            if (step.All || step.AllGiven) return "정비 all은 repair/reinforce 모드에서만 가능";
+            if (mode != "salvage" && step.Slots != null) return "정비 slots는 repair/reinforce/salvage 모드에서만 가능";
         }
         if (step.Slots != null)
         {
@@ -74,16 +78,16 @@ public static class AIMaintenanceRules
                     return "정비 slots는 1..64개의 중복 없는 0 이상 정수 배열이어야 함";
             }
             if (step.Slot >= 0) return $"maintain {mode}에서 slot과 slots는 함께 쓸 수 없음";
-            if (item != null) return mode == "repair" ? SlotsItemExclusiveWhy : SalvageSlotsItemExclusiveWhy;
+            if (item != null) return mode == "repair" ? SlotsItemExclusiveWhy : mode == "reinforce" ? ReinforceSlotsItemExclusiveWhy : SalvageSlotsItemExclusiveWhy;
             if (step.All) return $"maintain {mode}에서 slots와 all은 함께 쓸 수 없음";
             if (step.CountGiven || step.Count != -1) return $"maintain {mode}에서 slots와 count는 함께 쓸 수 없음";
             if (step.From != null) return "maintain salvage에서 slots와 from은 함께 쓸 수 없음";
         }
-        if (mode == "repair" && step.All)
+        if (InPlace(mode) && step.All)
         {
-            if (step.Slot >= 0) return "maintain repair에서 slot과 all은 함께 쓸 수 없음";
-            if (step.Slots != null) return "maintain repair에서 slots와 all은 함께 쓸 수 없음";
-            if (step.CountGiven || step.Count != -1) return "maintain repair에서 all과 count는 함께 쓸 수 없음";
+            if (step.Slot >= 0) return $"maintain {mode}에서 slot과 all은 함께 쓸 수 없음";
+            if (step.Slots != null) return $"maintain {mode}에서 slots와 all은 함께 쓸 수 없음";
+            if (step.CountGiven || step.Count != -1) return $"maintain {mode}에서 all과 count는 함께 쓸 수 없음";
         }
         if (fromUnused)
         {
@@ -92,9 +96,20 @@ public static class AIMaintenanceRules
         }
         if (where != null && !AILifeGoalForm.Facility(where, "station") && !BareStation(where)) return "정비 where는 station:<ObjectID>@x,y(아는 시설이 하나면 station:<ObjectID>)";
         if (mode == "upgrade") return UpgradeForm(item, step.Slot);
-        if (mode == "reinforce") return ReinforceForm(item, step.Slot);
+        if (mode == "reinforce") return BatchInPlace(mode, step.Slots, step.All) ? null : ReinforceForm(item, step.Slot);
         if (mode == "salvage" && !fromUnused && step.Slots == null) return SalvageForm(item, step.Slot);
         return null;
+    }
+
+    // what a batch salvage of the 안 씀 gear leaves in the chests, in words ("" nothing). deepKept: [안 씀] pieces the deep thought keeps · locked: marked
+    // pieces in other chests left alone now (lockedWhy: which chests and why) · noSalvage: marked pieces that cannot be salvaged
+    public static string SalvageLeftWords(int deepKept, int locked, string lockedWhy, int noSalvage)
+    {
+        var parts = new System.Collections.Generic.List<string>();
+        if (deepKept > 0) parts.Add($"심층이 남긴 {deepKept}개는 [안 씀] 상자에 둠");
+        if (locked > 0) parts.Add($"다른 상자의 {locked}개는 지금 꺼내지 않음({lockedWhy})");
+        if (noSalvage > 0) parts.Add($"분해할 수 없는 {noSalvage}개는 그대로 둠(전설 장비·하나뿐인 도구 등)");
+        return string.Join(" · ", parts);
     }
 
     // ------------------------------------------------------------------ salvage (분해, 2026-11-11)
@@ -491,6 +506,13 @@ public static class AIMaintenanceRules
 
     public static bool RecoveryCompletesUpgrade(bool observedUpgrade, bool sameGoalReference, int pendingGoalRevision, int currentGoalRevision)
         => observedUpgrade && sameGoalReference && pendingGoalRevision == currentGoalRevision;
+
+    // What the own upgrade slot says of a record that no request of this session made: an unread slot or the same gear keeps it as it is
+    // (none stays none), other gear makes a new one, and an empty slot or a stackable thing leaves none.
+    public const int LeftoverKeep = 0, LeftoverNone = 1, LeftoverMake = 2;
+    public static int LeftoverStep(bool slotRead, bool slotGear, bool sameAsRecord)
+        => !slotRead || sameAsRecord ? LeftoverKeep : slotGear ? LeftoverMake : LeftoverNone;
+    public const string UpgradeSlotUnclear = "자기 업그레이드 칸을 읽지 못했거나 장비가 아닌 물품이 들어 있음";
 
     // Classifies an upgrade pending record after its posted request is processed:
     // 0 = intact (clear Lost), 1 = own take settled (ownTakeDone), 2 = unrecoverable loss (lostReason).

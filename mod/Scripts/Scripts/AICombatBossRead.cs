@@ -24,12 +24,12 @@ public static class AICombatBossRead
     private const float RecoveryRetryMinHpFrac = 0.70f;
     private const float HostHitMemorySeconds = 15f;
     private const float AllowGraceSeconds = 5f;
-    private const float ApproachBlockedSeconds = 5f;
+    private const float ApproachBlockedSeconds = 10f;
+    private const int MaxProactiveApproachSteps = 14;
     private const float HostCacheSeconds = 0.5f;
 
-    private const int PropContinuousHitRadius = 2123037233;
-
-    private static readonly (float distSq, BossHazard hazard)[] _contHazardBuf = new (float, BossHazard)[32];
+    private static readonly List<AIHazardStep.NonCombatTellThreat> _bossTellScratch = new List<AIHazardStep.NonCombatTellThreat>(16);
+    private static readonly List<(Entity seg, float3 pos, bool isHead)> _snakeSegScratch = new List<(Entity, float3, bool)>(16);
 
     private sealed class AttemptRecord
     {
@@ -48,8 +48,8 @@ public static class AICombatBossRead
 
     private static World _combatQWorld;
     private static EntityQuery _mortarQ;
-    private static EntityQuery _contHazardQ;
     private static EntityQuery _projQ;
+    private static EntityQuery _bossQ;
     private static bool _hasCombatQ;
 
     private static World _markerQWorld;
@@ -62,9 +62,10 @@ public static class AICombatBossRead
 
     private static string _stateWorld = "";
     private static readonly Dictionary<string, List<AttemptRecord>> _attempts = new Dictionary<string, List<AttemptRecord>>(StringComparer.Ordinal);
-    private static readonly Dictionary<(string agent, int entityIndex), float> _hostHitAt = new Dictionary<(string, int), float>();
+    private static readonly Dictionary<(int entityIndex, int entityVersion), float> _hostHitAt = new Dictionary<(int, int), float>();
+    private static readonly Dictionary<(int entityIndex, int entityVersion), float> _hostEngagedLatch = new Dictionary<(int, int), float>();
     private static readonly Dictionary<(string agent, int entityIndex), float> _allowGraceUntil = new Dictionary<(string, int), float>();
-    private static readonly Dictionary<(string agent, int entityIndex), float> _approachBlockedUntil = new Dictionary<(string, int), float>();
+    private static readonly Dictionary<(string agent, int entityIndex, int entityVersion), float> _approachBlockedUntil = new Dictionary<(string, int, int), float>();
     private static readonly Dictionary<string, (float checkedAt, bool ok)> _recoveryRetryCache = new Dictionary<string, (float, bool)>(StringComparer.Ordinal);
     private static readonly Dictionary<string, (float checkedAt, bool alive, bool aliveRecovered, ExpCond cond)> _combatCondCache = new Dictionary<string, (float, bool, bool, ExpCond)>(StringComparer.Ordinal);
     private static readonly Dictionary<string, (float at, ExpCond cond)> _recentBossAliveCond = new Dictionary<string, (float, ExpCond)>(StringComparer.Ordinal);
@@ -85,6 +86,7 @@ public static class AICombatBossRead
         _stateWorld = world;
         _attempts.Clear();
         _hostHitAt.Clear();
+        _hostEngagedLatch.Clear();
         _allowGraceUntil.Clear();
         _approachBlockedUntil.Clear();
         _recoveryRetryCache.Clear();
@@ -137,45 +139,50 @@ public static class AICombatBossRead
             if (_combatQWorld != null && _combatQWorld.IsCreated)
             {
                 SafeDisposeQuery(ref _mortarQ);
-                SafeDisposeQuery(ref _contHazardQ);
                 SafeDisposeQuery(ref _projQ);
+                SafeDisposeQuery(ref _bossQ);
             }
             else
             {
                 _mortarQ = default;
-                _contHazardQ = default;
                 _projQ = default;
+                _bossQ = default;
             }
             _hasCombatQ = false;
             _combatQWorld = null;
         }
         var em = server.EntityManager;
-        EntityQuery mortarQ = default, contHazardQ = default, projQ = default;
+        EntityQuery mortarQ = default, projQ = default, bossQ = default;
         try
         {
             mortarQ = em.CreateEntityQuery(ComponentType.ReadOnly<MortarProjectileCD>(), ComponentType.ReadOnly<LocalTransform>());
-            contHazardQ = em.CreateEntityQuery(ComponentType.ReadOnly<AttackContinuouslyCD>(), ComponentType.ReadOnly<LocalTransform>());
             projQ = em.CreateEntityQuery(ComponentType.ReadOnly<ProjectileCD>(), ComponentType.ReadOnly<LocalTransform>());
+            bossQ = em.CreateEntityQuery(ComponentType.ReadOnly<BossCD>(), ComponentType.ReadOnly<HealthCD>(), ComponentType.ReadOnly<LocalTransform>(), ComponentType.ReadOnly<IsInCombatCD>());
             _mortarQ = mortarQ;
-            _contHazardQ = contHazardQ;
             _projQ = projQ;
+            _bossQ = bossQ;
             _combatQWorld = server;
             _hasCombatQ = true;
         }
         catch
         {
             SafeDisposeQuery(ref mortarQ);
-            SafeDisposeQuery(ref contHazardQ);
             SafeDisposeQuery(ref projQ);
+            SafeDisposeQuery(ref bossQ);
             throw;
         }
     }
 
     // Finds the first active UniqueBoss map marker matching bossId (Disabled and destroyed markers are excluded by the query).
     public static bool TryFindActiveBossMarker(World server, ObjectID bossId, out float3 pos)
+        => TryFindActiveBossMarker(server, bossId, out pos, out _);
+
+    public static bool TryFindActiveBossMarker(World server, ObjectID bossId, out float3 pos, out bool readOk)
     {
         pos = float3.zero;
-        if (server == null || !server.IsCreated || bossId == ObjectID.None) return false;
+        readOk = false;
+        if (server == null || !server.IsCreated) return false;
+        if (bossId == ObjectID.None) { readOk = true; return false; }
         try
         {
             EnsureMarkerQuery(server);
@@ -191,20 +198,27 @@ public static class AICombatBossRead
                         float3 p = xfs[i].Position;
                         if (!math.all(math.isfinite(p.xz))) continue;
                         pos = p;
+                        readOk = true;
                         return true;
                     }
                 }
             }
+            readOk = true;
+            return false;
         }
-        catch { }
-        return false;
+        catch { readOk = false; return false; }
     }
 
     // Finds the nearest active UniqueBoss map marker matching bossId within maxRadius of nearTile.
     public static bool TryFindActiveBossMarkerNear(World server, ObjectID bossId, int2 nearTile, float maxRadius, out float3 pos)
+        => TryFindActiveBossMarkerNear(server, bossId, nearTile, maxRadius, out pos, out _);
+
+    public static bool TryFindActiveBossMarkerNear(World server, ObjectID bossId, int2 nearTile, float maxRadius, out float3 pos, out bool readOk)
     {
         pos = float3.zero;
-        if (server == null || !server.IsCreated || bossId == ObjectID.None || maxRadius < 0f) return false;
+        readOk = false;
+        if (server == null || !server.IsCreated) return false;
+        if (bossId == ObjectID.None || maxRadius < 0f) { readOk = true; return false; }
         try
         {
             EnsureMarkerQuery(server);
@@ -230,10 +244,10 @@ public static class AICombatBossRead
                     }
                 }
             }
+            readOk = true;
             return found;
         }
-        catch { }
-        return false;
+        catch { readOk = false; return false; }
     }
 
     // Collects active UniqueBoss map markers for supported bosses; mobile single bosses deduplicate by ID while static bosses keep distinct locations beyond SameRadius.
@@ -397,34 +411,15 @@ public static class AICombatBossRead
 
             float3 headPos = f.Pos;
             bool headValid = math.all(math.isfinite(headPos.xz));
-            bool hasSnake = em.HasComponent<SnakeMovementStateCD>(f.E);
-            SnakeMovementStateCD snake = hasSnake ? em.GetComponentData<SnakeMovementStateCD>(f.E) : default;
-            float segRadius = AICombatBoss.GhormSegmentHazardRadius;
-            if (hasSnake && math.isfinite(snake.attackRadius) && snake.attackRadius > 0.5f)
-                segRadius = math.max(segRadius, snake.attackRadius + 0.9f);
-
-            bool hasDir = false;
-            float2 dir = float2.zero;
-            if (hasSnake && headValid)
-            {
-                dir = snake.facingDirection.xz;
-                if (!math.all(math.isfinite(dir)) || math.lengthsq(dir) <= 1e-4f) dir = snake.currentDirection.xz;
-                if (math.all(math.isfinite(dir)) && math.lengthsq(dir) > 1e-4f) { dir = math.normalize(dir); hasDir = true; }
-            }
+            ReadSnakeMotion(em, f.E, headPos, out float2 dir, out bool hasDir, out float segRadius, out _);
 
             _passBySegScratch.Clear();
-            if (em.HasBuffer<SnakeSegmentsBuffer>(f.E))
+            CollectSnakeSegmentPositions(em, f.E, _snakeSegScratch);
+            for (int s = 0; s < _snakeSegScratch.Count; s++)
             {
-                var segs = em.GetBuffer<SnakeSegmentsBuffer>(f.E, true);
-                for (int s = 0; s < segs.Length; s++)
-                {
-                    Entity se = segs[s].segment;
-                    if (se == Entity.Null || !em.Exists(se) || !em.HasComponent<LocalTransform>(se)) continue;
-                    float3 sp = em.GetComponentData<LocalTransform>(se).Position;
-                    if (!math.all(math.isfinite(sp.xz))) continue;
-                    float2 prev = ReadPassByPrev(se, sp.xz, frame);
-                    _passBySegScratch.Add(new AICombatBoss.PassBySegment { X = sp.x, Y = sp.z, PrevX = prev.x, PrevY = prev.y, Radius = segRadius });
-                }
+                var item = _snakeSegScratch[s];
+                float2 prev = ReadPassByPrev(item.seg, item.pos.xz, frame);
+                _passBySegScratch.Add(new AICombatBoss.PassBySegment { X = item.pos.x, Y = item.pos.z, PrevX = prev.x, PrevY = prev.y, Radius = segRadius });
             }
             if (_passBySegScratch.Count == 0 && headValid)
             {
@@ -1203,21 +1198,84 @@ public static class AICombatBossRead
         if (boss == Entity.Null) return;
         EnsureWorldState();
         if (_approachBlockedUntil.Count > 64) _approachBlockedUntil.Clear();
-        _approachBlockedUntil[(AgentKey(), boss.Index)] = now + ApproachBlockedSeconds;
+        _approachBlockedUntil[(AgentKey(), boss.Index, boss.Version)] = now + ApproachBlockedSeconds;
     }
 
     public static bool IsApproachBlocked(Entity boss, float now)
     {
         if (boss == Entity.Null) return false;
         EnsureWorldState();
-        return _approachBlockedUntil.TryGetValue((AgentKey(), boss.Index), out float until) && now < until;
+        return _approachBlockedUntil.TryGetValue((AgentKey(), boss.Index, boss.Version), out float until) && now < until;
     }
 
     public static void ClearApproachBlocked(Entity boss)
     {
         if (boss == Entity.Null) return;
         EnsureWorldState();
-        _approachBlockedUntil.Remove((AgentKey(), boss.Index));
+        _approachBlockedUntil.Remove((AgentKey(), boss.Index, boss.Version));
+    }
+
+    public static void ClearHostEngagement(Entity boss)
+    {
+        if (boss == Entity.Null) return;
+        EnsureWorldState();
+        var key = (boss.Index, boss.Version);
+        _hostEngagedLatch.Remove(key);
+        _hostHitAt.Remove(key);
+    }
+
+    // Returns true only when this specific boss entity has a game-confirmed recent hit on the current AI.
+    public static bool BossHitMeRecently(Entity boss, float now)
+    {
+        if (boss == Entity.Null) return false;
+        var sense = AICombatSense.Cur;
+        if (sense == null || !sense.By.TryGetValue(boss, out var f) || f == null) return false;
+        return f.ConfirmedHitMeAt > -900f && now - f.ConfirmedHitMeAt <= AIBaseGuard.HurtSeconds;
+    }
+
+    // Returns true when any living boss actively in combat is within boss sense range of mePos.
+    public static bool HasActiveCombatBossNear(World server, float3 mePos)
+    {
+        if (server == null || !server.IsCreated || !math.all(math.isfinite(mePos.xz))) return false;
+        try
+        {
+            var em = server.EntityManager;
+            var sense = AICombatSense.Cur;
+            if (sense != null && sense.Foes != null)
+            {
+                for (int i = 0; i < sense.Foes.Count; i++)
+                {
+                    var f = sense.Foes[i];
+                    if (f == null || f.Hp <= 0 || f.E == Entity.Null || !em.Exists(f.E)) continue;
+                    if (f.Kind == null || !f.Kind.Boss) continue;
+                    if (!em.HasComponent<IsInCombatCD>(f.E) || !em.GetComponentData<IsInCombatCD>(f.E).isInCombat) continue;
+                    float d = EffectiveBossDist(em, f.E, f.Id, mePos, f.Pos, math.distance(mePos.xz, f.Pos.xz));
+                    if (d <= AICombatBoss.BossSenseRange) return true;
+                }
+            }
+            EnsureCombatQueries(server);
+            if (_bossQ.IsEmpty) return false;
+            using (var ents = _bossQ.ToEntityArray(Allocator.Temp))
+            using (var hps = _bossQ.ToComponentDataArray<HealthCD>(Allocator.Temp))
+            using (var xfs = _bossQ.ToComponentDataArray<LocalTransform>(Allocator.Temp))
+            using (var cbs = _bossQ.ToComponentDataArray<IsInCombatCD>(Allocator.Temp))
+            {
+                int n = math.min(ents.Length, math.min(hps.Length, math.min(xfs.Length, cbs.Length)));
+                for (int i = 0; i < n; i++)
+                {
+                    if (!cbs[i].isInCombat || hps[i].health <= 0) continue;
+                    Entity e = ents[i];
+                    if (IsEntityDestroyed(em, e)) continue;
+                    float3 bp = xfs[i].Position;
+                    if (!math.all(math.isfinite(bp.xz))) continue;
+                    ObjectID oid = em.HasComponent<ObjectDataCD>(e) ? em.GetComponentData<ObjectDataCD>(e).objectID : ObjectID.None;
+                    float d = EffectiveBossDist(em, e, oid, mePos, bp, math.distance(mePos.xz, bp.xz));
+                    if (d <= AICombatBoss.BossSenseRange) return true;
+                }
+            }
+        }
+        catch { }
+        return false;
     }
 
     public static bool CanEnterBossProactive(
@@ -1227,12 +1285,10 @@ public static class AICombatBossRead
         ObjectID bossId,
         float3 bossPos,
         float dist,
-        bool targetsMe,
-        bool hurtNow)
+        bool directTargetsMe,
+        bool bossConfirmedHitMe)
     {
         if (server == null || !server.IsCreated || player == Entity.Null || boss == Entity.Null) return false;
-        if (targetsMe || hurtNow) return true;
-        if (IsApproachBlocked(boss, Time.realtimeSinceStartup)) return false;
         if (!AICombatBoss.TryGetSpec((int)bossId, out var spec)) return false;
 
         try
@@ -1242,7 +1298,32 @@ public static class AICombatBossRead
             float3 me = AIBody.Pos(server, player);
             float3 arena = ArenaCenter(em, boss, bossPos, null);
             float arenaDist = math.distance(me.xz, arena.xz);
-            if (arenaDist <= effSpec.SafeRadius + 1f && !IsLineBlockedToBoss(server, me.xz, boss, bossPos.xz))
+            bool lineBlocked = IsLineBlockedToBoss(server, me.xz, boss, bossPos.xz);
+            float now = Time.realtimeSinceStartup;
+
+            if (IsApproachBlocked(boss, now))
+            {
+                if ((arenaDist <= effSpec.SafeRadius + 1f && !lineBlocked)
+                    || (directTargetsMe && !lineBlocked && dist <= effSpec.SafeRadius + 2f))
+                {
+                    ClearApproachBlocked(boss);
+                }
+                else if (bossConfirmedHitMe)
+                {
+                    return true;
+                }
+                else
+                {
+                    return false;
+                }
+            }
+
+            if (directTargetsMe && !lineBlocked && dist <= effSpec.SafeRadius + 2f)
+                return true;
+            if (bossConfirmedHitMe)
+                return true;
+
+            if (arenaDist <= effSpec.SafeRadius + 1f && !lineBlocked)
                 return true;
 
             if (arenaDist <= effSpec.SafeRadius + 1f && em.Exists(boss) && em.HasBuffer<SnakeSegmentsBuffer>(boss))
@@ -1261,7 +1342,7 @@ public static class AICombatBossRead
             }
 
             var reach = AIEdge.ReachOf(server, player, AIEdge.EnemyTile(server, bossPos), bossId, boss);
-            if (reach.comes && reach.known)
+            if (reach.comes && reach.known && reach.steps >= 0 && reach.steps <= MaxProactiveApproachSteps)
                 return true;
         }
         catch { }
@@ -1277,13 +1358,7 @@ public static class AICombatBossRead
         try
         {
             var tr = new AITileReader(server);
-            float len = math.distance(me, bossPos);
-            for (float s = 0.5f; s < len - 0.3f; s += 0.5f)
-            {
-                float2 p = math.lerp(me, bossPos, s / math.max(len, 0.01f));
-                if (tr.HasWall(new int2((int)math.round(p.x), (int)math.round(p.y)), out _, out _, out _))
-                    return true;
-            }
+            if (tr.Ok) return AICombatSense.Blocked(tr, me, bossPos);
         }
         catch { }
         return false;
@@ -1364,6 +1439,76 @@ public static class AICombatBossRead
     private static bool BossTargetsEntity(EntityManager em, Entity boss, Entity target, bool bossInCombat)
         => AIEdge.BossTargetsEntity(em, boss, target, bossInCombat);
 
+    // Evaluates component-specific ECS recognition and combat-retention ranges against each component's actual origin.
+    private static bool IsHostInBossRecognitionRange(
+        EntityManager em, Entity boss, float3 hostPos, float3 bossPos, float3 arena, in BossSpec effSpec, bool bossDamaged)
+    {
+        bool hasSpawn = em.HasComponent<SpawnPointCD>(boss);
+        float3 spawnPos = hasSpawn ? em.GetComponentData<SpawnPointCD>(boss).position : arena;
+        if (!math.all(math.isfinite(spawnPos.xz))) spawnPos = arena;
+
+        bool anyComponent = false;
+
+        if (em.HasComponent<IdleInCombatStateCD>(boss))
+        {
+            var idle = em.GetComponentData<IdleInCombatStateCD>(boss);
+            if (math.isfinite(idle.sqrDistanceToLeaveCombat) && idle.sqrDistanceToLeaveCombat > 0f)
+            {
+                anyComponent = true;
+                float3 origin = idle.checkDistanceToPlayerFromSpawnPointInsteadOfSelf ? spawnPos : bossPos;
+                if (math.distancesq(hostPos.xz, origin.xz) <= idle.sqrDistanceToLeaveCombat)
+                    return true;
+            }
+        }
+
+        if (em.HasComponent<ForceInCombatIfPlayerNearbySpawnPointCD>(boss))
+        {
+            var force = em.GetComponentData<ForceInCombatIfPlayerNearbySpawnPointCD>(boss);
+            if (math.isfinite(force.distanceToStayInCombatSq) && force.distanceToStayInCombatSq > 0f)
+            {
+                anyComponent = true;
+                if (math.distancesq(hostPos.xz, spawnPos.xz) <= force.distanceToStayInCombatSq)
+                    return true;
+            }
+        }
+
+        if (em.HasComponent<NearbyEntitiesTrackerCD>(boss))
+        {
+            var tracker = em.GetComponentData<NearbyEntitiesTrackerCD>(boss);
+            if (math.isfinite(tracker.radius) && tracker.radius > 0f)
+            {
+                anyComponent = true;
+                if (math.distance(hostPos.xz, bossPos.xz) <= tracker.radius)
+                    return true;
+            }
+        }
+
+        if (em.HasComponent<ChaseStateCD>(boss))
+        {
+            var chase = em.GetComponentData<ChaseStateCD>(boss);
+            if (!chase.isDisabled && math.isfinite(chase.chaseAtDistanceSq) && chase.chaseAtDistanceSq > 0f)
+            {
+                anyComponent = true;
+                if (math.distancesq(hostPos.xz, bossPos.xz) <= chase.chaseAtDistanceSq)
+                    return true;
+            }
+        }
+
+        if (em.HasComponent<SlimeBossJumpStateCD>(boss))
+        {
+            anyComponent = true;
+            float bodyMax = bossDamaged ? 20f : 6f;
+            if (math.distance(hostPos.xz, bossPos.xz) <= bodyMax
+                && math.distance(hostPos.xz, spawnPos.xz) <= 25f)
+                return true;
+        }
+
+        if (!anyComponent)
+            return math.distance(hostPos.xz, arena.xz) <= effSpec.ResetRadius;
+
+        return false;
+    }
+
     // Evaluates whether the human host is actively engaged with a supported boss.
     public static bool EvaluateHostEngaged(World server, Entity boss, ObjectID bossId)
     {
@@ -1374,6 +1519,8 @@ public static class AICombatBossRead
             var em = server.EntityManager;
             if (!em.Exists(boss)) return false;
 
+            EnsureWorldState();
+            var entityKey = (boss.Index, boss.Version);
             bool patrolBoss = spec.HasPatrolToEnrage;
             bool bossEnraged = patrolBoss && IsBossEnraged(em, boss);
 
@@ -1384,67 +1531,93 @@ public static class AICombatBossRead
                 bossDamaged = hc.health > 0 && hc.health < hc.maxHealth;
             }
             bool bossInCombat = em.HasComponent<IsInCombatCD>(boss) && em.GetComponentData<IsInCombatCD>(boss).isInCombat;
-            Entity rawLast = em.HasComponent<LastAttackerCD>(boss) ? em.GetComponentData<LastAttackerCD>(boss).Value : Entity.Null;
+            bool hasLastAtt = em.HasComponent<LastAttackerCD>(boss);
+            LastAttackerCD lastAtt = hasLastAtt ? em.GetComponentData<LastAttackerCD>(boss) : default;
+            Entity rawLast = hasLastAtt ? lastAtt.Value : Entity.Null;
+            bool latched = _hostEngagedLatch.ContainsKey(entityKey);
 
-            // Early exit on full-HP untouched non-patrol boss before querying host entity.
-            if (!patrolBoss && !bossDamaged && rawLast == Entity.Null) return false;
+            if (!patrolBoss && !bossDamaged && rawLast == Entity.Null && !latched) return false;
 
             float now = Time.realtimeSinceStartup;
             Entity host = CachedHostEntity(server, now);
             if (host == Entity.Null || !em.Exists(host)) return false;
 
-            EnsureWorldState();
-            var key = (AgentKey(), boss.Index);
-
             bool hostWasLast = false;
+            bool hostLastFresh = false;
             if (rawLast != Entity.Null)
             {
                 Entity lastAttacker = AIJumpRead.Resolve(em, rawLast);
-                hostWasLast = lastAttacker == host;
+                if (lastAttacker == host)
+                {
+                    hostWasLast = true;
+                    hostLastFresh = math.isfinite(lastAtt.timer) && lastAtt.timer >= 8.5f;
+                }
             }
-            if (!hostWasLast && em.HasBuffer<SnakeSegmentsBuffer>(boss))
+            if ((!hostWasLast || !hostLastFresh) && em.HasBuffer<SnakeSegmentsBuffer>(boss))
             {
                 var segs = em.GetBuffer<SnakeSegmentsBuffer>(boss, true);
                 for (int i = 0; i < segs.Length; i++)
                 {
                     Entity seg = segs[i].segment;
                     if (seg == Entity.Null || seg == boss || !em.Exists(seg) || !em.HasComponent<LastAttackerCD>(seg)) continue;
-                    Entity segLast = em.GetComponentData<LastAttackerCD>(seg).Value;
-                    if (segLast != Entity.Null && AIJumpRead.Resolve(em, segLast) == host)
+                    var segAtt = em.GetComponentData<LastAttackerCD>(seg);
+                    if (segAtt.Value != Entity.Null && AIJumpRead.Resolve(em, segAtt.Value) == host)
                     {
                         hostWasLast = true;
-                        break;
+                        if (math.isfinite(segAtt.timer) && segAtt.timer >= 8.5f)
+                        {
+                            hostLastFresh = true;
+                            break;
+                        }
                     }
                 }
             }
-            if (hostWasLast)
+            bool bossIsReseting = em.HasComponent<SlimeBossJumpStateCD>(boss) && em.GetComponentData<SlimeBossJumpStateCD>(boss).isReseting;
+            if (hostWasLast && hostLastFresh)
             {
                 if (_hostHitAt.Count > 64) _hostHitAt.Clear();
-                _hostHitAt[key] = now;
-                return AICombatBoss.HostEngaged(new BossHostSignal
+                _hostHitAt[entityKey] = now;
+                bool lastEngaged = AICombatBoss.HostEngaged(new BossHostSignal
                 {
                     HasHost = true,
                     HostWasLastAttacker = true,
+                    BossIsReseting = bossIsReseting,
                     BossEnraged = bossEnraged,
                 }, spec.Caps);
+                if (lastEngaged)
+                {
+                    if (_hostEngagedLatch.Count > 64) _hostEngagedLatch.Clear();
+                    _hostEngagedLatch[entityKey] = now;
+                }
+                else
+                {
+                    _hostEngagedLatch.Remove(entityKey);
+                }
+                return lastEngaged;
             }
 
-            if (!patrolBoss && (!bossInCombat || !bossDamaged)) return false;
+            if (bossIsReseting || (!patrolBoss && !bossInCombat))
+            {
+                _hostEngagedLatch.Remove(entityKey);
+                return false;
+            }
 
-            bool bossIsReseting = em.HasComponent<SlimeBossJumpStateCD>(boss) && em.GetComponentData<SlimeBossJumpStateCD>(boss).isReseting;
-            if (bossIsReseting) return false;
-
-            bool hostHitRecently = _hostHitAt.TryGetValue(key, out float hitAt) && now - hitAt <= HostHitMemorySeconds;
+            bool hostHitRecently = _hostHitAt.TryGetValue(entityKey, out float hitAt) && now - hitAt <= HostHitMemorySeconds;
             bool bossTargetsHost = BossTargetsEntity(em, boss, host, bossInCombat);
 
             bool hostInArena = false;
-            if ((hostHitRecently || bossEnraged) && em.HasComponent<LocalTransform>(host) && em.HasComponent<LocalTransform>(boss))
+            bool hostInRecognitionRange = false;
+            if (em.HasComponent<LocalTransform>(host) && em.HasComponent<LocalTransform>(boss))
             {
                 var effSpec = ResolveEffectiveSpec(em, boss, in spec);
                 float3 hostPos = em.GetComponentData<LocalTransform>(host).Position;
                 float3 bossPos = em.GetComponentData<LocalTransform>(boss).Position;
-                float3 arena = ArenaCenter(em, boss, bossPos, null);
-                hostInArena = math.distance(hostPos.xz, arena.xz) <= effSpec.ResetRadius;
+                if (math.all(math.isfinite(hostPos.xz)) && math.all(math.isfinite(bossPos.xz)))
+                {
+                    float3 arena = ArenaCenter(em, boss, bossPos, null);
+                    hostInArena = math.distance(hostPos.xz, arena.xz) <= effSpec.ResetRadius;
+                    hostInRecognitionRange = IsHostInBossRecognitionRange(em, boss, hostPos, bossPos, arena, in effSpec, bossDamaged);
+                }
             }
 
             var sig = new BossHostSignal
@@ -1458,8 +1631,20 @@ public static class AICombatBossRead
                 HostInArena = hostInArena,
                 BossIsReseting = bossIsReseting,
                 BossEnraged = bossEnraged,
+                HostInRecognitionRange = hostInRecognitionRange,
+                HostEngagedLatched = latched,
             };
-            return AICombatBoss.HostEngaged(in sig, spec.Caps);
+            bool engaged = AICombatBoss.HostEngaged(in sig, spec.Caps);
+            if (engaged)
+            {
+                if (_hostEngagedLatch.Count > 64) _hostEngagedLatch.Clear();
+                _hostEngagedLatch[entityKey] = now;
+            }
+            else
+            {
+                _hostEngagedLatch.Remove(entityKey);
+            }
+            return engaged;
         }
         catch
         {
@@ -1483,29 +1668,55 @@ public static class AICombatBossRead
         return true;
     }
 
-    // Evaluates whether the AI teammate currently followed by this character is actively hunting this boss.
+    // Evaluates whether a followed leader AI or a nearby hunting teammate (while in Follow goal) is actively hunting this boss.
     public static bool EvaluateAllyHunting(World server, ObjectID bossId, float3 bossPos)
     {
         if (!AICombatBoss.IsSupported((int)bossId)) return false;
-        if (!TryReadFollowedAllyHunt(server, out _, out var hunt)) return false;
-        return AICombatBoss.MatchesAllyHuntBoss(
-            (int)bossId, bossPos.x, bossPos.z,
-            hunt.Active, (int)hunt.BossId,
-            hunt.HasTarget, hunt.Target.x, hunt.Target.y,
-            AIBossHunt.TargetMatchRadius);
+        if (TryReadFollowedAllyHunt(server, out _, out var hunt))
+        {
+            if (AICombatBoss.MatchesAllyHuntBoss(
+                (int)bossId, bossPos.x, bossPos.z,
+                hunt.Active, (int)hunt.BossId,
+                hunt.HasTarget, hunt.Target.x, hunt.Target.y,
+                AIBossHunt.TargetMatchRadius))
+                return true;
+        }
+
+        var g = AIGoals.Goal;
+        if (g == null || g.kind != GoalKind.Follow || server == null || !server.IsCreated) return false;
+        var em = server.EntityManager;
+        var cur = AIAgent.Cur;
+        var all = AIAgent.All;
+        for (int i = 0; i < all.Length; i++)
+        {
+            var a = all[i];
+            if (a == null || ReferenceEquals(a, cur) || !AIPlayerSpikeMod.IsJoined(a)) continue;
+            if (!AIBossHunt.TryReadMemberHunt(a, out var peerHunt) || !peerHunt.Active) continue;
+            if (!AICombatBoss.MatchesAllyHuntBoss(
+                (int)bossId, bossPos.x, bossPos.z,
+                peerHunt.Active, (int)peerHunt.BossId,
+                peerHunt.HasTarget, peerHunt.Target.x, peerHunt.Target.y,
+                AIBossHunt.TargetMatchRadius))
+                continue;
+            Entity peerPlayer = AIPlayerSpikeMod.ServerPlayerOf(a);
+            if (peerPlayer == Entity.Null || !em.Exists(peerPlayer) || !em.HasComponent<LocalTransform>(peerPlayer)) continue;
+            float3 peerPos = AIBody.Pos(server, peerPlayer);
+            if (!math.all(math.isfinite(peerPos.xz))) continue;
+            if (math.distance(peerPos.xz, bossPos.xz) <= AICombatBoss.BossSenseRange)
+                return true;
+        }
+        return false;
     }
 
     // Single allow gate combining hunt target, host engagement, ally hunt assist, attempt give-up state, and host-only 5s grace window.
     public static bool IsBossAllowed(World server, Entity boss, ObjectID bossId, float3 bossPos)
-        => IsBossAllowed(server, boss, bossId, bossPos, out _, out _);
+        => IsBossAllowed(server, boss, bossId, bossPos, out _, out _, out _);
 
-    public static bool IsBossAllowed(World server, Entity boss, ObjectID bossId, float3 bossPos, out bool usesGrace)
-        => IsBossAllowed(server, boss, bossId, bossPos, out usesGrace, out _);
-
-    public static bool IsBossAllowed(World server, Entity boss, ObjectID bossId, float3 bossPos, out bool usesGrace, out float hostGraceUntil)
+    public static bool IsBossAllowed(World server, Entity boss, ObjectID bossId, float3 bossPos, out bool usesGrace, out float hostGraceUntil, out BossAllowSource source)
     {
         usesGrace = false;
         hostGraceUntil = -1f;
+        source = BossAllowSource.None;
         if (!AICombatBoss.IsSupported((int)bossId)) return false;
         EnsureWorldState();
         string agent = AgentKey();
@@ -1526,6 +1737,7 @@ public static class AICombatBossRead
         var key = (agent, boss.Index);
         if (allowSource != BossAllowSource.None)
         {
+            source = allowSource;
             if (AICombatBoss.BossAllowUsesGrace(allowSource))
             {
                 usesGrace = true;
@@ -1551,6 +1763,7 @@ public static class AICombatBossRead
         {
             usesGrace = true;
             hostGraceUntil = graceUntil;
+            source = BossAllowSource.HostEngaged;
             return true;
         }
         return false;
@@ -1559,6 +1772,7 @@ public static class AICombatBossRead
     // Fills a BossFrameIn snapshot and reusable hazard buffer for the current frame.
     public static void FillBossFrame(
         World server,
+        Entity player,
         AICombatSense.Reads sense,
         AICombatSense.Foe boss,
         in BossSpec spec,
@@ -1596,6 +1810,9 @@ public static class AICombatBossRead
             ArenaUnbound = effSpec.HasPatrolToEnrage,
             Hazards = hazards,
         };
+
+        AITileReader frameTr = null;
+        try { frameTr = new AITileReader(server); } catch { frameTr = null; }
 
         try
         {
@@ -1666,7 +1883,7 @@ public static class AICombatBossRead
                     frame.BossMortarActive = true;
 
                 if (effSpec.HasMultiSegments || em.HasBuffer<SnakeSegmentsBuffer>(boss.E))
-                    FillSegmentData(server, em, sense, boss.E, bossPos, me, meleeOnly, hazards, ref hazardCount, ref frame);
+                    FillSegmentData(em, frameTr, sense, boss.E, bossPos, me, meleeOnly, hazards, ref hazardCount, ref frame);
 
                 if (mem != null)
                 {
@@ -1692,17 +1909,18 @@ public static class AICombatBossRead
         {
             try { CollectMortars(em, me, hazards, ref hazardCount); } catch { }
             try { CollectProjectilesAndOrbs(em, me, hazards, ref hazardCount, ref hasPriority, ref priority, ref priorityEntity); } catch { }
-            try { CollectContinuousHazards(em, me, hazards, ref hazardCount); } catch { }
         }
+        try { AIContinuousHazard.CollectIntoBossHazards(server, me, frameTr, hazards, ref hazardCount, 32); } catch { }
+        try { CollectNonBossTells(player, sense, boss.E, hazards, ref hazardCount); } catch { }
 
         if (!hasPriority)
         {
             try
             {
-                float minionDist = (effSpec.HasPatrolToEnrage && !frame.BossEnraged && effSpec.PatrolMinionPriorityDist > 0f)
+                float addDist = (effSpec.HasPatrolToEnrage && !frame.BossEnraged && effSpec.PatrolMinionPriorityDist > 0f)
                     ? effSpec.PatrolMinionPriorityDist
                     : AICombatBoss.MinionPriorityDist;
-                CollectNearestMinion(sense, boss.E, minionDist, ref hasPriority, ref priority, ref priorityEntity);
+                CollectNearestAdd(sense, boss.E, addDist, ref hasPriority, ref priority, ref priorityEntity);
             }
             catch { }
         }
@@ -1712,9 +1930,52 @@ public static class AICombatBossRead
         frame.Priority = priority;
     }
 
+    private static void ReadSnakeMotion(
+        EntityManager em, Entity bossEntity, float3 headPos,
+        out float2 dir, out bool hasDir, out float baseSegRadius, out float meleeSegRadius)
+    {
+        dir = float2.zero;
+        hasDir = false;
+        baseSegRadius = AICombatBoss.GhormSegmentHazardRadius;
+        meleeSegRadius = AICombatBoss.GhormMeleeSegmentHazardRadius;
+        if (!em.HasComponent<SnakeMovementStateCD>(bossEntity)) return;
+        var snake = em.GetComponentData<SnakeMovementStateCD>(bossEntity);
+        if (math.isfinite(snake.attackRadius) && snake.attackRadius > 0.5f)
+        {
+            baseSegRadius = math.max(baseSegRadius, snake.attackRadius + 0.9f);
+            meleeSegRadius = math.max(meleeSegRadius, snake.attackRadius + 0.05f);
+        }
+        if (math.all(math.isfinite(headPos.xz)))
+        {
+            float2 d = snake.facingDirection.xz;
+            if (!math.all(math.isfinite(d)) || math.lengthsq(d) <= 1e-4f) d = snake.currentDirection.xz;
+            if (math.all(math.isfinite(d)) && math.lengthsq(d) > 1e-4f)
+            {
+                dir = math.normalize(d);
+                hasDir = true;
+            }
+        }
+    }
+
+    private static void CollectSnakeSegmentPositions(
+        EntityManager em, Entity bossEntity, List<(Entity seg, float3 pos, bool isHead)> dst)
+    {
+        dst.Clear();
+        if (!em.HasBuffer<SnakeSegmentsBuffer>(bossEntity)) return;
+        var segs = em.GetBuffer<SnakeSegmentsBuffer>(bossEntity, true);
+        for (int i = 0; i < segs.Length; i++)
+        {
+            Entity se = segs[i].segment;
+            if (se == Entity.Null || !em.Exists(se) || !em.HasComponent<LocalTransform>(se)) continue;
+            float3 sp = em.GetComponentData<LocalTransform>(se).Position;
+            if (!math.all(math.isfinite(sp.xz))) continue;
+            dst.Add((se, sp, i == 0 || se == bossEntity));
+        }
+    }
+
     private static void FillSegmentData(
-        World server,
         EntityManager em,
+        AITileReader tr,
         AICombatSense.Reads sense,
         Entity bossEntity,
         float3 bossPos,
@@ -1724,37 +1985,16 @@ public static class AICombatBossRead
         ref int hazardCount,
         ref BossFrameIn frame)
     {
-        bool hasSnake = em.HasComponent<SnakeMovementStateCD>(bossEntity);
-        SnakeMovementStateCD snake = hasSnake ? em.GetComponentData<SnakeMovementStateCD>(bossEntity) : default;
-        float baseSegRadius = AICombatBoss.GhormSegmentHazardRadius;
-        float meleeSegRadius = AICombatBoss.GhormMeleeSegmentHazardRadius;
-        if (hasSnake && math.isfinite(snake.attackRadius) && snake.attackRadius > 0.5f)
-        {
-            baseSegRadius = math.max(AICombatBoss.GhormSegmentHazardRadius, snake.attackRadius + 0.9f);
-            meleeSegRadius = math.max(AICombatBoss.GhormMeleeSegmentHazardRadius, snake.attackRadius + 0.05f);
-        }
-
         bool headValid = math.all(math.isfinite(bossPos.xz));
-        bool hasMoveDir = false;
-        float2 moveDir = float2.zero;
-        if (hasSnake && headValid)
+        ReadSnakeMotion(em, bossEntity, bossPos, out float2 moveDir, out bool hasMoveDir, out float baseSegRadius, out float meleeSegRadius);
+        if (hasMoveDir)
         {
-            float2 dir = snake.facingDirection.xz;
-            if (!math.all(math.isfinite(dir)) || math.lengthsq(dir) <= 1e-4f) dir = snake.currentDirection.xz;
-            if (math.all(math.isfinite(dir)) && math.lengthsq(dir) > 1e-4f)
-            {
-                dir = math.normalize(dir);
-                hasMoveDir = true;
-                moveDir = dir;
-                frame.BossFaceX = dir.x;
-                frame.BossFaceY = dir.y;
-                float lineLen = frame.BossEnraged ? AICombatBoss.GhormCombatLineLen : AICombatBoss.GhormPatrolLineLen;
-                AddHazard(hazards, ref hazardCount, BossHazard.Line(bossPos.x, bossPos.z, dir.x, dir.y, AICombatBoss.GhormLineHalfW, lineLen));
-            }
+            frame.BossFaceX = moveDir.x;
+            frame.BossFaceY = moveDir.y;
+            float lineLen = frame.BossEnraged ? AICombatBoss.GhormCombatLineLen : AICombatBoss.GhormPatrolLineLen;
+            AddHazard(hazards, ref hazardCount, BossHazard.Line(bossPos.x, bossPos.z, moveDir.x, moveDir.y, AICombatBoss.GhormLineHalfW, lineLen));
         }
 
-        AITileReader tr = null;
-        try { tr = new AITileReader(server); } catch { tr = null; }
         CombatGround ground = sense != null ? sense.Ground : null;
 
         bool foundAnySeg = false;
@@ -1764,36 +2004,31 @@ public static class AICombatBossRead
         float3 bestPos = bossPos;
         bool bestOpen = false;
 
-        if (em.HasBuffer<SnakeSegmentsBuffer>(bossEntity))
+        CollectSnakeSegmentPositions(em, bossEntity, _snakeSegScratch);
+        for (int i = 0; i < _snakeSegScratch.Count; i++)
         {
-            var segs = em.GetBuffer<SnakeSegmentsBuffer>(bossEntity, true);
-            for (int i = 0; i < segs.Length; i++)
+            var item = _snakeSegScratch[i];
+            float3 sp = item.pos;
+            bool isHead = item.isHead;
+            if (isHead) addedHeadSeg = true;
+            float segRadius = (meleeOnly && !isHead) ? meleeSegRadius : baseSegRadius;
+            AddHazard(hazards, ref hazardCount, BossHazard.Circle(sp.x, sp.z, segRadius));
+            foundAnySeg = true;
+
+            float d = math.distance(me.xz, sp.xz);
+            bool open = IsSegmentLineOpen(tr, ground, me.xz, sp.xz, meleeOnly);
+            int rank;
+            if (meleeOnly)
+                rank = (open ? 2 : 0) + (!isHead ? 1 : 0);
+            else
+                rank = (open ? 2 : 0) + (i <= 2 ? 1 : 0);
+
+            if (rank > bestRank || (rank == bestRank && d < bestDist))
             {
-                Entity seg = segs[i].segment;
-                if (seg == Entity.Null || !em.Exists(seg) || !em.HasComponent<LocalTransform>(seg)) continue;
-                float3 sp = em.GetComponentData<LocalTransform>(seg).Position;
-                if (!math.all(math.isfinite(sp.xz))) continue;
-                bool isHead = i == 0 || seg == bossEntity;
-                if (isHead) addedHeadSeg = true;
-                float segRadius = (meleeOnly && !isHead) ? meleeSegRadius : baseSegRadius;
-                AddHazard(hazards, ref hazardCount, BossHazard.Circle(sp.x, sp.z, segRadius));
-                foundAnySeg = true;
-
-                float d = math.distance(me.xz, sp.xz);
-                bool open = IsSegmentLineOpen(tr, ground, me.xz, sp.xz, meleeOnly);
-                int rank;
-                if (meleeOnly)
-                    rank = (open ? 2 : 0) + (!isHead ? 1 : 0);
-                else
-                    rank = (open ? 2 : 0) + (i <= 2 ? 1 : 0);
-
-                if (rank > bestRank || (rank == bestRank && d < bestDist))
-                {
-                    bestRank = rank;
-                    bestDist = d;
-                    bestPos = sp;
-                    bestOpen = open;
-                }
+                bestRank = rank;
+                bestDist = d;
+                bestPos = sp;
+                bestOpen = open;
             }
         }
 
@@ -1886,73 +2121,39 @@ public static class AICombatBossRead
         }
     }
 
-    // Collects active non-friendly continuous damage hazards into remaining hazard slots, nearest first.
-    private static void CollectContinuousHazards(EntityManager em, float3 me, BossHazard[] hazards, ref int count)
+    private static bool IsHostileProjectileEntity(EntityManager em, Entity e, out bool isHealingProj, out bool isKillableOrb)
     {
-        if (hazards == null) return;
-        int cap = math.min(hazards.Length - count, _contHazardBuf.Length);
-        if (cap <= 0) return;
-
-        int kept = 0;
-        using (var ents = _contHazardQ.ToEntityArray(Allocator.Temp))
-        using (var attacks = _contHazardQ.ToComponentDataArray<AttackContinuouslyCD>(Allocator.Temp))
-        using (var xfs = _contHazardQ.ToComponentDataArray<LocalTransform>(Allocator.Temp))
+        isHealingProj = false;
+        isKillableOrb = false;
+        if (IsEntityDestroyed(em, e)) return false;
+        bool hasHealth = em.HasComponent<HealthCD>(e);
+        int hp = hasHealth ? em.GetComponentData<HealthCD>(e).health : 0;
+        if (hasHealth && hp <= 0) return false;
+        if (AIEnemyFilter.IsPlayerOwnedOrFriendly(em, e)) return false;
+        if (em.HasComponent<HealingProjectileCD>(e)
+            && em.GetComponentData<HealingProjectileCD>(e).sameFactionHealingPercentage > 0f)
         {
-            int n = math.min(ents.Length, math.min(attacks.Length, xfs.Length));
-            for (int i = 0; i < n; i++)
-            {
-                float3 p = xfs[i].Position;
-                if (!math.all(math.isfinite(p.xz)) || math.distance(p.xz, me.xz) > 19f) continue;
-
-                Entity e = ents[i];
-                if (IsEntityDestroyed(em, e)) continue;
-                if (em.HasComponent<DrillCD>(e)) continue;
-                if (em.HasComponent<HealthCD>(e) && em.GetComponentData<HealthCD>(e).health <= 0) continue;
-
-                bool active = em.HasComponent<AlwaysAttackContinuously>(e)
-                    || (em.HasComponent<AttackContinuouslyStateAttackEnabledCD>(e)
-                        && em.IsComponentEnabled<AttackContinuouslyStateAttackEnabledCD>(e));
-                if (!active) continue;
-
-                ContinuousDamage cd = em.HasComponent<ContinuousDamageSyncedCD>(e)
-                    ? em.GetComponentData<ContinuousDamageSyncedCD>(e).continuousDamage
-                    : attacks[i].continuousDamage;
-                if (cd.disableDamage || cd.damage <= 0 || (cd.requiresRunningTimer && !cd.timer.isRunning)) continue;
-
-                if (AIEnemyFilter.IsPlayerOwnedOrFriendly(em, e)) continue;
-
-                if (em.HasComponent<DirectionBasedOnVariationCD>(e))
-                {
-                    int2 dir = em.GetComponentData<DirectionBasedOnVariationCD>(e).direction;
-                    p += new float3(dir.x, 0f, dir.y);
-                }
-                if (!math.all(math.isfinite(p.xz))) continue;
-                float distSq = math.distancesq(p.xz, me.xz);
-                if (distSq > 18f * 18f) continue;
-
-                if (kept == cap && distSq >= _contHazardBuf[cap - 1].distSq) continue;
-
-                float r = AICombatBoss.MinContinuousHazardRadius;
-                if (em.HasComponent<ObjectPropertiesCD>(e))
-                {
-                    var pr = em.GetComponentData<ObjectPropertiesCD>(e);
-                    if (pr.TryGet<float>(PropContinuousHitRadius, out float rawR) && math.isfinite(rawR) && rawR > 0.1f)
-                        r = math.max(AICombatBoss.MinContinuousHazardRadius, rawR + AICombatBoss.ContinuousHazardPad);
-                }
-                var h = BossHazard.Circle(p.x, p.z, r);
-
-                int pos = kept < cap ? kept++ : cap - 1;
-                while (pos > 0 && distSq < _contHazardBuf[pos - 1].distSq)
-                {
-                    _contHazardBuf[pos] = _contHazardBuf[pos - 1];
-                    pos--;
-                }
-                _contHazardBuf[pos] = (distSq, h);
-            }
+            isHealingProj = true;
+            isKillableOrb = hasHealth && hp > 0;
         }
+        return true;
+    }
 
-        for (int i = 0; i < kept; i++)
-            AddHazard(hazards, ref count, in _contHazardBuf[i].hazard);
+    private static bool TryReadHostileProjectileDir(EntityManager em, Entity e, in ProjectileCD proj, out float2 dir)
+    {
+        dir = proj.GetDirection();
+        if ((!math.all(math.isfinite(dir)) || math.lengthsq(dir) < 1e-4f) && em.HasComponent<ProjectileSetupCD>(e))
+        {
+            float rad = em.GetComponentData<ProjectileSetupCD>(e).directionRadians;
+            if (math.isfinite(rad)) dir = new float2(math.cos(rad), math.sin(rad));
+        }
+        if (!math.all(math.isfinite(dir)) || math.lengthsq(dir) < 1e-4f)
+        {
+            dir = float2.zero;
+            return false;
+        }
+        dir = math.normalize(dir);
+        return true;
     }
 
     private static void CollectProjectilesAndOrbs(
@@ -1978,15 +2179,8 @@ public static class AICombatBossRead
                 if (dist > 20f) continue;
 
                 var e = ents[i];
-                if (IsEntityDestroyed(em, e)) continue;
-                bool hasHealth = em.HasComponent<HealthCD>(e);
-                int hp = hasHealth ? em.GetComponentData<HealthCD>(e).health : 0;
-                if (hasHealth && hp <= 0) continue;
-                if (AIEnemyFilter.IsPlayerOwnedOrFriendly(em, e)) continue;
-
-                if (hasHealth && hp > 0
-                    && em.HasComponent<HealingProjectileCD>(e)
-                    && em.GetComponentData<HealingProjectileCD>(e).sameFactionHealingPercentage > 0f)
+                if (!IsHostileProjectileEntity(em, e, out bool isHealingProj, out bool isKillableOrb)) continue;
+                if (isKillableOrb)
                 {
                     if (dist < bestOrbDist)
                     {
@@ -2004,16 +2198,15 @@ public static class AICombatBossRead
                     }
                     continue;
                 }
-
+                if (isHealingProj) continue;
                 if (dist > 16f) continue;
 
-                float2 dir = projs[i].GetDirection();
-                if (!math.all(math.isfinite(dir)) || math.lengthsq(dir) < 1e-4f) continue;
-                dir = math.normalize(dir);
+                var pr = projs[i];
+                if (!TryReadHostileProjectileDir(em, e, in pr, out float2 dir)) continue;
                 float2 toMe = me.xz - p.xz;
                 if (math.dot(dir, toMe) <= -0.5f) continue;
 
-                float dmgR = math.isfinite(projs[i].damageRadius) ? projs[i].damageRadius : 0f;
+                float dmgR = math.isfinite(pr.damageRadius) ? pr.damageRadius : 0f;
                 float halfW = math.max(1.0f, dmgR + 0.5f);
                 AddHazard(hazards, ref count, BossHazard.Line(p.x, p.z, dir.x, dir.y, halfW, 12f));
             }
@@ -2045,19 +2238,10 @@ public static class AICombatBossRead
                     if (dist > maxDist) continue;
 
                     var e = ents[i];
-                    if (IsEntityDestroyed(em, e)) continue;
-                    if (em.HasComponent<HealthCD>(e) && em.GetComponentData<HealthCD>(e).health <= 0) continue;
-                    if (AIEnemyFilter.IsPlayerOwnedOrFriendly(em, e)) continue;
-                    if (em.HasComponent<HealingProjectileCD>(e) && em.GetComponentData<HealingProjectileCD>(e).sameFactionHealingPercentage > 0f) continue;
+                    if (!IsHostileProjectileEntity(em, e, out bool isHealingProj, out _) || isHealingProj) continue;
 
-                    float2 dir = projs[i].GetDirection();
-                    if ((!math.all(math.isfinite(dir)) || math.lengthsq(dir) < 1e-4f) && em.HasComponent<ProjectileSetupCD>(e))
-                    {
-                        float rad = em.GetComponentData<ProjectileSetupCD>(e).directionRadians;
-                        if (math.isfinite(rad)) dir = new float2(math.cos(rad), math.sin(rad));
-                    }
-                    if (!math.all(math.isfinite(dir)) || math.lengthsq(dir) < 1e-4f) continue;
-                    dir = math.normalize(dir);
+                    var pr = projs[i];
+                    if (!TryReadHostileProjectileDir(em, e, in pr, out float2 dir)) continue;
 
                     float spd = 10f; bool spdRead = false;
                     if (em.HasComponent<MovementSpeedCD>(e))
@@ -2070,7 +2254,7 @@ public static class AICombatBossRead
                             if (effSpd > 0.05f) { spd = effSpd; spdRead = true; }
                         }
                     }
-                    float dmgR = math.isfinite(projs[i].damageRadius) && projs[i].damageRadius > 0.05f ? projs[i].damageRadius : 0.5f;
+                    float dmgR = math.isfinite(pr.damageRadius) && pr.damageRadius > 0.05f ? pr.damageRadius : 0.5f;
                     int ownerId = -1;
                     if (em.HasComponent<OwnerReferenceCD>(e))
                     {
@@ -2096,7 +2280,35 @@ public static class AICombatBossRead
         catch { return false; }
     }
 
-    private static void CollectNearestMinion(
+    // Appends non-boss enemy attack tells into remaining hazard slots after boss hazards.
+    private static void CollectNonBossTells(Entity player, AICombatSense.Reads sense, Entity bossEntity, BossHazard[] hazards, ref int count)
+    {
+        if (player == Entity.Null || sense == null || hazards == null || count >= hazards.Length) return;
+        AIBrain.ReadTells(player, sense, covering: false, _bossTellScratch);
+        for (int i = 0; i < _bossTellScratch.Count && count < hazards.Length; i++)
+        {
+            var t = _bossTellScratch[i];
+            if (t.EntityId == bossEntity.Index) continue;
+            bool isBossFoe = false;
+            for (int fi = 0; fi < sense.Foes.Count; fi++)
+            {
+                var sf = sense.Foes[fi];
+                if (sf != null && sf.E.Index == t.EntityId)
+                {
+                    if (sf.Kind != null && sf.Kind.Boss) isBossFoe = true;
+                    break;
+                }
+            }
+            if (isBossFoe) continue;
+            if (t.IsLane)
+                AddHazard(hazards, ref count, BossHazard.Line(t.X, t.Y, t.DirX, t.DirY, t.LaneHalfW, t.LaneLen, isNonBossTell: true));
+            else if (t.Radius > 0.1f)
+                AddHazard(hazards, ref count, BossHazard.Circle(t.X, t.Y, t.Radius, isNonBossTell: true));
+        }
+    }
+
+    // Picks the nearest unblocked non-boss enemy targeting this AI or blocking immediate contact within maxDist.
+    private static void CollectNearestAdd(
         AICombatSense.Reads sense,
         Entity bossEntity,
         float maxDist,
@@ -2104,11 +2316,15 @@ public static class AICombatBossRead
         ref BossPriorityTarget priority,
         ref Entity priorityEntity)
     {
+        if (sense == null || sense.Foes == null) return;
         float bestDist = maxDist + 1e-3f;
-        foreach (var f in sense.Foes)
+        for (int i = 0; i < sense.Foes.Count; i++)
         {
-            if (f.E == bossEntity || f.Hp <= 0) continue;
-            if (!AICombatBoss.IsBossMinion((int)f.Id)) continue;
+            var f = sense.Foes[i];
+            if (f == null || f.E == bossEntity || f.Hp <= 0) continue;
+            if (f.Kind != null && f.Kind.Boss) continue;
+            if (f.Blocked) continue;
+            if (!(f.TargetsMe || f.Dist <= AICombatBoss.AddContactDist)) continue;
             if (f.Dist < bestDist)
             {
                 bestDist = f.Dist;

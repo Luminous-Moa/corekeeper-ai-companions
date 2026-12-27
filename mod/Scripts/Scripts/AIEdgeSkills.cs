@@ -120,7 +120,7 @@ public class DoorPassSkill : AISkill
     public override bool Start(World server, Entity player, float now)
     {
         float3 me = AIBody.Pos(server, player);
-        var dfOpt = AIDoorFacts.FirstAt(server, _door, withCircuit: true, reachFrom: AIEdge.StandTile(server, me));
+        var dfOpt = AIDoorFacts.FirstAt(server, _door, withCircuit: true, reachFrom: AIEdge.StandTile(server, me), viewerPos: me, player: player);
         if (!dfOpt.HasValue)
         {
             Status = SkillStatus.Failed;

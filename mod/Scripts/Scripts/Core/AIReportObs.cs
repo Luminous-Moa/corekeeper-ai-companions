@@ -698,6 +698,13 @@ public sealed class ActiveObsEntry
     }
 }
 
+// A walk to a far edge of the seen map: where it ends, that place's angle from the base point, the steps left.
+public sealed class FarWalkFact
+{
+    public readonly int X, Y, Angle, Left;
+    public FarWalkFact(int x, int y, int angle, int left) { X = x; Y = y; Angle = angle; Left = left; }
+}
+
 public sealed class DigExploreFact
 {
     public static readonly DigExploreFact Inactive = new DigExploreFact(false, 0, 0);
@@ -705,12 +712,16 @@ public sealed class DigExploreFact
     public readonly bool Active;
     public readonly int WallsMined;
     public readonly int DistanceFromStart;
+    public readonly FarWalkFact FarWalk;   // the far walk that runs (null: none)
+    public readonly FarFacts Far;          // what the far exploration knows (null: it never looked)
 
-    public DigExploreFact(bool active, int wallsMined, int distanceFromStart)
+    public DigExploreFact(bool active, int wallsMined, int distanceFromStart, FarWalkFact farWalk = null, FarFacts far = null)
     {
         Active = active;
         WallsMined = wallsMined;
         DistanceFromStart = distanceFromStart;
+        FarWalk = farWalk;
+        Far = far;
     }
 }
 
@@ -1555,7 +1566,13 @@ public static class AIReportObs
     }
 
     public static string RenderDigExplore(DigExploreFact d)
-        => d == null || !d.Active ? "" : $"채굴 탐험 누적: 판 벽 {d.WallsMined}개 · 시작점에서 {d.DistanceFromStart}칸";
+    {
+        if (d == null) return "";
+        string dug = d.Active ? $"채굴 탐험 누적: 판 벽 {d.WallsMined}개 · 시작점에서 {d.DistanceFromStart}칸" : "";
+        var w = d.FarWalk;
+        string walk = w == null ? "" : $"먼 새 땅으로 걷는 중: {FarExploreRules.DirWords[FarExploreRules.DirOfAngle(w.Angle)]}({w.Angle}°) 쪽 ({w.X},{w.Y}), 남은 길 약 {w.Left}걸음";
+        return dug == "" ? walk : walk == "" ? dug : dug + " / " + walk;
+    }
 
     public static string RenderCraftPrepMaterials(IReadOnlyList<CraftPrepMaterialFact> mats)
     {
@@ -1709,7 +1726,10 @@ public static class AIReportObs
             if (i > 0) sb.Append(',');
             sb.Append('"').Append(Escape(esc, items[i])).Append('"');
         }
-        sb.Append("]}");
+        sb.Append(']');
+        var far = obs.Execution?.DigExplore?.Far;
+        if (far != null) sb.Append(",\"far_explore\":").Append(FarExploreJson.Far(far));
+        sb.Append('}');
         return sb.ToString();
     }
 

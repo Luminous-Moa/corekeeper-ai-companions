@@ -7,7 +7,7 @@
 //   (GetProcessMemoryInfo). Windows only; anywhere else, or when a call fails once, it answers -1 from then on and never
 //   throws.
 // - SentExtra: the fields added to "PLANNER: report #N sent … buildMs=x" — no ':' and no '{' in them, so
-//   Tools/ai-bridge/replay.mjs (reportChars=\d+[^:{]*: ) reads the line as before.
+//   a reader finds the report after the first ':' (reportChars=\d+[^:{]*: ).
 // - AIWaitProbe (waitdiag 2026-11-14): cycle-exact main-thread CPU, the process's and the machine's CPU and the process's
 //   IO over one frame, for the HITCH line (see the class).
 // Unity-free (Tools/core-tests RecWriterTests RW14–RW16, WaitProbeTests WP1–WP9).

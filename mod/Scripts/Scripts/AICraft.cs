@@ -364,10 +364,10 @@ public static class AICraft
     // named (whether one is offered is the base candidates' rule). TakeFirstWalks: the walks for which a missing material is
     // in a remembered chest away from that station (AIBrain puts the walk after the goal's other options then).
     public static readonly HashSet<string> TakeFirstWalks = new HashSet<string>();
-    public static string RememberedMaterialFacts(World world, Entity player, ObjectID item, int2 stationTile, out bool takeFirst)
+    public static string RememberedMaterialFacts(World world, Entity player, ObjectID item, int2 stationTile, out bool takeFirst, ObjectID stationId = ObjectID.None)
     {
         takeFirst = false;
-        var m = Materials(world, player, item, 1);
+        var m = RememberedUnitMaterials(world, player, item, stationTile, stationId);
         if (m.Count == 0 || HasMaterials(m)) return "";
         var held = new List<string>();
         var chests = AIBase.KnownChests();   // 기지 자원 동기화 #9
@@ -413,10 +413,10 @@ public static class AICraft
                     if (!PrefabRecipes(world, memory.id).Contains(item)) { memNotes.Add($"기억한 {mid}: 레시피에 {item} 없음"); continue; }
                     if (!IsBossStatueKindActivated(world, memory.id, memory.tile)) { memNotes.Add($"기억한 {mid}: 미활성화 보스 석상"); continue; }
                     if (!PrefabManualKind(world, memory.id)) { memNotes.Add($"기억한 {mid}: 자동 가공 시설로 봄(제작 버튼 아님)"); continue; }
-                    if (IsMaterialShortAt(world, player, item, memory.tile, mid))
+                    if (IsMaterialShortAt(world, player, item, memory.tile, mid, memory.id))
                         return NoExact(itemText, whereText, $"기억한 {mid} 10칸 안 재료 부족");
                     if (!TryApproachPlan(world, player, memory, out int2 stand, out _, out _)) { noWay = true; return NoExact(itemText, whereText, $"기억한 {mid}로 가는 길 없음"); }
-                    RememberedMaterialFacts(world, player, item, memory.tile, out bool takeFirst);
+                    RememberedMaterialFacts(world, player, item, memory.tile, out bool takeFirst, memory.id);
                     var walk = AIApproach.WalkCandidate(stand, $"기억한 제작대 {memory.id}", false, WalkTargetKind.CraftStation);
                     walk.craftWalk = CraftRole.CheckWalk;
                     if (takeFirst) TakeFirstWalks.Add(walk.key); else TakeFirstWalks.Remove(walk.key);
@@ -477,18 +477,143 @@ public static class AICraft
     }
 
     private static bool SameRecipe(CanCraftObjectsBuffer a, CanCraftObjectsBuffer b) => a.objectID == b.objectID && a.amount == b.amount && a.entityAmountToConsume == b.entityAmountToConsume && a.allowCraftingNone == b.allowCraftingNone && a.craftingTimeOverride == b.craftingTimeOverride;
+
+    // Read-only check of whether a station prefab is a manual crafting station (activated at tile if boss statue) that makes item.
+    internal static bool PrefabCanManualCraftReadOnly(World server, ObjectID station, int2 tile, ObjectID item)
+    {
+        if (server == null || !server.IsCreated || station == ObjectID.None || item == ObjectID.None) return false;
+        try
+        {
+            var em = server.EntityManager;
+            using (var q = em.CreateEntityQuery(ComponentType.ReadOnly<PugDatabase.DatabaseBankCD>()))
+            {
+                if (q.CalculateEntityCount() != 1) return false;
+                var bank = q.GetSingleton<PugDatabase.DatabaseBankCD>().databaseBankBlob;
+                Entity prefab = PugDatabase.GetPrimaryPrefabEntity(station, bank, 0);
+                if (prefab == Entity.Null || IsCattleEntity(em, prefab) || !em.HasComponent<CraftingCD>(prefab)) return false;
+                if (!ManualType(em.GetComponentData<CraftingCD>(prefab).craftingType)) return false;
+                if (IsBossStatueEntity(em, prefab) && !IsActiveBossStatueAt(server, station, tile)) return false;
+                if (!em.HasBuffer<CanCraftObjectsBuffer>(prefab)) return false;
+                var b = em.GetBuffer<CanCraftObjectsBuffer>(prefab, true);
+                for (int i = 0; i < b.Length; i++) if (b[i].objectID == item) return true;
+            }
+        }
+        catch { }
+        return false;
+    }
+
+    internal struct ButtonCostContext
+    {
+        public bool Valid;
+        public BlobAssetReference<PugDatabase.PugDatabaseBank> Bank;
+        public float AnvilDiscountRatio;
+    }
+
+    // Reads the database bank and player anvil/salvage discount once per report so recipe cost lookups avoid repeated queries and chest scans.
+    internal static ButtonCostContext CaptureButtonCostContext(World world, Entity player)
+    {
+        var ctx = new ButtonCostContext();
+        if (world == null || !world.IsCreated) return ctx;
+        var em = world.EntityManager;
+        if (!em.Exists(player)) return ctx;
+        try
+        {
+            using (var query = em.CreateEntityQuery(ComponentType.ReadOnly<PugDatabase.DatabaseBankCD>()))
+            {
+                if (query.CalculateEntityCount() != 1) return ctx;
+                ctx.Bank = query.GetSingleton<PugDatabase.DatabaseBankCD>().databaseBankBlob;
+                if (!ctx.Bank.IsCreated) return ctx;
+                ctx.AnvilDiscountRatio = EntityUtility.GetConditionValue(ConditionID.ReducedAnvilEquipmentCosts, player, world) / 100f;
+                ctx.Valid = true;
+            }
+        }
+        catch { ctx.Valid = false; }
+        return ctx;
+    }
+
+    // Shared one-call button recipe cost calculation for live stations and remembered station prefabs.
+    private static bool TryUnitButtonCostsCore(EntityManager em, Entity stationOrPrefab, ObjectID item, in ButtonCostContext ctx, out int baseOutput, out List<(ObjectID id, int need)> costs, ObjectID stationIdOverride = ObjectID.None)
+    {
+        baseOutput = 1;
+        costs = null;
+        if (!em.HasBuffer<CanCraftObjectsBuffer>(stationOrPrefab)) return false;
+        var recipes = em.GetBuffer<CanCraftObjectsBuffer>(stationOrPrefab, true);
+        int index = -1;
+        for (int i = 0; i < recipes.Length; i++) if (recipes[i].objectID == item) { index = i; break; }
+        if (index < 0 || recipes[index].amount <= 0 || recipes[index].entityAmountToConsume != 0) return false;
+        try
+        {
+            ref var info = ref PugDatabase.GetEntityObjectInfo(item, ctx.Bank);
+            if (info.CraftingSettings.canOnlyUseAnyMaterialsWithTag != ObjectCategoryTag.None || CraftSupport.OutputUnknown(info.isStackable, info.initialAmount)) return false;
+            int outCount = info.isStackable ? checked(info.initialAmount * recipes[index].amount) : 1;
+            if (outCount <= 0 || (info.isStackable && outCount > 9999)) return false;
+            float multiplier = 1f;
+            if (em.HasComponent<AnvilCD>(stationOrPrefab)
+                || stationIdOverride == ObjectID.SalvageAndRepairStation
+                || em.HasComponent<ObjectDataCD>(stationOrPrefab) && em.GetComponentData<ObjectDataCD>(stationOrPrefab).objectID == ObjectID.SalvageAndRepairStation)
+                multiplier -= ctx.AnvilDiscountRatio;
+            ref var reqs = ref PugDatabase.GetRequiredObjectsToCraft(item, ctx.Bank);
+            if (reqs.Length == 0) return false;
+            var list = new List<(ObjectID id, int need)>(reqs.Length);
+            int recipeAmt = recipes[index].amount;
+            for (int i = 0; i < reqs.Length; i++)
+            {
+                double rounded = math.round(reqs[i].amount * multiplier);
+                if (rounded < 0 || rounded > int.MaxValue || double.IsNaN(rounded)) return false;
+                int need = checked((int)rounded * recipeAmt);
+                if (need < 0) return false;
+                list.Add((reqs[i].objectID, need));
+            }
+            baseOutput = Math.Max(1, outCount);
+            costs = list;
+            return true;
+        }
+        catch { return false; }
+    }
+
+    // Reads one-call button recipe costs (including recipe amount multiplier and anvil/salvage cost reduction) without scanning bags or chests.
+    internal static bool TryUnitButtonCosts(World world, Entity player, Entity selectedStation, ObjectID item, in ButtonCostContext ctx, out int baseOutput, out List<(ObjectID id, int need)> costs)
+    {
+        baseOutput = 1;
+        costs = null;
+        if (!ctx.Valid || !ctx.Bank.IsCreated || world == null || !world.IsCreated) return false;
+        var em = world.EntityManager;
+        Entity station = selectedStation == Entity.Null ? player : selectedStation;
+        if (!em.Exists(station)) return false;
+        if (station != player && !IsBossStatueActivated(world, station)) return false;
+        if (!Manual(world, station)) return false;
+        return TryUnitButtonCostsCore(em, station, item, in ctx, out baseOutput, out costs);
+    }
+
+    // Reads one-call button recipe costs from a known station prefab when the station is out of view.
+    internal static bool TryPrefabUnitButtonCosts(World server, Entity player, ObjectID stationId, int2 tile, ObjectID item, in ButtonCostContext ctx, out int baseOutput, out List<(ObjectID id, int need)> costs)
+    {
+        baseOutput = 1;
+        costs = null;
+        if (!ctx.Valid || !ctx.Bank.IsCreated || server == null || !server.IsCreated || stationId == ObjectID.None || item == ObjectID.None) return false;
+        try
+        {
+            var em = server.EntityManager;
+            Entity prefab = PugDatabase.GetPrimaryPrefabEntity(stationId, ctx.Bank, 0);
+            if (prefab == Entity.Null || IsCattleEntity(em, prefab) || !em.HasComponent<CraftingCD>(prefab)) return false;
+            if (!ManualType(em.GetComponentData<CraftingCD>(prefab).craftingType)) return false;
+            if (IsBossStatueEntity(em, prefab) && !IsActiveBossStatueAt(server, stationId, tile)) return false;
+            return TryUnitButtonCostsCore(em, prefab, item, in ctx, out baseOutput, out costs, stationId);
+        }
+        catch { return false; }
+    }
+
     public static bool ReadRecipe(World world, Entity player, Entity selectedStation, ObjectID item, int requested, out AICraftSelection result, out string why, bool rethrow = false)
     {
         result = null; why = "실제 제작 규칙 미확인"; var em = world.EntityManager;
         Entity station = selectedStation == Entity.Null ? player : selectedStation;
-        // 2026-11-08: each refusal says which check (the station's CraftingType is named — a furnace read as an auto process
-        // station is the leading suspect of the CopperBar case; confirmed only in a live run)
         if (!em.Exists(station)) { why = "제작대 엔티티가 없음"; return false; }
         if (station != player && !IsBossStatueActivated(world, station)) { why = "미활성화 보스 석상에서는 제작할 수 없음"; return false; }
         if (!Manual(world, station)) { why = $"자동 가공 시설로 봄(제작 버튼 아님): {StationTypeText(world, station)}"; return false; }
         if (!em.HasBuffer<CanCraftObjectsBuffer>(station)) { why = "제작대에 레시피 버퍼 없음"; return false; }
         if (station != player && (!em.HasComponent<LocalTransform>(station) || !AIVision.CanSee(AIBody.Pos(world, player), em.GetComponentData<LocalTransform>(station).Position.xz))) { why = "선택 제작대가 현재 관측되지 않음"; return false; }
-        var recipes = em.GetBuffer<CanCraftObjectsBuffer>(station, true); int index = -1;
+        var recipes = em.GetBuffer<CanCraftObjectsBuffer>(station, true);
+        int index = -1;
         for (int i = 0; i < recipes.Length; i++) if (recipes[i].objectID == item) { index = i; break; }
         if (index < 0 || recipes[index].amount <= 0 || recipes[index].entityAmountToConsume != 0) { why = "선택 레시피의 소비/출력 규칙 미확인"; return false; }
         try
@@ -498,27 +623,24 @@ public static class AICraft
                 if (query.CalculateEntityCount() != 1) { why = "게임 데이터베이스를 읽지 못함"; return false; }
                 var bank = query.GetSingleton<PugDatabase.DatabaseBankCD>().databaseBankBlob;
                 ref var info = ref PugDatabase.GetEntityObjectInfo(item, bank);
-                // 물뿌리개 제작 거절 (2026-11-15): the output rule is unknown for a stackable item without initialAmount only; a
-                // non-stackable one is one per craft (the next line), a WaterCan made empty (initialAmount 0) included
                 if (info.CraftingSettings.canOnlyUseAnyMaterialsWithTag != ObjectCategoryTag.None || CraftSupport.OutputUnknown(info.isStackable, info.initialAmount)) { why = "대체 재료 또는 출력 규칙 미확인"; return false; }
                 int baseOutput = info.isStackable ? checked(info.initialAmount * recipes[index].amount) : 1;
+                long desiredCalls = ((long)math.max(1, requested) + baseOutput - 1) / baseOutput;
                 float multiplier = 1f;
                 if (em.HasComponent<AnvilCD>(station) || em.HasComponent<ObjectDataCD>(station) && em.GetComponentData<ObjectDataCD>(station).objectID == ObjectID.SalvageAndRepairStation)
                     multiplier -= EntityUtility.GetConditionValue(ConditionID.ReducedAnvilEquipmentCosts, player, world) / 100f;
                 ref var costs = ref PugDatabase.GetRequiredObjectsToCraft(item, bank);
                 if (costs.Length == 0) { why = "소비 정보 없음"; return false; }
-                // 9999 is the normal game's cursor output capacity, not a goal-quantity limit.
-                // Keep the whole requested quantity in the binding and issue only a representable cursor batch.
-                long desiredCalls = ((long)math.max(1, requested) + baseOutput - 1) / baseOutput;
+                var unitCosts = new List<(ObjectID id, int unitCost)>(costs.Length);
                 long maxCalls = info.isStackable ? 9999L / baseOutput : 1L;
                 maxCalls = Math.Min(maxCalls, int.MaxValue / (long)recipes[index].amount);
-                var unitCosts = new int[costs.Length];
                 for (int i = 0; i < costs.Length; i++)
                 {
                     double rounded = math.round(costs[i].amount * multiplier);
                     if (rounded < 0 || rounded > int.MaxValue || double.IsNaN(rounded)) { why = "실제 소비량 규칙 미확인"; return false; }
-                    unitCosts[i] = (int)rounded;
-                    long perCall = (long)unitCosts[i] * recipes[index].amount;
+                    int unitCost = (int)rounded;
+                    unitCosts.Add((costs[i].objectID, unitCost));
+                    long perCall = (long)unitCost * recipes[index].amount;
                     if (perCall > 0) maxCalls = Math.Min(maxCalls, int.MaxValue / perCall);
                 }
                 if (maxCalls < 1) { why = "레시피 한 회의 출력/소비가 정상 요청 공간을 넘음"; return false; }
@@ -528,20 +650,18 @@ public static class AICraft
                 var shortageShapes = new List<string>();
                 var chests = CraftChests(world, player, selectedStation);
                 snap.ChestCount = chests.Count;
-                for (int i = 0; i < costs.Length; i++)
+                for (int i = 0; i < unitCosts.Count; i++)
                 {
-                    int need = checked(unitCosts[i] * snap.CraftAmount);
+                    ObjectID costId = unitCosts[i].id;
+                    int need = checked(unitCosts[i].unitCost * snap.CraftAmount);
                     if (need < 0) { why = "실제 소비량 규칙 미확인"; return false; }
-                    // Only the slots this craft will actually take from are bound (the server's order: the player's
-                    // whole buffer, then the craft chests nearest first). A change in an unplanned slot or chest is not
-                    // this craft's business (a conveyor filling a chest must not refuse a bag-only craft).
                     long bag = 0, inChests = 0; int left = need;
-                    foreach (var x in PlayerItems(world, player, costs[i].objectID))
+                    foreach (var x in PlayerItems(world, player, costId))
                     {
                         int q = AIInventory.Quantity(x.item); bag += q;
                         if (left > 0) { snap.Materials[x.slot] = x.item; left -= math.min(left, q); }
                     }
-                    foreach (var x in ChestItems(world, chests, costs[i].objectID))
+                    foreach (var x in ChestItems(world, chests, costId))
                     {
                         int q = AIInventory.Quantity(x.item); inChests += q;
                         if (left > 0) { snap.ChestMaterials[(x.chest, x.slot)] = x.item; left -= math.min(left, q); }
@@ -550,12 +670,12 @@ public static class AICraft
                     string nearLabel = selectedStation == Entity.Null ? AIStockScope.NearHandLabel : AIStockScope.NearCraftLabel;
                     if (have < need)
                     {
-                        shortages.Add($"{costs[i].objectID} {have}/{need}(가방·파우치 {bag}, {nearLabel} {inChests}), {need - have}개 부족");
-                        shortageShapes.Add($"{costs[i].objectID} #/#(가방·파우치 #, {nearLabel} #), #개 부족");
+                        shortages.Add($"{costId} {have}/{need}(가방·파우치 {bag}, {nearLabel} {inChests}), {need - have}개 부족");
+                        shortageShapes.Add($"{costId} #/#(가방·파우치 #, {nearLabel} #), #개 부족");
                     }
-                    else if (bag < need) snap.ChestUse.Add($"{costs[i].objectID} {need - bag}");
-                    snap.Costs.Add((costs[i].objectID, need));
-                    snap.Have.Add((costs[i].objectID, need, bag, inChests));   // 공용생활 M4: read by ShareDrawShort, never checked here
+                    else if (bag < need) snap.ChestUse.Add($"{costId} {need - bag}");
+                    snap.Costs.Add((costId, need));
+                    snap.Have.Add((costId, need, bag, inChests));
                 }
                 // Metadata is a current game-rule observation even if the request cannot execute yet.
                 // Prep consumes these exact costs; it must not multiply item count as though it were craft calls.
@@ -1026,10 +1146,25 @@ public static class AICraft
         return l;
     }
 
-    // Checks whether crafting item at a remembered station tile is confirmed material-short (no unseen chest within 10 tiles).
-    internal static bool IsMaterialShortAt(World world, Entity player, ObjectID item, int2 stationTile, string whereLabel)
+    // Reads one-call material costs (and bag counts) for a remembered station, preferring exact prefab button costs when stationId is known.
+    private static List<(ObjectID id, int need, int have)> RememberedUnitMaterials(World world, Entity player, ObjectID item, int2 stationTile, ObjectID stationId)
     {
-        var m = Materials(world, player, item, 1);
+        if (stationId != ObjectID.None)
+        {
+            var costCtx = CaptureButtonCostContext(world, player);
+            if (TryPrefabUnitButtonCosts(world, player, stationId, stationTile, item, in costCtx, out _, out var unitCosts))
+            {
+                var inv = AIBody.InventoryCounts(world, player);
+                return unitCosts.ConvertAll(x => (x.id, x.need, inv.TryGetValue(x.id, out int h) ? h : 0));
+            }
+        }
+        return Materials(world, player, item, 1);
+    }
+
+    // Checks whether crafting item at a remembered station tile is confirmed material-short (no unseen chest within 10 tiles).
+    internal static bool IsMaterialShortAt(World world, Entity player, ObjectID item, int2 stationTile, string whereLabel, ObjectID stationId = ObjectID.None)
+    {
+        var m = RememberedUnitMaterials(world, player, item, stationTile, stationId);
         if (m.Count == 0) return false;
         var near = AIChestStock.Near(stationTile, whereLabel ?? "", AIStockScope.NearKind.Craft);
         if (near != null && near.Unseen.Count > 0) return false;
@@ -1060,7 +1195,13 @@ public static class AICraft
             if (!Enum.TryParse(b.Kind, out ObjectID id) || id == ObjectID.None) continue;
             list.Add(new AIMemory.Station { id = id, tile = new int2(b.X, b.Y), seenUnix = b.SeenMs / 1000 });
         }
-        list.Sort((a, b) => math.distancesq(pos.xz, (float2)a.tile).CompareTo(math.distancesq(pos.xz, (float2)b.tile)));
+        list.Sort((a, b) =>
+        {
+            int dc = math.distancesq(pos.xz, (float2)a.tile).CompareTo(math.distancesq(pos.xz, (float2)b.tile));
+            if (dc != 0) return dc;
+            int xc = a.tile.x.CompareTo(b.tile.x);
+            return xc != 0 ? xc : a.tile.y.CompareTo(b.tile.y);
+        });
         return list;
     }
 
@@ -1208,7 +1349,7 @@ public static class AICraft
             if (!memFound.HasValue) return p;
             var target = memFound.Value;
             if (!PrefabRecipes(world, target.id).Contains(g.item) || !PrefabManual(world, target.id)) return p;
-            if (IsMaterialShortAt(world, player, g.item, target.tile, where)) return p;
+            if (IsMaterialShortAt(world, player, g.item, target.tile, where, target.id)) return p;
             bool memUsable = TryApproachPlan(world, player, target, out _, out int memSteps, out string memRouteWhy);
             p.Eligible = true;
             p.DirectNamed = true;
@@ -1266,7 +1407,7 @@ public static class AICraft
             stationKinds.Add(mem.id);
             string mid = AIPlaces.ObjectId("station", mem.id.ToString(), mem.tile.x, mem.tile.y);
             if (seenChecked.Contains(mid)) continue;
-            if (IsMaterialShortAt(world, player, g.item, mem.tile, mid)) continue;
+            if (IsMaterialShortAt(world, player, g.item, mem.tile, mid, mem.id)) continue;
             if (TryApproachPlan(world, player, mem, out _, out int remSteps, out string rejectWhy))
             {
                 hasAlt = true;
@@ -1392,7 +1533,7 @@ public static class AICraft
         var tr = new AITileReader(server);
         float3 me = AIBody.Pos(server, player);
         HashSet<int2> blocked = null;
-        if (!walls) { try { blocked = AIObjects.BlockedInView(server, player, out _); } catch { } }
+        if (!walls) { try { blocked = AIObjects.BlockedInView(server, player, out _); } catch (Exception e) { AIPlayerSpikeMod.LogError("craft: the blocked tiles could not be read; the stands round the box are not put in order by them", e); } }
         for (int x = b.x - 1; x <= b.x + size.x; x++)
             for (int y = b.y - 1; y <= b.y + size.y; y++)
             {
@@ -1520,7 +1661,7 @@ public static class AICraft
         else
         {
             for (int i = 0; i < 10 && i < buf.Length; i++) if (buf[i].objectID == item) return i;
-            for (int i = 10; i < buf.Length; i++) if (buf[i].objectID == item) { bag = i; break; }
+            for (int i = 10; i < buf.Length; i++) if (buf[i].objectID == item && AIInventory.Can(server, player, i, SlotAct.Whole)) { bag = i; break; }
             if (bag < 0) return -1;
         }
         int hot = -1;

@@ -146,6 +146,13 @@ public static class AIApproachRules
         foreach (var f in sense.Foes)
         {
             if (IsStuckPassed(f.E, now)) continue;
+            if (f.Kind != null && f.Kind.Boss && AICombatBoss.IsSupported((int)f.Id)
+                && AICombatBossRead.IsBossAllowed(server, f.E, f.Id, f.Pos))
+            {
+                float bDist = AICombatBossRead.EffectiveBossDist(server.EntityManager, f.E, f.Id, sense.Me, f.Pos, f.Dist);
+                if (!AICombatBossRead.CanEnterBossProactive(server, player, f.E, f.Id, f.Pos, bDist, f.DirectTargetsMe, AICombatBossRead.BossHitMeRecently(f.E, now)))
+                    continue;
+            }
             bool rangedOpen = AIBrain.CombatScriptRangedOpenFoe(f, now);
             bool inSet = f.TargetsMe && f.Dist <= range || gathering && f.Dist <= A.PreStrikeTiles || hurt || rangedOpen;
             if (!inSet) continue;
@@ -251,9 +258,29 @@ public static class AIApproachRules
         if (run.Pass.Count == 0) { run.FightSaid.Clear(); run.Samples.Clear(); }
     }
 
+    // True when the enemy is a non-boss inside the main base (used to disable non-combat avoidance and pass-by).
+    private static bool IsNonBossInBase(Entity e, ObjectID id, float3 pos)
+    {
+        var sense = AICombatSense.Cur;
+        if (sense != null && sense.By.TryGetValue(e, out var sf) && sf.Kind != null && sf.Kind.Boss) return false;
+        var server = Manager.ecs != null ? Manager.ecs.ServerWorld : null;
+        if (server != null && server.IsCreated)
+        {
+            try { return AICombatSense.IsNonBossInBase(server.EntityManager, e, id, pos); } catch { }
+        }
+        return AIWayLayer.Memory.InBase(pos.x, pos.z)
+            && !AICombatBoss.IsSupported((int)id)
+            && !(id != ObjectID.None && AICombatHandoff.IsBossName(id.ToString()));
+    }
+
     // ---- (나) 1: walk past it
     static bool JudgePass(World server, Entity player, AICombatSense.Reads sense, AICombatSense.Foe f, int targeting, float now, Run run, ApproachParams A)
     {
+        if (IsNonBossInBase(f.E, f.Id, f.Pos) || AIBrain.CombatScriptIsBaseFoe(f.E))
+        {
+            run.Pass.Remove(f.E);
+            return false;
+        }
         var P = CombatScriptParams.Default;
         bool dest = DestWalk(server, player, now, run);
         var k = f.Kind;
@@ -268,7 +295,7 @@ public static class AIApproachRules
         var i = new PassByIn
         {
             HasDest = dest, TargetingMe = targeting,
-            Ranged = k != null && (k.Range || k.Beam || k.Mortar || k.RangeMax > 0f), Boss = k != null && k.Boss, Chase = k != null ? k.Chase : -1f,
+            Ranged = k != null && k.IsRanged, Boss = k != null && k.Boss, Chase = k != null ? k.Chase : -1f,
             Charge = k != null && k.Charge, Jump = k != null && k.Jump, LungeMax = k != null ? k.LungeMax : 0f,
             MyWalk = myWalk, Gap = f.Dist, Reach = k != null && k.Reach > 0f ? k.Reach : P.FoeReachFallback,
             HurtRecent = AIVitals.HurtRecently(A.HurtSeconds, now) || now - f.HitMeAt <= A.HurtSeconds,
@@ -468,6 +495,7 @@ public static class AIApproachRules
         foreach (var e in o.enemies)
         {
             if (AIEdge.LastAssessedCannotCome(e.entity)) continue;
+            if (IsNonBossInBase(e.entity, e.id, e.pos)) continue;
             float ed = math.distance(e.pos.xz, (float2)tile);
             if (dist < 0f || ed < dist) dist = ed;
             int lh = AIVitals.LethalHit(e.id);
@@ -487,6 +515,7 @@ public static class AIApproachRules
         foreach (var e in o.enemies)
         {
             if (IsPassing(e.entity)) continue;   // being walked past now (a pass that ended counts again)
+            if (IsNonBossInBase(e.entity, e.id, e.pos)) continue;
             if (!AIEdge.LastAssessedCannotCome(e.entity))
             {
                 if (f.EnemyDist < 0f || e.dist < f.EnemyDist) f.EnemyDist = e.dist;

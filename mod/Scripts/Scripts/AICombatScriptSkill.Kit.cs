@@ -55,6 +55,77 @@ public sealed partial class CombatScriptSkill
     {
         var P = CombatScriptParams.Default;
         int s = _st.MeleeSlot;
+        bool bareOk = AllowBareHand(target);
+        if (_st.BareHand && bareOk)
+        {
+            if (_ceStage == 1) return null;
+            bool slotOk = AICombatArms.IsBareHandSlot(server, player, s);
+            if (slotOk && now - _armAt < P.RuleSeconds) return null;
+            _armAt = now;
+            if (target != null) _armFor = target.E;
+            int pk = AICombatArms.Pick(server, player, target, _st, now, out string pname, out string ppw, out string plist);
+            if (pk >= 0)
+            {
+                string pswap = "";
+                if (pk >= 10)
+                {
+                    int h = AICombatArms.ToHotbar(server, player, pk, -1, -1, out pswap, _st.RangedSlot);
+                    if (h < 0) pk = AICombatArms.Pick(server, player, target, _st, now, out pname, out ppw, out plist, hotbarOnly: true);
+                    else pk = h;
+                }
+                if (pk >= 0)
+                {
+                    _st.MeleeSlot = pk;
+                    _st.BareHand = false;
+                    _st.WeaponSwaps++;
+                    NewWeapon();
+                    AIPlayerSpikeMod.Log($"COMBAT-SCRIPT weapon fight=#{_st.FightN} why=bare-promote slot{s}->slot{pk}:{pname}{(pswap != "" ? " (" + pswap + ")" : "")} pick='{ppw}' swaps={_st.WeaponSwaps}");
+                    return null;
+                }
+            }
+            if (!slotOk)
+            {
+                int bslot = AICombatArms.PickBareHand(server, player, _st.RangedSlot, out _);
+                if (bslot >= 0)
+                {
+                    _st.MeleeSlot = bslot;
+                    _st.SwapAt = now;
+                    AIPlayerSpikeMod.Log($"COMBAT-SCRIPT weapon fight=#{_st.FightN} why=bare-reacquire slot{s}->slot{bslot}:맨손");
+                }
+                else
+                {
+                    _st.MeleeSlot = -1;
+                    _st.BareHand = false;
+                }
+            }
+            return null;
+        }
+        if (_st.BareHand && !bareOk)
+        {
+            _st.BareHand = false;
+            _st.MeleeSlot = -1;
+            _armAt = -99f;
+            int realK = AICombatArms.Pick(server, player, target, _st, now, out string rname, out string rpw, out string rlist);
+            if (realK >= 0)
+            {
+                string rswap = "";
+                if (realK >= 10)
+                {
+                    int h = AICombatArms.ToHotbar(server, player, realK, -1, -1, out rswap, _st.RangedSlot);
+                    if (h < 0) realK = AICombatArms.Pick(server, player, target, _st, now, out rname, out rpw, out rlist, hotbarOnly: true);
+                    else realK = h;
+                }
+                if (realK >= 0)
+                {
+                    _st.MeleeSlot = realK;
+                    _st.WeaponSwaps++;
+                    NewWeapon();
+                    AIPlayerSpikeMod.Log($"COMBAT-SCRIPT weapon fight=#{_st.FightN} why=bare-exit slot{s}->slot{realK}:{rname}{(rswap != "" ? " (" + rswap + ")" : "")} pick='{rpw}' swaps={_st.WeaponSwaps}");
+                    return null;
+                }
+            }
+            return "쓸 근접 무기·도구가 없음";
+        }
         bool broken = false;
         bool isArm = s >= 0 && s < 10 && AICombatArms.IsArm(server, player, s, out broken, out _);
         bool targetChanged = target != null && _armFor != Entity.Null && target.E != _armFor;
@@ -88,12 +159,41 @@ public sealed partial class CombatScriptSkill
             if (h >= 0) { _st.MeleeSlot = h; AIPlayerSpikeMod.Log($"COMBAT-SCRIPT weapon fight=#{_st.FightN} why=bag slot{before}->slot{h} ({swap})"); return null; }
             k = AICombatArms.Pick(server, player, target, _st, now, out string n2, out string w2, out string l2, hotbarOnly: true);
             AIPlayerSpikeMod.Log($"COMBAT-SCRIPT weapon fight=#{_st.FightN} why=bag-no-room: the pick in bag slot {before} has no hotbar room (the rest is weapons, tools, gear or the held item); hotbar pick={(k >= 0 ? "slot" + k + ":" + n2 : "none")} why='{w2}' candidates=[{l2}]");
-            if (k < 0) { _st.MeleeSlot = -1; return "가방의 무기를 꺼낼 핫바 칸이 없고 핫바에 쓸 근접 무기·도구가 없음"; }
-            _st.MeleeSlot = k; NewWeapon(); return null;
+            if (k < 0)
+            {
+                if (bareOk)
+                {
+                    int bslot = AICombatArms.PickBareHand(server, player, _st.RangedSlot, out _);
+                    if (bslot >= 0)
+                    {
+                        _st.MeleeSlot = bslot; _st.BareHand = true; _st.WeaponSwaps++; _st.SwapAt = now; NewWeapon();
+                        AIPlayerSpikeMod.Log($"COMBAT-SCRIPT weapon fight=#{_st.FightN} why=bag-bare slot{before}->slot{bslot}:맨손");
+                        return null;
+                    }
+                    _st.MeleeSlot = -1; _st.BareHand = false;
+                    return null;
+                }
+                _st.MeleeSlot = -1; return "가방의 무기를 꺼낼 핫바 칸이 없고 핫바에 쓸 근접 무기·도구가 없음";
+            }
+            _st.MeleeSlot = k; _st.BareHand = false; NewWeapon(); return null;
         }
         k = AICombatArms.Pick(server, player, target, _st, now, out string name, out string pw, out string list);
         if (k < 0)
         {
+            if (bareOk)
+            {
+                int bslot = AICombatArms.PickBareHand(server, player, _st.RangedSlot, out _);
+                if (bslot >= 0)
+                {
+                    _st.MeleeSlot = bslot; _st.BareHand = true;
+                    if (before >= 0) _st.WeaponSwaps++;
+                    _st.SwapAt = now; NewWeapon();
+                    AIPlayerSpikeMod.Log($"COMBAT-SCRIPT weapon fight=#{_st.FightN} why={why}-bare slot{before}->slot{bslot}:맨손 swaps={_st.WeaponSwaps}");
+                    return null;
+                }
+                _st.MeleeSlot = -1; _st.BareHand = false;
+                return null;
+            }
             if (!_armNoneSaid) { _armNoneSaid = true; AIPlayerSpikeMod.Log($"COMBAT-SCRIPT weapon fight=#{_st.FightN} why={why} slot{before}: no other melee weapon / tool (the escape rows decide: weapon-broken) candidates=[{list}]"); }
             return null;
         }
@@ -113,6 +213,7 @@ public sealed partial class CombatScriptSkill
             else k = h;
         }
         _st.MeleeSlot = k;
+        _st.BareHand = false;
         if (before >= 0) _st.WeaponSwaps++;
         NewWeapon();
         AIPlayerSpikeMod.Log($"COMBAT-SCRIPT weapon fight=#{_st.FightN} why={why} slot{before}->slot{k}:{name}{(swap != "" ? " (" + swap + ")" : "")} pick='{pw}' swaps={_st.WeaponSwaps} candidates=[{list}]");

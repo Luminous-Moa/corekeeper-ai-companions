@@ -28,6 +28,7 @@ public sealed class AIActFact
     public List<(int x, int y, string ground)> CutTiles;
     public string Why = "", WhyCode = "", Detail = "", Skill = "";
     public bool HasMe; public int MeX, MeY;
+    public IList<string> With;           // the people near then (null: not looked)
 
     public string ToJson()
     {
@@ -71,7 +72,7 @@ public sealed class AIActFact
         if (!string.IsNullOrEmpty(Detail)) b.Append(",\"detail\":").Append(S(Detail));
         if (!string.IsNullOrEmpty(Skill)) b.Append(",\"skill\":").Append(S(Skill));
         if (HasMe) b.Append(",\"me\":[").Append(MeX).Append(',').Append(MeY).Append(']');
-        return b.Append('}').ToString();
+        return b.Append(ExpMoment.WithJson(With)).Append('}').ToString();
     }
 
     /// <summary>An item key without its variation tail (HeartBerrySeed#v0 -> HeartBerrySeed); "" for none.</summary>

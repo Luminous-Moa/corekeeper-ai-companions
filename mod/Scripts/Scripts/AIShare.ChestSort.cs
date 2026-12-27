@@ -340,11 +340,11 @@ public static partial class AIShare
         {
             var st = Roles(); if (st == null) return null;
             MarkNear(rows);
-            var t = st.Get(b.Id);
+            var t = st.Get(b.Id); var was = t?.UnusedKeys();
             AIFacilityBook.ChestRules(server, out var stands, out var kept);   // the facility ledger: which chests stand, which are its own though gone
             var r = AIChestRoles.Sync(t, rows, live, (x, y) => TakePlacedG(b.Id, x, y), it => GroupOfName(server, it), it => StackOfName(server, it), Unix, stands, kept);
             if (r.Table != null && !ReferenceEquals(r.Table, t)) st.Bases[b.Id] = r.Table;   // review-k12 C9: Assign / OnAdded may give a new table
-            if (r.Changed) { foreach (var l in r.Log) AIPlayerSpikeMod.Log($"CHEST-ROLES {b.Id}: {l}"); _rolesDirty = true; SaveRoles(); }
+            if (r.Changed) { foreach (var l in r.Log) AIPlayerSpikeMod.Log($"CHEST-ROLES {b.Id}: {l}"); _rolesDirty = true; SaveRoles(); AIPlanner.UnusedLifted(was, r.Table); }
             return r.Table;
         }
         catch (Exception e) { AIPlayerSpikeMod.LogError("chestsort: roles failed (no roles)", e); return null; }
@@ -404,7 +404,7 @@ public static partial class AIShare
             return;
         }
         if (t == null || !t.Assigned) { AIPlayerSpikeMod.Reply($"{head}: 상자 표를 아직 못 읽어 용도를 바꾸지 않음 — 조금 뒤 다시"); return; }
-        var st = _roles; long unix = Unix; string done;
+        var st = _roles; long unix = Unix; string done; var was = t.UnusedKeys();
         if (op == "다시" || op == "again")
         {
             var a = AIChestRoles.Again(t, rows, live, it => GroupOfName(server, it), it => StackOfName(server, it), unix);
@@ -441,6 +441,7 @@ public static partial class AIShare
             else { AIPlayerSpikeMod.Reply("사용법: /ai 상자 용도 [뺌 x,y [풀기] | 정함 x,y 광물|블록|재료|음식|장비|설치물 | 다시]"); return; }
         }
         _rolesDirty = true; SaveRoles();
+        AIPlanner.UnusedLifted(was, t);
         string now = AIChestRoles.Text(t, rows);
         AIPlayerSpikeMod.Log($"CHEST-ROLES {b.Id}: host {op} {at} — {done}; {now}");
         AIPlayerSpikeMod.Reply($"{head}: {done} — {now}");

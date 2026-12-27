@@ -5,8 +5,8 @@ using System.Collections.Generic;
 
 public enum CoopKind { Escort, Help }
 public enum CoopState { Open, Active, Done, Cancelled, Expired }
-public enum CoopPeerState { Propose, Ready, Partner, Decline, Left }
-public enum CoopOpKind { Open, Accept, Propose, Decline, Start, Done, Cancel, Notify }
+public enum CoopPeerState { Propose, Partner, Decline, Left }
+public enum CoopOpKind { Open, Accept, Propose, Decline, Done, Cancel, Notify }
 
 public static class CoopParams
 {
@@ -24,7 +24,9 @@ public static class CoopParams
     public const int MaxNoteChars = 100;
     public const int MaxSnapshotItems = 4;
     public const float NearEnterTiles = 8f;
-    public const float NearExitTiles = 12f;
+    public const float NearExitTiles = 28f;
+    public const float ChatWakeCooldownSeconds = 20f;
+    public const int ChatWakeHoldMaxCount = 2;
 }
 
 public sealed class CoopMemberInfo
@@ -48,6 +50,7 @@ public sealed class CoopPeerResponse
     public string Note = "";
     public int Rounds;
     public float UpdatedAt;
+    public bool PeerResponded;
 
     public CoopPeerResponse Clone()
     {
@@ -59,6 +62,7 @@ public sealed class CoopPeerResponse
             Note = Note,
             Rounds = Rounds,
             UpdatedAt = UpdatedAt,
+            PeerResponded = PeerResponded,
         };
     }
 }
@@ -80,19 +84,39 @@ public sealed class CoopRequest
     public int Count;
     public int DeliveredCount;
     public CoopState State = CoopState.Open;
+    public bool RecruitmentClosed;
     public bool HasGraveLink;
     public int GraveX;
     public int GraveY;
     // Single source of truth for peer participation, negotiation, decline, partner, and leave states.
     public Dictionary<string, CoopPeerResponse> Responses = new Dictionary<string, CoopPeerResponse>(StringComparer.Ordinal);
     public float CreatedAt;
+    public float StartedAt;
     public float UpdatedAt;
     public float ClosedAt;
     public long DoneSeq;
     public string CloseReason = "";
-    public HashSet<string> UnselectedIds = new HashSet<string>(StringComparer.Ordinal);
+    public HashSet<string> DownIds = new HashSet<string>(StringComparer.Ordinal);
+    public HashSet<string> NotifiedPartnerGraves = new HashSet<string>(StringComparer.Ordinal);
+    public Dictionary<string, float> ChatWakeCooldownUntil = new Dictionary<string, float>(StringComparer.Ordinal);
+    public Dictionary<string, int> ChatWakeHoldCount = new Dictionary<string, int>(StringComparer.Ordinal);
 
     public bool IsClosed => State == CoopState.Done || State == CoopState.Cancelled || State == CoopState.Expired;
+
+    public bool CanAcceptMore()
+    {
+        if (IsClosed || RecruitmentClosed) return false;
+        if (Kind == CoopKind.Help) return State == CoopState.Open && PartnerCount() < Math.Max(1, Need);
+        if (State != CoopState.Open && State != CoopState.Active) return false;
+        return Need <= 0 || PartnerCount() < Need;
+    }
+
+    public bool HasAnyPeerResponse()
+    {
+        foreach (var kv in Responses)
+            if (kv.Value != null && kv.Value.PeerResponded) return true;
+        return false;
+    }
 
     public bool IsInvited(string memberId)
     {
@@ -147,15 +171,20 @@ public sealed class CoopRequest
             Count = Count,
             DeliveredCount = DeliveredCount,
             State = State,
+            RecruitmentClosed = RecruitmentClosed,
             HasGraveLink = HasGraveLink,
             GraveX = GraveX,
             GraveY = GraveY,
             CreatedAt = CreatedAt,
+            StartedAt = StartedAt,
             UpdatedAt = UpdatedAt,
             ClosedAt = ClosedAt,
             DoneSeq = DoneSeq,
             CloseReason = CloseReason,
-            UnselectedIds = new HashSet<string>(UnselectedIds, StringComparer.Ordinal),
+            DownIds = new HashSet<string>(DownIds, StringComparer.Ordinal),
+            NotifiedPartnerGraves = new HashSet<string>(NotifiedPartnerGraves, StringComparer.Ordinal),
+            ChatWakeCooldownUntil = new Dictionary<string, float>(ChatWakeCooldownUntil, StringComparer.Ordinal),
+            ChatWakeHoldCount = new Dictionary<string, int>(ChatWakeHoldCount, StringComparer.Ordinal),
         };
         foreach (var kv in Responses) copy.Responses[kv.Key] = kv.Value.Clone();
         return copy;
@@ -205,7 +234,7 @@ public sealed class CoopOpRequest
     public string Item = "";
     // <= 0 means omitted (defaults to 1 when Item is set).
     public int Count = -1;
-    // <= 0 means omitted (defaults to 1).
+    // <= 0 means omitted (escort: unlimited 0; help: 1).
     public int Need = -1;
     public string Note = "";
     public List<string> ToIds;
@@ -381,7 +410,6 @@ public sealed class AICoopBoard
         if (s == "accept") { op = CoopOpKind.Accept; return true; }
         if (s == "propose") { op = CoopOpKind.Propose; return true; }
         if (s == "decline") { op = CoopOpKind.Decline; return true; }
-        if (s == "start") { op = CoopOpKind.Start; return true; }
         if (s == "done") { op = CoopOpKind.Done; return true; }
         if (s == "cancel") { op = CoopOpKind.Cancel; return true; }
         if (s == "notify") { op = CoopOpKind.Notify; return true; }
@@ -417,7 +445,6 @@ public sealed class AICoopBoard
         switch (s)
         {
             case CoopPeerState.Propose: return "propose";
-            case CoopPeerState.Ready: return "ready";
             case CoopPeerState.Partner: return "partner";
             case CoopPeerState.Decline: return "decline";
             case CoopPeerState.Left: return "left";
@@ -444,7 +471,6 @@ public sealed class AICoopBoard
             case CoopOpKind.Accept: return ApplyAccept(actorId, name, input, onlineMap, now);
             case CoopOpKind.Propose: return ApplyPropose(actorId, name, input, onlineMap, now);
             case CoopOpKind.Decline: return ApplyDecline(actorId, name, input, onlineMap, now);
-            case CoopOpKind.Start: return ApplyStart(actorId, name, input, onlineMap, now);
             case CoopOpKind.Done: return ApplyDone(actorId, name, input, now, doneSeq);
             case CoopOpKind.Cancel: return ApplyCancel(actorId, name, input, now);
             case CoopOpKind.Notify: return ApplyNotify(actorId, name, input, onlineMap, now);
@@ -482,9 +508,19 @@ public sealed class AICoopBoard
         if (onlinePeers <= 0)
             return CoopOpResult.Rejected("초대할 수 있는 온라인 동료가 없음");
 
-        int need = input.Need <= 0 ? 1 : input.Need;
-        if (need < 1 || need > onlinePeers)
-            return CoopOpResult.Rejected($"need는 1~{onlinePeers} 범위여야 함(현재 온라인 동료 {onlinePeers}명)");
+        int need;
+        if (input.Kind == CoopKind.Escort)
+        {
+            need = input.Need <= 0 ? 0 : input.Need;
+            if (need > onlinePeers)
+                return CoopOpResult.Rejected($"need는 1~{onlinePeers} 범위여야 함(현재 온라인 동료 {onlinePeers}명)");
+        }
+        else
+        {
+            need = input.Need <= 0 ? 1 : input.Need;
+            if (need < 1 || need > onlinePeers)
+                return CoopOpResult.Rejected($"need는 1~{onlinePeers} 범위여야 함(현재 온라인 동료 {onlinePeers}명)");
+        }
 
         string item = (input.Item ?? "").Trim();
         int count = 0;
@@ -616,13 +652,19 @@ public sealed class AICoopBoard
             var resp = prev ?? new CoopPeerResponse { MemberId = actorId };
             resp.MemberName = actorName;
             resp.State = CoopPeerState.Partner;
+            resp.PeerResponded = true;
             resp.Note = note;
             resp.UpdatedAt = now;
             req.Responses[actorId] = resp;
             req.UpdatedAt = now;
 
             bool filled = req.PartnerCount() >= req.Need;
-            if (filled) req.State = CoopState.Active;
+            if (filled)
+            {
+                req.State = CoopState.Active;
+                req.RecruitmentClosed = true;
+                if (req.StartedAt <= 0f) req.StartedAt = now;
+            }
 
             bool immediate = filled || !IsMultiInvited(req, onlineMap) || AllInvitedOnlineResponded(req, onlineMap);
             float notifyAt = immediate ? now : CoalescedNotifyAt(req.ById, req.Id, now);
@@ -633,27 +675,39 @@ public sealed class AICoopBoard
         }
         else
         {
-            if (req.State != CoopState.Open)
-                return CoopOpResult.Rejected("이미 출발했거나 닫힌 동행 요청", req);
-            if (prev != null && prev.State == CoopPeerState.Ready)
-                return CoopOpResult.Rejected("이미 참여 준비 완료 상태임", req);
+            if (!req.CanAcceptMore())
+                return CoopOpResult.Rejected("동행 요청 정원이 이미 찼음", req);
+
+            bool wasActive = req.State == CoopState.Active;
+            var existingPartners = wasActive ? req.Partners() : null;
 
             var resp = prev ?? new CoopPeerResponse { MemberId = actorId };
-            bool wasPropose = prev != null && prev.State == CoopPeerState.Propose;
             resp.MemberName = actorName;
-            resp.State = CoopPeerState.Ready;
+            resp.State = CoopPeerState.Partner;
+            resp.PeerResponded = true;
             resp.Note = note;
             resp.UpdatedAt = now;
             req.Responses[actorId] = resp;
             req.UpdatedAt = now;
+            if (req.Need > 0 && req.PartnerCount() >= req.Need)
+                req.RecruitmentClosed = true;
 
-            string text = FormatNoteText(
-                wasPropose
-                    ? $"[{req.Id}] {actorName}이(가) 동행 준비를 마침(출발 가능)"
-                    : $"[{req.Id}] {actorName}이(가) 동행 참여 가능(준비 완료)",
-                note);
-            EnqueueAlert(req.ById, req, "accepted", actorId, actorName, text, now, now);
-            AdvanceCoalescedAlerts(req.ById, req.Id, now);
+            if (!wasActive)
+            {
+                req.State = CoopState.Active;
+                req.StartedAt = now;
+                string text = FormatNoteText($"[{req.Id}] {actorName}이(가) 동행 요청을 수락함(동행 시작)", note);
+                EnqueueAlert(req.ById, req, "accepted", actorId, actorName, text, now, now);
+                AdvanceCoalescedAlerts(req.ById, req.Id, now);
+            }
+            else
+            {
+                string text = FormatNoteText($"[{req.Id}] {actorName}이(가) 진행 중인 동행에 합류함", note);
+                EnqueueAlert(req.ById, req, "accepted", actorId, actorName, text, now, now);
+                AdvanceCoalescedAlerts(req.ById, req.Id, now);
+                for (int i = 0; i < existingPartners.Count; i++)
+                    EnqueueAlert(existingPartners[i], req, "accepted", actorId, actorName, text, now, now);
+            }
             return CoopOpResult.Accepted(req);
         }
     }
@@ -728,6 +782,7 @@ public sealed class AICoopBoard
             var resp = existing ?? new CoopPeerResponse { MemberId = actorId };
             resp.MemberName = actorName;
             resp.State = CoopPeerState.Propose;
+            resp.PeerResponded = true;
             resp.Note = note;
             resp.Rounds++;
             resp.UpdatedAt = now;
@@ -768,6 +823,7 @@ public sealed class AICoopBoard
         var resp = prev ?? new CoopPeerResponse { MemberId = actorId };
         resp.MemberName = actorName;
         resp.State = CoopPeerState.Decline;
+        resp.PeerResponded = true;
         resp.Note = note;
         resp.UpdatedAt = now;
         req.Responses[actorId] = resp;
@@ -794,89 +850,6 @@ public sealed class AICoopBoard
             if (immediate) AdvanceCoalescedAlerts(req.ById, req.Id, now);
         }
 
-        return CoopOpResult.Accepted(req);
-    }
-
-    private CoopOpResult ApplyStart(
-        string actorId,
-        string actorName,
-        CoopOpRequest input,
-        Dictionary<string, CoopMemberInfo> onlineMap,
-        float now)
-    {
-        var req = FindRequest(input.RequestId);
-        if (req == null) return CoopOpResult.Rejected("해당 협력 요청을 찾을 수 없음");
-        if (!string.Equals(actorId, req.ById, StringComparison.Ordinal))
-            return CoopOpResult.Rejected("요청자 본인만 출발 확정(start)할 수 있음", req);
-        if (req.Kind != CoopKind.Escort)
-            return CoopOpResult.Rejected("start는 동행·호위(escort) 요청 전용임", req);
-        if (req.State != CoopState.Open)
-            return CoopOpResult.Rejected("열린 동행 요청에서만 출발 확정할 수 있음", req);
-
-        var selected = new List<CoopPeerResponse>();
-        if (input.ToIds != null && input.ToIds.Count > 0)
-        {
-            var seen = new HashSet<string>(StringComparer.Ordinal);
-            for (int i = 0; i < input.ToIds.Count; i++)
-            {
-                string pid = (input.ToIds[i] ?? "").Trim();
-                if (string.IsNullOrEmpty(pid) || !seen.Add(pid)) continue;
-                if (!onlineMap.ContainsKey(pid))
-                    return CoopOpResult.Rejected("start 대상 동료가 온라인이 아님", req);
-                if (!req.Responses.TryGetValue(pid, out var resp) || resp.State != CoopPeerState.Ready)
-                    return CoopOpResult.Rejected("start 대상 동료는 준비 완료(accept) 상태여야 함", req);
-                selected.Add(resp);
-            }
-            if (selected.Count == 0)
-                return CoopOpResult.Rejected("start할 준비 완료 동료가 없음", req);
-        }
-        else
-        {
-            var ready = new List<CoopPeerResponse>();
-            foreach (var kv in req.Responses)
-            {
-                if (kv.Value.State == CoopPeerState.Ready && onlineMap.ContainsKey(kv.Key))
-                    ready.Add(kv.Value);
-            }
-            ready.Sort((a, b) =>
-            {
-                int c = a.UpdatedAt.CompareTo(b.UpdatedAt);
-                return c != 0 ? c : string.CompareOrdinal(a.MemberId, b.MemberId);
-            });
-            int take = Math.Min(req.Need, ready.Count);
-            for (int i = 0; i < take; i++) selected.Add(ready[i]);
-            if (selected.Count == 0)
-                return CoopOpResult.Rejected("준비 완료(accept)된 온라인 동료가 없어 출발할 수 없음", req);
-        }
-
-        var selectedIds = new HashSet<string>(StringComparer.Ordinal);
-        for (int i = 0; i < selected.Count; i++)
-        {
-            selected[i].State = CoopPeerState.Partner;
-            selected[i].UpdatedAt = now;
-            selectedIds.Add(selected[i].MemberId);
-        }
-        // Clear unselected waiting/negotiating peers so they cannot emit spurious peer_left after start.
-        var dropUnselected = new List<string>();
-        foreach (var kv in req.Responses)
-        {
-            if (!selectedIds.Contains(kv.Key) && (kv.Value.State == CoopPeerState.Ready || kv.Value.State == CoopPeerState.Propose))
-            {
-                if (kv.Value.State == CoopPeerState.Ready) req.UnselectedIds.Add(kv.Key);
-                dropUnselected.Add(kv.Key);
-            }
-        }
-        for (int i = 0; i < dropUnselected.Count; i++)
-            req.Responses.Remove(dropUnselected[i]);
-
-        req.State = CoopState.Active;
-        req.UpdatedAt = now;
-
-        string text = $"[{req.Id}] {actorName}이(가) 동행 출발을 확정함: {req.What}";
-        for (int i = 0; i < selected.Count; i++)
-        {
-            EnqueueAlert(selected[i].MemberId, req, "started", actorId, actorName, text, now, now);
-        }
         return CoopOpResult.Accepted(req);
     }
 
@@ -1032,34 +1005,39 @@ public sealed class AICoopBoard
     private bool LeaveParty(CoopRequest req, string actorId, string actorName, float now, bool disconnected, string note = "")
     {
         if (!req.Responses.TryGetValue(actorId, out var resp)
-            || (resp.State != CoopPeerState.Partner && resp.State != CoopPeerState.Ready && resp.State != CoopPeerState.Propose))
+            || (resp.State != CoopPeerState.Partner && resp.State != CoopPeerState.Propose))
             return false;
         if (disconnected) actorName = string.IsNullOrEmpty(resp.MemberName) ? actorId : resp.MemberName;
 
         bool wasPartner = resp.State == CoopPeerState.Partner;
         resp.State = CoopPeerState.Left;
+        if (!disconnected && req.State == CoopState.Open) resp.PeerResponded = true;
+        req.DownIds.Remove(actorId);
         if (!disconnected) resp.Note = note;
         resp.UpdatedAt = now;
         req.UpdatedAt = now;
 
-        if (req.State == CoopState.Active && req.PartnerCount() == 0)
+        if (req.State == CoopState.Active)
         {
-            string cause = disconnected ? "접속 종료" : "취소";
-            string text = FormatNoteText($"[{req.Id}] 파트너 {actorName} {cause}로 협력이 종료됨", note);
-            CloseParty(req, CoopState.Cancelled, string.IsNullOrEmpty(note) ? "파트너 " + cause : note,
-                now, actorId, actorName, text, notifyRequester: true);
-        }
-        else
-        {
-            string text = disconnected ? $"[{req.Id}] {actorName} 접속 종료로 참여에서 제외됨"
-                : FormatNoteText($"[{req.Id}] {actorName}이(가) 참여를 취소함", note);
-            EnqueueAlert(req.ById, req, "peer_left", actorId, actorName, text, now, now);
-            if (wasPartner)
+            if (!wasPartner) return true;
+            if (req.PartnerCount() == 0)
             {
-                var remaining = req.Partners();
-                for (int i = 0; i < remaining.Count; i++)
-                    EnqueueAlert(remaining[i], req, "peer_left", actorId, actorName, text, now, now);
+                string cause = disconnected ? "접속 종료" : "취소";
+                string text = FormatNoteText($"[{req.Id}] 파트너 {actorName} {cause}로 협력이 종료됨", note);
+                CloseParty(req, CoopState.Cancelled, string.IsNullOrEmpty(note) ? "파트너 " + cause : note,
+                    now, actorId, actorName, text, notifyRequester: true);
+                return true;
             }
+        }
+
+        string leaveText = disconnected ? $"[{req.Id}] {actorName} 접속 종료로 참여에서 제외됨"
+            : FormatNoteText($"[{req.Id}] {actorName}이(가) 참여를 취소함", note);
+        EnqueueAlert(req.ById, req, "peer_left", actorId, actorName, leaveText, now, now);
+        if (wasPartner)
+        {
+            var remaining = req.Partners();
+            for (int i = 0; i < remaining.Count; i++)
+                EnqueueAlert(remaining[i], req, "peer_left", actorId, actorName, leaveText, now, now);
         }
         return true;
     }
@@ -1078,7 +1056,16 @@ public sealed class AICoopBoard
         return false;
     }
 
-    public int OnGraveOpened(string byId, int gx, int gy, float now, long doneSeq)
+    public int OnGraveOpened(
+        string byId,
+        int gx,
+        int gy,
+        float now,
+        long doneSeq,
+        string byName = "",
+        string graveKey = "",
+        bool confirmedOpened = true,
+        List<string> notifiedRecipients = null)
     {
         if (string.IsNullOrEmpty(byId)) return 0;
         int completed = 0;
@@ -1105,7 +1092,142 @@ public sealed class AICoopBoard
             }
             completed++;
         }
+
+        string actorName = string.IsNullOrEmpty(byName) ? byId : byName;
+        string dedupKey = !string.IsNullOrEmpty(graveKey) ? $"{byId}|gid:{graveKey}" : $"{byId}@{gx},{gy}";
+        for (int i = 0; i < _requests.Count; i++)
+        {
+            var req = _requests[i];
+            if (req.State != CoopState.Active || req.Kind != CoopKind.Escort) continue;
+            if (!req.IsPartner(byId)) continue;
+            if (!req.NotifiedPartnerGraves.Add(dedupKey)) continue;
+
+            req.UpdatedAt = now;
+            string text = confirmedOpened
+                ? $"[{req.Id}] {actorName}이(가) ({gx},{gy}) 자기 무덤을 엶"
+                : $"[{req.Id}] {actorName}의 ({gx},{gy}) 무덤이 사라진 것을 확인함";
+            EnqueueAlert(req.ById, req, "grave_opened", byId, actorName, text, now, now);
+            if (notifiedRecipients != null && !notifiedRecipients.Contains(req.ById))
+                notifiedRecipients.Add(req.ById);
+            var partners = req.Partners();
+            for (int p = 0; p < partners.Count; p++)
+            {
+                string pid = partners[p];
+                if (string.Equals(pid, byId, StringComparison.Ordinal)) continue;
+                EnqueueAlert(pid, req, "grave_opened", byId, actorName, text, now, now);
+                if (notifiedRecipients != null && !notifiedRecipients.Contains(pid))
+                    notifiedRecipients.Add(pid);
+            }
+        }
         return completed;
+    }
+
+    public void OnMemberDown(string memberId, float now)
+    {
+        if (string.IsNullOrEmpty(memberId)) return;
+        for (int i = 0; i < _requests.Count; i++)
+        {
+            var req = _requests[i];
+            if (req.State != CoopState.Active) continue;
+            if (!string.Equals(req.ById, memberId, StringComparison.Ordinal) && !req.IsPartner(memberId)) continue;
+            req.DownIds.Add(memberId);
+        }
+    }
+
+    public List<string> OnMemberRevived(string memberId, string memberName, float now)
+    {
+        var recipients = new List<string>();
+        if (string.IsNullOrEmpty(memberId)) return recipients;
+        string actorName = string.IsNullOrEmpty(memberName) ? memberId : memberName;
+        for (int i = 0; i < _requests.Count; i++)
+        {
+            var req = _requests[i];
+            if (req.State != CoopState.Active) continue;
+            if (!string.Equals(req.ById, memberId, StringComparison.Ordinal) && !req.IsPartner(memberId)) continue;
+            if (!req.DownIds.Remove(memberId)) continue;
+
+            req.UpdatedAt = now;
+            string text = $"[{req.Id}] {actorName}이(가) 부활해 복귀함";
+            if (!string.Equals(req.ById, memberId, StringComparison.Ordinal))
+            {
+                EnqueueAlert(req.ById, req, "revived", memberId, actorName, text, now, now);
+                if (!recipients.Contains(req.ById)) recipients.Add(req.ById);
+            }
+            var partners = req.Partners();
+            for (int p = 0; p < partners.Count; p++)
+            {
+                string pid = partners[p];
+                if (string.Equals(pid, memberId, StringComparison.Ordinal)) continue;
+                EnqueueAlert(pid, req, "revived", memberId, actorName, text, now, now);
+                if (!recipients.Contains(pid)) recipients.Add(pid);
+            }
+        }
+        return recipients;
+    }
+
+    public bool HasPendingAlertsFor(string memberId, string requestId)
+    {
+        if (string.IsNullOrEmpty(memberId) || !_pendingByMember.TryGetValue(memberId, out var box)) return false;
+        for (int i = 0; i < box.Count; i++)
+        {
+            if (string.IsNullOrEmpty(requestId) || string.Equals(box[i].RequestId, requestId, StringComparison.Ordinal))
+                return true;
+        }
+        return false;
+    }
+
+    public List<string> TryEnqueueChatWake(
+        string speakerId,
+        string speakerName,
+        Func<string, string, bool> isEligibleHeldPeer,
+        float now)
+    {
+        var woken = new List<string>();
+        if (string.IsNullOrEmpty(speakerId) || isEligibleHeldPeer == null) return woken;
+        string actorName = string.IsNullOrEmpty(speakerName) ? speakerId : speakerName;
+        for (int i = 0; i < _requests.Count; i++)
+        {
+            var req = _requests[i];
+            if (req.State != CoopState.Active) continue;
+            if (!string.Equals(req.ById, speakerId, StringComparison.Ordinal) && !req.IsPartner(speakerId)) continue;
+
+            var targets = new List<string>();
+            if (!string.Equals(req.ById, speakerId, StringComparison.Ordinal)) targets.Add(req.ById);
+            var partners = req.Partners();
+            for (int p = 0; p < partners.Count; p++)
+            {
+                if (!string.Equals(partners[p], speakerId, StringComparison.Ordinal))
+                    targets.Add(partners[p]);
+            }
+
+            for (int t = 0; t < targets.Count; t++)
+            {
+                string pid = targets[t];
+                if (HasPendingAlertsFor(pid, req.Id)) continue;
+                if (req.ChatWakeCooldownUntil.TryGetValue(pid, out float coolUntil) && now < coolUntil) continue;
+                int cnt = req.ChatWakeHoldCount.TryGetValue(pid, out int curCnt) ? curCnt : 0;
+                if (cnt >= CoopParams.ChatWakeHoldMaxCount) continue;
+                if (!isEligibleHeldPeer(pid, req.Id)) continue;
+
+                req.ChatWakeCooldownUntil[pid] = now + CoopParams.ChatWakeCooldownSeconds;
+                req.ChatWakeHoldCount[pid] = cnt + 1;
+                string text = $"[{req.Id}] {actorName}이(가) 말을 걸어옴";
+                EnqueueAlert(pid, req, "chat_wake", speakerId, actorName, text, now, now);
+                if (!woken.Contains(pid)) woken.Add(pid);
+            }
+        }
+        return woken;
+    }
+
+    public void OnMemberLeftHold(string memberId)
+    {
+        if (string.IsNullOrEmpty(memberId)) return;
+        for (int i = 0; i < _requests.Count; i++)
+        {
+            var req = _requests[i];
+            if (req.IsClosed) continue;
+            req.ChatWakeHoldCount.Remove(memberId);
+        }
     }
 
     public int OnItemDelivered(string fromId, string fromName, string toId, string itemId, int count, float now, long doneSeq)
@@ -1217,7 +1339,11 @@ public sealed class AICoopBoard
                 bool idleExpired = now - req.UpdatedAt >= CoopParams.OpenIdleExpireSeconds;
                 if (totalExpired || idleExpired)
                 {
-                    string reason = totalExpired ? "모집 시간 만료" : "무응답 만료";
+                    string reason;
+                    if (totalExpired) reason = "모집 시간 만료";
+                    else if (!req.HasAnyPeerResponse()) reason = "무응답 만료";
+                    else if (req.PartnerCount() > 0) reason = "정원 미달 만료";
+                    else reason = "조율 미완료 만료";
                     string text = $"[{req.Id}] 협력 요청 만료({reason})";
                     CloseParty(req, CoopState.Expired, reason, now, req.ById, req.ByName,
                         text, notifyRequester: true, online: onlineSet);
@@ -1225,7 +1351,8 @@ public sealed class AICoopBoard
             }
             else if (req.State == CoopState.Active)
             {
-                if (now - req.CreatedAt >= CoopParams.ActiveMaxSeconds)
+                float baseAt = req.StartedAt > 0f ? req.StartedAt : req.CreatedAt;
+                if (now - baseAt >= CoopParams.ActiveMaxSeconds)
                 {
                     string text = $"[{req.Id}] 진행 중 협력 요청 시간 만료(10분)";
                     CloseParty(req, CoopState.Expired, "진행 시간 만료", now, req.ById, req.ByName,
@@ -1284,8 +1411,7 @@ public sealed class AICoopBoard
         if (req.IsClosed || string.IsNullOrEmpty(memberId)) return "";
         if (req.ById == memberId) return "requester";
         if (!req.Responses.TryGetValue(memberId, out var response)) return "";
-        if (response.State == CoopPeerState.Partner) return "partner";
-        return response.State == CoopPeerState.Ready ? "ready" : "";
+        return response.State == CoopPeerState.Partner ? "partner" : "";
     }
 
     public List<CoopView> SnapshotFor(string memberId, float now, Func<string, string> nameOf = null)
@@ -1326,8 +1452,7 @@ public sealed class AICoopBoard
                 DeliveredCount = req.DeliveredCount,
                 AgeSeconds = Math.Max(0, (int)Math.Floor(now - req.CreatedAt)),
                 CloseReason = req.CloseReason,
-                Role = !req.IsClosed && req.UnselectedIds.Contains(memberId)
-                    ? "unselected" : ParticipantRole(req, memberId),
+                Role = ParticipantRole(req, memberId),
             };
             for (int t = 0; t < req.InvitedIds.Count; t++)
             {
@@ -1432,26 +1557,24 @@ public sealed class AICoopBoard
         foreach (var kv in req.Responses)
         {
             var st = kv.Value.State;
-            if (st == CoopPeerState.Partner || st == CoopPeerState.Ready || st == CoopPeerState.Propose)
+            if (st == CoopPeerState.Partner || st == CoopPeerState.Propose)
                 list.Add(kv.Key);
         }
         return list;
     }
 
-    // A refused accept / start is news to the member that applied, by the same alert as the other coop changes: told once for
-    // one request, and not when the member already holds what it applied for. True when told.
+    // A refused accept is news to the member that applied, told once per request when not already a partner.
     public bool TellRefused(string actorId, string actorName, CoopOpKind op, string requestId, string reason, float now)
     {
-        if (string.IsNullOrEmpty(actorId) || (op != CoopOpKind.Accept && op != CoopOpKind.Start)) return false;
+        if (string.IsNullOrEmpty(actorId) || op != CoopOpKind.Accept) return false;
         string id = (requestId ?? "").Trim().ToLowerInvariant();
         if (id == "") return false;
         var req = FindRequest(id);
         string role = req != null ? ParticipantRole(req, actorId) : "";
-        if (op == CoopOpKind.Accept ? role == "partner" || role == "ready" : role != "" && req.Kind == CoopKind.Escort && req.State == CoopState.Active) return false;
+        if (role == "partner") return false;
         if (!_refusedTold.Add(actorId + "|" + op + "|" + id)) return false;
-        string what = op == CoopOpKind.Accept ? "참가 신청" : "출발 확정";
-        bool stillOpen = req != null && req.State == CoopState.Open;
-        string text = $"[{id}] 내 {what}이 받아들여지지 않음: {reason}" + (stillOpen ? "" : " (이 요청에는 더 신청할 수 없음)");
+        bool stillOpen = req != null && req.CanAcceptMore();
+        string text = $"[{id}] 내 참가 신청이 받아들여지지 않음: {reason}" + (stillOpen ? "" : " (이 요청에는 더 신청할 수 없음)");
         EnqueueAlert(actorId, req ?? new CoopRequest { Id = id }, "refused", actorId, actorName, text, now, now);
         return true;
     }
@@ -1576,7 +1699,7 @@ public sealed class CoopApplyTxn
 // Pure bidirectional atomic apply and rollback for answer.coop paired with decision=set.
 public static class AICoopApply
 {
-    public const string RollbackCommitWhy = "관련 목표가 접수되지 않아 수락/출발을 보류함";
+    public const string RollbackCommitWhy = "관련 목표가 접수되지 않아 수락을 보류함";
 
     public delegate bool GraveResolver(string where, out int gx, out int gy);
 
@@ -1615,7 +1738,7 @@ public static class AICoopApply
         {
             var ci = inputs[i];
             if (ci == null || ci.Invalid) continue;
-            if (AICoopBoard.TryParseOp(ci.Op, out CoopOpKind op) && (op == CoopOpKind.Accept || op == CoopOpKind.Start))
+            if (AICoopBoard.TryParseOp(ci.Op, out CoopOpKind op) && op == CoopOpKind.Accept)
                 return true;
         }
         return false;
@@ -1623,13 +1746,9 @@ public static class AICoopApply
 
     private static bool IsCommitmentOp(AICoopBoard board, CoopOpKind op, string requestId)
     {
-        if (op == CoopOpKind.Start) return true;
-        if (op == CoopOpKind.Accept)
-        {
-            var req = board.FindRequest(requestId);
-            return req != null && req.Kind == CoopKind.Help;
-        }
-        return false;
+        if (op != CoopOpKind.Accept) return false;
+        var req = board.FindRequest(requestId);
+        return req != null && (req.Kind == CoopKind.Help || req.Kind == CoopKind.Escort);
     }
 
     private static bool TryBuildOp(
@@ -1644,6 +1763,11 @@ public static class AICoopApply
         err = null;
         if (ci == null) { err = "coop 항목이 비어 있음"; return false; }
         if (ci.Invalid) { err = string.IsNullOrEmpty(ci.InvalidReason) ? "잘못된 coop 형식" : ci.InvalidReason; return false; }
+        if (string.Equals((ci.Op ?? "").Trim(), "start", StringComparison.OrdinalIgnoreCase))
+        {
+            err = "start는 폐지됨(동행은 첫 수락 즉시 시작)";
+            return false;
+        }
         if (!AICoopBoard.TryParseOp(ci.Op, out CoopOpKind op)) { err = $"알 수 없는 coop.op '{ci.Op}'"; return false; }
         if (ci.Count == -2) { err = "coop.count는 양의 정수여야 함"; return false; }
         if (ci.Need == -2) { err = "coop.need는 1 이상의 정수여야 함"; return false; }
@@ -1732,7 +1856,8 @@ public static class AICoopApply
         GraveResolver tryResolveGrave,
         Func<long> nextSeq,
         Action<string> onReject,
-        Action<CoopOpKind, CoopOpResult> onApplied)
+        Action<CoopOpKind, CoopOpResult> onApplied,
+        Action<string> onRefusedLog = null)
     {
         if (board == null || string.IsNullOrEmpty(actorId) || inputs == null || inputs.Count == 0) return null;
 
@@ -1751,25 +1876,34 @@ public static class AICoopApply
             Online = onlineCopy,
         };
 
-        void Refused(CoopOpKind op, string id, string reason)
+        bool TellAndTrack(CoopOpKind op, string id, string reason)
         {
-            if (board.TellRefused(txn.ActorId, txn.ActorName, op, id, reason, now)) txn.RefusedOps.Add((op, id, reason));
+            if (board.TellRefused(txn.ActorId, txn.ActorName, op, id, reason, now))
+            {
+                txn.RefusedOps.Add((op, id, reason));
+                return true;
+            }
+            return false;
         }
 
         for (int i = 0; i < limit; i++)
         {
             if (!TryBuildOp(inputs[i], resolveMemberId, validateItem, tryResolveGrave, out var opReq, out string buildErr))
             {
-                onReject?.Invoke(buildErr);
-                if (inputs[i] != null && AICoopBoard.TryParseOp(inputs[i].Op, out CoopOpKind badOp)) Refused(badOp, inputs[i].Id, buildErr);
+                bool told = inputs[i] != null && AICoopBoard.TryParseOp(inputs[i].Op, out CoopOpKind badOp)
+                    && TellAndTrack(badOp, inputs[i].Id, buildErr);
+                if (told) onRefusedLog?.Invoke(buildErr);
+                else onReject?.Invoke(buildErr);
                 continue;
             }
 
             bool isCommit = IsCommitmentOp(board, opReq.Op, opReq.RequestId);
             if (isCommit && setAlreadyRefused)
             {
-                onReject?.Invoke(RollbackCommitWhy);
-                Refused(opReq.Op, opReq.RequestId, RollbackCommitWhy);
+                if (TellAndTrack(opReq.Op, opReq.RequestId, RollbackCommitWhy))
+                    onRefusedLog?.Invoke(RollbackCommitWhy);
+                else
+                    onReject?.Invoke(RollbackCommitWhy);
                 continue;
             }
 
@@ -1791,15 +1925,23 @@ public static class AICoopApply
             }
             else
             {
-                onReject?.Invoke($"coop {opReq.Op}: {res.RejectReason}");
-                Refused(opReq.Op, opReq.RequestId, res.RejectReason);
+                string rejectMsg = $"coop {opReq.Op}: {res.RejectReason}";
+                if (TellAndTrack(opReq.Op, opReq.RequestId, res.RejectReason))
+                    onRefusedLog?.Invoke(rejectMsg);
+                else
+                    onReject?.Invoke(rejectMsg);
             }
         }
 
         return txn;
     }
 
-    public static void RollbackCommit(AICoopBoard board, CoopApplyTxn txn, float now, Action<string> onReject)
+    public static void RollbackCommit(
+        AICoopBoard board,
+        CoopApplyTxn txn,
+        float now,
+        Action<string> onReject,
+        Action<string> onRefusedLog = null)
     {
         if (board == null || txn == null || !txn.HasCommittedOp || txn.SnapBefore == null) return;
         board.RestoreSnapshot(txn.SnapBefore);
@@ -1808,14 +1950,19 @@ public static class AICoopApply
         {
             for (int i = 0; i < txn.NonCommitOps.Count; i++)
             {
+                var op = txn.NonCommitOps[i];
                 long seq = txn.NonCommitDoneSeqs != null && i < txn.NonCommitDoneSeqs.Count ? txn.NonCommitDoneSeqs[i] : 0;
-                board.TryApply(txn.ActorId, txn.ActorName, txn.NonCommitOps[i], txn.Online, now, seq);
+                var rr = board.TryApply(txn.ActorId, txn.ActorName, op, txn.Online, now, seq);
+                if (!rr.Ok) onReject?.Invoke($"coop {op.Op}: {rr.RejectReason}");
             }
         }
         for (int i = 0; i < txn.RefusedOps.Count; i++)   // the restore took back their news too
             board.TellRefused(txn.ActorId, txn.ActorName, txn.RefusedOps[i].op, txn.RefusedOps[i].id, txn.RefusedOps[i].reason, now);
         for (int i = 0; i < txn.CommitOps.Count; i++)
-            board.TellRefused(txn.ActorId, txn.ActorName, txn.CommitOps[i].Op, txn.CommitOps[i].RequestId, RollbackCommitWhy, now);
-        onReject?.Invoke(RollbackCommitWhy);
+        {
+            bool told = board.TellRefused(txn.ActorId, txn.ActorName, txn.CommitOps[i].Op, txn.CommitOps[i].RequestId, RollbackCommitWhy, now);
+            if (told) onRefusedLog?.Invoke(RollbackCommitWhy);
+            else onReject?.Invoke(RollbackCommitWhy);
+        }
     }
 }

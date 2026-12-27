@@ -54,6 +54,11 @@ public struct CombatFlightIn
     // 2d-1a flee 고침 (c): the enemy after me is a charging beast (CombatScriptSkill.CommitKind) — where it stands. No leg (the
     // retreat way, a leg toward it, the open tile away) that comes nearer to it than my body now (AICombatFlee.NearerCharger)
     public bool HasCharger; public float ChargerX, ChargerY;
+    public bool RequireExit;         // require destinations to leave enemy zones with open continuation
+    public Func<int, int, int> HomeDist;
+    public int HomeStartCost;
+    public Func<int, int, bool> Hazard;
+    public bool NoHazardFallback;
 }
 
 public sealed class CombatFlightPlan
@@ -73,6 +78,8 @@ public sealed class CombatFlightPlan
     public bool Pending;
     public bool HasDoor; public (int x, int y) DoorTile;   // first passable door tile on Way, if the planned escape goes through a door
     public bool FollowWay;                                 // when true, flee walks Way tiles step-by-step instead of enemy-blind A*
+    public bool ThroughHazard;                             // when true, no hazard-free route existed and this plan crosses a hazard
+    public bool HazardRejected;                            // when true, pass 1 rejected at least one walkable tile or retreat leg due to Hazard
 }
 
 // "cannot flee" ④ (AICombatFlee.RangedPursuitCost): a ranged chaser's numbers and what a flight from it costs
@@ -319,12 +326,32 @@ public static class AICombatFlee
     // C. A chaser that is not slower (chase > FleeSlowerShare × my walk, or unknown, or ranged): the retreat point first
     //    (its way, else Toward), the open tile away only when neither exists. A slower one: the retreat way, the open tile, Toward.
     public const float AwayStepMin = 0.2f;
+    public const int ExitProbeCap = 512;
+
+    private sealed class FleeScratch
+    {
+        public readonly Dictionary<(int x, int y), int> ReachDist = new Dictionary<(int x, int y), int>(256);
+        public readonly Dictionary<(int x, int y), (int x, int y)> ReachParent = new Dictionary<(int x, int y), (int x, int y)>(256);
+        public readonly Queue<(int x, int y)> Queue = new Queue<(int x, int y)>(256);
+        public readonly HashSet<(int x, int y)> ExitReachable = new HashSet<(int x, int y)>();
+        public readonly HashSet<(int x, int y)> OuterVisited = new HashSet<(int x, int y)>();
+        public readonly HashSet<(int x, int y)> OuterClear = new HashSet<(int x, int y)>();
+        public readonly HashSet<(int x, int y)> DeadEnd = new HashSet<(int x, int y)>();
+        public readonly Queue<(int x, int y)> OuterQueue = new Queue<(int x, int y)>(256);
+        public readonly List<string> Notes = new List<string>(8);
+    }
+
+    [ThreadStatic]
+    private static FleeScratch _scratch;
+
     public static bool InContact(float dist, float zone, CombatScriptParams P) => dist >= 0f && dist <= Math.Max(zone, P.FleeContactTiles);
 
     static float NearestFoe(float x, float y, IList<KeepAwayFoe> foes)
     {
         float near = float.MaxValue;
-        if (foes != null) foreach (var f in foes) near = Math.Min(near, Dist(x, y, f.x, f.y));
+        if (foes != null)
+            for (int i = 0; i < foes.Count; i++)
+                near = Math.Min(near, Dist(x, y, foes[i].x, foes[i].y));
         return near;
     }
     // 검수 F1: the steps a contact start may take inside a zone — enough to leave the deepest zone it stands in along a DIAGONAL
@@ -334,8 +361,9 @@ public static class AICombatFlee
     {
         if (!contact || foes == null) return 0;
         int need = P.FleeContactSteps;
-        foreach (var f in foes)
+        for (int i = 0; i < foes.Count; i++)
         {
+            var f = foes[i];
             float depth = f.r - Dist(start.x, start.y, f.x, f.y);
             if (depth > 0f) need = Math.Max(need, (int)Math.Ceiling(depth * 1.415f) + 1);
         }
@@ -352,24 +380,37 @@ public static class AICombatFlee
     public static Dictionary<(int x, int y), int> Reach((int x, int y) start, Func<int, int, bool> open, IList<KeepAwayFoe> foes, int contactSteps, int maxSteps,
         out Dictionary<(int x, int y), (int x, int y)> parent)
     {
-        var dist = new Dictionary<(int x, int y), int> { [start] = 0 };
+        var dist = new Dictionary<(int x, int y), int>();
         parent = new Dictionary<(int x, int y), (int x, int y)>();
-        var q = new Queue<(int x, int y)>(); q.Enqueue(start);
-        var dirs = new[] { (1, 0), (-1, 0), (0, 1), (0, -1) };
+        var q = new Queue<(int x, int y)>();
+        ReachInto(start, open, foes, contactSteps, maxSteps, dist, parent, q);
+        return dist;
+    }
+    static void ReachInto(
+        (int x, int y) start, Func<int, int, bool> open, IList<KeepAwayFoe> foes, int contactSteps, int maxSteps,
+        Dictionary<(int x, int y), int> dist, Dictionary<(int x, int y), (int x, int y)> parent, Queue<(int x, int y)> q)
+    {
+        dist.Clear();
+        parent.Clear();
+        q.Clear();
+        dist[start] = 0;
+        q.Enqueue(start);
         while (q.Count > 0)
         {
             var p = q.Dequeue();
             int s = dist[p];
             if (s >= maxSteps) continue;
-            foreach (var (dx, dy) in dirs)
+            for (int d = 0; d < EmergencyDirs.Length; d++)
             {
-                var n = (p.x + dx, p.y + dy);
-                if (dist.ContainsKey(n) || open == null || !open(n.Item1, n.Item2) || !StepOk(p, n, s + 1, foes, contactSteps)) continue;
-                dist[n] = s + 1; parent[n] = p; q.Enqueue(n);
+                var n = (x: p.x + EmergencyDirs[d].dx, y: p.y + EmergencyDirs[d].dy);
+                if (dist.ContainsKey(n) || open == null || !open(n.x, n.y) || !StepOk(p, n, s + 1, foes, contactSteps)) continue;
+                dist[n] = s + 1;
+                parent[n] = p;
+                q.Enqueue(n);
             }
         }
-        return dist;
     }
+
     // the way (start first) enters a zone where StepOk does not allow it, within its first FleeZoneLookTiles tiles
     public static bool WayCrosses(IList<(int x, int y)> way, IList<KeepAwayFoe> foes, int contactSteps, CombatScriptParams P)
     {
@@ -378,23 +419,93 @@ public static class AICombatFlee
         return false;
     }
 
+    // Checks whether the destination (when within look horizon) or remaining live path tiles are invaded by current enemy zones or hazards.
+    public static bool RemainingWayBlocked(
+        (int x, int y) start,
+        IList<(int x, int y)> remainingFromStart,
+        (int x, int y) dest,
+        IList<KeepAwayFoe> foes, CombatScriptParams P,
+        bool destWithinLook = true,
+        Func<int, int, bool> hazard = null)
+    {
+        bool hasFoes = foes != null && foes.Count > 0;
+        if (!hasFoes && hazard == null) return false;
+        if (hasFoes && destWithinLook && AIKeepAwayPick.InZone(dest.x, dest.y, foes)) return true;
+        if (hazard != null && destWithinLook && hazard(dest.x, dest.y)) return true;
+        if (remainingFromStart == null || remainingFromStart.Count < 2) return false;
+        if (hasFoes)
+        {
+            bool inContact = AIKeepAwayPick.InZone(start.x, start.y, foes)
+                || NearestFoe(start.x, start.y, foes) <= P.FleeContactTiles;
+            int contactSteps = ContactSteps(start, foes, inContact, P);
+            if (WayCrosses(remainingFromStart, foes, contactSteps, P)) return true;
+        }
+        if (hazard != null)
+        {
+            for (int k = 1; k < remainingFromStart.Count && k <= P.FleeZoneLookTiles; k++)
+                if (hazard(remainingFromStart[k].x, remainingFromStart[k].y)) return true;
+        }
+        return false;
+    }
+
     public static CombatFlightPlan PlanFlight(in CombatFlightIn i, CombatScriptParams P)
     {
+        var r = PlanFlightCore(i, P, avoidHazard: i.Hazard != null, out bool hazardRejected);
+        r.HazardRejected = hazardRejected;
+        if (r.Ok || i.Hazard == null || !hazardRejected || i.NoHazardFallback) return r;
+        var fb = PlanFlightCore(i, P, avoidHazard: false, out _);
+        if (fb.Ok) fb.ThroughHazard = true;
+        return fb;
+    }
+
+    static CombatFlightPlan PlanFlightCore(in CombatFlightIn i, CombatScriptParams P, bool avoidHazard, out bool hazardRejected)
+    {
         var a = i;
+        bool rejected = false;
+        if (avoidHazard && a.Hazard != null)
+        {
+            var baseOpen = a.Open;
+            var hz = a.Hazard;
+            if (baseOpen != null)
+            {
+                a.Open = (x, y) =>
+                {
+                    if (!baseOpen(x, y)) return false;
+                    if (hz(x, y)) { rejected = true; return false; }
+                    return true;
+                };
+            }
+            a.Hazard = (x, y) =>
+            {
+                if (hz(x, y)) { rejected = true; return true; }
+                return false;
+            };
+        }
+        else
+        {
+            a.Hazard = null;
+        }
         var r = new CombatFlightPlan { Contact = InContact(a.ChaserDist, a.ChaserZone, P), HasRetreat = a.HasRetreat, RetreatTile = a.RetreatTile };
-        r.ContactSteps = ContactSteps(a.Start, a.Foes, r.Contact, P);   // 검수 F1: from the zone, not fixed
-        var notes = new List<string>();
-        var reach = Reach(a.Start, a.Open, a.Foes, r.ContactSteps, Math.Max(P.FleeTowardSteps, AIKeepAwayPick.MaxSteps), out var parent);
+        r.ContactSteps = ContactSteps(a.Start, a.Foes, r.Contact, P);
+        var scratch = _scratch ?? (_scratch = new FleeScratch());
+        var notes = scratch.Notes;
+        notes.Clear();
+        int maxSteps = Math.Max(P.FleeTowardSteps, AIKeepAwayPick.MaxSteps);
+        ReachInto(a.Start, a.Open, a.Foes, r.ContactSteps, maxSteps, scratch.ReachDist, scratch.ReachParent, scratch.Queue);
+        HashSet<(int x, int y)> exitReachable = a.RequireExit ? ComputeExitReachable(a, P, maxSteps, scratch) : null;
         bool done = false;
         var order = a.PreferRetreat ? new[] { 0, 1, 2 } : new[] { 0, 2, 1 };   // 0 the retreat way, 1 toward it over known tiles, 2 the open tile away
         foreach (int c in order)
         {
-            done = c == 0 ? TryRetreat(a, P, r, notes) : c == 1 ? TryToward(a, P, r, notes, reach, parent) : TryAway(a, P, r, notes, reach, parent);
+            done = c == 0 ? TryRetreat(a, P, r, notes)
+                : c == 1 ? TryToward(a, P, r, notes, scratch.ReachDist, scratch.ReachParent, exitReachable)
+                : TryAway(a, P, r, notes, scratch.ReachDist, scratch.ReachParent, exitReachable);
             if (done) break;
         }
         // 2nd-tier emergency gap escape: only when surrounded by multiple foes and all strict 1st-tier routes failed.
         if (!done && !a.RetreatOnly && a.Foes != null && a.Foes.Count >= 2)
-            done = TryEmergencyGap(a, P, r, notes);
+            done = TryEmergencyGap(a, P, r, notes, scratch);
+        hazardRejected = rejected;
         r.Tried = string.Join(" · ", notes);
         if (!done) { r.Ok = false; r.Kind = CombatFlightKind.None; r.Why = r.Tried == "" ? "빠질 곳 없음" : r.Tried; return r; }
         r.Ok = true;
@@ -444,6 +555,174 @@ public static class AICombatFlee
         return r;
     }
 
+    static int HomeStartCostOf(in CombatFlightIn a)
+    {
+        if (a.HomeDist == null) return -1;
+        if (a.HomeStartCost > 0 && a.HomeStartCost < AIHomeMap.None) return a.HomeStartCost;
+        int d = a.HomeDist(a.Start.x, a.Start.y);
+        return d >= 0 && d < AIHomeMap.None ? d : -1;
+    }
+
+    // Finds all non-zone tiles in reachDist that have a monotone exit path to a tile with NearestFoe >= FleeClearTiles.
+    static HashSet<(int x, int y)> ComputeExitReachable(in CombatFlightIn a, CombatScriptParams P, int maxSteps, FleeScratch scratch)
+    {
+        var reachDist = scratch.ReachDist;
+        scratch.ExitReachable.Clear();
+        scratch.Queue.Clear();
+        scratch.OuterVisited.Clear();
+        scratch.OuterClear.Clear();
+        scratch.OuterQueue.Clear();
+
+        foreach (var kv in reachDist)
+        {
+            var t = kv.Key;
+            int s = kv.Value;
+            if (s <= 0 || AIKeepAwayPick.InZone(t.x, t.y, a.Foes)) continue;
+            if (NearestFoe(t.x, t.y, a.Foes) >= P.FleeClearTiles)
+            {
+                if (scratch.ExitReachable.Add(t)) scratch.Queue.Enqueue(t);
+            }
+            else if (s == maxSteps && a.Open != null)
+            {
+                for (int d = 0; d < EmergencyDirs.Length; d++)
+                {
+                    if (scratch.OuterVisited.Count >= ExitProbeCap) break;
+                    var n = (t.x + EmergencyDirs[d].dx, t.y + EmergencyDirs[d].dy);
+                    if (reachDist.ContainsKey(n) || !a.Open(n.Item1, n.Item2) || AIKeepAwayPick.InZone(n.Item1, n.Item2, a.Foes)) continue;
+                    if (scratch.OuterVisited.Add(n)) scratch.OuterQueue.Enqueue(n);
+                }
+            }
+        }
+
+        // Expand beyond reach boundary over open non-zone tiles to check true FleeClearTiles reachability.
+        while (scratch.OuterQueue.Count > 0)
+        {
+            var w = scratch.OuterQueue.Dequeue();
+            if (NearestFoe(w.x, w.y, a.Foes) >= P.FleeClearTiles)
+                scratch.OuterClear.Add(w);
+            for (int d = 0; d < EmergencyDirs.Length; d++)
+            {
+                if (scratch.OuterVisited.Count >= ExitProbeCap) break;
+                var n = (w.x + EmergencyDirs[d].dx, w.y + EmergencyDirs[d].dy);
+                if (reachDist.ContainsKey(n) || scratch.OuterVisited.Contains(n)) continue;
+                if (!a.Open(n.Item1, n.Item2) || AIKeepAwayPick.InZone(n.Item1, n.Item2, a.Foes)) continue;
+                scratch.OuterVisited.Add(n);
+                scratch.OuterQueue.Enqueue(n);
+            }
+        }
+
+        // Propagate clear status back through the outer connected components to boundary reach tiles.
+        if (scratch.OuterClear.Count > 0)
+        {
+            scratch.OuterQueue.Clear();
+            foreach (var c in scratch.OuterClear) scratch.OuterQueue.Enqueue(c);
+            while (scratch.OuterQueue.Count > 0)
+            {
+                var w = scratch.OuterQueue.Dequeue();
+                for (int d = 0; d < EmergencyDirs.Length; d++)
+                {
+                    var n = (w.x + EmergencyDirs[d].dx, w.y + EmergencyDirs[d].dy);
+                    if (scratch.OuterVisited.Contains(n) && scratch.OuterClear.Add(n))
+                        scratch.OuterQueue.Enqueue(n);
+                }
+            }
+            foreach (var kv in reachDist)
+            {
+                if (kv.Value != maxSteps || AIKeepAwayPick.InZone(kv.Key.x, kv.Key.y, a.Foes)) continue;
+                for (int d = 0; d < EmergencyDirs.Length; d++)
+                {
+                    var n = (kv.Key.x + EmergencyDirs[d].dx, kv.Key.y + EmergencyDirs[d].dy);
+                    if (scratch.OuterClear.Contains(n))
+                    {
+                        if (scratch.ExitReachable.Add(kv.Key)) scratch.Queue.Enqueue(kv.Key);
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Reverse-propagate within reach along non-increasing step distances so dead corners are not seeded.
+        while (scratch.Queue.Count > 0)
+        {
+            var v = scratch.Queue.Dequeue();
+            int dv = reachDist[v];
+            for (int d = 0; d < EmergencyDirs.Length; d++)
+            {
+                var u = (x: v.x + EmergencyDirs[d].dx, y: v.y + EmergencyDirs[d].dy);
+                if (reachDist.TryGetValue(u, out int du) && du > 0 && du <= dv
+                    && !AIKeepAwayPick.InZone(u.x, u.y, a.Foes) && scratch.ExitReachable.Add(u))
+                {
+                    scratch.Queue.Enqueue(u);
+                }
+            }
+        }
+        return scratch.ExitReachable;
+    }
+
+    // Verifies that an emergency gap exit tile can continue through open non-zone tiles to NearestFoe >= FleeClearTiles.
+    // Caches verified enclosed dead-end components in scratch.DeadEnd so subsequent candidates skip them in O(1).
+    static bool HasExitContinuationFrom((int x, int y) tile, (int x, int y) parentTile, in CombatFlightIn a, CombatScriptParams P, FleeScratch scratch)
+    {
+        if (a.Open == null || scratch.DeadEnd.Contains(tile)) return false;
+        scratch.OuterVisited.Clear();
+        scratch.OuterQueue.Clear();
+        scratch.OuterVisited.Add(tile);
+        scratch.OuterQueue.Enqueue(tile);
+        bool hitParOrStart = false;
+        bool hitCap = false;
+        while (scratch.OuterQueue.Count > 0)
+        {
+            var p = scratch.OuterQueue.Dequeue();
+            if (!p.Equals(tile) && NearestFoe(p.x, p.y, a.Foes) >= P.FleeClearTiles) return true;
+            for (int d = 0; d < EmergencyDirs.Length; d++)
+            {
+                if (scratch.OuterVisited.Count >= ExitProbeCap) { hitCap = true; break; }
+                var n = (x: p.x + EmergencyDirs[d].dx, y: p.y + EmergencyDirs[d].dy);
+                if (scratch.OuterVisited.Contains(n) || scratch.DeadEnd.Contains(n)) continue;
+                if (n.Equals(parentTile) || n.Equals(a.Start))
+                {
+                    if (a.Open(n.x, n.y) && !AIKeepAwayPick.InZone(n.x, n.y, a.Foes)) hitParOrStart = true;
+                    continue;
+                }
+                if (!a.Open(n.x, n.y) || AIKeepAwayPick.InZone(n.x, n.y, a.Foes)) continue;
+                scratch.OuterVisited.Add(n);
+                scratch.OuterQueue.Enqueue(n);
+            }
+        }
+        if (!hitCap)
+        {
+            bool globalDead = !hitParOrStart;
+            if (hitParOrStart)
+            {
+                // Expand through parentTile/Start as well; if the entire connected component still has no clear tile, cache it all.
+                bool anyClear = false;
+                if (a.Open(parentTile.x, parentTile.y) && !AIKeepAwayPick.InZone(parentTile.x, parentTile.y, a.Foes) && scratch.OuterVisited.Add(parentTile))
+                    scratch.OuterQueue.Enqueue(parentTile);
+                if (a.Open(a.Start.x, a.Start.y) && !AIKeepAwayPick.InZone(a.Start.x, a.Start.y, a.Foes) && scratch.OuterVisited.Add(a.Start))
+                    scratch.OuterQueue.Enqueue(a.Start);
+                while (scratch.OuterQueue.Count > 0)
+                {
+                    var p = scratch.OuterQueue.Dequeue();
+                    if (NearestFoe(p.x, p.y, a.Foes) >= P.FleeClearTiles) { anyClear = true; break; }
+                    for (int d = 0; d < EmergencyDirs.Length; d++)
+                    {
+                        if (scratch.OuterVisited.Count >= ExitProbeCap) { hitCap = true; break; }
+                        var n = (x: p.x + EmergencyDirs[d].dx, y: p.y + EmergencyDirs[d].dy);
+                        if (scratch.OuterVisited.Contains(n) || scratch.DeadEnd.Contains(n)) continue;
+                        if (!a.Open(n.x, n.y) || AIKeepAwayPick.InZone(n.x, n.y, a.Foes)) continue;
+                        scratch.OuterVisited.Add(n);
+                        scratch.OuterQueue.Enqueue(n);
+                    }
+                    if (hitCap) break;
+                }
+                globalDead = !anyClear && !hitCap;
+            }
+            if (globalDead)
+                foreach (var v in scratch.OuterVisited) scratch.DeadEnd.Add(v);
+        }
+        return false;
+    }
+
     static bool TryRetreat(CombatFlightIn a, CombatScriptParams P, CombatFlightPlan r, List<string> notes)
     {
         if (a.AwayOnly || !a.HasRetreat) return false;
@@ -457,6 +736,12 @@ public static class AICombatFlee
         var way = new List<(int x, int y)> { a.Start };
         for (int k = 0; k < leg; k++) way.Add(path[k]);
         if (WayCrosses(way, a.Foes, r.ContactSteps, P)) { notes.Add($"{label} 가는 길이 적 구역을 지남"); return false; }
+        if (a.Hazard != null)
+        {
+            for (int k = 1; k < way.Count; k++)
+                if (a.Hazard(way[k].x, way[k].y)) { notes.Add($"{label} 가는 길이 지속 피해·위험 바닥을 지남"); return false; }
+        }
+        if (a.RequireExit && AIKeepAwayPick.InZone(path[leg - 1].x, path[leg - 1].y, a.Foes)) { notes.Add($"{label} 목적지가 적 구역 안"); return false; }
         if (NearerCharger(a, way, P)) { notes.Add($"{label} 가는 길이 돌진하는 적에게 다가감"); return false; }   // flee 고침 (c)
         // 2a 실기 2: the retreat point's leg is the LAST one (a way longer than FleeLegTiles is cut there, still final): no further
         // legs on toward the base / facilities (live b3 ran on from (-31,58) to (-28,34) beside the facilities)
@@ -464,17 +749,35 @@ public static class AICombatFlee
         return true;
     }
 
-    static bool TryToward(CombatFlightIn a, CombatScriptParams P, CombatFlightPlan r, List<string> notes, Dictionary<(int x, int y), int> reach, Dictionary<(int x, int y), (int x, int y)> parent)
+    static bool TryToward(CombatFlightIn a, CombatScriptParams P, CombatFlightPlan r, List<string> notes, Dictionary<(int x, int y), int> reach, Dictionary<(int x, int y), (int x, int y)> parent, HashSet<(int x, int y)> exitReachable)
     {
         if (a.AwayOnly || !a.HasRetreat) return false;
         string label = a.RetreatLabel ?? "물러날 곳";
         float d0 = Dist(a.Start.x, a.Start.y, a.RetreatTile.x, a.RetreatTile.y);
         if (d0 <= 2f) return false;
+        int hd0 = HomeStartCostOf(a);
+        float nearNow = a.Foes != null && a.Foes.Count > 0 ? NearestFoe(a.MeX, a.MeY, a.Foes) : float.MaxValue;
         float best = float.MinValue; (int x, int y) to = a.Start; bool ok = false; int cut = 0;
         foreach (var kv in reach)
         {
-            float g = d0 - Dist(kv.Key.x, kv.Key.y, a.RetreatTile.x, a.RetreatTile.y);
+            float g;
+            if (hd0 >= 0)
+            {
+                int hd = a.HomeDist(kv.Key.x, kv.Key.y);
+                if (hd < 0 || hd >= AIHomeMap.None) continue;
+                g = hd0 - hd;
+            }
+            else g = d0 - Dist(kv.Key.x, kv.Key.y, a.RetreatTile.x, a.RetreatTile.y);
             if (g < P.FleeTowardMinGain || AIKeepAwayPick.InZone(kv.Key.x, kv.Key.y, a.Foes)) continue;   // B: a leg never ends inside a zone
+            if (a.RequireExit)
+            {
+                float near = NearestFoe(kv.Key.x, kv.Key.y, a.Foes);
+                if (near < P.FleeClearTiles)
+                {
+                    if (near < P.FleeMinTiles || near - nearNow < P.FleeTowardMinGain) continue;
+                    if (exitReachable == null || !exitReachable.Contains(kv.Key)) continue;
+                }
+            }
             float score = g - 0.1f * kv.Value;
             if (score <= best) continue;
             if (a.HasCharger && NearerCharger(a, AIKeepAwayPick.PathTo(a.Start, kv.Key, parent), P)) { cut++; continue; }   // flee 고침 (c)
@@ -487,7 +790,7 @@ public static class AICombatFlee
         return true;
     }
 
-    static bool TryAway(CombatFlightIn a, CombatScriptParams P, CombatFlightPlan r, List<string> notes, Dictionary<(int x, int y), int> reach, Dictionary<(int x, int y), (int x, int y)> parent)
+    static bool TryAway(CombatFlightIn a, CombatScriptParams P, CombatFlightPlan r, List<string> notes, Dictionary<(int x, int y), int> reach, Dictionary<(int x, int y), (int x, int y)> parent, HashSet<(int x, int y)> exitReachable)
     {
         if (a.RetreatOnly) return false;
         if (a.Foes == null || a.Foes.Count == 0) { notes.Add("피할 적이 안 보임"); return false; }
@@ -498,6 +801,15 @@ public static class AICombatFlee
             if (kv.Value > (a.AwayWide ? P.FleeTowardSteps : AIKeepAwayPick.MaxSteps) || kv.Value > 0 && AIKeepAwayPick.InZone(kv.Key.x, kv.Key.y, a.Foes)) continue;   // the old pick's reach (wide: the dead end's try); B: not a tile still inside a zone
             if (kv.Value > 0 && a.HasAvoid && Dist(kv.Key.x, kv.Key.y, a.AvoidTile.x, a.AvoidTile.y) < Dist(a.Start.x, a.Start.y, a.AvoidTile.x, a.AvoidTile.y) - 0.5f) continue;   // 2a 실기 2: never toward the base side
             float near = NearestFoe(kv.Key.x, kv.Key.y, a.Foes);
+            if (a.RequireExit)
+            {
+                if (kv.Value <= 0) continue;
+                if (near < P.FleeClearTiles)
+                {
+                    if (near < P.FleeMinTiles || near - nearNow < P.FleeTowardMinGain) continue;
+                    if (exitReachable == null || !exitReachable.Contains(kv.Key)) continue;
+                }
+            }
             float score = Math.Min(near, cap) - 0.1f * kv.Value;   // flee 고침 (a): the cap is past the escape distance
             if (score <= best) continue;
             if (kv.Value > 0 && a.HasCharger && NearerCharger(a, AIKeepAwayPick.PathTo(a.Start, kv.Key, parent), P)) { cut++; continue; }   // flee 고침 (c)
@@ -621,7 +933,7 @@ public static class AICombatFlee
     // 2) Never step into the attack zone of an actively winding-up/charging enemy (unless already inside and strictly stepping away).
     // 3) Destination must exit all enemy zones, gain >= 0.5 tiles from nearest enemy, and have >= 2 open orthogonal neighbors.
     // 4) Maximize minimum enemy clearance along the gap path, then exit distance.
-    static bool TryEmergencyGap(CombatFlightIn a, CombatScriptParams P, CombatFlightPlan r, List<string> notes)
+    static bool TryEmergencyGap(CombatFlightIn a, CombatScriptParams P, CombatFlightPlan r, List<string> notes, FleeScratch scratch)
     {
         if (a.Open == null || a.Foes == null || a.Foes.Count < 2) return false;
         int maxSteps = a.AwayWide ? P.FleeTowardSteps : AIKeepAwayPick.MaxSteps;
@@ -674,6 +986,7 @@ public static class AICombatFlee
         float bestScore = float.NegativeInfinity;
         (int x, int y) bestTo = a.Start;
         List<(int x, int y)> bestWay = null;
+        scratch.DeadEnd.Clear();
         foreach (var kv in bestSteps)
         {
             if (kv.Value <= 0) continue;
@@ -687,6 +1000,12 @@ public static class AICombatFlee
             for (int d = 0; d < EmergencyDirs.Length; d++)
                 if (a.Open(t.x + EmergencyDirs[d].dx, t.y + EmergencyDirs[d].dy)) openNbrs++;
             if (openNbrs < 2) continue;
+            if (a.RequireExit && near < P.FleeClearTiles)
+            {
+                if (near < P.FleeMinTiles || near - nearNow < P.FleeTowardMinGain) continue;
+                var par = parent.TryGetValue(t, out var pt) ? pt : a.Start;
+                if (!HasExitContinuationFrom(t, par, a, P, scratch)) continue;
+            }
 
             float minClear = bestMinClear[t];
             if (minClear == float.MaxValue) minClear = near;

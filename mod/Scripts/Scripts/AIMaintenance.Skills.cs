@@ -216,8 +216,13 @@ public sealed class MaintenanceSkill : MaintenanceStationSkill, ILifeResult
         if (_phase == "take")
         {
             if (AIMaintenance.Received(_pending)) return Received(world, player);
-            var move = AIMaintenance.Take(world, player, _request, _pending, out string why);
-            if (move == null) { ResultStage = why; AIMaintenance.Retain(world, player, _pending, why, Run); ObserveOnce("maintenance-take-blocked", why); return BodyInput.Idle; }
+            var move = AIMaintenance.Take(world, player, _request, _pending, out bool noRoom, out string why);
+            if (move == null)
+            {
+                ResultStage = why; AIMaintenance.Retain(world, player, _pending, why, Run);
+                if (noRoom) return Finish(SkillStatus.Failed, why);
+                ObserveOnce("maintenance-take-blocked", why); return BodyInput.Idle;
+            }
             _move = new InventorySkill(move);
             if (!_move.Start(world, player, now)) { ResultStage = _move.Reason; AIMaintenance.Retain(world, player, _pending, ResultStage, Run); return Finish(SkillStatus.Failed, Carry(_move, "")); }
             _phase = "receive";
@@ -244,8 +249,10 @@ public sealed class MaintenanceSkill : MaintenanceStationSkill, ILifeResult
         ConfirmedReceived = 1;
         ConfirmedWork = _request.Mode == "upgrade" || recoveringUpgrade ? AIMaintenanceRules.UpgradeConfirmed(upgraded && exactReceived, observedLevel, _request.ExpectedLevel, true) : 1;
         var outcome = AIMaintenance.UpgradeOutcome(world, player, _pending, upgraded);
-        ResultStage = AIMaintenanceFacts.RenderUpgradeHead(upgraded);
-        Facts.Add(AIMaintenanceFacts.RenderMaterialChanges(outcome.Materials, outcome.RepairBeforeLevel)); AIMaintenance.Complete(world, player, _pending, outcome, Run);
+        bool ofUpgrade = outcome.DetailKind == MaintenanceResultDetailKind.UpgradeOutcome;   // gear left in the slot has no level change or costs to tell
+        ResultStage = ofUpgrade ? AIMaintenanceFacts.RenderUpgradeHead(upgraded) : outcome.Text;
+        if (ofUpgrade) Facts.Add(AIMaintenanceFacts.RenderMaterialChanges(outcome.Materials, outcome.RepairBeforeLevel));
+        AIMaintenance.Complete(world, player, _pending, outcome, Run);
         return Finish(SkillStatus.Done, AIMaintenanceFacts.RenderResult(outcome));
     }
     public override string Progress(World world, Entity player) => _phase + ": " + ResultStage;

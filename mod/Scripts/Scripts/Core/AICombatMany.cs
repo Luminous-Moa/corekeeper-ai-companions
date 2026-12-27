@@ -69,6 +69,8 @@ public struct ManyFrameIn
     public bool NoStrike;        // the flight is tried again (FleeRetry) or no ranged weapon left: no shot, walk away and dodge only
     public bool MeleeWalking;    // 검수 3: the melee body asked for a walk last frame (approach / step) — only then a no-move counts toward NoReach (a bait's stand does not)
     public bool NoCornerMelee;   // 검수 1 중요 5: the health flight's rest (Hold) — it shoots (design 3.8) but takes no melee switch
+    public bool Reposition;      // actively moving toward an open direction to break encirclement
+    public bool SafeRetreat;     // low-hit cannot-flee defensive mode: prioritize retreat and safe openings
 }
 
 public struct ManyFrameOut
@@ -79,6 +81,7 @@ public struct ManyFrameOut
     public int TargetId;
     public bool Dodging; public int DodgeBy; public bool Forced; public string Pick;
     public bool DodgeAsIs;       // the dodge's way was picked by where it ends: walked as it is or not at all
+    public bool MoveAsIs;        // non-dodge verified direction: walk as-is without alternate turn bending
     public bool ToMelee, ToRanged;
     public float Run; public int NearN, FastN; public float BandMin;
     public bool MeleeStrikeOk;   // melee mode: every other threat is quiet (a new swing may start) — or relaxed (MeleeRelaxed)
@@ -90,6 +93,8 @@ public struct ManyFrameOut
     // the free runs looked this frame (the cost count)
     public float BestRun; public int WayKind; public float WayDeg; public int FreeRuns;
     public bool Kited; public int LastWayKind; public float LastWayDeg;   // 검수 4 사소 1: this frame took the kite walk; else the fight's last kite walk (for the line)
+    public bool Repositioning;
+    public bool SafeRetreatStep; // melee safe-combat: in reach with all threats strictly quiet
 }
 
 public sealed class ManyMemory
@@ -127,6 +132,12 @@ public sealed class ManyMemory
     // Exit-closing memory: count of open escape directions from the previous short-window evaluation near this spot.
     public int PrevOpenExits = -1;
     public float PrevOpenExitX, PrevOpenExitY;
+    public float RepositionUntil = -1f;
+    public bool SafeCornered;    // latched while in melee SafeRetreat with no open retreat direction
+    public float SafeCorneredUntil = -1f, SafeCorneredFromX, SafeCorneredFromY;
+    public bool IsRepositioning(float now) => RepositionUntil > 0f && now < RepositionUntil;
+    public void StartReposition(float now, CombatScriptParams P) => RepositionUntil = now + P.ManyRepositionMaxSeconds;
+    public void ClearReposition() => RepositionUntil = -1f;
     public float LastDodgeX, LastDodgeY; public int LastDodgeBy = -1;
     public int DodgeShut; public float DodgeShutAt = -99f;   // the dodge ways (WayBit) whose walk did not move, and when the last was added
     // the progress (design 3.8, N3): damage seen on any threat (the sum of health drops; a threat coming into the sense or leaving it changes nothing)
@@ -153,7 +164,7 @@ public sealed class ManyMemory
     {
         OrbitSign = 0; OrbitSignAt = -99f; OrbitAt = -99f; OrbitTurns = 0; OrbitFrames = 0; KiteWayKind = -1; KiteWayDeg = 0f;
         Foes.Clear(); Mode = ManyMode.Stand; ModeAt = -99f; TargetId = -1; TargetAt = -99f; CornerSince = -1f; ReopenSince = -1f; DodgeTrapSince = -1f; DodgeChain = 0; LastDodgeBy = -1; DodgeShut = 0; DodgeShutAt = -99f;
-        MeleeOkAt = -1f; DamageSum = 0; DmgAt = -1f; Kills = 0; StretchAt = -1f; StretchShots = 0; ShotsSeen = -1; StretchDmgAt = -2f; PrevOpenExits = -1; KiteRefAt = -1f; ModeFlips = 0; Cornered = 0; ForcedDodges = 0; Dodges = 0; DodgeTime = 0f; Time = 0f; LastAt = -1f; FoesMax = 0;
+        MeleeOkAt = -1f; DamageSum = 0; DmgAt = -1f; Kills = 0; StretchAt = -1f; StretchShots = 0; ShotsSeen = -1; StretchDmgAt = -2f; PrevOpenExits = -1; RepositionUntil = -1f; SafeCornered = false; SafeCorneredUntil = -1f; KiteRefAt = -1f; ModeFlips = 0; Cornered = 0; ForcedDodges = 0; Dodges = 0; DodgeTime = 0f; Time = 0f; LastAt = -1f; FoesMax = 0;
     }
     public float DodgeShare => Time > 1e-4f ? DodgeTime / Time : 0f;
 }
@@ -686,6 +697,7 @@ public static class AICombatMany
             o.FreeRuns = fr; if (wideTaken) o.WayKind = 1;
         }
         o.Run = arun; o.BestRun = bestRun; o.LastWayKind = m.KiteWayKind; o.LastWayDeg = m.KiteWayDeg;
+        bool canMoveAway = apick != "none" && bestRun >= P.ManyShortWay - 1e-3f && !m.Stuck;
 
         // 1. dodge
         int u = Urgent(t), hazardN = 0;
@@ -738,6 +750,77 @@ public static class AICombatMany
         // the melee weapon (cornered): the skill's 1:1 melee body at the target; a new swing only while every other threat is quiet
         if (i.InMelee)
         {
+            if (i.SafeRetreat)
+            {
+                if (!m.SafeCornered)
+                {
+                    if (!canMoveAway)
+                    {
+                        m.SafeCornered = true;
+                        if (m.Stuck)
+                        {
+                            m.SafeCorneredUntil = i.Now + 2f * P.ManyStuckSeconds;
+                            m.SafeCorneredFromX = i.MeX;
+                            m.SafeCorneredFromY = i.MeY;
+                        }
+                        else m.SafeCorneredUntil = -1f;
+                    }
+                }
+                else if (apick != "none" && arun >= P.ReopenRun - 1e-3f
+                    && (m.SafeCorneredUntil < 0f || i.Now >= m.SafeCorneredUntil || Dist(i.MeX, i.MeY, m.SafeCorneredFromX, m.SafeCorneredFromY) >= P.ManyStuckTiles))
+                {
+                    m.SafeCornered = false;
+                    m.SafeCorneredUntil = -1f;
+                    m.Stuck = false;
+                    m.WalkSince = -1f;
+                }
+                if (!m.SafeCornered)
+                {
+                    o.Mode = ManyMode.Melee;
+                    o.ToRanged = apick != "none" && ReopenDue(arun, false, m, i.Now, i.ArmOk, i.SwitchBacks, i.SinceSwap, P);
+                    bool allQuiet = true;
+                    for (int k = 0; k < t.Count; k++)
+                        if (t[k].Kind != ManyKind.Unknown && !t[k].MeleeQuiet) { allQuiet = false; break; }
+                    bool inReach = tg >= 0 && t[tg].Dist <= P.SwingReach;
+                    if (allQuiet && inReach)
+                    {
+                        o.MeleeStrikeOk = true;
+                        o.SafeRetreatStep = true;
+                        o.MoveX = ax;
+                        o.MoveY = ay;
+                        m.CornerSince = -1f;
+                        m.LastMoved = false;
+                        return o;
+                    }
+                    o.Repositioning = true;
+                    o.MoveX = ax;
+                    o.MoveY = ay;
+                    o.MeleeStrikeOk = false;
+                    m.CornerSince = -1f;
+                    m.LastMoved = true;
+                    return o;
+                }
+            }
+            else
+            {
+                m.SafeCornered = false;
+                m.SafeCorneredUntil = -1f;
+                if (i.Reposition)
+                {
+                    if (canMoveAway)
+                    {
+                        o.Mode = ManyMode.Melee;
+                        o.Repositioning = true;
+                        o.MoveX = ax;
+                        o.MoveY = ay;
+                        o.MeleeStrikeOk = false;
+                        m.CornerSince = -1f;
+                        m.LastMoved = true;
+                        return o;
+                    }
+                    m.ClearReposition();
+                }
+            }
             o.Mode = ManyMode.Melee;
             o.MeleeStrikeOk = true;
             for (int k = 0; k < t.Count; k++) if (k != tg && t[k].Kind != ManyKind.Unknown && !t[k].MeleeQuiet) { o.MeleeStrikeOk = false; break; }
@@ -760,6 +843,8 @@ public static class AICombatMany
             return o;
         }
 
+        m.SafeCornered = false;
+        m.SafeCorneredUntil = -1f;
         m.MeleeOkAt = -1f; m.MeleeWalkSince = -1f;
         // 2./3. the kite and the stand
         var want = o.FastN > 0 ? ManyMode.StandFast : o.NearN > 0 ? ManyMode.Kite : ManyMode.Stand;
@@ -824,6 +909,26 @@ public static class AICombatMany
             if (why == "" && !m.Stuck && !kiteOk) why = "kite:" + t[kw].Name;   // 재검수 2 중요 1: not moving — the stand's gate (AllGate, above) alone
         }
         else if (i.NoStrike && o.NearN > 0 && !noWay) { o.MoveX = ax; o.MoveY = ay; }
+        else if (o.Mode == ManyMode.StandFast && (i.SafeRetreat || i.Reposition))
+        {
+            if (!noWay && canMoveAway)
+            {
+                o.MoveX = ax; o.MoveY = ay;
+                if (i.Reposition) o.Repositioning = true;
+                bool kiteOk = P.ManyWay == 0 || P.ManyWay == 2 && o.WayKind != 2 ? KiteShotOk(t, i.WalkEff, P, out int kw) : KiteShotOkDir(t, i.MeX, i.MeY, ax, ay, i.WalkEff, P, out kw);
+                if (why == "" && !m.Stuck && !kiteOk) why = "kite:" + t[kw].Name;
+            }
+            else if (i.Reposition) m.ClearReposition();
+        }
+        else if (o.Mode == ManyMode.Stand && far && i.ShootMax > 0f && o.NearN == 0 && !i.NoStrike && !i.SafeRetreat && !i.Reposition && !m.Stuck && tg >= 0)
+        {
+            if (PickStandApproachDir(i.MeX, i.MeY, t[tg].X, t[tg].Y, t, i.G, i.ShotCost, P, out float smx, out float smy))
+            {
+                o.MoveX = smx;
+                o.MoveY = smy;
+                o.MoveAsIs = true;
+            }
+        }
         else if (why.StartsWith("gate", StringComparison.Ordinal) && !noWay)
         {
             // the bait (design 3.4): a threat within BaitMinTiles — one step away
@@ -833,6 +938,41 @@ public static class AICombatMany
         o.ShotWhy = why;
         m.LastMoved = o.MoveX * o.MoveX + o.MoveY * o.MoveY > 1e-6f;
         return o;
+    }
+
+    static readonly float[] StandApproachDeg = { 0f, 30f, -30f, 60f, -60f };
+
+    // Picks a safe unit direction toward an out-of-range target when standing outside all enemy bands.
+    static bool PickStandApproachDir(
+        float meX, float meY, float targetX, float targetY,
+        IReadOnlyList<ManyThreat> t, CombatGround g,
+        Func<float, float, int> shotCost, CombatScriptParams P,
+        out float mx, out float my)
+    {
+        mx = 0f; my = 0f;
+        float tx = targetX - meX, ty = targetY - meY;
+        if (!Norm(ref tx, ref ty)) return false;
+        float look = P.StepLook;
+        for (int a = 0; a < StandApproachDeg.Length; a++)
+        {
+            double rad = StandApproachDeg[a] * Math.PI / 180.0;
+            float cs = (float)Math.Cos(rad), sn = (float)Math.Sin(rad);
+            float cx = tx * cs - ty * sn;
+            float cy = tx * sn + ty * cs;
+            if (g != null && g.Built && !g.StepOk(meX, meY, cx, cy, look, out _, out _, out _)) continue;
+            if (shotCost != null && shotCost(cx, cy) > 0) continue;
+            float px = meX + cx * look, py = meY + cy * look;
+            bool safe = true;
+            for (int k = 0; k < t.Count; k++)
+            {
+                float safeR = t[k].Kind == ManyKind.Unknown ? P.UnknownAvoid : Math.Max(t[k].Band, t[k].Zone);
+                if (Dist(px, py, t[k].X, t[k].Y) < safeR || InArea(t[k], px, py, P)) { safe = false; break; }
+            }
+            if (!safe) continue;
+            mx = cx; my = cy;
+            return true;
+        }
+        return false;
     }
 
     public static string ModeWord(ManyMode m)

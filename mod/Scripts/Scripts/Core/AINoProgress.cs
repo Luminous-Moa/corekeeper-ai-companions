@@ -35,6 +35,7 @@ public sealed class NoProgressFacts
     // items cooked, crafted, moved …) and its run number; -1: the running action has no such count
     public int run = -1, runWork = -1;
     public float at = float.NaN;               // when these facts were read (realtimeSinceStartup; NaN: not known)
+    public bool followOffScreen;               // true when GoalKind.Follow is approaching an off-screen known target (not near)
 }
 
 public sealed class NoProgressVerdict
@@ -111,8 +112,9 @@ public static class AINoProgress
         return head.IndexOf("wait", StringComparison.Ordinal) >= 0;
     }
 
-    // Goals the watch judges: a real goal other than following (standing near the host is following).
-    public static bool Watched(GoalKind kind) => kind != GoalKind.None && kind != GoalKind.Free && kind != GoalKind.Follow;
+    // Goals the watch judges: real goals, and follow while approaching an off-screen known target.
+    public static bool Watched(GoalKind kind, bool followOffScreen = false)
+        => kind != GoalKind.None && kind != GoalKind.Free && (kind != GoalKind.Follow || followOffScreen);
 
     // Exploration / movement goals: a stalled window brings the "dig out" choice to the front (사용자 결정 2026-11-11:
     // "같은 공간을 배회하면 벽을 부수는 선택지를 우선순위로 뜨게").
@@ -287,7 +289,7 @@ public sealed class NoProgressWatch
     {
         if (f == null) return;
         string why = "";
-        if (!AINoProgress.Watched(f.goalKind)) why = "감시하지 않는 목표";
+        if (!AINoProgress.Watched(f.goalKind, f.followOffScreen)) why = "감시하지 않는 목표";
         else if (f.inCombat)
         {
             if (!_held) { _held = true; _heldAt = f.at; }
@@ -319,7 +321,7 @@ public sealed class NoProgressWatch
     public void Note(float t, float x, float y, string kind, string key, NoProgressFacts f)
     {
         Observe(f);
-        bool watched = f == null || AINoProgress.Watched(f.goalKind) && !f.inCombat;
+        bool watched = f == null || AINoProgress.Watched(f.goalKind, f.followOffScreen) && !f.inCombat;
         if (watched && AINoProgress.Counted(kind, key))
         {
             _win.Add(new Entry { t = t, x = x, y = y, shape = AINoProgress.Shape(kind, key) });

@@ -582,6 +582,7 @@ public sealed partial class AIWayMemory
         _say = "";
         _saySpot = null;
         LastGate = false;
+        DropDanger();
         if (dropped > 0) Ver++;
         return dropped;
     }

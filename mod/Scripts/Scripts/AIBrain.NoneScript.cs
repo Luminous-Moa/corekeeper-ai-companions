@@ -114,6 +114,7 @@ public static partial class AIBrain
             };
             if (c.kind != "eat" && c.kind != "continue" && c.kind != "wait" && c.kind != "retreat" && c.kind != "away")
                 AIApproachRules.RowEnemies(hasPos, pos, o, P.DangerTiles, out r.EnemyDist, out r.OneHitEnemy);
+            if (r.EnemyDist >= 0f) r.InBase = AIWayLayer.Memory.Home(pos.x, pos.y);
             rows.Add(r);
         }
         var cur = AIBody.Current != null && AIBody.Current.Status == SkillStatus.Running ? AIBody.Current : null;

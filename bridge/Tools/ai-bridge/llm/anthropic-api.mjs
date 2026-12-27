@@ -59,7 +59,7 @@ export function usageOf(u) {
 
 // Whether a call could be made now (no request): the SDK is installed and the key is there.
 export async function ready({ key, cliDir = SETUP_DIR } = {}) {
-  const bad = before({ Client: await loadSdk('@anthropic-ai/sdk', cliDir), key, timeoutMs: 1, who: WHO, keyCmd: KEY_CMD, envVar: 'ANTHROPIC_CUSTOM_HEADERS' });
+  const bad = before({ Client: await loadSdk('@anthropic-ai/sdk', cliDir), key, who: WHO, keyCmd: KEY_CMD, envVar: 'ANTHROPIC_CUSTOM_HEADERS' });
   return bad ? { ok: false, error: bad.error, detail: bad.detail } : { ok: true, error: null, detail: '' };
 }
 
@@ -71,7 +71,7 @@ export async function call({ model, effort, system, turn, turnPrefix = '', sessi
   const lim = limits(timeoutMs, signal);
   let m;
   try {
-    m = await client(Client, key, fetch).messages.create(body({ model, effort, system, turn, turnPrefix, session }), { signal: lim.signal, timeout: timeoutMs });
+    m = await client(Client, key, fetch).messages.create(body({ model, effort, system, turn, turnPrefix, session }), lim.options);
   } catch (e) {
     return result(fromThrown(e, { who: WHO, keyCmd: KEY_CMD, Client, timedOut: lim.timedOut(), aborted: lim.aborted() }), key);
   }

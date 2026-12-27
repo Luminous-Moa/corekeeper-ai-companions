@@ -56,7 +56,7 @@ public static partial class AIPlanner
             bool retry = kind == "retry";
             float3 p = AIBody.Pos(server, player); bool inMain = AIShare.InMainBase(p.x, p.z);
             bool ask = inMain && !HostHoldOpen && kind != null;
-            bool asker = UnusedAsker(inMain, ask);
+            bool asker = UnusedAsker(inMain, ask && !S.DeepOn);   // the deep thought on: the surface is asked about no chest piece (DeepGearGather takes the base)
             if (!ask) return null;
             var gear = UnusedGearGather(server, player, reportId, trigger, retry, asker, now);
             if (gear == null || gear.KindOrder.Count == 0) return null;

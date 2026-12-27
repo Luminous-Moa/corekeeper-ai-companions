@@ -22,6 +22,8 @@ const EMPTY = () => ({
   maintenance: { hasPending: false, pendingKind: '', hasSalvage: false, hasRepair: false },
   shortages: null,
   firstRepair: { shown: false, field: '' },
+  deep: null,
+  calc: null,
 });
 
 export function readGearFacts(gearFacts) {
@@ -83,7 +85,9 @@ export function readGearFacts(gearFacts) {
         shown: !!x.first_repair.shown,
         field: str(x.first_repair.field),
       };
-      return { value: { hand, worn, usablePicks: x.usable_picks, brokenSlots, hasDamagedGear: x.has_damaged_gear, alert, repairStation, maintainOptions, maintenance, shortages, firstRepair } };
+      const deep = isObj(x.deep) ? x.deep : null;   // for the member's deep thought only (strategy.mjs)
+      const calc = isObj(x.calc) ? x.calc : null;   // for its gear calculator (gear-calc.mjs)
+      return { value: { hand, worn, usablePicks: x.usable_picks, brokenSlots, hasDamagedGear: x.has_damaged_gear, alert, repairStation, maintainOptions, maintenance, shortages, firstRepair, deep, calc } };
     },
   });
   return markSide('gear_facts', r.known ? { known: true, ...r.value, warning: '' } : { ...EMPTY(), warning: r.warning }, { provided: gearFacts != null });

@@ -4,10 +4,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createLlm } from '../../ai-bridge/llm/index.mjs';
-import { makeTable, readConfig, waysOf, upperStrategyWays } from '../../ai-bridge/llm/table.mjs';
+import { makeTable, readConfig, waysOf, upperStrategyEntries, upperStrategyEntryProblem, modelWarning, WAYS } from '../../ai-bridge/llm/table.mjs';
 import { readSecrets, secretStatus, hasLegacyClaudeToken } from '../../ai-bridge/llm/secrets.mjs';
 import { readJson, cliDirOf } from './common.mjs';
-import { tableLines, warningLines } from './table-cmd.mjs';
+import { formatTableRow, tableLines, warningLines } from './table-cmd.mjs';
 import { portLine } from './port-cmd.mjs';
 
 export async function status(ctx) {
@@ -24,12 +24,30 @@ export async function status(ctx) {
   const logsDir = ctx.env?.AI_BRIDGE_LOGS ? path.resolve(ctx.env.AI_BRIDGE_LOGS) : path.join(ctx.home, 'logs');
   const stratOff = fs.existsSync(path.join(logsDir, 'upper-strategy.off'));
   const stratOnFile = fs.existsSync(path.join(logsDir, 'upper-strategy.on'));
-  const stratOn = !stratOff && (cfg.upperStrategy === true || cfg.upperStrategy?.on === true || stratOnFile);
-  const used = [...new Set([...waysOf(table), ...upperStrategyWays(cfg, table, { stratOn })])];
+  const stratOn = stratOff ? false : stratOnFile ? true : undefined;
+  const stratEntries = upperStrategyEntries(cfg, table, { stratOn });
+  const stratWays = [...new Set(
+    Object.values(stratEntries).map((e) => e.way).filter((w) => typeof w === 'string' && WAYS.includes(w)),
+  )];
+  const used = [...new Set([...waysOf(table), ...stratWays])];
   const checked = await llm.check(used);
   const ver = await llm.versions();
   ctx.out('표:');
   for (const l of tableLines(table)) ctx.out(l);
+  const stratProblems = [];
+  const stratWarns = [];
+  if (Object.keys(stratEntries).length) {
+    ctx.out('심층:');
+    for (const [id, e] of Object.entries(stratEntries)) {
+      const prob = upperStrategyEntryProblem(e);
+      ctx.out(`${formatTableRow(id, e)}${prob ? ` [설정 오류: ${prob}]` : ''}`);
+      if (prob) stratProblems.push(`심층.${id}(${prob})`);
+      else {
+        const mw = modelWarning(e);
+        if (mw) stratWarns.push(`경고: 심층.${id} — ${mw}`);
+      }
+    }
+  }
   ctx.out('연결:');
   const binLine = (way) => (ver[way] ? `실행 파일 ${ver[way]}(${ver[way] === tested[way] ? '확인된 판' : `확인 안 된 판, 확인된 판 ${tested[way] || '없음'}`})` : '실행 파일 없음');
   const login = (way) => (!used.includes(way) ? '표에서 안 씀' : checked[way].ok ? '로그인 확인됨' : checked[way].detail);
@@ -38,11 +56,13 @@ export async function status(ctx) {
   ctx.out(`  anthropic-api: SDK ${ver['@anthropic-ai/sdk'] || '없음'}, 키 ${st.anthropic_key.has ? `있음(받은 날 ${st.anthropic_key.saved})` : '없음'}`);
   ctx.out(`  openai-api: SDK ${ver.openai || '없음'}, 키 ${st.openai_key.has ? `있음(받은 날 ${st.openai_key.saved})` : '없음'}`);
   ctx.out(`  gemini-api: 내장 fetch, 키 ${st.gemini_key.has ? `있음(받은 날 ${st.gemini_key.saved})` : '없음'}`);
+  ctx.out(`  liquid-decision: 내장 fetch, 키 ${st.liquid_key.has ? `있음(받은 날 ${st.liquid_key.saved})` : '없음'}`);
   ctx.out(`  celeris: 키 ${st.celeris_key.has ? '있음' : '없음(기억 앞단은 늘 "필요"로 돎)'}`);
   if (hasLegacyClaudeToken(secrets)) {
     ctx.out('참고: 예전 claude_token이 secrets.dat에 남아 있습니다 — setup.cmd login claude로 다시 로그인하면 자동 정리됩니다(setup.cmd forget claude는 현재 claude 로그인도 함께 해제합니다).');
   }
-  const notReady = used.filter((w) => !checked[w].ok), warn = warningLines(table);
+  const notReady = [...used.filter((w) => !checked[w].ok), ...stratProblems];
+  const warn = [...warningLines(table), ...stratWarns];
   for (const l of warn) ctx.out(l);
   if (secretsBad) {
     if (notReady.length) ctx.out(`준비 안 됨: ${notReady.join(', ')}`);

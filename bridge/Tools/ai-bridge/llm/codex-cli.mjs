@@ -7,7 +7,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { run } from './run.mjs';
-import { result, validMs, runFailure, tail } from './result.mjs';
+import { result, badLimit, BAD_LIMIT, runFailure, tail } from './result.mjs';
 import { platformProblem, SETUP_DIR } from './home.mjs';
 
 export const PLATFORM_PKG = '@openai/codex-win32-x64';
@@ -125,6 +125,7 @@ function touchSeed(key, val) {
   }
 }
 
+// deadline: Infinity when the call has no time limit.
 function waitInFlight(key, entry, deadline, signal) {
   if (signal?.aborted) return Promise.resolve({ aborted: true });
   const rem = deadline - Date.now();
@@ -147,7 +148,7 @@ function waitInFlight(key, entry, deadline, signal) {
       return true;
     };
     const onAbort = () => { if (releaseWaiter(true, { aborted: true })) resolve({ aborted: true }); };
-    const timer = setTimeout(() => { if (releaseWaiter(true, { timedOut: true })) resolve({ timedOut: true }); }, rem);
+    const timer = rem === Infinity ? null : setTimeout(() => { if (releaseWaiter(true, { timedOut: true })) resolve({ timedOut: true }); }, rem);
     if (signal) signal.addEventListener('abort', onAbort, { once: true });
     entry.promise.then(
       (outcome) => { if (releaseWaiter(false)) resolve(outcome); },
@@ -338,7 +339,7 @@ function syncThreadUsageAfterRun(home, threadId, rawUsage, exitCode) {
 // noSeed: skip ensureSeed even when useSeed is true (used by judge:* to avoid 45s seed overhead and /v1/plan seed eviction).
 // session: {persist, resumeId} — Turn 1 opens a persisted thread (from seed fork or direct exec), Turn 2+ runs `exec resume`.
 export async function call({ bin = codexBin(), model, effort, system, turn, turnPrefix = '', noSeed = false, session = null, timeoutMs, signal, cwd, home, useSeed = false } = {}) {
-  if (!validMs(timeoutMs)) return result({ error: 'spawn', detail: 'spawn: 시간 한도 없음' });
+  if (badLimit(timeoutMs)) return result({ error: 'spawn', detail: `spawn: ${BAD_LIMIT}` });
   if (!cwd || !home) return result({ error: 'spawn', detail: 'spawn: 호출 폴더 없음' });
   const missing = binProblem(bin);
   if (missing) return result({ error: 'spawn', detail: missing });
@@ -353,7 +354,8 @@ export async function call({ bin = codexBin(), model, effort, system, turn, turn
   };
   const [exe, ...pre] = [].concat(bin);
   const addEnv = codexEnv({ home });
-  const deadline = Date.now() + timeoutMs;
+  const deadline = timeoutMs === undefined ? Infinity : Date.now() + timeoutMs;
+  const limitLeft = () => (deadline === Infinity ? undefined : deadline - Date.now());
   const effectiveTurn = turnPrefix ? `${turnPrefix}\n\n${turn}` : turn;
   const withSid = (res, sid) => (persist ? { ...res, session_id: sid || null } : res);
 
@@ -416,11 +418,10 @@ export async function call({ bin = codexBin(), model, effort, system, turn, turn
     if (ensured.timedOut) return withSid(result({ error: 'timeout', detail: 'timeout: codex 호출 시간 초과' }), null);
     if (ensured.fatal) return withSid(ensured.fatal, null);
     const seed = ensured.seed;
-    const remAfterSeed = deadline - Date.now();
-    if (seed && remAfterSeed > 500) {
+    if (seed && deadline - Date.now() > 500) {
       const fArgs = codexForkArgs({ model, effort, outFile, threadId: seed.threadId, persist });
       if (!clearOut()) return withSid(result({ error: 'spawn', detail: 'spawn: 이전 응답 파일을 지우지 못함' }), null);
-      const r = await run({ bin: exe, args: [...pre, ...fArgs], stdin: effectiveTurn, cwd, addEnv, timeoutMs: remAfterSeed, signal });
+      const r = await run({ bin: exe, args: [...pre, ...fArgs], stdin: effectiveTurn, cwd, addEnv, timeoutMs: limitLeft(), signal });
       const rawUsage = usageOf(r.out);
       const res = parseRunResult(r, outFile, seed.usage, rawUsage, { cleanOut: persist });
       if (res.ok || res.error === 'aborted' || res.error === 'timeout' || res.error === 'login' || res.error === 'limit') {
@@ -438,10 +439,9 @@ export async function call({ bin = codexBin(), model, effort, system, turn, turn
       if (seedCache.get(key) === seed) seedCache.delete(key);
       clearOut();
     }
-    const rem = deadline - Date.now();
     if (signal?.aborted) return withSid(result({ error: 'aborted', detail: 'aborted: 호출이 취소됨' }), null);
-    if (rem <= 500) return withSid(result({ error: 'timeout', detail: 'timeout: codex 호출 시간 초과' }), null);
-    return runDirect(rem);
+    if (deadline - Date.now() <= 500) return withSid(result({ error: 'timeout', detail: 'timeout: codex 호출 시간 초과' }), null);
+    return runDirect(limitLeft());
   }
 
   return runDirect(timeoutMs);

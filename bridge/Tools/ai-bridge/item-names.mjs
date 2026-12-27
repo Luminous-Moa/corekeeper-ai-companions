@@ -37,6 +37,15 @@ const DISAMBIGUATE = new Map([
 ]);
 
 export const displayKo = n => DISAMBIGUATE.get(n?.name) || n?.ko;
+
+// An item's grade from the game data's rarity; a creature has none. Common (0) and uncommon (1) are shown without one.
+const RARE = 2, EPIC = 3;
+export const LEGENDARY = 4;
+const GRADE_KO = { [RARE]: '희귀', [EPIC]: '에픽', [LEGENDARY]: '전설' };
+export const gradeOf = n => (n?.type !== 'Creature' && GRADE_KO[n?.rarity]) || '';
+// The grade after a name in a list; GRADE_MARK is that mark at the end of a name written back.
+export const gradeMark = n => gradeOf(n) && ` (${gradeOf(n)})`;
+const GRADE_MARK = new RegExp(`\\s*\\((?:${Object.values(GRADE_KO).join('|')})\\)$`);
 export const normKey = s => s.toLowerCase().replace(/[\s\p{Cc}"“”]/gu, '');
 export const itemQueryFields = {
   about: { target: ['key', 'id', 'name', 'item', 'text', 'place'] },
@@ -44,9 +53,16 @@ export const itemQueryFields = {
   follow: { id: ['target', 'key', 'event', 'run', 'e', 'item'] },
   game: { target: ['name', 'item', 'key', 'text', 'id'] },
 };
+export const findQueryFields = { text: ['target', 'query', 'word', 'key', 'name', 'q2'] };
 const trim = s => s.replace(/^[\s\u0085]+|[\s\u0085]+$/g, '');
 const ITEM_NAME = /^[A-Za-z][A-Za-z0-9_]{0,63}$/;
 const itemVerbs = new Set('gather craft smelt cook store take drop give place equip unequip hold use farm hunt maintain'.split(' '));
+
+// The fields holding words to look for, not one item's name.
+function wordFields(q) {
+  if (q.q === 'find') return ['text', ...findQueryFields.text];
+  return q.q === 'game' && q.op === 'find' ? ['target', ...itemQueryFields.game.target] : [];
+}
 
 function queryFields(q) {
   if (!Object.hasOwn(itemQueryFields, q.q) || (q.q === 'game' && ['rule', 'find'].includes(q.op))) return [];
@@ -77,8 +93,9 @@ const protectedFields = new Set([
   'recent.chat[].who', 'recent.chat[].text', 'recent.chat[].to',
   'state.work.host_orders[].text', 'state.work.host_orders[].note', 'state.body.open_requests[].reply',
   'state.work.avoid[].why', 'state.work.extra[].why', 'state.world.base.plan_prefs[].text',
+  'state.body.lost_on_down[].picked_by[].who',
 ]);
-const itemMaps = new Set(['state.body.me.bag', 'state.body.lost_on_down[].items', 'state.world.can_do.craft', 'state.world.can_do.smelt']);
+const itemMaps = new Set(['state.body.me.bag', 'state.body.lost_on_down[].items', 'state.body.lost_on_down[].picked_by[].items', 'state.world.can_do.craft', 'state.world.can_do.craft_short', 'state.world.can_do.smelt']);
 const itemFields = new Set([
   'state.work.extra[].item', 'state.world.team.coop[].item',
   'state.body.inventory_actions.bag_slots[].item', 'state.body.inventory_actions.chest_ids[].desc',
@@ -105,6 +122,33 @@ export function createItemNames(game) {
   }
   const biomeClash = new Set(Object.keys(biomes).filter(k => idToDisplay.has(k)));
   const displayOf = id => idToDisplay.get(id) || id;
+
+  const nodeOf = id => game?.nodes[game.byName?.get(id)];
+  // A bag slot with its item's grade beside the name.
+  function gradedSlot(slot) {
+    const grade = gradeOf(nodeOf(slot?.item));
+    return grade ? { ...slot, grade } : slot;
+  }
+
+  // The legendary and epic items in the base chests whose inside is known (stock.mjs readStock), those with no way too, as
+  // { base id: { place, items } }; a base with none is left out. null: the stock is not known.
+  function baseGrades(stock) {
+    if (!game || !stock?.has) return null;
+    const grades = {};
+    for (const [base, { label }] of stock.bases) {
+      const ids = [...new Set(stock.chests.filter(c => c.base === base && c.opened).flatMap(c => Object.keys(c.items || {})))].sort();
+      const items = [LEGENDARY, EPIC].map(rarity => GRADE_KO[rarity]).map(grade => [grade, ids.filter(id => gradeOf(nodeOf(id)) === grade)])
+        .filter(([, l]) => l.length).map(([grade, l]) => `${grade} — ${l.map(displayOf).join('·')}`).join(' / ');
+      if (items) grades[base] = { place: label.replace(/ 상자 합$/, ''), items };
+    }
+    return grades;
+  }
+  // The lines of what differs between two baseGrades, by base id (from {}: a line for each base).
+  function baseGradeLines(prev, curr) {
+    const line = (place, items) => `${place} 상자의 전설·에픽 물건: ${items}`;
+    return [...Object.entries(curr).filter(([base, g]) => prev[base]?.place !== g.place || prev[base].items !== g.items).map(([, g]) => line(g.place, g.items)),
+      ...Object.entries(prev).filter(([base]) => !curr[base]).map(([, g]) => line(g.place, '지금 아는 상자 내용에는 없음'))];
+  }
 
   function translateText(text, { protectedNames = [], protectQuotes = true } = {}) {
     if (!game || !text || typeof text !== 'string') return text;
@@ -135,19 +179,16 @@ export function createItemNames(game) {
         return displayOf(id);
       });
     }
+    // A query written as JSON: its item fields translated, everything else in it as it is.
+    function translateQuery(json) {
+      try {
+        const q = JSON.parse(json);
+        for (const k of queryFields(q)) if (typeof q[k] === 'string') q[k] = translate(q[k]);
+        return JSON.stringify(q);
+      } catch { return json; }
+    }
     if (!protectQuotes) return translate(text);
     return text.split('\n').map(line => {
-      // Query headings contain JSON. Escape the translated value exactly once.
-      const heading = /^(\(\d+\) )(\{.*\})$/.exec(line);
-      if (heading) {
-        try {
-          const q = JSON.parse(heading[2]);
-          for (const k of queryFields(q)) {
-            if (typeof q[k] === 'string') q[k] = translate(q[k]);
-          }
-          return heading[1] + JSON.stringify(q);
-        } catch { return line; }
-      }
       // Speech is stored verbatim, including any quotes typed by the speaker.
       const speech = /(?:한 말(?:\(아무도 부르지 않음\))?|채팅창 알림(?:\([^)]*\))?|문제 보고): "/.exec(line);
       if (speech) {
@@ -155,16 +196,17 @@ export function createItemNames(game) {
         if (end >= from) return translate(line.slice(0, from)) + line.slice(from, end) + translate(line.slice(end));
       }
       let start = 0, out = '';
-      for (const m of line.matchAll(/".*?"(?= — (?:따름\(보고|그때 )|\([^(]*가 실제로 한 말\)| (?:\([^)]*에게\) )?\((?:실제로 한 말|내가 한 말|관찰 아님))|"(?:\\.|[^"\\])*"|“[^”]*”/g)) {
-        const left = line.slice(0, m.index);
-        if (/(?:세운 목표|그 답의 계획|앞선 답의 단계|건 목표|모드가 본 까닭) $/.test(left) || !/[A-Za-z]/.test(m[0])) continue;
-        out += translate(line.slice(start, m.index)) + m[0];
+      for (const m of line.matchAll(/\{(?=[^{}]*"q"\s*:)(?:[^{}"]|"(?:\\.|[^"\\])*")*\}|".*?"(?= — (?:따름\(보고|그때 )|\([^(]*가 실제로 한 말\)| (?:\([^)]*에게\) )?\((?:실제로 한 말|내가 한 말|관찰 아님))|"(?:\\.|[^"\\])*"|“[^”]*”/g)) {
+        const left = line.slice(0, m.index), query = m[0][0] === '{';
+        if (!query && (/(?:세운 목표|그 답의 계획|앞선 답의 단계|건 목표|모드가 본 까닭) $/.test(left) || !/[A-Za-z]/.test(m[0]))) continue;
+        out += translate(line.slice(start, m.index)) + (query ? translateQuery(m[0]) : m[0]);
         start = m.index + m[0].length;
       }
       return out + translate(line.slice(start));
     }).join('\n');
   }
 
+  // baseLines: lines that follow team.base's own (baseGradeLines).
   function translateReport(report, opts = {}) {
     if (!game) return report;
     const names = new Set(opts.protectedNames ?? protectedNames(report));
@@ -182,15 +224,19 @@ export function createItemNames(game) {
             return wall ? wall + ko.replace(/ 바닥재?$/, '') : ko;
           });
         }
-        if (path.startsWith('state.world.can_do.craft.') && path.endsWith('[]') && v.startsWith('재료 부족: ')) {
-          return '재료 부족: ' + v.slice('재료 부족: '.length).split(',').map(id => displayOf(id.trim())).join(', ');
+        if (path.startsWith('state.world.can_do.craft_short.') && path.endsWith('[]')) {
+          return item(v);
         }
         if (itemFields.has(path)) return item(v);
         if (path === 'timeline[].effects[].detail') return translateText(v, { protectedNames: names, protectQuotes: false });
         return show(v);
       }
-      if (Array.isArray(v)) return v.map(x => visit(x, path + '[]'));
+      if (Array.isArray(v)) {
+        const shown = v.map(x => visit(x, path + '[]'));
+        return path === 'state.world.team.base' ? [...shown, ...(opts.baseLines || [])] : shown;
+      }
       if (!v || typeof v !== 'object') return v;
+      if (path === 'state.body.inventory_actions.bag_slots[]') v = gradedSlot(v);
       return Object.fromEntries(Object.entries(v).map(([k, value]) => {
         const field = path ? path + '.' + k : k;
         const keep = protectedFields.has(field) || (path === 'timeline[]' &&
@@ -208,6 +254,13 @@ export function createItemNames(game) {
     if (!game || typeof raw !== 'string') return pass;
     const s = trim(raw);
     if (!s || s === 'null') return pass;
+    return resolveName(bareName(s));
+  }
+
+  // A name without the grade a list shows after it; one whose own name ends so (푸딩(희귀)) stays whole.
+  const bareName = s => (GRADE_MARK.test(s) && !resolveName(s).ok ? s.replace(GRADE_MARK, '') : s);
+
+  function resolveName(s) {
     const [, base, variant] = /^(.+?)(#v\d+)$/.exec(s) || [null, s, ''];
     const known = knownIdsLc.get(base.toLowerCase());
     if (known) return { ok: true, id: known + variant };
@@ -245,6 +298,8 @@ export function createItemNames(game) {
       if (!input || typeof input !== 'object' || Array.isArray(input)) return input;
       const q = { ...input };
       delete q._nameError;
+      const words = wordFields(q).find(k => q[k] != null && q[k] !== '');
+      if (words && typeof q[words] === 'string') q[words] = bareName(q[words]);
       const field = queryFields(q).find(k => q[k] != null && q[k] !== '');
       if (!field || typeof q[field] !== 'string') return q;
       function target(raw) {
@@ -265,7 +320,7 @@ export function createItemNames(game) {
         const r = resolveOne(trim(name));
         if (!r.ok) {
           if (prefix || r.reason === 'ambiguous') q._nameError ||= explain(name, r);
-          return raw;
+          return prefix ? raw : bareName(s);
         }
         return prefix + r.id.replace(/#v\d+$/, '');
       }
@@ -274,14 +329,14 @@ export function createItemNames(game) {
     });
   }
 
-  function decodeAnswer(a, maxQ = 3, { stripStrategy = false } = {}) {
+  function decodeAnswer(a, { stripStrategy = false } = {}) {
     const raw = a && typeof a === 'object' ? { ...a } : a;
     if (raw && typeof raw === 'object') {
       delete raw.recall; delete raw.prefetch; delete raw.recall_keep;
       if (stripStrategy) { delete raw.strategy_align; delete raw.strategy_signal; delete raw.strategy_note; }
     }
     const answer = structuredClone(raw);
-    const prefetch = Array.isArray(a?.prefetch) ? normalizeRecall(a.prefetch.slice(0, maxQ)) : null;
+    const prefetch = Array.isArray(a?.prefetch) ? normalizeRecall(a.prefetch) : null;
     const drops = [];
     let error = null;
     if (!answer) return { answer, raw, drops, error, prefetch };
@@ -360,5 +415,5 @@ export function createItemNames(game) {
     return { answer, raw, drops, error, prefetch };
   }
 
-  return { enabled: !!game, displayOf, protectedNames, translateText, translateReport, resolveOne, resolvePlaceToken, normalizeRecall, decodeAnswer };
+  return { enabled: !!game, displayOf, gradedSlot, baseGrades, baseGradeLines, protectedNames, translateText, translateReport, resolveOne, resolvePlaceToken, normalizeRecall, decodeAnswer };
 }

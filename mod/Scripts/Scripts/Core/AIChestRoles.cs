@@ -4,7 +4,8 @@
 //   ChestRoleStore   2-1: one world's roles, by base id — AIPlayers/<world>/chest-roles.json (Write / Parse, ExpJson)
 //   Sync             2-2 · 2-3: the base's table rows → the roles — only on a fresh table whose rows are all Live: the first roles once
 //                    (Assign), then a new row (OnAdded, with the placing member's g when it was placed through the check) and a gone row
-//                    (OnRemoved); a change of contents alone changes no role (2-3 '바뀌지 않는 때'). With the facility ledger (stands · kept): a
+//                    (OnRemoved); a change of contents alone changes no role (2-3 '바뀌지 않는 때') but one: a chest that got its role as an
+//                    overflow (넘침) or was made [안 씀] by the code is a spare again once empty (FreeEmpty). With the facility ledger (stands · kept): a
 //                    gone row the ledger still has keeps its roles, a new row counts only once the ledger has it standing
 //   Rename           a chest moved to another tile: its roles go with it
 //   SetKeep / HostSet / Again   the host's /ai 상자 용도 뺌 · 정함 · 다시 (U2)
@@ -92,7 +93,8 @@ public static class AIChestRoles
     public const long PendingMs = 5L * 60 * 1000;   // a placed chest's g waits this long for its row (the table reads it within seconds)
 
     // 2-2 · 2-3: rows = the base's table rows; fresh = read and not stale; placedG(x, y) = the g a member's checked place left for that tile
-    // (-1 none). Roles change only here, by host commands and by the check's spare take — never by contents.
+    // (-1 none). Roles change only here, by host commands and by the check's spare take — never by contents, but for an emptied overflow or
+    // code-made [안 씀] chest (FreeEmpty).
     // stands(key): the facility ledger has that chest standing; kept(key): it has it, standing or gone and not settled. Null: no ledger —
     // the rows alone decide
     public static ChestRoleSyncResult Sync(ChestRoleTable t, IList<SortChest> rows, bool fresh, Func<int, int, int> placedG, Func<string, int> groupOf, Func<string, int> stackOf, long unix, Func<string, bool> stands = null, Func<string, bool> kept = null)
@@ -131,8 +133,34 @@ public static class AIChestRoles
         }
         Seen(t, rows);
         foreach (var h in held) { t.Seen.Add(h.key); if (h.role != null) t.Map[h.key] = h.role; }
+        FreeEmpty(t, rows, unix, res);
         res.Table = t;
         return res;
+    }
+    // a chest that got its role because the others were full (넘침), or was made [안 씀] by the code, and holds nothing: a spare again. Only the chests
+    // the latest read saw are looked at and counted. Never the last chest of a group (or of [안 씀]), nor one given its role within PendingMs (what it was given for may still be on its way). The later ones go first
+    static void FreeEmpty(ChestRoleTable t, IList<SortChest> rows, long unix, ChestRoleSyncResult res)
+    {
+        var empty = new List<SortChest>();
+        foreach (var c in rows)
+        {
+            var r = t.Get(c.Key);
+            if (r == null || !c.Fresh || !c.Empty || unix - r.Unix < PendingMs / 1000) continue;
+            if (t.IsUnused(c.Key) ? r.By == "code" : !r.Keep && !r.Spare && r.By == "넘침") empty.Add(c);
+        }
+        int Rank(SortChest c) { var r = t.Get(c.Key); return r.Keep ? 0 : r.R[r.First]; }
+        empty.Sort((a, b) => { int d = Rank(b).CompareTo(Rank(a)); return d != 0 ? d : string.CompareOrdinal(b.Key, a.Key); });
+        bool Another(string key, Func<string, bool> same) { foreach (var o in rows) if (o.Fresh && o.Key != key && same(o.Key)) return true; return false; }
+        foreach (var c in empty)
+        {
+            var r = t.Get(c.Key); string was = t.Label(c.Key); bool stays = false;
+            if (r.Keep) stays = !Another(c.Key, t.IsUnused);
+            else for (int g = 1; g <= ChestGroup.Count; g++) { int gg = g; if (r.R[g] > 0 && !Another(c.Key, k => !t.Keep(k) && t.Rank(k, gg) > 0)) stays = true; }
+            if (stays) continue;
+            t.Map.Remove(c.Key);
+            for (int g = 1; g <= ChestGroup.Count; g++) if (r.R[g] > 0) Pack(t, g);
+            res.Changed = true; res.Log.Add($"emptied {c.Key} (was {was}) → 여분");
+        }
     }
     /// <summary>The chest of key from stands on another tile now (key to): its roles and its being seen go with it. False: nothing to
     /// change, or a chest with roles of its own is there already.</summary>
@@ -174,7 +202,12 @@ public static class AIChestRoles
         if (t == null || key == null) return t;
         if (keep)
         {
-            if (t.Keep(key)) return t;
+            if (t.Keep(key))
+            {
+                var k = t.Get(key);
+                if (k.Unused) { k.Unused = false; k.By = "호스트"; k.Unix = unix; }   // the host takes a [안 씀] chest out of the sorting: a plain [뺌]
+                return t;
+            }
             t = AIChestSort.OnRemoved(t, rows, key, unix) ?? t;
             var r = t.Of(key); for (int g = 1; g <= ChestGroup.Count; g++) r.R[g] = 0; r.Keep = true; r.By = "호스트"; r.Unix = unix;
         }

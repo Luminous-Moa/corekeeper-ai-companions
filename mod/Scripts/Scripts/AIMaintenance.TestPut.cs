@@ -22,6 +22,7 @@ public static partial class AIMaintenance
         if (s.Repair != null || s.Pending != null && s.Pending.Posted && QueueReady(world, player, s.Pending, false) != null) { whyShape = "다른 자기 정비 요청의 처리가 남아 있음"; return whyShape; }
         if (!AIInventory.Read(world, player, slot, out var item) || item.objectID == ObjectID.None) { whyShape = "#번 칸에 물품 없음"; return $"{slot}번 칸에 물품 없음"; }
         if (AIInventory.Info(item)?.isStackable != false) { whyShape = $"#번 칸 {item.objectID}: 쌓이는 물품(분해대 넣기 확인은 쌓이지 않는 물건만)"; return $"{slot}번 칸 {AIInventory.Text(item)}: 쌓이는 물품(분해대 넣기 확인은 쌓이지 않는 물건만)"; }
+        whyShape = AIMaintenanceRules.SalvagePlace(AIInventory.IsCarried(world, player, slot), AIInventory.Can(world, player, slot, SlotAct.Wear), false, false); if (whyShape != null) return whyShape;
         if (!AIInventory.CanRemove(world, player, slot)) { whyShape = "#번 칸 꺼내기 제한"; return $"{slot}번 칸 꺼내기 제한"; }
         float3 me = AIBody.Pos(world, player);
         Entity station = Entity.Null; int2 tile = default; float best = float.MaxValue;

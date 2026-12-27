@@ -573,7 +573,7 @@ public static class AIBossHunt
 
         float3 pos = o != null ? o.pos : AIBody.Pos(server, player);
         ObjectID wantItem = EffectiveBossId(g, s);
-        if (FindLiveBossNear(server, pos, s.Target, wantItem, out ObjectID liveId, out float3 livePos, out int2 arenaTile, out ObjectID unsupportedId))
+        if (FindLiveBossNear(server, pos, s.Target, wantItem, out Entity liveEntity, out ObjectID liveId, out float3 livePos, out int2 arenaTile, out ObjectID unsupportedId))
         {
             bool liveMobile = AICombatBoss.IsMobileSingle((int)liveId);
             s.ArenaTile = liveMobile ? int2.zero : arenaTile;
@@ -582,9 +582,17 @@ public static class AIBossHunt
             s.EmptySince = -1f;
             s.LastWhy = "";
             float d = math.distance(pos.xz, livePos.xz);
-            s.WaitingAmbushOrIntercept = d <= EngageWaitRadius;
+            bool canEngageNow = false;
+            if (d <= EngageWaitRadius && liveEntity != Entity.Null)
+            {
+                bool targetsMe = false;
+                try { targetsMe = AIEdge.TargetsMe(server, liveEntity, player); } catch { }
+                bool hitMe = AICombatBossRead.BossHitMeRecently(liveEntity, now);
+                canEngageNow = AICombatBossRead.CanEnterBossProactive(server, player, liveEntity, liveId, livePos, d, targetsMe, hitMe);
+            }
+            s.WaitingAmbushOrIntercept = canEngageNow;
             int2 bossTile = AIBody.TileOf(livePos);
-            if (d > EngageWaitRadius)
+            if (!canEngageNow)
             {
                 s.LastWhy = AIPlaceGoal.WalkTo(server, player, curKey, bossTile, $"보스 {liveId} ({bossTile.x},{bossTile.y})", "보스와 교전하려고", res);
             }
@@ -819,7 +827,7 @@ public static class AIBossHunt
         ObjectID wantItem = EffectiveBossId(g, s);
         if (IsMobileSingleGoal(g, s))
         {
-            if (FindLiveBossNear(server, pos, s.Target, wantItem, out ObjectID liveMobileId, out float3 liveMobilePos, out _, out _))
+            if (FindLiveBossNear(server, pos, s.Target, wantItem, out _, out ObjectID liveMobileId, out float3 liveMobilePos, out _, out _))
             {
                 s.ArenaTile = int2.zero;
                 s.HasArenaTile = true;
@@ -842,7 +850,7 @@ public static class AIBossHunt
             s.EmptySince = -1f;
             return false;
         }
-        if (FindLiveBossNear(server, pos, s.Target, wantItem, out ObjectID liveId, out float3 livePos, out int2 arenaTile, out ObjectID unsupportedId))
+        if (FindLiveBossNear(server, pos, s.Target, wantItem, out _, out ObjectID liveId, out float3 livePos, out int2 arenaTile, out ObjectID unsupportedId))
         {
             bool liveMobile = AICombatBoss.IsMobileSingle((int)liveId);
             s.ArenaTile = liveMobile ? int2.zero : arenaTile;
@@ -934,11 +942,13 @@ public static class AIBossHunt
         s.StalledKind = AICombatBoss.StepWhyForBossHuntBlock(BossHuntBlockReason.BossAbsent);
         RecordEnd(s, "blocked", s.StalledWhy, EffectiveBossId(g, s), AIGoals.PeekGoalRevision());
         AIPlayerSpikeMod.Log($"BOSSHUNT: boss absent at ({s.Target.x},{s.Target.y}) for {EmptyConfirmSeconds:F0}s — forgotten (r={forgetRadius}) and stalled");
+        AIExperience.BossAbsent(EffectiveBossId(g, s), s.Target);
         AIGoals.CheckSoon();
     }
 
-    private static bool FindLiveBossNear(World server, float3 pos, int2 target, ObjectID wantItem, out ObjectID liveId, out float3 livePos, out int2 arenaTile, out ObjectID unsupportedId)
+    private static bool FindLiveBossNear(World server, float3 pos, int2 target, ObjectID wantItem, out Entity liveEntity, out ObjectID liveId, out float3 livePos, out int2 arenaTile, out ObjectID unsupportedId)
     {
+        liveEntity = Entity.Null;
         liveId = ObjectID.None;
         livePos = float3.zero;
         arenaTile = target;
@@ -983,6 +993,7 @@ public static class AIBossHunt
                     if (rankDist < bestDist)
                     {
                         bestDist = rankDist;
+                        liveEntity = e;
                         liveId = id;
                         livePos = bp;
                         arenaTile = AICombatBoss.IsMobileSingle((int)id)

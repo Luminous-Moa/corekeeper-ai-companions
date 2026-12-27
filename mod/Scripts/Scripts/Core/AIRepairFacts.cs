@@ -103,9 +103,15 @@ public static class AIRepairFacts
             + (s.Near > 0 ? $"·{AIStockScope.NearSmeltLabel} {near}" + (s.NearHeld > 0 ? $" 중 내 몫 {mine}" : "") : "");
     static string StockWords(CostStock s) => StockWords(s.Bag.ToString(), Math.Min(s.Owed, s.Bag).ToString(), s.Near.ToString(), s.NearMine.ToString(), s);
     public static string CostWords(string item, int need, CostStock s) => $"{item} {need}({StockWords(s)})";
-    public static string LackWords(string item, int need, CostStock s, out string shape)
+    // far: what farther shared chests can give of it, taken off the lack and told when there is some.
+    public static string LackWords(string item, int need, CostStock s, out string shape, int far = 0)
     {
-        int lack = Math.Max(0, need - s.Available);
+        int lack = Math.Max(0, need - s.Available - far);
+        if (far > 0)
+        {
+            shape = $"{item} #개 부족(필요 #: {StockWords("#", "#", "#", "#", s)}·더 먼 공용 상자에서 꺼낼 수 있는 #)";
+            return $"{item} {lack}개 부족(필요 {need}: {StockWords(s)}·더 먼 공용 상자에서 꺼낼 수 있는 {far})";
+        }
         if (s.BagOnly) { shape = $"{item} #개 부족(main #/#)"; return $"{item} {lack}개 부족(main {s.Available}/{need})"; }
         shape = $"{item} #개 부족(필요 #: {StockWords("#", "#", "#", "#", s)})";
         return $"{item} {lack}개 부족(필요 {need}: {StockWords(s)})";

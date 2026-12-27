@@ -101,6 +101,10 @@
             "guid": "fcfae3bd7a734312bfc2e84fc92e69dd"
         },
         {
+            "path": "Scripts/Scripts/Core/AIWayMemory.Danger.cs",
+            "guid": "f3012b52d9d344aabdd42a78432b301d"
+        },
+        {
             "path": "Scripts/Scripts/Core/AIWayMemory.cs",
             "guid": "5cf27b2638564bb19a4f2b55b1efd226"
         },
@@ -119,6 +123,10 @@
         {
             "path": "Scripts/Scripts/Core/AIWalkStepRules.cs",
             "guid": "55838a92f7234fafb9e00a1c66231ac4"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIWalkSearch.cs",
+            "guid": "0498a949a7014c769e8d8085018dc01a"
         },
         {
             "path": "Scripts/Scripts/Core/AIWalkEnd.cs",
@@ -257,6 +265,10 @@
             "guid": "541c52f7991ef6fe442a1451ad601e31"
         },
         {
+            "path": "Scripts/Scripts/Core/AISlotActs.cs",
+            "guid": "e3142705736847b29f2174bc48f56bdf"
+        },
+        {
             "path": "Scripts/Scripts/Core/AIShareRules.cs",
             "guid": "993c03c323f547309445aca195797981"
         },
@@ -369,6 +381,10 @@
             "guid": "72f643b8f3494bc4b293041e7bcc7a34"
         },
         {
+            "path": "Scripts/Scripts/Core/AIReinforceOptions.cs",
+            "guid": "90a3c18bb9af43168a71810bb9371031"
+        },
+        {
             "path": "Scripts/Scripts/Core/AIRecordWriter.cs",
             "guid": "20e690649e7e38de01e47634b98af313"
         },
@@ -451,6 +467,10 @@
         {
             "path": "Scripts/Scripts/Core/AIPlanDropped.cs",
             "guid": "d06041ac1c57256d179e345966513757"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIPlaces.Target.cs",
+            "guid": "9c45a177080946ce9e03815ca88b0634"
         },
         {
             "path": "Scripts/Scripts/Core/AIPlaces.cs",
@@ -605,6 +625,10 @@
             "guid": "eb5b0863652b445d814f40b8e823704c"
         },
         {
+            "path": "Scripts/Scripts/Core/AILootMatch.cs",
+            "guid": "2908d787a04445f5bad80e7010dcc482"
+        },
+        {
             "path": "Scripts/Scripts/Core/AILogQueue.cs",
             "guid": "d09f152d738b45b41046b9ab852cce8a"
         },
@@ -639,6 +663,10 @@
         {
             "path": "Scripts/Scripts/Core/AIJoinEnd.cs",
             "guid": "81d50b45a1a041a491f77bb055e85450"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIItemSource.cs",
+            "guid": "d4db784744ebea9d549adef861362ab0"
         },
         {
             "path": "Scripts/Scripts/Core/AIInventoryRules.cs",
@@ -709,6 +737,10 @@
             "guid": "7bc6dfada6de40d18635ae9cbbb1841b"
         },
         {
+            "path": "Scripts/Scripts/Core/AIGravePickupNotice.cs",
+            "guid": "3e8a15c9f0474b229d61c8e4a2b7503f"
+        },
+        {
             "path": "Scripts/Scripts/Core/AIGraveAsk.cs",
             "guid": "966b8bef38d149ee9d92113b92d662b4"
         },
@@ -745,6 +777,10 @@
             "guid": "680b1879c1124cfaaa554a50a877f46b"
         },
         {
+            "path": "Scripts/Scripts/Core/AIGearSetBook.cs",
+            "guid": "7760dff0d0fc44a4b22c5f4d767ff959"
+        },
+        {
             "path": "Scripts/Scripts/Core/AIGearKgData.cs",
             "guid": "c84581c1ad534e60b57b38630b1e022d"
         },
@@ -755,6 +791,10 @@
         {
             "path": "Scripts/Scripts/Core/AIGearCompare.cs",
             "guid": "6b433e7ab5ba94e4075913fbc61b9909"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIGearCalc.cs",
+            "guid": "2e1bbe9534fa479e9d2fceef1f8b8640"
         },
         {
             "path": "Scripts/Scripts/Core/AIGatherScript.cs",
@@ -819,6 +859,10 @@
         {
             "path": "Scripts/Scripts/Core/AIFileWatch.cs",
             "guid": "be9bd8a820821bd96550da65692cbed4"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIFightSpan.cs",
+            "guid": "c6ad36a170e84248a20073bf2c922d78"
         },
         {
             "path": "Scripts/Scripts/Core/AIFightLog.cs",
@@ -897,6 +941,10 @@
             "guid": "27ae6d53af02e26af97b278a914efcef"
         },
         {
+            "path": "Scripts/Scripts/Core/AIFarExplore.cs",
+            "guid": "feb4cf6b956945c8b983b3aab5c02b33"
+        },
+        {
             "path": "Scripts/Scripts/Core/AIFarDest.cs",
             "guid": "ed17e3048c2d4fc0964fd63a5ee82c59"
         },
@@ -907,6 +955,10 @@
         {
             "path": "Scripts/Scripts/Core/AIFacilityRules.cs",
             "guid": "7d4e9a12b6c34f08a51e2c89d0f36b41"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIFacilityPickupRules.cs",
+            "guid": "732ebdab352d46bab2d78c7d0b022238"
         },
         {
             "path": "Scripts/Scripts/Core/AIFacilityLines.cs",
@@ -1357,6 +1409,10 @@
             "guid": "5a21cc6e0f224eeca39904027f60a789"
         },
         {
+            "path": "Scripts/Scripts/Core/AIBagMatch.cs",
+            "guid": "b6799366d6d644128a27b17c1429f2a8"
+        },
+        {
             "path": "Scripts/Scripts/Core/AIBagLock.cs",
             "guid": "b65437a4504e49b5a826a55132062042"
         },
@@ -1693,6 +1749,10 @@
             "guid": "f5e9f8413d1466733c1b29063200ba08"
         },
         {
+            "path": "Scripts/Scripts/AIPlanner.GravePickup.cs",
+            "guid": "7b4e9c21d8a34f60b1c5e92a3d7f0418"
+        },
+        {
             "path": "Scripts/Scripts/AIPlanner.GoalFacts.cs",
             "guid": "8659ad8de6904b014ece88df05ad64e8"
         },
@@ -1821,6 +1881,10 @@
             "guid": "b0a423b25079c00159fe82139bea469a"
         },
         {
+            "path": "Scripts/Scripts/AIMaintenance.Reinforce.cs",
+            "guid": "367c1e339d3043f3b1381a598e82237f"
+        },
+        {
             "path": "Scripts/Scripts/AIMaintenance.Pending.cs",
             "guid": "5c2218af3f7044d5b3664b171f393138"
         },
@@ -1865,12 +1929,20 @@
             "guid": "9e3f5b12d7c44a89b1e6c2d8f0a47c39"
         },
         {
+            "path": "Scripts/Scripts/AIInventory.WatchSlots.cs",
+            "guid": "9835270a21154d648d04050d2007abcd"
+        },
+        {
             "path": "Scripts/Scripts/AIInventory.Unequip.cs",
             "guid": "a7c4e19b3f284d609b51c82e4a73f109"
         },
         {
             "path": "Scripts/Scripts/AIInventory.StockScope.cs",
             "guid": "ef26036ba1952b14db2924e58e37cc9d"
+        },
+        {
+            "path": "Scripts/Scripts/AIInventory.Slots.cs",
+            "guid": "3f872323f9c64aa186f418bd77b60b2f"
         },
         {
             "path": "Scripts/Scripts/AIInventory.GiveSpot.cs",
@@ -1937,6 +2009,14 @@
             "guid": "240ccb48a9e246e42b4d9d20c3689930"
         },
         {
+            "path": "Scripts/Scripts/AIGearSets.cs",
+            "guid": "4065b7ce3c0f4ff1967afbfd266d73c4"
+        },
+        {
+            "path": "Scripts/Scripts/AIGearCalcFacts.cs",
+            "guid": "557c88b542094994a4bbd0701c721fdd"
+        },
+        {
             "path": "Scripts/Scripts/AIGathering.cs",
             "guid": "c76aac89ec754bf894b08917b7bfeaf2"
         },
@@ -1999,6 +2079,14 @@
         {
             "path": "Scripts/Scripts/AIFarm.Acts.cs",
             "guid": "d00511aa1b5b32ec6837825b3c43734a"
+        },
+        {
+            "path": "Scripts/Scripts/AIFarExplore.cs",
+            "guid": "bd32eae15dde4201bb3bd6dd43365832"
+        },
+        {
+            "path": "Scripts/Scripts/AIFacilityPickup.cs",
+            "guid": "f99735f6a314491d93f7e3aafabcd6fb"
         },
         {
             "path": "Scripts/Scripts/AIFacilityDeath.cs",
@@ -2073,6 +2161,10 @@
             "guid": "2080a6f4762272741afc0bd78eefe1b7"
         },
         {
+            "path": "Scripts/Scripts/AIDeathWatch.cs",
+            "guid": "2135f2d4c1804822aaa3936fcfb004f6"
+        },
+        {
             "path": "Scripts/Scripts/AICraft.cs",
             "guid": "f2be94f7d319bb94c888fd8f3a96e5c1"
         },
@@ -2087,6 +2179,10 @@
         {
             "path": "Scripts/Scripts/AICook.cs",
             "guid": "6775563e0edf47ab2275cd9bded9a230"
+        },
+        {
+            "path": "Scripts/Scripts/AIContinuousHazard.cs",
+            "guid": "4c9a8e217b534d6ea1f03c8592b6e417"
         },
         {
             "path": "Scripts/Scripts/AICompactFontData.cs",
@@ -2461,6 +2557,10 @@
             "guid": "822883f0d32eb80cd10be1bb709c3907"
         },
         {
+            "path": "Scripts/Scripts/AIBagLedger.cs",
+            "guid": "175da36b3879400d949f829fd2add9fd"
+        },
+        {
             "path": "Scripts/Scripts/AIApproachRules.cs",
             "guid": "f83a904e30c243b4a9ab1c2f7705584f"
         },
@@ -2482,6 +2582,10 @@
         },
         {
             "path": "Scripts/Generated/AIBaseAreaGrowWatch__System_2801757700.g.cs",
+            "guid": ""
+        },
+        {
+            "path": "Scripts/Generated/AIFacilityPickup__System_12769797670.g.cs",
             "guid": ""
         }
     ],

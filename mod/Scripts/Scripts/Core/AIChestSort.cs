@@ -53,6 +53,7 @@ public sealed class SortChest
 {
     public string Key = ""; public int X, Y;
     public bool Opened = true, Live = true;   // contents seen; the table row is Live (not a Seed row from memory)
+    public bool Fresh = true;                 // read in the base's latest read (false: missed once, or its tile not loaded)
     public bool NearStation, NearPot;         // within the button's 10 tiles of a processing / crafting station; beside a cooking pot
     public int Slots = 18, Free = 18;
     public IReadOnlyDictionary<StackKey, int> Stacks;   // what its stacks still take, per stack key (null: not known)
@@ -959,6 +960,8 @@ public sealed class SortLease
         if (_m.TryGetValue(baseId ?? "", out var e) && e.UntilMs > nowMs && e.Member != member) return false;
         _m[baseId ?? ""] = new E { Member = member ?? "", UntilMs = nowMs + AIChestSort.LeaseMs }; return true;
     }
+    // member holds the base from now, whoever held it
+    public void Take(string baseId, string member, long nowMs) => _m[baseId ?? ""] = new E { Member = member ?? "", UntilMs = nowMs + AIChestSort.LeaseMs };
     public string Holder(string baseId, long nowMs) => _m.TryGetValue(baseId ?? "", out var e) && e.UntilMs > nowMs ? e.Member : null;
     public void Release(string baseId, string member) { if (_m.TryGetValue(baseId ?? "", out var e) && e.Member == member) _m.Remove(baseId ?? ""); }
     public void Clear() => _m.Clear();

@@ -31,21 +31,21 @@ public static class AIExperience
         public bool hpKnown, wasDown;
         public bool firstItemScan;
         public string lastEndedKey = "";
-        // the fight going on (enemies within 7 tiles on screen)
+        // the fight as the planner's calls (OnFightEnded) and the kill check take it: enemies within 7 tiles on screen, or a boss
+        // read within 60 s, until none for 5 s
         public bool inFight;
         public float fightStart, fightLast;
         public int fightDowns0;
-        public readonly Dictionary<string, int> fightEnemies = new Dictionary<string, int>();
-        public readonly HashSet<string> fightWith = new HashSet<string>();
         public string fightBoss = "";
-        // 자연어 명령 (user decisions 3·4): damage taken in the fight, enemies that fell in view, and the fight log the
-        // upper LLM's report reads (recent fights, tally per enemy kind)
         public int fightHpPrev = -1, fightDamage;
         public readonly Dictionary<Entity, string> fightSeen = new Dictionary<Entity, string>();
-        public readonly Dictionary<string, int> fightFell = new Dictionary<string, int>();
+        // the fight as it is recorded and reported (AIFightSpan; null: not engaged), and the fight log the upper LLM's report
+        // reads (recent fights, tally per enemy kind)
+        public AIFightSpan fightSpan;
         public AIFightLog Fights = new AIFightLog();
         public string fightsWorld;
-        public AIReadAhead<FightTallyRead> fightsAhead;   // mainfile: the tally's first read, started at the recorder's load (FightsReadAhead)
+        // the pairs of an item and its source already written as item_from in that world (AIItemSource.Key), kept as the tally is
+        public readonly HashSet<string> itemsFrom = new HashSet<string>(StringComparer.Ordinal);
         public struct SeenBoss
         {
             public ObjectID Oid;
@@ -58,21 +58,35 @@ public static class AIExperience
             public bool NoLoot;
             public bool InCombat;
             public int DownsAtSeen;
+            // the encounter's record: the entity's mark, its boss_seen event (0: not on screen yet), the moment of the last scan
+            // that read it alive, and the moment, place and health of the last one it was on screen in
+            public string Foe;
+            public long SeenEv;
+            public ExpMoment Read, View;
+            public float3 ViewPos;
+            public int ViewHp;
         }
         // observed bosses: health, last seen time, distance, combat state, and non-loot despawn flag
         public readonly Dictionary<Entity, SeenBoss> bosses = new Dictionary<Entity, SeenBoss>();
         public readonly Dictionary<Entity, float> bossKillRecorded = new Dictionary<Entity, float>();
+        // the places a boss was looked for and not there (boss_absent written), until that boss is seen again
+        public readonly List<(string boss, int2 tile)> bossAbsent = new List<(string, int2)>();
         // area (biome) with an 8 s settle time
         public string area = "", areaCand = "";
         public float areaCandSince;
+        public ExpMoment areaCandAt;   // the moment it was entered
         public readonly Dictionary<string, string> biomeCache = new Dictionary<string, string>();
         // biome samples while a goal runs (its work area), and a world whose memory failed to load this join
         public readonly Dictionary<string, int> runAreas = new Dictionary<string, int>();
         public string runOf = "";
+        public string useRunId = "";
+        public int useRunBase;
+        public bool useRunFresh;
         public string failedWorld;
         public bool eatErrLogged;   // 먹은음식-기억 (검수 1 F5): a failed eat write is logged once per character
         public bool blockedErrLogged, avoidErrLogged, chatExtraErrLogged;   // 기록 쪽 엮기 M2: the same, for its records
         public bool actErrLogged;   // the interaction record: a failed act write logged once
+        public bool bossErrLogged, fightErrLogged, lossErrLogged, itemErrLogged;   // the same for the boss, the fight, the down-loss and the item-source records
         public readonly FacilityNoPathBook facilityNoPaths = new FacilityNoPathBook();
         public readonly FailRefBatchBook failRefs = new FailRefBatchBook();
         public string trackWorld = "";
@@ -88,25 +102,33 @@ public static class AIExperience
 
     private static bool Alive(World server, Entity player) => server != null && server.IsCreated && server.EntityManager.Exists(player);
 
-    // The recorder's files, read on a pool thread from the join on (AIPlayerSpikeMod.Step1) and taken by the first Rec, which
-    // waits for a read still running. No read ahead, another world's, a post for one of the files since, a read error: Rec
-    // reads them itself. By member id; main thread only.
+    // The recorder's files and the fight tally's (FightsOf), read on a pool thread from the join on (AIPlayerSpikeMod.Step1); the member
+    // acts only when both are settled (ReadAheadSettled), and the first Rec / FightsOf takes them. By member id; main thread only.
     private static readonly Dictionary<string, AIReadAhead<ExpLoadRead>> _recAhead = new Dictionary<string, AIReadAhead<ExpLoadRead>>(StringComparer.Ordinal);
+    private static readonly Dictionary<string, AIReadAhead<FightTallyRead>> _fightsAhead = new Dictionary<string, AIReadAhead<FightTallyRead>>(StringComparer.Ordinal);
     internal static void ReadAhead()
     {
-        string id = AIAgent.Cur.Id; _recAhead.Remove(id);
+        string id = AIAgent.Cur.Id; DropReadAhead();
         string w = AIPlayerSpikeMod.WorldId;
         if (string.IsNullOrEmpty(w)) return;
         var s = S;
-        if (s.rec != null && s.world == w) return;   // held: Rec reads nothing
         try
         {
             var files = new ExpRecorder(AIMemory.CharDir(w), w, id);   // only its folder is used
+            if (s.fightsWorld != w || !s.Fights.TallyLoaded) _fightsAhead[id] = AIReadAhead<FightTallyRead>.StartWork(AIRecords.Writer, w, files.EventsPath, () => AIFightTally.ReadOff(files.Dir));
+            if (s.rec != null && s.world == w) return;   // held: Rec reads nothing
             _recAhead[id] = AIReadAhead<ExpLoadRead>.StartWork(AIRecords.Writer, w, files.EventsPath, files.ReadFiles, more: files.ReadPaths);
         }
         catch (Exception e) { AIPlayerSpikeMod.LogError("exp: the read ahead could not be started (the first use reads the files)", e); }
     }
-    internal static void DropReadAhead() => _recAhead.Remove(AIAgent.Cur.Id);
+    internal static void DropReadAhead() { _recAhead.Remove(AIAgent.Cur.Id); _fightsAhead.Remove(AIAgent.Cur.Id); }
+    internal static bool ReadAheadSettled(out string why)
+    {
+        string id = AIAgent.Cur.Id; bool ok = true; why = null;
+        if (_recAhead.TryGetValue(id, out var rec)) { ok = AIReadAhead<ExpLoadRead>.Settle(ref rec, AIRecords.Writer, out why); _recAhead[id] = rec; }
+        if (_fightsAhead.TryGetValue(id, out var fights)) { ok &= AIReadAhead<FightTallyRead>.Settle(ref fights, AIRecords.Writer, out string why2); _fightsAhead[id] = fights; why = why ?? why2; }
+        return ok;
+    }
 
     private static ExpRecorder Rec(World server, Entity player)
     {
@@ -114,7 +136,7 @@ public static class AIExperience
         string w = AIPlayerSpikeMod.WorldId;
         if (string.IsNullOrEmpty(w)) return null;
         if (s.rec != null && s.world == w) return s.rec;
-        if (s.failedWorld == w) return null;   // off until the next join (OnReset)
+        if (s.failedWorld == w || !AIPlayerSpikeMod.IsJoined(AIAgent.Cur)) return null;   // off until the next join (OnReset); a member not in the world has no session of its own
         if (s.rec != null) { try { s.rec.SaveState(); } catch { } }
         s.rec = null;
         // 기록쓰기분리 (2026-11-13): the files go through the shared writer thread; the main thread's part is timed
@@ -133,6 +155,7 @@ public static class AIExperience
                 r.Load(ahead.Value, stale);
                 how = $"files read ahead in {ahead.ReadMs:F0} ms, waited {waited:F1} ms";
             }
+            else if (ahead != null && ahead.GaveUp) throw new System.IO.IOException(why, ahead.Error);
             else { r.Load(stale); how = $"files read on the main thread ({why}, waited {waited:F1} ms)"; }
             how += $", loaded after {sw.Elapsed.TotalMilliseconds:F1} ms";
         }
@@ -153,9 +176,8 @@ public static class AIExperience
         r.ReplayLoadStart();   // 기억 SQLite B1: …and Load's session_start, d {"play"} only, after that end as in the file (nothing without a sink)
         if (AIMemSql.On) { if (r.MemSink != null) AIMemSql.AttachSnapshot(); }   // 기억 SQLite B6 W12: what the game holds of this member now (nothing with memsql.off: no writer)
         s.firstItemScan = r.Items.Count == 0;
-        s.lastDowns = -1; s.hpKnown = false; s.inFight = false; s.bosses.Clear(); s.bossKillRecorded.Clear(); s.area = ""; s.areaCand = ""; s.biomeCache.Clear(); s.lastTick = -1f;
+        s.lastDowns = -1; s.hpKnown = false; s.inFight = false; s.fightSpan = null; s.bosses.Clear(); s.bossKillRecorded.Clear(); s.bossAbsent.Clear(); s.area = ""; s.areaCand = ""; s.biomeCache.Clear(); s.lastTick = -1f;
         AIPlayerSpikeMod.Log($"EXP: loaded for world {w} ({AIAgent.Cur.Id}): goal runs {r.Book.Rows.Count}, next event id {r.NextId}, play {r.Play / 3600:F1}h, session {r.Sess}, {sw.ElapsedMilliseconds} ms ({r.Dir}); {how}");
-        FightsReadAhead(r, s);   // mainfile: the fight tally's first read, off the main thread from here
         return r;
     }
 
@@ -337,12 +359,20 @@ public static class AIExperience
             bool chestPoint = AIChestPointRules.IsVerb(g.kind);
             bool splitWhere = chestPoint || g.kind == GoalKind.Follow;
             bool otherRun = p != null && (KeyOf(p) != KeyOf(g) || splitWhere && (p.where ?? "") != (g.where ?? ""));
+            string prevRunId = r.Open?.run ?? "";
             var run = r.GoalStart(g, p, KeyOf(g), g.kind.ToString().ToLowerInvariant(),
                 g.item == ObjectID.None ? "" : g.item.ToString(), g.count, g.source, Cond(server, player), g.startCount, to,
                 p != null && r.Open != null && otherRun ? EndExtra(s, r, p, recordOrders: true) : null,
                 acts ? g.mode ?? "" : null, acts || splitWhere ? g.where ?? "" : null, whereSplits: splitWhere,
-                prevEndSeq: endSeq, prevTimelineSeq: timelineSeq);
+                prevEndSeq: endSeq, prevTimelineSeq: timelineSeq, spot: Here());
             if (s.runOf != run.run) { s.runOf = run.run; s.runAreas.Clear(); }
+            if (run.run != prevRunId)
+            {
+                s.useRunId = run.run;
+                s.useRunBase = g.kind == GoalKind.Use ? Math.Max(0, AIInventory.MovedForGoal(g)) : 0;
+                s.useRunFresh = g.kind == GoalKind.Use;
+            }
+            else s.useRunFresh = false;
             s.failRefs.StartRun(run.run);
             AIPlayerSpikeMod.Log($"EXP: goal run {run.run} {(run.resets > 0 ? "goes on (same goal set again)" : "started")}: {run.key} x{run.count} ({g.source})");
         }
@@ -423,11 +453,37 @@ public static class AIExperience
             }
             if (g.kind == GoalKind.Smelt) x.took = AISmelt.TookFor(g);
             if ((g.kind == GoalKind.Give || g.kind == GoalKind.Take || g.kind == GoalKind.Drop) && ReferenceEquals(g, AIGoals.Goal)) x.moved = AIInventory.MovedForGoal(g);
+            if (g.kind == GoalKind.Use && ReferenceEquals(g, AIGoals.Goal))
+            {
+                int total = Math.Max(0, AIInventory.MovedForGoal(g));
+                if (AIBody.Current is InventorySkill inv && inv.DirectUseMatchesGoal(g))
+                    total += inv.UncommittedUseWork;
+                int baseUse = r.Open != null && r.Open.run == s.useRunId ? s.useRunBase : 0;
+                x.got = Math.Max(0, total - baseUse);
+            }
             var em = s.server.EntityManager;
             if (em.HasComponent<LocalTransform>(s.player)) { int2 t = AIBody.TileOf(em.GetComponentData<LocalTransform>(s.player).Position); x.tile = new[] { t.x, t.y }; }
         }
         catch (Exception e) { AIPlayerSpikeMod.LogError("exp: end values failed", e); }
         return x;
+    }
+
+    // Records prior use progress carried into a newly started run so EndExtra counts only this run's consumption.
+    public static void NoteUseCarried(AIGoal g, int carried)
+    {
+        if (g == null || g.kind != GoalKind.Use || carried <= 0) return;
+        try
+        {
+            var s = S;
+            if (!s.useRunFresh || !ReferenceEquals(g, AIGoals.Goal)) return;
+            var r = Rec(s.server, s.player);
+            if (r?.Open != null && r.Open.run == s.useRunId)
+            {
+                s.useRunBase = Math.Max(s.useRunBase, carried);
+                s.useRunFresh = false;
+            }
+        }
+        catch { }
     }
 
     // For a craft goal: material units still missing for one (AICraft.Materials), and a station that makes it: 2 at hand
@@ -460,7 +516,7 @@ public static class AIExperience
             var ents = new List<string> { $"cell:{(int)math.floor(tile.x / 16f)},{(int)math.floor(tile.y / 16f)}", "area:" + c.area };
             ents.AddRange(HostEnts(host));
             r.Event("base_set", r.Open?.run, ents, by == "호스트" ? "host" : "game",
-                $"{{\"tile\":[{tile.x},{tile.y}],\"which\":{ExpJson.S(which)},\"by\":{ExpJson.S(by)},\"host\":{ExpJson.S(host)},\"with\":{ExpJson.Arr(AITeammates.Last.Select(p => p.name))},\"c\":{c.ToJson()}}}");
+                $"{{\"tile\":[{tile.x},{tile.y}],\"which\":{ExpJson.S(which)},\"by\":{ExpJson.S(by)},\"host\":{ExpJson.S(host)}{ExpMoment.WithJson(PeopleOnScreen(server, player))},\"c\":{c.ToJson()}}}");
         }
         catch (Exception e) { AIPlayerSpikeMod.LogError("EXP: base_set failed", e); }
     }
@@ -475,6 +531,7 @@ public static class AIExperience
             var s = S;
             if (s.rec != null)
             {
+                foreach (var b in s.bosses.Values) BossLeft(s, s.rec, b, "leave");
                 if (s.rec.Open != null) s.rec.End("unknown", "", "접속 끊김·초기화로 목표의 끝을 보지 못함", -1, Cond(s.server, s.player), WorkArea(s),
                     EndExtra(s, s.rec, AIGoals.Goal != null && AIGoals.Goal.IsReal ? AIGoals.Goal : null));   // 기억 정비 R2·R4 (검수 1-2): in the reset order (AIBrain.Reset clears the goal first, AIPlayerSpikeMod.ResetState) the goal is already gone, so nothing is read: the run ends got -1 as before
                 if (joined && AIJoinEnd.ShouldRecord())   // 검수 M1: the one switch of the join-end records (now always on)
@@ -489,7 +546,7 @@ public static class AIExperience
             else if (joined && AIJoinEnd.ShouldRecord()) AIPlayerSpikeMod.Log($"EXP: session end ({why ?? "reset"}) not written: no record held (closed {closedIds?.Count ?? 0})");
             s.failedWorld = null;   // the next join tries to load again
             s.failRefs.Clear();
-            s.inFight = false; s.bosses.Clear(); s.lastDowns = -1; s.hpKnown = false; s.lastTick = -1f;
+            s.inFight = false; s.fightSpan = null; s.bosses.Clear(); s.lastDowns = -1; s.hpKnown = false; s.lastTick = -1f;
             s.server = null; s.player = Entity.Null;
         }
         catch (Exception e) { AIPlayerSpikeMod.LogError("exp: reset failed", e); }
@@ -518,47 +575,35 @@ public static class AIExperience
     }
 
     // The fight log of this character in this world (AIFightLog); the per-kind tally is read once from the saved fight
-    // events (events*.jsonl), then kept up to date by each new fight.
-    // mainfile (2026-11-16, 주스레드-파일작업 sweep.md C13): the read is started when the recorder is loaded (Rec, the join's
-    // first use: FightsReadAhead) on a pool thread (AIReadAhead.StartWork, after the writer's posts of events.jsonl; the same
-    // loop, Core/AIFightLog.cs AIFightTally); the first fight end or report takes it — the same tally as before, and it waits
-    // for it while it still runs (as the old read waited; FightTakeWaitMs -1 = until it ends — 검수 1: a timeout followed by
-    // a second whole read on the main thread was worse than the old read alone, and the read ahead is that same read). Posts
-    // to events.jsonl since the start do not send it back: a fight line is written only after this first read (Tick:
-    // FightsOf before r.Event("fight")), and the other events and a rotation change no fight line (a rotation during the
-    // read reads again, AIFightTally.ReadOff).
-    // No read ahead, another world's, an IO error: the old way on the main thread (as before).
-    public const int FightTakeWaitMs = -1;
-    private static void FightsReadAhead(ExpRecorder r, State s)
-    {
-        s.fightsAhead = null;
-        if (s.fightsWorld == r.World && s.Fights.TallyLoaded) return;   // read already: nothing to read
-        string dir = r.Dir;
-        try { s.fightsAhead = AIReadAhead<FightTallyRead>.StartWork(AIRecords.Writer, r.World, r.EventsPath, () => AIFightTally.ReadOff(dir)); }
-        catch (Exception e) { AIPlayerSpikeMod.LogError("exp: the fight tally read ahead could not be started (the first use reads the files)", e); }
-    }
+    // events (events*.jsonl), then kept up to date by each new fight. The same read gives the pairs of the saved item_from events.
+    // The read is started at the join (ReadAhead) on a pool thread and settled before the member acts; the first fight end or report
+    // takes it. Posts to events.jsonl since then do not send it back: a fight or an item_from line is written only after this first
+    // read (RecordFight, ItemFrom: FightsOf before r.Event), and the other events and a rotation change none of them.
+    // No read ahead of this world: read here.
     private static AIFightLog FightsOf(ExpRecorder r, State s)
     {
-        if (s.fightsWorld != r.World) { s.Fights = new AIFightLog(); s.fightsWorld = r.World; }
+        if (s.fightsWorld != r.World) { s.Fights = new AIFightLog(); s.itemsFrom.Clear(); s.fightsWorld = r.World; }
         if (s.Fights.TallyLoaded) return s.Fights;
         s.Fights.TallyLoaded = true;
         int n = 0;
-        var ahead = s.fightsAhead; s.fightsAhead = null;
+        _fightsAhead.TryGetValue(AIAgent.Cur.Id, out var ahead); _fightsAhead.Remove(AIAgent.Cur.Id);
         string why = ahead == null || ahead.Key != r.World || !string.Equals(ahead.Path, r.EventsPath, StringComparison.Ordinal) ? "no read ahead of this world" : null;
         double waited = 0;
-        if (why == null && ahead.TryTake(null, FightTakeWaitMs, out waited, out why))
+        if (why == null && ahead.TryTake(null, -1, out waited, out why))
         {
             foreach (var f in ahead.Value.Fights) { s.Fights.Count(f.kinds, f.down); n++; }
+            s.itemsFrom.UnionWith(ahead.Value.Items);
             if (ahead.Value.Error != null) AIPlayerSpikeMod.LogError("exp: fight tally read failed", ahead.Value.Error);
         }
+        else if (ahead != null && ahead.GaveUp) AIPlayerSpikeMod.LogError("exp: fight tally read failed", ahead.Error);
         else
         {
             AIRecords.WaitUnder(r.Dir, "fight tally");   // 기록쓰기분리 condition 3: the fights written this session are on disk before the first read
-            n = AIFightTally.Read(r.Dir, (kinds, down) => s.Fights.Count(kinds, down), out Exception err);
+            n = AIFightTally.Read(r.Dir, (kinds, down) => s.Fights.Count(kinds, down), out Exception err, item => s.itemsFrom.Add(item));
             if (err != null) AIPlayerSpikeMod.LogError("exp: fight tally read failed", err);
         }
         if (waited > 0) AIFrameProf.Add("rec.wait", waited);   // the main thread's wait for the read ahead (as the old WaitUnder's)
-        AIPlayerSpikeMod.Log($"EXP: fight tally read from {n} saved fights");
+        AIPlayerSpikeMod.Log($"EXP: fight tally read from {n} saved fights, {s.itemsFrom.Count} item sources");
         return s.Fights;
     }
 
@@ -590,7 +635,9 @@ public static class AIExperience
         {
             var r = Rec(S.server, S.player);
             if (r == null) return;
-            r.Event("problem", r.Open?.run, null, "llm", $"{{\"text\":{ExpJson.S(ExpRun.Trim(text, 200))},\"say\":{ExpJson.S(ExpRun.Trim(say, 100))},\"report\":{report},\"trigger\":{ExpJson.S(trigger)}}}");
+            var ents = new List<string>();
+            string place = Place(ents);
+            r.Event("problem", r.Open?.run, ents, "llm", $"{{\"text\":{ExpJson.S(ExpRun.Trim(text, 200))},\"say\":{ExpJson.S(ExpRun.Trim(say, 100))},\"report\":{report},\"trigger\":{ExpJson.S(trigger)}{place}}}");
         }
         catch (Exception e) { AIPlayerSpikeMod.LogError("exp: problem report failed", e); }
     }
@@ -749,8 +796,23 @@ public static class AIExperience
         catch { return null; }
     }
 
-    // an act event on run (the run open when it happened; null none): ents item, and the 16-tile cell and biome of its tile. Never throws
-    // (a failure logged once per character).
+    // Where the character stands and who is near, on a failure seen now (what the skill read itself is kept).
+    internal static void ActAround(World server, Entity player, AIActFact f)
+    {
+        try
+        {
+            if (!f.HasMe && Alive(server, player) && server.EntityManager.HasComponent<LocalTransform>(player))
+            {
+                int2 t = AIBody.TileOf(server.EntityManager.GetComponentData<LocalTransform>(player).Position);
+                f.HasMe = true; f.MeX = t.x; f.MeY = t.y;
+            }
+            if (f.With == null && Alive(server, player)) f.With = PeopleNear(server, player);
+        }
+        catch (Exception e) { ActFailed(S, e); }
+    }
+
+    // an act event on run (the run open when it happened; null none): ents item, and the 16-tile cell and biome of its tile (of the
+    // character's own when the act has none). Never throws (a failure logged once per character).
     internal static long Act(World server, Entity player, string run, AIActFact f)
     {
         var s = S;
@@ -761,12 +823,8 @@ public static class AIExperience
             var ents = new List<string>();
             if (!string.IsNullOrEmpty(f.Item)) ents.Add("item:" + f.Item);
             if (!string.IsNullOrEmpty(f.Second) && f.Second != f.Item) ents.Add("item:" + f.Second);
-            if (f.HasTile)
-            {
-                ents.Add($"cell:{(int)math.floor(f.X / 16f)},{(int)math.floor(f.Y / 16f)}");
-                string area = server != null && server.IsCreated ? BiomeAt(server, new int2(f.X, f.Y)) : "";
-                if (area != "") ents.Add("area:" + area);
-            }
+            ActAround(server, player, f);
+            if (f.HasTile || f.HasMe) PlaceAt(server, ents, f.HasTile ? new[] { f.X, f.Y } : new[] { f.MeX, f.MeY });
             long id = r.Act(run, ents, f);
             if (FailRefEntry.IsSafeId(id) && f.Res == "fail" && !string.IsNullOrEmpty(run)
                 && !(AIFacilityNoPath.IsFacilityAct(f.Act) && f.WhyCode != "approach_no_path"))
@@ -801,14 +859,12 @@ public static class AIExperience
 
     private static List<string> HostEnts(string host) => string.IsNullOrEmpty(host) ? new List<string>() : new List<string> { "player:" + host };
 
-    // 기억 정비 R4 (2026-11-12): the d part ,"tile":[x,y] alone (no cell / area key added: the keys a down or a first item
-    // already has stay as they were); "" when the character is not in the world.
-    private static string TileOnly() => Place(new List<string>());
+    // The d parts of where this character stands and who is near (Place) with no key added to the event's ents.
+    private static string Here() => Place(new List<string>());
 
-    // Where this character stands now, for the talk events (chat / order / plan_result; 2026-11-11 기억 연결): adds
-    // "cell:x,y" (the 16-tile cell) and "area:<biome>" (when the biome is known) to ents and gives the d part
-    // ,"tile":[x,y]. Only the position and the cached biome are read (not Cond: that walks the bag and the memory).
-    // "" and nothing added when the character is not in the world: the event is written without a place, as before.
+    // Where this character stands now and who is near: adds "cell:x,y" (the 16-tile cell) and "area:<biome>" (when the biome is
+    // known) to ents and gives the d parts ,"tile":[x,y],"with":[…]. Only the positions and the cached biome are read (not Cond:
+    // that walks the bag and the memory). "" and nothing added when the character is not in the world.
     private static string Place(List<string> ents)
     {
         try
@@ -818,12 +874,49 @@ public static class AIExperience
             var em = s.server.EntityManager;
             if (!em.HasComponent<LocalTransform>(s.player)) return "";
             int2 t = AIBody.TileOf(em.GetComponentData<LocalTransform>(s.player).Position);
-            string area = BiomeAt(s.server, t);
-            ents.Add($"cell:{(int)math.floor(t.x / 16f)},{(int)math.floor(t.y / 16f)}");
-            if (area != "") ents.Add("area:" + area);
-            return $",\"tile\":[{t.x},{t.y}]";
+            return PlaceAt(s.server, ents, new[] { t.x, t.y }) + ExpMoment.WithJson(PeopleNear(s.server, s.player));
         }
         catch { return ""; }
+    }
+
+    // A tile's keys (its 16-tile cell and its biome, when known) added to ents, and its d part ,"tile":[x,y]; "" for no tile.
+    private static string PlaceAt(World server, List<string> ents, int[] tile)
+    {
+        if (tile == null) return "";
+        ents.Add($"cell:{(int)math.floor(tile[0] / 16f)},{(int)math.floor(tile[1] / 16f)}");
+        string area = server != null && server.IsCreated ? BiomeAt(server, new int2(tile[0], tile[1])) : "";
+        if (area != "") ents.Add("area:" + area);
+        return ExpMoment.TileJson("tile", tile);
+    }
+
+    // The people within 10 tiles, alive (AITeammates.NearbyNames); null when they could not be looked at.
+    private static List<string> PeopleNear(World server, Entity player)
+    {
+        try { return AITeammates.NearbyNames(server, player, 10f); }
+        catch { return null; }
+    }
+
+    // This character's moment now, the people near and on screen as they are now.
+    private static ExpMoment MomentNow(World server, Entity player, ExpRecorder r)
+    {
+        var m = new ExpMoment { T = r.Clock(), Play = r.Play, Tile = TileNow(), Run = r.Open?.run };
+        try { m.With = AITeammates.NearbyNames(server, player, 10f, out var all); m.OnScreen = all; }
+        catch { m.With = m.OnScreen = null; }
+        return m;
+    }
+
+    // The acting character's moment now for a record written later (AIDeathWatch: a boss died); null: it holds no record of this world.
+    internal static ExpMoment MomentHeld(World server, Entity player)
+    {
+        try { var r = RecHeld(); return r == null || !Alive(server, player) ? null : MomentNow(server, player, r); }
+        catch { return null; }
+    }
+
+    // Everyone on screen now; null when they could not be looked at.
+    private static List<string> PeopleOnScreen(World server, Entity player)
+    {
+        try { AITeammates.NearbyNames(server, player, 0f, out var all); return all; }
+        catch { return null; }
     }
 
     // The d part ,"about":[...] of the answer's "about" keys (AIPlanProtocol.AboutKeys); "" when there are none.
@@ -935,13 +1028,15 @@ public static class AIExperience
             if (r == null || id == ObjectID.None || n <= 0) return;
             int[] tile = null;
             int hunger = -1;
+            List<string> with = null;
             if (Alive(server, player))
             {
+                with = PeopleNear(server, player);
                 var em = server.EntityManager;
                 if (em.HasComponent<LocalTransform>(player)) { int2 t = AIBody.TileOf(em.GetComponentData<LocalTransform>(player).Position); tile = new[] { t.x, t.y }; }
                 if (em.HasComponent<HungerCD>(player)) hunger = em.GetComponentData<HungerCD>(player).hunger;
             }
-            string d = AIMealLog.Json(id.ToString(), variation, n, AIFood.HungerAdd(server, id, variation), hunger, tile);
+            string d = AIMealLog.Json(id.ToString(), variation, n, AIFood.HungerAdd(server, id, variation), hunger, tile, with);
             r.Event("eat", r.Open?.run, AIMealLog.Ents(id.ToString()), "game", d);
             AIPlayerSpikeMod.Log($"EXP: eat event: {d}");
         }
@@ -986,13 +1081,14 @@ public static class AIExperience
         try { r = Rec(s.server, s.player); }
         catch (Exception e) { AvoidFailed(s, e); return; }
         if (r == null) return;
+        string spot = Alive(s.server, s.player) ? ExpMoment.TileJson("me", TileNow()) + ExpMoment.WithJson(PeopleNear(s.server, s.player)) : "";
         foreach (var c in changes)
         {
             try
             {
                 var ents = new List<string>();
                 if (c.Zone != null && AIPlaces.Parse(c.Zone.At ?? "", out var pr, out _) && pr.HasTile) ents.Add($"cell:{(int)Math.Floor(c.Zone.X / 16.0)},{(int)Math.Floor(c.Zone.Y / 16.0)}");   // the cell key every event uses (ExpCond.cell)
-                r.Event(c.Kind, r.Open?.run, ents, "llm", AvoidChange.Json(c, zonesAfter, report, nowUnix, r.ClockText()));
+                r.Event(c.Kind, r.Open?.run, ents, "llm", AvoidChange.Json(c, zonesAfter, report, nowUnix, r.ClockText(), spot));
             }
             catch (Exception e) { AvoidFailed(s, e); }
         }
@@ -1078,13 +1174,17 @@ public static class AIExperience
         var em = server.EntityManager;
         if (!em.Exists(player) || !em.HasComponent<HealthCD>(player)) return;
         int hp = em.GetComponentData<HealthCD>(player).health;
-        if (s.inFight && s.fightHpPrev >= 0 && hp < s.fightHpPrev) s.fightDamage += s.fightHpPrev - hp;
+        if (s.fightHpPrev >= 0 && hp < s.fightHpPrev)
+        {
+            if (s.inFight) s.fightDamage += s.fightHpPrev - hp;
+            s.fightSpan?.Hurt(s.fightHpPrev - hp);
+        }
         s.fightHpPrev = hp;
         // downs: AIVitals.Tick (earlier in the same frame) counts them and writes deaths.log
         int downs = AIVitals.Downs;
         if (s.lastDowns < 0 || downs < s.lastDowns) s.lastDowns = downs;
         else if (downs > s.lastDowns) { s.lastDowns = downs; OnDown(server, player, s, r); }
-        if (s.hpKnown && s.wasDown && hp > 0) r.Event("back_up", r.Open?.run, null, "game", $"{{\"hp\":{hp}{TileOnly()}}}");   // 기억 정비 R4: where it stood up
+        if (s.hpKnown && s.wasDown && hp > 0) r.Event("back_up", r.Open?.run, null, "game", $"{{\"hp\":{hp}{Here()}}}");   // where it stood up
         s.hpKnown = true; s.wasDown = hp <= 0;
         if (now >= s.nextScan) { s.nextScan = now + 1f; ScanFight(server, player, now, s, r); }
         if (now >= s.nextSlow) { s.nextSlow = now + 2f; ScanArea(server, player, now, s, r); ScanItems(server, player, s, r); }
@@ -1106,10 +1206,102 @@ public static class AIExperience
         string cause = info != null ? info.Cause : "";
         if (info == null) { var last = AIVitals.RecentDowns(1); if (last.Count > 0) cause = last[0]; }
         if (enemies.Count == 0 && info != null) enemies.AddRange(info.Seen);
-        r.Down(enemies, cause, info?.Cond ?? Cond(server, player), info?.By, info != null ? new[] { info.TileX, info.TileZ } : null, info?.Near ?? "",
-            info?.Goal, info != null ? AIDownCause.DoingAtDown(info.Skill, info.Last) : null, info?.Last);   // 기억 정비 R1
+        long id = r.Down(enemies, cause, info?.Cond ?? Cond(server, player), info?.By, info != null ? new[] { info.TileX, info.TileZ } : TileNow(), info?.Near ?? "",
+            info?.Goal, info != null ? AIDownCause.DoingAtDown(info.Skill, info.Last) : null, info?.Last, PeopleNear(server, player));   // 기억 정비 R1
+        AIVitals.NameDown(r.KeyOf(id));
         r.MergeOpenDownCond(AICombatBossRead.PeekRecentBossAliveCond(Time.realtimeSinceStartup));
         AIPlayerSpikeMod.Log($"EXP: down recorded (run {r.Open?.run ?? "none"}, by [{(info != null ? string.Join(",", info.By.ConvertAll(b => $"{b.Kind}:{b.Name}")) : "")}]{(!string.IsNullOrEmpty(info?.Near) ? $", near {info.Near}" : "")}, enemies seen [{string.Join(",", enemies)}])");
+    }
+
+    // ------------------------------------------------------------------ what a down took and what came back
+
+    // At the stand-up: what this down's grave holds (read from the grave itself; no grave found: not known, no "lost"). An empty grave
+    // says so with an empty "lost". Never throws.
+    internal static void DownLost(World server, Entity player, DownLoss l, Entity grave)
+    {
+        try
+        {
+            var r = Rec(server, player);
+            if (r == null) return;
+            var lost = l.GraveFound && server.EntityManager.Exists(grave) && server.EntityManager.HasBuffer<ContainedObjectsBuffer>(grave)
+                ? AIBody.InventoryCounts(server, grave).ToDictionary(kv => kv.Key.ToString(), kv => kv.Value) : null;
+            var ents = LossEnts(l.Key, lost);
+            string place = PlaceAt(server, ents, l.GraveFound ? new[] { l.GraveX, l.GraveZ } : new[] { l.X, l.Z });
+            long id = r.Event("down_loss", r.Open?.run, ents, "game",
+                $"{{{KeyJson("down", l.Key)}\"grave\":{(l.GraveFound ? "true" : "false")}{place}{ExpMoment.TileJson("me", TileNow())}{CountsJson("lost", lost)}{ExpMoment.WithJson(PeopleNear(server, player))}}}");
+            AIPlayerSpikeMod.Log($"EXP: down_loss e:{id} of down {l.Key ?? "?"}: {(lost == null ? "what the grave holds is not known" : CountsJson("lost", lost).Substring(1))}");
+        }
+        catch (Exception e) { LossFailed(e); }
+    }
+
+    // Things of an own grave came into the bag (AIBagLedger). how: "open" (the grave was opened: had what it held, back what came, fell
+    // what stayed in it) · "pickup" (from the ground). down: the down's key; open: the opening's; null: not known. Returns this
+    // event's key, null when not written. Never throws.
+    internal static string DownBack(World server, Entity player, string down, string open, int[] tile, string how, Dictionary<string, int> had, Dictionary<string, int> back, Dictionary<string, int> fell)
+    {
+        try
+        {
+            var r = Rec(server, player);
+            if (r == null) return null;
+            var ents = LossEnts(down, had ?? back);
+            string place = PlaceAt(server, ents, tile);
+            long id = r.Event("down_back", r.Open?.run, ents, "game",
+                $"{{{KeyJson("down", down)}{KeyJson("open", open)}\"how\":{ExpJson.S(how)}{place}{ExpMoment.TileJson("me", TileNow())}{CountsJson("had", had)}{CountsJson("back", back)}{CountsJson("fell", fell)}{ExpMoment.WithJson(PeopleNear(server, player))}}}");
+            AIPlayerSpikeMod.Log($"EXP: down_back e:{id} {how} of down {down ?? "?"}: {CountsJson("back", back).Substring(1)}{CountsJson("fell", fell)}");
+            return r.KeyOf(id);
+        }
+        catch (Exception e) { LossFailed(e); return null; }
+    }
+
+    private static void LossFailed(Exception e)
+    {
+        var s = S;
+        if (s.lossErrLogged) return;
+        s.lossErrLogged = true;
+        AIPlayerSpikeMod.LogError("exp: down loss record failed (logged once; that record is missing)", e);
+    }
+
+    private static List<string> LossEnts(string down, Dictionary<string, int> items)
+    {
+        var ents = new List<string>();
+        if (down != null) ents.Add("down:" + down);
+        if (items != null) ents.AddRange(items.Keys.OrderBy(k => k, StringComparer.Ordinal).Select(k => "item:" + k));
+        return ents;
+    }
+    private static string KeyJson(string key, string value) => value == null ? "" : $"\"{key}\":{ExpJson.S(value)},";
+    // the d part of counted items, by name; "" when not known
+    private static string CountsJson(string key, Dictionary<string, int> counts) => counts == null ? ""
+        : $",\"{key}\":{{{string.Join(",", counts.OrderBy(kv => kv.Key, StringComparer.Ordinal).Select(kv => $"{ExpJson.S(kv.Key)}:{kv.Value}"))}}}";
+
+    // ------------------------------------------------------------------ where an item came from
+
+    // An item came into the bag from a confirmed source (AIBagLedger): one item_from the first time for this item and source, and once a kill
+    // for a boss's (AIItemSource.Key); from someone else's grave one each time. Returns the event's id; 0: written before; -1: not written.
+    // Never throws.
+    internal static long ItemFrom(World server, Entity player, string item, int count, AIItemSource from)
+    {
+        var s = S;
+        string key = from.Key(item);
+        bool added = false;
+        try
+        {
+            var r = Rec(server, player);
+            if (r == null) return -1;
+            FightsOf(r, s);   // the pairs of the saved events first
+            if (!from.EachTime && !(added = s.itemsFrom.Add(key))) return 0;
+            var ents = from.Ents(item);
+            var me = TileNow();
+            string place = PlaceAt(server, ents, from.Tile);
+            if (from.Tile == null) PlaceAt(server, ents, me);   // its keys are of where the character stands
+            return r.Event("item_from", r.Open?.run, ents, "game",
+                $"{{\"item\":{ExpJson.S(item)},\"count\":{count},\"src\":{from.Json()}{place}{ExpMoment.TileJson("me", me)}{(from.Foe != "" ? $",\"foe\":{ExpJson.S(from.Foe)}" : "")}{ExpMoment.WithJson(PeopleNear(server, player))}}}");
+        }
+        catch (Exception e)
+        {
+            if (added) s.itemsFrom.Remove(key);
+            if (!s.itemErrLogged) { s.itemErrLogged = true; AIPlayerSpikeMod.LogError("exp: item source record failed (logged once; that record is missing)", e); }
+            return -1;
+        }
     }
 
     // Records a confirmed boss kill from the combat body so fast kills before the next 1s ScanFight are not missed.
@@ -1124,33 +1316,151 @@ public static class AIExperience
             if (bossEntity != Entity.Null && s.bossKillRecorded.TryGetValue(bossEntity, out float prevAt) && now - prevAt < 30f)
                 return;
             string id = bossId.ToString();
-            RecordBossKillEvent(server, player, s, r, bossEntity, id, lastHp, maxHp, now);
+            s.bosses.TryGetValue(bossEntity, out var seen);
+            RecordBossKillEvent(server, player, s, r, bossEntity, id, seen, lastHp, maxHp, now);
             if (s.inFight)
             {
                 s.fightBoss = id;
-                if (bossEntity != Entity.Null && s.fightSeen.Remove(bossEntity))
-                {
-                    s.fightFell.TryGetValue(id, out int nf);
-                    s.fightFell[id] = nf + 1;
-                }
+                s.fightSeen.Remove(bossEntity);
             }
+            s.fightSpan?.Fall(bossEntity.Index, bossEntity.Version);
             if (bossEntity != Entity.Null) s.bosses.Remove(bossEntity);
         }
         catch (Exception e) { AIPlayerSpikeMod.LogError("exp: confirmed boss kill record failed", e); }
     }
 
-    private static void RecordBossKillEvent(World server, Entity player, State s, ExpRecorder r, Entity bossEntity, string bossName, int lastHp, int maxHp, float now)
+    // The kill's place and time are the dead entity's own (AIDeathWatch), and where this character stood, its run and who was on screen are
+    // of that same moment. Not read: no tile, only where it was last on screen; the character's part is then of the last look that saw the
+    // boss alive (seen: what s.bosses holds of it), "me_at" says when, and the run only when it is still the one open.
+    private static void RecordBossKillEvent(World server, Entity player, State s, ExpRecorder r, Entity bossEntity, string bossName, State.SeenBoss seen, int lastHp, int maxHp, float now)
     {
         if (bossEntity != Entity.Null)
         {
             if (s.bossKillRecorded.Count > 64) s.bossKillRecorded.Clear();
             s.bossKillRecorded[bossEntity] = now;
         }
-        var with = AITeammates.Last.Select(p => p.name + (p.isAi ? "(AI)" : "(호스트)")).ToList();
-        var ents2 = new List<string> { "enemy:" + bossName };
-        ents2.AddRange(AITeammates.Last.Select(p => "player:" + p.name));
-        r.Event("boss_kill", r.Open?.run, ents2, "game", $"{{\"boss\":{ExpJson.S(bossName)},\"with\":{ExpJson.Arr(with)},\"last_hp\":{lastHp},\"max\":{maxHp},\"note\":\"화면에서 쓰러짐을 봄. 누가 몇 번 쳤는지는 모름\",\"c\":{Cond(server, player).ToJson()}}}");
-        AIPlayerSpikeMod.Log($"EXP: boss kill {bossName} seen (with {string.Join(",", with)})");
+        try
+        {
+            bool read = AIDeathWatch.TryBoss(server, bossEntity, out var death);
+            var then = read ? death.Moments[AIAgent.Cur.Index] : null;
+            var at = then ?? seen.Read ?? MomentNow(server, player, r);
+            IList<string> people = at.OnScreen ?? new string[0];
+            string foe = seen.Foe ?? (bossEntity != Entity.Null ? FoeMark(server, bossEntity) : "");
+            var ents = new List<string> { "enemy:" + bossName };
+            if (foe != "") ents.Add("boss:" + foe);
+            ents.AddRange(people.Select(p => "player:" + AIMemRules.NearbyName(p)));
+            string died = !read ? "" : (then != null ? then.AtJson() : ExpMoment.AtJson(death.Unix, Math.Max(0, r.Play - (now - death.At)))) + PlaceAt(server, ents, TileOf(death.Pos));
+            string meAt = then != null ? "" : ExpMoment.TimeJson("me_at", at.T, at.Play);
+            string last = seen.View != null ? ExpMoment.TileJson("last_tile", TileOf(seen.ViewPos)) : "";
+            r.Event("boss_kill", then != null || at.Run == r.Open?.run ? at.Run : null, ents, "game",
+                $"{{\"boss\":{ExpJson.S(bossName)}{died}{last}{ExpMoment.TileJson("me", at.Tile)}{meAt}{ExpMoment.WithJson(at.OnScreen)},\"last_hp\":{lastHp},\"max\":{maxHp}{(seen.SeenEv > 0 ? $",\"seen\":{seen.SeenEv}" : "")},\"foe\":{ExpJson.S(foe)},\"note\":\"화면에서 쓰러짐을 봄. 누가 몇 번 쳤는지는 모름\",\"c\":{Cond(server, player).ToJson()}}}");
+            AIPlayerSpikeMod.Log($"EXP: boss kill {bossName} {foe} seen (with {string.Join(",", people)}; place {(read ? "read" : "not read")}, own moment {(then != null ? "of the death" : "of the last look at it")})");
+        }
+        catch (Exception e) { BossFailed(s, e); }
+    }
+
+    // ------------------------------------------------------------------ boss encounters
+
+    private static readonly string _foeRun = Guid.NewGuid().ToString().Substring(0, 8);
+    private static World _foeWorld;
+    private static int _foeWorldNo;
+    // A server entity's mark, the same for every character of this process: "<this run>.<server world's number>:<Index>:<Version>".
+    internal static string FoeMark(World server, Entity e)
+    {
+        if (!ReferenceEquals(server, _foeWorld)) { _foeWorld = server; _foeWorldNo++; }
+        return $"{_foeRun}.{_foeWorldNo}:{e.Index}:{e.Version}";
+    }
+
+    private static int[] TileOf(float3 pos) { int2 t = AIBody.TileOf(pos); return new[] { t.x, t.y }; }
+
+    private static void BossFailed(State s, Exception e)
+    {
+        if (s.bossErrLogged) return;
+        s.bossErrLogged = true;
+        AIPlayerSpikeMod.LogError("exp: boss record failed (logged once; that record is missing)", e);
+    }
+
+    // An encounter begins: a living boss came on screen. Returns the event's id (0: not written).
+    private static long BossSeen(World server, Entity player, State s, ExpRecorder r, State.SeenBoss b)
+    {
+        try
+        {
+            s.bossAbsent.RemoveAll(x => x.boss == b.Id || x.boss == "" && math.distance((float2)x.tile, b.ViewPos.xz) <= AIBossMemRules.SameRadius);
+            bool first = r.Bosses.Add(b.Id);
+            var ents = new List<string> { "enemy:" + b.Id, "boss:" + b.Foe };
+            string place = PlaceAt(server, ents, TileOf(b.ViewPos));
+            return r.Event("boss_seen", b.View.Run, ents, "game",
+                $"{{\"boss\":{ExpJson.S(b.Id)},\"first\":{(first ? "true" : "false")},\"hp\":{b.ViewHp},\"max\":{b.Max}{place}{ExpMoment.TileJson("me", b.View.Tile)},\"foe\":{ExpJson.S(b.Foe)}{ExpMoment.WithJson(b.View.With)},\"c\":{Cond(server, player).ToJson()}}}");
+        }
+        catch (Exception e) { BossFailed(s, e); return 0; }
+    }
+
+    // An encounter ends without a kill. why: unseen (not read for 60 s) · gone (the entity is no longer there, no kill confirmed) ·
+    // leave (the join ended). Everything in it is of the last moment the boss was on screen.
+    private static void BossLeft(State s, ExpRecorder r, State.SeenBoss b, string why)
+    {
+        if (b.SeenEv <= 0) return;
+        try
+        {
+            var ents = new List<string> { "enemy:" + b.Id, "boss:" + b.Foe };
+            string place = PlaceAt(s.server, ents, TileOf(b.ViewPos));
+            r.Event("boss_left", b.View.Run, ents, "game",
+                $"{{\"boss\":{ExpJson.S(b.Id)},\"seen\":{b.SeenEv}{b.View.AtJson()}{place}{ExpMoment.TileJson("me", b.View.Tile)},\"hp\":{b.ViewHp},\"max\":{b.Max},\"foe\":{ExpJson.S(b.Foe)},\"why\":{ExpJson.S(why)}{ExpMoment.WithJson(b.View.With)}}}");
+        }
+        catch (Exception e) { BossFailed(s, e); }
+    }
+
+    // A place where a boss should be (a hunt's target, a remembered place) was looked at and it is not there: written once per boss and
+    // place while the tile is on screen, again only after that boss was seen. boss None: which one is not known.
+    internal static void BossAbsent(ObjectID boss, int2 tile)
+    {
+        var s = S;
+        try
+        {
+            var r = Alive(s.server, s.player) ? Rec(s.server, s.player) : null;
+            if (r == null) return;
+            float3 pos = s.server.EntityManager.GetComponentData<LocalTransform>(s.player).Position;
+            if (!AIVision.CanSee(pos, (float2)tile)) return;
+            string id = boss == ObjectID.None ? "" : boss.ToString();
+            if (s.bossAbsent.Exists(x => (x.boss == id || id == "") && math.distance((float2)x.tile, (float2)tile) <= AIBossMemRules.SameRadius)) return;
+            s.bossAbsent.Add((id, tile));
+            var ents = new List<string>();
+            if (id != "") ents.Add("enemy:" + id);
+            string place = PlaceAt(s.server, ents, new[] { tile.x, tile.y });
+            r.Event("boss_absent", r.Open?.run, ents, "game",
+                $"{{\"boss\":{ExpJson.S(id)}{place}{ExpMoment.TileJson("me", TileOf(pos))}{ExpMoment.WithJson(PeopleNear(s.server, s.player))}}}");
+        }
+        catch (Exception e) { BossFailed(s, e); }
+    }
+
+    // A fight span that closed: its event, the tally and the recent fights. "c" is read now, when it closes (the bag is not walked at every
+    // look of a fight): "c_at" says so.
+    private static void RecordFight(World server, Entity player, State s, ExpRecorder r, AIFightSpan f, float now)
+    {
+        if (!AIFightLog.ShouldRecord(f.Secs, f.Downs, f.Boss, f.EndHp, f.MaxHp)) return;
+        try
+        {
+            var ents = f.Enemies.Keys.Select(k => "enemy:" + k).ToList();
+            ents.AddRange(f.With.Select(p => "player:" + AIMemRules.NearbyName(p)));
+            if (f.Boss != "") ents.Add("boss:" + f.BossMark);
+            string place = PlaceAt(server, ents, f.At.Tile);
+            string boss = f.Boss != "" ? $"{ExpMoment.TileJson("boss_tile", f.BossTile)},\"foe\":{ExpJson.S(f.BossMark)}" : "";
+            string en = string.Join(",", f.Enemies.Select(kv => $"{ExpJson.S(kv.Key)}:{kv.Value}"));
+            string fell = string.Join(",", f.Fell.Select(kv => $"{ExpJson.S(kv.Key)}:{kv.Value}"));
+            var log = FightsOf(r, s);   // read the saved tally before this fight is written, so it is not counted twice
+            r.Event("fight", f.At.Run, ents, "game",
+                $"{{\"secs\":{ExpJson.N(Math.Round(f.Secs, 1))},\"enemies\":{{{en}}},\"with\":{ExpJson.Arr(f.With)},\"together\":{(f.With.Count > 0 ? "true" : "false")},\"downs\":{f.Downs},\"boss\":{ExpJson.S(f.Boss)},\"end_hp\":{f.EndHp},\"max_hp\":{f.MaxHp},\"damage\":{f.Damage},\"fell\":{{{fell}}}{f.At.AtJson()}{place}{ExpMoment.TileJson("start", f.First.Tile)}{boss}{ExpMoment.TimeJson("c_at", r.Clock(), r.Play)},\"c\":{Cond(server, player).ToJson()}}}");
+            var rec = new FightRecord { Unix = f.At.T, TimelineSeq = AITimelineSeq.Next(), At = f.Last, Secs = f.Secs, Downs = f.Downs, Damage = f.Damage, EndHp = f.EndHp, MaxHp = f.MaxHp,
+                Enemies = new Dictionary<string, int>(f.Enemies), Fell = new Dictionary<string, int>(f.Fell) };
+            log.Add(rec);
+            AIPlayerSpikeMod.Log($"EXP: fight ended: {log.Line(rec, now)}");
+        }
+        catch (Exception e)
+        {
+            if (s.fightErrLogged) return;
+            s.fightErrLogged = true;
+            AIPlayerSpikeMod.LogError("exp: fight record failed (logged once; that fight is not recorded)", e);
+        }
     }
 
     private static void ScanFight(World server, Entity player, float now, State s, ExpRecorder r)
@@ -1159,6 +1469,7 @@ public static class AIExperience
         var o = AIObservation.Take(server, player, false);
         bool bossFightActive = AIBrain.CombatScriptBossAllowed;
         Entity heldBoss = bossFightActive ? AIBrain.CombatScriptHeld : Entity.Null;
+        ExpMoment moment = null;   // this scan's, made when a boss is read or an enemy is engaged
 
         // bosses on screen or within active boss fight range (22 tiles, even outside vision rectangle)
         using (var q = em.CreateEntityQuery(ComponentType.ReadOnly<BossCD>(), ComponentType.ReadOnly<HealthCD>(), ComponentType.ReadOnly<LocalTransform>()))
@@ -1179,11 +1490,11 @@ public static class AIExperience
                 if (h.health > 0)
                 {
                     if (oid != ObjectID.None) { try { AIBossHunt.NoteBossSeenAlive(oid, p); } catch { } }
-                    if ((inView || bossFightActive) && !s.bosses.ContainsKey(e) && r.Bosses.Add(id))
-                        r.Event("boss_seen", r.Open?.run, new List<string> { "enemy:" + id }, "game", $"{{\"boss\":{ExpJson.S(id)},\"first\":true,\"hp\":{h.health},\"max\":{h.maxHealth},\"c\":{Cond(server, player).ToJson()}}}");
                     bool noLoot = AICombatBossRead.IsDespawnNoLoot(em, e);
                     bool inCombat = bossInCombatCd || (bossFightActive && e == heldBoss);
-                    s.bosses[e] = new State.SeenBoss
+                    s.bosses.TryGetValue(e, out var before);
+                    moment = moment ?? MomentNow(server, player, r);
+                    var seen = new State.SeenBoss
                     {
                         Oid = oid,
                         Id = id,
@@ -1195,7 +1506,15 @@ public static class AIExperience
                         NoLoot = noLoot,
                         InCombat = inCombat,
                         DownsAtSeen = AIVitals.Downs,
+                        Foe = before.Foe ?? FoeMark(server, e),
+                        SeenEv = before.SeenEv,
+                        Read = moment,
+                        View = inView ? moment : before.View,
+                        ViewPos = inView ? p : before.ViewPos,
+                        ViewHp = inView ? h.health : before.ViewHp,
                     };
+                    if (inView && seen.SeenEv == 0) seen.SeenEv = BossSeen(server, player, s, r, seen);
+                    s.bosses[e] = seen;
                     if (s.inFight || bossFightActive) s.fightBoss = id;
                 }
                 else if (s.wasDown && dist <= AICombatBoss.BossSenseRange && oid != ObjectID.None && !AICombatBossRead.IsDespawnNoLoot(em, e))
@@ -1244,7 +1563,7 @@ public static class AIExperience
 
                 if (confirmed)
                 {
-                    if (!alreadyRecorded) RecordBossKillEvent(server, player, s, r, kv.Key, b.Id, b.Hp, b.Max, now);
+                    if (!alreadyRecorded) RecordBossKillEvent(server, player, s, r, kv.Key, b.Id, b, b.Hp, b.Max, now);
                     if (b.Oid != ObjectID.None)
                     {
                         try { AIBossHunt.NotifyBossKilled(b.Oid, b.Pos); } catch { }
@@ -1253,6 +1572,7 @@ public static class AIExperience
                 else
                 {
                     skipFell.Add(kv.Key);
+                    BossLeft(s, r, b, "gone");
                     if (exists && !despawnNoLoot && downedSinceSeen && s.wasDown && b.Dist <= AICombatBoss.BossSenseRange && b.Oid != ObjectID.None)
                     {
                         try { AIBossHunt.CheckKillDuringDown(b.Oid, b.Pos); } catch { }
@@ -1260,23 +1580,19 @@ public static class AIExperience
                 }
                 s.bosses.Remove(kv.Key);
             }
-            else if (now - b.SeenAt > 60f) s.bosses.Remove(kv.Key);
+            else if (now - b.SeenAt > 60f) { BossLeft(s, r, b, "unseen"); s.bosses.Remove(kv.Key); }
         }
 
-        // the fight: an enemy seen near in this fight that is gone or at 0 health fell (excluding non-loot despawns / unconfirmed boss exits)
-        if (s.inFight)
-            foreach (var kv in s.fightSeen.ToList())
+        // an enemy of the fight that is gone or at 0 health fell (excluding non-loot despawns / unconfirmed boss exits)
+        bool Dead(Entity e) => !em.Exists(e) || em.HasComponent<HealthCD>(e) && em.GetComponentData<HealthCD>(e).health <= 0;
+        if (s.inFight) foreach (var e in s.fightSeen.Keys.ToList()) if (Dead(e)) s.fightSeen.Remove(e);
+        if (s.fightSpan != null)
+            foreach (var (index, version) in s.fightSpan.Standing())
             {
-                bool exists = em.Exists(kv.Key);
-                bool dead = !exists || (em.HasComponent<HealthCD>(kv.Key) && em.GetComponentData<HealthCD>(kv.Key).health <= 0);
-                if (!dead) continue;
-                if (skipFell.Contains(kv.Key) || (exists && AICombatBossRead.IsDespawnNoLoot(em, kv.Key)))
-                {
-                    s.fightSeen.Remove(kv.Key);
-                    continue;
-                }
-                s.fightFell.TryGetValue(kv.Value, out int nf); s.fightFell[kv.Value] = nf + 1;
-                s.fightSeen.Remove(kv.Key);
+                var e = new Entity { Index = index, Version = version };
+                if (!Dead(e)) continue;
+                if (skipFell.Contains(e) || em.Exists(e) && AICombatBossRead.IsDespawnNoLoot(em, e)) s.fightSpan.Leave(index, version);
+                else s.fightSpan.Fall(index, version);
             }
 
         // Keep normal enemies at <= 7 tiles while allowing active boss-fight bosses up to 22 tiles even outside the vision box.
@@ -1301,13 +1617,32 @@ public static class AIExperience
             }
         }
 
+        // the enemies engaged now, for the record: the normal ones above, and a boss read in this scan while it is in combat
+        var engaged = new List<AIFightSpan.Foe>();
+        foreach (var e in near)
+        {
+            var foe = new AIFightSpan.Foe { Index = e.entity.Index, Version = e.entity.Version, Id = e.id, IsBoss = e.isBoss };
+            if (e.isBoss)
+            {
+                var b = s.bosses[e.entity];
+                if (b.SeenAt != now || !b.InCombat) continue;
+                foe.Mark = b.Foe;
+                if (ReferenceEquals(b.View, b.Read)) foe.Tile = TileOf(b.ViewPos);
+            }
+            engaged.Add(foe);
+        }
+        if (engaged.Count > 0) moment = moment ?? MomentNow(server, player, r);
+        var health = em.GetComponentData<HealthCD>(player);
+        int healthMax = MaxHp(em, player, health);   // with the conditions (armour, food): 156/100 otherwise
+        var closed = AIFightSpan.Look(ref s.fightSpan, now, engaged, moment, health.health, healthMax, AIVitals.Downs);
+        if (closed != null) RecordFight(server, player, s, r, closed, now);
+
         if (near.Count > 0)
         {
             if (!s.inFight)
             {
                 s.inFight = true; s.fightStart = now; s.fightDowns0 = AIVitals.Downs; s.fightBoss = "";
-                s.fightEnemies.Clear(); s.fightWith.Clear();
-                s.fightDamage = 0; s.fightSeen.Clear(); s.fightFell.Clear();
+                s.fightDamage = 0; s.fightSeen.Clear();
             }
             s.fightLast = now;
             foreach (var e in near)
@@ -1315,40 +1650,22 @@ public static class AIExperience
                 if (e.entity != Entity.Null) s.fightSeen[e.entity] = e.id;
                 if (e.isBoss) s.fightBoss = e.id;
             }
-            foreach (var g in near.GroupBy(e => e.id))
-            {
-                s.fightEnemies.TryGetValue(g.Key, out int n);
-                s.fightEnemies[g.Key] = Math.Max(n, g.Count());
-            }
-            foreach (var p in AITeammates.Last)
-                if (p.dist <= 10f && !(p.maxHealth > 0 && p.health <= 0)) s.fightWith.Add(p.name + (p.isAi ? "(AI)" : "(호스트)"));
         }
         else if (s.inFight && now - s.fightLast >= 5f)
         {
             s.inFight = false;
             float secs = s.fightLast - s.fightStart;
             int downs = Math.Max(0, AIVitals.Downs - s.fightDowns0);
-            var hc = em.GetComponentData<HealthCD>(player);
-            int hcMax = MaxHp(em, player, hc);   // with the conditions (armour, food): 156/100 otherwise (실게임2 N3)
-            if (AIFightLog.ShouldRecord(secs, downs, s.fightBoss, hc.health, hcMax))
+            if (AIFightLog.ShouldRecord(secs, downs, s.fightBoss, health.health, healthMax))
             {
-                var ents = s.fightEnemies.Keys.Select(k => "enemy:" + k).ToList();
-                ents.AddRange(s.fightWith.Select(w => "player:" + w.Split('(')[0]));
-                var fc = Cond(server, player); if (fc.cell != "") ents.Add("cell:" + fc.cell); if (fc.area != "") ents.Add("area:" + fc.area);
-                string en = string.Join(",", s.fightEnemies.Select(kv => $"{ExpJson.S(kv.Key)}:{kv.Value}"));
-                var log = FightsOf(r, s);   // read the saved tally before this fight is written (검수 작은 지적 1: counted twice)
-                string fell = string.Join(",", s.fightFell.Select(kv => $"{ExpJson.S(kv.Key)}:{kv.Value}"));
-                r.Event("fight", r.Open?.run, ents, "game",
-                    $"{{\"secs\":{ExpJson.N(Math.Round(secs, 1))},\"enemies\":{{{en}}},\"with\":{ExpJson.Arr(s.fightWith)},\"together\":{(s.fightWith.Count > 0 ? "true" : "false")},\"downs\":{downs},\"boss\":{ExpJson.S(s.fightBoss)},\"end_hp\":{hc.health},\"max_hp\":{hcMax},\"damage\":{s.fightDamage},\"fell\":{{{fell}}},\"c\":{fc.ToJson()}}}");
-                var rec = new FightRecord { Unix = DateTimeOffset.UtcNow.ToUnixTimeSeconds(), TimelineSeq = AITimelineSeq.Next(), At = now, Secs = secs, Downs = downs, Damage = s.fightDamage, EndHp = hc.health, MaxHp = hcMax,
-                    Enemies = new Dictionary<string, int>(s.fightEnemies), Fell = new Dictionary<string, int>(s.fightFell) };
-                log.Add(rec);
-                AIPlayerSpikeMod.Log($"EXP: fight ended: {log.Line(rec, now)}");
-                try { AIPlanner.OnFightEnded(server, player, rec); } catch (Exception e) { AIPlayerSpikeMod.LogError("planner: fight end failed", e); }
+                var ended = new FightRecord { At = now, Secs = secs, Downs = downs, Damage = s.fightDamage, EndHp = health.health, MaxHp = healthMax };
+                try { AIPlanner.OnFightEnded(server, player, ended); } catch (Exception e) { AIPlayerSpikeMod.LogError("planner: fight end failed", e); }
             }
         }
     }
 
+    // The biome this character is in: read every 2 s, another one after 8 s in it ("" not known yet).
+    internal static string AreaNow => S.area ?? "";
     private static void ScanArea(World server, Entity player, float now, State s, ExpRecorder r)
     {
         var em = server.EntityManager;
@@ -1356,14 +1673,17 @@ public static class AIExperience
         if (r.Open != null && a != "") { s.runAreas.TryGetValue(a, out int n); s.runAreas[a] = n + 1; }   // the goal's work area
         if (a == "" || a == s.area) { s.areaCand = ""; return; }
         if (s.area == "" && r.Areas.Contains(a)) { s.area = a; return; }   // just joined in a known area
-        if (a != s.areaCand) { s.areaCand = a; s.areaCandSince = now; return; }
+        if (a != s.areaCand) { s.areaCand = a; s.areaCandSince = now; s.areaCandAt = MomentNow(server, player, r); return; }
         if (now - s.areaCandSince < 8f) return;
         string from = s.area;
         s.area = a; s.areaCand = "";
         bool first = r.Areas.Add(a);
-        var c = Cond(server, player);
-        r.Event("area_enter", r.Open?.run, new List<string> { "area:" + a, "cell:" + c.cell }, "game",
-            $"{{\"area\":{ExpJson.S(a)},\"from\":{ExpJson.S(from)},\"first\":{(first ? "true" : "false")},\"with\":{ExpJson.Arr(AITeammates.Last.Select(p => p.name))},\"c\":{c.ToJson()}}}");
+        var at = s.areaCandAt;
+        var ents = new List<string>();
+        string place = PlaceAt(server, ents, at.Tile);
+        if (!ents.Contains("area:" + a)) ents.Add("area:" + a);
+        r.Event("area_enter", at.Run, ents, "game",
+            $"{{\"area\":{ExpJson.S(a)},\"from\":{ExpJson.S(from)},\"first\":{(first ? "true" : "false")}{at.AtJson()}{place}{ExpMoment.WithJson(at.OnScreen)},\"c\":{Cond(server, player).ToJson()}}}");
         if (first) { r.SaveState(); AIPlayerSpikeMod.Log($"EXP: first time in area {a}"); }
     }
 
@@ -1382,7 +1702,7 @@ public static class AIExperience
             string id = kv.Key.ToString();
             if (!r.Items.Add(id)) continue;
             added = true;
-            if (!s.firstItemScan) r.Event("item_first", r.Open?.run, new List<string> { "item:" + id }, "game", $"{{\"item\":{ExpJson.S(id)},\"count\":{kv.Value}{TileOnly()}}}");   // 기억 정비 R4: where it was first had
+            if (!s.firstItemScan) r.Event("item_first", r.Open?.run, new List<string> { "item:" + id }, "game", $"{{\"item\":{ExpJson.S(id)},\"count\":{kv.Value}{Here()}}}");   // where it was first had
         }
         s.firstItemScan = false;
         if (added) r.SaveState();

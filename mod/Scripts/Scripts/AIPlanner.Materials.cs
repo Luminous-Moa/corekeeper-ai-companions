@@ -15,13 +15,63 @@ using UnityEngine;
 
 public static partial class AIPlanner
 {
+    // Resolves the anchor tile, hand-craft flag, station id, and offscreen prefab button costs in a single pass.
+    internal static (int2? tile, bool isHand, ObjectID stationId, int baseOutput, List<(ObjectID id, int need)> unitCosts) ResolveCraftAnchor(
+        World server,
+        Entity player,
+        ObjectID iid,
+        string at,
+        Entity station,
+        Entity read,
+        int2? memTile,
+        ObjectID memStationId,
+        IEnumerable<AIMemory.Station> knownStations,
+        in AICraft.ButtonCostContext costCtx,
+        bool resolvePrefabCosts)
+    {
+        var em = server.EntityManager;
+        if (at == CraftStepRecipe.Hand)
+            return (AIBody.TileOf(AIBody.Pos(server, player)), true, ObjectID.None, 1, null);
+        if (station != Entity.Null && em.HasComponent<Unity.Transforms.LocalTransform>(station))
+        {
+            var sid = em.HasComponent<ObjectDataCD>(station) ? em.GetComponentData<ObjectDataCD>(station).objectID : memStationId;
+            return (AIBody.TileOf(em.GetComponentData<Unity.Transforms.LocalTransform>(station).Position), false, sid, 1, null);
+        }
+        if (at != null)
+        {
+            if (resolvePrefabCosts && memTile.HasValue && memStationId != ObjectID.None
+                && AICraft.TryPrefabUnitButtonCosts(server, player, memStationId, memTile.Value, iid, in costCtx, out int baseOut, out var costs))
+                return (memTile, false, memStationId, baseOut, costs);
+            return (memTile, false, memStationId, 1, null);
+        }
+        if (read != Entity.Null && em.HasComponent<Unity.Transforms.LocalTransform>(read))
+        {
+            var sid = em.HasComponent<ObjectDataCD>(read) ? em.GetComponentData<ObjectDataCD>(read).objectID : ObjectID.None;
+            return (AIBody.TileOf(em.GetComponentData<Unity.Transforms.LocalTransform>(read).Position), false, sid, 1, null);
+        }
+        var hand = AICraft.HandRecipes(server, player);
+        for (int i = 0; i < hand.Count; i++)
+            if (hand[i] == iid) return (AIBody.TileOf(AIBody.Pos(server, player)), true, ObjectID.None, 1, null);
+        if (knownStations != null)
+        {
+            foreach (var m in knownStations)
+            {
+                if (AICraft.TryPrefabUnitButtonCosts(server, player, m.id, m.tile, iid, in costCtx, out int baseOut, out var costs))
+                    return (m.tile, false, m.id, baseOut, resolvePrefabCosts ? costs : null);
+            }
+        }
+        return (null, false, ObjectID.None, 1, null);
+    }
+
     // ---- the world for one walk (the items the steps name, their recipes' materials, the smelt inputs of those)
     private static PlanWorld PlanWorldNow(World server, Entity player, IList<PlanStep> steps, AITunnel.MaterialPlans materialPlans = null)
     {
         AIBaseStockReader.ReadDue(server, "plan");
         var w = new PlanWorld { ChestRange = AICraft.CraftChestRange };
+        var costCtx = AICraft.CaptureButtonCostContext(server, player);
         var items = new HashSet<string>(StringComparer.Ordinal);
         var crafts = new Dictionary<string, PlanCraftCost>(StringComparer.Ordinal);
+        var craftAnchors = new Dictionary<string, (int2 tile, string baseId, bool isHand)>(StringComparer.Ordinal);
         var smelts = new Dictionary<string, PlanSmeltCost>(StringComparer.Ordinal);
         bool Id(string name, out ObjectID id) { id = ObjectID.None; return !string.IsNullOrEmpty(name) && name != "null" && AIBrain.TryItemPublic(name, out id, out _) && id != ObjectID.None; }
         PlanSmeltCost SmeltOf(string output, string where)
@@ -45,37 +95,50 @@ public static partial class AIPlanner
             if (Id(item, out var iid))
             {
                 int2? memTile = null;
+                ObjectID memStationId = ObjectID.None;
                 string at = AILifeGoalForm.Text(where);
-                // 사용자 플레이 3 B① (t=571.2 Grok: craft CopperMiningPick with no where, CopperWorkbench 5.1 tiles in view, ore 6 in the
-                // bag — read as '레시피 추정', so P2 put no smelt in and C5 found no way): the real recipe where the step will be
-                // made, also with no where and also when the materials are short (AICraft.StepRecipe); an estimate only when
-                // nothing in view can be read
+                var knownStations = AICraft.KnownMemoryAndBaseStations(AIBody.Pos(server, player));
+                // Reads the live recipe at the step's station when in view, or falls back to recalled/prefab recipe before estimating.
                 var sel = AICraft.StepRecipe(server, player, iid, at, out Entity read);
-                Entity station = at != null && at != CraftStepRecipe.Hand ? read : Entity.Null;   // the chests beside the named station (no where: the bag alone, as before)
+                Entity station = at != null && at != CraftStepRecipe.Hand ? read : Entity.Null;
                 if (at != null && at != CraftStepRecipe.Hand && station == Entity.Null)
-                    foreach (var m in AICraft.KnownMemoryAndBaseStations(AIBody.Pos(server, player))) if (AIPlaces.ObjectId("station", m.id.ToString(), m.tile.x, m.tile.y) == at) { memTile = m.tile; break; }
+                    foreach (var m in knownStations) if (AIPlaces.ObjectId("station", m.id.ToString(), m.tile.x, m.tile.y) == at) { memTile = m.tile; memStationId = m.id; break; }
+                // Resolve the craft anchor tile, station id, and offscreen prefab button costs in one pass.
+                var resolved = ResolveCraftAnchor(server, player, iid, at, station, read, memTile, memStationId, knownStations, in costCtx, resolvePrefabCosts: sel == null);
                 c = new PlanCraftCost();
                 PlanCraftCost seenBefore = null;
                 if (sel != null)
                 {
                     foreach (var x in sel.Costs) c.Costs.Add((x.id.ToString(), x.need));
                     c.OutPerCall = Math.Max(1, sel.BaseOutput);
-                    S._recipeSeen.Note(item, at, c);   // K3 실기 결함 2: kept for when the station is out of view
+                    S._recipeSeen.Note(item, at, c);
                 }
-                else if ((seenBefore = S._recipeSeen.Recall(item, at)) != null) c = seenBefore;   // K3 실기 결함 2: the recipe read at that station before (not an estimate: P2 / C5 fill it)
+                else if ((seenBefore = S._recipeSeen.Recall(item, at)) != null) c = seenBefore;
+                else if (resolved.unitCosts != null)
+                {
+                    foreach (var x in resolved.unitCosts) c.Costs.Add((x.id.ToString(), x.need));
+                    c.OutPerCall = Math.Max(1, resolved.baseOutput);
+                }
                 else
                 {
                     foreach (var x in AICraft.Materials(server, player, iid, 1)) c.Costs.Add((x.id.ToString(), x.need));
                     c.Estimated = true;
                 }
-                // the chests the button draws from beside the named station (the report's chest stock; no where: the bag alone, as before)
-                var em = server.EntityManager;
-                int2? nearAt = station != Entity.Null && em.HasComponent<Unity.Transforms.LocalTransform>(station) ? AIBody.TileOf(em.GetComponentData<Unity.Transforms.LocalTransform>(station).Position) : memTile;
-                var nearPart = nearAt.HasValue ? AIChestStock.Near(nearAt.Value, at, AIStockScope.NearKind.Craft) : null;
+                int2? nearAt = resolved.tile;
+                bool isHand = resolved.isHand;
+                if (nearAt.HasValue)
+                    craftAnchors[k] = (nearAt.Value, AIChestStock.BaseIdAt(nearAt.Value.x, nearAt.Value.y), isHand);
+                string nearKey = AIPlanMaterials.CraftNearWhere(where, nearAt.HasValue ? (int?)nearAt.Value.x : null, nearAt.HasValue ? (int?)nearAt.Value.y : null);
+                var nearPart = !nearAt.HasValue ? null
+                    : isHand ? AIChestStock.Near(nearAt.Value, CraftStepRecipe.Hand, AIStockScope.NearKind.Hand)
+                    : AIChestStock.Near(nearAt.Value, at, AIStockScope.NearKind.Craft);
                 foreach (var x in c.Costs)
                 {
                     items.Add(x.item);
-                    w.NearStation[(where ?? "") + "|" + x.item] = nearPart != null ? nearPart.Count(x.item) : 0;
+                    if (nearKey == (where ?? ""))
+                        w.NearStation[(where ?? "") + "|" + x.item] = nearPart != null ? nearPart.Count(x.item) : 0;
+                    else
+                        w.NearStation[nearKey + "|" + x.item] = nearPart != null ? nearPart.Count(x.item) : 0;
                 }
             }
             crafts[k] = c; return c;
@@ -146,6 +209,30 @@ public static partial class AIPlanner
         };
         w.ByCode = st => st != null && (S.Plan.ByCode.Contains(st.Origin) || st.Origin.WhereByCode);
         w.Craft = (item, where) => CraftOf(item, where);
+        w.CraftAnchorTile = (item, where) =>
+            craftAnchors.TryGetValue((item ?? "") + "|" + (where ?? ""), out var a) ? ((int, int)?)(a.tile.x, a.tile.y) : null;
+        w.CraftIsHand = (item, where) =>
+            craftAnchors.TryGetValue((item ?? "") + "|" + (where ?? ""), out var a) ? a.isHand : where == CraftStepRecipe.Hand;
+        w.CraftChestAllowed = (step, chest) =>
+        {
+            if (step == null || chest == null) return false;
+            if (!craftAnchors.TryGetValue((step.Item ?? "") + "|" + (step.Where ?? ""), out var a) || string.IsNullOrEmpty(a.baseId)) return false;
+            return AIChestStock.BaseIdAt(chest.X, chest.Y) == a.baseId;
+        };
+        w.CraftBagFits = (step, takes, outputCount) =>
+        {
+            if (step == null || !Id(step.Item, out var outId)) return true;
+            var list = new List<(ObjectID id, int count)>(takes?.Count ?? 0);
+            if (takes != null)
+            {
+                for (int ti = 0; ti < takes.Count; ti++)
+                {
+                    if (Id(takes[ti].item, out var mid) && takes[ti].count > 0)
+                        list.Add((mid, takes[ti].count));
+                }
+            }
+            return AIInventory.CraftBagFitsTakes(server, player, outId, list, outputCount);
+        };
         w.Smelt = (output, where) => SmeltOf(output, where);
         w.Grave = where => GraveLost(where);
         w.Ground = FacilityGround;

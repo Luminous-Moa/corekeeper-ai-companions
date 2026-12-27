@@ -269,29 +269,27 @@ public static partial class AIBrain
                 // vein try (attempts bounded to twice the direct count)
                 List<(int2 p, AIMemory.Ore o)> ores;
                 using (AIFrameProf.S("cand.mem.list")) ores = AIMemory.RememberedOres(o.pos, ObjectID.None, 0);   // nearest first   // 모드성능2 R0: the list and the veins apart
-                var veinOf = new Dictionary<int2, int>();
-                using (AIFrameProf.S("cand.mem.veins"))
-                {
-                    var veins = AIGatheringRules.Components(ores, v => v.o.ore.ToString(), v => v.p.x, v => v.p.y);
-                    for (int vi = 0; vi < veins.Count; vi++) foreach (var v in veins[vi]) veinOf[v.p] = vi;
-                }
+                int[] veins;   // the vein of each ore
+                using (AIFrameProf.S("cand.mem.veins")) veins = AIGatheringRules.ComponentIds(ores, v => (int)v.o.ore, v => v.p.x, v => v.p.y);
                 var veinDone = new HashSet<int>();
-                foreach (var r in ores)
+                for (int oi = 0; oi < ores.Count; oi++)
                 {
-                    string k = $"dig:{r.p.x},{r.p.y}";
+                    var r = ores[oi];
+                    var words = AIMemory.WordsOf(r.p, r.o.ore);
+                    string k = words.Key;
                     if (k == curKey) continue;
                     Action<TunnelPlan, string> complete = (plan, why) =>
                     {
                     if (plan == null) { blocks.Add($"기억한 광석 ({r.p.x},{r.p.y}): {why}"); if (gatherOre && r.o.ore == wantedFirst && why.Contains("도구 부족") && AITunnel.LastToolShortRed > 0) toolRed = MinRed(toolRed, AITunnel.LastToolShortRed); return; }
-                    lRemember.Add(new AICandidate { kind = "dig", key = k, tile = r.p, digWall = true, targetLabel = $"기억한 광석 {r.o.ore}", itemId = r.o.ore, progress = gatherOre && wanted.Contains(r.o.ore),
+                    lRemember.Add(new AICandidate { kind = "dig", key = k, tile = r.p, digWall = true, targetLabel = words.Target, itemId = r.o.ore, progress = gatherOre && wanted.Contains(r.o.ore),
                         seenAgo = AIMemory.Ago(r.o.seenUnix) });
                     };
-                    bool goalOre = wanted.Contains(r.o.ore) || extraItems.Contains(r.o.ore.ToString());
+                    bool goalOre = wanted.Contains(r.o.ore) || extraItems.Contains(words.Item);
                     // review 작은 것 4 (2026-11-08): direct routes only for a gather / craft step (follow, explore and others keep
                     // remembered ores in the list), and one per vein: an ore next to one already made direct is the same walk
                     bool stepUsesOres = AIFieldChoices.StepGathers(Goal.kind);   // D6: a smelt put short of ore too
-                    int vein = veinOf.TryGetValue(r.p, out int vv) ? vv : -1;
-                    bool veinTaken = vein >= 0 && veinDone.Contains(vein);
+                    int vein = veins[oi];
+                    bool veinTaken = veinDone.Contains(vein);
                     // 채집 스크립트 (실기 1 B1): while the script decides, an ore whose way was not found from about here (or a far walk's
                     // stop) is not tried again (the tries go to the next ones) — the member's failure memory (AIWayLayer.Memory)
                     if (stepUsesOres && goalOre && !veinTaken && direct < DirectGoalOres && attempts < DirectGoalOres * 2 + moreAttempts && !(AIBrain.GatherScriptInCharge && AIWayLayer.Memory.PlanNoneOut(r.p, alsoTrip: true)))
@@ -301,11 +299,11 @@ public static partial class AIBrain
                         var p = PlanC(server, player, r.p, out string pwhy);
                         var says = AIWayLayer.Memory.PlanResult(r.p, p, k, ref pwhy);
                         if (says == WayPlanSays.None) p = null;   // a pocket's first leg is no way
-                        if (p != null) { direct++; if (vein >= 0) veinDone.Add(vein); }
+                        if (p != null) { direct++; veinDone.Add(vein); }
                         complete(p, pwhy);   // a failed route is a block note; the vein's next tile may still try
                         AIWayLayer.Memory.Planned(r.p, says, pwhy, k);
                     }
-                    else DeferRoute(k, r.p, $"기억한 광석 {r.o.ore} ({r.p.x},{r.p.y})", complete, pending: !veinTaken);
+                    else DeferRoute(k, r.p, words.Label, complete, pending: !veinTaken);
                     yield return 0;
                 }
             }

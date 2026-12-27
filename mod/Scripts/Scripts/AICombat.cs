@@ -367,6 +367,7 @@ public static partial class AIVitals
         catch (Exception e) { AIPlayerSpikeMod.LogError("vitals: down loss failed", e); }
         var items = new List<string>(); foreach (var kv in l.Items) items.Add($"{kv.Key} {kv.Value}");
         AIPlayerSpikeMod.Log($"VITALS: down #{l.Down} lost from the bag: [{string.Join(", ", items)}]; grave {(l.GraveFound ? $"at ({l.GraveX},{l.GraveZ}) entity {gid}" : "not found")}{(earlier > 0 ? $" ({earlier} earlier own grave(s) there skipped)" : "")}");
+        AIExperience.DownLost(server, player, l, S.Graves.TryGetValue(l, out var grave) ? grave : Entity.Null);
         AIDownLossRules.Add(S.Losses, l);
         // 잃은 광석 (2026-11-13): the running gather step's secured count loses what the down took of it, until it comes back
         try { AIExpedition.DownLoss(l.Items); } catch (Exception e) { AIPlayerSpikeMod.LogError("vitals: goal count after the down failed", e); }
@@ -382,11 +383,12 @@ public static partial class AIVitals
         foreach (var kv in S.Graves)
         {
             var l = kv.Key;
-            if (l.Gone) continue;
-            if (!AIVision.CanSee(pos, new float2(l.GraveX, l.GraveZ))) continue;
+            if (l.Gone || !AIVision.CanSee(pos, new float2(l.GraveX, l.GraveZ))) continue;
             bool there = em.Exists(kv.Value) && em.HasComponent<PlayerGraveCD>(kv.Value) && (!em.HasComponent<HealthCD>(kv.Value) || em.GetComponentData<HealthCD>(kv.Value).health > 0);
-            if (there) l.GraveSeen = now;
-            else { l.Gone = true; l.GoneAt = now; AIPlayerSpikeMod.Log($"VITALS: the grave of down #{l.Down} at ({l.GraveX},{l.GraveZ}) is no longer there"); if (AIAgent.Cur != null) AIPlanner.OnCoopGraveOpened(AIAgent.Cur.Id, l.GraveX, l.GraveZ, now); }
+            if (there) { l.GraveSeen = now; continue; }
+            l.Gone = true; l.GoneAt = now;
+            AIPlayerSpikeMod.Log($"VITALS: the grave of down #{l.Down} at ({l.GraveX},{l.GraveZ}) is no longer there");
+            if (AIAgent.Cur != null) AIPlanner.OnCoopGraveOpened(AIAgent.Cur.Id, l.GraveX, l.GraveZ, now, AIDownLossRules.GraveId(kv.Value.Index, kv.Value.Version).ToString(), confirmedOpened: AIBody.Current is BreakSkill bk && bk.Status == SkillStatus.Running && bk.IsGrave);
         }
     }
 
@@ -626,6 +628,7 @@ public static partial class AIVitals
             _down = false;
             AIPlayerSpikeMod.Log($"VITALS: stood up again after {now - _downAt:F1}s at ({pos.x:F1},{pos.z:F1}) health {h.health}/{h.maxHealth} hunger {hunger}");
             LossAtStandUp(server, player, now, pos);   // 실기 D9: before the back_up report, which carries it
+            AIPlanner.UnusedMatch(server, player);   // the gear left in the grave: its records end
             AIPlanner.OnBackUp(server, player);
         }
         _prevHp = h.health;
@@ -1327,7 +1330,7 @@ public static class AIItems
         var em = server.EntityManager;
         var buf = em.GetBuffer<ContainedObjectsBuffer>(player);
         int at = -1;
-        for (int i = 0; i < buf.Length; i++) if (buf[i].objectID == id && buf[i].variation == variation) { at = i; break; }
+        for (int i = 0; i < buf.Length; i++) if (buf[i].objectID == id && buf[i].variation == variation && AIInventory.Can(server, player, i, SlotAct.Whole)) { at = i; break; }
         if (at < 0) return -1;
         if (at < 10) return at;
         int hot = -1;

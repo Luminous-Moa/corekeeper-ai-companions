@@ -24,6 +24,7 @@ public static partial class AIShare
                 return;
             }
             Board.Sort = AIChestReport.View(rows, roles, hostEvent);
+            if (Board.Sort != null) Board.Sort.UnusedGear = AIPlanner.UnusedGearByChest();
             if (Board.Sort == null && hostEvent) Board.Sort = new ChestTeamView { HostEvent = true };
         }
         catch (Exception e) { Board.Sort = null; AIPlayerSpikeMod.LogError("chestsort: the report's roles failed (team.base as before)", e); }

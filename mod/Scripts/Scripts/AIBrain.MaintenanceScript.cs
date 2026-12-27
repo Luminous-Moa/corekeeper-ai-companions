@@ -143,6 +143,9 @@ public static partial class AIBrain
         return cur != null && cur.Status == SkillStatus.Running && IsMaintWorkSkill(cur);
     }
 
+    // A maintenance request or an errand for its materials runs now.
+    internal static bool MaintWorkRunning => IsRunningMaintWorkSkill();
+
     // Registers the maintenance area into AIDestApproach via the partial hook without modifying AIBrain.DestApproach.cs.
     static partial void RegisterExtraDestApproachAreas()
     {
@@ -219,6 +222,10 @@ public static partial class AIBrain
             hasFacilityAccessBlock: facilityAccess, directFailActId: directActId, liveNoPath: liveNoPath);
     }
 
+    // that row of this maintenance goal rests now (it failed a moment ago)
+    internal static bool MaintenanceRowRests(string key, float now)
+        => _mtsRuns.TryGetValue(AIAgent.Cur?.Id ?? "", out var run) && run.St != null && run.GoalRev == AIGoals.GoalRevision && run.St.Excluded(key, now);
+
     // The chest errand of this maintenance goal that failed last (null: none); item: what it went for.
     internal static ChestBlock LastScrapFailure(out string item)
     {
@@ -226,7 +233,7 @@ public static partial class AIBrain
         var run = MtsRun;
         if (run.GoalRev != AIGoals.GoalRevision || !AIBase.ErrandFailedFor(Goal)
             || AIBase.ErrandFailKey != run.St?.LastDiscardOrFailKey
-            || AIBase.ErrandFailMode != "errand_take" || !AIMaintenance.IsFetchItem(AIBase.ErrandFailItem)) return null;
+            || AIBase.ErrandFailMode != "errand_take" || Goal.from != "unused" && !AIMaintenance.IsFetchItem(AIBase.ErrandFailItem)) return null;
         item = AIBase.ErrandFailItem.ToString();
         var t = AIBase.ErrandFailTile;
         return ChestBlock.FromErrand(AIBase.ErrandFailKind,

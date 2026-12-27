@@ -44,6 +44,7 @@ public class RootSkill : AISkill
         if (_slot < 0) { Status = SkillStatus.Failed; Reason = AIBody.CanHold(server, player, true, out _, out string noHold, wall: false) ? "손에 들 빈 칸이나 곡괭이가 없음" : noHold; return false; }
         _tool = tool;
         Facts.Add($"target=bigRoot ({_t.x},{_t.y}) tool={tool}");
+        AIDeathWatch.Breaking(_t, TileType.bigRoot);
         _pre = RootPull.Near(server, _t);   // rootfast
         _rec = RootPull.Begin(server, player, _t, now);   // rootfast: the timing record (never throws: a failure is logged, the cut goes on unrecorded)
         return true;
@@ -178,6 +179,7 @@ internal static class RootPull   // rootfast
     private static Entity Of(long id) => new Entity { Index = (int)(id >> 32), Version = (int)(uint)(id & 0xffffffffL) };
     // 검수 F2: the pull as the game keeps it — only IsBeingPickedUp toward me is flying in; ForcePickUp is not checked yet
     internal static AIRootFast.Pull PullOf(PickUpItemCD p, Entity player) => AIRootFast.PullOf(p.targetEntity == player, p.state == PickUpItemState.ForcePickUp, p.state == PickUpItemState.IsBeingPickedUp);
+    internal static bool IsClaimed(AIAgent a, Entity e) => BreakSkill.PeekRootClaimed(a, Id(e));
 
     // the dropped items within 3 tiles of a root when its cut starts: none of them comes out of this cut
     internal static HashSet<long> Near(World server, int2 t)
@@ -383,6 +385,11 @@ public class BreakSkill : AISkill
     private static State StateOf(AIAgent a) => a.Get<State>(AISlot.BreakSkill);
     private static State S => StateOf(AIAgent.Cur);
     internal static AIRootTimes RootTimes => S.RootTimes;   // rootfast
+    internal static bool PeekRootClaimed(AIAgent a, long id)
+    {
+        var s = a?.Peek<State>(AISlot.BreakSkill);
+        return s != null && s.RootTimes.Claimed(id);
+    }
 
     public static HashSet<Entity> NoDamage => S.NoDamage;   // legacy session state; current execution reports damage observations without adding exclusions
     private float _inRangeSince = -1f;
@@ -505,8 +512,9 @@ public class BreakSkill : AISkill
         _before = AIBody.InventoryCounts(server, player);
         _lastTp = p; try { _dropsBefore = DropsNear(server, player, p, out _, out _); } catch { _dropsBefore = new HashSet<Entity>(); }
         Facts.Add($"target={_id} at ({p.x:F1},{p.z:F1}) hp={_hp0} tool={tool}");
+        if (!_isPlayerGrave) AIDeathWatch.Breaking(_target);
         if (!_grave) _clock = new AIBreakStand.Clock(_hp0);
-        else { _lost = AIGrave.LostOf(_target, p); _player = player; }
+        else { _lost = AIGrave.LostOf(_target, p); _player = player; AIBrain.WakeEscortLeadersForGraveOpen(AIAgent.Cur); }
         return true;
     }
 
@@ -552,10 +560,10 @@ public class BreakSkill : AISkill
                         return BodyInput.Idle;
                     }
                     bool full = waitWhy == AIGraveRules.BagFullWhy;
-                    if (full) Facts.Add($"{AIGraveRules.BagFullWhy}: 못 들어온 잃은 물건은 무덤 칸 근처 바닥에 있음");
                     _opened = true;
                     AIGrave.SetWorld(server);
-                    AIGrave.Opened(_target, _lastTp, _lost, _before, after, waitWhy, full, _tidyEnd, _goneAt);
+                    if (AIGrave.Opened(_target, _lastTp, _lost, _before, after, waitWhy, full, _tidyEnd, _goneAt))
+                        Facts.Add($"{AIGraveRules.BagFullWhy}: 못 들어온 잃은 물건은 무덤 칸 근처 바닥에 있음");
                 }
                 if (!_fromRecoverGrave && !_noRoom && !AIGraveRules.LostKnown(_lost) && !BagChanged(_before, after) && now - _goneAt < 3f)
                     return BodyInput.Idle;
@@ -749,5 +757,6 @@ public class BreakSkill : AISkill
             AIGrave.SetWorld(server);
             AIGrave.SkillCut(server, _player, _target, _lastTp, _lost, _before, UnityEngine.Time.realtimeSinceStartup, _tidied && !sortCut, _waitFrom, _riseAt, _recUnits, _tidyEnd, End == SkillEnd.Down, _lastAfter, _noRoom, _goneAt);
         }
+        if (_grave) AIBrain.WakeEscortLeadersForGraveOpen(AIAgent.Cur);
     }
 }

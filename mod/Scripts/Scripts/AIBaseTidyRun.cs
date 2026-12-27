@@ -490,7 +490,25 @@ public static class AIBaseTidyRun
     internal static void Off(BasePlanMove m) { if (AIBasePlanMove.FromItsTile(m)) AIPlacedObjectBook.Moved(m.EntX, m.EntY, m.Item); }
 
     // the host told once (a lost or stuck object, a neighbour hit, a duplicate): the member says it
-    internal static void Tell(string line) { try { var a = AIAgent.Cur; if (a != null) AIPlanner.SayFor(a, line); } catch (Exception e) { AIPlayerSpikeMod.LogError("baseplan: move notice failed", e); } }
+    // The member at work says it, else one that has joined; with nobody in the world yet it waits for the first (TellUntold).
+    internal static void Tell(string line)
+    {
+        try
+        {
+            var a = AIAgent.InScope;
+            if (a == null || !AIPlayerSpikeMod.IsJoined(a)) a = Array.Find(AIAgent.All, AIPlayerSpikeMod.IsJoined);
+            if (a != null) AIPlanner.SayFor(a, line); else _untold.Add(line);
+        }
+        catch (Exception e) { AIPlayerSpikeMod.LogError("baseplan: move notice failed", e); }
+    }
+    private static readonly List<string> _untold = new List<string>();
+    internal static void TellUntold()
+    {
+        if (_untold.Count == 0 || !Array.Exists(AIAgent.All, AIPlayerSpikeMod.IsJoined)) return;
+        var l = _untold.ToArray(); _untold.Clear();
+        foreach (var line in l) Tell(line);
+    }
+    internal static void ForgetUntold() => _untold.Clear();
 }
 
 /// <summary>

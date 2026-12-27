@@ -465,6 +465,44 @@ public static class AIDoorPass
     public static bool IsOpen(int variation) => variation == 1 || variation == 3;
     // open/closed unified across door kinds (manual uses variation; electrical/key-locked uses ECS stateOpen)
     public static bool IsOpen(DoorKind kind, int variation, bool stateOpen) => kind == DoorKind.Manual ? IsOpen(variation) : stateOpen;
+    // Key-locked doors that replace themselves with another prefab on unlock are closed while this entity exists.
+    public static bool IsContainingObjectDoorOpen(int variation, int variationToChangeTo, bool reinstantiatesToNewObject)
+        => !reinstantiatesToNewObject && variation == variationToChangeTo;
+    // Trigger-reach walkability: in view uses live walkability excluding live blocking objects; outside view uses only observed walkability.
+    public static bool CanWalkTriggerReachTile(bool inView, bool liveWalkable, bool liveBlockedByObject, bool observedWalkable)
+        => inView ? (liveWalkable && !liveBlockedByObject) : observedWalkable;
+    // Formats factual circuit clues for an electrical door within observed view bounds.
+    public static string FormatAutoCircuitNote(
+        bool isPowered, bool isIndestructible,
+        bool hasReachTrig, int trigX, int trigY,
+        bool hasUnreachTrig, int unreachX, int unreachY, bool unreachUncertain,
+        bool hasSwitch, int switchX, int switchY, bool switchOff,
+        bool hasSource, int sourceX, int sourceY,
+        bool circuitStoppedAtViewEdge)
+    {
+        var parts = new List<string>(5);
+        parts.Add(isPowered ? "전원 켜짐" : "전원 꺼짐");
+        if (hasReachTrig)
+            parts.Add($"근접 감지기 ({trigX},{trigY})");
+        else if (hasUnreachTrig)
+            parts.Add(unreachUncertain
+                ? $"근접 감지기 ({unreachX},{unreachY}) 접근 불가(막힘 또는 미관측)"
+                : $"근접 감지기 ({unreachX},{unreachY}) 현재 쪽에서 도달 불가");
+        if (hasSwitch)
+        {
+            parts.Add($"연결된 스위치 ({switchX},{switchY}) {(switchOff ? "꺼짐" : "켜짐")}");
+            if (!isPowered && !switchOff && !hasSource && circuitStoppedAtViewEdge)
+                parts.Add("회로 탐색이 시야 경계에서 중단됨");
+        }
+        else if (!isPowered)
+        {
+            if (hasSource) parts.Add($"전원 ({sourceX},{sourceY})");
+            else if (circuitStoppedAtViewEdge) parts.Add("시야 안에서 확인된 전원 없음(회로 탐색이 시야 경계에서 중단됨)");
+            else parts.Add("연결된 전원 없음");
+        }
+        if (isIndestructible) parts.Add("보호 구역");
+        return string.Join(", ", parts);
+    }
     // the passage axis of a door: manual variation 0/1 horizontal (passage N-S), 2/3 vertical (passage E-W);
     // electrical door variation 0 horizontal (passage N-S), 1 vertical (passage E-W)
     public static bool PassageEastWest(int variation) => variation == 2 || variation == 3;
@@ -522,9 +560,7 @@ public static class AIDoorPass
     public static bool DoorOpenToo(bool doors, bool passDoor, bool ownDoor) => doors && passDoor && !ownDoor;
     // 이동 문 고침 review-1 R2 · R3: the way door search's bounds and its doors. It runs only when a closed door it may pass is there
     // now (WaySearchWanted); its doors are a set taken once (DoorsNow: the doors present now — a door object at the tile — within
-    // WayDoorRange of the AI that PassDoorTile accepts; a door only remembered, gone since, is none); it takes at most
-    // WayDoorMaxCells cells off its queue (AIWalkStep's guard; ~ the open cells within WayDoorRange)
-    public const int WayDoorMaxCells = 6000;
+    // WayDoorRange of the AI that PassDoorTile accepts; a door only remembered, gone since, is none)
     public const int WayDoorRange = 80;
     public static HashSet<(int x, int y)> DoorsNow(IEnumerable<(int x, int y)> present, Func<(int x, int y), bool> pass)
     {

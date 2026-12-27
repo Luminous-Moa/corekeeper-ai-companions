@@ -152,7 +152,7 @@ export function oneObject(raw) {
   try { return { obj: JSON.parse(tabsInStrings(found)), why: '' }; } catch (e) { return { obj: null, why: `JSON 값을 읽지 못함 (${String(e.message).slice(0, 60)})` }; }
 }
 
-// deps from bridge.mjs: member table, config, llm table, call(member, sys, turn, sec, opts), busy set, preflight, judge log.
+// deps from bridge.mjs: member table, config, llm table, call(member, sys, turn, {timeoutSec, ...}), busy set, preflight, judge log.
 export function createJudge({ MEMBERS, cfg, table = null, call, busy, preflight, log }) {
   return async function judge(body, recvAt = Date.now(), aborted = () => false) {
     const member = body?.member || 'claude';
@@ -177,13 +177,14 @@ export function createJudge({ MEMBERS, cfg, table = null, call, busy, preflight,
       if (!m.subscriptionOk) return errAuth(cli, m);
       const turn = body.map_text;
       const callOpts = {
+        timeoutSec,
         tag: `judge:${member}`,
         noSeed: true,
         ...(effort ? { effort } : {}),
         ...(turnPrefix ? { turnPrefix } : {}),
         ...(body.map_hash ? { cacheKeyHint: body.map_hash } : {}),
       };
-      const req = call(member, sys, turn, timeoutSec, callOpts);
+      const req = call(member, sys, turn, callOpts);
       // Backup timeout past the LLM layer's 2 s child-close grace so the layer's own timeout resolves first.
       const limit = new Promise((res) => { timer = setTimeout(() => res({ ok: false, text: '', ms: timeoutSec * 1000, detail: `judge timeout after ${timeoutSec} s` }), timeoutSec * 1000 + 3000); });
       const r = (await Promise.race([Promise.resolve(req).catch((e) => ({ ok: false, text: '', ms: 0, detail: String(e?.message || e) })), limit])) || { ok: false, text: '', detail: 'no result' };

@@ -21,7 +21,7 @@ public sealed class AIInventoryMove
     internal bool ReceivesInBag => mode == Take || mode == ForgeTake;
     internal bool IsFloorMove => mode == "drop" || mode == "give";
     internal bool UsesSingleSlotQuantity => swap || mode == "equip" || mode == "unequip" || mode == "hold" || mode == "use";
-    public int preset = -1;  // mode "preset": the equipment preset index to switch to
+    public int preset = -1;  // equip: the equipment preset it goes into; -1: the worn gear
     // 상자 트리 재설계 (2026-11-10): a chest errand (mode errand_take / errand_store / errand_look / errand_sort /
     // errand_stack) names the remembered chest; the AI walks there, opens it, compares the memory, does the work, closes it
     public int2 errandTile;
@@ -31,7 +31,7 @@ public sealed class AIInventoryMove
     public int errandSlot = -1, errandDur = -1;   // 안 쓰는 물건 정리 X7b (design 5-2): a take of one marked chest slot (relative to the chest's start) and its durability (-1: by name, as before)
     public bool unconfirmedNamed;                 // true when a direct-named take opened an unconfirmed chest and may clamp down to available count
     public bool silentFailure;                    // background base-plan chest take: failures never overwrite active goal errands or upper recent_failures
-    public bool salvageTake;                      // batch salvage from:"unused": exact-slot recheck, skip UnusedTakenOut, non-hotbar dest, record receipt
+    public bool salvageTake;                      // batch salvage from:"unused": exact-slot recheck, its gear record stays 안씀, non-hotbar dest, record receipt
     public int salvageGoalRev;
     public InventoryStamp salvageStamp;
 

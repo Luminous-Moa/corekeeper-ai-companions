@@ -23,8 +23,21 @@ public sealed class FacilityPlace
     public bool Exact;                   // that tile (X, Y) alone
 }
 
-// a member's plan, running or held: its source and the place steps from the one it is at
-public sealed class FacilityPlan { public string Source = ""; public List<FacilityPlace> Places = new List<FacilityPlace>(); }
+// a pickup step a plan has left
+public sealed class FacilityPickup
+{
+    public int X, Y;
+}
+
+// a member's plan, running or held: its source and the place steps from the one it is at, plus active-only spill work
+public sealed class FacilityPlan
+{
+    public string Source = "";
+    public List<FacilityPlace> Places = new List<FacilityPlace>();
+    public string ActiveSource = "";
+    public List<FacilityPickup> ActivePickups = new List<FacilityPickup>();
+    public List<(int x, int y)> ActiveContentsTiles = new List<(int x, int y)>();
+}
 
 // the facility a blocked step needs: the one its where names, else every one that makes what it asks for
 public sealed class FacilityNeed
@@ -40,15 +53,44 @@ public sealed class FacilityNeed
 // What becomes of them says nothing of the placing.
 public sealed class FacilityPile
 {
-    public const float StillSeconds = 3f, MostSeconds = 15f;
+    public const float StillSeconds = 3f, MostSeconds = 15f, TidyWaitMaxSeconds = 6f;
     public readonly List<FacilityEvent> Chests = new List<FacilityEvent>();
     public readonly List<FacilityDrop> Drops = new List<FacilityDrop>();   // the reader's own objects
-    float _start, _still; int _left; bool _near;
+    float _start, _still, _tidyWaitStart = -1f, _tidyPendingStart = -1f; int _left; bool _near;
     public bool On { get; private set; }      // being picked up
     public bool Over { get; private set; }
+    public bool TidyWaited { get; private set; }
+    public bool WaitingTidy { get; private set; }
 
     /// <summary>Another chest put back (a goal of more than one): what was over goes on with its contents.</summary>
-    public void Add(FacilityEvent chest, List<FacilityDrop> drops) { Chests.Add(chest); Drops.AddRange(drops); On = Over = _near = false; }
+    public void Add(FacilityEvent chest, List<FacilityDrop> drops) { Chests.Add(chest); Drops.AddRange(drops); On = Over = _near = TidyWaited = WaitingTidy = false; _tidyWaitStart = _tidyPendingStart = -1f; }
+    /// <summary>Holds pickup timers while auto bag tidy runs (unlimited) or waits to start (up to TidyWaitMaxSeconds).</summary>
+    public bool WaitTidy(float now, bool running, bool startClock = true)
+    {
+        if (startClock && !On) { On = true; _start = _still = now; }
+        if (!WaitingTidy) { WaitingTidy = true; _tidyWaitStart = now; _tidyPendingStart = running ? -1f : now; }
+        if (running)
+        {
+            _tidyPendingStart = -1f;
+            return true;
+        }
+        if (_tidyPendingStart < 0f) _tidyPendingStart = now;
+        return now - _tidyPendingStart < TidyWaitMaxSeconds;
+    }
+    /// <summary>Resumes pickup timers after auto bag tidy completes, excluding tidy wait duration.</summary>
+    public void ResumeAfterTidy(float now)
+    {
+        if (!WaitingTidy) return;
+        if (On)
+        {
+            float paused = _tidyWaitStart >= 0f && now > _tidyWaitStart ? now - _tidyWaitStart : 0f;
+            _start += paused;
+            _still = now;
+        }
+        WaitingTidy = false;
+        TidyWaited = true;
+        _tidyWaitStart = _tidyPendingStart = -1f;
+    }
     /// <summary>Null: goes on (the first call starts it), else why it is over — End is the caller's. left: the drops that lie there and the
     /// bag takes; near: one of them is within the pickup reach (the still time runs from then on, not on the way to them).</summary>
     public string Look(float now, int left, bool near)
@@ -58,7 +100,7 @@ public sealed class FacilityPile
         _left = left; _near = near;
         return left == 0 ? "none left to pick up" : now - _still >= StillSeconds ? $"{left} left, none picked up for {StillSeconds:0}s" : now - _start >= MostSeconds ? $"{left} left after {MostSeconds:0}s" : null;
     }
-    public void End() { On = false; Over = true; }
+    public void End() { On = false; Over = true; WaitingTidy = false; _tidyWaitStart = _tidyPendingStart = -1f; }
 }
 
 public static class AIFacilityLines
@@ -73,18 +115,54 @@ public static class AIFacilityLines
 
     // ------------------------------------------------------------------ the words
 
-    /// <summary>The report's rows, by number (null: none). A facility the host has is left out while another one that does its work stands
+    /// <summary>The report's rows (gone + open spills), by number (null: none). A facility the host has is left out while another one that does its work stands
     /// in the same base.</summary>
     public static List<string> Lines(FacilityFacts f)
     {
-        List<string> l = null;
+        List<(int n, string line)> rows = null;
         foreach (var g in f.Book.Gone)
         {
             string id = f.BaseAt(g.X, g.Y);
             if (id == null || g.State == FacilityGone.Host && Another(f, id, g.Item)) continue;
-            (l ?? (l = new List<string>())).Add(Line(f, g));
+            (rows ?? (rows = new List<(int, string)>())).Add((g.N, Line(f, g)));
         }
-        return l;
+        if (f.Book.Spills.Count > 0)
+        {
+            var attr = AttributeSpillDrops(f.Book, f.Ground, f.ExcludeDrop);
+            foreach (var s in f.Book.Spills)
+            {
+                attr.TryGetValue(s.N, out var mine);
+                (rows ?? (rows = new List<(int, string)>())).Add((s.N, SpillLine(f, s, mine ?? new List<FacilityDrop>())));
+            }
+        }
+        if (rows == null) return null;
+        rows.Sort((a, b) => a.n.CompareTo(b.n));
+        return rows.ConvertAll(r => r.line);
+    }
+
+    public static string SpillLine(FacilityFacts f, FacilitySpill s, List<FacilityDrop> attributed)
+    {
+        string baseId = f.BaseAt(s.X, s.Y);
+        string baseWord = baseId == null ? "기지 밖" : f.BaseLabel(baseId);
+        bool sure = f.SpillSure != null ? f.SpillSure(s.X, s.Y) : f.TileSure != null && f.TileSure(s.X, s.Y);
+        var groundMap = new Dictionary<string, int>(StringComparer.Ordinal);
+        if (attributed != null)
+        {
+            foreach (var d in attributed)
+            {
+                if (d == null || d.Count <= 0) continue;
+                groundMap.TryGetValue(d.Item, out int cur);
+                groundMap[d.Item] = cur + d.Count;
+            }
+        }
+        bool known = sure && groundMap.Count > 0;
+        string body = known
+            ? $"{Key(s.N)} {s.Item} 내용물 — {baseWord} tile:{I(s.X)},{I(s.Y)} 상자는 다시 섰으나 안에 있던 것 중 {I(groundMap.Count)}종이 둘레 바닥에 남음({Contents(groundMap, BackItems)})."
+            : $"{Key(s.N)} {s.Item} 내용물 — {baseWord} tile:{I(s.X)},{I(s.Y)} 상자는 다시 섰으나 안에 있던 것({Contents(s.Items, LineItems)})의 바닥 잔존 여부는 아직 확인 못 함.";
+        string tail = s.ClaimBy != "" ? $" {s.ClaimBy}가 줍기를 맡음."
+            : s.LastWhy == FacilityGone.Ended ? (known ? $" 이전 {s.LastBy}의 줍기 계획이 끝났으나 바닥에 아직 남음. 줍기를 맡은 멤버: 없음." : $" 이전 {s.LastBy}의 줍기 계획이 끝남. 줍기를 맡은 멤버: 없음.")
+            : " 줍기를 맡은 멤버: 없음.";
+        return body + tail;
     }
     // another facility that does the work of item stands in the base: the same one, one whose list has it (Includes), a chest for a chest
     static bool Another(FacilityFacts f, string baseId, string item)
@@ -204,6 +282,14 @@ public static class AIFacilityLines
         if (ground != null) foreach (var d in ground) if (d.Item == item && Round(d, x, y)) n += d.Count;
         return n;
     }
+    /// <summary>Whether line is an open wait line for item in baseId that member may recover (unclaimed or claimed by member).</summary>
+    public static bool IsMemberWaitLine(FacilityGone line, string item, string baseId, string member, Func<int, int, string> baseOf)
+    {
+        return line != null && line.State == FacilityGone.Wait && line.Item == item
+            && (line.ClaimBy == "" || line.ClaimBy == member)
+            && baseId != null && (baseId == FacilityPlace.AnyBase || (baseOf != null && baseOf(line.X, line.Y) == baseId));
+    }
+
     /// <summary>The drops a place step of item in a base picks up when member's bag has none, each with its line: a drop is of the nearest line
     /// that waits for its item and has it round its tile — left out when that line is another base's or another member's plan has it.</summary>
     public static List<(FacilityDrop drop, FacilityGone line)> ForPlace(AIPlacedObjects book, List<FacilityDrop> ground, string item, string baseId, string member, Func<int, int, string> baseOf)
@@ -214,7 +300,7 @@ public static class AIFacilityLines
         foreach (var d in ground)
         {
             int i = d.Item == item ? Nearest(d, tiles) : -1; var line = i < 0 ? null : waits[i];
-            if (line != null && (line.ClaimBy == "" || line.ClaimBy == member) && baseOf(line.X, line.Y) == baseId) l.Add((d, line));
+            if (IsMemberWaitLine(line, item, baseId, member, baseOf)) l.Add((d, line));
         }
         return l;
     }
@@ -236,6 +322,107 @@ public static class AIFacilityLines
         return l;
     }
 
+    /// <summary>Attributes ground drops across unrecovered Gone wait lines (priority) and open Spills (by nearest tile within GroundTiles).</summary>
+    public static Dictionary<int, List<FacilityDrop>> AttributeSpillDrops(AIPlacedObjects book, List<FacilityDrop> ground, Func<FacilityDrop, bool> exclude = null)
+    {
+        var res = new Dictionary<int, List<FacilityDrop>>();
+        if (book == null || book.Spills.Count == 0) return res;
+        foreach (var s in book.Spills) res[s.N] = new List<FacilityDrop>();
+        if (ground == null || ground.Count == 0) return res;
+        foreach (var d in ground)
+        {
+            if (d == null || d.Count <= 0 || (exclude != null && exclude(d))) continue;
+            var tiles = new List<(int x, int y)>();
+            var owners = new List<int>();   // 0: Gone wait line, >0: Spill N
+            foreach (var g in book.Gone)
+            {
+                if (g.State == FacilityGone.Wait && (g.Item == d.Item || (g.Items != null && g.Items.ContainsKey(d.Item))))
+                {
+                    tiles.Add((g.X, g.Y));
+                    owners.Add(0);
+                }
+            }
+            foreach (var s in book.Spills)
+            {
+                if (s.Items != null && s.Items.ContainsKey(d.Item))
+                {
+                    tiles.Add((s.X, s.Y));
+                    owners.Add(s.N);
+                }
+            }
+            int idx = Nearest(d, tiles);
+            if (idx >= 0 && owners[idx] > 0) res[owners[idx]].Add(d);
+        }
+        return res;
+    }
+
+    /// <summary>Attributes ground drops to a candidate spill tile (x, y) using the same Gone-first + Spills competition rule.</summary>
+    public static List<FacilityDrop> AttributedGroundForCandidate(AIPlacedObjects book, List<FacilityDrop> ground, int x, int y, Dictionary<string, int> items, Func<FacilityDrop, bool> exclude = null)
+    {
+        var mine = new List<FacilityDrop>();
+        if (book == null || ground == null || ground.Count == 0 || items == null || items.Count == 0) return mine;
+        var existing = book.Spills.Find(s => s.X == x && s.Y == y);
+        foreach (var d in ground)
+        {
+            if (d == null || d.Count <= 0 || (exclude != null && exclude(d))) continue;
+            bool candHas = items.ContainsKey(d.Item) || (existing != null && existing.Items != null && existing.Items.ContainsKey(d.Item));
+            if (!candHas) continue;
+            var tiles = new List<(int x, int y)>();
+            var isCand = new List<bool>();
+            foreach (var g in book.Gone)
+            {
+                if (g.State == FacilityGone.Wait && (g.Item == d.Item || (g.Items != null && g.Items.ContainsKey(d.Item))))
+                {
+                    tiles.Add((g.X, g.Y));
+                    isCand.Add(false);
+                }
+            }
+            bool addedExisting = false;
+            foreach (var s in book.Spills)
+            {
+                if (ReferenceEquals(s, existing))
+                {
+                    tiles.Add((s.X, s.Y));
+                    isCand.Add(true);
+                    addedExisting = true;
+                }
+                else if (s.Items != null && s.Items.ContainsKey(d.Item))
+                {
+                    tiles.Add((s.X, s.Y));
+                    isCand.Add(false);
+                }
+            }
+            if (!addedExisting)
+            {
+                tiles.Add((x, y));
+                isCand.Add(true);
+            }
+            int idx = Nearest(d, tiles);
+            if (idx >= 0 && isCand[idx]) mine.Add(d);
+        }
+        return mine;
+    }
+
+    /// <summary>Returns attributed ground drops physically within GroundTiles of (x, y) across unclaimed or member-claimed spills.</summary>
+    public static List<FacilityDrop> SpillDropsInRange(AIPlacedObjects book, List<FacilityDrop> ground, int x, int y, string member, Func<FacilityDrop, bool> exclude = null)
+    {
+        var res = new List<FacilityDrop>();
+        if (book == null || book.Spills.Count == 0 || ground == null || ground.Count == 0) return res;
+        var attr = AttributeSpillDrops(book, ground, exclude);
+        foreach (var s in book.Spills)
+        {
+            if (s.ClaimBy != "" && s.ClaimBy != member) continue;
+            if (!attr.TryGetValue(s.N, out var mine)) continue;
+            foreach (var d in mine)
+            {
+                int tx = (int)Math.Round(d.X), ty = (int)Math.Round(d.Y);
+                if (Math.Abs(tx - x) <= GroundTiles && Math.Abs(ty - y) <= GroundTiles)
+                    res.Add(d);
+            }
+        }
+        return res;
+    }
+
     /// <summary>Which drops member goes for first when it places at (x, y): the one of that tile's own line, then those of the lines its plan has,
     /// then the others.</summary>
     public static int DropRank(FacilityGone line, string member, int x, int y) => line.X == x && line.Y == y ? 0 : line.ClaimBy != "" && line.ClaimBy == member ? 1 : 2;
@@ -245,14 +432,27 @@ public static class AIFacilityLines
     /// <summary>"f12" of an answer's gone (what: forget) from member, whose plan has these places from now on. Null: the line is gone (forgot:
     /// its event), else why nothing changed — a line its own plan puts back stays, too.</summary>
     public static string Answer(AIPlacedObjects book, int n, string member, List<FacilityPlace> places, Func<int, int, string> baseOf, out FacilityEvent forgot)
+        => Answer(book, n, member, places, null, baseOf, out forgot);
+
+    public static string Answer(AIPlacedObjects book, int n, string member, List<FacilityPlace> places, List<FacilityPickup> pickups, Func<int, int, string> baseOf, out FacilityEvent forgot)
     {
         forgot = null;
         var g = book.Gone.Find(l => l.N == n);
-        if (g == null) return $"gone {Key(n)}: 이미 정리됨";
-        if (g.ClaimBy != "" && g.ClaimBy != member) return $"gone {Key(n)}: {g.ClaimBy}의 계획에 놓기가 있음";
-        if (Assign(book.Gone, places, baseOf, l => l.ClaimBy == "" || l.ClaimBy == member).Contains(g)) return $"gone {Key(n)}: 네 계획에 이 시설의 놓기가 있어 지우지 않음";
-        book.Close(g);
-        forgot = new FacilityEvent { Kind = FacilityChange.Forgot, N = g.N, Item = g.Item, X = g.X, Y = g.Y, ToX = g.X, ToY = g.Y, Who = member };
+        if (g != null)
+        {
+            if (g.ClaimBy != "" && g.ClaimBy != member) return $"gone {Key(n)}: {g.ClaimBy}의 계획에 놓기가 있음";
+            if (places != null && Assign(book.Gone, places, baseOf, l => l.ClaimBy == "" || l.ClaimBy == member).Contains(g)) return $"gone {Key(n)}: 네 계획에 이 시설의 놓기가 있어 지우지 않음";
+            book.Close(g);
+            forgot = new FacilityEvent { Kind = FacilityChange.Forgot, N = g.N, Item = g.Item, X = g.X, Y = g.Y, ToX = g.X, ToY = g.Y, Who = member };
+            return null;
+        }
+        var s = book.Spills.Find(l => l.N == n);
+        if (s == null) return $"gone {Key(n)}: 이미 정리됨";
+        if (s.ClaimBy != "" && s.ClaimBy != member) return $"gone {Key(n)}: {s.ClaimBy}의 계획에 줍기가 있음";
+        if (pickups != null && AssignSpills(book.Spills, pickups, l => l.ClaimBy == "" || l.ClaimBy == member).Contains(s))
+            return $"gone {Key(n)}: 네 계획에 이 잔존 내용물 줍기가 있어 지우지 않음";
+        book.CloseSpill(s);
+        forgot = new FacilityEvent { Kind = FacilityChange.SpillForgot, N = s.N, Item = s.Item, Base = baseOf != null ? (baseOf(s.X, s.Y) ?? "") : "", X = s.X, Y = s.Y, ToX = s.X, ToY = s.Y, Chest = true, Who = member };
         return null;
     }
 
@@ -307,6 +507,56 @@ public static class AIFacilityLines
             if (g.ClaimBy == member && g.ClaimSrc == src) continue;
             g.ClaimBy = member; g.ClaimSrc = src;
             ev.Add(new FacilityEvent { Kind = FacilityChange.Claim, N = g.N, Item = g.Item, X = g.X, Y = g.Y, ToX = g.X, ToY = g.Y, Who = member });
+        }
+        return ev;
+    }
+
+    /// <summary>A plan's pickup step (null: another step or invalid tile where).</summary>
+    public static FacilityPickup PickupOf(PlanStep s)
+    {
+        if (s == null || s.Do != "pickup") return null;
+        if (!AIPlaces.Parse(s.Where, out var r, out _) || r == null || r.Kind != "tile") return null;
+        return new FacilityPickup { X = r.X, Y = r.Y };
+    }
+
+    /// <summary>Open spill lines matched by pickup steps (exact tile match).</summary>
+    public static List<FacilitySpill> AssignSpills(List<FacilitySpill> spills, List<FacilityPickup> pickups, Func<FacilitySpill, bool> may)
+    {
+        var got = new List<FacilitySpill>();
+        if (spills == null || pickups == null || spills.Count == 0 || pickups.Count == 0) return got;
+        for (int i = 0; i < pickups.Count; i++)
+        {
+            var p = pickups[i];
+            var own = spills.Find(s => s.X == p.X && s.Y == p.Y);
+            if (own != null && may(own) && !got.Contains(own)) got.Add(own);
+        }
+        return got;
+    }
+
+    /// <summary>Claims open spill lines for member's plan pickup steps (never taking another member's claim).</summary>
+    public static List<FacilityEvent> ClaimSpills(AIPlacedObjects book, string member, string src, List<FacilityPickup> pickups, Func<int, int, string> baseOf)
+    {
+        var ev = new List<FacilityEvent>();
+        if (book == null || string.IsNullOrEmpty(member) || pickups == null || pickups.Count == 0) return ev;
+        foreach (var s in AssignSpills(book.Spills, pickups, s => s.ClaimBy == "" || s.ClaimBy == member))
+        {
+            if (s.ClaimBy == member && s.ClaimSrc == src && s.LastWhy == "") continue;
+            s.ClaimBy = member;
+            s.ClaimSrc = src ?? "";
+            s.LastWhy = "";
+            ev.Add(new FacilityEvent
+            {
+                Kind = FacilityChange.SpillClaim,
+                N = s.N,
+                Item = s.Item,
+                Base = baseOf != null ? (baseOf(s.X, s.Y) ?? "") : "",
+                X = s.X,
+                Y = s.Y,
+                ToX = s.X,
+                ToY = s.Y,
+                Chest = true,
+                Who = member,
+            });
         }
         return ev;
     }

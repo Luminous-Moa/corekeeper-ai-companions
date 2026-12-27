@@ -161,6 +161,15 @@ public static class AIHazardStep
     public const float NonCombatRepeatWindowSeconds = 30f;
     public const int NonCombatRepeatMaxStreak = 3;
     public const float NonCombatRepeatLongCooldownSeconds = 30f;
+    public const float RangedClearMaxSeconds = 6.0f;
+    public const float RangedClearBlockedSeconds = 0.8f;
+    public const float RangedClearBoxedRetrySeconds = 2.0f;
+    public const float ProjDodgeMaxSeconds = 3.0f;
+    public const float GuardEvalCacheSeconds = 2.0f;
+    public const float ContHazardRetrySeconds = 0.6f;
+    public const float ContHazardBoxedRetrySeconds = 1.5f;
+    public const float ContHazardMaxSeconds = 2.0f;
+    public const float ContHazardClearHoldSeconds = 0.15f;
 
     static readonly KeepAwayFoe[] NoFoes = new KeepAwayFoe[0];
     static readonly (int dx, int dy)[] Dirs4 = { (1, 0), (-1, 0), (0, 1), (0, -1) };
@@ -191,7 +200,7 @@ public static class AIHazardStep
         return false;
     }
 
-    public static bool PickSafeStep((int x, int y) start, Func<int, int, bool> open, Func<int, int, bool> isDamageFloor, out (int x, int y) dest)
+    public static bool PickSafeStep((int x, int y) start, Func<int, int, bool> open, Func<int, int, bool> isDamageFloor, out (int x, int y) dest, bool requireSafe = false)
     {
         dest = start;
         if (open == null) return false;
@@ -258,6 +267,11 @@ public static class AIHazardStep
         }
 
         if (hasSafeBand) { dest = bestSafeBand; return true; }
+        if (requireSafe)
+        {
+            if (hasAnySafe) { dest = bestAnySafe; return true; }
+            return false;
+        }
         if (hasOpenBand) { dest = bestOpenBand; return true; }
         if (hasAnySafe) { dest = bestAnySafe; return true; }
         if (hasAny) { dest = bestAny; return true; }
@@ -306,6 +320,7 @@ public static class AIHazardStep
         public float LaneLen, LaneHalfW;
         public float Pad, Left;
         public int Hit;
+        public bool Blocked;
     }
 
     // how far a sidestep walks that is `pen` tiles deep in a tell
@@ -423,5 +438,387 @@ public static class AIHazardStep
         float dx = px - t.X, dy = py - t.Y;
         float d = (float)Math.Sqrt(dx * dx + dy * dy);
         return t.Radius - d;
+    }
+
+    public enum NonCombatDodgeKind { None = 0, Projectile = 1, Tell = 2 }
+
+    public struct NonCombatDodgeOut
+    {
+        public NonCombatDodgeKind Kind;
+        public float MoveX, MoveY;
+        public bool Hold;
+        public bool InTail;
+        public int ProjCount;
+        public int TellId;
+        public bool TellBlocked;
+    }
+
+    public struct UnguardedRangedFoe
+    {
+        public int EntityId;
+        public string Name;
+        public float X, Y;
+        public float Dist;
+        public float RangeMax;
+        public float Zone;
+    }
+
+    public sealed class RangedCoverScratch
+    {
+        public const int Half = 7;
+        public const int Side = Half * 2 + 1;
+        public const int MaxCells = Side * Side;
+        internal readonly int[] Dist = new int[MaxCells];
+        internal readonly int[] QueueX = new int[MaxCells];
+        internal readonly int[] QueueY = new int[MaxCells];
+        internal readonly int[] VisitedStamp = new int[MaxCells];
+        internal int Stamp;
+    }
+
+    // True when a living non-boss ranged foe is targeting a teammate in view, not guarded/helpable, and threatens checkPos.
+    public static bool IsUnguardedRangedHazard(
+        bool alive, bool isRanged, bool isBoss, bool targetsMe, bool recentlyHitMe,
+        bool targetsMateInView, bool isGuarding, bool canGuardHelp,
+        float distAtCheck, bool blockedAtCheck, float effRange, CombatScriptParams P)
+        => alive && isRanged && !isBoss && !targetsMe && !recentlyHitMe
+           && targetsMateInView && !isGuarding && !canGuardHelp
+           && AICombatFlee.RangedThreat(distAtCheck, blockedAtCheck, effRange, P);
+
+    public const int UnknownHitWeight = 9999;
+
+    [ThreadStatic]
+    private static List<int> _dodgeMet;
+
+    private static int NonCombatShotCost(
+        V2 me, V2 mv, float body, float walk, CombatGround g,
+        IReadOnlyList<LiveProjectile> projs, in RangeLiveOut liveOut,
+        Func<int, int> shotHitOf, List<int> met, float hitLagSec = 0f, float stepLook = 0.7f)
+    {
+        if (projs == null || projs.Count == 0) return 0;
+        met.Clear();
+        bool isStand = mv.x == 0f && mv.y == 0f;
+        bool safe = liveOut.Hold
+            ? (isStand || AICombatRange.LiveKeepsClear(me, mv, walk, body, projs, AICombatRange.HoldLook, met, hitLagSec))
+            : AICombatRange.LiveWalksOut(me, mv, body, walk, g, projs, liveOut, met, hitLagSec, stepLook);
+        if (safe) return 0;
+        if (met.Count == 0) return UnknownHitWeight;
+        long sum = 0;
+        for (int i = 0; i < met.Count; i++)
+        {
+            int h = shotHitOf != null ? shotHitOf(met[i]) : 0;
+            sum += h > 0 ? h : UnknownHitWeight;
+        }
+        return sum > int.MaxValue ? int.MaxValue : (int)sum;
+    }
+
+    // Combines live enemy projectiles and nearby attack tells in non-combat; avoids both when possible,
+    // else picks the candidate direction (including standing clear) minimizing remaining tell + projectile damage.
+    public static NonCombatDodgeOut PickNonCombatDodge(
+        float meX, float meY, float body, float walk, CombatGround g,
+        IReadOnlyList<LiveProjectile> projs, in RangeLiveOut liveOut, bool hasProj,
+        Func<int, int> shotHitOf,
+        IReadOnlyList<NonCombatTellThreat> tells, CombatScriptParams P, float hitLagSec = 0f)
+    {
+        var res = new NonCombatDodgeOut { TellId = -1 };
+        float tmx = 0f, tmy = 0f;
+        int tid = -1;
+        bool hasTell = tells != null && tells.Count > 0
+            && EvaluateNonCombatTellSidestep(meX, meY, tells, g, out tmx, out tmy, out tid);
+        bool tellBlocked = false;
+        float worstPen = 0f;
+        if (hasTell)
+        {
+            for (int i = 0; i < tells.Count; i++)
+            {
+                var t = tells[i];
+                if (t.EntityId == tid && t.Blocked) tellBlocked = true;
+                float pen = ThreatPenetration(meX, meY, t);
+                if (pen > worstPen) worstPen = pen;
+            }
+        }
+        if (!hasProj && !hasTell) return res;
+        if (hasProj && !hasTell)
+        {
+            res.Kind = NonCombatDodgeKind.Projectile;
+            res.MoveX = liveOut.Hold ? 0f : liveOut.MoveX;
+            res.MoveY = liveOut.Hold ? 0f : liveOut.MoveY;
+            res.Hold = liveOut.Hold;
+            res.InTail = liveOut.Hold && liveOut.InTail;
+            res.ProjCount = liveOut.Count;
+            return res;
+        }
+        if (!hasProj)
+        {
+            res.Kind = NonCombatDodgeKind.Tell;
+            res.MoveX = tmx;
+            res.MoveY = tmy;
+            res.TellId = tid;
+            res.TellBlocked = tellBlocked;
+            return res;
+        }
+
+        // Both projectile and attack tell are active: evaluate each candidate direction (including standing)
+        // by remaining tell damage + hitting projectile damage (unknown-damage projectile weighted highest).
+        var me = new V2(meX, meY);
+        var met = _dodgeMet ?? (_dodgeMet = new List<int>(8));
+        float baseL = (float)Math.Sqrt(tmx * tmx + tmy * tmy);
+        float baseX = baseL > 1e-4f ? tmx / baseL : 1f;
+        float baseY = baseL > 1e-4f ? tmy / baseL : 0f;
+        bool hasLiveMove = !liveOut.Hold && (liveOut.MoveX * liveOut.MoveX + liveOut.MoveY * liveOut.MoveY > 1e-6f);
+        int moveCands = TellAngles.Length + (hasLiveMove ? 1 : 0);
+        int totalCands = moveCands + 1;   // final candidate is (0, 0) stand
+
+        bool hasBest = false;
+        long bestDmg = long.MaxValue;
+        float bestTie = float.NegativeInfinity;
+        float bestX = 0f, bestY = 0f;
+        bool bestStand = true;
+        int bestTellCost = int.MaxValue, bestProjCost = int.MaxValue;
+        bool built = g != null && g.Built;
+
+        for (int k = 0; k < totalCands; k++)
+        {
+            bool isStand = k == moveCands;
+            float cx = 0f, cy = 0f;
+            float run = 0f;
+            if (!isStand)
+            {
+                if (k < TellAngles.Length)
+                {
+                    double rad = TellAngles[k] * Math.PI / 180.0;
+                    float cs = (float)Math.Cos(rad), sn = (float)Math.Sin(rad);
+                    cx = baseX * cs - baseY * sn;
+                    cy = baseX * sn + baseY * cs;
+                }
+                else
+                {
+                    cx = liveOut.MoveX;
+                    cy = liveOut.MoveY;
+                }
+                float cl = (float)Math.Sqrt(cx * cx + cy * cy);
+                if (cl < 1e-4f) continue;
+                cx /= cl; cy /= cl;
+                if (built && !g.StepOk(meX, meY, cx, cy, P.StepLook, out _, out _, out _)) continue;
+                run = built ? g.FreeRun(meX, meY, cx, cy, 4.0f) : 4.0f;
+            }
+
+            int tellCost = Remains(meX, meY, cx, cy, walk, 0f, g, tells, P);
+            int projCost = NonCombatShotCost(me, new V2(cx, cy), body, walk, g, projs, liveOut, shotHitOf, met, hitLagSec, P.StepLook);
+            long totalDmg = (long)tellCost + projCost;
+
+            float step = isStand ? 0f : Math.Min(run, TellStep(worstPen));
+            float ex = meX + cx * step, ey = meY + cy * step;
+            float maxEndPen = float.NegativeInfinity;
+            for (int j = 0; j < tells.Count; j++)
+            {
+                float pEnd = ThreatPenetration(ex, ey, tells[j]);
+                if (pEnd > maxEndPen) maxEndPen = pEnd;
+            }
+            bool clearsBothPad = !isStand && totalDmg == 0 && run >= 0.7f && maxEndPen < -0.25f;
+            float tie = (clearsBothPad ? 100f : 0f) - maxEndPen * 12f + Math.Min(run, 3.0f) * 2f - k * 0.25f;
+
+            if (!hasBest || totalDmg < bestDmg || (totalDmg == bestDmg && tie > bestTie))
+            {
+                hasBest = true;
+                bestDmg = totalDmg;
+                bestTie = tie;
+                bestX = cx;
+                bestY = cy;
+                bestStand = isStand;
+                bestTellCost = tellCost;
+                bestProjCost = projCost;
+            }
+        }
+
+        res.ProjCount = liveOut.Count;
+        res.TellId = tid;
+        res.TellBlocked = tellBlocked;
+        if (bestStand)
+        {
+            res.Kind = NonCombatDodgeKind.Projectile;
+            res.MoveX = 0f;
+            res.MoveY = 0f;
+            res.Hold = true;
+            return res;
+        }
+        res.MoveX = bestX;
+        res.MoveY = bestY;
+        res.Hold = false;
+        if (bestProjCost == 0 && bestTellCost == 0)
+            res.Kind = liveOut.Hold ? NonCombatDodgeKind.Tell : NonCombatDodgeKind.Projectile;
+        else if (bestProjCost == 0)
+            res.Kind = NonCombatDodgeKind.Projectile;
+        else if (bestTellCost == 0)
+            res.Kind = NonCombatDodgeKind.Tell;
+        else
+            res.Kind = bestProjCost <= bestTellCost ? NonCombatDodgeKind.Projectile : NonCombatDodgeKind.Tell;
+        return res;
+    }
+
+    // Evaluates 16 candidate directions plus standing (0, 0) against all nearby tells and live projectile cost.
+    public static bool PickSideTellDodge(
+        float meX, float meY, float awayX, float awayY,
+        float walk, float swingLeft, CombatGround g,
+        IReadOnlyList<NonCombatTellThreat> tells, Func<float, float, int> shotCost,
+        CombatScriptParams P, out float moveX, out float moveY)
+    {
+        moveX = 0f; moveY = 0f;
+        if (tells == null || tells.Count == 0) return false;
+        float al = (float)Math.Sqrt(awayX * awayX + awayY * awayY);
+        float bx = al > 1e-4f ? awayX / al : 1f;
+        float by = al > 1e-4f ? awayY / al : 0f;
+        bool built = g != null && g.Built;
+        float probeBase = Math.Max(1.0f, walk * 0.35f);
+
+        bool hasBest = false;
+        bool bestStepOk = false;
+        int bestLeft = int.MaxValue;
+        float bestPen = float.PositiveInfinity;
+        float bestRun = -1f;
+        int bestK = int.MaxValue;
+        float bestX = 0f, bestY = 0f;
+
+        for (int k = 0; k < AICombatMany.Ways; k++)
+        {
+            AICombatMany.Way(bx, by, k, out float wx, out float wy);
+            bool stepOk = !built || g.StepOk(meX, meY, wx, wy, P.StepLook, out _, out _, out _);
+            int left = Remains(meX, meY, wx, wy, walk, swingLeft, g, tells, P) + (shotCost != null ? shotCost(wx, wy) : 0);
+            float run = built ? g.FreeRun(meX, meY, wx, wy, 3.0f) : 3.0f;
+            float probe = Math.Min(run, probeBase);
+            float ex = meX + wx * probe, ey = meY + wy * probe;
+            float maxEndPen = float.NegativeInfinity;
+            for (int j = 0; j < tells.Count; j++)
+            {
+                float pEnd = ThreatPenetration(ex, ey, tells[j]);
+                if (pEnd > maxEndPen) maxEndPen = pEnd;
+            }
+
+            bool better = !hasBest
+                || (stepOk != bestStepOk ? stepOk
+                    : left != bestLeft ? left < bestLeft
+                    : Math.Abs(maxEndPen - bestPen) > 1e-3f ? maxEndPen < bestPen
+                    : Math.Abs(run - bestRun) > 1e-3f ? run > bestRun
+                    : k < bestK);
+            if (better)
+            {
+                hasBest = true;
+                bestStepOk = stepOk;
+                bestLeft = left;
+                bestPen = maxEndPen;
+                bestRun = run;
+                bestK = k;
+                bestX = wx;
+                bestY = wy;
+            }
+        }
+
+        int standLeft = Remains(meX, meY, 0f, 0f, walk, swingLeft, g, tells, P) + (shotCost != null ? shotCost(0f, 0f) : 0);
+        if (!hasBest || standLeft < bestLeft)
+        {
+            moveX = 0f; moveY = 0f;
+            return true;
+        }
+        if (bestStepOk || bestRun > 0.1f)
+        {
+            moveX = bestX; moveY = bestY;
+            return true;
+        }
+        return false;
+    }
+
+    // Zero-allocation 15x15 BFS finding the nearest open tile that breaks line-of-sight or exits range of all unguarded ranged foes.
+    public static bool PickRangedCoverStep<TReader>(
+        int startX, int startY, CombatGround g,
+        IReadOnlyList<UnguardedRangedFoe> foes, ref TReader fireReader,
+        RangedCoverScratch scratch, CombatScriptParams P,
+        out int destX, out int destY)
+        where TReader : struct, AICombatFire.IFireCellReader
+    {
+        destX = startX; destY = startY;
+        if (foes == null || foes.Count == 0 || scratch == null) return false;
+        const int half = RangedCoverScratch.Half;
+        const int side = RangedCoverScratch.Side;
+
+        int stamp = ++scratch.Stamp;
+        if (stamp <= 0)
+        {
+            Array.Clear(scratch.VisitedStamp, 0, scratch.VisitedStamp.Length);
+            stamp = scratch.Stamp = 1;
+        }
+
+        int startIdx = half * side + half;
+        scratch.VisitedStamp[startIdx] = stamp;
+        scratch.Dist[startIdx] = 0;
+        scratch.QueueX[0] = startX;
+        scratch.QueueY[0] = startY;
+        int head = 0, tail = 1;
+
+        bool found = false;
+        int bestSteps = int.MaxValue;
+        float bestMinDist = -1f;
+
+        while (head < tail)
+        {
+            int px = scratch.QueueX[head];
+            int py = scratch.QueueY[head];
+            head++;
+            int pIdx = (py - startY + half) * side + (px - startX + half);
+            int pSteps = scratch.Dist[pIdx];
+
+            if (pSteps > 0)
+            {
+                if (found && pSteps > bestSteps) break;
+                bool safeAll = true;
+                float minFoeDist = float.MaxValue;
+                for (int fIdx = 0; fIdx < foes.Count; fIdx++)
+                {
+                    var f = foes[fIdx];
+                    float dx = px - f.X, dy = py - f.Y;
+                    float d = (float)Math.Sqrt(dx * dx + dy * dy);
+                    if (d < minFoeDist) minFoeDist = d;
+                    if (d <= f.Zone + 0.5f) { safeAll = false; break; }
+                    float effRange = f.RangeMax > 0f ? f.RangeMax : P.ShootMaxTiles;
+                    if (d <= effRange + P.RangedClearPad)
+                    {
+                        int ex = AICombatFire.CellOf(f.X), ey = AICombatFire.CellOf(f.Y);
+                        if (!AICombatFire.LineShut(px, py, f.X, f.Y, px, py, ex, ey, ref fireReader, out _, out _, out _))
+                        {
+                            safeAll = false;
+                            break;
+                        }
+                    }
+                }
+                if (safeAll)
+                {
+                    if (!found || pSteps < bestSteps || (pSteps == bestSteps && minFoeDist > bestMinDist + 1e-3f))
+                    {
+                        found = true;
+                        bestSteps = pSteps;
+                        bestMinDist = minFoeDist;
+                        destX = px;
+                        destY = py;
+                    }
+                }
+            }
+
+            if (pSteps >= half) continue;
+            for (int d = 0; d < Dirs4.Length; d++)
+            {
+                int nx = px + Dirs4[d].dx;
+                int ny = py + Dirs4[d].dy;
+                int rx = nx - startX + half;
+                int ry = ny - startY + half;
+                if (rx < 0 || rx >= side || ry < 0 || ry >= side) continue;
+                int nIdx = ry * side + rx;
+                if (scratch.VisitedStamp[nIdx] == stamp) continue;
+                if (g != null && g.Built && !g.IsOpen(nx, ny)) continue;
+                scratch.VisitedStamp[nIdx] = stamp;
+                scratch.Dist[nIdx] = pSteps + 1;
+                scratch.QueueX[tail] = nx;
+                scratch.QueueY[tail] = ny;
+                tail++;
+            }
+        }
+        return found;
     }
 }

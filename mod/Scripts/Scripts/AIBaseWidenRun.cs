@@ -207,7 +207,7 @@ public static class AIBaseWidenRun
         var g = AIBrain.Goal; var p = AIPlanner.Cur; bool real = g != null && g.IsReal;
         if (real && GoalSource.IsHost(g.source)) return true;
         if (p == null) return false;
-        return AIBaseWiden.HostWorkOf(real, g?.source, p.Plan.Active, p.Plan.Source, p.Orders, Time.realtimeSinceStartup, AnsweredSeq(p));   // 고침3: the rule in Core (검수 하5), 받음 ends with the answer too
+        return AIBaseWiden.HostWorkOf(real, g?.source, p.Plan.Active, p.Plan.Source, p.Orders, Time.realtimeSinceStartup, AnsweredSeq(p), p.Delivery != null);   // 고침3: the rule in Core (검수 하5), 받음 ends with the answer too
     }
 
     // 고침1 (조사 2026-11-20 4절 줄 A): Pick named nobody for an open job — each member's why (Core NoPickSay: said again only when the words

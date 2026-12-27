@@ -230,7 +230,7 @@ public sealed partial class CombatScriptSkill
             NoteLiveDodgeUsed("guard", sense.Hp);
             bi.move = Walk(server, player, sense, shotMove, now, 3);
         }
-        else if (AIBrain.TryReadNonCombatTellSidestep(server, player, sense, now, out float2 tellMove, out _, out _))
+        else if (AIBrain.TryReadNonCombatTellSidestep(server, player, sense, now, out float2 tellMove, out _, out _, out _))
         {
             bi.move = Walk(server, player, sense, tellMove, now, 3);
             if (!RangeKeepsClear(sense, bi.move)) { bi.move = float2.zero; StopWalk(); }   // the walk as it is turned, not as it was asked for
@@ -327,6 +327,17 @@ public sealed partial class CombatScriptSkill
     private bool GuardApproachOverdue(World server, Entity player, AICombatSense.Reads sense, AICombatSense.Foe target, float now, out BodyInput outIn)
     {
         outIn = BodyInput.Idle;
+        if (_st.BaseFight)
+        {
+            var P = CombatScriptParams.Default;
+            if (!_st.Stuck(now, P)) return false;
+            bool oneSided = _st.StuckIsOneSided(now, P);
+            string sw = oneSided
+                ? $"진척 없음 {AIFmt.F(_st.OneSidedStuckFor(now), 0)}초(본 기지 호위 접근 일방 피격 정체)"
+                : $"진척 없음 {AIFmt.F(_st.StuckFor(now), 0)}초(본 기지 호위 접근 무진척 정체)";
+            FailGuardApproach(server, player, sense, target, now, sw, out outIn, breach: false);
+            return true;
+        }
         float limit = GuardBreachParams.Default.MaxApproachSeconds, took = now - _gApproachStartAt;
         if (_gApproachStartAt < 0f || took <= limit) return false;
         bool breach = took - _gWaited > limit;
@@ -340,13 +351,14 @@ public sealed partial class CombatScriptSkill
         outIn = BodyInput.Idle;
         var em = server.EntityManager;
         var GP = GuardBreachParams.Default;
+        if (_gPhase == GuardApproachPhase.Walk && _gWalk.Searching && _gApproachStartAt >= 0f) _gApproachStartAt += Math.Max(0f, now - _gFrameAt);   // the way still being searched is no time of the approach
         _gFrameAt = now;
 
         if (_gRestoringWeapon)
         {
             if (_gRestoreSlot < 0 || _gRestoreSlot >= 10
                 || AIBody.HeldHotbarSlot(em, player) == _gRestoreSlot
-                || !HasUsableSlotItem(em, player, _gRestoreSlot)
+                || (_st.BareHand ? !AICombatArms.IsBareHandSlot(server, player, _gRestoreSlot) : !HasUsableSlotItem(em, player, _gRestoreSlot))
                 || now - _gRestoreStartAt >= 0.3f)
             {
                 _gRestoringWeapon = false;
@@ -835,7 +847,7 @@ public sealed partial class CombatScriptSkill
     private bool TryReplanGuardApproach(World server, Entity player, AICombatSense.Foe target, float now, string why, out bool handedToOpen)
     {
         handedToOpen = false;
-        if (target == null || AIWayLayer.Memory.InRespawnGrace(now)) return false;
+        if (target == null || (!_st.BaseFight && AIWayLayer.Memory.InRespawnGrace(now))) return false;
         var reach = AIEdge.ReachOf(server, player, AIEdge.EnemyTile(server, target.Pos), target.Id, target.E);
         if (!AICombatRules.EvaluateGuardHelp(server, player, target.E, target.Id, target.Pos, target.Dist, reach, now, AIBrain.CombatScriptRecoveryWait, out var ev, recheckWhileGuarding: true))
             return false;

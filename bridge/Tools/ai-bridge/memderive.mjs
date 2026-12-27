@@ -1,6 +1,6 @@
 import BIOME_KO_FILE from './biome-ko.json' with { type: 'json' };
-export const HEARD_MATCH_S = 10, HEARD_SHOW = 10, HEARD_FIND = 15, HEARD_ROLES = ['host', 'member', 'notice'];
-export const EXTRA_KINDS = ['game', 'command'], NOTICE_KEEP = 2000;
+export const HEARD_MATCH_S = 10, HEARD_ROLES = ['host', 'member', 'notice'];
+export const EXTRA_KINDS = ['game', 'command'];
 // 기억 SQLite B10 (design-v3 3.3): the mod's notes about the memory database itself (memdb_note shown as a notice of kind memsql)
 // are never what a character heard — left out of the heard lines and the notices, as the database read leaves them out
 export const OMIT_KINDS = ['memsql'];
@@ -31,15 +31,10 @@ export const BIOME_KO = BIOME_KO_FILE;
 // heard (B4, 기억앞단-전호출 설계 5-1 L9): the world talk file AIPlayers/<world>/chat.jsonl (the mod's M2) read as what this
 // character heard — other members' words and the host's words to other members — kept apart from its own talk and the
 // host's instructions to it (heardOf). Shown as B1 sections (families 들은 말 · 채팅창 알림, B1_HEAD) at the end of a
-// result, never in the old lines; with it the memory_index 들은 말 row, follow h:, a member only heard as a p: key, and the
+// result, never in the old lines; with it the 들은 말 row of the list of an empty about, follow h:, a member only heard as a p: key, and the
 // M2 avoid_set / avoid_clear lines (review-M2 M-1). No file (worlds before M2) or an empty one: as before (memgraph.test 12절).
-// memall (review-merge 중-2, the user rule "switches off = the output of now, byte for byte"): all three are OFF by default
-// and come on with the memory front — plan.mjs calls linksFollow(!!front?.on()) for every decision,
-// before the context (memory_index, prefetch, recall, the front block). AI_MEMGRAPH_LINKS set (not empty) fixes them
-// instead: "spatial,text,heard" all on whatever the front, "off" all off, a list the named ones. Off: every result and the
-// index are those of f1e55448 byte for byte, with or without chat.jsonl (memgraph-compat); every turn too but the one
-// index sentence of the first-call instruction fixed on 2026-11-23 (memsmallfix, user decision D9 — front.test compares
-// 430ab7db with that sentence put in).
+// All three are off until linksFollow turns them on: plan.mjs does so for every decision, before the context.
+// AI_MEMGRAPH_LINKS set (not empty) fixes them instead: "spatial,text,heard" all on, "off" all off, a list the named ones.
 const LINKS_ENV = String(process.env.AI_MEMGRAPH_LINKS || '').trim().toLowerCase();
 export const LINKS_EXPLICIT = !!LINKS_ENV;
 export const LINKS = (() => { const on = !LINKS_ENV || LINKS_ENV === 'off' ? [] : LINKS_ENV.split(/[,\s]+/); return { spatial: on.includes('spatial'), text: on.includes('text'), heard: on.includes('heard') }; })();
@@ -60,7 +55,7 @@ const distToCell = (x, y, cx, cy) => {
 const TALK_KINDS = ['chat', 'order', 'plan_result'];
 
 // I4 (2026-11-12): game object names written in a line of talk -> their o: keys. Longest names first; every place a name
-// is found is taken, so a shorter name inside it is not found there again ("구리 모루" is not also "모루"). Up to TALK_NAMES.
+// is found is taken, so a shorter name inside it is not found there again ("구리 모루" is not also "모루").
 // 검수 1-4 — a name is a word of the talk, not a piece of one:
 // - Hangul: it begins a word (no Hangul / letter / digit just before) and ends one, or is followed by a particle that ends
 //   it ("나무를", "철광석이랑"); "고치자", "드릴게", "그림자" are not "고치", "드릴", "그림". A two-letter name ending in a
@@ -70,7 +65,6 @@ const TALK_KINDS = ['chat', 'order', 'plan_result'];
 //   a word of the game's names ("나무 갑옷"); one that is the last word of a longer name ("슬라임" of "빨강 슬라임") is not
 //   taken right after another word ("일반 슬라임", "빨간 슬라임" are not the material). Missing a name is better than a
 //   wrong key.
-const TALK_NAMES = 6;
 const squash = (s) => String(s || '').toLowerCase().replace(/\s+/g, '');
 const JOSA = '이랑|으로|에서|에게|한테|까지|부터|처럼|보다|하고|이나|이야|이에요|예요|이라도|라도|이|가|은|는|을|를|의|에|께|로|와|과|랑|도|만|나|야|요|들|좀';
 const JOSA_END = /[로이가도는은을를의에와과만나야]$/;
@@ -111,7 +105,6 @@ export function talkNames(game, text) {
   const { list, vocab } = talkNameList(game), st = squash(t);
   const taken = [], keys = [];
   for (const e of list) {
-    if (keys.length >= TALK_NAMES) break;
     if (!st.includes(e.sq)) continue;
     let hit = false;
     for (const m of t.matchAll(e.re)) {
@@ -237,17 +230,10 @@ function holdWindows(notices, member, store = null) {
   return w;
 }
 // whether a heard line said at t falls in one of this member's hold / on / off windows (notices: the chat file's command
-// notices — store.heard().notices(), the last NOTICE_KEEP)
+// notices — store.heard().notices())
 function heardNearHold(notices, member, t, store = null) { return t > 0 && holdWindows(notices, member, store).some(([a, b]) => t >= a && t <= b); }
 // latest first by the file's own clock (t, the same for every member), the file's order on a tie
 const heardOrder = (x, y) => y.h.t - x.h.t || y.n - x.n;
-// the real time of this character's "now": its last event's t moved on by its play since, or the latest line of the file
-// (lastT: the t of the latest world talk line, whoever heard it — store.heard().lastT)
-const heardNow = (ctx, lastT) => { const tl = timeline(ctx.store), e = tl.at(-1); let m = e ? e.t + Math.max(0, ctx.play - e.play) : 0; if (lastT > m) m = lastT; return m; };
-// a when window [from, to] (play seconds) on the real clock: as far back from its real now as from / to are from its
-// play now ("the last N minutes"). review-merge 중-1: not through its time line — the play clock stops while it is away,
-// so a window crossing a session start covered the whole time it was away (a 71-hour-old line in "the last 2 minutes")
-const realOf = (ctx, p) => (ctx.heard?.now > 0 ? ctx.heard.now - (ctx.play - p) : null);
 // a heard row in a when window: by its play (heardOf keeps only the lines said while it played — Q4)
 const heardIn = (ctx, x, from, to) => x.play != null && x.play >= from && x.play <= to;
 
@@ -257,15 +243,15 @@ const heardTo = (h, name) => { const n = lc(name); return !h.host || h.notice ? 
 // a heard line's area: the biome of its tile's 16-tile cell as this character's own records give it (an estimate: the file
 // has the tile only)
 const areaCache = new WeakMap();
-function cellAreas(ctx) {
-  const rows = ctx.store.rows(), cached = areaCache.get(rows);
+function cellAreas(store) {
+  const rows = store.rows(), cached = areaCache.get(rows);
   if (cached?.n === rows.length) return cached.m;
   const m = new Map();
-  for (const r of ctx.store.rows()) if (r.cell && r.area) m.set(r.cell.join(','), r.area);
+  for (const r of rows) if (r.cell && r.area) m.set(r.cell.join(','), r.area);
   areaCache.set(rows, { n: rows.length, m });
   return m;
 }
-const heardArea = (ctx, h) => (h.tile ? cellAreas(ctx).get(cellOf(h.tile[0], h.tile[1]).join(',')) || '' : '');
+const heardArea = (ctx, h) => (h.tile ? cellAreas(ctx.store).get(cellOf(h.tile[0], h.tile[1]).join(',')) || '' : '');
 const heardRows = (ctx, pred) => (ctx.heard ? ctx.heard.list.filter((x) => pred(x.h, x)) : []);
 // the game / command notices (EXTRA_KINDS) that pred keeps, latest first; kinds: which of them
 const heardExtra = (ctx, pred, kinds = EXTRA_KINDS) => (ctx.heard ? ctx.heard.extra().filter((x) => kinds.includes(x.h.noticeKind) && pred(x.h, x)) : []);
@@ -302,6 +288,49 @@ export function mealsOf(store) {
   }
   const value = { n: rows.length, list, of };
   mealCache.set(rows, value);
+  return value;
+}
+
+// ---------------------------------------------------------------- what a down took and what came back
+// The mod's down_loss and down_back records joined to their down by its key ("<session>.<event>"). An opening without a key (the
+// character had joined again since) belongs to the earlier loss at its grave's tile that held exactly the same things, when there is
+// just one and no opening of it is known; else it stands alone. of: a record (down, down_loss, down_back) -> its joined one.
+const lossCache = new WeakMap();
+const sameCounts = (a, b) => { const k = Object.keys(a); return k.length === Object.keys(b).length && k.every((n) => a[n] === b[n]); };
+export function lossesOf(store) {
+  const rows = store.rows(), cached = lossCache.get(rows);
+  if (cached?.n === rows.length) return cached;
+  const of = new Map(), byDown = new Map(), byOpen = new Map(), losses = [];
+  const opening = (t) => t.backs.find((b) => b.how === 'open');
+  const make = () => ({ down: null, loss: null, backs: [] });
+  const ofDown = (key) => { let t = byDown.get(key); if (!t) byDown.set(key, t = make()); return t; };
+  for (const r of rows) {
+    const key = `${r.sess}.${r.id}`;
+    let t = null;
+    if (r.kind === 'down') { t = ofDown(key); t.down = r; }
+    else if (r.kind === 'down_loss') { t = r.down ? ofDown(r.down) : make(); t.loss = r; losses.push(t); }
+    else if (r.kind === 'down_back') {
+      if (r.down) t = ofDown(r.down);
+      else if (r.open) t = byOpen.get(r.open);
+      else if (r.how === 'open' && r.had && r.tile) {
+        const like = losses.filter((x) => x.loss.grave && x.loss.lost && x.loss.tile?.join() === r.tile.join() && sameCounts(x.loss.lost, r.had));
+        if (like.length === 1 && !opening(like[0])) t = like[0];
+      }
+      t ??= make();
+      t.backs.push(r);
+      if (r.how === 'open') byOpen.set(key, t);
+    }
+    if (t) of.set(r, t);
+  }
+  for (const t of of.values()) {
+    if (t.back) continue;
+    t.back = {};
+    for (const b of t.backs) for (const [n, c] of Object.entries(b.back)) t.back[n] = (t.back[n] || 0) + c;
+    const had = opening(t)?.had || t.loss?.lost;   // what there was to come back; null: not known
+    t.rest = had ? Object.fromEntries(Object.entries(had).map(([n, c]) => [n, c - (t.back[n] || 0)]).filter(([, c]) => c > 0)) : null;
+  }
+  const value = { n: rows.length, of };
+  lossCache.set(rows, value);
   return value;
 }
 
@@ -526,7 +555,7 @@ export function playerRelations(ctx, name, links = null, visible = null) {
     if (r.kind === 'base_set' && ((isHost && (r.by === '호스트' || same(r.host, name))) || withHas(r, name))) together.push({ play: r.play, r, what: isHost && (r.by === '호스트' || same(r.host, name)) ? `${name}가 기지를 정해 줌` : '기지를 정할 때 곁에 있었음' });
     else if ((r.kind === 'area_enter' || r.kind === 'boss_seen' || r.kind === 'boss_kill') && withHas(r, name)) together.push({ play: r.play, r });
   }
-  if (isHost) for (const u of runs) if (u.key === 'follow' && (!u.to || same(u.to, name))) together.push({ play: u.play1, u, what: `${name}를 따라다님` });
+  for (const u of runs) if (u.key === 'follow' && (u.to ? same(u.to, name) : isHost)) together.push({ play: u.play1, u, what: `${name}를 따라다님` });
   // 나눈 말
   // the host's words that were an instruction are shown once, under 부탁받은 일 (review S5)
   const asked = ask.filter((a) => a.g).map((a) => ({ sess: a.g.orders[0].sess, t: a.g.text.replace(/…$/, '') }));
@@ -542,12 +571,22 @@ export function playerRelations(ctx, name, links = null, visible = null) {
     if (last && f.play - last.at(-1).play <= EPISODE_GAP) last.push(f); else episodes.push([f]);
   }
   const byNew = (a, b) => b.play - a.play;
-  const all = [...ask, ...give, ...together, ...talk].map((x) => x.play).concat(fights.map((f) => f.play));
+  // what fell out of this person's grave and was picked up: with 이 사람을 다룬 기록
+  const ofGrave = store.rows().filter((r) => r.kind === 'item_from' && r.from.k === 'grave' && keyHas(r, name));
+  // 곁에 있던 일: the records that say this person was near, but those shown above and those of its grave
+  const shown = new Set([...[...together, ...talk].map((x) => x.r), ...ofGrave]);
+  const beside = store.rows().filter((r) => r.kind !== 'fight' && r.kind !== 'base_set' && !shown.has(r) && withHas(r, name)).map((r) => ({ play: r.play, r }));
+  // 곁에서 한 일: the attempts at whose end this person was near (detailed recall, a store that has the people near)
+  const nearKept = !!links && !!store.hasNearby?.();
+  const near = nearKept ? runs.filter((u) => store.nearby(u.run)?.names.some((w) => same(strip(w), name))).map((u) => ({ play: u.play1, u })) : [];
+  // the old boss fights that may have been together: counted only
+  const unsure = fightsUnsure(store).filter((r) => r.unsure.with.some((w) => same(strip(w), name)));
+  const all = [...ask, ...give, ...together, ...talk, ...near, ...beside, ...ofGrave].map((x) => x.play).concat(fights.map((f) => f.play));
   // 이 사람을 다룬 기록: what an answer marked as about this person (d.about p:<name>) — the say, the instruction change and
   // the decision alike, none of them counted as talk with the person. A line already under 나눈 말 is not shown twice.
   const inTalk = new Set(talk.map((x) => x.r));
-  const marked = store.rows().filter((r) => (r.about || []).some((k) => k.startsWith('p:') && lc(k.slice(2)) === lc(name)) && !inTalk.has(r)).map((r) => ({ play: r.play, r }));
-  return { name, isHost, ask: ask.sort(byNew), give: give.sort(byNew), together: together.sort(byNew), talk: talk.sort(byNew), fights, episodes: episodes.reverse(), marked: marked.sort(byNew), last: all.length ? Math.max(...all) : -1 };
+  const marked = [...store.rows().filter((r) => (r.about || []).some((k) => k.startsWith('p:') && lc(k.slice(2)) === lc(name)) && !inTalk.has(r)), ...ofGrave].map((r) => ({ play: r.play, r }));
+  return { name, isHost, ask: ask.sort(byNew), give: give.sort(byNew), together: together.sort(byNew), talk: talk.sort(byNew), fights, episodes: episodes.reverse(), marked: marked.sort(byNew), near: near.sort(byNew), nearKept, beside: beside.sort(byNew), unsure, last: all.length ? Math.max(...all) : -1 };
 }
 
 // The goal attempt going on when play time `at` came: one attempt runs at a time, so the latest start before `at`; none
@@ -559,7 +598,13 @@ function goalAt(ctx, at) {
   return last && !(u && u.play1 < at) ? last : null;
 }
 
+// A boss fight written without the tile it was fought on: the record ran on after the boss was left, so its place, the
+// people in it and its length are not the fight's.
+export const oldBossFight = (e) => e.kind === 'fight' && !!e.d?.boss && !Array.isArray(e.d.tile);
+export const fightsUnsure = (store) => store.rows().filter((r) => r.unsure);
+
 export function placeOf(store, r) {
+  if (r.unsure) return null;
   if (r.cell) return { cell: r.cell, tile: r.tile, area: r.area, est: false };
   if (!r.run) return null;
   const l = store.byRun(r.run);
@@ -570,11 +615,11 @@ export function placeOf(store, r) {
 
 export function areaOf(store, r) {
   if (r.area) return { area: r.area, est: false };
-  const p = store.place(r);
-  return p?.area ? { area: p.area, est: true } : null;
+  const p = store.place(r), a = p?.area || (r.cell && cellAreas(store).get(r.cell.join(',')));   // else the area its 16-tile cell has in this character's records
+  return a ? { area: a, est: true } : null;
 }
 
-export { JOSA, TALK_KINDS, cellCenter, cellOf, distToCell, downFirst, downFoes, goalAt, heardArea, heardExtra, heardFrom, heardIn, heardNearHold, heardNow, heardOrder, heardRow, heardRows, heardTo, lc, playAt, realOf, roundEven, squash, strip };
+export { JOSA, TALK_KINDS, cellCenter, cellOf, distToCell, downFirst, downFoes, goalAt, heardArea, heardExtra, heardFrom, heardIn, heardNearHold, heardOrder, heardRow, heardRows, heardTo, lc, playAt, roundEven, squash, strip };
 
 export function hostName(frequencies) {
   let best = '', n = 0;

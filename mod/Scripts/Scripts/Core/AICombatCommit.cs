@@ -145,7 +145,9 @@ public struct CommitBodyIn
     public bool HandReady;           // the melee weapon is in the hand
     public bool HurtNow;             // my health dropped this frame
     public CommitMode Mode;
+    public bool SafeRetreat;         // suppress approach/close and KeepMax walk-in when low-hit cannot-flee
     public int FoeId;                // 검수 6 사소-2: the brute (entity index) — DodgeOnly keeps a stand for its own charge only (the duel leaves it 0)
+    public float SwingReachOverride; // > 0 overrides P.SwingReach for this frame
 }
 
 public struct CommitBodyOut
@@ -551,9 +553,11 @@ public static class AICombatCommit
                 o.RelWhy = RetryNone(m, i.Now, P, closing ? (v == null || v.phase != ChargePhase.Ready ? "돌진 단계 모름" : v.cooldownLeft < 0f ? "쿨다운 모름" : $"쿨다운 {v.cooldownLeft:F2}초 남음") : $"{P.RetryMax}번 다 함");
             }
         }
+        float swingReach = i.SwingReachOverride > 0f ? i.SwingReachOverride : P.SwingReach;
         // review-2d1a A1 (사용자 결정 2026-11-19): a window that opens while relocating is struck as any window (the Close reckoning,
         // no 3-tile cap of the rest); the relocation waits (its clock too) and goes on when the window is over
-        bool relocWindow = m.Relocating && (P.NeedsCapOff ? Window(i, P) : (ph == ChargePhase.Vulnerable && v != null && v.vulnLeft > 0f)) && (m.State == CommitBodyState.Close || m.State == CommitBodyState.Punish || Reach(d, v.vulnLeft, P));
+        bool relocWindow = m.Relocating && (P.NeedsCapOff ? Window(i, P) : (ph == ChargePhase.Vulnerable && v != null && v.vulnLeft > 0f))
+            && (i.SafeRetreat ? (d <= swingReach && AICombatBody.MeleeLineClear(i.Ground, i.Me.x, i.Me.y, i.Foe.x, i.Foe.y)) : (m.State == CommitBodyState.Close || m.State == CommitBodyState.Punish || Reach(d, v.vulnLeft, P)));
         if (relocWindow) { if (m.RelPausedAt < 0f) m.RelPausedAt = i.Now; }
         else if (m.Relocating && m.RelPausedAt >= 0f)
         {
@@ -595,8 +599,21 @@ public static class AICombatCommit
         // ---- the window (제안 3: strike only in it; 제안 6: in the rest only within RestCloseMax)
         if (Window(i, P))
         {
-            bool inReach = d <= P.SwingReach && AICombatBody.MeleeLineClear(i.Ground, i.Me.x, i.Me.y, i.Foe.x, i.Foe.y);
-            if (P.NeedsCapOff)
+            bool inReach = d <= swingReach && AICombatBody.MeleeLineClear(i.Ground, i.Me.x, i.Me.y, i.Foe.x, i.Foe.y);
+            if (i.SafeRetreat)
+            {
+                bool timeOk = !P.NeedsCapOff || v.vulnLeft >= P.SwingMinLeft;
+                if (inReach && timeOk)
+                {
+                    if (!m.InWindow) { m.InWindow = true; m.ArriveVuln = -1f; m.StartDist = d; m.WindowOnRelocate = m.Relocating; }
+                    if (m.ArriveVuln < 0f) m.ArriveVuln = P.NeedsCapOff ? v.vulnLeft : (ph == ChargePhase.Vulnerable ? v.vulnLeft : ph == ChargePhase.Recover ? v.recoverLeft : v.cooldownLeft);
+                    Set(m, CommitBodyState.Punish, i.Now);
+                    o.Primary = i.HandReady;
+                    o.State = m.State; return o;
+                }
+                EndWindow(m, ref o, inReach ? "time" : "walk");
+            }
+            else if (P.NeedsCapOff)
             {
                 bool going = m.State == CommitBodyState.Close || m.State == CommitBodyState.Punish;
                 bool start = Reach(d, v.vulnLeft, P) && (i.Mode != CommitMode.Rest || d <= P.RestCloseMax || m.Relocating);   // review A1: no rest cap while relocating
@@ -608,7 +625,7 @@ public static class AICombatCommit
                         if (m.ArriveVuln < 0f) m.ArriveVuln = v.vulnLeft;
                         Set(m, CommitBodyState.Punish, i.Now);
                         o.Primary = i.HandReady;
-                        if (d > P.SwingReach - P.ApproachInside) { o.MoveX = toFoe.x; o.MoveY = toFoe.y; }
+                        if (d > swingReach - P.ApproachInside) { o.MoveX = toFoe.x; o.MoveY = toFoe.y; }
                         o.State = m.State; return o;
                     }
                     if (!inReach && Reach(d, v.vulnLeft, P))
@@ -630,7 +647,7 @@ public static class AICombatCommit
                         if (m.ArriveVuln < 0f) m.ArriveVuln = ph == ChargePhase.Vulnerable ? v.vulnLeft : ph == ChargePhase.Recover ? v.recoverLeft : v.cooldownLeft;
                         Set(m, CommitBodyState.Punish, i.Now);
                         o.Primary = i.HandReady;
-                        if (d > P.SwingReach - P.ApproachInside) { o.MoveX = toFoe.x; o.MoveY = toFoe.y; }
+                        if (d > swingReach - P.ApproachInside) { o.MoveX = toFoe.x; o.MoveY = toFoe.y; }
                         o.State = m.State; return o;
                     }
                     Set(m, CommitBodyState.Close, i.Now);
@@ -649,7 +666,7 @@ public static class AICombatCommit
             Away(i, away, P.KeepMin - d + 0.3f, ref o);
             m.Seeking = false;
         }
-        else if (d > P.KeepMax)
+        else if (d > P.KeepMax && !i.SafeRetreat)
         {
             Set(m, ph == ChargePhase.Recover ? CommitBodyState.Recover : CommitBodyState.Keep, i.Now);
             o.MoveX = toFoe.x; o.MoveY = toFoe.y; m.Seeking = false;

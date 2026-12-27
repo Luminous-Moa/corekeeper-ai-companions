@@ -94,6 +94,7 @@ public sealed class MaintSlotRank
 {
     public int Slot = -1;
     public string ItemId = "";
+    public int Id;
     public int Variation;
     public int AuxDataIndex;
     public int Level;
@@ -126,21 +127,21 @@ public struct RepairSlotProbe
     public int AuxDataIndex;
 }
 
+// One target of a repair queue. id 0: the slot is the target, whatever piece stands in it; else the piece is followed to its slot now.
 public struct RepairPin
 {
-    public int Slot;
-    public string ItemId;
-    public int Variation;
-    public int AuxDataIndex;
+    public readonly SlotPin Pin;
     public bool PendingRead;
     public bool FullAtStart;
+    public int Shown => Pin?.Shown ?? -1;
+    public int Slot => Pin?.Slot ?? -1;
+    public string ItemId => Pin?.Item ?? "";
+    public int Variation => Pin?.Variation ?? 0;
+    public int AuxDataIndex => Pin?.Aux ?? 0;
 
-    public RepairPin(int slot, string itemId, int variation, int auxDataIndex, bool pendingRead = false, bool fullAtStart = false)
+    public RepairPin(int slot, string itemId, int variation, int auxDataIndex, bool pendingRead = false, bool fullAtStart = false, int id = 0)
     {
-        Slot = slot;
-        ItemId = itemId ?? "";
-        Variation = variation;
-        AuxDataIndex = auxDataIndex;
+        Pin = new SlotPin(slot, itemId, variation, id, auxDataIndex);
         PendingRead = pendingRead;
         FullAtStart = fullAtStart;
     }
@@ -151,7 +152,7 @@ public struct RepairPin
         && AuxDataIndex == auxDataIndex;
 }
 
-// Single progress source of truth for the in-place goals: repair (single and batch) and reinforce (its one named slot).
+// Single progress source of truth for the in-place goals: repair and reinforce, one piece or a batch.
 public sealed class GoalRepairState
 {
     public int GoalRev = -1;
@@ -163,33 +164,40 @@ public sealed class GoalRepairState
     public readonly List<(int Slot, string ItemId)> DoneItems = new List<(int, string)>();
     public readonly List<(int Slot, string ItemId)> SkippedFull = new List<(int, string)>();
     public readonly List<(int Slot, string ItemId)> SkippedChanged = new List<(int, string)>();
+    public readonly List<(int Slot, string ItemId, string Why)> SkippedShort = new List<(int, string, string)>();   // its materials cannot be had
+    public StepWhy ShortKind;   // of the first piece of SkippedShort
+    public readonly List<string> ShortItems = new List<string>();   // the materials lacking over SkippedShort
     public readonly HashSet<long> ConfirmedRuns = new HashSet<long>();
     public readonly HashSet<long> UnconfirmedRuns = new HashSet<long>();
     public string PinnedWhere = "";
-    public readonly Dictionary<int, int> NoConfirmRetriesBySlot = new Dictionary<int, int>();
+    public readonly Dictionary<int, int> NoConfirmRetriesBySlot = new Dictionary<int, int>();   // by RepairPin.Shown
     public bool ReadFailed;
     public int ReadFailCount;
     public bool NeedsQueueRefresh;
 
+    // A goal that leaves out the pieces it cannot do and goes on with the rest.
+    public bool LeavesOut => IsBatch && Mode == "reinforce";
+    // Nothing a goal started again would not find out by itself: no piece done, short or changed yet.
+    public bool NothingToLose => DoneItems.Count == 0 && SkippedShort.Count == 0 && SkippedChanged.Count == 0;
     public bool HasCurrent => Cursor >= 0 && Cursor < Queue.Count;
-    public RepairPin CurrentPin => HasCurrent ? Queue[Cursor] : new RepairPin(-1, "", 0, 0);
+    public RepairPin CurrentPin => HasCurrent ? Queue[Cursor] : default;
     public bool AllSkippedFull => Queue.Count > 0 && Cursor >= Queue.Count && DoneItems.Count == 0 && SkippedChanged.Count == 0 && SkippedFull.Count == Queue.Count;
-    public bool IsCompleted => Queue.Count > 0 && Cursor >= Queue.Count && SkippedChanged.Count == 0 && DoneItems.Count >= 1;
+    public bool IsCompleted => Queue.Count > 0 && Cursor >= Queue.Count && (LeavesOut || SkippedChanged.Count == 0) && DoneItems.Count >= 1;
     public bool EndedWithSkippedChanged => Queue.Count > 0 && Cursor >= Queue.Count && SkippedChanged.Count > 0;
 
     public bool CanRunPin(int slot, string itemId, int variation, int auxDataIndex)
         => HasCurrent && Queue[Cursor].Slot == slot && Queue[Cursor].Matches(itemId, variation, auxDataIndex);
 
-    // Records a confirmed repair once per run id within this goal revision.
+    // Records a confirmed repair once per run id within this goal revision. slot: the target's RepairPin.Shown.
     public bool RecordConfirmed(long runId, int postedRev, bool repaired, int slot = -1, string itemId = "")
     {
         if (!repaired || postedRev != GoalRev || runId <= 0 || !ConfirmedRuns.Add(runId))
             return false;
-        if (HasCurrent && (slot < 0 || Queue[Cursor].Slot == slot))
+        if (HasCurrent && (slot < 0 || Queue[Cursor].Shown == slot))
         {
             var pin = Queue[Cursor];
             DoneItems.Add((pin.Slot, string.IsNullOrEmpty(pin.ItemId) ? (itemId ?? "") : pin.ItemId));
-            NoConfirmRetriesBySlot.Remove(pin.Slot);
+            NoConfirmRetriesBySlot.Remove(pin.Shown);
             Cursor++;
         }
         else if (slot >= 0)
@@ -197,10 +205,10 @@ public sealed class GoalRepairState
             int idx = -1;
             for (int i = Cursor; i < Queue.Count; i++)
             {
-                if (Queue[i].Slot == slot) { idx = i; break; }
+                if (Queue[i].Shown == slot) { idx = i; break; }
             }
             string id = idx >= 0 ? Queue[idx].ItemId : (itemId ?? "");
-            DoneItems.Add((slot, id));
+            DoneItems.Add((idx >= 0 ? Queue[idx].Slot : slot, id));
             NoConfirmRetriesBySlot.Remove(slot);
             if (idx == Cursor) Cursor++;
         }
@@ -211,7 +219,7 @@ public sealed class GoalRepairState
         return true;
     }
 
-    // Records an unconfirmed repair outcome at most once per run id for a slot.
+    // Records an unconfirmed repair outcome at most once per run id for a target (slot: its RepairPin.Shown).
     public int NoteUnconfirmedRetry(long runId, int slot)
     {
         NoConfirmRetriesBySlot.TryGetValue(slot, out int count);
@@ -225,13 +233,7 @@ public sealed class GoalRepairState
     public void ResolveCurrentPin(string itemId, int variation, int auxDataIndex)
     {
         if (!HasCurrent) return;
-        var pin = Queue[Cursor];
-        pin.ItemId = itemId ?? "";
-        pin.Variation = variation;
-        pin.AuxDataIndex = auxDataIndex;
-        pin.PendingRead = false;
-        pin.FullAtStart = false;
-        Queue[Cursor] = pin;
+        Queue[Cursor] = new RepairPin(Queue[Cursor].Shown, itemId, variation, auxDataIndex);
     }
 
     public void SkipCurrentFull()
@@ -250,23 +252,44 @@ public sealed class GoalRepairState
         Cursor++;
     }
 
+    // kind, items: the block of the materials that cannot be had.
+    public void SkipCurrentShort(string why, StepWhy kind, IList<string> items)
+    {
+        if (!HasCurrent) return;
+        var pin = Queue[Cursor];
+        if (SkippedShort.Count == 0) ShortKind = kind;
+        SkippedShort.Add((pin.Slot, pin.ItemId ?? "", why ?? ""));
+        for (int i = 0; i < items.Count; i++) if (!ShortItems.Contains(items[i])) ShortItems.Add(items[i]);
+        Cursor++;
+    }
+
+    // Every piece a LeavesOut goal left out so far, with why.
+    public (int Slot, string ItemId, string Why)[] NotDoneItems()
+    {
+        var items = new List<(int, string, string)>(SkippedShort);
+        foreach (var x in SkippedChanged) items.Add((x.Slot, x.ItemId, $"다른 장비로 바뀌었거나 {Word}할 수 없음"));
+        foreach (var x in SkippedFull) items.Add((x.Slot, x.ItemId, $"이미 최대로 {Word}됨"));
+        return items.ToArray();
+    }
+
     public int[] RemainingSlots() => CopyRemainingSlots(this);
 
     public static int[] CopyRemainingSlots(GoalRepairState rg)
     {
         if (rg == null || !rg.HasCurrent) return new int[0];
-        var result = new int[rg.Queue.Count - rg.Cursor];
-        for (int i = rg.Cursor; i < rg.Queue.Count; i++) result[i - rg.Cursor] = rg.Queue[i].Slot;
-        return result;
+        var result = new List<int>(rg.Queue.Count - rg.Cursor);
+        for (int i = rg.Cursor; i < rg.Queue.Count; i++) if (!rg.Queue[i].Pin.Out) result.Add(rg.Queue[i].Slot);
+        return result.ToArray();
     }
 
     public string PartialDoneWords()
     {
-        if (DoneItems.Count == 0) return "";
+        string left = LeavesOut ? AIMaintenanceFacts.NotDoneWords(NotDoneItems()) : "";
+        if (DoneItems.Count == 0) return left;
         var parts = new List<string>(DoneItems.Count);
         for (int i = 0; i < DoneItems.Count; i++)
             parts.Add($"슬롯 {DoneItems[i].Slot} {DoneItems[i].ItemId}");
-        return $"{DoneItems.Count}개 {Word} 완료({string.Join(", ", parts)})";
+        return $"{DoneItems.Count}개 {Word} 완료({string.Join(", ", parts)})" + (left == "" ? "" : ", " + left);
     }
 
     public string SkippedChangedWords()
@@ -302,21 +325,20 @@ public enum UnusedSalvageStep
     Block = 3,
 }
 
+// One piece of a salvage goal: its pin, and its exact values when the goal took it (Stamp.Id 0: not read then).
 public struct SalvageBatchPin
 {
-    public int Slot;
-    public string ItemId;
-    public InventoryStamp Stamp;
+    public readonly SlotPin Pin;
+    public readonly InventoryStamp Stamp;
+    public int Slot => Pin?.Slot ?? -1;
+    public string ItemId => Pin?.Item ?? "";
 
+    public SalvageBatchPin(SlotPin pin, InventoryStamp stamp) { Pin = pin; Stamp = stamp; }
     public SalvageBatchPin(int slot, string itemId, InventoryStamp stamp)
-    {
-        Slot = slot;
-        ItemId = itemId ?? "";
-        Stamp = stamp;
-    }
+        : this(new SlotPin(slot, itemId, stamp.Variation, stamp.Id, stamp.Aux), stamp) { }
 }
 
-// Single progress source of truth for batch salvage goals (bag slots:[...] and main-base [안 씀] from:"unused").
+// Single progress source of truth for batch salvage goals (bag slots:[...] and the main base's 안 씀 gear from:"unused").
 public sealed class GoalSalvageState
 {
     public const int MaxCarryBatch = 6;
@@ -333,6 +355,8 @@ public sealed class GoalSalvageState
     public UnusedSalvagePhase Phase = UnusedSalvagePhase.Loading;
     public readonly List<SalvageBatchPin> Carried = new List<SalvageBatchPin>();
     public bool UnusedExhausted;
+    public string Left = "";   // from:"unused": the pieces left out at the last look, in words
+    public bool Rematched;     // from:"unused": every chest's records were matched since the last piece taken, with none to take then
 
     public readonly List<(int Slot, string ItemId, int Scrap)> DoneItems = new List<(int, string, int)>();
     public int TotalScrapGained;
@@ -343,8 +367,8 @@ public sealed class GoalSalvageState
         : (Cursor >= 0 && Cursor < Queue.Count);
 
     public SalvageBatchPin CurrentPin => FromUnused
-        ? (Carried.Count > 0 ? Carried[0] : new SalvageBatchPin(-1, "", default(InventoryStamp)))
-        : (Cursor >= 0 && Cursor < Queue.Count ? Queue[Cursor] : new SalvageBatchPin(-1, "", default(InventoryStamp)));
+        ? (Carried.Count > 0 ? Carried[0] : default)
+        : (Cursor >= 0 && Cursor < Queue.Count ? Queue[Cursor] : default);
 
     public bool TargetReached => TargetCount > 0 && DoneItems.Count >= TargetCount;
 
@@ -386,9 +410,8 @@ public sealed class GoalSalvageState
     public void RecordTaken(int slot, string itemId, InventoryStamp stamp)
     {
         if (!FromUnused || slot < 0 || stamp.Id == 0) return;
-        for (int i = 0; i < Carried.Count; i++)
-            if (Carried[i].Slot == slot) { Carried[i] = new SalvageBatchPin(slot, itemId, stamp); return; }
         Carried.Add(new SalvageBatchPin(slot, itemId, stamp));
+        Rematched = false;
     }
 
     public UnusedSalvageStep AdvanceUnusedPhase(int nonHeldEmpty, bool hasUnusedCandidate, StepWhy noCandidateWhy, out StepWhy blockWhy)
@@ -511,6 +534,14 @@ public static class AIMaintenanceScript
         return result;
     }
 
+    // The queue's order: a reinforcement keeps the order its targets come in, a repair ranks what needs it.
+    public static List<MaintSlotRank> QueueOrder(string mode, List<MaintSlotRank> ranks, string itemFilter, bool explicitTarget)
+    {
+        if (mode != "reinforce") return PickRepairOrder(ranks, itemFilter, explicitTarget);
+        string item = itemFilter.Split('#')[0];
+        return ranks.FindAll(r => item == "" || r.ItemId == item);
+    }
+
     // Populates the goal's repair queue while preserving every requested slot across transient read failures and full-durability items.
     public static void InitRepairQueue(
         GoalRepairState rg,
@@ -554,11 +585,11 @@ public static class AIMaintenanceScript
         if (all)
         {
             var collected = collectRanks();
-            var ordered = PickRepairOrder(collected.ranks, itemFilter ?? "", explicitTarget: false);
+            var ordered = QueueOrder(rg.Mode, collected.ranks, itemFilter ?? "", explicitTarget: false);
             for (int i = 0; i < ordered.Count; i++)
             {
                 var r = ordered[i];
-                rg.Queue.Add(new RepairPin(r.Slot, r.ItemId, r.Variation, r.AuxDataIndex));
+                rg.Queue.Add(new RepairPin(r.Slot, r.ItemId, r.Variation, r.AuxDataIndex, id: r.Id));
             }
             if (ordered.Count == 0 && collected.readFailed)
             {
@@ -595,7 +626,7 @@ public static class AIMaintenanceScript
         if (singleOrdered.Count > 0)
         {
             var top = singleOrdered[0];
-            rg.Queue.Add(new RepairPin(top.Slot, top.ItemId, top.Variation, top.AuxDataIndex));
+            rg.Queue.Add(new RepairPin(top.Slot, top.ItemId, top.Variation, top.AuxDataIndex, id: top.Id));
         }
         else if (singleCollected.readFailed)
         {
@@ -643,14 +674,14 @@ public static class AIMaintenanceScript
         {
             var collected = collectRanks();
             bool explicitTarget = !all && !string.IsNullOrEmpty(itemFilter);
-            var ordered = PickRepairOrder(collected.ranks, itemFilter ?? "", explicitTarget);
+            var ordered = QueueOrder(rg.Mode, collected.ranks, itemFilter ?? "", explicitTarget);
             if (ordered.Count > 0)
             {
                 int limit = all ? ordered.Count : 1;
                 for (int i = 0; i < limit; i++)
                 {
                     var r = ordered[i];
-                    rg.Queue.Add(new RepairPin(r.Slot, r.ItemId, r.Variation, r.AuxDataIndex));
+                    rg.Queue.Add(new RepairPin(r.Slot, r.ItemId, r.Variation, r.AuxDataIndex, id: r.Id));
                 }
                 rg.NeedsQueueRefresh = false;
                 rg.ReadFailed = false;
@@ -678,6 +709,11 @@ public static class AIMaintenanceScript
             if (pin.FullAtStart)
             {
                 rg.SkipCurrentFull();
+                continue;
+            }
+            if (pin.Pin.Out)
+            {
+                rg.SkipCurrentChanged();
                 continue;
             }
             var probe = checkSlot(pin.Slot);
@@ -728,7 +764,7 @@ public static class AIMaintenanceScript
                     continue;
                 }
             }
-            if (rg.NoConfirmRetriesBySlot.TryGetValue(pin.Slot, out int retries) && retries >= maxNoConfirmRetries)
+            if (rg.NoConfirmRetriesBySlot.TryGetValue(pin.Shown, out int retries) && retries >= maxNoConfirmRetries)
             {
                 string prefix = rg.PartialDoneWords();
                 unconfirmedLimit = true;
@@ -744,6 +780,13 @@ public static class AIMaintenanceScript
 
         if (rg.IsCompleted) return true;
         if (rg.AllSkippedFull) { allSkippedFull = true; return false; }
+        if (rg.LeavesOut && rg.Queue.Count > 0 && !rg.HasCurrent)
+        {
+            blockKind = rg.ShortKind == StepWhy.None ? StepWhy.Stalled : rg.ShortKind;
+            blockWhy = $"{rg.Word}한 장비가 없음. " + AIMaintenanceFacts.NotDoneWords(rg.NotDoneItems());
+            relatedItems = rg.ShortItems.Count == 0 ? null : new List<string>(rg.ShortItems);
+            return false;
+        }
         if (rg.EndedWithSkippedChanged)
         {
             string prefix = rg.PartialDoneWords();
@@ -767,7 +810,7 @@ public static class AIMaintenanceScript
             }
             blockKind = StepWhy.NothingToDo;
             bool isAutoScope = all || (singleSlot < 0 && string.IsNullOrEmpty(itemFilter) && (slots == null || slots.Length == 0));
-            blockWhy = isAutoScope
+            blockWhy = rg.LeavesOut ? AIMaintenanceRules.NoReinforceTargetWords : isAutoScope
                 ? AIMaintenanceRules.NoAutoRepairTargetWords
                 : "수리 대상 장비가 없음";
             return false;
@@ -779,7 +822,7 @@ public static class AIMaintenanceScript
     public static string FormatRepairDoneNote(GoalRepairState rg, string reportNote)
     {
         var fact = rg != null && rg.IsBatch
-            ? new MaintenanceGoalDoneFact(MaintenanceDoneKind.BatchRepairDone, rg.DoneItems, rg.SkippedFull, reportNote)
+            ? new MaintenanceGoalDoneFact(MaintenanceDoneKind.BatchRepairDone, rg.DoneItems, rg.SkippedFull, reportNote, reinforce: rg.LeavesOut, notDone: rg.LeavesOut ? rg.NotDoneItems() : null)
             : new MaintenanceGoalDoneFact(MaintenanceDoneKind.SingleRepairDone, null, rg?.SkippedFull, reportNote);
         return AIMaintenanceFacts.RenderGoalDone(fact);
     }
@@ -881,7 +924,8 @@ public sealed class MaintenanceScriptState : StepScriptState
     public float PostedWaitSince = -1f;
     public int LastConfirmedCount;
     public string LastDiscardOrFailKey = "";
-    public int ConsecutiveSameKeyFails;
+    public int ConsecutiveSameKeyFails;   // how often LastDiscardOrFailKey failed or was discarded with nothing done in between
+    private readonly Dictionary<string, int> _keyFails = new Dictionary<string, int>(StringComparer.Ordinal);
 
     private string _stepKey = "";
     private bool _initialized;
@@ -899,17 +943,26 @@ public sealed class MaintenanceScriptState : StepScriptState
     public static bool Progressed(MaintScriptFacts before, MaintScriptFacts now)
         => before != null && now != null && now.ConfirmedCount > before.ConfirmedCount;
 
+    private void CountKeyFail(string key)
+    {
+        _keyFails.TryGetValue(key, out int n);
+        LastDiscardOrFailKey = key;
+        ConsecutiveSameKeyFails = _keyFails[key] = n + 1;
+    }
+
+    private void ClearKeyFails()
+    {
+        _keyFails.Clear();
+        LastDiscardOrFailKey = "";
+        ConsecutiveSameKeyFails = 0;
+        _lastFailNamedAccess = false;
+    }
+
     public void NoteDiscard(string key, float now, MaintenanceScriptParams P)
     {
         if (string.IsNullOrEmpty(key)) return;
         _lastFailNamedAccess = false;
-        if (string.Equals(LastDiscardOrFailKey, key, StringComparison.Ordinal))
-            ConsecutiveSameKeyFails++;
-        else
-        {
-            LastDiscardOrFailKey = key;
-            ConsecutiveSameKeyFails = 1;
-        }
+        CountKeyFail(key);
     }
 
     public void NoteEnd(string key, int status, string reason, float now, MaintenanceScriptParams P, bool walkFailure = false)
@@ -925,22 +978,11 @@ public sealed class MaintenanceScriptState : StepScriptState
         }
         if (status == 1)
         {
-            if (string.Equals(LastDiscardOrFailKey, key, StringComparison.Ordinal))
-                ConsecutiveSameKeyFails++;
-            else
-            {
-                LastDiscardOrFailKey = key;
-                ConsecutiveSameKeyFails = 1;
-            }
+            CountKeyFail(key);
             _lastFailNamedAccess = wasNamedWalk;
             Defer(key, now + P.FailExcludeSeconds, DeferKind.FailRest, "실패 뒤 잠시 쉼", reason);
         }
-        else if (status == 0)
-        {
-            LastDiscardOrFailKey = "";
-            ConsecutiveSameKeyFails = 0;
-            _lastFailNamedAccess = false;
-        }
+        else if (status == 0) ClearKeyFails();
     }
 
     public MaintPick Decide(IList<MaintRow> rows, MaintScriptFacts f, MaintenanceScriptParams P)
@@ -963,9 +1005,7 @@ public sealed class MaintenanceScriptState : StepScriptState
                 ConsecutiveStandRetries = 0;
                 PostedWaitSince = -1f;
                 LastConfirmedCount = f.ConfirmedCount;
-                LastDiscardOrFailKey = "";
-                ConsecutiveSameKeyFails = 0;
-                _lastFailNamedAccess = false;
+                ClearKeyFails();
                 if (f.RunningKey != CommitRunKey) ClearCommit();
             }
             else if (_away)
@@ -983,9 +1023,7 @@ public sealed class MaintenanceScriptState : StepScriptState
         {
             LastConfirmedCount = f.ConfirmedCount;
             ConsecutiveStandRetries = 0;
-            LastDiscardOrFailKey = "";
-            ConsecutiveSameKeyFails = 0;
-            _lastFailNamedAccess = false;
+            ClearKeyFails();
             _progressAt = now;
         }
 
@@ -1139,9 +1177,9 @@ public sealed class MaintenanceScriptState : StepScriptState
             return pick;
         }
 
-        // 5. Same-key consecutive discard/failure stall cap.
+        // 5. Same-key discard/failure stall cap (nothing done in between).
         if (ConsecutiveSameKeyFails >= P.MaxSameKeyRepeats)
-            return RetryBlock("M-같은키반복막힘", $"같은 정비 행동이 연속 {ConsecutiveSameKeyFails}회 실패·폐기됨({LastDiscardOrFailKey})", _lastFailNamedAccess);
+            return RetryBlock("M-같은키반복막힘", $"같은 정비 행동이 성공 없이 {ConsecutiveSameKeyFails}회 실패·폐기됨({LastDiscardOrFailKey})", _lastFailNamedAccess);
 
         // 6. Posted maintenance request processing wait (under timeout cap checked above).
         if (f.PostedWaiting)
@@ -1255,7 +1293,7 @@ public sealed class MaintenanceScriptState : StepScriptState
             || PickRole(MaintRole.Reinforce, "M-강화", "장비 강화 실행")
             || PickRole(MaintRole.Upgrade, "M-업그레이드", "장비 단일 레벨 업그레이드 실행")
             || PickRole(MaintRole.Salvage, "M-분해", "장비 분해 실행")
-            || PickRole(MaintRole.UnusedTake, "M-안씀꺼내기", "[안 씀] 상자에서 분해할 장비 꺼냄")
+            || PickRole(MaintRole.UnusedTake, "M-안씀꺼내기", "본 기지 상자에서 분해할 안 씀 장비 꺼냄")
             || (mode == "reinforce"
                 ? PickRole(MaintRole.ScrapFetch, "M-재료꺼내기", "강화에 부족한 재료를 상자에서 꺼냄")
                 : PickRole(MaintRole.ScrapFetch, "M-폐품꺼내기", "수리에 부족한 폐품 조각을 상자에서 꺼냄"))

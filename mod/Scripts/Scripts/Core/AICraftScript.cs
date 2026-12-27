@@ -128,6 +128,7 @@ public sealed class CraftFacts : StepFacts
     public int FloorPut, FloorBagAfter = -1, BagNow = -1;   // 검수 G1-a: units put down, the bag count right after, the bag count now (-1 unknown)
     // equip / hold / unequip
     public string HandState = "";     // what is equipped / held (a change is progress)
+    public bool GearSetAsked;         // the step wears a gear set: its preset was asked for a moment ago and is not seen yet
     public UnequipBlockKind UnequipBlock;
     public string UnequipBlockWhy = "";
     public ChestBlock ChestFailure;
@@ -158,17 +159,68 @@ public sealed class CraftFacts : StepFacts
 
 public enum DirectEndKind { None, Succeeded, Unconfirmed, Blocked }
 
+public enum UseEndOutcome { Succeeded, Continue, Unconfirmed, Blocked, Preserve }
+
 public static class DirectStepRules
 {
+    public const int MaxHunger = 100;
+
     public static DirectEndKind ClassifySleep(bool sawSleep, bool failed)
         => sawSleep && !failed ? DirectEndKind.Succeeded : DirectEndKind.Blocked;
 
-    public static DirectEndKind ClassifyUse(bool done, bool cancelled, int confirmedWork, bool inputSent)
+    // Multi-count hunger food stops early once hunger reaches 100 and the item has no remaining instant HP/mana benefit.
+    public static bool ShouldStopUseOnFullHunger(
+        int goalCount,
+        int consumedSoFar,
+        int hungerAdd,
+        int currentHunger,
+        bool instantHp,
+        int hp,
+        int maxHp,
+        bool instantMana,
+        int mana,
+        int maxMana)
     {
-        if (confirmedWork > 0) return DirectEndKind.Succeeded;
-        if (done) return DirectEndKind.Unconfirmed;
-        if (cancelled) return inputSent ? DirectEndKind.Unconfirmed : DirectEndKind.Blocked;
-        return DirectEndKind.Blocked;
+        if (goalCount <= 1 || consumedSoFar < 1 || hungerAdd <= 0 || currentHunger < MaxHunger) return false;
+        if (instantHp && maxHp > 0 && hp < maxHp) return false;
+        if (instantMana && maxMana > 0 && mana < maxMana) return false;
+        return true;
+    }
+
+    // Multi-count direct use outcome classification:
+    // failed always blocks (even after partial consumption); scan items settle after 1 attempt;
+    // done with earlyDone and confirmedWork > 0 succeeds; done with partial consumption and !inputSent continues to the next slot;
+    // cancelled before input preserves (unless explicit upperStop), after input ends Unconfirmed.
+    public static UseEndOutcome ClassifyUse(
+        bool done,
+        bool failed,
+        bool cancelled,
+        int confirmedWork,
+        int totalConfirmed,
+        int goalCount,
+        bool inputSent,
+        bool isScanItem,
+        bool upperStop = false,
+        bool earlyDone = false)
+    {
+        int target = Math.Max(1, goalCount);
+        int total = Math.Max(totalConfirmed, Math.Max(0, confirmedWork));
+        if (failed) return total >= target && confirmedWork > 0 ? UseEndOutcome.Succeeded : UseEndOutcome.Blocked;
+        if (isScanItem && confirmedWork > 0)
+            return target > 1 ? UseEndOutcome.Blocked : UseEndOutcome.Succeeded;
+        if (done)
+        {
+            if ((total >= target || earlyDone) && confirmedWork > 0) return UseEndOutcome.Succeeded;
+            if (confirmedWork > 0 && !inputSent && total < target) return UseEndOutcome.Continue;
+            return UseEndOutcome.Unconfirmed;
+        }
+        if (cancelled)
+        {
+            if ((total >= target || earlyDone && confirmedWork > 0) && !inputSent) return UseEndOutcome.Succeeded;
+            if (inputSent) return UseEndOutcome.Unconfirmed;
+            return upperStop ? UseEndOutcome.Blocked : UseEndOutcome.Preserve;
+        }
+        return UseEndOutcome.Blocked;
     }
 
     // How a look / sort_chest errand's end is read. None: no end kind — the run is not over (the approach takes the unseen
@@ -206,6 +258,10 @@ public static class DirectStepRules
 
     // sleep / use skip the non-combat meals while they run; look / sort_chest walk far, so they eat on the way
     public static bool SkipsEat(GoalKind kind) => kind == GoalKind.Sleep || kind == GoalKind.Use;
+
+    // Preserves non-verb direct goals (Sleep/Use) across a reflex cancellation only before the action already took effect.
+    public static bool ShouldPreserveOnReflexYield(GoalKind kind, bool reflexYield, bool useInputSent, bool sawSleep)
+        => reflexYield && !AIChestPointRules.IsVerb(kind) && !useInputSent && !sawSleep;
 }
 
 public sealed class CraftPick : StepPick
@@ -298,7 +354,7 @@ public sealed class CraftScriptState : StepScriptState
         {
             case GoalKind.Craft: return P.CraftClockSeconds;
             case GoalKind.Smelt: return f.Mode == "take" ? -1f : P.SmeltPutClockSeconds;   // take: the stall verdict decides
-            case GoalKind.Place: return P.PlaceClockSeconds;
+            case GoalKind.Place: case GoalKind.Pickup: return P.PlaceClockSeconds;
             case GoalKind.Store: case GoalKind.Take: return P.ChestClockSeconds;
             case GoalKind.Equip: case GoalKind.Hold: case GoalKind.Unequip: return P.EquipClockSeconds;
             case GoalKind.Cook: return P.CookClockSeconds;                                 // 요리 스크립트: the pot's own progress counts (Progressed)
@@ -318,7 +374,7 @@ public sealed class CraftScriptState : StepScriptState
         bool nearer = before.TargetDist >= 0f && now.TargetDist >= 0f && now.TargetDist < before.TargetDist - 0.5f;
         switch (now.Step)
         {
-            case GoalKind.Craft: case GoalKind.Place: return now.Going && nearer;
+            case GoalKind.Craft: case GoalKind.Place: case GoalKind.Pickup: return now.Going && nearer;
             case GoalKind.Smelt: return now.Mode == "take" ? now.SmeltOut > before.SmeltOut || now.SmeltLeft >= 0f && before.SmeltLeft >= 0f && now.SmeltLeft < before.SmeltLeft : now.Going && nearer;
             case GoalKind.Store: case GoalKind.Take: case GoalKind.Give: case GoalKind.Drop:
             case GoalKind.Look: case GoalKind.SortChest:
@@ -643,6 +699,14 @@ public sealed class CraftScriptState : StepScriptState
                 bool placeMove = f.PlaceNoWay || HasLeftOutWalk(rows, now, CraftRole.PlanSlotWalk, CraftRole.StationWalk);
                 return Block(string.IsNullOrEmpty(placeWhy) ? "놓을 칸 후보 없음" : "놓을 칸 후보 없음 — " + placeWhy, StepWhy.NoSpot, moveBlocked: placeMove);
             }
+            case GoalKind.Pickup:
+            {
+                int i = Find(CraftRole.StationWalk);
+                if (i >= 0) return Step(i, "C5-내용물줍기", "바닥에 남은 상자 내용물을 주우러 감");
+                string pickupWhy = !string.IsNullOrEmpty(f.PlaceWhy) ? f.PlaceWhy : LeftOutReason(rows, now, CraftRole.StationWalk);
+                bool pickupMove = f.PlaceNoWay || HasLeftOutWalk(rows, now, CraftRole.StationWalk);
+                return Block(string.IsNullOrEmpty(pickupWhy) ? "바닥 내용물 줍기 후보 없음" : pickupWhy, StepWhy.NothingToDo, moveBlocked: pickupMove);
+            }
             case GoalKind.Store: case GoalKind.Take:
             {
                 // a chest errand of this goal failed: tried once — the step ends blocked, not on to another chest (the upper model decides)
@@ -714,6 +778,12 @@ public sealed class CraftScriptState : StepScriptState
                     if (f.UnequipBlock == UnequipBlockKind.Unreadable) return Block("가방·장비 슬롯을 읽지 못해 해제할 수 없음", StepWhy.RuleGap);
                     string unequipWhy = LeftOutReason(rows, now, CraftRole.Direct);
                     return Block(string.IsNullOrEmpty(unequipWhy) ? "장비 해제 바로 줄 없음" : $"장비 해제 바로 줄 없음 — {unequipWhy}", StepWhy.RuleGap);
+                }
+                if (f.GearSetAsked)
+                {
+                    pick.Index = -1; pick.Rule = "C8-세팅확인"; pick.Why = "세팅 전환이 확인되기를 기다림" + note;
+                    Count(pick.Rule);
+                    return pick;
                 }
                 if (i >= 0) return Step(i, "C8-바로", "착용·들기 바로 줄");
                 string directWhy = LeftOutReason(rows, now, CraftRole.Direct);
@@ -938,7 +1008,7 @@ public sealed class CraftStepRules
 {
     public static readonly CraftStepRules It = new CraftStepRules();
     CraftStepRules() { }
-    public bool Owns(GoalKind kind) => kind == GoalKind.Craft || kind == GoalKind.Smelt || kind == GoalKind.Place || kind == GoalKind.Store || kind == GoalKind.Take
+    public bool Owns(GoalKind kind) => kind == GoalKind.Craft || kind == GoalKind.Smelt || kind == GoalKind.Place || kind == GoalKind.Pickup || kind == GoalKind.Store || kind == GoalKind.Take
         || kind == GoalKind.Give || kind == GoalKind.Drop || kind == GoalKind.Equip || kind == GoalKind.Hold || kind == GoalKind.Unequip || kind == GoalKind.Cook
         || kind == GoalKind.Sleep || kind == GoalKind.Use || kind == GoalKind.Look || kind == GoalKind.SortChest;
 }

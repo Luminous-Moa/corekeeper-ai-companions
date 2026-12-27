@@ -65,13 +65,13 @@ public static partial class AIShare
     }
 
     // 5-4 (R3, dev-3a 알림 2): a store of n of item into a chest was confirmed — a goal's store, a goal-less errand (the idle work's
-    // deposit) alike (AIInventory.Completed). fromSlot · variation: the bag slot it left (-1: not known). Only a chest of a shared base (any) empties the ledger; what was another's becomes its deposit.
-    public static void NoteStored(World world, Entity chest, ObjectID item, int n, int fromSlot = -1, int variation = 0)
+    // deposit) alike (AIInventory.Completed). fromSlot · variation: the bag slot it left (-1: not known); chestSlot: the chest's buffer slot it went into. Only a chest of a shared base (any) empties the ledger; what was another's becomes its deposit.
+    public static void NoteStored(World world, Entity chest, ObjectID item, int n, int fromSlot = -1, int variation = 0, int chestSlot = -1)
     {
         if (n <= 0 || item == ObjectID.None || !ChestKey(world, chest, out string key, out int x, out int y)) return;
         ChestStoredRole(world, x, y, item, n);   // 상자분류정리 K5 4-2 rank 3: a store confirmed into a spare of the sorted base gives it the group (off: nothing)
         DeferStored(x, y, item, n);   // 상자분류정리 D-S1: a put into the main base takes the carried list down (another's share first; off: nothing)
-        AIPlanner.UnusedMovedIn(world, key, item, fromSlot, variation);
+        AIPlanner.UnusedMovedIn(world, key, item, fromSlot, variation, AIInventory.ChestLocalSlot(world, chest, chestSlot));
         string me = AIAgent.Cur.Name;
         if (Registry.OwedCount(me, item.ToString()) <= 0) return;
         bool inBase = InSharedBase(x, y);
@@ -82,10 +82,12 @@ public static partial class AIShare
         AIPlayerSpikeMod.Log(done > 0 ? $"SHARE {me}: owed {item} {done} stored into {key}; owed left [{OwedText(me)}]" : $"SHARE {me}: {item} {n} stored into {key} — {(inBase ? "nothing owed of it" : "not a chest of the shared base: the owed stays")}");
     }
     // impl-5-share-review 8 (검수 impl-2 A1): a give of n of item to receiver / a drop (receiver "") was confirmed (an LLM step or the
-    // idle give) — the receiver's own share is handed over; the rest of the ledger no higher than the bag after (ShareRegistry.GaveAway)
-    public static void NoteGaveAway(World world, Entity player, ObjectID item, int n, string receiver)
+    // idle give) — the receiver's own share is handed over; the rest of the ledger no higher than the bag after (ShareRegistry.GaveAway).
+    // fromSlot · variation: the bag slot it left (-1: not known)
+    public static void NoteGaveAway(World world, Entity player, ObjectID item, int n, string receiver, int fromSlot = -1, int variation = 0)
     {
         if (n <= 0 || item == ObjectID.None) return;
+        AIPlanner.UnusedLeft(item, variation, fromSlot);
         string me = AIAgent.Cur.Name;
         if (Registry.OwedCount(me, item.ToString()) <= 0) return;
         int bag = AIInventory.Available(world, player, item);
@@ -99,13 +101,11 @@ public static partial class AIShare
     {
         M.Deposits.MarkStep(items, station, NowMs);
     }
-    // I took n of item out of a chest into my bag slot toSlot (-1: not known) — what was deposited for me there shrinks
-    public static void NoteTaken(World world, Entity chest, ObjectID item, int n, bool skipUnusedMark = false, int toSlot = -1)
+    // I took n of item out of a chest (its buffer slot chestSlot) into my bag slot toSlot (-1: not known) — what was deposited for me there shrinks
+    public static void NoteTaken(World world, Entity chest, ObjectID item, int n, bool skipUnusedMark = false, int toSlot = -1, int chestSlot = -1, int variation = 0)
     {
         if (n <= 0 || item == ObjectID.None || !ChestKey(world, chest, out string key, out _, out _)) return;
-        AIPlanner.UnusedTakeConfirmed(M.Server, M.Player, key, item, toSlot);
-        if (!skipUnusedMark)
-            if (AITestSwitches.ChestSortActive && M.Server != null) AIPlanner.UnusedTakenOut(M.Server, M.Player, key, item, n);   // 안 쓰는 물건 정리 X7b (3-4): taken out of [안 씀] — 씀(꺼내 씀)
+        AIPlanner.UnusedTakeConfirmed(M.Server, M.Player, key, item, AIInventory.ChestLocalSlot(world, chest, chestSlot), toSlot, variation, skipUnusedMark);
         string pst = null, pout = null; bool pick = SmeltOrderOn && PickupNow(item.ToString(), out pst, out pout, false);   // 고침 1 (중2): my own chest take of a moved share too   // 공용 용광로 순서 6-3: a pickup step's take — my order deposits first
         int cut = Registry.TakeConfirmed(AIAgent.Cur.Name, item.ToString(), n, key, pick, out int orderCut);
         if (pick && orderCut > 0) { int up = Order.PickedUp(AIAgent.Cur.Name, pst, pout, orderCut);   // 고침 1 (하3): the order deposits' part only
@@ -116,6 +116,17 @@ public static partial class AIShare
         if (n - cut > 0 && Board.Chests.TryGetValue(key, out var bc) && bc.Opened)
             Registry.NoteChestTake(AIAgent.Cur.Name, item.ToString(), key, n - cut, bc.Items.TryGetValue(item.ToString(), out int bn) ? bn : 0, NowMs);
         M.Gate.Force();
+    }
+    // why a batch salvage leaves the gear in that buffer slot of a chest, by the ledger matched with the chest just now (null: it may be taken)
+    internal static string SalvageKeptAt(World world, Entity chest, int chestSlot, ObjectID item, int variation, GearFacts matched)
+    {
+        var roles = UnusedMainRoles(world, out _);
+        if (roles == null || matched == null || !ChestKey(world, chest, out string key, out _, out _) || !matched.ChestsRead.Contains(key)) return "장비 판단 기록을 지금 상자와 맞추지 못해 꺼내지 않음";
+        if (AIGearSets.Needed(world).Contains(item.ToString())) return "심층이 남긴 장비라 꺼내지 않음";
+        string piece = GearJudged.ChestKey(key, AIInventory.ChestLocalSlot(world, chest, chestSlot), item.ToString(), variation);
+        if (roles.IsUnused(key)) return AIPlanner.SalvageOk(piece, true) ? null : "심층이 남긴 장비라 꺼내지 않음";
+        if (AIPlanner.UnusedSalvageMarks(world, item.ToString(), out _, out _).Contains(piece)) return null;
+        return AIPlanner.SalvageOk(piece, false) ? "남이 쓰고 있거나 호스트가 정리에서 뺀 상자라 꺼내지 않음" : "지금은 안 씀으로 정한 장비가 아니라 꺼내지 않음";
     }
     // the board key of a chest entity (chest:<ID>@x,y) and its tile
     private static bool ChestKey(World world, Entity chest, out string key, out int x, out int y)

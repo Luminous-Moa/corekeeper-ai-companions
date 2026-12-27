@@ -33,6 +33,7 @@ public static class AIMemory
         public string _world;
         public string _path;
         public readonly Dictionary<int2, Ore> _ores = new Dictionary<int2, Ore>();
+        public int _oreGoneVer = -1;
         public bool _dirty;
         public bool _cattlePurged;
         public readonly List<(int2 tile, ObjectID id)> _cattlePurgedPendingSql = new List<(int2, ObjectID)>();
@@ -200,7 +201,7 @@ public static class AIMemory
         if (w == _world) return true;
         if (_world != null) Save(true);
         _world = w;
-        _ores.Clear(); _stations.Clear(); _noDamage.Clear(); _bosses.Clear(); S._findBook.Clear(); S._cattlePurged = false; S._cattlePurgedPendingSql.Clear(); AIDrops.Clear(); AIObjects.ClearMemory(); AIWalkStep.ClearFailedDoorCache(); AIWalkStep.ResetRecentStuckEdgesForMember(w, AIAgent.Cur?.Id); AIBlastWatch.Clear(); AIDetonateRules.UnlitWorld(w); AIBase.ClearMemory(); AIFarm.ClearMemory(); AICook.ClearMemory(); AISmelt.ClearMemory(); AIEdge.ClearWorld(); _dirty = false;   // Clears per-world memory and edge/door state on world change.
+        _ores.Clear(); S._oreGoneVer = -1; _stations.Clear(); _noDamage.Clear(); _bosses.Clear(); S._findBook.Clear(); S._cattlePurged = false; S._cattlePurgedPendingSql.Clear(); AIDrops.Clear(); AIObjects.ClearMemory(); AIWalkStep.ClearFailedDoorCache(); AIWalkStep.ResetRecentStuckEdgesForMember(w, AIAgent.Cur?.Id); AIBlastWatch.Clear(); AIDetonateRules.UnlitWorld(w); AIBase.ClearMemory(); AIFarm.ClearMemory(); AICook.ClearMemory(); AISmelt.ClearMemory(); AIEdge.ClearWorld(); _dirty = false;   // Clears per-world memory and edge/door state on world change.
         _path = Path.Combine(CharDir(w, true), "memory.json");
         try
         {
@@ -249,7 +250,9 @@ public static class AIMemory
     public static void Save(bool force)
     {
         AIKnowledge.Save(force);   // known.json saves with memory.json on leave / world change
-        if (_world == null || _path == null || (!_dirty && !force)) return;
+        if (_world == null || _path == null) return;
+        PruneSharedGoneOresStandalone();
+        if (!_dirty && !force) return;
         using (AIFrameProf.S("memory.save"))
         try
         {
@@ -319,11 +322,14 @@ public static class AIMemory
             for (int z = view.Y0; z <= view.Y1; z++)
             {
                 var p = new int2(x, z);
+                if (!tr.Loaded(p, out _)) continue;
                 tr.Read(p, out var cell);
                 if (cell.HasWall && cell.HasOre && !cell.HasImmune)
                 {
                     int oreTs = cell.OreTileset;
                     AIBrain.TryOreObject(server, oreTs, out ObjectID obj);
+                    if (obj != ObjectID.None && AIShare.Board.HasOreGone && AIShare.IsBoardWorld(_world))
+                        AIShare.ClearOreGone(AIPlaces.ObjectId("ore", obj.ToString(), p.x, p.y));
                     bool known = _ores.TryGetValue(p, out var old);
                     if (!known || old.ore != obj || unix - old.seenUnix >= 30) _dirty = true;
                     if (changes != null) { if (!known || old.ore != obj) changes.Ores.Add((p, known ? (ObjectID?)old.ore : null, obj)); changes.OresSeen.Add((p, obj, oreTs)); }
@@ -332,18 +338,15 @@ public static class AIMemory
                 }
                 else if (_ores.TryGetValue(p, out var gone))
                 {
-                    _ores.Remove(p);
-                    changes?.Ores.Add((p, gone.ore, null));
-                    if (AISceneLog.On) AIWState.Note("AIMemory.State._ores", p, null);
-                    _dirty = true;
-                    AIPlayerSpikeMod.Log($"MEMORY: ore at ({p.x},{p.y}) {(cell.HasWall && cell.HasOre && cell.HasImmune ? "seen immune" : "seen gone")}; forgotten (body {pos.x:F2},{pos.z:F2})");
+                    NoteSeenOreGone(server, p, gone.ore, cell.HasWall && cell.HasOre && cell.HasImmune, pos, changes);
                 }
-                else if (cell.HasWall && cell.HasOre && cell.HasImmune && changes != null)
+                else if (cell.HasWall && cell.HasOre && cell.HasImmune)
                 {
                     AIBrain.TryOreObject(server, cell.OreTileset, out ObjectID immObj);
-                    changes.ImmuneOres.Add((p, immObj));
+                    NoteSeenOreGone(server, p, immObj, true, pos, changes);
                 }
             }
+        PruneSharedGoneOres(changes);
         ObserveStations(server, player, pos, unix, changes);
         ObserveFinds(server, player, pos, unix, now, tr, changes);
         try { ObserveBosses(server, pos, unix); } catch (Exception e) { AIPlayerSpikeMod.LogError("MEMORY: bosses in view failed", e); }
@@ -464,6 +467,98 @@ public static class AIMemory
         AIPlayerSpikeMod.Log($"MEMORY: station {id} placed by the AI at ({t.x},{t.y}); remembered");
     }
 
+    // Removes an ore confirmed missing or immune in view from local memory, SQLite, and the shared board.
+    internal static void NoteSeenOreGone(World server, int2 p, ObjectID expectedOre, bool immune, float3 bodyPos, AIMemoryChanges batchChanges = null)
+    {
+        if (!Ensure()) return;
+        bool had = _ores.TryGetValue(p, out var gone);
+        if (had && expectedOre != ObjectID.None && gone.ore != expectedOre)
+        {
+            AIShare.NoteOreGone(AIPlaces.ObjectId("ore", expectedOre.ToString(), p.x, p.y), immune);
+            return;
+        }
+        ObjectID shareId = had && gone.ore != ObjectID.None ? gone.ore : expectedOre;
+        if (had)
+        {
+            _ores.Remove(p);
+            _oreWords.Remove(p);
+            if (AISceneLog.On) AIWState.Note("AIMemory.State._ores", p, null);
+            _dirty = true;
+            AIPlayerSpikeMod.Log($"MEMORY: ore at ({p.x},{p.y}) {(immune ? "seen immune" : "seen gone")}; forgotten (body {bodyPos.x:F2},{bodyPos.z:F2})");
+            if (batchChanges != null) batchChanges.LostOre(p, gone.ore, immune);
+            else if (AIMemSql.On) { var ch = new AIMemoryChanges(); ch.LostOre(p, gone.ore, immune); try { AIMemSql.Changes(server, ch, DateTimeOffset.UtcNow.ToUnixTimeSeconds()); } catch (Exception e) { AIPlayerSpikeMod.LogError("MEMSQL: immediate ore gone failed", e); } }
+        }
+        else if (immune)
+        {
+            if (batchChanges != null) batchChanges.ImmuneOres.Add((p, shareId, false));
+            else if (AIMemSql.On) { var ch = new AIMemoryChanges(); ch.ImmuneOres.Add((p, shareId, false)); try { AIMemSql.Changes(server, ch, DateTimeOffset.UtcNow.ToUnixTimeSeconds()); } catch (Exception e) { AIPlayerSpikeMod.LogError("MEMSQL: immediate immune ore failed", e); } }
+        }
+        if (shareId != ObjectID.None)
+            AIShare.NoteOreGone(AIPlaces.ObjectId("ore", shareId.ToString(), p.x, p.y), immune);
+    }
+
+    private static bool SqlAttachPending()
+    {
+        bool memSql = AIMemSql.On;
+        if (memSql) return false; else return AIMemSql.PendingAttach;
+    }
+
+    private static void PruneSharedGoneOres(AIMemoryChanges changes)
+    {
+        if (!AIShare.IsBoardWorld(_world)) return;
+        int ver = AIShare.Board.OreGoneVersion;
+        if (S._oreGoneVer == ver) return;
+        if (changes == null && SqlAttachPending()) return;
+        S._oreGoneVer = ver;
+        if (!AIShare.Board.HasOreGone || _ores.Count == 0) return;
+        List<(int2 p, Ore o)> drop = null;
+        foreach (var kv in _ores)
+        {
+            if (kv.Value.ore == ObjectID.None) continue;
+            string key = AIPlaces.ObjectId("ore", kv.Value.ore.ToString(), kv.Key.x, kv.Key.y);
+            if (!AIShare.IsOreGone(key, kv.Value.seenUnix)) continue;
+            (drop ?? (drop = new List<(int2, Ore)>())).Add((kv.Key, kv.Value));
+        }
+        if (drop == null) return;
+        foreach (var (p, o) in drop)
+        {
+            _ores.Remove(p);
+            _oreWords.Remove(p);
+            changes?.SharedGoneOres.Add((p, o.ore));
+            if (AISceneLog.On) AIWState.Note("AIMemory.State._ores", p, null);
+            _dirty = true;
+            AIPlayerSpikeMod.Log($"MEMORY: ore {o.ore} at ({p.x},{p.y}) forgotten via teammate share");
+        }
+    }
+
+    private static void PruneSharedGoneOresStandalone()
+    {
+        if (!AIShare.IsBoardWorld(_world)) return;
+        if (S._oreGoneVer == AIShare.Board.OreGoneVersion) return;
+        bool memSql = AIMemSql.On;
+        if (!memSql && SqlAttachPending()) return;
+        var ch = memSql ? new AIMemoryChanges() : null;
+        PruneSharedGoneOres(ch);
+        if (memSql && ch != null && ch.SharedGoneOres.Count > 0) { try { AIMemSql.Changes(TryServerWorld(), ch, DateTimeOffset.UtcNow.ToUnixTimeSeconds()); } catch (Exception e) { AIPlayerSpikeMod.LogError("MEMSQL: shared gone ore flush on save failed", e); } }
+    }
+
+    private static bool IsOreSharedGone(int2 p, Ore o)
+        => AIShare.IsBoardWorld(_world)
+           && S._oreGoneVer != AIShare.Board.OreGoneVersion
+           && AIShare.Board.HasOreGone
+           && o.ore != ObjectID.None
+           && AIShare.IsOreGone(AIPlaces.ObjectId("ore", o.ore.ToString(), p.x, p.y), o.seenUnix);
+
+    public static bool WasOreSharedGone(int2 p, ObjectID want, out bool immune)
+    {
+        immune = false;
+        if (want == ObjectID.None || !AIShare.Board.HasOreGone || !AIShare.IsBoardWorld(_world)) return false;
+        string key = AIPlaces.ObjectId("ore", want.ToString(), p.x, p.y);
+        if (!AIShare.Board.Gone.ContainsKey(key)) return false;
+        immune = AIShare.IsOreImmuneGone(key);
+        return true;
+    }
+
     // 제작대-놓기 (places, AIPlaceGoal): every remembered station (in view too), one at a tile, and remembered ores
     public static List<Station> AllStations() { Ensure(); return new List<Station>(_stations.Values); }
     public static bool StationAt(int2 t, out Station s) { Ensure(); return _stations.TryGetValue(t, out s); }
@@ -471,15 +566,18 @@ public static class AIMemory
     {
         Ensure();
         if (AITravel.MapWhy(t) == AIMapWhy.ImmuneWall) { o = default; return false; }
-        return _ores.TryGetValue(t, out o);
+        if (!_ores.TryGetValue(t, out o) || IsOreSharedGone(t, o)) { o = default; return false; }
+        return true;
     }
+    /// <summary>Where an ore is remembered, not yet looked at one by one (OreAt).</summary>
+    internal static List<int2> OreTiles() { Ensure(); return new List<int2>(_ores.Keys); }
     public static List<(int2 p, Ore o)> AllOres()
     {
         Ensure();
         var l = new List<(int2, Ore)>();
         foreach (var kv in _ores)
         {
-            if (AITravel.MapWhy(kv.Key) == AIMapWhy.ImmuneWall) continue;
+            if (AITravel.MapWhy(kv.Key) == AIMapWhy.ImmuneWall || IsOreSharedGone(kv.Key, kv.Value)) continue;
             l.Add((kv.Key, kv.Value));
         }
         return l;
@@ -602,6 +700,7 @@ public static class AIMemory
                 _bosses.RemoveAt(i);
                 _dirty = true;
                 AIPlayerSpikeMod.Log($"MEMORY: boss {b.id} at ({b.tile.x},{b.tile.y}) seen gone; forgotten");
+                AIExperience.BossAbsent(b.id, b.tile);
             }
             else _bosses[i] = b;
         }
@@ -815,19 +914,38 @@ public static class AIMemory
     public static List<(int2 p, Ore o)> RememberedOres(float3 aiPos, ObjectID want, int max)
     {
         Ensure();
-        var l = new List<(float d, int2 p, Ore o)>();
+        var l = _oreOrder; l.Clear();
         foreach (var kv in _ores)
         {
             if (want != ObjectID.None && kv.Value.ore != want) continue;
-            if (AITravel.MapWhy(kv.Key) == AIMapWhy.ImmuneWall) continue;
+            if (AITravel.MapWhy(kv.Key) == AIMapWhy.ImmuneWall || IsOreSharedGone(kv.Key, kv.Value)) continue;
             if (AIVision.CanSee(aiPos, kv.Key)) continue;
             l.Add((math.distance(aiPos.xz, (float2)kv.Key), kv.Key, kv.Value));
         }
-        l.Sort((a, b) => a.d.CompareTo(b.d));
-        var r = new List<(int2, Ore)>();
-        for (int i = 0; i < l.Count && (max <= 0 || i < max); i++) r.Add((l[i].p, l[i].o));
+        l.Sort(_nearerOre);
+        int n = max <= 0 ? l.Count : Math.Min(max, l.Count);
+        var r = new List<(int2, Ore)>(n);
+        for (int i = 0; i < n; i++) r.Add((l[i].p, l[i].o));
         return r;
     }
+    private static readonly List<(float d, int2 p, Ore o)> _oreOrder = new List<(float d, int2 p, Ore o)>();
+    private static readonly Comparison<(float d, int2 p, Ore o)> _nearerOre = (a, b) => a.d.CompareTo(b.d);
+
+    // The words a remembered ore's choice is written with, the same for every member and every build: made once for the tile and its ore,
+    // let go when a member sees the ore gone.
+    public sealed class OreWords
+    {
+        public ObjectID Ore;
+        public string Key, Label, Target, Item;   // "dig:x,y", "기억한 광석 X (x,y)", "기억한 광석 X", "X"
+    }
+    private static readonly Dictionary<int2, OreWords> _oreWords = new Dictionary<int2, OreWords>();
+    public static OreWords WordsOf(int2 p, ObjectID ore)
+    {
+        if (_oreWords.TryGetValue(p, out var w) && w.Ore == ore) return w;
+        string item = ore.ToString();
+        return _oreWords[p] = new OreWords { Ore = ore, Key = $"dig:{p.x},{p.y}", Item = item, Target = "기억한 광석 " + item, Label = $"기억한 광석 {item} ({p.x},{p.y})" };
+    }
+    internal static void ForgetWords() => _oreWords.Clear();   // with the world
 
     public static void MarkDirty() { _dirty = true; }
     public static void Load() { Ensure(); }
@@ -838,7 +956,7 @@ public static class AIMemory
         int n = 0;
         foreach (var kv in _ores)
         {
-            if (AITravel.MapWhy(kv.Key) == AIMapWhy.ImmuneWall) continue;
+            if (AITravel.MapWhy(kv.Key) == AIMapWhy.ImmuneWall || IsOreSharedGone(kv.Key, kv.Value)) continue;
             if (want == ObjectID.None || kv.Value.ore == want) n++;
         }
         return n;
@@ -870,7 +988,7 @@ public static class AIMemory
         int unknownOres = 0, activeOres = 0;
         foreach (var kv in _ores)
         {
-            if (AITravel.MapWhy(kv.Key) == AIMapWhy.ImmuneWall) continue;
+            if (AITravel.MapWhy(kv.Key) == AIMapWhy.ImmuneWall || IsOreSharedGone(kv.Key, kv.Value)) continue;
             activeOres++;
             if (kv.Value.ore == ObjectID.None) { unknownOres++; continue; }
             string id = kv.Value.ore.ToString();

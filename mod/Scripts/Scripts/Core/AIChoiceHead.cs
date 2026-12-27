@@ -43,7 +43,7 @@ public static class AIChoiceHead
                 {
                     case "equip": case "unequip": case "hold": case "use": case "move": case "store": case "take":
                     case "drop": case "give": case "inspect":
-                    case "sort_bag": case "quickstack_nearby": case "sort_chest": case "quickstack_chest": case "preset":
+                    case "sort_bag": case "quickstack_nearby": case "sort_chest": case "quickstack_chest":
                     case "errand_take": case "errand_store": case "errand_equip": case "errand_hold":
                     case "errand_sort": case "errand_stack": case "errand_look":
                         return p1;
@@ -68,6 +68,7 @@ public static class AIChoiceHead
         kind = kind ?? ""; mode = mode ?? "";
         switch (kind)
         {
+            case "farwalk": return "먼 새 땅으로 걷기";
             case "craft": return "제작";
             case "place": return "놓기";
             case "placetiles": return "여러 칸 놓기";
@@ -102,7 +103,6 @@ public static class AIChoiceHead
                     case "quickstack_nearby": return "근처 상자 빠른 쌓기";
                     case "sort_chest": return "열린 상자 정렬";
                     case "quickstack_chest": return "열린 상자 빠른 쌓기";
-                    case "preset": return "프리셋 전환";
                     case "errand_take": return "상자 꺼내기";
                     case "errand_store": return "상자 보관";
                     case "errand_equip": return "상자 장착";
@@ -152,7 +152,7 @@ public static class AIChoiceHead
 
     static bool NoSubjectInventoryMode(string mode) =>
         mode == "inspect" || mode == "sort_bag" || mode == "quickstack_nearby" || mode == "sort_chest" || mode == "quickstack_chest"
-        || mode == "preset" || mode == "errand_sort" || mode == "errand_stack" || mode == "errand_look";
+        || mode == "errand_sort" || mode == "errand_stack" || mode == "errand_look";
 
     // Only game-level display identifiers (PascalCase item/enemy/object IDs or non-ASCII names) may be extracted from a key;
     // lowercase mode words, numbers, entity index.version tokens, and slot/amount prefixes are never exposed.
@@ -213,14 +213,6 @@ public static class AIChoiceHead
 
     static string FirstNonEmpty(string a, string b, string c) =>
         !string.IsNullOrEmpty(a) ? a : !string.IsNullOrEmpty(b) ? b : (c ?? "");
-
-    static string PresetHead(string key)
-    {
-        var sp = key.Split(':');
-        if (sp.Length >= 4 && int.TryParse(sp[sp.Length - 1], NumberStyles.Integer, CultureInfo.InvariantCulture, out int k) && k >= 0)
-            return $"프리셋 {k + 1} 전환";
-        return "프리셋 전환";
-    }
 
     // Short structural display name for a choice whose key has no trailing cell coordinate.
     public static string Short(string kind, string key, string mode, string item, string targetLabel, bool hasTile, int tx, int ty)
@@ -288,8 +280,7 @@ public static class AIChoiceHead
                 break;
         }
         string head;
-        if (k == "inventory" && m == "preset") head = PresetHead(key);
-        else if (verb == "")
+        if (verb == "")
         {
             head = !string.IsNullOrEmpty(name) ? name
                 : k == "fight" ? "전투" : k == "move" ? "이동" : k == "step" ? "짧은 이동" : k == "combo" ? "연계 행동" : "대상";

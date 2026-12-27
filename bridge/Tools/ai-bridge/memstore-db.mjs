@@ -10,8 +10,8 @@
 //   the same row the file index makes (MemIndex.add: the payload's meaning — enemies, by, foods, the run summary … — is the
 //   same JS; design v2 2.5 "read when needed, never stored"). The relations the writer stored are the database's:
 //   the event's things (event_entities roles object / enemy / location / person / mention = the line's ents), what it is
-//   about (role about, AIMemRules), the goal keys of a plan (role plan_step) and its place (event_places: the exact tile
-//   and the 16-tile cell). Where the writer's relation differs from what the JS reads in the same line, the database's
+//   about (role about, AIMemRules), the goal keys of a plan (role plan_step), the people there (roles nearby / nearby_host) and
+//   its place (event_places: the exact tile and the 16-tile cell). Where the writer's relation differs from what the JS reads in the same line, the database's
 //   wins and the row is counted (relDiff: E1 / E2 expect 0).
 // - known(): the knowledge grants up to the boundary in the known.json shape (design v1 4.2): seen / held kinds by
 //   their ObjectID number (static_json, else the game graph's name), each by its own grants (a held kind is not made seen
@@ -26,7 +26,7 @@
 // - spatial(), heard(), nearby(), zoneOf() (B11, work/2026-11/2026-11-24-B묶음6-LINKS-DB/design.md 2.1-2.4): the LINKS
 //   sections from the database at the same boundary — readSpatial (the projections, the cells, the exit records folded by
 //   AITravel's rules, the zones, the rare finds), readHeard (utterances.line_json through the file path's own line reading,
-//   this member's audience rows), readNearby (goal_runs and the end's nearby roles). FileStore's shapes and order (sortSpatial).
+//   this member's audience rows), readNearby (goal_runs and the end's nearby roles), readTouched (the chests and ores of an attempt). FileStore's shapes and order (sortSpatial).
 //
 // The boundary S (design v2 4.1): one read transaction at the decision's start takes database_meta.committed_sequence,
 // reads every new event, its entities and place, the grants up to S, and the projections (they are updated in place and
@@ -37,7 +37,7 @@ import { existsSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import * as kg from '../knowledge/kg.mjs';
 import { FileStore, MemIndex, chatApply, chatClass, extraOf, readFarmPlots, sortSpatial } from './memstore.mjs';
-import { NOTICE_KEEP, talkNames } from './memderive.mjs';
+import { talkNames } from './memderive.mjs';
 
 // DbStore reads schema 5 only (design v2 2.3: event_places, the roles, the station view; B11 design 2.3: utterances.line_json).
 // A schema-4 file is a fallback (schema); the mod migrates it to 5 at its next open.
@@ -70,21 +70,23 @@ export class DbIndex extends MemIndex {
   }
 
   // one exp event row of the database with its relations: {sid, sess, t, play, kind, run, src, schema, payload, ents,
-  // about [keys], plan [keys], place {x, y, cx, cy} | null}
+  // about [keys], plan [keys], with [names] | undefined, place {x, y, cx, cy} | null}
   addDb(e) {
     if (e.sid != null) this.#check(e);
     if (e.schema === 'unparsed/1' || e.sid == null) return;   // the file drops a line it cannot parse; an event without id is not read (v1 4.1)
     let d; try { d = JSON.parse(e.payload); } catch { return; }
     const n = this.ev.length;
-    this.add({ id: e.sid, sess: e.sess ?? undefined, t: e.t ?? 0, play: e.play ?? 0, kind: e.kind, run: e.run ?? null, src: e.src ?? undefined, ents: e.ents, d });
+    this.add({ id: e.sid, sess: e.sess ?? undefined, t: e.t ?? 0, play: e.play ?? 0, kind: e.kind, run: e.run ?? null, src: e.src ?? undefined, ents: e.ents, with: e.with, d });
     if (this.ev.length === n) return;
     const r = this.ev[n];
     if (e.zone) this.zones.set(r, e.zone);
     // the writer's relations (W1, AIMemRules) in place of the JS reading of the same line
     const about = [];
     for (const k of e.about) if (k && !r.keys.includes(k) && !about.includes(k)) about.push(k);
-    const tile = e.place && e.place.x != null ? [e.place.x, e.place.y] : null;
-    const cell = e.place && e.place.cx != null ? [e.place.cx, e.place.cy] : null;
+    // (a boss fight whose place is not known keeps none: r.unsure)
+    const place = r.unsure ? null : e.place;
+    const tile = place && place.x != null ? [place.x, place.y] : null;
+    const cell = place && place.cx != null ? [place.cx, place.cy] : null;
     const plan = r.kind === 'plan_result' ? e.plan : undefined;
     const diff = [];
     if (!same(about, r.about)) diff.push('about');
@@ -144,7 +146,7 @@ function readEvents(db, c, member, S) {
       c.index.rebuilds = rebuilds;
     }
   }
-  const hasBackfill = c.index.seq === 0 && stmt(db, `SELECT EXISTS(SELECT 1 FROM events WHERE scope = 'member' AND member_id = ? AND kind = 'state_snapshot'
+  const hasBackfill = c.index.seq === 0 && stmt(db, `SELECT EXISTS(SELECT 1 FROM events WHERE member_id = ? AND kind = 'state_snapshot'
     AND committed_sequence <= ? AND json_extract(payload_json, '$.part') = 'exp_backfill') AS x`).get(member, S)?.x === 1;
   const orderSql = hasBackfill
     ? 'ORDER BY CASE WHEN e.source_event_id IS NULL THEN 1 ELSE 0 END, e.source_event_id, e.committed_sequence, e.event_id'
@@ -159,19 +161,21 @@ function readEvents(db, c, member, S) {
   for (const r of stmt(db, `SELECT ee.event_id, ee.role, en.kind, en.source_id, json_extract(en.static_json, '$.object_id') AS oid
       FROM events e JOIN event_entities ee ON ee.event_id = e.event_id JOIN entities en ON en.entity_id = ee.entity_id
       WHERE e.scope = 'member' AND e.member_id = ? AND e.source = 'exp' AND e.committed_sequence > ? AND e.committed_sequence <= ?
-        AND ee.role IN ('object', 'enemy', 'location', 'person', 'mention', 'about', 'plan_step', 'zone')
+        AND ee.role IN ('object', 'enemy', 'location', 'person', 'mention', 'about', 'plan_step', 'zone', 'nearby', 'nearby_host')
       ORDER BY ee.event_id, ee.ord`).all(member, c.index.seq, S)) {
     const id = Number(r.event_id);
-    let x = rel.get(id); if (!x) rel.set(id, x = { ents: [], about: [], plan: [], zone: null });
+    let x = rel.get(id); if (!x) rel.set(id, x = { ents: [], about: [], plan: [], with: [], zone: null });
     if (ENT_ROLES.includes(r.role)) x.ents.push(`${ENT_PREFIX[r.role] || (r.kind === 'biome' ? 'area' : r.kind === 'cell16' ? 'cell' : r.kind)}:${r.source_id}`);
     else if (r.role === 'about') x.about.push(aboutKeyOf(c.index, r.kind, r.source_id, num(r.oid)));
     else if (r.role === 'zone') x.zone ??= r.source_id;   // B11 (design 2.4): kept apart from the ents (no JS reading to compare with)
+    else if (r.role === 'nearby' || r.role === 'nearby_host') x.with.push(`${r.source_id}${r.role === 'nearby_host' ? '(호스트)' : '(AI)'}`);
     else x.plan.push(r.source_id);
   }
   for (const e of evs) {
-    const x = rel.get(Number(e.event_id)) || { ents: [], about: [], plan: [], zone: null };
+    const x = rel.get(Number(e.event_id)) || { ents: [], about: [], plan: [], with: [], zone: null };
+    const people = x.with.length && e.kind !== 'goal_end' ? x.with : undefined;   // none: as the payload says it (an empty list, an older record). A goal_end's are its attempt's (readNearby)
     c.index.addDb({ sid: num(e.source_event_id), sess: e.session_id, t: num(e.occurred_utc), play: num(e.play), kind: e.kind, run: e.run_id, src: e.src,
-      schema: e.payload_schema, payload: e.payload_json, seq: Number(e.committed_sequence), ents: x.ents, about: x.about, plan: x.plan, zone: x.zone,
+      schema: e.payload_schema, payload: e.payload_json, seq: Number(e.committed_sequence), ents: x.ents, about: x.about, plan: x.plan, with: people, zone: x.zone,
       place: e.x == null && e.cx == null ? null : { x: num(e.x), y: num(e.y), cx: num(e.cx), cy: num(e.cy) } });
   }
   c.index.seq = S;
@@ -434,14 +438,21 @@ const jp = (s) => { try { return JSON.parse(s); } catch { return null; } };
 // a take makes the record (outcome the placeholder) when there is none, then visits + 1 and seq = ++ExitSeq; a result of an
 // exit with no record changes nothing, an aborted one of 0 steps only over the placeholder, else outcome, steps and
 // seq = ++ExitSeq. Exported for the tests (the rule table against the C#).
+// resultAt, run: when the outcome shown was taken in and in which attempt. A snapshot starts the records again without them:
+// an exit whose outcome and steps are the ones held before it goes on with its own.
 function applyExitEvents(state, events, max = MAX_EXIT_RECORDS) {
   for (const e of events) {
     const d = typeof e.payload === 'string' ? jp(e.payload) : e.payload;
     if (!d) continue;
     if (e.kind === 'state_snapshot') {
       if (d.part !== 'travel') continue;
+      const before = state.recs;
       state.recs = new Map(); state.counter = Number(d.exit_seq) || 0;
-      for (const x of Array.isArray(d.exits) ? d.exits : []) if (Array.isArray(x) && typeof x[0] === 'string') state.recs.set(x[0], { outcome: String(x[1] ?? ''), steps: +x[2] || 0, visits: +x[3] || 0, seq: +x[4] || 0 });
+      for (const x of Array.isArray(d.exits) ? d.exits : []) if (Array.isArray(x) && typeof x[0] === 'string') {
+        const r = { outcome: String(x[1] ?? ''), steps: +x[2] || 0, visits: +x[3] || 0, seq: +x[4] || 0 }, old = before.get(x[0]);
+        if (old?.resultAt != null && old.outcome === r.outcome && old.steps === r.steps) { r.resultAt = old.resultAt; r.run = old.run; }
+        state.recs.set(x[0], r);
+      }
     } else if (e.kind === 'exit_taken') {
       const key = String(d.key || ''); if (!key) continue;
       let r = state.recs.get(key);
@@ -456,13 +467,14 @@ function applyExitEvents(state, events, max = MAX_EXIT_RECORDS) {
       const steps = +d.steps || 0;
       if (d.aborted === true && steps === 0 && r.outcome !== EXIT_PLACEHOLDER) continue;
       r.outcome = String(d.outcome ?? ''); r.steps = steps; r.seq = ++state.counter; if (e.t != null) r.t = Number(e.t);
+      r.resultAt = e.t != null ? Number(e.t) : null; r.run = e.run || null;
     }
   }
 }
 function materializeExits(recs) {
   const out = [];
-  out.at = new Map();
-  for (const [key, r] of recs) { const m = EXIT_KEY.exec(key); if (m) { out.push({ key, x: +m[1], y: +m[2], dir: m[3], outcome: r.outcome, steps: r.steps, visits: r.visits, seq: r.seq }); if (r.t != null) out.at.set(key, r.t); } }
+  out.at = new Map(); out.results = new Map();
+  for (const [key, r] of recs) { const m = EXIT_KEY.exec(key); if (m) { out.push({ key, x: +m[1], y: +m[2], dir: m[3], outcome: r.outcome, steps: r.steps, visits: r.visits, seq: r.seq }); if (r.t != null) out.at.set(key, r.t); if (r.resultAt != null) out.results.set(key, { t: r.resultAt, run: r.run }); } }
   return out;
 }
 export function foldExits(events, max = MAX_EXIT_RECORDS) {
@@ -471,29 +483,18 @@ export function foldExits(events, max = MAX_EXIT_RECORDS) {
   return materializeExits(state.recs);
 }
 
-// Exits folded incrementally in the row cache; resets only when a newer part-travel snapshot appears.
+// Exits folded in the row cache: every exit event and part-travel snapshot from the first one, then what is new.
+const EXIT_EVENTS = `SELECT kind, payload_json AS payload, occurred_utc AS t, run_id AS run FROM events`;
+const EXIT_KINDS = `source = 'mem' AND (kind IN ('exit_taken', 'exit_result') OR (kind = 'state_snapshot' AND json_extract(payload_json, '$.part') = 'travel'))`;
 function readExits(db, c, member, S) {
-  const lastTravel = stmt(db, `SELECT MAX(event_id) AS id FROM events WHERE member_id = ? AND source = 'mem' AND kind = 'state_snapshot' AND json_extract(payload_json, '$.part') = 'travel' AND committed_sequence <= ?`).get(member, S)?.id ?? 0;
-  let ex = c.exits;
-  if (!ex || ex.snapId !== lastTravel) {
-    ex = c.exits = { snapId: lastTravel, lastEid: 0, recs: new Map(), counter: 0, out: null };
-    if (lastTravel) {
-      applyExitEvents(ex, stmt(db, `SELECT kind, payload_json AS payload, occurred_utc AS t FROM events WHERE event_id = ?`).all(lastTravel));
-      applyExitEvents(ex, stmt(db, `SELECT kind, payload_json AS payload, occurred_utc AS t FROM events WHERE member_id = ? AND kind IN ('exit_taken', 'exit_result') AND source = 'mem' AND event_id > ? AND committed_sequence <= ? ORDER BY committed_sequence, event_id`).all(member, lastTravel, S));
-    } else {
-      applyExitEvents(ex, stmt(db, `SELECT kind, payload_json AS payload, occurred_utc AS t FROM events WHERE member_id = ? AND kind IN ('exit_taken', 'exit_result') AND source = 'mem' AND committed_sequence <= ? ORDER BY committed_sequence, event_id`).all(member, S));
-    }
-    const maxEid = stmt(db, 'SELECT COALESCE(MAX(event_id), 0) AS m FROM events').get().m;
-    ex.lastEid = Number(maxEid) || 0;
-    ex.out = materializeExits(ex.recs);
-  } else {
-    const rows = stmt(db, `SELECT kind, payload_json AS payload, occurred_utc AS t FROM events WHERE event_id > ? AND +member_id = ? AND source = 'mem' AND kind IN ('exit_taken', 'exit_result') AND committed_sequence <= ? ORDER BY committed_sequence, event_id`).all(ex.lastEid, member, S);
-    const maxEid = stmt(db, 'SELECT COALESCE(MAX(event_id), 0) AS m FROM events').get().m;
-    if (Number(maxEid) > ex.lastEid) ex.lastEid = Number(maxEid);
-    if (rows.length) { applyExitEvents(ex, rows); ex.out = materializeExits(ex.recs); }
-  }
+  const ex = c.exits ??= { lastEid: 0, recs: new Map(), counter: 0, out: null };
+  const rows = ex.lastEid
+    ? stmt(db, `${EXIT_EVENTS} WHERE event_id > ? AND +member_id = ? AND ${EXIT_KINDS} AND committed_sequence <= ? ORDER BY committed_sequence, event_id`).all(ex.lastEid, member, S)
+    : stmt(db, `${EXIT_EVENTS} WHERE member_id = ? AND kind IN ('exit_taken', 'exit_result', 'state_snapshot') AND ${EXIT_KINDS} AND committed_sequence <= ? ORDER BY committed_sequence, event_id`).all(member, S);
+  ex.lastEid = Math.max(ex.lastEid, Number(stmt(db, 'SELECT COALESCE(MAX(event_id), 0) AS m FROM events').get().m) || 0);
+  if (rows.length || !ex.out) { applyExitEvents(ex, rows); ex.out = materializeExits(ex.recs); }
   const copy = ex.out.slice();
-  copy.at = ex.out.at;
+  copy.at = ex.out.at; copy.results = ex.out.results;
   return copy;
 }
 
@@ -605,9 +606,9 @@ function readSpatial(db, c, member, game, S, P) {
     if (at) { if (t > at.t) at.t = t; continue; }
     const n = { id: Number(r.id), x: Number(r.x), y: Number(r.y), t }; ndAt.set(k, n); noDamage.push(n);
   }
-  const exitAt = exits.at;
+  const exitAt = exits.at, exitResults = exits.results;
   const sp = sortSpatial({ stations, ores, chests, farm, water, seen, exits, avoid, finds, findsKept, noDamage });
-  sp.exits.at = exitAt;
+  sp.exits.at = exitAt; sp.exits.results = exitResults;
   Object.defineProperty(sp, 'cellAt', { value: cellAt, enumerable: false });
   Object.defineProperty(sp, 'changeAt', { value: changeAt, enumerable: false });   // not part of the lists (never copied or serialised)
   return sp;
@@ -621,7 +622,7 @@ function readSpatial(db, c, member, game, S, P) {
 // B11 재검수 (review-2 사소-1, HEAD 2026-11-24): the order is the lines' place in chat.jsonl, never their clock — file_line
 // (schema 6: an attach snapshot's talk part numbers every line up to the file's size then), and after every numbered line the
 // ones not numbered yet in commit order (written live after the last talk part: W9 hands them over in the file's order). So a
-// clock set back or a tie in one second keeps the file's order, and so does which notices the 2000 cap keeps. A talk part
+// clock set back or a tie in one second keeps the file's order. A talk part
 // committed since the last read (it numbers and puts in lines before ones already read) makes the list read again from the start.
 // 기억DB 빠르게 (2026-11-26; work/2026-11/2026-11-26-기억DB-확장성-조사.md 2.4-B, 4.3): the same lists, read by what is new only.
 // - new rows by rowid (utterances has no committed_sequence index: the old WHERE read the whole table every decision). The
@@ -633,8 +634,7 @@ function readSpatial(db, c, member, game, S, P) {
 //   file_line (AIMemApply.Talk: "... WHERE file_line IS NULL") and adds rows, so "again from the start" is: the new rows and the
 //   numbers of the rows that had none, merged into the numbered order, then the kept rows put in again (chatApply's rules) in the
 //   old ORDER BY's order (file_line IS NULL, file_line, committed_sequence, rowid — the sequence follows the rowid). A notice kept
-//   as text is not kept here (a big chat file is mostly the game's notices): only the ones the list keeps at the end
-//   (NOTICE_KEEP … NOTICE_KEEP × 2, chatApply) are read again by rowid. The audience rows are never changed or removed (ON
+//   as text is not kept here (a big chat file is mostly the game's notices): they are read again by rowid. The audience rows are never changed or removed (ON
 //   CONFLICT DO NOTHING), nor is a row's line_json: they are read on, not again.
 function readHeard(db, c, member, S) {
   const fresh = (ver) => ({ seq: 0, rid: 0, c: { offset: 0, lines: [], extra: [], ids: new Set() }, aud: new Map(), preLine: 0, ver,
@@ -664,19 +664,16 @@ function readHeard(db, c, member, S) {
     const num = [];
     for (let i = 0, j = 0; i < u.num.length || j < added.length;) num.push(j >= added.length || (i < u.num.length && byFl(u.num[i], added[j]) <= 0) ? u.num[i++] : added[j++]);
     const v = { ...fresh(u.ver + 1), seq: u.seq, rid: u.rid, aud: u.aud, preLine: u.preLine, R, num, nul };
-    // chatApply on every row in that order: the lines as they are; the notices by their place only (pushed, and the list's length and
-    // the ones it lost as chatApply cuts it), then the text of those it keeps
-    const cc = v.c, pushed = [];
-    let len = 0, lost = 0, cut = false;
+    // chatApply on every row in that order: the lines as they are; the notices by their place only, then their text
+    const cc = v.c, kept = [];
     for (const list of [num, nul]) for (const p of list) {
       const k = R.kind[p], pay = R.pay[p];
       if (k === 1) { if (!cc.ids.has(pay.id)) { cc.ids.add(pay.id); cc.lines.push(pay); } }
-      else if (k === 2 || (k === 4 && !cc.ids.has(pay))) { pushed.push(p); if (++len > NOTICE_KEEP * 2) { lost += len - NOTICE_KEEP; len = NOTICE_KEEP; cut = true; } }
+      else if (k === 2 || (k === 4 && !cc.ids.has(pay))) kept.push(p);
     }
-    const kept = pushed.slice(pushed.length - len), text = new Map();
+    const text = new Map();
     for (let i = 0; i < kept.length; i += 500) for (const r of stmt(db, `SELECT rowid AS rid, line_json FROM utterances WHERE rowid IN (SELECT value FROM json_each(?))`).all(JSON.stringify(kept.slice(i, i + 500).map((p) => R.rid[p])))) text.set(r.rid, r.line_json);
     cc.extra = kept.map((p) => text.get(R.rid[p]));
-    if (cut) cc.extraLost = lost;
     u = c.utt = v; changed = true;
   } else {
     // read on: the new rows in the old ORDER BY's order, put after the lines read before (as the old read on did)
@@ -703,7 +700,7 @@ function readTalkPending(db, member, S) {
 }
 function readCellsPending(db, member, S) {
   const t = stmt(db, `SELECT json_extract(payload_json, '$.done') AS done, json_extract(payload_json, '$.next') AS n, json_extract(payload_json, '$.total') AS tot FROM events
-      WHERE scope = 'member' AND member_id = ? AND kind = 'state_snapshot' AND json_extract(payload_json, '$.part') = 'travel_cells' AND committed_sequence <= ? ORDER BY event_id DESC LIMIT 1`).get(member, S);
+      WHERE member_id = ? AND kind = 'state_snapshot' AND json_extract(payload_json, '$.part') = 'travel_cells' AND committed_sequence <= ? ORDER BY event_id DESC LIMIT 1`).get(member, S);
   return t && t.done === 0 ? `${t.n}/${t.tot}` : null;
 }
 function heardOfDb(u, member) {
@@ -721,9 +718,7 @@ function heardOfDb(u, member) {
   const v = {
     lines, lastT, extraCount: c.extra.length,
     extra: () => ex || (ex = extraOf(c).map((h, n) => ({ h, n })).filter(({ h }) => u.aud.has(h.id)).map(({ h, n }) => ({ h, n, play: playOf(h) }))),
-    extraFrom: () => { let m = null; for (const h of extraOf(c)) if (h.t > 0 && (m == null || h.t < m)) m = h.t; return m; },
-    lost: () => (c.extraLost || 0) + Math.max(0, c.extra.length - NOTICE_KEEP),
-    notices: () => extraOf(c),   // every kept game / command notice (H6 windows, as FileStore)
+    notices: () => extraOf(c),   // every game / command notice (H6 windows, as FileStore)
   };
   u.raw = { ver: u.ver, v };
   return v;
@@ -753,6 +748,19 @@ function readNearby(db, member, S, c) {
     const v = byEnd.get(Number(r.event_id)); if (v) v.names.push(r.role === 'nearby_host' ? `${r.source_id}(호스트)` : String(r.source_id));
   }
   return m;
+}
+
+// What a member saw of chests and ores while an attempt was open: the mem events that carry a run (the mod: a chest opened, read again,
+// placed or seen gone; ore tiles new, of another kind or gone), run -> [{kind, d}] in commit order. Kept in the row cache and read on.
+const TOUCHED = `('chest_opened', 'chest_reread', 'chest_placed', 'chest_gone', 'tiles_changed')`;
+function readTouched(db, member, S, c) {
+  const tc = c.touched ??= { seq: 0, m: new Map() };
+  const cols = 'SELECT kind, run_id, payload_json FROM events WHERE', tail = `AND source = 'mem' AND run_id IS NOT NULL AND committed_sequence <= ? ORDER BY committed_sequence, event_id`;
+  const rows = tc.seq ? stmt(db, `${cols} scope = 'member' AND member_id = ? AND committed_sequence > ? AND +kind IN ${TOUCHED} ${tail}`).all(member, tc.seq, S)
+    : stmt(db, `${cols} member_id = ? AND kind IN ${TOUCHED} ${tail}`).all(member, S);
+  for (const r of rows) { let l = tc.m.get(r.run_id); if (!l) tc.m.set(r.run_id, l = []); l.push({ kind: r.kind, d: JSON.parse(r.payload_json) }); }
+  tc.seq = S;
+  return tc.m;
 }
 
 // One decision's read of the database: {ok:false, why, detail} or {ok:true, store-making parts, info}.
@@ -812,7 +820,7 @@ export function readDb({ file, world, member, game, joinEnd = false, timeoutMs =
     const ms = { db_build: +(performance.now() - tRead).toFixed(2), db_open: +(tRead - t0).toFixed(2) };
     if (generation) return { ok: false, why: 'generation', detail: `${boundary.generation}`, boundary, ms };
     if (!m || !c.index.chk.n) return { ok: false, why: 'no_member', boundary, ms };
-    const r = { ok: true, boundary, cache: c, known, points, pointTimes, goneAt, spatial: null, heard: null, preLine: 0, cellsPending: null, nearby: null, rejected, rejectedShared, lastCommitUtc: lastCommit ? Number(lastCommit.committed_utc) : null, since: sinceRow ? Number(sinceRow.committed_utc) : null, newEvents, ms };
+    const r = { ok: true, boundary, cache: c, known, points, pointTimes, goneAt, spatial: null, heard: null, preLine: 0, cellsPending: null, nearby: null, touched: null, rejected, rejectedShared, lastCommitUtc: lastCommit ? Number(lastCommit.committed_utc) : null, since: sinceRow ? Number(sinceRow.committed_utc) : null, newEvents, ms };
     // B11 (design 2.1-2.4): the LINKS sections' sources at the same boundary — only those the decision reads, and none when
     // the checks already send it to the files
     const tSp = performance.now();
@@ -825,7 +833,7 @@ export function readDb({ file, world, member, game, joinEnd = false, timeoutMs =
       if (links.spatial) r.cellsPending = readCellsPending(db, member, S);
       if (!gate || gate(r)) {
         if (links.spatial) r.spatial = readSpatial(db, c, member, game, S, P);
-        if (links.nearby) r.nearby = readNearby(db, member, S, c);
+        if (links.nearby) { r.nearby = readNearby(db, member, S, c); r.touched = readTouched(db, member, S, c); }
       }
     } catch (e) { caches.delete(key); throw e; }
     ms.db_links = +(performance.now() - tSp).toFixed(2);
@@ -848,7 +856,7 @@ export class DbStore extends FileStore {
     const index = read.cache.index;
     const statePlay = Number.isFinite(fileState?.statePlay) ? fileState.statePlay : null;
     super(index, { ...fileState, play: statePlay == null ? index.maxPlay : Math.max(index.maxPlay, statePlay), known: undefined, view: undefined, viewNote: undefined });
-    this.db = { boundary: read.boundary, known: read.known, points: read.points, spatial: read.spatial, heard: read.heard, talkPending: read.talkPending, cellsPending: read.cellsPending, nearby: read.nearby, goneAt: read.goneAt };
+    this.db = { boundary: read.boundary, known: read.known, points: read.points, spatial: read.spatial, heard: read.heard, talkPending: read.talkPending, cellsPending: read.cellsPending, nearby: read.nearby, touched: read.touched, goneAt: read.goneAt };
   }
   known() { return this.db.known; }
   memPoints() { return this.db.points; }
@@ -858,8 +866,23 @@ export class DbStore extends FileStore {
   spatial() { const s = this.db.spatial; if (!s) throw new Error(this.db.cellsPending ? `DbStore.spatial: not read (the cells sync still putting spatial_cells in: ${this.db.cellsPending})` : 'DbStore.spatial: not read for this decision (LINKS.spatial off at its start)'); return { ...s, farm: readFarmPlots(this.dir), exits: s.exits.map((e) => ({ ...e })) }; }
   heard() { const h = this.db.heard; if (h == null) throw new Error(this.db.talkPending ? `DbStore.heard: not read (the talk part still putting the chat file in: ${this.db.talkPending})` : 'DbStore.heard: not read for this decision (LINKS.heard off at its start)'); return h && (h.lines.length || h.extraCount) ? h : null; }   // nothing heard: null (as no world talk file)
   nearby(run) { return this.db.nearby?.get(run) ?? null; }
+  touched(run) { return this.db.touched?.get(run) ?? []; }   // [{kind, d}]: the chests and ores seen while the attempt was open
+  hasNearby() { return !!this.db.nearby; }   // read for this decision
   // (G4: the exit records' newest event times, the H8 window)
   exitTimes() { return this.db.spatial?.exits?.at || new Map(); }
+  // exit key -> {t, run}: when the outcome shown was taken in (unix s) and the attempt it was in
+  exitResults() { return this.db.spatial?.exits?.results || new Map(); }
+  // the event's own fields (d) as the database has them, read from the file each time; null when not there or not readable
+  raw(id) {
+    const r = this.row(id);
+    if (!r) return null;
+    let db;
+    try {
+      db = new DatabaseSync(this.index.dir, { readOnly: true, timeout: 1000 });
+      const e = db.prepare(`SELECT payload_json AS p FROM events WHERE member_id = ? AND source = 'exp' AND session_id = ? AND source_event_id = ?`).get(this.member, r.sess, id);
+      return e ? JSON.parse(e.p) : null;
+    } catch { return null; } finally { try { db?.close(); } catch { /* closed */ } }
+  }
   // (G4: a cell's first time in the database, `${state}|cx,cy` -> unix s — the db_ahead window of the cells)
   cellTimes() { return this.db.spatial?.cellAt || new Map(); }
   // (G4, fix3-review 중요-1: `${kind}|${id}|x,y` -> {placed, opened, slots, first}: when the database's event set that field)

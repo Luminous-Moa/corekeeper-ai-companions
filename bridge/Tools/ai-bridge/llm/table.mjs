@@ -9,8 +9,10 @@ import { bridgeHome } from './home.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 export const WAYS = ['claude-cli', 'codex-cli', 'anthropic-api', 'openai-api', 'gemini-api'];
+export const DECISION_WAYS = ['gemini-decision', 'liquid-decision'];   // answer one multiple-choice question (decision-api.mjs)
+const DECISION_ROLE = 'exploreDir';   // the only role whose question is one
 const CLAUDE_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'], OPENAI_EFFORTS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh'], GEMINI_EFFORTS = ['minimal', 'low', 'medium', 'high', 'xhigh'];
-export const EFFORTS = { 'claude-cli': CLAUDE_EFFORTS, 'anthropic-api': CLAUDE_EFFORTS, 'codex-cli': OPENAI_EFFORTS, 'openai-api': OPENAI_EFFORTS, 'gemini-api': GEMINI_EFFORTS };
+export const EFFORTS = { 'claude-cli': CLAUDE_EFFORTS, 'anthropic-api': CLAUDE_EFFORTS, 'codex-cli': OPENAI_EFFORTS, 'openai-api': OPENAI_EFFORTS, 'gemini-api': GEMINI_EFFORTS, ...Object.fromEntries(DECISION_WAYS.map((w) => [w, ['none']])) };
 const FIELDS = ['way', 'model', 'effort'];
 export const MODEL_RE = /^[A-Za-z0-9][\w.:-]*$/;   // never a leading '-' (it would read as a CLI flag)
 
@@ -44,16 +46,19 @@ export function readConfig(env = process.env) {
 
 const isObj = (o) => !!o && typeof o === 'object' && !Array.isArray(o);
 
-// What is wrong with a way / model / effort, as '<field>: <why>' (null when nothing is).
-export function entryProblem({ way, model, effort } = {}) {
-  if (!WAYS.includes(way)) return `way: 모르는 방식 ${JSON.stringify(way)} (${WAYS.join(', ')})`;
+// What is wrong with a way / model / effort, as '<field>: <why>' (null when nothing is). role: the role's name; none for a
+// character or the deep thought.
+export function entryProblem({ way, model, effort } = {}, role = null) {
+  const ways = role === DECISION_ROLE ? [...WAYS, ...DECISION_WAYS] : WAYS;
+  if (DECISION_WAYS.includes(way) && !ways.includes(way)) return `way: ${way}은 role:${DECISION_ROLE}에서만 쓸 수 있음 (${ways.join(', ')})`;
+  if (!ways.includes(way)) return `way: 모르는 방식 ${JSON.stringify(way)} (${ways.join(', ')})`;
   if (typeof model !== 'string' || !MODEL_RE.test(model)) return `model: 모델 이름이 아님 ${JSON.stringify(model)}`;
   if (!EFFORTS[way].includes(effort)) return `effort: ${way}에 없는 강도 ${JSON.stringify(effort)} (${EFFORTS[way].join(', ')})`;
   return null;
 }
 
-function checkEntry(e, where) {
-  const p = entryProblem(e);
+function checkEntry(e, where, role) {
+  const p = entryProblem(e, role);
   if (p) throw new Error(`설정 ${where}.${p}`);
 }
 
@@ -74,14 +79,17 @@ function overlay(base, user, group) {
 // The table the bridge uses: defaults with the user's characters / roles laid over, every entry checked.
 export function makeTable(userCfg = {}, base = defaults()) {
   const table = { characters: overlay(base.characters, userCfg?.characters, 'characters'), roles: overlay(base.roles, userCfg?.roles, 'roles') };
-  for (const g of ['characters', 'roles']) for (const [id, e] of Object.entries(table[g])) checkEntry(e, `${g}.${id}`);
+  for (const g of ['characters', 'roles']) for (const [id, e] of Object.entries(table[g])) checkEntry(e, `${g}.${id}`, g === 'roles' ? id : null);
   return table;
 }
 
+// The role a call tag names; null for a character's.
+export const roleOf = (tag) => (String(tag || '').startsWith('role:') ? String(tag).slice(5) : null);
+
 // The entry a call tag uses: 'role:<role>' a role, 'judge:<member>' and '<member>' that character; null when none.
 export function entryOf(table, tag) {
-  const t = String(tag || '');
-  if (t.startsWith('role:')) return table.roles[t.slice(5)] || null;
+  const t = String(tag || ''), role = roleOf(t);
+  if (role !== null) return table.roles[role] || null;
   return table.characters[t.startsWith('judge:') ? t.slice(6) : t] || null;
 }
 
@@ -91,21 +99,68 @@ export const cliName = (way) => ({ 'claude-cli': 'claude', 'codex-cli': 'codex' 
 // The ways the table uses, each once.
 export const waysOf = (table) => [...new Set([...Object.values(table.characters), ...Object.values(table.roles)].map((e) => e.way))];
 
-// Valid ways used by active upperStrategy config (upperStrategy.way and upperStrategy.byMember[*].way), each once.
-export function upperStrategyWays(cfg, table = null, { stratOn } = {}) {
+const DEFAULT_UPPER_MEMBERS = ['claude', 'gpt', 'gemini', 'grok'];
+const isOpenAiWay = (w) => w === 'codex-cli' || w === 'openai-api';
+const isGeminiWay = (w) => w === 'gemini-api';
+const trimStr = (v) => (typeof v === 'string' ? v.trim() : '');
+const pickExplicit = (...vals) => {
+  for (const v of vals) {
+    if (v !== undefined && v !== null) return typeof v === 'string' ? v.trim() : v;
+  }
+  return undefined;
+};
+
+// Resolved { way, model, effort } for one member's upperStrategy (deep-thought) session.
+export function upperStrategyEntry(member, cfg = {}, table = null) {
+  const u = isObj(cfg?.upperStrategy) ? cfg.upperStrategy : {};
+  const mOvr = isObj(u.byMember?.[member]) ? u.byMember[member] : {};
+  const charWay = table?.characters?.[member]?.way;
+  const explicitWay = pickExplicit(mOvr.way, u.way);
+  const way = explicitWay !== undefined ? explicitWay : (trimStr(charWay) || 'claude-cli');
+  const openAi = isOpenAiWay(way);
+  const gemini = isGeminiWay(way);
+  const sharedWay = trimStr(u.way);
+  const sharedModel = pickExplicit(u.model);
+  const modelMatchesWay = typeof sharedModel === 'string' && sharedModel
+    ? (sharedWay
+      ? sharedWay === way
+      : (gemini ? /^gemini-/i.test(sharedModel) : openAi ? !/^(?:claude|gemini)-/i.test(sharedModel) : /^claude-/i.test(sharedModel)))
+    : (sharedModel !== undefined);
+  const providerModel = gemini ? u.geminiModel : (openAi ? u.codexModel : u.claudeModel);
+  const defaultModel = gemini ? 'gemini-4-neon' : (openAi ? 'gpt-6.2-sol' : 'claude-opus-5-6');
+  const explicitModel = pickExplicit(mOvr.model, providerModel, modelMatchesWay ? u.model : undefined);
+  const model = explicitModel !== undefined ? explicitModel : defaultModel;
+  const providerEffort = gemini ? u.geminiEffort : (openAi ? u.codexEffort : u.claudeEffort);
+  const explicitEffort = pickExplicit(mOvr.effort, providerEffort, u.effort);
+  const effort = explicitEffort !== undefined ? explicitEffort : 'medium';
+  return { way, model, effort };
+}
+
+// What is wrong with one resolved upperStrategy entry, as '<field>: <why>' (null when valid).
+export function upperStrategyEntryProblem(entry) {
+  return entryProblem(entry);
+}
+
+// Active upperStrategy entries keyed by member id (empty object when upperStrategy is off or has no valid members).
+export function upperStrategyEntries(cfg, table = null, { stratOn } = {}) {
   const u = cfg?.upperStrategy;
-  const on = typeof stratOn === 'boolean' ? stratOn : (u === true || (isObj(u) && u.on === true));
-  if (!on) return [];
+  const on = typeof stratOn === 'boolean' ? stratOn : !(u === false || (isObj(u) && u.on === false));
+  if (!on) return {};
   const uObj = isObj(u) ? u : {};
-  const validMembers = table?.characters ? Object.keys(table.characters) : ['claude', 'gpt', 'gemini', 'grok'];
+  const validMembers = table?.characters ? Object.keys(table.characters) : DEFAULT_UPPER_MEMBERS;
   const validSet = new Set(validMembers);
   const members = (Array.isArray(uObj.members) ? uObj.members : validMembers).filter((id) => validSet.has(id));
-  if (!members.length) return [];
+  const out = {};
+  for (const id of members) out[id] = upperStrategyEntry(id, cfg, table);
+  return out;
+}
+
+// Valid ways used by active upperStrategy config (upperStrategy.way and upperStrategy.byMember[*].way), each once.
+export function upperStrategyWays(cfg, table = null, { stratOn } = {}) {
+  const entries = upperStrategyEntries(cfg, table, { stratOn });
   const out = new Set();
-  const add = (w) => { if (typeof w === 'string' && WAYS.includes(w.trim())) out.add(w.trim()); };
-  for (const id of members) {
-    const mOvr = isObj(uObj.byMember?.[id]) ? uObj.byMember[id] : null;
-    add(mOvr?.way ?? uObj.way ?? table?.characters?.[id]?.way);
+  for (const e of Object.values(entries)) {
+    if (typeof e.way === 'string' && WAYS.includes(e.way)) out.add(e.way);
   }
   return [...out];
 }
@@ -123,6 +178,6 @@ export function modelWarning({ way, model } = {}) {
   const gemini = /^gemini-/i.test(m);
   if ((way === 'claude-cli' || way === 'anthropic-api') && !claude) return `${model}은 ${way}(Anthropic)의 모델 이름 같지 않음`;
   if ((way === 'codex-cli' || way === 'openai-api') && (claude || gemini)) return `${model}은 ${way}(OpenAI)의 모델 이름 같지 않음`;
-  if (way === 'gemini-api' && !gemini) return `${model}은 ${way}(Google)의 모델 이름 같지 않음`;
+  if ((way === 'gemini-api' || way === 'gemini-decision') && !gemini) return `${model}은 ${way}(Google)의 모델 이름 같지 않음`;
   return null;
 }

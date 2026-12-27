@@ -174,14 +174,15 @@ WHERE catalog_id = ?5", id, r[1] == null ? (object)null : long.Parse(r[1], Cultu
         }
         // B2 (design v2 3.1a-1, 3.2 W1): an experience event's place, about, plan steps and zone — only for a row this
         // transaction made (Existing / Skipped above never get here, so a resent event adds nothing twice)
-        if (e.Source == "exp") Derive(id, e.Member, e.Kind, e.Ents, e.PayloadJson, ord);
+        if (e.Source == "exp") Derive(id, e.Member, e.Kind, e.Ents, e.PayloadJson, ord, people: true);
         return (EventChange.Inserted, id);
     }
 
     // AIMemRules on one experience event, written as rows beside it: event_places (its committed_sequence = the event's,
     // this transaction's), and the about / plan_step / zone roles after its entity rows (ord on from ord). Nothing when the
-    // payload is not JSON. The 3 -> 4 fill calls it too (with each old event's sequence).
-    internal void Derive(long eventId, string member, string kind, IList<string> ents, string dJson, int ord)
+    // payload is not JSON. The 3 -> 4 fill calls it too (with each old event's sequence). people: the people there (d.with) too, a
+    // nearby / nearby_host role each in the order written.
+    internal void Derive(long eventId, string member, string kind, IList<string> ents, string dJson, int ord, bool people = false)
     {
         var r = AIMemRules.Derive(kind, ents, dJson, KindOfNumber);
         if (r == null) return;
@@ -191,7 +192,7 @@ WHERE catalog_id = ?5", id, r[1] == null ? (object)null : long.Parse(r[1], Cultu
             _c.Run("INSERT INTO event_places(event_id, member_id, coord_sys, x, y, tile_how, cx, cy, cell_how, committed_sequence) VALUES(?,?,'world',?,?,?,?,?,?,?)",
                 eventId, member, Num(p.X), Num(p.Y), p.TileHow, Num(p.Cx), Num(p.Cy), p.CellHow, _seq);
         }
-        if (r.About.Count == 0 && r.PlanSteps.Count == 0 && (r.Zone == null || member == null)) return;
+        if (r.About.Count == 0 && r.PlanSteps.Count == 0 && (r.Zone == null || member == null) && (!people || r.With.Count == 0)) return;
         using (var ins = _c.Prepare("INSERT INTO event_entities(event_id, ord, entity_id, role) VALUES(?,?,?,?)"))
         {
             foreach (var a in r.About)
@@ -201,6 +202,7 @@ WHERE catalog_id = ?5", id, r[1] == null ? (object)null : long.Parse(r[1], Cultu
             }
             foreach (var k in r.PlanSteps) ins.Again().Bind(1, eventId).Bind(2, ord++).Bind(3, Entity("goal_key", "game", k)).Bind(4, "plan_step").Step();
             if (r.Zone != null && member != null) ins.Again().Bind(1, eventId).Bind(2, ord++).Bind(3, Entity("avoid_zone", "member:" + member, r.Zone)).Bind(4, "zone").Step();
+            if (people) foreach (var n in r.With) ins.Again().Bind(1, eventId).Bind(2, ord++).Bind(3, Entity("player_name", "world", AIMemRules.NearbyName(n))).Bind(4, AIMemRules.NearbyRole(n)).Step();
         }
     }
 
@@ -1189,7 +1191,7 @@ ON CONFLICT(member_id, coord_sys, cell_size, cx, cy, state) DO UPDATE SET last_e
             }
             var tl = _timeLines != null ? _timeLines.Get(t.MemberDir ?? "") : AIChatReplay.TimeLine(AIChatReplay.EventFiles(t.MemberDir ?? ""));
             var talkSeqs = new HashSet<long>();
-            foreach (var r in _c.Rows("SELECT committed_sequence FROM events WHERE kind = 'state_snapshot' AND json_extract(payload_json, '$.part') = 'talk'")) talkSeqs.Add(long.Parse(r[0], CultureInfo.InvariantCulture));
+            foreach (var r in _c.Rows("SELECT committed_sequence FROM events WHERE member_id IN (SELECT member_id FROM members) AND kind = 'state_snapshot' AND json_extract(payload_json, '$.part') = 'talk'")) talkSeqs.Add(long.Parse(r[0], CultureInfo.InvariantCulture));
             ev = Event(new AIMemEvent { Member = t.Member, Source = "mem", Kind = "state_snapshot", Src = "game", OccurredUtc = t.Utc, KnownUtc = t.Utc, PayloadSchema = "mem.snapshot/1",
                 PayloadJson = "{\"part\":\"talk\",\"first\":true}" }).id;
             talkSeqs.Add(_seq);

@@ -125,7 +125,7 @@ internal static partial class AIWayLayer
         // an empty memory whose notes and let-goes are logged
         static AIWayMemory Fresh(string member)
         {
-            var mem = new AIWayMemory();
+            var mem = new AIWayMemory { InMain = AIShare.InMainBase };
             mem.Noted = (r, fresh) => AIPlayerSpikeMod.Log(WayNotes.Line(member, r, fresh));
             mem.Released = r => AIPlayerSpikeMod.Log(WayNotes.ReleaseLine(member, r));
             return mem;
@@ -370,6 +370,10 @@ internal static partial class AIWayLayer
             h.Mem.NoteFled(r, FightSpotParams.Default, DateTimeOffset.UtcNow.ToUnixTimeSeconds());
             if (r.Fled) AIPlayerSpikeMod.Log($"SCRIPT move fight spot {r.Member} ({r.FlightX:F1},{r.FlightY:F1}) kind={r.FlightKind} why={r.Why} spots={before}->{h.Mem.FledSpots.Count}{(h.Mem.HasSay ? " say" : "")} area=move");
         }
+        // the rest of the door of the places in danger (Core/AIWayMemory.Danger.cs): the main base's range for whoever keeps or reads one
+        internal static bool InBase(float x, float y) => AIShare.InMainBase(x, y);
+        internal static bool Home(float x, float y) => Of()?.Home(x, y) ?? false;
+        internal static void NoteFight(string member, float at, float x, float y) => (HeldOf(member) ?? Loaded(member))?.Mem.NoteFight(at, x, y);
         internal static void ClearBossFledNear(float x, float y, float radius)
         {
             var mem = Of() ?? Loaded(AIAgent.Cur?.Id)?.Mem;
@@ -381,7 +385,9 @@ internal static partial class AIWayLayer
         internal static List<(float x, float y, float r)> ActiveFledZones(float now, float meX, float meY, bool destStep)
         {
             var mem = Of() ?? Loaded(AIAgent.Cur?.Id)?.Mem;
-            return mem != null ? mem.ActiveFledZones(now, meX, meY, destStep, FightSpotParams.Default) : null;
+            if (mem == null) return null;
+            mem.ExpireFled(now, FightSpotParams.Default, DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+            return mem.ActiveFledZones(now, meX, meY, destStep, FightSpotParams.Default);
         }
 
         // Evaluates whether a world tile sits inside an active fled/down danger zone using caller-provided HP, HoT, and food state.
@@ -465,7 +471,7 @@ internal static partial class AIWayLayer
                             }
                         }
                         else if (runningDest.HasValue
-                            && mem.PeekDanger(meX, meY, runningDest.Value.x, runningDest.Value.y, gateNow, now, fp, out string cwhy, out var cspot))
+                            && mem.PeekDanger(meX, meY, runningDest.Value.x, runningDest.Value.y, gateNow, now, fp, out string cwhy, out var cspot, r is MoveRow cmv ? cmv.Route : null, goesOn: rk.StartsWith("travel:", StringComparison.Ordinal)))
                         {
                             r.InHotZone = true; r.HotZoneWhy = cwhy; r.HotZoneSpotId = cspot != null ? cspot.Id : -1;
                         }
@@ -548,6 +554,14 @@ internal static partial class AIWayLayer
         {
             var l = new List<(int x, int y)>(); var mem = Of(); if (mem == null) return l;
             foreach (var r in mem.LiveWhere(w => w.Reason == WayReason.BlindDigFail, NowFor((0, 0), 0, Time.realtimeSinceStartup, bodyKnown: false))) l.Add((r.Place.X, r.Place.Y));
+            return l;
+        }
+        // the tiles a walk failed to, made no progress to, or reached and still found at the edge of the seen map (Dark) — the far exploration's ends near them are left out
+        internal static List<FarFail> TileFails()
+        {
+            var l = new List<FarFail>(); var mem = Of(); if (mem == null) return l;
+            foreach (var r in mem.LiveWhere(w => w.Place.Kind == WayPlaceKind.Tile && (w.Reason == WayReason.Failed || w.Reason == WayReason.Stall || w.Reason == WayReason.DarkEnd), NowFor((0, 0), 0, Time.realtimeSinceStartup, bodyKnown: false)))
+                l.Add(new FarFail(r.Place.X, r.Place.Y, r.Reason == WayReason.DarkEnd));
             return l;
         }
         static string Cut(string s, int n) => string.IsNullOrEmpty(s) ? "" : s.Length <= n ? s : s.Substring(0, n);

@@ -14,6 +14,7 @@ using UnityEngine;
 public static partial class AIBrain
 {
     public const float GatherScriptHeartbeatSeconds = 5f;   // a running action is looked at again at least this often
+    public const float GatherTidyWaitSeconds = 10f;   // the request upward waits this long at most, with nothing at work, for the full bag's sort to start
     private sealed class GatherScriptRun : WalkingPickRun<GatherScriptState>
     {
         public GatherScriptRun() : base(GatherPickWords) { }
@@ -21,7 +22,7 @@ public static partial class AIBrain
         public AICandidate Pick; public GatherPick Decision; public GatherRow Row; public bool Pending;
         public string Blocked = "";   // the pick's "갈 수 없는 대상" for its request upward (the build's block note, GatherScriptPick)
         public float Standing, LastFrame = -1f, LastStats = -1f; public int UpperCalls;
-        public float FightAt = -999f, FightX, FightY;   // 실기 1 (C): when and where the combat mode was last on
+        public float TidyWaitAt = -1f;   // since when the request upward waits for the full bag's sort (-1: it does not)
         public readonly DetonateLimits Det = new DetonateLimits();   // 폭발 벽 2차 반영 2: the R6x limits per cluster, kept over goals
     }
     // per character (member id); not part of the recorded brain state (like the no-progress watch)
@@ -112,7 +113,7 @@ public static partial class AIBrain
         {
             // 실기 1: time outside the script (a fight or another step) is not its wasted time; where the fight was is kept
             if (run.St != null) run.St.Away();
-            if (GatherScriptGoal && (AICombatChoices.On || S._inCombat)) { try { var fp = AIBody.Pos(server, player); run.FightAt = now; run.FightX = fp.x; run.FightY = fp.z; } catch { } }
+            if (GatherScriptGoal && (AICombatChoices.On || S._inCombat)) { try { var fp = AIBody.Pos(server, player); AIWayLayer.Memory.NoteFight(AIAgent.Cur.Id, now, fp.x, fp.z); } catch { } }
             return;
         }
         if (run.St == null) return;
@@ -125,7 +126,7 @@ public static partial class AIBrain
     // note. Registered before the first brain tick. The handlers record a fight's place only at a gather step, as the frame does.
     private static readonly GatherCombatHold _gsCombat = GatherCombatHold.Listening(GatherScriptCombatAway, GatherScriptCombatPlace);
     private static void GatherScriptCombatAway(string member) { if (_gsRuns.TryGetValue(member ?? "", out var g) && g.St != null) g.St.Away(); }
-    private static void GatherScriptCombatPlace(string member, float at, float x, float y) { if (GatherScriptGoal && _gsRuns.TryGetValue(member ?? "", out var g)) GatherCombatHold.Later(ref g.FightAt, ref g.FightX, ref g.FightY, at, x, y); }
+    private static void GatherScriptCombatPlace(string member, float at, float x, float y) { if (GatherScriptGoal && _gsRuns.ContainsKey(member ?? "")) AIWayLayer.Memory.NoteFight(member, at, x, y); }
 
     // From OnSkillEnded: the script learns how what it started ended.
     private static void GatherScriptEnded(AISkill s, float now)
@@ -164,8 +165,11 @@ public static partial class AIBrain
     private static void GatherScriptPick(World server, Entity player, float now, Preparation prepared, AIObservation o, List<AICandidate> cands)
     {
         var run = GsRun; var st = GsState(run, now); var P = GatherScriptParams.For(AIAgent.Cur.Id);
+        var cur = AIBody.Current != null && AIBody.Current.Status == SkillStatus.Running ? AIBody.Current : null;
         var rows = new List<GatherRow>(cands.Count);
         AIExploreJudge.Look look = null; AITravelRules.Cell at = AITravel.Cell(AIBody.TileOf(o.pos)); AIAreaRules.Map areas = null; int headWalk = -2;
+        // the place of a fight just now (15 s: the "방금까지 싸운 적" window); it keeps no target inside the main base out (an exit goes on)
+        float2 fight = default; bool fightPlace = AIWayLayer.Memory.Of()?.FightPlace(now, 15f, AICombatChoices.AllKilledAt, out fight.x, out fight.y) ?? false;
         foreach (var c in cands)
         {
             var t = c.kind == "expedition_resume" && c.resume != null ? c.resume : c;
@@ -193,6 +197,7 @@ public static partial class AIBrain
                     if (t.kind == "dig" && t.digAvoidExplosive && prepared.Context.Plans.TryGetValue(NoExplosiveKey(((long)t.tile.x << 32) ^ (uint)t.tile.y), out var round) && round.plan != null) { r.Walk = round.plan.path.Count; r.Walls = round.plan.walls.Count; r.Route = round.plan.path; }
                 }
             }
+            if (c.kind == "continue") r.Route = RunningPlannedRoute(server, player, o, cur);
             // a walking exit: what a walk through its gate reaches without coming back through the space it was offered for
             // (the observed map only, AITravel.Judge — the look the exploration goal's verdicts use; a corridor way: without
             // coming back over the cell the character stands on).
@@ -238,13 +243,13 @@ public static partial class AIBrain
                 }
                 catch (Exception e) { AIPlayerSpikeMod.LogError("gather script: detonate row failed", e); }
             }
-            if (now - run.FightAt < 15f && AICombatChoices.AllKilledAt < run.FightAt - 1f) r.FightDist = math.distance(new float2(run.FightX, run.FightY), (float2)t.tile);       // 15 s: the "방금까지 싸운 적" window
+            if (fightPlace && (t.kind == "explore" || t.kind == "travel_turn" || !AIWayLayer.Memory.Home(t.tile.x, t.tile.y))) r.FightDist = math.distance(fight, (float2)t.tile);
             // 검수 1-3: how near the choice's place is to an enemy in view (the danger state leaves such places out)
             if (c.kind != "eat" && c.kind != "continue" && c.kind != "wait" && c.kind != "retreat" && c.kind != "away")
                 AIApproachRules.RowEnemies(t.hasTile, t.tile, o, P.DangerTiles, out r.EnemyDist, out r.OneHitEnemy);
+            if (r.EnemyDist >= 0f) r.InBase = AIWayLayer.Memory.Home(t.tile.x, t.tile.y);
             rows.Add(r);
         }
-        var cur = AIBody.Current != null && AIBody.Current.Status == SkillStatus.Running ? AIBody.Current : null;
         var f = new GatherFacts { Now = now, X = o.pos.x, Y = o.pos.z, Hp = o.health, MaxHp = o.maxHealth, Hunger = o.hunger, ReplanPending = AIPlanner.ReplanPending, HeadWalk = Math.Max(-1, headWalk) };
         f.RunningKey = cur?.Key ?? "";
         f.ToolShort = Goal.kind == GoalKind.Gather && _toolShortRed > 0;   // the build found main goal targets or ways the tool cannot break
@@ -281,7 +286,14 @@ public static partial class AIBrain
 
         GatherMoreFill(server, player, prepared, o, cands, rows, f);   // gathermore (AIBrain.GatherMore.cs): this member's mark; past the count the rows' More / MoreOut
         try { f.LeftTargets = AIExpedition.LeftOutGoalCells(prepared.Context.Query); } catch (Exception e) { AIPlayerSpikeMod.LogError("gather script: the left-out goal targets failed", e); }   // said in '잠시 뺀 것'
-        if (f.BagFull && !f.More && AutoBagTidyPending(server, player)) f.ReplanPending = true;
+        if (!f.BagFull || f.More || !AutoBagTidyPending(server, player)) run.TidyWaitAt = -1f;
+        else
+        {
+            // a walk or a dig still at work ends first, then the sort starts: that time is not counted
+            if (cur != null && !TravelStands()) run.TidyWaitAt = -1f;
+            else if (run.TidyWaitAt < 0f) run.TidyWaitAt = now;
+            if (run.TidyWaitAt < 0f || now - run.TidyWaitAt < GatherTidyWaitSeconds) f.ReplanPending = true;
+        }
         var d = st.Decide(rows, f, P);
         GatherMoreAfter(st, d, f);   // gathermore: a retreat, a one-hit enemy near or the script's verdict stops the keep-going
         // the request upward's "갈 수 없는 대상": the left-out goal ways' line keeps only the targets '잠시 뺀 것' does not count
@@ -326,12 +338,26 @@ public static partial class AIBrain
         }
         if (c == null)
         {
+            if (d.Rule == StepScriptState.RuleDangerWait) StopSkillForDangerWait(server, player, now);
+            if (d.BagFull) StopStandingTravel(server, player, now);
             // nothing to pick and nothing running: stand until the next look (the wait setting), then look again
             _retryAt = now + Settings().waitSeconds; _needCall = true; _needReason = "채집 스크립트: 고를 것이 없어 다시 살핌";
             if (run.IdleSince < 0f) run.IdleSince = now;
             return;
         }
         run.ApplyPick(server, player, now, c, row, d.Rule);
+    }
+
+    private static bool TravelStands() => AIBody.Current is TravelSkill ts && (ts.Halted || ts.WaitingForExit);
+
+    // a full bag picks no exit, so a travel that stands for one never ends by itself and the bag's sort, which starts only with
+    // nothing running, never starts: the travel ends here. A walk or a dig on its way ends by itself first
+    private static void StopStandingTravel(World server, Entity player, float now)
+    {
+        if (!TravelStands()) return;
+        _applying = true;
+        try { AIBody.Stop(server, player, now, "가방이 가득 차 출구를 고르지 않음", hard: false); }
+        finally { _applying = false; }
     }
 
     // R5t / R5g: the gather step ends blocked (the goal checked first: a step just done is not ended blocked).

@@ -23,12 +23,11 @@ public static partial class AIMemSql
         finally { m.newSeen.Clear(); m.observing = false; m.feed.End(); }
     }
 
-    // a tile seen in view (new to the database's own set of this play: a repeat in a later play is an upsert)
+    // a tile new to this member's travel map (the tiles the map held at the attach are the snapshot's cells sync)
     public static void Cell(int cx, int cy)
     {
         var m = Cur; if (m == null) return;
-        long k = ((long)cx << 32) ^ (uint)cy;
-        if (m.cellsSeen.Add(k)) { m.newSeen.Add(cx); m.newSeen.Add(cy); }
+        m.newSeen.Add(cx); m.newSeen.Add(cy);
     }
 
     private static void FlushCells(Member m, long unix)
@@ -101,7 +100,7 @@ public static partial class AIMemSql
     {
         var m = Cur; if (m == null) return;
         m.chestReadGuard.ClearTile(t.x, t.y);
-        m.feed.Chest(null, id.ToString(), (int)id, t.x, t.y, "absence", "in_view", true, unix);
+        m.feed.Chest(null, id.ToString(), (int)id, t.x, t.y, "absence", "in_view", true, unix, run: AIExperience.OpenRunId());
     }
 
     // the whole inventory as read now (opened / placed / reread after a recipe button)
@@ -117,7 +116,7 @@ public static partial class AIMemSql
         long unix = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
         m.chestPresence[key] = unix;
         if (!m.chestReadGuard.ShouldRecord(key, via, unix, t.x, t.y, v.slots, v.free, ids, items)) return;
-        m.feed.Chest(key, v.id.ToString(), (int)v.id, t.x, t.y, "contents", via, true, unix, v.slots, v.free, items, ids);
+        m.feed.Chest(key, v.id.ToString(), (int)v.id, t.x, t.y, "contents", via, true, unix, v.slots, v.free, items, ids, AIExperience.OpenRunId());
     }
 
     // ------------------------------------------------------------------ exits and placings (기억 SQLite B3)
@@ -190,7 +189,7 @@ public static partial class AIMemSql
 
     // W4 W5 W6 (design-v3 2.1 W4-W6, memory-cook.md 'B4'): what the tick changed (AIMemory.Observe, in its batch) or a plot
     // just dug (AIFarm.NotePlot, a batch of its own; server null). Ores: a change (new, kind changed, gone) at once, a tile
-    // seen again unchanged every OreSeenEverySecs; water the same every WaterSeenEverySecs; plots dug / forgotten. Stations
+    // seen again unchanged every OreSeenEverySecs, and apart from them the ones in walls that cannot be damaged and the ones a teammate saw go; water the same every WaterSeenEverySecs; plots dug / forgotten. Stations
     // and known pots: each instance in view every PresenceEverySecs on each tile it is seen on (AIMemPresence, per instance and tile:
     // a walking station's new tile at once, B13 R2; one look per instance and tick: the pot both memories report once), a
     // forgotten one (two looks without it) as the absence of that kind at the tile.
@@ -222,15 +221,23 @@ public static partial class AIMemSql
             m.immuneOresCleared.Remove((t.x, t.y));
             if (!changed.Contains(t) && Due(m, (0, t.x, t.y), unix, OreSeenEverySecs)) ores.Add(Mark(t, "seen", ore, ts));
         }
-        foreach (var (t, ore) in ch.ImmuneOres)
+        var immune = new List<AIMemMarks.Item>();
+        foreach (var (t, ore, known) in ch.ImmuneOres)
         {
-            if (!changed.Contains(t) && m.immuneOresCleared.Add((t.x, t.y)))
-            {
-                ores.Add(Mark(t, "gone", ore, -1));
-                m.markSeen.Remove((0, t.x, t.y));
-            }
+            if (!m.immuneOresCleared.Add((t.x, t.y)) && !known) continue;
+            immune.Add(Mark(t, "gone", ore, -1));
+            m.markSeen.Remove((0, t.x, t.y));
         }
-        m.feed.Marks("ore", ores, unix);
+        var shared = new List<AIMemMarks.Item>();
+        foreach (var (t, ore) in ch.SharedGoneOres)
+        {
+            m.immuneOresCleared.Add((t.x, t.y));
+            shared.Add(Mark(t, "gone", ore, -1));
+            m.markSeen.Remove((0, t.x, t.y));
+        }
+        m.feed.Marks("ore", ores, unix, AIExperience.OpenRunId());
+        m.feed.Marks("ore", immune, unix, why: "immune");   // no longer an ore to gather; the ore did not go and no goal did it
+        m.feed.Marks("ore", shared, unix, why: "shared");   // a teammate saw it go, not this member
         var water = new List<AIMemMarks.Item>(); changed.Clear();
         foreach (var (t, present) in ch.Water)
         {

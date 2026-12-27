@@ -16,7 +16,7 @@ public static partial class AIMaintenance
         var place = PlaceKindBySlot(world, player);
         var cases = new List<GearCase>(worn.Count);
         foreach (var g in worn)
-            cases.Add(new GearCase { Id = g.Id, Place = AIReportGear.PlaceText(place.TryGetValue(g.Slot, out string pk) ? pk : "bag", g.Slot), Amount = g.Amount, Max = g.Max, Armor = g.Role == GearRole.Armor });
+            cases.Add(new GearCase { Id = g.Id, Place = place.TryGetValue(g.Slot, out var at) ? at.words != "" ? at.words : AIReportGear.PlaceText(at.part, g.Slot) : AIReportGear.PlaceText("bag", g.Slot), Amount = g.Amount, Max = g.Max, Armor = g.Role == GearRole.Armor });
         nextSig = AIGearCompare.StateSig(cases);
         return !_optSig.TryGetValue(me, out string was) || was != nextSig;
     }
@@ -116,7 +116,9 @@ public static partial class AIMaintenance
                 var c = new GearCaseFact
                 {
                     ItemId = g.Id ?? "",
-                    PlaceKind = place.TryGetValue(g.Slot, out string pk) ? pk : (g.Held ? "hand" : "bag"),
+                    PlaceKind = place.TryGetValue(g.Slot, out var at) ? at.part : (g.Held ? "hand" : "bag"),
+                    PlaceWords = at.words ?? "",
+                    OfSet = at.ofSet,
                     Slot = g.Slot,
                     Amount = g.Amount,
                     Max = g.Max,
@@ -145,13 +147,14 @@ public static partial class AIMaintenance
         return snap;
     }
 
-    private static Dictionary<int, string> PlaceKindBySlot(World world, Entity player)
+    // a gear slot: its part, the words when it is of a preset not worn (else ""), and whether its preset holds a gear set
+    private static Dictionary<int, (string part, string words, bool ofSet)> PlaceKindBySlot(World world, Entity player)
     {
-        var map = new Dictionary<int, string>();
+        var map = new Dictionary<int, (string part, string words, bool ofSet)>();
         try
         {
-            foreach (var s in AIInventory.GearSlots(world, player))
-                map[s.slot] = s.name ?? "";
+            foreach (var s in AIInventory.SlotsFor(world, player, SlotAct.OnBody))
+                map[s.slot] = (s.name ?? "", s.kind == SlotKind.SetSlot ? AIInventory.SlotName(world, player, s.slot) : "", AIGearSets.HasSet(s.preset));
         }
         catch { }
         return map;
@@ -250,7 +253,7 @@ public static partial class AIMaintenance
             Mode = chosen?.Mode ?? request.Mode ?? "",
             TargetItemId = chosen?.Item ?? request.BeforeItem.objectID.ToString(),
             Where = chosen?.Where ?? request.Where ?? "",
-            TargetSlot = chosen != null ? chosen.Slot : request.SourceSlot,
+            TargetSlot = request.SourceSlot,
             Items = items,
         };
     }
@@ -264,11 +267,14 @@ public static partial class AIMaintenance
             Inventory = ReadInventorySnapshot(server, player, f.GearItems, f.LiveRepairStation, f.LiveRepairTile),
             RepairStation = f.RepairStation ?? new RepairStationSnapshot(),
             MaintainOptions = f.MaintainOptions ?? new MaintainOptionsSnapshot(),
+            ReinforceOptions = f.ReinforceOptions,
             Maintenance = ReadMaintenanceState(f.MaintUse, f.Goal?.Steps, out var shortage),
             Shortage = shortage,
             FirstRepair = f.FirstRepair ?? new FirstRepairSnapshot(),
             UnusedGear = ReadUnusedGearSnapshot(server, player, f.BagTidyDraft?.UnusedGear, f.LiveRepairStation, f.LiveRepairTile),
             SlotHistory = f.GearSlotHistory,
+            Deep = f.DeepGear,
+            Calc = f.GearCalc,
         };
         return gear;
     }
@@ -283,6 +289,7 @@ public static partial class AIMaintenance
             KeptByKind = new List<List<GearPiece>>(draft.KeptByKind),
             CutByKind = new List<int>(draft.CutByKind),
             AskedKeys = new List<string>(draft.AskedKeys),
+            Short = draft.Short,
         };
         string me = draft.Facts.Me ?? "";
         foreach (var list in draft.KeptByKind)
@@ -374,12 +381,17 @@ public static partial class AIMaintenance
                     RepairCost = cost,
                 });
             }
-            foreach (var gs in AIInventory.GearSlots(server, player))
+            foreach (var gs in AIInventory.SlotsFor(server, player, SlotAct.Wear))
+            {
+                if (gs.slot < 0) continue;
+                if (!AIInventory.Read(server, player, gs.slot, out var worn)) return null;
+                if (worn.objectID != ObjectID.None) snap.WornItemIds.Add(worn.objectID.ToString());
+            }
+            foreach (var gs in AIInventory.SlotsFor(server, player, SlotAct.OnBody))
             {
                 if (gs.slot < 0) continue;
                 if (!AIInventory.Read(server, player, gs.slot, out var worn)) return null;
                 if (worn.objectID == ObjectID.None) continue;
-                snap.WornItemIds.Add(worn.objectID.ToString());
                 int max = AIGearState.MaxDurability(worn);
                 if (max > 0)
                 {
@@ -529,6 +541,7 @@ public static partial class AIMaintenance
             Lost = p.Lost,
             AutoNote = p.AutoNote ?? "",
             RetainRunId = p.RetainRunId,
+            Leftover = p.Leftover,
         };
     }
 }

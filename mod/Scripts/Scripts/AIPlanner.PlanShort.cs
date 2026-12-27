@@ -127,8 +127,10 @@ public static partial class AIPlanner
     private static PlanWorld PlanWorldReadOnly(World server, Entity player, IList<PlanStep> steps, List<AISmelt.Known> knownStations, List<AIMemory.Station> memStations, List<StockChest> stockChests, List<StockPart> stockParts, List<ShareBase> bases, Func<ShareBase, float, float, bool?> area)
     {
         var w = new PlanWorld { ChestRange = AICraft.CraftChestRange };
+        var costCtx = AICraft.CaptureButtonCostContext(server, player);
         var items = new HashSet<string>(StringComparer.Ordinal);
         var crafts = new Dictionary<string, PlanCraftCost>(StringComparer.Ordinal);
+        var craftAnchors = new Dictionary<string, (int2 tile, bool isHand)>(StringComparer.Ordinal);
         var smelts = new Dictionary<string, PlanSmeltCost>(StringComparer.Ordinal);
         var knownPartByScope = new Dictionary<string, StockPart>(StringComparer.Ordinal);
         foreach (var p in stockParts) if (p != null && !string.IsNullOrEmpty(p.Scope)) knownPartByScope[p.Scope] = p;
@@ -157,12 +159,14 @@ public static partial class AIPlanner
             if (Id(item, out var iid))
             {
                 int2? memTile = null;
+                ObjectID memStationId = ObjectID.None;
                 string at = AILifeGoalForm.Text(where);
                 var sel = AICraft.StepRecipe(server, player, iid, at, out Entity read);
                 Entity station = at != null && at != CraftStepRecipe.Hand ? read : Entity.Null;
                 if (at != null && at != CraftStepRecipe.Hand && station == Entity.Null && memStations != null)
                     foreach (var m in memStations)
-                        if (AIPlaces.ObjectId("station", m.id.ToString(), m.tile.x, m.tile.y) == at) { memTile = m.tile; break; }
+                        if (AIPlaces.ObjectId("station", m.id.ToString(), m.tile.x, m.tile.y) == at) { memTile = m.tile; memStationId = m.id; break; }
+                var resolved = ResolveCraftAnchor(server, player, iid, at, station, read, memTile, memStationId, memStations, in costCtx, resolvePrefabCosts: sel == null);
                 c = new PlanCraftCost();
                 PlanCraftCost seenBefore = null;
                 if (sel != null)
@@ -171,18 +175,31 @@ public static partial class AIPlanner
                     c.OutPerCall = Math.Max(1, sel.BaseOutput);
                 }
                 else if ((seenBefore = S._recipeSeen.Recall(item, at)) != null) c = seenBefore;
+                else if (resolved.unitCosts != null)
+                {
+                    foreach (var x in resolved.unitCosts) c.Costs.Add((x.id.ToString(), x.need));
+                    c.OutPerCall = Math.Max(1, resolved.baseOutput);
+                }
                 else if (!AICraft.IsLockedByInactiveBossStatue(server, player, iid))
                 {
                     foreach (var x in AICraft.Materials(server, player, iid, 1)) c.Costs.Add((x.id.ToString(), x.need));
                     c.Estimated = true;
                 }
-                var em = server.EntityManager;
-                int2? nearAt = station != Entity.Null && em.HasComponent<Unity.Transforms.LocalTransform>(station) ? AIBody.TileOf(em.GetComponentData<Unity.Transforms.LocalTransform>(station).Position) : memTile;
-                var nearPart = nearAt.HasValue ? AIStockScope.Part(AIStockScope.NearKey(at), AIStockScope.NearLabel(AIStockScope.NearKind.Craft), AIStockScope.Near(stockChests, nearAt.Value.x, nearAt.Value.y), false) : null;
+                int2? nearAt = resolved.tile;
+                bool isHand = resolved.isHand;
+                if (nearAt.HasValue) craftAnchors[k] = (nearAt.Value, isHand);
+                string nearKey = AIPlanMaterials.CraftNearWhere(where, nearAt.HasValue ? (int?)nearAt.Value.x : null, nearAt.HasValue ? (int?)nearAt.Value.y : null);
+                var nearPart = nearAt.HasValue
+                    ? AIStockScope.Part(
+                        AIStockScope.NearKey(isHand ? CraftStepRecipe.Hand : at),
+                        AIStockScope.NearLabel(isHand ? AIStockScope.NearKind.Hand : AIStockScope.NearKind.Craft),
+                        AIStockScope.Near(stockChests, nearAt.Value.x, nearAt.Value.y),
+                        false)
+                    : null;
                 foreach (var x in c.Costs)
                 {
                     items.Add(x.item);
-                    w.NearStation[(where ?? "") + "|" + x.item] = nearPart != null ? nearPart.Count(x.item) : 0;
+                    w.NearStation[nearKey + "|" + x.item] = nearPart != null ? nearPart.Count(x.item) : 0;
                 }
             }
             crafts[k] = c; return c;
@@ -265,6 +282,10 @@ public static partial class AIPlanner
         };
         w.ByCode = st => st != null && (S.Plan.ByCode.Contains(st.Origin) || st.Origin.WhereByCode);
         w.Craft = (item, where) => CraftOf(item, where);
+        w.CraftAnchorTile = (item, where) =>
+            craftAnchors.TryGetValue((item ?? "") + "|" + (where ?? ""), out var a) ? ((int, int)?)(a.tile.x, a.tile.y) : null;
+        w.CraftIsHand = (item, where) =>
+            craftAnchors.TryGetValue((item ?? "") + "|" + (where ?? ""), out var a) ? a.isHand : where == CraftStepRecipe.Hand;
         w.Smelt = (output, where) => SmeltOf(output, where);
         w.Grave = where => GraveLost(where);
         w.Ground = FacilityGround;

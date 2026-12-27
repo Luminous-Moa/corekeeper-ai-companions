@@ -64,6 +64,7 @@ internal static partial class AIMemRules
         public readonly List<Ref> About = new List<Ref>();
         public readonly List<string> PlanSteps = new List<string>();
         public string Zone;                              // avoid_set / avoid_clear: d.at (null: none)
+        public readonly List<string> With = new List<string>();   // d.with: the people there, as written ("Gemini(AI)", "Luminous(호스트)"); a name without its tail is left out
     }
 
     // tests: thrown inside the 3 -> 4 fill (the migration's failure path)
@@ -140,6 +141,8 @@ internal static partial class AIMemRules
             string a = Js.Truthy(at) ? Js.ToStr(at) : "";
             if (a.Length > 0) r.Zone = a;
         }
+        if (Js.Get(d, "with") is List<object> people)
+            foreach (var x in people) if (x is string n && NearbyName(n) is string name && name.Length > 0 && name.Length < n.Length) r.With.Add(n);
         return r;
     }
 

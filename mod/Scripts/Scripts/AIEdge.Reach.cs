@@ -227,7 +227,7 @@ public static partial class AIEdge
         {
             float nowB = Time.realtimeSinceStartup;
             if (AIApproachRules.IsStuckPassed(e, nowB)) return false;
-            bool hurtB = AIVitals.HurtRecently(AIBaseGuard.HurtSeconds, nowB) && !AIBrain.CombatScriptSuppressesHurt(nowB);
+            bool hurtB = AICombatBossRead.BossHitMeRecently(e, nowB);
             bool targetsMeB = false;
             try { targetsMeB = TargetsMe(server, e, player); } catch { }
             if (AICombatBossRead.CanEnterBossProactive(server, player, e, id, pos, dist, targetsMeB, hurtB))
@@ -238,16 +238,34 @@ public static partial class AIEdge
                 twb[e] = ($"{id} {AIFmt.F(dist, 1)}칸: 보스전 허용", nowB);
                 return true;
             }
+            return false;
         }
-        if (dist > range && !keepingGuard) return null;
+        float nowA = Time.realtimeSinceStartup;
+        bool isBoss = AICombatSense.IsBossEntity(server.EntityManager, e, id);
+        bool inBaseFoe = !isBoss && AIWayLayer.Memory.InBase(pos.x, pos.z);
+        bool isBaseFoe = !isBoss && AIBrain.CombatScriptIsBaseFoe(e);
+        bool baseChase = isBaseFoe && (inBaseFoe || AIBrain.CombatScriptBaseFoeEngaged(e, nowA));
+        bool baseBypassRange = baseChase || (inBaseFoe && AIVision.CanSee(AIBody.Pos(server, player), pos.xz));
+        if (dist > range && !keepingGuard && !baseBypassRange) return null;
         if (AIApproachRules.IsStuckPassed(e, Time.realtimeSinceStartup)) return false;
         var r = ReachOf(server, player, EnemyTile(server, pos), id, e);   // 재실측: an enemy pressed against a shut door is on its side
         if (dist > range)
         {
+            bool mateThreatFar = MateThreatInView(server, player, e, pos, out _);
             if (GuardThreat(server, player, e, id, pos, dist, r)) { comes = AIBaseGuard.GuardComes(r); return true; }
+            if (mateThreatFar) return null;
+            way = r.comes || dist <= AIBaseGuard.HitReach && AIBaseGuard.HitsAcross(r);
+            if (baseChase || (inBaseFoe && way))
+            {
+                comes = true;
+                S.guardOnly.Remove(e);
+                var tw = S.threatWhy; if (tw.Count > 64) tw.Clear();
+                tw[e] = ($"{id} {AIFmt.F(dist, 1)}칸: 본 기지 안 적 — 무조건 교전", nowA);
+                return true;
+            }
             return null;
         }
-        bool hurt = AIVitals.HurtRecently(AIBaseGuard.HurtSeconds, Time.realtimeSinceStartup);   // recheck R1: not a lower max (hunger)
+        bool hurt = AIVitals.HurtRecently(AIBaseGuard.HurtSeconds, nowA);   // recheck R1: not a lower max (hunger)
         if (hurt && AIBrain.CombatScriptSuppressesHurt(Time.realtimeSinceStartup)) hurt = false;
         bool mine = false;
         try { mine = TargetsMe(server, e, player); }
@@ -261,9 +279,17 @@ public static partial class AIEdge
         way = r.comes || dist <= AIBaseGuard.HitReach && AIBaseGuard.HitsAcross(r);
         bool t = AIBaseGuard.IsCombatThreat(r, dist, range, hurt, mine);
         bool passing = t && AIApproachRules.IsPassing(e), pre = !t && AIApproachRules.IsPreStrike(e);
-        if (passing) return false;   // walked past: no threat (and no 'no known way' line)
+        if (passing && !inBaseFoe && !baseChase) return false;   // walked past: no threat (and no 'no known way' line)
         if (pre) t = true;
         if (!t && GuardThreat(server, player, e, id, pos, dist, r)) { comes = AIBaseGuard.GuardComes(r); return true; }   // mate-guard threat (entry or active guard maintenance)
+        if (!t && !MateThreatInView(server, player, e, pos, out _) && (baseChase || (inBaseFoe && way)))
+        {
+            comes = true;
+            S.guardOnly.Remove(e);
+            var tw = S.threatWhy; if (tw.Count > 64) tw.Clear();
+            tw[e] = ($"{id} {AIFmt.F(dist, 1)}칸: 본 기지 안 적 — 무조건 교전", nowA);
+            return true;
+        }
         comes = t;
         if (t) { S.guardOnly.Remove(e); var tw = S.threatWhy; if (tw.Count > 64) tw.Clear(); tw[e] = ($"{id} {AIFmt.F(dist, 1)}칸: {AIBaseGuard.CombatThreatWhy(r, dist, hurt, mine)}", Time.realtimeSinceStartup); }   // N11
         if (pre) S.threatWhy[e] = ($"{id} {AIFmt.F(dist, 1)}칸: " + (AIApproachRules.IsLoopFight(e) ? $"같은 적 때문에 물러나기 {RetreatLoop.LoopMax}번 뒤라 싸움" : $"채집 중 {AIFmt.F(ApproachParams.Default.PreStrikeTiles, 0)}칸 안이라 먼저 침"), Time.realtimeSinceStartup);
@@ -286,7 +312,9 @@ public static partial class AIEdge
     {
         if (!MateThreatInView(server, player, e, pos, out var mate)) return false;
         float now = Time.realtimeSinceStartup;
-        if (AIWayLayer.Memory.InRespawnGrace(now)) return false;
+        bool inBaseGuard = !AICombatSense.IsBossEntity(server.EntityManager, e, id)
+            && (AIWayLayer.Memory.InBase(pos.x, pos.z) || AIBrain.CombatScriptIsBaseFoe(e));
+        if (!inBaseGuard && AIWayLayer.Memory.InRespawnGrace(now)) return false;
         if (!AIBrain.CombatScriptIsGuarding(e))
         {
             if (AIBrain.CombatScriptGuardBreachCooldowns.IsApproachHeld(AIBrain.EntityKey(e), now))
@@ -295,6 +323,8 @@ public static partial class AIEdge
             AIBrain.CombatScriptNoteGuardEval(e, helps, ev);
             if (!helps)
             {
+                if (inBaseGuard && (ev.Rule == "no-damage" || ev.Why == "맨손 피해 0"))
+                    AIApproachRules.MarkStuckPass(e, now, CombatScriptParams.Default.StuckPassSeconds);
                 var logKey = (e.Index, ev.Why ?? "");
                 if (_guardAvoidLogged.Count > 128) _guardAvoidLogged.Clear();
                 if (_guardAvoidLogged.Add(logKey))

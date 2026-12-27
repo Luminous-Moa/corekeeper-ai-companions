@@ -1,69 +1,59 @@
 // strategy.mjs — upper multi-turn deep-thought session (Opus, 1h prompt cache) + game-ID-linked memory graph
 // + deterministic no-summary session recovery.
 //
-// Switch off (the default): zero files read/written, zero logs, zero prompt bytes changed.
+// Enabled by default for all 4 members; switch off via config upperStrategy: false / { on: false } or logs/upper-strategy.off
+// (when off: zero files read/written, zero logs, zero prompt bytes changed).
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { clockAbs, oneMeal, evLine } from './memrender.mjs';
+import { clockAbs, evLine, oneMeal, rowLine } from './memrender.mjs';
 import { BIOME_KO, talkNames } from './memderive.mjs';
-import { createMemoryOpener, runQueries } from './memory.mjs';
+import { createMemoryOpener, extractJoinBoundary, fitRoom, runQueries, withQueryGuide } from './memory.mjs';
 import { createItemNames, displayKo, normKey } from './item-names.mjs';
-import { firstJson } from './recall-loop.mjs';
+import { STOP_AFTER, contextMeter, createRepeatGuard, firstJson, listed, narrowNote, seenNote } from './recall-loop.mjs';
 import { readState as readLastingState, fileOf as lastingFileOf, sameWords, DEFAULT_DIRECTION } from './lasting.mjs';
 import { parseTeamBase } from './surface-multiturn.mjs';
+import { asOfSec } from './select.mjs';
 import { viewForCall } from './select-retrieve.mjs';
 import { baseChestKeysOf } from './stock.mjs';
-import { parseRawWatch, normalizeMemoWatch, isWatchActive, formatWatchTag, renderRelatedWatches } from './strategy-watch.mjs';
-import { entryProblem } from './llm/table.mjs';
+import { gearAnswer } from './gear-calc.mjs';
+import { setLines, setsForMod, setsListing } from './gear-sets.mjs';
+import { parseRawWatch, normalizeMemoWatch, isWatchActive, formatWatchTag, renderRelatedWatches, MEMO_NOTE } from './strategy-watch.mjs';
+import { upperStrategyEntry, upperStrategyEntryProblem } from './llm/table.mjs';
+import { angleOf, isAngle, renderDeepBlock } from './explore-dir.mjs';
+import {
+  STATE_FILE, SESSION_FILE, HISTORY_FILE, MEMOS_FILE, PENDING_FILE,
+  createStrategyStore, ensureDurableStateAt,
+} from './strategy-store.mjs';
+
+export { STATE_FILE, SESSION_FILE, HISTORY_FILE, MEMOS_FILE, PENDING_FILE };
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 let cachedBriefTpl = null;
 function loadBriefTpl() {
   if (cachedBriefTpl === null) {
     const f = path.join(HERE, 'strategy-brief.md');
-    cachedBriefTpl = fs.existsSync(f) ? fs.readFileSync(f, 'utf8').replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').trim() : '';
+    cachedBriefTpl = fs.existsSync(f) ? withQueryGuide(fs.readFileSync(f, 'utf8').replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').trim()) : '';
   }
   return cachedBriefTpl;
 }
 export const BRIEF_TPL = loadBriefTpl();
 export const MARK_ON = 'upper-strategy.on';
 export const MARK_OFF = 'upper-strategy.off';
-export const SESSION_FILE = 'strategy-session.json';
-export const HISTORY_FILE = 'strategy-history.jsonl';
-export const MEMOS_FILE = 'strategy-memos.jsonl';
-export const PENDING_FILE = 'strategy-pending.json';
 export const LOG_FILE = 'strategy.jsonl';
 
 const WORLD_RE = /^[0-9a-f]{32}$/;
 const ONE_HOUR_MS = 58 * 60 * 1000;   // refresh session cleanly before 1h cache TTL expires
 const THIRTY_MIN_MS = 28 * 60 * 1000; // refresh OpenAI/Gemini API session cleanly before 30m cache TTL expires
-const DEFAULT_CALL_TIMEOUT_SEC = 300; // single-call inactivity hang guard (no total elapsed or lookup round cap)
 const DEFAULT_STRATEGY_MEMBERS = ['claude', 'gpt', 'gemini', 'grok'];
 const DEFAULT_MEMBER_NAMES = { claude: 'Claude', gpt: 'ChatGPT', gemini: 'Gemini', grok: 'Grok' };
 const isCliWay = (w) => w === 'claude-cli' || w === 'codex-cli';
 const isApiWay = (w) => w === 'anthropic-api' || w === 'openai-api' || w === 'gemini-api';
-const isOpenAiWay = (w) => w === 'codex-cli' || w === 'openai-api';
-const isGeminiWay = (w) => w === 'gemini-api';
 
 const isObj = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
 const str = (v) => (typeof v === 'string' ? v.trim() : '');
 const cut = (s, n) => { const t = String(s || '').replace(/\s+/g, ' ').trim(); return t.length > n ? `${t.slice(0, n - 1)}…` : t; };
-
-function atomicWrite(file, content) {
-  const dir = path.dirname(file);
-  fs.mkdirSync(dir, { recursive: true });
-  const tmp = `${file}.${process.pid}.${Date.now()}.${crypto.randomUUID().slice(0, 8)}.tmp`;
-  try {
-    fs.writeFileSync(tmp, content, 'utf8');
-    fs.renameSync(tmp, file);
-    return true;
-  } catch (e) {
-    try { fs.rmSync(tmp, { force: true }); } catch { /* */ }
-    throw e;
-  }
-}
 
 function readJsonOr(file, fallback = null) {
   try {
@@ -71,14 +61,36 @@ function readJsonOr(file, fallback = null) {
   } catch { return fallback; }
 }
 
-function readJsonl(file) {
+function readDiskJoinTail(evFile) {
+  if (!evFile || !fs.existsSync(evFile)) return null;
   try {
-    if (!fs.existsSync(file)) return [];
-    return fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '').split('\n')
-      .map((l) => l.trim()).filter(Boolean)
-      .map((l) => { try { return JSON.parse(l); } catch { return null; } })
-      .filter(Boolean);
-  } catch { return []; }
+    const st = fs.statSync(evFile);
+    if (st.size <= 0) return { joinSess: '', sessionEndId: 0, maxEventId: 0, truncated: false };
+    const readLen = Math.min(st.size, 16384);
+    const truncated = readLen < st.size;
+    const buf = Buffer.alloc(readLen);
+    const fd = fs.openSync(evFile, 'r');
+    try { fs.readSync(fd, buf, 0, readLen, st.size - readLen); }
+    finally { fs.closeSync(fd); }
+    const lines = buf.toString('utf8').split('\n').map((l) => l.trim()).filter(Boolean);
+    const slice = (truncated && lines.length > 1) ? lines.slice(1) : lines;
+    let joinSess = '';
+    let sessionEndId = truncated ? null : 0;
+    let maxEventId = 0;
+    for (const line of slice) {
+      try {
+        const obj = JSON.parse(line.replace(/^\uFEFF/, ''));
+        if (obj?.sess) joinSess = String(obj.sess);
+        if (Number.isInteger(obj?.id) && obj.id > maxEventId) maxEventId = obj.id;
+        if (obj?.kind === 'session_end' && Number.isInteger(obj.id) && (sessionEndId === null || obj.id > sessionEndId)) {
+          sessionEndId = obj.id;
+        }
+      } catch { /* ignore partial line */ }
+    }
+    return { joinSess, sessionEndId, maxEventId, truncated };
+  } catch {
+    return null;
+  }
 }
 
 export function strategyBriefFor(name) {
@@ -162,54 +174,6 @@ function getSanitizeMatcher(game) {
   const built = { list, vocab };
   SANITIZE_CACHE.set(game, built);
   return built;
-}
-
-// Masks any unverified/unseen game object names mentioned from pretraining knowledge before saving or injecting into Sonnet.
-export function sanitizeUnseenText(text, game, allowedObjects) {
-  const s = str(text);
-  if (!s || !game?.nodes || !allowedObjects) return s;
-
-  const allowedSq = new Set();
-  for (const k of allowedObjects) {
-    const n = game.nodes[k];
-    if (!n) continue;
-    for (const cand of [n.name, n.ko, displayKo(n), n.en, ...(Array.isArray(n.alias) ? n.alias : [])]) {
-      if (typeof cand === 'string' && cand.trim()) allowedSq.add(squashName(cand));
-    }
-  }
-
-  const { list, vocab } = getSanitizeMatcher(game);
-  const st = squashName(s);
-  const taken = [];
-  const unseenSpans = [];
-
-  for (const e of list) {
-    if (!st.includes(e.sq)) continue;
-    for (const m of s.matchAll(e.re)) {
-      const a = m.index, b = a + m[1].length;
-      if (taken.some(([x, y]) => a < y && b > x)) continue;
-      if (e.isFirst) {
-        const nx = /^\s+([가-힣]+)/.exec(s.slice(b));
-        if (nx && vocab.has(nx[1]) && !SANITIZE_NEAR_OK.has(nx[1])) continue;
-      }
-      if (e.isLast) {
-        const pv = /([가-힣]+)\s+$/.exec(s.slice(0, a));
-        if (pv && !SANITIZE_NEAR_OK.has(pv[1]) && !SANITIZE_JOSA_END_RE.test(pv[1])) continue;
-      }
-      taken.push([a, b]);
-      if (!allowedObjects.has(e.k) && !allowedSq.has(e.sq)) {
-        unseenSpans.push([a, b]);
-      }
-    }
-  }
-
-  if (!unseenSpans.length) return s;
-  unseenSpans.sort((x, y) => y[0] - x[0]);
-  let out = s;
-  for (const [a, b] of unseenSpans) {
-    out = `${out.slice(0, a)}미확인 대상${out.slice(b)}`;
-  }
-  return out;
 }
 
 // Extracts game object keys (`o:<id>`) explicitly named in host speech, host orders, or already-saved lasting entries.
@@ -451,13 +415,13 @@ export function supersedesIdsOf(val) {
   return out;
 }
 
-// Active memos excluding any superseded by a later memo.
+// Active memos excluding any superseded by a later memo or explicitly dropped via drop_memos.
 export function activeMemos(memos = []) {
   const replaced = new Set();
   for (const m of memos) {
     for (const sid of supersedesIdsOf(m?.supersedes)) replaced.add(sid);
   }
-  return memos.filter((m) => m && m.id && !replaced.has(m.id));
+  return memos.filter((m) => m && m.id && !replaced.has(m.id) && !(Number.isInteger(m.dropped_at_rev) && m.dropped_at_rev > 0));
 }
 
 export function keyLabel(k, game) {
@@ -483,6 +447,7 @@ export function extractSnapshot(report = {}, { worldLasting = null, member = 'cl
   const worn = body?.inventory_actions?.equipment ?? me.equipment ?? null;
   const gear = me.gear ?? null;
   const bag = me.bag ?? {};
+  const bagFree = str(me.bag_free) || null;
   const graves = Array.isArray(body.lost_on_down) ? body.lost_on_down : [];
 
   // Base stock & facilities summary: preserve mod notices without arbitrary slicing.
@@ -499,6 +464,7 @@ export function extractSnapshot(report = {}, { worldLasting = null, member = 'cl
     smelt: world?.can_do?.smelt ?? null,
     gather: world?.can_do?.gather ?? null,
     craft: world?.can_do?.craft ?? null,
+    craft_short: world?.can_do?.craft_short ?? null,
   };
   const places = Array.isArray(world.places) ? [...world.places] : [];
   const mates = isObj(world?.team?.members) || Array.isArray(world?.team?.members)
@@ -534,7 +500,7 @@ export function extractSnapshot(report = {}, { worldLasting = null, member = 'cl
   }
 
   return {
-    vitals, worn, gear, bag, graves, stockLines, facilities, canDo, places, mates, coop, workNow,
+    vitals, worn, gear, bag, bagFree, graves, stockLines, facilities, canDo, places, mates, coop, workNow,
     host: world.host ?? (hostName ? { name: hostName } : null),
     hostOrders, avoid,
     lasting: {
@@ -652,7 +618,7 @@ export function formatStateDelta(curr, prev = null) {
       `내 몸: ${vitalsLine}`,
       `착용 장비: ${curr.worn ? JSON.stringify(curr.worn) : '확인된 착용 정보 없음'}`,
       `도구·무기: ${curr.gear ? JSON.stringify(curr.gear) : '없음'}`,
-      `가방: ${Object.keys(curr.bag || {}).length ? JSON.stringify(curr.bag) : '비어 있음'}`,
+      `가방${curr.bagFree ? `(빈칸 ${curr.bagFree})` : ''}: ${Object.keys(curr.bag || {}).length ? JSON.stringify(curr.bag) : '비어 있음'}`,
     ];
     if (curr.graves?.length) lines.push(`회수할 무덤: ${JSON.stringify(curr.graves)}`);
     lines.push(`기지·시설·밭: ${JSON.stringify(curr.facilities)}`);
@@ -676,11 +642,12 @@ export function formatStateDelta(curr, prev = null) {
   if (JSON.stringify(curr.gear) !== JSON.stringify(prev.gear)) changes.push(`도구·무기 변경: ${JSON.stringify(curr.gear)}`);
   const bagDiff = diffMap(curr.bag, prev.bag);
   if (bagDiff.length) changes.push(`가방 현재값(변경분): ${bagDiff.join(', ')}`);
+  if ((curr.bagFree ?? null) !== (prev.bagFree ?? null)) changes.push(`가방 빈칸 변경: ${curr.bagFree ?? '없음'}`);
   if (JSON.stringify(curr.graves) !== JSON.stringify(prev.graves)) changes.push(`무덤 상태 변경: ${curr.graves?.length ? JSON.stringify(curr.graves) : '모두 회수됨/없음'}`);
   if (JSON.stringify(curr.facilities) !== JSON.stringify(prev.facilities)) changes.push(`기지·시설·밭 변경: ${JSON.stringify(curr.facilities)}`);
   const stockAdded = diffStockLines(curr.stockLines, prev.stockLines);
   if (stockAdded.length) changes.push(`기지 상자·재고 갱신 줄:\n${stockAdded.map((l) => `  ${l}`).join('\n')}`);
-  for (const sub of ['hunt', 'smelt', 'craft', 'gather']) {
+  for (const sub of ['hunt', 'smelt', 'craft', 'craft_short', 'gather']) {
     if (JSON.stringify(curr.canDo?.[sub]) !== JSON.stringify(prev.canDo?.[sub])) {
       changes.push(`가능한 일(${sub}) 변경: ${JSON.stringify(curr.canDo?.[sub])}`);
     }
@@ -712,55 +679,113 @@ export function formatStateDelta(curr, prev = null) {
 }
 
 // Renders memo table-of-contents (1 line per active memo) for on-demand lookup("memos").
-export function renderMemoIndex(memos, game, maxLines = Infinity, { currentGoalId = null, playSec = null } = {}) {
+export function renderMemoIndex(memos, game, { currentGoalId = null, playSec = null } = {}) {
   const active = activeMemos(memos);
   if (!active.length) return '남겨 둔 기억 메모: 아직 없음';
-  const shown = Number.isFinite(maxLines) && active.length > maxLines ? active.slice(-maxLines) : active;
-  const omitted = active.length - shown.length;
-  const lines = [`남겨 둔 기억 목차 (유효 ${active.length}개${omitted > 0 ? `, 최근 ${shown.length}개 표시 — 이전 메모는 lookup으로 조회` : ''}):`];
-  for (const m of shown) {
+  const lines = [`남겨 둔 기억 목차 (유효 ${active.length}개, ${MEMO_NOTE}):`];
+  for (const m of active) {
     const wActive = m.watch ? isWatchActive(m, { currentGoalId, playSec }) : null;
     const watchTag = m.watch
       ? `watch(${formatWatchTag(m.watch, (k) => keyLabel(k, game), { active: wActive, playSec })})`
       : '';
-    const tags = [m.situation, ...(m.links || []).map((k) => keyLabel(k, game)), watchTag].filter(Boolean).join(' · ');
+    const basedTag = Array.isArray(m.based_on) && m.based_on.length ? `근거:${m.based_on.join(',')}` : '';
+    const staleTag = isObj(m.stale) ? '재검토 필요' : '';
+    const tags = [m.situation, ...(m.links || []).map((k) => keyLabel(k, game)), basedTag, staleTag, watchTag].filter(Boolean).join(' · ');
     lines.push(`- ${m.id}${tags ? ` [${tags}]` : ''} (${m.at_text || m.at_utc || ''}): ${cut(m.text, 160)}`);
   }
   return lines.join('\n');
 }
 
-// 1-hop associative recall across active memos and frozen event lines for current place, recent events, orders, and roadmap targets.
-export function recallMemosAndEvents({ memos = [], events = [], seedKeys = new Set(), game = null }) {
-  const active = activeMemos(memos);
-  if (!seedKeys.size) return { recalledMemos: [], recalledEvents: [], text: '' };
-  const matchedMemos = active.filter((m) => (m.links || []).some((k) => seedKeys.has(k)));
-  const linkedEventIds = new Set();
-  for (const m of matchedMemos) {
-    for (const k of m.links || []) {
-      if (k.startsWith('e:')) linkedEventIds.add(Number(k.slice(2)));
+export function renderStaleMemosReviewBlock(activeList = [], allMemos = [], game = null) {
+  const staleList = (activeList || []).filter((m) => isObj(m?.stale));
+  if (!staleList.length) return '';
+  const byId = new Map((allMemos || []).map((m) => [m.id, m]));
+  const lines = ['[근거가 바뀌어 다시 볼 내 메모]'];
+  for (const m of staleList) {
+    const wParts = [];
+    if (m.watch?.do?.length) wParts.push(m.watch.do.join(','));
+    if (m.watch?.keys?.length) wParts.push(m.watch.keys.map((k) => keyLabel(k, game)).join(','));
+    if (!wParts.length && m.watch?.note) wParts.push(cut(m.watch.note, 40));
+    const watchPart = m.watch ? ` (watch: ${wParts.join(' · ') || '있음'})` : '';
+    const sitPart = m.situation ? ` [${m.situation}]` : '';
+    lines.push(`- ${m.id}${sitPart}${watchPart}: ${cut(m.text, 180)}`);
+    const changes = Array.isArray(m.stale?.changes) ? m.stale.changes : [];
+    if (changes.length) {
+      const chText = changes.map((c) => {
+        const oldM = byId.get(c.from);
+        const oldQuote = oldM?.text ? `("${cut(oldM.text, 80)}")` : '';
+        if (c.by) {
+          const newM = byId.get(c.by);
+          const newQuote = newM?.text ? `("${cut(newM.text, 80)}")` : '';
+          return `${c.from}${oldQuote} → ${c.by}${newQuote}`;
+        }
+        return `${c.from}${oldQuote} → 정리됨`;
+      }).join(', ');
+      lines.push(`  · 바뀐 근거: ${chText}`);
+    }
+    const children = (activeList || []).filter((ch) => ch?.id !== m.id && Array.isArray(ch?.based_on) && ch.based_on.includes(m.id));
+    if (children.length) {
+      const chDesc = children.map((ch) => `${ch.id}(${ch.watch ? 'watch 있음 · ' : ''}"${cut(ch.text, 60)}")`).join(', ');
+      lines.push(`  · 이 메모를 근거로 삼는 활성 하위 메모: ${chDesc}`);
     }
   }
-  const evById = new Map(events.map((e) => [e.id, e]));
-  const matchedEvents = [];
-  for (const id of linkedEventIds) {
-    if (evById.has(id)) matchedEvents.push(evById.get(id));
+  lines.push('그대로 유지할 메모는 "keep_memos": ["m번호"], 마친 메모는 "drop_memos": ["m번호"], 새 내용으로 바꿀 메모는 "memos"의 "supersedes": "m번호"로 적는다.');
+  return lines.join('\n');
+}
+
+function resolvePausedMemoStatusTag(basedOnIds = [], allMemos = []) {
+  if (!Array.isArray(basedOnIds) || !basedOnIds.length || !Array.isArray(allMemos) || !allMemos.length) return '';
+  const byId = new Map(allMemos.map((m) => [m.id, m]));
+  const supBy = new Map();
+  for (const m of allMemos) {
+    for (const sid of supersedesIdsOf(m?.supersedes)) supBy.set(sid, m.id);
   }
-  for (let i = events.length - 1; i >= 0 && matchedEvents.length < 12; i--) {
-    const e = events[i];
-    if (linkedEventIds.has(e.id)) continue;
-    if (!['down', 'fight', 'act', 'boss_seen', 'boss_kill'].includes(e.kind)) continue;
-    if ((e.keys || []).some((k) => seedKeys.has(k))) matchedEvents.push(e);
+  const notes = [];
+  for (const mid of basedOnIds) {
+    let cur = mid;
+    const seen = new Set([cur]);
+    while (supBy.has(cur) && !seen.has(supBy.get(cur))) {
+      cur = supBy.get(cur);
+      seen.add(cur);
+    }
+    const latestM = byId.get(cur);
+    const isDropped = Number.isInteger(latestM?.dropped_at_rev) && latestM.dropped_at_rev > 0;
+    if (cur !== mid) {
+      notes.push(isDropped ? `연결 메모 ${mid} 정리됨` : `연결 메모 ${mid}→${cur} 변경됨`);
+    } else if (isDropped) {
+      notes.push(`연결 메모 ${mid} 정리됨`);
+    }
   }
-  if (!matchedMemos.length && !matchedEvents.length) return { recalledMemos: [], recalledEvents: [], text: '' };
-  const lines = ['이번 상황·목적지와 연결된 과거 기록:'];
-  for (const m of matchedMemos) {
-    const tags = (m.links || []).map((k) => keyLabel(k, game)).join(', ');
-    lines.push(`- [내 메모 ${m.id} · ${m.at_text || m.at_utc || ''}${m.situation ? ` · ${m.situation}` : ''}${m.gear_cond ? ` · 당시 ${m.gear_cond}` : ''} · 당시 내 기록, 관찰 사실 아님] ${m.text}${tags ? ` (연결: ${tags})` : ''}`);
+  return notes.length ? ` (${notes.join(', ')})` : '';
+}
+
+export function renderPausedWorkBlock(pausedWork = [], allMemos = []) {
+  const list = Array.isArray(pausedWork) ? pausedWork.filter((it) => isObj(it) && str(it.title)) : [];
+  if (!list.length) return '';
+  const lines = [`[보류해 둔 내 일] (4칸 중 ${list.length}칸)`];
+  for (const it of list) {
+    const kindLabel = it.auto ? '자동 책갈피' : '보류';
+    const headMeta = [kindLabel, str(it.at_text)].filter(Boolean).join(' · ');
+    const parts = [str(it.title)];
+    if (str(it.progress)) parts.push(`진행: ${str(it.progress)}`);
+    if (str(it.next)) parts.push(`이어 갈 일: ${str(it.next)}`);
+    if (str(it.why)) parts.push(`까닭: ${str(it.why)}`);
+    const basedTag = Array.isArray(it.based_on) && it.based_on.length ? ` [근거:${it.based_on.join(',')}]` : '';
+    const changeTag = resolvePausedMemoStatusTag(it.based_on, allMemos);
+    lines.push(`- ${it.id || 'p1'} [${headMeta}] ${parts.join(' · ')}${basedTag}${changeTag}`);
   }
-  for (const e of matchedEvents) {
-    lines.push(`- ${e.line}`);
-  }
-  return { recalledMemos: matchedMemos.map((m) => m.id), recalledEvents: matchedEvents.map((e) => e.id), text: lines.join('\n') };
+  return lines.join('\n');
+}
+
+export function renderPausedSurfaceLine(pausedWork = []) {
+  const list = Array.isArray(pausedWork) ? pausedWork.filter((it) => isObj(it) && str(it.title)) : [];
+  if (!list.length) return '';
+  const items = list.map((it) => {
+    const nextOrProg = str(it.next) ? ` → ${str(it.next)}` : (str(it.progress) ? ` (${str(it.progress)})` : '');
+    const whyPart = str(it.why) ? ` (${str(it.why)})` : '';
+    return `[${it.id || 'p1'}] ${str(it.title)}${nextOrProg}${whyPart}`;
+  });
+  return `- 보류해 둔 일(참고): ${items.join(' / ')}`;
 }
 
 // Deterministic no-summary session recovery:
@@ -788,21 +813,31 @@ export function renderHistoryMap(history = [], maxLines = 20) {
   return lines.join('\n');
 }
 
-export function buildRecoveryPrefix({ history = [], memos = [], prevTurns = [], completedExchanges = null, currLasting = null, game = null, budgetChars = 14000 } = {}) {
+export function stripEphemeralStrategyBlocks(turnText) {
+  if (typeof turnText !== 'string' || !turnText) return '';
+  return turnText
+    .split('\n\n')
+    .filter((blk) => !blk.startsWith('[근거가 바뀌어 다시 볼 내 메모]') && !blk.startsWith('[보류해 둔 내 일]'))
+    .join('\n\n');
+}
+
+export function buildRecoveryPrefix({ history = [], memos = [], latestBrief = null, prevTurns = [], completedExchanges = null, currLasting = null, game = null, budgetChars = 14000 } = {}) {
   const pairs = [];
   if (Array.isArray(completedExchanges) && completedExchanges.length) {
     for (const ex of completedExchanges) {
-      if (str(ex?.user) && str(ex?.assistant)) pairs.push({ user: ex.user, assistant: ex.assistant });
+      if (str(ex?.user) && str(ex?.assistant)) {
+        pairs.push({ user: stripEphemeralStrategyBlocks(ex.user), assistant: ex.assistant });
+      }
     }
   } else {
     for (let i = 0; i + 1 < prevTurns.length; i += 2) {
       if (prevTurns[i]?.role === 'user' && prevTurns[i + 1]?.role === 'assistant') {
-        pairs.push({ user: prevTurns[i].content, assistant: prevTurns[i + 1].content });
+        pairs.push({ user: stripEphemeralStrategyBlocks(prevTurns[i].content), assistant: prevTurns[i + 1].content });
       }
     }
   }
   const firstOpen = history[0];
-  const latest = history.at(-1);
+  const latest = history.at(-1) || latestBrief;
   const anchorLines = ['[세션 복원 기준점]'];
   if (firstOpen) anchorLines.push(`- 출발 기록(${firstOpen.id}): ${cut(firstOpen.goal || '자율 생활 시작', 120)}`);
   if (latest) anchorLines.push(`- 직전 방향(${latest.id}): ${cut(latest.goal || '쉬어 가는 흐름', 140)}${latest.done_when ? ` (마무리 기준: ${cut(latest.done_when, 90)})` : ''}`);
@@ -851,25 +886,67 @@ function normalizeLookupItem(x) {
   return str(c.q) ? c : null;
 }
 
+const GEAR_DOS = new Set(['keep', 'share', 'unused']);
+
 export function parseStrategyJson(text) {
   const j = firstJson(text);
   if (!isObj(j)) return null;
-  const hasKnownKey = ['goal', 'roadmap', 'lookup', 'memos', 'direction', 'standing', 'keep_goal', 'cautions', 'why', 'done_when', 'free'].some((k) => k in j);
+  const hasKnownKey = ['goal', 'roadmap', 'lookup', 'memos', 'keep_memos', 'drop_memos', 'paused_work', 'direction', 'standing', 'keep_goal', 'cautions', 'why', 'done_when', 'free', 'gear', 'gear_stock', 'gear_sets', 'explore_angle'].some((k) => k in j);
   if (!hasKnownKey) return null;
   const arrStr = (v) => (Array.isArray(v) ? v.map((x) => str(x)).filter(Boolean) : []);
   const memos = Array.isArray(j.memos)
     ? j.memos.filter((m) => isObj(m) && str(m.text)).map((m) => {
       const parsedWatch = parseRawWatch(m.watch);
       const supIds = supersedesIdsOf(m.supersedes);
+      const basedIds = supersedesIdsOf(m.based_on).filter((id) => !supIds.includes(id));
       return {
         situation: str(m.situation) || '경험',
         text: str(m.text),
         links: Array.isArray(m.links) ? m.links.map((x) => str(x)).filter(Boolean) : [],
+        ...(basedIds.length ? { based_on: basedIds } : {}),
         ...(supIds.length === 1 ? { supersedes: supIds[0] } : (supIds.length > 1 ? { supersedes: supIds } : {})),
         ...(parsedWatch ? { watch: parsedWatch } : {}),
       };
     })
     : [];
+  const hasExplicitKeepMemos = Object.hasOwn(j, 'keep_memos') && (Array.isArray(j.keep_memos) || typeof j.keep_memos === 'string');
+  const keepMemos = hasExplicitKeepMemos ? supersedesIdsOf(j.keep_memos) : [];
+  const hasExplicitDropMemos = Object.hasOwn(j, 'drop_memos') && (Array.isArray(j.drop_memos) || typeof j.drop_memos === 'string');
+  const dropMemos = hasExplicitDropMemos ? supersedesIdsOf(j.drop_memos) : [];
+  const hasExplicitPausedWork = Array.isArray(j.paused_work);
+  const pausedWork = hasExplicitPausedWork
+    ? j.paused_work
+      .filter((op) => isObj(op) && ['pause', 'resume', 'drop'].includes(str(op.do).toLowerCase()))
+      .map((op) => {
+        const act = str(op.do).toLowerCase();
+        const rawId = str(op.id).toLowerCase();
+        const id = /^p[1-9]\d*$/.test(rawId) ? rawId : '';
+        if (act === 'resume' || act === 'drop') return id ? { do: act, id } : null;
+        const title = cut(str(op.title), 120);
+        if (!title && !id) return null;
+        const basedOn = supersedesIdsOf(op.based_on);
+        return {
+          do: 'pause',
+          ...(id ? { id } : {}),
+          ...(title ? { title } : {}),
+          ...(op.progress !== undefined ? { progress: cut(str(op.progress), 120) } : {}),
+          ...(op.why !== undefined ? { why: cut(str(op.why), 120) } : {}),
+          ...(op.next !== undefined ? { next: cut(str(op.next), 120) } : {}),
+          ...(op.based_on !== undefined ? { based_on: basedOn } : {}),
+        };
+      })
+      .filter(Boolean)
+    : [];
+  const gear = Array.isArray(j.gear)
+    ? j.gear.filter((g) => isObj(g) && /^g\d+$/.test(str(g.id)) && GEAR_DOS.has(str(g.do)))
+      .map((g) => ({ id: str(g.id), do: str(g.do), ...(str(g.why) ? { why: str(g.why).slice(0, 80) } : {}) }))
+    : [];
+  const gearStock = isObj(j.gear_stock)
+    ? Object.entries(j.gear_stock).filter(([id, n]) => /^g\d+$/.test(id) && Number.isInteger(n) && n >= 0).map(([id, n]) => ({ id, n }))
+    : [];
+  // { v } the angle or null; { bad } what was written when it is neither
+  const angle = j.explore_angle;
+  const exploreAngle = !('explore_angle' in j) ? null : (angle === null || isAngle(angle)) ? { v: angle } : { bad: JSON.stringify(angle).slice(0, 80) };
   const rawLookupList = Array.isArray(j.lookup) ? j.lookup : (isObj(j.lookup) ? [j.lookup] : []);
   const lookup = rawLookupList.map(normalizeLookupItem).filter(Boolean);
 
@@ -902,8 +979,12 @@ export function parseStrategyJson(text) {
   const hasExplicitFree = typeof j.free === 'string';
   const hasExplicitKeepGoal = typeof j.keep_goal === 'boolean';
   const hasExplicitMemos = Array.isArray(j.memos);
+  const hasExplicitGear = Array.isArray(j.gear);
+  const hasExplicitGearStock = gearStock.length > 0;
+  const hasExplicitGearSets = j.gear_sets != null;
   const hasStrategyFields = hasExplicitGoal || hasExplicitRoadmap || hasExplicitKeepGoal || hasExplicitCautions || hasExplicitWhy || hasExplicitDoneWhen || hasExplicitFree;
-  if (!hasStrategyFields && !hasExplicitDirection && !hasExplicitStanding && !hasExplicitMemos && lookup.length === 0) return null;
+  const hasAuxFinalFields = hasExplicitMemos || keepMemos.length > 0 || dropMemos.length > 0 || pausedWork.length > 0 || hasExplicitGear || hasExplicitGearStock || hasExplicitGearSets || Boolean(exploreAngle);
+  if (!hasStrategyFields && !hasExplicitDirection && !hasExplicitStanding && !hasAuxFinalFields && !hasExplicitKeepMemos && !hasExplicitDropMemos && !hasExplicitPausedWork && lookup.length === 0) return null;
   return {
     keepGoal: j.keep_goal === true,
     hasExplicitKeepGoal,
@@ -914,12 +995,18 @@ export function parseStrategyJson(text) {
     hasExplicitCautions,
     hasExplicitFree,
     hasExplicitMemos,
+    hasExplicitKeepMemos,
+    hasExplicitDropMemos,
+    hasExplicitPausedWork,
+    hasExplicitGear,
+    hasExplicitGearStock,
+    hasExplicitGearSets,
     hasExplicitDirection,
     direction,
     hasExplicitStanding,
     standing,
     lookupOnly: lookup.length > 0 && !hasStrategyFields && !hasExplicitDirection && !hasExplicitStanding,
-    invalidFinal: !hasStrategyFields && !hasExplicitDirection && !hasExplicitStanding && !hasExplicitMemos,
+    invalidFinal: !hasStrategyFields && !hasExplicitDirection && !hasExplicitStanding && !hasAuxFinalFields,
     hasCoreGoalFields: hasStrategyFields,
     roadmap: arrStr(j.roadmap),
     goal: hasExplicitGoal ? j.goal.trim() : '',
@@ -928,6 +1015,13 @@ export function parseStrategyJson(text) {
     cautions: arrStr(j.cautions),
     free: str(j.free),
     memos,
+    keepMemos,
+    dropMemos,
+    pausedWork,
+    gear,
+    gearStock,
+    gearSets: j.gear_sets,
+    exploreAngle,
     lookup,
   };
 }
@@ -1123,7 +1217,9 @@ export function renderStrategyBlock(brief, { settledNotes = [] } = {}) {
   const hasWhy = Boolean(str(brief.why));
   if (!hasGoal && !hasRoadmap && !hasCautions && !hasFree && !hasWhy && !str(brief.id)) return '';
   const when = str(brief.at_text);
-  const lines = [`심층 생각 (${brief.id || 's1'}${when ? ` · ${when} 정리` : ''}):`];
+  const basedOn = Number.isInteger(brief.based_on_report) && brief.based_on_report > 0 ? brief.based_on_report : null;
+  const meta = [brief.id || 's1', ...(basedOn ? [`보고 #${basedOn} 시점 상태 기준`] : []), ...(when ? [`${when} 정리`] : [])];
+  const lines = [`심층 생각 (${meta.join(' · ')}):`];
   if (hasRoadmap) {
     lines.push(`- 큰 흐름: ${brief.roadmap.map((s, i) => `${i + 1}) ${s}`).join(' → ')}`);
   }
@@ -1137,7 +1233,7 @@ export function renderStrategyBlock(brief, { settledNotes = [] } = {}) {
   }
   if (hasFree) lines.push(`- 현장 여유: ${brief.free}`);
   if (settledNotes.length) lines.push(`- 이 방향 중 앞서 진행한 일: ${settledNotes.join(' → ')}`);
-  lines.push('(호스트의 부탁과 시스템 프롬프트 끝단의 공동 방향·맡은 역할이 바탕이 되며, 당장의 몸 상태와 동료 협동에 맞춰 유연하게 움직인다. 현재 방향과의 관계나 마무리·막힘을 답 JSON에 "strategy_align": "follow" | "detour" | "done" | "blocked"(선택 메모 "strategy_note")로 함께 적을 수 있다.)');
+  lines.push('(호스트의 부탁과 시스템 프롬프트 끝단의 공동 방향·맡은 역할이 바탕이 되며, 당장의 몸 상태와 동료 협동에 맞춰 유연하게 움직인다. 이 정리 이후 이미 끝나거나 바뀐 단계·부탁은 현재 보고의 timeline·state 사실이 최신이다. 현재 방향과의 관계나 마무리·막힘을 답 JSON에 "strategy_align": "follow" | "detour" | "done" | "blocked"(선택 메모 "strategy_note")로 함께 적을 수 있다.)');
   return lines.join('\n');
 }
 
@@ -1181,32 +1277,6 @@ function isRejectedPlanRow(r) {
   return false;
 }
 
-// Strips Surface-authored PlanStep quotes from C# AIPlanRules.RefusedNote so only C#'s own refusal diagnosis is scanned,
-// and restricts mod-reason spoiler exemptions strictly to crafting/maintenance station facilities (e.g. UpgradeForge).
-function stripQuotedStepsFromModReason(raw) {
-  let s = str(raw);
-  if (!s) return '';
-  s = s.replace(/\.\s*받지\s*않은\s*단계:[\s\S]*$/, '');
-  s = s.replace(/^계획을[^—]*?\d+단계\s*'[^']*'(?:부터\s*받지\s*않음)?\s*—\s*/, '');
-  return s.trim();
-}
-
-function isFacilityStationNode(game, k) {
-  const n = game?.nodes?.[k];
-  if (!n || n.type === 'Creature') return false;
-  if (n.facts?.base?.crafting) return true;
-  if (Array.isArray(n.role) && n.role.some((r) => /station|bench|table|forge|furnace|anvil|kiln|pot/i.test(String(r)))) return true;
-  if (/WorkBench|Workbench|Table|Forge|Furnace|Kiln|Anvil|CookingPot|SalvageAndRepairStation|Distillery|Loom|Sawmill|HydraAltar/i.test(String(n.name || ''))) return true;
-  return false;
-}
-
-function extractModAllowedStations(modReasons = [], game = null) {
-  if (!game?.nodes || !Array.isArray(modReasons) || !modReasons.length) return [];
-  const cleaned = modReasons.map(stripQuotedStepsFromModReason).filter(Boolean);
-  if (!cleaned.length) return [];
-  return [...extractMentionedObjectKeys(cleaned, game)].filter((k) => isFacilityStationNode(game, k));
-}
-
 function isGameRuleIndexQuery(q, text = '') {
   return Boolean(
     isObj(q)
@@ -1223,21 +1293,12 @@ export function extractBlockedSurfaceRecalls(recallRounds = [], translate = (x) 
   const out = [];
   if (!Array.isArray(recallRounds) || !recallRounds.length) return out;
   for (const rd of recallRounds) {
-    const reqs = Array.isArray(rd?.request) ? rd.request : [];
-    const logs = Array.isArray(rd?.log) ? rd.log : [];
-    const text = String(rd?.result || '');
-    const sections = text.split(/\n(?=\(\d+\)\s*\{)/);
-    for (let i = 0; i < Math.max(reqs.length, logs.length); i++) {
-      const q = reqs[i] || (logs[i] ? { q: logs[i].q, target: logs[i].target, ...(logs[i].op ? { op: logs[i].op } : {}) } : null);
-      const lg = logs[i] || null;
-      const sec = sections.find((s) => s.startsWith(`(${i + 1}) `)) || '';
-      const bodyLines = sec.split('\n').slice(1).map((l) => l.trim()).filter(Boolean);
-      const bodyJoin = bodyLines.join(' / ');
-      if (!lg?.err && isGameRuleIndexQuery(q, bodyJoin)) continue;
-      const blockedByText = BLOCKED_SEARCH_RE.test(bodyJoin);
-      const isBlocked = Boolean(lg?.err) || lg?.hits === 0 || blockedByText;
-      if (!isBlocked || !q) continue;
-      const reasonLine = bodyLines.find((l) => BLOCKED_SEARCH_RE.test(l) || /찾지 못함/.test(l)) || bodyLines[0] || (lg?.err ? `오류(${lg.err})` : '일치하는 기록 0건');
+    for (const { q, hits, err, sent, lines } of rd?.items || []) {
+      if (!q || !sent) continue;
+      const bodyLines = lines.map((l) => l.text.trim()).filter(Boolean), bodyJoin = bodyLines.join(' / ');
+      if (!err && isGameRuleIndexQuery(q, bodyJoin)) continue;
+      if (!err && hits !== 0 && !BLOCKED_SEARCH_RE.test(bodyJoin)) continue;
+      const reasonLine = bodyLines.find((l) => BLOCKED_SEARCH_RE.test(l) || /찾지 못함/.test(l)) || bodyLines[0] || (err ? `오류(${err})` : '일치하는 기록 0건');
       const line = `${translate(JSON.stringify(q))} → ${cut(translate(reasonLine), 180)}`;
       if (!out.includes(line)) out.push(line);
     }
@@ -1248,25 +1309,20 @@ export function extractBlockedSurfaceRecalls(recallRounds = [], translate = (x) 
 function extractTimelineRejections(report = {}, translate = (x) => x) {
   const tl = Array.isArray(report?.timeline) ? report.timeline : [];
   const lines = [];
-  const modReasons = [];
   for (const ev of tl) {
     if (ev?.kind === 'answer_rejected' && str(ev.reason)) {
-      const rawReason = str(ev.reason);
-      modReasons.push(rawReason);
-      const line = `시작 전 반려: ${cut(translate(rawReason), 200)}`;
+      const line = `시작 전 반려: ${cut(translate(str(ev.reason)), 200)}`;
       if (!lines.includes(line)) lines.push(line);
     } else if (ev?.kind === 'my_decision' && Array.isArray(ev.effects)) {
       for (const ef of ev.effects) {
         if (ef?.kind === 'answer_partial_rejected' && str(ef.detail)) {
-          const rawDetail = str(ef.detail);
-          modReasons.push(rawDetail);
-          const line = `일부 단계 반려: ${cut(translate(rawDetail), 200)}`;
+          const line = `일부 단계 반려: ${cut(translate(str(ef.detail)), 200)}`;
           if (!lines.includes(line)) lines.push(line);
         }
       }
     }
   }
-  return { lines, modReasons };
+  return lines;
 }
 
 function cloneKnowledgeView(rawView) {
@@ -1278,12 +1334,16 @@ function cloneKnowledgeView(rawView) {
     stations: rawView.stations ? new Set(rawView.stations) : new Set(),
     recipes: rawView.recipes ? new Set(rawView.recipes) : new Set(),
     drops: Array.isArray(rawView.drops) ? [...rawView.drops] : (rawView.drops ? [...rawView.drops] : []),
+    players: rawView.players,
+    hpSeen: rawView.hpSeen,
   };
 }
 
 function mergeKnowledgeViews(primary, extra) {
   if (!primary) return cloneKnowledgeView(extra);
   if (!extra) return primary;
+  primary.players ??= extra.players;
+  primary.hpSeen ??= extra.hpSeen;
   if (extra.open) {
     if (!primary.open) primary.open = new Set();
     for (const k of extra.open) primary.open.add(k);
@@ -1313,49 +1373,6 @@ function mergeKnowledgeViews(primary, extra) {
     primary.drops = cur;
   }
   return primary;
-}
-
-const JOIN_BOUNDARY_CACHE = new WeakMap();
-
-function extractJoinBoundary(store) {
-  if (typeof store?.rows !== 'function') return { hasStore: false, joinSess: '', sessionEndId: null, allRows: [] };
-  const allRows = store.rows() || [];
-  const excludedRows = store.observationRows?.()?.excluded || (typeof store.filtered === 'function' ? store.filtered() : []);
-  const lastRowId = allRows.length ? (allRows.at(-1)?.id ?? allRows.length) : 0;
-  const lastExclId = Array.isArray(excludedRows) && excludedRows.length ? (excludedRows.at(-1)?.id ?? excludedRows.length) : 0;
-  const lastSess = allRows.length ? String(allRows.at(-1)?.sess || '') : '';
-  const cached = JOIN_BOUNDARY_CACHE.get(store);
-  if (cached && cached.rowsLen === allRows.length && cached.lastRowId === lastRowId
-    && cached.exclLen === (Array.isArray(excludedRows) ? excludedRows.length : 0)
-    && cached.lastExclId === lastExclId && cached.joinSess === lastSess) {
-    return { hasStore: true, joinSess: cached.joinSess, sessionEndId: cached.sessionEndId, allRows };
-  }
-  let sessionEndId = 0;
-  for (let i = allRows.length - 1; i >= 0; i--) {
-    const row = allRows[i];
-    if (row?.kind === 'session_end' && Number.isInteger(row.id)) {
-      if (row.id > sessionEndId) sessionEndId = row.id;
-      break;
-    }
-  }
-  if (Array.isArray(excludedRows)) {
-    for (let i = excludedRows.length - 1; i >= 0; i--) {
-      const row = excludedRows[i];
-      if (row?.kind === 'session_end' && Number.isInteger(row.id)) {
-        if (row.id > sessionEndId) sessionEndId = row.id;
-        break;
-      }
-    }
-  }
-  JOIN_BOUNDARY_CACHE.set(store, {
-    rowsLen: allRows.length,
-    lastRowId,
-    exclLen: Array.isArray(excludedRows) ? excludedRows.length : 0,
-    lastExclId,
-    joinSess: lastSess,
-    sessionEndId,
-  });
-  return { hasStore: true, joinSess: lastSess, sessionEndId, allRows };
 }
 
 function makeStubQueryCtx({ game, view, recvAt = Date.now(), tile = [0, 0], hostName = '', member = 'claude', world = '' }) {
@@ -1389,9 +1406,15 @@ function findUnopenedGameObjectHint(rawQuery, game, allowedObjects) {
   return unopened.length ? unopened : null;
 }
 
+// a record's line with its time as a clock time; draw: rowLine (a meal as one line) or evLine (that record alone)
+function clockLine(ctx, r, draw = rowLine) {
+  const line = draw(ctx, r);
+  return r.t > 0 ? line.replace(/^(\[e:[^\]]+\])\s+\S+(?:\s+전|\s+\d+:\d+)?/, `$1 ${clockAbs(r.t)}`) : line;
+}
+
 function mapRowsToLazyEvents(localCtx, rows, {
   game = null, hostName = '', allowedObjects = null, translate = (x) => x,
-  minScanId = 0, onHostRaw = null, onModReason = null,
+  minScanId = 0, onHostRaw = null,
 } = {}) {
   return rows.map((r) => {
     const place = localCtx.store?.place?.(r) || null;
@@ -1413,10 +1436,6 @@ function mapRowsToLazyEvents(localCtx, rows, {
       onHostRaw?.(str(r.text ?? r.d?.text), isInitialOrderOrChat ? (r.t || 0) : 0, r.id);
     }
     const isRejectedPlan = isRejectedPlanRow(r);
-    if (isRejectedPlan && r.id > minScanId) {
-      const modReason = str(r.reason ?? r.d?.reason);
-      if (modReason) onModReason?.(modReason, r.id);
-    }
     let cachedLine = null;
     return {
       id: r.id,
@@ -1428,11 +1447,7 @@ function mapRowsToLazyEvents(localCtx, rows, {
       isRejectedPlan,
       ...(namedKeys.length ? { namedKeys } : {}),
       get line() {
-        if (cachedLine === null) {
-          let rawLine = evLine(localCtx, r);
-          if (r.t > 0) rawLine = rawLine.replace(/^(\[e:[^\]]+\])\s+\S+(?:\s+전|\s+\d+:\d+)?/, `$1 ${clockAbs(r.t)}`);
-          cachedLine = translate(rawLine);
-        }
+        if (cachedLine === null) cachedLine = translate(clockLine(localCtx, r));
         return cachedLine;
       },
     };
@@ -1442,11 +1457,11 @@ function mapRowsToLazyEvents(localCtx, rows, {
 // Freezes everything a strategy turn needs into plain immutable values so background execution never touches live ctx.
 export function freezeStrategyInput({
   ctx, side = null, game, itemNames, root, world, member, memberName, names = DEFAULT_MEMBER_NAMES,
-  report, reportId, recvAt = Date.now(), reasons = [], answeredIds = null, recentHostSpeech = null,
-  turnHostRawTexts = null, turnModReasonTexts = null, latestHostText = '', latestHostAtSec = 0,
-  sigGoalId = null, sigKind = null,
+  report, reportId, reportUnix = null, recvAt = Date.now(), reasons = [], answeredIds = null, recentHostSpeech = null,
+  turnHostRawTexts = null, latestHostText = '', latestHostAtSec = 0,
+  sigGoalId = null, sigKind = null, lastingEnabled = true,
 }) {
-  const worldLasting = readLastingState(root, world).state;
+  const worldLasting = lastingEnabled ? readLastingState(root, world).state : null;
   const hostName = ctx?.store?.meta?.()?.hostName || report?.state?.world?.host?.name || '';
   const currSnap = extractSnapshot(report, { worldLasting, member, names, hostName, answeredIds, recentHostSpeech });
   const orderSig = orderSigOf(report, worldLasting, member, { answeredIds });
@@ -1493,23 +1508,18 @@ export function freezeStrategyInput({
     ? { ...ctx, game: ctx.game || game, memTime: true, view: view || ctx.view, tile: rawTile, recvAt }
     : null;
 
-  // Strictly verbatim host words and already-saved lasting entries only (NEVER Surface's `answer.say`, `strategy_note`, `blockedRecalls`, or `plan_result` `why`/`goal`).
+  // Strictly verbatim host chat and host orders only (never Deep-Thought authored direction/standing or Surface outputs).
   const hostSpeechPool = [
     ...(Array.isArray(turnHostRawTexts) ? turnHostRawTexts : []),
-    lastingDir,
-    ...(Array.isArray(worldLasting?.members?.[member]?.standing) ? worldLasting.members[member].standing.map((x) => str(x?.text)) : []),
     ...(Array.isArray(report?.state?.work?.host_orders) ? report.state.work.host_orders.map((o) => str(o?.text)) : []),
     ...(Array.isArray(report?.timeline) ? report.timeline.filter((ev) => ev?.kind === 'chat' && ev.host).map((ev) => str(ev.text)) : []),
   ].filter(Boolean);
-  const prevSessForFreeze = (WORLD_RE.test(String(world || '')) && root && member)
-    ? readJsonOr(path.join(root, world, member, SESSION_FILE), null)
-    : null;
-  const freezeAfterEventId = prevSessForFreeze?.last_event_id || 0;
-  const persistedHostKeys = Array.isArray(prevSessForFreeze?.host_mentioned_keys) ? prevSessForFreeze.host_mentioned_keys : null;
-  const modReasonTexts = [
-    ...(Array.isArray(turnModReasonTexts) ? turnModReasonTexts : []),
-    ...extractTimelineRejections(report, (x) => x).modReasons,
-  ].filter(Boolean);
+  const ensFreeze = (WORLD_RE.test(String(world || '')) && root && member)
+    ? ensureDurableStateAt(root, world, member)
+    : { ok: false, state: null };
+  const prevStateForFreeze = ensFreeze.ok ? ensFreeze.state : null;
+  const freezeAfterEventId = prevStateForFreeze?.last_event_id || 0;
+  const persistedHostKeys = Array.isArray(prevStateForFreeze?.host_mentioned_keys) ? prevStateForFreeze.host_mentioned_keys : null;
 
   let events = [];
   let allEventIds = new Set();
@@ -1520,8 +1530,9 @@ export function freezeStrategyInput({
   let joinSess = '';
   let sessionEndId = null;
   let maxHostEventAtSec = latestHostAtSec || 0;
+  const diskEvFile = (root && WORLD_RE.test(String(world || '')) && member) ? path.join(root, world, member, 'events.jsonl') : '';
   const hasDiskEvents = Boolean(ctx?.dir && fs.existsSync(path.join(String(ctx.dir), 'events.jsonl')))
-    || Boolean(root && world && member && fs.existsSync(path.join(root, world, member, 'events.jsonl')) && !fallbackCtx);
+    || Boolean(diskEvFile && fs.existsSync(diskEvFile) && !fallbackCtx);
   if (ctx?.store?.rows) {
     const meta = ctx.store.meta?.() || {};
     playSec = meta?.play || ctx.play || 0;
@@ -1549,14 +1560,21 @@ export function freezeStrategyInput({
           if (!persistedHostKeys || rid > freezeAfterEventId) hostSpeechPool.push(txt);
           if (tSec > maxHostEventAtSec && rid > freezeAfterEventId) maxHostEventAtSec = tSec;
         },
-        onModReason: (rsn, rid) => {
-          if (rid > freezeAfterEventId) modReasonTexts.push(rsn);
-        },
       });
     }
+  } else if (!fallbackCtx && diskEvFile && fs.existsSync(diskEvFile)) {
+    const tail = readDiskJoinTail(diskEvFile);
+    if (tail) {
+      joinSess = tail.joinSess;
+      sessionEndId = tail.sessionEndId;
+      maxEventId = tail.maxEventId;
+      deferDiskEvents = true;
+    }
   }
+  const baseMs = recvAt > 0 ? recvAt : Date.now();
+  const reportAtMs = Math.round(asOfSec({ report_unix: reportUnix }, baseMs) * 1000);
   if (!maxHostEventAtSec && (Array.isArray(report?.timeline) && report.timeline.some((ev) => ev?.kind === 'chat' && ev.host))) {
-    maxHostEventAtSec = Math.round((recvAt > 0 ? recvAt : Date.now()) / 1000);
+    maxHostEventAtSec = Math.round(reportAtMs / 1000);
   }
 
   const hostMentionedObjects = new Set([
@@ -1565,7 +1583,7 @@ export function freezeStrategyInput({
   ]);
 
   return {
-    world, member, memberName, names, hostName, report, side, reportId, recvAt, reasons: [...reasons],
+    world, member, memberName, names, hostName, report, side, reportId, reportAtMs, recvAt, reasons: [...reasons],
     sigGoalId, sigKind,
     tile: rawTile, view, stock: frozenStock, baseChests: frozenBaseChests, fallbackCtx,
     playSec, condStr, joinSess, sessionEndId, maxEventId, deferDiskEvents,
@@ -1573,7 +1591,6 @@ export function freezeStrategyInput({
     latestHostText, latestHostAtSec: maxHostEventAtSec, currSnap,
     game, allowedObjects, hostMentionedObjects,
     turnHostRawTexts: Array.isArray(turnHostRawTexts) ? [...turnHostRawTexts] : [],
-    modReasonTexts,
     knownPeople, knownBiomes: ctx?.store ? knownBiomes : (knownBiomes.size ? knownBiomes : null),
     events, allEventIds, translate, answeredIds: answeredIds ? new Set(answeredIds) : null,
   };
@@ -1675,13 +1692,16 @@ function collectSeedKeys(frozen, prevBrief) {
 
 function formatMemoDetailLine(m, game, { currentGoalId = null, playSec = null, replacedSet = null } = {}) {
   const cond = m.gear_cond ? ` · 당시 ${m.gear_cond}` : '';
-  const supState = replacedSet?.has(m.id) ? ' · 대체됨' : '';
-  const wActive = m.watch ? (!replacedSet?.has(m.id) && isWatchActive(m, { currentGoalId, playSec })) : null;
+  const isDropped = Number.isInteger(m.dropped_at_rev) && m.dropped_at_rev > 0;
+  const supState = isDropped ? ' · 정리됨' : (replacedSet?.has(m.id) ? ' · 대체됨' : '');
+  const staleState = (!isDropped && !replacedSet?.has(m.id) && isObj(m.stale)) ? ' · 근거변경-재검토' : '';
+  const wActive = m.watch ? (!isDropped && !replacedSet?.has(m.id) && isWatchActive(m, { currentGoalId, playSec })) : null;
   const watch = m.watch
     ? ` · 재확인-${wActive ? '활성' : '만료'}(${formatWatchTag(m.watch, (x) => keyLabel(x, game), { active: wActive, playSec })})`
     : '';
+  const based = Array.isArray(m.based_on) && m.based_on.length ? ` · 근거:${m.based_on.join(',')}` : '';
   const links = (m.links || []).map((x) => keyLabel(x, game)).join(', ');
-  return `[메모 ${m.id} · ${m.at_text || m.at_utc || ''} · 상황:${m.situation || '경험'}${cond}${supState}${watch}] ${m.text}${links ? ` (연결: ${links})` : ''}`;
+  return `[메모 ${m.id} · ${MEMO_NOTE} · ${m.at_text || m.at_utc || ''} · 상황:${m.situation || '경험'}${cond}${based}${supState}${staleState}${watch}] ${m.text}${links ? ` (연결: ${links})` : ''}`;
 }
 
 function prepareNormalizedQueryObject(rawQ, itemNames, game = null, allowedObjects = null) {
@@ -1767,24 +1787,50 @@ function isUnseenBlockedCreatureTarget(rawTarget, prepTarget, game, linkEnv, que
   ));
 }
 
-function redactUnseenCreatureHp(text, game, seenSet) {
-  if (!text || !game?.nodes || !/\(체력\s*\d+\)/.test(text)) return text;
-  return text.replace(/\b(o:\d+)\b([^\n:]*?)\(체력\s*\d+\)/g, (full, key, mid) => {
-    const n = game.nodes[key];
-    if (n?.type === 'Creature' && (!seenSet || !seenSet.has(key))) {
-      return `${key}${mid}`;
-    }
-    return full;
-  });
+// The gear lines the mod made for this member's deep thought (body.gear_facts.deep: its gear sets, the pieces to judge — `first`: they are the whole bag —,
+// a line when the bag is nearly full, a line when the base's chests are to be judged). '' when there is none of them.
+export function renderGearBlock(deep) {
+  const news = gearItems(deep?.new), lines = [str(deep?.bag?.line), str(deep?.stock?.line)].filter(Boolean);
+  const head = deep?.first === true ? '가방 장비 전부' : '새로 얻었거나 현장이 정한 장비';
+  return [
+    ...setLines(deep?.sets),
+    ...(news.length ? [`${head} — 남길지 버릴지 정할 것이 있으면 답의 "gear"에 적는다:`, ...news.map((g) => `- ${g.text}`)] : []),
+    ...lines,
+  ].join('\n');
 }
+// The mod's list as this turn shows it. A list made before the mod heard which one this session saw last (`seen` older than gear_seen) still holds what was
+// shown then: those pieces are left out, but for the ones the surface judged since, and it is no first list. Numbers for the base's chests the mod has not
+// taken yet: the chests are not asked about again. A list of gear sets the mod has not taken yet goes along as `sets.sent`.
+export function unseenGear(deep, session) {
+  if (!deep) return null;
+  const last = session?.gear_seen, applied = Number(deep.applied) || 0;
+  const { first, stock, sets, ...out } = deep;
+  const again = last && Number.isFinite(deep.seen) && last.at > deep.seen;
+  if (again) out.new = gearItems(deep.new).filter((g) => Number(str(g.id).slice(1)) >= last.next || g.judged > last.at);
+  const waiting = Array.isArray(session?.gear_out) ? session.gear_out.filter((b) => b.at > applied) : [];
+  const sent = waiting.findLast((b) => b.sets);
+  return {
+    ...out, ...(first && !again ? { first } : {}), ...(stock && !waiting.some((b) => b.stock) ? { stock } : {}),
+    ...(sets ? { sets: { ...sets, ...(sent ? { sent: JSON.parse(sent.sets).sets } : {}) } } : {}),
+  };
+}
+const gearItems = (list) => (Array.isArray(list) ? list.filter((g) => isObj(g) && str(g.id) && str(g.text)) : []);
 
 export function resolveLookupRound(lookupItems, {
   memos = [], history = [], events = [], linkEnv, game = null, itemNames = null, queryCtx = null, translate = (x) => x,
-  currentGoalId = null, playSec = null,
+  currentGoalId = null, playSec = null, room = Infinity, gearDeep = null,
+  gearAnswers = new Map(),   // each {"q":"gear"} query -> its answer (gear-calc.mjs), reckoned before the round
 }) {
-  const blocks = [];
+  const blocks = [];   // one block and one log line each, in the same order
   const log = [];
-  const evById = new Map(events.map((e) => [e.id, e]));
+  const cuts = [];     // block number -> {parts, stop} (fitRoom): a list of records without pages, given as far as a page goes and it fits
+  // items: what parts are made of; name(x): its number; last: the number the lookup ends at
+  const cutList = (parts, items, name, last) => {
+    if (parts.length > 1) cuts[blocks.length] = { parts, stop: (n) => `(모두 ${items.length}건 가운데 ${n}건, ${name(items[n - 1])}까지 실음. 이어 보기는 "${name(items[n])}~${last}")` };
+  };
+  // e:number: the records themselves, each bite of a meal too (events, where there is no store: one line a meal)
+  const rows = queryCtx?.store?.rows?.() || [], lineCtx = { ...queryCtx, memTime: false };
+  const eventsAt = (lo, hi) => (rows.length ? rows : events).filter((e) => e.id >= lo && e.id <= hi).map((e) => ({ id: e.id, line: rows.length ? translate(clockLine(lineCtx, e, evLine)) : e.line })).filter((e) => e.line);
   const memoById = new Map(memos.map((m) => [m.id, m]));
   const histById = new Map(history.map((h) => [h.id, h]));
   const activeList = activeMemos(memos);
@@ -1797,8 +1843,16 @@ export function resolveLookupRound(lookupItems, {
     return activeList.filter((m) => (m.links || []).some((lk) => keySet.has(lk)) || (m.watch?.keys || []).some((wk) => keySet.has(wk)));
   };
 
+  const from = [];     // where each lookup's blocks start
   for (const item of lookupItems) {
+    from.push(blocks.length);
     if (isObj(item)) {
+      if (item.q === 'gear') {
+        const { text, ...found } = gearAnswers.get(item), body = translate(text);
+        blocks.push(body);
+        log.push({ q: item, ...found, chars: body.length });
+        continue;
+      }
       const qWithTarget = (item.q === 'about' && !str(item.target) && rawAboutTargetOf(item))
         ? { ...item, target: rawAboutTargetOf(item) }
         : item;
@@ -1813,8 +1867,8 @@ export function resolveLookupRound(lookupItems, {
         continue;
       }
       if (queryCtx?.store) {
-        const rq = runQueries(queryCtx, [qPrep], { maxQ: 1 });
-        let body = redactUnseenCreatureHp(translate(rq.text), game, queryCtx?.view?.seen);
+        const rq = runQueries(queryCtx, [qPrep]);
+        let body = translate(rq.text);
         let hits = rq.log?.[0]?.hits ?? 0;
         const err = rq.log?.[0]?.err || null;
         if (!err && isGameRuleIndexQuery(qPrep, body)) hits = Math.max(1, hits);
@@ -1841,8 +1895,27 @@ export function resolveLookupRound(lookupItems, {
     if (!raw) continue;
     const qTrim = raw.toLowerCase();
 
+    if (qTrim === 'gear:bag' || qTrim === 'gear:chest') {
+      const chest = qTrim === 'gear:chest', items = gearItems((chest ? gearDeep?.stock : gearDeep?.bag)?.items);
+      const body = items.length
+        ? translate(`[${chest ? `상자 장비 ${gearDeep.stock.pieces}개 · 품목 ${items.length}가지` : `가방 장비 ${items.length}개`}]\n${items.map((g) => g.text).join('\n')}`)
+        : `[조회 "${raw}"] 이번에는 ${chest ? '상자 장비 목록이 없음(기지 상자 장비를 정하라는 줄이 있을 때만 실림)' : '가방 장비 목록이 없음'}`;
+      blocks.push(body);
+      log.push({ q: raw, hits: items.length, err: null, ...(!items.length ? { blocked_why: 'zero_hits' } : {}), chars: body.length });
+      continue;
+    }
+
+    if (qTrim === 'gear:sets') {
+      const sets = gearDeep?.sets, body = sets ? setsListing(sets, itemNames) : `[조회 "${raw}"] 이번에는 세팅 목록이 실려 오지 않음`;
+      blocks.push(body);
+      log.push({ q: raw, hits: sets ? 1 : 0, err: null, ...(!sets ? { blocked_why: 'zero_hits' } : {}), chars: body.length });
+      continue;
+    }
+
     if (qTrim === 'memos' || qTrim === '*' || qTrim === '목차' || qTrim === '기억') {
-      const body = renderMemoIndex(memos, game, Infinity, { currentGoalId, playSec });
+      const body = renderMemoIndex(memos, game, { currentGoalId, playSec });
+      const [head, first, ...rest] = body.split(/\n(?=- m\d+ )/);
+      if (first) cutList([`${head}\n${first}`, ...rest], activeList, (m) => m.id, activeList.at(-1).id);
       blocks.push(body);
       log.push({ q: raw, hits: activeList.length, err: null, chars: body.length });
       continue;
@@ -1856,8 +1929,10 @@ export function resolveLookupRound(lookupItems, {
         const n = Number(String(m?.id || '').replace(/\D+/g, ''));
         return n >= lo && n <= hi;
       });
+      const memoLines = hitMemos.map((m) => formatMemoDetailLine(m, game, { currentGoalId, playSec, replacedSet }));
+      cutList(memoLines, hitMemos, (m) => m.id, `m${hi}`);
       const body = hitMemos.length
-        ? hitMemos.map((m) => formatMemoDetailLine(m, game, { currentGoalId, playSec, replacedSet })).join('\n')
+        ? memoLines.join('\n')
         : `[조회 "${raw}"] 일치하는 메모 기록을 찾지 못함`;
       blocks.push(body);
       log.push({ q: raw, hits: hitMemos.length, err: null, ...(!hitMemos.length ? { blocked_why: 'zero_hits' } : {}), chars: body.length });
@@ -1869,10 +1944,14 @@ export function resolveLookupRound(lookupItems, {
       if (memoById.has(id)) {
         const m = memoById.get(id);
         const lines = [formatMemoDetailLine(m, game, { currentGoalId, playSec, replacedSet })];
+        if (isObj(m.stale) && Array.isArray(m.stale.changes) && m.stale.changes.length) {
+          const chDesc = m.stale.changes.map((c) => `${c.from} → ${c.by || '정리됨'}`).join(', ');
+          lines.push(`  바뀐 근거: ${chDesc}`);
+        }
         for (const lk of m.links || []) {
           if (lk.startsWith('e:')) {
             const eid = Number(lk.slice(2));
-            if (evById.has(eid)) lines.push(`  ${evById.get(eid).line}`);
+            for (const e of eventsAt(eid, eid)) lines.push(`  ${e.line}`);
           }
         }
         const body = lines.join('\n');
@@ -1902,14 +1981,17 @@ export function resolveLookupRound(lookupItems, {
       continue;
     }
 
-    if (/^e:\d+(?:~\d+)?$/i.test(qTrim)) {
-      const keys = normalizeLinkToken(raw, linkEnv);
-      const hitLines = keys.map((k) => evById.get(Number(k.slice(2)))?.line).filter(Boolean);
-      const body = hitLines.length
-        ? hitLines.map((l, idx) => `[사건 ${keys[idx]}] ${l}`).join('\n')
+    const evRange = /^e:(\d+)(?:~(\d+))?$/i.exec(qTrim);
+    if (evRange) {
+      const ends = [Number(evRange[1]), Number(evRange[2] ?? evRange[1])], lo = Math.min(...ends), hi = Math.max(...ends);
+      const hitEvs = eventsAt(lo, hi);
+      const evLines = hitEvs.map((e) => `[사건 e:${e.id}] ${e.line}`);
+      cutList(evLines, hitEvs, (e) => `e:${e.id}`, hi);
+      const body = hitEvs.length
+        ? evLines.join('\n')
         : `[조회 "${raw}"] 해당 번호의 사건 기록을 찾지 못함`;
       blocks.push(body);
-      log.push({ q: raw, hits: hitLines.length, err: null, ...(!hitLines.length ? { blocked_why: 'zero_hits' } : {}), chars: body.length });
+      log.push({ q: raw, hits: hitEvs.length, err: null, ...(!hitEvs.length ? { blocked_why: 'zero_hits' } : {}), chars: body.length });
       continue;
     }
 
@@ -1927,8 +2009,8 @@ export function resolveLookupRound(lookupItems, {
         log.push({ q: raw, hits: 0, err: null, blocked_why: 'unopened_game_knowledge', chars: body.length });
         continue;
       }
-      const rq = runQueries(queryCtx, [qPrep], { maxQ: 1 });
-      let body = redactUnseenCreatureHp(translate(rq.text), game, queryCtx?.view?.seen);
+      const rq = runQueries(queryCtx, [qPrep]);
+      let body = translate(rq.text);
       let hits = rq.log?.[0]?.hits ?? 0;
       const err = rq.log?.[0]?.err || null;
       if (relMemos.length) {
@@ -1963,7 +2045,7 @@ export function resolveLookupRound(lookupItems, {
       }
       const relEvs = [];
       for (const eid of linkedEvIds) {
-        if (evById.has(eid)) relEvs.push(evById.get(eid));
+        relEvs.push(...eventsAt(eid, eid));
       }
       // All matching events without any `.slice(-8)` cutoff.
       const matchedEvs = events.filter((e) => !linkedEvIds.has(e.id) && ((e.keys || []).includes(k) || (e.namedKeys || []).includes(k)));
@@ -1978,26 +2060,31 @@ export function resolveLookupRound(lookupItems, {
     }
   }
 
-  return { text: blocks.join('\n\n'), log };
+  const fits = fitRoom(blocks.map((text, i) => ({ name: JSON.stringify(log[i].q), text, ...cuts[i] })), room, 2);
+  fits.forEach((x, i) => { if (!x.sent) log[i].sent = false; else log[i].chars = x.text.length; });
+  // sent: the lookups whose every block went in
+  return { text: fits.map((x) => x.text).join('\n\n'), log, sent: lookupItems.filter((_, i) => fits.slice(from[i], from[i + 1]).every((x) => x.sent)) };
 }
 
 export function createStrategy({
   root, logsDir = null, home, cfg = {}, table = null, names = DEFAULT_MEMBER_NAMES, game = null, itemNames = createItemNames(game),
   llmCall,   // async ({ tag, way, model, effort, system, turn, session, timeoutMs, signal }) -> llm result
   wayReady = null,
+  wayRecheck = null,
+  lastingOn = null,
   now = () => Date.now(),
 }) {
   const busy = new Set();               // `${world}/${member}` currently running Opus
   const inFlight = new Map();           // `${world}/${member}` -> { lastEventId, hasDown }
   const pending = new Map();            // `${world}/${member}` -> { reasons: Set, latestInput, signalGoalId, signalKind }
-  const pendingObs = new Map();         // `${world}/${member}` -> { nextSeq, hostSpeech, hostRawTexts, rejectedPlans, modReasonTexts, blockedRecalls }
-  const activeTakenSeq = new Map();     // `${world}/${member}` -> takenMaxSeq while executeRefresh is running
   const forceFreshNext = new Set();     // `${world}/${member}` forced to rebuild recovery session after stale CLI discard
   const latestOrderSigs = new Map();    // `${world}/${member}` -> latest orderSig seen by /v1/plan
   const latestJoinState = new Map();    // `${world}/${member}` -> { joinSess, sessionEndId } seen by /v1/plan
+  const lastAutoWorkByPk = new Map();   // `${world}/${member}` -> latest confirmed autonomous work snapshot
   const backoffUntil = new Map();       // `${world}/${member}` -> timestamp ms
   const failStreaks = new Map();        // `${world}/${member}` -> count
   const stalledStreaks = new Map();     // `${world}/${member}` -> consecutive goal_stalled count
+  const store = createStrategyStore({ root });
   // Dedicated isolated FileStore memory opener so background Deep-Thought queries never race with foreground /v1/plan MemIndex or SQLite state.
   const strategyOpenMemory = createMemoryOpener(viewForCall);
 
@@ -2007,158 +2094,147 @@ export function createStrategy({
     const markOn = !!(logsDir && fs.existsSync(path.join(logsDir, MARK_ON)));
     const u = cfg?.upperStrategy;
     if (!markOn && (u === false || u?.on === false)) return false;
-    const enabled = markOn || u === true || u?.on === true;
-    if (!enabled) return false;
     const members = Array.isArray(u?.members) ? u.members : DEFAULT_STRATEGY_MEMBERS;
     return members.includes(member);
   };
 
-  const modelEntryFor = (member) => {
-    const u = uCfg();
-    const mOvr = isObj(u.byMember?.[member]) ? u.byMember[member] : {};
-    const charWay = table?.characters?.[member]?.way;
-    const pickExplicit = (...vals) => {
-      for (const v of vals) {
-        if (v !== undefined && v !== null) return typeof v === 'string' ? v.trim() : v;
-      }
-      return undefined;
-    };
-    const explicitWay = pickExplicit(mOvr.way, u.way);
-    const way = explicitWay !== undefined ? explicitWay : (str(charWay) || 'claude-cli');
-    const openAi = isOpenAiWay(way);
-    const gemini = isGeminiWay(way);
-    const sharedWay = str(u.way);
-    const sharedModel = pickExplicit(u.model);
-    const modelMatchesWay = typeof sharedModel === 'string' && sharedModel
-      ? (sharedWay
-        ? sharedWay === way
-        : (gemini ? /^gemini-/i.test(sharedModel) : openAi ? !/^(?:claude|gemini)-/i.test(sharedModel) : /^claude-/i.test(sharedModel)))
-      : (sharedModel !== undefined);
-    const providerModel = gemini ? u.geminiModel : (openAi ? u.codexModel : u.claudeModel);
-    const defaultModel = gemini ? 'gemini-4-neon' : (openAi ? 'gpt-6.2-sol' : 'claude-opus-5-6');
-    const explicitModel = pickExplicit(mOvr.model, providerModel, modelMatchesWay ? u.model : undefined);
-    const model = explicitModel !== undefined ? explicitModel : defaultModel;
-    const providerEffort = gemini ? u.geminiEffort : (openAi ? u.codexEffort : u.claudeEffort);
-    const explicitEffort = pickExplicit(mOvr.effort, providerEffort, u.effort);
-    const effort = explicitEffort !== undefined ? explicitEffort : 'medium';
-    return { way, model, effort };
-  };
+  const modelEntryFor = (member) => upperStrategyEntry(member, cfg, table);
 
-  const isEntryReady = (member) => {
-    if (typeof wayReady !== 'function') return true;
+  const entryStatusFor = (member) => {
     const entry = modelEntryFor(member);
-    return Boolean(wayReady(entry.way)?.ready) && !entryProblem(entry);
+    const prob = upperStrategyEntryProblem(entry);
+    if (prob) return { ...entry, ready: false, error: 'config', detail: prob };
+    if (typeof wayReady === 'function') {
+      const ws = wayReady(entry.way);
+      if (!ws?.ready) return { ...entry, ready: false, error: ws?.error || 'not_ready', detail: ws?.detail || 'not ready' };
+    }
+    return { ...entry, ready: true, error: null, detail: '' };
   };
 
-  const memberDir = (world, member) => path.join(root, world, member);
-  const sessionPath = (world, member) => path.join(memberDir(world, member), SESSION_FILE);
-  const historyPath = (world, member) => path.join(memberDir(world, member), HISTORY_FILE);
-  const memosPath = (world, member) => path.join(memberDir(world, member), MEMOS_FILE);
-  const pendingPath = (world, member) => path.join(memberDir(world, member), PENDING_FILE);
+  const isLastingOn = () => (typeof lastingOn === 'function'
+    ? !!lastingOn()
+    : (cfg?.lasting?.on !== false && !(logsDir && fs.existsSync(path.join(logsDir, 'lasting.off')))));
+  const readWorldLasting = (world) => (isLastingOn() ? readLastingState(root, world).state : null);
 
-  function readCommittedRows(file, session) {
-    const rows = readJsonl(file);
-    if (!session || !Number.isInteger(session.rev)) return rows;
-    return rows.filter((r) => !Number.isInteger(r?.rev) || r.rev <= session.rev);
-  }
-
-  function loadPendingObs(world, member) {
-    const pk = `${world}/${member}`;
-    if (pendingObs.has(pk)) return pendingObs.get(pk);
-    const disk = readJsonOr(pendingPath(world, member), null);
-    let nextSeq = Number.isInteger(disk?.nextSeq) && disk.nextSeq > 0 ? disk.nextSeq : 0;
-    const normList = (arr) => {
-      if (!Array.isArray(arr)) return [];
-      const out = [];
-      for (const it of arr) {
-        if (typeof it === 'string') {
-          const t = str(it);
-          if (t) out.push({ seq: ++nextSeq, text: t, count: 1 });
-        } else if (isObj(it) && str(it.text)) {
-          const seq = Number.isInteger(it.seq) && it.seq > 0 ? it.seq : ++nextSeq;
-          if (seq > nextSeq) nextSeq = seq;
-          out.push({ seq, text: str(it.text), count: Math.max(1, Number(it.count) || 1) });
-        }
-      }
-      return out;
-    };
-    const hostSpeech = normList(disk?.hostSpeech);
-    const hostRawTexts = normList(disk?.hostRawTexts);
-    const rejectedPlans = normList(disk?.rejectedPlans);
-    const modReasonTexts = normList(disk?.modReasonTexts);
-    const blockedRecalls = normList(disk?.blockedRecalls);
-    const obs = {
-      nextSeq,
-      hostSpeech,
-      hostRawTexts,
-      rejectedPlans,
-      modReasonTexts,
-      blockedRecalls,
-    };
-    pendingObs.set(pk, obs);
-    return obs;
-  }
-
-  function savePendingObs(world, member) {
-    const pk = `${world}/${member}`;
-    const obs = pendingObs.get(pk);
-    const f = pendingPath(world, member);
-    const hasAny = obs && (
-      obs.hostSpeech.length || obs.hostRawTexts.length || obs.rejectedPlans.length
-      || obs.modReasonTexts.length || obs.blockedRecalls.length
-    );
-    if (!hasAny) {
-      try { if (fs.existsSync(f)) fs.rmSync(f, { force: true }); } catch { /* ignore */ }
-      return;
+  const isEntryReady = (member) => entryStatusFor(member).ready;
+  const ensureEntryReady = async (member) => {
+    const st = entryStatusFor(member);
+    if (st.ready) return true;
+    if (typeof wayRecheck === 'function' && st.way && st.error !== 'config' && st.error !== 'spawn') {
+      await wayRecheck(st.way);
+      return entryStatusFor(member).ready;
     }
-    try { atomicWrite(f, `${JSON.stringify(obs, null, 1)}\n`); } catch { /* ignore non-fatal pending write error */ }
+    return false;
+  };
+
+  function isAutonomousWork(report, memberName = '') {
+    const work = report?.state?.work;
+    const gn = work?.goal_now;
+    if (!isObj(gn)) return false;
+    if (str(gn.by) !== 'me') return false;
+    const text = str(gn.text);
+    if (!text || text === '없음') return false;
+    if (Number(gn.max_order) > 0) return false;
+    if (Array.isArray(work?.host_orders) && work.host_orders.some((o) => o && o.closed !== true && str(o.state) === '따름')) {
+      return false;
+    }
+    const coop = report?.state?.world?.team?.coop;
+    if (Array.isArray(coop)) {
+      const meLow = str(memberName).toLowerCase();
+      const inPartnerCoop = coop.some((c) => {
+        if (!isObj(c)) return false;
+        const st = str(c.state).toLowerCase();
+        if (['done', 'cancelled', 'canceled', 'closed', 'expired', '끝남', '취소', '만료'].includes(st)) return false;
+        if (str(c.role).toLowerCase() === 'partner') return true;
+        if (!c.role && meLow && Array.isArray(c.partners) && c.partners.some((p) => str(p).toLowerCase() === meLow)) return true;
+        return false;
+      });
+      if (inPartnerCoop) return false;
+    }
+    return true;
   }
 
-  function appendPendingObs(world, member, {
-    hostSpeech = [], hostRawTexts = [], rejectedPlans = [], modReasonTexts = [], blockedRecalls = [],
-  } = {}) {
-    const pk = `${world}/${member}`;
-    const obs = loadPendingObs(world, member);
-    const minFoldSeq = activeTakenSeq.get(pk) || 0;
-    let dirty = false;
-    const pushSeq = (arr, items, cap = 120) => {
-      for (const raw of items) {
-        const s = str(raw);
-        if (!s) continue;
-        // Only fold into an unconsumed post-snapshot entry (`seq > minFoldSeq`), moving it to the tail so `shift()`
-        // always evicts the oldest entry. If an in-flight refresh already snapshotted an older occurrence, push a new entry.
-        const idx = arr.findIndex((e) => e.text === s && e.seq > minFoldSeq);
-        if (idx >= 0) {
-          const [existing] = arr.splice(idx, 1);
-          existing.count = (existing.count || 1) + 1;
-          existing.seq = ++obs.nextSeq;
-          arr.push(existing);
-          dirty = true;
-          continue;
-        }
-        arr.push({ seq: ++obs.nextSeq, text: s, count: 1 });
-        if (arr.length > cap) arr.shift();
-        dirty = true;
+  function extractAutoWorkSnapshot(report, side = null, { reportId = null, joinSess = '', sessionEndId = null, translate = (x) => x } = {}) {
+    const work = report?.state?.work || {};
+    const gn = work.goal_now || {};
+    const rawText = str(gn.text);
+    const title = cut(translate(rawText), 100);
+    const pl = isObj(work.plan) ? work.plan : null;
+    const st = isObj(work.step) ? work.step : null;
+    const tile = str(report?.state?.body?.me?.tile);
+    const progParts = [];
+    if (pl && Number.isInteger(pl.step) && Number.isInteger(pl.of) && pl.of > 1) {
+      progParts.push(`${pl.step}/${pl.of}단계`);
+    }
+    const doneCount = Number.isInteger(st?.have) ? st.have : (Number.isInteger(st?.acquired) ? st.acquired : null);
+    if (st && doneCount !== null && Number.isInteger(st.count) && st.count > 0) {
+      progParts.push(`${doneCount}/${st.count}`);
+    }
+    if (tile) progParts.push(`위치 (${tile})`);
+    const rawNextList = Array.isArray(pl?.next) && pl.next.length
+      ? pl.next
+      : (Array.isArray(pl?.stopped?.left) ? pl.stopped.left : []);
+    const next = cut(rawNextList.map((s) => translate(str(s))).filter(Boolean).join(' → '), 120);
+    const gNow = side?.goal?.known ? (side.goal.now || side.goal.plan_now || null) : null;
+    let prevDo = str(gNow?.do).toLowerCase();
+    let prevItem = str(gNow?.item);
+    let prevMode = str(gNow?.mode).toLowerCase();
+    let prevSecond = str(gNow?.second);
+    if (!prevDo && pl?.now) {
+      const toks = str(pl.now).split(/\s+/);
+      if (/^[a-z_]+$/.test(toks[0] || '')) prevDo = toks[0];
+      if (toks[1] && !toks[1].includes('=') && !toks[1].includes(':') && !/^\d+$/.test(toks[1])) prevItem = toks[1];
+      if (!prevMode) {
+        const mm = /\bmode=([a-z_]+)/i.exec(str(pl.now));
+        if (mm) prevMode = mm[1].toLowerCase();
       }
+    }
+    if (!prevDo && str(gn.running)) {
+      const m = /^([a-z_]+)(?::([A-Za-z0-9_]+))?/.exec(str(gn.running));
+      if (m) { prevDo = m[1]; if (m[2] && !prevItem) prevItem = m[2]; }
+    }
+    const prevWhere = str(gn.where);
+    const goalSig = `${prevDo}:${prevItem}:${prevMode}:${prevSecond}:${sameWords(rawText)}`;
+    return {
+      reportId: Number.isInteger(reportId) ? reportId : null,
+      title,
+      rawText,
+      progress: cut(progParts.join(' · '), 120),
+      next,
+      prevDo,
+      prevItem,
+      prevMode,
+      prevSecond,
+      prevWhere,
+      goalSig,
+      joinSess,
+      sessionEndId,
     };
-    pushSeq(obs.hostSpeech, hostSpeech, 120);
-    pushSeq(obs.hostRawTexts, hostRawTexts, 120);
-    pushSeq(obs.rejectedPlans, rejectedPlans, 120);
-    pushSeq(obs.modReasonTexts, modReasonTexts, 120);
-    pushSeq(obs.blockedRecalls, blockedRecalls, 120);
-    if (dirty) savePendingObs(world, member);
   }
 
-  function consumePendingObs(world, member, takenMaxSeq) {
-    if (!Number.isInteger(takenMaxSeq) || takenMaxSeq <= 0) return;
-    const obs = loadPendingObs(world, member);
-    const keepAfter = (arr) => arr.filter((e) => e.seq > takenMaxSeq);
-    obs.hostSpeech = keepAfter(obs.hostSpeech);
-    obs.hostRawTexts = keepAfter(obs.hostRawTexts);
-    obs.rejectedPlans = keepAfter(obs.rejectedPlans);
-    obs.modReasonTexts = keepAfter(obs.modReasonTexts);
-    obs.blockedRecalls = keepAfter(obs.blockedRecalls);
-    savePendingObs(world, member);
+  function isDifferentTargetGoal(sourceSnap, answer, report, isHostGoalCmd = false) {
+    if (!sourceSnap) return false;
+    if (isHostGoalCmd && str(answer?.decision) !== 'set') {
+      const curHostGoalText = str(report?.state?.work?.goal_now?.text);
+      return Boolean(curHostGoalText && sameWords(curHostGoalText) !== sameWords(sourceSnap.rawText));
+    }
+    const dec = str(answer?.decision);
+    if (dec === 'hold') return true;
+    if (dec !== 'set') return false;
+    const firstStep = (Array.isArray(answer?.plan) && answer.plan.length) ? answer.plan[0] : answer?.goal;
+    if (!isObj(firstStep)) return false;
+    const newDo = str(firstStep.do).toLowerCase();
+    const newItem = str(firstStep.item);
+    const newMode = str(firstStep.mode).toLowerCase();
+    const newSecond = str(firstStep.second);
+    const newWhere = str(firstStep.where);
+    if (!sourceSnap.prevDo) return true;
+    if (newDo !== sourceSnap.prevDo) return true;
+    if ((newItem || sourceSnap.prevItem) && newItem.toLowerCase() !== sourceSnap.prevItem.toLowerCase()) return true;
+    if ((newMode || sourceSnap.prevMode) && newMode !== (sourceSnap.prevMode || '')) return true;
+    if ((newSecond || sourceSnap.prevSecond) && newSecond.toLowerCase() !== (sourceSnap.prevSecond || '').toLowerCase()) return true;
+    if ((newWhere || sourceSnap.prevWhere) && newWhere !== sourceSnap.prevWhere) return true;
+    return false;
   }
 
   const writeLog = (entry) => {
@@ -2179,7 +2255,6 @@ export function createStrategy({
         });
         if (c && typeof c.then !== 'function') {
           c.memTime = true;
-          c.baseChestRecallMode = 'full';
           if (frozen.stock) c.stock = frozen.stock;
           if (frozen.baseChests) c.baseChests = frozen.baseChests;
           if (frozen.view) c.view = mergeKnowledgeViews(c.view, frozen.view);
@@ -2198,72 +2273,66 @@ export function createStrategy({
 
   // Fast tail inspection of `events.jsonl` so `isRefreshStale()` detects a `session_end` or new `sess` written to disk
   // even before the next `/v1/plan` request arrives.
-  function hasDiskJoinChanged(world, member, expectedJoinSess, expectedSessionEndId) {
-    if (!expectedJoinSess && !Number.isInteger(expectedSessionEndId)) return false;
+  function hasDiskJoinChanged(world, member, expectedJoinSess, expectedSessionEndId, frozenMaxEventId = 0) {
     const evFile = root && world && member ? path.join(root, world, member, 'events.jsonl') : '';
-    if (!evFile || !fs.existsSync(evFile)) return false;
-    try {
-      const st = fs.statSync(evFile);
-      if (st.size <= 0) return false;
-      const readLen = Math.min(st.size, 16384);
-      const buf = Buffer.alloc(readLen);
-      const fd = fs.openSync(evFile, 'r');
-      try { fs.readSync(fd, buf, 0, readLen, st.size - readLen); }
-      finally { fs.closeSync(fd); }
-      const lines = buf.toString('utf8').split('\n').map((l) => l.trim()).filter(Boolean);
-      const slice = readLen < st.size ? lines.slice(1) : lines;
-      let latestSess = '';
-      let maxEndId = Number.isInteger(expectedSessionEndId) ? expectedSessionEndId : 0;
-      for (const line of slice) {
-        try {
-          const obj = JSON.parse(line.replace(/^\uFEFF/, ''));
-          if (obj?.sess) latestSess = String(obj.sess);
-          if (obj?.kind === 'session_end' && Number.isInteger(obj.id) && obj.id > maxEndId) maxEndId = obj.id;
-        } catch { /* ignore partial line */ }
+    const tail = readDiskJoinTail(evFile);
+    if (!tail) return false;
+    if (expectedJoinSess && tail.joinSess && tail.joinSess !== expectedJoinSess) return true;
+    if (Number.isInteger(tail.sessionEndId) && tail.sessionEndId > 0) {
+      if (Number.isInteger(expectedSessionEndId)) {
+        if (tail.sessionEndId > expectedSessionEndId) return true;
+      } else if (tail.sessionEndId > (frozenMaxEventId || 0)) {
+        return true;
       }
-      if (expectedJoinSess && latestSess && latestSess !== expectedJoinSess) return true;
-      if (Number.isInteger(expectedSessionEndId) && maxEndId > expectedSessionEndId) return true;
-    } catch { /* ignore transient read error */ }
+    }
     return false;
   }
 
   // Executes one complete strategy refresh (with deterministic session recovery when needed and unlimited lookup rounds when allowLookup=true).
-  async function executeRefresh(frozen, { sync = false, allowLookup = !sync, timeoutSec = null, signal = null } = {}) {
-    if (!isEntryReady(frozen.member)) return { ok: false, error: 'not_ready', ms: 0 };
+  async function executeRefresh(frozen, { sync = false, allowLookup = !sync, signal = null } = {}) {
+    if (!(await ensureEntryReady(frozen.member))) return { ok: false, error: 'not_ready', ms: 0 };
     const pk = `${frozen.world}/${frozen.member}`;
     const t0 = now();
-    const callTimeoutSec = Number(timeoutSec) > 0
-      ? Number(timeoutSec)
-      : (Number(uCfg().callTimeoutSec) > 0 ? Number(uCfg().callTimeoutSec) : DEFAULT_CALL_TIMEOUT_SEC);
     const { way, model, effort } = modelEntryFor(frozen.member);
-    const dir = memberDir(frozen.world, frozen.member);
-    const prevSession = readJsonOr(sessionPath(frozen.world, frozen.member), null);
-    const rawMemosOnDisk = readJsonl(memosPath(frozen.world, frozen.member));
-    const memos = (!prevSession || !Number.isInteger(prevSession.rev))
-      ? rawMemosOnDisk
-      : rawMemosOnDisk.filter((r) => !Number.isInteger(r?.rev) || r.rev <= prevSession.rev);
-    const hadUncommittedMemos = memos.length !== rawMemosOnDisk.length;
-    const rawHistoryOnDisk = readJsonl(historyPath(frozen.world, frozen.member));
-    const history = (!prevSession || !Number.isInteger(prevSession.rev))
-      ? rawHistoryOnDisk
-      : rawHistoryOnDisk.filter((r) => !Number.isInteger(r?.rev) || r.rev <= prevSession.rev);
-    const hadUncommittedHistory = history.length !== rawHistoryOnDisk.length;
-    const afterEventId = prevSession?.last_event_id || 0;
-    const hasPersistedHostKeys = Array.isArray(prevSession?.host_mentioned_keys);
+    const loaded = store.loadForRefresh(frozen.world, frozen.member);
+    if (!loaded.ok) {
+      writeLog({
+        world: frozen.world, member: frozen.member, sync, reasons: frozen.reasons,
+        ok: false, error: loaded.error || 'store_read', ...(loaded.detail ? { detail: loaded.detail } : {}), ms: now() - t0,
+      });
+      return { ok: false, error: loaded.error || 'store_read', ...(loaded.detail ? { detail: loaded.detail } : {}), ms: now() - t0 };
+    }
+    const prevState = loaded.state;
+    const prevSession = loaded.session;
+    const committedRev = loaded.committedRev;
+    const memos = loaded.memos;
+    const history = loaded.history;
+    const hadUncommittedMemos = loaded.hadUncommittedMemos;
+    const hadUncommittedHistory = loaded.hadUncommittedHistory;
+    const hadCorruptMemos = loaded.hadCorruptMemos;
+    const hadCorruptHistory = loaded.hadCorruptHistory;
+    const snapshotPausedSeq = Number.isInteger(prevState?.paused_seq) ? prevState.paused_seq : 0;
+    const afterEventId = prevState?.last_event_id || 0;
+    const hasPersistedHostKeys = Array.isArray(prevState?.host_mentioned_keys);
 
     // Re-read live lasting.json and buffered inter-check observations at execution start so queued jobs never operate on stale roles/direction.
-    const liveLasting = readLastingState(root, frozen.world).state;
+    const liveLasting = readWorldLasting(frozen.world);
     const expectedDirRev = Number.isInteger(liveLasting?.direction_rev) ? liveLasting.direction_rev : 0;
     const expectedDirText = isObj(liveLasting?.direction) ? str(liveLasting.direction.text) : '';
-    const obsNow = loadPendingObs(frozen.world, frozen.member);
-    const takenMaxSeq = obsNow.nextSeq;
-    activeTakenSeq.set(pk, takenMaxSeq);
+    const pendingSnap = store.takePendingSnapshot(frozen.world, frozen.member);
+    if (!pendingSnap.ok) {
+      writeLog({
+        world: frozen.world, member: frozen.member, sync, reasons: frozen.reasons,
+        ok: false, error: pendingSnap.error || 'store_read', ...(pendingSnap.detail ? { detail: pendingSnap.detail } : {}), ms: now() - t0,
+      });
+      return { ok: false, error: pendingSnap.error || 'store_read', ...(pendingSnap.detail ? { detail: pendingSnap.detail } : {}), ms: now() - t0 };
+    }
+    const { obsNow, takenMaxSeq } = pendingSnap;
     const fmtEntry = (e, withCount = false) => (withCount && e.count > 1 ? `${e.text} (${e.count}회)` : e.text);
     const takenObs = {
       hostSpeech: obsNow.hostSpeech.map((e) => fmtEntry(e, false)),
       hostRawTexts: obsNow.hostRawTexts.map((e) => e.text),
       rejectedPlans: obsNow.rejectedPlans.map((e) => fmtEntry(e, true)),
-      modReasonTexts: obsNow.modReasonTexts.map((e) => e.text),
       blockedRecalls: obsNow.blockedRecalls.map((e) => fmtEntry(e, true)),
     };
     const mergedHostSpeech = [...new Set([...takenObs.hostSpeech, ...(frozen.currSnap?.recentHostSpeech || [])])];
@@ -2282,10 +2351,17 @@ export function createStrategy({
     let execAllEventIds = frozen.allEventIds;
     let execHostAtSec = frozen.latestHostAtSec || 0;
     const extraDiskHostRaw = [];
-    const extraDiskModReasons = [];
+    let effectiveExpectedEndId = frozen.sessionEndId;
     if (queryCtx?.store && queryCtx.dir && fs.existsSync(path.join(queryCtx.dir, 'events.jsonl'))) {
       const diskJb = extractJoinBoundary(queryCtx.store);
       if (diskJb.hasStore) {
+        if (
+          effectiveExpectedEndId === null
+          && (!frozen.joinSess || diskJb.joinSess === frozen.joinSess)
+          && diskJb.sessionEndId <= (frozen.maxEventId || 0)
+        ) {
+          effectiveExpectedEndId = diskJb.sessionEndId;
+        }
         const curJ = latestJoinState.get(pk);
         if (!curJ || diskJb.sessionEndId > (curJ.sessionEndId ?? -1) || (diskJb.joinSess && diskJb.joinSess !== curJ.joinSess)) {
           latestJoinState.set(pk, { joinSess: diskJb.joinSess || curJ?.joinSess || '0', sessionEndId: diskJb.sessionEndId });
@@ -2305,9 +2381,6 @@ export function createStrategy({
             if (!hasPersistedHostKeys || rid > afterEventId) extraDiskHostRaw.push(txt);
             if (tSec > execHostAtSec && rid > afterEventId) execHostAtSec = tSec;
           },
-          onModReason: (rsn, rid) => {
-            if (rid > afterEventId) extraDiskModReasons.push(rsn);
-          },
         });
       }
     }
@@ -2316,17 +2389,15 @@ export function createStrategy({
       ...takenObs.hostRawTexts,
       ...(frozen.turnHostRawTexts || []),
       ...extraDiskHostRaw,
-      execSnap?.lasting?.direction,
-      ...(execSnap?.lasting?.standing || []),
     ].filter(Boolean);
     const execHostMentioned = new Set([
-      ...(Array.isArray(prevSession?.host_mentioned_keys) ? prevSession.host_mentioned_keys : []),
+      ...(Array.isArray(prevState?.host_mentioned_keys) ? prevState.host_mentioned_keys : []),
       ...(frozen.hostMentionedObjects || []),
       ...extractMentionedObjectKeys(strictHostPool, game),
     ]);
 
     inFlight.set(pk, {
-      lastEventId: execEvents.length ? execEvents.at(-1).id : (prevSession?.last_event_id || 0),
+      lastEventId: execEvents.length ? execEvents.at(-1).id : (prevState?.last_event_id || 0),
       hasDown: frozen.reasons.includes('down'),
     });
 
@@ -2344,8 +2415,10 @@ export function createStrategy({
       const missingHistory = (isCliWay(way) && !prevSession?.cli_session_id)
         || (isApiWay(way) && (!Array.isArray(prevSession?.turns) || !prevSession.turns.length));
       const needFreshSession = !prevSession || staleForced || sysHashChanged || overTokens || (cacheExpired && (prevSession.turn_count || 0) >= 1) || wayChanged || missingHistory;
-      const compacted = !!(prevSession && (staleForced || sysHashChanged || overTokens || (cacheExpired && (prevSession.turn_count || 0) >= 1) || wayChanged));
-      const timeText = clockAbs(Math.floor(frozen.recvAt / 1000), true);
+      const hasPriorContext = Boolean(prevSession || prevState?.latest_brief || history.length > 0);
+      const compacted = !!(needFreshSession && hasPriorContext && (!prevSession || staleForced || sysHashChanged || overTokens || (cacheExpired && (prevSession.turn_count || 0) >= 1) || wayChanged));
+      const sceneMs = Number.isFinite(frozen.reportAtMs) && frozen.reportAtMs > 0 ? frozen.reportAtMs : (frozen.recvAt > 0 ? frozen.recvAt : t0);
+      const timeText = clockAbs(Math.floor(sceneMs / 1000), true);
       const playMin = Math.round((frozen.playSec || 0) / 60);
       const headLine = `[시각·계기] ${timeText} (누적 플레이 ${playMin}분) · 계기: ${frozen.reasons.join(', ') || '점검'}${compacted ? ' · 새 세션 복원' : ''}`;
       const digestText = formatEventDigest(execEvents, afterEventId, {
@@ -2356,40 +2429,56 @@ export function createStrategy({
       });
       const stateText = frozen.translate(formatStateDelta(execSnap, needFreshSession ? null : prevSession?.base_snapshot));
 
-      const seedKeys = collectSeedKeys({ ...frozen, currSnap: execSnap, events: execEvents }, prevSession?.latest_brief);
+      const seedKeys = collectSeedKeys({ ...frozen, currSnap: execSnap, events: execEvents }, prevState?.latest_brief);
       const activeList = activeMemos(memos);
+      const preTurnStaleIds = new Set(activeList.filter((m) => isObj(m?.stale)).map((m) => m.id));
+      const staleReviewText = renderStaleMemosReviewBlock(activeList, memos, game);
+      const pausedWorkText = renderPausedWorkBlock(prevState?.paused_work || [], memos);
       const relatedWatchesText = renderRelatedWatches(activeList, seedKeys, {
-        currentGoalId: prevSession?.latest_brief?.id || null,
+        currentGoalId: prevState?.latest_brief?.id || null,
         playSec: frozen.playSec,
         keyLabelFn: (k) => keyLabel(k, game),
       });
-      const lastSavedNotice = Array.isArray(prevSession?.last_saved_memos) && prevSession.last_saved_memos.length
-        ? `[직전 점검에서 저장된 내 메모 ID] ${prevSession.last_saved_memos.map((s) => `${s.id}(${s.situation || '경험'}${s.watch ? '·재확인' : ''})`).join(', ')}`
+      const lastSavedNotice = Array.isArray(prevState?.last_saved_memos) && prevState.last_saved_memos.length
+        ? `[직전 점검에서 저장된 내 메모 ID] ${prevState.last_saved_memos.map((s) => `${s.id}(${s.situation || '경험'}${s.watch ? '·재확인' : ''})`).join(', ')}`
         : '';
 
-      const recoveryPrefix = (needFreshSession && prevSession)
+      const recoveryPrefix = (needFreshSession && hasPriorContext)
         ? buildRecoveryPrefix({
           history, memos,
-          prevTurns: prevSession.turns || [],
-          completedExchanges: prevSession.completed_exchanges || null,
+          latestBrief: prevState?.latest_brief || null,
+          prevTurns: prevSession?.turns || [],
+          completedExchanges: prevSession?.completed_exchanges || null,
           currLasting: execSnap?.lasting || null,
           game,
         })
         : '';
 
-      const turnParts = [
-        headLine,
-        ...(recoveryPrefix ? [recoveryPrefix] : []),
+      const gearDeep = unseenGear(frozen.side?.gear?.deep, prevState);
+      const gearText = renderGearBlock(gearDeep);
+      const gearParts = gearText ? [`[장비]\n${frozen.translate(gearText)}`] : [];
+      const exploreText = renderDeepBlock({
+        far: frozen.side?.obs?.farExplore ?? null, angle: angleOf(prevState), bad: str(prevState?.explore_angle_bad),
+        names, nowMs: sceneMs, item: frozen.translate,
+      });
+      const exploreParts = exploreText ? [exploreText] : [];
+      const buildTurn1Text = ({ head, recPrefix, stateStr }) => [
+        head,
+        ...(recPrefix ? [recPrefix] : []),
         ...(lastSavedNotice ? [lastSavedNotice] : []),
         `[지난 점검 이후 경과]\n${digestText}`,
-        `[상태]\n${stateText}`,
+        `[상태]\n${stateStr}`,
+        ...gearParts,
+        ...exploreParts,
+        ...(staleReviewText ? [staleReviewText] : []),
+        ...(pausedWorkText ? [pausedWorkText] : []),
         ...(relatedWatchesText ? [`[걸려 있는 재확인 조건]\n${relatedWatchesText}`] : []),
-      ];
-      const userTurn1 = turnParts.join('\n\n');
+      ].join('\n\n');
+      const userTurn1 = buildTurn1Text({ head: headLine, recPrefix: recoveryPrefix, stateStr: stateText });
       const workDir = path.join(home, 'strategy-work', `${frozen.world}-${frozen.member}`);
       const tag = `strategy:${frozen.world}:${frozen.member}`;
 
-      const callOnce = async (turnText, resumeId, priorMessages, secLimit = callTimeoutSec) => llmCall({
+      const callOnce = async (turnText, resumeId, priorMessages) => llmCall({
         tag, way, model, effort, system, turn: turnText,
         ...(signal ? { signal } : {}),
         session: {
@@ -2399,24 +2488,20 @@ export function createStrategy({
           cacheTtl: '1h',
           messages: isApiWay(way) ? priorMessages : null,
         },
-        timeoutMs: Math.max(5000, Math.round(secLimit * 1000)),
       });
 
       let resumeId = needFreshSession ? '' : (prevSession?.cli_session_id || '');
       let priorTurns = needFreshSession ? [] : [...(prevSession?.turns || [])];
       let sentTurn1 = userTurn1;
       let cliDirty = false;
-      const persistForceFresh = () => {
-        if (!prevSession) return true;
-        if (prevSession.force_fresh_next === true) return true;
-        try {
-          const okWrite = atomicWrite(sessionPath(frozen.world, frozen.member), `${JSON.stringify({ ...prevSession, force_fresh_next: true }, null, 1)}\n`);
-          if (okWrite) prevSession.force_fresh_next = true;
-          return okWrite;
-        } catch {
-          return false;
-        }
+      const persistForceFreshDetail = () => {
+        if (!prevSession) return { ok: true };
+        if (prevSession.force_fresh_next === true) return { ok: true };
+        const res = store.writePreResumeGuard(frozen.world, frozen.member, prevSession);
+        if (res.ok) prevSession.force_fresh_next = true;
+        return res;
       };
+      const persistForceFresh = () => persistForceFreshDetail().ok;
       // Only abort/discard in-flight work if strategy was turned off, request aborted, or character left/rejoined world.
       // Host chat during a long lookup does NOT discard the search; new chat events remain after `last_event_id` for the next check.
       const isRefreshStale = ({ checkDisk = false } = {}) => {
@@ -2424,14 +2509,15 @@ export function createStrategy({
         const curJoin = latestJoinState.get(pk);
         if (curJoin) {
           if (frozen.joinSess && curJoin.joinSess && curJoin.joinSess !== frozen.joinSess) return true;
-          if (Number.isInteger(frozen.sessionEndId) && Number.isInteger(curJoin.sessionEndId) && curJoin.sessionEndId !== frozen.sessionEndId) return true;
+          if (Number.isInteger(effectiveExpectedEndId) && Number.isInteger(curJoin.sessionEndId) && curJoin.sessionEndId !== effectiveExpectedEndId) return true;
+          if (effectiveExpectedEndId === null && Number.isInteger(curJoin.sessionEndId) && curJoin.sessionEndId > (frozen.maxEventId || 0)) return true;
         }
-        if (checkDisk && !frozen.fallbackCtx && hasDiskJoinChanged(frozen.world, frozen.member, frozen.joinSess, frozen.sessionEndId)) {
+        if (checkDisk && hasDiskJoinChanged(frozen.world, frozen.member, frozen.joinSess, effectiveExpectedEndId, frozen.maxEventId)) {
           return true;
         }
         return false;
       };
-      const shouldAbortMidRefresh = () => isRefreshStale();
+      const shouldAbortMidRefresh = () => isRefreshStale({ checkDisk: true });
       const markTouchedCliForRecovery = () => {
         if (isCliWay(way) && (resumeId || prevSession?.cli_session_id)) {
           forceFreshNext.add(pk);
@@ -2440,71 +2526,82 @@ export function createStrategy({
         }
       };
       const discardAsStale = (compactedFlag, lookupFlag, usageVal, costVal = null, lookupRoundsLog = []) => {
-        if (isCliWay(way) && prevSession?.cli_session_id) {
+        if (isCliWay(way) && (cliDirty || prevSession?.cli_session_id)) {
           forceFreshNext.add(pk);
-          persistForceFresh();
+          if (prevSession?.cli_session_id) persistForceFresh();
         }
         const elapsedMs = now() - t0;
         writeLog({
-          world: frozen.world, member: frozen.member, rev: (prevSession?.rev || 0) + 1, sync, reasons: frozen.reasons,
+          world: frozen.world, member: frozen.member, rev: committedRev + 1, sync, reasons: frozen.reasons,
           ok: true, ms: elapsedMs, way, model, compacted: compactedFlag, lookup_used: lookupFlag,
           ...(lookupRoundsLog.length ? { lookup_rounds: lookupRoundsLog } : {}),
           stale_dropped: true,
           context_tokens: prevSession?.last_context_tokens || 0, usage: usageVal || null, delta_cost_usd: costVal,
           recalled_memos: [], saved_memos: [],
-          brief_id: prevSession?.latest_brief?.id || null, brief_goal: prevSession?.latest_brief?.goal || '',
+          brief_id: prevState?.latest_brief?.id || null, brief_goal: prevState?.latest_brief?.goal || '',
         });
         return {
-          ok: true, rev: (prevSession?.rev || 0) + 1, ms: elapsedMs, compacted: compactedFlag,
-          lookupUsed: lookupFlag, lookupRounds: lookupRoundsLog, stale: true, latestBrief: prevSession?.latest_brief || null,
+          ok: true, rev: committedRev + 1, ms: elapsedMs, compacted: compactedFlag,
+          lookupUsed: lookupFlag, lookupRounds: lookupRoundsLog, stale: true, latestBrief: prevState?.latest_brief || null,
           savedMemos: [], recalledMemos: [], usage: usageVal || null, deltaCostUsd: costVal,
         };
       };
 
-      if (isRefreshStale({ checkDisk: true })) {
+      if (shouldAbortMidRefresh()) {
         return discardAsStale(compacted, false, null);
       }
 
       // Mark `force_fresh_next: true` on disk BEFORE mutating an existing persisted CLI session so a mid-call crash or write
-      // failure cannot leave a diverged CLI conversation paired with the old snapshot; cleared atomically when nextSession saves.
+      // failure cannot leave a diverged CLI conversation paired with the old snapshot; skip without a paid LLM call if locked.
       let resumedExistingCli = false;
       if (resumeId && isCliWay(way) && prevSession?.cli_session_id === resumeId) {
-        if (persistForceFresh()) {
-          resumedExistingCli = true;
-        } else {
-          forceFreshNext.add(pk);
-          const recPrefix = buildRecoveryPrefix({
-            history, memos, prevTurns: prevSession?.turns || [], completedExchanges: prevSession?.completed_exchanges || null,
-            currLasting: execSnap?.lasting || null, game,
+        const guardRes = persistForceFreshDetail();
+        if (!guardRes.ok) {
+          const errCode = guardRes.error || 'session_write';
+          writeLog({
+            world: frozen.world, member: frozen.member, sync, reasons: frozen.reasons,
+            ok: false, error: errCode, ...(guardRes.detail ? { detail: guardRes.detail } : {}), ms: now() - t0,
           });
-          const freshState = frozen.translate(formatStateDelta(execSnap, null));
-          resumeId = '';
-          priorTurns = [];
-          sentTurn1 = [headLine + ' · 새 세션 복원', recPrefix, lastSavedNotice, `[지난 점검 이후 경과]\n${digestText}`, `[상태]\n${freshState}`, ...(relatedWatchesText ? [`[걸려 있는 재확인 조건]\n${relatedWatchesText}`] : [])].filter(Boolean).join('\n\n');
+          return { ok: false, error: errCode, ...(guardRes.detail ? { detail: guardRes.detail } : {}), ms: now() - t0 };
         }
+        resumedExistingCli = true;
       }
 
-      let r1 = await callOnce(sentTurn1, resumeId, priorTurns, callTimeoutSec);
+      if (shouldAbortMidRefresh()) {
+        return discardAsStale(compacted, false, null);
+      }
+
+      let r1 = await callOnce(sentTurn1, resumeId, priorTurns);
+
+      if (shouldAbortMidRefresh()) {
+        if (resumedExistingCli || !needFreshSession || r1?.session_id) markTouchedCliForRecovery();
+        return discardAsStale(compacted, false, r1?.usage || null);
+      }
 
       // If --resume failed on a stale/missing CLI session file, recover once with a fresh deterministic recovery turn.
       let recoveredFromResumeErr = false;
       if (!r1.ok && resumeId && !['login', 'limit', 'aborted', 'timeout'].includes(r1.error) && !shouldAbortMidRefresh()) {
         const recPrefix = buildRecoveryPrefix({
-          history, memos, prevTurns: prevSession?.turns || [], completedExchanges: prevSession?.completed_exchanges || null,
+          history, memos, latestBrief: prevState?.latest_brief || null,
+          prevTurns: prevSession?.turns || [], completedExchanges: prevSession?.completed_exchanges || null,
           currLasting: execSnap?.lasting || null, game,
         });
         const freshState = frozen.translate(formatStateDelta(execSnap, null));
-        const fallbackTurn = [headLine + ' · 세션 복구', recPrefix, lastSavedNotice, `[지난 점검 이후 경과]\n${digestText}`, `[상태]\n${freshState}`, ...(relatedWatchesText ? [`[걸려 있는 재확인 조건]\n${relatedWatchesText}`] : [])].filter(Boolean).join('\n\n');
+        const fallbackTurn = buildTurn1Text({ head: `${headLine} · 세션 복구`, recPrefix, stateStr: freshState });
         resumeId = '';
         priorTurns = [];
         sentTurn1 = fallbackTurn;
-        r1 = await callOnce(fallbackTurn, '', [], callTimeoutSec);
+        r1 = await callOnce(fallbackTurn, '', []);
         recoveredFromResumeErr = true;
+      }
+
+      if (shouldAbortMidRefresh()) {
+        if (resumedExistingCli || !needFreshSession || recoveredFromResumeErr || r1?.session_id) markTouchedCliForRecovery();
+        return discardAsStale(compacted || recoveredFromResumeErr, false, r1?.usage || null);
       }
 
       if (!r1.ok) {
         if (resumedExistingCli || !needFreshSession || recoveredFromResumeErr) markTouchedCliForRecovery();
-        if (isRefreshStale()) return discardAsStale(compacted || recoveredFromResumeErr, false, r1.usage || null);
         const streak = (failStreaks.get(pk) || 0) + 1;
         failStreaks.set(pk, streak);
         const schedule = [30_000, 120_000, 300_000];
@@ -2517,7 +2614,6 @@ export function createStrategy({
       let parsed1 = parseStrategyJson(r1.text);
       if (!parsed1) {
         markTouchedCliForRecovery();
-        if (isRefreshStale()) return discardAsStale(compacted || recoveredFromResumeErr, false, r1.usage || null);
         const streak = (failStreaks.get(pk) || 0) + 1;
         failStreaks.set(pk, streak);
         const schedule = [30_000, 120_000, 300_000];
@@ -2547,11 +2643,41 @@ export function createStrategy({
       let cliSessionId = r1.session_id || resumeId || null;
       let newTurns = [...priorTurns, { role: 'user', content: sentTurn1 }, assistantTurn(r1)];
       let curParsed = parsed1;
+      let draftHasMemos = parsed1.hasExplicitMemos;
       let draftMemos = parsed1.hasExplicitMemos ? [...parsed1.memos] : [];
+      let draftKeepMemos = parsed1.hasExplicitKeepMemos ? [...parsed1.keepMemos] : [];
+      let draftDropMemos = parsed1.hasExplicitDropMemos ? [...parsed1.dropMemos] : [];
+      let draftPausedWork = parsed1.hasExplicitPausedWork ? [...parsed1.pausedWork] : [];
+      let draftHasGear = parsed1.hasExplicitGear;
+      let draftGear = parsed1.hasExplicitGear ? [...parsed1.gear] : [];
+      let draftGearStock = [...parsed1.gearStock];
+      let draftGearSets = { has: parsed1.hasExplicitGearSets, val: parsed1.gearSets };
+      let draftAngle = parsed1.exploreAngle;
       let draftDirection = parsed1.hasExplicitDirection ? { has: true, val: parsed1.direction } : { has: false, val: '' };
       let draftStanding = parsed1.hasExplicitStanding ? { has: true, val: parsed1.standing } : { has: false, val: [] };
       const absorbDraftFields = (p) => {
-        if (p.hasExplicitMemos) draftMemos = [...p.memos];
+        if (p.hasExplicitMemos) { draftHasMemos = true; draftMemos = [...p.memos]; }
+        if (p.hasExplicitKeepMemos) {
+          if (p.keepMemos.length) {
+            draftDropMemos = draftDropMemos.filter((id) => !p.keepMemos.includes(id));
+            draftKeepMemos = [...new Set([...draftKeepMemos, ...p.keepMemos])];
+          } else {
+            draftKeepMemos = [];
+          }
+        }
+        if (p.hasExplicitDropMemos) {
+          if (p.dropMemos.length) {
+            draftKeepMemos = draftKeepMemos.filter((id) => !p.dropMemos.includes(id));
+            draftDropMemos = [...new Set([...draftDropMemos, ...p.dropMemos])];
+          } else {
+            draftDropMemos = [];
+          }
+        }
+        if (p.hasExplicitPausedWork) draftPausedWork = [...p.pausedWork];
+        if (p.hasExplicitGear) { draftHasGear = true; draftGear = [...p.gear]; }
+        if (p.hasExplicitGearStock) draftGearStock = [...p.gearStock];
+        if (p.hasExplicitGearSets) draftGearSets = { has: true, val: p.gearSets };
+        if (p.exploreAngle) draftAngle = p.exploreAngle.bad ? { ...draftAngle, ...p.exploreAngle } : p.exploreAngle;   // a wrong one leaves the angle written before it
         if (p.hasExplicitDirection) draftDirection = { has: true, val: p.direction };
         if (p.hasExplicitStanding) draftStanding = { has: true, val: p.standing };
       };
@@ -2572,15 +2698,17 @@ export function createStrategy({
       };
 
       let abortedMidLookup = false;
-      const seenLookupSigs = new Set();
-      let consecutiveDupNotice = 0;
-      let contextCapNoticeSent = false;
+      const guard = createRepeatGuard((q) => itemNames.normalizeRecall([q])[0]);
+      const meter = contextMeter({ tokens: needFreshSession || recoveredFromResumeErr ? 0 : prevSession?.last_context_tokens, chars: system.length, limit: compactLimit });
+      meter.took(r1.usage, sentTurn1.length, r1.text.length);
+      let lastTurnSent = false;
       let lastLookupFailErr = null;
       let lastLookupFailDetail = '';
       let roundNum = 0;
 
       // Unlimited lookup rounds: continues until Deep-Thought returns its final strategy JSON without `lookup`
-      // (wrapping up cleanly if mid-lookup context reaches `compactLimit` or if identical seen queries loop).
+      // (told to answer without one after two rounds in a row that asked only what was given, or of which nothing fitted in the
+      // context up to `compactLimit`).
       while (allowLookup && curParsed.lookup.length > 0) {
         roundNum++;
         if (shouldAbortMidRefresh()) {
@@ -2588,54 +2716,79 @@ export function createStrategy({
           if (isCliWay(way) && cliSessionId) cliDirty = true;
           break;
         }
-        const lookupSig = JSON.stringify(curParsed.lookup);
+        const { fresh, seen } = guard.split(curParsed.lookup);
         let lookupTurn;
-        if (lastContextTokens >= compactLimit) {
-          if (contextCapNoticeSent) {
-            break;
-          }
-          contextCapNoticeSent = true;
-          lookupTurn = `[조회 안내]\n이번 세션 문맥 한도(${compactLimit} 토큰)에 도달해 추가 조회를 생략합니다. 지금까지 확인한 조회 결과와 상태를 바탕으로 lookup 없이 이번 차례의 최종 전략 JSON을 정리한다.`;
-        } else if (seenLookupSigs.has(lookupSig)) {
-          if (consecutiveDupNotice >= 1) {
-            break;
-          }
-          consecutiveDupNotice++;
-          lookupTurn = '[조회 안내]\n이미 조회한 동일한 질의가 반복되어 추가 조회를 생략합니다. 다른 질의가 필요하면 새 lookup을, 정리가 끝났으면 lookup 없이 최종 전략 JSON을 답한다.';
+        if (!fresh.length) {
+          lastTurnSent = guard.repeats >= STOP_AFTER;
+          lookupTurn = lastTurnSent
+            ? '[조회 안내]\n이미 조회한 동일한 질의가 반복되어 추가 조회를 생략합니다. 지금까지 확인한 조회 결과와 상태를 바탕으로 lookup 없이 이번 차례의 최종 전략 JSON을 정리한다.'
+            : '[조회 안내]\n이미 조회한 동일한 질의가 반복되어 추가 조회를 생략합니다. 다른 질의가 필요하면 새 lookup을, 정리가 끝났으면 lookup 없이 최종 전략 JSON을 답한다.';
         } else {
-          seenLookupSigs.add(lookupSig);
-          consecutiveDupNotice = 0;
           const tLookup0 = now();
-          const lookupRes = resolveLookupRound(curParsed.lookup, {
+          const wrap = (text) => `[조회 결과]\n${text}${seen.length ? `\n\n${seenNote(seen)}` : ''}\n\n이어서 더 찾아볼 것이 있으면 "lookup"을, 정리가 끝났으면 이번 차례의 최종 전략 JSON을 답한다.`;
+          const gearAnswers = new Map();
+          for (const q of fresh.filter((x) => x.q === 'gear')) {
+            gearAnswers.set(q, await gearAnswer(q, { calc: frozen.side?.gear?.calc, stock: frozen.stock, bag: execSnap.bag, game, view: queryCtx?.view ?? frozen.view, itemNames }));
+            if (shouldAbortMidRefresh()) break;
+          }
+          if (shouldAbortMidRefresh()) {
+            abortedMidLookup = true;
+            if (isCliWay(way) && cliSessionId) cliDirty = true;
+            break;
+          }
+          const lookupRes = resolveLookupRound(fresh, {
             memos, history, events: execEvents, linkEnv, game, itemNames, queryCtx, translate: frozen.translate,
-            currentGoalId: prevSession?.latest_brief?.id || null, playSec: frozen.playSec,
+            currentGoalId: prevState?.latest_brief?.id || null, playSec: frozen.playSec, room: meter.room(wrap('').length), gearDeep, gearAnswers,
           });
-          lookupUsed = true;
           lookupRoundsLog.push({ round: roundNum, ms: now() - tLookup0, queries: lookupRes.log });
-          lookupTurn = `[조회 결과]\n${lookupRes.text}\n\n이어서 더 찾아볼 것이 있으면 "lookup"을, 정리가 끝났으면 이번 차례의 최종 전략 JSON을 답한다.`;
+          const put = !lookupRes.log.length || lookupRes.log.some((l) => l.sent !== false);
+          guard.sent(lookupRes.sent, put);
+          if (put) {
+            lookupUsed = true;
+            lookupTurn = wrap(lookupRes.text);
+          } else if (guard.misses < STOP_AFTER) {
+            lookupTurn = `[조회 안내]\n${narrowNote(fresh)} 다시 물으려면 새 lookup을, 정리가 끝났으면 lookup 없이 이번 차례의 최종 전략 JSON을 답한다.`;
+          } else {
+            lastTurnSent = true;
+            lookupTurn = `[조회 안내]\n이번 세션 문맥 한도(${compactLimit} 토큰)까지 남은 자리에 조회 결과를 싣지 못해 추가 조회를 생략합니다. 싣지 못한 조회: ${listed(fresh)}. 지금까지 확인한 조회 결과와 상태를 바탕으로 lookup 없이 이번 차례의 최종 전략 JSON을 정리한다.`;
+          }
         }
 
-        const rNext = await callOnce(lookupTurn, cliSessionId, newTurns, callTimeoutSec);
+        if (shouldAbortMidRefresh()) {
+          abortedMidLookup = true;
+          if (isCliWay(way) && cliSessionId) cliDirty = true;
+          break;
+        }
+
+        const rNext = await callOnce(lookupTurn, cliSessionId, newTurns);
         totalUsage = addUsage(totalUsage, rNext.usage);
         if (typeof rNext.usage?.cost_usd === 'number') lastCliCost = rNext.usage.cost_usd;
+
+        if (shouldAbortMidRefresh()) {
+          abortedMidLookup = true;
+          if (isCliWay(way) && (rNext.session_id || cliSessionId)) cliDirty = true;
+          break;
+        }
 
         const parsedNext = rNext.ok ? parseStrategyJson(rNext.text) : null;
         if (!rNext.ok || !parsedNext) {
           lastLookupFailErr = !rNext.ok ? (rNext.error || 'cli') : 'parse';
           lastLookupFailDetail = rNext.detail || '';
           // If a mid-lookup call failed after at least 1 successful lookup, attempt one wrap-up request (preserving the latest
-          // lookup results in `effectiveWrapTurn` when `rNext` did not commit them, capped if oversized) so prior research is not lost.
+          // lookup results in `effectiveWrapTurn` when `rNext` did not commit them) so prior research is not lost.
           if (lookupUsed && !shouldAbortMidRefresh() && !['login', 'limit', 'aborted'].includes(rNext.error)) {
             const wrapNotice = '추가 조회 호출이 중단되었습니다. 지금까지 확인한 조회 결과와 상태를 바탕으로 lookup 없이 이번 차례의 최종 전략 JSON을 정리한다.';
             const needInlineLookup = lookupTurn.startsWith('[조회 결과]') && (isApiWay(way) || !rNext.ok);
-            const inlineLookup = (!rNext.ok && lookupTurn.length > 24_000)
-              ? `${lookupTurn.slice(0, 24_000)}\n…(문맥 한도로 뒷부분 생략)`
-              : lookupTurn;
-            const effectiveWrapTurn = needInlineLookup ? `${inlineLookup}\n\n[마무리 안내]\n${wrapNotice}` : wrapNotice;
+            const effectiveWrapTurn = needInlineLookup ? `${lookupTurn}\n\n[마무리 안내]\n${wrapNotice}` : wrapNotice;
             if (isCliWay(way)) cliDirty = true;
-            const rWrap = await callOnce(effectiveWrapTurn, cliSessionId, newTurns, callTimeoutSec);
+            const rWrap = await callOnce(effectiveWrapTurn, cliSessionId, newTurns);
             totalUsage = addUsage(totalUsage, rWrap.usage);
             if (typeof rWrap.usage?.cost_usd === 'number') lastCliCost = rWrap.usage.cost_usd;
+            if (shouldAbortMidRefresh()) {
+              abortedMidLookup = true;
+              if (isCliWay(way) && (rWrap.session_id || cliSessionId)) cliDirty = true;
+              break;
+            }
             const parsedWrap = rWrap.ok ? parseStrategyJson(rWrap.text) : null;
             if (parsedWrap && parsedWrap.lookup.length === 0 && !parsedWrap.lookupOnly && !parsedWrap.invalidFinal) {
               cliSessionId = rWrap.session_id || cliSessionId;
@@ -2659,12 +2812,21 @@ export function createStrategy({
         newTurns.push({ role: 'user', content: lookupTurn }, assistantTurn(rNext));
         absorbDraftFields(parsedNext);
         if (rNext.usage) lastContextTokens = (rNext.usage.input || 0) + (rNext.usage.output || 0);
+        meter.took(rNext.usage, lookupTurn.length, rNext.text.length);
         curParsed = parsedNext;
-        if (contextCapNoticeSent && curParsed.lookup.length > 0) {
+        if (lastTurnSent && curParsed.lookup.length > 0) {
           break;
         }
       }
 
+      const finalHasAuxAction = draftHasMemos
+        || draftKeepMemos.length > 0
+        || draftDropMemos.length > 0
+        || draftPausedWork.length > 0
+        || draftHasGear
+        || draftGearStock.length > 0
+        || draftGearSets.has
+        || Boolean(draftAngle);
       let finalParsed = {
         ...curParsed,
         hasExplicitDirection: draftDirection.has,
@@ -2672,9 +2834,18 @@ export function createStrategy({
         hasExplicitStanding: draftStanding.has,
         standing: draftStanding.val,
         memos: draftMemos,
+        keepMemos: draftKeepMemos,
+        dropMemos: draftDropMemos,
+        pausedWork: draftPausedWork,
+        gear: draftGear,
+        gearStock: draftGearStock,
+        hasExplicitGearSets: draftGearSets.has,
+        gearSets: draftGearSets.val,
+        exploreAngle: draftAngle,
+        invalidFinal: !curParsed.hasCoreGoalFields && !draftDirection.has && !draftStanding.has && !finalHasAuxAction,
       };
 
-      const staleBeforeSave = abortedMidLookup || isRefreshStale({ checkDisk: true });
+      const staleBeforeSave = abortedMidLookup || shouldAbortMidRefresh();
       const officialCost = estimateStrategyCostUsd({ model, usage: totalUsage, cacheTtl: '1h' });
       const prevCliCost = (!needFreshSession && !recoveredFromResumeErr && prevSession?.cli_session_id === cliSessionId && typeof prevSession?.last_cli_cost_usd === 'number')
         ? prevSession.last_cli_cost_usd
@@ -2687,7 +2858,7 @@ export function createStrategy({
         return discardAsStale(compacted || recoveredFromResumeErr, lookupUsed, totalUsage, deltaCostUsd, lookupRoundsLog);
       }
 
-      if (finalParsed.lookup.length > 0 || finalParsed.lookupOnly || finalParsed.invalidFinal || (!finalParsed.hasCoreGoalFields && !prevSession?.latest_brief)) {
+      if (finalParsed.lookup.length > 0 || finalParsed.lookupOnly || finalParsed.invalidFinal || (!finalParsed.hasCoreGoalFields && !prevState?.latest_brief)) {
         markTouchedCliForRecovery();
         const streak = (failStreaks.get(pk) || 0) + 1;
         failStreaks.set(pk, streak);
@@ -2706,78 +2877,47 @@ export function createStrategy({
         return { ok: false, error: errCode, ms: now() - t0 };
       }
 
-      // Allow names explicitly spoken by the host, already persisted in `direction`/`standing`, or crafting/maintenance station
-      // facilities explicitly diagnosed by C# mod rejection reasons (e.g. `UpgradeForge` / `업그레이드 작업대`), while NEVER exempting
-      // items/creatures authored by Surface itself (`answer.say`, `strategy_note`, `blockedRecalls`, or quoted `PlanStep.Text` steps).
-      const modAllowedStations = extractModAllowedStations([
-        ...(frozen.modReasonTexts || []),
-        ...takenObs.modReasonTexts,
-        ...extraDiskModReasons,
-      ], game);
-      const outputAllowedObjects = new Set([
-        ...(frozen.allowedObjects || []),
-        ...execHostMentioned,
-        ...modAllowedStations,
-      ]);
-
-      const cleanStr = (s) => sanitizeUnseenText(s, game, outputAllowedObjects);
-      const cleanLastingText = (s) => frozen.translate(cleanStr(s));
       finalParsed = {
         ...finalParsed,
-        goal: cleanStr(finalParsed.goal),
-        roadmap: finalParsed.roadmap.map(cleanStr).filter(Boolean),
-        why: cleanStr(finalParsed.why),
-        done_when: cleanStr(finalParsed.done_when),
-        cautions: finalParsed.cautions.map(cleanStr).filter(Boolean),
-        free: cleanStr(finalParsed.free),
-        direction: finalParsed.hasExplicitDirection ? cleanLastingText(finalParsed.direction) : '',
-        standing: finalParsed.hasExplicitStanding ? finalParsed.standing.map(cleanLastingText).filter(Boolean) : [],
-        memos: finalParsed.memos.map((m) => ({ ...m, situation: cleanStr(m.situation) || '경험', text: cleanStr(m.text) })).filter((m) => m.text),
+        direction: finalParsed.hasExplicitDirection ? frozen.translate(finalParsed.direction) : '',
+        standing: finalParsed.hasExplicitStanding ? finalParsed.standing.map((s) => frozen.translate(s)).filter(Boolean) : [],
       };
-      newTurns = newTurns.map((t) => {
-        if (t?.role !== 'assistant') return t;
-        const cleanedContent = cleanStr(t.content);
-        const contentDirty = cleanedContent !== str(t.content);
-        const partDirty = Array.isArray(t.parts)
-          && t.parts.some((p) => typeof p?.text === 'string' && cleanStr(p.text) !== str(p.text));
-        return (contentDirty || partDirty)
-          ? { role: 'assistant', content: cleanedContent }
-          : t;
-      });
       const lastTurn = newTurns.at(-1);
-      const cleanedFinalAssistant = lastTurn?.role === 'assistant' ? lastTurn.content : '';
+      const finalAssistant = lastTurn?.role === 'assistant' ? lastTurn.content : '';
 
-      const rev = (prevSession?.rev || 0) + 1;
+      const rev = committedRev + 1;
       const atMs = now();
-      const sceneMs = frozen.recvAt > 0 ? frozen.recvAt : atMs;
       const atUtc = new Date(sceneMs).toISOString();
       const atText = clockAbs(Math.floor(sceneMs / 1000));
 
-      if (isRefreshStale({ checkDisk: true })) {
+      if (shouldAbortMidRefresh()) {
         return discardAsStale(compacted || recoveredFromResumeErr, lookupUsed, totalUsage, deltaCostUsd, lookupRoundsLog);
       }
 
-      const lastingFilePath = lastingFileOf(root, frozen.world);
-      const prevLastingBuf = fs.existsSync(lastingFilePath) ? fs.readFileSync(lastingFilePath) : null;
+      const lastingEnabled = isLastingOn();
+      const lastingFilePath = lastingEnabled ? lastingFileOf(root, frozen.world) : '';
+      const prevLastingBuf = lastingEnabled && fs.existsSync(lastingFilePath) ? fs.readFileSync(lastingFilePath) : null;
 
-      // Persist `direction` / `standing` BEFORE committing `nextSession` so a lasting.json write error never silently drops host roles.
-      const lastingRes = applyStrategyLasting({
-        root,
-        world: frozen.world,
-        member: frozen.member,
-        hostName: frozen.hostName,
-        reportId: frozen.reportId,
-        frozenAtSec: Math.round((frozen.recvAt > 0 ? frozen.recvAt : t0) / 1000),
-        nowSec: Math.round(sceneMs / 1000),
-        expectedDirRev,
-        expectedDirText,
-        hasExplicitDirection: finalParsed.hasExplicitDirection,
-        direction: finalParsed.direction,
-        hasExplicitStanding: finalParsed.hasExplicitStanding,
-        standing: finalParsed.standing,
-        latestHostText: frozen.latestHostText || '',
-        latestHostAtSec: execHostAtSec || 0,
-      });
+      // Persist `direction` / `standing` BEFORE committing durable state so a lasting.json write error never silently drops host roles.
+      const lastingRes = lastingEnabled
+        ? applyStrategyLasting({
+          root,
+          world: frozen.world,
+          member: frozen.member,
+          hostName: frozen.hostName,
+          reportId: frozen.reportId,
+          frozenAtSec: Math.round((frozen.recvAt > 0 ? frozen.recvAt : t0) / 1000),
+          nowSec: Math.round(sceneMs / 1000),
+          expectedDirRev,
+          expectedDirText,
+          hasExplicitDirection: finalParsed.hasExplicitDirection,
+          direction: finalParsed.direction,
+          hasExplicitStanding: finalParsed.hasExplicitStanding,
+          standing: finalParsed.standing,
+          latestHostText: frozen.latestHostText || '',
+          latestHostAtSec: execHostAtSec || 0,
+        })
+        : { applied: [], changed: false, error: null, state: null };
       if (lastingRes.error) {
         markTouchedCliForRecovery();
         const streak = (failStreaks.get(pk) || 0) + 1;
@@ -2791,243 +2931,394 @@ export function createStrategy({
         return { ok: false, error: 'lasting_write', detail: lastingRes.error, ms: now() - t0 };
       }
 
-      // Compute strategy history / brief id FIRST so goal-scoped watches bind to the new or kept goal id (`sN`).
-      let latestBrief = prevSession?.latest_brief || null;
-      const prevBrief = prevSession?.latest_brief;
-      const explicitShiftToRest = Boolean(
-        prevBrief
-        && finalParsed.hasExplicitKeepGoal && !finalParsed.keepGoal
-        && finalParsed.hasExplicitGoal && finalParsed.goal === ''
-        && (str(prevBrief.goal) !== '' || (Array.isArray(prevBrief.roadmap) && prevBrief.roadmap.length > 0)),
-      );
-      const sameGoal = Boolean(prevBrief && !explicitShiftToRest && (
-        finalParsed.keepGoal
-        || !finalParsed.hasCoreGoalFields
-        || (
-          finalParsed.hasExplicitGoal
-          && str(prevBrief.goal) === str(finalParsed.goal)
-          && JSON.stringify(prevBrief.roadmap || []) === JSON.stringify(finalParsed.hasExplicitRoadmap ? finalParsed.roadmap : (prevBrief.roadmap || []))
-        )
-      ));
-      let newHistLine = '';
-      let rewriteHistory = false;
-      if (sameGoal) {
-        const nextGoal = (finalParsed.hasExplicitGoal && str(finalParsed.goal)) ? finalParsed.goal : prevBrief.goal;
-        const nextRoadmap = finalParsed.hasExplicitRoadmap ? finalParsed.roadmap : prevBrief.roadmap;
-        const nextWhy = finalParsed.hasExplicitWhy ? (finalParsed.why || prevBrief.why) : prevBrief.why;
-        const nextDoneWhen = (finalParsed.hasExplicitDoneWhen && str(finalParsed.done_when)) ? finalParsed.done_when : prevBrief.done_when;
-        const nextCautions = finalParsed.hasExplicitCautions ? finalParsed.cautions : prevBrief.cautions;
-        const nextFree = finalParsed.hasExplicitFree ? finalParsed.free : prevBrief.free;
-        const surfaceFieldsChanged = (
-          str(nextGoal) !== str(prevBrief.goal)
-          || JSON.stringify(nextRoadmap || []) !== JSON.stringify(prevBrief.roadmap || [])
-          || str(nextWhy) !== str(prevBrief.why)
-          || str(nextDoneWhen) !== str(prevBrief.done_when)
-          || JSON.stringify(nextCautions || []) !== JSON.stringify(prevBrief.cautions || [])
-          || str(nextFree) !== str(prevBrief.free)
+      const rollbackLastingNow = () => {
+        if (!lastingRes.changed || !lastingFilePath) return;
+        try {
+          if (prevLastingBuf === null) { if (fs.existsSync(lastingFilePath)) fs.rmSync(lastingFilePath, { force: true }); }
+          else fs.writeFileSync(lastingFilePath, prevLastingBuf);
+        } catch { /* best-effort rollback */ }
+      };
+
+      let latestBrief = prevState?.latest_brief || null;
+      let savedMemoIds = [];
+      let savedWatchIds = [];
+      let droppedMemoIds = [];
+      let gearPieces = [];
+      let stockKeep = [];
+      let gearDropped = [];
+      let newAngle = null;
+      let badAngle = '';
+      let commitRes;
+      try {
+        // Compute strategy history / brief id FIRST so goal-scoped watches bind to the new or kept goal id (`sN`).
+        const prevBrief = prevState?.latest_brief;
+        const explicitShiftToRest = Boolean(
+          prevBrief
+          && finalParsed.hasExplicitKeepGoal && !finalParsed.keepGoal
+          && finalParsed.hasExplicitGoal && finalParsed.goal === ''
+          && (str(prevBrief.goal) !== '' || (Array.isArray(prevBrief.roadmap) && prevBrief.roadmap.length > 0)),
         );
-        const prevBriefRev = prevBrief.brief_rev ?? prevBrief.rev ?? 1;
-        const nextBriefRev = surfaceFieldsChanged ? rev : prevBriefRev;
-        latestBrief = {
-          ...prevBrief,
-          rev,
-          brief_rev: nextBriefRev,
-          ...(surfaceFieldsChanged ? { at_utc: atUtc, at_ms: sceneMs, at_text: atText } : {}),
-          turns_kept: (prevBrief.turns_kept || 1) + 1,
-          goal: nextGoal,
-          roadmap: nextRoadmap,
-          why: nextWhy,
-          done_when: nextDoneWhen,
-          cautions: nextCautions,
-          free: nextFree,
-        };
-        const hIdx = history.findLastIndex((h) => h?.id === latestBrief.id);
-        if (hIdx >= 0) {
-          history[hIdx] = {
-            ...history[hIdx],
+        const sameGoal = Boolean(prevBrief && !explicitShiftToRest && (
+          finalParsed.keepGoal
+          || !finalParsed.hasCoreGoalFields
+          || (
+            finalParsed.hasExplicitGoal
+            && str(prevBrief.goal) === str(finalParsed.goal)
+            && JSON.stringify(prevBrief.roadmap || []) === JSON.stringify(finalParsed.hasExplicitRoadmap ? finalParsed.roadmap : (prevBrief.roadmap || []))
+          )
+        ));
+        let newHistLine = '';
+        let rewriteHistory = false;
+        const basedOnReport = Number.isInteger(frozen.reportId) && frozen.reportId > 0 ? frozen.reportId : null;
+        if (sameGoal) {
+          const nextGoal = (finalParsed.hasExplicitGoal && str(finalParsed.goal)) ? finalParsed.goal : prevBrief.goal;
+          const nextRoadmap = finalParsed.hasExplicitRoadmap ? finalParsed.roadmap : prevBrief.roadmap;
+          const nextWhy = finalParsed.hasExplicitWhy ? (finalParsed.why || prevBrief.why) : prevBrief.why;
+          const nextDoneWhen = (finalParsed.hasExplicitDoneWhen && str(finalParsed.done_when)) ? finalParsed.done_when : prevBrief.done_when;
+          const nextCautions = finalParsed.hasExplicitCautions ? finalParsed.cautions : prevBrief.cautions;
+          const nextFree = finalParsed.hasExplicitFree ? finalParsed.free : prevBrief.free;
+          const surfaceFieldsChanged = (
+            str(nextGoal) !== str(prevBrief.goal)
+            || JSON.stringify(nextRoadmap || []) !== JSON.stringify(prevBrief.roadmap || [])
+            || str(nextWhy) !== str(prevBrief.why)
+            || str(nextDoneWhen) !== str(prevBrief.done_when)
+            || JSON.stringify(nextCautions || []) !== JSON.stringify(prevBrief.cautions || [])
+            || str(nextFree) !== str(prevBrief.free)
+          );
+          const prevBriefRev = prevBrief.brief_rev ?? prevBrief.rev ?? 1;
+          const nextBriefRev = surfaceFieldsChanged ? rev : prevBriefRev;
+          latestBrief = {
+            ...prevBrief,
             rev,
-            turns_kept: latestBrief.turns_kept,
-            last_at_utc: atUtc,
-            goal: latestBrief.goal,
-            roadmap: latestBrief.roadmap,
-            why: latestBrief.why,
-            done_when: latestBrief.done_when,
-            cautions: latestBrief.cautions,
-            free: latestBrief.free,
+            brief_rev: nextBriefRev,
+            ...(surfaceFieldsChanged ? { at_utc: atUtc, at_ms: sceneMs, at_text: atText, ...(basedOnReport !== null ? { based_on_report: basedOnReport } : {}) } : {}),
+            turns_kept: (prevBrief.turns_kept || 1) + 1,
+            goal: nextGoal,
+            roadmap: nextRoadmap,
+            why: nextWhy,
+            done_when: nextDoneWhen,
+            cautions: nextCautions,
+            free: nextFree,
           };
-          rewriteHistory = true;
+          const hIdx = history.findLastIndex((h) => h?.id === latestBrief.id);
+          if (hIdx >= 0) {
+            const prevHistSnapshot = structuredClone(history[hIdx]);
+            delete prevHistSnapshot.prev_entry;
+            const origHistRev = Number.isInteger(history[hIdx].rev) ? history[hIdx].rev : rev;
+            history[hIdx] = {
+              ...prevHistSnapshot,
+              rev: origHistRev,
+              updated_rev: rev,
+              prev_entry: prevHistSnapshot,
+              ...(surfaceFieldsChanged && basedOnReport !== null ? { based_on_report: basedOnReport } : {}),
+              turns_kept: latestBrief.turns_kept,
+              last_at_utc: atUtc,
+              goal: latestBrief.goal,
+              roadmap: latestBrief.roadmap,
+              why: latestBrief.why,
+              done_when: latestBrief.done_when,
+              cautions: latestBrief.cautions,
+              free: latestBrief.free,
+            };
+            rewriteHistory = true;
+          } else {
+            const hRow = { id: latestBrief.id, rev, at_utc: atUtc, at_text: atText, ...(basedOnReport !== null ? { based_on_report: basedOnReport } : {}), play_sec: Math.round(frozen.playSec || 0), reasons: frozen.reasons, turns_kept: latestBrief.turns_kept, roadmap: latestBrief.roadmap, goal: latestBrief.goal, why: latestBrief.why, done_when: latestBrief.done_when, cautions: latestBrief.cautions, free: latestBrief.free };
+            history.push(hRow);
+            newHistLine = JSON.stringify(hRow);
+          }
         } else {
-          const hRow = { id: latestBrief.id, rev, at_utc: atUtc, at_text: atText, play_sec: Math.round(frozen.playSec || 0), reasons: frozen.reasons, turns_kept: latestBrief.turns_kept, roadmap: latestBrief.roadmap, goal: latestBrief.goal, why: latestBrief.why, done_when: latestBrief.done_when, cautions: latestBrief.cautions, free: latestBrief.free };
+          const prevNum = Number(String(prevBrief?.id || '').replace(/\D+/g, '')) || 0;
+          const nextHistNum = history.reduce((mx, h) => Math.max(mx, Number(String(h?.id || '').replace(/\D+/g, '')) || 0), prevNum) + 1;
+          const id = `s${nextHistNum}`;
+          latestBrief = {
+            id, rev, brief_rev: rev, at_utc: atUtc, at_ms: sceneMs, at_text: atText,
+            ...(basedOnReport !== null ? { based_on_report: basedOnReport } : {}),
+            turns_kept: 1,
+            roadmap: finalParsed.roadmap, goal: finalParsed.goal, why: finalParsed.why,
+            done_when: finalParsed.done_when, cautions: finalParsed.cautions, free: finalParsed.free,
+          };
+          const hRow = { id, rev, at_utc: atUtc, at_text: atText, ...(basedOnReport !== null ? { based_on_report: basedOnReport } : {}), play_sec: Math.round(frozen.playSec || 0), reasons: frozen.reasons, turns_kept: 1, roadmap: finalParsed.roadmap, goal: finalParsed.goal, why: finalParsed.why, done_when: finalParsed.done_when, cautions: finalParsed.cautions, free: finalParsed.free };
           history.push(hRow);
           newHistLine = JSON.stringify(hRow);
         }
-      } else {
-        const prevNum = Number(String(prevBrief?.id || '').replace(/\D+/g, '')) || 0;
-        const nextHistNum = history.reduce((mx, h) => Math.max(mx, Number(String(h?.id || '').replace(/\D+/g, '')) || 0), prevNum) + 1;
-        const id = `s${nextHistNum}`;
-        latestBrief = {
-          id, rev, brief_rev: rev, at_utc: atUtc, at_ms: sceneMs, at_text: atText, turns_kept: 1,
-          roadmap: finalParsed.roadmap, goal: finalParsed.goal, why: finalParsed.why,
-          done_when: finalParsed.done_when, cautions: finalParsed.cautions, free: finalParsed.free,
+
+        // 4-step memo transition: (1) create/merge new memos & based_on edges, (2) drop_memos,
+        // (3) clear 1-time exposed preTurnStaleIds & keep_memos, (4) propagate 1-hop stale excluding newly created memos.
+        const savedMemoSummaries = [];
+        const memoById = new Map(memos.map((m) => [m.id, m]));
+        const deactivated = new Map();
+        let rewriteMemos = false;
+        let nextMemoNum = memos.reduce((mx, m) => Math.max(mx, Number(String(m?.id || '').replace(/\D+/g, '')) || 0), 0);
+        const newMemoLines = [];
+        const batchSigs = new Set();
+        const memoLinkEnv = {
+          ...linkEnv,
+          allowedObjects: new Set([...(frozen.allowedObjects || []), ...execHostMentioned]),
         };
-        const hRow = { id, rev, at_utc: atUtc, at_text: atText, play_sec: Math.round(frozen.playSec || 0), reasons: frozen.reasons, turns_kept: 1, roadmap: finalParsed.roadmap, goal: finalParsed.goal, why: finalParsed.why, done_when: finalParsed.done_when, cautions: finalParsed.cautions, free: finalParsed.free };
-        history.push(hRow);
-        newHistLine = JSON.stringify(hRow);
-      }
-
-      // Save deduplicated memos with normalized verified game links and optional recall-watch conditions.
-      const savedMemoIds = [];
-      const savedWatchIds = [];
-      const savedMemoSummaries = [];
-      let nextMemoNum = memos.reduce((mx, m) => Math.max(mx, Number(String(m?.id || '').replace(/\D+/g, '')) || 0), 0);
-      const newMemoLines = [];
-      const batchSigs = new Set();
-      const memoLinkEnv = { ...linkEnv, allowedObjects: outputAllowedObjects };
-      for (const m of finalParsed.memos) {
-        if (!m.text) continue;
-        const curValidMemoIds = new Set([...memoIds, ...savedMemoIds]);
-        const curEnv = { ...memoLinkEnv, memoIds: curValidMemoIds };
-        const normLinks = normalizeMemoLinks(m.links, curEnv);
-        const supList = supersedesIdsOf(m.supersedes).filter((sid) => curValidMemoIds.has(sid));
-        const normWatch = m.watch
-          ? normalizeMemoWatch(m.watch, normLinks, normalizeMemoLinks, curEnv, {
-            goalId: latestBrief?.id || null,
-            playSec: frozen.playSec || 0,
-            sanitizeFn: cleanStr,
-          })
-          : null;
-        const contentWatchSig = `${m.text}\n${JSON.stringify(normWatch || null)}`;
-        const batchSig = `${contentWatchSig}\n${supList.join(',')}`;
-        if (batchSigs.has(batchSig)) continue;
-        const activeNow = activeMemos(memos);
-        const activeIdsNow = new Set(activeNow.map((am) => am.id));
-        const liveSupHits = supList.filter((sid) => activeIdsNow.has(sid));
-        if (!liveSupHits.length && activeNow.some((am) => `${am.text}\n${JSON.stringify(am.watch || null)}` === contentWatchSig)) continue;
-        batchSigs.add(batchSig);
-        const id = `m${++nextMemoNum}`;
-        const supField = supList.length === 1 ? supList[0] : (supList.length > 1 ? supList : undefined);
-        if (normWatch) savedWatchIds.push(id);
-        const row = {
-          id, rev, at_utc: atUtc, at_text: atText, play_sec: Math.round(frozen.playSec || 0),
-          ...(frozen.condStr ? { gear_cond: frozen.condStr } : {}),
-          situation: m.situation, text: m.text, links: normLinks,
-          ...(supField ? { supersedes: supField } : {}),
-          ...(normWatch ? { watch: normWatch } : {}),
-        };
-        memos.push(row);
-        savedMemoIds.push(id);
-        savedMemoSummaries.push({ id, situation: m.situation, watch: Boolean(normWatch) });
-        newMemoLines.push(JSON.stringify(row));
-      }
-
-      // Only overwrite `snapToSave.lasting.direction` if THIS member's refresh actually applied/confirmed `direction`.
-      // If a peer changed `direction` concurrently while we were running (or we yielded via `direction_already`), keep
-      // `execSnap.lasting.direction` as our baseline so the next Deep-Thought turn explicitly reports the peer's change!
-      let snapToSave = execSnap;
-      if (lastingRes.state) {
-        const ownDirApplied = (lastingRes.applied || []).some((op) => ['direction_set', 'direction_reset', 'direction_same'].includes(op));
-        const postDir = ownDirApplied
-          ? (isObj(lastingRes.state.direction) && str(lastingRes.state.direction.text) ? str(lastingRes.state.direction.text) : DEFAULT_DIRECTION)
-          : (execSnap?.lasting?.direction || DEFAULT_DIRECTION);
-        const postIsDefault = ownDirApplied
-          ? !(isObj(lastingRes.state.direction) && str(lastingRes.state.direction.text))
-          : (execSnap?.lasting?.isDefaultDirection !== false);
-        const postStanding = Array.isArray(lastingRes.state.members?.[frozen.member]?.standing)
-          ? lastingRes.state.members[frozen.member].standing.map((it) => str(it?.text)).filter(Boolean)
-          : (execSnap?.lasting?.standing || []);
-        snapToSave = {
-          ...execSnap,
-          lasting: {
-            ...(execSnap?.lasting || {}),
-            direction: postDir,
-            isDefaultDirection: postIsDefault,
-            standing: postStanding,
-          },
-        };
-      }
-
-      const prevExchanges = Array.isArray(prevSession?.completed_exchanges) ? prevSession.completed_exchanges : [];
-      const completedExchanges = cleanedFinalAssistant
-        ? [...prevExchanges, { user: sentTurn1, assistant: cleanedFinalAssistant }].slice(-4)
-        : prevExchanges.slice(-4);
-
-      const lastEventId = execEvents.length ? execEvents.at(-1).id : Math.max(frozen.maxEventId || 0, prevSession?.last_event_id || 0);
-      const nextSession = {
-        v: 1, rev, way, model, sys_hash: sysHash, cli_session_id: cliSessionId,
-        last_call_ms: atMs, last_context_tokens: lastContextTokens,
-        last_cli_cost_usd: lastCliCost,
-        turn_count: Math.floor(newTurns.length / 2),
-        last_event_id: lastEventId,
-        join_sess: frozen.joinSess,
-        ...(Number.isInteger(frozen.sessionEndId) ? { session_end_id: frozen.sessionEndId } : {}),
-        order_sig: frozen.orderSig,
-        host_mentioned_keys: [...execHostMentioned],
-        base_snapshot: snapToSave,
-        turns: isApiWay(way) ? newTurns : newTurns.slice(-16),
-        completed_exchanges: completedExchanges,
-        latest_brief: latestBrief,
-        ...(savedMemoSummaries.length ? { last_saved_memos: savedMemoSummaries } : {}),
-        ...(cliDirty ? { force_fresh_next: true } : {}),
-      };
-      // Write memos and history BEFORE committing nextSession, rolling back memos/history/lasting if nextSession fails so
-      // uncommitted generations never activate watches or orphan IDs, and consume pending observations LAST.
-      const mFilePath = memosPath(frozen.world, frozen.member);
-      const hFilePath = historyPath(frozen.world, frozen.member);
-      const prevMemosBuf = fs.existsSync(mFilePath) ? fs.readFileSync(mFilePath) : null;
-      const prevHistBuf = fs.existsSync(hFilePath) ? fs.readFileSync(hFilePath) : null;
-      try {
-        fs.mkdirSync(dir, { recursive: true });
-        if (hadUncommittedMemos) {
-          const mBody = memos.length ? `${memos.map((row) => JSON.stringify(row)).join('\n')}\n` : '';
-          if (mBody) atomicWrite(mFilePath, mBody);
-          else if (fs.existsSync(mFilePath)) fs.rmSync(mFilePath, { force: true });
-        } else if (newMemoLines.length) {
-          fs.appendFileSync(mFilePath, newMemoLines.join('\n') + '\n', 'utf8');
-        }
-        if (rewriteHistory || hadUncommittedHistory) {
-          const hBody = history.length ? `${history.map((h) => JSON.stringify(h)).join('\n')}\n` : '';
-          if (hBody && !atomicWrite(hFilePath, hBody)) {
-            throw new Error('history_write_failed');
-          } else if (!hBody && fs.existsSync(hFilePath)) {
-            fs.rmSync(hFilePath, { force: true });
+        const effectiveBasedOnOf = (memo) => {
+          const base = Array.isArray(memo?.based_on) ? [...memo.based_on] : [];
+          if (Array.isArray(memo?.based_on_added)) {
+            for (const add of memo.based_on_added) {
+              const bid = str(add?.id);
+              if (bid && !base.includes(bid)) base.push(bid);
+            }
           }
-        } else if (newHistLine) {
-          fs.appendFileSync(hFilePath, newHistLine + '\n', 'utf8');
+          return base;
+        };
+        const markExistingMemoStaleCleared = (memo) => {
+          if (!memo || !isObj(memo.stale)) return;
+          if (memo.rev === rev) {
+            delete memo.stale;
+          } else {
+            memo.stale_cleared_at_rev = rev;
+          }
+          rewriteMemos = true;
+        };
+
+        for (const m of finalParsed.memos) {
+          if (!m.text) continue;
+          const curValidMemoIds = new Set([...memoIds, ...savedMemoIds]);
+          const curEnv = { ...memoLinkEnv, memoIds: curValidMemoIds };
+          const normLinks = normalizeMemoLinks(m.links, curEnv);
+          const supList = supersedesIdsOf(m.supersedes).filter((sid) => curValidMemoIds.has(sid));
+          const basedOnList = supersedesIdsOf(m.based_on).filter((bid) => curValidMemoIds.has(bid) && !supList.includes(bid));
+          const normWatch = m.watch
+            ? normalizeMemoWatch(m.watch, normalizeMemoLinks, curEnv, {
+              goalId: latestBrief?.id || null,
+              playSec: frozen.playSec || 0,
+            })
+            : null;
+          const contentWatchSig = `${m.text}\n${JSON.stringify(normWatch || null)}`;
+          const sortedBased = [...basedOnList].sort();
+          const batchSig = `${contentWatchSig}\n${supList.join(',')}\n${sortedBased.join(',')}`;
+          if (batchSigs.has(batchSig)) continue;
+          const activeNow = activeMemos(memos);
+          const activeIdsNow = new Set(activeNow.map((am) => am.id));
+          const liveSupHits = supList.filter((sid) => activeIdsNow.has(sid));
+          if (!liveSupHits.length) {
+            const sameActive = activeNow.find((am) => `${am.text}\n${JSON.stringify(am.watch || null)}` === contentWatchSig);
+            if (sameActive) {
+              const curBased = effectiveBasedOnOf(sameActive);
+              const addedThisTurn = [];
+              for (const bid of basedOnList) {
+                if (bid !== sameActive.id && !curBased.includes(bid)) {
+                  curBased.push(bid);
+                  addedThisTurn.push(bid);
+                }
+              }
+              if (addedThisTurn.length) {
+                if (sameActive.rev === rev) {
+                  sameActive.based_on = curBased;
+                } else {
+                  sameActive.based_on_added = [
+                    ...(Array.isArray(sameActive.based_on_added) ? sameActive.based_on_added : []),
+                    ...addedThisTurn.map((bid) => ({ id: bid, rev })),
+                  ];
+                }
+                rewriteMemos = true;
+              }
+              batchSigs.add(batchSig);
+              continue;
+            }
+          }
+          batchSigs.add(batchSig);
+          const id = `m${++nextMemoNum}`;
+          for (const sid of liveSupHits) {
+            deactivated.set(sid, { kind: 'superseded', by: id });
+            markExistingMemoStaleCleared(memoById.get(sid));
+          }
+          const supField = supList.length === 1 ? supList[0] : (supList.length > 1 ? supList : undefined);
+          if (normWatch) savedWatchIds.push(id);
+          const row = {
+            id, rev, at_utc: atUtc, at_text: atText, play_sec: Math.round(frozen.playSec || 0),
+            ...(frozen.condStr ? { gear_cond: frozen.condStr } : {}),
+            situation: m.situation, text: m.text, links: normLinks,
+            ...(basedOnList.length ? { based_on: basedOnList } : {}),
+            ...(supField ? { supersedes: supField } : {}),
+            ...(normWatch ? { watch: normWatch } : {}),
+          };
+          memos.push(row);
+          memoById.set(id, row);
+          savedMemoIds.push(id);
+          savedMemoSummaries.push({ id, situation: m.situation, watch: Boolean(normWatch) });
+          newMemoLines.push(JSON.stringify(row));
         }
-        if (!atomicWrite(sessionPath(frozen.world, frozen.member), `${JSON.stringify(nextSession, null, 1)}\n`)) {
-          throw new Error('session_write_failed');
+
+        if (finalParsed.dropMemos?.length) {
+          const activeAfterCreate = new Set(activeMemos(memos).map((am) => am.id));
+          for (const did of finalParsed.dropMemos) {
+            if (!activeAfterCreate.has(did)) continue;
+            const target = memoById.get(did);
+            if (!target) continue;
+            target.dropped_at_rev = rev;
+            markExistingMemoStaleCleared(target);
+            deactivated.set(did, { kind: 'dropped', by: null });
+            activeAfterCreate.delete(did);
+            droppedMemoIds.push(did);
+            rewriteMemos = true;
+          }
         }
-      } catch (e) {
-        try {
-          if (prevMemosBuf === null) { if (fs.existsSync(mFilePath)) fs.rmSync(mFilePath, { force: true }); }
-          else atomicWrite(mFilePath, prevMemosBuf.toString('utf8'));
-        } catch { /* best-effort rollback */ }
-        try {
-          if (prevHistBuf === null) { if (fs.existsSync(hFilePath)) fs.rmSync(hFilePath, { force: true }); }
-          else atomicWrite(hFilePath, prevHistBuf.toString('utf8'));
-        } catch { /* best-effort rollback */ }
-        if (lastingRes.changed) {
-          try {
-            if (prevLastingBuf === null) { if (fs.existsSync(lastingFilePath)) fs.rmSync(lastingFilePath, { force: true }); }
-            else atomicWrite(lastingFilePath, prevLastingBuf.toString('utf8'));
-          } catch { /* best-effort rollback */ }
+
+        const clearStaleIds = new Set([...preTurnStaleIds, ...(finalParsed.keepMemos || [])]);
+        for (const cid of clearStaleIds) {
+          markExistingMemoStaleCleared(memoById.get(cid));
         }
+
+        if (deactivated.size > 0) {
+          for (const mB of activeMemos(memos)) {
+            if (mB.rev === rev || savedMemoIds.includes(mB.id)) continue;
+            const effBased = effectiveBasedOnOf(mB);
+            if (!effBased.length) continue;
+            const hitParents = effBased.filter((pid) => deactivated.has(pid));
+            if (!hitParents.length) continue;
+            const wasClearedThisTurn = mB.stale_cleared_at_rev === rev;
+            const prevCommittedStale = isObj(mB.stale) ? structuredClone(mB.stale) : null;
+            const prevChanges = (!wasClearedThisTurn && Array.isArray(mB.stale?.changes)) ? mB.stale.changes : [];
+            const byFrom = new Map(prevChanges.map((c) => [c.from, c]));
+            for (const pid of hitParents) {
+              const info = deactivated.get(pid);
+              byFrom.set(pid, { from: pid, kind: info.kind, by: info.by || null });
+            }
+            if (wasClearedThisTurn) delete mB.stale_cleared_at_rev;
+            mB.stale = {
+              at_rev: rev,
+              changes: [...byFrom.values()],
+              ...(prevCommittedStale ? { prev_stale: prevCommittedStale } : {}),
+            };
+            rewriteMemos = true;
+          }
+        }
+
+        // Only overwrite `snapToSave.lasting.direction` if THIS member's refresh actually applied/confirmed `direction`.
+        // If a peer changed `direction` concurrently while we were running (or we yielded via `direction_already`), keep
+        // `execSnap.lasting.direction` as our baseline so the next Deep-Thought turn explicitly reports the peer's change!
+        let snapToSave = execSnap;
+        if (lastingRes.state) {
+          const ownDirApplied = (lastingRes.applied || []).some((op) => ['direction_set', 'direction_reset', 'direction_same'].includes(op));
+          const postDir = ownDirApplied
+            ? (isObj(lastingRes.state.direction) && str(lastingRes.state.direction.text) ? str(lastingRes.state.direction.text) : DEFAULT_DIRECTION)
+            : (execSnap?.lasting?.direction || DEFAULT_DIRECTION);
+          const postIsDefault = ownDirApplied
+            ? !(isObj(lastingRes.state.direction) && str(lastingRes.state.direction.text))
+            : (execSnap?.lasting?.isDefaultDirection !== false);
+          const postStanding = Array.isArray(lastingRes.state.members?.[frozen.member]?.standing)
+            ? lastingRes.state.members[frozen.member].standing.map((it) => str(it?.text)).filter(Boolean)
+            : (execSnap?.lasting?.standing || []);
+          snapToSave = {
+            ...execSnap,
+            lasting: {
+              ...(execSnap?.lasting || {}),
+              direction: postDir,
+              isDefaultDirection: postIsDefault,
+              standing: postStanding,
+            },
+          };
+        }
+
+        const prevExchanges = Array.isArray(prevSession?.completed_exchanges) ? prevSession.completed_exchanges : [];
+        const cleanedUserTurn = stripEphemeralStrategyBlocks(sentTurn1);
+        const completedExchanges = finalAssistant
+          ? [...prevExchanges, { user: cleanedUserTurn, assistant: finalAssistant }].slice(-4)
+          : prevExchanges.slice(-4);
+
+        const itemOf = (...lists) => new Map(lists.flatMap(gearItems).map((g) => [g.id, str(g.item)]));
+        const stockItemOf = itemOf(gearDeep?.stock?.items), gearItemOf = itemOf(gearDeep?.new, gearDeep?.bag?.items, gearDeep?.stock?.items);
+        gearPieces = finalParsed.gear.filter((g) => gearItemOf.has(g.id)).map((g) => ({ id: g.id, item: gearItemOf.get(g.id), do: g.do, why: g.why || '' }));
+        stockKeep = finalParsed.gearStock.filter((g) => stockItemOf.has(g.id)).map((g) => ({ id: g.id, item: stockItemOf.get(g.id), n: g.n }));
+        gearDropped = [...finalParsed.gear.filter((g) => !gearItemOf.has(g.id)), ...finalParsed.gearStock.filter((g) => !stockItemOf.has(g.id))].map((g) => g.id);
+        const prevGearOut = Array.isArray(prevState?.gear_out) ? prevState.gear_out : [];
+        const gearOut = [
+          ...prevGearOut.filter((b) => b.at > (Number(gearDeep?.applied) || 0)),
+          ...(gearPieces.length || stockKeep.length || finalParsed.hasExplicitGearSets ? [{
+            at: Math.max(atMs, (prevGearOut.at(-1)?.at || 0) + 1), pieces: gearPieces,
+            ...(stockKeep.length ? { stock: { at: gearDeep.at, keep: stockKeep } } : {}),
+            ...(finalParsed.hasExplicitGearSets ? { sets: setsForMod(finalParsed.gearSets, itemNames) } : {}),
+          }] : []),
+        ];
+        const gearSeen = gearDeep ? { at: gearDeep.at, next: gearDeep.next } : (prevState?.gear_seen || null);
+
+        newAngle = finalParsed.exploreAngle?.v !== undefined ? { v: finalParsed.exploreAngle.v, at: Math.round(sceneMs), at_text: atText } : null;
+        badAngle = finalParsed.exploreAngle?.bad || '';
+        const sessionAngle = newAngle || prevState?.explore_angle || null;
+
+        const lastEventId = execEvents.length ? execEvents.at(-1).id : Math.max(frozen.maxEventId || 0, prevState?.last_event_id || 0);
+        const nextStateFields = {
+          rev,
+          last_refresh_ms: atMs,
+          latest_brief: latestBrief,
+          ...(gearSeen ? { gear_seen: gearSeen } : {}),
+          ...(gearOut.length ? { gear_out: gearOut } : {}),
+          ...(sessionAngle ? { explore_angle: sessionAngle } : {}),
+          ...(badAngle ? { explore_angle_bad: badAngle } : {}),
+          host_mentioned_keys: [...execHostMentioned],
+          last_event_id: lastEventId,
+          join_sess: frozen.joinSess,
+          ...(Number.isInteger(effectiveExpectedEndId) ? { session_end_id: effectiveExpectedEndId } : {}),
+          order_sig: frozen.orderSig,
+          ...(savedMemoSummaries.length ? { last_saved_memos: savedMemoSummaries } : {}),
+        };
+        const nextSession = {
+          v: 1, rev, way, model, sys_hash: sysHash, cli_session_id: cliSessionId,
+          last_call_ms: atMs, last_context_tokens: lastContextTokens,
+          last_cli_cost_usd: lastCliCost,
+          turn_count: Math.floor(newTurns.length / 2),
+          base_snapshot: snapToSave,
+          turns: isApiWay(way) ? newTurns : newTurns.slice(-16),
+          completed_exchanges: completedExchanges,
+          ...(cliDirty ? { force_fresh_next: true } : {}),
+        };
+
+        if (shouldAbortMidRefresh()) {
+          rollbackLastingNow();
+          return discardAsStale(compacted || recoveredFromResumeErr, lookupUsed, totalUsage, deltaCostUsd, lookupRoundsLog);
+        }
+
+        const allValidMemoIdsAfterTurn = new Set([...memoIds, ...savedMemoIds]);
+        commitRes = store.commitTurn(frozen.world, frozen.member, {
+          memos,
+          newMemoLines,
+          rewriteMemos,
+          hadUncommittedMemos,
+          hadCorruptMemos,
+          history,
+          newHistLine,
+          rewriteHistory,
+          hadUncommittedHistory,
+          hadCorruptHistory,
+          nextStateFields,
+          pausedOps: finalParsed.pausedWork || [],
+          snapshotPausedSeq,
+          validMemoIds: allValidMemoIdsAfterTurn,
+          atMs: sceneMs,
+          atText,
+          nextSession,
+          cliDirty,
+          takenMaxSeq,
+          lastingChanged: lastingRes.changed,
+          lastingFilePath,
+          prevLastingBuf,
+        });
+      } catch (preCommitErr) {
+        rollbackLastingNow();
+        throw preCommitErr;
+      }
+      if (!commitRes.ok) {
         if (resumedExistingCli || cliDirty) forceFreshNext.add(pk);
         markTouchedCliForRecovery();
         const streak = (failStreaks.get(pk) || 0) + 1;
         failStreaks.set(pk, streak);
         const schedule = [30_000, 120_000, 300_000];
         backoffUntil.set(pk, now() + schedule[Math.min(schedule.length - 1, streak - 1)]);
+        const errCode = commitRes.error || 'session_write';
         writeLog({
           world: frozen.world, member: frozen.member, sync, reasons: frozen.reasons, ok: false,
-          error: 'session_write', detail: String(e?.message || e).slice(0, 200), ms: now() - t0, usage: totalUsage, delta_cost_usd: deltaCostUsd,
+          error: errCode, detail: commitRes.detail || '', ms: now() - t0, usage: totalUsage, delta_cost_usd: deltaCostUsd,
         });
-        return { ok: false, error: 'session_write', detail: String(e?.message || e).slice(0, 200), ms: now() - t0 };
+        return { ok: false, error: errCode, detail: commitRes.detail || '', ms: now() - t0 };
       }
 
       failStreaks.delete(pk);
       backoffUntil.delete(pk);
-      consumePendingObs(frozen.world, frozen.member, takenMaxSeq);
 
       // If our concurrent `direction` proposal yielded to a peer (`direction_already`), preserve all verbatim host utterances
       // from this window plus a 1-line conflict notice (without 180-char front truncation) so the latest host instruction is never lost.
@@ -3038,7 +3329,7 @@ export function createStrategy({
           ? bufferedLines
           : extraDiskHostRaw.map((t) => `호스트 발화: "${t}"`);
         if (rawHostLinesToKeep.length > 0 || yd.ownHostAt > yd.peerHostAt) {
-          appendPendingObs(frozen.world, frozen.member, {
+          store.appendPendingObs(frozen.world, frozen.member, {
             hostSpeech: [
               ...rawHostLinesToKeep,
               `[공동 방향 동시 변경 재확인] 직전 점검 도중 동료(${yd.peerBy})가 공동 방향을 "${yd.peerText}"(으)로 먼저 저장해 내 변경안("${yd.proposed}")은 보류됨`,
@@ -3059,7 +3350,14 @@ export function createStrategy({
         stale_dropped: false,
         context_tokens: lastContextTokens, usage: totalUsage, delta_cost_usd: deltaCostUsd,
         recalled_memos: [], saved_memos: savedMemoIds,
+        ...(droppedMemoIds.length ? { dropped_memos: droppedMemoIds } : {}),
         ...(savedWatchIds.length ? { saved_watches: savedWatchIds } : {}),
+        ...(gearPieces.length ? { gear_saved: gearPieces.length } : {}),
+        ...(stockKeep.length ? { gear_stock_saved: stockKeep.length } : {}),
+        ...(finalParsed.hasExplicitGearSets ? { gear_sets_saved: Array.isArray(finalParsed.gearSets) ? finalParsed.gearSets.length : -1 } : {}),
+        ...(gearDropped.length ? { gear_dropped: gearDropped } : {}),
+        ...(newAngle ? { explore_angle: newAngle.v } : {}),
+        ...(badAngle ? { explore_angle_bad: badAngle } : {}),
         ...(lastingRes.applied?.length ? { lasting_applied: lastingRes.applied } : {}),
         brief_id: latestBrief?.id || null, brief_goal: latestBrief?.goal || '',
       });
@@ -3067,10 +3365,10 @@ export function createStrategy({
       return {
         ok: true, rev, ms: elapsedMs, compacted: compacted || recoveredFromResumeErr,
         lookupUsed, lookupRounds: lookupRoundsLog, stale: false, latestBrief,
-        savedMemos: savedMemoIds, savedWatches: savedWatchIds, recalledMemos: [], usage: totalUsage, deltaCostUsd,
+        savedMemos: savedMemoIds, droppedMemos: droppedMemoIds, savedWatches: savedWatchIds, recalledMemos: [], usage: totalUsage, deltaCostUsd,
       };
     } finally {
-      activeTakenSeq.delete(pk);
+      store.releasePendingSnapshot(frozen.world, frozen.member);
       inFlight.delete(pk);
     }
   }
@@ -3084,11 +3382,9 @@ export function createStrategy({
       const nextSpeech = frozen.currSnap?.recentHostSpeech || [];
       const mergedSpeech = [...new Set([...prevSpeech, ...nextSpeech])];
       const mergedRawHost = [...new Set([...(cur.latestInput?.turnHostRawTexts || []), ...(frozen.turnHostRawTexts || [])])];
-      const mergedModReasons = [...new Set([...(cur.latestInput?.modReasonTexts || []), ...(frozen.modReasonTexts || [])])];
       cur.latestInput = {
         ...frozen,
         turnHostRawTexts: mergedRawHost,
-        modReasonTexts: mergedModReasons,
         latestHostAtSec: Math.max(cur.latestInput?.latestHostAtSec || 0, frozen.latestHostAtSec || 0),
         currSnap: {
           ...frozen.currSnap,
@@ -3117,7 +3413,7 @@ export function createStrategy({
       };
       try {
         while (nextJob) {
-          if (!isOn(nextJob.member) || !isEntryReady(nextJob.member)) break;
+          if (!isOn(nextJob.member) || !(await ensureEntryReady(nextJob.member))) break;
           if ((backoffUntil.get(pk) || 0) > now()) break;
           if (isJobJoinStale(nextJob)) {
             const p = pending.get(pk);
@@ -3131,8 +3427,8 @@ export function createStrategy({
             break;
           }
           if (nextSigGoalId) {
-            const s = readJsonOr(sessionPath(nextJob.world, nextJob.member), null);
-            const curGoalId = s?.latest_brief?.id || null;
+            const ensGoal = store.ensureDurableState(nextJob.world, nextJob.member);
+            const curGoalId = ensGoal.ok ? (ensGoal.state?.latest_brief?.id || null) : null;
             // Expire `done`/`blocked` signals when the macro goal ID (`sN`) moved on, OR when the refresh that just completed
             // already handled the exact same `(goalId, signalKind)` while this duplicate signal was queued!
             const goalMovedOn = Boolean(curGoalId && curGoalId !== nextSigGoalId);
@@ -3225,44 +3521,135 @@ export function createStrategy({
   return {
     on: isOn,
     settings: modelEntryFor,
+    status: entryStatusFor,
     activeCliSessionIds,
     isBusy: (world, member) => busy.has(`${world}/${member}`),
     runOnce: executeRefresh,
     activeMemosFor: (world, member) => {
       if (!WORLD_RE.test(String(world || ''))) return [];
-      const sess = readJsonOr(sessionPath(world, member), null);
-      return activeMemos(readCommittedRows(memosPath(world, member), sess));
+      return activeMemos(store.readCommittedMemos(world, member));
     },
     keyLabel: (k) => keyLabel(k, game),
 
+    // The reply's `deep` for the mod: the list this member's deep thought last saw and its gear judgments newer than `applied` (the last batch the mod took).
+    // The explore angle goes with every reply as it stands now, also while the deep thought is on but could not be called.
+    deepReply({ world, member, applied = 0 }) {
+      if (!isOn(member) || !WORLD_RE.test(String(world || ''))) return { on: false };
+      const ens = store.ensureDurableState(world, member);
+      const state = ens.ok ? ens.state : null;
+      const angle = angleOf(state);
+      const explore = angle ? { explore_angle: angle } : {};
+      if (!isEntryReady(member)) return { on: false, ...explore };
+      const out = Array.isArray(state?.gear_out) ? state.gear_out.filter((b) => b.at > applied) : [];
+      return { on: true, ...(state?.gear_seen ? { seen: state.gear_seen } : {}), gear: out, ...explore };
+    },
+
+    // What the question of which way to explore (explore-dir.mjs) takes from this member's deep thought: its angle and its present course.
+    exploreHint({ world, member }) {
+      if (!isOn(member) || !WORLD_RE.test(String(world || ''))) return { on: false };
+      const ens = store.ensureDurableState(world, member);
+      const state = ens.ok ? ens.state : null;
+      return { on: true, angle: angleOf(state), goal: str(state?.latest_brief?.goal), why: str(state?.latest_brief?.why) };
+    },
+
     // Called inside /v1/plan before assemble(): always returns immediately (0 ms) so Surface never stalls waiting for Deep-Thought.
-    async beforePlan({ body, ctx, member }) {
+    async beforePlan({ body, ctx, side = null, member, memberName }) {
       const world = body?.world;
-      if (!isOn(member) || !WORLD_RE.test(String(world || '')) || !isEntryReady(member)) {
-        return { active: false, block: '', systemTail: '', omitProject: false, omitLasting: false, syncMs: 0 };
+      if (!isOn(member) || !WORLD_RE.test(String(world || '')) || !(await ensureEntryReady(member))) {
+        return { active: false, block: '', pausedLine: '', systemTail: '', omitProject: false, omitLasting: false, syncMs: 0 };
       }
       const pk = `${world}/${member}`;
       const report = body?.report || {};
+      const effMemberName = memberName || names?.[member] || DEFAULT_MEMBER_NAMES[member] || member;
 
-      const worldLasting = readLastingState(root, world).state;
+      const worldLasting = readWorldLasting(world);
       const hasUntriagedOrder = Array.isArray(report?.state?.work?.host_orders)
         && report.state.work.host_orders.some((o) => o && o.closed !== true && o.state === '받음');
       if (!hasUntriagedOrder) {
         latestOrderSigs.set(pk, orderSigOf(report, worldLasting, member));
       }
 
-      const session = readJsonOr(sessionPath(world, member), null);
       const jb = extractJoinBoundary(ctx?.store);
+      let curJoinSess = '';
+      let curSessionEndId = null;
       if (jb.hasStore) {
-        latestJoinState.set(pk, { joinSess: jb.joinSess || '0', sessionEndId: jb.sessionEndId });
+        curJoinSess = jb.joinSess || '0';
+        curSessionEndId = jb.sessionEndId;
+        latestJoinState.set(pk, { joinSess: curJoinSess, sessionEndId: curSessionEndId });
+      } else {
+        const tail = root ? readDiskJoinTail(path.join(root, world, member, 'events.jsonl')) : null;
+        const prevJoin = latestJoinState.get(pk);
+        if (tail) {
+          curJoinSess = tail.joinSess || prevJoin?.joinSess || '0';
+          curSessionEndId = Number.isInteger(tail.sessionEndId) ? tail.sessionEndId : (prevJoin?.sessionEndId ?? null);
+          latestJoinState.set(pk, { joinSess: curJoinSess, sessionEndId: curSessionEndId });
+        } else {
+          curJoinSess = prevJoin?.joinSess || '';
+          curSessionEndId = prevJoin?.sessionEndId ?? null;
+        }
       }
 
-      const brief = session?.latest_brief || null;
+      let pendingPlanResult = null;
+      const preSettleEns = store.ensureDurableState(world, member);
+      const pendingRepId = preSettleEns.ok && Array.isArray(preSettleEns.state?.paused_work)
+        ? preSettleEns.state.paused_work.find((it) => Number.isInteger(it?.pending_report))?.pending_report
+        : null;
+      if (Number.isInteger(pendingRepId) && Array.isArray(jb.allRows) && jb.allRows.length) {
+        for (let i = jb.allRows.length - 1; i >= 0; i--) {
+          const r = jb.allRows[i];
+          if (r?.kind === 'plan_result' && (r.report ?? r.d?.report) === pendingRepId) {
+            pendingPlanResult = r;
+            break;
+          }
+        }
+      }
+
+      const settled = store.settleAutoBookmark(world, member, { report, curJoinSess, curSessionEndId, planResult: pendingPlanResult });
+      const state = settled.state || null;
+
+      const trig = str(report?.wake?.trigger);
+      if (isAutonomousWork(report, effMemberName)) {
+        const hostName = ctx?.store?.meta?.()?.hostName || report?.state?.world?.host?.name || '';
+        const protectedNames = new Set([...(itemNames?.protectedNames?.(report) || []), hostName, effMemberName].filter(Boolean));
+        const translate = (text) => (itemNames?.enabled && text ? itemNames.translateText(text, { protectedNames }) : text);
+        lastAutoWorkByPk.set(pk, extractAutoWorkSnapshot(report, side, { reportId: body?.report_id, joinSess: curJoinSess, sessionEndId: curSessionEndId, translate }));
+      } else if (trig === 'host_goal') {
+        const prevAuto = lastAutoWorkByPk.get(pk);
+        if (prevAuto) {
+          const tl = Array.isArray(report?.timeline) ? report.timeline : [];
+          const selfSwitchedInTl = tl.some((ev) => {
+            if (ev?.kind !== 'my_decision') return false;
+            if (Number.isInteger(prevAuto.reportId) && Number.isInteger(ev.report) && ev.report < prevAuto.reportId) return false;
+            const dec = str(ev.decision).toLowerCase();
+            const what = str(ev.what).toLowerCase();
+            if (['keep', 'ask', 'talk-only', 'set-refused', 'hold-refuse'].includes(dec)) return false;
+            if (!dec && /^(?:keep|ask)\b/.test(what)) return false;
+            return true;
+          });
+          const selfSwitchedInStore = !selfSwitchedInTl && Array.isArray(jb.allRows) && jb.allRows.some((r) => {
+            if (r?.kind !== 'plan_result') return false;
+            const repNo = r.report ?? r.d?.report;
+            if (Number.isInteger(prevAuto.reportId) && Number.isInteger(repNo) && repNo < prevAuto.reportId) return false;
+            if (Number.isInteger(body?.report_id) && Number.isInteger(repNo) && repNo >= body.report_id) return false;
+            const res = str(r.result ?? r.d?.result).toLowerCase();
+            const dec = str(r.decision ?? r.d?.decision).toLowerCase();
+            return res === 'accepted' && (dec === 'set' || dec === 'hold');
+          });
+          if (selfSwitchedInTl || selfSwitchedInStore) {
+            lastAutoWorkByPk.delete(pk);
+          }
+        }
+      } else if (trig !== 'retry') {
+        lastAutoWorkByPk.delete(pk);
+      }
+
+      const brief = state?.latest_brief || null;
       const systemTail = renderSurfaceSystemTail(worldLasting, member);
       const block = renderStrategyBlock(brief);
-      const briefRev = brief?.brief_rev ?? brief?.rev ?? session?.rev ?? null;
+      const pausedLine = renderPausedSurfaceLine(state?.paused_work);
+      const briefRev = brief?.brief_rev ?? brief?.rev ?? state?.rev ?? null;
       const version = brief?.id ? `${brief.id}:${briefRev ?? 1}` : null;
-      return { active: true, systemTail, block, compactBlock: '', omitProject: true, omitLasting: true, syncMs: 0, briefId: brief?.id || null, briefRev, version };
+      return { active: true, systemTail, block, pausedLine, compactBlock: '', omitProject: true, omitLasting: true, syncMs: 0, briefId: brief?.id || null, briefRev, version };
     },
 
     // Called at the end of /v1/plan: buffers any host conversation, rejected plans, and blocked Surface searches for the
@@ -3288,7 +3675,7 @@ export function createStrategy({
         }
       }
 
-      const worldLasting = readLastingState(root, world).state;
+      const worldLasting = readWorldLasting(world);
       const curOrderSig = orderSigOf(report, worldLasting, member, { answeredIds });
       latestOrderSigs.set(pk, curOrderSig);
 
@@ -3316,12 +3703,13 @@ export function createStrategy({
 
       // Buffer timeline rejections & blocked Surface recalls even if this turn itself failed or we are in backoff,
       // so Deep-Thought never loses why a plan was rejected or why a search came up empty/unopened.
-      const { lines: timelineRejections, modReasons: turnModReasonTexts } = extractTimelineRejections(report, translate);
+      const timelineRejections = extractTimelineRejections(report, translate);
       const blockedRecalls = extractBlockedSurfaceRecalls(recallRounds, translate);
       const turnHostSpeech = [];
       const turnHostRawTexts = [];
       let answeredHostText = '';
       let latestHostAtSec = 0;
+      const reportNowSec = Math.round(asOfSec(body, recvAt));
       const tl = Array.isArray(report.timeline) ? report.timeline : [];
       if (accepted) {
         const rawHostOrders = Array.isArray(report?.state?.work?.host_orders) ? report.state.work.host_orders : [];
@@ -3334,7 +3722,7 @@ export function createStrategy({
           if (answeredIds.has(o.id)) {
             answeredTexts.push(oText);
             turnHostSpeech.push(`호스트 부탁 #${o.id}: "${oText}"`);
-            latestHostAtSec = Math.max(latestHostAtSec, Math.round(recvAt / 1000));
+            latestHostAtSec = Math.max(latestHostAtSec, reportNowSec);
           }
         }
         const hostChatsToMeTexts = [];
@@ -3343,7 +3731,7 @@ export function createStrategy({
             const cText = str(ev.text);
             turnHostRawTexts.push(cText);
             const agoSec = Number.isFinite(Number(ev.ago_s)) ? Math.max(0, Number(ev.ago_s)) : 0;
-            latestHostAtSec = Math.max(latestHostAtSec, Math.max(1, Math.round(recvAt / 1000) - agoSec));
+            latestHostAtSec = Math.max(latestHostAtSec, Math.max(1, reportNowSec - agoSec));
             const rec = classifyHostChatRecipient(ev);
             const line = rec.toOtherOnly
               ? `동료${rec.label ? `(${rec.label})` : ''}에게 한 호스트 채팅: "${cText}"`
@@ -3365,35 +3753,85 @@ export function createStrategy({
           turnHostSpeech.push(`현장 전달 메모: "${cut(strategySignal.note, 100)}"`);
         }
       }
-      if (turnHostSpeech.length || turnHostRawTexts.length || timelineRejections.length || turnModReasonTexts.length || blockedRecalls.length) {
-        appendPendingObs(world, member, {
+      if (turnHostSpeech.length || turnHostRawTexts.length || timelineRejections.length || blockedRecalls.length) {
+        store.appendPendingObs(world, member, {
           hostSpeech: turnHostSpeech,
           hostRawTexts: turnHostRawTexts,
           rejectedPlans: timelineRejections,
-          modReasonTexts: turnModReasonTexts,
           blockedRecalls,
         });
       }
 
       if (!accepted) return;
 
-      const waitUntil = backoffUntil.get(pk) || 0;
-      if (recvAt < waitUntil) return;
-
-      const session = readJsonOr(sessionPath(world, member), null);
-      const curBrief = session?.latest_brief || null;
-      const goalMatches = Boolean(stratId && curBrief?.id && stratId === curBrief.id);
-
       const jb = extractJoinBoundary(ctx?.store);
       const rows = jb.allRows;
       if (jb.hasStore) {
         latestJoinState.set(pk, { joinSess: jb.joinSess || '0', sessionEndId: jb.sessionEndId });
       }
-
-      const isBusyNow = busy.has(pk);
       const curJoinObj = latestJoinState.get(pk);
       const curJoinSess = rows.length ? String(rows.at(-1)?.sess || '0') : (curJoinObj?.joinSess || '0');
       const curSessionEndId = jb.hasStore ? jb.sessionEndId : (curJoinObj?.sessionEndId ?? 0);
+
+      const effMemberName = memberName || names?.[member] || DEFAULT_MEMBER_NAMES[member] || member;
+      const trig = report?.wake?.trigger;
+      const decision = str(answer?.decision);
+      const coopList = Array.isArray(answer?.coop) ? answer.coop : (isObj(answer?.coop) ? [answer.coop] : []);
+      const hasCoopAccept = decision === 'set' && coopList.some((c) => str(c?.op).toLowerCase() === 'accept');
+      const ordersValues = isObj(answer?.orders)
+        ? Object.values(answer.orders).map((v) => (typeof v === 'string' ? str(v).toLowerCase() : str(v?.state).toLowerCase()))
+        : [];
+      const hasOrderFollow = str(answer?.order).toLowerCase() === 'follow' || ordersValues.includes('follow');
+      const hasHostFollowSwitch = (decision === 'set' || decision === 'hold') && hasOrderFollow;
+      const prevAutoSnap = lastAutoWorkByPk.get(pk) || null;
+      const sameAutoJoin = prevAutoSnap
+        && (!prevAutoSnap.joinSess || !curJoinSess || prevAutoSnap.joinSess === curJoinSess)
+        && (!Number.isInteger(prevAutoSnap.sessionEndId) || prevAutoSnap.sessionEndId === curSessionEndId);
+      const hasHostGoalCmd = trig === 'host_goal' && Boolean(sameAutoJoin);
+
+      if (hasCoopAccept || hasHostFollowSwitch || hasHostGoalCmd) {
+        let sourceSnap = null;
+        let pendingReport = null;
+        let isHostGoalSource = false;
+        if (hasHostGoalCmd && !hasCoopAccept) {
+          sourceSnap = prevAutoSnap;
+          isHostGoalSource = true;
+        } else if (hasCoopAccept || hasHostFollowSwitch) {
+          if (isAutonomousWork(report, effMemberName)) {
+            sourceSnap = extractAutoWorkSnapshot(report, side, { reportId: body?.report_id, joinSess: curJoinSess, sessionEndId: curSessionEndId, translate });
+            pendingReport = Number.isInteger(body?.report_id) ? body.report_id : null;
+          }
+        }
+        if (sourceSnap && isDifferentTargetGoal(sourceSnap, answer, report, isHostGoalSource)) {
+          const sceneSec = Math.floor(asOfSec(body, recvAt));
+          store.recordAutoBookmark(world, member, {
+            title: sourceSnap.title,
+            progress: sourceSnap.progress,
+            next: sourceSnap.next,
+            why: hasCoopAccept ? '동료 협동 수락' : '호스트 부탁 우선 처리',
+            goalSig: sourceSnap.goalSig,
+            atMs: Math.round(sceneSec * 1000),
+            atText: clockAbs(sceneSec),
+            pendingReport,
+            joinSess: curJoinSess,
+            sessionEndId: curSessionEndId,
+          });
+          if (isHostGoalSource) lastAutoWorkByPk.delete(pk);
+        }
+      }
+
+      const waitUntil = backoffUntil.get(pk) || 0;
+      if (recvAt < waitUntil) return;
+
+      const ens = store.ensureDurableState(world, member);
+      if (!ens.ok) return;
+      const state = ens.state;
+      const sessRes = store.readSession(world, member);
+      const session = sessRes.ok ? sessRes.session : null;
+      const curBrief = state?.latest_brief || null;
+      const goalMatches = Boolean(stratId && curBrief?.id && stratId === curBrief.id);
+
+      const isBusyNow = busy.has(pk);
 
       // If a prior refresh entered backoff while signals/downs were queued in `pending`, resume them immediately on the FIRST
       // post-backoff `/v1/plan` turn using THIS turn's fresh `report` & `ctx` (dropping stale signals from old goals or joins).
@@ -3413,16 +3851,17 @@ export function createStrategy({
       const fly = isBusyNow ? inFlight.get(pk) : null;
       const baseEventId = isBusyNow
         ? (p ? (p.latestInput?.maxEventId ?? p.latestInput?.events?.at(-1)?.id ?? 0) : (fly?.lastEventId ?? 0))
-        : (session?.last_event_id || 0);
+        : (state?.last_event_id || 0);
       const downAlreadyQueued = isBusyNow && Boolean(p ? p.reasons.has('down') : fly?.hasDown);
 
       const reasons = [];
-      if (!isBusyNow && !session?.latest_brief) reasons.push('no_brief');
+      if (!isBusyNow && !state?.latest_brief) reasons.push('no_brief');
 
       const refreshMs = ((Number(uCfg().refreshMin) > 0 ? Number(uCfg().refreshMin) : 6)) * 60_000;
-      if (!isBusyNow && session?.last_call_ms && recvAt - session.last_call_ms >= refreshMs) reasons.push('periodic');
-
-      const trig = report?.wake?.trigger;
+      const lastRefreshMs = session?.last_call_ms ?? state?.last_refresh_ms ?? null;
+      if (!isBusyNow && (lastRefreshMs != null ? (recvAt - lastRefreshMs >= refreshMs) : Boolean(state?.latest_brief))) {
+        reasons.push('periodic');
+      }
       const curGoalId = stratId || curBrief?.id || '';
       const prevStall = stalledStreaks.get(pk);
       const sameStallScope = prevStall
@@ -3478,15 +3917,14 @@ export function createStrategy({
       const loIn = carriedLeftover?.latestInput;
       const mergedTurnSpeech = [...new Set([...(loIn?.currSnap?.recentHostSpeech || []), ...turnHostSpeech])];
       const mergedTurnRawHost = [...new Set([...(loIn?.turnHostRawTexts || []), ...turnHostRawTexts])];
-      const mergedTurnModReasons = [...new Set([...(loIn?.modReasonTexts || []), ...turnModReasonTexts])];
       const mergedHostAtSec = Math.max(loIn?.latestHostAtSec || 0, latestHostAtSec);
 
       const frozen = freezeStrategyInput({
-        ctx, side, game, itemNames, root, world, member, memberName, names, report, reportId: body.report_id, recvAt,
+        ctx, side, game, itemNames, root, world, member, memberName, names, report, reportId: body.report_id, reportUnix: body.report_unix, recvAt,
         reasons, answeredIds, recentHostSpeech: mergedTurnSpeech,
-        turnHostRawTexts: mergedTurnRawHost, turnModReasonTexts: mergedTurnModReasons,
+        turnHostRawTexts: mergedTurnRawHost,
         latestHostText: answeredHostText, latestHostAtSec: mergedHostAtSec,
-        sigGoalId, sigKind,
+        sigGoalId, sigKind, lastingEnabled: isLastingOn(),
       });
       scheduleBackground(frozen, { signalGoalId: sigGoalId, signalKind: sigKind });
     },

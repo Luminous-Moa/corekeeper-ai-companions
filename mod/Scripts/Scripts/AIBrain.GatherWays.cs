@@ -52,11 +52,9 @@ public static partial class AIBrain
         if (mem.Cache.TryGetValue(key, out var c) && now - c.at < WayCacheSeconds) return new RememberedWayJob(c.fact.Copy()) { Key = key };
         GatherPickDurability(server, player, out int dur, out _, out _, out _, out _);   // the craft side's K3 counts the spare picks a swap reaches too (line 1 the same as the gather script's)
         var ores = AIMemory.RememberedOres(pos, item, 0);   // nearest first
-        var veins = AIGatheringRules.Components(ores, v => v.o.ore.ToString(), v => v.p.x, v => v.p.y);
-        var veinOf = new Dictionary<int2, int>();
-        for (int vi = 0; vi < veins.Count; vi++) foreach (var v in veins[vi]) veinOf[v.p] = vi;
-        var all = new List<RememberedWayJob.Cand>();
-        foreach (var r in ores) all.Add(new RememberedWayJob.Cand { X = r.p.x, Y = r.p.y, Vein = veinOf.TryGetValue(r.p, out int vv) ? vv : -1, Seen = AIMemory.Ago(r.o.seenUnix) });
+        var veins = AIGatheringRules.ComponentIds(ores, v => (int)v.o.ore, v => v.p.x, v => v.p.y);
+        var all = new List<RememberedWayJob.Cand>(ores.Count);
+        for (int i = 0; i < ores.Count; i++) all.Add(new RememberedWayJob.Cand { X = ores[i].p.x, Y = ores[i].p.y, Vein = veins[i], Seen = AIMemory.Ago(ores[i].o.seenUnix) });
         var cands = RememberedWayJob.Begin(all, (x, y) => mem.Explosive.TryGetValue($"dig:{x},{y}", out float until) && now < until, (x, y) => AIWayLayer.Memory.PlanNoneRec(new int2(x, y)), DateTimeOffset.UtcNow.ToUnixTimeSeconds(), out var skipped);
         return new RememberedWayJob(cands, dur, GatherScriptParams.Default.WallTiles, skipped) { Key = key };
     }

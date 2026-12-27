@@ -15,7 +15,7 @@ public static class AIInventoryGoalForm
         if (!AIGoalKinds.TryWire(s.Do, out var kind) || (!AIGoalKinds.IsInventory(kind) && kind != GoalKind.Store)) return "가방·장비 목표가 아님";
         if (kind == GoalKind.Use) return UseForm(s);
         bool hasItem = !NoItem(s.Item);
-        if (kind != GoalKind.Unequip && kind != GoalKind.Store && !hasItem) return "품목을 지정해야 함";
+        if (kind != GoalKind.Unequip && kind != GoalKind.Store && !hasItem && s.GearSet == null) return "품목을 지정해야 함";
         if (kind == GoalKind.Unequip && !hasItem && string.IsNullOrEmpty(s.Where) && s.Slot < 0) return "벗을 품목이나 착용 슬롯을 지정해야 함";
         if (s.Keep < -1 || s.Keep > int.MaxValue || s.Slot < -1 || s.Slot > int.MaxValue) return "keep/slot 범위 밖";
         if (s.Keep >= 0 && kind != GoalKind.Store) return "keep은 보관 목표에서만 사용";
@@ -26,16 +26,27 @@ public static class AIInventoryGoalForm
         return null;
     }
 
+    // the gear set a step of any kind names: an equip with an item puts it into that set, with none it wears the set
+    public static string GearSetForm(PlanStep s)
+    {
+        if (s.GearSet == null && !s.GearSetInvalid) return null;
+        if (s.Do != AIGoalKinds.Of(GoalKind.Equip).WireName) return "set은 equip에서만 사용";
+        if (s.GearSetInvalid) return "set은 세팅 이름이어야 함";
+        return NoItem(s.Item) && (!string.IsNullOrEmpty(s.Where) || s.Slot >= 0) ? "세팅으로 갈아입기는 set만 받음" : null;
+    }
+
     public static string EquipTypeMismatch(string item)
         => $"'{item}'은(는) 착용 장비 칸에 장착할 수 없음 — 도구·무기는 equip이 아니라 hold(손에 들기)를 써야 함";
 
-    public const string UseFormError = "사용은 품목과 선택 슬롯, 한 번만";
-    // use: an item (a name; InvalidSelector is a non-string), an optional slot of 0 or more, a count left out or 1; nothing else
+    public const string UseFormError = "사용은 품목과 선택 슬롯·양의 정수 개수만";
+    public const string UseCountError = "use count는 생략하거나 1 이상의 정수여야 함";
+    // use: an item (a name; InvalidSelector is a non-string), an optional slot of 0 or more, a count left out or >= 1; nothing else
     private static string UseForm(PlanStep s)
     {
         string item = AILifeGoalForm.Text(s.Item);
         if (item == null || item == AILifeGoalForm.InvalidSelector) return UseFormError;
-        if (s.Slot < -1 || s.Count != -1 && s.Count != 1) return UseFormError;
+        if (s.Count != -1 && s.Count < 1) return UseCountError;
+        if (s.Slot < -1) return UseFormError;
         if (s.Keep != -1 || AILifeGoalForm.Text(s.Where) != null) return UseFormError;
         if (s.Slots != null || s.AllGiven || s.SlotsInvalid || s.AllInvalid) return UseFormError;
         return null;

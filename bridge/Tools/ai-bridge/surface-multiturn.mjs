@@ -4,15 +4,18 @@
 //   3. Mod application settlement (detects AIPlanner silent stale drops, partial rejections, and redelivered timelines).
 //   4. Same-session auxiliary rounds (recall, fail-recheck, role-check) and clean full reset on compaction or Opus goal change.
 //
-// Switch off (the default): zero files read/written, zero prompt bytes changed.
+// Enabled by default for supported ways across all 4 members; switch off via config surfaceMultiturn: false / { on: false }
+// or logs/surface-multiturn.off (when off: zero files read/written, zero prompt bytes changed).
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { clockAbs } from './memrender.mjs';
+import { bearingFromBase, extractReportBase } from './explore-dir.mjs';
 import { DEFAULT_DIRECTION } from './lasting.mjs';
 import { reportTurn } from './recall-loop.mjs';
 import { cutReport } from './select-report.mjs';
 import { splitBrief, addonText, slimBrief } from './select-brief.mjs';
+import { parseTileXY } from './strategy-watch.mjs';
 
 export const MARK_ON = 'surface-multiturn.on';
 export const MARK_OFF = 'surface-multiturn.off';
@@ -32,7 +35,6 @@ const isApiWay = (w) => w === 'anthropic-api' || w === 'openai-api' || w === 'ge
 const MULTITURN_GUIDE = [
   '- 멀티턴 세션 진행 방식: 세션의 첫 보고에는 4구역 전체 상태가 실리고, 이어지는 보고에는 그사이 일어난 사건(timeline)과 직전 보고 대비 달라진 상태·해제된 상태가 실린다.',
   '- 증분 보고에서 언급되지 않은 상태 칸은 직전 값 그대로이며, 해제되거나 사라진 상태 칸은 "없어짐(해제됨)"으로 표시된다(state.world.places의 광석·물은 가까운 항목만 실리므로 멀어진 항목은 "가까운 표시 목록 밖으로 밀려남"으로 구분된다).',
-  '- memory_index는 첫 보고에 전체가 실리고 이후 보고에는 새로 더해지거나 바뀐 목차 줄이 실린다.',
   '- 지난 답은 당시의 판단이며 실제 게임 적용 여부는 다음 보고의 timeline(my_decision·effects·answer_rejected)과 직전 답 정산 안내로 확인된다.',
 ].join('\n');
 
@@ -405,6 +407,12 @@ function diffBagSlots(prev, curr) {
   return { mode: 'patch', changed, cleared };
 }
 
+// The bag delta as it is shown: each slot in it with its item's grade.
+function gradedBagDelta(delta, gradedSlot) {
+  if (!delta) return delta;
+  return { ...delta, ...(delta.slots ? { slots: delta.slots.map(gradedSlot) } : {}), ...(delta.changed ? { changed: delta.changed.map(gradedSlot) } : {}) };
+}
+
 function applyBagSlotsDelta(prev, delta) {
   if (!delta) return prev ? structuredClone(prev) : null;
   if (delta.mode === 'cleared') return null;
@@ -590,19 +598,6 @@ export function applyStateDelta(prevCanonical, delta) {
   };
 }
 
-// Diffs memory_index lines so Turn 2..N carries only newly added or changed lines.
-export function diffMemoryIndex(prevIndex = '', currIndex = '') {
-  if (!currIndex) return prevIndex ? '[기억 목차] 이번 판단에서는 기억 목차 없음' : '';
-  if (!prevIndex) return currIndex;
-  const prevLines = new Set(String(prevIndex).split('\n').map((l) => l.trim()).filter(Boolean));
-  const added = String(currIndex).split('\n').filter((l) => {
-    const t = l.trim();
-    return t && !t.startsWith('memory_index') && !prevLines.has(t);
-  });
-  if (!added.length) return '';
-  return `memory_index 갱신분(직전 목차에서 새로 추가·변경된 줄):\n${added.join('\n')}`;
-}
-
 function formatTreePathLabel(p) {
   if (p.startsWith('body.')) return `state.${p}`;
   if (p.startsWith('world.')) return `state.${p}`;
@@ -613,6 +608,7 @@ function formatTreePathLabel(p) {
 function formatSlotLine(s) {
   const parts = [`[${s.slot}] ${s.item}×${s.count}`];
   if (s.variation) parts.push(`변형 ${s.variation}`);
+  if (s.grade) parts.push(s.grade);
   if (s.state) parts.push(s.state);
   if (s.usable) parts.push('usable:true');
   return parts.join(' · ');
@@ -641,6 +637,8 @@ export function renderStateDeltaSection(delta, { translate = (x) => x } = {}) {
     if (op.op === 'delete') {
       if (op.path === 'body.maintain_options') {
         changes.push(`- ${label}: 이번 보고에서는 정비 선택지 표 생략(장비 내구도는 equipment·bag_slots 그대로 유효)`);
+      } else if (op.path === 'body.reinforce_options') {
+        changes.push(`- ${label}: 이번 보고에서는 강화 목록 생략(본 기지 안이나 수리대 가까이에서, 재료가 있는 장비가 있을 때만 실림)`);
       } else {
         changes.push(`- ${label}: 없어짐(해제됨)`);
       }
@@ -733,6 +731,8 @@ export function renderStateDeltaSection(delta, { translate = (x) => x } = {}) {
       }
     }
   }
+
+  for (const line of delta.baseGrades || []) changes.push(`- ${line}`);
 
   // 6. places (coordinate-keyed on raw ObjectIDs, translated on display)
   if (delta.places) {
@@ -859,15 +859,154 @@ function summarizeDecision(answer) {
   return parts.join(' ');
 }
 
-export function renderSurfaceStrategyBlock(stratIn, { isFirstTurn = false, prevStratVersion = null } = {}) {
-  if (!stratIn?.active || !stratIn.block) return '';
-  const alignReplaced = stratIn.block.replace(
-    /"strategy_signal":\s*"done"\s*(?:또는\s*"blocked"|\|\s*"blocked"(?:\s*\|\s*"update")?)/,
-    '"strategy_align": "follow" | "detour" | "done" | "blocked"',
+export const MOVE_GOAL_DOS = new Set(['explore', 'goto', 'follow', 'hunt', 'recover_grave', 'home']);
+const MOVE_REPORT_TRIGGERS = new Set(['periodic', 'action_replan']);
+
+function formatMovePoint(base, xy) {
+  const b = bearingFromBase(base, xy[0], xy[1]);
+  if (b.dist === 0) return `기준점 0칸 (${xy[0]},${xy[1]})`;
+  return `${b.dir}(${b.angle}°) ${b.dist}칸 (${xy[0]},${xy[1]})`;
+}
+
+export function updateMoveTrack(prevTrack, {
+  report = null,
+  stock = null,
+  goal = null,
+  goalRev = null,
+  joinSess = '',
+  sessionEndId = 0,
+  prevJoinSess = undefined,
+  prevSessionEndId = undefined,
+  prevRawState = null,
+} = {}) {
+  const hasPrevBoundary = prevTrack != null || prevJoinSess !== undefined || prevSessionEndId !== undefined;
+  const effPrevJoin = prevTrack?.join_sess !== undefined ? prevTrack.join_sess : (prevJoinSess ?? '');
+  const effPrevEndId = prevTrack?.last_session_end_id !== undefined ? prevTrack.last_session_end_id : prevSessionEndId;
+  const joinChanged = hasPrevBoundary && (
+    (Boolean(effPrevJoin || joinSess) && effPrevJoin !== joinSess)
+    || (effPrevEndId !== undefined && effPrevEndId !== null && effPrevEndId !== sessionEndId)
   );
-  if (isFirstTurn) return alignReplaced;
+  const cleanPrev = joinChanged ? null : (isObj(prevTrack) ? prevTrack : null);
+  const prevSameJoinXY = joinChanged
+    ? null
+    : ((Array.isArray(cleanPrev?.last_xy) && cleanPrev.last_xy.length === 2 ? [cleanPrev.last_xy[0], cleanPrev.last_xy[1]] : null)
+      || parseTileXY(prevRawState?.state?.body?.me?.tile));
+
+  const currXY = parseTileXY(report?.state?.body?.me?.tile);
+  const g = goal?.known ? goal : null;
+  const goalDo = g ? str(g.now?.do || g.plan_now?.do).toLowerCase() : '';
+  const isMoveGoal = MOVE_GOAL_DOS.has(goalDo);
+  const trig = str(report?.wake?.trigger);
+
+  if (!currXY) {
+    return {
+      nextTrack: {
+        join_sess: joinSess || '',
+        last_session_end_id: sessionEndId ?? 0,
+        last_xy: prevSameJoinXY,
+        active: isMoveGoal ? (cleanPrev?.active ? structuredClone(cleanPrev.active) : null) : null,
+      },
+      line: '',
+    };
+  }
+
+  if (!isMoveGoal) {
+    return {
+      nextTrack: {
+        join_sess: joinSess || '',
+        last_session_end_id: sessionEndId ?? 0,
+        last_xy: [currXY[0], currXY[1]],
+        active: null,
+      },
+      line: '',
+    };
+  }
+
+  const base = extractReportBase(report, stock);
+  const normGoalRev = Number.isInteger(goalRev) ? goalRev : null;
+  const prevActive = isObj(cleanPrev?.active) ? cleanPrev.active : null;
+  const sameGoalRun = Boolean(
+    prevActive
+    && prevActive.do === goalDo
+    && prevActive.goal_rev === normGoalRev
+    && Array.isArray(prevActive.start) && prevActive.start.length === 2
+    && Array.isArray(prevActive.max) && prevActive.max.length === 2,
+  );
+
+  const startXY = sameGoalRun
+    ? [prevActive.start[0], prevActive.start[1]]
+    : (prevSameJoinXY ? [prevSameJoinXY[0], prevSameJoinXY[1]] : [currXY[0], currXY[1]]);
+  const comparePrevXY = sameGoalRun && Array.isArray(prevActive.prev) && prevActive.prev.length === 2
+    ? [prevActive.prev[0], prevActive.prev[1]]
+    : [startXY[0], startXY[1]];
+
+  const hypotOf = (pt) => Math.hypot(pt[0] - base.x, pt[1] - base.y);
+  const baseChanged = sameGoalRun && (
+    !Array.isArray(prevActive.base)
+    || prevActive.base.length !== 2
+    || prevActive.base[0] !== base.x
+    || prevActive.base[1] !== base.y
+  );
+  const maxCandidates = sameGoalRun
+    ? (baseChanged
+      ? [startXY, prevActive.max, ...(Array.isArray(prevActive.prev) && prevActive.prev.length === 2 ? [prevActive.prev] : []), currXY]
+      : [startXY, prevActive.max, currXY])
+    : [startXY, currXY];
+  let maxXY = [maxCandidates[0][0], maxCandidates[0][1]];
+  let maxDist = hypotOf(maxXY);
+  for (let i = 1; i < maxCandidates.length; i++) {
+    const cand = maxCandidates[i];
+    const d = hypotOf(cand);
+    if (d > maxDist) {
+      maxXY = [cand[0], cand[1]];
+      maxDist = d;
+    }
+  }
+
+  let line = '';
+  if (MOVE_REPORT_TRIGGERS.has(trig)) {
+    const currB = bearingFromBase(base, currXY[0], currXY[1]);
+    const prevB = bearingFromBase(base, comparePrevXY[0], comparePrevXY[1]);
+    const distDiff = currB.dist - prevB.dist;
+    const stepDisp = Math.round(Math.hypot(currXY[0] - comparePrevXY[0], currXY[1] - comparePrevXY[1]));
+    const deltaWords = distDiff < 0
+      ? `직전 보고보다 기준점 쪽으로 ${Math.abs(distDiff)}칸 가까워짐`
+      : distDiff > 0
+        ? `직전 보고보다 기준점에서 ${distDiff}칸 멀어짐`
+        : '직전 보고와 기준점 거리 같음';
+    const baseName = base.main ? '본 기지' : '코어';
+    line = `- 이동 경로 관측(기준: ${baseName} (${base.x},${base.y})): 목표 시작 ${formatMovePoint(base, startXY)} → 최대 도달 ${formatMovePoint(base, maxXY)} → 현재 ${formatMovePoint(base, currXY)} (${deltaWords}, 위치 변위 ${stepDisp}칸)`;
+  }
+
+  const nextTrack = {
+    join_sess: joinSess || '',
+    last_session_end_id: sessionEndId ?? 0,
+    last_xy: [currXY[0], currXY[1]],
+    active: {
+      goal_rev: normGoalRev,
+      do: goalDo,
+      base: [base.x, base.y],
+      start: startXY,
+      max: maxXY,
+      prev: [currXY[0], currXY[1]],
+    },
+  };
+  return { nextTrack, line };
+}
+
+export function renderSurfaceStrategyBlock(stratIn, { isFirstTurn = false, prevStratVersion = null } = {}) {
+  if (!stratIn?.active) return '';
+  const baseBlock = str(stratIn.block);
+  if (isFirstTurn) {
+    const pLine = str(stratIn.pausedLine);
+    if (baseBlock && pLine) return `${baseBlock}\n${pLine}`;
+    if (baseBlock) return baseBlock;
+    if (pLine) return `심층 생각:\n${pLine}`;
+    return '';
+  }
+  if (!baseBlock) return '';
   const changed = prevStratVersion !== stratIn.version;
-  if (changed) return `[방금 심층 생각이 새로 정리됨]\n${alignReplaced}`;
+  if (changed) return `[방금 심층 생각이 새로 정리됨]\n${baseBlock}`;
   return '';
 }
 
@@ -893,8 +1032,6 @@ export function createSurfaceMultiturn({
     const markOn = !!(logsDir && fs.existsSync(path.join(logsDir, MARK_ON)));
     const u = cfg?.surfaceMultiturn;
     if (!markOn && (u === false || u?.on === false)) return false;
-    const enabled = markOn || u === true || u?.on === true;
-    if (!enabled) return false;
     const members = Array.isArray(u?.members) ? u.members : DEFAULT_SURFACE_MEMBERS;
     if (!members.includes(member)) return false;
     const way = wayOverride || table?.characters?.[member]?.way || 'claude-cli';
@@ -909,26 +1046,9 @@ export function createSurfaceMultiturn({
     activeLastCall.set(`${world}/${member}`, false);
   }
 
-  // Prepares the fixed system prompt and Turn 1 baseline or Turn N delta for one /v1/plan request.
-  function prepareTurn({
-    body,
-    member,
-    memberName,
-    way,
-    hostName = '',
-    nowSec,
-    sw = { cut: true, facts: true },
-    cutForced = new Map(),
-    itemNames = null,
-    index = '',
-    prefetched = '',
-    searchNote = '',
-    facts = '',
-    stratIn = null,
-    lasting = '',
-    joinSess = '',
-    sessionEndId = 0,
-  }) {
+  // The conversation the next /v1/plan call of a member goes into: the stored session, the system prompt, and why a new one
+  // starts (rotateReason; '': the stored one goes on).
+  function sessionFor({ body, member, memberName, way, sw = { cut: true, facts: true }, itemNames = null, stratIn = null, joinSess = '', sessionEndId = 0 }) {
     const world = String(body?.world || '');
     const pk = `${world}/${member}`;
     const tMs = now();
@@ -946,15 +1066,14 @@ export function createSurfaceMultiturn({
     const maxTokens = Number(sCfg().maxContextTokens) > 0 ? Number(sCfg().maxContextTokens) : DEFAULT_MAX_CONTEXT_TOKENS;
     const maxTurns = Number(sCfg().maxTurns) > 0 ? Number(sCfg().maxTurns) : DEFAULT_MAX_TURNS;
 
-    const rawReport = withHostName(body?.report || {}, hostName);
-    const trig = rawReport.wake?.trigger || 'unknown';
+    const trig = body?.report?.wake?.trigger || 'unknown';
     const wasOff = activeLastCall.get(pk) === false;
     const currStratId = stratIn?.active ? (stratIn.briefId || null) : null;
     const stratGoalChanged = Boolean((currStratId || prev?.last_strat_id) && prev?.last_strat_id !== currStratId);
 
     let rotateReason = '';
     if (!prev || !prev.valid) rotateReason = prev ? (prev.invalid_reason || 'prev_invalid') : 'initial';
-    else if (forceRotateNext.has(pk)) { forceRotateNext.delete(pk); rotateReason = 'write_error_recovery'; }
+    else if (forceRotateNext.has(pk)) rotateReason = 'write_error_recovery';
     else if (prev.boot_id !== bootId) rotateReason = 'bridge_restarted';
     else if (wasOff) rotateReason = 'switch_reenabled';
     else if (trig === 'auto_on') rotateReason = 'auto_on_rejoin';
@@ -970,9 +1089,53 @@ export function createSurfaceMultiturn({
     else if ((prev.turn_count || 0) >= maxTurns) rotateReason = 'max_turns';
     else if (prev.last_call_ms && (tMs - prev.last_call_ms >= ttlGuardMs)) rotateReason = 'cache_ttl_expired';
     else if (!prev.prev_canonical) rotateReason = 'missing_canonical_state';
+    return { world, pk, tMs, prev, wasOff, system, sysHash, cacheTtl, trig, currStratId, rotateReason };
+  }
+
+  // Prepares the fixed system prompt and Turn 1 baseline or Turn N delta for one /v1/plan request. held: what the conversation
+  // holds before this turn (recall-loop.mjs contextMeter) — the tokens of its last call, the system text among them, or that text's
+  // characters when none are known.
+  function prepareTurn({
+    body,
+    member,
+    memberName,
+    way,
+    hostName = '',
+    nowSec,
+    sw = { cut: true, facts: true },
+    cutForced = new Map(),
+    itemNames = null,
+    stock = null,
+    goal = null,
+    externalMoveTrack = null,
+    prefetched = '',
+    searchNote = '',
+    facts = '',
+    stratIn = null,
+    lasting = '',
+    joinSess = '',
+    sessionEndId = 0,
+  }) {
+    const { world, pk, tMs, prev, wasOff, system, sysHash, cacheTtl, trig, currStratId, rotateReason } = sessionFor({ body, member, memberName, way, sw, itemNames, stratIn, joinSess, sessionEndId });
+    const rawReport = withHostName(body?.report || {}, hostName);
 
     const currExtracted = canonicalizeReportState(rawReport, { hostName });
     const settlement = settlePendingDecision(prev?.pending_decision || null, rawReport, prev?.last_timeline_ids || []);
+    const baseMoveTrack = (wasOff && isObj(externalMoveTrack))
+      ? externalMoveTrack
+      : (prev?.move_track || (isObj(externalMoveTrack) ? externalMoveTrack : null));
+    const moveRes = updateMoveTrack(baseMoveTrack, {
+      report: rawReport,
+      stock,
+      goal,
+      goalRev: body?.goal_rev,
+      joinSess,
+      sessionEndId,
+      prevJoinSess: baseMoveTrack?.join_sess ?? prev?.join_sess,
+      prevSessionEndId: baseMoveTrack?.last_session_end_id ?? prev?.last_session_end_id,
+      prevRawState: prev?.prev_raw_state || null,
+    });
+    const effectiveFacts = [facts, moveRes.line].filter(Boolean).join('\n');
 
     const protectedNames = itemNames?.enabled
       ? new Set([...itemNames.protectedNames(rawReport), hostName, memberName].filter(Boolean))
@@ -980,9 +1143,12 @@ export function createSurfaceMultiturn({
     const trText = (txt, protectQuotes = true) => (itemNames?.enabled && txt
       ? itemNames.translateText(txt, { protectedNames, protectQuotes })
       : txt);
-    const trReport = (rep) => (itemNames?.enabled && rep
-      ? itemNames.translateReport(rep, { protectedNames })
+    const trReport = (rep, baseLines = []) => (itemNames?.enabled && rep
+      ? itemNames.translateReport(rep, { protectedNames, baseLines })
       : rep);
+    // The base chests' grades as this conversation has been told them: from none in a new one, as before while the stock is not known.
+    const toldGrades = (!rotateReason && prev.base_grades) || {};
+    const baseGrades = currExtracted.canonical.baseStock ? itemNames?.baseGrades(stock) || toldGrades : {};
 
     const timeText = clockAbs(Math.floor(nowSec > 0 ? nowSec : tMs / 1000), true);
 
@@ -998,17 +1164,16 @@ export function createSurfaceMultiturn({
       };
       const headNotice = `[보고 시각: ${timeText} · 계기: ${trig} · 세션 기준 보고]`;
       const stratBlock = renderSurfaceStrategyBlock(stratIn, { isFirstTurn: true, prevStratVersion: null });
-      const displayBody = { ...body, report: trReport(baselineReport) };
+      const displayBody = { ...body, report: trReport(baselineReport, itemNames?.baseGradeLines({}, baseGrades)) };
       const topLead = stratIn?.active && stratBlock
         ? `${trText(stratBlock)}\n\n${trText(headNotice, false)}`
         : trText(headNotice, false);
       const baseParts = {
         lead: topLead,
         numberLast: true,
-        index: trText(index),
         prefetched: trText(prefetched),
         searchNote: trText(searchNote),
-        facts: trText(facts),
+        facts: trText(effectiveFacts),
         strategy: stratIn?.active ? '' : trText(stratBlock),
         lasting: stratIn?.active ? '' : lasting,
       };
@@ -1033,12 +1198,13 @@ export function createSurfaceMultiturn({
           ...stateDelta,
           work: { current: currDisp.work, cleared: stateDelta.work.cleared },
           treeOps: diffTree(prevDisp.tree, currDisp.tree, ''),
+          bagSlots: gradedBagDelta(stateDelta.bagSlots, itemNames.gradedSlot),
+          baseGrades: currExtracted.canonical.baseStock ? itemNames.baseGradeLines(toldGrades, baseGrades) : [],
         };
       }
       const deltaStateText = renderStateDeltaSection(displayDelta, {
         translate: (s) => trText(s, false),
       });
-      const indexDeltaText = diffMemoryIndex(prev.prev_index || '', index);
       const stratBlock = renderSurfaceStrategyBlock(stratIn, {
         isFirstTurn: false,
         prevStratVersion: prev.last_strat_version || null,
@@ -1066,8 +1232,7 @@ export function createSurfaceMultiturn({
         ...(stratIn?.active && stratBlock ? [trText(stratBlock)] : []),
         `이번 구간 사건(timeline JSON, ${displayTimeline.length}건):\n${JSON.stringify(displayTimeline)}`,
         deltaStateText,
-        ...(facts ? [trText(facts)] : []),
-        ...(indexDeltaText ? [trText(indexDeltaText)] : []),
+        ...(effectiveFacts ? [trText(effectiveFacts)] : []),
         ...(prefetched ? [trText(prefetched)] : []),
         ...(searchNote ? [trText(searchNote)] : []),
         ...(!stratIn?.active && stratBlock ? [trText(stratBlock)] : []),
@@ -1077,6 +1242,7 @@ export function createSurfaceMultiturn({
       turnText = sections.join('\n\n');
     }
 
+    const prevContextTokens = !isFresh && Number(prev?.last_context_tokens) > 0 ? prev.last_context_tokens : 0;
     const surfaceSessionId = isFresh ? crypto.randomUUID() : (prev?.surface_session_id || crypto.randomUUID());
     const recoverySessionId = crypto.randomUUID();
     return {
@@ -1100,10 +1266,12 @@ export function createSurfaceMultiturn({
       resumeId: isFresh ? '' : (prev?.cli_session_id || ''),
       priorApiMessages: isFresh ? [] : structuredClone(prev?.api_messages || []),
       prevCliCostUsd: (!isFresh && typeof prev?.last_cli_cost_usd === 'number') ? prev.last_cli_cost_usd : 0,
-      prevContextTokens: (!isFresh && Number(prev?.last_context_tokens) > 0) ? prev.last_context_tokens : 0,
+      prevContextTokens,
+      held: { tokens: prevContextTokens, chars: prevContextTokens ? 0 : system.length },
       currCanonical: currExtracted.canonical,
       currRawState: { state: rawReport.state, ...(rawReport.recent?.ended !== undefined ? { recent: { ended: rawReport.recent.ended } } : {}) },
-      currIndex: index,
+      moveTrack: moveRes.nextTrack,
+      baseGrades,
       stateDelta,
       settlement,
       joinSess,
@@ -1127,7 +1295,6 @@ export function createSurfaceMultiturn({
     recoveredFresh = false,
     anyCallFailed = false,
     reaskFellBackToFirst = false,
-    reaskNoTime = false,
     reaskSayDiscarded = false,
     peerFailRecheckShown = false,
     aborted = false,
@@ -1156,8 +1323,9 @@ export function createSurfaceMultiturn({
         last_session_end_id: prep.sessionEndId,
         pending_decision: null,
         last_timeline_ids: prep.settlement.timelineIds,
+        ...(prep.moveTrack ? { move_track: prep.moveTrack } : {}),
       };
-      try { atomicWrite(sFile, `${JSON.stringify(invalidState, null, 1)}\n`); }
+      try { atomicWrite(sFile, `${JSON.stringify(invalidState, null, 1)}\n`); forceRotateNext.delete(prep.pk); }
       catch (e) { forceRotateNext.add(prep.pk); console.error(`surface-multiturn write failed: ${String(e?.message || e).slice(0, 160)}`); }
       return {
         turn_idx: prep.turnIdx,
@@ -1195,7 +1363,8 @@ export function createSurfaceMultiturn({
       last_strat_version: prep.stratVersion,
       prev_canonical: prep.currCanonical,
       prev_raw_state: prep.currRawState,
-      prev_index: prep.currIndex,
+      ...(prep.moveTrack ? { move_track: prep.moveTrack } : {}),
+      base_grades: prep.baseGrades,
       last_timeline_ids: prep.settlement.timelineIds,
       pending_decision: accepted && answer ? {
         reportId: report?.report_id,
@@ -1205,12 +1374,12 @@ export function createSurfaceMultiturn({
         summary,
       } : null,
       adopt_notice: reaskFellBackToFirst
-        ? `[직전 판단 참고] 보고 #${report?.report_id}의 재확인 호출이 ${reaskNoTime ? '남은 시간이 부족해 생략되어' : (anyCallFailed ? '실패·시간초과로 끝나' : '형식에 맞지 않아')} ${reaskSayDiscarded ? `앞선 행동(${summary})만 채택되고 첫 답의 say는 전달되지 않았다.` : `앞선 답(${summary})이 최종 채택되었다.`}`
+        ? `[직전 판단 참고] 보고 #${report?.report_id}의 재확인 호출이 ${anyCallFailed ? '실패·시간초과로 끝나' : '형식에 맞지 않아'} ${reaskSayDiscarded ? `앞선 행동(${summary})만 채택되고 첫 답의 say는 전달되지 않았다.` : `앞선 답(${summary})이 최종 채택되었다.`}`
         : '',
       rotate_next: scheduleRotate,
       rotate_reason: scheduleReason,
     };
-    try { atomicWrite(sFile, `${JSON.stringify(nextState, null, 1)}\n`); }
+    try { atomicWrite(sFile, `${JSON.stringify(nextState, null, 1)}\n`); forceRotateNext.delete(prep.pk); }
     catch (e) { forceRotateNext.add(prep.pk); console.error(`surface-multiturn write failed: ${String(e?.message || e).slice(0, 160)}`); }
 
     return {

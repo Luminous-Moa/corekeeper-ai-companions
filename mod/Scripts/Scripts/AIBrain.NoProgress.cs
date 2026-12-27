@@ -29,14 +29,36 @@ public static partial class AIBrain
         {
             if (DestApproachOn && DestApproachWalkOnly) return false;
             if (DestApproachOn && !DestApproachWalkOnly) return AINoProgress.DigOutWanted(NoProgressNow, Goal.kind, true);
-            return AINoProgress.DigOutWanted(NoProgressNow, Goal.kind);
+            bool followOffScreen = Goal.kind == GoalKind.Follow && _buildingJob != null
+                && _buildingJob.FollowHost.Known && !_buildingJob.FollowHost.Visible && !_buildingJob.FollowHost.Near;
+            return AINoProgress.DigOutWanted(NoProgressNow, Goal.kind, followOffScreen);
         }
     }
 
     private static NoProgressFacts NpFacts(World server, Entity player)
     {
-        var f = new NoProgressFacts { goalRev = AIGoals.GoalRevision, goalKind = Goal.IsReal ? Goal.kind : GoalKind.None,
-            goalItem = Goal.IsReal && Goal.item != ObjectID.None ? Goal.item.ToString() : "", inCombat = S._inCombat || AICombatChoices.On, at = Time.realtimeSinceStartup };
+        var kind = Goal.IsReal ? Goal.kind : GoalKind.None;
+        bool followOffScreen = false;
+        if (kind == GoalKind.Follow)
+        {
+            try
+            {
+                if (_buildingJob != null && (_buildingJob.FollowHost.Known || !_buildingJob.FollowHost.Alive))
+                    followOffScreen = _buildingJob.FollowHost.Known && !_buildingJob.FollowHost.Visible && !_buildingJob.FollowHost.Near;
+                else if (AITeammates.Target(server, player, Goal.where ?? "", out Entity te, out float3 tpos, out _, out _, out _, out _)
+                    && AITeammates.IsTargetAlive(server, te))
+                {
+                    float3 mePos = AIBody.Pos(server, player);
+                    bool visible = AIVision.CanSee(mePos, tpos.xz);
+                    bool near = visible && AIRunGate.HostWatch(true, true, math.distance(mePos.xz, tpos.xz));
+                    followOffScreen = !visible && !near;
+                }
+            }
+            catch { followOffScreen = false; }
+        }
+        var f = new NoProgressFacts { goalRev = AIGoals.GoalRevision, goalKind = kind,
+            goalItem = Goal.IsReal && Goal.item != ObjectID.None ? Goal.item.ToString() : "", inCombat = S._inCombat || AICombatChoices.On, at = Time.realtimeSinceStartup,
+            followOffScreen = followOffScreen };
         try
         {
             var bag = new Dictionary<string, int>(StringComparer.Ordinal);
@@ -90,7 +112,8 @@ public static partial class AIBrain
     private static void NpWatchObserveCombat(float now)
     {
         var kind = Goal.IsReal ? Goal.kind : GoalKind.None;
-        if (!AINoProgress.Watched(kind)) return;
+        bool followHold = kind == GoalKind.Follow && (NpWatch.Count > 0 || NpWatch.Held);
+        if (!AINoProgress.Watched(kind, followHold)) return;
         try
         {
             NpWatch.Observe(new NoProgressFacts
@@ -100,6 +123,7 @@ public static partial class AIBrain
                 goalItem = Goal.IsReal && Goal.item != ObjectID.None ? Goal.item.ToString() : "",
                 inCombat = true,
                 at = now,
+                followOffScreen = followHold,
             });
         }
         catch (Exception e) { AIPlayerSpikeMod.LogError("brain: no-progress combat observe failed", e); }

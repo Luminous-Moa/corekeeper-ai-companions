@@ -193,6 +193,7 @@ export function readStock(stock) {
         tableLive: typeof x.table_live === 'boolean' ? x.table_live : false,
         tableStale: typeof x.table_stale === 'boolean' ? x.table_stale : false,
         promptVisible: typeof x.prompt_visible === 'boolean' ? x.prompt_visible : true,
+        bossReward: Boolean(x.boss_reward),
         role: parseRole(x.role),
         items: parseItemsObj(x.items),
       }));

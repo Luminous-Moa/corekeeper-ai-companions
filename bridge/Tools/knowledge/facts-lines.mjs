@@ -281,7 +281,8 @@ export const GROUPS = {
       followObject: ['따라다니는 것', { t: 'obj', dev: 1 }], followDistance: ['따라가는 거리', { u: '칸', dev: 1 }] }],
     ['체력', null, { maxHealth: '최대(보통 난이도)', maxHealthHard: '어려움', maxHealthCasual: '캐주얼', healthRegenPercentPerFiveSec: ['5초마다 최대 체력의 이만큼 회복', { u: '%', omit: 0 }], healthRegenDelayAfterCombatSec: '전투가 끝나고 회복 시작까지',
       healthRegenInCombat: '전투 중에도 회복', healthPerPlayerScaling: ['인원이 늘 때 체력 증가 반영 비율', { t: 'x' }] },
-      { pre: (b) => (b.healthRegenPercentPerFiveSec ? b : { ...b, healthRegenDelayAfterCombatSec: null, healthRegenInCombat: null }) }],
+      // a creature's largest health is said by kg.mjs healthText alone: these four are the developer's
+      { pre: (b, C) => ({ ...b, ...(b.healthRegenPercentPerFiveSec ? {} : { healthRegenDelayAfterCombatSec: null, healthRegenInCombat: null }), ...(C.view && C.type === 'Creature' ? { maxHealth: null, maxHealthHard: null, maxHealthCasual: null, healthPerPlayerScaling: null } : {}) }) }],
     ['받는 피해', null, { damageReduction: ['맞을 때마다 깎이는 피해', { omit: 0 }], maxDamagePerHit: '한 번에 받는 피해 상한(폭발 피해에는 적용되지 않음)', _capLifts: '돌진형이라 기절 중이거나 돌진이 부딪힌 동안은 이 상한이 풀림', minDamagePerHit: ['한 번에 받는 피해 하한', { omit: 0 }],
       reductionIgnoredWhenDrilled: '드릴 피해에는 감소 없음', immuneToRangedDamage: '원거리 공격은 피해 0', cantBeAttackedByNonPlayers: '플레이어 것이 아닌 공격은 맞지 않음', _firstFrameOnly: ['공격 불가 표지는 생긴 뒤 한 프레임뿐', D],
       nonHittable: '플레이어의 거리 기반 겨냥 대상에서 빠짐' },
@@ -540,7 +541,7 @@ export function labelCount() {
 
 // ---------------------------------------------------------------- a node's lines
 
-const VARIANT_MAX = { view: 6, dev: 24 };
+const VARIANT_MAX_DEV = 24;
 
 // g, k: the graph and the node key. view: the character's open view or null. condText(c, v, d): kg.condText bound to g.
 export function factLines(g, k, view, { condText }) {
@@ -575,9 +576,9 @@ export function factLines(g, k, view, { condText }) {
     if (diff.length) vl.push(`변종 ${vr}(기본과 다른 줄): ${diff.join(' / ')}`);
     else if (!view) vl.push(`변종 ${vr}: 기본과 같음`);
   }
-  const max = view ? VARIANT_MAX.view : VARIANT_MAX.dev;
+  const max = view ? Infinity : VARIANT_MAX_DEV;
   lines.push(...vl.slice(0, max));
-  if (vl.length > max) lines.push(`(변종·원본 줄 ${vl.length - max}개 더${view ? '' : ': facts.mjs로 봄'})`);
+  if (vl.length > max) lines.push(`(변종·원본 줄 ${vl.length - max}개 더: facts.mjs로 봄)`);
   if (!view) {
     if (n.gaps?.length) lines.push(`미해결(개발자 시점): ${[...new Set(n.gaps.map(([b, vr, r]) => `${BUNDLE_KO[b]}${vr ? ` 변종 ${vr}` : ''} ${r}`))].join(', ')}`);
     const src = [...new Set(Object.values(n.factSrc || {}))];

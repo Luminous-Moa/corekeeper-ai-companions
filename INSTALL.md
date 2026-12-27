@@ -77,10 +77,10 @@
 ## 9. API 키 [사용자에게 넘김] (선택, 표에 API 방식이 있을 때)
 - 전할 말: "새 PowerShell 창에서 아래를 실행하고 키를 붙여 넣어 주세요.
   `& "<BRIDGE_DIR>\setup.cmd" key anthropic`" (OpenAI 키면 끝을 `key openai`, Gemini 키면 `key gemini`로; `<BRIDGE_DIR>`을 실제 경로로 채워 전달)
-- 확인: `SETUP status` → `키 있음`
+- 확인: `SETUP status` → `키 있음` (브리지가 이미 켜져 있다면 키 저장 후 브리지를 다시 시작해야 적용된다)
 
 ## 10. Celeris 키 [사용자에게 넘김] (선택)
-- 전할 말: "새 PowerShell 창에서 `& "<BRIDGE_DIR>\setup.cmd" key celeris`를 실행해 주세요." 키가 없으면 이 단계는 건너뛴다. 키가 없어도 오류나 채팅 경고 없이 기억 검색을 진행한다.
+- 전할 말: "새 PowerShell 창에서 `& "<BRIDGE_DIR>\setup.cmd" key celeris`를 실행해 주세요." 키가 없으면 이 단계는 건너뛴다. 키가 없어도 오류나 채팅 경고 없이 기억 검색을 진행한다. (키를 입력하면 보조 판정 시 호스트의 말과 이름이 `inference.celeris.ai`로 전송될 수 있다.)
 
 ## 11. 브리지 켜기 [사용자에게 넘김]
 - 전할 말: "새 PowerShell 창에서 `& "<BRIDGE_DIR>\start-bridge.cmd"`를 실행하고 게임을 하는 동안 그 창을 켜 두세요." *(에이전트는 `<BRIDGE_DIR>`을 실제 경로로 채워 전달)*
@@ -108,7 +108,7 @@
 ### 필수 안내사항
 - **게임을 다시 켤 때**: 플레이할 때마다 먼저 `start-bridge.cmd` 창을 켜 둔 상태에서 호스트로 월드에 들어가 `/ai ... on`으로 AI를 부른다(바탕화면에 `<BRIDGE_DIR>\start-bridge.cmd` 바로가기를 만들어 두면 편하다). 브리지 창을 닫으면 AI 판단이 멈춘다.
 - **업데이트 방법**: 스팀 창작마당 구독자는 스팀이 모드를 업데이트할 때 **브리지 파일도 자동으로 함께 최신화**되므로 브리지 ZIP을 다시 받을 필요가 없다(브리지 창이 켜져 있었다면 한 번 껐다 켜기만 하면 반영). 이전 토큰 기반 버전에서 업데이트한 `claude-cli` 사용자는 일반 PowerShell 창에서 `& "<BRIDGE_DIR>\setup.cmd" login claude`를 한 번 다시 실행(예전 `claude_token` 자동 정리)하고 브리지를 재시작해야 한다.
-- **데이터·비용**: 제작자 중계 서버는 없으며, 내 PC(`127.0.0.1`)에서 사용자가 선택한 AI 서비스(Anthropic / OpenAI / Google 등)로 직접 전송된다. 구독 한도·API 비용은 본인 계정에 부과된다. Claude 구독 CLI(`claude-cli`) 로그인 시에는 Anthropic 공식 Claude Code CLI의 기본 동작에 따라 로그인한 Claude 계정 이메일이 Anthropic 요청 문맥에 포함될 수 있다.
+- **데이터·비용**: 제작자 중계 서버는 없으며, 내 PC(`127.0.0.1`)에서 사용자가 선택한 AI 서비스(Anthropic / OpenAI / Google, 및 선택적 Celeris 키 설정 시 `inference.celeris.ai`)로 직접 전송된다. 구독 한도·API 비용은 본인 계정에 부과된다. Claude 구독 CLI(`claude-cli`) 로그인 시에는 Anthropic 공식 Claude Code CLI의 기본 동작에 따라 로그인한 Claude 계정 이메일이 Anthropic 요청 문맥에 포함될 수 있다.
 - **채팅 기록 범위**: `@이름` 또는 `@모두` 멘션이 붙은 채팅만 AI를 즉시 호출한다. 멘션 없는 일반 채팅은 바로 호출하지 않지만, AI가 월드에 있는 동안 들은 내용은 로컬 기억 DB(`memory.sqlite`)에 저장되어 이후 기억 검색 시 선택한 AI 서비스로 전달될 수 있다.
 
 ### 기본 이용 방법

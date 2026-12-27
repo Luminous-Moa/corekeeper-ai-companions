@@ -45,7 +45,7 @@ public sealed partial class CombatScriptSkill
         return v != null && (v.phase == ChargePhase.Anticipation || v.phase == ChargePhase.Charging);
     }
 
-    private BodyInput CommitFight(World server, Entity player, float now, AICombatSense.Reads sense, AICombatSense.Foe target, ChargeView v, int chargeN, EatOut eat, bool handReady, float swingLeft, float swingLen, bool hurt)
+    private BodyInput CommitFight(World server, Entity player, float now, AICombatSense.Reads sense, AICombatSense.Foe target, ChargeView v, int chargeN, EatOut eat, bool handReady, float swingLeft, float swingLen, bool hurt, bool safeCombat = false)
     {
         var CP = CommitProfileOf(target);
         var em = server.EntityManager;
@@ -61,7 +61,8 @@ public sealed partial class CombatScriptSkill
         {
             Now = now, Me = new V2(sense.Me.x, sense.Me.z), HasTarget = true, Foe = new V2(target.Pos.x, target.Pos.z), View = v, ChargeN = chargeN,
             CapOff = v != null && v.capOff, Ground = GroundNow(server, player, sense, now), HandReady = handReady && !fleePending, HurtNow = hurt,
-            Mode = (_st.HoldNoStrike || fleePending) ? CommitMode.Rest : CommitMode.Fight, FoeId = target.E.Index,
+            Mode = (_st.HoldNoStrike || fleePending || safeCombat) ? CommitMode.Rest : CommitMode.Fight, SafeRetreat = safeCombat, FoeId = target.E.Index,
+            SwingReachOverride = _st.BareHand ? CombatScriptParams.Default.BareHandSwingReach : 0f,
         };
         if (_st.RangedKiteOnly) ci.Mode = CommitMode.Rest;
         var m = _st.CommitBody;
@@ -115,7 +116,7 @@ public sealed partial class CombatScriptSkill
             _cmPunishSwings = 0; _cmDmg.Clear(); m.ArriveVuln = -1f; m.StartDist = -1f; m.WindowOnRelocate = false;
         }
         // 제안 7 (정함): no open spot — run away from this fight (a non-health leave; no way to run: fight on, the count starts over)
-        if (o.NoPlace)
+        if (o.NoPlace && !_st.BaseFight)
         {
             if (_st.GuardOnly) return HandleGuardApproachFail(server, player, sense, target, "피할 수 없는 자리: " + o.RelWhy, now, allowAltDetour: false);
             if (_st.RangedKiteOnly && TryKiteBreakLeave(server, player, sense, target, "원거리 카이팅 돌진 회피 공간 없음 — " + o.RelWhy, weaponLost: false, now, out var kiteOut))
@@ -157,10 +158,11 @@ public sealed partial class CombatScriptSkill
         if (math.lengthsq(want) > 1e-6f)
         {
             bi.move = (o.State == CommitBodyState.Close && !_st.RangedKiteOnly)
-                ? WalkToAttack(server, player, sense, target, want, CP.SwingReach, now, 5)
+                ? WalkToAttack(server, player, sense, target, want, _st.BareHand ? CombatScriptParams.Default.BareHandSwingReach : CP.SwingReach, now, 5)
                 : Walk(server, player, sense, want, now, o.DodgeKind == "side" ? 3 : 5);
         }
         else StopWalk();
+        ApplyLiveRangeOverFinal(server, player, sense, target, now, "commit", o.Dodge, ref bi);
         return bi;
     }
 

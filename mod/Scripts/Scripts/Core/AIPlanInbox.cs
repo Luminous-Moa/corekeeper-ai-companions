@@ -37,6 +37,7 @@ public sealed class PlanInbox
             case "smelt_overlap": return 1;   // 제련 겹침 (검수 중1): any other trigger wins over it; its words ride on that report (OverlapAlert)
             case "station_taken": return 1;   // 시설 계획 겹침: any other trigger wins over it; its words are in last_answer_rejected already
             case "coop_update": return 1;     // 협력 게시판: any other trigger wins over it; pending alerts ride on that report (CoopAlert)
+            case "grave_pickup": return 1;
             default: return 2;
         }
     }

@@ -5,7 +5,6 @@ import { readSide, markSide } from './sidefacts.mjs';
 export const VITALS_FACTS_V = 1;
 
 const isPair = (a) => Array.isArray(a) && a.length === 2 && Number.isFinite(a[0]) && Number.isFinite(a[1]);
-const isIntPair = (a) => Array.isArray(a) && a.length === 2 && Number.isInteger(a[0]) && Number.isInteger(a[1]);
 const int32 = (n) => Number.isInteger(n) && n >= -2147483648 && n <= 2147483647;
 
 function supplyList(rows, complete, bag) {
@@ -124,41 +123,4 @@ export function downsNearFromVitals(vf, { radius = 6, hours = 24, trigger = '' }
     tied,
     idx: (recent.length >= 2 ? recent : near).map((p) => p.i),
   };
-}
-
-export function openGraves(vf) {
-  if (!vf?.known || !Array.isArray(vf.losses)) return [];
-  const out = [];
-  for (const l of vf.losses) {
-    const g = l?.grave;
-    if (!g || !g.found || g.gone || !isPair(g.at)) continue;
-    out.push({
-      at: `tile:${Math.round(g.at[0])},${Math.round(g.at[1])}`,
-      itemsCount: Number.isInteger(l.items_count) && l.items_count >= 0 ? l.items_count : 0,
-    });
-  }
-  return out;
-}
-
-export function lastFightEnemy(vf) {
-  if (!vf?.known || !Array.isArray(vf.fights) || !vf.fights.length) return '';
-  const f = vf.fights[vf.fights.length - 1];
-  if (typeof f?.top_enemy === 'string' && f.top_enemy) return f.top_enemy;
-  if (f?.enemies && typeof f.enemies === 'object') {
-    for (const k of Object.keys(f.enemies)) if (k) return k;
-  }
-  return '';
-}
-
-export function lastFellTile(vf) {
-  if (!vf?.known || !Array.isArray(vf.losses) || !vf.losses.length) return '';
-  const l = vf.losses[vf.losses.length - 1];
-  if (!isIntPair(l?.fell)) return '';
-  return `tile:${l.fell[0]},${l.fell[1]}`;
-}
-
-export function lastDownKiller(vf) {
-  if (!vf?.known || !Array.isArray(vf.downs) || !vf.downs.length) return '';
-  const d = vf.downs[vf.downs.length - 1];
-  return typeof d?.killer === 'string' ? d.killer : '';
 }

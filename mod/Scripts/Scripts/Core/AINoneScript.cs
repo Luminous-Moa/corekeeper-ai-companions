@@ -118,7 +118,7 @@ public sealed class NoneIssueState : StepScriptState
             if (r == null || (!r.EdgeRepair && !r.OwnGrave)) continue;
             if (RowNearEnemy(r, P))
             {
-                Defer(r.ExKey, now + P.AvoidSeconds, DeferKind.EnemyNear, "적 근처");
+                LeaveOutNearEnemy(r, now, P.AvoidSeconds);
                 if (r.ExKey == CommitKey) ClearCommit();
             }
         }

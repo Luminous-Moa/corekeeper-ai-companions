@@ -5,9 +5,9 @@
 //   UnusedRoom      the [안 씀] chests with room for gear at the main base in one look (each move takes a slot), the nearest first
 //   AIUnusedMove    BagMoves (5-1: the four the same → a move; a plan uses it → later, M4; a guarded piece → the mark goes; 안씀 → [안 씀],
 //                   나눔 → the gear chest, never [안 씀]), PickSpare (3-3: an empty spare becomes [안 씀] — far from the stations, more slots, key),
-//                   HasRoom, SharedPiece (2-7: the chest piece a 나눔 became), NextTake · UnusedSkips (the next marked chest piece), Moving, words
+//                   HasRoom, NextTake · UnusedSkips (the next marked chest piece), Moving, words
 //   UnusedSpareBoard 3-3 (검수 B11): one spare taken as [안 씀] per base at a time (another member waits 60 s)
-// The ledger's own rules (marks followed by the H4 rule, taken back when used, cleared when gone) are GearJudged.Look.
+// The ledger's own rules (marks followed to their pieces, taken back when used, cleared when gone) are GearJudged.Look.
 using System;
 using System.Collections.Generic;
 
@@ -17,6 +17,7 @@ public sealed class GearMove
     public Judge Value;
     public string To = "";       // the chest's where (chest:x,y)
     public string ToKey = "";    // an [안 씀] target's table key ("" for a share target: DepositChestIn's chest)
+    public bool Moving;          // a chest piece on its way to [안 씀] (its record's By is MovingBy)
     public string Text => $"{Item} 칸 {Slot} {(Value == Judge.Unused ? "안씀" : "나눔")} → {To}";
 }
 
@@ -123,7 +124,7 @@ public static class AIUnusedMove
             if (p.Guard) { j.Forget(k); ev?.Add(new GearMarkClearedNote(GearClearReason.Guarded, p.Item, true, p.Slot)); continue; }
             if (p.PlanUse.Any) { deferred?.Add(new GearMoveDeferredNote(GearDeferKind.PlanUse, p.Item, p.Slot, p.PlanUse)); continue; }
             if (failed != null && failed.Contains(p.Item)) continue;
-            var mv = new GearMove { Key = k, Item = p.Item, Kind = p.Kind, Variation = p.Variation, Slot = p.Slot, Dur = p.Amount, Max = p.Max, Value = e.Value };
+            var mv = new GearMove { Key = k, Item = p.Item, Kind = p.Kind, Variation = p.Variation, Slot = p.Slot, Dur = p.Amount, Max = p.Max, Value = e.Value, Moving = e.By == MovingBy };
             if (e.Value == Judge.Unused)
             {
                 var c = unusedTo?.Invoke();
@@ -168,8 +169,10 @@ public static class AIUnusedMove
     // step is passed over, nothing put). now: the piece in the move's slot as read now (null: none, or the bag not read). The four must still be
     // the same (slot · item · variation · the shown durability) — else the ledger's H4 rule settles the mark (GearJudged.Look); a guarded piece
     // (the hand, a chosen hand …) or one a plan uses now is not put; an 안씀 move goes into its own [안 씀] chest only — no room there (unusedRoom
-    // false) → not put, the mark stays (never re-picked into another chest: the event and the chest it went to are always the same)
-    public enum StepWhy { Go, Gone, Changed, Guarded, PlanUse, UnusedFull }
+    // false) → not put, the mark stays (never re-picked into another chest: the event and the chest it went to are always the same). Decided: the
+    // game side's own look at the ledger — the piece was judged anew since the step was made. RoleChanged: its look at the roles — the chest became
+    // [안 씀] or is it no more, against the piece's judgment
+    public enum StepWhy { Go, Gone, Changed, Guarded, PlanUse, UnusedFull, Decided, RoleChanged }
     public static StepWhy StepCheck(GearMove mv, GearPiece now, bool unusedRoom)
     {
         if (mv == null) return StepWhy.Gone;
@@ -184,11 +187,12 @@ public static class AIUnusedMove
     // never (it stays for its [안 씀] or is not put)
     public static bool Repick(GearMove mv) => mv == null || mv.Value != Judge.Unused;
     public static string StepWord(StepWhy w) => w == StepWhy.Gone ? "그 칸에 그 조각이 없음" : w == StepWhy.Changed ? "내구도가 표시 때와 다름" : w == StepWhy.Guarded ? "손·고른 손·하나뿐인 도구"
-        : w == StepWhy.PlanUse ? "계획이 씀" : w == StepWhy.UnusedFull ? "[안 씀] 상자에 자리 없음" : "";
+        : w == StepWhy.PlanUse ? "계획이 씀" : w == StepWhy.UnusedFull ? "[안 씀] 상자에 자리 없음" : w == StepWhy.Decided ? "그 사이 결정이 바뀜"
+        : w == StepWhy.RoleChanged ? "그 상자의 용도가 바뀜" : "";
 
     public static string FormatStepSkipped(string item, int slot, StepWhy why, bool bagRead)
     {
-        bool kept = why == StepWhy.UnusedFull || why == StepWhy.PlanUse || !bagRead;
+        bool kept = why == StepWhy.UnusedFull || why == StepWhy.PlanUse || why == StepWhy.RoleChanged || !bagRead;
         string word = StepWord(why) + (kept ? "(표시 남김, 다음 정리 때 다시)" : "");
         return $"gear: {item} 가방 칸 {slot} 넣지 않음 — {word}";
     }
@@ -235,21 +239,8 @@ public static class AIUnusedMove
     // the marked pieces no [안 씀] chest takes. inBag: they are in this member's bag (else in the base's chests)
     public static string WaitEvent(int n, bool hasUnusedChest, bool inBag = false)
         => $"unused: 안 쓰는 장비 {n}개는 [안 씀] 상자에 빈칸이 없어 지금 {(inBag ? "가방" : "상자")}에 그대로 있음"
-            + (hasUnusedChest ? ". 분해 가능한 장비는 maintain salvage from:\"unused\"로 일괄 분해 정리 가능" : "");
-
-    // 2-7 · 4-4: the chest piece a 나눔 became — in the chest at (x, y), the same item and variation and durability, no record of its own first
-    public static GearPiece SharedPiece(IList<GearPiece> pieces, int x, int y, string item, int variation, int dur, GearJudged j)
-    {
-        GearPiece any = null;
-        if (pieces == null) return null;
-        foreach (var p in pieces)
-        {
-            if (p == null || p.At != GearAt.Chest || p.X != x || p.Y != y || p.Item != item || p.Variation != variation || p.Max > 0 && p.Amount != dur) continue;
-            if (j == null || j.Get(p.Key) == null) return p;
-            if (any == null) any = p;
-        }
-        return any;
-    }
+            + (!inBag ? ". 옮기지 않아도 maintain salvage from:\"unused\"가 [안 씀]의 것과 함께 분해함(분해 가능한 장비만)"
+                : hasUnusedChest ? ". maintain salvage from:\"unused\"로 [안 씀] 상자의 장비를 분해하면 그 빈칸에 들어감" : "");
 
     // the ledger's chest pieces marked 안씀 — key, chest, slot, item, variation, the shown durability
     public static List<GearMark> ChestMarks(GearJudged j)
