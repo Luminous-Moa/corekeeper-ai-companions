@@ -36,6 +36,8 @@ public sealed class GoalFacts
     public RejectedAnswerFact FullRejected;
     public IReadOnlyList<StepResult> EndedInInterval = new List<StepResult>();
     public IReadOnlyList<long> SuppressedEndSeqs = new List<long>();
+    public string RetreatSummary = "";
+    public CombatRetreatDeepFacts RetreatDeep;
 
     public static string HaveKey(string d, string item) => (d ?? "") + "|" + (item ?? "");
 
@@ -116,6 +118,8 @@ public sealed class GoalFacts
             FullRejected = RejectedAnswerFact.CopyOf(raw.FullRejected),
             EndedInInterval = Array.AsReadOnly(endedIntervalArr),
             SuppressedEndSeqs = Array.AsReadOnly(suppressedArr),
+            RetreatSummary = raw.RetreatSummary ?? "",
+            RetreatDeep = CombatRetreatDeepFacts.CopyOf(raw.RetreatDeep),
         };
     }
 
@@ -188,7 +192,7 @@ public sealed partial class EndedGoal
 // A host order the member holds, as body goal_facts.orders says it: its id, state, text, command flag, elapsed seconds, unix time, and /ai goal values (null: a chat line)
 public sealed class SideOrder
 {
-    public int Id; public string State = ""; public string Text = ""; public bool IsCmd; public int AgoS; public long Unix; public OrderGoal Goal;
+    public int Id; public string State = ""; public string Text = ""; public bool IsCmd; public int AgoS; public long Unix; public OrderGoal Goal; public string Line = "";
 
     public SideOrder Copy() => CopyOf(this);
 
@@ -203,6 +207,7 @@ public sealed class SideOrder
         copy.AgoS = src.AgoS;
         copy.Unix = src.Unix;
         copy.Goal = OrderGoal.CopyOf(src.Goal);
+        copy.Line = src.Line ?? "";
         return copy;
     }
 }
@@ -333,6 +338,7 @@ public static partial class AIReportGoal
                 AgoS = (int)(nowT - o.At),
                 Unix = o.Unix,
                 Goal = OrderGoal.CopyOf(o.Goal),
+                Line = o.Line ?? "",
             });
         return r;
     }
@@ -511,10 +517,23 @@ public static partial class AIReportGoal
                 sb.Append($"{{\"id\":{N(o.Id)},\"state\":{S(o.State)},\"text\":{S(o.Text)},\"is_cmd\":{B(o.IsCmd)},\"ago_s\":{N(o.AgoS)},\"unix\":{L(o.Unix)},\"goal\":");
                 if (o.Goal == null) sb.Append("null");
                 else sb.Append($"{{\"do\":{S(o.Goal.Do)},\"item\":{S(o.Goal.Item)},\"count\":{N(o.Goal.Count)}}}");
+                if (!string.IsNullOrEmpty(o.Line)) sb.Append(",\"line\":").Append(S(o.Line));
                 sb.Append('}');
             }
         }
-        sb.Append("]}");
+        sb.Append(']');
+        if (g.RetreatDeep != null && g.RetreatDeep.HasAny)
+        {
+            sb.Append(",\"retreat_deep\":{\"applied\":").Append(L(g.RetreatDeep.Applied))
+              .Append(",\"zero_cleared_at\":").Append(L(g.RetreatDeep.ZeroClearedAt));
+            if (g.RetreatDeep.ClearedKeys != null && g.RetreatDeep.ClearedKeys.Length > 0)
+            {
+                sb.Append(",\"cleared_keys\":");
+                AppendItems(g.RetreatDeep.ClearedKeys);
+            }
+            sb.Append('}');
+        }
+        sb.Append('}');
         return sb.ToString();
     }
 }

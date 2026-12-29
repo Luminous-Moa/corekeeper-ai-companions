@@ -35,6 +35,7 @@ public sealed class KnownPathSearch : IWalkSearch
     private readonly IDictionary<Cell, bool> _observed;
     private readonly Func<Cell, bool> _allowed, _openToo;
     private readonly Func<Cell, Cell, bool> _edgeAllowed;
+    private readonly Func<Cell, int> _stepCost;
     private readonly float _tolerance;
     private readonly int _cut;
     private Scratch _sc;
@@ -43,9 +44,9 @@ public sealed class KnownPathSearch : IWalkSearch
     public List<Cell> Path { get; private set; }
     public int Dequeued { get; private set; }
 
-    public KnownPathSearch(Cell start, Cell goal, IDictionary<Cell, bool> observed, Func<Cell, bool> allowed, float tolerance, Func<Cell, bool> openToo, Func<Cell, Cell, bool> edgeAllowed = null)
+    public KnownPathSearch(Cell start, Cell goal, IDictionary<Cell, bool> observed, Func<Cell, bool> allowed, float tolerance, Func<Cell, bool> openToo, Func<Cell, Cell, bool> edgeAllowed = null, Func<Cell, int> stepCost = null)
     {
-        _start = start; _goal = goal; _observed = observed; _allowed = allowed; _tolerance = tolerance; _openToo = openToo; _edgeAllowed = edgeAllowed;
+        _start = start; _goal = goal; _observed = observed; _allowed = allowed; _tolerance = tolerance; _openToo = openToo; _edgeAllowed = edgeAllowed; _stepCost = stepCost;
         _cut = tolerance > 0f && !float.IsInfinity(tolerance) && !float.IsNaN(tolerance)
             ? (tolerance > int.MaxValue / 4 ? int.MaxValue / 2 : 2 * (int)Math.Ceiling(tolerance))
             : 0;
@@ -78,14 +79,22 @@ public sealed class KnownPathSearch : IWalkSearch
                     Path = path; Done = true; Release();
                     return true;
                 }
-                int ng = e.g + 1;
+                int minNg = e.g + 1;
                 foreach (var d in AITravelRules.Directions)
                 {
                     if (!Neighbour(at, d, out var n)) continue;
                     if (_edgeAllowed != null && !_edgeAllowed(at, n)) continue;
-                    if (g.TryGetValue(n, out int og) && og <= ng) continue;
+                    if (g.TryGetValue(n, out int og) && og <= minNg) continue;
                     if (!_observed.TryGetValue(n, out bool no) || (!no && (_openToo == null || !_openToo(n)))) continue;
                     if (_allowed != null && !_allowed(n)) continue;
+                    int ng = minNg;
+                    if (_stepCost != null)
+                    {
+                        int step = _stepCost(n);
+                        if (step < 1) step = 1;
+                        ng = e.g + step;
+                        if (g.TryGetValue(n, out int og2) && og2 <= ng) continue;
+                    }
                     g[n] = ng; previous[n] = at; Push(heap, (ng + Heuristic(n), ng, n));
                 }
             }
@@ -168,6 +177,7 @@ public struct WalkTry
     public IDictionary<Cell, bool> Observed;
     public Func<Cell, bool> Allowed, OpenToo;
     public Func<Cell, Cell, bool> EdgeAllowed;
+    public Func<Cell, int> StepCost;
     public float Tolerance;
     public (int x, int y, int r)[] AvoidZones;
 }
@@ -236,7 +246,7 @@ public sealed class WalkPlanSearch : IWalkSearch
         {
             Func<Cell, bool> round = n => (t.Allowed == null || t.Allowed(n)) && !AITravelRules.AvoidTileBlocked(zones, n.X, n.Y, t.Start.X, t.Start.Y);
             _open = round;
-            _now = new KnownPathSearch(t.Start, t.Goal, t.Observed, round, t.Tolerance, t.OpenToo, t.EdgeAllowed);
+            _now = new KnownPathSearch(t.Start, t.Goal, t.Observed, round, t.Tolerance, t.OpenToo, t.EdgeAllowed, t.StepCost);
             _through = null;
             return;
         }
@@ -244,7 +254,7 @@ public sealed class WalkPlanSearch : IWalkSearch
     }
 
     private void Through() { _fallback = true; Search(_tries[_at]); }
-    private void Search(WalkTry t) { _open = t.Allowed; _now = _through = new KnownPathSearch(t.Start, t.Goal, t.Observed, t.Allowed, t.Tolerance, t.OpenToo, t.EdgeAllowed); }
+    private void Search(WalkTry t) { _open = t.Allowed; _now = _through = new KnownPathSearch(t.Start, t.Goal, t.Observed, t.Allowed, t.Tolerance, t.OpenToo, t.EdgeAllowed, t.StepCost); }
 
     private void End()
     {
@@ -261,8 +271,10 @@ public sealed class PathJoinSearch : IWalkSearch
     private readonly List<Cell> _way;   // the start the path was found from, then the path
     private readonly Dictionary<Cell, int> _onWay = new Dictionary<Cell, int>();
     private readonly WalkTry _t;
-    private readonly Queue<Cell> _queue = new Queue<Cell>();
+    private readonly Queue<Cell> _queue;
     private readonly Dictionary<Cell, Cell> _previous = new Dictionary<Cell, Cell>();
+    private readonly Dictionary<Cell, int> _g;
+    private readonly List<(int g, Cell c)> _heap;
     private readonly Cell _from;
 
     public bool Done { get; private set; }
@@ -276,37 +288,103 @@ public sealed class PathJoinSearch : IWalkSearch
         _way = new List<Cell>(path.Count + 1) { found.Start };
         _way.AddRange(path);
         for (int i = 0; i < _way.Count; i++) _onWay[_way[i]] = i;
-        _previous[from] = from; _queue.Enqueue(from);
+        _previous[from] = from;
+        if (_t.StepCost != null)
+        {
+            _g = new Dictionary<Cell, int> { [from] = 0 };
+            _heap = new List<(int g, Cell c)> { (0, from) };
+        }
+        else
+        {
+            _queue = new Queue<Cell>();
+            _queue.Enqueue(from);
+        }
+    }
+
+    private bool CanStepTo(Cell at, Cell n)
+    {
+        if (_t.EdgeAllowed != null && !_t.EdgeAllowed(at, n)) return false;
+        if (!n.Equals(_t.Start))
+        {
+            if (!_t.Observed.TryGetValue(n, out bool open) || (!open && (_t.OpenToo == null || !_t.OpenToo(n)))) return false;
+            if (_t.Allowed != null && !_t.Allowed(n)) return false;
+        }
+        return true;
+    }
+
+    private void FinishJoin(Cell at, int wayIndex)
+    {
+        var l = new List<Cell>();
+        for (var c = at; !c.Equals(_from); c = _previous[c]) l.Add(c);
+        l.Reverse();
+        l.AddRange(_way.GetRange(wayIndex + 1, _way.Count - wayIndex - 1));
+        Path = l;
+        Done = true;
     }
 
     public bool Step(int cells)
     {
+        if (_t.StepCost != null)
+        {
+            for (; !Done; cells--)
+            {
+                while (_heap.Count != 0 && _heap[0].g != _g[_heap[0].c]) Pop(_heap);
+                if (_heap.Count == 0) { Done = true; break; }
+                if (cells <= 0) return false;
+                var e = Pop(_heap);
+                var at = e.c;
+                if (_onWay.TryGetValue(at, out int i)) { FinishJoin(at, i); break; }
+                foreach (var d in AITravelRules.Directions)
+                {
+                    if (!KnownPathSearch.Neighbour(at, d, out var n)) continue;
+                    if (_g.TryGetValue(n, out int og0) && og0 <= e.g + 1) continue;
+                    if (!CanStepTo(at, n)) continue;
+                    int step = _t.StepCost(n);
+                    if (step < 1) step = 1;
+                    int ng = e.g + step;
+                    if (_g.TryGetValue(n, out int og) && og <= ng) continue;
+                    _g[n] = ng; _previous[n] = at; Push(_heap, (ng, n));
+                }
+            }
+            return true;
+        }
         for (; !Done; cells--)
         {
             if (_queue.Count == 0) { Done = true; break; }
             if (cells <= 0) return false;
             var at = _queue.Dequeue();
-            if (_onWay.TryGetValue(at, out int i))
-            {
-                var l = new List<Cell>();
-                for (var c = at; !c.Equals(_from); c = _previous[c]) l.Add(c);
-                l.Reverse();
-                l.AddRange(_way.GetRange(i + 1, _way.Count - i - 1));
-                Path = l; Done = true; break;
-            }
+            if (_onWay.TryGetValue(at, out int i)) { FinishJoin(at, i); break; }
             foreach (var d in AITravelRules.Directions)
             {
                 if (!KnownPathSearch.Neighbour(at, d, out var n) || _previous.ContainsKey(n)) continue;
-                if (_t.EdgeAllowed != null && !_t.EdgeAllowed(at, n)) continue;
-                if (!n.Equals(_t.Start))
-                {
-                    if (!_t.Observed.TryGetValue(n, out bool open) || (!open && (_t.OpenToo == null || !_t.OpenToo(n)))) continue;
-                    if (_t.Allowed != null && !_t.Allowed(n)) continue;
-                }
+                if (!CanStepTo(at, n)) continue;
                 _previous[n] = at; _queue.Enqueue(n);
             }
         }
         return true;
+    }
+
+    private static void Push(List<(int g, Cell c)> heap, (int g, Cell c) e)
+    {
+        heap.Add(e); int i = heap.Count - 1;
+        while (i > 0) { int p = (i - 1) / 2; if (heap[i].g >= heap[p].g) break; var t = heap[i]; heap[i] = heap[p]; heap[p] = t; i = p; }
+    }
+    private static (int g, Cell c) Pop(List<(int g, Cell c)> heap)
+    {
+        var top = heap[0]; var last = heap[heap.Count - 1]; heap.RemoveAt(heap.Count - 1);
+        if (heap.Count > 0)
+        {
+            heap[0] = last; int i = 0;
+            while (true)
+            {
+                int l = 2 * i + 1, r = l + 1, m = i;
+                if (l < heap.Count && heap[l].g < heap[m].g) m = l;
+                if (r < heap.Count && heap[r].g < heap[m].g) m = r;
+                if (m == i) break;
+                var t = heap[i]; heap[i] = heap[m]; heap[m] = t; i = m;
+            }
+        }
+        return top;
     }
 
     public void Abandon() { Done = true; }

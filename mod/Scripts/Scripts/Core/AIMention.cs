@@ -55,6 +55,18 @@ public static class AIMention
         return r;
     }
 
+    // True when text explicitly mentions exactly one AI peer (excluding @all, multiple peers, and speakerId itself).
+    public static bool TrySinglePeer(string text, string speakerId, IList<MentionName> members, out string targetId)
+    {
+        targetId = null;
+        if (string.IsNullOrEmpty(text) || members == null || members.Count == 0) return false;
+        var ids = Parse(text, members, out bool all);
+        if (all || ids.Count != 1) return false;
+        if (!string.IsNullOrEmpty(speakerId) && string.Equals(ids[0], speakerId, StringComparison.Ordinal)) return false;
+        targetId = ids[0];
+        return true;
+    }
+
     // One mention in a line: Start = index of '@', Length = '@' plus the matched alias (a particle after it is not in
     // it: "@클로드야" -> "@클로드"), Name = the member or All.
     public struct MentionSpan { public int Start; public int Length; public MentionName Name; }

@@ -9,6 +9,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { OPEN_RULES, bannedNames, ruleForCharacter } from './facts-rules.mjs';
+import { summonPatternKey, mortarFloorPatternKey } from './pattern-keys.mjs';
 
 // bundle name (as in the extraction) -> the short key used on graph nodes
 export const BUNDLE_KEYS = {
@@ -116,8 +117,8 @@ function attackFacts(o) {
 }
 
 // G: { nodes, node(k, v), unresolved, objectName(id) }. Returns the counts for graph.sources.facts.
-export function attachFacts(G, bundles) {
-  const count = { objects: 0, variants: 0, duplicateSources: 0, rules: 0, openRules: 0, devRules: 0, closedByText: [], effectRules: 0, conditions: 0, unresolved: 0, byBundle: {} };
+export function attachFacts(G, bundles, bossSummons = null) {
+  const count = { objects: 0, variants: 0, duplicateSources: 0, rules: 0, openRules: 0, devRules: 0, closedByText: [], effectRules: 0, conditions: 0, unresolved: 0, summons: 0, byBundle: {} };
   const withFacts = new Set();
   const place = (key, e) => {
     const k = `o:${e.id}`;
@@ -191,6 +192,170 @@ export function attachFacts(G, bundles) {
       count.conditions++;
     }
   }
+  count.summons = attachSummons(G, bossSummons, shooter);
   count.objects = withFacts.size;
   return count;
+}
+
+const isNonCombatDeathSpawn = (targetNode, name) => (
+  targetNode?.type === 'Critter'
+  || Boolean(targetNode?.facts?.base?.soulOrb)
+  || Boolean(targetNode?.facts?.base?.merchant)
+  || /SoulOrb$/.test(name || '')
+  || name === 'SlimeMerchant'
+);
+
+export function attachSummons(G, bossSummons, shooterFn = null) {
+  const shooter = shooterFn || ((proj, by) => {
+    if (!(proj > 0)) return;
+    const n = G.node(`o:${proj}`, {});
+    if (!(n.shotBy ||= []).includes(by)) n.shotBy.push(by);
+  });
+  let total = 0;
+  const addSummon = (node, rec) => {
+    const list = (((node.facts ||= {}).special ||= {}).summons ||= []);
+    const tileSig = rec.tile ? `${rec.tile.tileset?.v ?? ''}:${rec.tile.tileType?.v ?? ''}` : '';
+    const sig = `${rec.via}|${rec.kind}|${rec.id ?? ''}|${rec.var ?? 0}|${rec.projId ?? ''}|${tileSig}|${rec.guaranteed ? 1 : 0}|${rec.patternKey}`;
+    if (list.some((x) => {
+      const xt = x.tile ? `${x.tile.tileset?.v ?? ''}:${x.tile.tileType?.v ?? ''}` : '';
+      return `${x.via}|${x.kind}|${x.id ?? ''}|${x.var ?? 0}|${x.projId ?? ''}|${xt}|${x.guaranteed ? 1 : 0}|${x.patternKey}` === sig;
+    })) return;
+    list.push(rec);
+    total++;
+  };
+  const attachMortarProducts = (shooterKey, shooterNode, projId, source) => {
+    if (!(projId > 0)) return;
+    shooter(projId, shooterKey);
+    const projNode = G.nodes[`o:${projId}`];
+    if (!projNode) return;
+    const mp = projNode.facts?.special?.mortarProjectile;
+    if (mp?.spawnTilesOnLand?.tileType && mp.spawnTilesOnLand.tileType.name !== 'none') {
+      addSummon(shooterNode, {
+        kind: 'floor',
+        via: 'mortar',
+        projId,
+        tile: mp.spawnTilesOnLand,
+        source,
+        patternKey: mortarFloorPatternKey(projId),
+      });
+    }
+    if (mp?.spawnTilesOnGoingDown?.tileType && mp.spawnTilesOnGoingDown.tileType.name !== 'none') {
+      addSummon(shooterNode, {
+        kind: 'floor',
+        via: 'mortar',
+        projId,
+        tile: mp.spawnTilesOnGoingDown,
+        source,
+        patternKey: mortarFloorPatternKey(projId),
+      });
+    }
+    if (mp?.napalmOnLand?.id > 0) {
+      const nid = mp.napalmOnLand.id;
+      const nName = mp.napalmOnLand.name || G.nodes[`o:${nid}`]?.name || String(nid);
+      addSummon(shooterNode, {
+        kind: 'floor',
+        via: 'mortar',
+        id: nid,
+        name: nName,
+        var: mp.napalmOnLand.variation || 0,
+        projId,
+        source,
+        patternKey: mortarFloorPatternKey(projId),
+      });
+    }
+    const ds = projNode.facts?.behaviour?.deathSpawn;
+    if (ds?.object?.id > 0) {
+      const tid = ds.object.id;
+      const tNode = G.nodes[`o:${tid}`];
+      const tName = ds.object.name || tNode?.name || String(tid);
+      if (!isNonCombatDeathSpawn(tNode, tName)) {
+        const tvar = ds.variation || 0;
+        addSummon(shooterNode, {
+          kind: tNode?.type === 'Creature' ? 'creature' : 'hazard',
+          via: 'mortar',
+          id: tid,
+          name: tName,
+          var: tvar,
+          projId,
+          ...(ds.chance != null && ds.chance < 1 ? { chance: ds.chance } : {}),
+          ...(ds.amount ? { amount: ds.amount } : {}),
+          source,
+          patternKey: summonPatternKey(tid, tvar, tName),
+        });
+      }
+    }
+  };
+
+  // Group A: static prefab links (mortarShot -> mortarProjectile products, hatch, direct combat deathSpawn)
+  for (const [k, n] of Object.entries(G.nodes)) {
+    if (!k.startsWith('o:')) continue;
+    const mortarProjId = n.facts?.special?.mortarShot?.projectile?.id;
+    if (mortarProjId > 0) attachMortarProducts(k, n, mortarProjId, 'prefab');
+    const h = n.facts?.special?.hatch;
+    if (h?.spawns?.id > 0) {
+      const tid = h.spawns.id, tvar = h.spawns.variation || 0;
+      const tName = h.spawns.name || G.nodes[`o:${tid}`]?.name || String(tid);
+      addSummon(n, {
+        kind: 'creature',
+        via: 'hatch',
+        id: tid,
+        name: tName,
+        var: tvar,
+        ...(h.spawnCount ? { amount: h.spawnCount } : {}),
+        source: 'prefab',
+        patternKey: summonPatternKey(tid, tvar, tName),
+      });
+    }
+    const ds = n.facts?.behaviour?.deathSpawn;
+    if ((n.type === 'Creature' || k === 'o:3195') && ds?.object?.id > 0) {
+      const tid = ds.object.id;
+      const tNode = G.nodes[`o:${tid}`];
+      const tName = ds.object.name || tNode?.name || String(tid);
+      if (!isNonCombatDeathSpawn(tNode, tName)) {
+        const tvar = ds.variation || 0;
+        addSummon(n, {
+          kind: tNode?.type === 'Creature' ? 'creature' : 'hazard',
+          via: 'deathSpawn',
+          id: tid,
+          name: tName,
+          var: tvar,
+          ...(ds.chance != null && ds.chance < 1 ? { chance: ds.chance } : {}),
+          ...(ds.amount ? { amount: ds.amount } : {}),
+          source: 'prefab',
+          patternKey: summonPatternKey(tid, tvar, tName),
+        });
+      }
+    }
+  }
+
+  // Group B/C: verified decompiled boss summons & runtime mortar/projectile swaps
+  if (bossSummons?.entries) {
+    const verifyNode = (id, expectedName, ctx) => {
+      const k = `o:${id}`;
+      const n = G.nodes[k];
+      if (!n) throw new Error(`boss-summons ${ctx}: node ${k} (${expectedName}) not found in graph`);
+      if (n.name !== expectedName) throw new Error(`boss-summons ${ctx}: node ${k} name mismatch (got ${n.name}, want ${expectedName})`);
+      return n;
+    };
+    for (const [k, entry] of Object.entries(bossSummons.entries)) {
+      const bossNode = verifyNode(entry.id, entry.name, k);
+      for (const s of entry.summons || []) {
+        verifyNode(s.id, s.name, `${k} summon`);
+        addSummon(bossNode, { ...s });
+      }
+      for (const rm of entry.runtimeMortars || []) {
+        verifyNode(rm.id, rm.name, `${k} runtimeMortar`);
+        const list = (((bossNode.facts ||= {}).special ||= {}).runtimeMortars ||= []);
+        if (!list.some((x) => x.id === rm.id)) list.push({ id: rm.id, name: rm.name });
+        attachMortarProducts(k, bossNode, rm.id, 'decomp');
+      }
+      for (const rp of entry.runtimeProjectiles || []) {
+        verifyNode(rp.id, rp.name, `${k} runtimeProjectile`);
+        shooter(rp.id, k);
+        const list = (((bossNode.facts ||= {}).attacks ||= {}).runtimeProjectiles ||= []);
+        if (!list.some((x) => x.id === rp.id)) list.push({ id: rp.id, name: rp.name });
+      }
+    }
+  }
+  return total;
 }

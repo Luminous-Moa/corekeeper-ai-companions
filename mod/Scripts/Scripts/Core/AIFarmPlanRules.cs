@@ -29,6 +29,7 @@ public sealed class FarmPlanInput
 {
     public readonly List<FarmSeedFact> Seeds = new List<FarmSeedFact>();
     public int FarmRoom = -1;                                                     // -1: no farm zone yet; -2: the zone not read (모름, review-b10 좋음 9)
+    public bool ExpandBlocked;
     public int Members;
     public readonly List<(string seed, int tiles)> Previous = new List<(string seed, int tiles)>();   // the plan before (crops)
     public readonly List<(FarmBed bed, int done)> PreviousBeds = new List<(FarmBed bed, int done)>();   // the plan before: its beds and the fix tiles done in each
@@ -44,6 +45,7 @@ public sealed class FarmPlanVerdict
     public readonly List<(string seed, int tiles, string why)> Crops = new List<(string seed, int tiles, string why)>();
     public readonly List<string> KeepSeeds = new List<string>();
     public readonly List<FarmBed> Beds = new List<FarmBed>();   // the answer's beds as given (AIFarmBeds.Read; checked when applied)
+    public BasePlanFarmExpand Expand;
     public readonly List<string> Warnings = new List<string>();
     public int Total { get { int n = 0; foreach (var c in Crops) n += c.tiles; return n; } }
 }
@@ -134,6 +136,7 @@ public static class AIFarmPlanRules
             Add(AIFarmBeds.BlockLine(fit)); Add(MapOf(input, fit));
         }
         Add("host_notes"); Add(PlanHostNotes.Display(input.HostNotes));
+        if (input.ExpandBlocked) Add("expand_blocked");
         return h.ToString("x16", CultureInfo.InvariantCulture);
     }
 
@@ -143,8 +146,9 @@ public static class AIFarmPlanRules
     public static FarmPlanVerdict Check(FarmPlanInput input, string raw, int asked, bool rootConfirmed)
     {
         var v = new FarmPlanVerdict();
+        int smallBlockedRoom = input.FarmRoom > 0 && input.FarmRoom < MinTotal && input.ExpandBlocked ? input.FarmRoom : 0;
         var d = AIBaseAreaRules.Object(raw, out string bad);
-        if (d == null) return Fail(v, bad, asked);
+        if (d == null) return Fail(v, bad, asked, smallBlockedRoom);
         v.Why = ExpJson.GetS(d, "why");
         var known = new HashSet<string>(StringComparer.Ordinal);
         var rootSpread = new HashSet<string>(StringComparer.Ordinal);
@@ -155,7 +159,7 @@ public static class AIFarmPlanRules
             if (s.RootSpreads) rootSpread.Add(s.Seed);
             else hasNonRoot = true;
         }
-        if (!(d.TryGetValue("crops", out var cv) && cv is List<object> cl)) return Fail(v, "crops 칸(작물 목록)이 없음", asked);
+        if (!(d.TryGetValue("crops", out var cv) && cv is List<object> cl)) return Fail(v, "crops 칸(작물 목록)이 없음", asked, smallBlockedRoom);
         var seen = new HashSet<string>(StringComparer.Ordinal);
         for (int i = 0; i < cl.Count; i++)
         {
@@ -174,9 +178,37 @@ public static class AIFarmPlanRules
             if (!v.KeepSeeds.Contains(s)) v.KeepSeeds.Add(s);
         }
         v.Beds.AddRange(AIFarmBeds.Read(d, v.Warnings));
-        if (v.Crops.Count == 0) return Fail(v, "쓸 수 있는 작물이 없음", asked);
-        if (v.Total < MinTotal) return Fail(v, $"합계 {I(v.Total)}칸 < {I(MinTotal)}", asked);
-        if (v.Total > MaxTotal) return Fail(v, $"합계 {I(v.Total)}칸 > {I(MaxTotal)}", asked);
+        if (d.TryGetValue("expand", out var ev) && ev != null)
+        {
+            if (!(ev is Dictionary<string, object> ed)) return Fail(v, "expand가 객체가 아님", asked, smallBlockedRoom);
+            if (!AIBasePlanSet.Num(ed.TryGetValue("need_tiles", out var ntv) ? ntv : null, out int needTiles) || needTiles < 1 || needTiles > MaxTotal)
+                return Fail(v, $"expand.need_tiles가 1~{I(MaxTotal)} 정수가 아님", asked, smallBlockedRoom);
+            var expand = new BasePlanFarmExpand { NeedTiles = needTiles };
+            if (ed.TryGetValue("prefer_grounds", out var pgv) && pgv != null)
+            {
+                if (!(pgv is List<object> pgl)) return Fail(v, "expand.prefer_grounds가 배열이 아님", asked, smallBlockedRoom);
+                foreach (var item in pgl)
+                {
+                    if (!(item is string gs)) return Fail(v, "expand.prefer_grounds는 문자열 배열이어야 함", asked, smallBlockedRoom);
+                    string trimmed = gs.Trim();
+                    if (trimmed.Length == 0 || expand.PreferGrounds.Contains(trimmed)) continue;
+                    if (expand.PreferGrounds.Count < 8) expand.PreferGrounds.Add(trimmed);
+                }
+            }
+            if (ed.TryGetValue("why", out var ewv) && ewv != null)
+            {
+                if (!(ewv is string ews)) return Fail(v, "expand.why가 문자열이 아님", asked, smallBlockedRoom);
+                string wt = ews.Trim();
+                expand.Why = wt.Length > 200 ? wt.Substring(0, 200) : wt;
+            }
+            v.Expand = expand;
+        }
+        if (v.Crops.Count == 0) return Fail(v, "쓸 수 있는 작물이 없음", asked, smallBlockedRoom);
+        bool smallFirstExpand = v.Expand != null && v.Expand.NeedTiles >= MinTotal;
+        bool smallBlockedOk = smallBlockedRoom > 0 && v.Total >= 1 && v.Total <= smallBlockedRoom;
+        if (!smallFirstExpand && !smallBlockedOk && v.Total < MinTotal)
+            return Fail(v, smallBlockedRoom > 0 ? $"합계 {I(v.Total)}칸 > 현재 밭 구역 {I(smallBlockedRoom)}칸" : $"합계 {I(v.Total)}칸 < {I(MinTotal)}", asked, smallBlockedRoom);
+        if (v.Total > MaxTotal) return Fail(v, $"합계 {I(v.Total)}칸 > {I(MaxTotal)}", asked, smallBlockedRoom);
         if (!rootConfirmed && hasNonRoot && rootSpread.Count > 0)
         {
             var chosenRoots = new List<(string seed, int tiles)>();
@@ -190,7 +222,7 @@ public static class AIFarmPlanRules
                 v.Result = FarmPlanVerdict.Kind.AskAgain;
                 v.RootConfirmAsked = true;
                 v.Error = $"큰 뿌리 번식 씨앗 포함 1회 확인: {picked}";
-                v.RetryNote = RootConfirmNote(picked);
+                v.RetryNote = RootConfirmNote(picked, smallBlockedRoom);
                 return v;
             }
         }
@@ -198,17 +230,22 @@ public static class AIFarmPlanRules
         return v;
     }
 
-    static string RootConfirmNote(string picked) =>
-        $"[큰 뿌리 번식 씨앗 포함 1회 확인]\n" +
-        $"앞선 답의 작물 계획에 큰 뿌리 번식 씨앗({picked})이 들어 있습니다. 이 씨앗은 자라면서 주변 칸으로 큰 뿌리가 번식해 기지 통로·시설·다른 작물 구역을 막을 수 있습니다.\n" +
-        $"- 위 '호스트 말:'에 플레이어의 요청이 있거나, 기지 밭에 심어야 할 명확한 이유가 있어 의도적으로 고른 것이라면: 이번 답에 그대로 포함해(필요하면 칸 수나 통로·시설에서 떨어진 구역으로 배치 조정 가능) JSON을 다시 내면 이번에는 그대로 채택합니다.\n" +
-        $"- 실수로 넣었거나 기지 밭에 심을 필요가 없다면: 해당 씨앗을 보관 목록(keep_seeds)으로 옮기고 다른 씨앗으로 합계 {I(MinTotal)}~{I(MaxTotal)}칸을 채워 JSON을 다시 내세요. 답은 JSON 하나만.";
+    static string RootConfirmNote(string picked, int smallBlockedRoom = 0)
+    {
+        string range = smallBlockedRoom > 0 ? $"1~{I(smallBlockedRoom)}" : $"{I(MinTotal)}~{I(MaxTotal)}";
+        return
+            $"[큰 뿌리 번식 씨앗 포함 1회 확인]\n" +
+            $"앞선 답의 작물 계획에 큰 뿌리 번식 씨앗({picked})이 들어 있습니다. 이 씨앗은 자라면서 주변 칸으로 큰 뿌리가 번식해 기지 통로·시설·다른 작물 구역을 막을 수 있습니다.\n" +
+            $"- 위 '호스트 말:'에 플레이어의 요청이 있거나, 기지 밭에 심어야 할 명확한 이유가 있어 의도적으로 고른 것이라면: 이번 답에 그대로 포함해(필요하면 칸 수나 통로·시설에서 떨어진 구역으로 배치 조정 가능) JSON을 다시 내면 이번에는 그대로 채택합니다.\n" +
+            $"- 실수로 넣었거나 기지 밭에 심을 필요가 없다면: 해당 씨앗을 보관 목록(keep_seeds)으로 옮기고 다른 씨앗으로 합계 {range}칸을 채워 JSON을 다시 내세요. 답은 JSON 하나만.";
+    }
 
-    static FarmPlanVerdict Fail(FarmPlanVerdict v, string why, int asked)
+    static FarmPlanVerdict Fail(FarmPlanVerdict v, string why, int asked, int smallBlockedRoom = 0)
     {
         v.Error = why;
         v.Result = asked < AskMax ? FarmPlanVerdict.Kind.AskAgain : FarmPlanVerdict.Kind.None;
-        v.RetryNote = $"[앞 답을 쓰지 못함: {why}] 작물은 [씨앗] 줄의 씨앗 이름과 1~{I(MaxTiles)} 칸 수로, 합계 {I(MinTotal)}~{I(MaxTotal)}칸으로 준다. 답은 JSON 하나만.";
+        string range = smallBlockedRoom > 0 ? $"1~{I(smallBlockedRoom)}" : $"{I(MinTotal)}~{I(MaxTotal)}";
+        v.RetryNote = $"[앞 답을 쓰지 못함: {why}] 작물은 [씨앗] 줄의 씨앗 이름과 1~{I(MaxTiles)} 칸 수로, 합계 {range}칸으로 준다. 답은 JSON 하나만.";
         return v;
     }
 }

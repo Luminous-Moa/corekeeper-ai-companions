@@ -320,6 +320,7 @@ public sealed class MaintenanceGoalDoneFact
     public int ScrapGained { get; }
     public bool Reinforce { get; }   // BatchRepairDone: the pieces were reinforced
     public (int Slot, string ItemId, string Why)[] NotDone { get; }   // the pieces the goal left out
+    public int DoneBefore { get; }   // BatchSalvageDone: GoalSalvageState.DoneBefore
 
     public bool IsDone => Kind == MaintenanceDoneKind.BatchRepairDone
         || Kind == MaintenanceDoneKind.SingleRepairDone
@@ -334,7 +335,8 @@ public sealed class MaintenanceGoalDoneFact
         string reportNote = "",
         int scrapGained = 0,
         bool reinforce = false,
-        (int Slot, string ItemId, string Why)[] notDone = null)
+        (int Slot, string ItemId, string Why)[] notDone = null,
+        int doneBefore = 0)
     {
         Kind = kind;
         DoneItems = CopySlotItems(doneItems);
@@ -343,6 +345,7 @@ public sealed class MaintenanceGoalDoneFact
         ScrapGained = scrapGained;
         Reinforce = reinforce;
         NotDone = notDone ?? EmptyNotDone;
+        DoneBefore = doneBefore;
     }
 
     private static (int Slot, string ItemId)[] CopySlotItems(IReadOnlyList<(int Slot, string ItemId)> src)
@@ -360,6 +363,7 @@ public sealed class MaintenanceGoalDoneFact
         if (ReferenceEquals(a, b)) return true;
         return a.Kind == b.Kind
             && a.ScrapGained == b.ScrapGained
+            && a.DoneBefore == b.DoneBefore
             && string.Equals(a.ReportNote, b.ReportNote, StringComparison.Ordinal)
             && SlotItemsEquals(a.DoneItems, b.DoneItems)
             && SlotItemsEquals(a.SkippedFull, b.SkippedFull)
@@ -556,6 +560,9 @@ public static class AIMaintenanceFacts
         return $"못 한 것 {items.Length}개: {string.Join(", ", parts)}";
     }
 
+    // before: what the same step did before it was started again
+    public static string DoneCountWords(int now, int before) => before > 0 ? $"이번에 {now}개(이 단계에서 모두 {before + now}개)" : $"{now}개";
+
     public static string RenderGoalDone(MaintenanceGoalDoneFact f)
     {
         if (f == null || !f.IsDone) return "";
@@ -586,7 +593,7 @@ public static class AIMaintenanceFacts
                 return "분해 요청 뒤 실제 결과 확인(스킬이 끝난 뒤 관측). " + note;
             case MaintenanceDoneKind.BatchSalvageDone:
             {
-                string doneWords = f.DoneItems.Length == 0 ? "일괄 분해 완료" : $"{f.DoneItems.Length}개 일괄 분해 완료({FormatSlotItems(f.DoneItems)}), 폐품 +{f.ScrapGained}";
+                string doneWords = f.DoneItems.Length == 0 ? "일괄 분해 완료" : $"{DoneCountWords(f.DoneItems.Length, f.DoneBefore)} 일괄 분해 완료({FormatSlotItems(f.DoneItems)}), 폐품 +{f.ScrapGained}";
                 return string.IsNullOrEmpty(note) ? doneWords : doneWords + ". " + note;
             }
             default:

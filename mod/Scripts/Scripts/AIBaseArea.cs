@@ -1323,7 +1323,7 @@ public static class AIBaseArea
         if (w.Passed) return;
         // a · d′: told, not judged again (this round's look; gone once a round sees none)
         var told = new List<string>();
-        if (w.Cases.Contains("a")) told.Add($"기지 벽 {w.Opened}칸 열려 있음");
+        if (w.Cases.Contains("a")) told.Add(w.OpenedWallNote);
         if (w.Cases.Contains("d'")) told.Add("범위 구역이 벽 구멍으로 넓은 곳과 붙음");
         if (told.Count > 0) _wallNote[Main] = string.Join(", ", told); else _wallNote.Remove(Main);
         if (w.Rejudge && AIBaseAreaWatch.PqLimited(w, _pqAt, UnixSec))

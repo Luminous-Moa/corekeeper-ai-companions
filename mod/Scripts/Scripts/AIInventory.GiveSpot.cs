@@ -59,6 +59,18 @@ public static partial class AIInventory
         AIPlanner.OnCoopItemDelivered(sender.Id, recipient.Id, move.beforeFrom.objectID.ToString(), moved, UnityEngine.Time.realtimeSinceStartup);
     }
 
+    internal static void NotifyGiveIntercepted(World world, Entity senderPlayer, AIInventoryMove move, Entity otherTaker, int count, float now)
+    {
+        if (move == null || move.mode != "give" || count <= 0 || move.beforeFrom.objectID == ObjectID.None
+            || otherTaker == Entity.Null || otherTaker == senderPlayer) return;
+        var sender = AIAgent.Cur;
+        if (sender == null) return;
+        var taker = AIPlayerSpikeMod.AiAgentOf(otherTaker);
+        if (taker == null || ReferenceEquals(taker, sender)) return;
+        string intended = !string.IsNullOrWhiteSpace(move.recipientName) ? move.recipientName : RecipientName(world, senderPlayer, move.goal?.where);
+        AIPlanner.OnGiveInterceptedByOther(sender.Id, taker.Id, intended, move.beforeFrom.objectID.ToString(), count, now);
+    }
+
     // Pure metadata check: returns a clear Korean explanation when the item's ObjectType is not usable via this mod's use action.
     internal static string InvalidUseWhy(ObjectID item, int variation = 0)
     {
@@ -86,6 +98,12 @@ public sealed partial class InventorySkill
     {
         if (_errandWalk != null) return _errandWalk.TryGetActiveDigFillMine(out wallObjId, out tile);
         wallObjId = 0;
+        tile = default;
+        return false;
+    }
+    internal override bool TryGetActiveRootTile(out int2 tile)
+    {
+        if (_errandWalk != null && _errandWalk.Status == SkillStatus.Running) return _errandWalk.TryGetActiveRootTile(out tile);
         tile = default;
         return false;
     }
@@ -117,6 +135,9 @@ public sealed partial class InventorySkill
         return Finish(SkillStatus.Failed, stale);
     }
     private Entity _otherTaker = Entity.Null;
+    private int _otherTakerBefore = -1;
+    private bool _otherPickupReceipt;
+    private float _otherFirstSeenAt;
     private static readonly Dictionary<string, AIGiveSpot.Memo> _spotMemo = new Dictionary<string, AIGiveSpot.Memo>();
     // keyed by the member Id (code-review-8 재검수 신-하-3); no member: a memo of its own that nothing keeps
     private static AIGiveSpot.Memo SpotMemo

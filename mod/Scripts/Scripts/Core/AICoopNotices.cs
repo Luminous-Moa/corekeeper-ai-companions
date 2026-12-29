@@ -4,14 +4,18 @@ using System.Collections.Generic;
 public sealed class CoopNotice
 {
     public readonly string RequestId, ActorId, Kind;
+    public readonly int Dist;
+    public readonly string Detail;
     internal readonly CoopNoticeTracker.Occurrence Change;
 
-    internal CoopNotice(string requestId, string actorId, string kind, CoopNoticeTracker.Occurrence change)
+    internal CoopNotice(string requestId, string actorId, string kind, CoopNoticeTracker.Occurrence change, int dist = 0, string detail = "")
     {
         RequestId = requestId;
         ActorId = actorId;
         Kind = kind;
         Change = change;
+        Dist = dist;
+        Detail = detail ?? "";
     }
 }
 
@@ -57,10 +61,18 @@ public sealed class CoopNoticeTracker
         public Occurrence Arrival;
     }
 
+    internal sealed class StraggleTrack
+    {
+        public bool Grouped;
+        public Occurrence Notice;
+    }
+
     private Dictionary<(string, string, string, string), Occurrence> _active =
         new Dictionary<(string, string, string, string), Occurrence>();
     private Dictionary<(string, string, string), NearTrack> _near =
         new Dictionary<(string, string, string), NearTrack>();
+    private Dictionary<(string, string, string), StraggleTrack> _straggle =
+        new Dictionary<(string, string, string), StraggleTrack>();
 
     public static bool IsSelfWaitingForArrival(CoopProgressView self)
         => self != null && !self.Unknown && !self.Down
@@ -75,6 +87,7 @@ public sealed class CoopNoticeTracker
     {
         _active.Clear();
         _near.Clear();
+        _straggle.Clear();
     }
 
     public CoopNoticeBatch Refresh(string memberId, List<CoopView> views)
@@ -83,6 +96,7 @@ public sealed class CoopNoticeTracker
         var marks = new List<CoopDeliveryMark>();
         var nextActive = new Dictionary<(string, string, string, string), Occurrence>();
         var nextNear = new Dictionary<(string, string, string), NearTrack>();
+        var nextStraggle = new Dictionary<(string, string, string), StraggleTrack>();
 
         foreach (var view in views)
         {
@@ -98,8 +112,9 @@ public sealed class CoopNoticeTracker
                 if (p.MemberId == memberId) { self = p; break; }
             }
 
-            // Priority within a request: down > near_arrival.
+            // Priority within a request: down > straggle > near_arrival.
             var viewDown = new List<CoopNotice>();
+            var viewStraggle = new List<CoopNotice>();
             var viewNear = new List<CoopNotice>();
 
             foreach (var peer in view.Progress)
@@ -111,6 +126,64 @@ public sealed class CoopNoticeTracker
                 if (!escort) continue;
 
                 var pKey = (view.Id, memberId, peer.MemberId);
+
+                // Out-of-base escort distance straggle (requester only).
+                if (view.Role == "requester")
+                {
+                    _straggle.TryGetValue(pKey, out var st);
+                    if (!active)
+                    {
+                        if (st != null)
+                        {
+                            st.Grouped = false;
+                            st.Notice = null;
+                            nextStraggle[pKey] = st;
+                        }
+                    }
+                    else if (self == null || self.Unknown || peer.Unknown || !peer.Dist.HasValue)
+                    {
+                        if (st != null) nextStraggle[pKey] = st;
+                    }
+                    else
+                    {
+                        if (st == null) st = new StraggleTrack();
+                        nextStraggle[pKey] = st;
+                        if (self.Down || self.InBase || peer.Down || peer.InBase)
+                        {
+                            st.Grouped = false;
+                            st.Notice = null;
+                        }
+                        else
+                        {
+                            int dist = peer.Dist.Value;
+                            if (dist <= CoopParams.StraggleRejoinTiles)
+                            {
+                                st.Grouped = true;
+                                st.Notice = null;
+                            }
+                            else if (st.Grouped && (st.Notice == null || !st.Notice.Told))
+                            {
+                                string detail = peer.Wait == "combat" ? "전투 중"
+                                    : peer.Wait == "blocked" ? "막힘"
+                                    : peer.Wait == "held" ? "보류" : "";
+                                bool troubled = detail.Length > 0;
+                                bool drifted = dist > CoopParams.StraggleDistTiles
+                                    || (troubled && dist > CoopParams.StraggleTroubledDistTiles);
+                                if (drifted)
+                                {
+                                    if (st.Notice == null) st.Notice = new Occurrence();
+                                    viewStraggle.Add(new CoopNotice(view.Id, peer.MemberId, "straggle", st.Notice, dist, detail));
+                                    view.Priority = true;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Proximity arrival is restricted to requester-partner pairs (no partner-partner chorus).
+                bool isRequesterPair = view.Role == "requester"
+                    || string.Equals(peer.MemberId, view.ById, StringComparison.Ordinal);
+                if (!isRequesterPair) continue;
 
                 // Proximity arrival (<= 8 tiles enter, > 28 tiles re-arm).
                 _near.TryGetValue(pKey, out var nt);
@@ -182,6 +255,7 @@ public sealed class CoopNoticeTracker
             }
 
             pending.AddRange(viewDown);
+            pending.AddRange(viewStraggle);
             pending.AddRange(viewNear);
 
             void ObserveFlag(List<CoopNotice> target, string kind, string actorId, bool present, bool retain)
@@ -216,15 +290,37 @@ public sealed class CoopNoticeTracker
         }
         _active = nextActive;
         _near = nextNear;
+        _straggle = nextStraggle;
         return new CoopNoticeBatch(pending, marks);
     }
 
-    public static CoopNoticeBatch Shown(CoopNoticeBatch batch, ICollection<string> shown)
+    public static CoopNoticeBatch Shown(CoopNoticeBatch batch, ICollection<string> shown, IReadOnlyList<CoopAlertEvent> deliveredAlerts)
     {
         if (batch == null || shown == null) return null;
-        return new CoopNoticeBatch(
-            batch.Notices.FindAll(n => shown.Contains(n.RequestId)),
-            batch.Marks.FindAll(m => shown.Contains(m.RequestId)));
+        var delivered = new List<CoopNotice>();
+        if (deliveredAlerts != null && deliveredAlerts.Count > 0)
+        {
+            for (int i = 0; i < batch.Notices.Count; i++)
+            {
+                var n = batch.Notices[i];
+                if (!shown.Contains(n.RequestId)) continue;
+                bool found = false;
+                for (int j = 0; j < deliveredAlerts.Count; j++)
+                {
+                    var ev = deliveredAlerts[j];
+                    if (ev != null && ev.EventKind == "progress"
+                        && string.Equals(ev.RequestId, n.RequestId, StringComparison.Ordinal)
+                        && string.Equals(ev.ActorId, n.ActorId, StringComparison.Ordinal)
+                        && string.Equals(ev.NoticeKind, n.Kind, StringComparison.Ordinal))
+                    {
+                        found = true;
+                        break;
+                    }
+                }
+                if (found) delivered.Add(n);
+            }
+        }
+        return new CoopNoticeBatch(delivered, batch.Marks.FindAll(m => shown.Contains(m.RequestId)));
     }
 
     public static void Accept(CoopNoticeBatch shown)
@@ -245,5 +341,47 @@ public sealed class CoopNoticeTracker
                 if (!mark.Near.Value) mark.NearTrack.Arrival = null;
             }
         }
+    }
+}
+
+public sealed class DirectMentionWakeTracker
+{
+    public const float CooldownSeconds = 25f;
+    public const int HoldMaxCount = 2;
+
+    private readonly Dictionary<(string speakerId, string targetId), float> _cooldownUntil =
+        new Dictionary<(string speakerId, string targetId), float>();
+    private readonly Dictionary<string, int> _holdCount =
+        new Dictionary<string, int>(StringComparer.Ordinal);
+
+    public bool CanWake(string speakerId, string targetId, float now)
+    {
+        if (string.IsNullOrEmpty(speakerId) || string.IsNullOrEmpty(targetId)
+            || string.Equals(speakerId, targetId, StringComparison.Ordinal))
+            return false;
+        if (_cooldownUntil.TryGetValue((speakerId, targetId), out float until) && now < until)
+            return false;
+        int cnt = _holdCount.TryGetValue(targetId, out int cur) ? cur : 0;
+        return cnt < HoldMaxCount;
+    }
+
+    public bool TryConsume(string speakerId, string targetId, float now)
+    {
+        if (!CanWake(speakerId, targetId, now)) return false;
+        _cooldownUntil[(speakerId, targetId)] = now + CooldownSeconds;
+        int prev = _holdCount.TryGetValue(targetId, out int cur) ? cur : 0;
+        _holdCount[targetId] = prev + 1;
+        return true;
+    }
+
+    public void OnMemberLeftHold(string memberId)
+    {
+        if (!string.IsNullOrEmpty(memberId)) _holdCount.Remove(memberId);
+    }
+
+    public void Clear()
+    {
+        _cooldownUntil.Clear();
+        _holdCount.Clear();
     }
 }

@@ -207,15 +207,21 @@ function g1(fileCtx, dbCtx, r) {
 // G2 (design v1 7.2 G2, v2 4.5-4 / re-check new 2): the kinds known. A kind in the file only: older than the database's
 // first event (window, v1 D1) or newer than its last commit (lag), else a mismatch. In the database only: newer than the
 // newest time inside known.json (db_ahead: the file is saved every 30 s, v1 D2), else a mismatch. Tiles and drops: sets.
-function g2(fileStore, dbStore, r) {
+export function g2(fileStore, dbStore, r) {
   const f = fileStore.known(), d = dbStore.known(), out = { window: 0, lag: 0, db_ahead: 0, mismatch: 0 };
   if (!f?.seen || !d?.seen) return { skip: !f?.seen ? 'no known.json' : 'no grants' };
   const first = dbStore.index.ev[0]?.t || 0, last = r.lastCommitUtc || 0;
-  let M = 0; for (const m of [f.seen, f.held]) for (const t of m.values()) if (t > M) M = t;
-  const F = f;
-  for (const part of ['seen', 'held']) {
-    for (const [id, t] of F[part]) if (!d[part].has(id)) { if (t && t < first) out.window++; else if (!t || t >= last) out.lag++; else { out.mismatch++; out.first ??= `${part} ${id} in the file only`; } }
-    for (const [id, t] of d[part]) if (!F[part].has(id)) { if (t > M) out.db_ahead++; else { out.mismatch++; out.first ??= `${part} ${id} in the database only`; } }
+  const parts = ['seen', 'held', 'fought', 'patterns', 'variants'];
+  let M = 0;
+  for (const part of parts) {
+    const m = f[part];
+    if (m) for (const t of m.values()) if (t > M) M = t;
+  }
+  const empty = new Map();
+  for (const part of parts) {
+    const fm = f[part] || empty, dm = d[part] || empty;
+    for (const [id, t] of fm) if (!dm.has(id)) { if (t && t < first) out.window++; else if (!t || t >= last) out.lag++; else { out.mismatch++; out.first ??= `${part} ${id} in the file only`; } }
+    for (const [id, t] of dm) if (!fm.has(id)) { if (t > M) out.db_ahead++; else { out.mismatch++; out.first ??= `${part} ${id} in the database only`; } }
   }
   const set = (a) => JSON.stringify([...new Set((a || []).map(String))].sort());
   out.tiles = set(f.input?.tiles) === set(d.input?.tiles); out.drops = set((f.input?.dropSrc || []).map((s, i) => `${s}:${f.input.dropItem[i]}`)) === set((d.input?.dropSrc || []).map((s, i) => `${s}:${d.input.dropItem[i]}`));

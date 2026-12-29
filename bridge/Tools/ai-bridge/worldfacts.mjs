@@ -7,7 +7,76 @@ export const WORLD_FACTS_V = 5;
 const isObj = (v) => v != null && typeof v === 'object' && !Array.isArray(v);
 const isIntMin = (v, min) => Number.isInteger(v) && v >= min;
 const isInt32 = (v) => isIntMin(v, -0x80000000) && v <= 0x7fffffff;
+const isSafeNonNegInt = (v) => Number.isSafeInteger(v) && v >= 0;
 const MEMBER_ID_RE = /^[a-z0-9_-]+$/;
+const FARM_EXPAND_STATUSES = new Set(['none', 'digging', 'waiting', 'stuck']);
+
+function parseFarmDeep(raw) {
+  if (!isObj(raw) || !isSafeNonNegInt(raw.applied)) return null;
+  let cooldown_left_s = 0;
+  if (raw.cooldown_left_s !== undefined) {
+    if (!isIntMin(raw.cooldown_left_s, 0)) return null;
+    cooldown_left_s = raw.cooldown_left_s;
+  }
+  let expand_status = 'none';
+  if (raw.expand_status !== undefined) {
+    if (typeof raw.expand_status !== 'string' || !FARM_EXPAND_STATUSES.has(raw.expand_status)) return null;
+    expand_status = raw.expand_status;
+  }
+  let expand_why = '';
+  if (raw.expand_why !== undefined) {
+    if (typeof raw.expand_why !== 'string') return null;
+    expand_why = raw.expand_why;
+  }
+  let plan_why = '';
+  if (raw.plan_why !== undefined) {
+    if (typeof raw.plan_why !== 'string') return null;
+    plan_why = raw.plan_why;
+  }
+  let plan_at = 0;
+  if (raw.plan_at !== undefined) {
+    if (!isSafeNonNegInt(raw.plan_at)) return null;
+    plan_at = raw.plan_at;
+  }
+  return { applied: raw.applied, cooldown_left_s, expand_status, expand_why, plan_why, plan_at };
+}
+
+export function parseWorldHub(raw) {
+  if (!isObj(raw) || !isSafeNonNegInt(raw.applied_rev) || typeof raw.stock_ready !== 'boolean') return null;
+  if (!Array.isArray(raw.released) || !isObj(raw.shared_stock) || !Array.isArray(raw.gear_needed)) return null;
+  const released = [];
+  for (const s of raw.released) {
+    if (typeof s !== 'string' || !s.trim()) return null;
+    released.push(s);
+  }
+  const sharedStock = {};
+  for (const [k, v] of Object.entries(raw.shared_stock)) {
+    if (!k || !k.trim() || k === '__proto__' || !isSafeNonNegInt(v)) return null;
+    sharedStock[k] = v;
+  }
+  const gearNeeded = [];
+  for (const s of raw.gear_needed) {
+    if (typeof s !== 'string' || !s.trim()) return null;
+    gearNeeded.push(s);
+  }
+  let mainStations = null;
+  if (raw.main_stations !== undefined) {
+    if (!Array.isArray(raw.main_stations)) return null;
+    mainStations = [];
+    for (const s of raw.main_stations) {
+      if (typeof s !== 'string' || !s.trim()) return null;
+      mainStations.push(s);
+    }
+  }
+  return {
+    appliedRev: raw.applied_rev,
+    released,
+    stockReady: raw.stock_ready,
+    sharedStock,
+    gearNeeded,
+    mainStations,
+  };
+}
 
 function livePaths(rows) {
   if (!Array.isArray(rows)) return null;
@@ -224,7 +293,11 @@ function parseWorldV5(raw) {
         chestBase: cookChestBase,
       },
       food: { hunger: raw.food.hunger },
-      farm: { hasWork: raw.farm.has_work },
+      farm: {
+        hasWork: raw.farm.has_work,
+        ...(raw.farm.deep === undefined ? {} : { deep: parseFarmDeep(raw.farm.deep) }),
+      },
+      hub: raw.hub === undefined ? null : parseWorldHub(raw.hub),
       experience: { recent },
       ...(raw.no_path_live === undefined ? {} : { noPathLive: livePaths(raw.no_path_live) }),
       ...(raw.peer_base_live === undefined ? {} : { peerBaseLive: parsePeerBaseLive(raw.peer_base_live) }),
@@ -246,6 +319,7 @@ export function readWorldFacts(raw) {
       cook: { hasOutput: false, ingredientsKnown: false, bag: [], chest: [], chestBase: '' },
       food: { hunger: -1 },
       farm: { hasWork: false },
+      hub: null,
       experience: { recent: [] },
     }, { provided: raw != null });
   }

@@ -421,11 +421,12 @@ public sealed class SlotPin
     public void Back(int slot) { Slot = slot; Out = false; }
 }
 
-// A salvage or a drop names bag slots by what its report showed in them. What they held then goes with the step (PlanStep.SlotPins). A salvage follows each
-// piece to its slot now and starts only while all of them are in the bag; a drop starts only while the slots it named still hold what they held.
+// A maintain (but recover), a use or a drop names bag slots by what its report showed in them. What they held then goes with the step (PlanStep.SlotPins). A maintain
+// or a use follows each piece to its slot now and starts only while all of them are in the bag; a drop starts only while the slots it named still hold what they held.
 public static class AISlotPins
 {
     static bool Salvage(PlanStep st) => st.Do == "maintain" && st.Mode == "salvage";
+    static bool Follows(PlanStep st) => st.Do == "use" || st.Do == "maintain" && AIMaintainPlace.Works(st.Mode);
     static bool ByList(PlanStep st) => st.Slots != null && st.Slots.Length > 0;
 
     public static SlotPin Of(List<SlotPin> pins, int shown)
@@ -433,15 +434,15 @@ public static class AISlotPins
         if (pins != null) for (int i = 0; i < pins.Count; i++) if (pins[i].Shown == shown) return pins[i];
         return null;
     }
-    // the pin of a slot number a salvage step names (null: none; every other step)
-    public static SlotPin Of(PlanStep st, int shown) => st?.SlotPins != null && Salvage(st) ? Of(st.SlotPins, shown) : null;
+    // the pin of a slot number a step that follows its pieces names (null: none; every other step)
+    public static SlotPin Of(PlanStep st, int shown) => st?.SlotPins != null && Follows(st) ? Of(st.SlotPins, shown) : null;
 
     public static bool AnyOut(PlanStep st)
     {
-        if (st?.SlotPins != null && Salvage(st)) foreach (var p in st.SlotPins) if (p.Out) return true;
+        if (st?.SlotPins != null && Follows(st)) foreach (var p in st.SlotPins) if (p.Out) return true;
         return false;
     }
-    // The pins a salvage step gives its goal (null: another step). The goal adds the pieces it takes by a number that had none (Keep), so the step started again
+    // The pins a salvage step gives its goal (null: another step, its goal is set at the slots now). The goal adds the pieces it takes by a number that had none (Keep), so the step started again
     // means the same pieces.
     public static List<SlotPin> ForGoal(PlanStep st) => !Salvage(st) || st.From != null ? null : st.SlotPins ?? (st.SlotPins = new List<SlotPin>());
     public static void Keep(List<SlotPin> pins, SlotPin pin) { if (pins != null && pin != null && pin.Id != 0 && Of(pins, pin.Shown) == null) pins.Add(pin); }
@@ -457,6 +458,14 @@ public static class AISlotPins
 
     // the slots of the step's pieces now, in its order; a number with no pin as it is. A piece that left the bag: its last slot (SlotNow), left out (SlotsNow)
     public static int SlotNow(PlanStep st) => Of(st, st.Slot)?.Slot ?? st.Slot;
+    // the slot a goal is set at. swap: the two slots the running use holds swapped, back when it ends (AIInventory's use; -1: none) — the piece of a use step
+    // in one of them counts as in the other, so the same use taken again goes on with what runs
+    public static int GoalSlot(PlanStep st, (int from, int to) swap)
+    {
+        int slot = SlotNow(st);
+        if (st.Do != "use" || Of(st, st.Slot) == null) return slot;
+        return slot == swap.to ? swap.from : slot == swap.from ? swap.to : slot;
+    }
     public static int[] SlotsNow(PlanStep st)
     {
         if (st.Slots == null) return null;
@@ -474,36 +483,45 @@ public static class AISlotPins
     }
 
     // shown: the report's bag by slot; itemOf: the item a step's word names (null: none). A step of one item and slot is pinned only when the slot held that
-    // item: a slot an earlier step fills, or a piece already in the salvage station, is the start check's alone
-    public static void Pin(PlanStep st, IReadOnlyDictionary<int, SlotPin> shown, Func<string, string> itemOf)
+    // item: a slot an earlier step fills, or a piece already in the salvage station, is the start check's alone. An upgraded piece comes back from the forge as
+    // another variation, in any slot: a later step that names its slot is the start check's too (a salvage and a drop are pinned all the same)
+    public static void Pin(List<PlanStep> steps, IReadOnlyDictionary<int, SlotPin> shown, Func<string, string> itemOf)
     {
-        if (st == null || shown == null || !Salvage(st) && st.Do != "drop") return;
-        var pins = new List<SlotPin>();
-        if (Salvage(st) && ByList(st)) { foreach (int slot in st.Slots) if (shown.TryGetValue(slot, out var at)) pins.Add(at); }
-        else if (st.Slot >= 0 && shown.TryGetValue(st.Slot, out var one) && one.Item != "" && one.Item == itemOf(st.Item)) pins.Add(one);
-        st.SlotPins = pins.Count > 0 ? pins : null;
+        if (shown == null) return;
+        var upgraded = new HashSet<int>();
+        foreach (var st in steps)
+        {
+            if (st == null || !Follows(st) && st.Do != "drop") continue;
+            bool held = Salvage(st) || st.Do == "drop";
+            var pins = new List<SlotPin>();
+            if (Follows(st) && ByList(st)) { foreach (int slot in st.Slots) if (shown.TryGetValue(slot, out var at) && (Salvage(st) || at.Item != "")) pins.Add(at); }
+            else if (st.Slot >= 0 && shown.TryGetValue(st.Slot, out var one) && one.Item != "" && (one.Item == itemOf(st.Item) || !held && AILifeGoalForm.Text(st.Item) == null)) pins.Add(one);
+            if (!held) pins.RemoveAll(p => upgraded.Contains(p.Shown));
+            st.SlotPins = pins.Count > 0 ? pins : null;
+            if (st.Do == "maintain" && st.Mode == "upgrade") upgraded.Add(st.Slot);
+        }
     }
 
     // every pinned piece that is gone and every pinned slot that holds something else now, in words (null: none). now: what a slot holds (null: not read).
-    // inStation: the piece was put into the salvage station and waits there; a step of one item and slot goes on with it. Of such a step only another variation
+    // inStation: the piece was put into the salvage station and waits there; a salvage of one item and slot goes on with it. Of a step of one only another variation
     // of the item counts: whether the item is there was looked at before
     public static string Why(PlanStep st, Func<int, SlotPin> now, Func<SlotPin, bool> inStation = null)
     {
         if (st?.SlotPins == null) return null;
-        var parts = new List<string>(); bool salvage = Salvage(st);
+        var parts = new List<string>(); bool follows = Follows(st);
         foreach (var p in st.SlotPins)
         {
-            if (salvage && p.Out)
+            if (follows && p.Out)
             {
-                if (ByList(st) || inStation == null || !inStation(p)) parts.Add($"칸 {p.Shown}: {p.Item}이(가) 가방에 없음");
+                if (!Salvage(st) || ByList(st) || inStation == null || !inStation(p)) parts.Add($"칸 {p.Shown}: {p.Item}이(가) 가방에 없음");
                 continue;
             }
-            int at = salvage ? p.Slot : p.Shown;
+            int at = follows ? p.Slot : p.Shown;
             var n = now(at);
             if (n == null || n.Item == p.Item && n.Variation == p.Variation || n.Item != p.Item && !ByList(st)) continue;
             parts.Add($"칸 {at}: 보고 때 {Name(p.Item)}, 지금 {(n.Item == p.Item ? "같은 품목의 다른 단계" : Name(n.Item))}");
         }
-        return parts.Count == 0 ? null : string.Join(" · ", parts) + $" — 칸이 바뀌어 {(st.Do == "drop" ? "내려놓지" : "분해하지")} 않음. 지금 가방 칸을 보고 새 계획을 낸다";
+        return parts.Count == 0 ? null : string.Join(" · ", parts) + $" — 칸이 바뀌어 {(st.Do == "drop" ? "내려놓지" : st.Do == "use" ? "사용하지" : AIMaintenanceRules.ModeWord(st.Mode) + "하지")} 않음. 지금 가방 칸을 보고 새 계획을 낸다";
     }
     static string Name(string item) => item == "" ? "빈칸" : item;
 }
@@ -518,7 +536,7 @@ public sealed class PlanStep
     public int Keep, Slot; // inventory reserve and exact source slot; -1 when unspecified
     public int KeepLock; // the part of Keep that is the item's lock (a code tidy step); not in Text
     public int[] Slots; // maintain repair/salvage: ordered explicit slots list; null when unspecified
-    public List<SlotPin> SlotPins; // salvage / drop: what the named slots held in the report the answer was made from (null: none), and what its goal took by a slot empty then; shared with that report and the step's copies. Not in Text
+    public List<SlotPin> SlotPins; // maintain / use / drop: what the named slots held in the report the answer was made from (null: none), and what a salvage's goal took by a slot empty then; shared with that report and the step's copies. Not in Text
     public bool All; // maintain repair: repair all items under auto-repair durability threshold
     public string GearSet; // equip: the gear set it names (Core/AIGearSetBook.cs); with no item the set itself is worn. null when unspecified
     public bool GearSetInvalid; // true when raw set input was no text or an empty one
@@ -542,8 +560,10 @@ public sealed class PlanStep
     public bool StoreRoute;
     // True when code filled Where on a step that originated from the upper side or host.
     public bool WhereByCode;
-    // Confirmed use count carried onto this use step across keep-resume, SameAim re-receive, or front-inserted store steps.
+    // Confirmed count carried onto this step across keep-resume, or of a use across SameAim re-receive or front-inserted store steps.
     public int UseDone;
+    // A step started again that goes on from what it has done (UseDone): a use, and a salvage of the [안 씀] gear with a count
+    public bool CarriesDone => Do == "use" || Do == "maintain" && AIMaintenanceRules.IsUnusedSalvage(Mode, From) && Count > 0;
     // a take step with a count: how many of it the preparation steps code put in front of it bring into the bag (P2 · C5,
     // PlanFillResult.Cover). The step moves only the rest (GoalCount); with none left it is passed over. Not in Text
     public int Covered;

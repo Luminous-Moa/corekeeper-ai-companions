@@ -1,4 +1,5 @@
-// gear-sets.mjs — the member's gear sets between its deep thought and the mod: the lines and the list it is shown, and its answer's list as the mod takes it.
+// gear-sets.mjs — the member's gear sets between its deep thought and the mod: the lines and the list it is shown, and its answer's list as the mod takes it;
+// and the line of the slots it wears nothing on.
 // Keeps no state and checks no rule: the mod takes a list or says why not (Core/AIGearSetBook.cs).
 const PARTS = ['head', 'chest', 'legs', 'necklace', 'ring1', 'ring2', 'offhand'], EMPTY = '비움';
 const isObj = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
@@ -11,6 +12,16 @@ export function setLines(sets) {
     ...(sets.refused.length ? [`보낸 세팅 목록을 받아들이지 않음(지금 세팅은 그대로): ${sets.refused.join(' / ')}`] : []),
     ...(sets.sent !== undefined ? ['가장 최근에 보낸 세팅 목록은 몸이 아직 받지 않음. 위는 받기 전의 상태'] : []),
   ];
+}
+
+// The slots of a set with nothing on, a line ('': none, or not read). empty: gear_facts.empty_slots
+const SLOTS = [['머리', 'head'], ['상의', 'chest'], ['하의', 'legs'], ['목걸이', 'necklace'], ['반지', 'ring1', 'ring2'], ['보조손', 'offhand']];
+export function emptySlotLine(empty) {
+  const words = SLOTS.flatMap(([word, ...slots]) => {
+    const n = slots.filter((s) => empty?.includes(s)).length;
+    return n ? [slots.length > 1 ? `${word} ${n}칸` : word] : [];
+  });
+  return words.length ? `빈 칸: ${words.join(', ')}` : '';
 }
 
 // A list with the names of its items (parts, weapon, when[].fight.foe) read by `name`, everything else in it as it is.

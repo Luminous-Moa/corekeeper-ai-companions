@@ -190,12 +190,19 @@ function readKnown(db, c, member, S, game) {
       WHERE g.member_id = ? AND g.known_sequence > ? AND g.known_sequence <= ? ORDER BY g.known_sequence, g.grant_id`).all(member, g.seq, S)) {
     g.n++;
     const t = r.known_utc == null ? 0 : Number(r.known_utc);
-    if (r.kind === 'object_kind' && (r.grant_type === 'seen' || r.grant_type === 'held')) {
+    if (r.kind === 'object_kind' && (r.grant_type === 'seen' || r.grant_type === 'held' || r.grant_type === 'fought')) {
       let id = num(r.oid);
       if (!Number.isFinite(id)) { const k = game?.byName.get(r.source_id); id = k ? +k.slice(2) : null; }
       if (!Number.isFinite(id)) { g.unmapped.add(r.source_id); continue; }
       if (r.grant_type === 'seen') { if (!g.seen.has(id)) g.seen.set(id, t); }
-      else if (!g.held.has(id)) g.held.set(id, t);   // review 중요-2 (HEAD): held stays held — seen only by its own grant, as known.json (AIKnowledge.Held feeds its Seen grant itself; Prefill's held-only kinds stay unseen)
+      else if (r.grant_type === 'held') { if (!g.held.has(id)) g.held.set(id, t); }
+      else if (!g.fought.has(id)) g.fought.set(id, t);
+    } else if (r.kind === 'creature_pattern' && r.grant_type === 'pattern') {
+      const s = String(r.source_id || '');
+      if (s && !g.patterns.has(s)) g.patterns.set(s, t);
+    } else if (r.kind === 'creature_variant' && r.grant_type === 'variant') {
+      const s = String(r.source_id || '');
+      if (s && !g.variants.has(s)) g.variants.set(s, t);
     } else if (r.kind === 'tile_kind' && r.grant_type === 'tile') { if (!g.tiles.includes(r.source_id)) g.tiles.push(r.source_id); }
     else if (r.kind === 'drop_pair' && r.grant_type === 'drop') {
       const [s, i] = String(r.source_id).split(':').map(Number);
@@ -203,11 +210,21 @@ function readKnown(db, c, member, S, game) {
     }
   }
   g.seq = S;
-  const sig = `${g.n}|${g.seen.size}|${g.held.size}|${g.tiles.length}|${g.drops.length}`;
+  const sig = `${g.n}|${g.seen.size}|${g.held.size}|${g.fought.size}|${g.patterns.size}|${g.variants.size}|${g.tiles.length}|${g.drops.length}`;
   if (g.known && g.sig === sig && g.game === game) return g.known;
-  const input = { seenId: [...g.seen.keys()], seenAt: [...g.seen.values()], heldId: [...g.held.keys()], heldAt: [...g.held.values()],
-    tiles: [...g.tiles], dropSrc: g.drops.map((x) => x[0]), dropItem: g.drops.map((x) => x[1]) };
-  g.known = { seen: new Map(g.seen), held: new Map(g.held), input, view: game ? kg.openView(game, input) : null, viewNote: g.n ? '' : '공개 지식 기록 없음' };
+  const input = {
+    seenId: [...g.seen.keys()], seenAt: [...g.seen.values()],
+    heldId: [...g.held.keys()], heldAt: [...g.held.values()],
+    foughtId: [...g.fought.keys()], foughtAt: [...g.fought.values()],
+    patterns: [...g.patterns.keys()], patternsAt: [...g.patterns.values()],
+    variants: [...g.variants.keys()], variantsAt: [...g.variants.values()],
+    tiles: [...g.tiles], dropSrc: g.drops.map((x) => x[0]), dropItem: g.drops.map((x) => x[1]),
+  };
+  g.known = {
+    seen: new Map(g.seen), held: new Map(g.held), fought: new Map(g.fought),
+    patterns: new Map(g.patterns), variants: new Map(g.variants),
+    input, view: game ? kg.openView(game, input) : null, viewNote: g.n ? '' : '공개 지식 기록 없음',
+  };
   g.sig = sig; g.game = game;
   return g.known;
 }
@@ -795,7 +812,7 @@ export function readDb({ file, world, member, game, joinEnd = false, timeoutMs =
       const rebuilds = (caches.get(key)?.index.rebuilds || 0);
       const index = new DbIndex(file, game, { joinEnd });
       index.rebuilds = rebuilds + 1;
-      c = { generation: boundary.generation, schema: boundary.schema, game, index, grants: { seq: 0, n: 0, seen: new Map(), held: new Map(), tiles: [], drops: [], unmapped: new Set(), known: null } };
+      c = { generation: boundary.generation, schema: boundary.schema, game, index, grants: { seq: 0, n: 0, seen: new Map(), held: new Map(), fought: new Map(), patterns: new Map(), variants: new Map(), tiles: [], drops: [], unmapped: new Set(), known: null } };
       caches.set(key, c);
     }
     const S = boundary.committed;

@@ -13,7 +13,7 @@ public sealed class MaintenanceScriptParams : StepScriptParams
     public int MaxSameKeyRepeats = 5;
 
     public static readonly MaintenanceScriptParams Default = new MaintenanceScriptParams();
-    public static MaintenanceScriptParams For(string memberId) => Default;
+    public static MaintenanceScriptParams For(string memberId) => CombatRetreatStepHook.Apply(memberId, Default);
 }
 
 public enum MaintRole
@@ -347,6 +347,7 @@ public sealed class GoalSalvageState
     public int GoalRev = -1;
     public bool FromUnused;
     public int TargetCount = -1;
+    public int DoneBefore;   // from:"unused" with a count: what this plan step salvaged before it was started again (counts to TargetCount, not in DoneItems)
     public string PinnedWhere = "";
 
     public readonly List<SalvageBatchPin> Queue = new List<SalvageBatchPin>();
@@ -370,7 +371,8 @@ public sealed class GoalSalvageState
         ? (Carried.Count > 0 ? Carried[0] : default)
         : (Cursor >= 0 && Cursor < Queue.Count ? Queue[Cursor] : default);
 
-    public bool TargetReached => TargetCount > 0 && DoneItems.Count >= TargetCount;
+    public int DoneInAll => DoneBefore + DoneItems.Count;
+    public bool TargetReached => TargetCount > 0 && DoneInAll >= TargetCount;
 
     public bool IsCompleted => FromUnused
         ? (DoneItems.Count >= 1 && (TargetReached || (UnusedExhausted && Carried.Count == 0)))
@@ -426,7 +428,7 @@ public sealed class GoalSalvageState
             Phase = UnusedSalvagePhase.Loading;
         }
 
-        bool underTarget = TargetCount < 0 || DoneItems.Count + Carried.Count < TargetCount;
+        bool underTarget = TargetCount < 0 || DoneInAll + Carried.Count < TargetCount;
         bool roomForNext = Carried.Count == 0 ? nonHeldEmpty >= 1 : nonHeldEmpty >= BagReserveEmpty + 1;
         if (Carried.Count < MaxCarryBatch && underTarget && roomForNext && hasUnusedCandidate)
             return UnusedSalvageStep.TakeNext;
@@ -467,7 +469,7 @@ public sealed class GoalSalvageState
         var parts = new List<string>(DoneItems.Count);
         for (int i = 0; i < DoneItems.Count; i++)
             parts.Add(DoneItems[i].Slot >= 0 ? $"슬롯 {DoneItems[i].Slot} {DoneItems[i].ItemId}" : DoneItems[i].ItemId);
-        return $"{DoneItems.Count}개 분해 완료({string.Join(", ", parts)}), 폐품 +{TotalScrapGained}";
+        return $"{AIMaintenanceFacts.DoneCountWords(DoneItems.Count, DoneBefore)} 분해 완료({string.Join(", ", parts)}), 폐품 +{TotalScrapGained}";
     }
 }
 

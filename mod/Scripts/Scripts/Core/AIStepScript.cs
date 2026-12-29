@@ -52,6 +52,8 @@ public class StepScriptParams
     // EatGapSeconds apart, and a food that heals starts the healing gap whichever rule ate it
     public int HungerEatStart = 25, HungerEatEnd = 30;
     public float EatGapSeconds = 3f;
+    public float EmergencyPotionGapSeconds = 1.5f;
+    public float RecentEatSettleSeconds = 0.5f;
     public float MinHoldSeconds = 2f;              // any started action is kept this long (danger and eating aside)
     public float FailExcludeSeconds = WayMemoryParams.Default.FailSeconds;
     public float StallExcludeSeconds = WayMemoryParams.Default.StallSeconds;
@@ -60,6 +62,9 @@ public class StepScriptParams
     public float ReplanGapSeconds = 120f;          // = AINoProgress.ReportGapSeconds (the upper LLM's own periodic look is every 120 s)
     public float AwaySeconds = 15f;                // no script decision for this long: the script was not in charge (a fight) — the clocks start over
     public float WasteFloorSeconds = 10f;          // a stretch without progress longer than this is counted as wasted time
+    public int? PotionPct;
+    public bool HitsFleeOff;
+    internal StepScriptParams CloneStepBase() => (StepScriptParams)MemberwiseClone();
 }
 
 // The row fields every area has: kind, key, the leave-out key, distance, enemy (design 6장 '행 꼴의 공통 칸').
@@ -109,6 +114,10 @@ public class StepFacts
     public int DotPending;             // active burning remaining damage (AIVitals.BurnDotNow updated by AICombatSense.BurnRead)
     public bool RecoveryWait;          // combat recovery-wait state mirrored via AIWayLayer.Memory
     public bool HasHealFood;           // whether the character holds any non-medicine healing food
+    public float PotionCooldownLeft;   // remaining shared healing-potion cooldown seconds (0 ready)
+    public bool HurtRecent;            // took damage recently (AIVitals or live combat sense)
+    public float LastAteAgo = -1f;              // seconds since any food/potion was eaten globally (-1 none/unset)
+    public float LastInstantPotionAteAgo = -1f; // seconds since an instant healing potion was eaten globally (-1 none/unset)
 }
 
 // What one look picked.
@@ -127,6 +136,7 @@ public abstract class StepScriptState
     public const string RuleDangerWait = "H-위험구역대기";   // waits outside an active danger zone without triggering IsRetreatRule
     public static string DangerWhy(string why) => string.IsNullOrEmpty(why) ? "활성 위험 구역" : why;
     public int LastDangerSpotId = -1;
+    public bool LastDangerWaitTransient;
     public string LastRule = "";
     // an R1 pick that retreats (R1-싸우기 does not: it stands while the fight is judged)
     // a running skill that is a retreat (RetreatSkill retreat:x,y) or a keep-away (KeepAwaySkill away:near / away:far)
@@ -153,7 +163,50 @@ public abstract class StepScriptState
 
     // ---- the interrupts' state (R1 · R3 · R4, with their start / stop values)
     public bool Careful, Feeding, Fleeing;
-    public float LastHealEatAt = -999f, LastEatAt = -999f;
+    public float LastHealEatAt = -999f, LastEatAt = -999f, LastEmergencyPotionAt = -999f;
+    private float _prevHealEatAt = -999f, _prevEatAt = -999f, _prevEmergencyPotionAt = -999f;
+    private bool _eatCommitted;
+    private string _eatCommitKey = "";
+    private Action _eatCommitUndo;
+
+    protected static bool InRecentEatSettle(float ago, StepScriptParams P)
+        => ago >= 0f && ago < P.RecentEatSettleSeconds;
+
+    // Restores eat gap timestamps and any commit-side state when an unapplied or unconsumed eat commit matches.
+    public void RollbackUnappliedEat(string key = null)
+    {
+        if (!_eatCommitted) return;
+        if (!string.IsNullOrEmpty(key) && !string.Equals(_eatCommitKey, key, StringComparison.Ordinal)) return;
+        LastHealEatAt = _prevHealEatAt;
+        LastEatAt = _prevEatAt;
+        LastEmergencyPotionAt = _prevEmergencyPotionAt;
+        _eatCommitted = false;
+        _eatCommitKey = "";
+        var undo = _eatCommitUndo;
+        _eatCommitUndo = null;
+        undo?.Invoke();
+    }
+
+    // Clears eat rollback tracking once an eat actually consumed or a non-eat decision takes over.
+    public void ClearEatCommit()
+    {
+        _eatCommitted = false;
+        _eatCommitKey = "";
+        _eatCommitUndo = null;
+    }
+
+    protected void RecordEatCommit(float now, bool healEat, string key, bool emergencyPotion = false, Action onRollback = null)
+    {
+        _prevHealEatAt = LastHealEatAt;
+        _prevEatAt = LastEatAt;
+        _prevEmergencyPotionAt = LastEmergencyPotionAt;
+        _eatCommitted = true;
+        _eatCommitKey = key ?? "";
+        _eatCommitUndo = onRollback;
+        LastEatAt = now;
+        if (healEat) LastHealEatAt = now;
+        if (emergencyPotion) LastEmergencyPotionAt = now;
+    }
 
     // ---- what was picked
     public string CommitKey = "", CommitRunKey = "", CommitCat = "", CommitTier = "";
@@ -176,7 +229,7 @@ public abstract class StepScriptState
     protected static string AvoidedInBaseSay(int n) => n > 0 ? $" 기지 안 적 근처 {n}곳은 적이 보이는 동안만 뺌." : "";
     public int ExcludedCount(float now) => _defer.ActiveCount(now);
     public string ExcludedText(float now, int max = 4) => _defer.FormatActive(now, k => WayNotes.PlaceSay(k), max);
-    protected bool TryGetDefer(string exKey, float now, out StepDeferEntry entry) => _defer.TryGet(exKey, now, out entry);
+    public bool TryGetDefer(string exKey, float now, out StepDeferEntry entry) => _defer.TryGet(exKey, now, out entry);
     protected void Defer(string exKey, float until, DeferKind kind, string why, string reason = null)
     {
         if (_defer.Set(exKey, until, kind, why, reason)) Excluding(exKey);
@@ -207,7 +260,12 @@ public abstract class StepScriptState
     // ---- what a live comparison counts
     public int Decisions, Replans; public float WastedSeconds;
     public readonly SortedDictionary<string, int> ByRule = new SortedDictionary<string, int>(StringComparer.Ordinal);
-    protected void Count(string rule) { Decisions++; LastRule = rule ?? ""; ByRule[rule] = ByRule.TryGetValue(rule, out int n) ? n + 1 : 1; }
+    protected void Count(string rule)
+    {
+        Decisions++; LastRule = rule ?? ""; ByRule[rule] = ByRule.TryGetValue(rule, out int n) ? n + 1 : 1;
+        if (rule != null && !rule.StartsWith("R3", StringComparison.Ordinal) && !rule.StartsWith("R4", StringComparison.Ordinal) && rule != "G-먹는중" && rule != "M-돌아가기전먹기")
+            ClearEatCommit();
+    }
 
     // the upward ask: at most once per ReplanGapSeconds and never while one is on its way
     protected bool MayAskUpward(StepFacts f, StepScriptParams P) => !f.ReplanPending && f.Now - LastReplanAt >= P.ReplanGapSeconds;
@@ -238,6 +296,7 @@ public abstract class StepScriptState
     {
         float now = f.Now;
         noRetreat = ""; noFood = "";
+        if (P.FleeHpStart <= 0f) Careful = false;
         // ---- R1 danger (the enemy's distance has a start and a stop too: near from DangerTiles, until DangerEndTiles once fleeing)
         // while Careful the enemy counted is the nearest one with a way here (targeting me or not) — its start, its hold and its stop
         float ed = Careful && !float.IsNaN(f.EnemyDistWay) ? f.EnemyDistWay : f.EnemyDist;
@@ -282,30 +341,39 @@ public abstract class StepScriptState
         if (f.Hunger >= 0 && f.Hunger <= P.HungerEatStart) Feeding = true; else if (f.Hunger < 0 || f.Hunger >= P.HungerEatEnd) Feeding = false;
         if (own && CommitCat == CatEat) return take(cont, "G-먹는중", "먹기를 끝까지", null, "");
         // R3 (체력 먹기 2026-11-25): the fit rule at any health, or the emergency at EatHpStart (StepHealRule.Pick)
-        if (!awareNear && now - LastHealEatAt >= P.HealEatGapSeconds && now - LastEatAt >= P.EatGapSeconds)
+        if (!awareNear && !InRecentEatSettle(f.LastAteAgo, P) && now - LastHealEatAt >= P.HealEatGapSeconds && now - LastEatAt >= P.EatGapSeconds)
         {
             var foods = HealFoods(rows, usable);
             int k = StepHealRule.Pick(foods, f.Hp, f.MaxHp, hpFrac, f.HotPending, f.HotLeft, P.EatHpStart, P.EatFitShare, P.HotWaitSeconds, out string rule, out string why, f.DotPending);
-            if (k >= 0) { LastHealEatAt = now; LastEatAt = now; return take(foods[k].row, rule, why + $", {P.DangerTiles:F0}칸 안 적 없음", CatEat, ""); }
+            if (k >= 0) { RecordEatCommit(now, true, rows[foods[k].row].Key); return take(foods[k].row, rule, why + $", {P.DangerTiles:F0}칸 안 적 없음", CatEat, ""); }
             if (f.RecoveryWait && hpFrac < 0.95f && f.HotLeft <= P.HotWaitSeconds && foods.Count > 0)
             {
                 int rk = AIWayMemory.EatPick(foods, Math.Max(0, f.MaxHp - f.Hp), f.HotPending, f.HotLeft, P.HotWaitSeconds);
                 if (rk >= 0)
                 {
-                    LastHealEatAt = now; LastEatAt = now;
+                    RecordEatCommit(now, true, rows[foods[rk].row].Key);
                     return take(foods[rk].row, "R3-회복대기완충", $"회복 대기 완충({f.Hp}/{f.MaxHp}, {hpFrac * 100f:F0}% < 95%), {P.DangerTiles:F0}칸 안 적 없음", CatEat, "");
                 }
             }
             if (foods.Count == 0 && hpFrac <= P.EatHpStart) noFood += " 체력이 낮은데 회복 음식이 없음.";
         }
-        if (Feeding && !danger && now - LastEatAt >= P.EatGapSeconds)
+        if (!awareNear && !InRecentEatSettle(f.LastInstantPotionAteAgo, P) && now - LastEmergencyPotionAt >= P.EmergencyPotionGapSeconds)
+        {
+            int pk = StepHealRule.PickEmergencyPotion(rows, usable, f.Hp, f.MaxHp, hpFrac, f.DotPending, f.HurtRecent, f.PotionCooldownLeft, P.EatHpStart, out string pRule, out string pWhy, P.PotionPct);
+            if (pk >= 0)
+            {
+                RecordEatCommit(now, true, rows[pk].Key, emergencyPotion: true);
+                return take(pk, pRule, pWhy + $", {P.DangerTiles:F0}칸 안 적 없음", CatEat, "");
+            }
+        }
+        if (Feeding && !danger && !InRecentEatSettle(f.LastAteAgo, P) && now - LastEatAt >= P.EatGapSeconds)
         {
             // 배고픔 먹기 순서 (2026-11-25, the user; 검수 고침 · 2차): no effect but hunger first, then the smallest effect size — a heal counts in it (StepFeedRule)
             var foods = new List<(int row, bool heal, int healHp, int effSec, int effSum, int hunger)>();
             for (int i = 0; i < rows.Count; i++) if (rows[i].Kind == "eat" && rows[i].HungerAdd != 0 && !rows[i].Hurts && usable(rows[i])) foods.Add((i, rows[i].Heal, rows[i].HealHp, rows[i].EffectSeconds, rows[i].EffectSum, rows[i].HungerAdd));
             int k = StepFeedRule.Pick(foods), e = k >= 0 ? foods[k].row : -1;
             if (e >= 0 && rows[e].Heal && now - LastHealEatAt < P.HealEatGapSeconds) { }   // a food that heals was just eaten: its healing is waited for
-            else if (e >= 0) { LastEatAt = now; if (rows[e].Heal) LastHealEatAt = now; return take(e, "R4-배고파먹음", $"배고픔 {f.Hunger}/100(먹기 시작 {P.HungerEatStart} 이하, 그만 {P.HungerEatEnd} 이상), {StepFeedRule.Why(foods[k])}", CatEat, ""); }
+            else if (e >= 0) { RecordEatCommit(now, rows[e].Heal, rows[e].Key); return take(e, "R4-배고파먹음", $"배고픔 {f.Hunger}/100(먹기 시작 {P.HungerEatStart} 이하, 그만 {P.HungerEatEnd} 이상), {StepFeedRule.Why(foods[k])}", CatEat, ""); }
             else noFood += " 배고픈데 먹을 것이 없음.";
         }
         return null;
@@ -325,7 +393,96 @@ public abstract class StepScriptState
 // is read from the conditions running on me (AIItems.RunningConditions).
 public static class StepHealRule
 {
-    public const string FitRule = "R3-맞춰먹음", LowRule = "R3-체력낮아먹음";
+    public const string FitRule = "R3-맞춰먹음", LowRule = "R3-체력낮아먹음", EmergencyPotionRule = "R3-비상물약";
+
+    // Picks an instant healing potion out of combat only on low-HP emergency or active DoT/recent hurt below PotionLine.
+    public static int PickEmergencyPotion<TRow>(IList<TRow> rows, Func<TRow, bool> usable,
+        int hp, int maxHp, float hpFrac, int dotPending, bool hurtRecent, float potionCooldownLeft,
+        float eatHpStart, out string rule, out string why, int? potionPct = null) where TRow : StepRow
+    {
+        rule = ""; why = "";
+        if (rows == null || rows.Count == 0 || maxHp <= 0 || potionCooldownLeft > 0f) return -1;
+        if (potionPct.HasValue && potionPct.Value <= 0) return -1;
+        int missing = Math.Max(0, maxHp - hp);
+        if (missing <= 0) return -1;
+        bool lowEmergency = hpFrac <= eatHpStart;
+        bool threatEmergency = dotPending > 0 || hurtRecent;
+        if (!lowEmergency && !threatEmergency) return -1;
+
+        if (potionPct.HasValue && potionPct.Value > 0)
+        {
+            int pctLine = (int)Math.Floor(maxHp * (potionPct.Value / 100.0) + 1e-6);
+            if (hp > pctLine) return -1;
+            int pick = -1, bestWaste = int.MaxValue, bestUse = int.MinValue;
+            for (int i = 0; i < rows.Count; i++)
+            {
+                var r = rows[i];
+                if (r == null || r.Kind != "eat" || !r.Medicine || r.HealsOverTime || !r.Heal || r.HealHp <= 0 || r.Hurts) continue;
+                if (usable != null && !usable(r)) continue;
+                int waste = Math.Max(0, r.HealHp - missing);
+                int use = Math.Min(r.HealHp, missing);
+                if (pick < 0 || waste < bestWaste || (waste == bestWaste && use > bestUse))
+                {
+                    pick = i; bestWaste = waste; bestUse = use;
+                }
+            }
+            if (pick >= 0)
+            {
+                rule = EmergencyPotionRule;
+                why = $"비상 물약({hp}/{maxHp} ≤ 지정 선 {pctLine}, {potionPct.Value}%): 즉시 치유 물약(회복 {rows[pick].HealHp}) 복용";
+                return pick;
+            }
+            return -1;
+        }
+
+        var cp = CombatScriptParams.Default;
+        if (lowEmergency)
+        {
+            int pick = -1, bestUse = int.MinValue, bestWaste = int.MaxValue;
+            for (int i = 0; i < rows.Count; i++)
+            {
+                var r = rows[i];
+                if (r == null || r.Kind != "eat" || !r.Medicine || r.HealsOverTime || !r.Heal || r.HealHp <= 0 || r.Hurts) continue;
+                if (usable != null && !usable(r)) continue;
+                int use = Math.Min(r.HealHp, missing);
+                int waste = Math.Max(0, r.HealHp - missing);
+                if (pick < 0 || use > bestUse || (use == bestUse && waste < bestWaste))
+                {
+                    pick = i; bestUse = use; bestWaste = waste;
+                }
+            }
+            if (pick >= 0)
+            {
+                rule = EmergencyPotionRule;
+                why = $"체력 비상({hp}/{maxHp}, {hpFrac * 100f:F0}% ≤ {eatHpStart * 100f:F0}%): 일반 회복 음식 불가, 즉시 치유 물약(회복 {rows[pick].HealHp}) 복용";
+                return pick;
+            }
+        }
+        if (threatEmergency)
+        {
+            int pick = -1, bestHeal = -1;
+            for (int i = 0; i < rows.Count; i++)
+            {
+                var r = rows[i];
+                if (r == null || r.Kind != "eat" || !r.Medicine || r.HealsOverTime || !r.Heal || r.HealHp <= 0 || r.Hurts) continue;
+                if (usable != null && !usable(r)) continue;
+                int line = AICombatDecide.PotionLine(r.HealHp, maxHp, cp);
+                if (hp <= line && r.HealHp <= missing && r.HealHp > bestHeal)
+                {
+                    pick = i; bestHeal = r.HealHp;
+                }
+            }
+            if (pick >= 0)
+            {
+                int line = AICombatDecide.PotionLine(rows[pick].HealHp, maxHp, cp);
+                string cause = dotPending > 0 ? $"지속 피해 {dotPending}" : "최근 피격";
+                rule = EmergencyPotionRule;
+                why = $"{cause} 위기({hp}/{maxHp} ≤ 물약 기준 {line}): 즉시 치유 물약(회복 {rows[pick].HealHp}) 복용";
+                return pick;
+            }
+        }
+        return -1;
+    }
 
     // the heal still coming from heal-over-time conditions running on me (game rule R20: every second value / 10 × (1 +
     // IncreasedHealthRegenEffectiveness / 100); HealOverTimePercentage max × value / 1000 × the same; fractions carried):

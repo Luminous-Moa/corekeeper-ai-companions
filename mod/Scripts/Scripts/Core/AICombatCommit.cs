@@ -417,6 +417,14 @@ public static class AICombatCommit
         var ph = i.View.phase;
         return ph == ChargePhase.Vulnerable || ph == ChargePhase.Recover || ph == ChargePhase.Ready;
     }
+    // Returns whether a charging foe has already passed behind me beyond hit reach plus clearance.
+    public static bool ChargePassed(ChargeView v, V2 me, CommitProfile P)
+    {
+        if (v == null || v.phase != ChargePhase.Charging || v.dir.Len < 0.5f) return false;
+        float clear = (P != null && P.HitReach > 0.1f ? P.HitReach : AIChargeMath.HitReach) + 0.5f;
+        V2 d = me - v.pos;
+        return V2.Dot(d, v.dir) < -clear && d.Len > clear;
+    }
     // design 4.2: the window can be reached — dist / Walk + one swing + a pad ≤ what is left of it
     public static bool Reach(float dist, float vulnLeft, CommitProfile P) => dist / P.Walk + P.CloseSwing + P.ClosePad <= vulnLeft;
 
@@ -467,7 +475,7 @@ public static class AICombatCommit
         // Dodge phase: track charge number together with foe id so switching chargers never reuses another foe's side or back-off state.
         bool sameSide = m.SideN == i.ChargeN && !(i.FoeId >= 0 && m.SideFoe >= 0 && m.SideFoe != i.FoeId);
         bool sameBack = m.BackN == i.ChargeN && !(i.FoeId >= 0 && m.BackFoe >= 0 && m.BackFoe != i.FoeId);
-        if (ph == ChargePhase.Charging && (aimMe || lineOnMe || sameSide))
+        if (ph == ChargePhase.Charging && (aimMe || lineOnMe || sameSide) && !ChargePassed(v, i.Me, P))
         {
             bool repick = !sameSide;
             bool fleeing = i.Mode == CommitMode.DodgeOnly;
@@ -521,7 +529,7 @@ public static class AICombatCommit
         if (i.Mode == CommitMode.DodgeOnly) { o.State = CommitBodyState.Idle; return o; }
 
         // ---- 제안 7: the place cannot be dodged in — to an open spot (no punish on the way)
-        if (!m.Relocating && !m.Retrying && m.Forced >= P.ForcedLimit)
+        if (ph != ChargePhase.Charging && !m.Relocating && !m.Retrying && m.Forced >= P.ForcedLimit)
         {
             m.Forced = 0;
             var spot = m.Relocations < P.MaxRelocations ? FindOpen(i.Ground, i.Me, i.Foe, P, P.SearchSteps) : new CommitSpot();
@@ -535,7 +543,7 @@ public static class AICombatCommit
             }
             else { o.NoPlace = true; o.RelWhy = m.Relocations >= P.MaxRelocations ? $"옮김 {P.MaxRelocations}번 뒤 또 피할 수 없는 자리" : $"걷는 칸 지도 {P.SearchSteps}걸음 안에 열린 자리 없음"; }
         }
-        else if (m.Retrying && !m.Relocating && (GapClosing(v, P) || i.Now - m.RetryAt >= P.RetrySeconds - 1e-4f))
+        else if (ph != ChargePhase.Charging && m.Retrying && !m.Relocating && (GapClosing(v, P) || i.Now - m.RetryAt >= P.RetrySeconds - 1e-4f))
         {
             // review-2d1a-4 중-2: the gap closes RetryEndCooldown before its next charge may start — one last search there, then
             // no place in the gap (the flight starts while it is in its cooldown, not on its anticipation)
@@ -559,7 +567,7 @@ public static class AICombatCommit
         bool relocWindow = m.Relocating && (P.NeedsCapOff ? Window(i, P) : (ph == ChargePhase.Vulnerable && v != null && v.vulnLeft > 0f))
             && (i.SafeRetreat ? (d <= swingReach && AICombatBody.MeleeLineClear(i.Ground, i.Me.x, i.Me.y, i.Foe.x, i.Foe.y)) : (m.State == CommitBodyState.Close || m.State == CommitBodyState.Punish || Reach(d, v.vulnLeft, P)));
         if (relocWindow) { if (m.RelPausedAt < 0f) m.RelPausedAt = i.Now; }
-        else if (m.Relocating && m.RelPausedAt >= 0f)
+        else if (ph != ChargePhase.Charging && m.Relocating && m.RelPausedAt >= 0f)
         {
             // the window is over: the relocation goes on from here — its clock moved on by the pause, the way found again from where the strike left me
             m.RelAt += i.Now - m.RelPausedAt; m.RelPausedAt = -1f; m.RelMoveAt = i.Now; m.RelMoveFrom = i.Me;
@@ -568,7 +576,7 @@ public static class AICombatCommit
             if (again.Found) { m.RelX = again.X; m.RelY = again.Y; m.RelPath = again.Path; m.RelIdx = 0; o.RelocateAgain = true; Spot(ref o, again, "window"); }
             else { m.Relocating = false; m.Forced = 0; o.NoPlace = true; o.RelWhy = "창 뒤 다시 찾은 열린 자리 없음"; }
         }
-        if (m.Relocating && !relocWindow)
+        if (ph != ChargePhase.Charging && m.Relocating && !relocWindow)
         {
             var to = new V2(m.RelX, m.RelY);
             if ((to - i.Me).Len <= P.ArriveTiles) { m.Relocating = false; m.Forced = 0; o.RelocateArrived = true; o.RelX = m.RelX; o.RelY = m.RelY; o.RelRoom = Room(i.Ground, i.Me, i.Foe, P); }
@@ -751,6 +759,15 @@ public static class AICombatCommit
     // an enemy after me; the fight then goes as before
     public static bool KeepsHeld(bool held, bool commitKind, float dist, float lightTiles, float sinceAggro, bool targetsOther, CommitProfile P)
         => held && commitKind && !targetsOther && dist <= lightTiles && sinceAggro <= P.KeepHoldSeconds;
+
+    // Keeps a held charger engaged up to maxPursuitTiles during charge, recovery, vulnerable window, or active post-charge cooldown.
+    public static bool KeepsHeldPursuit(bool held, bool commitKind, float dist, float maxPursuitTiles, float sinceAggro, ChargeView v, CommitProfile P)
+    {
+        if (!held || !commitKind || v == null || v.targetsOther || P == null) return false;
+        if (dist > maxPursuitTiles || sinceAggro > P.KeepHoldSeconds) return false;
+        if (v.phase == ChargePhase.Charging || v.phase == ChargePhase.Recover || v.phase == ChargePhase.Vulnerable) return true;
+        return v.phase == ChargePhase.Ready && v.cooldownLeft > 0f && v.cooldownLeft <= P.CooldownAfter;
+    }
 
     // live-2d1a 결함 4: the charges after the take — a charge already under way when it is taken (its anticipation is the take's
     // event) is one of them

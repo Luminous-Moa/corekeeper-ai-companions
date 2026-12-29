@@ -129,7 +129,9 @@ public static partial class AIPlanner
                     AIPlayerSpikeMod.Log($"PLAN {AIAgent.Cur.Name}: plan of {S.Plan.Count} steps done{(S._owedPlanTrigger != null ? $" (report #{S.Delivery.ReportId} about it on the way: {trigger} owed, not sent)" : "")}");
                     if (S.Plan.Count > 1) AddEventRecord(EventRecord.PlanAllDone(S.Plan.Count, S.Plan.Source, r.Unix, r.GoalRev, causeSeq: r.TimelineSeq), force: true, preserveGoalRev: true);
                     BagTidyPlanDone(S.Plan.Source);   // 안 쓰는 물건 정리 X2: the end report's tidy_ask mark (가)
+                    string endedPlanSrc = S.Plan.Source;
                     S.Plan.Clear();
+                    OnPlanEndedRetreat(endedPlanSrc);
                     FacilityReleaseSpills();
                     S._startCurrent = false; S._shareFrontPending = false;
                     break;
@@ -285,6 +287,7 @@ public static partial class AIPlanner
             // the held step was the last: the plan closes by this answer, no call
             AIPlayerSpikeMod.Log($"PLAN {AIAgent.Cur.Name}: accepts held step '{held?.Text}' (report #{_reqReport}); plan closed by acceptance (no plan_done)");
             BagTidyPlanDone(src);
+            OnPlanEndedRetreat(src);
             IdleStart(server, player, $"{held?.Text}: 받아들임", true, endReport: false);   // no end report goes (the IDLE line says so)
             return HeldAnswerOutcome.AcceptedClosed;
         }

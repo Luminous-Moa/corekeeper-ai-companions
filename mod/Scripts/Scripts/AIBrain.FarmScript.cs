@@ -511,6 +511,9 @@ public static partial class AIBrain
         FarmScriptBlockFromApproach(server, player, now, block);
     }
 
+    // Seeds taken at once for tiles still to till when no farm plan says how many there will be.
+    private const int FarmSeedBatchNoPlan = 10;
+
     // StepArea("farm").Load: runs after InventoryChoiceSurface.
     // Supplies all executable farm alternatives with structured FarmRowMeta; propagates PreparationChanged and captures other Load exceptions.
     private static void FarmScriptLoad(World server, Entity player, AIObservation o, CandBuild b, List<AICandidate> candidates)
@@ -696,29 +699,32 @@ public static partial class AIBrain
                 }
 
                 var rawChestSeeds = AIFarmSeedFetch.CountedChestSeeds(server, planOnly: box.FarmPlanExists);
-                var eligibleBySeed = new Dictionary<string, int>(StringComparer.Ordinal);
-                void EnsureElig(string seed)
+                var demand = new FarmSeedDemand { Limit = mode == "plant" && Goal.count > 0 ? AILife.Remaining(pReq) : 0 };
+                if (snap.plan != null) demand.TillShared.UnionWith(snap.plan.TillShared);
+                var asked = new HashSet<string>(StringComparer.Ordinal);
+                void AskSeed(string seedKey)
                 {
-                    if (string.IsNullOrEmpty(seed) || eligibleBySeed.ContainsKey(seed)) return;
+                    string seed = FarmSeedSelect.BaseSeedId(seedKey);
+                    if (string.IsNullOrEmpty(seed) || !asked.Add(seed)) return;
                     bool excludePeerAll = !designated && string.IsNullOrEmpty(mode);
-                    int cnt = AIFarm.EligibleCountForSeed(server, player, o.pos, pReq, snap, seed, excludePeerAll, out bool peerAll);
+                    var tiles = AIFarm.EligibleTilesForSeed(server, player, o.pos, pReq, snap, seed, excludePeerAll, out bool peerAll);
+                    foreach (var t in tiles) demand.AddTile(seed, t.x, t.y);
                     if (peerAll) box.PeerClaimedDeferred = true;
-                    if (snap.plan != null && snap.plan.EmptyOut.Count > 0)
-                        cnt += AIFarm.PlanEmptyOutCountForSeed(pReq, snap, seed);
-                    // Preserve mode == "" non-plan chest fetch when bag == 0 and Want > 0, unless remaining empty plots are peer-claimed.
-                    if (cnt == 0 && !peerAll && string.IsNullOrEmpty(mode) && !box.FarmPlanExists && totalBagSeeds == 0 && snap.Want > 0)
-                        cnt = 1;
-                    eligibleBySeed[seed] = cnt;
+                    foreach (var t in AIFarm.PlanEmptyOutForSeed(pReq, snap, seed)) demand.AddTile(seed, t.x, t.y);
+                    // No mode: the step tills and plants in turn, so the seeds of the tiles it is going to till are taken along
+                    // (not while other members are planting all that is empty). No farm plan: Want is every seed there is, so a batch.
+                    if (string.IsNullOrEmpty(mode) && box.HasHoe && !peerAll && snap.Want > 0)
+                        demand.Till[seed] = snap.plan != null ? AIFarm.PlanTillForSeed(pReq, snap, seed) : math.min(snap.Want, FarmSeedBatchNoPlan);
                 }
-                if (!string.IsNullOrEmpty(goalItem)) EnsureElig(goalItem);
+                if (!string.IsNullOrEmpty(goalItem)) AskSeed(goalItem);
                 if (snap.plan != null)
-                    for (int i = 0; i < snap.plan.Order.Count; i++) EnsureElig(snap.plan.Order[i]);
-                for (int i = 0; i < rawBagSeeds.Count; i++) EnsureElig(rawBagSeeds[i].Seed);
-                for (int i = 0; i < rawChestSeeds.Count; i++) EnsureElig(rawChestSeeds[i].Seed);
+                    for (int i = 0; i < snap.plan.Order.Count; i++) AskSeed(snap.plan.Order[i]);
+                for (int i = 0; i < rawBagSeeds.Count; i++) AskSeed(rawBagSeeds[i].Seed);
+                for (int i = 0; i < rawChestSeeds.Count; i++) AskSeed(rawChestSeeds[i].Seed);
 
                 var ranked = FarmSeedSelect.Rank(
                     goalItem, box.FarmPlanExists, snap.plan != null, snap.plan?.Order,
-                    rawBagSeeds, totalBagSeeds, rawChestSeeds, eligibleBySeed);
+                    rawBagSeeds, totalBagSeeds, rawChestSeeds, demand);
                 if (ranked.Count > 0) box.SelectedPlantSeed = ranked[0].Seed;
                 else if (!string.IsNullOrEmpty(goalItem)) box.SelectedPlantSeed = goalItem;
                 else if (curRun != null && curRun.AdoptedPlantSeedRev == rev && !string.IsNullOrEmpty(curRun.AdoptedPlantSeed))
@@ -1385,6 +1391,12 @@ public static partial class AIBrain
             run.WildSeedBagBefore = -1;
         }
 
+        if (s is EatSkill fmEs)
+        {
+            if (!fmEs.Consumed) run.St.RollbackUnappliedEat(s.Key);
+            else run.St.ClearEatCommit();
+            if (fmEs.FailedByCooldown) { run.St.ClearCommit(); return; }
+        }
         try { run.St.NoteEnd(s.Key, endStatus, s.Reason, noGain, now, FarmScriptParams.For(AIAgent.Cur.Id), s.End); }
         catch (Exception e) { AIPlayerSpikeMod.LogError("farm script: end note failed", e); }
 

@@ -293,7 +293,7 @@ public static partial class AIBasePlan
             foreach (var n in now) seen.Add(n.Key);
             now.AddRange(AIBasePlanFlow.ResolvedSlotSignals(rec, seen));
         }
-        if (only == null && server != null) { var f = FarmSignal(server, rec); if (f != null) now.Add(f); }
+        if ((only == null || only == SignalNow.FarmKey) && server != null) { var f = FarmSignal(server, rec); if (f != null) now.Add(f); }
         if (now.Count == 0) return;
         var called = _brain.Signals(rec, l, now, NowMs, UnixSec);
         foreach (var n in now) if (!n.Stands && n.Key != SignalNow.FarmKey) _slotNow.Remove(n.Key);
@@ -313,7 +313,41 @@ public static partial class AIBasePlan
     // goal had no tile left to till in the last 15 s) and the room known; else not counted (its two-in-a-row is kept)
     static SignalNow FarmSignal(World server, BasePlanRecord rec)
     {
-        if (rec?.Farm == null || rec.Farm.Total <= 0 || !rec.Zones.Exists(z => z.Kind == "farm")) return null;
+        if (rec?.Farm == null || !rec.Zones.Exists(z => z.Kind == "farm")) return null;
+        if (rec.FarmExpandBlock?.Blocked == true) return null;
+        var expand = rec.Farm.Expand;
+        bool checkUrgent = expand != null && !expand.Asked;
+        bool checkExpandDone = expand != null && expand.Asked && rec.Signal(SignalNow.FarmKey) != null;
+        if (checkUrgent || checkExpandDone)
+        {
+            var player = AIBaseArea.ReadPlayer(server, out _);
+            if (player != Entity.Null)
+            {
+                try
+                {
+                    FarmPlanInput facts; FarmFit fit;
+                    using (AIFrameProf.S("baseplan.farm")) facts = FarmFacts(server, player, rec, out fit);
+                    if (facts != null && fit != null && fit.ZoneKnown)
+                    {
+                        if (checkExpandDone && facts.FarmRoom >= expand.NeedTiles)
+                            return new SignalNow { Key = SignalNow.FarmKey, Stands = false, Worker = true };
+                        if (checkUrgent && expand.NeedTiles > facts.FarmRoom)
+                        {
+                            return new SignalNow
+                            {
+                                Key = SignalNow.FarmKey,
+                                Stands = true,
+                                Short = expand.NeedTiles - facts.FarmRoom,
+                                Worker = true,
+                                Urgent = true,
+                            };
+                        }
+                    }
+                }
+                catch (Exception e) { AIPlayerSpikeMod.LogError("baseplan: farm expand signal read failed (not counted)", e); return null; }
+            }
+        }
+        if (rec.Farm.Total <= 0) return null;
         AIAgent who = null; bool waiting = false;
         foreach (var a in AIAgent.All) if (AIPlayerSpikeMod.IsJoined(a)) { if (who == null) who = a; if (FarmWaiting(a.Name)) waiting = true; }
         if (who == null || !waiting) return null;

@@ -33,6 +33,13 @@ public class CombatScriptParams : StepScriptParams
     // wSide 0.35, speed pad 0.5); no file — Default (ManyWay 0, the old AwayDir). A (1) and B2 have no switch.
     public static readonly CombatScriptParams Orbit = new CombatScriptParams { ManyWay = 2, OrbitWSide = 0.35f, OrbitSpeedPad = 0.5f };
     public static CombatScriptParams ManyOf(bool orbit) => orbit ? Orbit : Default;
+    public CombatRetreatPolicy Retreat = CombatRetreatPolicy.Default;
+    public CombatScriptParams CloneWithRetreat(in CombatRetreatPolicy policy)
+    {
+        var copy = (CombatScriptParams)MemberwiseClone();
+        policy.ApplyToCombatParams(copy);
+        return copy;
+    }
     public float Walk = AIChargeMath.Walk;              // my walk, tiles/s (measured: 5.55~5.88)
     public float StartDelay = 0.05f;                    // move input → first move (measured 1b-1: 0.05 s in 17 of 19, 0.10 in 2)
     public float Margin = 0.1f;                         // design 2.3: the spare time of the danger test
@@ -218,6 +225,14 @@ public class CombatScriptParams : StepScriptParams
     // 1 → 2 → 4 s apart; B2 the jump body's KeepAway that lasts this long runs away (not 'stuck'); S4 one boss report per boss this often
     public float RetryKeepPad = 1.0f;
     public float FleeRetryMaxSeconds = 4f;
+    public float BossFleeRetryGap1 = 0.5f, BossFleeRetryGap2 = 1.0f, BossFleeRetryGapCap = 2.0f;
+    public float BossFleeContactAddTiles = 2.5f;
+    public float BossFleeClearAddTiles = 4.5f;
+    public float BossFleeManyHoldSeconds = 2.0f;
+    public float BossFleeManyExitPadTiles = 2.0f;
+    public float BossStagedMinMoveTiles = 1.5f;
+    public float BossStagedPingPongSeconds = 6.0f;
+    public float BossBlockedMinElapsedSeconds = 3.0f;
     public float JumpKeepAwayFleeSeconds = 8f;
     public float BossReportSeconds = 180f;
     // TPC 실기 (2026-11-23, live-result.md): 결함 1 a flight from a ranged enemy ends only outside its range (record) + this, or with its
@@ -496,6 +511,21 @@ public sealed class CombatScriptState : StepScriptState
 {
     public CombatScriptState(uint seed) : base(seed) { }
 
+    public CombatScriptParams ActiveParams = CombatScriptParams.Default;
+    public bool InstantPotionEating;
+    public float LastInstantPotionAteAt = -99f;
+    public bool IsInPotionSettle(float now, float settleSeconds = 1.5f)
+        => InstantPotionEating || (LastInstantPotionAteAt > -50f && now - LastInstantPotionAteAt < settleSeconds);
+    public bool IsInBossPotionSettle(float now, float buffReadSeconds)
+        => InstantPotionEating || (LastInstantPotionAteAt > -50f && now - LastInstantPotionAteAt < buffReadSeconds);
+    public readonly CombatAllyDownTracker AllyDownTracker = new CombatAllyDownTracker();
+    public int FightDownedAllies;
+    public bool FightHasHpFrac;
+    public float FightHpFrac;
+    public bool FightHasPotionCount;
+    public int FightInstantPotionsLeft = int.MaxValue;
+    public bool FightHasReadyInstantPotion;
+
     public int FightN = -1;              // the fight this state is about
     public float FightSeenAt = -1f;      // when the hook first saw this fight on
     public bool InCharge;                // the script holds this fight
@@ -650,6 +680,8 @@ public sealed class CombatScriptState : StepScriptState
     public float LeaveCheckAt = -999f, LeaveObserveAt = -999f; public bool LeaveAsk, LeaveTaken, ReleaseEmergency;
     // 3.5.1-4: no way to run and no body for the category — the flight is tried again every FleeRetrySeconds (FleeRetryAt: the last try)
     public bool FleeRetry; public float FleeRetryAt = -999f; public int FleeRetryTries;
+    public bool FleeRetryHasProbe; public float FleeRetryProbeX, FleeRetryProbeY;
+    public bool HasLastStagedEscape; public int LastStagedFromX, LastStagedFromY; public float LastStagedAt = -999f;
     public bool JumpKeepingAway;         // 검수 1 B2: the jump body keeps away this frame (my walk cannot make the dodge) — not 'stuck'
     public float HoldRetryAt = -999f; public int HoldRetryTries;   // 재검수 I5: a hold with no melee weapon tries the flight again
     public bool RetreatToEnd;            // 3.5.1-6: this flight walks to the retreat point (the 3 s aggro end does not end it)
@@ -780,6 +812,7 @@ public sealed class CombatScriptState : StepScriptState
     public bool BossBlockedReported;
     public float BossFleeStartAt = -1f;
     public int BossFleeRetryFails;
+    public int BossFleePathFails;
     public bool BossAllowed;
     public bool BossAllowNoGrace;
     public bool FleePriorSurvival;
@@ -831,6 +864,8 @@ public sealed class CombatScriptState : StepScriptState
         EngageNoteKey = ""; EngageSeq = 0; EngageAt = -1f; EngageHits0 = 0; EngageKilledAt = -1f; EscapeHp = -1; EscapeHits = -1; EngageRetreatRule = ""; EngageLeaveRule = "";
         FleeOrder = false; Fleeing = false; RespawnEvacuate = false; FleeWhy = ""; FleePlanned = null; EscapedByHealth = false; ShiftDeferredByDodge = false; ClearFleeReasons();
         BaseFoes.Clear(); BaseFight = false; BareHand = false;
+        InstantPotionEating = false; LastInstantPotionAteAt = -99f;
+        FightHasHpFrac = false; FightHpFrac = 1f; FightHasPotionCount = false; FightInstantPotionsLeft = 0; FightHasReadyInstantPotion = false; FightDownedAllies = 0;
         WeaponSwaps = 0; Eats = 0; CannotFleeCount = 0; WasSafeCombat = false; ClearCannotFlee(); ClearFleePending(); ClearPursued();
         MyHitWeaponId = ""; MyHitWeaponVar = 0; MyHitTarget = CombatEntityKey.Null;
         LastMeleeSwingSeq = 0; LastAttributedSwingSeq = 0; LastMeleeSwingAt = -99f; LastMeleeSwingSlot = -1; LastMeleeSwingVar = 0; LastMeleeSwingWeaponId = ""; LastMeleeSwingTarget = CombatEntityKey.Null;
@@ -841,14 +876,14 @@ public sealed class CombatScriptState : StepScriptState
         OkSince = -1f; HoldStartAt = -1f; CauseGone = false; StuckIgnoresHurt = false; FoeAvoid = CombatAvoid.Unknown;
         StallSteps = 0;
         CommitBody.Reset(); CommitCharges0 = -1; CommitCharges = -1; PunishSwings = 0; OffWindowSwings = 0;
-        LeaveCheckAt = -999f; LeaveObserveAt = -999f; LeaveAsk = false; LeaveTaken = false; ReleaseEmergency = false; FleeRetry = false; FleeRetryAt = -999f; FleeRetryTries = 0; JumpKeepingAway = false; HoldRetryAt = -999f; HoldRetryTries = 0; RetreatToEnd = false; BossFlee = false; EndedByEscape = false; EscapeWhy = "";
+        LeaveCheckAt = -999f; LeaveObserveAt = -999f; LeaveAsk = false; LeaveTaken = false; ReleaseEmergency = false; FleeRetry = false; FleeRetryAt = -999f; FleeRetryTries = 0; FleeRetryHasProbe = false; FleeRetryProbeX = 0f; FleeRetryProbeY = 0f; HasLastStagedEscape = false; LastStagedFromX = 0; LastStagedFromY = 0; LastStagedAt = -999f; JumpKeepingAway = false; HoldRetryAt = -999f; HoldRetryTries = 0; RetreatToEnd = false; BossFlee = false; EndedByEscape = false; EscapeWhy = "";
         LeaveHelds = 0; FleeRetries = 0; BossFlees = 0;
         Dodging = false; Jumps = 0; JumpHits = 0; JumpForced = 0; JumpKeepAways = 0; JumpRelocations = 0; RangeShots = 0; RangeHits = 0; RangeDodges = 0; RangeForced = 0; RangeRecTicks.Clear(); PendingRangeRecHits.Clear();
         RangedSlot = -1; Ranged = false; RangedLast = false; RangedFirst = false; RangedKiteOnly = false; SwitchBacks = 0; HitsICanTakeNow = int.MaxValue; LastOneHit = 0; LineShutFor = 0f; MeleeWhy = ""; SwapAt = -99f; RangedWhy = ""; RangedRecoil = 0f; Shots = 0; ShotHits = 0; ShotStopped = 0; ShotLost = 0; ShotOther = 0; ShotUnread = 0; ShotsLineShut = 0; Wields = 0; Fire.Reset();
         ShiftSeenSince = -1f; ShiftAt = -1f; CategoryShifts = 0; DownShifts = 0;
         EngageStartedAt = -1f; EngageClockPending = false; TakeFoes.Clear(); NewFoeOneHitDown = false; EndGuard(); GuardBaseWallsDug = 0; GuardBaseWallsReserved = 0; MinHoldLogAt = -99f;
         NoThreatOnly = false; NoThreatPromoting = false; EmergencyCooldownUntil = -1f; EmergencyStopped = false; HadEmergencyStop = false; EmergencyStopWhy = ""; EmergencyReported = false; AttackSkillCleanSince = -1f;
-        BossBlockedReported = false; BossFleeStartAt = -1f; BossFleeRetryFails = 0;
+        BossBlockedReported = false; BossFleeStartAt = -1f; BossFleeRetryFails = 0; BossFleePathFails = 0;
         BossAllowed = false; BossAllowNoGrace = false; FleePriorSurvival = false; BossAllowGraceUntil = -1f; BossAllowedId = -1; SuppressAssistEndBossId = -1; BossBody.Reset();
         return true;
     }
@@ -957,7 +992,9 @@ public sealed class CombatScriptState : StepScriptState
         CannotFleeRetryTries = 0; WasSafeCombat = false;
         EndGuard();
         EngageStartedAt = -1f; EngageClockPending = false; TakeFoes.Clear(); NewFoeOneHitDown = false;
-        NoThreatOnly = false; NoThreatPromoting = false; BossFleeStartAt = -1f; BossFleeRetryFails = 0;
+        NoThreatOnly = false; NoThreatPromoting = false; BossFleeStartAt = -1f; BossFleeRetryFails = 0; BossFleePathFails = 0;
+        FleeRetryHasProbe = false; FleeRetryProbeX = 0f; FleeRetryProbeY = 0f;
+        HasLastStagedEscape = false; LastStagedFromX = 0; LastStagedFromY = 0; LastStagedAt = -999f;
         BossAllowed = false; BossAllowNoGrace = false; BossAllowGraceUntil = -1f; BossAllowedId = -1; SuppressAssistEndBossId = -1;
         ObserveOwed = true; LeaveAsk = true; EndedByEscape = true; EscapeWhy = why ?? ""; EscapedAt = now; EscapeHp = hp; EscapeHits = hits;
         Count("escapeEnd");
@@ -1645,6 +1682,16 @@ public static class AICombatScript
 
     // 검수 1 S5: the gap before the next try of the flight (FleeRetrySeconds, doubled per failed try, FleeRetryMaxSeconds at most)
     public static float FleeRetryGap(int tries, CombatScriptParams P) => Math.Min(P.FleeRetryMaxSeconds, P.FleeRetrySeconds * (float)Math.Pow(2, Math.Max(0, Math.Min(tries, 8))));
+
+    public static float BossFleeRetryGap(int tries, CombatScriptParams P)
+        => tries <= 0 ? P.BossFleeRetryGap1 : tries == 1 ? P.BossFleeRetryGap2 : P.BossFleeRetryGapCap;
+
+    public static bool ShouldResetFleeRetryOnMove(CombatScriptState st, float meX, float meY, CombatScriptParams P)
+    {
+        if (st == null || !st.BossFlee || !st.FleeRetryHasProbe) return false;
+        float dx = meX - st.FleeRetryProbeX, dy = meY - st.FleeRetryProbeY;
+        return dx * dx + dy * dy >= P.CannotFleeReopenMoveTiles * P.CannotFleeReopenMoveTiles;
+    }
 
     // TPC 실기 결함 1: the zone the flight tried again keeps out of — a ranged enemy with its line open: its range + RangedClearPad
     // (RetryKeepOut adds RetryKeepPad to what this gives)

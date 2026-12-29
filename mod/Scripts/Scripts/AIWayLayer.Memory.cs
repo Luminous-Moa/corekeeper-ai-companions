@@ -80,22 +80,75 @@ internal static partial class AIWayLayer
             }
         }
 
-        internal static bool TryDangerSpotCoords(string member, int spotId, out float x, out float y)
+        internal static bool TryActiveDangerSpotForReport(string member, int spotId, float now, int hp, int maxHp, float hotLeft, bool hasHealFood, out float x, out float y, out float deferLeftSeconds)
         {
-            x = 0f; y = 0f;
+            x = 0f; y = 0f; deferLeftSeconds = 0f;
             if (spotId < 0) return false;
             var mem = (!string.IsNullOrEmpty(member) ? Loaded(member)?.Mem : null) ?? Of();
-            if (mem == null) return false;
+            if (mem == null || mem.FledSpots.Count == 0) return false;
+            string who = !string.IsNullOrEmpty(member) ? member : AIAgent.Cur?.Id;
+            var fp = AIPlanner.FightSpotParamsFor(who);
+            var sp = AIPlanner.StepParamsFor(who);
+            mem.ExpireFled(now, fp, DateTimeOffset.UtcNow.ToUnixTimeSeconds());
             for (int i = 0; i < mem.FledSpots.Count; i++)
             {
                 var s = mem.FledSpots[i];
-                if (s != null && s.Live && s.Id == spotId)
-                {
-                    x = s.Ev.Fled.X; y = s.Ev.Fled.Y;
-                    return true;
-                }
+                if (s == null || !s.Live || s.Id != spotId) continue;
+                bool gateNow = AIWayMemory.EvalGate(hp, maxHp, hotLeft, RecoveryWaitOf(member), hasHealFood, sp, fp);
+                if (AIWayMemory.OutWhy(s, now, gateNow) == "") return false;
+                var fl = s.Ev.Fled;
+                x = fl.X; y = fl.Y;
+                deferLeftSeconds = now < fl.DeferUntil ? fl.DeferUntil - now : 0f;
+                return true;
             }
             return false;
+        }
+
+        internal static bool EvalGateFor(IEnumerable<StepRow> rows, StepFacts f)
+        {
+            if (f == null) return false;
+            var fp = AIPlanner.FightSpotParamsFor(AIAgent.Cur?.Id);
+            var sp = AIPlanner.StepParamsFor(AIAgent.Cur?.Id);
+            return AIWayMemory.EvalGate(rows, f.Hp, f.MaxHp, f.HotPending, f.HotLeft, f.RecoveryWait, f.HasHealFood, sp, fp);
+        }
+
+        internal static (int x, int y, int r)[] ActiveFledAvoidZones(string member, float meX, float meY, bool gateNow, float now)
+        {
+            var mem = (!string.IsNullOrEmpty(member) ? Loaded(member)?.Mem : null) ?? Of();
+            if (mem == null || mem.FledSpots.Count == 0) return Array.Empty<(int x, int y, int r)>();
+            var fp = AIPlanner.FightSpotParamsFor(!string.IsNullOrEmpty(member) ? member : AIAgent.Cur?.Id);
+            mem.ExpireFled(now, fp, DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+            if (mem.FledSpots.Count == 0) return Array.Empty<(int x, int y, int r)>();
+            return mem.ActiveFledAvoidZones(now, meX, meY, gateNow, fp);
+        }
+
+        internal static (int x, int y, int r)[] ActiveFledAvoidZonesForLive(string member, float meX, float meY, float now, int hp, int maxHp, float hotLeft, bool hasHealFood)
+        {
+            var mem = (!string.IsNullOrEmpty(member) ? Loaded(member)?.Mem : null) ?? Of();
+            if (mem == null || mem.FledSpots.Count == 0) return Array.Empty<(int x, int y, int r)>();
+            string who = !string.IsNullOrEmpty(member) ? member : AIAgent.Cur?.Id;
+            var fp = AIPlanner.FightSpotParamsFor(who);
+            var sp = AIPlanner.StepParamsFor(who);
+            mem.ExpireFled(now, fp, DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+            if (mem.FledSpots.Count == 0) return Array.Empty<(int x, int y, int r)>();
+            bool gateNow = AIWayMemory.EvalGate(hp, maxHp, hotLeft, RecoveryWaitOf(member), hasHealFood, sp, fp);
+            return mem.ActiveFledAvoidZones(now, meX, meY, gateNow, fp);
+        }
+
+        internal static bool HasActiveDangerForPoint(string member, float meX, float meY, float tx, float ty, float now, int hp, int maxHp, float hotLeft, bool hasHealFood)
+            => HasActiveDangerForRoute(member, meX, meY, tx, ty, now, hp, maxHp, hotLeft, hasHealFood, null);
+
+        internal static bool HasActiveDangerForRoute(string member, float meX, float meY, float tx, float ty, float now, int hp, int maxHp, float hotLeft, bool hasHealFood, IReadOnlyList<int2> route)
+        {
+            var mem = (!string.IsNullOrEmpty(member) ? Loaded(member)?.Mem : null) ?? Of();
+            if (mem == null || mem.FledSpots.Count == 0) return false;
+            string who = !string.IsNullOrEmpty(member) ? member : AIAgent.Cur?.Id;
+            var fp = AIPlanner.FightSpotParamsFor(who);
+            var sp = AIPlanner.StepParamsFor(who);
+            mem.ExpireFled(now, fp, DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+            if (mem.FledSpots.Count == 0) return false;
+            bool gateNow = AIWayMemory.EvalGate(hp, maxHp, hotLeft, RecoveryWaitOf(member), hasHealFood, sp, fp);
+            return mem.PeekDanger(meX, meY, tx, ty, gateNow, now, fp, out _, out _, route);
         }
 
         internal static bool IsDangerSpotLive(string member, int spotId)
@@ -399,24 +452,26 @@ internal static partial class AIWayLayer
             sx = 0f; sy = 0f; sr = 0f;
             var mem = Of() ?? Loaded(AIAgent.Cur?.Id)?.Mem;
             if (mem == null || mem.FledSpots.Count == 0) return false;
-            var fp = FightSpotParams.Default;
+            var fp = AIPlanner.FightSpotParamsFor(AIAgent.Cur?.Id);
+            var sp = AIPlanner.StepParamsFor(AIAgent.Cur?.Id);
             mem.ExpireFled(now, fp, DateTimeOffset.UtcNow.ToUnixTimeSeconds());
             if (mem.FledSpots.Count == 0) return false;
-            bool gateNow = AIWayMemory.EvalGate(hp, maxHp, hotLeft, RecoveryWait, hasHealFood, _defaultStepParams, fp);
+            bool gateNow = AIWayMemory.EvalGate(hp, maxHp, hotLeft, RecoveryWait, hasHealFood, sp, fp);
             if (!mem.HasActiveDangerAt(x, y, gateNow, now, fp, out _, out var spot) || spot == null) return false;
             sx = spot.Ev.Fled.X; sy = spot.Ev.Fled.Y; sr = fp.Tiles;
             return true;
         }
 
         // Marks step rows (and retreat/continue rows) whose destination enters or stays inside an active danger zone.
-        internal static void MarkDangerRows(float meX, float meY, float now, StepFacts f, IList<AICandidate> cands, IEnumerable<StepRow> rows, bool exemptGoal = false, int2? runningDest = null, Func<AICandidate, int2?> candTile = null)
+        internal static void MarkDangerRows(float meX, float meY, float now, StepFacts f, IList<AICandidate> cands, IEnumerable<StepRow> rows, bool exemptGoal = false, int2? runningDest = null, Func<AICandidate, int2?> candTile = null, bool? gateNowOverride = null)
         {
             var mem = Of() ?? Loaded(AIAgent.Cur?.Id)?.Mem;
             if (mem == null || mem.FledSpots.Count == 0 || rows == null) return;
-            var fp = FightSpotParams.Default;
+            var fp = AIPlanner.FightSpotParamsFor(AIAgent.Cur?.Id);
+            var sp = AIPlanner.StepParamsFor(AIAgent.Cur?.Id);
             mem.ExpireFled(now, fp, DateTimeOffset.UtcNow.ToUnixTimeSeconds());
             if (mem.FledSpots.Count == 0) return;
-            bool gateNow = AIWayMemory.EvalGate(rows, f.Hp, f.MaxHp, f.HotPending, f.HotLeft, f.RecoveryWait, f.HasHealFood, _defaultStepParams, fp);
+            bool gateNow = gateNowOverride ?? AIWayMemory.EvalGate(rows, f.Hp, f.MaxHp, f.HotPending, f.HotLeft, f.RecoveryWait, f.HasHealFood, sp, fp);
             var byKey = new Dictionary<string, AICandidate>(StringComparer.Ordinal);
             if (cands != null)
                 for (int i = 0; i < cands.Count; i++)
@@ -514,6 +569,9 @@ internal static partial class AIWayLayer
                 bool hot = r.Kind == "follow" && (route == null || route.Count < 2)
                     ? mem.HasActiveDangerAt(ct.Value.x, ct.Value.y, gateNow, now, fp, out dwhy, out dspot)
                     : mem.PeekDanger(meX, meY, ct.Value.x, ct.Value.y, gateNow, now, fp, out dwhy, out dspot, route);
+                if (!hot && r.Kind == "grave" && c.graveHasSafeStand)
+                    hot = mem.HasActiveDangerAt(c.graveSafeStand.x, c.graveSafeStand.y, gateNow, now, fp, out dwhy, out dspot)
+                        || mem.PeekDanger(meX, meY, c.graveSafeStand.x, c.graveSafeStand.y, gateNow, now, fp, out dwhy, out dspot, route);
                 if (hot)
                 {
                     r.InHotZone = true; r.HotZoneWhy = dwhy; r.HotZoneSpotId = dspot != null ? dspot.Id : -1;

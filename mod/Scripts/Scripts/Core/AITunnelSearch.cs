@@ -40,13 +40,43 @@ public static class AITunnelSearch
     // backtrack, or one reversal swap. The pop cap and tie order are independent of the caller's budget.
     // Call on one thread with stable callbacks/data for the lifetime of the job. Results are final only
     // when IsCompleted; nonpositive budgets do nothing. Timing excludes time between Step calls.
+    // A pooled job (main thread only) takes its tables from Scratch and gives them back at Release; after it they cannot be read.
     public sealed class FindJob
     {
         private static readonly int[] Dx = { 1, -1, 0, 0 }, Dy = { 0, 0, 1, -1 };
-        private readonly Dictionary<(int, int), int> _g = new Dictionary<(int, int), int>();
-        private readonly Dictionary<(int, int), (int, int)> _came = new Dictionary<(int, int), (int, int)>();
-        private readonly HashSet<(int, int)> _settled = new HashSet<(int, int)>();
-        private readonly Heap _heap = new Heap();
+        private Dictionary<(int, int), int> _g;
+        private Dictionary<(int, int), (int, int)> _came;
+        private HashSet<(int, int)> _settled;
+        private Heap _heap;
+        private Scratch _sc;
+        // The tables of one search. Closed and EdgeMemo are used by the FindAvoidingEdgeJob whose first search holds this scratch.
+        internal sealed class Scratch
+        {
+            internal readonly Dictionary<(int, int), int> G = new Dictionary<(int, int), int>();
+            internal readonly Dictionary<(int, int), (int, int)> Came = new Dictionary<(int, int), (int, int)>();
+            internal readonly HashSet<(int, int)> Settled = new HashSet<(int, int)>();
+            internal readonly Heap Heap = new Heap();
+            internal readonly HashSet<(int, int)> Closed = new HashSet<(int, int)>();
+            internal readonly Dictionary<(int, int), bool> EdgeMemo = new Dictionary<(int, int), bool>();
+            internal const int PoolMax = 8, KeepMaxTiles = 1 << 14;
+            static readonly Stack<Scratch> _pool = new Stack<Scratch>();
+            internal static int Pooled => _pool.Count;
+            internal static Scratch Take() => _pool.Count > 0 ? _pool.Pop() : new Scratch();
+            internal static void Give(Scratch s)
+            {
+                if (s.G.Count > KeepMaxTiles || s.EdgeMemo.Count > KeepMaxTiles || _pool.Count >= PoolMax || _pool.Contains(s)) return;
+                s.G.Clear(); s.Came.Clear(); s.Settled.Clear(); s.Heap.Clear(); s.Closed.Clear(); s.EdgeMemo.Clear();
+                _pool.Push(s);
+            }
+            internal static void ClearPool() => _pool.Clear();
+        }
+        /// <summary>A pooled job's tables back to the pool, once; Result, Capped and the times stay.</summary>
+        public void Release()
+        {
+            var sc = _sc; if (sc == null) return;
+            _sc = null; _g = null; _came = null; _settled = null; _heap = null;
+            Scratch.Give(sc);
+        }
         private readonly (int x, int y) _start, _target, _lo, _hi;
         private readonly Func<int, int, int> _cost;
         private readonly int _guardMax;
@@ -75,9 +105,15 @@ public static class AITunnelSearch
         }
         public (int x, int y) ParentOf((int x, int y) t) => _came[t];
 
-        public FindJob((int x, int y) start, (int x, int y) target, (int x, int y) lo, (int x, int y) hi, Func<int, int, int> cost, int guardMax = GuardMax)
+        public FindJob((int x, int y) start, (int x, int y) target, (int x, int y) lo, (int x, int y) hi, Func<int, int, int> cost, int guardMax = GuardMax, bool pooled = false)
+            : this(start, target, lo, hi, cost, guardMax, pooled ? Scratch.Take() : null) { }
+
+        internal FindJob((int x, int y) start, (int x, int y) target, (int x, int y) lo, (int x, int y) hi, Func<int, int, int> cost, int guardMax, Scratch scratch)
         {
             _start = start; _target = target; _lo = lo; _hi = hi; _cost = cost; _guardMax = guardMax;
+            _sc = scratch;
+            _g = scratch?.G ?? new Dictionary<(int, int), int>(); _came = scratch?.Came ?? new Dictionary<(int, int), (int, int)>();
+            _settled = scratch?.Settled ?? new HashSet<(int, int)>(); _heap = scratch?.Heap ?? new Heap();
             _g[start] = 0;
             _heap.Push(0, start);
         }
@@ -158,9 +194,10 @@ public static class AITunnelSearch
         private readonly Func<int, int, int> _cost;
         private readonly Func<int, int, bool> _opensEdge;
         private readonly int _guardMax;
-        private readonly bool _strictEdge;
-        private readonly HashSet<(int, int)> _closed = new HashSet<(int, int)>();
-        private readonly Dictionary<(int, int), bool> _edgeMemo = new Dictionary<(int, int), bool>();
+        private readonly bool _strictEdge, _pooled;
+        private HashSet<(int, int)> _closed;
+        private Dictionary<(int, int), bool> _edgeMemo;
+        private int _closedAtRelease;
         private readonly FindJob _firstJob;
         private FindJob _secondJob;
         private List<(int x, int y)> _first, _second;
@@ -169,7 +206,7 @@ public static class AITunnelSearch
         public List<(int x, int y)> Result { get; private set; }
         public int LastStepWork { get; private set; }
         public bool UsedEdge { get; private set; }
-        public int EdgeClosed => _closed.Count;
+        public int EdgeClosed => _closed?.Count ?? _closedAtRelease;
         public bool FirstCapped => _firstJob.Capped;
         public bool AllCapped { get; private set; }
         public int Passes { get; private set; } = 1;
@@ -178,11 +215,21 @@ public static class AITunnelSearch
         public FindJob FirstSearch => _firstJob;
         public FindJob SecondSearch => _secondJob;
 
-        public FindAvoidingEdgeJob((int x, int y) start, (int x, int y) target, (int x, int y) lo, (int x, int y) hi, Func<int, int, int> cost, Func<int, int, bool> opensEdge, int guardMax = GuardMax, bool strictEdge = false)
+        public FindAvoidingEdgeJob((int x, int y) start, (int x, int y) target, (int x, int y) lo, (int x, int y) hi, Func<int, int, int> cost, Func<int, int, bool> opensEdge, int guardMax = GuardMax, bool strictEdge = false, bool pooled = false)
         {
             _start = start; _target = target; _lo = lo; _hi = hi; _cost = cost; _opensEdge = opensEdge;
-            _guardMax = guardMax; _strictEdge = strictEdge;
-            _firstJob = new FindJob(start, target, lo, hi, ClosedCost, guardMax);
+            _guardMax = guardMax; _strictEdge = strictEdge; _pooled = pooled;
+            var sc = pooled ? FindJob.Scratch.Take() : null;
+            _closed = sc?.Closed ?? new HashSet<(int, int)>(); _edgeMemo = sc?.EdgeMemo ?? new Dictionary<(int, int), bool>();
+            _firstJob = new FindJob(start, target, lo, hi, ClosedCost, guardMax, sc);
+        }
+
+        /// <summary>A pooled job's tables (both searches') back to the pool, once; the result, flags and counts stay.</summary>
+        public void Release()
+        {
+            if (!_pooled || _closed == null) return;
+            _closedAtRelease = _closed.Count; _closed = null; _edgeMemo = null;
+            _secondJob?.Release(); _firstJob.Release();   // the first search's tables (Closed and EdgeMemo grown) on top for the next Take
         }
 
         private int ClosedCost(int x, int y)
@@ -198,7 +245,7 @@ public static class AITunnelSearch
 
         private void StartSecond()
         {
-            _secondJob = new FindJob(_start, _target, _lo, _hi, _cost, _guardMax);
+            _secondJob = new FindJob(_start, _target, _lo, _hi, _cost, _guardMax, _pooled);
             Passes = 2; _phase = 2;
         }
 
@@ -537,10 +584,11 @@ public static class AITunnelSearch
         }
     }
 
-    private sealed class Heap
+    internal sealed class Heap
     {
         private readonly List<(int f, (int x, int y) p)> _a = new List<(int, (int, int))>();
         public int Count => _a.Count;
+        public void Clear() => _a.Clear();
         public void Push(int f, (int x, int y) p)
         {
             _a.Add((f, p));

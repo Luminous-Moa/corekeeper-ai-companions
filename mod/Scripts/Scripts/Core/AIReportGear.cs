@@ -245,6 +245,7 @@ public sealed class GearInventorySnapshot
 {
     public List<GearItemFact> Items = new List<GearItemFact>();
     public List<string> WornItemIds = new List<string>();
+    public List<string> EmptySlots;   // the parts a gear set has (GearParts) with nothing on; null: not read
     public List<int> BrokenBagSlots = new List<int>();
     public bool HasDamagedGear;
 }
@@ -1131,7 +1132,8 @@ public static class AIReportGear
             foreach (var it in inv.Items)
                 if (it != null && it.Role == GearRole.Pick && AIGearWear.Usable(new GearItem(it.Slot, it.ItemId, it.Variation, it.Role, it.Amount, it.Max, it.Held)))
                     usablePicks++;
-        sb.Append("],\"usable_picks\":").Append(N(usablePicks));
+        sb.Append("],\"empty_slots\":").Append(inv.EmptySlots == null ? "null" : "[" + string.Join(",", inv.EmptySlots.ConvertAll(x => S(x))) + "]");
+        sb.Append(",\"usable_picks\":").Append(N(usablePicks));
         var brokenSlots = inv.BrokenBagSlots;
         sb.Append(",\"broken_bag_slots\":[");
         if (brokenSlots != null)

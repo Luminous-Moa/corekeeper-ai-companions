@@ -312,7 +312,8 @@ public static partial class AIGearWear
             var step = planSteps[i];
             if (step == null || step.Do != "maintain" || !AIMaintenanceRules.InPlace(step.Mode)) continue;
             if (step.Mode == "reinforce" && step.All) continue;
-            if (RepairSelectorCovers(slot, itemId, step.All, step.Slot, step.Slots, step.Item, currentItems))
+            bool named = step.Slot >= 0 || step.Slots != null && step.Slots.Length > 0;   // its pieces, at their slots now
+            if (named ? AISlotPins.Names(step, slot) && RepairSelectorCovers(slot, itemId, false, slot, null, step.Item) : RepairSelectorCovers(slot, itemId, step.All, -1, null, step.Item, currentItems))
                 return true;
         }
         return false;

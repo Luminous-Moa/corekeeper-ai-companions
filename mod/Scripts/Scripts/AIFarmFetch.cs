@@ -191,10 +191,10 @@ public static class AIFarmFetch
             tries++;
             int cx = ch.ChestX, cy = ch.ChestY;
             string why = planOnly
-                ? $"밭 계획 빈 칸에 심을 {ch.Seed}이 가방에 없음"
-                : $"밭에 심을 {ch.Seed}이 가방에 없음";
+                ? $"밭 계획 칸에 심을 {ch.Seed}이 {ch.Need}개 모자람"
+                : $"밭에 심을 {ch.Seed}이 {ch.Need}개 모자람";
             var got = AIBase.ItemTakeCandidates(w, p, o, curKey,
-                id => id == seedId, 10, why, true,
+                id => id == seedId, ch.Need, why, true,
                 c => c != null && c.tile.x == cx && c.tile.y == cy && (!planOnly || AIFarmSeedFetch.Counted(c)),
                 out bool run, out bool bud, out string noRouteWhy);
             if (run) anyRunning = true;

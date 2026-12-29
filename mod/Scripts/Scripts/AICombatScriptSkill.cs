@@ -152,6 +152,9 @@ public sealed partial class CombatScriptSkill : AISkill
         try
         {
             BodyInput res;
+            _st.ActiveParams = AIPlanner.CombatParamsFor(AIAgent.Cur?.Id);
+            if (_st.GuardOnly && !_st.ActiveParams.Retreat.IsEffectivelyDefault)
+                AICombatRules.RefreshGuardFightFacts(server, player, _st, now);
             using (AIFrameProf.S("combat.step")) res = Step(server, player, now);
             if (Status == SkillStatus.Running && !_st.EmergencyStopped && !_st.NoThreatOnly && !_nth.Active)
                 NoteCleanAttackTick(now);
@@ -182,7 +185,7 @@ public sealed partial class CombatScriptSkill : AISkill
         else _st.AttackSkillCleanSince = -1f;
     }
 
-    private BodyInput EndSelf(CombatSelfEnd self, string reason) { SelfEnd = self; return Finish(SkillStatus.Done, reason); }
+    private BodyInput EndSelf(CombatSelfEnd self, string reason) { _st.InstantPotionEating = false; SelfEnd = self; return Finish(SkillStatus.Done, reason); }
 
     // Tracks melee swing starts for bodies that do not run the 1:1 melee gate logger.
     private void TrackMeleeSwing(World server, Entity player, bool eating, AICombatSense.Foe target = null, float now = -1f)
@@ -255,18 +258,25 @@ public sealed partial class CombatScriptSkill : AISkill
         catch { }
     }
 
+    // Shares the cached player-ghost query with boss arena ally scanning.
+    internal static EntityQuery EnsureAllyPlayerQuery(World server)
+    {
+        if (_allyPlayerQWorld != server || server == null || !server.IsCreated)
+        {
+            _allyPlayerQ = server.EntityManager.CreateEntityQuery(ComponentType.ReadOnly<PlayerGhost>(), ComponentType.ReadOnly<Unity.Transforms.LocalTransform>());
+            _allyPlayerQWorld = server;
+        }
+        return _allyPlayerQ;
+    }
+
     // Returns true when another player entity is within radius of pos (prevents attributing ally damage to this AI's weapon).
     private static bool HasOtherPlayerNear(World server, Entity player, float3 pos, float radius = 2.5f)
     {
         try
         {
-            if (_allyPlayerQWorld != server || server == null || !server.IsCreated)
-            {
-                _allyPlayerQ = server.EntityManager.CreateEntityQuery(ComponentType.ReadOnly<PlayerGhost>(), ComponentType.ReadOnly<Unity.Transforms.LocalTransform>());
-                _allyPlayerQWorld = server;
-            }
-            using (var es = _allyPlayerQ.ToEntityArray(Unity.Collections.Allocator.Temp))
-            using (var xfs = _allyPlayerQ.ToComponentDataArray<Unity.Transforms.LocalTransform>(Unity.Collections.Allocator.Temp))
+            var allyQ = EnsureAllyPlayerQuery(server);
+            using (var es = allyQ.ToEntityArray(Unity.Collections.Allocator.Temp))
+            using (var xfs = allyQ.ToComponentDataArray<Unity.Transforms.LocalTransform>(Unity.Collections.Allocator.Temp))
             {
                 float r2 = radius * radius;
                 for (int i = 0; i < es.Length && i < xfs.Length; i++)
@@ -301,7 +311,26 @@ public sealed partial class CombatScriptSkill : AISkill
             string wid = bare ? "BareHand" : buf[held].objectID.ToString();
             int wvar = bare ? 0 : buf[held].variation;
             if (!string.Equals(wid, _st.LastMeleeSwingWeaponId, StringComparison.Ordinal) || wvar != _st.LastMeleeSwingVar) return;
-            if (HasOtherPlayerNear(server, player, target.Pos, 2.5f)) return;
+            if (HasOtherPlayerNear(server, player, target.Pos, 2.5f))
+            {
+                if (em.Exists(target.E) && em.HasComponent<LastAttackerCD>(target.E))
+                {
+                    Entity att = AIJumpRead.Resolve(em, em.GetComponentData<LastAttackerCD>(target.E).Value);
+                    if (att == player
+                        || (AICombatExperience.IsAllyPlayer(server, player, att)
+                            && em.Exists(att)
+                            && em.HasComponent<Unity.Transforms.LocalTransform>(player)
+                            && em.HasComponent<Unity.Transforms.LocalTransform>(att)
+                            && AIVision.CanSee(
+                                em.GetComponentData<Unity.Transforms.LocalTransform>(player).Position,
+                                em.GetComponentData<Unity.Transforms.LocalTransform>(att).Position.xz,
+                                AIVision.HalfExtents())))
+                    {
+                        AICombatExperience.NotePlayerMeleeHit(em, target.E);
+                    }
+                }
+                return;
+            }
 
             if (!string.Equals(_st.MyHitWeaponId, wid, StringComparison.Ordinal) || _st.MyHitWeaponVar != wvar || _st.MyHitTarget != tKey)
             {
@@ -313,6 +342,7 @@ public sealed partial class CombatScriptSkill : AISkill
             }
             _st.MyHitSum += dealt;
             _st.MyHitN++;
+            AICombatExperience.NotePlayerMeleeHit(em, target.E);
             _st.LastAttributedSwingSeq = _st.LastMeleeSwingSeq;
             _st.MeleeMissCount = 0;
             _st.MeleeMissRelocated = false;
@@ -858,6 +888,12 @@ public sealed partial class CombatScriptSkill : AISkill
         {
             _st.EngageClockPending = true;
             if (fightOn) ResetFightOnClocks(now);
+            if (_st.BossFlee && !_st.FleeRetry)
+            {
+                _st.FleeRetry = true;
+                _st.FleeRetryAt = now - CombatScriptParams.Default.FleeRetrySeconds;
+                _st.FleeRetryTries = 0;
+            }
             return BodyInput.Idle;
         }
         // P1a (전투 전종 설계 3.5.1-4, R2-B1): a health leave — or the leave of a fight the script did not hold, a boss's — that
@@ -934,17 +970,43 @@ public sealed partial class CombatScriptSkill : AISkill
     {
         var P = CombatScriptParams.Default;
         if (_st.BossFlee && _st.BossFleeStartAt < 0f) _st.BossFleeStartAt = now;
-        // 검수 1 S5: the try's gap doubles (1, 2, 4 s at most) and a failed try writes no line (the answer line said it once)
-        if (now - _st.FleeRetryAt < AICombatScript.FleeRetryGap(_st.FleeRetryTries, P)) return false;
-        _st.FleeRetryAt = now; _st.CannotFleeUntil = -1f; _st.FleeRetryTries++;
-        if (AICombatRules.CannotFleeNow(sense, _st, now, true) || !FleeCanStart(server, player, sense, target, _st, now, true, requireExit: true))
+        if (_st.BossFlee && AICombatScript.ShouldResetFleeRetryOnMove(_st, sense.Me.x, sense.Me.z, P))
         {
-            if (_st.BossFlee) { _st.BossFleeRetryFails++; CheckBossBlockedReport(server, player, sense, target, now); }
+            _st.FleeRetryTries = 0;
+            _st.FleeRetryAt = -999f;
+            _st.FleeRetryHasProbe = false;
+        }
+        float gap = _st.BossFlee ? AICombatScript.BossFleeRetryGap(_st.FleeRetryTries, P) : AICombatScript.FleeRetryGap(_st.FleeRetryTries, P);
+        if (now - _st.FleeRetryAt < gap) return false;
+        _st.FleeRetryAt = now; _st.CannotFleeUntil = -1f; _st.FleeRetryTries++;
+        bool allowStaged = _st.BossFlee && _st.BossFleePathFails >= 1;
+        bool blockedNow = AICombatRules.CannotFleeNow(sense, _st, now, true);
+        bool pathFailed = !blockedNow && !FleeCanStart(server, player, sense, target, _st, now, true, requireExit: true, allowStagedFallback: allowStaged);
+        if (blockedNow || pathFailed)
+        {
+            if (_st.BossFlee && !_st.FleePending(now))
+            {
+                _st.FleeRetryHasProbe = true;
+                _st.FleeRetryProbeX = sense.Me.x;
+                _st.FleeRetryProbeY = sense.Me.z;
+                if (pathFailed) _st.BossFleePathFails++;
+                _st.BossFleeRetryFails++;
+                CheckBossBlockedReport(server, player, sense, target, now);
+            }
             return false;
         }
-        _st.FleeRetry = false; _st.FleeOrder = true; _st.BossFleeRetryFails = 0; _st.EngageClockPending = false;
+        bool usedStaged = _st.FleePlanned != null && _st.FleePlanned.StagedFallback;
+        if (usedStaged)
+        {
+            _st.HasLastStagedEscape = true;
+            _st.LastStagedFromX = CombatGround.TileOf(sense.Me.x);
+            _st.LastStagedFromY = CombatGround.TileOf(sense.Me.z);
+            _st.LastStagedAt = now;
+        }
+        _st.FleeRetry = false; _st.FleeOrder = true; _st.FleeRetryTries = 0; _st.FleeRetryHasProbe = false;
+        _st.BossFleeRetryFails = 0; _st.BossFleePathFails = 0; _st.EngageClockPending = false;
         if (_st.FleeHealth) AIBrain.SetCombatRecoveryWait(true, "flee-retry-start");
-        AIPlayerSpikeMod.Log($"COMBAT-SCRIPT fleeRetry go fight=#{_st.FightN} e={(target != null ? target.E.Index : -1)} — a way to run was found: the flight starts (why='{_st.FleeWhy}')");
+        AIPlayerSpikeMod.Log($"COMBAT-SCRIPT fleeRetry go fight=#{_st.FightN} e={(target != null ? target.E.Index : -1)}{(usedStaged ? " staged=1" : "")} — a way to run was found: the flight starts (why='{_st.FleeWhy}')");
         return true;
     }
 
@@ -966,7 +1028,7 @@ public sealed partial class CombatScriptSkill : AISkill
         if (!_st.BossFlee || _st.BossBlockedReported) return;
         if (_st.BossFleeStartAt < 0f) _st.BossFleeStartAt = now;
         float elapsed = Math.Max(0f, now - _st.BossFleeStartAt);
-        if (_st.BossFleeRetryFails < 2 && elapsed < 30f) return;
+        if (!(_st.BossFleeRetryFails >= 2 && elapsed >= CombatScriptParams.Default.BossBlockedMinElapsedSeconds) && elapsed < 30f) return;
         _st.BossBlockedReported = true;
         string bossName = ResolveBossName(sense, target);
         int maxHp = 0;
@@ -993,6 +1055,8 @@ public sealed partial class CombatScriptSkill : AISkill
     private BodyInput Step(World server, Entity player, float now)
     {
         _shPlayer = player;
+        if (_ceTempSwap && AICombatSense.Frame(server, player, now).Hp <= 0)
+            RestoreTempEatSlot(server, player, "down");
         var P = CombatScriptParams.Default;
         if (_firstTick < 0f)
         {
@@ -1078,6 +1142,7 @@ public sealed partial class CombatScriptSkill : AISkill
     private BodyInput Fight(World server, Entity player, float now)
     {
         if (_st.FleeOrder) GuardApproachPreCheck(server, player, null, null, now);
+        if (!(_st.BossAllowed && !_st.BossFlee)) ClearBossTacticWhenNotFighting();
         if (_st.FleeOrder) return Flee(server, player, now);   // 2a-2: a rule's leave runs away (AICombatScriptSkill.Flee.cs)
         var P = CombatScriptParams.Default;
         var em = server.EntityManager;
@@ -1100,7 +1165,13 @@ public sealed partial class CombatScriptSkill : AISkill
         }
         if (_st.GuardOnly && target != null && target.E != AIBrain.CombatScriptHeld) target = null;   // a guard fight strikes the held enemy only: the stand-in for one that is gone has neither its weapon nor its plan
         if (HoldRetryGo(sense, target, now, server, player)) return Flee(server, player, now);   // 재검수 I5
+        if (_st.BossFlee && _st.FleeRetry && !_st.FleePending(now) && FleeRetryGo(server, player, sense, target, now))
+        {
+            if (_mStarted) ManyEnd(now, "flee");
+            return Flee(server, player, now);
+        }
         if (_st.BossAllowed && !_st.BossFlee) return BossFight(server, player, now, sense, target);
+        ClearBossTacticWhenNotFighting();
         if (target != null && IsBossFoe(em, target) && !(_st.FleeRetry && _st.BossFlee))
         {
             bool hurtBoss = sense.HurtNow || sense.LastHurtAt == now;
@@ -1127,10 +1198,11 @@ public sealed partial class CombatScriptSkill : AISkill
         // (검수 1 B1: a melee kind's wind-up is dodged by the melee body below, which never closes in while trying again)
         if (_st.FleeRetry)
         {
-            if (FleeRetryGo(server, player, sense, target, now)) return Flee(server, player, now);
+            if (!_st.FleePending(now))
+                if (FleeRetryGo(server, player, sense, target, now)) return Flee(server, player, now);
             if (_st.BossFlee) CheckBossBlockedReport(server, player, sense, target, now);
             // 검수 1 S9: the enemy turned away (not targeting me for HoldOffTargetSeconds) — the stretch ends, as the hold's
-            if (target != null && AICombatScript.OffTarget(target.TargetsMe, target.TargetsMeAt, StartTime, now, P))   // 결함 4: from this take on
+            if (!_st.BossFlee && target != null && AICombatScript.OffTarget(target.TargetsMe, target.TargetsMeAt, StartTime, now, P))   // 결함 4: from this take on
             {
                 _st.EscapeEnd(now, "다시 시도 끝: 적이 나를 노리지 않음", sense.Hp, sense.Measure.HitsCounted);
                 AIPlayerSpikeMod.Log($"COMBAT-SCRIPT fleeRetry end fight=#{_st.FightN} e={target.E.Index} why=offTarget — the enemy turned away for {P.HoldOffTargetSeconds:F0}s: the stretch ends (not a release)");
@@ -1138,14 +1210,23 @@ public sealed partial class CombatScriptSkill : AISkill
             }
             if (target != null && (target.Kind == null || !target.Kind.Melee))
             {
+                var retryEat = EatStep(server, player, sense, target, now);
                 var bw = BodyInput.Idle;
-                // R 몸 (설계 3.3 R): a straight shot is stepped out of first (then the walk away again)
+                if (retryEat.Active) { bw.slot = retryEat.Slot; bw.secondary = retryEat.Secondary; }
+                else if (_slot >= 0 && _slot < 10) bw.slot = _slot;
                 if (RangeDodge(server, player, now, sense, "retry", out float2 rdm))
                 {
-                    // 검수 8 I3: holding clear — the walk away goes on while it keeps me out of the line
                     float2 away = sense.Me.xz - target.Pos.xz;
                     float2 rwant = _rLast.Waits ? (RangeKeepsClear(sense, away) ? away : float2.zero) : rdm;
-                    bw.move = math.lengthsq(rwant) > 1e-6f ? Walk(server, player, sense, rwant, now) : float2.zero; bw.face = math.lengthsq(bw.move) > 1e-6f ? bw.move : AIBody.DirTo(sense.Me, target.Pos.xz); _st.Stance = "달아남 다시 시도: 탄 비킴"; return bw;
+                    bw.move = math.lengthsq(rwant) > 1e-6f ? Walk(server, player, sense, rwant, now) : float2.zero;
+                    bw.face = math.lengthsq(bw.move) > 1e-6f ? bw.move : AIBody.DirTo(sense.Me, target.Pos.xz);
+                    _st.Stance = "달아남 다시 시도: 탄 비킴";
+                    return bw;
+                }
+                if (TrySideTellDodge(server, player, sense, target, retryEat, now, out var retrySideOut))
+                {
+                    _st.Stance = "달아남 다시 시도: 옆 적 전조 비킴";
+                    return retrySideOut;
                 }
                 bw.move = Walk(server, player, sense, sense.Me.xz - target.Pos.xz, now);
                 bw.face = math.lengthsq(bw.move) > 1e-6f ? bw.move : AIBody.DirTo(sense.Me, target.Pos.xz);
@@ -1264,12 +1345,17 @@ public sealed partial class CombatScriptSkill : AISkill
             SwingReachOverride = _st.BareHand ? P.BareHandSwingReach : 0f,
             StrikeMinOverride = _st.BareHand ? P.BareHandStrikeMinTiles : 0f,
         };
-        if (_st.FleeRetry || _st.FleePending(now) || now < _st.MeleeMissHoldUntil) bin.NoStrike = true;   // P1a (3.5.1-4): the flight tried again — dodge, no strike; 검수 3 M4: and while the last way is still searched (a leave waits for it)
+        float2 escDir = float2.zero;
+        bool hasEscDir = _st.BossFlee && _st.FleeRetry && BossFleeEscapeDir(sense, out escDir);
+        bool bossFleeAddCounter = _st.BossFlee && _st.FleeRetry && !_st.FleePending(now) && !_st.HoldNoStrike
+            && HasValidBossFleeMeleeArm(server, player)
+            && IsBossFleeBlockingMeleeAdd(target, sense, hasEscDir ? escDir : float2.zero, hasEscDir, P);
+        if (bossFleeAddCounter) { bin.SafeRetreat = true; bin.NoStrike = false; }
+        else if (_st.FleeRetry || _st.FleePending(now) || now < _st.MeleeMissHoldUntil) bin.NoStrike = true;
         var o = AICombatBody.Step(bin, _body, P);
-        _st.Dodging = o.State == CombatBodyState.Dodge;   // P2 (I9a): a safety refusal waits for the dodge's end
+        _st.Dodging = o.State == CombatBodyState.Dodge;
         _st.JumpKeepingAway = false;
-        // 검수 1 B1: trying the flight again never baits — outside a dodge the body keeps out of the zone (+ RetryKeepPad) and stands
-        if (_st.FleeRetry && target != null) AICombatScript.RetryKeepOut(ref o, sense.Me.x, sense.Me.z, target.Pos.x, target.Pos.z, AICombatScript.RetryKeepZone(target.Zone, target.Kind != null ? target.Kind.RangeMax : 0f, target.Blocked, P), P);   // TPC 실기 결함 1: a ranged enemy with its line open — out of its range
+        if (_st.FleeRetry && target != null && !(bossFleeAddCounter && o.State == CombatBodyState.Strike)) AICombatScript.RetryKeepOut(ref o, sense.Me.x, sense.Me.z, target.Pos.x, target.Pos.z, AICombatScript.RetryKeepZone(target.Zone, target.Kind != null ? target.Kind.RangeMax : 0f, target.Blocked, P), P);
         // R 몸 (설계 3.3 R, AICombatScriptSkill.Range.cs): a straight shot's side step over the body (the fight, the hold, the flight tried
         // again); while none is on, the walk toward a shooter goes 35° off its line
         RangeOver(server, player, now, sense, target, ref o, _st.FleeRetry ? "retry" : _st.HoldNoStrike ? "hold" : "fight");
@@ -1303,6 +1389,7 @@ public sealed partial class CombatScriptSkill : AISkill
         bi.face = new float2(o.FaceX, o.FaceY);
         bool missRepos = !safeMelee && _st.MeleeMissRepositioning && target != null && AIBrain.EntityKey(target.E) == _st.MeleeMissTarget;
         bi.primary = o.Primary && !eat.Active && !missRepos;
+        if (_st.BossFlee && target != null && target.Kind != null && target.Kind.Boss) bi.primary = false;
         if (now == _shSwapAt) bi.primary = false;   // 원거리 R1 (R0 M6): the frame of the bow → sword swap lets go (held, the bow fires once more and the sword waits 0.5 s)
         bi.secondary = eat.Active && eat.Secondary;
         var want = new float2(o.MoveX, o.MoveY);
@@ -1560,7 +1647,7 @@ public sealed partial class CombatScriptSkill : AISkill
     private bool GuardOnlyStep(World server, Entity player, AICombatSense.Reads sense, ref AICombatSense.Foe target, float now, out BodyInput endOut)
     {
         endOut = BodyInput.Idle;
-        var P = CombatScriptParams.Default;
+        var P = _st.ActiveParams ?? CombatScriptParams.Default;
         AICombatSense.Foe bossFoe = null, targetingMe = null;
         int onMeCount = 0; bool targetOnMe = false;
         foreach (var f in sense.Foes)
@@ -1692,11 +1779,25 @@ public sealed partial class CombatScriptSkill : AISkill
                 if (hict < worstHits) { worstHits = hict; worstId = hf.E.Index; }
             }
             float elapsed = _st.EngageStartedAt >= 0f ? Math.Max(0f, now - _st.EngageStartedAt) : 0f;
-            if (worstHits != int.MaxValue && AICombatDecide.GuardHelpStop(worstHits, elapsed, P, _st.RangedKiteOnly, _st.BaseFight))
+            var stopFacts = new GuardHelpStopFacts
+            {
+                WorstHitsICanTake = worstHits,
+                EngageElapsed = elapsed,
+                RangedKiteOnly = _st.RangedKiteOnly,
+                BaseFight = _st.BaseFight,
+                HasHpFrac = _st.FightHasHpFrac,
+                HpFrac = _st.FightHpFrac,
+                HasPotionCount = _st.FightHasPotionCount,
+                InstantPotionsLeft = _st.FightInstantPotionsLeft,
+                HasReadyInstantPotion = _st.FightHasReadyInstantPotion,
+                InPotionSettle = _st.IsInPotionSettle(now),
+                DownedAllies = _st.FightDownedAllies,
+            };
+            if (AICombatDecide.GuardHelpStop(in stopFacts, P, out string stopWhy))
             {
                 AbortGuardApproach(server, player, now, "체력 중단", restoreWeapon: false);
                 AIBrain.SetCombatRecoveryWait(true, "guard-help-stop");
-                string whyStop = "동료 돕기 체력 중단(≤2대)";
+                string whyStop = string.IsNullOrEmpty(stopWhy) ? "동료 돕기 체력 중단(≤2대)" : "동료 돕기 중단: " + stopWhy;
                 AIPlayerSpikeMod.Log($"COMBAT-SCRIPT guard-stop fight=#{_st.FightN} e={target.E.Index} worst=e{worstId} elapsed={AIFmt.F(elapsed, 1)}s hitsICanTake={worstHits} help={help.Count}");
                 endOut = EndGuardHelp(whyStop);
                 return true;
@@ -1814,16 +1915,25 @@ public sealed partial class CombatScriptSkill : AISkill
         return WalkOnGround(ref _wk, server, g, sense.Me, want, now, alts, avoidTile);
     }
 
-    // Arena-clamped wall-avoidance walk for boss combat so rotated steps never cross ResetRadius (relaxed only outside arena during hazard/detour escape).
-    private float2 WalkBoss(World server, Entity player, AICombatSense.Reads sense, float2 want, float now, bool arenaBound, float2 arenaCenter, float arenaMaxRadius, int alts = 5, bool allowOutwardEscape = false)
+    private void ClearBossTacticWhenNotFighting()
+    {
+        if (_st.BossBody.ActiveTactic.Block != BossTacticBlock.None || AIBossTacticClient.HasPendingForCurrent())
+        {
+            AIBossTacticClient.AbortForCurrent();
+            _st.BossBody.ClearTacticOverride();
+        }
+    }
+
+    // Zero-allocation wall-avoidance walk for boss combat (bound and unbound); hard-rejects boss lethal hazards.
+    private float2 WalkBoss(World server, Entity player, AICombatSense.Reads sense, float2 want, float now, bool arenaBound, float2 arenaCenter, float arenaMaxRadius, int alts = 5, bool allowOutwardEscape = false, bool avoidDamageFloor = false, bool strictNoDamageFloor = false, BossHazard[] hazards = null, int hazardCount = 0)
     {
         if (math.lengthsq(want) < 1e-6f) return float2.zero;
-        if (!arenaBound || arenaMaxRadius <= 0f || !math.all(math.isfinite(arenaCenter)))
-            return Walk(server, player, sense, want, now, alts);
+        float3 me = sense.Me;
+        bool checkBossHaz = hazards != null && hazardCount > 0 && AICombatBoss.CountBossHazardsAt(me.x, me.z, hazards, hazardCount) == 0;
+        bool bound = arenaBound && arenaMaxRadius > 0f && math.all(math.isfinite(arenaCenter));
 
         var g = GroundNow(server, player, sense, now);
         var P = CombatScriptParams.Default;
-        float3 me = sense.Me;
         want = math.normalize(want);
         if (_wk.MoveAt < 0f) { _wk.MoveAt = now; _wk.MoveFrom = me; }
         else if (now - _wk.MoveAt >= 0.3f)
@@ -1837,29 +1947,89 @@ public sealed partial class CombatScriptSkill : AISkill
         }
         if (g == null) { _wk.Blocked = true; return float2.zero; }
 
-        float curDist = math.distance(me.xz, arenaCenter);
-        bool relaxOutward = allowOutwardEscape && curDist > arenaMaxRadius;
+        float curDist = bound ? math.distance(me.xz, arenaCenter) : 0f;
+        bool relaxOutward = bound && allowOutwardEscape && curDist > arenaMaxRadius;
         float look = math.max(P.StepLook, 1.0f);
+        bool checkDmg = (avoidDamageFloor || strictNoDamageFloor) && g.Built && g.DamageFloorCount > 0;
+        int meTx = CombatGround.TileOf(me.x), meTy = CombatGround.TileOf(me.z);
+        bool hasDmgFallback = false;
+        float2 dmgFallbackDir = float2.zero;
+        int dmgFallbackAlt = 0;
         for (int i = 0; i < AICombatScript.AltTurnsDeg.Length; i++)
         {
             int alt = (_wk.Turn + i) % AICombatScript.AltTurnsDeg.Length;
             if (alt >= alts) continue;
             AICombatScript.Turn(want.x, want.y, alt, out float x, out float y);
-            float nextDist = math.distance(me.xz + new float2(x, y) * look, arenaCenter);
-            if (!relaxOutward && nextDist > arenaMaxRadius && nextDist > curDist - 0.05f) continue;
+            if (bound)
+            {
+                float nextDist = math.distance(me.xz + new float2(x, y) * look, arenaCenter);
+                if (!relaxOutward && nextDist > arenaMaxRadius && nextDist > curDist - 0.05f) continue;
+            }
             if (g.StepOk(me.x, me.z, x, y, P.StepLook, out int bx, out int by, out byte why))
             {
+                float fx = me.x + x * P.StepLook;
+                float fy = me.z + y * P.StepLook;
+                int nx = CombatGround.TileOf(fx);
+                int ny = CombatGround.TileOf(fy);
+                bool adjusted = nx == meTx && ny == meTy;
+                if (adjusted)
+                {
+                    nx = meTx + CombatGround.TileOf(x);
+                    ny = meTy + CombatGround.TileOf(y);
+                }
+                if (checkBossHaz
+                    && (AICombatBoss.CountBossHazardsAt(nx, ny, hazards, hazardCount) > 0
+                        || AICombatBoss.CountBossHazardsAt(fx, fy, hazards, hazardCount) > 0))
+                    continue;
+                if (checkDmg)
+                {
+                    if ((adjusted && !g.IsOpen(nx, ny)) || g.IsDamageFloor(nx, ny))
+                    {
+                        if (!strictNoDamageFloor && !hasDmgFallback)
+                        {
+                            hasDmgFallback = true;
+                            dmgFallbackDir = new float2(x, y);
+                            dmgFallbackAlt = alt;
+                        }
+                        continue;
+                    }
+                }
                 if (alt != 0) _wk.Turned = true;
                 return new float2(x, y);
             }
             if (alt == 0 && string.IsNullOrEmpty(_wk.Refused)) _wk.Refused = AICombatSense.CellText(server, bx, by, why);
         }
 
-        float2 inward = math.normalizesafe(arenaCenter - me.xz);
-        if (math.lengthsq(inward) > 1e-6f && g.StepOk(me.x, me.z, inward.x, inward.y, P.StepLook, out _, out _, out _))
+        if (hasDmgFallback)
         {
-            _wk.Turned = true;
-            return inward;
+            if (dmgFallbackAlt != 0) _wk.Turned = true;
+            return dmgFallbackDir;
+        }
+
+        if (bound)
+        {
+            float2 inward = math.normalizesafe(arenaCenter - me.xz);
+            if (math.lengthsq(inward) > 1e-6f && g.StepOk(me.x, me.z, inward.x, inward.y, P.StepLook, out _, out _, out _))
+            {
+                float ifx = me.x + inward.x * P.StepLook;
+                float ify = me.z + inward.y * P.StepLook;
+                int inx = CombatGround.TileOf(ifx);
+                int iny = CombatGround.TileOf(ify);
+                if (inx == meTx && iny == meTy)
+                {
+                    inx = meTx + CombatGround.TileOf(inward.x);
+                    iny = meTy + CombatGround.TileOf(inward.y);
+                }
+                bool hazOk = !checkBossHaz
+                    || (AICombatBoss.CountBossHazardsAt(inx, iny, hazards, hazardCount) == 0
+                        && AICombatBoss.CountBossHazardsAt(ifx, ify, hazards, hazardCount) == 0);
+                bool dmgOk = !strictNoDamageFloor || !(g.Built && g.DamageFloorCount > 0 && g.IsDamageFloor(inx, iny));
+                if (hazOk && dmgOk)
+                {
+                    _wk.Turned = true;
+                    return inward;
+                }
+            }
         }
 
         _wk.Blocked = true;
@@ -2115,7 +2285,8 @@ public sealed partial class CombatScriptSkill : AISkill
                 _eatDoneAt = now; _eatStage = 2;
                 float hold = now - _eatHandAt;
                 AIPlayerSpikeMod.Log($"COMBAT-MEASURE eat id={_eatId} slotAskToInHand={_eatHandAt - _eatAt:F3}s inHandToEaten={hold:F3}s total={now - _eatAt:F3}s walkedWhileHolding={_eatDist:F2} tiles moveInput={(_eatStood ? "0(a frame had no open step)" : "1")} {WalkFlagsText()}");
-                try { AIVitals.NoteAte(_eatId, now); AIExperience.Ate(server, player, _eatId, _eatVar); } catch (Exception e) { AIPlayerSpikeMod.LogError("combat script: eat record failed", e); }
+                bool isInstantPot = StepHealRule.IsMedicine(_eatId.ToString()) && !AIItems.HealOverTime(server, _eatId, _eatVar);
+                try { AIVitals.NoteAte(_eatId, now, isInstantPot); AIExperience.Ate(server, player, _eatId, _eatVar); } catch (Exception e) { AIPlayerSpikeMod.LogError("combat script: eat record failed", e); }
                 bi.secondary = false;
             }
             else if (now - _eatAt > 3f)
@@ -2139,9 +2310,45 @@ public sealed partial class CombatScriptSkill : AISkill
         return bi;
     }
 
+    // Shared combat-local ally-down sampler used by both general combat and boss combat.
+    internal static int SampleDownedAllies(
+        World server, Entity player, float3 centerPos, float allyRadius, CombatAllyDownTracker tracker, int trackId, float now)
+    {
+        if (tracker == null) return 0;
+        if (!tracker.ShouldSample(trackId, now, 0.25f))
+            return tracker.DownedCount;
+        try
+        {
+            var rawOthers = new List<(int key, float3 pos, bool alive)>(8);
+            AITeammates.CollectOtherPlayers(server, player, rawOthers);
+            var allInitial = new List<(int key, bool alive)>(rawOthers.Count);
+            var inRange = new List<(int key, bool alive)>(rawOthers.Count);
+            float r2 = allyRadius * allyRadius;
+            for (int i = 0; i < rawOthers.Count; i++)
+            {
+                var o = rawOthers[i];
+                allInitial.Add((o.key, o.alive));
+                float dx = o.pos.x - centerPos.x;
+                float dz = o.pos.z - centerPos.z;
+                if (dx * dx + dz * dz <= r2)
+                    inRange.Add((o.key, o.alive));
+            }
+            return tracker.Observe(trackId, now, inRange, allInitial);
+        }
+        catch
+        {
+            return tracker.DownedCount;
+        }
+    }
+
     public override void Cleanup(World server)
     {
         float now = Time.realtimeSinceStartup;
+        _st.InstantPotionEating = false;
+        _ceLockActive = false; _ceLockId = ObjectID.None;
+        _bossFleeManyUntil = -999f;
+        _bossFoodsCache.Clear();
+        try { RestoreTempEatSlot(server, Entity.Null, "cleanup"); } catch { }
         try { FlushSegment(now); } catch { }
         try { FleeCleanup(server); } catch { }   // 2a-2: the running-away walk's navigator
         try { CommitFlush(now, false, "the skill ends"); } catch { }   // live-2d1a-2 결함 C: before the round line

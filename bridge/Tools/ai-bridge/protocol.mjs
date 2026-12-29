@@ -50,6 +50,48 @@ export const PLAN_PREF_TEXT_MAX = 100;   // plan_pref entry text: trimmed and cu
 const PLAN_PREF_KEYS = ['clear', 'remove', 'set', 'add', 'redesign'];
 const PLAN_PREF_ID = /^p[1-9]\d{0,8}$/;
 const PLAN_PREF_REDESIGN = ['base', 'farm', 'both'];
+export const RETREAT_KEYS = ['hp_pct', 'hits', 'potion_pct', 'min_potions', 'ally_down'];
+
+// Normalizes a combat retreat parameter patch; drops invalid keys individually via onDrop without rejecting the whole answer.
+export function normalizeRetreat(raw, { onDrop = null } = {}) {
+  const drop = (msg) => { if (typeof onDrop === 'function') onDrop(msg); };
+  if (raw === null) return { ok: true, clear: true, patch: null, given: 0, valid: 0, dropped: 0 };
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    drop(`retreat ${show(raw)} 뺌(객체가 아님: {"hp_pct","hits","potion_pct","min_potions","ally_down"} 꼴)`);
+    return { ok: false, clear: false, patch: null, given: 0, valid: 0, dropped: 1 };
+  }
+  const entries = Object.entries(raw);
+  if (entries.length === 0) return { ok: true, clear: true, patch: null, given: 0, valid: 0, dropped: 0 };
+  const patch = {};
+  let given = 0, valid = 0, dropped = 0;
+  for (const [k, v] of entries) {
+    if (v === null || v === undefined) continue;
+    given++;
+    if (!RETREAT_KEYS.includes(k)) {
+      dropped++;
+      drop(`retreat의 알 수 없는 칸 ${show(k)} 뺌(쓸 수 있는 칸: ${RETREAT_KEYS.join('·')})`);
+      continue;
+    }
+    const isInt = typeof v === 'number' && Number.isSafeInteger(v);
+    let why = null;
+    if (k === 'hp_pct' || k === 'potion_pct') {
+      if (!isInt || v < 0 || v > 95) why = '값은 0~95 정수';
+    } else if (k === 'hits') {
+      if (!isInt || v < 0 || v > 4) why = '값은 0~4 정수';
+    } else {
+      if (!isInt || v < 0) why = '값은 0 이상의 정수';
+    }
+    if (why) {
+      dropped++;
+      drop(`retreat.${k} ${show(v)} 뺌(${why})`);
+      continue;
+    }
+    patch[k] = v;
+    valid++;
+  }
+  if (valid > 0) return { ok: true, clear: false, patch, given, valid, dropped };
+  return { ok: false, clear: false, patch: null, given, valid: 0, dropped };
+}
 function countIsShape(g, warn, at) {
   if (!Object.hasOwn(g, 'count_is')) return;
   const raw = g.count_is;
@@ -745,6 +787,12 @@ export function shape(a, warn, drops) {
       else delete a.coop;
     }
   }
+  if (a.retreat !== undefined) {
+    const r = normalizeRetreat(a.retreat, { onDrop: drop });
+    if (r.clear) a.retreat = {};
+    else if (r.ok && r.patch) a.retreat = r.patch;
+    else delete a.retreat;
+  }
   return null;
 }
 
@@ -760,7 +808,8 @@ export const cliErr = (d, err = null) => (err && LLM_ERRORS.has(err) ? err : /ti
 // shapeDropped (문구 BC L20): what shape() took out of this answer's parts (its drops joined); only with an answer
 // that goes to the mod. The mod adds it to the next report's timeline my_decision.effects(answer_partial_rejected). Absent otherwise (the reply's keys as before).
 // deep: the member's deep thought's gear judgments for the mod's ledger (strategy.mjs deepReply), beside an error too. Absent when null.
-export function envelope({ error, member, cli, r, totalMs, body, answer, bad, loop, brief, lastTurnChars, usage, pfUsed, memdbNote, shapeDropped, deep }) {
+// hub: the world's shared Base Hub policy and farm_request sync (hub.mjs hubReply), beside an error too. Absent when null.
+export function envelope({ error, member, cli, r, totalMs, body, answer, bad, loop, brief, lastTurnChars, usage, pfUsed, memdbNote, shapeDropped, deep, hub }) {
   return {
     ok: !error, member, cli, model: r.model, effort: r.effort, ms: totalMs, report_id: body.report_id, goal_rev: body.goal_rev,
     answer: error ? null : answer, raw: String(r.text || '').slice(0, 1500), error,
@@ -771,6 +820,7 @@ export function envelope({ error, member, cli, r, totalMs, body, answer, bad, lo
     ...(memdbNote ? { memdb_note: memdbNote } : {}),
     ...(!error && shapeDropped ? { shape_dropped: shapeDropped } : {}),
     ...(deep ? { deep } : {}),
+    ...(hub ? { hub } : {}),
     recall_summary: recallSummary(loop.rounds, !!pfUsed),   // last: the mod reads it with its by-hand Field()
   };
 }

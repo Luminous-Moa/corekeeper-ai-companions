@@ -167,6 +167,13 @@ export function stripSoloCoop(brief, report, opts = {}) {
   return brief.replace(/(^|\r?\n)- state\.world\.team\.coop [^\r\n]*(?:\r?\n  - [^\r\n]*){0,3}(?=\r?\n|$)/, '');
 }
 
+// Strips legacy surface authoring rules for `direction` / `standing` / `project` when Deep-Thought manages them.
+export function stripSurfaceLastingAuthoring(text) {
+  return String(text || '')
+    .replace(/\r?\n\r?\n## 오래 가는 것 \(direction·standing·project\)\r?\n[\s\S]*?(?=\r?\n\r?\n## 기억 찾아보기|$)/, '')
+    .replace(/큰 방향이면 direction,\s*/g, '');
+}
+
 // report: the report as it will be sent (after the lists are cut). ask: section ids the search and the last answers
 // asked for. sw: the switches {cut, facts, brief}. Returns brief (system prompt), varying (front of the turn; '' when
 // absent or whole), split, sections, fields, varyingIds, and dropped.

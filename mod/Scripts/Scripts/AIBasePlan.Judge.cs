@@ -13,6 +13,7 @@ using UnityEngine.Networking;
 public static partial class AIBasePlan
 {
     static UnityWebRequest _req; static JudgeSend _reqSend; static long _reqAt;
+    static bool _farmExpandPending;
     static Task<JudgeMap> _build; static JudgeJob _buildJob; static int _buildReadSeq;
     static readonly Dictionary<object, string> _text = new Dictionary<object, string>();   // the prompt of a judged map (made on the worker thread)
     static string _lastText = "";                       // the last map text (show writes it to a file)
@@ -53,6 +54,7 @@ public static partial class AIBasePlan
 
     static void EnterJudgeSession()
     {
+        _farmExpandPending = false;
         _text.Clear();
         _lastText = "";
         _readJob = null;
@@ -72,6 +74,7 @@ public static partial class AIBasePlan
 
     static void LeaveJudgeSession()
     {
+        _farmExpandPending = false;
         _build = null;
         _buildJob = null;
         _buildReadSeq = 0;
@@ -121,6 +124,13 @@ public static partial class AIBasePlan
                 return true;
             case JudgeAct.Send:
                 if (!mine) { flow.Replied(d.Send, new JudgeReply { Http = 0, Detail = "the base design is off" }, now); return false; }
+                if (!AIHubPolicyGame.HubOn && d.Send?.Kind == AIBasePlanFlow.FarmPlan.Name)
+                {
+                    var rec = _set?.Find(d.Send.BaseId);
+                    bool aborted = _brain.AbortHubFarmSendIfOff(rec, d.Send, now);
+                    if (_brain.TakeChanged()) Save(null);
+                    if (aborted) return false;
+                }
                 Send(d);
                 return false;
             default:
@@ -500,9 +510,13 @@ public static partial class AIBasePlan
     static BasePlanAsk AskOf(JudgeJob job, AreaInput a, BasePlanInput input = null)
     {
         Func<string, (int w, int h)?> sizeOf = item => Enum.TryParse(item ?? "", out ObjectID id) && id != ObjectID.None ? (AIPlaceSpot.SizeOf(id).x, AIPlaceSpot.SizeOf(id).y) : ((int w, int h)?)null;
+        var rec = _set?.Find(job.BaseId);
+        int farmTotal = rec?.Farm?.Total ?? 0;
+        if (input?.Signal == SignalNow.FarmKey && rec?.Farm?.Expand != null)
+            farmTotal = Math.Max(farmTotal, rec.Farm.Expand.NeedTiles);
         return new BasePlanAsk
         {
-            FarmTotal = _set?.Find(job.BaseId)?.Farm?.Total ?? 0,
+            FarmTotal = farmTotal,
             SizeOf = sizeOf,
             StationSize = AIBasePlanRules.StationSizeOf(a?.objects, sizeOf),
             RowKindOf = RowKinds(a, input),   // 3판 2.5: the row kinds worked out here, on the game thread (Check reads them on the worker thread)
@@ -861,15 +875,31 @@ public static partial class AIBasePlan
     // POST /v1/judge (S3 contract): the prompt made on the worker thread + the runner's retry note (AIBasePlanFlow.Body)
     static void Send(JudgeDo d)
     {
+        if (!AIHubPolicyGame.HubOn && _brain != null && d?.Send?.Kind == AIBasePlanFlow.FarmPlan.Name)
+        {
+            var rec = _set?.Find(d.Send.BaseId);
+            bool aborted = _brain.AbortHubFarmSendIfOff(rec, d.Send, NowMs);
+            if (_brain.TakeChanged()) Save(null);
+            if (aborted) return;
+        }
         string text = d.Send.Map != null && _text.TryGetValue(d.Send.Map, out var t) ? t : d.Send.Map is BasePlanJudgeMap bm && bm.Grid != null ? AIBasePlanMap.Prompt(bm.Grid)
             : d.Send.Map is FarmPlanJudgeMap fm && fm.Input != null ? AIFarmPlanRules.Prompt(fm.Input, fm.Fit) : "";
         string body = AIBasePlanFlow.Body(d.Send, _world, text);
+        if (d.Send.Map is FarmPlanJudgeMap fmSnap && !string.IsNullOrEmpty(fmSnap.SnapshotJson))
+        {
+            var extra = new StringBuilder();
+            extra.Append(",\"farm_snapshot\":").Append(fmSnap.SnapshotJson);
+            if (!string.IsNullOrEmpty(d.Send.Retry))
+                extra.Append(",\"retry_note\":").Append(ExpJson.S(d.Send.Retry));
+            if (body.EndsWith("}", StringComparison.Ordinal))
+                body = body.Substring(0, body.Length - 1) + extra.ToString() + "}";
+        }
         _req = new UnityWebRequest(AIPlanner.BridgeUrl + "/v1/judge", "POST");
         _req.uploadHandler = new UploadHandlerRaw(Encoding.UTF8.GetBytes(body));
         _req.downloadHandler = new DownloadHandlerBuffer();
         _req.SetRequestHeader("Content-Type", "application/json");
-        // the bridge's 150 s and more (as S4); 3판 2.1: base_plan's 240 s and more (260 s; the runner's lost 280 s)
-        _req.timeout = d.Send.Kind == AIBasePlanFlow.BasePlan.Name ? (int)AIBasePlanFlow.BasePlanRequestSec : 160;
+        // base_plan and multi-turn farm_plan share the 260 s request timeout (bridge 240 s < mod 260 s < runner 280 s)
+        _req.timeout = (d.Send.Kind == AIBasePlanFlow.BasePlan.Name || d.Send.Kind == AIBasePlanFlow.FarmPlan.Name) ? (int)AIBasePlanFlow.BasePlanRequestSec : 160;
         _req.SendWebRequest();
         _reqSend = d.Send; _reqAt = NowMs;
         Log($"send #{d.Send.Seq} {d.Send.Kind} chars={body.Length}");
@@ -903,6 +933,9 @@ public static partial class AIBasePlan
             foreach (var m in nv.Moves) Log($"move plan {m.Id} {m.Item} ent({m.EntX},{m.EntY}) → {m.To} owner={m.Owner} origin={m.Origin} state={m.State}");
         if (rec == null) return;
         _mrFrame = -1;
+        if (d.Act == JudgeAct.Accept && d.Job?.Kind == AIBasePlanFlow.FarmPlan
+            && rec.Farm?.Expand != null && !rec.Farm.Expand.Asked && rec.FarmExpandBlock?.Blocked != true)
+            _farmExpandPending = true;
         if (accept) { _waitTicks++; AIBasePlanPlace.OnDesignAccepted(_readServer, rec.Slots, rec.JudgeId); }   // B9 (H1): a design came — the base items waiting for it make progress and get notified
         // 기지 넓히기 W2: the dig job this answer made is dug on the map and facts it was checked on (a restart reads them again: DigInput)
         if (ended) RememberJudgedDig(rec, read);

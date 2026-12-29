@@ -53,6 +53,8 @@ public static partial class AIPlanner
             FullRejected = S._fullRejected,
             // body goal_facts: the goal's kind and item, the plan's steps still to do, the orders (values, Core/AIReportGoal)
             Do = cg.IsReal ? AIGoalKinds.Of(cg.kind)?.WireName ?? "" : "", Item = cg.item == ObjectID.None ? "" : cg.item.ToString(),
+            RetreatSummary = RetreatReportSummary(),
+            RetreatDeep = RetreatDeepFactsNow(),
         }, f?.FailRefs);
     }
 

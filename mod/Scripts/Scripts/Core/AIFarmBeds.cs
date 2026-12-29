@@ -135,9 +135,15 @@ public static class AIFarmBeds
         var taken = new bool[fit.Zone.Count];
         var picked = new List<(int i, bool fix, string seed, string to)>();
         var noDigSaid = new HashSet<string>(StringComparer.Ordinal);
-        var bedSeeds = new HashSet<string>(StringComparer.Ordinal);
+        var ownBedTiles = new HashSet<(string seed, int x, int y)>();
         foreach (var b in beds ?? new List<FarmBed>())
-            if (!fit.Unknown(b.Seed) && tilesOf.ContainsKey(b.Seed)) bedSeeds.Add(b.Seed);
+        {
+            if (fit.Unknown(b.Seed) || !tilesOf.ContainsKey(b.Seed)) continue;
+            foreach (var r in b.Rects)
+                for (int y = Math.Min(r.y2, zy2); y >= Math.Max(r.y1, zy1); y--)
+                    for (int x = Math.Max(r.x1, zx1); x <= Math.Min(r.x2, zx2); x++)
+                        if (at.ContainsKey((x, y))) ownBedTiles.Add((b.Seed, x, y));
+        }
         foreach (var b in beds ?? new List<FarmBed>())
         {
             if (fit.Unknown(b.Seed) || !tilesOf.ContainsKey(b.Seed)) continue;
@@ -151,9 +157,11 @@ public static class AIFarmBeds
                         var z = fit.Zone[i];
                         if (z.NearRail || z.SprinklerCenter) continue;
                         bool right = b.Ground != "" ? z.Ground == b.Ground : g.Contains(z.Ground);
-                        bool plantedOk = z.Code == 'p' && (string.IsNullOrEmpty(z.CropSeed) || z.CropSeed == b.Seed || !bedSeeds.Contains(z.CropSeed));
+                        bool plantedOk = z.Code == 'p' && (string.IsNullOrEmpty(z.CropSeed) || z.CropSeed == b.Seed || !ownBedTiles.Contains((z.CropSeed, z.X, z.Y)));
                         if (right && (Usable(z.Code) || plantedOk)) { taken[i] = true; picked.Add((i, false, b.Seed, z.Ground)); continue; }
-                        if (right || b.Ground == "" || !fit.GroundOn || string.IsNullOrEmpty(z.Ground) || z.Code != '.' && z.Code != 'd' && z.Code != ',') continue;
+                        if (right || b.Ground == "" || !fit.GroundOn || string.IsNullOrEmpty(z.Ground)) continue;
+                        bool plantedFixOk = z.Code == 'p' && !string.IsNullOrEmpty(z.CropSeed) && z.CropSeed != b.Seed && !ownBedTiles.Contains((z.CropSeed, z.X, z.Y));
+                        if (z.Code != '.' && z.Code != 'd' && z.Code != ',' && !plantedFixOk) continue;
                         if (z.NearWater || z.NoDig) { water++; continue; }
                         taken[i] = true; picked.Add((i, true, b.Seed, b.Ground));
                     }
@@ -215,7 +223,7 @@ public static class AIFarmBeds
             {
                 var z = fit.Zone[i];
                 if (z.NearRail || z.SprinklerCenter) continue;
-                bool plantedOk = z.Code == 'p' && (string.IsNullOrEmpty(z.CropSeed) || z.CropSeed == c.seed || !bedSeeds.Contains(z.CropSeed));
+                bool plantedOk = z.Code == 'p' && (string.IsNullOrEmpty(z.CropSeed) || z.CropSeed == c.seed || !ownBedTiles.Contains((z.CropSeed, z.X, z.Y)));
                 if (!taken[i] && (Usable(z.Code) || plantedOk) && g.Contains(z.Ground)) { taken[i] = true; got++; fc.Taken.Add((z.X, z.Y)); }
             }
             int shortBy = c.tiles - got;
@@ -264,6 +272,28 @@ public static class AIFarmBeds
     // ---- the fit's blocks, the blocks to spare, the judge's text
 
     public const int MapMax = 48, MapPad = 12;
+
+    /// <summary>Computes an FNV-1a 64-bit hash over the sorted unique (x, y) land coordinates of fit.Zone, ignoring tilesets and crop state.</summary>
+    public static string ComputeZoneCoordHash(FarmFit fit, out int tileCount)
+    {
+        tileCount = 0;
+        if (fit == null || !fit.ZoneKnown || fit.Zone.Count == 0) return "";
+        var seen = new HashSet<(int x, int y)>();
+        var coords = new List<(int x, int y)>(fit.Zone.Count);
+        foreach (var z in fit.Zone)
+            if (seen.Add((z.X, z.Y))) coords.Add((z.X, z.Y));
+        if (coords.Count == 0) return "";
+        coords.Sort((a, b) => a.y != b.y ? a.y.CompareTo(b.y) : a.x.CompareTo(b.x));
+        tileCount = coords.Count;
+        ulong h = 14695981039346656037UL;
+        foreach (var t in coords)
+        {
+            string s = I(t.x) + "," + I(t.y);
+            foreach (char c in s) { h ^= c; h *= 1099511628211UL; }
+            h ^= 0xff; h *= 1099511628211UL;
+        }
+        return h.ToString("x16", CultureInfo.InvariantCulture);
+    }
 
     /// <summary>The check's stock from the fit: its usable blocks, the host's bag, the item the words name.</summary>
     public static FarmBedStock StockOf(FarmFit fit)

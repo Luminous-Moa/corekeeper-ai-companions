@@ -308,15 +308,19 @@ export class MemIndex {
 // stations). viewCache keeps the last good view per character (never null).
 
 const viewCache = new Map();
-const EMPTY_KNOWN = { seenId: [], heldId: [], tiles: [], dropSrc: [], dropItem: [] };
+const EMPTY_KNOWN = { seenId: [], heldId: [], tiles: [], dropSrc: [], dropItem: [], foughtId: [], patterns: [], variants: [] };
 
-// 먹은음식-기억 (2026-11-12): when known.json first marked an object seen (on this character's screen) or held (in its bag
-// or hand), id -> unix seconds (0: not written). The view above keeps only the sets; a seen object without any event (the
-// GiantMushroom of 11-12: seen at log t=1926, 2.6 min before the host asked, never held) read "기록 없음" and the character said it never saw one.
 const knownCache = new Map();
 function knownAt(kj) {
-  const at = (ids, ts) => { const m = new Map(); (ids || []).forEach((id, i) => { if (Number.isFinite(+id)) m.set(+id, Number.isFinite(+(ts || [])[i]) ? +ts[i] : 0); }); return m; };
-  return { seen: at(kj.seenId, kj.seenAt), held: at(kj.heldId, kj.heldAt) };
+  const atNum = (ids, ts) => { const m = new Map(); (ids || []).forEach((id, i) => { if (Number.isFinite(+id)) m.set(+id, Number.isFinite(+(ts || [])[i]) ? +ts[i] : 0); }); return m; };
+  const atStr = (keys, ts) => { const m = new Map(); (keys || []).forEach((k, i) => { const s = String(k || ''); if (s) m.set(s, Number.isFinite(+(ts || [])[i]) ? +ts[i] : 0); }); return m; };
+  return {
+    seen: atNum(kj.seenId, kj.seenAt),
+    held: atNum(kj.heldId, kj.heldAt),
+    fought: atNum(kj.foughtId, kj.foughtAt),
+    patterns: atStr(kj.patterns, kj.patternsAt),
+    variants: atStr(kj.variants, kj.variantsAt),
+  };
 }
 
 // ---------------------------------------------------------------- what this character heard (B4, 2026-11-15)
@@ -680,8 +684,16 @@ export class FileStore {
     this.dir = state.dir ?? index.dir;
     // (a replay context built by hand may have no member: the folder's name is the member id)
     this.member = state.member ?? path.basename(this.dir || '');
-    this.knowledge = { seen: state.known?.seen, held: state.known?.held,
-      input: state.known?.input ?? EMPTY_KNOWN, view: state.view ?? null, viewNote: state.viewNote ?? '' };
+    this.knowledge = {
+      seen: state.known?.seen,
+      held: state.known?.held,
+      fought: state.known?.fought,
+      patterns: state.known?.patterns,
+      variants: state.known?.variants,
+      input: state.known?.input ?? EMPTY_KNOWN,
+      view: state.view ?? null,
+      viewNote: state.viewNote ?? '',
+    };
   }
 
   static open({ root = AIPLAYERS, world, member, game, index }, { known = true } = {}) {

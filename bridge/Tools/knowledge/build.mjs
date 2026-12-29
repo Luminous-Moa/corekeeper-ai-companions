@@ -58,6 +58,14 @@ function readIdFile(f) {
   return { byName, byId };
 }
 function manifest() {
+  if (args.build) {
+    const b = String(args.build);
+    const cachedAssets = path.join(DATA, b, 'assets.json');
+    const cachedDump = path.join(DATA, b, 'dump.json');
+    const lastUpdated = fs.existsSync(cachedAssets) ? (readJson(cachedAssets).lastUpdated || 0)
+      : fs.existsSync(cachedDump) ? (readJson(cachedDump).time || 0) : 0;
+    return { buildid: b, lastUpdated };
+  }
   const t = readText(MANIFEST);
   const get = (k) => (t.match(new RegExp(`"${k}"\\s+"([^"]*)"`)) || [])[1];
   return { buildid: get('buildid'), lastUpdated: +get('LastUpdated') };
@@ -420,8 +428,16 @@ if (fs.existsSync(RULES)) {
 
 // game facts (2026-11-10 정보추출): per-object facts on the o: nodes (variants kept apart), rules as r:f-… nodes,
 // effect units on the c: nodes, the extraction's unresolved list into the graph's.
+const BOSS_SUMMONS_FILE = path.join(HERE, 'boss-summons.json');
+let bossSummons = null;
+if (facts && fs.existsSync(BOSS_SUMMONS_FILE)) {
+  bossSummons = readJson(BOSS_SUMMONS_FILE);
+  if (bossSummons.build != null && String(bossSummons.build) !== String(buildid)) {
+    throw new Error(`boss-summons.json build ${bossSummons.build} differs from install ${buildid}`);
+  }
+}
 let factsCount = null;
-if (facts) factsCount = attachFacts({ nodes, node, unresolved, objectName: (id) => ids.ObjectID.byId[id] }, facts);
+if (facts) factsCount = attachFacts({ nodes, node, unresolved, objectName: (id) => ids.ObjectID.byId[id] }, facts, bossSummons);
 else unresolved.push(['facts', 'game-fact extraction not loaded: build --facts <2026-11-10-정보추출 folder>;<2026-11-10-몬스터공격값 folder> for monster attacks, behaviour, tiles, farming, item use, base objects and damage rules']);
 
 const graph = {
@@ -433,7 +449,7 @@ const graph = {
     gear: { conds: dump?.conds?.length ? 'dump' : assets ? 'assets' : null, sets: setList.length ? setList[0].src : null, levels: dump?.objects?.some((o) => o.eqLv) ? 'dump' : null, assetsCheck,
       extra: gear ? { build: gear.build, sources: gear.sources, petTalents: assets?.petTalents?.length || 0, petDamageMaxLevel: gear.petDamage.maxLevel } : null },
     rules: rules ? { count: rules.rules?.length || 0, checkedFor: rules.checkedFor, levels: rules.levels } : null,
-    facts: facts ? { bundles: Object.fromEntries(facts.map((b) => [b.name, { key: b.key, sha256: b.sha256, from: b.from || b.file }])), check: factsCheck, count: factsCount } : null },
+    facts: facts ? { bundles: Object.fromEntries(facts.map((b) => [b.name, { key: b.key, sha256: b.sha256, from: b.from || b.file }])), check: factsCheck, count: factsCount, summons: factsCount?.summons || 0 } : null },
   nodes, edges, unresolved,
 };
 fs.writeFileSync(path.join(dir, 'graph.json'), JSON.stringify(graph));

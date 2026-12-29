@@ -1,6 +1,12 @@
-// Unity-free rules for selective auto-pickup suppression during base facility recovery.
+// Unity-free rules for selective auto-pickup suppression during base facility recovery and expedition item skip.
 using System;
 using System.Collections.Generic;
+
+public enum SuppressMode
+{
+    FacilityRecovery = 0,
+    ExpeditionSkip = 1,
+}
 
 public enum FacilitySuppressReason
 {
@@ -57,6 +63,8 @@ public static class FacilityPickupRules
     public const float BasePickupDistance = 1.4f;
     public const float ReEnterDistSq = 2.25f;
     public const float DigFillDropRadius = 2.5f;
+    public const float ActiveRootDropRadius = 3.5f;
+    public const float ClientAllowedDropSpotRadius = 0.75f;
 
     // Matches PickUpItemSystem's 10 Hz update cadence on a 20 Hz simulation tick (offset=2, rate=10f).
     public static bool IsPickUpTick(bool tickValid, uint tickIndex) => !tickValid || (tickIndex % 2u) == 0u;
@@ -224,6 +232,10 @@ public static class FacilityPickupRules
         return SelfDropBlockState.None;
     }
 
+    public static bool IsDropperBlockedThisTick(SelfDropBlockState blockState, float dropperPlayerDistSq, float dropperOrigDist) =>
+        blockState != SelfDropBlockState.None
+        && NextSelfDropBlock(blockState, dropperPlayerDistSq, dropperOrigDist) != SelfDropBlockState.None;
+
     public static int SelectContentionWinner(IReadOnlyList<FacilityPickupCandidate> candidates)
     {
         if (candidates == null || candidates.Count == 0) return -1;
@@ -236,5 +248,29 @@ public static class FacilityPickupRules
                 best = i;
         }
         return best;
+    }
+
+    public static bool ShouldYieldToNonSuppressedRule(
+        SuppressMode mode,
+        bool isDigFill,
+        float otherDistSq,
+        float bestAiDistSq,
+        float otherOrigDistSq)
+    {
+        if (mode == SuppressMode.ExpeditionSkip && !isDigFill)
+            return otherDistSq <= otherOrigDistSq;
+        return otherDistSq < bestAiDistSq && otherDistSq < otherOrigDistSq;
+    }
+
+    public static bool IsWithinClientAllowedSpot(
+        float dropX,
+        float dropZ,
+        float spotX,
+        float spotZ,
+        float radius = ClientAllowedDropSpotRadius)
+    {
+        float dx = dropX - spotX;
+        float dz = dropZ - spotZ;
+        return dx * dx + dz * dz <= radius * radius;
     }
 }

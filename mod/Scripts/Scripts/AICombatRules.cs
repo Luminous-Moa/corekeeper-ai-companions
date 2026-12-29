@@ -48,6 +48,10 @@ public static class AICombatRules
             e.MoveSpeed = V(ConditionEffect.MovementSpeed, player, server); e.ArmorPct = V(ConditionEffect.ArmorPercentage, player, server);
             e.TakenPct = V(ConditionEffect.DamageTakenPercentage, player, server); e.LessFromBosses = V(ConditionEffect.ReducedDamageFromBosses, player, server);
             e.AllDamage = V(ConditionEffect.AllDamage, player, server); e.MeleeDamagePhysical = V(ConditionEffect.PhysicalMeleeDamage, player, server); e.MeleeDamage = V(ConditionEffect.MeleeDamage, player, server);
+            e.RangeDamagePhysical = V(ConditionEffect.PhysicalRangeDamage, player, server); e.RangeDamage = V(ConditionEffect.RangeDamage, player, server);
+            e.MeleeAttackSpeed = V(ConditionEffect.MeleeAttackSpeed, player, server); e.RangeAttackSpeed = V(ConditionEffect.RangeAttackSpeed, player, server);
+            e.AttackSpeed = V(ConditionEffect.AttackSpeed, player, server); e.MiningSpeed = V(ConditionEffect.MiningSpeed, player, server);
+            e.BossDamagePct = V(ConditionEffect.DamagePercentageAgainstBosses, player, server);
             e.Read = true;
         }
         catch { e = new CombatMyEffects(); }
@@ -169,7 +173,7 @@ public static class AICombatRules
     // ⑥r 검수 1 사소 4: sumAll — the swings left summed over all of mine (R1's Σ; the engage of a ⑥r take), else the nearest one's
     public static CombatLeaveFacts LeaveCheck(World server, Entity player, AICombatSense.Reads sense, IList<AICombatSense.Foe> mine, Func<int, int> seenOf, float now, bool sumAll = false)
     {
-        var P = CombatScriptParams.Default;
+        var P = AIPlanner.CombatParamsFor(AIAgent.Cur?.Id);
         var r = new CombatLeaveFacts { Hp = sense.Hp, HitsICanTake = int.MaxValue, HitsToKill = int.MaxValue, TargetId = -1, WorstId = -1, MaxHpHitsICanTake = int.MaxValue, Call = CombatCall.None, Threats = mine != null ? mine.Count : 0 };
         if (mine == null || mine.Count == 0) return r;
         try
@@ -189,7 +193,7 @@ public static class AICombatRules
             r.WorstIsBoss = mine[w].Kind != null && mine[w].Kind.Boss;
             r.MaxHpHitsICanTake = maxHp > 0 && r.OneHit > 0 ? AICombatFacts.HitsICanTake(maxHp, r.OneHit) : int.MaxValue;
             r.HitsICanTake = AICombatFacts.HitsICanTake(sense.Hp, r.OneHit);
-            if (r.HitsICanTake > P.OneHitDown) return r;   // the swings left are counted only when they can matter
+            if (P.Retreat.HitsFleeOff || r.HitsICanTake > P.OneHitDown) return r;   // the swings left are counted only when they can matter
             AICombatSense.Foe target = null;
             foreach (var f in mine) if (target == null || f.Dist < target.Dist) target = f;
             r.TargetId = target.E.Index;
@@ -301,9 +305,9 @@ public static class AICombatRules
     public static void TryReopenCannotFlee(World server, Entity player, AICombatSense.Reads sense, CombatScriptState st, AICombatSense.Foe fallback, float now, int worstHits, out bool dangerReopened)
     {
         dangerReopened = false;
-        var P = CombatScriptParams.Default;
+        var P = AIPlanner.CombatParamsFor(AIAgent.Cur?.Id);
         if (sense == null || st == null || st.BaseFight) return;
-        bool danger = worstHits != int.MaxValue && worstHits <= P.EscapeMaxHitsToLeave;
+        bool danger = !P.Retreat.HitsFleeOff && worstHits != int.MaxValue && worstHits <= P.EscapeMaxHitsToLeave;
         if (danger)
         {
             if (!st.CanProbeDangerFleeReopen(sense.Me.x, sense.Me.z, now, P)) return;
@@ -699,6 +703,144 @@ public static class AICombatRules
         }
     }
 
+    // Samples instant-potion inventory and combat-local ally-down counts only when active retreat policy requires them.
+    internal static void SampleRetreatFightFacts(
+        World server, Entity player, float3 mePos, int myHp, int myMaxHp, CombatScriptState st, CombatScriptParams P, float now, float allyRadius,
+        out bool hasPotCount, out int potLeft, out bool hasReadyPot, out int downedAllies)
+    {
+        hasPotCount = false;
+        potLeft = int.MaxValue;
+        hasReadyPot = false;
+        downedAllies = 0;
+        var cp = P ?? CombatScriptParams.Default;
+        float hpFrac = myMaxHp > 0 && myHp > 0 ? myHp / (float)myMaxHp : 0f;
+        if (st != null)
+        {
+            st.FightHasHpFrac = myMaxHp > 0;
+            st.FightHpFrac = hpFrac;
+        }
+        bool needPot = cp.Retreat.MinPotions >= 1 || (cp.Retreat.HasExplicitHpPct && cp.Retreat.HpPct > 0);
+        if (needPot && myMaxHp > 0)
+        {
+            try
+            {
+                var foods = AICombatArms.Foods(server, player, myMaxHp, AICombatArms.HealEffectiveness(server, player));
+                potLeft = AICombatBoss.CountInstantHealPotions(foods);
+                hasPotCount = true;
+                float potCd = AICombatArms.HealingPotionCooldownLeft(server, player);
+                hasReadyPot = AICombatBoss.HasReadyInstantPotionAtHp(foods, myHp, myMaxHp, cp, potCd);
+            }
+            catch
+            {
+                hasPotCount = false;
+                potLeft = int.MaxValue;
+                hasReadyPot = false;
+            }
+        }
+        if (cp.Retreat.AllyDown >= 1 && st != null)
+            downedAllies = CombatScriptSkill.SampleDownedAllies(server, player, mePos, allyRadius, st.AllyDownTracker, st.FightN, now);
+        if (st != null)
+        {
+            st.FightHasPotionCount = hasPotCount;
+            st.FightInstantPotionsLeft = potLeft;
+            st.FightHasReadyInstantPotion = hasReadyPot;
+            st.FightDownedAllies = downedAllies;
+        }
+    }
+
+    // Refreshes retreat facts for an active GuardOnly helper so GuardOnlyStep stays free of AIPlanner/ECS lookups.
+    internal static void RefreshGuardFightFacts(World server, Entity player, CombatScriptState st, float now)
+    {
+        if (st == null || st.BaseFight) return;
+        var P = st.ActiveParams ?? CombatScriptParams.Default;
+        if (P.Retreat.IsEffectivelyDefault) return;
+        try
+        {
+            var em = server.EntityManager;
+            int myHp = em.HasComponent<HealthCD>(player) ? em.GetComponentData<HealthCD>(player).health : 0;
+            int myMaxHp = em.HasComponent<HealthCD>(player) ? AIExperience.MaxHp(em, player, em.GetComponentData<HealthCD>(player)) : 0;
+            float3 mePos = AIBody.Pos(server, player);
+            SampleRetreatFightFacts(server, player, mePos, myHp, myMaxHp, st, P, now, 24f, out _, out _, out _, out _);
+        }
+        catch { }
+    }
+
+    // Policy-aware mate-guard entry wrapper used by AIBrain.CombatScript (keeps EvaluateGuardHelp verbatim for GuardRulesScene).
+    public static bool EvaluateGuardHelpForAgent(World server, Entity player, Entity foe, ObjectID id, float3 pos, float dist, EnemyReach reach, float now, bool recoveryWait, CombatScriptState st, out CombatGuardEval eval)
+    {
+        bool ok = EvaluateGuardHelp(server, player, foe, id, pos, dist, reach, now, recoveryWait, out eval);
+        return ApplyGuardRetreatPolicy(server, player, foe, id, pos, dist, reach, now, recoveryWait, st, ok, ref eval);
+    }
+
+    // Applies the agent's active retreat policy on top of base EvaluateGuardHelp results.
+    internal static bool ApplyGuardRetreatPolicy(World server, Entity player, Entity foe, ObjectID id, float3 pos, float dist, EnemyReach reach, float now, bool recoveryWait, CombatScriptState st, bool baseOk, ref CombatGuardEval eval)
+    {
+        var P = AIPlanner.CombatParamsFor(AIAgent.Cur?.Id);
+        var activeSt = st ?? AIBrain.CombatScriptActiveState;
+        if (activeSt != null) activeSt.ActiveParams = P;
+        if (P.Retreat.IsEffectivelyDefault) return baseOk;
+        try
+        {
+            var em = server.EntityManager;
+            bool boss = AICombatSense.IsBossEntity(em, foe, id);
+            bool inBase = !boss && (AIWayLayer.Memory.InBase(pos.x, pos.z) || AIBrain.CombatScriptIsBaseFoe(foe));
+            if (inBase) return baseOk;
+            if (!baseOk)
+            {
+                if (boss || !P.Retreat.HitsFleeOff) return false;
+                var foeKey = AIBrain.EntityKey(foe);
+                if (AIBrain.CombatScriptGuardBreachCooldowns.IsFoeBlocked(foeKey, now) || AIBrain.CombatScriptGuardBreachCooldowns.IsApproachHeld(foeKey, now))
+                    return false;
+                bool reOk = EvaluateGuardHelp(server, player, foe, id, pos, dist, reach, now, recoveryWait, out var reEval, recheckWhileGuarding: true);
+                if (!reOk || reEval.ArmSlot < 0 || reEval.PerSwing <= 0) return false;
+                eval = reEval;
+            }
+            int myHp = em.HasComponent<HealthCD>(player) ? em.GetComponentData<HealthCD>(player).health : 0;
+            int myMaxHp = em.HasComponent<HealthCD>(player) ? AIExperience.MaxHp(em, player, em.GetComponentData<HealthCD>(player)) : 0;
+            float hpFrac = myMaxHp > 0 && myHp > 0 ? myHp / (float)myMaxHp : 0f;
+            float3 mePos = AIBody.Pos(server, player);
+            SampleRetreatFightFacts(server, player, mePos, myHp, myMaxHp, activeSt, P, now, 24f, out bool hasPotCount, out int potLeft, out bool hasReadyPot, out int downedAllies);
+            var ef = new CombatEngageFacts
+            {
+                HasWeapon = eval.ArmSlot >= 0,
+                Boss = boss,
+                NoDamage = eval.ArmSlot < 0 || eval.PerSwing <= 0,
+                HitsICanTake = eval.HitsICanTake,
+                MaxHpHitsICanTake = eval.MaxHpHitsICanTake,
+                HpRatio = hpFrac,
+                OnlyOthers = true,
+                RecoveryWait = recoveryWait,
+                RangedKiteOk = eval.RangedKiteOnly,
+                BaseFight = false,
+                HasHpFrac = myMaxHp > 0,
+                HpFrac = hpFrac,
+                HasPotionCount = hasPotCount,
+                InstantPotionsLeft = potLeft,
+                HasReadyInstantPotion = hasReadyPot,
+                InPotionSettle = activeSt != null && activeSt.IsInPotionSettle(now),
+                DownedAllies = downedAllies,
+            };
+            var call = AICombatDecide.GuardRule(ef, P);
+            if (!call.Decided || !call.Fight)
+            {
+                eval.Allow = false;
+                eval.RangedKiteOnly = false;
+                eval.Rule = call.Rule ?? "";
+                eval.Why = call.Why ?? "";
+                return false;
+            }
+            eval.Allow = true;
+            eval.RangedKiteOnly = eval.UseRanged && call.Rule == "guard-help-ranged";
+            eval.Rule = call.Rule ?? "";
+            eval.Why = call.Why ?? "";
+            return true;
+        }
+        catch
+        {
+            return baseOk;
+        }
+    }
+
     // Builds the 25x25 breach snapshot and runs Core/AIGuardBreach 3-pass planning.
     private static GuardBreachPlan PlanGuardBreach(
         World server, Entity player, float3 mePos, int2 meTile, int2 foeTile, EnemyReach reach,
@@ -849,7 +991,8 @@ public static class AICombatRules
     {
         why = ""; flee = false; fleeHealth = false; fleeUnwinnable = false; fleeFoeName = "";
         if (AICombatSwitch.Measure) return false;
-        var P = CombatScriptParams.Default;
+        var P = AIPlanner.CombatParamsFor(AIAgent.Cur?.Id);
+        st.ActiveParams = P;
         var sense = AICombatSense.Cur;
         sense.By.TryGetValue(held, out var foe);
         var f = Of(server, player, foe, sense, st, now);
@@ -883,7 +1026,9 @@ public static class AICombatRules
         bool imminentHit = IsImminentHit(player, foe, sense, now, P);
         bool effNoMelee = noMelee && !rangedKiteOk;
         bool baseFight = st.BaseFight && !f.Boss;
-        var ef = new CombatEngageFacts { HasWeapon = !effNoMelee, OtherArms = otherArms, Boss = f.Boss, BossAllowed = st.BossAllowed, NoDamage = rangedKiteOk ? false : f.Dealt.NoDamage, HitsToKill = f.HitsToKill, HitsICanTake = f.HitsICanTake, Avoid = f.Avoid, CannotFlee = CannotFleeNow(sense, st, now), Pursued = PursuedNow(server, player, sense, st, now), OnlyOthers = false /* the hook takes only a fight with an enemy that targets me (stage 5) */, HpRatio = f.MyMaxHp > 0 && f.MyHp > 0 ? f.MyHp / (float)f.MyMaxHp : 0f, RecoveryWait = AIBrain.CombatScriptRecoveryWait, MaxHpHitsICanTake = f.MyMaxHp > 0 ? AICombatFacts.HitsICanTake(f.MyMaxHp, f.Taken.OneHit) : int.MaxValue, RangedKiteOk = rangedKiteOk, OtherThreats = otherThreats, ImminentHit = imminentHit, BaseFight = baseFight };
+        float hpFracNow = f.MyMaxHp > 0 && f.MyHp > 0 ? f.MyHp / (float)f.MyMaxHp : 0f;
+        SampleRetreatFightFacts(server, player, sense.Me, f.MyHp, f.MyMaxHp, st, P, now, 24f, out bool hasPotCount, out int potLeft, out bool hasReadyPot, out int downedAllies);
+        var ef = new CombatEngageFacts { HasWeapon = !effNoMelee, OtherArms = otherArms, Boss = f.Boss, BossAllowed = st.BossAllowed, NoDamage = rangedKiteOk ? false : f.Dealt.NoDamage, HitsToKill = f.HitsToKill, HitsICanTake = f.HitsICanTake, Avoid = f.Avoid, CannotFlee = CannotFleeNow(sense, st, now), Pursued = PursuedNow(server, player, sense, st, now), OnlyOthers = false /* the hook takes only a fight with an enemy that targets me (stage 5) */, HpRatio = hpFracNow, RecoveryWait = AIBrain.CombatScriptRecoveryWait, MaxHpHitsICanTake = f.MyMaxHp > 0 ? AICombatFacts.HitsICanTake(f.MyMaxHp, f.Taken.OneHit) : int.MaxValue, RangedKiteOk = rangedKiteOk, OtherThreats = otherThreats, ImminentHit = imminentHit, BaseFight = baseFight, HasHpFrac = f.MyMaxHp > 0, HpFrac = hpFracNow, HasPotionCount = hasPotCount, InstantPotionsLeft = potLeft, HasReadyInstantPotion = hasReadyPot, InPotionSettle = st.IsInPotionSettle(now), DownedAllies = downedAllies };
         var call = effNoMelee || f.Ok ? AICombatDecide.Engage(ef, P) : new CombatCall { Rule = "no-facts", Why = "" };
         bool acts = AICombatDecide.Acts(call, P);
         // 실기 뒤 고침 A: a leave that would run away plans the flight HERE with the body's own function (CombatScriptSkill.
@@ -968,7 +1113,8 @@ public static class AICombatRules
     // 검수 1 차단 1: seenOf — each enemy's own largest hit seen (run.SeenBy; 0 none: the reckoned one), for the target and the others alike
     public static CombatCall Escape(World server, Entity player, AICombatSense.Foe target, AICombatSense.Reads sense, CombatScriptState st, float now, IList<AICombatSense.Foe> others = null, Func<int, int> seenOf = null, bool overlapFatal = false, string overlapWhy = null, bool exitClosing = false, string exitClosingWhy = null, bool imminentHit = false)
     {
-        var P = CombatScriptParams.Default;
+        var P = AIPlanner.CombatParamsFor(AIAgent.Cur?.Id);
+        st.ActiveParams = P;
         bool many = seenOf != null;   // 재검수 2 차단 1: in ⑥r the target too reads its own record always (others or not)
         var f = Of(server, player, target, sense, st, now, many ? seenOf(target.E.Index) : -1);
         if (!f.Ok) return CombatCall.None;
@@ -1018,6 +1164,15 @@ public static class AICombatRules
         }
         xf.BaseFight = st.BaseFight && !worstBoss;
         xf.NoDamage = f.Dealt.NoDamage;
+        float escHpFrac = f.MyMaxHp > 0 && f.MyHp > 0 ? f.MyHp / (float)f.MyMaxHp : 0f;
+        SampleRetreatFightFacts(server, player, sense.Me, f.MyHp, f.MyMaxHp, st, P, now, 24f, out bool escHasPot, out int escPotLeft, out bool escHasReadyPot, out int escDownedAllies);
+        xf.HasHpFrac = f.MyMaxHp > 0;
+        xf.HpFrac = escHpFrac;
+        xf.HasPotionCount = escHasPot;
+        xf.InstantPotionsLeft = escPotLeft;
+        xf.HasReadyInstantPotion = escHasReadyPot;
+        xf.InPotionSettle = st.IsInPotionSettle(now);
+        xf.DownedAllies = escDownedAllies;
         bool dangerReopened = false;
         if (!st.FleeRetry) TryReopenCannotFlee(server, player, sense, st, target, now, xf.WorstHitsICanTake, out dangerReopened);
         xf.Pursued = PursuedNow(server, player, sense, st, now, seenOf);

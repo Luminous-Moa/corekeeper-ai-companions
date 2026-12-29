@@ -9,7 +9,8 @@
 //   but a whole-file replace that a newer replace of the same file overtakes while both wait: the older one is not
 //   written (its newer one keeps its own, later place in the queue, so it still lands after everything posted before it).
 //   구현 2 (review 3): never one posted at or before a report's barrier (Barrier): the report's moment is on disk.
-// - Only strings come here: JSON is made on the main thread (JsonUtility, the game's state) and the dirty flag is
+// - What comes here is a string, or a function over a snapshot of the owner's data that makes the string or writes the
+//   text straight into the file; the game's state is read on the main thread only, and the dirty flag is
 //   cleared when the snapshot is taken; a write that fails for good hands its path back (onFailed, on the main thread at
 //   Pump) so the owner raises the flag again (구현 2, review 1-2).
 // - Append (with the events.jsonl rotation done here, after the append, like ExpRecorder.Event did) and Replace
@@ -49,8 +50,8 @@ public sealed class AIRecordWriter
     private const int KAppend = 0, KReplace = 1;
     private sealed class Op
     {
-        public long Seq; public int Kind; public string Path, Text, Bak, RotateTo; public Func<string> TextFn; public long RotateBytes; public Encoding Enc;
-        public bool Skip; public Action<string> OnRotated, OnFailed;
+        public long Seq; public int Kind; public string Path, Text, Bak, RotateTo; public Func<string> TextFn; public Func<TextWriter, long> Write; public long RotateBytes; public Encoding Enc;
+        public bool Skip; public Action<string> OnRotated, OnFailed; public Action Done;
     }
 
     public readonly bool Sync;
@@ -86,7 +87,7 @@ public sealed class AIRecordWriter
     // tests: runs on the writer before each item (a test holds the writer with it); before a tmp is swapped in; on each
     // item taken off the queue outside the item's own guard (a test kills the thread with it); a runtime without
     // File.Replace. Sync mode: where the notes go.
-    public Action<string, string> BeforeWrite;   // (path, text)
+    public Action<string, string> BeforeWrite;   // (path, text; "" when the text is written straight into the file)
     public Action<string> BeforeSwap;            // (tmp path)
     public Action OnDequeue;
     public bool NoReplaceForTests;
@@ -158,6 +159,12 @@ public sealed class AIRecordWriter
     public long Replace(string path, Func<string> textFn, Encoding enc = null, string bak = null, Action<string> onFailed = null)
         => Post(new Op { Kind = KReplace, Path = path, Text = "", TextFn = textFn ?? (() => ""), Enc = enc ?? Utf8, Bak = bak, OnFailed = onFailed });
 
+    // Whole-file replace whose text write puts straight into path.tmp on the writer thread, returning the number of
+    // characters. An IO error runs it again from the start; it is not run when the item is superseded in the queue. done:
+    // called once, on the writing thread, after the last use of what write reads (written, failed for good or superseded).
+    public long Replace(string path, Func<TextWriter, long> write, Encoding enc = null, string bak = null, Action<string> onFailed = null, Action done = null)
+        => Post(new Op { Kind = KReplace, Path = path, Text = "", Write = write, Enc = enc ?? Utf8, Bak = bak, OnFailed = onFailed, Done = done });
+
     private long Post(Op op)
     {
         long tLock0 = Stopwatch.GetTimestamp(), tLock1;   // waitdiag: the time to enter the lock (OnPostLock, rec.post)
@@ -168,6 +175,7 @@ public sealed class AIRecordWriter
                 tLock1 = Stopwatch.GetTimestamp();
                 lock (_gate) { op.Seq = ++_posted; _lastSeqOf[op.Path] = op.Seq; }
                 Do(op);
+                Release(op);
                 lock (_gate) { _done = op.Seq; Monitor.PulseAll(_gate); }
             }
             PostLocked(tLock0, tLock1);
@@ -183,7 +191,7 @@ public sealed class AIRecordWriter
             if (op.Kind == KReplace)
             {
                 // overtaken while both wait — only when the older one is after the last report's barrier (review 3)
-                if (_latestReplace.TryGetValue(op.Path, out var old) && old.Seq > _barrier) { old.Skip = true; old.TextFn = null; old.OnFailed = null; }
+                if (_latestReplace.TryGetValue(op.Path, out var old) && old.Seq > _barrier) { old.Skip = true; old.TextFn = null; old.Write = null; old.OnFailed = null; }
                 _latestReplace[op.Path] = op;
             }
             else _latestReplace.Remove(op.Path);   // an append between two replaces of one file: neither is skipped
@@ -249,7 +257,7 @@ public sealed class AIRecordWriter
             bool say;
             lock (_gate) { say = !_deathSaid; _deathSaid = true; }
             if (say) Note($"RECWRITE: the writer thread stopped ({e.GetType().Name}: {e.Message}); started again (said once)", null);
-            if (cur != null) { bool skip; lock (_gate) skip = cur.Skip; try { Finish(cur, skip); } catch { lock (_gate) { _done = Math.Max(_done, cur.Seq); Monitor.PulseAll(_gate); } } }
+            if (cur != null) { bool skip; lock (_gate) skip = cur.Skip; try { Finish(cur, skip); } catch { Release(cur); lock (_gate) { _done = Math.Max(_done, cur.Seq); Monitor.PulseAll(_gate); } } }
         }
         finally
         {
@@ -277,7 +285,16 @@ public sealed class AIRecordWriter
     {
         if (skip) { lock (_gate) { Skipped++; _wSkipped++; } }
         else Do(op);
+        Release(op);
         lock (_gate) { _done = Math.Max(_done, op.Seq); Monitor.PulseAll(_gate); }
+    }
+
+    // The item is not read any more: its owner is told, once.
+    private static void Release(Op op)
+    {
+        var done = op.Done;
+        op.Done = null; op.Write = null;
+        if (done != null) try { done(); } catch { }
     }
 
     // degraded: the queue is written on this thread, in order
@@ -379,6 +396,7 @@ public sealed class AIRecordWriter
         string rotated = null, rotateErr = null;
         bool state = false, goals = false, retry = true, serialized = true;
         string text = op.Text ?? "";
+        long chars = 0;   // the length of the text written (WindowLine's KB)
         try
         {
             if (op.TextFn != null)
@@ -389,6 +407,7 @@ public sealed class AIRecordWriter
                 text = fn() ?? "";
                 serialized = true;
             }
+            chars = text.Length;
             string name = Path.GetFileName(op.Path) ?? "";
             state = string.Equals(name, "exp_state.json", StringComparison.OrdinalIgnoreCase);
             goals = string.Equals(name, "goals.jsonl", StringComparison.OrdinalIgnoreCase);
@@ -412,7 +431,15 @@ public sealed class AIRecordWriter
             else
             {
                 string tmp = op.Path + ".tmp";
-                err = Retry(() => WithDir(tmp, () => File.WriteAllText(tmp, text, op.Enc)), retry);
+                Action write = () => File.WriteAllText(tmp, text, op.Enc);
+                if (op.Write != null)
+                    write = () =>
+                    {
+                        using (var w = new StreamWriter(tmp, false, op.Enc, 4096))
+                            try { chars = op.Write(w); }
+                            catch (Exception e) when (!(e is IOException || e is UnauthorizedAccessException)) { serialized = false; throw; }
+                    };
+                err = Retry(() => WithDir(tmp, write), retry);
                 t1 = Stopwatch.GetTimestamp();
                 if (err == null) err = Retry(() => Swap(op, tmp), retry);
             }
@@ -443,7 +470,7 @@ public sealed class AIRecordWriter
                 }
                 _breaker[op.Path] = (fails, until);
             }
-            if (err == null) { Writes++; _wWrites++; _wBytes += text.Length; }
+            if (err == null) { Writes++; _wWrites++; _wBytes += chars; }
             else
             {
                 Failures++; _wFailed++;

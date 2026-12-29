@@ -129,6 +129,26 @@ public static class AIGearSets
     internal static List<string> Awaited(World server) => AwaitedBy(server, false);
     // the item names the sets of every member in the world wait for
     internal static HashSet<string> Needed(World server) => new HashSet<string>(AwaitedBy(server, true), StringComparer.Ordinal);
+
+    // true when this specific member's gear sets still lack itemName (piece or unbroken weapon).
+    internal static bool AgentNeedsItem(World server, AIAgent agent, Entity player, string itemName)
+    {
+        if (server == null || !server.IsCreated || agent == null || player == Entity.Null || string.IsNullOrEmpty(itemName))
+            return false;
+        if (!server.EntityManager.Exists(player)) return false;
+        using (AIAgent.Enter(agent))
+        {
+            var s = Sync(server, player);
+            if (!s.Kept || s.Book.Sets.Count == 0) return false;
+            var missing = MissingOf(server, player, Time.realtimeSinceStartup, s);
+            for (int i = 0; i < missing.Count; i++)
+            {
+                if (string.Equals(missing[i], itemName, StringComparison.Ordinal))
+                    return true;
+            }
+            return false;
+        }
+    }
     // own: the member in scope too
     private static List<string> AwaitedBy(World server, bool own)
     {

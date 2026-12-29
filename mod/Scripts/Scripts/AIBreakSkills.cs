@@ -20,6 +20,12 @@ public class RootSkill : AISkill
     private readonly AIWalkStep _walk = new AIWalkStep();
     public override bool CanDigOrFill => true;
     public override bool HoldsDoor => _walk.HoldsDoor;
+    internal override bool TryGetActiveRootTile(out int2 tile)
+    {
+        if (Status == SkillStatus.Running) { tile = _t; return true; }
+        tile = default;
+        return false;
+    }
     private float _goneAt = -1f, _lastLog, _hpReadAt = -1f;
     private int _rootHp = -1;
     private readonly AIHandCapabilities.RootCutClock _clock = new AIHandCapabilities.RootCutClock();   // 검수 1 s2
@@ -326,6 +332,7 @@ internal static class RootPull   // rootfast
                 var contents = em.GetBuffer<ContainedObjectsBuffer>(e, true);
                 var pick = em.GetComponentData<PickUpItemCD>(e);
                 if (contents.Length == 0 || contents[0].objectID == ObjectID.None || !AIRootFast.LeftForRecovery(pick.state == PickUpItemState.HasBeenPickedUp, PullOf(pick, player))) continue;
+                if (AIHubPolicyGame.ShouldSkipRecoveryDrop(server, player, pos, e, contents[0].objectID)) continue;
                 return true;
             }
         return false;
@@ -449,6 +456,18 @@ public class BreakSkill : AISkill
     public bool IsGrave => _grave;   // 합본실기 결함 4: AIGrave.GroundTick credits nothing while a grave's opening waits
     public bool IsPlayerGrave => _isPlayerGrave;
     public bool GraveRecoveryPending => Status == SkillStatus.Running && _grave && !_opened;
+    internal Entity Target => _target;
+    internal List<int2> ActiveWalkRoute => _walk.Active ? _walk.RemainingPath() : null;
+    public int2? SafeStand;
+    public bool AvoidFled;
+    internal override bool TryFledDetourTarget(out int2 target, out bool walkOnly, out bool avoidExplosive)
+    {
+        if (!_grave || AvoidFled) { target = default; walkOnly = false; avoidExplosive = false; return false; }
+        target = SafeStand ?? AIBody.TileOf(_lastTp);
+        walkOnly = true;
+        avoidExplosive = false;
+        return true;
+    }
     // 첫채집 2-2 (2026-11-27): started by a dug way (AITunnel: a natural object on the path) — a rare find the host keeps to
     // break himself (AIRareFinds.TellOnly) broken this way is told with what it gave (AIPlanner.FindGot)
     public bool OnRoute;
@@ -514,7 +533,17 @@ public class BreakSkill : AISkill
         Facts.Add($"target={_id} at ({p.x:F1},{p.z:F1}) hp={_hp0} tool={tool}");
         if (!_isPlayerGrave) AIDeathWatch.Breaking(_target);
         if (!_grave) _clock = new AIBreakStand.Clock(_hp0);
-        else { _lost = AIGrave.LostOf(_target, p); _player = player; AIBrain.WakeEscortLeadersForGraveOpen(AIAgent.Cur); }
+        else
+        {
+            _lost = AIGrave.LostOf(_target, p);
+            _player = player;
+            if (AvoidFled)
+            {
+                int2 graveTile = AIBody.TileOf(p);
+                _walk.ZonesOverride = () => TunnelSkill.MergeAvoidZones(AIWalkStep.AvoidZonesFor?.Invoke(), TunnelSkill.ExtraAvoidZonesNowFor(server, player, graveTile));
+            }
+            AIBrain.WakeEscortLeadersForGraveOpen(AIAgent.Cur);
+        }
         return true;
     }
 
@@ -571,23 +600,34 @@ public class BreakSkill : AISkill
                 return Finish(SkillStatus.Done, _lost == null ? $"내 무덤 열림 · 가방 {diff}"
                     : $"내 무덤 열림 · 가방 {diff} · 잃은 물건 돌아옴 {back} / 안 돌아옴 {AIGraveRules.CountText(AIGraveRules.Missing(_lost, rec))}");
             }
-            if (diff == "변화 없음" && now - _goneAt < 3f) return BodyInput.Idle; // auto pickup
+            bool sawSkipped = false, sawNonSkipped = false;
+            bool noneComes = !_isPlayerGrave && diff == "변화 없음" && now - _goneAt >= 0.25f
+                && AIHubPolicyGame.AllVisibleDropsSkippedNear(server, player, _lastTp.xz, 2.5f, out sawSkipped, out sawNonSkipped, _dropsBefore);
+            bool allSkippedDrops = noneComes && !sawNonSkipped;
+            if (!noneComes)
+            {
+                if (diff == "변화 없음" && now - _goneAt < 3f) return BodyInput.Idle; // auto pickup
+            }
             // 버섯 부수기 무진척 (실플레이 2026-11-22 t=516.6): gone after 22.8 s of swings that never took its health, no bag
             // change — not this body's break (was reported "Mushroom 부숨 · 가방 변화 없음")
             if (_clock != null)
             {
                 // 검수 1 중2 (b): a new drop by the target (left on the ground by a full bag, or pulled to another player) says whose break it was
                 bool dropMine = _dropMineSeen, dropOther = _dropOtherSeen;
+                if (sawSkipped) dropMine = true;
                 if (AIBreakStand.WhoseBreak(_clock.Damaged, diff != "변화 없음", dropMine, dropOther, _goneStalled) == AIBreakStand.Gone.Other)
                 {
                     GoneByOther = true;
                     return Finish(SkillStatus.Failed, FailureReasonFact.Fixed(AIBreakStand.GoneNotMineText(_id.ToString(), _hp0, _clock.LowestHp, _goneStalled, dropOther), AIBreakStand.GoneNotMineShape(_id.ToString(), dropOther)), SkillEnd.TargetGone);
                 }
-                if (dropMine && diff == "변화 없음") Facts.Add("가방 변화 없이 대상 자리 근처에 새로 떨어진 것이 있음(가방이 가득 찼을 수 있음)");
+                if (!allSkippedDrops && dropMine && diff == "변화 없음") Facts.Add("가방 변화 없이 대상 자리 근처에 새로 떨어진 것이 있음(가방이 가득 찼을 수 있음)");
             }
             // drops vary per break (Wood, ScrapPart, MechanicalPart from the same crate kind): count every result seen,
             // per world across restarts (AIDrops in memory.json); never pollute AIDrops with grave contents.
-            if (!_isPlayerGrave) AIDrops.Note((int)_id, _before, after);
+            if (!allSkippedDrops)
+            {
+                if (!_isPlayerGrave) AIDrops.Note((int)_id, _before, after);
+            }
             if (OnRoute && AIRareKinds.TellOnly(_id))
             {
                 var gains = new List<(ObjectID id, int count)>();
@@ -675,18 +715,44 @@ public class BreakSkill : AISkill
                 return Finish(SkillStatus.Failed, AIBreakStand.FailText(_id.ToString(), _hp0, hp, Math.Max(1, _clock.Stands), _clock.Stalled(now)));
             }
         }
+        bool useSafeStand = _grave && SafeStand.HasValue;
+        bool meHazardous = false;
+        if (_grave)
+        {
+            var tr = new AITileReader(server);
+            int2 meTile = AIBody.TileOf(me);
+            meHazardous = AIContinuousHazard.IsTileHazardous(server, tr, meTile.x, meTile.y);
+        }
         if (inReach && !_walk.Active)
         {
-            bool press = (now - _inRangeSince) % 0.5f < 0.3f;
-            if (_grave && !_beforeFrozen && AIGraveRules.FreezeBefore(_beforeFrozen, press)) { _beforeFrozen = true; AIPlayerSpikeMod.Log($"SKILL {Name}: the bag before the hit fixed at the first swing (base for the recovered count)"); }
-            return new BodyInput { face = face, slot = _slot, primary = press, aim = true };
+            if (_grave && meHazardous && !useSafeStand)
+                return Finish(SkillStatus.Cancelled, HazardStepSkill.NameContHazard + ": 위험 바닥 위라 무덤 열기 중단", SkillEnd.None);
+            if (!meHazardous)
+            {
+                bool press = (now - _inRangeSince) % 0.5f < 0.3f;
+                if (_grave && !_beforeFrozen && AIGraveRules.FreezeBefore(_beforeFrozen, press)) { _beforeFrozen = true; AIPlayerSpikeMod.Log($"SKILL {Name}: the bag before the hit fixed at the first swing (base for the recovered count)"); }
+                return new BodyInput { face = face, slot = _slot, primary = press, aim = true };
+            }
         }
-        if (!_walk.Active) _walk.Start(server, player, AIBody.TileOf(tp), 1.2f, now);
-        var st = _walk.Step(server, player, now, out var walkIn, arriveNow: inReach, holdSlot: _slot, directOk: () => true, directDir: face);
+        int2 walkTarget = useSafeStand ? SafeStand.Value : AIBody.TileOf(tp);
+        float walkTol = useSafeStand ? 0.35f : 1.2f;
+        if (!_walk.Active) _walk.Start(server, player, walkTarget, walkTol, now);
+        bool arriveNow = useSafeStand ? math.distance(me.xz, (float2)SafeStand.Value) <= 0.35f : inReach;
+        var st = _walk.Step(server, player, now, out var walkIn, arriveNow: arriveNow, holdSlot: _slot, directOk: useSafeStand ? (Func<bool>)(() => !meHazardous) : () => true, directDir: face);
+        if (st == WalkStatus.Moving && AvoidFled && _walk.ThroughZones && TunnelSkill.WalkPathCrossesActiveFled(server, player, SafeStand ?? AIBody.TileOf(tp), _walk, now))
+        {
+            _walk.Stop();
+            int2 graveTile = AIBody.TileOf(tp);
+            long sig = AITravelRules.AvoidZonesHash(TunnelSkill.ExtraAvoidZonesNowFor(server, player, graveTile));
+            AIBrain.InvalidateMoveFledRound(graveTile, guardCancelled: true, fledSig: sig, now: now);
+            return Finish(SkillStatus.Cancelled, "위험 구역을 피해 가는 무덤 접근 경로가 막힘", SkillEnd.None);
+        }
         if (st == WalkStatus.Failed) return FinishWalkFail(_walk, "다가가기 실패: ");
         if (st == WalkStatus.Arrived)
         {
             _walk.Stop();
+            if (_grave && meHazardous)
+                return Finish(SkillStatus.Cancelled, HazardStepSkill.NameContHazard + ": 위험 바닥 위라 무덤 열기 중단", SkillEnd.None);
             bool press = (now - _inRangeSince) % 0.5f < 0.3f;
             if (_grave && !_beforeFrozen && AIGraveRules.FreezeBefore(_beforeFrozen, press)) { _beforeFrozen = true; AIPlayerSpikeMod.Log($"SKILL {Name}: the bag before the hit fixed at the first swing (base for the recovered count)"); }
             return new BodyInput { face = face, slot = _slot, primary = press, aim = true };

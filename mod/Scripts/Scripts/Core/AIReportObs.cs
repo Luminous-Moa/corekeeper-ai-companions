@@ -660,6 +660,7 @@ public sealed class GoalObsFact
     public readonly long BlockedTimelineSeq;
     public readonly long CompletionUnix;
     public readonly long BlockedUnix;
+    public readonly int BlockedGoalRev;
     public long TimelineSeq => CompletionTimelineSeq >= BlockedTimelineSeq ? CompletionTimelineSeq : BlockedTimelineSeq;
 
     public bool HasAny =>
@@ -674,7 +675,8 @@ public sealed class GoalObsFact
         long completionTimelineSeq = 0,
         long blockedTimelineSeq = 0,
         long completionUnix = 0,
-        long blockedUnix = 0)
+        long blockedUnix = 0,
+        int blockedGoalRev = 0)
     {
         Completion = completion ?? GoalCompletionFact.Empty;
         Blocked = blocked ?? GoalBlockedFact.Empty;
@@ -683,6 +685,7 @@ public sealed class GoalObsFact
         BlockedTimelineSeq = blockedTimelineSeq;
         CompletionUnix = completionUnix;
         BlockedUnix = blockedUnix;
+        BlockedGoalRev = blockedGoalRev;
     }
 }
 

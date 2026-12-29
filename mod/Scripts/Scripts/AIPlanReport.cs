@@ -85,7 +85,7 @@ public static partial class AIPlanReport
             Obs = f.Obs,
             Exposure = exposure,
             TeamSucceeded = teamSucceeded,
-            CoopShown = teamSucceeded ? CoopNoticeTracker.Shown(f.CoopNotices, rendered.Team.CoopShown) : null,
+            CoopShown = teamSucceeded ? CoopNoticeTracker.Shown(f.CoopNotices, rendered.Team.CoopShown, f.CoopAlertEvents) : null,
         };
         return built;
     }

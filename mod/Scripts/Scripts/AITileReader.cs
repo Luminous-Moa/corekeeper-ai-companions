@@ -92,11 +92,15 @@ public class AITileReader
     // (default(TileCD) when none is above it), Root = the first big-root layer. The same values HasWall / Top / Layers gave.
     // HasFence / HasImmune / HasWatered: some layer is a fence / immune / wateredGround. HasDug: some layer is dugUpGround or
     // wateredGround (AIFarm.IsDug's rule). The default tile (a wall) sets none of them, as a Layers scan finds none there.
+    // Optional damage-floor layer predicate bound at mod startup so standalone tile-read builds stay dependency-free.
+    internal static Func<int, int, bool> DamageFloorPredicate;
+
     public struct Cell
     {
         public bool HasWall, HasOre, HasRoot;
         public bool HasFence, HasImmune, HasDug, HasWatered;
         public bool HasWater, HasBridge;   // crossfill2 C3: some layer is water (lava too) / a bridge — water over ground (no bridge) the body does not pass
+        public bool HasDamageFloor;
         public TileCD Wall, Top, Root;
         public bool ShutsLine => HasWall
             || Top.tileType == TileType.wall
@@ -165,6 +169,7 @@ public class AITileReader
             case TileType.water: c.HasWater = true; break;   // crossfill2 C3
             case TileType.bridge: c.HasBridge = true; break;
         }
+        if (!c.HasDamageFloor && DamageFloorPredicate != null && DamageFloorPredicate((int)t.tileType, t.tileset)) c.HasDamageFloor = true;
         int priority = t.tileType.GetSurfacePriority();
         if (priority > c.TopPriority) { c.Top = t; c.TopPriority = priority; }
     }

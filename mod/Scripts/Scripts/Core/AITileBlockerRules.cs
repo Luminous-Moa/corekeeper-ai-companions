@@ -17,7 +17,6 @@ public struct TileBlockerInfo
     public TileBlockerKind Kind;
     public string Name;
     public string Reason;
-    public bool IsSeederExempt;
 
     public bool IsBlocked => Kind != TileBlockerKind.None;
     public bool IsTransient => Kind == TileBlockerKind.MovableEntity;
@@ -27,14 +26,13 @@ public struct TileBlockerInfo
         Kind = TileBlockerKind.None,
         Name = "",
         Reason = "",
-        IsSeederExempt = false,
     };
 
-    public static TileBlockerInfo Of(TileBlockerKind kind, string name, string reason = null, bool isSeederExempt = false)
+    public static TileBlockerInfo Of(TileBlockerKind kind, string name, string reason = null)
     {
         string n = name ?? "";
         string r = !string.IsNullOrEmpty(reason) ? reason : DefaultReason(kind, n);
-        return new TileBlockerInfo { Kind = kind, Name = n, Reason = r, IsSeederExempt = isSeederExempt };
+        return new TileBlockerInfo { Kind = kind, Name = n, Reason = r };
     }
 
     public static string DefaultReason(TileBlockerKind kind, string name)
@@ -54,8 +52,8 @@ public struct TileBlockerInfo
 public static class AITileBlockerRules
 {
     // Classifies an in-view live entity on a tile solely by its ECS/game capabilities (no species or ObjectID hardcoding).
+    // Players, pets, minions, critters and projectiles never reach it (left out by AITileBlocker.EntityQueryOf).
     public static TileBlockerKind ClassifyEntity(
-        bool isPlayerGhost,
         bool isPlantOrGrowing,
         bool isRoot,
         bool hasPhysicsCollider,
@@ -69,7 +67,7 @@ public static class AITileBlockerRules
             return TileBlockerKind.None;
         if (isRoot)
             return TileBlockerKind.Root;
-        if (isPlayerGhost || isMovableRole || (hasPhysicsVelocity && !isPlaceablePrefab))
+        if (isMovableRole || (hasPhysicsVelocity && !isPlaceablePrefab))
             return TileBlockerKind.MovableEntity;
         if (hasFaction && !isPlaceablePrefab && !isDestructible)
             return TileBlockerKind.MovableEntity;
@@ -79,14 +77,9 @@ public static class AITileBlockerRules
     }
 
     // Whether a transient movable entity actually blocks the given farm action/tool according to game placement handlers.
-    // Watering, hoeing, hoe-harvesting, and filling are not blocked by movable entities; hand planting is blocked by any
-    // movable entity; seeder planting skips player/critter/pet (IsSeederExempt) but is blocked by other movable entities.
-    public static bool TransientBlocksAction(TileBlockerInfo info, string act, bool useSeeder = false)
-    {
-        if (!info.IsTransient) return false;
-        if (act == "plant") return useSeeder ? !info.IsSeederExempt : true;
-        return false;
-    }
+    // Watering, hoeing, hoe-harvesting, and filling are not blocked by movable entities; planting (by hand or seeder) is.
+    public static bool TransientBlocksAction(TileBlockerInfo info, string act)
+        => info.IsTransient && act == "plant";
 
     // Priority when multiple entities share one tile: MovableEntity > Root > StaticObject > Terrain > None.
     public static int Priority(TileBlockerKind kind)
@@ -106,7 +99,6 @@ public static class AITileBlockerRules
         IList<int2> targets,
         Func<int2, TileBlockerInfo> inspect,
         string act,
-        bool useSeeder,
         out List<int2> blockedTiles,
         out string summary)
     {
@@ -125,7 +117,7 @@ public static class AITileBlockerRules
         {
             var t = targets[i];
             var info = inspect(t);
-            if (TransientBlocksAction(info, act, useSeeder))
+            if (TransientBlocksAction(info, act))
             {
                 blockedTiles.Add(t);
                 string n = string.IsNullOrEmpty(info.Name) ? "이동 개체" : info.Name;

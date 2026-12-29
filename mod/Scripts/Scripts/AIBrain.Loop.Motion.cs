@@ -75,6 +75,8 @@ public static partial class AIBrain
     private static void DropHeld(string why)
     {
         if (_held == null) return;
+        StepScriptRollbackHeldEat(_held);
+        if (!S._heldFromNone && !S._heldReflexPreempt) StepScriptRollbackHeldExitPick(S._heldOwner, _held);
         FarmScriptClearPendingStartIf(_held);
         HeldDropped++;
         AIPlayerSpikeMod.Log($"DECISION #{_heldId} held switch dropped ({why}): {Trim(Summary(_held), 60)}");
@@ -135,6 +137,7 @@ public static partial class AIBrain
         bool fromNone = S._heldFromNone; int obsSeq = S._heldNoneObsSeq, hRev = S._heldNoneRev;
         bool reflexPreempt = S._heldReflexPreempt;
         bool idleWork = S._heldIdle;
+        string heldOwner = S._heldOwner;
         ClearHeld();
         AIPlayerSpikeMod.Log($"DECISION #{_heldId} held switch APPLY ({how}) {now - _heldAt:F2}s after the pick: {Trim(Summary(c), 80)}");
         int prevRun = cur?.Run ?? 0;
@@ -143,12 +146,18 @@ public static partial class AIBrain
         bool prevReplacing = nsRun != null && nsRun.ReplacingSelf;
         if (reflexPreempt) S._reflexStart = true;
         if (nsRun != null) nsRun.ReplacingSelf = true;
-        try { Switch(server, player, now, c, how); }
+        bool switched = false;
+        try { Switch(server, player, now, c, how); switched = true; }
         finally
         {
             S._reflexStart = prevReflex;
             if (nsRun != null) nsRun.ReplacingSelf = prevReplacing;
             FarmScriptClearPendingStartIf(c);
+            if (!fromNone && !reflexPreempt)
+            {
+                if (switched) StepScriptConfirmHeldExitPick(heldOwner, c);
+                else StepScriptRollbackHeldExitPick(heldOwner, c);
+            }
         }
         if (fromNone) OnNoneSkillApplied(c, prevRun, obsSeq, hRev, now);
         else if (reflexPreempt) OnIdleReflexSkillApplied(c, prevRun, obsSeq, hRev, now);

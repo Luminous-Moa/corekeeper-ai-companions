@@ -9,6 +9,7 @@
 // Log: logs/judge.jsonl (one line per request).
 import { cliErr, errUnknownMember, errBusy, errSpawn, errLogin, errAuth } from './protocol.mjs';
 import { EFFORTS } from './llm/table.mjs';
+import { runFarmJudge } from './farm-judge.mjs';
 
 export const JUDGE_KINDS = ['base_area', 'base_plan', 'farm_plan'];
 export const JUDGE_TIMEOUT_SEC = 150;
@@ -60,6 +61,8 @@ export function checkJudgeEffort(cfg, table) {
 }
 
 export const MAP_TEXT_MAX = 120000;
+export const FARM_SNAPSHOT_MAX = 262144;
+export const RETRY_NOTE_MAX = 8000;
 export const JUDGE_SYS = '도구를 쓰지 말고, 이 대화의 글만 보고 판단한다. 글이 정한 꼴의 답 하나만 쓴다.';
 export const JUDGE_SYS_BASE_PLAN_TOOLS = '이 대화의 글과 게임 도구 결과만 보고 판단한다. 외부 명령·파일 접근 없이, 글이 정한 꼴의 단일 JSON 객체 하나만 답한다({"action":"tools","calls":[...]}, {"action":"commit","why":"..."}, 또는 최종 설계 JSON {"zones":[...],...}).';
 const WORLD_RE = /^[0-9a-f]{32}$/;
@@ -84,6 +87,15 @@ export function checkRequest(b) {
   if (typeof b.map_hash !== 'string' || !b.map_hash) return 'map_hash missing';
   if (!Number.isInteger(b.prompt_rev)) return 'prompt_rev must be an integer';
   if (b.host_notes != null && (!Array.isArray(b.host_notes) || b.host_notes.some((s) => typeof s !== 'string'))) return 'host_notes must be strings';
+  if (b.farm_snapshot !== undefined && b.farm_snapshot !== null) {
+    if (b.kind !== 'farm_plan') return 'farm_snapshot is only allowed for kind farm_plan';
+    if (typeof b.farm_snapshot !== 'object' || Array.isArray(b.farm_snapshot)) return 'farm_snapshot must be an object';
+    if (Buffer.byteLength(JSON.stringify(b.farm_snapshot), 'utf8') > FARM_SNAPSHOT_MAX) return `farm_snapshot over ${FARM_SNAPSHOT_MAX} bytes`;
+  }
+  if (b.retry_note !== undefined && b.retry_note !== null) {
+    if (typeof b.retry_note !== 'string') return 'retry_note must be a string';
+    if (b.retry_note.length > RETRY_NOTE_MAX) return `retry_note over ${RETRY_NOTE_MAX} chars`;
+  }
   return null;
 }
 
@@ -152,24 +164,55 @@ export function oneObject(raw) {
   try { return { obj: JSON.parse(tabsInStrings(found)), why: '' }; } catch (e) { return { obj: null, why: `JSON 값을 읽지 못함 (${String(e.message).slice(0, 60)})` }; }
 }
 
-// deps from bridge.mjs: member table, config, llm table, call(member, sys, turn, {timeoutSec, ...}), busy set, preflight, judge log.
-export function createJudge({ MEMBERS, cfg, table = null, call, busy, preflight, log }) {
-  return async function judge(body, recvAt = Date.now(), aborted = () => false) {
+// deps from bridge.mjs: member table, config, llm table, call(member, sys, turn, {timeoutSec, ...}), llm, game, itemNames, home, aiPlayers, busy set, preflight, judge log.
+export function createJudge({ MEMBERS, cfg, table = null, call, llm = null, game = null, itemNames = null, home = null, aiPlayers = null, busy, preflight, log }) {
+  return async function judge(body, recvAt = Date.now(), aborted = () => false, signal = null) {
     const member = body?.member || 'claude';
     if (!Object.hasOwn(MEMBERS, member)) return errUnknownMember(MEMBERS);
     const why = checkRequest(body);
     if (why) return bad(why);
-    const { timeoutSec: maxTimeoutSec, effort } = judgeCfg(body.kind, member, cfg, table);
-    const timeoutSec = resolveTimeoutSec(body.timeout_sec, maxTimeoutSec);
-    const sysMode = body.system_mode || 'default';
-    const sys = sysMode === 'base_plan_tools' ? JUDGE_SYS_BASE_PLAN_TOOLS : JUDGE_SYS;
-    const turnPrefix = typeof body.prefix_text === 'string' ? body.prefix_text : '';
     const key = `judge:${body.world}`;
     if (busy.has(key)) { log({ kind: body.kind, member, world: body.world, ok: false, error: 'busy', map_hash: body.map_hash }); return errBusy(); }
     busy.add(key);
     const echo = { kind: body.kind, world: body.world, base: { id: body.base.id ?? 'base', x: body.base.x, y: body.base.y }, map_hash: body.map_hash, prompt_rev: body.prompt_rev };
     let timer;
     try {
+      if (body.kind === 'farm_plan' && body.farm_snapshot && typeof body.farm_snapshot === 'object' && !Array.isArray(body.farm_snapshot)) {
+        const fr = await runFarmJudge({
+          body, member, cfg, table, llm, call, game, itemNames, home,
+          aiPlayers: aiPlayers ?? cfg?.aiPlayers ?? '',
+          preflight, recvAt, oneObjectFn: oneObject,
+          aborted, signal,
+        });
+        if (fr.preflightError) return fr.preflightError;
+        const ms = Date.now() - recvAt;
+        const text = String(fr.raw || '');
+        const logText = String(fr.logRaw ?? text);
+        const tooLong = text.length > RAW_LIMIT;
+        const error = fr.error || (tooLong ? 'too_long' : null);
+        const detail = error === 'too_long' ? `answer ${text.length} chars > ${RAW_LIMIT}` : (error ? fr.detail : null);
+        const usage = normUsage(fr.usage);
+        const out = {
+          ok: !error, member, cli: fr.cli, model: fr.model, effort: fr.effort, ms, ...echo,
+          answer: error ? null : fr.answer, raw: tooLong ? '' : text, error, detail,
+          prompt_chars: fr.promptChars || 0, answer_chars: fr.answerChars || text.length, usage,
+        };
+        log({
+          ...echo, member, cli: fr.cli, way: fr.way, model: fr.model, effort: fr.effort, ok: out.ok, error, detail: out.detail, ms,
+          gone: aborted() || undefined, farm_multiturn: true, rounds: fr.rounds, tool_calls: fr.toolCalls,
+          tool_call_names: Array.isArray(fr.toolCallNames) ? fr.toolCallNames : [],
+          has_expand: Boolean(!error && fr.answer?.expand),
+          prompt_chars: out.prompt_chars, answer_chars: out.answer_chars, usage, host_notes: body.host_notes,
+          raw: logText.slice(0, LOG_RAW_MAX), raw_cut: logText.length > LOG_RAW_MAX || undefined,
+          ...(fr.detailRaw ? { detail_raw: fr.detailRaw } : {}),
+        });
+        return { status: 200, out };
+      }
+      const { timeoutSec: maxTimeoutSec, effort } = judgeCfg(body.kind, member, cfg, table);
+      const timeoutSec = resolveTimeoutSec(body.timeout_sec, maxTimeoutSec);
+      const sysMode = body.system_mode || 'default';
+      const sys = sysMode === 'base_plan_tools' ? JUDGE_SYS_BASE_PLAN_TOOLS : JUDGE_SYS;
+      const turnPrefix = typeof body.prefix_text === 'string' ? body.prefix_text : '';
       const m = await preflight.check(member);
       const cli = MEMBERS[member].cli;
       if (!m.found) return errSpawn(cli, m);

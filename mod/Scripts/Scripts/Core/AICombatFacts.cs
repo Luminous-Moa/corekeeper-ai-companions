@@ -37,6 +37,13 @@ public struct CombatMyEffects
     public int TakenPct;             // [97] DamageTakenPercentage, 1000 = +100 %
     public int LessFromBosses;       // [29] ReducedDamageFromBosses, 100 = all
     public int AllDamage, MeleeDamagePhysical, MeleeDamage;   // [33] [8] [116]: my melee swing's % (1000 = +100 %)
+    public int RangeDamagePhysical;  // [22] PhysicalRangeDamage (1000 = +100 %)
+    public int RangeDamage;          // [117] RangeDamage (1000 = +100 %)
+    public int MeleeAttackSpeed;     // [40] MeleeAttackSpeed (1000 = +100 %)
+    public int RangeAttackSpeed;     // [41] RangeAttackSpeed (1000 = +100 %)
+    public int AttackSpeed;          // [65] AttackSpeed (1000 = +100 %)
+    public int MiningSpeed;          // [39] MiningSpeed (1000 = +100 %)
+    public int BossDamagePct;        // [55] DamagePercentageAgainstBosses (100 = +100 %)
     public bool Read;                // false: the effects could not be read (armour 0 is assumed — the hit is reckoned larger)
 }
 
@@ -254,6 +261,44 @@ public static class AICombatFacts
 
     // R11: what a swing of `damage` deals through its DamageReductionCD
     public static int Dealt(int damage, int reduction, int maxPerHit, int minPerHit) => AIHandCapabilities.PerHit(damage, reduction, maxPerHit, minPerHit);
+
+    public const float DefaultMeleeCooldown = 0.4f;
+    public const float DefaultRangedCooldown = 0.7f;
+    public const float MinWeaponCooldown = 0.1f;
+    public const float MinAttackSpeedMult = 0.1f;
+
+    // Effective attack cooldown adjusted by attack/mining speed modifiers (1000 = +100%).
+    public static float EffectiveCooldown(float baseCooldown, bool ranged, bool isMiningTool, in CombatMyEffects me)
+    {
+        float cd = baseCooldown > 0f ? baseCooldown : (ranged ? DefaultRangedCooldown : DefaultMeleeCooldown);
+        if (!me.Read) return Math.Max(MinWeaponCooldown, cd);
+        int spd = ranged ? (me.RangeAttackSpeed + me.AttackSpeed)
+            : (isMiningTool ? me.MiningSpeed : (me.MeleeAttackSpeed + me.AttackSpeed));
+        float mult = Math.Max(MinAttackSpeedMult, 1f + spd / 1000f);
+        return Math.Max(MinWeaponCooldown, cd / mult);
+    }
+
+    // Per-hit damage after damage%, boss damage% (100 = +100%), and optional target DamageReductionCD.
+    public static int PerHitDamage(int weaponBase, bool ranged, bool isBoss, in CombatMyEffects me, bool hasReduction, int reduction, int maxPerHit, int minPerHit)
+    {
+        if (weaponBase <= 0) return 0;
+        int dmgPct = me.Read
+            ? me.AllDamage + (ranged ? me.RangeDamagePhysical + me.RangeDamage : me.MeleeDamagePhysical + me.MeleeDamage)
+            : 0;
+        double raw = weaponBase * Math.Max(0.0, 1.0 + dmgPct / 1000.0);
+        if (isBoss && me.Read && me.BossDamagePct != 0)
+            raw *= Math.Max(0.0, 1.0 + me.BossDamagePct / 100.0);
+        int pre = Math.Max(0, R(raw));
+        return hasReduction ? Dealt(pre, reduction, maxPerHit, minPerHit) : pre;
+    }
+
+    // Effective DPS combining PerHitDamage and EffectiveCooldown (single source for melee/ranged comparison).
+    public static float EffectiveDps(int weaponBase, float baseCooldown, bool ranged, bool isMiningTool, bool isBoss, in CombatMyEffects me, bool hasReduction, int reduction, int maxPerHit, int minPerHit)
+    {
+        int hit = PerHitDamage(weaponBase, ranged, isBoss, in me, hasReduction, reduction, maxPerHit, minPerHit);
+        if (hit <= 0) return 0f;
+        return hit / EffectiveCooldown(baseCooldown, ranged, isMiningTool, in me);
+    }
 
     public static CombatDealt PerSwing(in CombatDealtIn i)
     {

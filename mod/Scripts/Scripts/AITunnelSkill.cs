@@ -64,7 +64,52 @@ public class TunnelSkill : AISkill
     // 기지 설계 review-b9-fix 꼭 2: the walk to a base design slot was offered on a walk-only way (6.1 '기지 안은 벽 뚫기 0'): every plan of
     // this walk is walk-only too (AITunnel.Plan walkOnly) — no wall is broken; no such way any more: it fails (the hook leaves the slot out)
     public bool WalkOnly;
+    public bool AvoidFled;
     public int MaxFills = -1;
+
+    internal override bool TryFledDetourTarget(out int2 target, out bool walkOnly, out bool avoidExplosive)
+    {
+        if (_fastWalk || _farRoute != null) { target = default; walkOnly = false; avoidExplosive = false; return false; }
+        target = _target;
+        walkOnly = WalkOnly;
+        avoidExplosive = AvoidExplosive;
+        return true;
+    }
+
+    internal static (int x, int y, int r)[] ExtraAvoidZonesNowFor(World server, Entity player, int2 target)
+    {
+        if (!AIWayLayer.Memory.HasFledSpots || AIWayLayer.Memory.Home(target.x, target.y)) return null;
+        float now = Time.realtimeSinceStartup;
+        float3 pos = AIBody.Pos(server, player);
+        AIBrain.ReadLiveDangerInput(server, player, out int hp, out int maxHp, out float hotLeft, out bool hasHealFood);
+        var zones = AIWayLayer.Memory.ActiveFledAvoidZonesForLive(AIAgent.Cur?.Id, pos.x, pos.z, now, hp, maxHp, hotLeft, hasHealFood);
+        return zones != null && zones.Length > 0 ? zones : null;
+    }
+
+    internal static (int x, int y, int r)[] MergeAvoidZones((int x, int y, int r)[] a, (int x, int y, int r)[] b)
+    {
+        if (b == null || b.Length == 0) return a;
+        if (a == null || a.Length == 0) return b;
+        var res = new (int x, int y, int r)[a.Length + b.Length];
+        Array.Copy(a, 0, res, 0, a.Length);
+        Array.Copy(b, 0, res, a.Length, b.Length);
+        return res;
+    }
+
+    internal static bool WalkPathCrossesActiveFled(World server, Entity player, int2 target, AIWalkStep walk, float now)
+    {
+        if (walk == null || !AIWayLayer.Memory.HasFledSpots || AIWayLayer.Memory.Home(target.x, target.y)) return false;
+        var rem = walk.RemainingPath();
+        if (rem == null || rem.Count == 0) return false;
+        float3 pos = AIBody.Pos(server, player);
+        AIBrain.ReadLiveDangerInput(server, player, out int hp, out int maxHp, out float hotLeft, out bool hasHealFood);
+        int2 end = rem[rem.Count - 1];
+        return AIWayLayer.Memory.HasActiveDangerForRoute(
+            AIAgent.Cur?.Id, pos.x, pos.z,
+            rem.Count >= 2 ? target.x : end.x, rem.Count >= 2 ? target.y : end.y,
+            now, hp, maxHp, hotLeft, hasHealFood,
+            rem.Count >= 2 ? rem : null);
+    }
     private int RemainingMaxFills => MoveBlindRules.RemainingFillBudget(MaxFills, _crossFilled);
     // Walls this walk keeps closed in every plan (null: none). Populated at Start via AIWayLayer.WalkPolicy.
     public Func<int2, ObjectID, bool> CloseWall;
@@ -94,6 +139,12 @@ public class TunnelSkill : AISkill
         wallObj = (int)obj;
         tile = _childTarget;
         return obj != ObjectID.None;
+    }
+    internal override bool TryGetActiveRootTile(out int2 tile)
+    {
+        if (_child != null && _child.Status == SkillStatus.Running) return _child.TryGetActiveRootTile(out tile);
+        tile = default;
+        return false;
     }
     internal override bool HasDugCellFor(int obj, float2 pos, float radius = 2.5f)
     {
@@ -156,12 +207,19 @@ public class TunnelSkill : AISkill
     public static TunnelSkill FastWalk(int2 target, string what, float tolerance = AIFarDest.OldTolerance, bool allowBlockedTarget = false, bool withNavTail = true)
         => new TunnelSkill(target, what, tolerance, allowBlockedTarget, withNavTail);
 
-    // ---- the walk to a far edge of the seen map (AIFarExplore): FastWalk along a route already found, FarExploreRules.LegTiles of it at a time, the next leg
-    // taken up before this one ends. It keeps out of the danger zones the route was found round (AIFarExplore.Zones) and never walks through one
+    // ---- multi-segment walk along a remembered route (AIFarExplore "far:" or AIDestGlobalPath "destfar:")
     private readonly List<int2> _farRoute;
+    private readonly bool _isDestFar;
+    private readonly bool _destFarFrontier;
+    private readonly bool _destExemptAvoid;
+    private readonly int2 _destGoalTile;
+    private Func<(int x, int y, int r)[]> _destZones;
     private int _farAt, _farLeg;   // the route's tile nearest the body, and the one walked to now
     private float _farLegAt;       // the next leg is looked for from then on (it could not be walked to a moment ago)
-    public bool IsFarWalk => _farRoute != null;
+    public bool IsFarWalk => _farRoute != null && !_isDestFar;
+    public bool IsDestFarWalk => _farRoute != null && _isDestFar;
+    public bool HasFarRoute => _farRoute != null;
+    internal override bool TryGetDestFarLeft(out int left) { if (IsDestFarWalk) { left = FarLeft; return true; } left = -1; return false; }
     internal int FarLeft => _farRoute.Count - 1 - _farAt;
     private readonly HashSet<int2> _farWalked;   // the tiles the body stood on, over every leg and door
     internal IReadOnlyCollection<int2> FarWalked => _farWalked;
@@ -175,10 +233,45 @@ public class TunnelSkill : AISkill
     }
     public static TunnelSkill FarWalk(List<int2> route, string what) => new TunnelSkill(route, what);
 
+    private TunnelSkill(List<int2> route, int2 goalTile, string what, bool avoidFled, bool exemptAvoid, bool isFrontier)
+        : this(route[route.Count - 1], what, AIFarDest.OldTolerance, false, true)
+    {
+        _farRoute = route;
+        _farWalked = new HashSet<int2>();
+        _isDestFar = true;
+        _destFarFrontier = isFrontier;
+        _destExemptAvoid = exemptAvoid;
+        _destGoalTile = goalTile;
+        WalkOnly = true;
+        AvoidFled = avoidFled;
+        SetWorkKey($"{MoveRunState.DestFarKeyHead}{_target.x},{_target.y}", FailureWorkKeyFact.AtTile(MoveRunState.DestFarKeyHead + "#,#", _target.x, _target.y));
+    }
+    public static TunnelSkill DestFarWalk(List<int2> route, int2 goalTile, string what, bool avoidFled, bool exemptAvoid, bool isFrontier)
+        => new TunnelSkill(route, goalTile, what, avoidFled, exemptAvoid, isFrontier);
+
+    private static bool RouteSliceCrossesZones((int x, int y, int r)[] zones, List<int2> route, int fromIdx, int toIdx, int2 me)
+    {
+        if (zones == null || zones.Length == 0 || route == null || route.Count == 0) return false;
+        int start = math.clamp(fromIdx, 0, route.Count - 1);
+        int end = math.clamp(toIdx, start, route.Count - 1);
+        for (int i = start; i <= end; i++)
+            if (AITravelRules.AvoidTileBlocked(zones, route[i].x, route[i].y, me.x, me.y)) return true;
+        return false;
+    }
+
     private bool StartFar(World server, Entity player, float now)
     {
-        AIFarExplore.Started(Key);
-        _segWalk.Walk.ZonesOverride = () => AIFarExplore.Zones(server, player);
+        if (_isDestFar)
+        {
+            AIDestGlobalPath.Started(Key, _destFarFrontier, _target);
+            _destZones = () => AIDestGlobalPath.Zones(server, player, _destGoalTile, AvoidFled, _destExemptAvoid);
+            _segWalk.Walk.ZonesOverride = _destZones;
+        }
+        else
+        {
+            AIFarExplore.Started(Key);
+            _segWalk.Walk.ZonesOverride = () => AIFarExplore.Zones(server, player);
+        }
         _farAt = math.max(0, MoveRunState.NearestRouteIndex(_farRoute, AIEdge.StandTile(server, AIBody.Pos(server, player)), out _));
         return StartLeg(server, player, now);
     }
@@ -192,7 +285,10 @@ public class TunnelSkill : AISkill
     }
     private int NextLeg(World server, Entity player)
     {
-        var zones = AIFarExplore.Zones(server, player); int2 me = AIEdge.StandTile(server, AIBody.Pos(server, player));
+        var zones = _isDestFar
+            ? (_destZones != null ? _destZones() : AIDestGlobalPath.Zones(server, player, _destGoalTile, AvoidFled, _destExemptAvoid))
+            : AIFarExplore.Zones(server, player);
+        int2 me = AIEdge.StandTile(server, AIBody.Pos(server, player));
         return FarExploreRules.LegIndex(_farRoute, _farAt, t => !AITravel.KnownWalkable(t) || AIEdge.PassDoorTile(t), t => AITravelRules.AvoidTileBlocked(zones, t.x, t.y, me.x, me.y));
     }
     private BodyInput TickFar(World server, Entity player, float now)
@@ -213,7 +309,17 @@ public class TunnelSkill : AISkill
         var res = _segWalk.Step(server, player, now, withNavTail: _withNavTail);
         if (_segWalk.Walk.ThroughZones)
         {
+            bool fledBlocked = _isDestFar && AvoidFled
+                && (WalkPathCrossesActiveFled(server, player, _destGoalTile, _segWalk.Walk, now)
+                    || RouteSliceCrossesZones(ExtraAvoidZonesNowFor(server, player, _destGoalTile), _farRoute, _farAt, _farLeg, me));
             _segWalk.Stop();
+            if (_isDestFar) AIDestGlobalPath.Invalidate();
+            if (fledBlocked)
+            {
+                long sig = AITravelRules.AvoidZonesHash(ExtraAvoidZonesNowFor(server, player, _destGoalTile));
+                AIBrain.InvalidateMoveFledRound(_destGoalTile, guardCancelled: true, fledSig: sig, now: now);
+                return Finish(SkillStatus.Cancelled, "위험 구역을 피해 가는 보행 경로가 막힘", SkillEnd.None);
+            }
             return Finish(SkillStatus.Failed, "위험 구역을 피해 가는 길이 막힘", SkillEnd.NoPath);
         }
         if (res.Status == WalkStatus.Arrived)
@@ -259,6 +365,8 @@ public class TunnelSkill : AISkill
             return true;
         }
         _invBefore = AIBody.InventoryCounts(server, player);
+        if (AvoidFled)
+            _segWalk.Walk.ZonesOverride = () => MergeAvoidZones(AIWalkStep.AvoidZonesFor?.Invoke(), ExtraAvoidZonesNowFor(server, player, _target));
         _lastProgress = now;
         _who = AIAgent.Cur?.Id ?? "";
         _originWorld = AIPlayerSpikeMod.WorldIdNow ?? "";
@@ -331,7 +439,7 @@ public class TunnelSkill : AISkill
         bool wasFenced = _fw.Fenced && !_fw.Escaped;
         Func<TunnelPlan> closed = () =>
         {
-            var plan = AITunnel.Plan(server, player, _target, out string why, allowEdge: wasFenced && _fw.Escaped ? _initAllowEdge : _allowEdge, walkOnly: WalkOnly, noExplosive: AvoidExplosive, closeWall: CloseWall, legHint: _trip?.Hint ?? _walkHint, banFill: BanFillNow, maxFills: RemainingMaxFills);
+            var plan = AITunnel.Plan(server, player, _target, out string why, allowEdge: wasFenced && _fw.Escaped ? _initAllowEdge : _allowEdge, walkOnly: WalkOnly, noExplosive: AvoidExplosive, closeWall: CloseWall, legHint: _trip?.Hint ?? _walkHint, banFill: BanFillNow, maxFills: RemainingMaxFills, extraAvoidZones: AvoidFled ? ExtraAvoidZonesNowFor(server, player, _target) : null);
             closedWhy = why;
             closedWhyShape = AITunnel.LastReasonShape;
             closedUnseen = plan == null && AITunnel.LastUnseenBlocked;
@@ -356,7 +464,7 @@ public class TunnelSkill : AISkill
             got = _fw.Plan(closed, () => _fw.Asked, DigFillRules.LowerBound(me.x, me.y, _target.x, _target.y),
                 () =>
                 {
-                    var openPlan = AITunnel.Plan(server, player, _target, out _, allowEdge: true, walkOnly: WalkOnly, noExplosive: AvoidExplosive, closeWall: _preClose, legHint: _trip?.Hint ?? _walkHint, banFill: BanFillNow, maxFills: RemainingMaxFills);
+                    var openPlan = AITunnel.Plan(server, player, _target, out _, allowEdge: true, walkOnly: WalkOnly, noExplosive: AvoidExplosive, closeWall: _preClose, legHint: _trip?.Hint ?? _walkHint, banFill: BanFillNow, maxFills: RemainingMaxFills, extraAvoidZones: AvoidFled ? ExtraAvoidZonesNowFor(server, player, _target) : null);
                     openUnseen = openPlan == null && AITunnel.LastUnseenBlocked;
                     return openPlan;
                 },
@@ -404,7 +512,7 @@ public class TunnelSkill : AISkill
     private AITunnel.PlanJob WayJob(World server, Entity player, float3 at)
     {
         var hint = _trip?.Hint ?? _walkHint;
-        return AITunnel.BeginBodyPlan(server, player, at, _target, allowEdge: _allowEdge, walkOnly: WalkOnly, noExplosive: AvoidExplosive, closeWall: CloseWall, legHint: hint, banFill: BanFillNow, maxFills: RemainingMaxFills);
+        return AITunnel.BeginBodyPlan(server, player, at, _target, allowEdge: _allowEdge, walkOnly: WalkOnly, noExplosive: AvoidExplosive, closeWall: CloseWall, legHint: hint, banFill: BanFillNow, maxFills: RemainingMaxFills, extraAvoidZones: AvoidFled ? ExtraAvoidZonesNowFor(server, player, _target) : null);
     }
     private void DropTicket(ref AIBodyPlans.Ticket t, int ask0)
     {
@@ -875,7 +983,7 @@ public class TunnelSkill : AISkill
         {
             if (!AvoidExplosive)
             {
-                var round = AITunnel.Plan(server, player, _target, out _, allowEdge: _allowEdge, walkOnly: WalkOnly, noExplosive: true, closeWall: CloseWall, legHint: _trip?.Hint ?? _walkHint, banFill: BanFillNow, maxFills: RemainingMaxFills);
+                var round = AITunnel.Plan(server, player, _target, out _, allowEdge: _allowEdge, walkOnly: WalkOnly, noExplosive: true, closeWall: CloseWall, legHint: _trip?.Hint ?? _walkHint, banFill: BanFillNow, maxFills: RemainingMaxFills, extraAvoidZones: AvoidFled ? ExtraAvoidZonesNowFor(server, player, _target) : null);
                 if (round != null && !round.noCloser && !AIExploreJudge.RouteRefused(round.RiskText(server)) && AIDetonateRules.AvoidWayOk(round.path.Count, plan.path.Count))
                 {
                     int diff = round.path.Count - plan.path.Count;
@@ -1511,6 +1619,15 @@ public class TunnelSkill : AISkill
                 Stop = WalkStop.None;
                 StopFacts = null;
                 Finish(SkillStatus.Failed, SummaryFact(server, player, lead + "오류 " + e.GetType().Name, leadShape + "오류 " + e.GetType().Name), SkillEnd.None);
+                return BodyInput.Idle;
+            }
+            if (res.Status == WalkStatus.Moving && AvoidFled && _segWalk.Walk.ThroughZones && WalkPathCrossesActiveFled(server, player, _target, _segWalk.Walk, now))
+            {
+                _segWalk.Stop();
+                _segHoldSlot = -1;
+                long sig = AITravelRules.AvoidZonesHash(ExtraAvoidZonesNowFor(server, player, _target));
+                AIBrain.InvalidateMoveFledRound(_target, guardCancelled: true, fledSig: sig, now: now);
+                Finish(SkillStatus.Cancelled, SummaryFact(server, player, "위험 구역을 피해 가는 보행 경로가 막힘", "위험 구역을 피해 가는 보행 경로가 막힘"), SkillEnd.None);
                 return BodyInput.Idle;
             }
             if (res.Status == WalkStatus.Moving) return res.Input;

@@ -27,8 +27,14 @@ public static class AITravel
         public readonly Dictionary<AITravelRules.Cell, int> FirstSeenSeq = new Dictionary<AITravelRules.Cell, int>();
         public int SeenSeq;
         public int ResetGen = 1;
+        public readonly HashSet<AITravelRules.Cell> Visited = new HashSet<AITravelRules.Cell>();
+        public readonly Queue<AITravelRules.Cell> VisitedOrder = new Queue<AITravelRules.Cell>();
+        public bool HasLastVisitedTile;
+        public int2 LastVisitedTile;
         // Observed tiles with unbridged water over walkable ground; saved in why as '~' while Map keeps true.
         public HashSet<AITravelRules.Cell> OverGround = new HashSet<AITravelRules.Cell>();
+        // Runtime-only observed static damage-floor tiles (not persisted to travel-memory.json).
+        public readonly HashSet<AITravelRules.Cell> DamageFloor = new HashSet<AITravelRules.Cell>();
         // Remembered block reason (AIMapWhy codes) for blocked tiles in Map; saved as "why".
         public Dictionary<AITravelRules.Cell, byte> Why = new Dictionary<AITravelRules.Cell, byte>();
         // Remembered tileset (0..90) for Wall and Root tiles in Map; saved as "mat".
@@ -51,8 +57,6 @@ public static class AITravel
     private sealed class JudgeSlot { public AIExploreJudge.Look Look; public int Rev = -1; public int EdgeVer = -1; public int NoNewGen = -1; public AITravelRules.Cell At; }
     public const float AnalyzeSeconds = 0.5f;
     internal const float SaveIntervalSecs = 60f;
-    private const int SaveScratchCap = 524288;
-    private static char[] _saveWhyBuf, _saveMatBuf;
     // What this character actually found after taking an exit, kept across runs and sessions (keyed by the exit's gate
     // cell and the direction it was taken in). Each exit keeps its observed history.
     private sealed class ExitRecord { public int Visits, Steps, Seq; public string Outcome = ""; public ExitOutcome Kind; }
@@ -72,6 +76,32 @@ public static class AITravel
     internal static int MapRev => S.MapRev;   // the member's map changes so far (the failure memory's recheck reads it)
     internal static AITravelRules.Cell Cell(int2 p) => new AITravelRules.Cell(p.x, p.y);
     internal static int2 Tile(AITravelRules.Cell p) => new int2(p.X, p.Y);
+    private const int VisitedMax = 8192;
+
+    // Records a tile this character stood on in runtime memory (FIFO-capped, not persisted to disk).
+    internal static void NoteVisited(int2 tile)
+    {
+        if (AIAgent.Cur == null) return;
+        var s = Ensure();
+        if (s.HasLastVisitedTile && s.LastVisitedTile.Equals(tile)) return;
+        s.HasLastVisitedTile = true;
+        s.LastVisitedTile = tile;
+        var cell = Cell(tile);
+        if (s.Visited.Add(cell))
+        {
+            s.VisitedOrder.Enqueue(cell);
+            while (s.Visited.Count > VisitedMax && s.VisitedOrder.Count > 0)
+                s.Visited.Remove(s.VisitedOrder.Dequeue());
+        }
+    }
+
+    // Returns true if this character has stood on (x, y) during the current world session.
+    internal static bool HasVisited(int x, int y)
+    {
+        if (AIAgent.Cur == null) return false;
+        var s = Ensure();
+        return s.Visited.Contains(new AITravelRules.Cell(x, y));
+    }
     private static void RequestTravelHooksFull()
     {
         var agent = AIAgent.Cur;
@@ -87,7 +117,7 @@ public static class AITravel
         var s = S; string world = AIPlayerSpikeMod.WorldId ?? "";
         if (s.World == world) return s;
         Save(s); // retain the last observation before switching worlds, even inside the periodic-save window
-        s.World = world; s.Map.Clear(); s.OverGround.Clear(); s.Why.Clear(); s.Tileset.Clear(); s.FirstSeenSeq.Clear(); s.SeenSeq = 0; s.ResetGen++; s.Grid.Clear(); s.Exits.Clear(); s.ExitSeq = 0; s.NextObserve = 0; s.NextSave = Time.realtimeSinceStartup + SaveIntervalSecs; s.HasObsTile = false; s.Dirty = false; s.ExitDirty = false; s.ExitPendingSeq = 0;
+        s.World = world; s.Map.Clear(); s.OverGround.Clear(); s.Why.Clear(); s.Tileset.Clear(); s.DamageFloor.Clear(); s.FirstSeenSeq.Clear(); s.SeenSeq = 0; s.ResetGen++; s.Visited.Clear(); s.VisitedOrder.Clear(); s.HasLastVisitedTile = false; s.LastVisitedTile = default; s.Grid.Clear(); s.Exits.Clear(); s.ExitSeq = 0; s.NextObserve = 0; s.NextSave = Time.realtimeSinceStartup + SaveIntervalSecs; s.HasObsTile = false; s.Dirty = false; s.ExitDirty = false; s.ExitPendingSeq = 0;
         RequestTravelHooksFull();
         s.Areas.Reset(); s.Analysis = null; s.Ids.Clear(); s.AnalysisDirty = true; s.NextAnalyze = s.NextOutside = 0; s.MapRev++; s.HomeGen++; s.HomeChanges.Clear(); s.HomeOverflow = false; foreach (var j in s.Judges) j.Look = null;
         s.Path = string.IsNullOrEmpty(world) ? null : System.IO.Path.Combine(AIMemory.CharDir(world), FileName);
@@ -284,6 +314,7 @@ public static class AITravel
                     bool blockedObj = objects.Contains(p) && !AIEdge.IsWalkDoorTile(p) && !AIObjects.CritterOnly(player, p);
                     bool walk = cell.Walkable && !blockedObj;
                     var key = Cell(p);
+                    if (cell.HasDamageFloor) s.DamageFloor.Add(key); else s.DamageFloor.Remove(key);
                     bool og = walk && cell.HasWater && !cell.HasBridge;
                     bool ogChanged = og ? s.OverGround.Add(key) : s.OverGround.Remove(key);
                     byte why = walk ? AIMapWhy.Walk : AIMapWhy.Classify(blockedObj, cell.HasWall, cell.HasRoot, cell.Top.tileType == PugTilemap.TileType.water, cell.Top.tileset, cell.Top.tileType == PugTilemap.TileType.pit, cell.HasImmune);
@@ -333,54 +364,46 @@ public static class AITravel
         try { Save(s); }
         catch (Exception e) { if (!_saveErrSaid) { _saveErrSaid = true; AIPlayerSpikeMod.LogError($"TRAVEL: travel-memory.json not saved ({why}; said once)", e); } }
     }
-    private static char[] EnsureSaveBuf(ref char[] buf, int need)
-    {
-        if (need <= 0) return Array.Empty<char>();
-        if (buf != null && buf.Length >= need) return buf;
-        if (need > SaveScratchCap) return new char[need];
-        int cap = buf == null ? need : Math.Min(SaveScratchCap, Math.Max(need, buf.Length * 2));
-        buf = new char[cap];
-        return buf;
-    }
     private static void SaveImpl(State s)
     {
-        int count = s.Map.Count;
-        var d = new MemoryData { xy = count == 0 ? Array.Empty<int>() : new int[count * 2], walk = count == 0 ? Array.Empty<bool>() : new bool[count] };
-        char[] whyBuf = EnsureSaveBuf(ref _saveWhyBuf, count);
-        char[] matBuf = EnsureSaveBuf(ref _saveMatBuf, count);
+        // the cells go into the snapshot; d keeps its cell fields empty and carries the exits and areas
+        var snap = AITravelSave.Take(s.Map.Count);
+        var d = new MemoryData();
         int i = 0;
         foreach (var kv in s.Map)
         {
-            d.xy[i * 2] = kv.Key.X;
-            d.xy[i * 2 + 1] = kv.Key.Y;
-            d.walk[i] = kv.Value;
+            snap.Xy[i * 2] = kv.Key.X;
+            snap.Xy[i * 2 + 1] = kv.Key.Y;
+            snap.Walk[i] = kv.Value;
             bool og = kv.Value && s.OverGround.Count > 0 && s.OverGround.Contains(kv.Key);
             byte k = kv.Value || !s.Why.TryGetValue(kv.Key, out byte wk) ? AIMapWhy.Unknown : wk;
-            whyBuf[i] = AIMapWhy.WriteChar(kv.Value, k, og);
+            snap.Why[i] = AIMapWhy.WriteChar(kv.Value, k, og);
             byte ts = !kv.Value && AIMapWhy.HasTileset(k) && s.Tileset.TryGetValue(kv.Key, out byte tk) ? tk : AIMapWhy.UnknownTileset;
-            matBuf[i] = AIMapWhy.WriteTilesetChar(kv.Value, k, ts);
+            snap.Mat[i] = AIMapWhy.WriteTilesetChar(kv.Value, k, ts);
             i++;
         }
-        d.why = count == 0 ? "" : new string(whyBuf, 0, count);
-        d.mat = count == 0 ? "" : new string(matBuf, 0, count);
         int n = s.Exits.Count; d.exitKeys = n == 0 ? Array.Empty<string>() : new string[n]; d.exitVisits = n == 0 ? Array.Empty<int>() : new int[n]; d.exitSteps = n == 0 ? Array.Empty<int>() : new int[n]; d.exitSeq = n == 0 ? Array.Empty<int>() : new int[n]; d.exitOutcomes = n == 0 ? Array.Empty<string>() : new string[n]; d.exitKinds = n == 0 ? Array.Empty<int>() : new int[n];
         i = 0; foreach (var kv in s.Exits) { d.exitKeys[i] = kv.Key; d.exitVisits[i] = kv.Value.Visits; d.exitSteps[i] = kv.Value.Steps; d.exitSeq[i] = kv.Value.Seq; d.exitOutcomes[i] = kv.Value.Outcome; d.exitKinds[i++] = (int)kv.Value.Kind; }
         int a = s.Areas.Areas.Count; d.areaIds = a == 0 ? Array.Empty<int>() : new int[a]; d.areaAnchors = a == 0 ? Array.Empty<int>() : new int[a * 2]; d.areaVisits = a == 0 ? Array.Empty<int>() : new int[a]; d.areaSeq = a == 0 ? Array.Empty<int>() : new int[a];
         i = 0; foreach (var k in s.Areas.Areas.Values) { d.areaIds[i] = k.Id; d.areaAnchors[i * 2] = k.Anchor.X; d.areaAnchors[i * 2 + 1] = k.Anchor.Y; d.areaVisits[i] = k.Visits; d.areaSeq[i++] = k.Seq; }
-        // MemoryData arrays are snapshotted on the main thread; JsonUtility.ToJson runs lazily on the writer thread.
+        // The snapshot and d are filled on the main thread; the JSON is written on the writer thread, which then gives the
+        // snapshot back. After an exception here the writer may still hold it, so it is not given back here.
         bool hadExitDirty = s.ExitDirty || (s.ExitPendingSeq > 0 && !AIRecords.Writer.IsDone(s.ExitPendingSeq));
         int savedGen = s.ResetGen;
         try
         {
             s.Dirty = false; s.ExitDirty = false;
-            long seq = AIRecords.Writer.Replace(s.Path, SerializeTravel(d), Encoding.UTF8, null, MarkTravelDirty(s, savedGen, hadExitDirty));
+            long seq = AIRecords.Writer.Replace(s.Path, WriteTravel(snap, d), Encoding.UTF8, null, MarkTravelDirty(s, savedGen, hadExitDirty), GiveBack(snap));
             s.ExitPendingSeq = hadExitDirty ? seq : 0;
         }
         catch (Exception e) { s.Dirty = true; if (hadExitDirty) s.ExitDirty = true; AIPlayerSpikeMod.LogError("travel: could not save observed geometry", e); }
     }
-    private static Func<string> SerializeTravel(MemoryData d) => () => JsonUtility.ToJson(d);
+    private static Func<TextWriter, long> WriteTravel(AITravelSave snap, MemoryData rest) => w => AITravelSave.Write(w, snap, JsonUtility.ToJson(rest));
+    private static Action GiveBack(AITravelSave snap) => () => AITravelSave.Return(snap);
     private static Action<string> MarkTravelDirty(State s, int savedGen, bool hadExitDirty) => p => { if (s.Path == p && s.ResetGen == savedGen) { s.Dirty = true; if (hadExitDirty) s.ExitDirty = true; } };
     internal static bool KnownWalkable(int2 p) { var s = Ensure(); return s.Map.TryGetValue(Cell(p), out bool w) && w && !(s.OverGround.Count > 0 && s.OverGround.Contains(Cell(p))); }   // (crossfill2 재검수 S-c: water over ground, read time)
+    internal static bool KnownDamageFloor(int2 p) { var s = Ensure(); return s.DamageFloor.Count > 0 && s.DamageFloor.Contains(Cell(p)); }
+    internal static bool KnownDamageFloor(AITravelRules.Cell c) { var s = Ensure(); return s.DamageFloor.Count > 0 && s.DamageFloor.Contains(c); }
     // 2026-11-09 실기 D4: this character's own per-tile observation of a tile, the one answer to "may it walk there out of
     // view". AIFastWalkRunner and AIWalkStep walk on it (KnownWalkable), and the dig planner (AITunnel PlanBatch) reads the same
     // value for every out-of-view open tile, so a route planned as open is one the walk accepts.

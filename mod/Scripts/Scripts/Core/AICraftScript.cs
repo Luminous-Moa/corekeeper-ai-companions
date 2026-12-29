@@ -39,7 +39,7 @@ public sealed class CraftScriptParams : StepScriptParams
     public int GiveOtherTakenRetries = 2;
     public int GiveSightLostRetries = 5;
     public static readonly CraftScriptParams Default = new CraftScriptParams();
-    public static CraftScriptParams For(string memberId) => Default;
+    public static CraftScriptParams For(string memberId) => CombatRetreatStepHook.Apply(memberId, Default);
 }
 
 // A row's role for the ① step (set by the brain when it builds the rows; "" = a row the rules never pick out of a fight:

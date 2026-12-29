@@ -200,6 +200,12 @@ public sealed partial class InventorySkill
         => (_move.beforeTo.objectID == ObjectID.None ? from.objectID == ObjectID.None : AIInventory.Identity(from, _move.beforeTo))
             && (to.objectID == ObjectID.None || AIInventory.Identity(to, _move.beforeFrom));
 
+    // The slots this running use holds swapped (-1: none); two equal stacks change places unseen, no pin follows them.
+    internal (int from, int to) UseSwap(World world, Entity player)
+        => DirectUse && Status == SkillStatus.Running && _swapped && _move.from != _move.to && !_move.beforeFrom.EqualsExact(_move.beforeTo)
+            && AIInventory.Read(world, player, _move.from, out var from) && AIInventory.Read(world, player, _move.to, out var to) && UseSwapInPlace(from, to)
+            ? (_move.from, _move.to) : (-1, -1);
+
     // A use cut off or failed asks once for the swap back when its hotbar swap is in place or still waits to be processed
     // (the server processes one request a tick in order, so the swap back runs after it). The result is not awaited.
     private void RestoreOnCut(World world)

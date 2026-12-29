@@ -17,6 +17,24 @@
 //   - flags that cancel each other are resolved before writing (a disabled attack is not an attack).
 // Whether the node's facts are open at all is decided by the caller (kg.factsOpen).
 
+import {
+  SPECIAL_PATTERN_MAP,
+  CORE_BOSS_PATTERN_MAP,
+  SCARAB_BOSS_PATTERN_MAP,
+  CICADA_BOSS_PATTERN_MAP,
+  hydraPatternKey,
+  summonPatternKey,
+  hasFought,
+  hasPattern,
+  hasStaticAttackPattern,
+  runtimeRangeMatches,
+  hasAttackPattern,
+  hasVariant,
+  hasMortarShot,
+  hasMortarFloor,
+  shooterExperiencedProj,
+} from './pattern-keys.mjs';
+
 export const BUNDLE_ORDER = ['attacks', 'special', 'behaviour', 'damage', 'tile', 'farm', 'item', 'base'];
 const BUNDLE_KO = { attacks: '몬스터 공격', special: '특수 공격', behaviour: '행동', tile: '환경·타일', farm: '농사·생물', item: '아이템 사용', base: '설치물·기지', damage: '피해 계산' };
 
@@ -31,7 +49,7 @@ const WORDS = { storage: '보관함', crafter: '자동 제작', movee: '자동�
 // enum names with a Korean word whose meaning is plain; a name without a word is not written for a character
 // (TileType names that say what the tile is by themselves. Not chrysalis or groundSlime: the game uses those types
 //  for moss, coral, fungus soil, oil … — such a tile is named by its object, see tileName)
-const TILE_KO = { ground: '땅바닥', wall: '벽', thinWall: '얇은 벽', water: '물', pit: '구덩이', ore: '광석', floor: '바닥재', bridge: '다리', rug: '깔개', fence: '울타리', roof: '지붕', rail: '레일',
+const TILE_KO = { ground: '땅바닥', wall: '벽', thinWall: '얇은 벽', water: '물', pit: '구덩이', ore: '광석', floor: '바닥재', bridge: '다리', rug: '깔개', fence: '울타리', roof: '지붕', roofHole: '지붕 구멍', rail: '레일',
   wateredGround: '물 준 땅', dugUpGround: '파낸 땅', smallStones: '작은 돌' };
 const PET_KO = { Melee: '근접 공격', Range: '원거리 공격', Buff: '주인 강화' };
 const OFFHAND_KO = { Shield: '방패 막기', Dash: '대시', GrapplingHook: '갈고리' };
@@ -183,11 +201,43 @@ function condKo(C, name) {
 //   note     text added to the line (or (base, C) -> text)
 // Marked dev below with "C": read only as far as the converter (class-notes key table, level C).
 
-const ATTACK_KIND = { melee: '근접', jump: '점프', range: '원거리', charge: '돌진', touch: '접촉', explode: '자폭', mortar: '박격포', beam: '광선', ray: '광선',
+export const ATTACK_KIND = { melee: '근접', jump: '점프', range: '원거리', charge: '돌진', touch: '접촉', explode: '자폭', mortar: '박격포', beam: '광선', ray: '광선',
   damageObject: '물건 부수기', snake: '몸통', bossJump: '보스 점프', boss: '보스' };
 const D = { dev: 1 };
+// Korean display labels for summoned/spawned combat entities that lack a dump ko name.
+export const SUMMON_KO = {
+  FireTrap: '화염 함정',
+  Napalm: '화염 바닥',
+  BirdBossStone: '치유 수정',
+  BirdBossBeam: '하늘 광선',
+  CoreBossBeam: '광선',
+  CoreBossVoidImmuneZone: '공허 안전 지대',
+  HydraBossIceShard: '얼음 파편',
+  GiantCicadaBossShield: '보호막',
+  OctopusTentacle: '촉수',
+  NatureWormSegment: '야생 지렁이',
+  MovingVoidTrap: '이동하는 공허 함정',
+  CoreBossOrb: '코어 구슬',
+  AmoebaBomb: '아메바 폭탄',
+  DesertCicadaEnemy: '사막 매미',
+  RobotBossVoidChaser: '공허 추적체',
+};
+
+const VIA_KO = {
+  eggHatch: '알 부화',
+  mortar: '박격포 착탄',
+  hatch: '부화',
+  deathSpawn: '사망 시',
+  bossSystem: '소환',
+  state: '소환',
+};
+
 // an object that can deal damage by itself: an enabled attack of the four kinds, or any special-attack fact
-const canHurt = (n) => !!n?.facts?.special || (n?.facts?.attacks?.attacks || []).some((a) => !a.disabled);
+export const canHurt = (n) => (
+  Boolean(n?.facts?.special)
+  || (n?.facts?.attacks?.attacks || []).some((a) => !a.disabled)
+  || (n?.variants || []).some((v) => v.var === 0 && (v.b === 'special' || (v.b === 'attacks' && (v.facts?.attacks || []).some((a) => !a.disabled))))
+);
 const LIVING = /^(Creature|Critter|Pet)$/;   // dump types that are not placed or automated as objects (group option: not)
 const LEVEL_NOTE = '피해는 소환·설치될 때의 레벨에 따라 이 값과 다를 수 있음';
 
@@ -200,17 +250,26 @@ export const GROUPS = {
       pushbackRadiusTiles: ['밀어내는 반지름', { omit: 0 }], destroyTilesWithinTiles: ['주변 타일을 부수는 반지름', { omit: 0 }] }],
     // (the damage is the converter's formula and passed the extraction's calculation check: a verified value, like
     //  the damage of the four attack kinds — review P3. "Converter only" closes keys whose meaning is a guess.)
-    ['보스 점프', 'slimeJump', { damage: '착지 피해', anticipationSec: '예고', enragedAnticipationSec: '격노 때 예고', maxAirSec: '공중에 있는 시간(최대)', enragedMaxAirSec: '격노 때 공중 시간(최대)', landSec: '착지 뒤 굳는 시간' }],
+    ['보스 점프', 'slimeJump', { damage: '착지 피해', anticipationSec: '예고', enragedAnticipationSec: '격노 때 예고', maxAirSec: '공중에 있는 시간(최대)', enragedMaxAirSec: '격노 때 공중 시간(최대)', landSec: '착지 뒤 굳는 시간' },
+      { pre: (b, C) => (C.view && C.type === 'Creature' && !hasPattern(C.view, C.k, 'enrage') ? { ...b, enragedAnticipationSec: null, enragedMaxAirSec: null } : b) }],
     ['박격포', 'mortarShot', { shootAtSelf: '대상이 아니라 자기 자리에 쏨', damage: '탄 한 발의 피해', tileDamage: '타일 피해', 'projectile.impactRadiusTiles': '착탄 반지름', anticipationSec: '첫 발까지 예고', impactAfterLaunchSec: '발사 뒤 착탄까지',
       cooldownSec: '쿨다운', _halfWhenEnraged: '격노 중에는 쿨다운이 절반', shotsPerUse: ['한 번에 쏘는 탄', { u: '발' }], secBetweenShots: ['발사 묶음 사이 간격', { u: '초', omit: 0 }], spreadTiles: '대상 둘레로 흩어지는 거리', targetDistanceTiles: '쏠 수 있는 대상 거리',
       onlyInCombat: '전투 중에만', onlyWhenHealthRatioAtMost: ['체력이 이 비율 이하일 때만', { t: 'pct', omit: 1 }], hitsTiles: '타일도 부숨', projectile: ['탄', { t: 'obj' }] },
       // max scatter 0: no scatter. 0 shots: the projectile and its count are set at run time (the caveat says so).
-      // The cooldown halves while enraged: said only for an object that has an enrage state.
-      { pre: (b, C, f) => ({ ...b, spreadTiles: Array.isArray(b.spreadTiles) && !(b.spreadTiles[1] > 0) ? null : b.spreadTiles, shotsPerUse: Array.isArray(b.shotsPerUse) && !(b.shotsPerUse[1] > 0) ? null : b.shotsPerUse,
-        _halfWhenEnraged: !!f.enrage && b.cooldownSec != null }),
+      // The cooldown halves while enraged: said only for an object that has an enrage state (and when enrage is experienced).
+      { pre: (b, C, f) => {
+        let proj = b.projectile;
+        if (C.view && C.type === 'Creature' && proj?.id > 0 && !hasPattern(C.view, C.k, `mortar:${proj.id}`)) {
+          const rm = (C.node?.facts?.special?.runtimeMortars || []).find((x) => x.id > 0 && hasPattern(C.view, C.k, `mortar:${x.id}`));
+          proj = rm ? { id: rm.id, name: rm.name } : null;
+        }
+        return { ...b, projectile: proj, spreadTiles: Array.isArray(b.spreadTiles) && !(b.spreadTiles[1] > 0) ? null : b.spreadTiles, shotsPerUse: Array.isArray(b.shotsPerUse) && !(b.shotsPerUse[1] > 0) ? null : b.shotsPerUse,
+          _halfWhenEnraged: !!f.enrage && b.cooldownSec != null && (!C.view || C.type !== 'Creature' || hasPattern(C.view, C.k, 'enrage')) };
+      },
         caveat: { 'runtime_override_by_boss_system|ShootMortarProjectileStateAuthoring': '보스 시스템이 실행 중에 탄·피해·시간 값을 바꾸므로 이 값대로가 아닐 수 있음', 'projectile_not_set_statically|ShootMortarProjectileStateAuthoring': '탄은 실행 중에 정해져 여기서는 알 수 없음' } }],
     ['박격포 탄', 'mortarProjectile', { radiusTiles: '착탄 반지름', hitTiles: '타일도 부숨(쏘는 쪽 설정이 우선)', isMagic: '마법 피해', bypassMaxDamagePerHit: '상대의 한 번 피해 상한을 무시', pushback: ['밀침(원본 값)', { omit: 0, dev: 1 }],
-      napalmOnLand: ['착탄 자리에 남기는 것', { t: 'obj' }], spawnTilesOnLand: ['착탄 자리에 생기는 타일', { t: 'tile' }] }],
+      napalmOnLand: ['착탄 자리에 남기는 것', { t: 'obj' }], spawnTilesOnLand: ['착탄 자리에 생기는 타일', { t: 'tile' }] },
+      { pre: (b, C) => (!C.view || hasMortarFloor(C.view, C.g, C.k) ? b : { ...b, napalmOnLand: null, spawnTilesOnLand: null }) }],
     ['자폭', 'explodeState', { damage: '피해', tileDamage: '타일 피해', 'explosion.radiusTiles': '폭발 반지름', _onlyOnDeath: '죽을 때만 터짐', _noTracker: ['주변을 살피는 장치가 없어 거리·체력 조건 없이 자폭 상태에 들어감', D],
       proximityFuse: '가까이 오면 터짐', triggerWithinTiles: '이 거리 안에 오면 자폭 상태 시작', fuseSec: '자폭 상태에 들어간 뒤 터지기까지', _afterHurt: '조금이라도 맞은 뒤에만',
       onlyWhenHealthRatioBelow: ['체력이 이 비율 미만일 때만', { t: 'pct' }], explodeOnDeath: '죽을 때도 폭발' },
@@ -252,13 +311,41 @@ export const GROUPS = {
     ['광선', 'beam', { startSec: '시작 시간', loopSec: '유지 시간', endSec: '끝나는 시간', startDamageDelaySec: '피해가 시작되기까지' }, D],   // C
     ['새 보스', 'birdBoss', { landSec: '착지 시간', 'beamSpawn.cooldownSec': '광선 소환 쿨다운', 'stoneSpawn.cooldownSec': '돌 소환 쿨다운', 'stoneSpawn.stateSec': '돌 소환 상태 시간' }, D],   // C
     ['문어 보스', 'octopusBoss', { appearSec: '나타나는 시간', 'tentacleSpawn.cooldownSec': '촉수 소환 쿨다운', 'tentacleSpawn.stateSec': '촉수 소환 상태 시간' }, D],   // C
-    ['풍뎅이 보스', 'scarabBoss', { chargeDamage: '돌진 피해', chargeCooldownSec: ['돌진 쿨다운', D], buryDurationSec: ['땅에 숨는 시간', { u: '초', dev: 1 }], unearthDurationSec: ['땅에서 나오는 시간', { u: '초', dev: 1 }] }],
+    ['풍뎅이 보스', 'scarabBoss', { chargeDamage: '돌진 피해', chargeCooldownSec: ['돌진 쿨다운', D], buryDurationSec: ['땅에 숨는 시간', { u: '초', dev: 1 }], unearthDurationSec: ['땅에서 나오는 시간', { u: '초', dev: 1 }] },
+      { pre: (b, C) => {
+        if (!C.view || C.type !== 'Creature') return b;
+        const o = { ...b };
+        for (const [f, pat] of Object.entries(SCARAB_BOSS_PATTERN_MAP)) if (!hasPattern(C.view, C.k, pat)) o[f] = null;
+        return o;
+      } }],
     ['히드라', 'hydra', { type: ['종류', D], 'damages.buriedAppear': ['땅속에서 솟을 때 주변 피해', { omit: 0 }], 'damages.beam': ['광선 박격포 탄 피해', { omit: 0 }], 'damages.stalactiteMortar': ['종유석 박격포 피해', { omit: 0 }],
       'damages.shockwave': ['충격파 박격포 피해', { omit: 0 }], 'damages.iceShardMortar': ['얼음 파편 박격포 피해', { omit: 0 }], 'damages.lavaMortar': ['용암 박격포 피해', { omit: 0 }], 'damages.nilipedeMortar': ['소환 박격포 피해', { omit: 0 }],
-      buriedCooldownSec: ['땅속 전투 상태 쿨다운', D] }],
-    ['코어 보스', 'coreBoss', { whirlwindProjectileDamage: '회오리 탄 피해', homingTriangleProjectileDamage: '유도 삼각 탄 피해', orbCount: ['구슬', { u: '개', dev: 1 }], orbDistanceTiles: ['구슬 거리', D] }],
+      buriedCooldownSec: ['땅속 전투 상태 쿨다운', D] },
+      { pre: (b, C) => {
+        if (!C.view || C.type !== 'Creature') return b;
+        const d = b.damages ? { ...b.damages } : null;
+        if (d) for (const dk of Object.keys(d)) {
+          const pat = hydraPatternKey(dk, b.type?.name || C.k);
+          if (!pat || !hasPattern(C.view, C.k, pat)) d[dk] = null;
+        }
+        return { ...b, damages: d };
+      } }],
+    ['코어 보스', 'coreBoss', { whirlwindProjectileDamage: '회오리 탄 피해', homingTriangleProjectileDamage: '유도 삼각 탄 피해', orbCount: ['구슬', { u: '개', dev: 1 }], orbDistanceTiles: ['구슬 거리', D] },
+      { pre: (b, C) => {
+        if (!C.view || C.type !== 'Creature') return b;
+        const o = { ...b };
+        for (const [f, pat] of Object.entries(CORE_BOSS_PATTERN_MAP)) if (!hasPattern(C.view, C.k, pat)) o[f] = null;
+        return o;
+      } }],
     ['벽 보스', 'wallBoss', { attackSec: '공격 시간', vulnerableSec: '취약한 시간', totalSegments: ['마디', { u: '개' }] }, D],   // C
-    ['거대 매미', 'giantCicada', { armSlamDamage: '팔 내려치기 피해', armSlamAnticipationSec: ['예고', D], 'stages.count': ['단계', { u: '개' }], 'stages.transitionSec': ['단계 전환 시간', D] }],
+    ['거대 매미', 'giantCicada', { armSlamDamage: '팔 내려치기 피해', armSlamAnticipationSec: ['예고', D], 'stages.count': ['단계', { u: '개' }], 'stages.transitionSec': ['단계 전환 시간', D] },
+      { pre: (b, C) => {
+        if (!C.view || C.type !== 'Creature') return b;
+        const o = { ...b };
+        if (!hasPattern(C.view, C.k, CICADA_BOSS_PATTERN_MAP.armSlamDamage)) { o.armSlamDamage = null; o.armSlamAnticipationSec = null; }
+        if (!hasPattern(C.view, C.k, CICADA_BOSS_PATTERN_MAP['stages.count'])) o.stages = null;
+        return o;
+      } }],
     ['전기 구슬', 'electricOrb', { loopSec: '유지 시간', bounceOnWalls: '벽에 튕김' }, D],   // C
     ['범위 공격', 'aoe', { radiusTiles: '반지름', attackSec: ['공격이 이어지는 시간', { omit: 0 }], hitIntervalSec: ['피해 간격', { omit: 0 }] }],
     ['코어 보스 소환', 'coreBossSpawn', { activateWithinTiles: '플레이어가 이 거리 안이면 켜짐', spawnSec: '나오는 시간' }, D],   // C
@@ -266,7 +353,8 @@ export const GROUPS = {
   ],
   behaviour: [
     ['움직임', null, { speedTilesPerSec: '걷기', isFlying: '날아다니는 것으로 분류됨', immuneToPushBack: '밀려나지 않음', wanderTilesPerSec: '배회할 때', wanderWalkDistance: ['배회 한 번 거리', { u: '칸' }], wanderIdleSec: '배회 사이 멈춤',
-      roamTilesPerSec: '정해진 길을 돌 때' }],
+      roamTilesPerSec: '정해진 길을 돌 때' },
+      { pre: (b, C) => (C.view && C.type === 'Creature' && !hasFought(C.view, C.k) ? { ...b, immuneToPushBack: null } : b) }],
     ['쫓기', null, { chaseDisabled: '쫓지 않음', chaseTilesPerSec: '쫓는 속도', chaseStartDistance: ['쫓기 시작 거리', { u: '칸' }], chaseNeedsClearLine: '사이에 가로막는 것이 없어야 시작', chaseNeedsPath: '갈 길이 있어야 시작',
       chaseNeverGivesUp: '포기하지 않음', chaseGiveUpAfterSec: '포기까지', chaseRetryCooldownSec: '포기 뒤 다시 쫓기까지', chaseStartDelaySec: ['시작 전 대기', { omit: 0 }], chasePauseSec: ['쫓다가 멈추는 시간', { omit: 0 }],
       keepDistance: ['대상과 유지하는 거리', { u: '칸' }], sideStepDistance: ['이 거리 안이면 옆걸음', { u: '칸', omit: 0 }], chasePlayerTilesPerSec: '플레이어를 쫓는 속도', chasePlayerMinDistance: ['플레이어가 이만큼 떨어져야 쫓음', { u: '칸' }] },
@@ -287,7 +375,7 @@ export const GROUPS = {
       reductionIgnoredWhenDrilled: '드릴 피해에는 감소 없음', immuneToRangedDamage: '원거리 공격은 피해 0', cantBeAttackedByNonPlayers: '플레이어 것이 아닌 공격은 맞지 않음', _firstFrameOnly: ['공격 불가 표지는 생긴 뒤 한 프레임뿐', D],
       nonHittable: '플레이어의 거리 기반 겨냥 대상에서 빠짐' },
       { pre: (b, C) => ({ ...b, cantBeAttackedByNonPlayers: b.cantBeAttackedOnlyFirstFrame ? null : b.cantBeAttackedByNonPlayers, _firstFrameOnly: !!(b.cantBeAttackedByNonPlayers && b.cantBeAttackedOnlyFirstFrame),
-        _capLifts: b.maxDamagePerHit != null && (C.node?.facts?.attacks?.attacks || []).some((a) => a.kind === 'charge' && !a.disabled) }) }],
+        _capLifts: b.maxDamagePerHit != null && (C.node?.facts?.attacks?.attacks || []).some((a) => a.kind === 'charge' && !a.disabled) && (!C.view || C.type !== 'Creature' || hasPattern(C.view, C.k, 'charge')) }) }],
     ['잠', null, { sleepAfterAwakeSec: '전투 중이 아니고 체력이 가득일 때 이만큼 지나면 잠듦', sleepDurationSec: '자는 시간', _sleepsUntilWoken: '정해진 시간 없이 깨울 때까지 잠(전투·피해·체력 감소로 깸)', sleepWakeUpSec: '깨는 데 걸리는 시간',
       sleepWakeByPlayerDistance: ['보이는 플레이어가 이 거리 안에 오면 깸', { u: '칸', omit: 0 }], sleepStaysAwakeWhilePlayerVisible: '플레이어가 보이면 잠들지 않음' },
       { pre: (b) => (Array.isArray(b.sleepDurationSec) && !(b.sleepDurationSec[1] > 0) ? { ...b, sleepDurationSec: null, _sleepsUntilWoken: true } : b) }],
@@ -394,18 +482,24 @@ const RAW_SKIP = { damage: ['conditions', 'randomChanceConditions'], item: ['con
 // cooldown, range. The other attack classes (touch, explosion, mortar, boss…) are told by the special-attack bundle.
 // The difficulty factor (hard ×2, casual ×0.5) belongs to these four kinds of an object with the enemy mark only, so
 // it is written on those lines, not as a heading over the special attacks.
-function attackLines(C, f, used) {
+function attackLines(C, f, used, k) {
   const lines = [];
   used.add('attacks');
-  for (const k of ['level', 'enemy', 'noAttack']) used.add(k);
-  const head = [];
-  if (f.level != null) head.push(`레벨 ${f.level}`);
-  // "no attack" means none of the four kinds; said only when the special bundle has no other damage for the object
-  if (f.noAttack && !C.node?.facts?.special) head.push('근접·점프·원거리·돌진 공격이 없음');
-  if (head.length) lines.push(`전투: ${head.join(', ')}`);
+  used.add('runtimeProjectiles');
+  for (const fk of ['level', 'enemy', 'noAttack']) used.add(fk);
+  const isCreature = C.type === 'Creature';
+  const fought = !C.view || !isCreature || hasFought(C.view, k);
+  if (fought) {
+    const head = [];
+    if (f.level != null) head.push(`레벨 ${f.level}`);
+    // "no attack" means none of the four kinds; said only when the special bundle has no other damage for the object
+    if (f.noAttack && !C.node?.facts?.special) head.push('근접·점프·원거리·돌진 공격이 없음');
+    if (head.length) lines.push(`전투: ${head.join(', ')}`);
+  }
   for (const a of f.attacks || []) {
     if (a.noSummary) continue;
     if (a.disabled) { if (!C.view) lines.push(`공격(${ATTACK_KIND[a.kind] || a.kind}): 꺼져 있어 쓰이지 않음(원본 disabled)`); continue; }
+    if (C.view && isCreature && !hasAttackPattern(C.view, k, a, C.node)) continue;
     const p = [];
     p.push(a.damage != null ? `피해 ${a.damage}${f.enemy ? '(보통 난이도; 어려움 2배·캐주얼 절반)' : ''}` : '피해 모름');
     if (a.tell != null) p.push(`예고 ${num(a.tell)}초`);
@@ -420,20 +514,77 @@ function attackLines(C, f, used) {
     if (a.hits > 1) p.push(a.kind === 'range' ? `한 번에 ${a.hits}발` : `${a.hits}연타`);
     if (a.charge?.moveSpeedMultiplier != null) p.push(`돌진 속도 배수 ×${num(a.charge.moveSpeedMultiplier)}`);
     if (a.projectile) {
-      const pr = C.g.nodes[`o:${a.projectile.id}`]?.facts?.attacks?.projectile;
-      const bits = pr ? [pr.speedRaw != null ? `속도(게임 내부 값) ${num(pr.speedRaw)}` : null, pr.lifetimeSec != null ? `수명 ${num(pr.lifetimeSec)}초` : null, pr.damageRadius != null ? `판정 반지름 ${num(pr.damageRadius)}칸` : null].filter(Boolean) : [];
-      p.push(`탄${C.view ? '' : ` o:${a.projectile.id}`}${bits.length ? `(${bits.join(', ')})` : ''}`);
+      const staticMatch = !C.view || !isCreature || hasStaticAttackPattern(C.view, k, a);
+      const rtIds = staticMatch ? [] : runtimeRangeMatches(C.view, k, C.node);
+      const projIds = staticMatch ? [a.projectile.id] : rtIds;
+      for (const pid of projIds) {
+        const pr = C.g.nodes[`o:${pid}`]?.facts?.attacks?.projectile;
+        const bits = pr ? [pr.speedRaw != null ? `속도(게임 내부 값) ${num(pr.speedRaw)}` : null, pr.lifetimeSec != null ? `수명 ${num(pr.lifetimeSec)}초` : null, pr.damageRadius != null ? `판정 반지름 ${num(pr.damageRadius)}칸` : null].filter(Boolean) : [];
+        p.push(`탄${C.view ? '' : ` o:${pid}`}${bits.length ? `(${bits.join(', ')})` : ''}`);
+      }
     }
     lines.push(`공격(${ATTACK_KIND[a.kind] || a.kind}): ${p.join(', ')}`);
   }
   if (f.projectile) {
     used.add('projectile');
-    const pr = f.projectile, by = (pr.usedBy || []).map((u) => `o:${String(u).split(':')[0]}`);
-    const who = [...new Set(by)].filter((k) => known(C, k)).map((k) => objName(C, { id: C.g.nodes[k]?.id, name: C.g.nodes[k]?.name })).filter(Boolean);
+    const pr = f.projectile;
+    const by = [...new Set([...(pr.usedBy || []).map((u) => `o:${String(u).split(':')[0]}`), ...(C.node?.shotBy || [])])];
+    const who = by
+      .filter((sk) => (!C.view ? true : shooterExperiencedProj(C.g, sk, k, C.view)))
+      .map((sk) => objName(C, { id: C.g.nodes[sk]?.id, name: C.g.nodes[sk]?.name }))
+      .filter(Boolean);
     lines.push(`몬스터가 쏘는 탄: ${[pr.speedRaw != null ? `속도(게임 내부 값) ${num(pr.speedRaw)}` : null, pr.lifetimeSec != null ? `수명 ${num(pr.lifetimeSec)}초` : null, pr.damageRadius != null ? `판정 반지름 ${num(pr.damageRadius)}칸` : null,
       who.length ? `쏘는 것 ${who.join('·')}` : null].filter(Boolean).join(', ')}`);
   }
   return lines;
+}
+
+function summonTargetLabel(C, s) {
+  if (s.tile) {
+    const tt = s.tile.tileType, ts = s.tile.tileset;
+    if (!tt || tt.name === 'none') return null;
+    const objs = ts ? (C.g.out?.[`t:${refId(ts)}:${refId(tt)}`]?.tile_is || []).map((e) => e[2]) : [];
+    const objNode = objs.length === 1 ? C.g.nodes[objs[0]] : null;
+    if (!C.view) {
+      if (objNode?.ko) return `${objNode.ko}(${objNode.name})`;
+      return `${TILE_KO[tt.name] || tt.name}${ts ? `(${ts.name}:${tt.name})` : ''}`;
+    }
+    return objNode?.ko || TILE_KO[tt.name] || null;
+  }
+  if (!(s.id > 0)) return null;
+  const n = C.g.nodes[`o:${s.id}`];
+  const name = s.name || n?.name || '';
+  if (!C.view) {
+    const ko = n?.ko || SUMMON_KO[name];
+    return ko ? `${ko}(${name || s.id})` : name || `#${s.id}`;
+  }
+  return n?.ko || SUMMON_KO[name] || null;
+}
+
+function summonLines(C, f, used, k) {
+  used.add('summons');
+  used.add('runtimeMortars');
+  const list = f.summons;
+  if (!Array.isArray(list) || !list.length) return [];
+  const items = [];
+  for (const s of list) {
+    if (C.view && !hasPattern(C.view, k, s.patternKey)) continue;
+    const label = summonTargetLabel(C, s);
+    if (!label) continue;
+    const via = VIA_KO[s.via] || '소환';
+    const bits = [];
+    if (s.var > 0) bits.push(`변종 ${s.var}`);
+    if (s.guaranteed) {
+      const cnt = Array.isArray(s.amount) ? (s.amount[0] === s.amount[1] ? `${s.amount[0]}` : `${s.amount[0]}~${s.amount[1]}`) : '1';
+      bits.push(`항상 추가 ${cnt}${s.kind === 'creature' ? '마리' : '개'}`);
+    } else if (Array.isArray(s.amount) && s.amount.length === 2) {
+      const cnt = s.amount[0] === s.amount[1] ? `${s.amount[0]}` : `${s.amount[0]}~${s.amount[1]}`;
+      if (s.amount[0] !== 1 || s.amount[1] !== 1) bits.push(`${cnt}${s.kind === 'creature' ? '마리' : '개'}`);
+    }
+    if (typeof s.chance === 'number' && s.chance < 1) bits.push(`확률 ${num(s.chance * 100)}%`);
+    items.push(`${via} ${label}${bits.length ? `(${bits.join(', ')})` : ''}`);
+  }
+  return items.length ? [`소환·생성물: ${items.join(' / ')}`] : [];
 }
 
 // Tiles: what standing on the tile does (stepEffects): the condition in the game's words, how long, what prevents it.
@@ -489,7 +640,7 @@ function craftLines(C, f, used, k) {
   return [...by].map(([t, names]) => `제작이 열리는 조건: ${[...new Set(names)].join('·')} — ${t}`);
 }
 
-const CUSTOM = { attacks: [attackLines], tile: [stepLines], base: [craftLines] };
+const CUSTOM = { attacks: [attackLines], special: [summonLines], tile: [stepLines], base: [craftLines] };
 
 // ---------------------------------------------------------------- one bundle's lines
 
@@ -502,21 +653,33 @@ const isDev = (opt, C, facts) => (typeof opt.dev === 'function' ? opt.dev(C, fac
 
 export function bundleLines(C, key, facts, k) {
   if (!facts) return [];
+  const ctx = C.k === k ? C : { ...C, k };
+  const isCreature = ctx.type === 'Creature';
+  const fought = !ctx.view || !isCreature || hasFought(ctx.view, k);
+  if (ctx.view && isCreature && key === 'damage' && !fought) return [];
   const used = new Set(), lines = [];
-  for (const f of CUSTOM[key] || []) lines.push(...f(C, facts, used, k));
+  for (const f of CUSTOM[key] || []) lines.push(...f(ctx, facts, used, k));
   for (const [label, at, leaves, opt = {}] of GROUPS[key] || []) {
     const raw = at ? facts[at] : facts;
     if (raw == null) continue;
     for (const p of Object.keys(leaves)) if (!p.startsWith('_')) used.add(at ? `${at}.${p}` : p);
-    if (typeof raw !== 'object' || (C.view && isDev(opt, C, facts)) || (opt.not && opt.not.test(C.type || '')) || (opt.unless && facts[opt.unless] != null)) continue;
-    const base = opt.pre ? opt.pre(raw, C, facts) : raw;
-    const fr = frags(C, base, leaves).map((x) => x.trim());
+    if (typeof raw !== 'object' || (ctx.view && isDev(opt, ctx, facts)) || (opt.not && opt.not.test(ctx.type || '')) || (opt.unless && facts[opt.unless] != null)) continue;
+    if (ctx.view && isCreature) {
+      if (key === 'behaviour' && !fought && label !== '움직임') continue;
+      if (key === 'special') {
+        if (at && SPECIAL_PATTERN_MAP[at] && !hasPattern(ctx.view, k, SPECIAL_PATTERN_MAP[at])) continue;
+        if (at === 'mortarShot' && !hasMortarShot(ctx.view, k, raw, ctx.node)) continue;
+        if (at === 'hatch' && raw.spawns?.id > 0 && !hasPattern(ctx.view, k, summonPatternKey(raw.spawns.id, raw.spawns.variation || 0, raw.spawns.name))) continue;
+      }
+    }
+    const base = opt.pre ? opt.pre(raw, ctx, facts) : raw;
+    const fr = frags(ctx, base, leaves).map((x) => x.trim());
     if (!fr.length) continue;
-    if (C.view && opt.need && ![].concat(opt.need).some((p) => frag(C, p.split('.').pop(), get(base, p), norm(leaves[p])) != null)) continue;
-    const notes = [typeof opt.note === 'function' ? opt.note(base, C) : opt.note, ...Object.entries(opt.caveat || {}).filter(([rk]) => C.gaps?.has(`${key}|${rk}`)).map(([, t]) => t)].filter(Boolean);
+    if (ctx.view && opt.need && ![].concat(opt.need).some((p) => frag(ctx, p.split('.').pop(), get(base, p), norm(leaves[p])) != null)) continue;
+    const notes = [typeof opt.note === 'function' ? opt.note(base, ctx) : opt.note, ...Object.entries(opt.caveat || {}).filter(([rk]) => ctx.gaps?.has(`${key}|${rk}`)).map(([, t]) => t)].filter(Boolean);
     lines.push(`${label}: ${fr.join(', ')}${notes.length ? ` (${notes.join('; ')})` : ''}`);
   }
-  if (!C.view && !C.noRaw) {
+  if (!ctx.view && !ctx.noRaw) {
     const all = [];
     flatten(facts, '', all);
     const skip = RAW_SKIP[key] || [];
@@ -548,9 +711,10 @@ export function factLines(g, k, view, { condText }) {
   const n = g.nodes[k];
   if (!n || (!n.facts && !n.variants)) return [];
   // gaps: what the extraction left unresolved on this object, as "<bundle>|<reason>|<class>" (for the caveats)
-  const C = { g, view, condText, type: n.type, node: n, gaps: new Set((n.gaps || []).map(([b, , r, cls]) => `${b}|${r}|${cls || ''}`)) };
+  const C = { g, view, condText, type: n.type, node: n, k, gaps: new Set((n.gaps || []).map(([b, , r, cls]) => `${b}|${r}|${cls || ''}`)) };
   const lines = [], base = {};
   for (const b of BUNDLE_ORDER) { base[b] = bundleLines(C, b, n.facts?.[b], k); lines.push(...base[b]); }
+  let shownPattern = (base.attacks || []).some((l) => l.startsWith('공격(')) || (base.special || []).length > 0;
   // variations and duplicate sources: never merged into the node's own values
   const vl = [];
   const groups = new Map();
@@ -559,15 +723,19 @@ export function factLines(g, k, view, { condText }) {
   const V = { ...C, noRaw: true };   // variants: the labelled lines only
   for (const [gk, list] of groups) {
     const [b, vr, dup] = gk.split('|');
+    const varNum = Number(vr);
+    if (view && n.type === 'Creature' && varNum > 0 && !hasVariant(view, k, varNum)) continue;
     if (dup) {
       const each = list.map((v) => bundleLines(V, b, v.facts, k).join(' / '));
       const same = each.every((x) => x === each[0]);
       if (!each.some(Boolean)) continue;
+      if (b === 'special' || (b === 'attacks' && each.some((x) => x.includes('공격(')))) shownPattern = true;
       vl.push(`${BUNDLE_KO[b]}${+vr ? ` 변종 ${vr}` : ''}: 원본이 ${list.length}개라 값을 하나로 정하지 않음${same ? ` — 모두 같은 값: ${each[0]}` : ''}`);
       if (same && !+vr && !n.facts?.[b]) base[b] = bundleLines(V, b, list[0].facts, k);   // the other variations are told against it
       if (!same) list.forEach((v, i) => vl.push(`  원본 ${i + 1}${view ? '' : `(${v.src})`}: ${each[i] || '(쓸 줄 없음)'}`));   // a character never gets a sourceKey
     } else {
-      const diff = list.flatMap((v) => bundleLines(V, b, v.facts, k)).filter((l) => !base[b].includes(l));
+      const diff = list.flatMap((v) => bundleLines(V, b, v.facts, k)).filter((l) => !(base[b] || []).includes(l));
+      if (diff.length && (b === 'special' || (b === 'attacks' && diff.some((l) => l.startsWith('공격('))))) shownPattern = true;
       if (!byVar.has(vr)) byVar.set(vr, []);
       byVar.get(vr).push(...diff);
     }
@@ -579,6 +747,15 @@ export function factLines(g, k, view, { condText }) {
   const max = view ? Infinity : VARIANT_MAX_DEV;
   lines.push(...vl.slice(0, max));
   if (vl.length > max) lines.push(`(변종·원본 줄 ${vl.length - max}개 더: facts.mjs로 봄)`);
+  if (view && n.type === 'Creature' && canHurt(n)) {
+    if (!hasFought(view, k)) {
+      lines.push(shownPattern
+        ? '전투 정보: 아직 직접 싸워 보지 않아 체력·방어력·전투 행동은 모름 (직접 목격한 공격·패턴만 표시됨)'
+        : '전투 정보: 아직 직접 싸워 보지 않아 체력·방어력·전투 행동·공격·패턴·변종은 모름');
+    } else {
+      lines.push(shownPattern ? '전투 정보: 직접 겪은 공격·패턴만 표시됨' : '전투 정보: 직접 겪은 공격·특수 패턴 없음');
+    }
+  }
   if (!view) {
     if (n.gaps?.length) lines.push(`미해결(개발자 시점): ${[...new Set(n.gaps.map(([b, vr, r]) => `${BUNDLE_KO[b]}${vr ? ` 변종 ${vr}` : ''} ${r}`))].join(', ')}`);
     const src = [...new Set(Object.values(n.factSrc || {}))];

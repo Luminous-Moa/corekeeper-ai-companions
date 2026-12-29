@@ -2129,15 +2129,46 @@ public sealed partial class InventorySkill : AISkill, ILifeResult
         }
         CaptureDelivery(world);
         if (_ambiguousFloor) return Finish(SkillStatus.Failed, "동시에 같은 바닥 물품이 여러 개 생겨 이번 내려놓기에 귀속하지 못함(재전송 없음)");
-        if (_otherRecipient) return Finish(SkillStatus.Failed, AIGiveSpot.OtherTakenWords + "(재전송 없음)" + OtherTakenTail(world, now));   // unusedfix-8 결함 A3: who took it; its spot failed for the retry
+        bool giveReceiptTimedOut = _move.mode == "give" && AIGiveLimits.Over(AIBrain.CraftScriptGive(_move.goal), true, 0f, now - _sentAt) != null;
+        if (_otherRecipient)
+        {
+            var otherAgent = _otherTaker != Entity.Null ? AIPlayerSpikeMod.AiAgentOf(_otherTaker) : null;
+            if (otherAgent == null || ReferenceEquals(otherAgent, AIAgent.Cur))
+                return Finish(SkillStatus.Failed, AIGiveSpot.OtherTakenWords + "(재전송 없음)" + OtherTakenTail(world, now));
+            if (_otherFirstSeenAt <= 0f) _otherFirstSeenAt = now;
+            int fr = ReadFloorRemoved(world, em);
+            int otherNow = _otherTaker != Entity.Null ? AIInventory.MatchingCount(world, _otherTaker, _move.beforeFrom) : -1;
+            int otherGain = _otherTakerBefore >= 0 && otherNow >= 0 ? otherNow - _otherTakerBefore : -1;
+            int takenCount = AIInventoryRules.ObservedOtherIntercept(_otherPickupReceipt, fr, otherGain, _move.count);
+            if (takenCount > 0)
+            {
+                try { AIInventory.NotifyGiveIntercepted(world, player, _move, _otherTaker, takenCount, now); }
+                catch (Exception e) { AIPlayerSpikeMod.LogError("inventory: give intercept note failed", e); }
+                return Finish(SkillStatus.Failed, AIGiveSpot.OtherTakenWords + "(재전송 없음)" + OtherTakenTail(world, now));
+            }
+            if (_floor == Entity.Null || !em.Exists(_floor) || fr > 0)
+                return Finish(SkillStatus.Failed, AIGiveSpot.OtherTakenWords + "(재전송 없음)" + OtherTakenTail(world, now));
+            bool stillPullingOther = false;
+            if (em.HasComponent<PickUpItemCD>(_floor))
+            {
+                var p = em.GetComponentData<PickUpItemCD>(_floor);
+                bool pullingOther = p.state == PickUpItemState.IsBeingPickedUp || p.state == PickUpItemState.ForcePickUp || p.state == PickUpItemState.HasBeenPickedUp;
+                stillPullingOther = pullingOther && p.targetEntity == _otherTaker;
+                if (p.targetEntity == _otherTaker && p.state == PickUpItemState.HasBeenPickedUp) _otherPickupReceipt = true;
+            }
+            if (!stillPullingOther && !_otherPickupReceipt)
+            {
+                ClearOtherInterceptState();
+            }
+            else if (!giveReceiptTimedOut)
+            {
+                if (now - _otherFirstSeenAt < 1.5f) return BodyInput.Idle;
+                return Finish(SkillStatus.Failed, AIGiveSpot.OtherTakenWords + "(재전송 없음)" + OtherTakenTail(world, now));
+            }
+        }
         if (_floor != Entity.Null && removed == _move.count)
         {
-            if (!em.Exists(_floor)) floorRemoved = AIInventory.Quantity(_floorInitial);
-            else if (AIInventory.Read(world, _floor, 0, out var remainingFloor))
-            {
-                if (remainingFloor.objectID == ObjectID.None) floorRemoved = AIInventory.Quantity(_floorInitial);
-                else if (AIInventory.Identity(remainingFloor, _floorInitial) && (AIInventory.Info(_floorInitial)?.isStackable == true || remainingFloor.amount == _floorInitial.amount)) floorRemoved = AIInventory.Quantity(_floorInitial) - AIInventory.Quantity(remainingFloor);
-            }
+            floorRemoved = ReadFloorRemoved(world, em);
             int received = AIInventoryRules.ObservedDelivery(removed, _move.count, _floor != Entity.Null, _pickupReceipt, floorRemoved, gained);
             if (received > 0)
             {
@@ -2153,7 +2184,7 @@ public sealed partial class InventorySkill : AISkill, ILifeResult
         _deliveryObservationShape = $"내려놓기 요청 #회 전송, 출발 감소 {(removed < 0 ? "미관측" : "#")}/#, 바닥 Entity(#:#) 감소 {(floorRemoved < 0 ? "미관측" : "#")}, 수령자 전체 가방·착용 {receiverShape}, 지정 대상 관측 {_sawRecipient}, 지정 pickup 요청 {_pickupReceipt}. 수령 귀속 미확인, 재전송 없음";
         ResultStage = _deliveryObservation;
         // The give step fails after 6 seconds without a receipt and records what remains on the floor.
-        if (_move.mode == "give" && AIGiveLimits.Over(AIBrain.CraftScriptGive(_move.goal), true, 0f, now - _sentAt) != null)
+        if (giveReceiptTimedOut)
         {
             bool onFloor = _floor != Entity.Null && em.Exists(_floor) || removed > 0;
             if (onFloor)
@@ -2211,9 +2242,46 @@ public sealed partial class InventorySkill : AISkill, ILifeResult
             }
             return;
         }
-        if (pickup.targetEntity == _move.recipient && pulling) _sawRecipient = true;
+        if (pickup.targetEntity == _move.recipient && pulling)
+        {
+            _sawRecipient = true;
+            if (_otherRecipient) ClearOtherInterceptState();
+        }
         if (pickup.targetEntity == _move.recipient && pickup.state == PickUpItemState.HasBeenPickedUp) _pickupReceipt = true;
-        if (pickup.targetEntity != Entity.Null && pickup.targetEntity != _move.recipient && pulling) { _otherRecipient = true; _otherTaker = pickup.targetEntity; }   // unusedfix-8 결함 A3: the taker kept
+        if (pickup.targetEntity != Entity.Null && pickup.targetEntity != _move.recipient && pulling)
+        {
+            if (_otherTaker != pickup.targetEntity)
+            {
+                _otherTaker = pickup.targetEntity;
+                _otherTakerBefore = AIInventory.MatchingCount(world, _otherTaker, _move.beforeFrom);
+                _otherPickupReceipt = false;
+            }
+            if (pickup.state == PickUpItemState.HasBeenPickedUp) _otherPickupReceipt = true;
+            _otherRecipient = true;
+        }
+    }
+
+    private void ClearOtherInterceptState()
+    {
+        _otherRecipient = false;
+        _otherTaker = Entity.Null;
+        _otherTakerBefore = -1;
+        _otherPickupReceipt = false;
+        _otherFirstSeenAt = 0f;
+    }
+
+    private int ReadFloorRemoved(World world, EntityManager em)
+    {
+        if (_floor == Entity.Null) return -1;
+        if (!em.Exists(_floor)) return AIInventory.Quantity(_floorInitial);
+        if (AIInventory.Read(world, _floor, 0, out var remainingFloor))
+        {
+            if (remainingFloor.objectID == ObjectID.None) return AIInventory.Quantity(_floorInitial);
+            if (AIInventory.Identity(remainingFloor, _floorInitial)
+                && (AIInventory.Info(_floorInitial)?.isStackable == true || remainingFloor.amount == _floorInitial.amount))
+                return AIInventory.Quantity(_floorInitial) - AIInventory.Quantity(remainingFloor);
+        }
+        return -1;
     }
     internal bool DeliveryWatchActive(World world) => _sent && Status == SkillStatus.Running && world.EntityManager.Exists(_sender);
     public override void Cleanup(World world)

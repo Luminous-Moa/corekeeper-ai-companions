@@ -984,6 +984,7 @@ public static class AIReportFourZone
 
         // J. goal_observation (Completion / Blocked only; NoChoice goes to state.work.goal_status).
         var emittedObsSeqs = new List<long>();
+        var emittedGoalBlocked = new HashSet<(int goalRev, GoalBlockedKind kind)>();
         var goalObs = input.Obs?.Goal;
         string compText = "";
         string blkText = "";
@@ -999,6 +1000,11 @@ public static class AIReportFourZone
                 emittedObsSeqs.Add(goalObs.CompletionTimelineSeq);
             if (!string.IsNullOrEmpty(blkText) && goalObs.BlockedTimelineSeq > 0 && !FourZoneExposure.ContainsLong(emittedObsSeqs, goalObs.BlockedTimelineSeq))
                 emittedObsSeqs.Add(goalObs.BlockedTimelineSeq);
+            if (!string.IsNullOrEmpty(blkText) && goalObs.Blocked.Kind != GoalBlockedKind.None)
+            {
+                int blkRev = goalObs.BlockedGoalRev > 0 ? goalObs.BlockedGoalRev : (input.Obs?.Execution?.CurrentGoalRev ?? 0);
+                emittedGoalBlocked.Add((blkRev, goalObs.Blocked.Kind));
+            }
             if (!string.IsNullOrEmpty(compText) && !string.IsNullOrEmpty(blkText) && goalObs.CompletionTimelineSeq == goalObs.BlockedTimelineSeq)
             {
                 long obsUnix = Math.Max(goalObs.CompletionUnix, goalObs.BlockedUnix);
@@ -1083,6 +1089,17 @@ public static class AIReportFourZone
                     emittedObsSeqs.Add(execObs.ObsSeq);
                 if (!dupGoalObs)
                 {
+                    if (execObs.ObsSeq > 0)
+                    {
+                        for (int i = 0; i < evCount; i++)
+                        {
+                            var ev = evList[i];
+                            if (ev != null && ev.Kind == EventKind.ExecutionObserved
+                                && ev.ObsSeq == execObs.ObsSeq
+                                && ev.Payload is GoalBlockedEventPayload gb)
+                                emittedGoalBlocked.Add((ev.GoalRev, gb.Kind));
+                        }
+                    }
                     timelineItems.Add(new TimelineEntry
                     {
                         Seq = execObs.TimelineSeq,
@@ -1095,11 +1112,53 @@ public static class AIReportFourZone
         }
 
         // N. event — all remaining unconsumed structured events (seq is finite integer; event_kind omitted).
+        Dictionary<(int goalRev, GoalBlockedKind kind), (int latestIdx, int count)> blockedGroups = null;
+        for (int i = 0; i < evCount; i++)
+        {
+            if (evConsumed[i]) continue;
+            var ev = evList[i];
+            if (ev == null || ev.Kind != EventKind.ExecutionObserved || !(ev.Payload is GoalBlockedEventPayload gb)) continue;
+            if ((ev.ObsSeq > 0 && FourZoneExposure.ContainsLong(emittedObsSeqs, ev.ObsSeq))
+                || emittedGoalBlocked.Contains((ev.GoalRev, gb.Kind)))
+                continue;
+            if (blockedGroups == null) blockedGroups = new Dictionary<(int goalRev, GoalBlockedKind kind), (int latestIdx, int count)>();
+            var key = (ev.GoalRev, gb.Kind);
+            if (blockedGroups.TryGetValue(key, out var grp))
+            {
+                var prev = evList[grp.latestIdx];
+                bool newer = ev.TimelineSeq > prev.TimelineSeq
+                    || (ev.TimelineSeq == prev.TimelineSeq && ev.Seq >= prev.Seq);
+                blockedGroups[key] = (newer ? i : grp.latestIdx, grp.count + 1);
+            }
+            else
+            {
+                blockedGroups[key] = (i, 1);
+            }
+        }
         for (int i = 0; i < evCount; i++)
         {
             if (evConsumed[i]) continue;
             var ev = evList[i];
             if (ev == null) continue;
+            if (ev.Kind == EventKind.ExecutionObserved && ev.Payload is GoalBlockedEventPayload gb)
+            {
+                if ((ev.ObsSeq > 0 && FourZoneExposure.ContainsLong(emittedObsSeqs, ev.ObsSeq))
+                    || emittedGoalBlocked.Contains((ev.GoalRev, gb.Kind)))
+                    continue;
+                var grp = blockedGroups[(ev.GoalRev, gb.Kind)];
+                if (grp.latestIdx != i) continue;
+                string gText = RenderCleanEventText(ev);
+                if (string.IsNullOrEmpty(gText)) continue;
+                if (grp.count > 1) gText += $" (×{grp.count})";
+                timelineItems.Add(new TimelineEntry
+                {
+                    Seq = ev.TimelineSeq,
+                    Order = nextOrder++,
+                    Kind = "event",
+                    Json = $"{{\"kind\":\"event\",\"seq\":{ev.Seq},\"ago_s\":{AgoS(ev.Unix, nowUnix)},\"text\":\"{E(esc, gText)}\"}}",
+                });
+                continue;
+            }
             if (ev.Kind == EventKind.ExecutionObserved && ev.ObsSeq > 0 && FourZoneExposure.ContainsLong(emittedObsSeqs, ev.ObsSeq))
                 continue;
             string text = RenderCleanEventText(ev);
@@ -1231,6 +1290,10 @@ public static class AIReportFourZone
         if (input.World?.AvoidZones != null && input.World.AvoidZones.Count > 0)
             parts.Add("\"avoid\":" + AIAvoidList.ReportJson(input.World.AvoidZones, input.World.Unix, esc));
 
+        // retreat (conditional, omit when effective policy equals default).
+        if (!string.IsNullOrEmpty(g?.RetreatSummary))
+            parts.Add($"\"retreat\":\"{E(esc, g.RetreatSummary)}\"");
+
         // craft_needed (conditional, omit when empty).
         string craftNeeded = AIReportObs.CraftNeededText(input.Obs?.Prep);
         if (!string.IsNullOrEmpty(craftNeeded))
@@ -1350,6 +1413,14 @@ public static class AIReportFourZone
         string hpNote = input.HpNoteOverride ?? (input.Vitals != null ? AIReportVitals.HpNote(input.Vitals) : "");
         if (!string.IsNullOrEmpty(hpNote))
             parts.Add($"\"hp_note\":\"{E(esc, hpNote)}\"");
+
+        string bossCombat = input.Vitals != null ? AIReportVitals.BossCombatLine(input.Vitals) : null;
+        if (!string.IsNullOrEmpty(bossCombat))
+            parts.Add($"\"boss_combat\":\"{E(esc, bossCombat)}\"");
+
+        string combatFlee = input.Vitals != null ? AIReportVitals.CombatFleeLine(input.Vitals) : null;
+        if (!string.IsNullOrEmpty(combatFlee))
+            parts.Add($"\"combat_flee\":\"{E(esc, combatFlee)}\"");
 
         string hungerNote = AIReportWorld.HungerNoteText(input.World);
         if (!string.IsNullOrEmpty(hungerNote))

@@ -45,7 +45,9 @@ internal static class AISlot
     public const int BaseInside = 26;      // AIBaseInside (기지안-판정-기지범위: the last retreat point)
     public const int BossHunt = 27;        // AIBossHunt (boss hunting goal state)
     public const int FarExplore = 28;      // AIFarExplore (walking to a far edge of the seen map)
-    public const int Count = 29;
+    public const int BossTactic = 29;      // AIBossTacticClient (boss combat boundary/stall arbiter)
+    public const int MoveTactic = 30;      // AIMoveTacticClient (movement boundary/stall arbiter)
+    public const int Count = 31;
 }
 
 public sealed class AIAgent
@@ -590,6 +592,27 @@ public static class AITeammates
         return !(h.maxHealth > 0 && h.health <= 0);
     }
 
+    // Collects all other players (host and AI teammates, excluding self) with position and alive status.
+    public static void CollectOtherPlayers(Unity.Entities.World server, Unity.Entities.Entity self, System.Collections.Generic.List<(int key, Unity.Mathematics.float3 pos, bool alive)> outList)
+    {
+        if (outList == null) return;
+        outList.Clear();
+        if (server == null) return;
+        var em = server.EntityManager;
+        using (var q = em.CreateEntityQuery(Unity.Entities.ComponentType.ReadOnly<PlayerGhost>(), Unity.Entities.ComponentType.ReadOnly<Unity.Transforms.LocalTransform>()))
+        using (var ents = q.ToEntityArray(Unity.Collections.Allocator.Temp))
+        {
+            foreach (var e in ents)
+            {
+                if (e == self) continue;
+                if (AIPlayerSpikeMod.IsAiPlayer(e) && !AIPlayerSpikeMod.IsKnownAiPlayer(e)) continue;
+                var pos = em.GetComponentData<Unity.Transforms.LocalTransform>(e).Position;
+                bool alive = IsTargetAlive(server, e);
+                outList.Add((e.Index, pos, alive));
+            }
+        }
+    }
+
     public static bool IsSelf(Unity.Entities.Entity player, string where)
     {
         if (player == Unity.Entities.Entity.Null || IsHostToken(where)) return false;
@@ -898,6 +921,12 @@ public class FollowSkill : AISkill
     public override bool IsWalkSkill => false;
     public override bool CanDigOrFill => true;
     public override bool HoldsDoor => _child != null && _child.HoldsDoor;
+    internal override bool TryGetActiveRootTile(out Unity.Mathematics.int2 tile)
+    {
+        if (_child != null && _child.Status == SkillStatus.Running) return _child.TryGetActiveRootTile(out tile);
+        tile = default;
+        return false;
+    }
     private bool Holding => HoldsDoor || (_child != null && _child.FillPendingDug);
 
     public FollowSkill(Unity.Entities.Entity who, string name, bool offScreen = false, Unity.Mathematics.float3? lastKnown = null)

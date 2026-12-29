@@ -399,9 +399,9 @@ public static class AIReportStock
     public static string TeamJson(ReportStockFacts f, Func<string, string> esc) =>
         f?.Team == null ? null : AIShareBoard.RenderTeamJson(f.Team, esc);
 
-    public const int CoopBudgetChars = 600;
+    public const int CoopBudgetChars = 1000;
 
-    // Renders state.world.team.coop array with a separate budget (up to 4 items, ~600 chars). Returns null when empty.
+    // Renders state.world.team.coop array with a separate budget (up to 4 items, ~1000 chars). Returns null when empty.
     public static string RenderCoopArrayJson(
         IList<CoopView> coop,
         Func<string, string> esc,

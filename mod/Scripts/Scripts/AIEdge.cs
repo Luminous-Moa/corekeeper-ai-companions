@@ -48,6 +48,7 @@ public static partial class AIEdge
         // 단계 3 (AIEdge.Reach.cs): the walk grid around the AI and its reach map (kept 0.4 s on the same tile); the
         // enemies judged unable to come at the last look (close-fight set)
         public ReachMap reach; public int2 reachAt; public float reachTime = -1f;
+        public ReachMap reachBefore;   // the map before reach: the next one is built in its arrays, so a map just handed out stays as it is
         public readonly AIThreatHistory<Entity> threatHistory = new AIThreatHistory<Entity>();
         // N11: why each enemy last assessed a combat threat was one ("<id> <dist>칸: 나를 노림, 아는 길로 올 수 있음"), and when
         public readonly System.Collections.Generic.Dictionary<Entity, (string why, float at)> threatWhy = new System.Collections.Generic.Dictionary<Entity, (string, float)>();
@@ -485,7 +486,7 @@ public static partial class AIEdge
         return prefab != Entity.Null && em.Exists(prefab) && (em.HasComponent<DoorCD>(prefab) || em.HasComponent<GateCD>(prefab));
     }
 
-    public static void ClearMemory() { var s = S; s.planVersion++; s.breachWatch.pending = ""; s.doorSidesEW = null; s.shape = null; s.shapeFrame = -1; s.shapeVer = -1; s.owe.door = null; s.owe.tail = false; s.planSet = false; s.gaps.Clear(); s.inside.Clear(); s.door = null; s.walls.Clear(); s.doors.Clear(); s.lights.Clear(); s.widen.Clear(); s.edgeSeen.Clear(); s.reach = null; NotePlanMutation(dropSelfDisk: true); }
+    public static void ClearMemory() { var s = S; s.planVersion++; s.breachWatch.pending = ""; s.doorSidesEW = null; s.shape = null; s.shapeFrame = -1; s.shapeVer = -1; s.owe.door = null; s.owe.tail = false; s.planSet = false; s.gaps.Clear(); s.inside.Clear(); s.door = null; s.walls.Clear(); s.doors.Clear(); s.lights.Clear(); s.widen.Clear(); s.edgeSeen.Clear(); s.reach = null; s.reachBefore = null; NotePlanMutation(dropSelfDisk: true); }
     // 호스트문채집 검수 2 N3: another world (AIMemory.Ensure only) — the edge memory and my doors too: my doors of the world before
     // were kept when the new world has no memory.json (ImportMyDoors runs only with one), and they were this member's own doors
     // (IsMyDoorTile), another member's team doors (TeamDoorTile) and written to the new world's file (ExportMyDoors). Not in

@@ -93,7 +93,7 @@ public static partial class AIBrain
     private static void BuildNoneRowsAndFacts(World server, Entity player, float now, AIObservation o, List<AICandidate> cands,
         out List<NoneRow> rows, out NoneFacts facts)
     {
-        var P = NoneScriptParams.Default;
+        var P = NoneScriptParams.For(AIPlanner.StepParamsFor(AIAgent.Cur?.Id));
         rows = new List<NoneRow>(cands.Count);
         foreach (var c in cands)
         {
@@ -176,7 +176,7 @@ public static partial class AIBrain
         run.DeferReobserveAt = -1f;
         var st = NsState(run);
         BuildNoneRowsAndFacts(server, player, now, o, cands, out var rows, out var f);
-        var d = st.Decide(rows, f, NoneScriptParams.Default);
+        var d = st.Decide(rows, f, NoneScriptParams.For(AIPlanner.StepParamsFor(AIAgent.Cur?.Id)));
         float prepMs = RecordScriptDecision(now, prepared, o, cands);
         run.Pick = d.Index >= 0 && d.Index < cands.Count ? cands[d.Index] : null;
         run.Row = d.Index >= 0 && d.Index < rows.Count ? rows[d.Index] : null;
@@ -214,7 +214,14 @@ public static partial class AIBrain
             ConsumeNoneIssue(obsSeq, pickRev);
             return;
         }
-        if (run.St != null) run.St.Leave(exKey, 5f, "시작 거절", now);
+        if (run.St != null)
+        {
+            if (c != null && c.kind == "eat") run.St.RollbackUnappliedEat(c.key);
+            if (c != null && c.kind == "eat" && after is EatSkill cdEs && cdEs.FailedByCooldown)
+                run.St.ClearCommit();
+            else
+                run.St.Leave(exKey, 5f, "시작 거절", now);
+        }
         _needCall = true;
         _needReason = "무목표 스크립트 시작 거절 재관측";
     }
@@ -332,7 +339,12 @@ public static partial class AIBrain
         if (run.ActiveRun <= 0 || s.Run != run.ActiveRun) return;
         run.ActiveRun = 0;
         int endStatus = s.Status == SkillStatus.Done ? 0 : s.Status == SkillStatus.Failed ? 1 : 2;
-        try { if (run.St != null) run.St.NoteEnd(s.Key, endStatus, s.End == SkillEnd.Down, now, NoneScriptParams.Default); }
+        if (s is EatSkill es)
+        {
+            if (!es.Consumed) run.St?.RollbackUnappliedEat(s.Key);
+            else run.St?.ClearEatCommit();
+        }
+        try { if (run.St != null) run.St.NoteEnd(s.Key, endStatus, s.End == SkillEnd.Down, now, NoneScriptParams.For(AIPlanner.StepParamsFor(AIAgent.Cur?.Id))); }
         catch (Exception e) { AIPlayerSpikeMod.LogError("none script: end note failed", e); }
         if (run.ReplacingSelf) return;
         if (Goal.kind != GoalKind.None || s.End == SkillEnd.Down)
@@ -377,7 +389,7 @@ public static partial class AIBrain
                 run.ReflexSt = new NoneIssueState(seed);
             }
             BuildNoneRowsAndFacts(server, player, now, o, cands, out var rows, out var f);
-            var pick = run.ReflexSt.DecideReflex(rows, f, NoneScriptParams.Default);
+            var pick = run.ReflexSt.DecideReflex(rows, f, NoneScriptParams.For(AIPlanner.StepParamsFor(AIAgent.Cur?.Id)));
             if (pick == null || pick.Index < 0 || pick.Index >= cands.Count) return false;
             var d = new IdleDecision { Action = "reflex", Row = pick.Index, Item = pick.Rule };
             RecordScriptDecision(now, prepared, o, cands);

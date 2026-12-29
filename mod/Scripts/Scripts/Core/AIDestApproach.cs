@@ -169,6 +169,11 @@ public static class AIDestApproachRules
     public static bool CanUseApproachRoute(bool hasPlan, bool partial, bool shutLeg, bool noCloser, bool frontAtEdge, bool nearFront)
         => hasPlan && (!partial || (!noCloser && !shutLeg && frontAtEdge && !nearFront));
 
+    // Evaluates whether a planned route is usable for direct movement execution:
+    // accepts partial routes ending at the window edge or at an unseen frontier inside the window unless shut or no-closer.
+    public static bool CanUseDirectMoveRoute(bool hasPlan, bool partial, bool shutLeg, bool noCloser, bool frontAtEdge, bool nearFront, bool frontUnseen)
+        => hasPlan && (!partial || (!noCloser && !shutLeg && (frontAtEdge || frontUnseen)));
+
     // Formats the rejection reason when an approach route is missing or rejected by CanUseApproachRoute.
     public static string FormatRouteRejectWhy(bool hasPlan, bool noCloser, bool shutLeg, string frontWords, string fallbackWhy)
     {

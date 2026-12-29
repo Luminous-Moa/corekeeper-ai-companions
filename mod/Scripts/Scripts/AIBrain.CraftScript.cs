@@ -329,6 +329,11 @@ public static partial class AIBrain
         {
             rrun.IdleReflexRun = 0;
             int endStatus = s.Status == SkillStatus.Done ? 0 : s.Status == SkillStatus.Failed ? 1 : 2;
+            if (s is EatSkill rEs)
+            {
+                if (!rEs.Consumed) rrun.ReflexSt?.RollbackUnappliedEat(s.Key);
+                else rrun.ReflexSt?.ClearEatCommit();
+            }
             try { if (rrun.ReflexSt != null) rrun.ReflexSt.NoteEnd(s.Key, endStatus, s.End == SkillEnd.Down, now, NoneScriptParams.Default); }
             catch (Exception e) { AIPlayerSpikeMod.LogError("idle reflex: end note failed", e); }
             NoneReflexFlow.HandleIdleReflexEnded(S._reflexStart, IdleInCharge, () =>
@@ -437,6 +442,12 @@ public static partial class AIBrain
         }
         if (string.IsNullOrEmpty(s.Key)) return;
         if (!_csRuns.TryGetValue(AIAgent.Cur.Id ?? "", out var run) || run.St == null || run.GoalRev != AIGoals.GoalRevision) return;
+        if (s is EatSkill csEs)
+        {
+            if (!csEs.Consumed) run.St.RollbackUnappliedEat(s.Key);
+            else run.St.ClearEatCommit();
+            if (csEs.FailedByCooldown) { run.St.ClearCommit(); return; }
+        }
         try { run.St.NoteEnd(s.Key, s.Status == SkillStatus.Done ? 0 : s.Status == SkillStatus.Failed ? 1 : 2, s.Reason, s is PlaceSkill ps && !ps.BodyBlocked && (ps.TileFault || ps.PressRefused), now, CraftScriptParams.For(AIAgent.Cur.Id), s.FailHead, s.Walk?.Owns(s.Reason) == true, s is InventorySkill invSkill && invSkill.PreSendSightLost); }
         catch (Exception e) { AIPlayerSpikeMod.LogError("① rules: end note failed", e); }
         if (Goal.kind == GoalKind.Cook && s.ObservationGoalRevision == run.GoalRev
@@ -1632,7 +1643,11 @@ public static partial class AIBrain
         string stale = StaleReason(server, player, c, run.Rev);
         if (stale != null)
         {
-            run.ReflexSt?.Leave(c.key ?? "", IdleWorkParams.Default.LeaveSeconds, "고른 뒤 다시 보니 못 함: " + stale, now);
+            if (c != null && c.kind == "eat") run.ReflexSt?.RollbackUnappliedEat(c.key);
+            if (c != null && c.kind == "eat" && stale.Contains("재사용 대기 중"))
+                run.ReflexSt?.ClearCommit();
+            else
+                run.ReflexSt?.Leave(c.key ?? "", IdleWorkParams.Default.LeaveSeconds, "고른 뒤 다시 보니 못 함: " + stale, now);
             AIPlayerSpikeMod.Log($"DECISION #{run.Id} IDLE REFLEX DISCARD: {stale} (left out {IdleWorkParams.Default.LeaveSeconds:F0}s)");
             run.IdleRetryAt = now + IdleWorkParams.Default.LeaveSeconds;
             _needCall = true;
@@ -1683,6 +1698,12 @@ public static partial class AIBrain
         if (ConfirmIdleSkillStarted(c, prevRun, obsSeq, pickRev))
             run.IdleReflexRun = AIBody.Current.Run;
         else
-            run.ReflexSt?.Leave(c?.key ?? "", 5f, "시작 거절", now);
+        {
+            if (c != null && c.kind == "eat") run.ReflexSt?.RollbackUnappliedEat(c.key);
+            if (c != null && c.kind == "eat" && AIBody.Current is EatSkill cdEs && cdEs.FailedByCooldown)
+                run.ReflexSt?.ClearCommit();
+            else
+                run.ReflexSt?.Leave(c?.key ?? "", 5f, "시작 거절", now);
+        }
     }
 }

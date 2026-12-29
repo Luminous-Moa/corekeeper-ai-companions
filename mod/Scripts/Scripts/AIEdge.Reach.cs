@@ -34,7 +34,8 @@ public static partial class AIEdge
 
     // The walk grid around the AI: known = in view or seen before (the AI's memory); own closed doors (edge doors and my
     // doors) are doors (the AI opens them, enemies do not); fences and water are low (fliers cross them); objects in view block.
-    private static GuardGrid GuardGridAround(World server, Entity player, int2 c)
+    // cells: the arrays the grid is written in (every cell again).
+    private static GuardGrid GuardGridAround(World server, Entity player, int2 c, ReachCells cells)
     {
         var tr = new AITileReader(server);
         float3 me = AIBody.Pos(server, player);
@@ -43,8 +44,8 @@ public static partial class AIEdge
         var doors = AIDoorFacts.InWindowFactsLastByTile(server, c, ReachRange);
         // 검수 F3: large objects seen before are the reach map's memory layer (AIBaseGuard.Reach), not read into the tiles here
         int n = 2 * ReachRange + 1;
-        var g = GuardGrid.Make(c.x - ReachRange, c.y - ReachRange, n, GuardCell.Unknown);
-        g.view = new bool[n * n];   // 재실측 N-b: out of view, the remembered base edge is what memory says (AIBaseGuard.Reach)
+        var g = GuardGrid.Make(c.x - ReachRange, c.y - ReachRange, n, GuardCell.Unknown, ReachCells.Of(ref cells.read, n * n));
+        g.view = ReachCells.Of(ref cells.view, n * n);   // 재실측 N-b: out of view, the remembered base edge is what memory says (AIBaseGuard.Reach)
         for (int x = 0; x < n; x++)
             for (int y = 0; y < n; y++)
             {
@@ -61,7 +62,7 @@ public static partial class AIEdge
                 bool own = IsWalkDoorTile(t);
                 // 호스트 문 모든 걸음 (사용자 결정 B): a team door / a host door the AI's walk passes (AIEdge pass judgement) is a door the AI opens (OwnDoor) — enemies still do not
                 var dc = AIBaseGuard.DoorCell(inView, doorThere, doorThere && dv.IsOpen, own, S.edgeSeen.Last(t.x, t.y), !own && doorThere && PassDoorTile(t));   // 32-검수 L1: with the last look
-                if (dc.HasValue && dc.Value == GuardCell.OwnDoor && !own) (g.otherDoor ?? (g.otherDoor = new bool[n * n]))[i] = true;   // 검수 1 하2: words only ("문", not "내 문")
+                if (dc.HasValue && dc.Value == GuardCell.OwnDoor && !own) (g.otherDoor ?? (g.otherDoor = ReachCells.Cleared(ref cells.otherDoor, n * n)))[i] = true;   // 검수 1 하2: words only ("문", not "내 문")
                 if (dc.HasValue) { g.cell[i] = dc.Value; continue; }
                 var top = tr.Top(t);
                 bool low = top.tileType == TileType.fence || top.tileType == TileType.water && !AIPlaceSpot.IsLava(tr, t);
@@ -79,10 +80,12 @@ public static partial class AIEdge
         float now = Time.realtimeSinceStartup;
         int2 me = StandTile(server, AIBody.Pos(server, player));
         if (s.reach != null && math.all(s.reachAt == me) && now - s.reachTime < 0.4f && now >= s.reachTime) return s.reach;
-        var g = GuardGridAround(server, player, me);
+        var cells = s.reachBefore?.cells ?? new ReachCells(); s.reachBefore = null;   // taken: a build that throws, or one inside this one, leaves no half-written map
+        var g = GuardGridAround(server, player, me, cells);
         // 재검수 R5: the last looks of the edge tiles in view are noted in one place, the breach scan; the reach map reads them
         if (s.planSet) { try { BreachesNow(server, player, out _); } catch (Exception e) { AIPlayerSpikeMod.LogError("edge: breach scan for the reach map failed", e); } }
-        s.reach = AIBaseGuard.Reach(g, (me.x, me.y), MemoryNow(), AIObjects.BigSeen(player)); s.reachAt = me; s.reachTime = now;
+        var made = AIBaseGuard.Reach(g, (me.x, me.y), MemoryNow(), AIObjects.BigSeen(player), cells);
+        s.reachBefore = s.reach; s.reach = made; s.reachAt = me; s.reachTime = now;
         return s.reach;
     }
 
@@ -320,6 +323,7 @@ public static partial class AIEdge
             if (AIBrain.CombatScriptGuardBreachCooldowns.IsApproachHeld(AIBrain.EntityKey(e), now))
                 return false;
             bool helps = AICombatRules.EvaluateGuardHelp(server, player, e, id, pos, dist, reach, now, AIBrain.CombatScriptRecoveryWait, out var ev);
+            helps = AIBrain.CombatScriptApplyGuardRetreatPolicy(server, player, e, id, pos, dist, reach, now, AIBrain.CombatScriptRecoveryWait, helps, ref ev);
             AIBrain.CombatScriptNoteGuardEval(e, helps, ev);
             if (!helps)
             {

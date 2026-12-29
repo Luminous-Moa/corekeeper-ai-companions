@@ -45,10 +45,11 @@ public static class AIGoals
         if (s == null) return GoalObsFact.Empty;
         var comp = s.CompletionFact ?? GoalCompletionFact.Empty;
         var blocked = s.BlockedFact ?? GoalBlockedFact.Empty;
-        var noChoice = blocked.IsEmpty && s.Goal != null && (s.Goal.kind == GoalKind.Place || s.Goal.kind == GoalKind.Goto || s.Goal.kind == GoalKind.Pickup)
+        bool suppressGotoNoChoice = s.Goal != null && s.Goal.kind == GoalKind.Goto && AIBrain.PeekMoveScriptProgressing();
+        var noChoice = blocked.IsEmpty && !suppressGotoNoChoice && s.Goal != null && (s.Goal.kind == GoalKind.Place || s.Goal.kind == GoalKind.Goto || s.Goal.kind == GoalKind.Pickup)
             ? AIPlaceGoal.PeekNoChoice(s.Goal.kind)
             : PlaceNoChoiceFact.Empty;
-        return new GoalObsFact(comp, blocked, noChoice, s.CompletionTimelineSeq, s.BlockedTimelineSeq, s.CompletionUnix, s.BlockedUnix);
+        return new GoalObsFact(comp, blocked, noChoice, s.CompletionTimelineSeq, s.BlockedTimelineSeq, s.CompletionUnix, s.BlockedUnix, blockedGoalRev: s.GoalRevision);
     }
 
     internal static AIGoal PeekGoal(AIAgent agent)
@@ -104,6 +105,7 @@ public static class AIGoals
         AIBrain.CancelPendingChoices("goal cleared");
         AIBrain.StepScriptDropPicks("goal cleared");
         if (Goal.kind == GoalKind.None) { _sd = false; return; }
+        string clearedSource = Goal.source;
         AIPlayerSpikeMod.Log($"GOAL cleared ({why}): was '{Goal.Text}' rev={Revision}");
         bool real = Goal.IsReal;
         int goalRev = S.GoalRevision;
@@ -136,12 +138,14 @@ public static class AIGoals
         AIBrain.CraftScriptOnGoalCleared();
         AIBrain.FarmScriptOnGoalEnded(Time.realtimeSinceStartup);
         AIBrain.MaintenanceScriptOnGoalEnded(Time.realtimeSinceStartup);
+        AIPlanner.OnGoalClearedRetreat(clearedSource);
         S.Completion = S.Blocked = "";
         S.CompletionTimelineSeq = 0; S.BlockedTimelineSeq = 0;
         S.CompletionUnix = 0; S.BlockedUnix = 0;
         S.CompletionFact = GoalCompletionFact.Empty; S.BlockedFact = GoalBlockedFact.Empty;
         // free time is not a goal anyone set: ending it does not make an upper-LLM answer on the way stale
         Revision++; if (real) S.GoalRevision++;
+        AIMoveTacticClient.AbortForCurrent();
         AIBrain.OnGoalObservationChanged();
         AILife.OnGoalChanged();
     }
@@ -481,9 +485,11 @@ public static class AIGoals
         _sd = false; // a goal replaces a self-defence episode
         AIBrain.ResetIdleEngagement();   // 2026-11-08: a set goal follows the ordinary rules; idle state starts fresh
         Revision++; S.GoalRevision++;
+        AIMoveTacticClient.AbortForCurrent();
         if (g.kind == GoalKind.Maintenance) AIMaintenance.OnGoalSet(server, player, g, pins);
         AIBrain.OnGoalObservationChanged();
         AILife.OnGoalChanged();
+        AIPlanner.OnGoalSetRetreat(g.source);
         if (AIInventory.OwnsGoal(g)) AIInventory.GoalSet(server, player, g);
         if (carriedUseDone > 0 && g.kind == GoalKind.Use) AIInventory.CarryUseProgress(g, carriedUseDone);
         AIBrain.CancelPendingChoices("new goal");
@@ -509,6 +515,8 @@ public static class AIGoals
         // 목표 수 규칙 R2 (검수 1 S5): the orders the goal follows, taken after OnHostGoal made the host's new order and stopped
         // the one before (a plan's source carries its orders already); every goal keeps them (recent_ended rows, the end's orders)
         g.hostOrders = AIPlanner.Cur.Orders.Carried(source).ConvertAll(o => o.Id).ToArray();
+        if (GoalSource.IsLlm(source) || GoalSource.IsHost(source))
+            AIPlanner.TryApplyBossExplicitRetreatForGoal(server, player, g, source);
     }
 
     // the same goal set again: the values its words are made of (AIGoalText) are the same
@@ -831,7 +839,7 @@ public static class AIGoals
         bool inventoryDone = AIInventory.OwnsGoal(Goal) && AIInventory.GoalDone(server, player, out _);
         bool placed = Goal.kind == GoalKind.Place && AIPlaceGoal.PlacingDone;   // only what its chest held is left to pick up
         bool tidyWait = (Goal.kind == GoalKind.Place || Goal.kind == GoalKind.Pickup) && AIPlaceGoal.WaitingForBagTidy;
-        if (Goal.IsReal && !inventoryDone && !placed && !tidyWait && !facts.InventorySelectionPending && !facts.InCombat && !facts.FrontierPending && !facts.HasProgress && !AIBrain.DestApproachOn)
+        if (Goal.IsReal && !inventoryDone && !placed && !tidyWait && !facts.InventorySelectionPending && !facts.InCombat && !facts.FrontierPending && !facts.HasProgress && !facts.MoveScriptProgressing && !AIBrain.DestApproachOn)
         {
             var completion = AIGoalKinds.Of(Goal.kind)?.Completion;
             if (completion == GoalCompletion.Feature)
@@ -859,7 +867,7 @@ public static class AIGoals
             long blkSeq = blocked != "" ? AITimelineSeq.Next() : 0;
             S.BlockedTimelineSeq = blkSeq;
             S.BlockedUnix = blkSeq > 0 ? DateTimeOffset.UtcNow.ToUnixTimeSeconds() : 0;
-            if (blocked != "") AIBrain.ObserveExecution(blocked, notifyUpper: true, obsSeq: blkSeq);
+            if (blocked != "") AIBrain.ObserveExecution(blocked, notifyUpper: true, obsSeq: blkSeq, blockedKind: nextBlocked.Kind);
         }
         if (AIInventory.OwnsGoal(Goal) && blocked != "" && !AIInventory.GoalDone(server, player, out _)) Goal.note = blocked;
         return false;
@@ -933,6 +941,7 @@ public static class AIGoals
         try
         {
             if (AIInventory.OwnsGoal(g)) return Math.Max(0, AIInventory.MovedForGoal(g));
+            if (g.kind == GoalKind.Maintenance) return AIMaintenance.UnusedSalvageDone();
             if (g.kind == GoalKind.Smelt)
             {
                 AISmelt.StepProgressReadOnly(out int put, out int got);
@@ -964,7 +973,7 @@ public static class GoalSource
 public struct GoalBuildFacts
 {
     public bool InventorySelectionPending; // navigating a choice is not an observed execution blockage or completion
-    public bool HasProgress, InCombat, FrontierPending;
+    public bool HasProgress, MoveScriptProgressing, InCombat, FrontierPending;
     public int ExploreOptions;
     public string ExploreFrontierNote, SkippedNote, PrepNote, GatherFacts, BlockNote;
     public List<string> BlockedTargets, SkippedCandidates;

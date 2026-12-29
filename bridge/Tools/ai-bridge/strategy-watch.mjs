@@ -15,6 +15,7 @@ export const VALID_WATCH_DO = new Set([
   'equip', 'unequip', 'hold', 'use', 'farm', 'cook', 'goto', 'home',
   'maintain', 'explore', 'follow', 'recover_grave', 'sleep', 'look', 'sort_chest', 'hunt', 'pickup',
 ]);
+export const WATCH_UNCHANGED_COOLDOWN_PLAY_SEC = 900;
 
 const isObj = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
 const str = (v) => (typeof v === 'string' ? v.trim() : '');
@@ -22,6 +23,30 @@ const cut = (s, n) => {
   const t = String(s || '').replace(/\s+/g, ' ').trim();
   return t.length > n ? `${t.slice(0, n - 1)}…` : t;
 };
+
+export function supersedesIdsOf(val) {
+  const raw = Array.isArray(val) ? val : (typeof val === 'string' ? val.split(/[\s,]+/) : []);
+  const out = [];
+  for (const tok of raw) {
+    const t = str(tok);
+    if (!/^m:?\d+$/i.test(t)) continue;
+    const id = `m${t.replace(/^m:?/i, '')}`;
+    if (!out.includes(id)) out.push(id);
+  }
+  return out;
+}
+
+export function isMemoCooledDown(memoId, byId, cdMap, visited = new Set()) {
+  if (!memoId || !cdMap?.size || visited.has(memoId)) return false;
+  visited.add(memoId);
+  try {
+    if (cdMap.has(memoId)) return true;
+    const parents = supersedesIdsOf(byId?.get(memoId)?.supersedes);
+    return parents.length > 0 && parents.every((p) => isMemoCooledDown(p, byId, cdMap, visited));
+  } finally {
+    visited.delete(memoId);
+  }
+}
 
 export function tileToCell(x, y) {
   if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
@@ -139,9 +164,14 @@ export function normalizeMemoWatch(parsedWatch, normalizeLinksFn, linkEnv, { goa
   return out;
 }
 
+export function isWatchDropped(memo) {
+  return Number.isInteger(memo?.watch_dropped_at_rev) && memo.watch_dropped_at_rev > 0;
+}
+
 export function isWatchActive(memo, { currentGoalId = null, playSec = null } = {}) {
   const w = memo?.watch;
   if (!isObj(w)) return false;
+  if (isWatchDropped(memo)) return false;
   const hasDo = Array.isArray(w.do) && w.do.length > 0;
   const hasKeys = Array.isArray(w.keys) && w.keys.length > 0;
   if (!hasDo && !hasKeys) return false;
@@ -151,46 +181,66 @@ export function isWatchActive(memo, { currentGoalId = null, playSec = null } = {
   return true;
 }
 
-export function formatWatchTag(watch, keyLabelFn = (k) => k, { active = null, playSec = null } = {}) {
+export function formatWatchRemaining(watch, { active = null, dropped = false, inactiveReason = '', playSec = null, currentGoalId = null } = {}) {
+  if (!isObj(watch)) return '';
+  if (inactiveReason) return inactiveReason;
+  if (dropped === true) return '알람 해제됨';
+  if (Boolean(currentGoalId && watch.scope === 'goal' && watch.goal_id && watch.goal_id !== currentGoalId)) return '목표 만료';
+  if (Number.isFinite(watch.expires_play_sec)) {
+    if (Number.isFinite(playSec)) {
+      const remSec = watch.expires_play_sec - playSec;
+      if (remSec <= 0) return '시한 지남';
+      const remMin = Math.ceil(remSec / 60);
+      if (remMin < 60) return `남은 ${remMin}분`;
+      if (remMin % 60 === 0) return `남은 ${remMin / 60}시간`;
+      return `남은 ${Math.floor(remMin / 60)}시간 ${remMin % 60}분`;
+    }
+    return '시한 있음';
+  }
+  if (watch.scope === 'goal') return '';
+  return '무기한';
+}
+
+export function formatWatchTag(watch, keyLabelFn = (k) => k, { active = null, dropped = false, inactiveReason = '', playSec = null, currentGoalId = null } = {}) {
   if (!isObj(watch)) return '';
   const parts = [];
-  if (active === false) parts.push('만료');
+  if (inactiveReason) {
+    parts.push(inactiveReason);
+  } else if (dropped === true) {
+    parts.push('알람 해제됨');
+  } else if (active === false) {
+    parts.push('만료');
+  }
   if (watch.do?.length) parts.push(`행동:${watch.do.join('·')}`);
   if (watch.keys?.length) parts.push(`대상:${watch.keys.map((k) => keyLabelFn(k)).join('·')}`);
   if (watch.scope === 'goal' && watch.goal_id) parts.push(`${watch.goal_id} 동안`);
-  if (Number.isFinite(watch.expires_play_sec)) {
-    if (Number.isFinite(playSec)) {
-      const remMin = Math.ceil((watch.expires_play_sec - playSec) / 60);
-      parts.push(remMin > 0 ? `남은 ${remMin}분` : '시한 지남');
-    } else {
-      parts.push('시한 있음');
-    }
+  if (!inactiveReason && dropped !== true) {
+    const rem = formatWatchRemaining(watch, { active, dropped, playSec, currentGoalId });
+    if (rem) parts.push(rem);
   }
   if (watch.note) parts.push(watch.note);
   return parts.join(' | ');
 }
 
+export function watchDedupKey(watch, basePlaySec = 0) {
+  if (!isObj(watch)) return null;
+  const doList = Array.isArray(watch.do) ? [...watch.do].sort() : [];
+  const keyList = Array.isArray(watch.keys) ? [...watch.keys].sort() : [];
+  const ttlMin = Number.isFinite(watch.expires_play_sec)
+    ? Math.max(0, Math.round((watch.expires_play_sec - (Number(basePlaySec) || 0)) / 60))
+    : null;
+  return JSON.stringify({
+    do: doList,
+    keys: keyList,
+    note: str(watch.note),
+    scope: watch.scope === 'goal' ? 'goal' : 'always',
+    goal_id: watch.scope === 'goal' ? str(watch.goal_id) : '',
+    ttl_min: ttlMin,
+  });
+}
+
 // What a Deep-Thought memo is, said wherever a memo's words are shown.
 export const MEMO_NOTE = '당시 내 기록, 관찰 사실 아님';
-
-// Renders active watch memos that are goal-scoped, target-unrestricted, or overlap the current turn's seed keys so Opus can merge/supersede watches.
-export function renderRelatedWatches(activeMemosList, seedKeys, { currentGoalId = null, playSec = null, keyLabelFn = (k) => k } = {}) {
-  if (!Array.isArray(activeMemosList) || !activeMemosList.length) return '';
-  const related = activeMemosList.filter((m) => {
-    if (!isWatchActive(m, { currentGoalId, playSec })) return false;
-    if (m.watch.scope === 'goal' && m.watch.goal_id === currentGoalId) return true;
-    if (!m.watch.keys?.length) return true;
-    if (!seedKeys?.size) return false;
-    const allKeys = [...(m.watch.keys || []), ...(m.links || [])];
-    return allKeys.some((k) => seedKeys.has(k));
-  });
-  if (!related.length) return '';
-  const lines = ['현재 상황·목표와 맞물려 걸려 있는 재확인 조건(' + MEMO_NOTE + ' · 바뀌거나 합칠 것은 새 메모의 supersedes로 갱신 가능):'];
-  for (const m of related) {
-    lines.push(`- ${m.id} [${formatWatchTag(m.watch, keyLabelFn)}]: ${cut(m.text, 140)}`);
-  }
-  return lines.join('\n');
-}
 
 function resolveObjectKey(rawName, game) {
   const q = str(rawName).replace(/#v\d+$/i, '').trim();
@@ -471,10 +521,10 @@ export function matchWatchMemos(activeMemosList, stepTargets, { currentGoalId = 
   return matched;
 }
 
-export function buildWatchFollowUp(firstRawOrAnswer, matchedMemos, reportId, { keyLabelFn = (k) => k } = {}) {
+export function buildWatchFollowUp(firstRawOrAnswer, matchedMemos, reportId, { keyLabelFn = (k) => k, playSec = null, currentGoalId = null } = {}) {
   const firstText = typeof firstRawOrAnswer === 'string' ? firstRawOrAnswer.trim() : JSON.stringify(firstRawOrAnswer);
   const memoLines = matchedMemos.map((m) => {
-    const tag = formatWatchTag(m.watch, keyLabelFn);
+    const tag = formatWatchTag(m.watch, keyLabelFn, { playSec, currentGoalId });
     const cond = m.watch?.note ? ` — 살펴볼 점: ${m.watch.note}` : '';
     return `- [기억 ${m.id}${m.situation ? ` · ${m.situation}` : ''}${tag ? ` (${tag})` : ''}] ${m.text}${cond}`;
   });
@@ -506,9 +556,18 @@ function isHostReplyOrOrderAnswer(report, answer) {
   return false;
 }
 
+function stableJson(val) {
+  if (val === null || typeof val !== 'object') return JSON.stringify(val);
+  if (Array.isArray(val)) return `[${val.map((v) => (v === undefined || typeof v === 'function' || typeof v === 'symbol' ? 'null' : stableJson(v))).join(',')}]`;
+  const keys = Object.keys(val).filter((k) => val[k] !== undefined && typeof val[k] !== 'function' && typeof val[k] !== 'symbol').sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${stableJson(val[k])}`).join(',')}}`;
+}
+
 export function createStrategyWatch({ strategy, game = null } = {}) {
-  // Per `${world}/${member}` tracking of memos already re-asked in the current surface session so Sonnet is not nagged twice in one session.
+  // Per `${world}/${member}` tracking of memos already re-asked in the current surface session and
+  // memos that recently passed with no plan change (`changed: false`) within the same goal.
   const sessionAsked = new Map();
+  const unchangedCooldown = new Map();
 
   return {
     async run({
@@ -522,7 +581,24 @@ export function createStrategyWatch({ strategy, game = null } = {}) {
       const first = loop.answer;
       if (first.decision !== 'set') return { log };
 
-      const activeList = strategy.activeMemosFor?.(world, member) || [];
+      const bundle = typeof strategy.memoBundleFor === 'function'
+        ? strategy.memoBundleFor(world, member)
+        : { active: [], all: [] };
+      const activeList = Array.isArray(bundle?.active) ? bundle.active : [];
+      const allMemos = Array.isArray(bundle?.all) ? bundle.all : activeList;
+      const pk = key || `${world}/${member}`;
+      const byId = new Map();
+      for (const m of allMemos) if (m?.id) byId.set(m.id, m);
+      const cdMap = unchangedCooldown.get(pk);
+      if (cdMap) {
+        for (const mid of [...cdMap.keys()]) {
+          const m = byId.get(mid);
+          if (isWatchDropped(m) || (Number.isInteger(m?.dropped_at_rev) && m.dropped_at_rev > 0)) {
+            cdMap.delete(mid);
+          }
+        }
+        if (!cdMap.size) unchangedCooldown.delete(pk);
+      }
       if (!activeList.length) return { log };
 
       const playSec = ctx?.store?.meta?.()?.play ?? ctx?.play ?? null;
@@ -532,7 +608,6 @@ export function createStrategyWatch({ strategy, game = null } = {}) {
       const stepTargets = extractAnswerStepTargets(first, { report, ctx, game, knownPeople, memberNames, hostName });
       if (!stepTargets.length) return { log };
 
-      const pk = key || `${world}/${member}`;
       const tag = sessionTag || `oneshot:${reportId}`;
       let state = sessionAsked.get(pk);
       if (!state || state.sessionTag !== tag) {
@@ -540,11 +615,35 @@ export function createStrategyWatch({ strategy, game = null } = {}) {
         sessionAsked.set(pk, state);
       }
 
-      const matched = matchWatchMemos(activeList, stepTargets, {
+      const normGoalId = str(currentGoalId);
+      const canUseCooldown = normGoalId !== '' && Number.isFinite(playSec) && playSec >= 0;
+      const liveCdMap = unchangedCooldown.get(pk);
+      if (canUseCooldown && liveCdMap) {
+        for (const [mid, rec] of liveCdMap) {
+          if (rec.goalId !== normGoalId || playSec < rec.playSec || (playSec - rec.playSec) >= WATCH_UNCHANGED_COOLDOWN_PLAY_SEC) {
+            liveCdMap.delete(mid);
+          }
+        }
+        if (!liveCdMap.size) unchangedCooldown.delete(pk);
+      }
+
+      const rawMatched = matchWatchMemos(activeList, stepTargets, {
         currentGoalId,
         playSec,
         askedMemoIds: state.memoIds,
       });
+      if (!rawMatched.length) return { log };
+
+      let matched = rawMatched;
+      const cooldownSkipped = [];
+      if (canUseCooldown && liveCdMap?.size > 0) {
+        matched = [];
+        for (const m of rawMatched) {
+          if (isMemoCooledDown(m.id, byId, liveCdMap)) cooldownSkipped.push(m.id);
+          else matched.push(m);
+        }
+      }
+      if (cooldownSkipped.length) log.cooldown_skipped = cooldownSkipped;
       if (!matched.length) return { log };
 
       // Matches C# AIPlanRules.DropRefusedRetrySay preservation boundaries: when a watch re-ask cannot complete and falls back
@@ -560,7 +659,7 @@ export function createStrategyWatch({ strategy, game = null } = {}) {
 
       log.matched = matched.map((m) => m.id);
       const keyLabelFn = (k) => (strategy.keyLabel ? strategy.keyLabel(k) : k);
-      const rawFollowUp = buildWatchFollowUp(loop.raw ?? first, matched, reportId, { keyLabelFn });
+      const rawFollowUp = buildWatchFollowUp(loop.raw ?? first, matched, reportId, { keyLabelFn, playSec, currentGoalId });
       const followUp = itemNames?.enabled
         ? itemNames.translateText(rawFollowUp, { protectedNames, protectQuotes: false })
         : rawFollowUp;
@@ -571,7 +670,11 @@ export function createStrategyWatch({ strategy, game = null } = {}) {
       loop.calls.push({ ms: r2?.ms, ok: !!r2?.ok, chars: followUp.length, usage: r2?.usage || null, strategy_watch_reask: true });
       log.reasked = true;
       log.reask_ms = r2?.ms ?? null;
-      if (aborted()) return { log };
+      if (aborted()) {
+        log.reask_ok = false;
+        log.reask_error = 'aborted';
+        return { log };
+      }
 
       const a2 = r2?.ok ? firstJson(r2.text) : null;
       const next = a2 && a2.decision !== 'recall' ? answerFields(a2, r2, loop.calls, itemNames, { stripStrategy }) : null;
@@ -590,10 +693,24 @@ export function createStrategyWatch({ strategy, game = null } = {}) {
 
       log.reask_ok = true;
       for (const m of matched) state.memoIds.add(m.id);
-      const beforePlanSig = JSON.stringify({ d: first.decision, g: first.goal || null, p: first.plan || null });
+      const beforePlanSig = stableJson({ d: first.decision, g: first.goal || null, p: first.plan || null });
       Object.assign(loop, next);
-      const afterPlanSig = JSON.stringify({ d: next.answer?.decision, g: next.answer?.goal || null, p: next.answer?.plan || null });
+      const afterPlanSig = stableJson({ d: next.answer?.decision, g: next.answer?.goal || null, p: next.answer?.plan || null });
       log.changed = beforePlanSig !== afterPlanSig;
+      if (!log.changed && canUseCooldown) {
+        let map = unchangedCooldown.get(pk);
+        if (!map) {
+          map = new Map();
+          unchangedCooldown.set(pk, map);
+        }
+        for (const m of matched) map.set(m.id, { goalId: normGoalId, playSec });
+      } else if (log.changed) {
+        const map = unchangedCooldown.get(pk);
+        if (map) {
+          for (const m of matched) map.delete(m.id);
+          if (!map.size) unchangedCooldown.delete(pk);
+        }
+      }
       log.say_discarded = Boolean(first.say && first.say !== next.answer?.say);
       return { log, followUp };
     },

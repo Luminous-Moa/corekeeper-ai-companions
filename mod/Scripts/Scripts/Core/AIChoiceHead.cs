@@ -69,6 +69,7 @@ public static class AIChoiceHead
         switch (kind)
         {
             case "farwalk": return "먼 새 땅으로 걷기";
+            case "destfarwalk": return "먼 목적지로 걷기";
             case "craft": return "제작";
             case "place": return "놓기";
             case "placetiles": return "여러 칸 놓기";

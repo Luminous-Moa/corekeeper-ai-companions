@@ -9,8 +9,10 @@ internal sealed class AIBasePlanWrites
     readonly Action<string> _log;
     readonly Action<string, Exception> _error;
     Task<bool> _active;
+    (string mapPath, string mapText, string setPath, string setText, int generation)? _activeWrite;
     (string mapPath, string mapText, string setPath, string setText, int generation)? _pending;
     int _generation;
+    internal Action<string, string> OnSaved;
 
     internal AIBasePlanWrites(Func<AIBaseAreaFiles> files, Action<string> log, Action<string, Exception> error)
     {
@@ -41,6 +43,7 @@ internal sealed class AIBasePlanWrites
     {
         if (write.generation != _generation) { _log("save dropped: asked before a reload"); return; }
         var io = _files();
+        _activeWrite = write;
         _active = Task.Run(() =>
         {
             if (after != null) { try { after.Wait(); } catch { } }
@@ -53,8 +56,13 @@ internal sealed class AIBasePlanWrites
     internal void Pump()
     {
         if (_active == null || !_active.IsCompleted) return;
-        if (_active.IsFaulted || !_active.Result) _error("baseplan: base-plan.json not saved", _active.Exception);
+        var done = _activeWrite;
+        bool ok = !_active.IsFaulted && _active.Result;
+        if (!ok) _error("baseplan: base-plan.json not saved", _active.Exception);
         _active = null;
+        _activeWrite = null;
+        if (ok && done.HasValue && done.Value.generation == _generation)
+            OnSaved?.Invoke(done.Value.setPath, done.Value.setText);
         FlushPending();
     }
 

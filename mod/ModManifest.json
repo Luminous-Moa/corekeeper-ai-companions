@@ -169,6 +169,10 @@
             "guid": "37ba644f2e770a8c326d9bd5b6bf2033"
         },
         {
+            "path": "Scripts/Scripts/Core/AITravelSave.cs",
+            "guid": "78971c58cfe94b0fb89239608dad30f7"
+        },
+        {
             "path": "Scripts/Scripts/Core/AITravelRules.cs",
             "guid": "8c7c6d8918db4b9c93c2d052b510e93c"
         },
@@ -533,6 +537,10 @@
             "guid": "7fb4896c0e98424a87fe3dbab51fca2a"
         },
         {
+            "path": "Scripts/Scripts/Core/AIMoveTactic.cs",
+            "guid": "5e91b4c28d734a1fb06c2e8a941d7f30"
+        },
+        {
             "path": "Scripts/Scripts/Core/AIMoveScript.cs",
             "guid": "1e7d40ce85f047a666356596f23acd3a"
         },
@@ -669,6 +677,10 @@
             "guid": "d4db784744ebea9d549adef861362ab0"
         },
         {
+            "path": "Scripts/Scripts/Core/AIItemReceivedNotice.cs",
+            "guid": "4bea88da0a914c5c842798b5d41de71f"
+        },
+        {
             "path": "Scripts/Scripts/Core/AIInventoryRules.cs",
             "guid": "1a461f9678b4470d9137a9b378cd4373"
         },
@@ -691,6 +703,10 @@
         {
             "path": "Scripts/Scripts/Core/AIIdleWork.cs",
             "guid": "11d39b94adcb2644ed2ceb2e4f144267"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIHubPolicy.cs",
+            "guid": "3f92d6b47e184c5391a850d26c49e7a2"
         },
         {
             "path": "Scripts/Scripts/Core/AIHostUse.cs",
@@ -1013,12 +1029,20 @@
             "guid": "f75d9abe6e50429ab2df7f3324d9f773"
         },
         {
+            "path": "Scripts/Scripts/Core/AIDestGlobalPath.cs",
+            "guid": "a10d357b4c2e4f8190b7d3c61e52a001"
+        },
+        {
             "path": "Scripts/Scripts/Core/AIDestApproach.cs",
             "guid": "4f2a9c8e1b6d47a093e5c21f80d7a641"
         },
         {
             "path": "Scripts/Scripts/Core/AICritterWalk.cs",
             "guid": "bedca1a891094ec4990dde8670caeba8"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AICreaturePatternKey.cs",
+            "guid": "f4c8a1e72b934d0681e5c3a749f20b61"
         },
         {
             "path": "Scripts/Scripts/Core/AICraftScript.cs",
@@ -1047,6 +1071,10 @@
         {
             "path": "Scripts/Scripts/Core/AICombatScript.cs",
             "guid": "3fb15186905cce02fd0f8d7ad6405bd7"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AICombatRetreatPolicy.cs",
+            "guid": "7bcaf0331eac4d27a37009fe37bfb14d"
         },
         {
             "path": "Scripts/Scripts/Core/AICombatRange.cs",
@@ -1103,6 +1131,10 @@
         {
             "path": "Scripts/Scripts/Core/AICombatCommit.cs",
             "guid": "150d791533e5bb66377cadff55f2003d"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AICombatBossTactic.cs",
+            "guid": "a7d4e91c3b2048f5961c8e2a50f3d7b1"
         },
         {
             "path": "Scripts/Scripts/Core/AICombatBoss.cs",
@@ -1725,6 +1757,10 @@
             "guid": "e28cada659f8df968f9992d5d261a537"
         },
         {
+            "path": "Scripts/Scripts/AIPlanner.Retreat.cs",
+            "guid": "ddd2a0e32f9644e286e240beb7a78ad5"
+        },
+        {
             "path": "Scripts/Scripts/AIPlanner.ReplanAfterAnswer.cs",
             "guid": "99d65f22873520bf3cc2ded2c50a03ab"
         },
@@ -1747,6 +1783,10 @@
         {
             "path": "Scripts/Scripts/AIPlanner.JoinStart.cs",
             "guid": "f5e9f8413d1466733c1b29063200ba08"
+        },
+        {
+            "path": "Scripts/Scripts/AIPlanner.ItemReceived.cs",
+            "guid": "791c4b6e62104e1d97b38b95d4a5e050"
         },
         {
             "path": "Scripts/Scripts/AIPlanner.GravePickup.cs",
@@ -1797,6 +1837,10 @@
             "guid": "fdf6df511d2d32ed1a2e99518cfc3624"
         },
         {
+            "path": "Scripts/Scripts/AIPlanner.BossCrisis.cs",
+            "guid": "8f71109fd3a24f4392c6a3f1a9eef133"
+        },
+        {
             "path": "Scripts/Scripts/AIPlanner.BagTidy.cs",
             "guid": "3c82ad4253f609797fecfc37f78b95d6"
         },
@@ -1835,6 +1879,10 @@
         {
             "path": "Scripts/Scripts/AIMoveTrace.cs",
             "guid": "a48e90b1e1914e9a9984627065c4a6eb"
+        },
+        {
+            "path": "Scripts/Scripts/AIMoveTacticClient.cs",
+            "guid": "8b34f7d12c654e90a17d3f5b82e6c941"
         },
         {
             "path": "Scripts/Scripts/AIMiningData.cs",
@@ -1971,6 +2019,10 @@
         {
             "path": "Scripts/Scripts/AIInfoPanel.cs",
             "guid": "4d3a592a276545ab9a13c8c867376342"
+        },
+        {
+            "path": "Scripts/Scripts/AIHubPolicyGame.cs",
+            "guid": "8c4e71a92b534d08a6f193c40e27b851"
         },
         {
             "path": "Scripts/Scripts/AIHomePath.cs",
@@ -2153,6 +2205,10 @@
             "guid": "1626f6c477d3465e944130938aca203b"
         },
         {
+            "path": "Scripts/Scripts/AIDestGlobalPath.cs",
+            "guid": "a10d357b4c2e4f8190b7d3c61e52a002"
+        },
+        {
             "path": "Scripts/Scripts/AIDecisionsApi.cs",
             "guid": "8d7412fabd24d3b7513e7c41d36dd395"
         },
@@ -2243,6 +2299,10 @@
         {
             "path": "Scripts/Scripts/AICombatRules.cs",
             "guid": "9aa5b15272e5694ef34da587faf1434f"
+        },
+        {
+            "path": "Scripts/Scripts/AICombatExperience.cs",
+            "guid": "a71d9e405c2b48f396e1b2d873c4a509"
         },
         {
             "path": "Scripts/Scripts/AICombatBossRead.cs",
@@ -2439,6 +2499,10 @@
         {
             "path": "Scripts/Scripts/AIBrain.BaseWalls.cs",
             "guid": "0d598baab4c3400eb86cafc2a977b712"
+        },
+        {
+            "path": "Scripts/Scripts/AIBossTacticClient.cs",
+            "guid": "c4e82b6f19a34d728e50b3f16a29c4d8"
         },
         {
             "path": "Scripts/Scripts/AIBossHunt.cs",

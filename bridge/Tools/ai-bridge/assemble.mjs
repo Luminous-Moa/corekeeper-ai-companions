@@ -20,7 +20,7 @@
 import { reportTurn } from './recall-loop.mjs';
 import { clockAbs } from './memory.mjs';
 import { supplyFacts } from './departure.mjs';
-import { stripSoloCoop } from './select-brief.mjs';
+import { stripSoloCoop, stripSurfaceLastingAuthoring } from './select-brief.mjs';
 
 export const BLOCK_ORDER = ['pf', 'front', 'recentGame', 'lastjoin', 'failCarried'];
 
@@ -83,16 +83,27 @@ export function assemble({ selector = null, body, brief, blocks = {}, searchNote
   const outFacts = [facts, supplyFacts(activeSide, select), resultChain].filter(Boolean).join('\n\n');
   // Only the copies sent to the model use display names. Observation reads the originals.
   let displayTurnBody = turnBody;
-  const parts = { time: select.nowSec > 0 ? clockAbs(select.nowSec, true) : '', prefetched, searchNote, facts: outFacts, lead, numberLast, strategy, lasting };
+  const parts = { time: select.nowSec > 0 ? clockAbs(select.nowSec, true) : '', bearing: blocks?.bearing || '', prefetched, searchNote, facts: outFacts, lead, numberLast, strategy, lasting };
   if (itemNames?.enabled) {
     const protectedNames = new Set([...itemNames.protectedNames(body.report), select.hostName, select.name].filter(Boolean));
     out = itemNames.translateText(out, { protectedNames: [], protectQuotes: false });
     const baseLines = itemNames.baseGradeLines({}, itemNames.baseGrades(activeSide?.stock) || {});
     displayTurnBody = { ...turnBody, report: itemNames.translateReport(turnBody.report, { protectedNames, baseLines }) };
-    for (const key of ['prefetched', 'searchNote', 'facts', 'lead', 'strategy']) {
+    for (const key of ['bearing', 'prefetched', 'searchNote', 'facts', 'lead', 'strategy']) {
       parts[key] = itemNames.translateText(parts[key], { protectedNames, protectQuotes: key !== 'lead' });
     }
   }
   const turn = reportTurn(displayTurnBody, parts);
   return { brief: out, turn, prefetched, sel, selErr, error, turnBody, facts: outFacts, failRefs, noWayChests };
+}
+
+// Applies active Deep-Thought system tail and head strategy block onto a one-shot assembled brief + turn.
+export function applyOneShotStrategy({ brief, turn, strategy = '', systemTail = '', itemNames = null, protectedNames = [] }) {
+  const stripped = stripSurfaceLastingAuthoring(brief).trimEnd();
+  const nextBrief = systemTail ? `${stripped}\n\n${String(systemTail).trim()}\n` : `${stripped}\n`;
+  const sBlock = strategy
+    ? (itemNames?.enabled ? itemNames.translateText(strategy, { protectedNames }) : strategy)
+    : '';
+  const nextTurn = sBlock ? `${sBlock}\n\n${turn}` : turn;
+  return { brief: nextBrief, turn: nextTurn };
 }

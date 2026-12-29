@@ -37,6 +37,12 @@ public static class AIKnowledge
         public long[] tilesAt = new long[0];
         public int[] dropSrc = new int[0];       // AIDrops source (ObjectID, or -1 = big root)
         public int[] dropItem = new int[0];
+        public int[] foughtId = new int[0];
+        public long[] foughtAt = new long[0];
+        public string[] patterns = new string[0];
+        public long[] patternsAt = new long[0];
+        public string[] variants = new string[0];
+        public long[] variantsAt = new long[0];
         public string prefilled = "";            // "memory.json" when the first fill came from it
         public long updated;
     }
@@ -48,6 +54,11 @@ public static class AIKnowledge
         public readonly Dictionary<int, long> held = new Dictionary<int, long>();
         public readonly Dictionary<string, long> tiles = new Dictionary<string, long>();
         public readonly HashSet<(int src, int item)> drops = new HashSet<(int, int)>();
+        public readonly Dictionary<int, long> fought = new Dictionary<int, long>();
+        public readonly Dictionary<string, long> patterns = new Dictionary<string, long>(StringComparer.Ordinal);
+        public readonly Dictionary<string, long> variants = new Dictionary<string, long>(StringComparer.Ordinal);
+        public readonly HashSet<(int oid, int kind, int arg1, int arg2)> patternFast = new HashSet<(int, int, int, int)>();
+        public readonly HashSet<(int oid, int variation, int melee)> variantFast = new HashSet<(int, int, int)>();
         public string prefilled = "";
         public bool dirty;
         public float lastNote = -999f, lastSave;
@@ -139,7 +150,7 @@ public static class AIKnowledge
         if (w == s.world) return true;
         if (s.world != null) Save(true);
         s.world = w;
-        s.seen.Clear(); s.held.Clear(); s.tiles.Clear(); s.drops.Clear(); s.prefilled = ""; s.dirty = false; s.playKinds.Clear(); s.playTiles.Clear();
+        s.seen.Clear(); s.held.Clear(); s.tiles.Clear(); s.drops.Clear(); s.fought.Clear(); s.patterns.Clear(); s.variants.Clear(); s.patternFast.Clear(); s.variantFast.Clear(); s.prefilled = ""; s.dirty = false; s.playKinds.Clear(); s.playTiles.Clear();
         s.path = Path.Combine(AIMemory.CharDir(w), "known.json");
         try
         {
@@ -155,6 +166,23 @@ public static class AIKnowledge
                     for (int i = 0; d.heldId != null && i < d.heldId.Length; i++) s.held[d.heldId[i]] = d.heldAt != null && i < d.heldAt.Length ? d.heldAt[i] : 0;
                     for (int i = 0; d.tiles != null && i < d.tiles.Length; i++) s.tiles[d.tiles[i]] = d.tilesAt != null && i < d.tilesAt.Length ? d.tilesAt[i] : 0;
                     for (int i = 0; d.dropSrc != null && d.dropItem != null && i < d.dropSrc.Length && i < d.dropItem.Length; i++) s.drops.Add((d.dropSrc[i], d.dropItem[i]));
+                    for (int i = 0; d.foughtId != null && i < d.foughtId.Length; i++) s.fought[d.foughtId[i]] = d.foughtAt != null && i < d.foughtAt.Length ? d.foughtAt[i] : 0;
+                    for (int i = 0; d.patterns != null && i < d.patterns.Length; i++)
+                    {
+                        string pk = d.patterns[i];
+                        if (string.IsNullOrEmpty(pk)) continue;
+                        s.patterns[pk] = d.patternsAt != null && i < d.patternsAt.Length ? d.patternsAt[i] : 0;
+                        if (AICreaturePatternKey.TryParseKeyFast(pk, out int oid, out CreaturePatternKind kind, out int a1, out int a2))
+                            s.patternFast.Add((oid, (int)kind, a1, a2));
+                    }
+                    for (int i = 0; d.variants != null && i < d.variants.Length; i++)
+                    {
+                        string vk = d.variants[i];
+                        if (string.IsNullOrEmpty(vk)) continue;
+                        s.variants[vk] = d.variantsAt != null && i < d.variantsAt.Length ? d.variantsAt[i] : 0;
+                        if (AICreaturePatternKey.TryParseVariant(vk, out int oid, out int vr, out int ml))
+                            s.variantFast.Add((oid, vr, ml));
+                    }
                     s.prefilled = d.prefilled ?? "";
                 }
             }
@@ -162,7 +190,7 @@ public static class AIKnowledge
             {
                 Prefill(s, Path.Combine(AIMemory.CharDir(w), "memory.json"));
             }
-            AIPlayerSpikeMod.Log($"KNOWN loaded for {AIAgent.Cur.Id} in world {w}: seen {s.seen.Count}, held {s.held.Count}, tiles {s.tiles.Count}, drops {s.drops.Count}{(s.prefilled != "" ? ", first filled from " + s.prefilled : "")} ({s.path})");
+            AIPlayerSpikeMod.Log($"KNOWN loaded for {AIAgent.Cur.Id} in world {w}: seen {s.seen.Count}, held {s.held.Count}, tiles {s.tiles.Count}, drops {s.drops.Count}, fought {s.fought.Count}, patterns {s.patterns.Count}, variants {s.variants.Count}{(s.prefilled != "" ? ", first filled from " + s.prefilled : "")} ({s.path})");
         }
         catch (Exception e) { AIPlayerSpikeMod.LogError($"KNOWN: reading {s.path} failed; starting empty", e); }
         return true;
@@ -248,9 +276,6 @@ public static class AIKnowledge
         return res;
     }
 
-    // the kinds this member has seen (object numbers)
-    internal static ICollection<int> SeenKinds() { Ensure(); return S.seen.Keys; }
-
     // B13 다섯 번째 실기 (AIMemSql.AttachSnapshot, reads only): this member's kinds / tiles noted new in this play, if its knowledge is
     // loaded for that world
     internal static bool PlayKnown(string world, out List<(int id, bool held, long t)> kinds, out List<(string tile, long t)> tiles)
@@ -258,6 +283,148 @@ public static class AIKnowledge
         var s = S; kinds = null; tiles = null;
         if (world == null || s.world != world) return false;
         kinds = new List<(int, bool, long)>(s.playKinds); tiles = new List<(string, long)>(s.playTiles);
+        return true;
+    }
+
+    internal static bool AllExperience(
+        string world,
+        out List<(int id, long t)> seen,
+        out List<(int id, long t)> fought,
+        out List<(string key, long t)> patterns,
+        out List<(string key, long t)> variants)
+    {
+        var s = S; seen = null; fought = null; patterns = null; variants = null;
+        if (world == null || s.world != world) return false;
+        var seenIds = new HashSet<int>();
+        var seenList = new List<(int, long)>();
+        void AddSeen(int cid, long fallbackT)
+        {
+            if (cid <= 0 || !seenIds.Add(cid)) return;
+            long st = s.seen.TryGetValue(cid, out long orig) ? orig : fallbackT;
+            seenList.Add((cid, st));
+        }
+        fought = new List<(int, long)>(s.fought.Count);
+        foreach (var kv in s.fought) { fought.Add((kv.Key, kv.Value)); AddSeen(kv.Key, kv.Value); }
+        patterns = new List<(string, long)>(s.patterns.Count);
+        foreach (var kv in s.patterns)
+        {
+            patterns.Add((kv.Key, kv.Value));
+            if (AICreaturePatternKey.TryParsePattern(kv.Key, out int cid, out _)) AddSeen(cid, kv.Value);
+        }
+        variants = new List<(string, long)>(s.variants.Count);
+        foreach (var kv in s.variants)
+        {
+            variants.Add((kv.Key, kv.Value));
+            if (AICreaturePatternKey.TryParseVariant(kv.Key, out int cid, out _, out _)) AddSeen(cid, kv.Value);
+        }
+        seen = seenList;
+        return true;
+    }
+
+    public static bool HasFought(ObjectID id)
+    {
+        if (id == ObjectID.None || !Ensure()) return false;
+        return S.fought.ContainsKey((int)id);
+    }
+
+    public static bool HasPatternFast(ObjectID id, CreaturePatternKind kind, int arg1 = 0, int arg2 = 0)
+    {
+        if (id == ObjectID.None || !Ensure()) return false;
+        return S.patternFast.Contains(((int)id, (int)kind, arg1, arg2));
+    }
+
+    public static bool HasPattern(ObjectID id, string pattern)
+    {
+        if (id == ObjectID.None || string.IsNullOrEmpty(pattern) || !Ensure()) return false;
+        var s = S;
+        if (s.patterns.Count == 0) return false;
+        string key = AICreaturePatternKey.PatternKeyOf((int)id, pattern);
+        return key.Length > 0 && s.patterns.ContainsKey(key);
+    }
+
+    public static bool HasVariant(ObjectID id, int variation, int melee)
+    {
+        if (id == ObjectID.None || !Ensure()) return false;
+        int v = variation < 0 ? 0 : variation;
+        int m = melee < 0 ? 0 : melee;
+        return S.variantFast.Contains(((int)id, v, m));
+    }
+
+    private static void EnsureSeen(State s, ObjectID id, long unix)
+    {
+        if (id == ObjectID.None) return;
+        int iid = (int)id;
+        if (!s.seen.TryGetValue(iid, out long seenAt))
+        {
+            seenAt = unix;
+            s.seen[iid] = seenAt;
+            s.dirty = true;
+            s.playKinds.Add((iid, false, seenAt));
+        }
+        if (AIMemSql.On) AIMemSql.Seen(id, seenAt);
+    }
+
+    public static bool NoteFought(ObjectID id, long unix = 0)
+    {
+        if (id == ObjectID.None || !Ensure()) return false;
+        var s = S;
+        int iid = (int)id;
+        if (s.fought.ContainsKey(iid)) return false;
+        if (unix <= 0) unix = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        EnsureSeen(s, id, unix);
+        s.fought[iid] = unix;
+        s.dirty = true;
+        if (AIMemSql.On) AIMemSql.Fought(id, unix);
+        return true;
+    }
+
+    // Zero-allocation fast path: checks value-type dedup cache before formatting any pattern string.
+    public static bool NotePatternFast(ObjectID id, CreaturePatternKind kind, int arg1 = 0, int arg2 = 0, long unix = 0)
+    {
+        if (id == ObjectID.None || !Ensure()) return false;
+        var s = S;
+        var fast = ((int)id, (int)kind, arg1, arg2);
+        if (s.patternFast.Contains(fast)) return false;
+        string pat = AICreaturePatternKey.Format(kind, arg1, arg2);
+        if (string.IsNullOrEmpty(pat)) return false;
+        return NotePattern(id, pat, unix);
+    }
+
+    // Records an observed creature pattern without promoting the creature to fought.
+    public static bool NotePattern(ObjectID id, string pattern, long unix = 0)
+    {
+        if (id == ObjectID.None || string.IsNullOrEmpty(pattern) || !Ensure()) return false;
+        string key = AICreaturePatternKey.PatternKeyOf((int)id, pattern);
+        if (string.IsNullOrEmpty(key)) return false;
+        var s = S;
+        if (s.patterns.ContainsKey(key)) return false;
+        if (unix <= 0) unix = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        EnsureSeen(s, id, unix);
+        s.patterns[key] = unix;
+        if (AICreaturePatternKey.TryParsePatternFast(pattern, out CreaturePatternKind kind, out int a1, out int a2))
+            s.patternFast.Add(((int)id, (int)kind, a1, a2));
+        s.dirty = true;
+        if (AIMemSql.On) AIMemSql.Pattern(key, unix);
+        return true;
+    }
+
+    public static bool NoteVariant(ObjectID id, int variation, int melee, long unix = 0)
+    {
+        if (id == ObjectID.None || !Ensure()) return false;
+        int v = variation < 0 ? 0 : variation;
+        int m = melee < 0 ? 0 : melee;
+        var s = S;
+        var fast = ((int)id, v, m);
+        if (s.variantFast.Contains(fast)) return false;
+        string key = AICreaturePatternKey.VariantKeyOf((int)id, v, m);
+        if (string.IsNullOrEmpty(key)) return false;
+        if (s.variants.ContainsKey(key)) { s.variantFast.Add(fast); return false; }
+        if (unix <= 0) unix = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        EnsureSeen(s, id, unix);
+        s.variants[key] = unix;
+        s.variantFast.Add(fast);
+        s.dirty = true;
+        if (AIMemSql.On) AIMemSql.Variant(key, unix);
         return true;
     }
 
@@ -279,8 +446,17 @@ public static class AIKnowledge
             foreach (var kv in s.tiles) { ti.Add(kv.Key); tt.Add(kv.Value); }
             var ds = new List<int>(); var dit = new List<int>();
             foreach (var p in s.drops) { ds.Add(p.src); dit.Add(p.item); }
+            var fi = new List<int>(s.fought.Count); var ft = new List<long>(s.fought.Count);
+            foreach (var kv in s.fought) { fi.Add(kv.Key); ft.Add(kv.Value); }
+            var pk = new List<string>(s.patterns.Count); var pt = new List<long>(s.patterns.Count);
+            foreach (var kv in s.patterns) { pk.Add(kv.Key); pt.Add(kv.Value); }
+            var vk = new List<string>(s.variants.Count); var vt = new List<long>(s.variants.Count);
+            foreach (var kv in s.variants) { vk.Add(kv.Key); vt.Add(kv.Value); }
             d.seenId = si.ToArray(); d.seenAt = st.ToArray(); d.heldId = hi.ToArray(); d.heldAt = ht.ToArray();
             d.tiles = ti.ToArray(); d.tilesAt = tt.ToArray(); d.dropSrc = ds.ToArray(); d.dropItem = dit.ToArray();
+            d.foughtId = fi.ToArray(); d.foughtAt = ft.ToArray();
+            d.patterns = pk.ToArray(); d.patternsAt = pt.ToArray();
+            d.variants = vk.ToArray(); d.variantsAt = vt.ToArray();
             d.prefilled = s.prefilled; d.updated = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
             string json = JsonUtility.ToJson(d);
             s.dirty = false;

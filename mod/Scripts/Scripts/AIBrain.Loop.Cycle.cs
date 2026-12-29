@@ -51,7 +51,7 @@ public static partial class AIBrain
     {
         var facts = new GoalBuildFacts
         {
-            HasProgress = cands.Exists(c => c.progress), InCombat = _inCombat, FrontierPending = S._fPending || AIFarExplore.Open,
+            HasProgress = cands.Exists(c => c.progress), MoveScriptProgressing = IsMoveScriptActivelyProgressing(), InCombat = _inCombat, FrontierPending = S._fPending || AIFarExplore.Open,
             ExploreOptions = _exploreOptions, ExploreFrontierNote = _exploreFrontierNote,
             SkippedNote = _skippedNote, SkippedCandidates = S._skippedCandidates,
             PrepNote = _prepNote, GatherFacts = S._gatherFacts,

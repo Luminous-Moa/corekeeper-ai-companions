@@ -718,7 +718,7 @@ public static partial class AIBody
         "placetile", "placetilearea", "removetile", "removetilearea", "spawn", "hold", "tp",
         // 치트모드-전투보완 (2026-11-10)
         "equip", "fill", "hand", "upper", "nodeath", "invincible", "hostsafe", "mark", "run",
-        "chestscan", "maintcost", "maintlost",
+        "chestscan", "maintcost", "maintlost", "bossstate", "bossretreat",
         // 분해대 되찾기 실기 꾸밈 (2026-11-26): an item put into the salvage station and left there (AIMaintenance.TestPut.cs)
         "salvput",
         // the gear sets (AIGearSets.Command): load <name> of AIPlayers/scripts, show, clear

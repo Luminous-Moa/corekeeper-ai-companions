@@ -440,7 +440,7 @@ export const GOAL_VERB_ALIAS = Object.freeze({ hoe: 'farm', stash: 'store', mine
 // goalkey.test checks it) — only to these does a verb word's key drop its item as a last guess (hoe:CopperHoe → farm). store and
 // the other item-taking verbs never do (store without an item is '모두 넣기', another goal: stash:Furnace is not g:store)
 export const GOAL_ITEMLESS = Object.freeze(['explore', 'follow', 'home', 'farm', 'cook', 'goto', 'recover_grave', 'sleep', 'look', 'sort_chest', 'pickup']);
-const verbOf = (w) => (GOAL_VERBS[w] ? w : GOAL_VERB_ALIAS[w] || Object.keys(GOAL_VERBS).find((v) => GOAL_VERBS[v][1].includes(w)) || null);
+export const verbOf = (w) => (GOAL_VERBS[w] ? w : GOAL_VERB_ALIAS[w] || Object.keys(GOAL_VERBS).find((v) => GOAL_VERBS[v][1].includes(w)) || null);
 // a goal key with no attempt, no attempt going on and no plan: the keys it may have meant, each kept only when it has a
 // record — (1) a verb that takes no item (or this value is not an item name): the verb alone (explore:160,31 → explore);
 // (2) a verb word of the same verb (hoe → farm, stash → store, mine → gather, the mod's HostWords); (3) the game graph's
@@ -1533,7 +1533,7 @@ function firstFindTitle(ctx, lines) {
   return '';
 }
 
-function qGame(ctx, q, { ruleHistory, onGameResult } = {}) {
+export function qGame(ctx, q, { ruleHistory, onGameResult, extraFind } = {}) {
   if (!ctx.game) return { text: '게임 자료 없음: game 질의를 할 수 없음', hits: 0, err: 'nodata' };
   const op = q.op;
   if (!['how', 'uses', 'station', 'find', 'rule'].includes(op)) return { text: 'game의 op는 how(얻는 법)·uses(쓰임·효과·세트·업그레이드)·station(제작대 목록)·find(이름·장착 칸·효과 낱말·세트로 찾기)·rule(게임 규칙: 스폰·기지 안전·적 길·벽 부수기, target은 낱말)', hits: 0, err: 'arg' };
@@ -1561,11 +1561,18 @@ function qGame(ctx, q, { ruleHistory, onGameResult } = {}) {
   target = target.split(/([,，、])/).map((x) => x.replace(/^(\s*)n:\s*(?=\S)/, '$1')).join('');
   if (op === 'find') {   // names, equipment slots, effect words, sets (kg.search); open things only
     const r = kg.search(ctx.game, target, view);
-    if (onGameResult && r.hits && publicGameText(ctx, target)) {
-      const title = firstFindTitle(ctx, r.lines);
-      onGameResult(gameResult(op, target, r.lines, `${r.hits}건${title ? ` · 첫 결과 ${title}` : ''}`));
+    const extra = typeof extraFind === 'function' ? extraFind(ctx.game, target, view) : null;
+    const extraLines = Array.isArray(extra?.lines) ? extra.lines : [];
+    const extraHits = Number(extra?.hits) || 0;
+    const totalHits = r.hits + extraHits;
+    const outLines = r.hits > 0
+      ? (extraLines.length ? [...r.lines, '[요리 재료 버프 일치]', ...extraLines] : r.lines)
+      : (extraLines.length ? ['[요리 재료 버프 일치]', ...extraLines] : r.lines);
+    if (onGameResult && totalHits && publicGameText(ctx, target)) {
+      const title = firstFindTitle(ctx, outLines);
+      onGameResult(gameResult(op, target, outLines, `${totalHits}건${title ? ` · 첫 결과 ${title}` : ''}`));
     }
-    return { text: r.lines.join('\n'), hits: r.hits };
+    return { text: outLines.join('\n'), hits: totalHits };
   }
   const answer = ({ key, lines, ...r }) => {
     if (onGameResult && key && lines.length && ctx.game.nodes[key]) {

@@ -144,10 +144,11 @@ public abstract partial class MoveScriptState
     static bool OnWay(MoveRow r, MoveFacts f, MoveScriptParams P)
     {
         if (f.HeadWalk < 0 || r.ToHeadOut == -1) return true;
+        if (f.RelaxDetourDry) return r.ToHeadOut >= 0;
         return r.ToHeadOut >= 0 && GateSteps(r) + r.ToHeadOut <= f.HeadWalk + P.HeadDetourTiles;
     }
 
-    int WalkNewPick<TRow>(IList<TRow> rows, List<int> cands, MoveFacts f, MoveScriptParams P, (float x, float y)? hint, (float x, float y)? dest, out string rule, out string why, bool mutate, out bool extraGiveUp, out float exGx, out float exGy) where TRow : MoveRow
+    protected int WalkNewPick<TRow>(IList<TRow> rows, List<int> cands, MoveFacts f, MoveScriptParams P, (float x, float y)? hint, (float x, float y)? dest, out string rule, out string why, bool mutate, out bool extraGiveUp, out float exGx, out float exGy) where TRow : MoveRow
     {
         rule = "R6c-걸어서새곳"; why = "";
         extraGiveUp = false; exGx = 0f; exGy = 0f;
@@ -201,13 +202,24 @@ public abstract partial class MoveScriptState
                 }
                 else if (best < 0)
                 {
-                    if (mutate)
+                    bool hazardDeferredOnBranch = false;
+                    for (int ri = 0; ri < rows.Count; ri++)
                     {
-                        int back = -1; foreach (int i in cands) if (back < 0 || ViaHead(rows[i], hx, hy) < ViaHead(rows[back], hx, hy)) back = i;
-                        var b = rows[back];
-                        DropHead($"갈래({_headX:F0},{_headY:F0})로 이어 가는 출구가 빠졌거나 없음 — 남은 출구는 이 공간을 되돌아 지나야 닿음(출구 {b.X:F0},{b.Y:F0}: {GateSteps(b):F0} + {(b.ToHeadOut >= 0 ? b.ToHeadOut + "칸" : "길 없음")}, 몸에서 바로 {f.HeadWalk}칸) — {P.HeadDropSeconds:F0}초 뺌", now, true, P);
+                        var rr = rows[ri];
+                        if (rr.Kind != "explore" && rr.Kind != "travel_turn") continue;
+                        if (!TryGetDefer(rr.ExKey, now, out var hdef) || hdef.Kind != DeferKind.HazardExit) continue;
+                        if (!rr.HasFrontier || Tiles(rr.FX, rr.FY, hx, hy) <= P.HeadMatchTiles) { hazardDeferredOnBranch = true; break; }
                     }
-                    headOn = false; hasLastDir = false; extraGiveUp = true; exGx = hx; exGy = hy;
+                    if (!hazardDeferredOnBranch)
+                    {
+                        if (mutate)
+                        {
+                            int back = -1; foreach (int i in cands) if (back < 0 || ViaHead(rows[i], hx, hy) < ViaHead(rows[back], hx, hy)) back = i;
+                            var b = rows[back];
+                            DropHead($"갈래({_headX:F0},{_headY:F0})로 이어 가는 출구가 빠졌거나 없음 — 남은 출구는 이 공간을 되돌아 지나야 닿음(출구 {b.X:F0},{b.Y:F0}: {GateSteps(b):F0} + {(b.ToHeadOut >= 0 ? b.ToHeadOut + "칸" : "길 없음")}, 몸에서 바로 {f.HeadWalk}칸) — {P.HeadDropSeconds:F0}초 뺌", now, true, P);
+                        }
+                        headOn = false; hasLastDir = false; extraGiveUp = true; exGx = hx; exGy = hy;
+                    }
                 }
                 else
                 {
@@ -259,7 +271,7 @@ public abstract partial class MoveScriptState
         if (!mutate) return pick;
         var pr = rows[pick]; string before = _dropNote; _dropNote = "";
         bool gaveUpPick = pr.HasFrontier && GaveUpNear(pr.FX, pr.FY, now, P);
-        if (pr.HasFrontier && !gaveUpPick) SetHead(pr, now, f);
+        if (pr.HasFrontier && !gaveUpPick && !headOn) SetHead(pr, now, f);
         why = $"출구 {cands.Count}개 가운데 점수가 가장 낮은 것({pwhy}){(gaveUpPick ? " — 포기한 갈래 끝 근처로만 이어져 갈래로 정하지 않음" : pr.HasFrontier ? $" — 갈래 끝({pr.FX:F0},{pr.FY:F0})으로 정하고 닿을 때까지 유지" : "")}{(before != "" ? $" [앞 갈래: {before}]" : "")}";
         return pick;
     }

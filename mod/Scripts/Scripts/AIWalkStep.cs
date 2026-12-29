@@ -200,15 +200,24 @@ public sealed class AIWalkStep
             for (int i = 0; i < drop.Count; i++) map.Remove(drop[i]);
     }
     public static Func<(int x, int y, int r)[]> AvoidZonesFor;
+    private static readonly Func<AITravelRules.Cell, int> SoftDamageFloorCost = c => AITravel.KnownDamageFloor(c) ? AIWayRules.DamageFloorStepCost : 1;
     private (int x, int y, int r)[] _avoidZonesNow;
     private long _avoidSig;
     private bool _avoidFallback;
+    private bool _softAvoidDamageFloor = true;
     private int2 _avoidOrigin;
 
     /// <summary>The danger zones of this walk alone (null: every walk's, AvoidZonesFor).</summary>
     public Func<(int x, int y, int r)[]> ZonesOverride;
     /// <summary>The way in hand leads through the zones: none round them was found.</summary>
     internal bool ThroughZones => _avoidFallback && _path != null;
+
+    internal List<int2> RemainingPath()
+    {
+        if (_path == null || _pathIdx >= _path.Count) return null;
+        int start = math.max(0, _pathIdx);
+        return _path.GetRange(start, _path.Count - start);
+    }
 
     private static (int x, int y, int r)[] CurrentAvoidZones()
     {
@@ -509,6 +518,13 @@ public sealed class AIWalkStep
         if (Searching) ShiftClocks(now - _stepAt);
         Searching = false;
         _stepAt = now;
+        bool nowSoft = !CombatLane && !AIMoveTacticClient.IsBreachFloorActiveForCurrent(now);
+        if (nowSoft != _softAvoidDamageFloor)
+        {
+            _softAvoidDamageFloor = nowSoft;
+            ClearPath();
+            _walkCache.Clear();
+        }
         input = new BodyInput { slot = holdSlot };
         AITravel.ObserveView(server, player);
         var st = StepInner(server, player, now, out input, arriveNow, bypassDoorWait, holdSlot, directOk, directDir);
@@ -845,8 +861,16 @@ public sealed class AIWalkStep
         _planBlocked = _objBlockedNow;
         float tol = _segGoal.HasValue ? 0f : Tolerance;
         var openToo = _doorsPassable ? (Func<int2, bool>)DoorOpenToo : null;
-        var tries = new List<WalkTry>(2) { AITravel.WalkTryOf(from, _planGoal, allowed, tol, openToo, _planZones, edgeAllowed) };
-        if (!math.all(from == standT) && canStandA(stTuple)) tries.Add(AITravel.WalkTryOf(standT, _planGoal, allowed, tol, openToo, _planZones, edgeAllowed));
+        var tries = new List<WalkTry>(2);
+        var try0 = AITravel.WalkTryOf(from, _planGoal, allowed, tol, openToo, _planZones, edgeAllowed);
+        try0.StepCost = _softAvoidDamageFloor ? SoftDamageFloorCost : null;
+        tries.Add(try0);
+        if (!math.all(from == standT) && canStandA(stTuple))
+        {
+            var try1 = AITravel.WalkTryOf(standT, _planGoal, allowed, tol, openToo, _planZones, edgeAllowed);
+            try1.StepCost = _softAvoidDamageFloor ? SoftDamageFloorCost : null;
+            tries.Add(try1);
+        }
         _plan = new WalkPlanSearch(tries);
         _join = null;
         _then = null;
@@ -1339,6 +1363,7 @@ public sealed class AIWalkStep
                 if (!_walkCache.TryGetValue(t, out bool w))
                 {
                     w = !IsDoorBlocked(t) && AITravel.KnownWalkable(t) && !_objBlockedNow.Contains(t);
+                    if (w && _softAvoidDamageFloor && AITravel.KnownDamageFloor(t)) w = false;
                     if (w && !_avoidFallback && AITravelRules.AvoidTileBlocked(_avoidZonesNow, t.x, t.y, _avoidOrigin.x, _avoidOrigin.y)) w = false;
                     _walkCache[t] = w;
                 }
@@ -1475,10 +1500,14 @@ public sealed class AIWalkStep
         if (sides.Count == 2 && math.distancesq((float2)sides[1], (float2)goal) < math.distancesq((float2)sides[0], (float2)goal)) sides.Reverse();
         var tries = new List<WalkTry>(sides.Count);
         foreach (var side in sides)
-            tries.Add(AITravel.WalkTryOf(side, goal, allowed, tol, openToo, _avoidZonesNow, (a, b) =>
+        {
+            var bt = AITravel.WalkTryOf(side, goal, allowed, tol, openToo, _avoidZonesNow, (a, b) =>
                 !(math.all(a == cur) && math.all(b == intendedNext))
                 && !(math.all(a == side) && math.all(b == cur))
-                && !_stuckMem.IsEdgeBlocked(a.x, a.y, b.x, b.y, _stepAt)));
+                && !_stuckMem.IsEdgeBlocked(a.x, a.y, b.x, b.y, _stepAt));
+            bt.StepCost = _softAvoidDamageFloor ? SoftDamageFloorCost : null;
+            tries.Add(bt);
+        }
         return tries;
     }
 

@@ -976,7 +976,7 @@ public static partial class AIMaintenance
                 return false;
             }
             if (sst.SalvageGoal.Left != "") reportNote = (string.IsNullOrEmpty(reportNote) ? "" : reportNote + " / ") + sst.SalvageGoal.Left;
-            fact = new MaintenanceGoalDoneFact(MaintenanceDoneKind.BatchSalvageDone, sst.SalvageGoal.DoneSlotItems(), null, reportNote, sst.SalvageGoal.TotalScrapGained);
+            fact = new MaintenanceGoalDoneFact(MaintenanceDoneKind.BatchSalvageDone, sst.SalvageGoal.DoneSlotItems(), null, reportNote, sst.SalvageGoal.TotalScrapGained, doneBefore: sst.SalvageGoal.DoneBefore);
             return true;
         }
         var selected = AILife.ForGoal(AIGoals.Goal);
@@ -1528,6 +1528,16 @@ public static partial class AIMaintenance
             s.SalvageGoal = sg;
         }
     }
+
+    // The salvage goal just set from:"unused" is a plan step started again: what the step salvaged before counts.
+    internal static void CarrySalvageDone(int done)
+    {
+        if (RunningUnusedSalvage() is GoalSalvageState sg) sg.DoneBefore = done;
+    }
+    // What the running salvage from:"unused" has done, with what its step did before (0: another goal).
+    internal static int UnusedSalvageDone() => RunningUnusedSalvage()?.DoneInAll ?? 0;
+    private static GoalSalvageState RunningUnusedSalvage()
+        => AIAgent.Cur != null && States.TryGetValue(AIAgent.Cur, out var s) && s.SalvageGoal != null && s.SalvageGoal.FromUnused && s.SalvageGoal.GoalRev == AIGoals.GoalRevision ? s.SalvageGoal : null;
 
     // Returns remaining uncompleted repair slot indices for the current goal revision, or null if inactive.
     public static int[] RemainingRepairSlots()

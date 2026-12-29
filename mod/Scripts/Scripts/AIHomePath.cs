@@ -299,7 +299,7 @@ internal static class AIPathWorker
     private static readonly AIPathLanes Lanes = new AIPathLanes();
     internal static readonly AIPathWindow Window = new AIPathWindow();
     private static readonly bool[] _waited = new bool[AIPathLanes.LaneCount];
-    private struct Work { public AIAgent A; public bool Body, Far; }
+    private struct Work { public AIAgent A; public bool Body, Far, Dest; }
     private static readonly List<Work> _combat = new List<Work>(), _walk = new List<Work>(), _bg = new List<Work>();
 
     internal static void Frame(World server)
@@ -321,6 +321,8 @@ internal static class AIPathWorker
                 // the search for a far edge of the seen map (AIFarExplore), in the background whatever the member does
                 try { if (AIFarExplore.HasWork(server, AIPlayerSpikeMod.ServerPlayerOf(a), now)) _bg.Add(new Work { A = a, Far = true }); }
                 catch (Exception e) { AIPlayerSpikeMod.LogError("path worker: far search check failed", e); }
+                try { if (AIDestGlobalPath.HasWork(server, AIPlayerSpikeMod.ServerPlayerOf(a), now)) _bg.Add(new Work { A = a, Dest = true }); }
+                catch (Exception e) { AIPlayerSpikeMod.LogError("path worker: dest global search check failed", e); }
             }
         }
         bool over = false;
@@ -346,6 +348,7 @@ internal static class AIPathWorker
             {
                 if (w.Body) ms = AIBodyPlans.Work(share);
                 else if (w.Far) ms = AIFarExplore.Work(share);
+                else if (w.Dest) ms = AIDestGlobalPath.Work(share);
                 else ms = AIHomePath.Work(server, AIPlayerSpikeMod.ServerPlayerOf(w.A), share, lane == AIPathLane.Combat);
             }
             Lanes.Used(lane, ms);

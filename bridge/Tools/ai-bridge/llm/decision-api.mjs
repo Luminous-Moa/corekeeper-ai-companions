@@ -14,13 +14,26 @@ export const SERVICES = {
     who: 'Liquid 결정모델', secret: 'liquid_key', keyCmd: 'setup.cmd key liquid', url: 'https://api.liquid.ai/decisions/v1/systemone',
     textField: 'state', headers: (key) => ({ Authorization: `Bearer ${key}` }),
   },
+  'celeris-decision': {
+    who: 'Celeris 결정모델', secret: 'celeris_key', keyCmd: 'setup.cmd key celeris', url: 'https://inference.celeris.ai/celeris-1-decision/v1/decisions',
+    textField: 'input', headers: (key) => ({ Authorization: `Bearer ${key}` }), shape: 'array',
+  },
 };
 
 // The request body (exported for the tests).
-export const body = ({ way, model, system, turn, choices }) => ({
-  model, [SERVICES[way].textField]: turn,
-  questions: { m: { type: 'choice', instructions: system, criteria: Object.fromEntries(choices.map((c) => [c.code, c.text])) } },
-});
+export function body({ way, model, system, turn, choices }) {
+  const S = SERVICES[way];
+  if (S.shape === 'array') {
+    return {
+      model, [S.textField]: turn,
+      questions: [{ name: 'm', type: 'choice', instructions: system, choices: choices.map((c) => ({ value: c.code, description: c.text })) }],
+    };
+  }
+  return {
+    model, [S.textField]: turn,
+    questions: { m: { type: 'choice', instructions: system, criteria: Object.fromEntries(choices.map((c) => [c.code, c.text])) } },
+  };
+}
 
 // Whether a call could be made now (no request): the key is there.
 export function ready({ way, key } = {}) {
@@ -48,8 +61,18 @@ export async function call({ way, model, system, turn, choices, timeoutMs, signa
   // Google answers a wrong key with 400 API_KEY_INVALID.
   if (!res.ok) return failed({ name: 'HTTP', status: res.status === 400 && /API_KEY_INVALID|API key not valid/i.test(raw) ? 401 : res.status, message: raw });
   let a;
-  try { a = JSON.parse(raw)?.answers?.m; } catch { return result({ error: 'server', detail: `server error: ${S.who} 응답 JSON 오류`, raw }, key); }
-  if (typeof a?.choice !== 'string') return result({ error: 'empty', detail: `empty: ${S.who} 답이 비어 있음`, raw }, key);
-  const p = a.probabilities?.[a.choice];
+  try {
+    const j = JSON.parse(raw);
+    if (S.shape === 'array') {
+      const arr = Array.isArray(j?.answers) ? j.answers : [];
+      a = arr.find((x) => x?.name === 'm') || arr[0];
+    } else {
+      a = j?.answers?.m;
+    }
+  } catch { return result({ error: 'server', detail: `server error: ${S.who} 응답 JSON 오류`, raw }, key); }
+  if (typeof a?.choice !== 'string' || !a.choice) return result({ error: 'empty', detail: `empty: ${S.who} 답이 비어 있음`, raw }, key);
+  const p = S.shape === 'array'
+    ? (Array.isArray(a.probabilities) ? a.probabilities.find((x) => x?.value === a.choice)?.probability : undefined)
+    : a.probabilities?.[a.choice];
   return result({ text: JSON.stringify({ pick: a.choice, why: Number.isFinite(p) ? `확률 ${p.toFixed(2)}` : '' }) }, key);
 }

@@ -27,9 +27,20 @@ public static partial class AIBasePlan
     /// </summary>
     static void FarmRead(World server, JudgeFlow flow, JudgeJob job, long now)
     {
+        var rec = _set?.Find(job.BaseId);
+        if (!AIHubPolicyGame.HubOn && _brain != null)
+        {
+            bool cleared = _brain.ClearPendingHubFarmRequests(rec);
+            bool brainCh = _brain.TakeChanged();
+            if (cleared || brainCh) Save(null);
+            bool stillQueued = false;
+            var jobs = flow.Jobs;
+            for (int i = 0; i < jobs.Count; i++)
+                if (ReferenceEquals(jobs[i], job)) { stillQueued = true; break; }
+            if (!stillQueued) return;
+        }
         var player = AIBaseArea.ReadPlayer(server, out string reader);
         if (player == Entity.Null) { flow.Unread(job, now, AIBaseArea.NoReader, JudgeFlow.UnreadMs); return; }
-        var rec = _set?.Find(job.BaseId);
         if (rec == null || !rec.AtPoint(job.X, job.Y)) { flow.MapRead(job, new JudgeMap { CanJudge = false, Why = "이 기지 지점의 설계 없음" }, now); return; }
         if (!AIBasePlanFlow.HasFarmZone(rec)) { flow.MapRead(job, new JudgeMap { CanJudge = false, Why = "밭 구역 없음" }, now); return; }
         if (AIBasePlanFlow.FirstFarmReady(rec, () => FirstFarmSoil(server, player, rec)) != true)
@@ -42,6 +53,14 @@ public static partial class AIBasePlan
         int mainX = mb.set ? mb.x : 0, mainY = mb.set ? mb.y : 0;
         if (_set != null && basesLoaded && mainX == job.X && mainY == job.Y) facts.HostNotes.AddRange(_set.PrefTextsFor(job.X, job.Y));
         var jm = AIBasePlanFlow.MapOf(facts, fit);
+        if (jm.CanJudge && jm.Payload is FarmPlanJudgeMap fm)
+        {
+            string triggerWhy = _brain != null ? _brain.FarmTriggerOf(job.BaseId) : "";
+            if (string.IsNullOrEmpty(triggerWhy)) triggerWhy = job.Why.ToString();
+            var snap = FarmSnapshotBuild(server, player, rec, facts, fit, triggerWhy, out var deepConsumed);
+            fm.SnapshotJson = snap.ToJson();
+            fm.DeepConsumed = deepConsumed;
+        }
         if (jm.Payload != null && !string.IsNullOrEmpty(jm.Text)) { if (_text.Count > 8) _text.Clear(); _text[jm.Payload] = jm.Text; _lastText = jm.Text; }
         Log($"farm facts {job.BaseId}: seeds {facts.Seeds.Count} kind(s), farm room {facts.FarmRoom}, grounds {(fit.Known ? "known" : "not known")}, zone {fit.Zone.Count} tile(s), region [{string.Join(",", fit.Region)}]{(jm.CanJudge ? "" : " — not judged: " + jm.Why)}");
         flow.MapRead(job, jm, now);
@@ -106,6 +125,7 @@ public static partial class AIBasePlan
             }
         input.Seeds.Sort((a, b) => a.Count != b.Count ? b.Count.CompareTo(a.Count) : string.CompareOrdinal(a.Seed, b.Seed));
         input.FarmRoom = AIFarmPlanFacts.Room(fit, AIBasePlanFlow.HasFarmZone(rec));
+        input.ExpandBlocked = rec?.FarmExpandBlock?.Blocked == true || rec?.Signal(SignalNow.FarmKey)?.Stuck == true;
         if (rec.Farm != null) foreach (var c in rec.Farm.Crops) input.Previous.Add((c.Seed, c.Tiles));
         if (rec.Farm != null && rec.Farm.PromptRev >= AIFarmPlanRules.BedsCoordsRev)   // beds judged on the map with its x range only
             foreach (var b in rec.Farm.Beds)
@@ -888,5 +908,315 @@ public static partial class AIBasePlan
             using (AIAgent.Enter(a)) AIPlanner.AddEventRecord(EventRecord.BaseWorldFarmAskDone(done), force: true);
         }
         _brain.MemberAskDone.Clear();
+    }
+
+    // ------------------------------------------------------------------ deep farm_plan integration (F9 · F10 · snapshot · status)
+
+    // Disk-confirmed F9 watermarks per (baseId, member): seeded on load and advanced only when AIBasePlanWrites confirms a save.
+    static readonly Dictionary<(string baseId, string member), long> _farmDeepSavedApplied = new Dictionary<(string baseId, string member), long>();
+
+    static void ResetFarmDeepSavedApplied() => _farmDeepSavedApplied.Clear();
+
+    static void SeedFarmDeepSavedApplied(AIBasePlanSet set)
+    {
+        _farmDeepSavedApplied.Clear();
+        if (set == null) return;
+        foreach (var b in set.Bases)
+        {
+            if (b?.FarmDeep == null) continue;
+            string bid = b.BaseId ?? Main;
+            foreach (var kv in b.FarmDeep.Applied)
+                _farmDeepSavedApplied[(bid, kv.Key)] = kv.Value;
+        }
+    }
+
+    static bool HasUnsavedFarmDeepApplied()
+    {
+        if (_set == null) return false;
+        foreach (var b in _set.Bases)
+        {
+            if (b?.FarmDeep == null) continue;
+            string bid = b.BaseId ?? Main;
+            foreach (var kv in b.FarmDeep.Applied)
+                if (!_farmDeepSavedApplied.TryGetValue((bid, kv.Key), out long saved) || kv.Value > saved)
+                    return true;
+        }
+        return false;
+    }
+
+    static void OnPlanSaved(string setPath, string setText)
+    {
+        if (_world == null || _set == null || string.IsNullOrEmpty(setText)) return;
+        if (!string.Equals(setPath, System.IO.Path.Combine(Dir(_world), AIBasePlanSet.FileName), StringComparison.Ordinal)) return;
+        if (!HasUnsavedFarmDeepApplied()) return;
+        if (AIBasePlanSet.TryRead(setText, out var savedSet) != AIBasePlanSet.ReadResult.Ok || savedSet == null) return;
+        foreach (var b in savedSet.Bases)
+        {
+            if (b?.FarmDeep == null) continue;
+            string bid = b.BaseId ?? Main;
+            foreach (var kv in b.FarmDeep.Applied)
+                if (!_farmDeepSavedApplied.TryGetValue((bid, kv.Key), out long prev) || kv.Value > prev)
+                    _farmDeepSavedApplied[(bid, kv.Key)] = kv.Value;
+        }
+    }
+
+    /// <summary>Accepts a base-hub farm_request envelope under AIBasePlan.On and AIHubPolicyGame.HubOn.</summary>
+    public static void TakeHubFarmRequest(World server, HubReply hub)
+    {
+        if (!On || !AIHubPolicyGame.HubOn)
+        {
+            if (!AIHubPolicyGame.HubOn) ClearPendingHubFarmRequests();
+            return;
+        }
+        if (hub == null || hub.FarmReqAt <= 0 || string.IsNullOrWhiteSpace(hub.FarmReqWhy)) return;
+        if (!CurrentWorldLoaded || !AIBase.BasesLoaded(_world)) return;
+        var l = LookNow();
+        var rec = _set.Find(l.BaseId);
+        var tr = _brain.FarmDeepAccept(rec, l, AIBasePlanFlow.HubFarmMember, hub.FarmReqAt, hub.FarmReqWhy, NowMs, UnixSec, out bool changed, () => FirstFarmSoil(server, rec));
+        bool brainChanged = _brain.TakeChanged();
+        if (changed || brainChanged)
+        {
+            Log($"F9 hub farm_request accepted at={hub.FarmReqAt} why='{hub.FarmReqWhy}' trig={(tr.HasValue ? tr.Value.ToString() : "queued_only")}");
+            Save(null);
+        }
+    }
+
+    /// <summary>Clears any queued hub farm_request entries when the base hub is disabled.</summary>
+    public static void ClearPendingHubFarmRequests()
+    {
+        if (_set == null || _brain == null || !CurrentWorldLoaded) return;
+        bool any = false;
+        foreach (var b in _set.Bases)
+        {
+            if (_brain.ClearPendingHubFarmRequests(b))
+                any = true;
+        }
+        bool brainChanged = _brain.TakeChanged();
+        if (any || brainChanged)
+            Save(null);
+    }
+
+    /// <summary>Returns the world_facts.farm.deep summary for the shared hub watermark (null when baseplan is off or not loaded).</summary>
+    public static WorldFarmDeepFacts FarmDeepStatus()
+    {
+        if (!On || !CurrentWorldLoaded || !AIBase.BasesLoaded(_world)) return null;
+        var l = LookNow();
+        var rec = _set.Find(l.BaseId);
+        if (rec == null || !rec.AtPoint(l.X, l.Y))
+            return new WorldFarmDeepFacts { Applied = 0, CooldownLeftS = 0, ExpandStatus = "none", ExpandWhy = "", PlanWhy = "", PlanAt = 0 };
+        long applied = 0;
+        if (rec.FarmDeep != null
+            && rec.FarmDeep.Applied.TryGetValue(AIBasePlanFlow.HubFarmMember, out long memApplied)
+            && _farmDeepSavedApplied.TryGetValue((rec.BaseId ?? Main, AIBasePlanFlow.HubFarmMember), out long savedApplied))
+            applied = Math.Min(memApplied, savedApplied);
+        int cooldownLeftS = 0;
+        if (rec.FarmDeep != null && rec.FarmDeep.LastRunUnix > 0)
+        {
+            long elapsed = UnixSec - rec.FarmDeep.LastRunUnix;
+            if (elapsed < AIBasePlanFlow.FarmDeepCooldownSec)
+                cooldownLeftS = (int)Math.Max(0, AIBasePlanFlow.FarmDeepCooldownSec - elapsed);
+        }
+        AIBasePlanFlow.ExpandStatusOf(rec, _brain, l.BaseId, out string expandStatus, out string expandWhy);
+        return new WorldFarmDeepFacts
+        {
+            Applied = applied,
+            CooldownLeftS = cooldownLeftS,
+            ExpandStatus = expandStatus,
+            ExpandWhy = expandWhy,
+            PlanWhy = rec.Farm?.Why ?? "",
+            PlanAt = rec.Farm?.Unix ?? 0,
+        };
+    }
+
+    static FarmSnapshotData FarmSnapshotBuild(World server, Entity player, BasePlanRecord rec, FarmPlanInput facts, FarmFit fit, string triggerWhy, out List<(string Member, long At)> deepConsumed)
+    {
+        deepConsumed = new List<(string Member, long At)>();
+        var snap = new FarmSnapshotData
+        {
+            V = 1,
+            Trigger = triggerWhy ?? "",
+            MemberCount = facts != null ? facts.Members : 0,
+            FarmRoom = facts != null ? facts.FarmRoom : -1,
+            DigOn = fit != null ? fit.DigOn : DigOn,
+            GroundOn = fit != null ? fit.GroundOn : GroundOn,
+            MaxFixes = AIFarmBeds.MaxFixes,
+            PrevPlan = rec?.Farm,
+        };
+        foreach (var m in AIAgent.All)
+            if (AIPlayerSpikeMod.IsJoined(m) && !string.IsNullOrEmpty(m.Id) && !snap.Members.Contains(m.Id))
+                snap.Members.Add(m.Id);
+        if (snap.Members.Count == 0)
+            foreach (var m in AIAgent.All)
+            {
+                var st = AIPlayerSpikeMod.StateOf(m)._stage;
+                if (st != AIPlayerSpikeMod.Stage.Disabled && st != AIPlayerSpikeMod.Stage.Stopped && !string.IsNullOrEmpty(m.Id) && !snap.Members.Contains(m.Id))
+                    snap.Members.Add(m.Id);
+            }
+        if (facts != null) snap.Prefs.AddRange(facts.HostNotes);
+        if (rec?.FarmDeep != null)
+        {
+            foreach (var p in rec.FarmDeep.Pending)
+            {
+                if (p == null || string.IsNullOrEmpty(p.Member) || p.At <= 0) continue;
+                snap.DeepRequests.Add(new BasePlanFarmDeepReq { Member = p.Member, At = p.At, Why = p.Why });
+                deepConsumed.Add((p.Member, p.At));
+            }
+        }
+        AIBasePlanFlow.ExpandStatusOf(rec, _brain, rec?.BaseId ?? Main, out snap.ExpandStatus, out snap.ExpandWhy);
+        try
+        {
+            var stSeen = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var st in AIShare.BaseBoardStations(s => s != null && AIBaseStockReader.BaseOf(s.X, s.Y) == Main))
+                if (!string.IsNullOrEmpty(st.Kind) && stSeen.Add(st.Kind)) snap.Stations.Add(st.Kind);
+            snap.Stations.Sort(StringComparer.Ordinal);
+        }
+        catch (Exception e) { AIPlayerSpikeMod.LogError("baseplan: farm snapshot stations read failed", e); }
+
+        if (facts != null)
+        {
+            foreach (var s in facts.Seeds)
+            {
+                var ss = new FarmSnapshotSeed
+                {
+                    Seed = s.Seed, Crop = s.Crop, Bag = s.Bag, Chest = s.Chest, Planted = s.Planted,
+                };
+                if (fit != null) ss.Grounds.AddRange(fit.Grounds(s.Seed));
+                snap.Seeds.Add(ss);
+            }
+        }
+
+        try
+        {
+            var memChests = new Dictionary<(int x, int y, ObjectID id), AIBase.ChestMem>();
+            using (AIAgent.Enter(AIAgent.All[0]))
+            {
+                foreach (var c in AIBase.BaseChests())
+                {
+                    if (!AIBasePlanPlace.InMain(new Unity.Mathematics.int2(c.tile.x, c.tile.y))) continue;
+                    var key = (c.tile.x, c.tile.y, c.id);
+                    if (!memChests.TryGetValue(key, out var had) || had.openedUnix < c.openedUnix) memChests[key] = c;
+                }
+            }
+            var em = server.EntityManager;
+            var loadedKeys = new HashSet<(int x, int y, ObjectID id)>();
+            var cookedMap = new Dictionary<(string food, string primary, string secondary, int rarity, bool goldenPair), int>();
+            foreach (var e in AIBaseStockReader.ChestEntities(server))
+            {
+                var t = AIBody.TileOf(em.GetComponentData<Unity.Transforms.LocalTransform>(e).Position);
+                if (!AIBasePlanPlace.InMain(t)) continue;
+                var v = AIBase.View(server, e, Unity.Mathematics.float3.zero);
+                if (v == null) continue;
+                loadedKeys.Add((t.x, t.y, v.id));
+                var buf = em.GetBuffer<ContainedObjectsBuffer>(v.entity, true);
+                for (int i = v.start; i < v.start + v.slots && i < buf.Length; i++)
+                {
+                    var x = buf[i];
+                    if (x.objectID == ObjectID.None) continue;
+                    ObjectInfo info = PugDatabase.GetObjectInfo(x.objectID, x.variation) ?? PugDatabase.GetObjectInfo(x.objectID);
+                    int n = info != null && !info.isStackable ? 1 : Math.Max(1, x.amount);
+                    if (AICook.IsCookedFood(server, x.objectID, x.variation))
+                    {
+                        ObjectID prim = CookedFoodCD.GetPrimaryIngredientFromVariation(x.variation);
+                        ObjectID sec = CookedFoodCD.GetSecondaryIngredientFromVariation(x.variation);
+                        int rarity = info != null ? (int)info.rarity : 0;
+                        bool goldenPair = CookedFoodCD.IngredientShouldBePrimary(prim) && CookedFoodCD.IngredientShouldBePrimary(sec);
+                        var ck = (x.objectID.ToString(), prim == ObjectID.None ? "" : prim.ToString(), sec == ObjectID.None ? "" : sec.ToString(), rarity, goldenPair);
+                        cookedMap[ck] = (cookedMap.TryGetValue(ck, out int prev) ? prev : 0) + n;
+                    }
+                    else
+                    {
+                        string name = x.objectID.ToString();
+                        snap.ChestItems[name] = (snap.ChestItems.TryGetValue(name, out int prev) ? prev : 0) + n;
+                    }
+                }
+            }
+            foreach (var kv in memChests)
+            {
+                if (loadedKeys.Contains(kv.Key)) continue;
+                snap.UnloadedChests++;
+                if (kv.Value.openedUnix == 0) continue;
+                foreach (var it in kv.Value.items)
+                {
+                    if (it.Value <= 0 || AICook.IsCookedFood(server, it.Key, 0)) continue;
+                    string name = it.Key.ToString();
+                    snap.ChestItems[name] = (snap.ChestItems.TryGetValue(name, out int prev) ? prev : 0) + it.Value;
+                }
+            }
+            var cookedList = new List<FarmSnapshotCooked>(cookedMap.Count);
+            foreach (var kv in cookedMap)
+                cookedList.Add(new FarmSnapshotCooked { Food = kv.Key.food, Primary = kv.Key.primary, Secondary = kv.Key.secondary, Rarity = kv.Key.rarity, GoldenPair = kv.Key.goldenPair, Count = kv.Value });
+            cookedList.Sort((a, b) =>
+            {
+                int c = string.CompareOrdinal(a.Food, b.Food); if (c != 0) return c;
+                c = string.CompareOrdinal(a.Primary, b.Primary); if (c != 0) return c;
+                c = string.CompareOrdinal(a.Secondary, b.Secondary); if (c != 0) return c;
+                c = a.Rarity.CompareTo(b.Rarity); if (c != 0) return c;
+                return a.GoldenPair.CompareTo(b.GoldenPair);
+            });
+            snap.Cooked.AddRange(cookedList);
+        }
+        catch (Exception e) { AIPlayerSpikeMod.LogError("baseplan: farm snapshot chests read failed", e); }
+
+        if (fit != null)
+        {
+            foreach (var bp in fit.BlockParts)
+            {
+                if (string.IsNullOrEmpty(bp.Tileset)) continue;
+                snap.Blocks.TryGetValue(bp.Tileset, out var cur);
+                snap.Blocks[bp.Tileset] = (cur.chest + Math.Max(0, bp.Chest), cur.bag + Math.Max(0, bp.Bag), cur.host + Math.Max(0, bp.Host));
+            }
+            foreach (var rg in fit.Region) if (!string.IsNullOrEmpty(rg)) snap.RegionGrounds.Add(rg);
+            snap.RegionGrounds.Sort(StringComparer.Ordinal);
+        }
+
+        var prevBeds = new List<FarmBed>();
+        snap.HasPrevBeds = true;
+        if (facts != null)
+            foreach (var pb in facts.PreviousBeds)
+                if (pb.bed != null && AIFarmBeds.InZone(fit, pb.bed))
+                {
+                    prevBeds.Add(pb.bed);
+                    snap.PrevBeds.Add((pb.bed, pb.done));
+                }
+        snap.BedMapText = AIFarmBeds.MapText(fit, prevBeds);
+        if (rec?.Farm?.LastWarnings != null) snap.PrevWarnings.AddRange(rec.Farm.LastWarnings);
+        return snap;
+    }
+
+    static FarmFit FarmZoneLandFit(World server, Entity player, BasePlanRecord rec)
+    {
+        var fit = new FarmFit { Known = true, GroundOn = GroundOn, DigOn = DigOn };
+        var tr = new AITileReader(server);
+        if (!tr.Ok) { fit.Known = false; fit.ZoneKnown = false; return fit; }
+        var zone = new HashSet<(int x, int y)>();
+        foreach (var r in FarmRects(rec))
+            for (int y = r.y1; y <= r.y2 && zone.Count < FarmZoneMax; y++)
+                for (int x = r.x1; x <= r.x2 && zone.Count < FarmZoneMax; x++)
+                    zone.Add((x, y));
+        foreach (var p in zone)
+        {
+            var c = CellOf(server, player, tr, p.x, p.y);
+            if (!c.Loaded) { fit.Known = false; fit.ZoneKnown = false; return fit; }
+            if (c.TopDug || c.TopGround)
+                fit.Zone.Add(new FarmZoneTile { X = p.x, Y = p.y, Code = c.TopDug ? 'd' : '.', Ground = c.TopTileset ?? "" });
+        }
+        return fit;
+    }
+
+    /// <summary>F10: checks whether farm excavation expanded the zone's land-coordinate hash and triggers a single farm_plan recomputation.</summary>
+    static void FarmExpandDoneLook(World server, BasePlanRecord rec, BasePlanLook l)
+    {
+        if (server == null || !server.IsCreated || rec == null || l == null || _brain == null) return;
+        if (!rec.AtPoint(l.X, l.Y) || rec.Farm == null || !AIBasePlanFlow.HasFarmZone(rec)) return;
+        if (_brain.IsPartial(l.BaseId) || _brain.Pending(AIBasePlanFlow.BasePlan, l.BaseId) || _brain.Pending(AIBasePlanFlow.FarmPlan, l.BaseId)) return;
+        bool hasOpenFarmDig = AIBasePlanFlow.HasOpenFarmDig(rec);
+        if (hasOpenFarmDig) return;
+        var player = AIBaseArea.ReadPlayer(server, out _);
+        if (player == Entity.Null) return;
+        FarmFit fit;
+        using (AIFrameProf.S("baseplan.farm")) fit = FarmZoneLandFit(server, player, rec);
+        if (!fit.ZoneKnown || fit.Zone.Count == 0) return;
+        string hash = AIFarmBeds.ComputeZoneCoordHash(fit, out int tileCount);
+        _brain.FarmExpandDone(rec, l, hash, tileCount, hasOpenFarmDig, NowMs);
     }
 }

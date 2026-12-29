@@ -30,6 +30,7 @@ public sealed class PlanReply
     public string ShapeDroppedRaw;   // top-level "shape_dropped" (문구 BC L20): what the bridge's shape check took out of the answer (protocol.mjs shape: one line a part); null when nothing
     public PlanAnswer Answer;        // top-level "answer" when it is an object
     public DeepReply Deep;           // top-level "deep" when it is an object: the member's deep thought's judgments of its gear (beside an error too); null: none
+    public HubReply Hub;             // top-level "hub" when it is an object: world-level base hub policy and shared farm_request envelope; null: none
 }
 
 // The reply's "deep": {"on":true,"seen":{"at":<s>,"next":<n>},"gear":[{"at":<ms>,"pieces":[{"id":"g412","item":"…","do":"keep","why":"…"}]}]}
@@ -39,7 +40,19 @@ public sealed class PlanReply
 //         an item stay in the base's chests (at: when the list it saw was made); with "sets":"{\"sets\":[…]}" when it wrote its gear sets, the whole
 //         list as a text (GearSetBook.Receive)
 //   Angle the direction it set for exploring, "explore_angle":{"v":90,"at":<ms>} (null: none — not set, or no angle in the value)
-public sealed class DeepReply { public bool On; public long SeenAt; public int SeenNext; public List<DeepBatch> Gear = new List<DeepBatch>(); public int? Angle; public long AngleAt; }
+public sealed class DeepReply { public bool On; public long SeenAt; public int SeenNext; public List<DeepBatch> Gear = new List<DeepBatch>(); public int? Angle; public long AngleAt; public bool HasRetreat; public long RetreatAt; public long RetreatSceneAt; public bool RetreatClear; public CombatRetreatPatch Retreat; }
+
+public sealed class HubReply
+{
+    public bool On;
+    public int Rev;
+    public bool KeepSkip;
+    public bool HasSkipArray;
+    public bool HasSkip => HasSkipArray || KeepSkip;
+    public List<HubSkipRule> Skip = new List<HubSkipRule>();
+    public long FarmReqAt;
+    public string FarmReqWhy = "";
+}
 public sealed class DeepBatch { public long At; public List<DeepPieceAnswer> Pieces = new List<DeepPieceAnswer>(); public long StockAt; public List<DeepStockAnswer> Stock = new List<DeepStockAnswer>(); public string Sets; }   // Sets null: none
 // one piece: its ledger number, the item it was shown as, keep / share / unused, the deep thought's words
 public sealed class DeepPieceAnswer { public int N; public string Item = "", Do = "", Why = ""; }
@@ -82,6 +95,7 @@ public sealed class PlanAnswer
     // "coop": shared cooperation board operations (single object or array up to 2); null when missing or neither.
     public List<CoopInput> Coop;
     public PlanPrefInput PlanPref;
+    public bool HasRetreat; public bool RetreatClear; public CombatRetreatPatch Retreat;
     // "farm_plan": "again" — the member asks the base design for the farm plan made again for the seeds now (any member; a JSON true
     // reads the same). Anything else, or missing: false (AIPlanner.ApplyFarmPlanAsk).
     public bool FarmPlanAgain;
@@ -162,6 +176,7 @@ public static class AIPlanProtocol
         r.MemDbNoteRaw = Raw(d, "memdb_note");
         r.ShapeDroppedRaw = Raw(d, "shape_dropped");
         r.Deep = ReadDeep(d);
+        r.Hub = ReadHub(d);
         if (d.TryGetValue("answer", out var av) && av is Dictionary<string, object> a)
         {
             var p = new PlanAnswer { Decision = Raw(a, "decision"), Say = Raw(a, "say"), Why = Raw(a, "why"), Order = Raw(a, "order"), Problem = Raw(a, "problem") };
@@ -270,6 +285,20 @@ public static class AIPlanProtocol
             if (a.TryGetValue("coop", out var cv)) p.Coop = ReadCoop(cv);
             if (a.TryGetValue("plan_pref", out var ppv) && ppv is Dictionary<string, object> ppm)
                 p.PlanPref = ReadPlanPref(ppm);
+            if (a.TryGetValue("retreat", out var rtv))
+            {
+                if (rtv == null)
+                {
+                    p.HasRetreat = true;
+                    p.RetreatClear = true;
+                }
+                else if (rtv is Dictionary<string, object> rtm && AICombatRetreatPolicy.ParsePatch(rtm, out var rPatch, out bool rClear))
+                {
+                    p.HasRetreat = true;
+                    p.RetreatClear = rClear;
+                    p.Retreat = rPatch;
+                }
+            }
             if (a.TryGetValue("plan", out var pv) && pv is List<object> pl)
             {
                 p.Plan = new List<PlanStep>();
@@ -326,6 +355,67 @@ public static class AIPlanProtocol
             }
         var angle = ExpJson.GetO(o, "explore_angle");
         if (angle != null && ExpJson.TryInt32(angle.TryGetValue("v", out var av) ? av : null, out int degrees) && degrees >= 0 && degrees <= 359) { r.Angle = degrees; r.AngleAt = ExpJson.GetL(angle, "at"); }
+        var ret = ExpJson.GetO(o, "retreat");
+        if (ret != null)
+        {
+            long at = ExpJson.GetL(ret, "at");
+            long sceneAt = ExpJson.GetL(ret, "scene_at");
+            if (at > 0 && ret.TryGetValue("patch", out var rpv))
+            {
+                if (rpv == null)
+                {
+                    r.HasRetreat = true;
+                    r.RetreatAt = at;
+                    r.RetreatSceneAt = sceneAt;
+                    r.RetreatClear = true;
+                }
+                else if (rpv is Dictionary<string, object> rpm && AICombatRetreatPolicy.ParsePatch(rpm, out var dPatch, out bool dClear))
+                {
+                    r.HasRetreat = true;
+                    r.RetreatAt = at;
+                    r.RetreatSceneAt = sceneAt;
+                    r.RetreatClear = dClear;
+                    r.Retreat = dPatch;
+                }
+            }
+        }
+        return r;
+    }
+
+    private static HubReply ReadHub(Dictionary<string, object> d)
+    {
+        var o = ExpJson.GetO(d, "hub");
+        if (o == null) return null;
+        var r = new HubReply { On = o.TryGetValue("on", out var on) && on is bool b && b };
+        if (!r.On) return r;
+        if (o.TryGetValue("rev", out var rv) && ExpJson.TryInt32(rv, out int rev) && rev >= 0)
+            r.Rev = rev;
+        if (o.TryGetValue("keep_skip", out var kv) && kv is bool kb && kb)
+            r.KeepSkip = true;
+        if (o.TryGetValue("skip", out var sv) && sv is List<object> skipList)
+        {
+            r.HasSkipArray = true;
+            for (int i = 0; i < skipList.Count; i++)
+            {
+                if (!(skipList[i] is Dictionary<string, object> e)) continue;
+                string item = ExpJson.GetS(e, "item").Trim();
+                if (item.Length == 0) continue;
+                if (!e.TryGetValue("resume_below", out var rbRaw) || !ExpJson.TryInt32(rbRaw, out int rb) || rb < 1)
+                    continue;
+                r.Skip.Add(new HubSkipRule { Item = item, ResumeBelow = rb });
+            }
+        }
+        var farmReq = ExpJson.GetO(o, "farm_request");
+        if (farmReq != null)
+        {
+            long at = ExpJson.GetL(farmReq, "at");
+            string why = ExpJson.GetS(farmReq, "why").Trim();
+            if (at > 0 && why.Length > 0)
+            {
+                r.FarmReqAt = at;
+                r.FarmReqWhy = why;
+            }
+        }
         return r;
     }
     // "g412" → 412

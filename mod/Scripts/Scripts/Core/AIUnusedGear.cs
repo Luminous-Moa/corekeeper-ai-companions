@@ -180,7 +180,7 @@ public static class AIUnusedGear
                 continue;
             }
             if (!SameItem(st.Item, p.Item) || Array.IndexOf(UseDos, st.Do) < 0) continue;
-            if (st.Slot >= 0) { if (st.Slot == p.Slot) return GearPlanUse.Step(st.Do, p.Item); continue; }
+            if (st.Slot >= 0) { if (AISlotPins.Names(st, p.Slot)) return GearPlanUse.Step(st.Do, p.Item); continue; }
             if (!p.Usable && (st.Do == "equip" || st.Do == "hold") && (otherUsable || crafted)) continue;
             return GearPlanUse.Step(st.Do, p.Item);
         }

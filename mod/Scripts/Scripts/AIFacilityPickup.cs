@@ -164,6 +164,7 @@ public static class AIFacilityPickup
         Facility = 0,
         DigFill = 1,
         Give = 2,
+        ExpeditionAllowed = 3,
     }
 
     private struct SavedPlayer
@@ -241,11 +242,13 @@ public static class AIFacilityPickup
         public Entity Entity;
         public float3 PlayerPos;
         public float3 PickupPos;
+        public float OrigDist;
         public float OrigDistSq;
     }
 
     private sealed class SuppressedEntry
     {
+        public SuppressMode Mode;
         public AIAgent Agent;
         public Entity ServerEntity;
         public FacilityPickupDecision Decision;
@@ -259,19 +262,24 @@ public static class AIFacilityPickup
         public float OrigDist;
         public float3 PlayerPos;
         public float3 PickupPos;
+        public int Hunger = -1;
         public int InFlightOrPickedFacilityCount;
         public int InFlightOrPickedDigFillCount;
         public int RemainingFacilityCap;
         public int RemainingDigFillCap;
         public ObjectID ActiveGiveItem;
         public readonly HashSet<ObjectID> ClientAllowedExtraItems = new HashSet<ObjectID>();
+        public readonly HashSet<ObjectID> ClientBlockedItems = new HashSet<ObjectID>();
+        public readonly List<(float2 xz, ObjectID id)> ClientAllowedDropSpots = new List<(float2, ObjectID)>();
         public readonly List<InFlightFacility> InFlightFacilities = new List<InFlightFacility>();
         public readonly List<PendingPromotion> FacilityWins = new List<PendingPromotion>();
         public readonly List<PendingPromotion> DigFillWins = new List<PendingPromotion>();
+        public readonly List<PendingPromotion> ExpeditionWins = new List<PendingPromotion>();
     }
 
     private sealed class ClientSuppressEntry
     {
+        public SuppressMode Mode;
         public Unity.Entities.Hash128 PlayerGuid;
         public bool AllowTargetFacilityPickup;
         public ObjectID GoalItem;
@@ -279,6 +287,8 @@ public static class AIFacilityPickup
         public ObjectID DigFillWallObj;
         public ObjectID ActiveGiveItem;
         public readonly HashSet<ObjectID> ExtraAllowedItems = new HashSet<ObjectID>();
+        public readonly HashSet<ObjectID> BlockedItems = new HashSet<ObjectID>();
+        public readonly List<(float2 xz, ObjectID id)> AllowedDropSpots = new List<(float2, ObjectID)>();
 
         public bool IsAllowedItem(ObjectID id)
         {
@@ -287,6 +297,19 @@ public static class AIFacilityPickup
             if (AllowDigFillPickup && id == DigFillWallObj) return true;
             if (ActiveGiveItem != ObjectID.None && id == ActiveGiveItem) return true;
             return ExtraAllowedItems.Contains(id);
+        }
+
+        public bool IsExpeditionDropAllowed(ObjectID id, float2 dropXz)
+        {
+            if (id == ObjectID.None) return false;
+            if (!BlockedItems.Contains(id)) return true;
+            for (int i = 0; i < AllowedDropSpots.Count; i++)
+            {
+                var spot = AllowedDropSpots[i];
+                if (spot.id == id && FacilityPickupRules.IsWithinClientAllowedSpot(dropXz.x, dropXz.y, spot.xz.x, spot.xz.y))
+                    return true;
+            }
+            return false;
         }
     }
 
@@ -298,6 +321,7 @@ public static class AIFacilityPickup
     private static readonly List<SavedPlayer> _serverSavedPlayers = new List<SavedPlayer>();
     private static readonly List<SavedPlayer> _clientSavedPlayers = new List<SavedPlayer>();
     private static readonly List<SuppressedEntry> _suppressed = new List<SuppressedEntry>();
+    private static readonly List<SuppressedEntry> _mode2Candidates = new List<SuppressedEntry>();
     private static readonly Dictionary<Entity, SuppressedEntry> _suppressedByEntity = new Dictionary<Entity, SuppressedEntry>();
     private static readonly List<NonSuppressedPlayer> _nonSuppressedPlayers = new List<NonSuppressedPlayer>();
     private static readonly HashSet<Entity> _nativeForcedDrops = new HashSet<Entity>();
@@ -379,6 +403,7 @@ public static class AIFacilityPickup
     {
         _serverSavedPlayers.Clear();
         _suppressed.Clear();
+        _mode2Candidates.Clear();
         _suppressedByEntity.Clear();
         _nonSuppressedPlayers.Clear();
         _nativeForcedDrops.Clear();
@@ -603,7 +628,15 @@ public static class AIFacilityPickup
                 if (!_clientMatched.TryGetValue(pickUp.targetEntity, out var snap)) continue;
                 var contained = em.GetBuffer<ContainedObjectsBuffer>(d, true);
                 ObjectID id = contained.Length > 0 ? contained[0].objectID : ObjectID.None;
-                if (id != ObjectID.None && snap.IsAllowedItem(id)) continue;
+                if (snap.Mode == SuppressMode.ExpeditionSkip)
+                {
+                    float3 dropPos = em.GetComponentData<LocalTransform>(d).Position;
+                    if (id != ObjectID.None && snap.IsExpeditionDropAllowed(id, dropPos.xz)) continue;
+                }
+                else
+                {
+                    if (id != ObjectID.None && snap.IsAllowedItem(id)) continue;
+                }
 
                 pickUp.state = PickUpItemState.None;
                 pickUp.targetEntity = Entity.Null;
@@ -622,6 +655,7 @@ public static class AIFacilityPickup
     private static void RunServerPre(FacilityPickupSuppressPreSystem pre, World server, EntityManager em)
     {
         _suppressed.Clear();
+        _mode2Candidates.Clear();
         _suppressedByEntity.Clear();
         _clientSnapshot.Clear();
 
@@ -703,7 +737,29 @@ public static class AIFacilityPickup
                 var dec = FacilityPickupRules.Evaluate(in input);
                 LogStateChange(a.Name, dec);
 
-                if (!dec.Suppress) continue;
+                if (!dec.Suppress)
+                {
+                    if (joined && alive && !AITestControl.Held && AIHubPolicyGame.HasAnyActiveSkip
+                        && em.HasComponent<LocalTransform>(p))
+                    {
+                        float3 candPos = em.GetComponentData<LocalTransform>(p).Position;
+                        if (!AIShare.InMainBase(candPos.x, candPos.z))
+                        {
+                            _mode2Candidates.Add(new SuppressedEntry
+                            {
+                                Mode = SuppressMode.ExpeditionSkip,
+                                Agent = a,
+                                ServerEntity = p,
+                                GoalItem = goalItem,
+                                HasDigFillMine = hasDigFillMine,
+                                DigFillWallObj = digWallObj,
+                                DigFillTile = digWallTile,
+                                RunningSkill = runningSkill,
+                            });
+                        }
+                    }
+                    continue;
+                }
 
                 Dictionary<Entity, AllowedFacility> allowedMap = null;
                 if (dec.AllowTargetFacilityPickup && placeTarget != null && goalItem != ObjectID.None)
@@ -730,6 +786,7 @@ public static class AIFacilityPickup
 
                 var entry = new SuppressedEntry
                 {
+                    Mode = SuppressMode.FacilityRecovery,
                     Agent = a,
                     ServerEntity = p,
                     Decision = dec,
@@ -744,7 +801,7 @@ public static class AIFacilityPickup
             }
         }
 
-        if (_suppressed.Count == 0)
+        if (_suppressed.Count == 0 && _mode2Candidates.Count == 0)
         {
             _nativeForcedDrops.Clear();
             return;
@@ -754,6 +811,67 @@ public static class AIFacilityPickup
         pre.UpdateLookups();
         var database = pre.DatabaseQuery.GetSingleton<PugDatabase.DatabaseBankCD>();
         bool guestMode = !pre.WorldInfoQuery.IsEmptyIgnoreFilter && pre.WorldInfoQuery.GetSingleton<WorldInfoCD>().guestMode;
+        var sourceObserver = server.GetExistingSystemManaged<InventoryDeliverySourceObservationSystem>();
+
+        if (_mode2Candidates.Count > 0)
+        {
+            if (!pre.DropQuery.IsEmptyIgnoreFilter)
+            {
+                using (var preDrops = pre.DropQuery.ToEntityArray(Allocator.Temp))
+                {
+                    for (int c = 0; c < _mode2Candidates.Count; c++)
+                    {
+                        var cand = _mode2Candidates[c];
+                        Entity cp = cand.ServerEntity;
+                        if (!em.Exists(cp) || !em.HasComponent<AutoPickUpItemCD>(cp) || !em.HasBuffer<SummarizedConditionsBuffer>(cp) || !em.HasComponent<LocalTransform>(cp))
+                            continue;
+                        var cbuf = em.GetBuffer<SummarizedConditionsBuffer>(cp, true);
+                        if (cbuf.Length <= FacilityPickupRules.IncreasedPickUpRadiusIndex)
+                            continue;
+                        float3 cPlayerPos = em.GetComponentData<LocalTransform>(cp).Position;
+                        if (AIShare.InMainBase(cPlayerPos.x, cPlayerPos.z))
+                            continue;
+                        float cOrigDist = FacilityPickupRules.CalcPickupDistance(cbuf[FacilityPickupRules.IncreasedPickUpRadiusIndex].value);
+                        float cOrigDistSq = cOrigDist > 0f ? cOrigDist * cOrigDist : 0f;
+                        float3 cPickupPos = GetPickupPosition(cp, cPlayerPos, database, pre.DirectionLookup, pre.ObjectDataLookup, pre.AutoTransferLookup);
+                        int cHunger = em.HasComponent<HungerCD>(cp) ? em.GetComponentData<HungerCD>(cp).hunger : -1;
+                        cand.Hunger = cHunger;
+
+                        bool hasSkippedDrop = false;
+                        for (int dIdx = 0; dIdx < preDrops.Length; dIdx++)
+                        {
+                            Entity de = preDrops[dIdx];
+                            var contained = em.GetBuffer<ContainedObjectsBuffer>(de, true);
+                            if (contained.Length == 0 || contained[0].objectID == ObjectID.None) continue;
+                            var pickUp = em.GetComponentData<PickUpItemCD>(de);
+                            if (pickUp.state == PickUpItemState.HasBeenPickedUp) continue;
+                            float3 itemPos = em.GetComponentData<LocalTransform>(de).Position;
+                            bool targetingMe = pickUp.targetEntity == cp
+                                && (pickUp.state == PickUpItemState.IsBeingPickedUp || pickUp.state == PickUpItemState.ForcePickUp);
+                            bool inRadius = cOrigDist > 0f && math.lengthsq(cPickupPos.xz - itemPos.xz) <= cOrigDistSq;
+                            if (!targetingMe && !inRadius) continue;
+                            ObjectID objId = contained[0].objectID;
+                            if (IsMode2DigOrPullAllowed(cand, de, objId, itemPos, out _)) continue;
+                            if (AIHubPolicyGame.ShouldSkipExpeditionItem(server, cand.Agent, cp, cPlayerPos, itemPos, de, objId, cHunger, null, sourceObserver))
+                            {
+                                hasSkippedDrop = true;
+                                break;
+                            }
+                        }
+
+                        if (hasSkippedDrop)
+                            _suppressed.Add(cand);
+                    }
+                }
+            }
+            _mode2Candidates.Clear();
+        }
+
+        if (_suppressed.Count == 0)
+        {
+            _nativeForcedDrops.Clear();
+            return;
+        }
 
         for (int i = 0; i < _suppressed.Count; i++)
         {
@@ -770,6 +888,8 @@ public static class AIFacilityPickup
             entry.OrigDist = origDist;
             entry.PlayerPos = em.GetComponentData<LocalTransform>(p).Position;
             entry.PickupPos = GetPickupPosition(p, entry.PlayerPos, database, pre.DirectionLookup, pre.ObjectDataLookup, pre.AutoTransferLookup);
+            if (entry.Mode == SuppressMode.ExpeditionSkip && entry.Hunger < 0 && em.HasComponent<HungerCD>(p))
+                entry.Hunger = em.GetComponentData<HungerCD>(p).hunger;
             _suppressedByEntity[p] = entry;
 
             _serverSavedPlayers.Add(new SavedPlayer { Entity = p, OrigCond = origCond, OrigDist = origDist });
@@ -788,7 +908,6 @@ public static class AIFacilityPickup
 
         if (!pre.DropQuery.IsEmptyIgnoreFilter)
         {
-            var sourceObserver = server.GetExistingSystemManaged<InventoryDeliverySourceObservationSystem>();
             bool hasLosContext = !pre.PhysicsQuery.IsEmptyIgnoreFilter && !pre.SubMapQuery.IsEmptyIgnoreFilter;
             CollisionWorld collisionWorld = default;
             if (hasLosContext)
@@ -815,8 +934,35 @@ public static class AIFacilityPickup
 
                     if (pickUp.state == PickUpItemState.ForcePickUp)
                     {
-                        _nativeForcedDrops.Add(d);
-                        entry.ClientAllowedExtraItems.Add(objId);
+                        if (entry.Mode == SuppressMode.ExpeditionSkip)
+                        {
+                            bool allowForce = false;
+                            if (IsMode2DigOrPullAllowed(entry, d, objId, itemPos, out bool forceDigFill))
+                            {
+                                allowForce = true;
+                                if (forceDigFill) entry.InFlightOrPickedDigFillCount++;
+                            }
+                            else if (!AIHubPolicyGame.ShouldSkipExpeditionItem(server, entry.Agent, entry.ServerEntity, entry.PlayerPos, itemPos, d, objId, entry.Hunger, null, sourceObserver))
+                            {
+                                allowForce = true;
+                            }
+
+                            if (allowForce)
+                            {
+                                _nativeForcedDrops.Add(d);
+                                entry.ClientAllowedDropSpots.Add((itemPos.xz, objId));
+                            }
+                            else
+                            {
+                                CancelInFlightPickUp(em, d, pickUp);
+                                entry.ClientBlockedItems.Add(objId);
+                            }
+                        }
+                        else
+                        {
+                            _nativeForcedDrops.Add(d);
+                            entry.ClientAllowedExtraItems.Add(objId);
+                        }
                     }
                     else if (pickUp.state == PickUpItemState.HasBeenPickedUp)
                     {
@@ -860,6 +1006,32 @@ public static class AIFacilityPickup
 
                     ObjectID objId = contained[0].objectID;
                     float3 itemPos = em.GetComponentData<LocalTransform>(d).Position;
+
+                    if (entry.Mode == SuppressMode.ExpeditionSkip)
+                    {
+                        bool allowedMode2 = false;
+                        if (IsMode2DigOrPullAllowed(entry, d, objId, itemPos, out bool inFlightDigFill))
+                        {
+                            allowedMode2 = true;
+                            if (inFlightDigFill) entry.InFlightOrPickedDigFillCount++;
+                        }
+                        else if (_nativeForcedDrops.Contains(d)
+                            || !AIHubPolicyGame.ShouldSkipExpeditionItem(server, entry.Agent, entry.ServerEntity, entry.PlayerPos, itemPos, d, objId, entry.Hunger, null, sourceObserver))
+                        {
+                            allowedMode2 = true;
+                        }
+
+                        if (allowedMode2)
+                        {
+                            entry.ClientAllowedDropSpots.Add((itemPos.xz, objId));
+                        }
+                        else
+                        {
+                            CancelInFlightPickUp(em, d, pickUp);
+                            entry.ClientBlockedItems.Add(objId);
+                        }
+                        continue;
+                    }
 
                     if (entry.Decision.AllowTargetFacilityPickup
                         && entry.AllowedFacilityMap != null && entry.AllowedFacilityMap.TryGetValue(d, out var af))
@@ -960,17 +1132,30 @@ public static class AIFacilityPickup
                     ObjectID objId = objData.objectID;
                     float3 itemPos = em.GetComponentData<LocalTransform>(d).Position;
 
-                    if (pickUp.state == PickUpItemState.BlockPickupUntilReEnterStart
-                        || pickUp.state == PickUpItemState.BlockPickupUntilReEnterHasMovedAway)
+                    SelfDropBlockState reEnterBlockState = pickUp.state == PickUpItemState.BlockPickupUntilReEnterStart
+                        ? SelfDropBlockState.Start
+                        : pickUp.state == PickUpItemState.BlockPickupUntilReEnterHasMovedAway
+                            ? SelfDropBlockState.HasMovedAway
+                            : SelfDropBlockState.None;
+                    bool isReEnterBlocked = reEnterBlockState != SelfDropBlockState.None;
+                    Entity reEnterBlockedDropper = isReEnterBlocked ? pickUp.targetEntity : Entity.Null;
+
+                    if (isReEnterBlocked
+                        && sourceObserver != null
+                        && sourceObserver.TryGetActiveGiveRecipient(d, out Entity giveRecip))
                     {
-                        if (sourceObserver != null
-                            && sourceObserver.TryGetActiveGiveRecipient(d, out Entity giveRecip)
-                            && _suppressedByEntity.TryGetValue(giveRecip, out var giveEntry)
+                        if (_suppressedByEntity.TryGetValue(giveRecip, out var giveEntry)
                             && pickUp.targetEntity != giveEntry.ServerEntity)
                         {
-                            giveEntry.ActiveGiveItem = objId;
-                            if (CanPromoteCandidate(pre, em, giveEntry, objData, itemPos, database, guestMode, hasLosContext, collisionWorld, out float distSq))
+                            if (giveEntry.Mode != SuppressMode.ExpeditionSkip)
+                                giveEntry.ActiveGiveItem = objId;
+                            if (CanPromoteCandidate(pre, em, giveEntry, objData, itemPos, database, guestMode, hasLosContext, collisionWorld, out float distSq)
+                                && !(giveEntry.Mode == SuppressMode.ExpeditionSkip
+                                    && ShouldYieldToNonSuppressed(pre, em, SuppressMode.ExpeditionSkip, false, objData, itemPos, distSq, database, hasLosContext, collisionWorld, reEnterBlockedDropper, reEnterBlockState)))
                             {
+                                giveEntry.ActiveGiveItem = objId;
+                                if (giveEntry.Mode == SuppressMode.ExpeditionSkip)
+                                    giveEntry.ClientAllowedDropSpots.Add((itemPos.xz, objId));
                                 _givePromotions.Add(new PendingPromotion
                                 {
                                     Entity = d,
@@ -987,7 +1172,7 @@ public static class AIFacilityPickup
                         continue;
                     }
 
-                    if (pickUp.state != PickUpItemState.None) continue;
+                    if (pickUp.state != PickUpItemState.None && !isReEnterBlocked) continue;
 
                     _dropCandidates.Clear();
                     _dropCandidateMeta.Clear();
@@ -996,6 +1181,43 @@ public static class AIFacilityPickup
                     {
                         var entry = _suppressed[s];
                         if (!entry.Active) continue;
+
+                        if (entry.Mode == SuppressMode.ExpeditionSkip)
+                        {
+                            if (isReEnterBlocked && entry.ServerEntity == pickUp.targetEntity) continue;
+                            if (entry.OrigDist <= 0f) continue;
+                            float rawDistSq = math.lengthsq(entry.PickupPos.xz - itemPos.xz);
+                            if (!(rawDistSq < entry.OrigDist * entry.OrigDist)) continue;
+
+                            bool isMode2DigOrPull = IsMode2DigOrPullAllowed(entry, d, objId, itemPos, out bool isMode2Dig);
+
+                            if (!isMode2DigOrPull
+                                && AIHubPolicyGame.ShouldSkipExpeditionItem(server, entry.Agent, entry.ServerEntity, entry.PlayerPos, itemPos, d, objId, entry.Hunger, null, sourceObserver))
+                            {
+                                entry.ClientBlockedItems.Add(objId);
+                                continue;
+                            }
+
+                            if (!CanPromoteCandidate(pre, em, entry, objData, itemPos, database, guestMode, hasLosContext, collisionWorld, out float m2DistSq))
+                                continue;
+
+                            entry.ClientAllowedDropSpots.Add((itemPos.xz, objId));
+                            _dropCandidates.Add(new FacilityPickupCandidate
+                            {
+                                DistSq = m2DistSq,
+                                AgentIndex = entry.Agent.Index,
+                            });
+                            _dropCandidateMeta.Add(new CandidateMeta
+                            {
+                                Entry = entry,
+                                Kind = isMode2Dig ? PromoteKind.DigFill : PromoteKind.ExpeditionAllowed,
+                                Facility = default,
+                                DistSq = m2DistSq,
+                            });
+                            continue;
+                        }
+
+                        if (isReEnterBlocked) continue;
 
                         AllowedFacility facInfo = default;
                         bool isFac = entry.Decision.AllowTargetFacilityPickup
@@ -1031,11 +1253,11 @@ public static class AIFacilityPickup
                     int winIdx = FacilityPickupRules.SelectContentionWinner(_dropCandidates);
                     if (winIdx < 0) continue;
 
+                    var win = _dropCandidateMeta[winIdx];
                     float bestAiDistSq = _dropCandidates[winIdx].DistSq;
-                    if (ShouldYieldToNonSuppressed(pre, em, objData, itemPos, bestAiDistSq, database, hasLosContext, collisionWorld))
+                    if (ShouldYieldToNonSuppressed(pre, em, win.Entry.Mode, win.Kind == PromoteKind.DigFill, objData, itemPos, bestAiDistSq, database, hasLosContext, collisionWorld, reEnterBlockedDropper, reEnterBlockState))
                         continue;
 
-                    var win = _dropCandidateMeta[winIdx];
                     var promo = new PendingPromotion
                     {
                         Entity = d,
@@ -1051,7 +1273,8 @@ public static class AIFacilityPickup
                         FacilityLine = win.Facility.Line,
                     };
                     if (win.Kind == PromoteKind.Facility) win.Entry.FacilityWins.Add(promo);
-                    else win.Entry.DigFillWins.Add(promo);
+                    else if (win.Kind == PromoteKind.DigFill) win.Entry.DigFillWins.Add(promo);
+                    else win.Entry.ExpeditionWins.Add(promo);
                 }
 
                 // Apply per-AI caps in priority order.
@@ -1083,13 +1306,21 @@ public static class AIFacilityPickup
                         for (int k = 0; k < take; k++)
                             _finalPromotions.Add(entry.DigFillWins[k]);
                     }
+                    if (entry.ExpeditionWins.Count > 0)
+                    {
+                        entry.ExpeditionWins.Sort((a, b) => a.DistSq.CompareTo(b.DistSq));
+                        for (int k = 0; k < entry.ExpeditionWins.Count; k++)
+                            _finalPromotions.Add(entry.ExpeditionWins[k]);
+                    }
                 }
 
                 // Pass 3: apply ForcePickUp and record post-pickup follow-up tracking.
                 for (int i = 0; i < _finalPromotions.Count; i++)
                 {
                     var promo = _finalPromotions[i];
-                    if (promo.Kind == PromoteKind.Give)
+                    if (promo.Kind == PromoteKind.Give
+                        || promo.Original.state == PickUpItemState.BlockPickupUntilReEnterStart
+                        || promo.Original.state == PickUpItemState.BlockPickupUntilReEnterHasMovedAway)
                     {
                         _savedGiveDrops.Add(new SavedGiveDrop { Entity = promo.Entity, Original = promo.Original });
                     }
@@ -1113,7 +1344,10 @@ public static class AIFacilityPickup
                     em.SetComponentData(promo.Entity, next);
 
                     int2 tile = AIBody.TileOf(promo.ItemPos);
-                    string kindText = promo.Kind == PromoteKind.Facility ? "facility" : promo.Kind == PromoteKind.DigFill ? "digfill" : "give";
+                    string kindText = promo.Kind == PromoteKind.Facility ? "facility"
+                        : promo.Kind == PromoteKind.DigFill ? "digfill"
+                        : promo.Kind == PromoteKind.ExpeditionAllowed ? "expedition"
+                        : "give";
                     AIPlayerSpikeMod.Log($"FACILITY-PICKUP {promo.Entry.Agent.Name} force {promo.ItemId} ({tile.x},{tile.y}) kind={kindText}");
                 }
             }
@@ -1126,6 +1360,7 @@ public static class AIFacilityPickup
             if (!entry.Active || !em.HasComponent<PlayerGhost>(entry.ServerEntity)) continue;
             var snap = new ClientSuppressEntry
             {
+                Mode = entry.Mode,
                 PlayerGuid = em.GetComponentData<PlayerGhost>(entry.ServerEntity).playerGuid,
                 AllowTargetFacilityPickup = entry.Decision.AllowTargetFacilityPickup,
                 GoalItem = entry.GoalItem,
@@ -1133,10 +1368,49 @@ public static class AIFacilityPickup
                 DigFillWallObj = entry.DigFillWallObj,
                 ActiveGiveItem = entry.ActiveGiveItem,
             };
-            foreach (var extra in entry.ClientAllowedExtraItems)
-                snap.ExtraAllowedItems.Add(extra);
+            if (entry.Mode == SuppressMode.ExpeditionSkip)
+            {
+                foreach (var blocked in entry.ClientBlockedItems)
+                    snap.BlockedItems.Add(blocked);
+                for (int k = 0; k < entry.ClientAllowedDropSpots.Count; k++)
+                    snap.AllowedDropSpots.Add(entry.ClientAllowedDropSpots[k]);
+            }
+            else
+            {
+                foreach (var extra in entry.ClientAllowedExtraItems)
+                    snap.ExtraAllowedItems.Add(extra);
+            }
             _clientSnapshot.Add(snap);
         }
+    }
+
+    private static bool IsMode2DigOrPullAllowed(
+        SuppressedEntry entry,
+        Entity dropEntity,
+        ObjectID objId,
+        float3 itemPos,
+        out bool isActiveDigFillMine)
+    {
+        if (entry.HasDigFillMine
+            && entry.InFlightOrPickedDigFillCount < 1
+            && objId == entry.DigFillWallObj
+            && math.distance(itemPos.xz, (float2)entry.DigFillTile) <= FacilityPickupRules.DigFillDropRadius)
+        {
+            isActiveDigFillMine = true;
+            return true;
+        }
+        isActiveDigFillMine = false;
+        if (entry.RunningSkill != null)
+        {
+            if (entry.RunningSkill.HasDugCellFor((int)objId, itemPos.xz, FacilityPickupRules.DigFillDropRadius))
+                return true;
+            if (entry.RunningSkill.TryGetActiveRootTile(out int2 rootTile)
+                && math.distance(itemPos.xz, (float2)rootTile) <= FacilityPickupRules.ActiveRootDropRadius)
+                return true;
+        }
+        if (RootPull.IsClaimed(entry.Agent, dropEntity))
+            return true;
+        return false;
     }
 
     private static void CancelInFlightPickUp(EntityManager em, Entity d, PickUpItemCD pickUp)
@@ -1192,6 +1466,7 @@ public static class AIFacilityPickup
                     Entity = e,
                     PlayerPos = pos,
                     PickupPos = pickupPos,
+                    OrigDist = origDist,
                     OrigDistSq = origDist * origDist,
                 });
             }
@@ -1235,18 +1510,31 @@ public static class AIFacilityPickup
     private static bool ShouldYieldToNonSuppressed(
         FacilityPickupSuppressPreSystem pre,
         EntityManager em,
+        SuppressMode mode,
+        bool isDigFill,
         ObjectDataCD objData,
         float3 itemPos,
         float bestAiDistSq,
         PugDatabase.DatabaseBankCD database,
         bool hasLosContext,
-        CollisionWorld collisionWorld)
+        CollisionWorld collisionWorld,
+        Entity reEnterBlockedDropper = default,
+        SelfDropBlockState reEnterBlockState = SelfDropBlockState.None)
     {
         for (int i = 0; i < _nonSuppressedPlayers.Count; i++)
         {
             var other = _nonSuppressedPlayers[i];
+            if (reEnterBlockState != SelfDropBlockState.None
+                && other.Entity != Entity.Null
+                && other.Entity == reEnterBlockedDropper)
+            {
+                float dropperPlayerDistSq = math.lengthsq(other.PlayerPos.xz - itemPos.xz);
+                if (FacilityPickupRules.IsDropperBlockedThisTick(reEnterBlockState, dropperPlayerDistSq, other.OrigDist))
+                    continue;
+            }
             float otherDistSq = math.lengthsq(other.PickupPos.xz - itemPos.xz);
-            if (!(otherDistSq < bestAiDistSq) || !(otherDistSq < other.OrigDistSq)) continue;
+            if (!FacilityPickupRules.ShouldYieldToNonSuppressedRule(mode, isDigFill, otherDistSq, bestAiDistSq, other.OrigDistSq))
+                continue;
             if (!HasRoomForObject(em, other.Entity, database, pre.ObjectTagsLookup, pre.OverrideTrashedLookup, objData)) continue;
             if (!hasLosContext) continue;
             if (LineOfSightUtility.IsLineOfSightBlocked(

@@ -189,7 +189,14 @@ public static class AICombatSense
         _qWorld = server;
     }
 
-    private static float Left(ThreadSafeTimerSimple t, double now)
+    // Shares the cached hostile-enemy query with arena-wide boss readers without creating duplicate ECS queries.
+    internal static EntityQuery EnsureFoeQuery(World server)
+    {
+        Queries(server);
+        return _foeQ;
+    }
+
+    internal static float Left(ThreadSafeTimerSimple t, double now)
     {
         if (!t.isRunning) return -1f;
         try { return math.max(0f, t.GetRemainingTime(now)); } catch { return -1f; }
@@ -469,7 +476,9 @@ public static class AICombatSense
                         st.Me, trs[i].Position, d);
                 // ace247e3 실기 결함 2 (held #5: escaped by the aggro end 15.8 tiles from the take, shot from 12 tiles a second later — the
                 // Shaman was past the sense's 12 tiles, so RangedNear could not see it): a ranged kind is read to RangedSenseTiles
-                if (d > P.SenseTiles && !(d <= P.RangedSenseTiles && RangedKindAt(em, ents[i])) && !bossInRange && !AIBrain.CombatScriptIsGuarding(ents[i]) && !(d <= P.RangedSenseTiles && AIBrain.CombatScriptIsBaseFoe(ents[i]))) continue;
+                bool keepCommitPursuit = d <= P.RangedSenseTiles && AIBrain.CombatScriptIsHeldCommit(ents[i], player, d, now);
+                if (!keepCommitPursuit)
+                    if (d > P.SenseTiles && !(d <= P.RangedSenseTiles && RangedKindAt(em, ents[i])) && !bossInRange && !AIBrain.CombatScriptIsGuarding(ents[i]) && !(d <= P.RangedSenseTiles && AIBrain.CombatScriptIsBaseFoe(ents[i]))) continue;
                 var e = ents[i];
                 if (!AIEnemyFilter.IsHostileEnemy(em, e, player)) continue;
                 int ehp = em.GetComponentData<HealthCD>(e).health;
@@ -598,6 +607,7 @@ public static class AICombatSense
             foreach (var f in st.Foes) if (f.E.Index == st.Measure.LastHitFoe) { f.HitMeAt = now; AIApproachRules.CheckStuckPassHitRelease(f.E, now); }
             if (!st.HurtNow) { st.LastHurtAt = now; st.AddEvent("hitrec"); }   // a recorded hit my health did not show
         }
+        try { AICombatExperience.ObserveCombatSense(em, player, st); } catch { }
     }
 
     // an entity as a number for CombatShotOwners (index and version; 0 none)
@@ -633,10 +643,15 @@ public static class AICombatSense
         return 0L;
     }
 
-    // P2 (3.8): a cell where my walk is slower — the slime floor (groundSlime), walkable water that is not lava [짐작: the multiplier]
+    private static readonly List<TileCD> _groundLayersScratch = new List<TileCD>(8);
+
+    internal static bool IsSlowTop(TileCD top)
+        => top.tileType == PugTilemap.TileType.groundSlime || top.tileType == PugTilemap.TileType.water && top.tileset != 3;
+
+    // Returns whether the top tile at t slows movement (slime floor or shallow water).
     public static bool SlowCell(AITileReader tr, int2 t)
     {
-        try { var top = tr.Top(t); return top.tileType == PugTilemap.TileType.groundSlime || top.tileType == PugTilemap.TileType.water && top.tileset != 3; }
+        try { return IsSlowTop(tr.Top(t)); }
         catch { return false; }
     }
 
@@ -814,17 +829,38 @@ public static class AICombatSense
                 var centre = AIBody.TileOf(st.Me);
                 Dictionary<int2, DoorFact> doors = null;
                 try { doors = AIDoorFacts.InWindowFactsLastByTile(server, centre, g.Half); } catch { }
-                g.Build(st.Me.x, st.Me.z, now, (x, y) =>
+                g.Build(st.Me.x, st.Me.z, now, (int x, int y, out byte cell, out bool slow, out bool lineShut, out bool damageFloor) =>
                 {
                     var t = new int2(x, y);
-                    if (!tr.Walkable(t)) return CombatGround.Tile;
-                    if (doors != null && doors.TryGetValue(t, out var dv)) return dv.IsOpen ? CombatGround.Open : CombatGround.Door;
-                    if (objects != null && objects.Contains(t)) return CombatGround.Object;
-                    return CombatGround.Open;
-                }, (x, y) => SlowCell(tr, new int2(x, y)), (x, y) =>
-                {
-                    tr.Read(new int2(x, y), out var cl);
-                    return cl.ShutsLine;
+                    _groundLayersScratch.Clear();
+                    tr.Read(t, out var cl, _groundLayersScratch);
+                    if (!cl.Walkable)
+                    {
+                        cell = CombatGround.Tile;
+                        slow = false;
+                        lineShut = cl.ShutsLine;
+                        damageFloor = false;
+                        return;
+                    }
+                    if (doors != null && doors.TryGetValue(t, out var dv)) cell = dv.IsOpen ? CombatGround.Open : CombatGround.Door;
+                    else if (objects != null && objects.Contains(t)) cell = CombatGround.Object;
+                    else cell = CombatGround.Open;
+                    lineShut = cell == CombatGround.Object || cell == CombatGround.Door;
+                    slow = false;
+                    damageFloor = false;
+                    if (cell == CombatGround.Open)
+                    {
+                        slow = IsSlowTop(cl.Top);
+                        for (int k = 0; k < _groundLayersScratch.Count; k++)
+                        {
+                            var ly = _groundLayersScratch[k];
+                            if (AIHazardStep.IsDamageFloor((int)ly.tileType, ly.tileset))
+                            {
+                                damageFloor = true;
+                                break;
+                            }
+                        }
+                    }
                 });
             }
         }

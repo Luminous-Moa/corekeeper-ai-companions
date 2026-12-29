@@ -78,10 +78,13 @@ public sealed class CombatEpisode
     public CombatFleeCause FlightKind; public string FlightFoe = "";   // the flight's reason and worst foe name, read when it starts
     // 재확인 G1 (2a 실기 2): the flight's retreat point and whether it was reached — the last leg's rule outlives a restarted skill
     public bool RetreatDone, HasRetreat; public (int x, int y) RetreatTile;
+    public CombatFleeAnchorKind RetreatAnchorKind;
+    public bool RetreatAnchorIsBase, BossEntryReached, LlmGoalReached, OppositeDetourReported;
     public bool BeginFlight(float now, float x, float y, CombatFleeCause kind = CombatFleeCause.Other, string foeName = "")
     {
         if (!Open || FlightOn) return false;   // a restarted skill goes on with the same flight
         FlightOn = true; Fleeing = true; FlightAt = now; FlightX = x; FlightY = y; FlightKind = kind; FlightFoe = foeName ?? ""; FlightPlans = 0; FlightTo = ""; FlightEnd = ""; Flights++; RetreatDone = false; HasRetreat = false; RetreatTile = default;
+        RetreatAnchorKind = CombatFleeAnchorKind.None; RetreatAnchorIsBase = false; BossEntryReached = false; LlmGoalReached = false; OppositeDetourReported = false;
         return true;
     }
     public bool EndFlight(CombatFlightEnd end)
@@ -131,6 +134,7 @@ public sealed class CombatEpisode
         }
         Open = true; FightN = fightN; FoeId = foeId; TakenAt = now; TakeX = x; TakeY = y; Fleeing = false; Fled = false; Escaped = false;
         FlightOn = false; FlightAt = -1f; FlightKind = CombatFleeCause.None; FlightFoe = ""; FlightPlans = 0; Flights = 0; FlightTo = ""; FlightEnd = ""; RetreatDone = false; HasRetreat = false; RetreatTile = default;
+        RetreatAnchorKind = CombatFleeAnchorKind.None; RetreatAnchorIsBase = false; BossEntryReached = false; LlmGoalReached = false; OppositeDetourReported = false;
         Note(now, x, y);
         return true;
     }

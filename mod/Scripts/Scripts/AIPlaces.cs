@@ -78,6 +78,7 @@ public static partial class AIPlaceGoal
         public bool HasLastTarget;
         public int2 LastCenter;
         public float LastArriveR;
+        public bool WalkToDirect;
         public string LastLabel = "";
         public readonly List<int2> LastStands = new List<int2>();
         public int EvalFrame = -1;
@@ -1244,7 +1245,7 @@ public static partial class AIPlaceGoal
         var s = S; var g = AIBrain.Goal;
         s.LastWhyNoWay = false;
         var res = CandidatesNow(server, player, o, curKey);
-        bool running = !string.IsNullOrEmpty(curKey) && (curKey.StartsWith("place", StringComparison.Ordinal) || curKey.StartsWith("dig", StringComparison.Ordinal) || curKey.StartsWith("root:", StringComparison.Ordinal) || curKey.StartsWith("dropwait:", StringComparison.Ordinal));
+        bool running = !string.IsNullOrEmpty(curKey) && (curKey.StartsWith("place", StringComparison.Ordinal) || curKey.StartsWith("dig", StringComparison.Ordinal) || MoveRunState.IsDestFarKey(curKey) || curKey.StartsWith("root:", StringComparison.Ordinal) || curKey.StartsWith("dropwait:", StringComparison.Ordinal));
         bool has = running || res.Exists(c => c.progress);
         bool isGoto = g.kind == GoalKind.Goto;
         if (has || PlacingDone || WaitingForBagTidy || (g.kind != GoalKind.Place && !isGoto && g.kind != GoalKind.Pickup))
@@ -1675,7 +1676,10 @@ public static partial class AIPlaceGoal
         bool lastWhyNoWay = s.LastWhyNoWay;
         s.LastWhy = PlaceNoChoiceFact.Empty; s.LastWhyNoWay = false;
         int before = res.Count;
-        Go(server, player, curKey, t, purpose, res);
+        bool prevDirect = s.WalkToDirect;
+        s.WalkToDirect = true;
+        try { Go(server, player, curKey, t, purpose, res); }
+        finally { s.WalkToDirect = prevDirect; }
         string why = res.Count > before ? "" : (s.LastWhy?.Detail ?? "");
         s.LastWhy = lastWhy; s.LastWhyNoWay = lastWhyNoWay; s.RouteFact = routeFact;
         return why;
@@ -1687,6 +1691,7 @@ public static partial class AIPlaceGoal
     {
         var s = S;
         bool isGoto = AIBrain.Goal.kind == GoalKind.Goto;
+        bool directMove = isGoto || s.WalkToDirect;
         if (t.Stands.Count == 0)
         {
             if (!AIPlaces.DigInOffered(0, isGoto, t.ArriveR)) { s.LastWhy = new PlaceNoChoiceFact(isGoto, PlaceNoChoiceKind.NoStand, $"{t.Label} 둘레에 아는 걸을 수 있는 칸 없음"); s.LastWhyNoWay = true; return; }
@@ -1694,7 +1699,7 @@ public static partial class AIPlaceGoal
             if (dk == curKey) return;
             TunnelPlan dplan = null; string dwhy = "";
             try { dplan = AIBrain.PlanC(server, player, t.Center, out dwhy); } catch (Exception e) { AIPlayerSpikeMod.LogError("place: dig-in plan failed", e); dwhy = e.GetType().Name; }
-            if (!AIBrain.CanUseApproachPlan(dplan))
+            if (!(directMove ? AIBrain.CanUseDirectMovePlan(dplan) : AIBrain.CanUseApproachPlan(dplan)))
             {
                 string rejectWhy = AIBrain.ApproachRouteRejectWhy(dplan, dwhy);
                 s.LastWhy = new PlaceNoChoiceFact(isGoto, PlaceNoChoiceKind.NoStand, AIPlaces.NoStandNoWayText(t.Label, rejectWhy));
@@ -1719,7 +1724,7 @@ public static partial class AIPlaceGoal
             string k = $"dig:{st.x},{st.y}";
             if (k == curKey) return;
             var plan = AIBrain.PlanC(server, player, st, out why);
-            if (!AIBrain.CanUseApproachPlan(plan)) { why = AIBrain.ApproachRouteRejectWhy(plan, why); continue; }
+            if (!(directMove ? AIBrain.CanUseDirectMovePlan(plan) : AIBrain.CanUseApproachPlan(plan))) { why = AIBrain.ApproachRouteRejectWhy(plan, why); continue; }
             var edge = DigEdge(plan);
             string edgeText = EdgeText(plan, edge);
             s.RouteFact = edgeText.Trim();

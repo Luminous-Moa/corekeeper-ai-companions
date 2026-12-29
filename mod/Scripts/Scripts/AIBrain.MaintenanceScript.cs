@@ -284,6 +284,12 @@ public static partial class AIBrain
         if (!_mtsRuns.TryGetValue(AIAgent.Cur.Id ?? "", out var run)) return;
         if (!MaintenanceScriptGoal || string.IsNullOrEmpty(s.Key) || run.St == null || run.GoalRev != AIGoals.GoalRevision) return;
 
+        if (s is EatSkill mtEs)
+        {
+            if (!mtEs.Consumed) run.St.RollbackUnappliedEat(s.Key);
+            else run.St.ClearEatCommit();
+            if (mtEs.FailedByCooldown) { run.St.ClearCommit(); return; }
+        }
         int endStatus = s.Status == SkillStatus.Done ? 0 : s.Status == SkillStatus.Failed ? 1 : 2;
         bool walkFailure = s.Walk?.Owns(s.Reason) == true;
         try { run.St.NoteEnd(s.Key, endStatus, s.Reason, now, MaintenanceScriptParams.For(AIAgent.Cur.Id), walkFailure); }

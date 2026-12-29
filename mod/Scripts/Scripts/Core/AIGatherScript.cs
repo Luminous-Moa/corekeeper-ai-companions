@@ -69,7 +69,7 @@ public sealed class GatherScriptParams : MoveScriptParams
     public float Q2StartSeconds = 2f, Q2LeftTiles = 4f;   // while a goal target runs: only after this long, and only with more than this left to it (3-2)
 
     public static readonly GatherScriptParams Default = new GatherScriptParams();
-    public static GatherScriptParams For(string memberId) => Default;
+    public static GatherScriptParams For(string memberId) => CombatRetreatStepHook.Apply(memberId, Default);
 }
 
 // 폭발 벽 2차 C5 (F4), 반영 2: per cluster key the R6x picks of the last DetonateWindow seconds and the leave-out after a
@@ -132,6 +132,7 @@ public sealed class GatherFacts : MoveFacts
     public float AimedEnemy = -1f;
     public int GoalLeft = -1, Downs;
     public string HandMore = "";
+    public FightSpotParams FightSpotParams;
     // 채집 얻음 셈 (have-fix, 2026-11-13; have-drop.md): GoalCount is the sum of the counted items (the step's item and the
     // materials the build wants now), so it fell when a material stopped being short and left the set. 'Gained' reads
     // the items one by one instead (GoalHave): GoalBag the bag's counts by item (the wiring: the whole bag), GoalItems the
@@ -922,7 +923,7 @@ public sealed partial class GatherScriptState : MoveScriptState
         bool UsableNoSpot(GatherRow r) => (!r.Explosive || DetonateUsable(r, now)) && !Excluded(r.ExKey, now) && !(f.StallObjects && (MemberStalled(r, now) || CellStalled(r, now))) && !(running && r.Key == f.RunningKey) && WayOk(r) && (!r.InHotZone || r.Kind == "retreat");
         // the places fled (the member's Fled records): a row with a place whose way from here passes one is left out while its gate
         // is shut or its deferral runs (AIWayMemory.AskFled, the move rules' one judgement); the gate of this look reads R3's foods
-        var FP = FightSpotParams.Default; bool gate = false;
+        var FP = f.FightSpotParams ?? FightSpotParams.Default; bool gate = false;
         bool Placed(GatherRow r) => r.Kind == "explore" || r.Kind == "travel_turn" || r.HasPos;
         bool ToHome(GatherRow r) => r.Kind != "explore" && r.Kind != "travel_turn" && Way.Home(r.X, r.Y);   // an exit goes on from its place
         string SpotOut(GatherRow r) => Way.FledSpots.Count == 0 || !Placed(r) || ToHome(r) ? "" : (Way.AskFled(WayChooser.Code, false, f.X, f.Y, r.X, r.Y, gate, now, FP, out string sw, r.Route).Skip ? sw : "");

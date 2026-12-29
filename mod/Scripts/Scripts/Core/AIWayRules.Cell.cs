@@ -30,6 +30,7 @@ public static partial class AIWayRules
     }
 
     public const int AvoidDetourCost = 200;
+    public const int DamageFloorStepCost = 8;
 
     // Per-tile detour penalty inside an avoid circle (0 outside or when stepping strictly outward from inside).
     public static int AvoidTilePenalty(int zx, int zy, int zr, int x, int y, float startX, float startY)

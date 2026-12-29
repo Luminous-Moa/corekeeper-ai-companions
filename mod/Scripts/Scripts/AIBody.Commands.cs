@@ -534,6 +534,29 @@ public static partial class AIBody
                 // TEST ONLY (치트명령-이식 추가 범위): freeze calls and automatic actions / teleport (AITestControl)
                 AITestControl.Command(server, player, arg, parts);
                 break;
+            case "bossstate":
+            {
+                BossCombatStatus bs;
+                bool hasStatus = parts.Length >= 3
+                    ? AICombatBossRead.TryGetActiveBossStatusForAgent(parts[2], out bs)
+                    : AICombatBossRead.TryGetActiveBossStatus(out bs);
+                bool hasEntry = AICombatBossRead.TryGetBossEntryTile(out var be);
+                float potCd = AICombatBossRead.HealingPotionCooldownLeft(server, player);
+                string msg = hasStatus
+                    ? $"status=1 boss={bs.BossName}({(int)bs.BossId}) hp={bs.Hp}/{bs.MaxHp}({bs.HpPct:F2}) elapsed={bs.ElapsedSec:F1}s pots={bs.InstantHealPotionsLeft} potCd={potCd:F2}s downs={bs.ConsecutiveDowns} src={bs.AllowSource} inArena={bs.InArena} arena=({bs.ArenaTile.x},{bs.ArenaTile.y}) hasEntry={bs.HasEntryTile} entry=({bs.EntryTile.x},{bs.EntryTile.y}) apiEntry={hasEntry}({be.x},{be.y})"
+                    : $"status=0 potCd={potCd:F2}s apiEntry={hasEntry}({be.x},{be.y})";
+                AIPlayerSpikeMod.Log("TEST-ONLY bossstate " + msg);
+                AIPlayerSpikeMod.Reply("[시험용] bossstate " + msg);
+                break;
+            }
+            case "bossretreat":
+            {
+                string why = parts.Length >= 3 ? string.Join(" ", parts, 2, parts.Length - 2) : "testcmd";
+                bool ok = AICombatBossRead.MarkExplicitRetreat(why);
+                AIPlayerSpikeMod.Log($"TEST-ONLY bossretreat ok={ok} why={why}");
+                AIPlayerSpikeMod.Reply($"[시험용] bossretreat ok={ok} why={why}");
+                break;
+            }
             case "buff":
             {
                 // TEST ONLY: give the AI a condition the way the game does (NewConditionsBuffer, e.g. AttackSystem.cs:1231),
@@ -685,7 +708,7 @@ public static partial class AIBody
             case "hunger": case "baseprobe": case "edge": case "basearea": case "baseplan":
             case "placetile": case "placetilearea": case "removetile": case "removetilearea": case "spawn":
             case "hold": case "tp":
-            case "equip": case "fill": case "hand": case "nodeath": case "invincible": case "chestscan": case "maintcost": case "salvput": case "gearset": case "maintlost":
+            case "equip": case "fill": case "hand": case "nodeath": case "invincible": case "chestscan": case "maintcost": case "salvput": case "gearset": case "maintlost": case "bossstate": case "bossretreat":
             case "detonate": case "detprobe": case "rprobe": case "qsprobe":
                 return true;
         }

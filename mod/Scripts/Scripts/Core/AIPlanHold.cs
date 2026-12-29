@@ -73,7 +73,7 @@ public sealed partial class AIPlanQueue
         Restore();
         RestartStep = Current;
         RestartDone = done;
-        if (done > 0 && Current != null && Current.Do == "use")
+        if (done > 0 && Current != null && Current.CarriesDone)
             Current.UseDone = System.Math.Max(Current.UseDone, done);
     }
 

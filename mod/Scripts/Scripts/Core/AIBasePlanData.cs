@@ -92,6 +92,41 @@ public sealed class BasePlanPatch
     public Dictionary<string, object> Extra;
 }
 
+public sealed class BasePlanFarmExpand
+{
+    public int NeedTiles;
+    public readonly List<string> PreferGrounds = new List<string>();
+    public string Why = "";
+    public bool Asked;
+    public Dictionary<string, object> Extra;
+}
+
+public sealed class BasePlanFarmDeepReq
+{
+    public string Member = "";
+    public long At;
+    public string Why = "";
+    public Dictionary<string, object> Extra;
+}
+
+public sealed class BasePlanFarmDeep
+{
+    public long LastRunUnix;
+    public long LastAttemptMaxAt;
+    public readonly SortedDictionary<string, long> Applied = new SortedDictionary<string, long>(StringComparer.Ordinal);
+    public readonly List<BasePlanFarmDeepReq> Pending = new List<BasePlanFarmDeepReq>();
+    public Dictionary<string, object> Extra;
+}
+
+public sealed class BasePlanFarmExpandBlock
+{
+    public bool Blocked;
+    public string Why = "";
+    public bool DigOff;
+    public int Pick;
+    public Dictionary<string, object> Extra;
+}
+
 public sealed class BasePlanFarm
 {
     public long Unix;
@@ -107,6 +142,11 @@ public sealed class BasePlanFarm
     // ground fix digs and fills. Written only when there is one ("beds", "fixes")
     public readonly List<FarmBed> Beds = new List<FarmBed>();
     public readonly List<FarmBedFix> Fixes = new List<FarmBedFix>();
+    public BasePlanFarmExpand Expand;
+    public string ZoneCoordHash = "";
+    public int ZoneTileCount;
+    public string LastF10Hash = "";
+    public readonly List<string> LastWarnings = new List<string>();
     public Dictionary<string, object> Extra;
     // review-b11 확인 5: a same point design moved the farm zones — the patches were dropped (the zone for every crop) and the ground
     // fit is made again at the next farm goal read (AIBasePlan.FarmPlanAt → AIBasePlanFlow.RefitFarm). Not written: after a restart the
@@ -365,6 +405,8 @@ public sealed class BasePlanRecord
     // turn 1 of the same judgement keeps the members' holds (AIBasePlanPlace)
     public int JudgeId;
     public BasePlanFarm Farm;                                    // null: no farm plan yet
+    public BasePlanFarmDeep FarmDeep;                            // null: no deep farm request state yet
+    public BasePlanFarmExpandBlock FarmExpandBlock;              // null: farm expansion not blocked
     public readonly List<BasePlanSignal> Signals = new List<BasePlanSignal>();
     public readonly List<BasePlanDig> Digs = new List<BasePlanDig>();
     public readonly List<BasePlanGround> Grounds = new List<BasePlanGround>();
@@ -583,6 +625,20 @@ public sealed class AIBasePlanSet
                 }
                 sb.Append(']');
             }
+            if (f.Expand != null)
+            {
+                var ex = f.Expand;
+                sb.Append(",\"expand\":{\"need_tiles\":").Append(I(ex.NeedTiles))
+                  .Append(",\"prefer_grounds\":").Append(ExpJson.Arr(ex.PreferGrounds))
+                  .Append(",\"why\":").Append(ExpJson.S(ex.Why));
+                if (ex.Asked) sb.Append(",\"asked\":true");
+                BPJson.Extra(sb, ex.Extra);
+                sb.Append('}');
+            }
+            if (!string.IsNullOrEmpty(f.ZoneCoordHash)) sb.Append(",\"zone_coord_hash\":").Append(ExpJson.S(f.ZoneCoordHash));
+            if (f.ZoneTileCount > 0) sb.Append(",\"zone_tile_count\":").Append(I(f.ZoneTileCount));
+            if (!string.IsNullOrEmpty(f.LastF10Hash)) sb.Append(",\"last_f10_hash\":").Append(ExpJson.S(f.LastF10Hash));
+            if (f.LastWarnings.Count > 0) sb.Append(",\"last_warnings\":").Append(ExpJson.Arr(f.LastWarnings));
             BPJson.Extra(sb, f.Extra); sb.Append('}');
         }
         sb.Append(",\n \"signals\":[");
@@ -640,6 +696,40 @@ public sealed class AIBasePlanSet
         sb.Append(",\"warnings\":").Append(ExpJson.Arr(b.Warnings));
         BasePlanMoveJson.WriteRecord(sb, b);   // ②단계 N1: moves · asks · asked_objects, only when not empty
         WidenJson.WriteRecord(sb, b);          // 기지 넓히기 1차 X1: door_wait · door_store, only when not empty
+        if (b.FarmDeep != null && (b.FarmDeep.LastRunUnix > 0 || b.FarmDeep.LastAttemptMaxAt > 0 || b.FarmDeep.Applied.Count > 0 || b.FarmDeep.Pending.Count > 0 || b.FarmDeep.Extra != null))
+        {
+            var fd = b.FarmDeep;
+            sb.Append(",\n \"farm_deep\":{\"last_run_unix\":").Append(L(fd.LastRunUnix));
+            if (fd.LastAttemptMaxAt > 0) sb.Append(",\"last_attempt_max_at\":").Append(L(fd.LastAttemptMaxAt));
+            sb.Append(",\"applied\":{");
+            bool firstApp = true;
+            foreach (var kv in fd.Applied)
+            {
+                if (!firstApp) sb.Append(',');
+                firstApp = false;
+                sb.Append(ExpJson.S(kv.Key)).Append(':').Append(L(kv.Value));
+            }
+            sb.Append("},\"pending\":[");
+            for (int i = 0; i < fd.Pending.Count; i++)
+            {
+                var p = fd.Pending[i];
+                sb.Append(i > 0 ? "," : "").Append("{\"member\":").Append(ExpJson.S(p.Member)).Append(",\"at\":").Append(L(p.At)).Append(",\"why\":").Append(ExpJson.S(p.Why));
+                BPJson.Extra(sb, p.Extra);
+                sb.Append('}');
+            }
+            sb.Append(']');
+            BPJson.Extra(sb, fd.Extra);
+            sb.Append('}');
+        }
+        if (b.FarmExpandBlock != null && (b.FarmExpandBlock.Blocked || b.FarmExpandBlock.Extra != null))
+        {
+            var eb = b.FarmExpandBlock;
+            sb.Append(",\n \"farm_expand_blocked\":{\"blocked\":").Append(eb.Blocked ? "true" : "false").Append(",\"why\":").Append(ExpJson.S(eb.Why));
+            if (eb.DigOff) sb.Append(",\"dig_off\":true");
+            if (eb.Pick > 0) sb.Append(",\"pick\":").Append(I(eb.Pick));
+            BPJson.Extra(sb, eb.Extra);
+            sb.Append('}');
+        }
         BPJson.Extra(sb, b.Extra);
         sb.Append('}');
     }
@@ -727,7 +817,7 @@ public sealed class AIBasePlanSet
         s.PrefSeq = Math.Min(AIBasePlanPrefs.MaxSeq, Math.Max(s.PrefSeq, maxIdNum));
     }
 
-    static readonly string[] RecordKeys = { "base", "gen", "source", "by", "unix", "prompt_rev", "input", "area_rev", "area_source", "zones", "slots", "rows", "farm_plan", "signals", "digs", "grounds", "walls_seen", "warnings", "moves", "asks", "asked_objects", "moves_left", "p7", "door_wait", "door_store", "members0" };
+    static readonly string[] RecordKeys = { "base", "gen", "source", "by", "unix", "prompt_rev", "input", "area_rev", "area_source", "zones", "slots", "rows", "farm_plan", "farm_deep", "farm_expand_blocked", "signals", "digs", "grounds", "walls_seen", "warnings", "moves", "asks", "asked_objects", "moves_left", "p7", "door_wait", "door_store", "members0" };
 
     static BasePlanRecord ReadRecord(Dictionary<string, object> b, List<string> w, string at)
     {
@@ -802,6 +892,16 @@ public sealed class AIBasePlanSet
         }
         BasePlanMoveJson.ReadRecord(b, r, w, at);   // ②단계 N1: moves · asks · asked_objects (each out of shape dropped alone), then the for_move read safety
         WidenJson.ReadRecord(b, r, w, at);          // 기지 넓히기 1차 X1: door_wait · door_store (each out of shape dropped alone)
+        if (b.TryGetValue("farm_deep", out var fdv) && fdv != null)
+        {
+            if (fdv is Dictionary<string, object> fdd) r.FarmDeep = ReadFarmDeep(fdd, w, at);
+            else w.Add($"{at}: farm_deep이 객체가 아님 — 버림");
+        }
+        if (b.TryGetValue("farm_expand_blocked", out var febv) && febv != null)
+        {
+            if (febv is Dictionary<string, object> febd) r.FarmExpandBlock = ReadFarmExpandBlock(febd, w, at);
+            else w.Add($"{at}: farm_expand_blocked가 객체가 아님 — 버림");
+        }
         return r;
     }
 
@@ -851,7 +951,7 @@ public sealed class AIBasePlanSet
 
     static BasePlanFarm Farm(Dictionary<string, object> d, List<string> w, string at)
     {
-        var f = new BasePlanFarm { By = ExpJson.GetS(d, "by"), InputHash = ExpJson.GetS(d, "input_hash"), Why = ExpJson.GetS(d, "why"), Extra = BPJson.Unknown(d, "unix", "by", "prompt_rev", "input_hash", "crops", "total", "keep_seeds", "why", "patches", "seen", "beds", "fixes", "f7_asked") };   // f7_asked: not read — left out when written again
+        var f = new BasePlanFarm { By = ExpJson.GetS(d, "by"), InputHash = ExpJson.GetS(d, "input_hash"), Why = ExpJson.GetS(d, "why"), Extra = BPJson.Unknown(d, "unix", "by", "prompt_rev", "input_hash", "crops", "total", "keep_seeds", "why", "patches", "seen", "beds", "fixes", "expand", "zone_coord_hash", "zone_tile_count", "last_f10_hash", "last_warnings", "f7_asked") };   // f7_asked: not read — left out when written again
         at += " farm_plan";
         f.Unix = LongOr(d, "unix", w, at); f.PromptRev = IntOr(d, "prompt_rev", w, at); f.Total = IntOr(d, "total", w, at);
         foreach (var o in List(d, "crops", w, at))
@@ -893,7 +993,93 @@ public sealed class AIBasePlanSet
             if (!(o is Dictionary<string, object> fd) || !Int(fd, "x", out int fx) || !Int(fd, "y", out int fy) || ExpJson.GetS(fd, "to") == "") { w.Add($"{at}: fixes 한 칸이 틀림 — 버림"); continue; }
             f.Fixes.Add(new FarmBedFix(fx, fy, ExpJson.GetS(fd, "was"), ExpJson.GetS(fd, "to"), ExpJson.GetS(fd, "seed")));
         }
+        if (d.TryGetValue("expand", out var ev) && ev != null)
+        {
+            if (ev is Dictionary<string, object> ed && Int(ed, "need_tiles", out int nt) && nt >= 1 && nt <= 400
+                && (!ed.TryGetValue("prefer_grounds", out var pgv) || pgv == null || pgv is List<object>)
+                && (!ed.TryGetValue("why", out var ewv) || ewv == null || ewv is string)
+                && (!ed.TryGetValue("asked", out var eav) || eav == null || eav is bool))
+            {
+                var ex = new BasePlanFarmExpand
+                {
+                    NeedTiles = nt,
+                    Why = ExpJson.GetS(ed, "why"),
+                    Asked = ed.TryGetValue("asked", out var av) && av is bool ab && ab,
+                    Extra = BPJson.Unknown(ed, "need_tiles", "prefer_grounds", "why", "asked"),
+                };
+                foreach (var pg in ExpJson.GetSA(ed, "prefer_grounds"))
+                {
+                    string t = (pg ?? "").Trim();
+                    if (t != "" && !ex.PreferGrounds.Contains(t)) ex.PreferGrounds.Add(t);
+                }
+                f.Expand = ex;
+            }
+            else w.Add($"{at}: expand가 틀림 — 버림");
+        }
+        f.ZoneCoordHash = StrOr(d, "zone_coord_hash", w, at);
+        f.ZoneTileCount = Math.Max(0, IntOr(d, "zone_tile_count", w, at));
+        f.LastF10Hash = StrOr(d, "last_f10_hash", w, at);
+        if (d.TryGetValue("last_warnings", out var lwv) && lwv != null)
+        {
+            if (lwv is List<object>) f.LastWarnings.AddRange(ExpJson.GetSA(d, "last_warnings"));
+            else w.Add($"{at}: last_warnings가 목록이 아님 — 버림");
+        }
         return f;
+    }
+
+    static BasePlanFarmDeep ReadFarmDeep(Dictionary<string, object> d, List<string> w, string at)
+    {
+        at += " farm_deep";
+        var fd = new BasePlanFarmDeep
+        {
+            LastRunUnix = Math.Max(0, LongOr(d, "last_run_unix", w, at)),
+            LastAttemptMaxAt = Math.Max(0, LongOr(d, "last_attempt_max_at", w, at)),
+            Extra = BPJson.Unknown(d, "last_run_unix", "last_attempt_max_at", "applied", "pending"),
+        };
+        if (d.TryGetValue("applied", out var av) && av != null)
+        {
+            if (av is Dictionary<string, object> am)
+            {
+                foreach (var kv in am)
+                {
+                    if (kv.Value is double dv && dv >= 0 && dv == Math.Floor(dv)) fd.Applied[kv.Key] = (long)dv;
+                    else w.Add($"{at}: applied['{kv.Key}']가 음이 아닌 정수가 아님 — 버림");
+                }
+            }
+            else w.Add($"{at}: applied가 객체가 아님 — 버림");
+        }
+        foreach (var o in List(d, "pending", w, at))
+        {
+            if (!(o is Dictionary<string, object> pd) || ExpJson.GetS(pd, "member") == "" || !OptLong(pd, "at", out long pat) || pat <= 0
+                || pd.TryGetValue("why", out var wv) && wv != null && !(wv is string))
+            {
+                w.Add($"{at}: pending 한 칸이 틀림 — 버림");
+                continue;
+            }
+            fd.Pending.Add(new BasePlanFarmDeepReq
+            {
+                Member = ExpJson.GetS(pd, "member"),
+                At = pat,
+                Why = ExpJson.GetS(pd, "why"),
+                Extra = BPJson.Unknown(pd, "member", "at", "why"),
+            });
+        }
+        return fd;
+    }
+
+    static BasePlanFarmExpandBlock ReadFarmExpandBlock(Dictionary<string, object> d, List<string> w, string at)
+    {
+        at += " farm_expand_blocked";
+        bool blocked = d.TryGetValue("blocked", out var bv) && bv is bool bb && bb;
+        bool digOff = d.TryGetValue("dig_off", out var dv) && dv is bool db && db;
+        return new BasePlanFarmExpandBlock
+        {
+            Blocked = blocked,
+            Why = StrOr(d, "why", w, at),
+            DigOff = digOff,
+            Pick = Math.Max(0, IntOr(d, "pick", w, at)),
+            Extra = BPJson.Unknown(d, "blocked", "why", "dig_off", "pick"),
+        };
     }
 
     static BasePlanDig Dig(object o)

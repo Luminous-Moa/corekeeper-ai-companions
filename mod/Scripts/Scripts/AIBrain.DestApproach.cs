@@ -121,7 +121,7 @@ public static partial class AIBrain
     internal static bool DestApproachOwnsSkill(AISkill s)
     {
         if (s == null || string.IsNullOrEmpty(s.Key) || !DestApproachOwnsBody) return false;
-        if (MoveRunState.DestWalkKey(s.Key)) return true;
+        if (MoveRunState.DestWalkKey(s.Key) || MoveRunState.IsDestFarKey(s.Key)) return true;
         return _msRuns.TryGetValue(AIAgent.Cur?.Id ?? "", out var run) && run.St != null && run.GoalRev == AIGoals.GoalRevision && run.St.CommitRunKey == s.Key;
     }
 
@@ -150,6 +150,7 @@ public static partial class AIBrain
         string id = AIAgent.Cur?.Id ?? "";
         if (_destApproach.TryGetValue(id, out var st)) st.Clear();
         _destApproachChestPin.Remove(id);
+        AIMoveTacticClient.AbortForCurrent();
     }
 
     internal static void SetDestApproachChestPin(int goalRev, int2 tile)
@@ -208,6 +209,7 @@ public static partial class AIBrain
         if (!DestApproachWalkOnlyForBody) return;
         var cur = AIBody.PeekCurrent();
         if (cur == null || cur.Status != SkillStatus.Running || cur.IsWalkOnly || cur.UserCommand) return;
+        if (cur is BreakSkill grBk && grBk.IsGrave) return;
         string key = cur.Key ?? "";
         bool canDig = cur.CanDigOrFill || MoveRunState.DestWalkKey(key) || key.StartsWith("follow:", StringComparison.Ordinal);
         if (!canDig) return;
@@ -238,14 +240,18 @@ public static partial class AIBrain
         }
         var st = GetDestApproachState();
         int rev = AIGoals.GoalRevision;
+        string prevTarget = st.Active && st.GoalRev == rev ? (st.TargetKey ?? "") : "";
         float distNow = TryDestApproachDist(server, player, request.X, request.Y);
         bool active = AIDestApproachRules.ActivateRequest(st, rev, area.Id, in request, distNow, out bool entered, out bool reentryExhausted, replanPending: IsDestApproachReplanPending());
         if (reentryExhausted)
         {
+            AIMoveTacticClient.AbortForCurrent();
             AIPlayerSpikeMod.Log($"DEST-APPROACH reentry-exhausted: area={area.Id} goal='{Goal?.Text}' target={request.TargetKey} rev={rev}");
             return false;
         }
         if (!active) return false;
+        if (entered || !string.Equals(prevTarget, st.TargetKey ?? "", StringComparison.Ordinal))
+            AIMoveTacticClient.AbortForCurrent();
         if (st.WalkOnly) StopNonWalkOnlySkillForDestApproach(server, player);
         if (entered)
         {
@@ -280,6 +286,7 @@ public static partial class AIBrain
             return false;
         string prevTarget = st.TargetKey;
         if (!AIDestApproachRules.Handback(st, rev, targetKey)) return false;
+        AIMoveTacticClient.AbortForCurrent();
         AIPlayerSpikeMod.Log($"DEST-APPROACH off: reason=handback-request area={area.Id} goal='{Goal?.Text}' target={prevTarget} rev={rev}");
         return true;
     }
@@ -292,12 +299,13 @@ public static partial class AIBrain
         var area = FindOwningDestApproachArea();
         if (area == null)
         {
-            if (st.GoalRev != rev) { st.Clear(); st.GoalRev = rev; }
+            if (st.GoalRev != rev) { st.Clear(); st.GoalRev = rev; AIMoveTacticClient.AbortForCurrent(); }
             else if (st.Active)
             {
                 string prevArea = st.AreaId;
                 string prevKey = st.TargetKey;
                 AIDestApproachRules.Deactivate(st);
+                AIMoveTacticClient.AbortForCurrent();
                 AIPlayerSpikeMod.Log($"DEST-APPROACH off: reason=area-lost area={prevArea} goal='{Goal?.Text}' target={prevKey} rev={rev}");
             }
             return;
@@ -326,8 +334,12 @@ public static partial class AIBrain
 
         float distNow = probe.Eligible ? TryDestApproachDist(server, player, probe.X, probe.Y, o) : -1f;
         bool was = st.Active;
+        string prevActiveKey = was && st.GoalRev == rev ? (st.TargetKey ?? "") : "";
         bool alreadyExhausted = !string.IsNullOrEmpty(probe.TargetKey) && st.GoalRev == rev && st.ExhaustedKeys.Contains(probe.TargetKey);
         bool nowOn = AIDestApproachRules.BeginBuild(st, rev, area.Id, in probe, distNow, out bool entered, out bool handedBack, out bool reentryExhausted, replanPending: IsDestApproachReplanPending());
+        if (entered || handedBack || reentryExhausted || nowOn != was
+            || (nowOn && !string.Equals(prevActiveKey, st.TargetKey ?? "", StringComparison.Ordinal)))
+            AIMoveTacticClient.AbortForCurrent();
         if (nowOn && st.WalkOnly)
             StopNonWalkOnlySkillForDestApproach(server, player);
         if (reentryExhausted)
@@ -472,6 +484,11 @@ public static partial class AIBrain
 
     internal static bool CanUseApproachPlan(TunnelPlan plan)
         => plan != null && AIDestApproachRules.CanUseApproachRoute(true, plan.partial, plan.ShutLeg, plan.noCloser, plan.FrontAtEdge, plan.nearFront);
+
+    internal static bool CanUseDirectMovePlan(TunnelPlan plan)
+        => plan != null && AIDestApproachRules.CanUseDirectMoveRoute(
+            true, plan.partial, plan.ShutLeg, plan.noCloser, plan.FrontAtEdge, plan.nearFront,
+            plan.front.Unseen || plan.front.UnseenFound);
 
     internal static string ApproachRouteRejectWhy(TunnelPlan plan, string fallbackWhy)
         => AIDestApproachRules.FormatRouteRejectWhy(plan != null, plan != null && plan.noCloser, plan != null && plan.ShutLeg, plan?.frontWords, fallbackWhy);

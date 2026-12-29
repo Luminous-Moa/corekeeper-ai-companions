@@ -21,7 +21,7 @@ public static partial class AIPlanner
             view.Progress.Add(ReadCoopProgress(server, req, req.ById, memberId, hasMePos, myPos));
             foreach (string id in peers)
             {
-                if (memberId != req.ById && memberId != id) continue;
+                if (req.Kind != CoopKind.Escort && memberId != req.ById && memberId != id) continue;
                 view.Progress.Add(ReadCoopProgress(server, req, id, memberId, hasMePos, myPos));
             }
         }
@@ -66,14 +66,18 @@ public static partial class AIPlanner
 
             bool isSelf = string.Equals(id, viewerId, StringComparison.Ordinal);
             bool alive = true;
-            if (TryReadMemberSpatial(server, id, out float3 peerPos, out alive) && !isSelf)
+            if (TryReadMemberSpatial(server, id, out float3 peerPos, out alive))
             {
-                result.At = AIPlaces.TileId((int)math.round(peerPos.x), (int)math.round(peerPos.z));
-                if (hasViewerPos)
+                result.InBase = AIShare.InSharedBase((int)math.round(peerPos.x), (int)math.round(peerPos.z));
+                if (!isSelf)
                 {
-                    float d = math.distance(viewerPos.xz, peerPos.xz);
-                    if (!float.IsNaN(d) && !float.IsInfinity(d))
-                        result.Dist = (int)math.round(d);
+                    result.At = AIPlaces.TileId((int)math.round(peerPos.x), (int)math.round(peerPos.z));
+                    if (hasViewerPos)
+                    {
+                        float d = math.distance(viewerPos.xz, peerPos.xz);
+                        if (!float.IsNaN(d) && !float.IsInfinity(d))
+                            result.Dist = (int)math.round(d);
+                    }
                 }
             }
 

@@ -21,6 +21,7 @@ public sealed class FightSpotParams
     public float DeferSeconds = 120f;   // the second flight (and a boss's or unwinnable foe's first) leaves the spot out this long before the gate
     public float EarlyDeferSeconds = 60f;   // first flight after early (<10s) one-hit flee or full-HP <=2-hit foe
     public float GateHp = 0.8f;         // the gate's top
+    public float GateFullHp = 0.95f;    // full-recovery bypass: opens the gate even while HoT or recovery wait remains
     public float GateHpLow = 0.5f;      // the gate with no food the no-waste rule eats — the Careful end (StepScriptParams.FleeHpEnd)
     public int MaxSpots = 8;
     public static readonly FightSpotParams Default = new FightSpotParams();
@@ -133,7 +134,8 @@ public sealed partial class AIWayMemory
     // the words to say upward for the last second-or-later flight, once ("" none); dropped when that spot is gone
     // (expired, cleared by a kill, pushed out) so they are never said for a spot that no longer holds
     bool SayHolds => _say != "" && _saySpot != null && _saySpot.Live;
-    public string TakeSay() { string s = SayHolds ? _say : ""; _say = ""; _saySpot = null; return s; }
+    public string TakeSay(out int spotId) { spotId = SayHolds ? _saySpot.Id : -1; string s = SayHolds ? _say : ""; _say = ""; _saySpot = null; return s; }
+    public string TakeSay() => TakeSay(out _);
     public bool HasSay => SayHolds;
 
     // Evaluates the recovery gate for the current build using actual HP, active HoT, recovery-wait state, and R3 healing food fit.
@@ -189,6 +191,8 @@ public sealed partial class AIWayMemory
 
     public static bool GateOpen(float hpFrac, bool noFitFood, bool hotRunning, bool recoveryWait, bool hasHealFood, FightSpotParams P)
     {
+        float fullHp = Math.Max(P.GateFullHp, Math.Max(P.GateHp, P.GateHpLow));
+        if (hpFrac >= fullHp - 1e-4f) return true;
         if (hotRunning) return false;
         if (recoveryWait && hasHealFood) return false;
         return hpFrac >= P.GateHp - 1e-4f || noFitFood && hpFrac >= P.GateHpLow - 1e-4f;
@@ -331,6 +335,25 @@ public sealed partial class AIWayMemory
             zones.Add((fl.X, fl.Y, F.Tiles));
         }
         return zones;
+    }
+
+    // Returns integer avoid circles for every currently active fled spot (matching OutWhy != ""), including spots the character stands inside.
+    public (int x, int y, int r)[] ActiveFledAvoidZones(float now, float meX, float meY, bool gateNow, FightSpotParams F)
+    {
+        if (_fled.Count == 0) return Array.Empty<(int x, int y, int r)>();
+        var fp = F ?? FightSpotParams.Default;
+        int rad = (int)Math.Ceiling(fp.Tiles) + 1;
+        List<(int x, int y, int r)> zones = null;
+        for (int i = 0; i < _fled.Count; i++)
+        {
+            var s = _fled[i];
+            var fl = s.Ev.Fled;
+            if (now - fl.LastAt > fp.LifeSeconds) continue;
+            if (OutWhy(s, now, gateNow) == "") continue;
+            if (zones == null) zones = new List<(int x, int y, int r)>(_fled.Count);
+            zones.Add(((int)Math.Round(fl.X), (int)Math.Round(fl.Y), rad));
+        }
+        return zones == null ? Array.Empty<(int x, int y, int r)>() : zones.ToArray();
     }
 
     // Checks whether target lies inside a live deferred lethal fled zone (Unwinnable or Boss) while this character

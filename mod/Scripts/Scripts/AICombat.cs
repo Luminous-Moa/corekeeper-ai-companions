@@ -56,6 +56,7 @@ public static partial class AIVitals
         public readonly Dictionary<ObjectID, (int sum, int n)> _taken = new Dictionary<ObjectID, (int, int)>();
         public readonly Dictionary<ObjectID, (int ok, int n)> _away = new Dictionary<ObjectID, (int, int)>();
         public readonly Dictionary<ObjectID, float> _ate = new Dictionary<ObjectID, float>();
+        public float _lastInstantPotionAteAt = -999f; public readonly List<DeferredEatHealth> _pendingEatHealth = new List<DeferredEatHealth>(4);
         public readonly Dictionary<ObjectID, (int before, int after, float t)> _ateHp = new Dictionary<ObjectID, (int, int, float)>();   // 사실 수정 2026-11-09 (검수 고칠 것-2: when)
         public readonly Dictionary<ObjectID, (int gapMs, int gapN, float lastT)> _takenGap = new Dictionary<ObjectID, (int, int, float)>();
         public long _downsLen = -1; public readonly Dictionary<ObjectID, int> _downsNear = new Dictionary<ObjectID, int>();
@@ -162,7 +163,7 @@ public static partial class AIVitals
     public static void NoteAway(ObjectID enemy, bool reached) { _away.TryGetValue(enemy, out var a); a.n++; if (reached) a.ok++; _away[enemy] = a; AIMemory.MarkDirty(); }
     // Last time a healing item was eaten (kind -> time), for "an effect is still running" facts.
     private static Dictionary<ObjectID, float> _ate => S._ate;
-    public static void NoteAte(ObjectID id, float now) { _ate[id] = now; }
+    public static void NoteAte(ObjectID id, float now, bool isInstantPotion = false) { _ate[id] = now; if (isInstantPotion) S._lastInstantPotionAteAt = now; }
     // 검수 낮-9 (2026-11-16): seconds since any food was last eaten (-1: none) — the combat script waits for the buff of an eat
     // just done (AICombatDecide.EatJustAte)
     public static float LastAteAgo(float now) { float best = -1f; foreach (var t in _ate.Values) if (now >= t && (best < 0f || now - t < best)) best = now - t; return best; }
@@ -219,7 +220,7 @@ public static partial class AIVitals
         if (S.HelpSaid.Count > 0) AIPlayerSpikeMod.Log($"GRAVE: {S.HelpSaid.Count} say(s) near a help grave still being judged are dropped (the connection ends; not counted)");
         S.HelpSaid.Clear();
         S._hpSeen = -1;
-        S._hpSince = 0f;
+        S._hpSince = 0f; S._lastInstantPotionAteAt = -999f; S._pendingEatHealth.Clear();
     }
 
     // 잃은 광석 검수 1-2 (impl-1-review.md 고치면 좋음 2): a down whose loss is not counted yet (from the down to the stand-up
@@ -545,7 +546,7 @@ public static partial class AIVitals
         var em = server.EntityManager;
         if (!em.Exists(player) || !em.HasComponent<HealthCD>(player)) return;
         var h = em.GetComponentData<HealthCD>(player);
-        TrackHp(h.health, now);
+        TrackHp(h.health, now); PumpDeferredEatHealth(server, player, h.health, now);
         int hunger = em.HasComponent<HungerCD>(player) ? em.GetComponentData<HungerCD>(player).hunger : -1;
         float3 pos = em.GetComponentData<LocalTransform>(player).Position;
         // live-run fix 6 (사실 6): the max health with conditions (hunger below 25 lowers it by StarvingHealthDecrease ->
@@ -1362,7 +1363,7 @@ public class EatSkill : AISkill
     private int _slot, _countBefore, _hpBefore;
     private float _ateAt, _pressAt = -1f;
     private bool _enemyNear;   // 검수 고칠 것-2
-    public bool CombatOwned;
+    public bool CombatOwned; public bool FailedByCooldown { get; private set; } public bool Consumed => _ateAt > 0f;
     public EatSkill(ObjectID id, int variation) { Name = "먹기"; _id = id; _variation = variation; Key = $"eat:{id}"; }
 
     private static int Count(World server, Entity player, ObjectID id)
@@ -1373,22 +1374,16 @@ public class EatSkill : AISkill
 
     public override bool Start(World server, Entity player, float now)
     {
+        FailedByCooldown = false; if (AIVitals.IsInstantHealingPotionOnCooldown(server, player, _id, _variation, out float cd)) { FailedByCooldown = true; Status = SkillStatus.Failed; Reason = $"{_id} 재사용 대기 중({cd:F1}초 남음)"; return false; }
         _slot = AIItems.ToHotbar(server, player, _id, _variation, out string swap);
         if (_slot < 0) { Status = SkillStatus.Failed; Reason = $"{_id}이(가) 가방에 없거나 손 칸에 놓을 수 없음"; return false; }
         if (!string.IsNullOrEmpty(swap)) Facts.Add(swap);
         _countBefore = Count(server, player, _id);
         var em = server.EntityManager;
         _hpBefore = em.GetComponentData<HealthCD>(player).health;
-        _enemyNear = EnemyNear(server, player);
+        _enemyNear = AIVitals.EnemyNearForEat(server, player);
         Facts.Add($"item={_id} slot={_slot} count={_countBefore} hp={_hpBefore}");
         return true;
-    }
-    // 검수 고칠 것-2: a visible enemy within AIFoodEffectText.HarmEnemyRange (true when it cannot be read: the record is
-    // then not kept)
-    private static bool EnemyNear(World server, Entity player)
-    {
-        try { var o = AIObservation.Take(server, player, false); return o.enemies.Count > 0 && o.enemies[0].dist <= AIFoodEffectText.HarmEnemyRange; }
-        catch (Exception e) { AIPlayerSpikeMod.LogError("eat: enemy check failed", e); return true; }
     }
     // the food's own consumed effects lower health (game data)
     private static bool FoodHurts(World server, ObjectID id, int variation)
@@ -1402,14 +1397,13 @@ public class EatSkill : AISkill
     {
         var em = server.EntityManager;
         int hp = em.GetComponentData<HealthCD>(player).health;
-        if (_ateAt > 0f)
+        if (Count(server, player, _id) < _countBefore)
         {
-            if (now - _ateAt < 1.0f) return new BodyInput { slot = _slot };
-            bool near = _enemyNear || EnemyNear(server, player);   // 검수 고칠 것-2: an enemy near while eating, at the start or now
-            Facts.Add($"hp {_hpBefore}->{hp} 1s after eating{(near ? " (enemy near)" : "")}"); AIVitals.NoteAteHealth(_id, _hpBefore, hp, near, FoodHurts(server, _id, _variation), now);
+            _ateAt = now; bool isInstantPot = StepHealRule.IsMedicine(_id.ToString()) && !AIItems.HealOverTime(server, _id, _variation);
+            AIVitals.NoteAte(_id, now, isInstantPot); AIExperience.Ate(server, player, _id, _variation);
+            AIVitals.ScheduleEatHealthCheck(_id, _hpBefore, _enemyNear, FoodHurts(server, _id, _variation), now);
             return Finish(SkillStatus.Done, $"{_id} 먹음 · 체력 {_hpBefore}→{hp}");
         }
-        if (Count(server, player, _id) < _countBefore) { _ateAt = now; AIVitals.NoteAte(_id, now); AIExperience.Ate(server, player, _id, _variation); return new BodyInput { slot = _slot }; }   // 먹은음식-기억: the memory event
         if (now - StartTime > 3f)
         {
             ObserveOnce("eat-unconfirmed", $"3초 동안 {_id} 소비를 확인하지 못함. 먹기 입력을 놓고 실제 수량을 확인하는 중");
@@ -1868,7 +1862,7 @@ public static class AIMotion
         return _tickRate;
     }
 
-    private static bool ServerTick(World server, out Unity.NetCode.NetworkTick tick)
+    internal static bool TryServerTick(World server, out Unity.NetCode.NetworkTick tick)
     {
         if (_tickFrame != Time.frameCount)
         {
@@ -1889,7 +1883,7 @@ public static class AIMotion
     public static bool Swing(World server, Entity player, out float left, out float length, out uint startTick)
     {
         left = 0f; length = 0f; startTick = 0;
-        if (!ServerTick(server, out var tick)) return false;
+        if (!TryServerTick(server, out var tick)) return false;
         uint rate = TickRate(server);
         var em = server.EntityManager;
         bool any = false;

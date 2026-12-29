@@ -9,6 +9,23 @@ using Unity.Mathematics;
 using Unity.Transforms;
 using UnityEngine;
 
+public struct BossCombatStatus
+{
+    public ObjectID BossId;
+    public string BossName;
+    public int Hp;
+    public int MaxHp;
+    public float HpPct;
+    public float ElapsedSec;
+    public int InstantHealPotionsLeft;
+    public int ConsecutiveDowns;
+    public BossAllowSource AllowSource;
+    public bool InArena;
+    public int2 ArenaTile;
+    public bool HasEntryTile;
+    public int2 EntryTile;
+}
+
 public static class AICombatBossRead
 {
     public struct ActiveBossMarker
@@ -17,9 +34,13 @@ public static class AICombatBossRead
         public float3 Pos;
     }
 
+    public const float ActiveBossSnapshotStaleSeconds = 2.0f;
+    private const float BossEntryTileStaleOutOfCombatSeconds = 300f;
+    private const int WalkTrailCapacity = 32;
+
     public static float MaxBossScanRange => AICombatBoss.MaxBossScanRange;
 
-    private const float AttemptMatchRadius = 25f;
+    internal const float AttemptMatchRadius = 25f;
     private const float RecoveryRetryCooldownSeconds = 60f;
     private const float RecoveryRetryMinHpFrac = 0.70f;
     private const float HostHitMemorySeconds = 15f;
@@ -30,6 +51,8 @@ public static class AICombatBossRead
 
     private static readonly List<AIHazardStep.NonCombatTellThreat> _bossTellScratch = new List<AIHazardStep.NonCombatTellThreat>(16);
     private static readonly List<(Entity seg, float3 pos, bool isHead)> _snakeSegScratch = new List<(Entity, float3, bool)>(16);
+    private static readonly List<float2> _allyPosScratch = new List<float2>(16);
+    private static readonly List<(Entity e, BossPriorityTarget target, bool targetsMe, bool targetsMate)> _addCandScratch = new List<(Entity, BossPriorityTarget, bool, bool)>(32);
 
     private sealed class AttemptRecord
     {
@@ -44,6 +67,46 @@ public static class AICombatBossRead
         public string Why = "";
         public StepWhy WhyKind = StepWhy.None;
         public BossPatrolPassTracker PassTracker;
+        public int AttemptSeq = 1;
+        public readonly CombatAllyDownTracker AllyDownTracker = new CombatAllyDownTracker();
+    }
+
+    private sealed class ActiveBossSnapshot
+    {
+        public Entity BossEntity;
+        public BossCombatStatus Status;
+        public float StartedAt;
+        public float UpdatedAt;
+        public int FightN;
+    }
+
+    private sealed class ExplicitRetreatRecord
+    {
+        public ObjectID BossId;
+        public int2 ArenaTile;
+        public Entity BossEntity;
+        public float MarkedAt;
+        public bool LeftArena;
+    }
+
+    private sealed class RecentSafeTrail
+    {
+        public readonly BossWalkSample[] Samples = new BossWalkSample[WalkTrailCapacity];
+        public int Head;
+        public int Count;
+        public int2 LastTile;
+        public bool HasLast;
+    }
+
+    private sealed class BossEntryRecord
+    {
+        public ObjectID BossId;
+        public Entity BossEntity;
+        public int2 ArenaTile;
+        public int2 EntryTile;
+        public bool HasEntryTile;
+        public float CapturedAt;
+        public float LastActiveAt;
     }
 
     private static World _combatQWorld;
@@ -69,6 +132,12 @@ public static class AICombatBossRead
     private static readonly Dictionary<string, (float checkedAt, bool ok)> _recoveryRetryCache = new Dictionary<string, (float, bool)>(StringComparer.Ordinal);
     private static readonly Dictionary<string, (float checkedAt, bool alive, bool aliveRecovered, ExpCond cond)> _combatCondCache = new Dictionary<string, (float, bool, bool, ExpCond)>(StringComparer.Ordinal);
     private static readonly Dictionary<string, (float at, ExpCond cond)> _recentBossAliveCond = new Dictionary<string, (float, ExpCond)>(StringComparer.Ordinal);
+    private static readonly Dictionary<string, ActiveBossSnapshot> _activeBoss = new Dictionary<string, ActiveBossSnapshot>(StringComparer.Ordinal);
+    private static readonly Dictionary<string, List<ExplicitRetreatRecord>> _explicitRetreats = new Dictionary<string, List<ExplicitRetreatRecord>>(StringComparer.Ordinal);
+    private static readonly Dictionary<string, RecentSafeTrail> _walkTrails = new Dictionary<string, RecentSafeTrail>(StringComparer.Ordinal);
+    private static readonly Dictionary<string, BossEntryRecord> _bossEntryTiles = new Dictionary<string, BossEntryRecord>(StringComparer.Ordinal);
+    private static readonly List<TileCD> _trailLayersScratch = new List<TileCD>(8);
+    private static readonly List<BossWalkSample> _trailCopyScratch = new List<BossWalkSample>(WalkTrailCapacity);
 
     private static string AgentKey() => AIAgent.Cur != null ? (AIAgent.Cur.Id ?? "") : "";
 
@@ -92,6 +161,10 @@ public static class AICombatBossRead
         _recoveryRetryCache.Clear();
         _combatCondCache.Clear();
         _recentBossAliveCond.Clear();
+        _activeBoss.Clear();
+        _explicitRetreats.Clear();
+        _walkTrails.Clear();
+        _bossEntryTiles.Clear();
         _passByTrack.Clear();
         _passByMem.Clear();
     }
@@ -506,6 +579,8 @@ public static class AICombatBossRead
         rec.Why = "";
         rec.WhyKind = StepWhy.None;
         rec.PassTracker.Reset();
+        rec.AllyDownTracker.Reset();
+        rec.AttemptSeq++;
     }
 
     private static void SyncMobileBossEntity(AttemptRecord rec, Entity bossEntity)
@@ -684,6 +759,12 @@ public static class AICombatBossRead
     private static bool TryReleaseAttemptOnUpgrade(string agent, AttemptRecord rec, float now, bool forceRefresh)
     {
         if (rec == null || !rec.GaveUp || rec.GaveUpCond == null) return false;
+        var P = AIPlanner.CombatParamsFor(agent);
+        if (P.Retreat.MinPotions >= 1)
+        {
+            if (!ReadRecoveryVitals(agent, out _, out int potNow) || potNow < P.Retreat.MinPotions)
+                return false;
+        }
         var nowCond = ReadAgentCombatCond(agent, now, forceRefresh, out _, out bool aliveRecovered);
         if (!AICombatBoss.ShouldReleaseAttemptGiveUpOnUpgrade(rec.GaveUpCond, nowCond, aliveRecovered))
             return false;
@@ -695,6 +776,8 @@ public static class AICombatBossRead
         rec.Why = "";
         rec.WhyKind = StepWhy.None;
         rec.PassTracker.Reset();
+        rec.AllyDownTracker.Reset();
+        rec.AttemptSeq++;
         AIPlayerSpikeMod.Log($"COMBAT-SCRIPT boss attempt unlocked by gear/HP upgrade ({rec.BossId})");
         return true;
     }
@@ -707,6 +790,8 @@ public static class AICombatBossRead
         var rec = GetOrCreateAttempt(agent, bossId, arenaTile, bossEntity);
         if (AICombatBoss.HasCap((int)bossId, BossCapabilities.PatrolToEnrage)) rec.PassTracker.SawPatrol = false;
         rec.Downs++;
+        rec.AllyDownTracker.Reset();
+        rec.AttemptSeq++;
         if (rec.Downs >= AICombatBoss.GiveUpDowns)
         {
             rec.GaveUp = true;
@@ -772,6 +857,8 @@ public static class AICombatBossRead
             rec.Why = "";
             rec.WhyKind = StepWhy.None;
             rec.PassTracker.Reset();
+            rec.AllyDownTracker.Reset();
+            rec.AttemptSeq++;
             return false;
         }
         why = string.IsNullOrEmpty(rec.Why) ? "전투 지속 불가" : rec.Why;
@@ -779,11 +866,16 @@ public static class AICombatBossRead
         return true;
     }
 
-    // Clears active patrol pass hysteresis when the player goes down.
+    // Clears active patrol pass hysteresis, boss snapshot, entry tile, and walk trail when the player goes down.
     public static void OnPlayerDowned()
     {
         EnsureWorldState();
-        if (!_attempts.TryGetValue(AgentKey(), out var list)) return;
+        AIBossTacticClient.AbortForCurrent();
+        string agent = AgentKey();
+        ClearActiveBossStatus(agent);
+        ClearBossEntryTile(agent);
+        _walkTrails.Remove(agent);
+        if (!_attempts.TryGetValue(agent, out var list)) return;
         for (int i = 0; i < list.Count; i++)
         {
             var rec = list[i];
@@ -793,12 +885,17 @@ public static class AICombatBossRead
         }
     }
 
-    // Releases gear-upgraded give-ups and clears patrol pass hysteresis when a new hunt starts while preserving unchanged give-up blocks.
+    // Releases gear-upgraded give-ups, explicit retreats for this boss, and patrol pass hysteresis when a new hunt starts.
     public static void OnHuntGoalStarted(ObjectID bossId)
     {
         if (bossId == ObjectID.None) return;
         EnsureWorldState();
         string agent = AgentKey();
+        if (_explicitRetreats.TryGetValue(agent, out var erList))
+        {
+            for (int i = erList.Count - 1; i >= 0; i--)
+                if (erList[i].BossId == bossId) erList.RemoveAt(i);
+        }
         float now = Time.realtimeSinceStartup;
         bool hasPatrol = AICombatBoss.HasCap((int)bossId, BossCapabilities.PatrolToEnrage);
         if (AICombatBoss.IsMobileSingle((int)bossId))
@@ -1065,36 +1162,64 @@ public static class AICombatBossRead
         }
     }
 
+    internal static CombatAllyDownTracker BossAllyDownTrackerFor(ObjectID bossId, int2 arenaTile, Entity bossEntity, out int attemptSeq)
+    {
+        EnsureWorldState();
+        var rec = GetOrCreateAttempt(AgentKey(), bossId, arenaTile, bossEntity);
+        attemptSeq = rec.AttemptSeq;
+        return rec.AllyDownTracker;
+    }
+
+    private static bool ReadRecoveryVitals(string agent, out float hpFrac, out int instantPotions)
+    {
+        hpFrac = 0f;
+        instantPotions = 0;
+        try
+        {
+            var server = Manager.ecs != null ? Manager.ecs.ServerWorld : null;
+            var cur = ResolveAgent(agent);
+            Entity player = cur != null ? AIPlayerSpikeMod.ServerPlayerOf(cur) : Entity.Null;
+            if (server == null || !server.IsCreated || player == Entity.Null) return false;
+            var em = server.EntityManager;
+            if (!em.Exists(player) || !em.HasComponent<HealthCD>(player)) return false;
+            var hc = em.GetComponentData<HealthCD>(player);
+            int maxHp = AIExperience.MaxHp(em, player, hc);
+            hpFrac = maxHp > 0 ? (float)hc.health / maxHp : 0f;
+            var foods = AICombatArms.Foods(server, player, maxHp, AICombatArms.HealEffectiveness(server, player));
+            instantPotions = AICombatBoss.CountInstantHealPotions(foods);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    // Strict explicit-retreat release gate: always requires >=70% HP and at least 1 instant healing potion regardless of retreat params.
+    private static bool HasRecoveredForExplicitRetreat(string agent)
+        => ReadRecoveryVitals(agent, out float hpFrac, out int instantPotions)
+            && hpFrac >= RecoveryRetryMinHpFrac
+            && instantPotions >= 1;
+
     private static bool HasRecoveredForRetry(string agent, float now)
     {
         if (_recoveryRetryCache.TryGetValue(agent, out var cached) && now - cached.checkedAt < 2.0f && now >= cached.checkedAt)
             return cached.ok;
 
         bool ok = false;
-        try
+        if (ReadRecoveryVitals(agent, out float hpFrac, out int instantPotions))
         {
-            var server = Manager.ecs != null ? Manager.ecs.ServerWorld : null;
-            var cur = ResolveAgent(agent);
-            Entity player = cur != null ? AIPlayerSpikeMod.ServerPlayerOf(cur) : Entity.Null;
-            if (server != null && server.IsCreated && player != Entity.Null)
+            var P = AIPlanner.CombatParamsFor(agent);
+            float minHpFrac = P.Retreat.HpPct > 0
+                ? Math.Max(RecoveryRetryMinHpFrac, Math.Min(0.99f, P.Retreat.HpFracThreshold + 0.15f))
+                : RecoveryRetryMinHpFrac;
+            if (hpFrac >= minHpFrac)
             {
-                var em = server.EntityManager;
-                if (em.Exists(player) && em.HasComponent<HealthCD>(player))
-                {
-                    var hc = em.GetComponentData<HealthCD>(player);
-                    int maxHp = AIExperience.MaxHp(em, player, hc);
-                    float hpFrac = maxHp > 0 ? (float)hc.health / maxHp : 0f;
-                    if (hpFrac >= RecoveryRetryMinHpFrac)
-                    {
-                        var foods = AICombatArms.Foods(server, player, maxHp, AICombatArms.HealEffectiveness(server, player));
-                        ok = AICombatBoss.HasEmergencyRecovery(foods, maxHp, CombatScriptParams.Default);
-                    }
-                }
+                bool potOk = P.Retreat.MinPotions >= 1
+                    ? instantPotions >= P.Retreat.MinPotions
+                    : (P.Retreat.PotionOff || instantPotions >= 1);
+                ok = potOk;
             }
-        }
-        catch
-        {
-            ok = false;
         }
 
         if (_recoveryRetryCache.Count > 32) _recoveryRetryCache.Clear();
@@ -1222,6 +1347,458 @@ public static class AICombatBossRead
         var key = (boss.Index, boss.Version);
         _hostEngagedLatch.Remove(key);
         _hostHitAt.Remove(key);
+        foreach (var kv in _explicitRetreats)
+        {
+            var list = kv.Value;
+            for (int i = list.Count - 1; i >= 0; i--)
+                if (list[i].BossEntity == boss) list.RemoveAt(i);
+        }
+    }
+
+    // ------------------------------------------------------------------ active boss snapshot, explicit retreat, and entry tile
+
+    public static bool TryGetActiveBossStatus(out BossCombatStatus status)
+    {
+        EnsureWorldState();
+        string agent = AgentKey();
+        if (!_activeBoss.TryGetValue(agent, out var snap))
+        {
+            status = default;
+            return false;
+        }
+        float now = Time.realtimeSinceStartup;
+        if (!AIBrain.CombatScriptBossAllowedForAgent(agent) || now < snap.UpdatedAt || now - snap.UpdatedAt > ActiveBossSnapshotStaleSeconds)
+        {
+            _activeBoss.Remove(agent);
+            status = default;
+            return false;
+        }
+        status = snap.Status;
+        status.ElapsedSec = math.max(0f, now - snap.StartedAt);
+        return true;
+    }
+
+    public static bool TryGetActiveBossStatusForAgent(string agentId, out BossCombatStatus status)
+    {
+        EnsureWorldState();
+        string key = agentId ?? "";
+        if (string.IsNullOrEmpty(key) || !_activeBoss.TryGetValue(key, out var snap))
+        {
+            status = default;
+            return false;
+        }
+        float now = Time.realtimeSinceStartup;
+        if (!AIBrain.CombatScriptBossAllowedForAgent(key) || now < snap.UpdatedAt || now - snap.UpdatedAt > ActiveBossSnapshotStaleSeconds)
+        {
+            _activeBoss.Remove(key);
+            status = default;
+            return false;
+        }
+        status = snap.Status;
+        status.ElapsedSec = math.max(0f, now - snap.StartedAt);
+        return true;
+    }
+
+    internal static bool TryGetActiveBossRetreatContext(World server, out BossCombatStatus status, out Entity bossEntity, out float resetRadius)
+    {
+        bossEntity = Entity.Null;
+        resetRadius = 20f;
+        if (!TryGetActiveBossStatus(out status))
+            return false;
+        if (_activeBoss.TryGetValue(AgentKey(), out var snap) && snap != null)
+            bossEntity = snap.BossEntity;
+        resetRadius = ResolveExplicitRetreatResetRadius(server, status.BossId, bossEntity);
+        return true;
+    }
+
+    internal static void UpdateActiveBossStatus(
+        ObjectID bossId,
+        string bossName,
+        Entity bossEntity,
+        int hp,
+        int maxHp,
+        int instantHealPotionsLeft,
+        int consecutiveDowns,
+        BossAllowSource allowSource,
+        bool inArena,
+        int2 arenaTile,
+        int fightN,
+        float now)
+    {
+        EnsureWorldState();
+        string agent = AgentKey();
+        if (!_activeBoss.TryGetValue(agent, out var snap))
+        {
+            snap = new ActiveBossSnapshot { StartedAt = now };
+            _activeBoss[agent] = snap;
+        }
+        else if (snap.FightN != fightN || snap.BossEntity != bossEntity || snap.Status.BossId != bossId)
+        {
+            snap.StartedAt = now;
+        }
+
+        bool hasEntry = _bossEntryTiles.TryGetValue(agent, out var entry) && entry.HasEntryTile;
+        if (hasEntry) entry.LastActiveAt = now;
+        int2 entryTile = hasEntry ? entry.EntryTile : default;
+        float hpPct = maxHp > 0 ? math.clamp((float)hp / maxHp, 0f, 1f) : 0f;
+
+        snap.BossEntity = bossEntity;
+        snap.FightN = fightN;
+        snap.UpdatedAt = now;
+        snap.Status = new BossCombatStatus
+        {
+            BossId = bossId,
+            BossName = bossName ?? bossId.ToString(),
+            Hp = hp,
+            MaxHp = maxHp,
+            HpPct = hpPct,
+            ElapsedSec = math.max(0f, now - snap.StartedAt),
+            InstantHealPotionsLeft = instantHealPotionsLeft,
+            ConsecutiveDowns = consecutiveDowns,
+            AllowSource = allowSource,
+            InArena = inArena,
+            ArenaTile = arenaTile,
+            HasEntryTile = hasEntry,
+            EntryTile = entryTile,
+        };
+    }
+
+    internal static void ClearActiveBossStatus(string agentId = null)
+    {
+        EnsureWorldState();
+        _activeBoss.Remove(agentId ?? AgentKey());
+    }
+
+    public static bool MarkExplicitRetreat(string reason = null)
+    {
+        EnsureWorldState();
+        if (TryGetActiveBossStatus(out var st))
+        {
+            Entity ent = _activeBoss.TryGetValue(AgentKey(), out var snap) && snap != null ? snap.BossEntity : Entity.Null;
+            return MarkExplicitRetreat(st.BossId, st.ArenaTile, ent, reason);
+        }
+        if (AIBrain.CombatScriptTryGetBossAttempt(out ObjectID attId, out int2 attArena, out Entity attEnt))
+            return MarkExplicitRetreat(attId, attArena, attEnt, reason);
+        return false;
+    }
+
+    public static bool MarkExplicitRetreat(ObjectID bossId, int2 arenaTile, Entity bossEntity = default, string reason = null)
+    {
+        if (bossId == ObjectID.None || !AICombatBoss.IsSupported((int)bossId)) return false;
+        EnsureWorldState();
+        string agent = AgentKey();
+        float now = Time.realtimeSinceStartup;
+        if (!_explicitRetreats.TryGetValue(agent, out var list))
+            _explicitRetreats[agent] = list = new List<ExplicitRetreatRecord>(4);
+
+        ExplicitRetreatRecord rec = null;
+        for (int i = 0; i < list.Count; i++)
+        {
+            var r = list[i];
+            if ((bossEntity != Entity.Null && r.BossEntity == bossEntity)
+                || AICombatBoss.AttemptMatches((int)bossId, arenaTile.x, arenaTile.y, (int)r.BossId, r.ArenaTile.x, r.ArenaTile.y, AttemptMatchRadius, out _))
+            {
+                rec = r;
+                break;
+            }
+        }
+        if (rec == null)
+        {
+            rec = new ExplicitRetreatRecord();
+            list.Add(rec);
+        }
+        rec.BossId = bossId;
+        rec.ArenaTile = arenaTile;
+        if (bossEntity != Entity.Null) rec.BossEntity = bossEntity;
+        rec.MarkedAt = now;
+        rec.LeftArena = false;
+
+        if (bossEntity != Entity.Null)
+        {
+            _allowGraceUntil.Remove((agent, bossEntity.Index));
+        }
+        else if (_allowGraceUntil.Count > 0)
+        {
+            var toRemove = new List<(string, int)>();
+            foreach (var kv in _allowGraceUntil)
+                if (string.Equals(kv.Key.agent, agent, StringComparison.Ordinal))
+                    toRemove.Add(kv.Key);
+            for (int i = 0; i < toRemove.Count; i++)
+                _allowGraceUntil.Remove(toRemove[i]);
+        }
+
+        AIBrain.CombatScriptOnExplicitBossRetreat(bossEntity, now);
+        AIPlayerSpikeMod.Log($"COMBAT-BOSS explicit retreat: agent={agent} boss={bossId} arena=({arenaTile.x},{arenaTile.y}) why='{reason ?? ""}'");
+        return true;
+    }
+
+    private static float ResolveExplicitRetreatResetRadius(World server, ObjectID bossId, Entity bossEntity)
+    {
+        if (!AICombatBoss.TryGetSpec((int)bossId, out var spec)) return 20f;
+        if (server != null && server.IsCreated)
+            spec = ResolveEffectiveSpec(server.EntityManager, bossEntity, in spec);
+        return spec.ResetRadius > 0f ? spec.ResetRadius : math.max(1f, spec.SafeRadius);
+    }
+
+    private static bool ShouldReleaseExplicitRetreat(
+        World server,
+        string agent,
+        ExplicitRetreatRecord rec,
+        Entity liveBossEntity,
+        bool hasLiveBossPos,
+        float3 liveBossPos,
+        bool hasMePos,
+        float3 mePos,
+        float now)
+    {
+        Entity evalEntity = liveBossEntity != Entity.Null ? liveBossEntity : rec.BossEntity;
+        float resetRadius = ResolveExplicitRetreatResetRadius(server, rec.BossId, evalEntity);
+        bool bossDeadOrGone = false;
+        float dist = hasMePos ? math.distance(mePos.xz, (float2)rec.ArenaTile) : 0f;
+        bool isMobile = AICombatBoss.IsMobileSingle((int)rec.BossId);
+
+        if (server != null && server.IsCreated && evalEntity != Entity.Null)
+        {
+            try
+            {
+                var em = server.EntityManager;
+                if (!IsSameLiveBoss(em, evalEntity, rec.BossId) || IsDespawnNoLoot(em, evalEntity))
+                {
+                    bossDeadOrGone = true;
+                }
+                else if (isMobile && hasMePos)
+                {
+                    if (hasLiveBossPos && math.all(math.isfinite(liveBossPos.xz)))
+                    {
+                        dist = math.distance(mePos.xz, liveBossPos.xz);
+                    }
+                    else if (em.HasComponent<LocalTransform>(evalEntity))
+                    {
+                        float3 bPos = em.GetComponentData<LocalTransform>(evalEntity).Position;
+                        if (math.all(math.isfinite(bPos.xz)))
+                            dist = math.distance(mePos.xz, bPos.xz);
+                    }
+                }
+            }
+            catch { }
+        }
+        else if (isMobile && hasMePos && hasLiveBossPos && math.all(math.isfinite(liveBossPos.xz)))
+        {
+            dist = math.distance(mePos.xz, liveBossPos.xz);
+        }
+
+        var g = AIGoals.Goal;
+        bool isRetreatGoal = g != null && (g.kind == GoalKind.Home || g.kind == GoalKind.Goto);
+        bool canReleaseNow = (rec.LeftArena || dist >= resetRadius + AICombatBoss.ExplicitRetreatExitMarginTiles)
+            && (now - rec.MarkedAt >= AICombatBoss.ExplicitRetreatMinHoldSeconds)
+            && !isRetreatGoal;
+        bool recovered = canReleaseNow && HasRecoveredForExplicitRetreat(agent);
+        return AICombatBoss.UpdateAndCheckExplicitRetreatReleased(ref rec.LeftArena, rec.MarkedAt, now, dist, resetRadius, isRetreatGoal, bossDeadOrGone, recovered);
+    }
+
+    private static void EvaluateExplicitRetreatList(World server, string agent, List<ExplicitRetreatRecord> list, float3 mePos, float now)
+    {
+        bool hasMePos = math.all(math.isfinite(mePos.xz));
+        for (int i = list.Count - 1; i >= 0; i--)
+        {
+            if (ShouldReleaseExplicitRetreat(server, agent, list[i], Entity.Null, false, float3.zero, hasMePos, mePos, now))
+                list.RemoveAt(i);
+        }
+    }
+
+    internal static void TickExplicitRetreats(World server, Entity player, float3 mePos, float now)
+    {
+        EnsureWorldState();
+        string agent = AgentKey();
+        if (!_explicitRetreats.TryGetValue(agent, out var list) || list.Count == 0) return;
+        EvaluateExplicitRetreatList(server, agent, list, mePos, now);
+    }
+
+    internal static bool IsExplicitlyRetreated(World server, ObjectID bossId, int2 arenaTile, Entity bossEntity, float3 bossPos, float now)
+    {
+        EnsureWorldState();
+        string agent = AgentKey();
+        if (!_explicitRetreats.TryGetValue(agent, out var list) || list.Count == 0) return false;
+
+        int matchIdx = -1;
+        for (int i = 0; i < list.Count; i++)
+        {
+            var r = list[i];
+            if ((bossEntity != Entity.Null && r.BossEntity == bossEntity)
+                || AICombatBoss.AttemptMatches((int)bossId, arenaTile.x, arenaTile.y, (int)r.BossId, r.ArenaTile.x, r.ArenaTile.y, AttemptMatchRadius, out _))
+            {
+                matchIdx = i;
+                break;
+            }
+        }
+        if (matchIdx < 0) return false;
+
+        var rec = list[matchIdx];
+        if (bossEntity != Entity.Null && rec.BossEntity == Entity.Null) rec.BossEntity = bossEntity;
+
+        bool hasMePos = false;
+        float3 mePos = float3.zero;
+        try
+        {
+            var cur = AIAgent.Cur;
+            Entity player = cur != null ? AIPlayerSpikeMod.ServerPlayerOf(cur) : Entity.Null;
+            if (server != null && server.IsCreated && player != Entity.Null && server.EntityManager.Exists(player))
+            {
+                mePos = AIBody.Pos(server, player);
+                hasMePos = math.all(math.isfinite(mePos.xz));
+            }
+        }
+        catch { }
+
+        if (ShouldReleaseExplicitRetreat(server, agent, rec, bossEntity, true, bossPos, hasMePos, mePos, now))
+        {
+            list.RemoveAt(matchIdx);
+            return false;
+        }
+        return true;
+    }
+
+    private static bool IsAnyDamageFloor(List<TileCD> layers)
+    {
+        if (layers == null) return false;
+        for (int i = 0; i < layers.Count; i++)
+        {
+            var ly = layers[i];
+            if (AIHazardStep.IsDamageFloor((int)ly.tileType, ly.tileset)) return true;
+        }
+        return false;
+    }
+
+    internal static void NoteAgentWalkTile(World server, Entity player, float3 mePos, float now)
+    {
+        if (server == null || !server.IsCreated || player == Entity.Null || !math.all(math.isfinite(mePos.xz))) return;
+        EnsureWorldState();
+        string agent = AgentKey();
+        int2 cur = AIBody.TileOf(mePos);
+        if (!_walkTrails.TryGetValue(agent, out var trail))
+            _walkTrails[agent] = trail = new RecentSafeTrail();
+        if (trail.HasLast && trail.LastTile.x == cur.x && trail.LastTile.y == cur.y) return;
+        trail.LastTile = cur;
+        trail.HasLast = true;
+        try
+        {
+            var tr = new AITileReader(server);
+            _trailLayersScratch.Clear();
+            tr.Read(cur, out var cl, _trailLayersScratch);
+            if (!cl.Walkable || IsAnyDamageFloor(_trailLayersScratch)) return;
+            trail.Samples[trail.Head] = new BossWalkSample { X = cur.x, Y = cur.y, At = now };
+            trail.Head = (trail.Head + 1) % WalkTrailCapacity;
+            if (trail.Count < WalkTrailCapacity) trail.Count++;
+        }
+        catch { }
+    }
+
+    internal static void CaptureBossEntryTile(World server, Entity player, ObjectID bossId, Entity bossEntity, int2 arenaTile, in BossSpec spec, float3 mePos, float now)
+    {
+        EnsureWorldState();
+        string agent = AgentKey();
+        if (_bossEntryTiles.TryGetValue(agent, out var existing)
+            && existing.HasEntryTile
+            && now >= existing.LastActiveAt
+            && now - existing.LastActiveAt <= BossEntryTileStaleOutOfCombatSeconds)
+        {
+            bool sameBoss = (existing.BossEntity != Entity.Null && bossEntity != Entity.Null)
+                ? (existing.BossEntity == bossEntity)
+                : AICombatBoss.AttemptMatches((int)bossId, arenaTile.x, arenaTile.y, (int)existing.BossId, existing.ArenaTile.x, existing.ArenaTile.y, AttemptMatchRadius, out _);
+            if (sameBoss)
+            {
+                existing.LastActiveAt = now;
+                return;
+            }
+        }
+
+        _trailCopyScratch.Clear();
+        if (_walkTrails.TryGetValue(agent, out var trail) && trail.Count > 0)
+        {
+            int start = (trail.Head - trail.Count + WalkTrailCapacity) % WalkTrailCapacity;
+            for (int i = 0; i < trail.Count; i++)
+                _trailCopyScratch.Add(trail.Samples[(start + i) % WalkTrailCapacity]);
+        }
+
+        bool fallbackValid = false;
+        int2 fb = default;
+        try
+        {
+            if (server != null && server.IsCreated && math.all(math.isfinite(mePos.xz)))
+            {
+                fb = AIEdge.StandTile(server, mePos);
+                var tr = new AITileReader(server);
+                _trailLayersScratch.Clear();
+                tr.Read(fb, out var cl, _trailLayersScratch);
+                fallbackValid = cl.Walkable && !IsAnyDamageFloor(_trailLayersScratch);
+            }
+        }
+        catch
+        {
+            fallbackValid = false;
+        }
+
+        float safeR = spec.SafeRadius > 0f ? spec.SafeRadius : 10f;
+        float resetR = spec.ResetRadius > 0f ? spec.ResetRadius : math.max(safeR, 12f);
+        bool picked = AICombatBoss.PickBossEntryTile(
+            _trailCopyScratch, now, arenaTile.x, arenaTile.y, safeR, resetR,
+            fallbackValid, fb.x, fb.y, out int ex, out int ey);
+
+        if (!_bossEntryTiles.TryGetValue(agent, out var rec))
+            _bossEntryTiles[agent] = rec = new BossEntryRecord();
+        rec.BossId = bossId;
+        rec.BossEntity = bossEntity;
+        rec.ArenaTile = arenaTile;
+        rec.HasEntryTile = picked;
+        rec.EntryTile = picked ? new int2(ex, ey) : default;
+        rec.CapturedAt = now;
+        rec.LastActiveAt = now;
+    }
+
+    internal static float HealingPotionCooldownLeft(World server, Entity player)
+        => AICombatArms.HealingPotionCooldownLeft(server, player);
+
+    public static bool TryGetBossEntryTile(out int2 tile)
+    {
+        EnsureWorldState();
+        string agent = AgentKey();
+        if (!_bossEntryTiles.TryGetValue(agent, out var rec) || !rec.HasEntryTile)
+        {
+            tile = default;
+            return false;
+        }
+        float now = Time.realtimeSinceStartup;
+        if (!AICombatChoices.On && (now < rec.LastActiveAt || now - rec.LastActiveAt > BossEntryTileStaleOutOfCombatSeconds))
+        {
+            _bossEntryTiles.Remove(agent);
+            tile = default;
+            return false;
+        }
+        tile = rec.EntryTile;
+        return true;
+    }
+
+    internal static void ClearBossEntryTile(string agentId = null)
+    {
+        EnsureWorldState();
+        _bossEntryTiles.Remove(agentId ?? AgentKey());
+    }
+
+    internal static void ClearBossEntryTilesForBoss(ObjectID bossId, int2 arenaTile, Entity bossEntity)
+    {
+        EnsureWorldState();
+        if (_bossEntryTiles.Count == 0) return;
+        var toRemove = new List<string>();
+        foreach (var kv in _bossEntryTiles)
+        {
+            var rec = kv.Value;
+            bool match = (bossEntity != Entity.Null && rec.BossEntity != Entity.Null)
+                ? (rec.BossEntity == bossEntity)
+                : (bossId != ObjectID.None && AICombatBoss.AttemptMatches((int)bossId, arenaTile.x, arenaTile.y, (int)rec.BossId, rec.ArenaTile.x, rec.ArenaTile.y, AttemptMatchRadius, out _));
+            if (match) toRemove.Add(kv.Key);
+        }
+        for (int i = 0; i < toRemove.Count; i++)
+            _bossEntryTiles.Remove(toRemove[i]);
     }
 
     // Returns true only when this specific boss entity has a game-confirmed recent hit on the current AI.
@@ -1300,10 +1877,15 @@ public static class AICombatBossRead
             float arenaDist = math.distance(me.xz, arena.xz);
             bool lineBlocked = IsLineBlockedToBoss(server, me.xz, boss, bossPos.xz);
             float now = Time.realtimeSinceStartup;
+            var st = AIBrain.CombatScriptActiveState;
+            var cp = AIPlanner.CombatParamsFor(AIAgent.Cur?.Id) ?? CombatScriptParams.Default;
+            float actualShootMax = st != null ? st.Fire.Max(cp) : cp.ShootMaxTiles;
+            if (effSpec.MinRangedShootMax > 0f) actualShootMax = math.max(actualShootMax, effSpec.MinRangedShootMax);
+            float enterR = AICombatBoss.ComputeProactiveEnterRadius(in effSpec, actualShootMax);
 
             if (IsApproachBlocked(boss, now))
             {
-                if ((arenaDist <= effSpec.SafeRadius + 1f && !lineBlocked)
+                if ((arenaDist <= enterR && !lineBlocked)
                     || (directTargetsMe && !lineBlocked && dist <= effSpec.SafeRadius + 2f))
                 {
                     ClearApproachBlocked(boss);
@@ -1323,7 +1905,7 @@ public static class AICombatBossRead
             if (bossConfirmedHitMe)
                 return true;
 
-            if (arenaDist <= effSpec.SafeRadius + 1f && !lineBlocked)
+            if (arenaDist <= enterR && !lineBlocked)
                 return true;
 
             if (arenaDist <= effSpec.SafeRadius + 1f && em.Exists(boss) && em.HasBuffer<SnakeSegmentsBuffer>(boss))
@@ -1341,9 +1923,13 @@ public static class AICombatBossRead
                 }
             }
 
-            var reach = AIEdge.ReachOf(server, player, AIEdge.EnemyTile(server, bossPos), bossId, boss);
-            if (reach.comes && reach.known && reach.steps >= 0 && reach.steps <= MaxProactiveApproachSteps)
-                return true;
+            int maxSteps = Math.Min(MaxProactiveApproachSteps, (int)Math.Ceiling((double)enterR));
+            if (arenaDist <= effSpec.SafeRadius)
+            {
+                var reach = AIEdge.ReachOf(server, player, AIEdge.EnemyTile(server, bossPos), bossId, boss);
+                if (reach.comes && reach.known && reach.steps >= 0 && reach.steps <= maxSteps)
+                    return true;
+            }
         }
         catch { }
 
@@ -1727,6 +2313,11 @@ public static class AICombatBossRead
             if (boss != Entity.Null) _allowGraceUntil.Remove((agent, boss.Index));
             return false;
         }
+        if (IsExplicitlyRetreated(server, bossId, arenaTile, boss, bossPos, now))
+        {
+            if (boss != Entity.Null) _allowGraceUntil.Remove((agent, boss.Index));
+            return false;
+        }
 
         bool isHunt = false;
         try { isHunt = AIBossHunt.IsHuntTarget(bossId, bossPos); } catch { isHunt = false; }
@@ -1784,7 +2375,10 @@ public static class AICombatBossRead
         out BossPriorityTarget priority,
         out Entity priorityEntity,
         out BossFrameIn frame,
-        bool meleeOnly = false)
+        bool meleeOnly = false,
+        in BossWeaponReadContext weaponCtx = default,
+        float shootMax = 10f,
+        bool wantMeleePrimaryNow = false)
     {
         hazardCount = 0;
         hasPriority = false;
@@ -1809,6 +2403,10 @@ public static class AICombatBossRead
             ArenaY = arena.z,
             ArenaUnbound = effSpec.HasPatrolToEnrage,
             Hazards = hazards,
+            HasMelee = weaponCtx.MeleeWorking,
+            HasRanged = !meleeOnly && weaponCtx.RangedWorking,
+            ShootMax = shootMax,
+            ActiveBlock = (mem != null && mem.ActiveTactic.IsActive(now)) ? mem.ActiveTactic.Block : BossTacticBlock.None,
         };
 
         AITileReader frameTr = null;
@@ -1899,33 +2497,45 @@ public static class AICombatBossRead
                     mem.HasBossPos = true;
                     frame.BossJustTeleported = now - mem.LastTeleportAt <= 0.8f;
                 }
+                try { AICombatExperience.ObserveBossFrame(em, me, boss.E, boss.Id, bossPos, curState, frame.BossEnraged, frame.BossJustTeleported); } catch { }
             }
         }
         catch { }
+
+        bool bound = AICombatBoss.IsArenaBound(in frame);
+        float2 center = bound ? new float2(frame.ArenaX, frame.ArenaY) : bossPos.xz;
+        float scanR = bound ? math.max(effSpec.ResetRadius, effSpec.SafeRadius) + 2f : effSpec.SenseRange;
+        CombatGround ground = sense != null ? sense.Ground : null;
 
         bool queriesReady = false;
         try { EnsureCombatQueries(server); queriesReady = true; } catch { }
         if (queriesReady)
         {
             try { CollectMortars(em, me, hazards, ref hazardCount); } catch { }
-            try { CollectProjectilesAndOrbs(em, me, hazards, ref hazardCount, ref hasPriority, ref priority, ref priorityEntity); } catch { }
+            try { CollectProjectilesAndOrbs(em, frameTr, ground, me, bossPos.xz, center, scanR, mem, now, hazards, ref hazardCount, ref hasPriority, ref priority, ref priorityEntity); } catch { }
         }
         try { AIContinuousHazard.CollectIntoBossHazards(server, me, frameTr, hazards, ref hazardCount, 32); } catch { }
         try { CollectNonBossTells(player, sense, boss.E, hazards, ref hazardCount); } catch { }
 
-        if (!hasPriority)
-        {
-            try
-            {
-                float addDist = (effSpec.HasPatrolToEnrage && !frame.BossEnraged && effSpec.PatrolMinionPriorityDist > 0f)
-                    ? effSpec.PatrolMinionPriorityDist
-                    : AICombatBoss.MinionPriorityDist;
-                CollectNearestAdd(sense, boss.E, addDist, ref hasPriority, ref priority, ref priorityEntity);
-            }
-            catch { }
-        }
-
         frame.HazardCount = hazardCount;
+        int arenaAllyCount = 1;
+        int arenaAddCount = 0;
+        int arenaAttackableAddCount = 0;
+        try
+        {
+            CollectArenaPriorityTargets(
+                server, em, player, sense, frameTr, ground, in frame, in effSpec,
+                boss.E, bossPos, center, scanR, mem, now,
+                meleeOnly, in weaponCtx, shootMax, wantMeleePrimaryNow,
+                selectPriority: !hasPriority,
+                ref hasPriority, ref priority, ref priorityEntity,
+                out arenaAllyCount, out arenaAddCount, out arenaAttackableAddCount);
+        }
+        catch { }
+
+        frame.ArenaAllyCount = arenaAllyCount;
+        frame.ArenaAddCount = arenaAddCount;
+        frame.ArenaAttackableAddCount = arenaAttackableAddCount;
         frame.HasPriority = hasPriority;
         frame.Priority = priority;
     }
@@ -2156,16 +2766,38 @@ public static class AICombatBossRead
         return true;
     }
 
+    private static void ConsiderPriority(
+        in BossPriorityTarget cand,
+        Entity candEntity,
+        ref bool hasBest,
+        ref BossPriorityTarget best,
+        ref Entity bestEntity)
+    {
+        if (!hasBest || AICombatBoss.ComparePriorityCandidate(in cand, in best) < 0)
+        {
+            hasBest = true;
+            best = cand;
+            bestEntity = candEntity;
+        }
+    }
+
     private static void CollectProjectilesAndOrbs(
         EntityManager em,
+        AITileReader frameTr,
+        CombatGround ground,
         float3 me,
+        float2 bossPos,
+        float2 center,
+        float scanR,
+        BossMemory mem,
+        float now,
         BossHazard[] hazards,
         ref int count,
         ref bool hasPriority,
         ref BossPriorityTarget priority,
         ref Entity priorityEntity)
     {
-        float bestOrbDist = float.MaxValue;
+        float orbScanR = math.max(20f, scanR);
         using (var ents = _projQ.ToEntityArray(Allocator.Temp))
         using (var projs = _projQ.ToComponentDataArray<ProjectileCD>(Allocator.Temp))
         using (var xfs = _projQ.ToComponentDataArray<LocalTransform>(Allocator.Temp))
@@ -2176,26 +2808,28 @@ public static class AICombatBossRead
                 float3 p = xfs[i].Position;
                 if (!math.all(math.isfinite(p.xz))) continue;
                 float dist = math.distance(p.xz, me.xz);
-                if (dist > 20f) continue;
+                float distToCenter = math.distance(p.xz, center);
+                if (dist > orbScanR && distToCenter > orbScanR) continue;
 
                 var e = ents[i];
                 if (!IsHostileProjectileEntity(em, e, out bool isHealingProj, out bool isKillableOrb)) continue;
                 if (isKillableOrb)
                 {
-                    if (dist < bestOrbDist)
+                    if (AICombatBoss.IsPrioritySkipped(mem, e.Index, now)) continue;
+                    if (!IsSegmentLineOpen(frameTr, ground, me.xz, p.xz, meleeOnly: false)) continue;
+                    var orbCand = new BossPriorityTarget
                     {
-                        bestOrbDist = dist;
-                        hasPriority = true;
-                        priorityEntity = e;
-                        priority = new BossPriorityTarget
-                        {
-                            X = p.x,
-                            Y = p.z,
-                            Dist = dist,
-                            IsHealingOrb = true,
-                            LineOpen = true,
-                        };
-                    }
+                        X = p.x,
+                        Y = p.z,
+                        Dist = dist,
+                        IsHealingOrb = true,
+                        LineOpen = true,
+                        Kind = BossPriorityKind.HealingOrb,
+                        RemainingHatchSec = -1f,
+                        DistToBoss = math.distance(p.xz, bossPos),
+                        EntityIndex = e.Index,
+                    };
+                    ConsiderPriority(in orbCand, e, ref hasPriority, ref priority, ref priorityEntity);
                     continue;
                 }
                 if (isHealingProj) continue;
@@ -2307,38 +2941,365 @@ public static class AICombatBossRead
         }
     }
 
-    // Picks the nearest unblocked non-boss enemy targeting this AI or blocking immediate contact within maxDist.
-    private static void CollectNearestAdd(
-        AICombatSense.Reads sense,
-        Entity bossEntity,
-        float maxDist,
-        ref bool hasPriority,
-        ref BossPriorityTarget priority,
-        ref Entity priorityEntity)
+    private static bool ReadTargetsPlayerOrMate(EntityManager em, Entity e, Entity player, AICombatSense.Foe sf, out bool targetsMate)
     {
-        if (sense == null || sense.Foes == null) return;
-        float bestDist = maxDist + 1e-3f;
-        for (int i = 0; i < sense.Foes.Count; i++)
+        if (sf != null)
         {
-            var f = sense.Foes[i];
-            if (f == null || f.E == bossEntity || f.Hp <= 0) continue;
-            if (f.Kind != null && f.Kind.Boss) continue;
-            if (f.Blocked) continue;
-            if (!(f.TargetsMe || f.Dist <= AICombatBoss.AddContactDist)) continue;
-            if (f.Dist < bestDist)
+            targetsMate = sf.TargetsMate;
+            return sf.TargetsMe;
+        }
+        targetsMate = false;
+        try
+        {
+            if (AIEdge.TryReadTarget(em, e, out Entity tgt, out _) && tgt != Entity.Null)
             {
-                bestDist = f.Dist;
-                hasPriority = true;
-                priorityEntity = f.E;
-                priority = new BossPriorityTarget
-                {
-                    X = f.Pos.x,
-                    Y = f.Pos.z,
-                    Dist = f.Dist,
-                    IsHealingOrb = false,
-                    LineOpen = !f.Blocked,
-                };
+                if (tgt == player) return true;
+                if (em.Exists(tgt) && em.HasComponent<PlayerGhost>(tgt)) targetsMate = true;
             }
         }
+        catch { }
+        return false;
+    }
+
+    // Scans arena-wide hostile non-boss entities via shared queries for counts and Tier 2-4 priority selection.
+    private static void CollectArenaPriorityTargets(
+        World server,
+        EntityManager em,
+        Entity player,
+        AICombatSense.Reads sense,
+        AITileReader frameTr,
+        CombatGround ground,
+        in BossFrameIn frame,
+        in BossSpec effSpec,
+        Entity bossEntity,
+        float3 bossPos,
+        float2 center,
+        float scanR,
+        BossMemory mem,
+        float now,
+        bool meleeOnly,
+        in BossWeaponReadContext weaponCtx,
+        float shootMax,
+        bool wantMeleePrimaryNow,
+        bool selectPriority,
+        ref bool hasPriority,
+        ref BossPriorityTarget priority,
+        ref Entity priorityEntity,
+        out int outArenaAllyCount,
+        out int outArenaAddCount,
+        out int outArenaAttackableAddCount)
+    {
+        outArenaAllyCount = 1;
+        outArenaAddCount = 0;
+        outArenaAttackableAddCount = 0;
+        if (server == null || !server.IsCreated || sense == null) return;
+
+        _allyPosScratch.Clear();
+        try
+        {
+            var allyQ = CombatScriptSkill.EnsureAllyPlayerQuery(server);
+            using (var peArr = allyQ.ToEntityArray(Allocator.Temp))
+            using (var pxArr = allyQ.ToComponentDataArray<LocalTransform>(Allocator.Temp))
+            {
+                int pn = math.min(peArr.Length, pxArr.Length);
+                for (int i = 0; i < pn; i++)
+                {
+                    Entity pe = peArr[i];
+                    if (pe == Entity.Null || !em.Exists(pe) || IsEntityDestroyed(em, pe)) continue;
+                    if (!em.HasComponent<HealthCD>(pe) || em.GetComponentData<HealthCD>(pe).health <= 0) continue;
+                    float3 pp = pxArr[i].Position;
+                    if (!math.all(math.isfinite(pp.xz))) continue;
+                    if (math.distance(pp.xz, center) <= scanR)
+                        _allyPosScratch.Add(pp.xz);
+                }
+            }
+        }
+        catch { }
+        int arenaAllyCount = math.max(1, _allyPosScratch.Count);
+        outArenaAllyCount = arenaAllyCount;
+
+        _addCandScratch.Clear();
+        bool hasBestExploder = false;
+        BossPriorityTarget bestExploder = default;
+        Entity bestExploderEntity = Entity.Null;
+
+        bool hasBestSummon = false;
+        BossPriorityTarget bestSummon = default;
+        Entity bestSummonEntity = Entity.Null;
+        float3 bestSummonPos = float3.zero;
+        AICombatSense.Foe bestSummonSf = null;
+
+        bool priorityClearActive = frame.ActiveBlock == BossTacticBlock.PriorityClear;
+        int totalAddCount = 0;
+        int qualifiedAddCount = 0;
+        int attackableMobileAdds = 0;
+        float3 me = sense.Me;
+        bool patrolCapped = effSpec.HasPatrolToEnrage && !frame.BossEnraged && effSpec.PatrolMinionPriorityDist > 0f;
+
+        var foeQ = AICombatSense.EnsureFoeQuery(server);
+        using (var ents = foeQ.ToEntityArray(Allocator.Temp))
+        using (var hps = foeQ.ToComponentDataArray<HealthCD>(Allocator.Temp))
+        using (var xfs = foeQ.ToComponentDataArray<LocalTransform>(Allocator.Temp))
+        {
+            int n = math.min(ents.Length, math.min(hps.Length, xfs.Length));
+            for (int i = 0; i < n; i++)
+            {
+                Entity e = ents[i];
+                if (e == Entity.Null || e == bossEntity) continue;
+                var hc = hps[i];
+                if (hc.health <= 0) continue;
+                if (IsEntityDestroyed(em, e)) continue;
+
+                float3 pos = xfs[i].Position;
+                if (!math.all(math.isfinite(pos.xz))) continue;
+                if (math.distance(pos.xz, center) > scanR) continue;
+
+                if (!AIEnemyFilter.IsHostileEnemy(em, e, player)) continue;
+
+                ObjectID oid = ObjectID.None;
+                int objAmount = 0;
+                if (em.HasComponent<ObjectDataCD>(e))
+                {
+                    var od = em.GetComponentData<ObjectDataCD>(e);
+                    oid = od.objectID;
+                    objAmount = od.amount;
+                }
+                if (AICombatSense.IsBossEntity(em, e, oid)) continue;
+
+                AICombatSense.Foe sf = null;
+                bool inSense = sense.By != null && sense.By.TryGetValue(e, out sf) && sf != null;
+                float distToMe = inSense ? sf.Dist : math.distance(me.xz, pos.xz);
+                float distToBoss = math.distance(pos.xz, bossPos.xz);
+                int maxHp = hc.maxHealth > 0 ? hc.maxHealth : hc.health;
+
+                // Stage-1 party-common summon selection (before per-AI skip, wall, or patrol filtering).
+                if (em.HasComponent<LarvaHiveEggHatchStateCD>(e))
+                {
+                    var egg = em.GetComponentData<LarvaHiveEggHatchStateCD>(e);
+                    float rawRem = AICombatSense.Left(egg.internalTimer, sense.T);
+                    float timerRem = rawRem >= 0f ? rawRem : 0f;
+                    float rem = AICombatBoss.ComputeLarvaEggRemainingSeconds((int)egg.internalState, timerRem, egg.stateTransitionDuration);
+                    if (rem < 0f) continue;
+
+                    totalAddCount++;
+
+                    var cand = new BossPriorityTarget
+                    {
+                        X = pos.x,
+                        Y = pos.z,
+                        Dist = distToMe,
+                        IsHealingOrb = false,
+                        LineOpen = true,
+                        Kind = BossPriorityKind.SummonEgg,
+                        Hp = hc.health,
+                        MaxHp = maxHp,
+                        RemainingHatchSec = rem,
+                        DistToBoss = distToBoss,
+                        EntityIndex = e.Index,
+                    };
+                    if (!hasBestSummon || AICombatBoss.CompareSummonFocusOrder(in cand, in bestSummon) < 0)
+                    {
+                        hasBestSummon = true;
+                        bestSummon = cand;
+                        bestSummonEntity = e;
+                        bestSummonPos = pos;
+                        bestSummonSf = sf;
+                    }
+                    continue;
+                }
+
+                if (em.HasComponent<HatchWhenPlayerNearbyStateCD>(e))
+                {
+                    var co = em.GetComponentData<HatchWhenPlayerNearbyStateCD>(e);
+                    int coState = (int)co.internalState;
+                    if (!AICombatBoss.IsActiveCocoonSummon(coState, objAmount)) continue;
+                    if (coState == 0)
+                    {
+                        bool allyNearCocoon = false;
+                        for (int ai = 0; ai < _allyPosScratch.Count; ai++)
+                        {
+                            if (math.distance(pos.xz, _allyPosScratch[ai]) <= AICombatBoss.CocoonAllyWakeRadius)
+                            {
+                                allyNearCocoon = true;
+                                break;
+                            }
+                        }
+                        if (!allyNearCocoon) continue;
+                    }
+                    totalAddCount++;
+
+                    float rem = coState == 1 ? AICombatSense.Left(co.timer, sense.T) : -1f;
+                    var cand = new BossPriorityTarget
+                    {
+                        X = pos.x,
+                        Y = pos.z,
+                        Dist = distToMe,
+                        IsHealingOrb = false,
+                        LineOpen = true,
+                        Kind = BossPriorityKind.SummonCocoon,
+                        Hp = hc.health,
+                        MaxHp = maxHp,
+                        RemainingHatchSec = rem,
+                        DistToBoss = distToBoss,
+                        EntityIndex = e.Index,
+                    };
+                    if (!hasBestSummon || AICombatBoss.CompareSummonFocusOrder(in cand, in bestSummon) < 0)
+                    {
+                        hasBestSummon = true;
+                        bestSummon = cand;
+                        bestSummonEntity = e;
+                        bestSummonPos = pos;
+                        bestSummonSf = sf;
+                    }
+                    continue;
+                }
+
+                bool skipped = !priorityClearActive && AICombatBoss.IsPrioritySkipped(mem, e.Index, now);
+                bool lineOk = inSense
+                    ? !sf.Blocked
+                    : IsSegmentLineOpen(frameTr, ground, me.xz, pos.xz, meleeOnly: false);
+
+                bool hasExpImpact = em.HasComponent<ExplodeOnImpactWithEntityCD>(e);
+                bool hasExpState = em.HasComponent<ExplodeStateCD>(e);
+                int expStateInt = hasExpState ? (int)em.GetComponentData<ExplodeStateCD>(e).internalState : 0;
+                if (AICombatBoss.IsActiveExploder(hasExpImpact, hasExpState, expStateInt))
+                {
+                    totalAddCount++;
+                    if (skipped || !lineOk) continue;
+                    if (patrolCapped && distToMe > effSpec.PatrolMinionPriorityDist) continue;
+                    bool targetsMe = ReadTargetsPlayerOrMate(em, e, player, sf, out _);
+                    bool nearAlly = false;
+                    for (int ai = 0; ai < _allyPosScratch.Count; ai++)
+                    {
+                        if (math.distance(pos.xz, _allyPosScratch[ai]) <= AICombatBoss.ExploderAllyThreatDist)
+                        {
+                            nearAlly = true;
+                            break;
+                        }
+                    }
+                    if (distToMe <= AICombatBoss.ExploderThreatDist || targetsMe || nearAlly)
+                    {
+                        qualifiedAddCount++;
+                        if (selectPriority)
+                        {
+                            var cand = new BossPriorityTarget
+                            {
+                                X = pos.x,
+                                Y = pos.z,
+                                Dist = distToMe,
+                                IsHealingOrb = false,
+                                LineOpen = true,
+                                Kind = BossPriorityKind.Exploder,
+                                Hp = hc.health,
+                                MaxHp = maxHp,
+                                RemainingHatchSec = -1f,
+                                DistToBoss = distToBoss,
+                                EntityIndex = e.Index,
+                                TargetsMeOrContact = targetsMe || distToMe <= AICombatBoss.AddContactDist,
+                            };
+                            ConsiderPriority(in cand, e, ref hasBestExploder, ref bestExploder, ref bestExploderEntity);
+                        }
+                    }
+                    continue;
+                }
+
+                if (AIObjects.IsImmobileEnemy(em, e)) continue;
+
+                totalAddCount++;
+                if (skipped || !lineOk) continue;
+                attackableMobileAdds++;
+
+                bool addTargetsMe = ReadTargetsPlayerOrMate(em, e, player, sf, out bool addTargetsMate);
+                var addCand = new BossPriorityTarget
+                {
+                    X = pos.x,
+                    Y = pos.z,
+                    Dist = distToMe,
+                    IsHealingOrb = false,
+                    LineOpen = true,
+                    Kind = BossPriorityKind.Add,
+                    Hp = hc.health,
+                    MaxHp = maxHp,
+                    RemainingHatchSec = -1f,
+                    DistToBoss = distToBoss,
+                    EntityIndex = e.Index,
+                    TargetsMeOrContact = addTargetsMe || distToMe <= AICombatBoss.AddContactDist,
+                };
+                _addCandScratch.Add((e, addCand, addTargetsMe, addTargetsMate));
+            }
+        }
+
+        if (selectPriority && hasBestExploder)
+            ConsiderPriority(in bestExploder, bestExploderEntity, ref hasPriority, ref priority, ref priorityEntity);
+
+        // Stage-2 personal skip, wall, patrol, and effective firepower gate on the single party-common summon.
+        if (hasBestSummon && (priorityClearActive || !AICombatBoss.IsPrioritySkipped(mem, bestSummonEntity.Index, now)))
+        {
+            bool patrolOk = !(bestSummon.Kind == BossPriorityKind.SummonCocoon && patrolCapped && bestSummon.Dist > effSpec.PatrolMinionPriorityDist);
+            bool wallOk = bestSummonSf != null
+                ? !bestSummonSf.Blocked
+                : IsSegmentLineOpen(frameTr, ground, me.xz, bestSummonPos.xz, meleeOnly: false);
+            if (patrolOk && wallOk)
+            {
+                var summonRed = AICombatArms.ReductionOf(server, bestSummonEntity);
+                float meleeDpsVsSummon = weaponCtx.MeleeWorking
+                    ? AICombatFacts.EffectiveDps(weaponCtx.MeleeBaseDmg, weaponCtx.MeleeCooldown, ranged: false, weaponCtx.MeleeIsMiningTool, isBoss: false, in weaponCtx.Effects, summonRed.HasReduction, summonRed.Reduction, summonRed.MaxPerHit, summonRed.MinPerHit)
+                    : 0f;
+                float rangedDpsVsSummon = weaponCtx.RangedWorking
+                    ? AICombatFacts.EffectiveDps(weaponCtx.RangedBaseDmg, weaponCtx.RangedCooldown, ranged: true, isMiningTool: false, isBoss: false, in weaponCtx.Effects, summonRed.HasReduction, summonRed.Reduction, summonRed.MaxPerHit, summonRed.MinPerHit)
+                    : 0f;
+                float summonMeleeReach = CombatScriptParams.Default.SwingReach + 0.35f;
+                float aimDist = frame.HasAimPoint
+                    ? math.distance(me.xz, new float2(frame.AimX, frame.AimY))
+                    : math.distance(me.xz, bossPos.xz);
+                bool safeMeleeNow = weaponCtx.MeleeWorking && AICombatBoss.IsMeleeWindow(in frame, aimDist);
+                bool meleeFbNow = mem != null && now < mem.MeleeFallbackUntil;
+                bool useRangedSummon = AICombatBoss.ResolvePriorityWeaponRanged(
+                    in frame, ground, mem, frame.HazardCount,
+                    bestSummon.X, bestSummon.Y, bestSummon.Dist, summonMeleeReach,
+                    wantMeleePrimaryNow, forceRangedPrio: false,
+                    meleeFallbackActive: meleeFbNow, safeMeleeWindow: safeMeleeNow,
+                    shootMax: shootMax, out _, out _);
+                bool willUseMelee = !(useRangedSummon && frame.HasRanged) && frame.HasMelee;
+                float actualDps = willUseMelee
+                    ? meleeDpsVsSummon
+                    : (weaponCtx.RangedWorking ? rangedDpsVsSummon : meleeDpsVsSummon);
+                if (AICombatBoss.CanDestroySummonBeforeHatch(bestSummon.Kind, bestSummon.Hp, bestSummon.RemainingHatchSec, actualDps, arenaAllyCount, bestSummon.Dist, willUseMelee, shootMax, summonMeleeReach))
+                {
+                    qualifiedAddCount++;
+                    if (selectPriority)
+                        ConsiderPriority(in bestSummon, bestSummonEntity, ref hasPriority, ref priority, ref priorityEntity);
+                }
+            }
+        }
+
+        int swarmThreshold = priorityClearActive ? 1 : AICombatBoss.ArenaAddSwarmThreshold;
+        for (int i = 0; i < _addCandScratch.Count; i++)
+        {
+            var item = _addCandScratch[i];
+            var cand = item.target;
+            float d = cand.Dist;
+            bool qual;
+            if (patrolCapped)
+            {
+                qual = (item.targetsMe || d <= AICombatBoss.AddContactDist) && d <= effSpec.PatrolMinionPriorityDist;
+                cand.TargetsMeOrContact = true;
+            }
+            else
+            {
+                bool directThreat = (item.targetsMe && d <= AICombatBoss.MinionPriorityDist) || d <= AICombatBoss.AddContactDist;
+                bool swarmOrMate = attackableMobileAdds >= swarmThreshold
+                    || (item.targetsMate && d <= AICombatBoss.AddMateAssistDist);
+                qual = directThreat || swarmOrMate;
+                cand.TargetsMeOrContact = directThreat;
+            }
+            if (!qual) continue;
+            qualifiedAddCount++;
+            if (selectPriority)
+                ConsiderPriority(in cand, item.e, ref hasPriority, ref priority, ref priorityEntity);
+        }
+
+        outArenaAddCount = totalAddCount;
+        outArenaAttackableAddCount = qualifiedAddCount;
     }
 }

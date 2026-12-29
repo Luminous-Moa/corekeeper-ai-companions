@@ -32,12 +32,14 @@ public sealed class PlanInbox
         switch (kind)
         {
             case "host_said": case "host_goal": return 4;
-            case "fight_end": case "low_hp": case "low_hunger": return 3;   // fight end, low health, or low hunger with no food is not replaced by a goal event
+            case "fight_end": case "low_hp": case "low_hunger": case "boss_crisis": return 3;   // fight end, low health, low hunger, or boss crisis is not replaced by a goal event
             case "periodic": return 1;
             case "smelt_overlap": return 1;   // 제련 겹침 (검수 중1): any other trigger wins over it; its words ride on that report (OverlapAlert)
             case "station_taken": return 1;   // 시설 계획 겹침: any other trigger wins over it; its words are in last_answer_rejected already
             case "coop_update": return 1;     // 협력 게시판: any other trigger wins over it; pending alerts ride on that report (CoopAlert)
             case "grave_pickup": return 1;
+            case "item_received": return 1;
+            case "chat_wake": return 1;
             default: return 2;
         }
     }

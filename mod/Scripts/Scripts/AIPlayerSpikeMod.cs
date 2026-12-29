@@ -286,6 +286,7 @@ public partial class AIPlayerSpikeMod : IMod
         AIHandCapabilities.RegisterMiningWeaponCheck(AIMiningData.TryCheckMiningWeapon);
         AITunnel.ExtraDataMiningBonus = AIMiningData.DataMiningBonus;
         AITunnel.PlanBatch.FrameClock = () => Time.frameCount;
+        AITileReader.DamageFloorPredicate = AIHazardStep.IsDamageFloor;
         AIGoals.HostKoreanItemLookup = AIKoreanItems.Lookup;
         // the judge members (base_area · base_plan · farm_plan): this world's members on, in the members' table order
         AIBaseAreaFlow.WorldMembers = () => { var on = AIWorldSettings.Members(AIPlayerSpikeMod.WorldId); var l = new List<(string, string)>(); foreach (var a in AIAgent.All) if (on.Contains(a.Id)) l.Add((a.Id, a.Name)); return l; };
@@ -413,7 +414,12 @@ public partial class AIPlayerSpikeMod : IMod
             if (!string.IsNullOrEmpty(WorldIdNow)) try { AIFarmPlotBook.ObserveHostHoe(server); } catch (Exception e) { LogError("farm: host hoe observe failed", e); }
             if (!string.IsNullOrEmpty(WorldIdNow)) try { AIFacilityDeath.Frame(server); } catch (Exception e) { LogError("facility death frame failed", e); }
             if (!string.IsNullOrEmpty(WorldIdNow)) try { AIBagLedger.Frame(server); } catch (Exception e) { LogError("bag ledger frame failed", e); }
+            if (!string.IsNullOrEmpty(WorldIdNow)) try { AIHubPolicyGame.Frame(server); } catch (Exception e) { LogError("hub policy frame failed", e); }
             if (!string.IsNullOrEmpty(WorldIdNow)) try { AIFacilityPickup.Frame(server, Manager.ecs != null ? Manager.ecs.ClientWorld : null); } catch (Exception e) { LogError("facility pickup frame failed", e); }
+        }
+        else
+        {
+            AIHubPolicyGame.Reset();
         }
         // Every member has its own state machine; members that are off just sit in Stage.Disabled.
         // charsave 구현 3 (review G2): out of the hosted game every member leaves this frame — one records flush after the last
@@ -503,11 +509,13 @@ public partial class AIPlayerSpikeMod : IMod
         AIWallData.ClearHostPlacementQuery();
         AIPlaceSpot.ClearRefused();
         AITunnel.ClearPools();
+        AITravelSave.ClearSpare();
         AIPlanner.DropReadAhead();
         AIPlanner.StationBoard.Clear();   // 시설 계획 겹침: the rows of base stations taken go with the world (whatever the switch)
         // the world's talk goes with the world (검수 F5); the line numbers keep counting, so "new" stays right
         AIPlanner.Chat.Clear();
         AIPlanner.ResetCoop();
+        AIHubPolicyGame.Reset();
         AIBaseTidyRun.ForgetUntold();
         AIMemory.ForgetWords();
         AITeammates.ResetHostStill();

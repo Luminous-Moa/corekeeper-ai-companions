@@ -2,7 +2,9 @@
 // The field is a fact of the world, not of a character: every member tends every plot, whoever dug it. The game side
 // (AIFarmPlotBook) keeps one ledger per world in AIPlayers/<world>/farm-plots.json. New plots come from the farm room of the base
 // tended (the plan's tiles, the farm zone's tiles, the ground inside the base); when the room runs short the base design is asked for it.
-//   AIFarmPlots      the ledger: plot tiles with the time they were noted and how often they were seen without dug-up ground
+//   AIFarmPlots      the ledger: plot tiles with the time they were noted, how often they were seen without dug-up ground, and the
+//                    last look at each by any member (See; kept while the world is open, not in the file)
+//   FarmLastSeen     the last looks at a field's plots out of view, counted for the report (AIFarmPlots.LastSeen)
 //   AIFarmScope      the field to tend now (the base the member stands in, or the nearest base) and whether the member has seen
 //                    all of it; the ledger keeps plots inside the bases only; whether a farm answer's where lies in the farm room
 //   AIFarmCropRule   a crop on dug-up ground: tended by the farm work, harvested once it has finished growing
@@ -17,9 +19,18 @@ public sealed class AIFarmPlots
     public const int Version = 1;
     public const string FileName = "farm-plots.json";
     public const int GoneLimit = 2;   // seen this many times in a row without dug-up ground: the plot is gone
+    public const float LookAgainSeconds = 5f;   // a look like the last one within this time is not written
     public static string RelPath(string world) => System.IO.Path.Combine("AIPlayers", world ?? "", FileName);
 
-    public sealed class Plot { public int2 Tile; public long Since; public int GoneSeen; }
+    /// <summary>A plot as last looked at; None: not looked at yet, or a big root lay on it.</summary>
+    public enum Look { None, Empty, Growing, Dry, Ripe }
+
+    public sealed class Plot
+    {
+        public int2 Tile; public long Since; public int GoneSeen;
+        public Look Seen;
+        public float SeenAt, RipeAt = -1f;   // seconds of the game's clock; RipeAt < 0: not known
+    }
     readonly Dictionary<int2, Plot> _p = new Dictionary<int2, Plot>();
     internal Dictionary<int2, Plot> RawEntries => _p;
 
@@ -48,13 +59,56 @@ public sealed class AIFarmPlots
         return true;
     }
 
-    /// <summary>The tiles of other put in (noted before the file was read); the earlier time stays on a tile both have.</summary>
+    /// <summary>A look at a plot at now: covered (a big root, no crop) leaves no look; left: the seconds until its crop is ripe (below 0: not known).
+    /// The same look again within LookAgainSeconds changes nothing.</summary>
+    public void See(int2 t, bool covered, bool crop, bool ripe, bool watered, float left, float now)
+    {
+        if (!_p.TryGetValue(t, out var p)) return;
+        var seen = covered ? Look.None : !crop ? Look.Empty : ripe ? Look.Ripe : watered ? Look.Growing : Look.Dry;
+        float ripeAt = seen == Look.Growing && left >= 0f ? now + left : -1f;
+        if (seen == p.Seen && (ripeAt >= 0f) == (p.RipeAt >= 0f) && now - p.SeenAt < LookAgainSeconds) return;
+        p.Seen = seen; p.SeenAt = now; p.RipeAt = ripeAt;
+    }
+
+    /// <summary>The last looks dropped, the plots kept.</summary>
+    public void ForgetLooks() { foreach (var p in _p.Values) { p.Seen = Look.None; p.SeenAt = 0f; p.RipeAt = -1f; } }
+
+    /// <summary>The last looks at the field's plots out of view now; null when none of them was looked at.</summary>
+    public FarmLastSeen LastSeen(IEnumerable<int2> field, Func<int2, bool> inView, float now)
+    {
+        var r = new FarmLastSeen();
+        float oldest = now, next = -1f;
+        foreach (var t in field)
+        {
+            if (!_p.TryGetValue(t, out var p) || p.Seen == Look.None || inView(t)) continue;
+            r.Plots++;
+            oldest = Math.Min(oldest, p.SeenAt);
+            if (p.Seen == Look.Empty) r.Empty++;
+            else if (p.Seen == Look.Ripe) r.Ripe++;
+            else if (p.RipeAt >= 0f && p.RipeAt <= now) r.Due++;
+            else
+            {
+                r.Growing++;
+                if (p.Seen == Look.Dry) r.Dry++;
+                if (p.RipeAt >= 0f && (next < 0f || p.RipeAt < next)) next = p.RipeAt;
+            }
+        }
+        if (r.Plots == 0) return null;
+        r.AgoSeconds = (int)Math.Round(now - oldest);
+        if (next >= 0f) r.NextRipeSeconds = (int)Math.Ceiling(next - now);
+        return r;
+    }
+
+    /// <summary>The tiles of other put in (noted before the file was read); the earlier time and the later look stay on a tile both have.</summary>
     public void Merge(AIFarmPlots other)
     {
         if (other == null) return;
         foreach (var o in other._p.Values)
-            if (!_p.TryGetValue(o.Tile, out var have)) _p[o.Tile] = new Plot { Tile = o.Tile, Since = o.Since };
+        {
+            if (!_p.TryGetValue(o.Tile, out var have)) _p[o.Tile] = have = new Plot { Tile = o.Tile, Since = o.Since };
             else if (o.Since > 0 && (have.Since == 0 || o.Since < have.Since)) have.Since = o.Since;
+            if (o.SeenAt > have.SeenAt) { have.Seen = o.Seen; have.SeenAt = o.SeenAt; have.RipeAt = o.RipeAt; }
+        }
     }
 
     public string Write()
@@ -89,6 +143,13 @@ public sealed class AIFarmPlots
         AIBasePlanStore.LoadFile(path, io, t => (TryRead(t, out var b), b), () => new AIFarmPlots(), "FARMPLOTS", out book);
 
     static string I(int v) => v.ToString(CultureInfo.InvariantCulture);
+}
+
+/// <summary>A field's plots out of view as last seen: Growing holds the Dry ones too; Due: seen growing, its ripe time passed since (not in Growing).</summary>
+public sealed class FarmLastSeen
+{
+    public int Plots, AgoSeconds, Empty, Growing, Dry, Ripe, Due;   // AgoSeconds: since the oldest of the looks
+    public int NextRipeSeconds = -1;                                // from now to the next of Growing to ripen; -1: not known
 }
 
 public static class AIFarmScope

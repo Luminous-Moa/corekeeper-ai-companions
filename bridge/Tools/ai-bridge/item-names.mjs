@@ -1,7 +1,7 @@
 import biomes from './biome-ko.json' with { type: 'json' };
 
 // Display-only fallbacks for unmapped ground blocks and raw PugTilemap.Tileset names.
-const GOAL_GROUND_KO = {
+export const GOAL_GROUND_KO = {
   Dirt: '진흙 바닥', Stone: '돌 바닥', Obsidian: '흑요석 바닥', Lava: '용암 돌 바닥', Extras: '기타 지형',
   LarvaHive: '애벌레 군집 바닥', Nature: '풀 바닥', Mold: '곰팡이 바닥', Sea: '해변 모래 바닥',
   Clay: '점토 바닥', Sand: '모래 바닥', Turf: '이끼 바닥', City: '도시 바닥재', Desert: '사막 모래 바닥',
@@ -29,6 +29,50 @@ for (const ts of ['Moss', 'Passage', 'Excavation', 'ExcavationRock', 'Excavation
 }
 GOAL_GROUND_KO.GroundOasisblock = GOAL_GROUND_KO.Oasis;
 
+export const normKey = s => s.toLowerCase().replace(/[\s\p{Cc}"“”]/gu, '');
+
+const TILESET_CANON_LC = new Map();
+export const TILESET_BY_GROUND_KO = new Map();
+{
+  const shortCounts = new Map();
+  const shortEntries = [];
+  for (const [ts, ko] of Object.entries(GOAL_GROUND_KO)) {
+    if (ts.startsWith('Ground') || ts === 'MAX_VALUE') continue;
+    TILESET_CANON_LC.set(ts.toLowerCase(), ts);
+    const fullKey = normKey(ko);
+    if (!TILESET_BY_GROUND_KO.has(fullKey)) TILESET_BY_GROUND_KO.set(fullKey, ts);
+    const short = ko.replace(/\s*바닥재?$/, '').trim();
+    if (short && short !== ko) {
+      const sk = normKey(short);
+      shortCounts.set(sk, (shortCounts.get(sk) || 0) + 1);
+      shortEntries.push([sk, ts]);
+    }
+  }
+  for (const [sk, ts] of shortEntries) {
+    if (shortCounts.get(sk) === 1 && !TILESET_BY_GROUND_KO.has(sk)) {
+      TILESET_BY_GROUND_KO.set(sk, ts);
+    }
+  }
+}
+
+export function groundKo(tileset) {
+  if (typeof tileset !== 'string') return tileset;
+  const s = tileset.trim();
+  if (!s) return tileset;
+  if (Object.hasOwn(GOAL_GROUND_KO, s)) return GOAL_GROUND_KO[s];
+  const canon = TILESET_CANON_LC.get(s.toLowerCase());
+  return canon && Object.hasOwn(GOAL_GROUND_KO, canon) ? GOAL_GROUND_KO[canon] : tileset;
+}
+
+export function groundId(name) {
+  if (typeof name !== 'string') return null;
+  const s = name.trim();
+  if (!s) return null;
+  const canon = TILESET_CANON_LC.get(s.toLowerCase());
+  if (canon) return canon;
+  return TILESET_BY_GROUND_KO.get(normKey(s)) || null;
+}
+
 const DISAMBIGUATE = new Map([
   ['WallTurfBlock', '이끼 블록(토양)'],
   ['WallMossBlock', '이끼 블록(이끼)'],
@@ -46,7 +90,6 @@ export const gradeOf = n => (n?.type !== 'Creature' && GRADE_KO[n?.rarity]) || '
 // The grade after a name in a list; GRADE_MARK is that mark at the end of a name written back.
 export const gradeMark = n => gradeOf(n) && ` (${gradeOf(n)})`;
 const GRADE_MARK = new RegExp(`\\s*\\((?:${Object.values(GRADE_KO).join('|')})\\)$`);
-export const normKey = s => s.toLowerCase().replace(/[\s\p{Cc}"“”]/gu, '');
 export const itemQueryFields = {
   about: { target: ['key', 'id', 'name', 'item', 'text', 'place'] },
   goal: { key: ['target', 'id', 'goal', 'name'] },
@@ -415,5 +458,5 @@ export function createItemNames(game) {
     return { answer, raw, drops, error, prefetch };
   }
 
-  return { enabled: !!game, displayOf, gradedSlot, baseGrades, baseGradeLines, protectedNames, translateText, translateReport, resolveOne, resolvePlaceToken, normalizeRecall, decodeAnswer };
+  return { enabled: !!game, displayOf, groundKo, groundId, gradedSlot, baseGrades, baseGradeLines, protectedNames, translateText, translateReport, resolveOne, resolvePlaceToken, normalizeRecall, decodeAnswer };
 }

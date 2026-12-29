@@ -51,8 +51,9 @@ public static partial class AIMemSql
         public AIMemFeed feed;
         public bool observing;
         public readonly List<int> newSeen = new List<int>();
-        public readonly HashSet<int> kindsSeen = new HashSet<int>(), kindsHeld = new HashSet<int>();
+        public readonly HashSet<int> kindsSeen = new HashSet<int>(), kindsHeld = new HashSet<int>(), kindsFought = new HashSet<int>();
         public readonly HashSet<string> tilesKnown = new HashSet<string>(), dropsKnown = new HashSet<string>();
+        public readonly HashSet<string> patternsKnown = new HashSet<string>(StringComparer.Ordinal), variantsKnown = new HashSet<string>(StringComparer.Ordinal);
         public readonly List<string> newTiles = new List<string>(), newDrops = new List<string>();
         public readonly Dictionary<string, long> chestPresence = new Dictionary<string, long>();
         public readonly AIMemChestReadGuard chestReadGuard = new AIMemChestReadGuard();

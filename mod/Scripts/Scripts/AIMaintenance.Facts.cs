@@ -387,6 +387,8 @@ public static partial class AIMaintenance
                 if (!AIInventory.Read(server, player, gs.slot, out var worn)) return null;
                 if (worn.objectID != ObjectID.None) snap.WornItemIds.Add(worn.objectID.ToString());
             }
+            AIInventory.GearSlotFacts(server, player, out _, out var empty);
+            snap.EmptySlots = empty.FindAll(GearParts.Is);
             foreach (var gs in AIInventory.SlotsFor(server, player, SlotAct.OnBody))
             {
                 if (gs.slot < 0) continue;

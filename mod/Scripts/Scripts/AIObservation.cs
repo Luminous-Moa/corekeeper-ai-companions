@@ -37,6 +37,7 @@ public class AIObservation
     // pull: 0 = lying, 1 = being pulled into the AI (the game's auto pickup started; a player sees it fly in), 2 = pulled
     // toward another player
     public readonly List<(ObjectID id, int amount, float3 pos, float dist, int pull)> items = new List<(ObjectID, int, float3, float, int)>();
+    public readonly List<Entity> itemEntities = new List<Entity>();
     public float pickupDistance = 1.4f;   // the AI's auto-pickup radius (AutoPickUpItemCD.pickupDistance, base 1.4 tiles)
     public readonly List<(ObjectID id, float3 pos, float dist, bool breakable)> objects = new List<(ObjectID, float3, float, bool)>();   // breakable: health, a reachable damage reduction, not a station (사실 수정 2026-11-09)
 
@@ -55,7 +56,7 @@ public class AIObservation
     public AIObservation WithoutTiles()
     {
         var o = new AIObservation { time = time, pos = pos, health = health, maxHealth = maxHealth, hunger = hunger, equippedSlot = equippedSlot, equipped = equipped, half = half, pickupDistance = pickupDistance };
-        o.enemies.AddRange(enemies); o.items.AddRange(items); o.objects.AddRange(objects);
+        o.enemies.AddRange(enemies); o.items.AddRange(items); o.itemEntities.AddRange(itemEntities); o.objects.AddRange(objects);
         return o;
     }
 
@@ -86,10 +87,16 @@ public class AIObservation
         _seenFrame[player] = now;
         return again;
     }
+    // How many entries each list of the character's last observation had (walls, roots: of the last one with tiles)
+    private struct Counts { public int walls, roots, enemies, items, objects; }
+    private static readonly Dictionary<Entity, Counts> _lastCounts = new Dictionary<Entity, Counts>();
     private static AIObservation TakeImpl(World server, Entity player, bool withTiles, bool grid)
     {
         var em = server.EntityManager;
         var o = new AIObservation();
+        _lastCounts.TryGetValue(player, out var last);
+        o.enemies.Capacity = AIObjects.Room(last.enemies); o.items.Capacity = AIObjects.Room(last.items); o.itemEntities.Capacity = AIObjects.Room(last.items); o.objects.Capacity = AIObjects.Room(last.objects);
+        if (withTiles) { o.wallTiles.Capacity = AIObjects.Room(last.walls); o.rootTiles.Capacity = AIObjects.Room(last.roots); }
         if (grid && withTiles)
         {
             o.grid = _poolGrid ?? new List<(int2, int, int)>(1024); o.gridLayers = _poolLayers ?? new List<(int, int)>(2048);
@@ -153,6 +160,7 @@ public class AIObservation
         }
         o.enemies.Sort((a, b) => a.dist.CompareTo(b.dist));
 
+        var itemRows = new List<((ObjectID id, int amount, float3 pos, float dist, int pull) item, Entity entity)>(AIObjects.Room(last.items));
         using (var q = em.CreateEntityQuery(ComponentType.ReadOnly<PickUpItemCD>(), ComponentType.ReadOnly<ContainedObjectsBuffer>(), ComponentType.ReadOnly<LocalTransform>()))
         using (var ents = q.ToEntityArray(Allocator.Temp))
         {
@@ -165,10 +173,15 @@ public class AIObservation
                 var pu = em.GetComponentData<PickUpItemCD>(e);
                 if (pu.state == PickUpItemState.HasBeenPickedUp) continue;   // already taken (vanishing into a bag)
                 int pull = pu.state == PickUpItemState.IsBeingPickedUp || pu.state == PickUpItemState.ForcePickUp ? (pu.targetEntity == player ? 1 : 2) : 0;
-                o.items.Add((b[0].objectID, b[0].amount, p, math.distance(p.xz, o.pos.xz), pull));
+                itemRows.Add(((b[0].objectID, b[0].amount, p, math.distance(p.xz, o.pos.xz), pull), e));
             }
         }
-        o.items.Sort((a, b) => a.dist.CompareTo(b.dist));
+        itemRows.Sort((a, b) => a.item.dist.CompareTo(b.item.dist));
+        for (int i = 0; i < itemRows.Count; i++)
+        {
+            o.items.Add(itemRows[i].item);
+            o.itemEntities.Add(itemRows[i].entity);
+        }
         if (em.HasComponent<AutoPickUpItemCD>(player)) o.pickupDistance = em.GetComponentData<AutoPickUpItemCD>(player).pickupDistance;
 
         // Placed/natural objects with a physics collider (things a player bumps into), excluding players, enemies,
@@ -188,6 +201,9 @@ public class AIObservation
             }
         }
         o.objects.Sort((a, b) => a.dist.CompareTo(b.dist));
+        if (withTiles) { last.walls = o.wallTiles.Count; last.roots = o.rootTiles.Count; }
+        last.enemies = o.enemies.Count; last.items = o.items.Count; last.objects = o.objects.Count;
+        _lastCounts[player] = last;
         return o;
     }
 

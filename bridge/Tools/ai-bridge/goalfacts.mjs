@@ -12,7 +12,7 @@
 //    last_decision:{report,head,why}|null,
 //    plan:[{do,item,count,count_is,mode,slot,at:"next"|"held"|"left"}],
 //    latest_order_id:int,
-//    orders:[{id,state,text,is_cmd,ago_s,unix,goal:{do,item,count}|null}]}
+//    orders:[{id,state,text,is_cmd,ago_s,unix,goal:{do,item,count}|null,line?:string}]}
 // Missing, mismatched version, or malformed fields return known: false with a warning and never fall back to report text.
 
 import { readSide, markSide } from './sidefacts.mjs';
@@ -168,6 +168,9 @@ export function readGoalFacts(goalFacts) {
         if (!isObj(o) || !isInt(o.id) || !isStr(o.state) || !isStr(o.text) || !isBool(o.is_cmd) || !isNum(o.ago_s) || !isNum(o.unix) || !('goal' in o)) {
           return { why: 'has invalid order entry' };
         }
+        if ('line' in o && o.line !== undefined && !isStr(o.line)) {
+          return { why: 'has invalid order entry' };
+        }
         let goal = null;
         if (o.goal !== null) {
           if (!isObj(o.goal) || !isStr(o.goal.do) || !isStr(o.goal.item) || !isInt(o.goal.count)) {
@@ -183,10 +186,27 @@ export function readGoalFacts(goalFacts) {
           ago_s: o.ago_s,
           unix: o.unix,
           goal,
+          line: typeof o.line === 'string' ? o.line : '',
         });
       }
 
-      return { value: { now, last, stopped, shown_fail_refs, plan_now, recent_first, last_decision, plan, latest_order_id: x.latest_order_id, orders } };
+      let retreat_deep = null;
+      if ('retreat_deep' in x && x.retreat_deep !== undefined && x.retreat_deep !== null) {
+        const rd = x.retreat_deep;
+        if (!isObj(rd)
+          || !Number.isSafeInteger(rd.applied) || rd.applied < 0
+          || !Number.isSafeInteger(rd.zero_cleared_at) || rd.zero_cleared_at < 0
+          || ('cleared_keys' in rd && rd.cleared_keys !== undefined && !isNonEmptyStrList(rd.cleared_keys))) {
+          return { why: 'has invalid retreat_deep' };
+        }
+        retreat_deep = {
+          applied: rd.applied,
+          zero_cleared_at: rd.zero_cleared_at,
+          ...(Array.isArray(rd.cleared_keys) ? { cleared_keys: [...rd.cleared_keys] } : {}),
+        };
+      }
+
+      return { value: { now, last, stopped, shown_fail_refs, plan_now, recent_first, last_decision, plan, latest_order_id: x.latest_order_id, orders, retreat_deep } };
     },
   });
   return markSide('goal_facts', r.known
@@ -203,6 +223,7 @@ export function readGoalFacts(goalFacts) {
         plan: [],
         latest_order_id: 0,
         orders: new Map(),
+        retreat_deep: null,
         warning: r.warning,
       }, { provided: goalFacts != null });
 }

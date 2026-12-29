@@ -9,7 +9,10 @@
 //   ObserveGone          a plot in view without dug-up ground twice in a row is forgotten
 //   ForgetFilled         a plot the ground fix filled (no dug-up ground now) is forgotten at once (GroundFixSkill's done)
 //   Pick / Field         the field to tend now (Core AIFarmScope over the world's bases) and its tiles
-//   Adopt                the dug-up ground in view inside a base put into the ledger (every 5 s, from AIFarm.Observe)
+//   Adopt                the dug-up ground in view inside a base put into the ledger, and the ledger's plots in view looked at
+//                        (AIFarmPlots.See) (every 5 s, from AIFarm.Observe)
+//   See                  a plot in view as AIFarm.Take read it, noted as its last look
+//   LastSeen             the field's plots out of a member's view as any member last saw them (the report's farm.last_seen)
 //   Spots / BaseToWalk   where new plots may be dug (the base's farm room); from outside every base, the walk to the base first
 //   OutsideFarmRoom      a farm answer whose where tiles lie all outside the bases' farm room (the main base's farm zones with its
 //                        design, else the base's own tiles) is not taken
@@ -71,11 +74,13 @@ public static class AIFarmPlotBook
         WriterFor(PathOf(_world)).Post(PathOf(_world), _book.Write(), e => AIPlayerSpikeMod.LogError("FARMPLOTS: save failed", e));
     }
 
-    // the world left (AIPlacedWallBook.FlushNow): the waiting 5 s batch written at once
+    // the world left (AIPlacedWallBook.FlushNow): the waiting 5 s batch written at once; the last looks dropped (crops do not grow
+    // while the world is closed, the clock of the looks goes on)
     public static void FlushNow()
     {
         try { if (_world != null && Writers.TryGetValue(PathOf(_world), out var wr)) wr.Flush(e => AIPlayerSpikeMod.LogError("FARMPLOTS: save on leaving the world failed", e)); }
         catch (Exception e) { AIPlayerSpikeMod.LogError("FARMPLOTS: flush failed", e); }
+        _book.ForgetLooks();
     }
 
     public static int Count => Book().Count;
@@ -329,32 +334,45 @@ public static class AIFarmPlotBook
         if (hasMultiHoe) SnapshotHoeRegion(tr, hoeRange.GameStart, hoeRange.K);
     }
 
-    // AIFarm.Observe (every 5 s): adopts dug-up tiles in view that satisfy AIFarmAdoptRule (in base, not blocked by core/object, and in farm zone / has crop / watered).
+    // AIFarm.Observe (every 5 s): adopts dug-up tiles in view that satisfy AIFarmAdoptRule (in base, not blocked by core/object, and in farm zone / has crop / watered),
+    // and notes how every plot of the ledger in view looks now.
     public static void Adopt(World server, Entity player, AITileReader tr, float3 pos, AIViewRect view)
     {
         if (!TryReadOccupancy(server, player, out var blocked, out var occupied)) return;
         var b = Book(); int n = 0;
         var baseAt = MakeBaseAt(BaseList(out _), out var inMainFarm);
         var crops = AIFarm.CropsInView(server, pos);
+        float now = Time.realtimeSinceStartup;
         for (int x = view.X0; x <= view.X1; x++)
             for (int z = view.Y0; z <= view.Y1; z++)
             {
                 var t = new int2(x, z);
-                if (b.Has(t) || !AIVision.CanSee(pos, t) || !AIFarm.IsDug(tr, t)) continue;
-                bool inBase = baseAt(t) >= 0;
-                bool hasCrop = crops != null && crops.ContainsKey(t);
-                bool blockedTile = t.Equals(int2.zero)
-                    || blocked.Contains(t)
-                    || (!hasCrop && occupied.Contains(t));
-                bool inFarmZone = inMainFarm != null && inMainFarm(t);
+                if (!AIVision.CanSee(pos, t) || !AIFarm.IsDug(tr, t)) continue;
+                AIFarm.Crop crop = default;
+                bool hasCrop = crops != null && crops.TryGetValue(t, out crop);
                 bool isWatered = AIFarm.IsWatered(tr, t);
-                if (!AIFarmAdoptRule.ShouldAdopt(inBase, blockedTile, inFarmZone, hasCrop, isWatered, hostHoed: false)) continue;
-                if (b.Note(t, DateTimeOffset.UtcNow.ToUnixTimeSeconds())) n++;
+                if (!b.Has(t))
+                {
+                    bool inBase = baseAt(t) >= 0;
+                    bool blockedTile = t.Equals(int2.zero)
+                        || blocked.Contains(t)
+                        || (!hasCrop && occupied.Contains(t));
+                    bool inFarmZone = inMainFarm != null && inMainFarm(t);
+                    if (!AIFarmAdoptRule.ShouldAdopt(inBase, blockedTile, inFarmZone, hasCrop, isWatered, hostHoed: false)) continue;
+                    if (b.Note(t, DateTimeOffset.UtcNow.ToUnixTimeSeconds())) n++;
+                }
+                b.See(t, AIFarmRoots.Covered(tr, t, true, hasCrop), hasCrop, crop.ripe, isWatered, AIFarm.SecondsLeft(crop, isWatered), now);
             }
         if (n == 0) return;
         AIPlayerSpikeMod.Log($"FARM: {n} dug-up tile(s) in view inside a base joined the field; field {b.Count} plot(s)");
         Save();
     }
+
+    /// <summary>The last looks at the plots out of the member's view now, of the whole field it tends (Snap.field, as the report's growing, dry and ripe).</summary>
+    public static FarmLastSeen LastSeen(AIFarm.Snap s, float now) => Book().LastSeen(s.field, t => AIVision.CanSee(s.me, t), now);
+
+    /// <summary>A plot in view as just read (Core AIFarmPlots.See).</summary>
+    public static void See(int2 t, bool covered, bool crop, bool ripe, bool watered, float left, float now) => Book().See(t, covered, crop, ripe, watered, left, now);
 
     // a crop on dug-up ground (a plant or a growing one, the seed stage included; Core AIFarmCropRule)
     public static bool FieldCrop(World server, Entity e) => CropFacts(server, e, out bool plant, out bool growing, out _, out bool dug) && AIFarmCropRule.FieldCrop(plant, growing, dug);

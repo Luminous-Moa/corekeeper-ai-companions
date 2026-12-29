@@ -73,13 +73,13 @@ public static partial class AIPlanner
         }
     }
 
-    // Re-verifies watching and combat state right before dispatching a queued grave_pickup trigger.
-    private static bool GravePickupSendNow(float now)
+    // Re-verifies watching and combat state right before dispatching a queued lightweight trigger.
+    private static bool LightweightCombatSendNow(string trigger, float now)
     {
         if (!Watching || AITestControl.UpperOff || AITestControl.Held) return false;
         if (AIBrain.InCombatNow)
         {
-            _pendingTrigger = GravePickupTrigger;
+            _pendingTrigger = trigger;
             _retryAt = math.max(_retryAt, now + 2f);
             return false;
         }

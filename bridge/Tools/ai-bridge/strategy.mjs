@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { clockAbs, evLine, oneMeal, rowLine } from './memrender.mjs';
 import { BIOME_KO, talkNames } from './memderive.mjs';
 import { createMemoryOpener, extractJoinBoundary, fitRoom, runQueries, withQueryGuide } from './memory.mjs';
+import { PAGE_CHARS, verbOf } from './memquery.mjs';
 import { createItemNames, displayKo, normKey } from './item-names.mjs';
 import { STOP_AFTER, contextMeter, createRepeatGuard, firstJson, listed, narrowNote, seenNote } from './recall-loop.mjs';
 import { readState as readLastingState, fileOf as lastingFileOf, sameWords, DEFAULT_DIRECTION } from './lasting.mjs';
@@ -18,16 +19,20 @@ import { asOfSec } from './select.mjs';
 import { viewForCall } from './select-retrieve.mjs';
 import { baseChestKeysOf } from './stock.mjs';
 import { gearAnswer } from './gear-calc.mjs';
-import { setLines, setsForMod, setsListing } from './gear-sets.mjs';
-import { parseRawWatch, normalizeMemoWatch, isWatchActive, formatWatchTag, renderRelatedWatches, MEMO_NOTE } from './strategy-watch.mjs';
+import { emptySlotLine, setLines, setsForMod, setsListing } from './gear-sets.mjs';
+import {
+  parseRawWatch, normalizeMemoWatch, isWatchActive, isWatchDropped, formatWatchTag, watchDedupKey, VALID_WATCH_DO, MEMO_NOTE, supersedesIdsOf,
+} from './strategy-watch.mjs';
 import { upperStrategyEntry, upperStrategyEntryProblem } from './llm/table.mjs';
 import { angleOf, isAngle, renderDeepBlock } from './explore-dir.mjs';
+import { RETREAT_KEYS, normalizeRetreat } from './protocol.mjs';
 import {
   STATE_FILE, SESSION_FILE, HISTORY_FILE, MEMOS_FILE, PENDING_FILE,
-  createStrategyStore, ensureDurableStateAt,
+  appendHubOutQueue, createStrategyStore, ensureDurableStateAt, mergeWatchEventBuckets, normalizeHubOutQueue, normalizeRetreatOut, normalizeRetreatZeroCleared,
 } from './strategy-store.mjs';
+import { HOST_SPEECH_SKEW_SEC, makeHostToken, mergeHostTokens, parseHostToken, shortHostHash } from './hub-store.mjs';
 
-export { STATE_FILE, SESSION_FILE, HISTORY_FILE, MEMOS_FILE, PENDING_FILE };
+export { STATE_FILE, SESSION_FILE, HISTORY_FILE, MEMOS_FILE, PENDING_FILE, supersedesIdsOf };
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 let cachedBriefTpl = null;
@@ -46,6 +51,10 @@ export const LOG_FILE = 'strategy.jsonl';
 const WORLD_RE = /^[0-9a-f]{32}$/;
 const ONE_HOUR_MS = 58 * 60 * 1000;   // refresh session cleanly before 1h cache TTL expires
 const THIRTY_MIN_MS = 28 * 60 * 1000; // refresh OpenAI/Gemini API session cleanly before 30m cache TTL expires
+const DEFAULT_COMPACT_TOKENS = 170000;
+const DEFAULT_CONTEXT_MAX_TOKENS = 200000;
+const CONTEXT_OUTPUT_RESERVE_TOKENS = 4000;
+const DEFAULT_LOOKUP_CONTEXT_TOKENS = DEFAULT_CONTEXT_MAX_TOKENS - CONTEXT_OUTPUT_RESERVE_TOKENS;
 const DEFAULT_STRATEGY_MEMBERS = ['claude', 'gpt', 'gemini', 'grok'];
 const DEFAULT_MEMBER_NAMES = { claude: 'Claude', gpt: 'ChatGPT', gemini: 'Gemini', grok: 'Grok' };
 const isCliWay = (w) => w === 'claude-cli' || w === 'codex-cli';
@@ -403,18 +412,6 @@ export function normalizeMemoLinks(rawLinks, env) {
   return out;
 }
 
-export function supersedesIdsOf(val) {
-  const raw = Array.isArray(val) ? val : (typeof val === 'string' ? val.split(/[\s,]+/) : []);
-  const out = [];
-  for (const tok of raw) {
-    const t = str(tok);
-    if (!/^m:?\d+$/i.test(t)) continue;
-    const id = `m${t.replace(/^m:?/i, '')}`;
-    if (!out.includes(id)) out.push(id);
-  }
-  return out;
-}
-
 // Active memos excluding any superseded by a later memo or explicitly dropped via drop_memos.
 export function activeMemos(memos = []) {
   const replaced = new Set();
@@ -431,8 +428,32 @@ export function keyLabel(k, game) {
   return k;
 }
 
+function isDeepRetreatNonDefault(patch) {
+  if (!isObj(patch)) return false;
+  if (patch.hp_pct !== undefined) return true;
+  if (patch.hits !== undefined && patch.hits !== 2) return true;
+  if (patch.potion_pct !== undefined) return true;
+  if (patch.min_potions !== undefined && patch.min_potions > 0) return true;
+  if (patch.ally_down !== undefined && patch.ally_down > 0) return true;
+  return false;
+}
+
+function formatRetreatPatch(patch) {
+  if (!isObj(patch)) return '';
+  const parts = [];
+  for (const k of RETREAT_KEYS) {
+    if (patch[k] !== undefined) parts.push(`${k}=${patch[k]}`);
+  }
+  return parts.join(', ');
+}
+
+function formatClockHM(ms) {
+  const d = new Date(ms);
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+}
+
 // Extracts a compact, JSON-comparable strategic state snapshot from a 4-zone report.
-export function extractSnapshot(report = {}, { worldLasting = null, member = 'claude', names = DEFAULT_MEMBER_NAMES, hostName = '', answeredIds = null, recentHostSpeech = null } = {}) {
+export function extractSnapshot(report = {}, { worldLasting = null, member = 'claude', names = DEFAULT_MEMBER_NAMES, hostName = '', answeredIds = null, recentHostSpeech = null, retreatOut = null, retreatZeroCleared = null, hubPolicy = '' } = {}) {
   const work = report?.state?.work || {};
   const body = report?.state?.body || {};
   const world = report?.state?.world || {};
@@ -457,7 +478,6 @@ export function extractSnapshot(report = {}, { worldLasting = null, member = 'cl
     memory: world.memory ?? null,
     smelt: world.smelt_stations ?? null,
     cook: world.cook ? { pots: world.cook.pots, ready: world.cook.ready, cooking: world.cook.cooking } : null,
-    farm: world.farm ? { plots: world.farm.plots, ripe: world.farm.ripe, growing: world.farm.growing, empty: world.farm.empty, water_can: world.farm.water_can, next_ripe_s: world.farm.next_ripe_s } : null,
   };
   const canDo = {
     hunt: world?.can_do?.hunt ?? null,
@@ -476,6 +496,11 @@ export function extractSnapshot(report = {}, { worldLasting = null, member = 'cl
     ? work.host_orders.filter((o) => o && o.closed !== true && !['답함', '끝남', '밀려남'].includes(o.state) && !(answeredIds && answeredIds.has(o.id)))
     : [];
   const avoid = Array.isArray(work.avoid) ? work.avoid : [];
+  const workRetreat = str(work.retreat) || null;
+  const normRetreatOut = normalizeRetreatOut(retreatOut);
+  const deepRetreatPatch = normRetreatOut?.patch && isDeepRetreatNonDefault(normRetreatOut.patch) ? normRetreatOut.patch : null;
+  const normZeroCleared = normalizeRetreatZeroCleared(retreatZeroCleared);
+  const unreadZeroCleared = normZeroCleared && normZeroCleared.at > 0 && !(normZeroCleared.seen_rev > 0) ? normZeroCleared : null;
 
   let direction = DEFAULT_DIRECTION;
   let isDefaultDirection = true;
@@ -500,9 +525,13 @@ export function extractSnapshot(report = {}, { worldLasting = null, member = 'cl
   }
 
   return {
+    hubPolicy: str(hubPolicy),
     vitals, worn, gear, bag, bagFree, graves, stockLines, facilities, canDo, places, mates, coop, workNow,
     host: world.host ?? (hostName ? { name: hostName } : null),
     hostOrders, avoid,
+    ...(deepRetreatPatch ? { retreatDeep: deepRetreatPatch } : {}),
+    ...(workRetreat ? { workRetreat } : {}),
+    ...(unreadZeroCleared ? { retreatZeroCleared: unreadZeroCleared } : {}),
     lasting: {
       direction,
       isDefaultDirection,
@@ -613,6 +642,18 @@ export function formatStateDelta(curr, prev = null) {
     `  공동 방향(direction): ${curr.lasting?.direction || DEFAULT_DIRECTION}${dirSuffix}`,
     `  내 맡은 역할·약속(standing): ${curr.lasting?.standing?.length ? JSON.stringify(curr.lasting.standing) : '없음'}`,
   ].join('\n');
+  const retreatLines = [];
+  if (curr.retreatDeep) {
+    const deepText = formatRetreatPatch(curr.retreatDeep);
+    if (deepText) retreatLines.push(`현재 도주·물약 고정 기준(retreat): ${deepText}${curr.workRetreat ? ` (현장 적용: ${curr.workRetreat})` : ''}`);
+  } else if (curr.workRetreat) {
+    retreatLines.push(`현재 유효 도주·물약 기준(retreat): ${curr.workRetreat}`);
+  }
+  if (curr.retreatZeroCleared?.at > 0 && curr.retreatZeroCleared.keys?.length) {
+    const hm = formatClockHM(curr.retreatZeroCleared.at);
+    const ks = curr.retreatZeroCleared.keys.map((k) => `${k}=0`).join(', ');
+    retreatLines.push(`최근 쓰러짐 자동 해제(retreat): ${hm} 쓰러짐으로 ${ks} 해제됨(기본값 복귀)`);
+  }
   if (!prev) {
     const lines = [
       `내 몸: ${vitalsLine}`,
@@ -621,7 +662,8 @@ export function formatStateDelta(curr, prev = null) {
       `가방${curr.bagFree ? `(빈칸 ${curr.bagFree})` : ''}: ${Object.keys(curr.bag || {}).length ? JSON.stringify(curr.bag) : '비어 있음'}`,
     ];
     if (curr.graves?.length) lines.push(`회수할 무덤: ${JSON.stringify(curr.graves)}`);
-    lines.push(`기지·시설·밭: ${JSON.stringify(curr.facilities)}`);
+    if (curr.hubPolicy) lines.push(`[중추 방침]\n${curr.hubPolicy}`);
+    lines.push(`기지·시설: ${JSON.stringify(curr.facilities)}`);
     if (curr.stockLines?.length) lines.push(`기지 상자·재고 요약:\n${curr.stockLines.map((l) => `  ${l}`).join('\n')}`);
     lines.push(`가능한 일(열린 범위): ${JSON.stringify(curr.canDo)}`);
     if (curr.places?.length) lines.push(`알려진 주요 위치: ${curr.places.join(' / ')}`);
@@ -632,6 +674,7 @@ export function formatStateDelta(curr, prev = null) {
     if (curr.hostOrders?.length) lines.push(`열린 호스트 부탁: ${JSON.stringify(curr.hostOrders)}`);
     if (curr.recentHostSpeech?.length) lines.push(`이번 점검 구간 호스트 대화·현장 메모: ${curr.recentHostSpeech.join(' / ')}`);
     if (curr.avoid?.length) lines.push(`피할 곳: ${JSON.stringify(curr.avoid)}`);
+    for (const rl of retreatLines) lines.push(rl);
     lines.push(currentTailBlock);
     if (curr.lasting?.peerStanding?.length) lines.push(`동료가 맡은 역할·약속(참고): ${curr.lasting.peerStanding.join(' / ')}`);
     return lines.join('\n');
@@ -643,8 +686,9 @@ export function formatStateDelta(curr, prev = null) {
   const bagDiff = diffMap(curr.bag, prev.bag);
   if (bagDiff.length) changes.push(`가방 현재값(변경분): ${bagDiff.join(', ')}`);
   if ((curr.bagFree ?? null) !== (prev.bagFree ?? null)) changes.push(`가방 빈칸 변경: ${curr.bagFree ?? '없음'}`);
+  const hubPolicyChanged = (curr.hubPolicy || '') !== (prev.hubPolicy || '');
   if (JSON.stringify(curr.graves) !== JSON.stringify(prev.graves)) changes.push(`무덤 상태 변경: ${curr.graves?.length ? JSON.stringify(curr.graves) : '모두 회수됨/없음'}`);
-  if (JSON.stringify(curr.facilities) !== JSON.stringify(prev.facilities)) changes.push(`기지·시설·밭 변경: ${JSON.stringify(curr.facilities)}`);
+  if (JSON.stringify(curr.facilities) !== JSON.stringify(prev.facilities)) changes.push(`기지·시설 변경: ${JSON.stringify(curr.facilities)}`);
   const stockAdded = diffStockLines(curr.stockLines, prev.stockLines);
   if (stockAdded.length) changes.push(`기지 상자·재고 갱신 줄:\n${stockAdded.map((l) => `  ${l}`).join('\n')}`);
   for (const sub of ['hunt', 'smelt', 'craft', 'craft_short', 'gather']) {
@@ -675,23 +719,103 @@ export function formatStateDelta(curr, prev = null) {
   if (JSON.stringify(curr.lasting?.peerStanding || []) !== JSON.stringify(prev.lasting?.peerStanding || [])) {
     changes.push(`동료가 맡은 역할·약속 변경: ${curr.lasting?.peerStanding?.length ? curr.lasting.peerStanding.join(' / ') : '없음'}`);
   }
-  return [`내 몸: ${vitalsLine}`, currentTailBlock, ...(changes.length ? ['직전 점검 대비 달라진 상태:', ...changes.map((c) => `- ${c}`)] : ['직전 점검 대비 달라진 상태: 큰 변화 없음'])].join('\n');
+  return [
+    `내 몸: ${vitalsLine}`,
+    ...retreatLines,
+    currentTailBlock,
+    ...(hubPolicyChanged ? [`[중추 방침 변경]\n${curr.hubPolicy || '없음'}`] : []),
+    ...(changes.length ? ['직전 점검 대비 달라진 상태:', ...changes.map((c) => `- ${c}`)] : (hubPolicyChanged ? [] : ['직전 점검 대비 달라진 상태: 큰 변화 없음'])),
+  ].join('\n');
 }
 
-// Renders memo table-of-contents (1 line per active memo) for on-demand lookup("memos").
-export function renderMemoIndex(memos, game, { currentGoalId = null, playSec = null } = {}) {
-  const active = activeMemos(memos);
+function memoNum(id) {
+  return Number(String(id || '').replace(/\D+/g, '')) || 0;
+}
+
+function memoStateInfo(m, { activeIds = null, currentGoalId = null, playSec = null } = {}) {
+  const isDropped = Number.isInteger(m?.dropped_at_rev) && m.dropped_at_rev > 0;
+  const isReplaced = !isDropped && Boolean(activeIds && m?.id && !activeIds.has(m.id));
+  const isInactive = isDropped || isReplaced;
+  const stateTag = isDropped ? '정리됨' : (isReplaced ? '대체됨' : '');
+  const wDropped = isWatchDropped(m);
+  const wActive = m?.watch ? (!isInactive && !wDropped && isWatchActive(m, { currentGoalId, playSec })) : null;
+  return { isDropped, isReplaced, isInactive, stateTag, wDropped, wActive };
+}
+
+function renderMemoLine(m, game, { activeIds = null, currentGoalId = null, playSec = null } = {}) {
+  const { isInactive, stateTag, wDropped, wActive } = memoStateInfo(m, { activeIds, currentGoalId, playSec });
+  const watchTag = m.watch
+    ? `watch(${formatWatchTag(m.watch, (k) => keyLabel(k, game), { active: wActive, dropped: wDropped, inactiveReason: stateTag, playSec, currentGoalId })})`
+    : '';
+  const basedTag = Array.isArray(m.based_on) && m.based_on.length ? `근거:${m.based_on.join(',')}` : '';
+  const staleTag = (!isInactive && isObj(m.stale)) ? '재검토 필요' : '';
+  const tags = [m.situation, stateTag, ...(m.links || []).map((k) => keyLabel(k, game)), basedTag, staleTag, watchTag].filter(Boolean).join(' · ');
+  return `- ${m.id}${tags ? ` [${tags}]` : ''} (${m.at_text || m.at_utc || ''}): ${cut(m.text, 160)}`;
+}
+
+// Renders memo table-of-contents (1 line per active memo, newest-first) for on-demand lookup("memos").
+export function renderMemoIndex(memos, game, { currentGoalId = null, playSec = null, sortedActive = null } = {}) {
+  const active = Array.isArray(sortedActive)
+    ? sortedActive
+    : activeMemos(memos).sort((a, b) => memoNum(b.id) - memoNum(a.id));
   if (!active.length) return '남겨 둔 기억 메모: 아직 없음';
-  const lines = [`남겨 둔 기억 목차 (유효 ${active.length}개, ${MEMO_NOTE}):`];
+  const lines = [`남겨 둔 기억 목차 (유효 ${active.length}개, 최신순, ${MEMO_NOTE}):`];
   for (const m of active) {
-    const wActive = m.watch ? isWatchActive(m, { currentGoalId, playSec }) : null;
-    const watchTag = m.watch
-      ? `watch(${formatWatchTag(m.watch, (k) => keyLabel(k, game), { active: wActive, playSec })})`
-      : '';
-    const basedTag = Array.isArray(m.based_on) && m.based_on.length ? `근거:${m.based_on.join(',')}` : '';
-    const staleTag = isObj(m.stale) ? '재검토 필요' : '';
-    const tags = [m.situation, ...(m.links || []).map((k) => keyLabel(k, game)), basedTag, staleTag, watchTag].filter(Boolean).join(' · ');
-    lines.push(`- ${m.id}${tags ? ` [${tags}]` : ''} (${m.at_text || m.at_utc || ''}): ${cut(m.text, 160)}`);
+    lines.push(renderMemoLine(m, game, { currentGoalId, playSec }));
+  }
+  return lines.join('\n');
+}
+
+// Renders objective per-memo surface watch execution & cooldown log for the next Deep-Thought turn.
+export function renderWatchFeedbackBlock(buckets, allMemos = [], game = null, { currentGoalId = null, playSec = null } = {}) {
+  const merged = mergeWatchEventBuckets(buckets);
+  if (!merged.length) return '';
+  merged.sort((a, b) => {
+    const totalDiff = (b.changed + b.unchanged + b.failed + b.cooldownSkipped)
+      - (a.changed + a.unchanged + a.failed + a.cooldownSkipped);
+    return totalDiff !== 0 ? totalDiff : (memoNum(b.memoId) - memoNum(a.memoId));
+  });
+  const activeIds = new Set(activeMemos(allMemos).map((m) => m.id));
+  const byId = new Map((allMemos || []).filter((m) => m?.id).map((m) => [m.id, m]));
+  const lines = [
+    '[지난 구간 재확인 조건(watch) 반응 로그]',
+    '지난 점검 이후 표층 계획에 맞물려 동작한 재확인 조건 기록이다(바꾸려면 새 메모의 supersedes, 기록은 남기고 알람만 끄려면 drop_watches, 메모와 알람을 함께 정리하려면 drop_memos).',
+  ];
+  for (const b of merged) {
+    const m = byId.get(b.memoId);
+    if (m) {
+      const { stateTag, wDropped, wActive } = memoStateInfo(m, { activeIds, currentGoalId, playSec });
+      const tag = m.watch
+        ? formatWatchTag(m.watch, (k) => keyLabel(k, game), { active: wActive, dropped: wDropped, inactiveReason: stateTag, playSec, currentGoalId })
+        : stateTag;
+      const summary = m.text ? ` — 메모 요약: ${cut(m.text, 100)}` : '';
+      lines.push(`- ${b.memoId}${tag ? ` [${tag}]` : ''}${summary}`);
+    } else {
+      lines.push(`- ${b.memoId} — (메모 기록 없음)`);
+    }
+    const parts = [];
+    const reaskTotal = b.changed + b.unchanged + b.failed;
+    if (reaskTotal > 0) {
+      const breakdown = [
+        `계획 변경 ${b.changed}회`,
+        `계획 유지 ${b.unchanged}회`,
+        ...(b.failed > 0 ? [`재질의 실패 ${b.failed}회`] : []),
+      ].join(' / ');
+      parts.push(`재질의 ${reaskTotal}회(${breakdown})`);
+    }
+    if (b.cooldownSkipped > 0) {
+      parts.push(`쿨타임 스킵 ${b.cooldownSkipped}회`);
+    }
+    if (b.minMs !== null && b.maxMs !== null) {
+      const minS = (b.minMs / 1000).toFixed(1);
+      const maxS = (b.maxMs / 1000).toFixed(1);
+      parts.push(minS === maxS ? `재질의 소요 ${minS}s` : `재질의 소요 ${minS}~${maxS}s`);
+    }
+    if (b.lastAction) parts.push(`최근 표층 최종 행동: ${b.lastAction}`);
+    if (b.lastWhy) parts.push(`표층 이유: "${cut(b.lastWhy, 120)}"`);
+    else if (b.lastSay) parts.push(`표층 말: "${cut(b.lastSay, 120)}"`);
+    if (b.failed > 0 && b.lastError) parts.push(`최근 실패: ${cut(b.lastError, 100)}`);
+    lines.push(`  · ${parts.join(' · ')}`);
   }
   return lines.join('\n');
 }
@@ -702,11 +826,14 @@ export function renderStaleMemosReviewBlock(activeList = [], allMemos = [], game
   const byId = new Map((allMemos || []).map((m) => [m.id, m]));
   const lines = ['[근거가 바뀌어 다시 볼 내 메모]'];
   for (const m of staleList) {
+    const hasUndroppedWatch = Boolean(m.watch && !isWatchDropped(m));
     const wParts = [];
-    if (m.watch?.do?.length) wParts.push(m.watch.do.join(','));
-    if (m.watch?.keys?.length) wParts.push(m.watch.keys.map((k) => keyLabel(k, game)).join(','));
-    if (!wParts.length && m.watch?.note) wParts.push(cut(m.watch.note, 40));
-    const watchPart = m.watch ? ` (watch: ${wParts.join(' · ') || '있음'})` : '';
+    if (hasUndroppedWatch) {
+      if (m.watch?.do?.length) wParts.push(m.watch.do.join(','));
+      if (m.watch?.keys?.length) wParts.push(m.watch.keys.map((k) => keyLabel(k, game)).join(','));
+      if (!wParts.length && m.watch?.note) wParts.push(cut(m.watch.note, 40));
+    }
+    const watchPart = hasUndroppedWatch ? ` (watch: ${wParts.join(' · ') || '있음'})` : '';
     const sitPart = m.situation ? ` [${m.situation}]` : '';
     lines.push(`- ${m.id}${sitPart}${watchPart}: ${cut(m.text, 180)}`);
     const changes = Array.isArray(m.stale?.changes) ? m.stale.changes : [];
@@ -725,7 +852,7 @@ export function renderStaleMemosReviewBlock(activeList = [], allMemos = [], game
     }
     const children = (activeList || []).filter((ch) => ch?.id !== m.id && Array.isArray(ch?.based_on) && ch.based_on.includes(m.id));
     if (children.length) {
-      const chDesc = children.map((ch) => `${ch.id}(${ch.watch ? 'watch 있음 · ' : ''}"${cut(ch.text, 60)}")`).join(', ');
+      const chDesc = children.map((ch) => `${ch.id}(${(ch.watch && !isWatchDropped(ch)) ? 'watch 있음 · ' : ''}"${cut(ch.text, 60)}")`).join(', ');
       lines.push(`  · 이 메모를 근거로 삼는 활성 하위 메모: ${chDesc}`);
     }
   }
@@ -817,7 +944,12 @@ export function stripEphemeralStrategyBlocks(turnText) {
   if (typeof turnText !== 'string' || !turnText) return '';
   return turnText
     .split('\n\n')
-    .filter((blk) => !blk.startsWith('[근거가 바뀌어 다시 볼 내 메모]') && !blk.startsWith('[보류해 둔 내 일]'))
+    .filter((blk) => (
+      !blk.startsWith('[근거가 바뀌어 다시 볼 내 메모]')
+      && !blk.startsWith('[보류해 둔 내 일]')
+      && !blk.startsWith('[지난 구간 재확인 조건(watch) 반응 로그]')
+      && !blk.startsWith('[걸려 있는 재확인 조건]')
+    ))
     .join('\n\n');
 }
 
@@ -840,7 +972,12 @@ export function buildRecoveryPrefix({ history = [], memos = [], latestBrief = nu
   const latest = history.at(-1) || latestBrief;
   const anchorLines = ['[세션 복원 기준점]'];
   if (firstOpen) anchorLines.push(`- 출발 기록(${firstOpen.id}): ${cut(firstOpen.goal || '자율 생활 시작', 120)}`);
-  if (latest) anchorLines.push(`- 직전 방향(${latest.id}): ${cut(latest.goal || '쉬어 가는 흐름', 140)}${latest.done_when ? ` (마무리 기준: ${cut(latest.done_when, 90)})` : ''}`);
+  if (latest) {
+    anchorLines.push(`- 직전 방향(${latest.id}): ${cut(latest.goal || '쉬어 가는 흐름', 140)}${latest.done_when ? ` (마무리 기준: ${cut(latest.done_when, 90)})` : ''}`);
+    if (Array.isArray(latest.action_rules) && latest.action_rules.length > 0) {
+      anchorLines.push(`- 직전 행동 조건(${latest.id}): ${latest.action_rules.join(' / ')}`);
+    }
+  }
   if (currLasting) {
     const dirSuf = currLasting.isDefaultDirection === false ? '' : ((currLasting.direction && currLasting.direction !== DEFAULT_DIRECTION) ? '' : ' (기본값)');
     anchorLines.push(`- 현재 공동 방향(direction): ${currLasting.direction || DEFAULT_DIRECTION}${dirSuf}`);
@@ -867,6 +1004,14 @@ export function buildRecoveryPrefix({ history = [], memos = [], latestBrief = nu
   return built;
 }
 
+const MEMO_LOOKUP_HINT_KEYS = ['tag', 'situation', 'do', 'watch', 'all', 'keyword'];
+const OTHER_LOOKUP_OWN_KEYS = ['op', 'key', 'place', 'id', 'ago_min', 't', 'up'];
+
+function hasNonEmptyLookupValue(val) {
+  if (Array.isArray(val)) return val.length > 0;
+  return val !== undefined && val !== null && val !== '';
+}
+
 function normalizeLookupItem(x) {
   if (typeof x === 'string') {
     const s = str(x);
@@ -875,7 +1020,10 @@ function normalizeLookupItem(x) {
   if (!isObj(x)) return null;
   const c = { ...x };
   if (!str(c.q)) {
-    if (str(c.op)) c.q = 'game';
+    const hasMemoHint = MEMO_LOOKUP_HINT_KEYS.some((k) => hasNonEmptyLookupValue(c[k]));
+    const hasOtherOwn = OTHER_LOOKUP_OWN_KEYS.some((k) => hasNonEmptyLookupValue(c[k]));
+    if (hasMemoHint && !hasOtherOwn) c.q = 'memos';
+    else if (str(c.op)) c.q = 'game';
     else if (str(c.key)) c.q = 'goal';
     else if (c.place != null && c.place !== '') c.q = 'near';
     else if (c.id != null && c.id !== '') c.q = 'follow';
@@ -888,10 +1036,27 @@ function normalizeLookupItem(x) {
 
 const GEAR_DOS = new Set(['keep', 'share', 'unused']);
 
+function normActionRules(arr) {
+  if (!Array.isArray(arr)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const x of arr) {
+    if (typeof x !== 'string') continue;
+    const t = x.replace(/\s+/g, ' ').trim();
+    if (!t) continue;
+    const k = t.toLowerCase();
+    if (seen.has(k)) continue;
+    seen.add(k);
+    out.push(t);
+    if (out.length >= 3) break;
+  }
+  return out;
+}
+
 export function parseStrategyJson(text) {
   const j = firstJson(text);
   if (!isObj(j)) return null;
-  const hasKnownKey = ['goal', 'roadmap', 'lookup', 'memos', 'keep_memos', 'drop_memos', 'paused_work', 'direction', 'standing', 'keep_goal', 'cautions', 'why', 'done_when', 'free', 'gear', 'gear_stock', 'gear_sets', 'explore_angle'].some((k) => k in j);
+  const hasKnownKey = ['goal', 'roadmap', 'lookup', 'memos', 'keep_memos', 'drop_memos', 'drop_watches', 'paused_work', 'direction', 'standing', 'keep_goal', 'cautions', 'action_rules', 'why', 'done_when', 'free', 'gear', 'gear_stock', 'gear_sets', 'explore_angle', 'hub_request', 'retreat'].some((k) => k in j);
   if (!hasKnownKey) return null;
   const arrStr = (v) => (Array.isArray(v) ? v.map((x) => str(x)).filter(Boolean) : []);
   const memos = Array.isArray(j.memos)
@@ -913,6 +1078,8 @@ export function parseStrategyJson(text) {
   const keepMemos = hasExplicitKeepMemos ? supersedesIdsOf(j.keep_memos) : [];
   const hasExplicitDropMemos = Object.hasOwn(j, 'drop_memos') && (Array.isArray(j.drop_memos) || typeof j.drop_memos === 'string');
   const dropMemos = hasExplicitDropMemos ? supersedesIdsOf(j.drop_memos) : [];
+  const hasExplicitDropWatches = Object.hasOwn(j, 'drop_watches') && (Array.isArray(j.drop_watches) || typeof j.drop_watches === 'string');
+  const dropWatches = hasExplicitDropWatches ? supersedesIdsOf(j.drop_watches) : [];
   const hasExplicitPausedWork = Array.isArray(j.paused_work);
   const pausedWork = hasExplicitPausedWork
     ? j.paused_work
@@ -947,6 +1114,23 @@ export function parseStrategyJson(text) {
   // { v } the angle or null; { bad } what was written when it is neither
   const angle = j.explore_angle;
   const exploreAngle = !('explore_angle' in j) ? null : (angle === null || isAngle(angle)) ? { v: angle } : { bad: JSON.stringify(angle).slice(0, 80) };
+  const hubRequest = isObj(j.hub_request) && str(j.hub_request.why)
+    ? { why: str(j.hub_request.why).slice(0, 240), hostDirected: j.hub_request.host_directed === true }
+    : null;
+  let hasExplicitRetreat = false;
+  let retreatClear = false;
+  let retreatPatch = null;
+  const retreatDrops = [];
+  if ('retreat' in j && j.retreat !== undefined) {
+    const nr = normalizeRetreat(j.retreat, { onDrop: (msg) => retreatDrops.push(msg) });
+    if (nr.clear) {
+      hasExplicitRetreat = true;
+      retreatClear = true;
+    } else if (nr.ok && nr.patch) {
+      hasExplicitRetreat = true;
+      retreatPatch = nr.patch;
+    }
+  }
   const rawLookupList = Array.isArray(j.lookup) ? j.lookup : (isObj(j.lookup) ? [j.lookup] : []);
   const lookup = rawLookupList.map(normalizeLookupItem).filter(Boolean);
 
@@ -976,6 +1160,8 @@ export function parseStrategyJson(text) {
   const hasExplicitDoneWhen = typeof j.done_when === 'string';
   const hasExplicitRoadmap = Array.isArray(j.roadmap);
   const hasExplicitCautions = Array.isArray(j.cautions);
+  const hasExplicitActionRules = Array.isArray(j.action_rules);
+  const actionRules = hasExplicitActionRules ? normActionRules(j.action_rules) : [];
   const hasExplicitFree = typeof j.free === 'string';
   const hasExplicitKeepGoal = typeof j.keep_goal === 'boolean';
   const hasExplicitMemos = Array.isArray(j.memos);
@@ -983,8 +1169,8 @@ export function parseStrategyJson(text) {
   const hasExplicitGearStock = gearStock.length > 0;
   const hasExplicitGearSets = j.gear_sets != null;
   const hasStrategyFields = hasExplicitGoal || hasExplicitRoadmap || hasExplicitKeepGoal || hasExplicitCautions || hasExplicitWhy || hasExplicitDoneWhen || hasExplicitFree;
-  const hasAuxFinalFields = hasExplicitMemos || keepMemos.length > 0 || dropMemos.length > 0 || pausedWork.length > 0 || hasExplicitGear || hasExplicitGearStock || hasExplicitGearSets || Boolean(exploreAngle);
-  if (!hasStrategyFields && !hasExplicitDirection && !hasExplicitStanding && !hasAuxFinalFields && !hasExplicitKeepMemos && !hasExplicitDropMemos && !hasExplicitPausedWork && lookup.length === 0) return null;
+  const hasAuxFinalFields = hasExplicitMemos || keepMemos.length > 0 || dropMemos.length > 0 || dropWatches.length > 0 || pausedWork.length > 0 || hasExplicitGear || hasExplicitGearStock || hasExplicitGearSets || Boolean(exploreAngle) || Boolean(hubRequest) || hasExplicitRetreat;
+  if (!hasStrategyFields && !hasExplicitDirection && !hasExplicitStanding && !hasAuxFinalFields && !hasExplicitKeepMemos && !hasExplicitDropMemos && !hasExplicitDropWatches && !hasExplicitPausedWork && lookup.length === 0) return null;
   return {
     keepGoal: j.keep_goal === true,
     hasExplicitKeepGoal,
@@ -993,10 +1179,12 @@ export function parseStrategyJson(text) {
     hasExplicitDoneWhen,
     hasExplicitRoadmap,
     hasExplicitCautions,
+    hasExplicitActionRules,
     hasExplicitFree,
     hasExplicitMemos,
     hasExplicitKeepMemos,
     hasExplicitDropMemos,
+    hasExplicitDropWatches,
     hasExplicitPausedWork,
     hasExplicitGear,
     hasExplicitGearStock,
@@ -1013,15 +1201,22 @@ export function parseStrategyJson(text) {
     why: str(j.why),
     done_when: str(j.done_when),
     cautions: arrStr(j.cautions),
+    action_rules: actionRules,
     free: str(j.free),
     memos,
     keepMemos,
     dropMemos,
+    dropWatches,
     pausedWork,
     gear,
     gearStock,
     gearSets: j.gear_sets,
     exploreAngle,
+    hubRequest,
+    hasExplicitRetreat,
+    retreatClear,
+    retreatPatch,
+    retreatDrops,
     lookup,
   };
 }
@@ -1210,16 +1405,22 @@ export function applyStrategyLasting({
 // Renders the block injected at the head of Sonnet's Turn 1 (neutral descriptive style, fixed timestamp for prefix caching).
 export function renderStrategyBlock(brief, { settledNotes = [] } = {}) {
   if (!isObj(brief)) return '';
+  const actionRules = Array.isArray(brief.action_rules) ? brief.action_rules.map((x) => str(x)).filter(Boolean) : [];
+  const hasActionRules = actionRules.length > 0;
   const hasGoal = Boolean(str(brief.goal));
   const hasRoadmap = Array.isArray(brief.roadmap) && brief.roadmap.length > 0;
   const hasCautions = Array.isArray(brief.cautions) && brief.cautions.length > 0;
   const hasFree = Boolean(str(brief.free));
   const hasWhy = Boolean(str(brief.why));
-  if (!hasGoal && !hasRoadmap && !hasCautions && !hasFree && !hasWhy && !str(brief.id)) return '';
+  if (!hasActionRules && !hasGoal && !hasRoadmap && !hasCautions && !hasFree && !hasWhy && !str(brief.id)) return '';
   const when = str(brief.at_text);
   const basedOn = Number.isInteger(brief.based_on_report) && brief.based_on_report > 0 ? brief.based_on_report : null;
   const meta = [brief.id || 's1', ...(basedOn ? [`보고 #${basedOn} 시점 상태 기준`] : []), ...(when ? [`${when} 정리`] : [])];
   const lines = [`심층 생각 (${meta.join(' · ')}):`];
+  if (hasActionRules) {
+    lines.push('- 지금 적용할 행동 조건:');
+    for (const r of actionRules) lines.push(`  · ${r}`);
+  }
   if (hasRoadmap) {
     lines.push(`- 큰 흐름: ${brief.roadmap.map((s, i) => `${i + 1}) ${s}`).join(' → ')}`);
   }
@@ -1229,27 +1430,34 @@ export function renderStrategyBlock(brief, { settledNotes = [] } = {}) {
   }
   if (str(brief.done_when)) lines.push(`- 마무리 기준: ${brief.done_when}`);
   if (hasCautions) {
-    lines.push(`- 경험 유의점: ${brief.cautions.join(' / ')}`);
+    lines.push('- 경험 유의점:');
+    for (const c of brief.cautions) lines.push(`  · ${c}`);
   }
   if (hasFree) lines.push(`- 현장 여유: ${brief.free}`);
   if (settledNotes.length) lines.push(`- 이 방향 중 앞서 진행한 일: ${settledNotes.join(' → ')}`);
-  lines.push('(호스트의 부탁과 시스템 프롬프트 끝단의 공동 방향·맡은 역할이 바탕이 되며, 당장의 몸 상태와 동료 협동에 맞춰 유연하게 움직인다. 이 정리 이후 이미 끝나거나 바뀐 단계·부탁은 현재 보고의 timeline·state 사실이 최신이다. 현재 방향과의 관계나 마무리·막힘을 답 JSON에 "strategy_align": "follow" | "detour" | "done" | "blocked"(선택 메모 "strategy_note")로 함께 적을 수 있다.)');
+  lines.push('(호스트의 부탁과 시스템 프롬프트 끝단의 공동 방향·맡은 역할이 바탕이 되며, 당장의 몸 상태와 동료 협동에 맞춰 유연하게 움직인다. 이 정리 이후 이미 끝나거나 바뀐 단계·부탁은 현재 보고의 timeline·state 사실이 최신이다. 답 JSON 앞머리에 "strategy_align": "follow" | "detour" | "done" | "blocked"(선택 메모 "strategy_note")와 "why"를 먼저 정리한 뒤 그에 맞는 "decision"·"goal"/"plan"을 적는다.)');
   return lines.join('\n');
 }
 
-// Compact ~450-550 char core block kept at the tail of every incremental surface turn so direction stays in view.
+// Compact core block kept on incremental surface turns so action rules and direction stay in view.
 export function renderStrategyCompactBlock(brief) {
   if (!isObj(brief)) return '';
-  const hasContent = str(brief.goal) || str(brief.done_when) || (Array.isArray(brief.cautions) && brief.cautions.length);
+  const actionRules = Array.isArray(brief.action_rules) ? brief.action_rules.map((x) => str(x)).filter(Boolean) : [];
+  const hasContent = actionRules.length || str(brief.goal) || str(brief.done_when) || (Array.isArray(brief.cautions) && brief.cautions.length);
   if (!hasContent) return '';
   const ver = brief.id ? `${brief.id}${brief.rev ? `:r${brief.rev}` : ''}` : 's1';
   const lines = [`심층 생각 요약 (${ver}):`];
+  if (actionRules.length) {
+    lines.push('- 지금 적용할 행동 조건:');
+    for (const r of actionRules) lines.push(`  · ${r}`);
+  }
   if (str(brief.goal)) lines.push(`- 지금 방향: ${brief.goal}`);
   if (str(brief.done_when)) lines.push(`- 마무리 기준: ${brief.done_when}`);
   if (Array.isArray(brief.cautions) && brief.cautions.length) {
-    lines.push(`- 경험 유의점: ${brief.cautions.slice(0, 3).map((c) => cut(c, 110)).join(' / ')}`);
+    lines.push('- 경험 유의점:');
+    for (const c of brief.cautions.slice(0, 3)) lines.push(`  · ${cut(c, 110)}`);
   }
-  lines.push('(현재 방향과의 관계를 답 JSON에 "strategy_align": "follow" | "detour" | "done" | "blocked"(선택 "strategy_note")로 함께 적을 수 있다.)');
+  lines.push('(답 JSON 앞머리에 "strategy_align": "follow" | "detour" | "done" | "blocked"(선택 "strategy_note")와 "why"를 먼저 정리한 뒤 그에 맞는 행동을 적는다.)');
   return lines.join('\n');
 }
 
@@ -1327,10 +1535,21 @@ function extractTimelineRejections(report = {}, translate = (x) => x) {
 
 function cloneKnowledgeView(rawView) {
   if (!rawView) return null;
+  const patterns = new Map();
+  if (rawView.patterns instanceof Map) {
+    for (const [k, s] of rawView.patterns) patterns.set(k, new Set(s || []));
+  }
+  const variants = new Map();
+  if (rawView.variants instanceof Map) {
+    for (const [k, m] of rawView.variants) variants.set(k, new Map(m || []));
+  }
   return {
     ...rawView,
     open: new Set(rawView.open || []),
     seen: rawView.seen ? new Set(rawView.seen) : new Set(),
+    fought: rawView.fought ? new Set(rawView.fought) : new Set(),
+    patterns,
+    variants,
     stations: rawView.stations ? new Set(rawView.stations) : new Set(),
     recipes: rawView.recipes ? new Set(rawView.recipes) : new Set(),
     drops: Array.isArray(rawView.drops) ? [...rawView.drops] : (rawView.drops ? [...rawView.drops] : []),
@@ -1351,6 +1570,28 @@ function mergeKnowledgeViews(primary, extra) {
   if (extra.seen) {
     if (!primary.seen) primary.seen = new Set();
     for (const k of extra.seen) primary.seen.add(k);
+  }
+  if (extra.fought) {
+    if (!primary.fought) primary.fought = new Set();
+    for (const k of extra.fought) primary.fought.add(k);
+  }
+  if (extra.patterns instanceof Map) {
+    if (!(primary.patterns instanceof Map)) primary.patterns = new Map();
+    for (const [k, s] of extra.patterns) {
+      let cur = primary.patterns.get(k);
+      if (!cur) { cur = new Set(); primary.patterns.set(k, cur); }
+      for (const p of s || []) cur.add(p);
+    }
+  }
+  if (extra.variants instanceof Map) {
+    if (!(primary.variants instanceof Map)) primary.variants = new Map();
+    for (const [k, m] of extra.variants) {
+      let cur = primary.variants.get(k);
+      if (!cur) { cur = new Map(); primary.variants.set(k, cur); }
+      for (const [vr, melee] of m || []) {
+        cur.set(vr, Math.max(cur.get(vr) || 0, melee || 0));
+      }
+    }
   }
   if (extra.stations) {
     if (!primary.stations) primary.stations = new Set();
@@ -1376,7 +1617,7 @@ function mergeKnowledgeViews(primary, extra) {
 }
 
 function makeStubQueryCtx({ game, view, recvAt = Date.now(), tile = [0, 0], hostName = '', member = 'claude', world = '' }) {
-  const safeView = cloneKnowledgeView(view) || { open: new Set(), seen: new Set(), stations: new Set(), recipes: new Set(), drops: [] };
+  const safeView = cloneKnowledgeView(view) || { open: new Set(), seen: new Set(), fought: new Set(), patterns: new Map(), variants: new Map(), stations: new Set(), recipes: new Set(), drops: [] };
   const stubStore = {
     dir: '',
     rows: () => [],
@@ -1454,16 +1695,66 @@ function mapRowsToLazyEvents(localCtx, rows, {
   });
 }
 
+function pickNewerHostHit(cur, unix, rawKeyOrToken = '', extraLine = '') {
+  const u = Number.isFinite(unix) && unix > 0 ? Math.floor(unix) : 0;
+  if (u <= 0) return cur;
+  const tok = (rawKeyOrToken || extraLine) ? makeHostToken(u, rawKeyOrToken, extraLine) : '';
+  if (!cur) return { unix: u, token: tok };
+  if (tok && cur.token) {
+    const pCur = parseHostToken(cur.token, cur.unix);
+    const pNew = parseHostToken(tok, u);
+    if (pCur && pNew && Math.abs(u - cur.unix) <= HOST_SPEECH_SKEW_SEC && pCur.keys.some((k) => pNew.keys.includes(k))) {
+      const mergedUnix = Math.max(cur.unix, u);
+      return { unix: mergedUnix, token: mergeHostTokens(mergedUnix, cur.token, tok) };
+    }
+  }
+  if (u > cur.unix) return { unix: u, token: tok };
+  if (u === cur.unix && tok && !cur.token) return { unix: u, token: tok };
+  return cur;
+}
+
+function extractOpenOrdersSnapshot(side, report, answeredIds = null) {
+  const out = [];
+  if (side?.goal?.orders instanceof Map && (side.goal.known || side.goal.orders.size > 0)) {
+    for (const o of side.goal.orders.values()) {
+      if (!o || (answeredIds && answeredIds.has(o.id))) continue;
+      const oState = str(o.state);
+      const oText = str(o.text);
+      if (!['받음', '따름', '미룸', '막힘'].includes(oState) || !oText) continue;
+      const unix = Number.isFinite(o.unix) && o.unix > 0 ? Math.floor(o.unix) : 0;
+      const line = o.line !== undefined && o.line !== null && str(String(o.line))
+        ? str(String(o.line))
+        : (unix > 0 ? `${unix}:${shortHostHash(oText)}` : '');
+      out.push({ id: o.id, state: oState, text: oText, unix, ...(line ? { line } : {}) });
+    }
+    return out;
+  }
+  if (!side?.goal?.known && Array.isArray(report?.state?.work?.host_orders)) {
+    for (const o of report.state.work.host_orders) {
+      if (!o || o.closed === true || (answeredIds && answeredIds.has(o.id))) continue;
+      const oState = str(o.state);
+      const oText = str(o.text);
+      if (!['받음', '따름', '미룸', '막힘'].includes(oState) || !oText) continue;
+      const unix = Number.isFinite(o.unix) && o.unix > 0 ? Math.floor(o.unix) : 0;
+      const line = o.line !== undefined && o.line !== null && str(String(o.line))
+        ? str(String(o.line))
+        : (unix > 0 ? `${unix}:${shortHostHash(oText)}` : '');
+      out.push({ id: o.id, state: oState, text: oText, unix, ...(line ? { line } : {}) });
+    }
+  }
+  return out;
+}
+
 // Freezes everything a strategy turn needs into plain immutable values so background execution never touches live ctx.
 export function freezeStrategyInput({
   ctx, side = null, game, itemNames, root, world, member, memberName, names = DEFAULT_MEMBER_NAMES,
   report, reportId, reportUnix = null, recvAt = Date.now(), reasons = [], answeredIds = null, recentHostSpeech = null,
-  turnHostRawTexts = null, latestHostText = '', latestHostAtSec = 0,
-  sigGoalId = null, sigKind = null, lastingEnabled = true,
+  turnHostRawTexts = null, latestHostText = '', latestHostAtSec = 0, turnHostHit = null,
+  sigGoalId = null, sigKind = null, lastingEnabled = true, hubPolicy = '',
 }) {
   const worldLasting = lastingEnabled ? readLastingState(root, world).state : null;
   const hostName = ctx?.store?.meta?.()?.hostName || report?.state?.world?.host?.name || '';
-  const currSnap = extractSnapshot(report, { worldLasting, member, names, hostName, answeredIds, recentHostSpeech });
+  const currSnap = extractSnapshot(report, { worldLasting, member, names, hostName, answeredIds, recentHostSpeech, hubPolicy });
   const orderSig = orderSigOf(report, worldLasting, member, { answeredIds });
   const lastingDir = isObj(worldLasting?.direction) ? str(worldLasting.direction.text) : '';
   const lastingDirRev = Number.isInteger(worldLasting?.direction_rev) ? worldLasting.direction_rev : 0;
@@ -1530,6 +1821,7 @@ export function freezeStrategyInput({
   let joinSess = '';
   let sessionEndId = null;
   let maxHostEventAtSec = latestHostAtSec || 0;
+  let freshHostHit = turnHostHit && turnHostHit.unix > 0 ? { ...turnHostHit } : null;
   const diskEvFile = (root && WORLD_RE.test(String(world || '')) && member) ? path.join(root, world, member, 'events.jsonl') : '';
   const hasDiskEvents = Boolean(ctx?.dir && fs.existsSync(path.join(String(ctx.dir), 'events.jsonl')))
     || Boolean(diskEvFile && fs.existsSync(diskEvFile) && !fallbackCtx);
@@ -1558,7 +1850,10 @@ export function freezeStrategyInput({
         minScanId: 0,
         onHostRaw: (txt, tSec, rid) => {
           if (!persistedHostKeys || rid > freezeAfterEventId) hostSpeechPool.push(txt);
-          if (tSec > maxHostEventAtSec && rid > freezeAfterEventId) maxHostEventAtSec = tSec;
+          if (tSec > 0 && rid > freezeAfterEventId) {
+            if (tSec > maxHostEventAtSec) maxHostEventAtSec = tSec;
+            freshHostHit = pickNewerHostHit(freshHostHit, tSec, shortHostHash(txt));
+          }
         },
       });
     }
@@ -1573,8 +1868,16 @@ export function freezeStrategyInput({
   }
   const baseMs = recvAt > 0 ? recvAt : Date.now();
   const reportAtMs = Math.round(asOfSec({ report_unix: reportUnix }, baseMs) * 1000);
-  if (!maxHostEventAtSec && (Array.isArray(report?.timeline) && report.timeline.some((ev) => ev?.kind === 'chat' && ev.host))) {
-    maxHostEventAtSec = Math.round(reportAtMs / 1000);
+  const reportNowSec = Math.round(reportAtMs / 1000);
+  if (Array.isArray(report?.timeline)) {
+    for (const ev of report.timeline) {
+      if (ev?.kind === 'chat' && ev.host && str(ev.text)) {
+        const agoSec = Number.isFinite(Number(ev.ago_s)) ? Math.max(0, Math.round(Number(ev.ago_s))) : 0;
+        const cUnix = Math.max(1, reportNowSec - agoSec);
+        if (cUnix > maxHostEventAtSec) maxHostEventAtSec = cUnix;
+        freshHostHit = pickNewerHostHit(freshHostHit, cUnix, shortHostHash(ev.text));
+      }
+    }
   }
 
   const hostMentionedObjects = new Set([
@@ -1588,7 +1891,7 @@ export function freezeStrategyInput({
     tile: rawTile, view, stock: frozenStock, baseChests: frozenBaseChests, fallbackCtx,
     playSec, condStr, joinSess, sessionEndId, maxEventId, deferDiskEvents,
     orderSig, lastingDir, lastingDirRev, lastingStanding,
-    latestHostText, latestHostAtSec: maxHostEventAtSec, currSnap,
+    latestHostText, latestHostAtSec: maxHostEventAtSec, freshHostHit, currSnap,
     game, allowedObjects, hostMentionedObjects,
     turnHostRawTexts: Array.isArray(turnHostRawTexts) ? [...turnHostRawTexts] : [],
     knownPeople, knownBiomes: ctx?.store ? knownBiomes : (knownBiomes.size ? knownBiomes : null),
@@ -1649,55 +1952,96 @@ export function formatEventDigest(events = [], afterId = 0, { initialTail = 0, m
   return folded.join('\n');
 }
 
-function collectSeedKeys(frozen, prevBrief) {
-  const seeds = new Set();
-  const c = tileToCellKey(frozen.currSnap?.vitals?.tile);
-  if (c) {
-    seeds.add(c);
-    const [cx, cy] = c.slice(5).split(',').map(Number);
-    for (const dx of [-1, 0, 1]) for (const dy of [-1, 0, 1]) seeds.add(`cell:${cx + dx},${cy + dy}`);
-  }
-  for (const g of frozen.currSnap?.graves || []) {
-    for (const rawAt of [g?.grave?.at, g?.fell_at, g?.missing_on_ground_near, g?.tile, g?.at]) {
-      const gc = tileToCellKey(rawAt);
-      if (gc) seeds.add(gc);
-    }
-  }
-  const recentEv = frozen.events.slice(-15);
-  for (const e of recentEv) for (const k of e.keys || []) seeds.add(k);
+const MEMO_TAG_GROUPS = Object.freeze({
+  전투: ['전투', '싸움', '교전', '보스', '위험', '쓰러짐', '사망', '피격', '후퇴', '도주', '철수'],
+  보스: ['보스', '사냥'],
+  채집: ['채집', '수확', '농사', '밭', '식량', '요리'],
+  채굴: ['채굴', '광맥', '광석', '벽', '굴'],
+  기지: ['기지', '정비', '제작', '제련', '시설', '상자', '장비', '세팅', '보관'],
+  약속: ['약속', '호스트', '부탁', '동행', '협동', '동료', '역할'],
+  탐험: ['탐험', '정찰', '이동', '길', '방향', '발견'],
+  무덤: ['무덤', '쓰러짐', '사망', '회수'],
+});
 
-  const textPool = [
-    prevBrief?.goal, ...(prevBrief?.roadmap || []),
-    ...(frozen.currSnap?.hostOrders || []).map((o) => o?.text),
-    JSON.stringify(frozen.currSnap?.canDo?.hunt || ''),
-  ].filter(Boolean).join(' ');
-  if (frozen.game && textPool) {
-    for (const k of extractMentionedObjectKeys([textPool], frozen.game)) {
-      if (frozen.allowedObjects.has(k)) seeds.add(k);
-    }
-  }
-  for (const [en, ko] of Object.entries(BIOME_KO)) {
-    const enWord = new RegExp(`(?<![A-Za-z])${en}(?![A-Za-z])`, 'i');
-    if (enWord.test(textPool) || textPool.includes(ko.split('(')[0])) seeds.add(`area:${en}`);
-  }
-  for (const tm of textPool.matchAll(/(?:tile:|\()\s*(-?\d+)\s*,\s*(-?\d+)/g)) {
-    const tc = tileToCellKey(`${tm[1]},${tm[2]}`);
-    if (tc) seeds.add(tc);
-  }
-  for (const p of frozen.knownPeople || []) {
-    if (p && textPool.includes(p)) seeds.add(`p:${p}`);
-  }
-  return seeds;
+const VALID_MEMO_WATCH_FILTERS = new Set(['active', 'off', 'any', 'none']);
+
+function summarizeSurfaceAction(answer) {
+  if (!isObj(answer)) return '';
+  const dec = str(answer.decision).toLowerCase();
+  if (dec !== 'set') return dec;
+  const st = (Array.isArray(answer.plan) && answer.plan.length ? answer.plan[0] : answer.goal);
+  if (!isObj(st)) return 'set';
+  const parts = [str(st.do), str(st.item), str(st.second), str(st.where)].filter(Boolean);
+  return parts.join(' ') || 'set';
 }
 
-function formatMemoDetailLine(m, game, { currentGoalId = null, playSec = null, replacedSet = null } = {}) {
+function buildWatchEventEntries(watchLog, answer, translate = (x) => x, reportNowSec = 0) {
+  if (!isObj(watchLog)) return [];
+  const out = [];
+  const lastAction = cut(translate(summarizeSurfaceAction(answer)), 120);
+  const lastWhy = cut(translate(str(answer?.why)), 200);
+  const lastSay = cut(translate(str(answer?.say)), 200);
+  const atSec = Number.isFinite(reportNowSec) && reportNowSec > 0 ? Math.floor(reportNowSec) : 0;
+
+  if (watchLog.reasked && Array.isArray(watchLog.matched) && watchLog.matched.length) {
+    const msVal = Number.isFinite(watchLog.reask_ms) && watchLog.reask_ms >= 0 ? Math.round(watchLog.reask_ms) : null;
+    const okReask = watchLog.reask_ok === true;
+    const isChanged = okReask && watchLog.changed === true;
+    const isUnchanged = okReask && watchLog.changed !== true;
+    const isFailed = !okReask;
+    const errText = isFailed ? cut(str(watchLog.reask_error || 'failed'), 160) : '';
+    for (const mid of watchLog.matched) {
+      const cleanId = str(mid);
+      if (!/^m\d+$/.test(cleanId)) continue;
+      out.push({
+        memoId: cleanId,
+        changed: isChanged ? 1 : 0,
+        unchanged: isUnchanged ? 1 : 0,
+        failed: isFailed ? 1 : 0,
+        cooldownSkipped: 0,
+        minMs: msVal,
+        maxMs: msVal,
+        lastAction,
+        lastWhy,
+        lastSay,
+        lastError: errText,
+        lastAtSec: atSec,
+      });
+    }
+  }
+
+  if (Array.isArray(watchLog.cooldown_skipped) && watchLog.cooldown_skipped.length) {
+    for (const mid of watchLog.cooldown_skipped) {
+      const cleanId = str(mid);
+      if (!/^m\d+$/.test(cleanId)) continue;
+      out.push({
+        memoId: cleanId,
+        changed: 0,
+        unchanged: 0,
+        failed: 0,
+        cooldownSkipped: 1,
+        minMs: null,
+        maxMs: null,
+        lastAction,
+        lastWhy,
+        lastSay,
+        lastError: '',
+        lastAtSec: atSec,
+      });
+    }
+  }
+
+  return out;
+}
+
+function formatMemoDetailLine(m, game, { currentGoalId = null, playSec = null, activeIds = null } = {}) {
   const cond = m.gear_cond ? ` · 당시 ${m.gear_cond}` : '';
-  const isDropped = Number.isInteger(m.dropped_at_rev) && m.dropped_at_rev > 0;
-  const supState = isDropped ? ' · 정리됨' : (replacedSet?.has(m.id) ? ' · 대체됨' : '');
-  const staleState = (!isDropped && !replacedSet?.has(m.id) && isObj(m.stale)) ? ' · 근거변경-재검토' : '';
-  const wActive = m.watch ? (!isDropped && !replacedSet?.has(m.id) && isWatchActive(m, { currentGoalId, playSec })) : null;
+  const { isInactive, stateTag, wDropped, wActive } = memoStateInfo(m, { activeIds, currentGoalId, playSec });
+  const supState = stateTag ? ` · ${stateTag}` : '';
+  const staleState = (!isInactive && isObj(m.stale)) ? ' · 근거변경-재검토' : '';
+  const watchStateLabel = stateTag || (wDropped ? '해제' : (wActive ? '활성' : '만료'));
   const watch = m.watch
-    ? ` · 재확인-${wActive ? '활성' : '만료'}(${formatWatchTag(m.watch, (x) => keyLabel(x, game), { active: wActive, playSec })})`
+    ? ` · 재확인-${watchStateLabel}(${formatWatchTag(m.watch, (x) => keyLabel(x, game), { active: wActive, dropped: wDropped, inactiveReason: stateTag, playSec, currentGoalId })})`
     : '';
   const based = Array.isArray(m.based_on) && m.based_on.length ? ` · 근거:${m.based_on.join(',')}` : '';
   const links = (m.links || []).map((x) => keyLabel(x, game)).join(', ');
@@ -1788,12 +2132,13 @@ function isUnseenBlockedCreatureTarget(rawTarget, prepTarget, game, linkEnv, que
 }
 
 // The gear lines the mod made for this member's deep thought (body.gear_facts.deep: its gear sets, the pieces to judge — `first`: they are the whole bag —,
-// a line when the bag is nearly full, a line when the base's chests are to be judged). '' when there is none of them.
-export function renderGearBlock(deep) {
+// a line when the bag is nearly full, a line when the base's chests are to be judged), with the line of its empty slots (emptySlotLine). '' when there is none of them.
+export function renderGearBlock(deep, emptyLine = '') {
   const news = gearItems(deep?.new), lines = [str(deep?.bag?.line), str(deep?.stock?.line)].filter(Boolean);
   const head = deep?.first === true ? '가방 장비 전부' : '새로 얻었거나 현장이 정한 장비';
   return [
     ...setLines(deep?.sets),
+    ...(emptyLine ? [emptyLine] : []),
     ...(news.length ? [`${head} — 남길지 버릴지 정할 것이 있으면 답의 "gear"에 적는다:`, ...news.map((g) => `- ${g.text}`)] : []),
     ...lines,
   ].join('\n');
@@ -1816,6 +2161,210 @@ export function unseenGear(deep, session) {
 }
 const gearItems = (list) => (Array.isArray(list) ? list.filter((g) => isObj(g) && str(g.id) && str(g.text)) : []);
 
+function resolveMemoSearchQuery(item, {
+  memos = [], activeList = [], activeIds = new Set(),
+  linkEnv = {}, game = null, queryCtx = null, currentGoalId = null, playSec = null,
+}) {
+  const toStrList = (v) => (Array.isArray(v)
+    ? v.map((x) => str(String(x ?? ''))).filter(Boolean)
+    : (typeof v === 'string' && str(v) ? [str(v)] : []));
+
+  const rawWatch = item.watch !== undefined && item.watch !== null && str(String(item.watch))
+    ? str(String(item.watch)).toLowerCase()
+    : '';
+  if (rawWatch && !VALID_MEMO_WATCH_FILTERS.has(rawWatch)) {
+    const body = `[조회 ${JSON.stringify(item)}] watch 값 "${item.watch}"은 잘못됨 — 허용 값: active|off|any|none`;
+    return { body, logEntry: { q: item, hits: 0, err: 'arg', blocked_why: 'error:arg', chars: body.length } };
+  }
+
+  const rawDoList = toStrList(item.do);
+  const doList = [...new Set(rawDoList.map((raw) => {
+    const v = verbOf(str(raw).toLowerCase());
+    return v && VALID_WATCH_DO.has(v) ? v : null;
+  }).filter(Boolean))];
+  if (rawDoList.length > 0 && !doList.length) {
+    const body = `[조회 ${JSON.stringify(item)}] do 값 "${rawDoList.join(', ')}"은 유효한 목표 행동이 아님 — 허용 동사: ${[...VALID_WATCH_DO].join('·')}`;
+    return { body, logEntry: { q: item, hits: 0, err: 'arg', blocked_why: 'error:arg', chars: body.length } };
+  }
+  const doSet = new Set(doList);
+
+  const tagTokens = [...new Set([...toStrList(item.tag), ...toStrList(item.situation)])];
+  const rawTargets = toStrList(item.target);
+  const textTerms = [...new Set([str(item.text), str(item.keyword)].filter(Boolean))];
+  const includeAll = item.all === true;
+
+  const searchAllowedObjects = new Set([
+    ...(linkEnv?.allowedObjects || []),
+    ...(linkEnv?.hostMentionedObjects || []),
+  ]);
+  const searchLinkEnv = {
+    ...linkEnv,
+    allowedObjects: searchAllowedObjects,
+  };
+
+  const targetKeys = new Set();
+  let blockedCreatureCount = 0;
+  let sawUnopenedObject = false;
+  for (const rawT of rawTargets) {
+    if (isUnseenBlockedCreatureTarget(rawT, rawT, game, linkEnv, queryCtx)) {
+      blockedCreatureCount++;
+      continue;
+    }
+    const normT = normalizeAreaInQueryString(rawT);
+    let resolved = normalizeLinkToken(normT, searchLinkEnv);
+    if (!resolved.length && game?.nodes && !/^\s*(?:area|p|player|g|tile|cell|e|m|s|r):/i.test(normT)) {
+      resolved = [...extractMentionedObjectKeys([normT], game)].filter((k) => searchAllowedObjects.has(k));
+    }
+    if (resolved.length) {
+      for (const k of resolved) targetKeys.add(k);
+    } else if (findUnopenedGameObjectHint(rawT, game, searchAllowedObjects)) {
+      sawUnopenedObject = true;
+    }
+  }
+
+  if (rawTargets.length > 0 && targetKeys.size === 0) {
+    if (blockedCreatureCount === rawTargets.length) {
+      const body = `[조회 ${JSON.stringify(item)}] 아직 이 캐릭터의 열린 게임 지식·관측 기록에 없음(직접 목격하기 전)`;
+      return { body, logEntry: { q: item, hits: 0, err: null, blocked_why: 'unopened_game_knowledge', chars: body.length } };
+    }
+    if (sawUnopenedObject || blockedCreatureCount > 0) {
+      const body = `[조회 ${JSON.stringify(item)}] 아직 이 캐릭터의 열린 게임 지식·관측 기록에 없음(직접 보거나 관련 제작대가 열리기 전)`;
+      return { body, logEntry: { q: item, hits: 0, err: null, blocked_why: 'unopened_game_knowledge', chars: body.length } };
+    }
+    const body = `[조회 ${JSON.stringify(item)}] 일치하는 대상을 찾지 못함`;
+    return { body, logEntry: { q: item, hits: 0, err: null, blocked_why: 'zero_hits', chars: body.length } };
+  }
+
+  const matchesMemo = (m) => {
+    if (!m?.id) return false;
+    if (tagTokens.length) {
+      const sitLow = str(m.situation).toLowerCase();
+      const tagOk = tagTokens.some((tok) => {
+        if (Object.hasOwn(MEMO_TAG_GROUPS, tok)) {
+          return MEMO_TAG_GROUPS[tok].some((kw) => sitLow.includes(kw.toLowerCase()));
+        }
+        return sitLow.includes(tok.toLowerCase());
+      });
+      if (!tagOk) return false;
+    }
+    if (doSet.size > 0) {
+      const watchDo = Array.isArray(m.watch?.do) ? m.watch.do : [];
+      if (!watchDo.some((d) => doSet.has(d))) return false;
+    }
+    if (targetKeys.size > 0) {
+      const hasHit = (m.links || []).some((k) => targetKeys.has(k))
+        || (m.watch?.keys || []).some((k) => targetKeys.has(k));
+      if (!hasHit) return false;
+    }
+    if (rawWatch) {
+      const hasWatch = isObj(m.watch);
+      const { wActive } = memoStateInfo(m, { activeIds, currentGoalId, playSec });
+      if (rawWatch === 'active' && !wActive) return false;
+      if (rawWatch === 'off' && (!hasWatch || wActive)) return false;
+      if (rawWatch === 'any' && !hasWatch) return false;
+      if (rawWatch === 'none' && hasWatch) return false;
+    }
+    if (textTerms.length) {
+      const hay = `${m.text || ''}\n${m.situation || ''}\n${m.watch?.note || ''}`.toLowerCase();
+      if (!textTerms.every((t) => hay.includes(t.toLowerCase()))) return false;
+    }
+    return true;
+  };
+
+  const pool = (includeAll ? [...memos] : [...activeList]).sort((a, b) => memoNum(b.id) - memoNum(a.id));
+  const matched = pool.filter(matchesMemo);
+
+  const condParts = [];
+  if (tagTokens.length) condParts.push(`tag=${tagTokens.join(',')}`);
+  if (doList.length) condParts.push(`do=${doList.join(',')}`);
+  if (rawTargets.length) condParts.push(`target=${rawTargets.join(',')}`);
+  if (rawWatch) condParts.push(`watch=${rawWatch}`);
+  if (textTerms.length) condParts.push(`text=${textTerms.join(',')}`);
+  const condSummary = condParts.join(' · ');
+
+  const hasExplicitPage = item.page !== undefined && item.page !== null && item.page !== '';
+  const parsedPageNum = hasExplicitPage
+    ? (/^-?\d+$/.test(String(item.page).trim()) ? Number(String(item.page).trim()) : NaN)
+    : 1;
+
+  if (!matched.length) {
+    if (hasExplicitPage && (!Number.isInteger(parsedPageNum) || parsedPageNum < 1 || parsedPageNum > 1)) {
+      const body = `page ${item.page}은 없음: 이 질의의 결과는 모두 0쪽(일치하는 메모 없음)`;
+      return { body, logEntry: { q: item, hits: 0, err: 'arg', blocked_why: 'error:arg', chars: body.length } };
+    }
+    const header = `메모 검색 결과 (일치 0건${condSummary ? ` · 조건: ${condSummary}` : ''}${includeAll ? ' · 과거 기록 포함' : ''}, 최신순, ${MEMO_NOTE}):`;
+    if (!includeAll) {
+      const inactiveHits = memos.filter((m) => m?.id && !activeIds.has(m.id) && matchesMemo(m)).length;
+      if (inactiveHits > 0) {
+        const baseQuery = { q: 'memos' };
+        if (item.tag !== undefined) baseQuery.tag = item.tag;
+        if (item.situation !== undefined) baseQuery.situation = item.situation;
+        if (item.do !== undefined) baseQuery.do = item.do;
+        if (item.target !== undefined) baseQuery.target = item.target;
+        if (item.watch !== undefined) baseQuery.watch = item.watch;
+        if (item.text !== undefined) baseQuery.text = item.text;
+        if (item.keyword !== undefined) baseQuery.keyword = item.keyword;
+        const body = `${header}\n과거 대체/정리된 기록 ${inactiveHits}건 있음 — ${JSON.stringify({ ...baseQuery, all: true })}로 조회 가능`;
+        return { body, logEntry: { q: item, hits: 0, err: null, blocked_why: 'zero_hits', chars: body.length } };
+      }
+    }
+    const body = `${header} 일치하는 메모 없음`;
+    return { body, logEntry: { q: item, hits: 0, err: null, blocked_why: 'zero_hits', chars: body.length } };
+  }
+
+  const headerLine = `메모 검색 결과 (일치 ${matched.length}건${condSummary ? ` · 조건: ${condSummary}` : ''}${includeAll ? ' · 과거 기록 포함' : ''}, 최신순, ${MEMO_NOTE}):`;
+  const allLines = matched.map((m) => renderMemoLine(m, game, { activeIds, currentGoalId, playSec }));
+
+  const singlePageLen = headerLine.length + allLines.reduce((acc, l) => acc + l.length + 1, 0);
+  let pages;
+  if (singlePageLen <= PAGE_CHARS) {
+    pages = [allLines];
+  } else {
+    const footerReserve = 120;
+    const pageBudget = Math.max(500, PAGE_CHARS - headerLine.length - 1 - footerReserve);
+    pages = [];
+    let cur = [];
+    let curChars = 0;
+    for (const line of allLines) {
+      const addLen = (cur.length ? 1 : 0) + line.length;
+      if (cur.length && curChars + addLen > pageBudget) {
+        pages.push(cur);
+        cur = [line];
+        curChars = line.length;
+      } else {
+        cur.push(line);
+        curChars += addLen;
+      }
+    }
+    if (cur.length) pages.push(cur);
+  }
+
+  if (!Number.isInteger(parsedPageNum) || parsedPageNum < 1 || parsedPageNum > pages.length) {
+    const body = `page ${item.page}은 없음: 이 질의의 결과는 모두 ${pages.length}쪽(1부터)`;
+    return { body, logEntry: { q: item, hits: 0, err: 'arg', blocked_why: 'error:arg', chars: body.length } };
+  }
+
+  const pageLines = pages[parsedPageNum - 1];
+  let body;
+  if (pages.length === 1) {
+    body = [headerLine, ...pageLines].join('\n');
+  } else {
+    const nextNote = parsedPageNum < pages.length ? ` · 이어 보기는 같은 질의에 "page":${parsedPageNum + 1}` : ' · 마지막 쪽';
+    const footerLine = `(모두 ${matched.length}건 · ${parsedPageNum}/${pages.length}쪽${nextNote})`;
+    body = [headerLine, ...pageLines, footerLine].join('\n');
+  }
+  return {
+    body,
+    logEntry: {
+      q: item,
+      hits: matched.length,
+      err: null,
+      ...(pages.length > 1 || parsedPageNum > 1 ? { page: parsedPageNum, pages: pages.length } : {}),
+      chars: body.length,
+    },
+  };
+}
+
 export function resolveLookupRound(lookupItems, {
   memos = [], history = [], events = [], linkEnv, game = null, itemNames = null, queryCtx = null, translate = (x) => x,
   currentGoalId = null, playSec = null, room = Infinity, gearDeep = null,
@@ -1835,7 +2384,6 @@ export function resolveLookupRound(lookupItems, {
   const histById = new Map(history.map((h) => [h.id, h]));
   const activeList = activeMemos(memos);
   const activeIds = new Set(activeList.map((m) => m.id));
-  const replacedSet = new Set(memos.filter((m) => m?.id && !activeIds.has(m.id)).map((m) => m.id));
 
   const matchingMemosForKeys = (keys) => {
     if (!keys?.length) return [];
@@ -1851,6 +2399,14 @@ export function resolveLookupRound(lookupItems, {
         const { text, ...found } = gearAnswers.get(item), body = translate(text);
         blocks.push(body);
         log.push({ q: item, ...found, chars: body.length });
+        continue;
+      }
+      if (str(item.q).toLowerCase() === 'memos') {
+        const { body, logEntry } = resolveMemoSearchQuery(item, {
+          memos, activeList, activeIds, linkEnv, game, queryCtx, currentGoalId, playSec,
+        });
+        blocks.push(body);
+        log.push(logEntry);
         continue;
       }
       const qWithTarget = (item.q === 'about' && !str(item.target) && rawAboutTargetOf(item))
@@ -1876,7 +2432,7 @@ export function resolveLookupRound(lookupItems, {
           const linkKeys = normalizeLinkToken(normalizeAreaInQueryString(rawAboutTgt || prepAboutTgt), linkEnv);
           const relMemos = matchingMemosForKeys(linkKeys);
           if (relMemos.length) {
-            body += `\n[연결된 심층 메모]\n${relMemos.map((m) => `  ${formatMemoDetailLine(m, game, { currentGoalId, playSec, replacedSet })}`).join('\n')}`;
+            body += `\n[연결된 심층 메모]\n${relMemos.map((m) => `  ${formatMemoDetailLine(m, game, { currentGoalId, playSec, activeIds })}`).join('\n')}`;
             hits += relMemos.length;
           }
         }
@@ -1913,11 +2469,24 @@ export function resolveLookupRound(lookupItems, {
     }
 
     if (qTrim === 'memos' || qTrim === '*' || qTrim === '목차' || qTrim === '기억') {
-      const body = renderMemoIndex(memos, game, { currentGoalId, playSec });
+      const sortedActive = [...activeList].sort((a, b) => memoNum(b.id) - memoNum(a.id));
+      const body = renderMemoIndex(memos, game, { currentGoalId, playSec, sortedActive });
       const [head, first, ...rest] = body.split(/\n(?=- m\d+ )/);
-      if (first) cutList([`${head}\n${first}`, ...rest], activeList, (m) => m.id, activeList.at(-1).id);
+      if (first && sortedActive.length > 1) {
+        const parts = [`${head}\n${first}`, ...rest];
+        if (parts.length > 1) {
+          cuts[blocks.length] = {
+            parts,
+            stop: (n) => {
+              const newestRemId = sortedActive[n]?.id;
+              const oldestRemId = sortedActive.at(-1)?.id;
+              return `(모두 ${sortedActive.length}건 가운데 ${n}건, ${sortedActive[n - 1].id}까지 실음. 이어 보기는 "${oldestRemId}~${newestRemId}")`;
+            },
+          };
+        }
+      }
       blocks.push(body);
-      log.push({ q: raw, hits: activeList.length, err: null, chars: body.length });
+      log.push({ q: raw, hits: sortedActive.length, err: null, chars: body.length });
       continue;
     }
 
@@ -1929,7 +2498,7 @@ export function resolveLookupRound(lookupItems, {
         const n = Number(String(m?.id || '').replace(/\D+/g, ''));
         return n >= lo && n <= hi;
       });
-      const memoLines = hitMemos.map((m) => formatMemoDetailLine(m, game, { currentGoalId, playSec, replacedSet }));
+      const memoLines = hitMemos.map((m) => formatMemoDetailLine(m, game, { currentGoalId, playSec, activeIds }));
       cutList(memoLines, hitMemos, (m) => m.id, `m${hi}`);
       const body = hitMemos.length
         ? memoLines.join('\n')
@@ -1943,7 +2512,7 @@ export function resolveLookupRound(lookupItems, {
       const id = `m${qTrim.replace(/^m:?/i, '')}`;
       if (memoById.has(id)) {
         const m = memoById.get(id);
-        const lines = [formatMemoDetailLine(m, game, { currentGoalId, playSec, replacedSet })];
+        const lines = [formatMemoDetailLine(m, game, { currentGoalId, playSec, activeIds })];
         if (isObj(m.stale) && Array.isArray(m.stale.changes) && m.stale.changes.length) {
           const chDesc = m.stale.changes.map((c) => `${c.from} → ${c.by || '정리됨'}`).join(', ');
           lines.push(`  바뀐 근거: ${chDesc}`);
@@ -1970,7 +2539,8 @@ export function resolveLookupRound(lookupItems, {
       if (histById.has(id)) {
         const h = histById.get(id);
         const road = Array.isArray(h.roadmap) && h.roadmap.length ? h.roadmap.map((s, i) => `${i + 1}) ${s}`).join(' → ') : '-';
-        const body = `[심층 생각 ${h.id} 원문 · ${h.at_text || h.at_utc}] 방향: ${h.goal || '(휴식)'} / 흐름: ${road} / 배경: ${h.why || '-'} / 마무리: ${h.done_when || '-'} / 유의점: ${(h.cautions || []).join('; ') || '-'}${h.free ? ` / 여유: ${h.free}` : ''}`;
+        const rulesPart = Array.isArray(h.action_rules) && h.action_rules.length ? ` / 행동 조건: ${h.action_rules.join('; ')}` : '';
+        const body = `[심층 생각 ${h.id} 원문 · ${h.at_text || h.at_utc}] 방향: ${h.goal || '(휴식)'} / 흐름: ${road} / 배경: ${h.why || '-'} / 마무리: ${h.done_when || '-'}${rulesPart} / 유의점: ${(h.cautions || []).join('; ') || '-'}${h.free ? ` / 여유: ${h.free}` : ''}`;
         blocks.push(body);
         log.push({ q: raw, hits: 1, err: null, chars: body.length });
       } else {
@@ -2072,8 +2642,10 @@ export function createStrategy({
   wayReady = null,
   wayRecheck = null,
   lastingOn = null,
+  hub = null,
   now = () => Date.now(),
 }) {
+  let hubRef = hub || null;
   const busy = new Set();               // `${world}/${member}` currently running Opus
   const inFlight = new Map();           // `${world}/${member}` -> { lastEventId, hasDown }
   const pending = new Map();            // `${world}/${member}` -> { reasons: Set, latestInput, signalGoalId, signalKind }
@@ -2089,6 +2661,14 @@ export function createStrategy({
   const strategyOpenMemory = createMemoryOpener(viewForCall);
 
   const uCfg = () => (isObj(cfg?.upperStrategy) ? cfg.upperStrategy : {});
+  const resolveContextLimits = () => {
+    const rawCompact = Number(uCfg().compactTokens);
+    const hasCustomCompact = Number.isFinite(rawCompact) && rawCompact > 0;
+    return {
+      compactLimit: hasCustomCompact ? rawCompact : DEFAULT_COMPACT_TOKENS,
+      lookupLimit: hasCustomCompact ? rawCompact : DEFAULT_LOOKUP_CONTEXT_TOKENS,
+    };
+  };
   const isOn = (member) => {
     if (logsDir && fs.existsSync(path.join(logsDir, MARK_OFF))) return false;
     const markOn = !!(logsDir && fs.existsSync(path.join(logsDir, MARK_ON)));
@@ -2334,15 +2914,23 @@ export function createStrategy({
       hostRawTexts: obsNow.hostRawTexts.map((e) => e.text),
       rejectedPlans: obsNow.rejectedPlans.map((e) => fmtEntry(e, true)),
       blockedRecalls: obsNow.blockedRecalls.map((e) => fmtEntry(e, true)),
+      watchEvents: Array.isArray(obsNow.watchEvents) ? obsNow.watchEvents : [],
     };
     const mergedHostSpeech = [...new Set([...takenObs.hostSpeech, ...(frozen.currSnap?.recentHostSpeech || [])])];
+    const liveHubPolicy = hubRef && typeof hubRef.summaryForMember === 'function'
+      ? hubRef.summaryForMember(frozen.world, frozen.member)
+      : (frozen.currSnap?.hubPolicy || '');
     const execSnap = frozen.report
       ? extractSnapshot(frozen.report, {
         worldLasting: liveLasting, member: frozen.member, names: frozen.names || names,
         hostName: frozen.hostName, answeredIds: frozen.answeredIds, recentHostSpeech: mergedHostSpeech,
+        retreatOut: prevState?.retreat_out || null,
+        retreatZeroCleared: prevState?.retreat_zero_cleared || null,
+        hubPolicy: liveHubPolicy,
       })
       : {
         ...frozen.currSnap,
+        hubPolicy: liveHubPolicy,
         ...(mergedHostSpeech.length ? { recentHostSpeech: mergedHostSpeech } : {}),
       };
 
@@ -2350,6 +2938,30 @@ export function createStrategy({
     let execEvents = frozen.events;
     let execAllEventIds = frozen.allEventIds;
     let execHostAtSec = frozen.latestHostAtSec || 0;
+    let execFreshHostHit = frozen.freshHostHit ? { ...frozen.freshHostHit } : null;
+    for (const e of obsNow.hostSpeech || []) {
+      if (Number.isSafeInteger(e?.atSec) && e.atSec > 0) {
+        execFreshHostHit = pickNewerHostHit(execFreshHostHit, e.atSec, e.hostToken || shortHostHash(e.text));
+      }
+    }
+    const refreshCutoffSec = Number.isFinite(prevState?.last_refresh_ms) && prevState.last_refresh_ms > 0
+      ? Math.floor(prevState.last_refresh_ms / 1000) - 2
+      : 0;
+    if (frozen.side?.goal?.orders instanceof Map) {
+      for (const o of frozen.side.goal.orders.values()) {
+        if (o && str(o.state) === '받음' && Math.floor(Number(o.unix) || 0) > refreshCutoffSec) {
+          const ou = Math.floor(Number(o.unix));
+          execFreshHostHit = pickNewerHostHit(execFreshHostHit, ou, shortHostHash(o.text), o.line || '');
+        }
+      }
+    } else if (!frozen.side?.goal?.known && Array.isArray(frozen.report?.state?.work?.host_orders)) {
+      for (const o of frozen.report.state.work.host_orders) {
+        if (o && o.closed !== true && str(o.state) === '받음' && Math.floor(Number(o.unix) || 0) > refreshCutoffSec) {
+          const ou = Math.floor(Number(o.unix));
+          execFreshHostHit = pickNewerHostHit(execFreshHostHit, ou, shortHostHash(o.text), o.line || '');
+        }
+      }
+    }
     const extraDiskHostRaw = [];
     let effectiveExpectedEndId = frozen.sessionEndId;
     if (queryCtx?.store && queryCtx.dir && fs.existsSync(path.join(queryCtx.dir, 'events.jsonl'))) {
@@ -2379,7 +2991,10 @@ export function createStrategy({
           minScanId: hasPersistedHostKeys ? afterEventId : 0,
           onHostRaw: (txt, tSec, rid) => {
             if (!hasPersistedHostKeys || rid > afterEventId) extraDiskHostRaw.push(txt);
-            if (tSec > execHostAtSec && rid > afterEventId) execHostAtSec = tSec;
+            if (tSec > 0 && rid > afterEventId) {
+              if (tSec > execHostAtSec) execHostAtSec = tSec;
+              execFreshHostHit = pickNewerHostHit(execFreshHostHit, tSec, shortHostHash(txt));
+            }
           },
         });
       }
@@ -2407,7 +3022,7 @@ export function createStrategy({
       const sysHashChanged = Boolean(prevSession?.sys_hash && prevSession.sys_hash !== sysHash)
         || Boolean(prevSession && !prevSession.sys_hash && isCliWay(way));
       const staleForced = forceFreshNext.has(pk) || Boolean(prevSession?.force_fresh_next);
-      const compactLimit = Number(uCfg().compactTokens) > 0 ? Number(uCfg().compactTokens) : 180000;
+      const { compactLimit, lookupLimit } = resolveContextLimits();
       const ttlLimitMs = (way === 'openai-api' || way === 'gemini-api') ? THIRTY_MIN_MS : ONE_HOUR_MS;
       const cacheExpired = prevSession?.last_call_ms && (t0 - prevSession.last_call_ms > ttlLimitMs);
       const overTokens = (prevSession?.last_context_tokens || 0) >= compactLimit;
@@ -2429,15 +3044,13 @@ export function createStrategy({
       });
       const stateText = frozen.translate(formatStateDelta(execSnap, needFreshSession ? null : prevSession?.base_snapshot));
 
-      const seedKeys = collectSeedKeys({ ...frozen, currSnap: execSnap, events: execEvents }, prevState?.latest_brief);
       const activeList = activeMemos(memos);
       const preTurnStaleIds = new Set(activeList.filter((m) => isObj(m?.stale)).map((m) => m.id));
       const staleReviewText = renderStaleMemosReviewBlock(activeList, memos, game);
       const pausedWorkText = renderPausedWorkBlock(prevState?.paused_work || [], memos);
-      const relatedWatchesText = renderRelatedWatches(activeList, seedKeys, {
+      const watchFeedbackText = renderWatchFeedbackBlock(takenObs.watchEvents, memos, game, {
         currentGoalId: prevState?.latest_brief?.id || null,
         playSec: frozen.playSec,
-        keyLabelFn: (k) => keyLabel(k, game),
       });
       const lastSavedNotice = Array.isArray(prevState?.last_saved_memos) && prevState.last_saved_memos.length
         ? `[직전 점검에서 저장된 내 메모 ID] ${prevState.last_saved_memos.map((s) => `${s.id}(${s.situation || '경험'}${s.watch ? '·재확인' : ''})`).join(', ')}`
@@ -2455,7 +3068,7 @@ export function createStrategy({
         : '';
 
       const gearDeep = unseenGear(frozen.side?.gear?.deep, prevState);
-      const gearText = renderGearBlock(gearDeep);
+      const gearText = renderGearBlock(gearDeep, gearDeep ? emptySlotLine(frozen.side.gear.emptySlots) : '');
       const gearParts = gearText ? [`[장비]\n${frozen.translate(gearText)}`] : [];
       const exploreText = renderDeepBlock({
         far: frozen.side?.obs?.farExplore ?? null, angle: angleOf(prevState), bad: str(prevState?.explore_angle_bad),
@@ -2472,7 +3085,7 @@ export function createStrategy({
         ...exploreParts,
         ...(staleReviewText ? [staleReviewText] : []),
         ...(pausedWorkText ? [pausedWorkText] : []),
-        ...(relatedWatchesText ? [`[걸려 있는 재확인 조건]\n${relatedWatchesText}`] : []),
+        ...(watchFeedbackText ? [watchFeedbackText] : []),
       ].join('\n\n');
       const userTurn1 = buildTurn1Text({ head: headLine, recPrefix: recoveryPrefix, stateStr: stateText });
       const workDir = path.join(home, 'strategy-work', `${frozen.world}-${frozen.member}`);
@@ -2647,12 +3260,18 @@ export function createStrategy({
       let draftMemos = parsed1.hasExplicitMemos ? [...parsed1.memos] : [];
       let draftKeepMemos = parsed1.hasExplicitKeepMemos ? [...parsed1.keepMemos] : [];
       let draftDropMemos = parsed1.hasExplicitDropMemos ? [...parsed1.dropMemos] : [];
+      let draftDropWatches = parsed1.hasExplicitDropWatches ? [...parsed1.dropWatches] : [];
       let draftPausedWork = parsed1.hasExplicitPausedWork ? [...parsed1.pausedWork] : [];
       let draftHasGear = parsed1.hasExplicitGear;
       let draftGear = parsed1.hasExplicitGear ? [...parsed1.gear] : [];
       let draftGearStock = [...parsed1.gearStock];
       let draftGearSets = { has: parsed1.hasExplicitGearSets, val: parsed1.gearSets };
       let draftAngle = parsed1.exploreAngle;
+      let draftHubRequest = parsed1.hubRequest;
+      let draftRetreat = parsed1.hasExplicitRetreat
+        ? { has: true, clear: parsed1.retreatClear, patch: parsed1.retreatPatch }
+        : { has: false, clear: false, patch: null };
+      const draftRetreatDrops = [...(parsed1.retreatDrops || [])];
       let draftDirection = parsed1.hasExplicitDirection ? { has: true, val: parsed1.direction } : { has: false, val: '' };
       let draftStanding = parsed1.hasExplicitStanding ? { has: true, val: parsed1.standing } : { has: false, val: [] };
       const absorbDraftFields = (p) => {
@@ -2673,18 +3292,25 @@ export function createStrategy({
             draftDropMemos = [];
           }
         }
+        if (p.hasExplicitDropWatches) {
+          if (p.dropWatches.length) {
+            draftDropWatches = [...new Set([...draftDropWatches, ...p.dropWatches])];
+          } else {
+            draftDropWatches = [];
+          }
+        }
         if (p.hasExplicitPausedWork) draftPausedWork = [...p.pausedWork];
         if (p.hasExplicitGear) { draftHasGear = true; draftGear = [...p.gear]; }
         if (p.hasExplicitGearStock) draftGearStock = [...p.gearStock];
         if (p.hasExplicitGearSets) draftGearSets = { has: true, val: p.gearSets };
         if (p.exploreAngle) draftAngle = p.exploreAngle.bad ? { ...draftAngle, ...p.exploreAngle } : p.exploreAngle;   // a wrong one leaves the angle written before it
+        if (p.hubRequest) draftHubRequest = p.hubRequest;
+        if (p.hasExplicitRetreat) draftRetreat = { has: true, clear: p.retreatClear, patch: p.retreatPatch };
+        if (Array.isArray(p.retreatDrops) && p.retreatDrops.length) draftRetreatDrops.push(...p.retreatDrops);
         if (p.hasExplicitDirection) draftDirection = { has: true, val: p.direction };
         if (p.hasExplicitStanding) draftStanding = { has: true, val: p.standing };
       };
       let totalUsage = r1.usage ? { ...r1.usage } : null;
-      let lastContextTokens = r1.usage
-        ? ((r1.usage.input || 0) + (r1.usage.output || 0))
-        : (needFreshSession || recoveredFromResumeErr ? 0 : (prevSession?.last_context_tokens || 0));
       let lastCliCost = typeof r1.usage?.cost_usd === 'number' ? r1.usage.cost_usd : null;
       let lookupUsed = false;
       const lookupRoundsLog = [];
@@ -2699,16 +3325,17 @@ export function createStrategy({
 
       let abortedMidLookup = false;
       const guard = createRepeatGuard((q) => itemNames.normalizeRecall([q])[0]);
-      const meter = contextMeter({ tokens: needFreshSession || recoveredFromResumeErr ? 0 : prevSession?.last_context_tokens, chars: system.length, limit: compactLimit });
+      const prevTokens = (needFreshSession || recoveredFromResumeErr) ? 0 : (prevSession?.last_context_tokens || 0);
+      const meter = contextMeter({ tokens: prevTokens, chars: prevTokens > 0 ? 0 : system.length, limit: lookupLimit });
       meter.took(r1.usage, sentTurn1.length, r1.text.length);
+      let lastContextTokens = meter.estimate();
       let lastTurnSent = false;
       let lastLookupFailErr = null;
       let lastLookupFailDetail = '';
       let roundNum = 0;
 
       // Unlimited lookup rounds: continues until Deep-Thought returns its final strategy JSON without `lookup`
-      // (told to answer without one after two rounds in a row that asked only what was given, or of which nothing fitted in the
-      // context up to `compactLimit`).
+      // (told to answer without one once context room is exhausted or after two consecutive repeated/unfitted rounds).
       while (allowLookup && curParsed.lookup.length > 0) {
         roundNum++;
         if (shouldAbortMidRefresh()) {
@@ -2717,15 +3344,21 @@ export function createStrategy({
           break;
         }
         const { fresh, seen } = guard.split(curParsed.lookup);
+        const wrap = (text) => `[조회 결과]\n${text}${seen.length ? `\n\n${seenNote(seen)}` : ''}\n\n이어서 더 찾아볼 것이 있으면 "lookup"을, 정리가 끝났으면 이번 차례의 최종 전략 JSON을 답한다.`;
+        const room = meter.room(wrap('').length);
         let lookupTurn;
-        if (!fresh.length) {
+        if (room <= 0) {
+          const dropped = fresh.length ? fresh : curParsed.lookup;
+          lookupRoundsLog.push({ round: roundNum, ms: 0, queries: dropped.map((q) => ({ q, sent: false, hits: 0, chars: 0, err: 'context_full' })) });
+          lastTurnSent = true;
+          lookupTurn = `[조회 안내]\n이번 세션 문맥 한도(${lookupLimit} 토큰)까지 남은 자리가 없어 추가 조회를 생략합니다. 싣지 못한 조회: ${listed(dropped)}. 지금까지 확인한 조회 결과와 상태를 바탕으로 lookup 없이 이번 차례의 최종 전략 JSON을 정리한다.`;
+        } else if (!fresh.length) {
           lastTurnSent = guard.repeats >= STOP_AFTER;
           lookupTurn = lastTurnSent
             ? '[조회 안내]\n이미 조회한 동일한 질의가 반복되어 추가 조회를 생략합니다. 지금까지 확인한 조회 결과와 상태를 바탕으로 lookup 없이 이번 차례의 최종 전략 JSON을 정리한다.'
             : '[조회 안내]\n이미 조회한 동일한 질의가 반복되어 추가 조회를 생략합니다. 다른 질의가 필요하면 새 lookup을, 정리가 끝났으면 lookup 없이 최종 전략 JSON을 답한다.';
         } else {
           const tLookup0 = now();
-          const wrap = (text) => `[조회 결과]\n${text}${seen.length ? `\n\n${seenNote(seen)}` : ''}\n\n이어서 더 찾아볼 것이 있으면 "lookup"을, 정리가 끝났으면 이번 차례의 최종 전략 JSON을 답한다.`;
           const gearAnswers = new Map();
           for (const q of fresh.filter((x) => x.q === 'gear')) {
             gearAnswers.set(q, await gearAnswer(q, { calc: frozen.side?.gear?.calc, stock: frozen.stock, bag: execSnap.bag, game, view: queryCtx?.view ?? frozen.view, itemNames }));
@@ -2738,7 +3371,7 @@ export function createStrategy({
           }
           const lookupRes = resolveLookupRound(fresh, {
             memos, history, events: execEvents, linkEnv, game, itemNames, queryCtx, translate: frozen.translate,
-            currentGoalId: prevState?.latest_brief?.id || null, playSec: frozen.playSec, room: meter.room(wrap('').length), gearDeep, gearAnswers,
+            currentGoalId: prevState?.latest_brief?.id || null, playSec: frozen.playSec, room, gearDeep, gearAnswers,
           });
           lookupRoundsLog.push({ round: roundNum, ms: now() - tLookup0, queries: lookupRes.log });
           const put = !lookupRes.log.length || lookupRes.log.some((l) => l.sent !== false);
@@ -2750,7 +3383,7 @@ export function createStrategy({
             lookupTurn = `[조회 안내]\n${narrowNote(fresh)} 다시 물으려면 새 lookup을, 정리가 끝났으면 lookup 없이 이번 차례의 최종 전략 JSON을 답한다.`;
           } else {
             lastTurnSent = true;
-            lookupTurn = `[조회 안내]\n이번 세션 문맥 한도(${compactLimit} 토큰)까지 남은 자리에 조회 결과를 싣지 못해 추가 조회를 생략합니다. 싣지 못한 조회: ${listed(fresh)}. 지금까지 확인한 조회 결과와 상태를 바탕으로 lookup 없이 이번 차례의 최종 전략 JSON을 정리한다.`;
+            lookupTurn = `[조회 안내]\n이번 세션 문맥 한도(${lookupLimit} 토큰)까지 남은 자리에 조회 결과를 싣지 못해 추가 조회를 생략합니다. 싣지 못한 조회: ${listed(fresh)}. 지금까지 확인한 조회 결과와 상태를 바탕으로 lookup 없이 이번 차례의 최종 전략 JSON을 정리한다.`;
           }
         }
 
@@ -2794,7 +3427,8 @@ export function createStrategy({
               cliSessionId = rWrap.session_id || cliSessionId;
               newTurns.push({ role: 'user', content: effectiveWrapTurn }, assistantTurn(rWrap));
               absorbDraftFields(parsedWrap);
-              if (rWrap.usage) lastContextTokens = (rWrap.usage.input || 0) + (rWrap.usage.output || 0);
+              meter.took(rWrap.usage, effectiveWrapTurn.length, rWrap.text.length);
+              lastContextTokens = meter.estimate();
               curParsed = parsedWrap;
               lastLookupFailErr = null;
               break;
@@ -2811,8 +3445,8 @@ export function createStrategy({
         cliSessionId = rNext.session_id || cliSessionId;
         newTurns.push({ role: 'user', content: lookupTurn }, assistantTurn(rNext));
         absorbDraftFields(parsedNext);
-        if (rNext.usage) lastContextTokens = (rNext.usage.input || 0) + (rNext.usage.output || 0);
         meter.took(rNext.usage, lookupTurn.length, rNext.text.length);
+        lastContextTokens = meter.estimate();
         curParsed = parsedNext;
         if (lastTurnSent && curParsed.lookup.length > 0) {
           break;
@@ -2822,11 +3456,14 @@ export function createStrategy({
       const finalHasAuxAction = draftHasMemos
         || draftKeepMemos.length > 0
         || draftDropMemos.length > 0
+        || draftDropWatches.length > 0
         || draftPausedWork.length > 0
         || draftHasGear
         || draftGearStock.length > 0
         || draftGearSets.has
-        || Boolean(draftAngle);
+        || Boolean(draftAngle)
+        || Boolean(draftHubRequest)
+        || draftRetreat.has;
       let finalParsed = {
         ...curParsed,
         hasExplicitDirection: draftDirection.has,
@@ -2836,12 +3473,18 @@ export function createStrategy({
         memos: draftMemos,
         keepMemos: draftKeepMemos,
         dropMemos: draftDropMemos,
+        dropWatches: draftDropWatches,
         pausedWork: draftPausedWork,
         gear: draftGear,
         gearStock: draftGearStock,
         hasExplicitGearSets: draftGearSets.has,
         gearSets: draftGearSets.val,
         exploreAngle: draftAngle,
+        hubRequest: draftHubRequest,
+        hasExplicitRetreat: draftRetreat.has,
+        retreatClear: draftRetreat.clear,
+        retreatPatch: draftRetreat.patch,
+        retreatDrops: draftRetreatDrops,
         invalidFinal: !curParsed.hasCoreGoalFields && !draftDirection.has && !draftStanding.has && !finalHasAuxAction,
       };
 
@@ -2858,7 +3501,7 @@ export function createStrategy({
         return discardAsStale(compacted || recoveredFromResumeErr, lookupUsed, totalUsage, deltaCostUsd, lookupRoundsLog);
       }
 
-      if (finalParsed.lookup.length > 0 || finalParsed.lookupOnly || finalParsed.invalidFinal || (!finalParsed.hasCoreGoalFields && !prevState?.latest_brief)) {
+      if (finalParsed.lookup.length > 0 || finalParsed.lookupOnly || finalParsed.invalidFinal || (!finalParsed.hasCoreGoalFields && !prevState?.latest_brief && !finalParsed.hasExplicitRetreat)) {
         markTouchedCliForRecovery();
         const streak = (failStreaks.get(pk) || 0) + 1;
         failStreaks.set(pk, streak);
@@ -2943,11 +3586,14 @@ export function createStrategy({
       let savedMemoIds = [];
       let savedWatchIds = [];
       let droppedMemoIds = [];
+      let droppedWatchIds = [];
       let gearPieces = [];
       let stockKeep = [];
       let gearDropped = [];
       let newAngle = null;
       let badAngle = '';
+      let retreatZeroRaceDropped = [];
+      let nextHubOut = null;
       let commitRes;
       try {
         // Compute strategy history / brief id FIRST so goal-scoped watches bind to the new or kept goal id (`sN`).
@@ -2976,6 +3622,8 @@ export function createStrategy({
           const nextWhy = finalParsed.hasExplicitWhy ? (finalParsed.why || prevBrief.why) : prevBrief.why;
           const nextDoneWhen = (finalParsed.hasExplicitDoneWhen && str(finalParsed.done_when)) ? finalParsed.done_when : prevBrief.done_when;
           const nextCautions = finalParsed.hasExplicitCautions ? finalParsed.cautions : prevBrief.cautions;
+          const prevActionRules = Array.isArray(prevBrief.action_rules) ? prevBrief.action_rules : [];
+          const nextActionRules = finalParsed.hasExplicitActionRules ? finalParsed.action_rules : prevActionRules;
           const nextFree = finalParsed.hasExplicitFree ? finalParsed.free : prevBrief.free;
           const surfaceFieldsChanged = (
             str(nextGoal) !== str(prevBrief.goal)
@@ -2983,6 +3631,7 @@ export function createStrategy({
             || str(nextWhy) !== str(prevBrief.why)
             || str(nextDoneWhen) !== str(prevBrief.done_when)
             || JSON.stringify(nextCautions || []) !== JSON.stringify(prevBrief.cautions || [])
+            || JSON.stringify(nextActionRules) !== JSON.stringify(prevActionRules)
             || str(nextFree) !== str(prevBrief.free)
           );
           const prevBriefRev = prevBrief.brief_rev ?? prevBrief.rev ?? 1;
@@ -2998,6 +3647,7 @@ export function createStrategy({
             why: nextWhy,
             done_when: nextDoneWhen,
             cautions: nextCautions,
+            action_rules: nextActionRules,
             free: nextFree,
           };
           const hIdx = history.findLastIndex((h) => h?.id === latestBrief.id);
@@ -3018,11 +3668,12 @@ export function createStrategy({
               why: latestBrief.why,
               done_when: latestBrief.done_when,
               cautions: latestBrief.cautions,
+              action_rules: latestBrief.action_rules,
               free: latestBrief.free,
             };
             rewriteHistory = true;
           } else {
-            const hRow = { id: latestBrief.id, rev, at_utc: atUtc, at_text: atText, ...(basedOnReport !== null ? { based_on_report: basedOnReport } : {}), play_sec: Math.round(frozen.playSec || 0), reasons: frozen.reasons, turns_kept: latestBrief.turns_kept, roadmap: latestBrief.roadmap, goal: latestBrief.goal, why: latestBrief.why, done_when: latestBrief.done_when, cautions: latestBrief.cautions, free: latestBrief.free };
+            const hRow = { id: latestBrief.id, rev, at_utc: atUtc, at_text: atText, ...(basedOnReport !== null ? { based_on_report: basedOnReport } : {}), play_sec: Math.round(frozen.playSec || 0), reasons: frozen.reasons, turns_kept: latestBrief.turns_kept, roadmap: latestBrief.roadmap, goal: latestBrief.goal, why: latestBrief.why, done_when: latestBrief.done_when, cautions: latestBrief.cautions, action_rules: latestBrief.action_rules, free: latestBrief.free };
             history.push(hRow);
             newHistLine = JSON.stringify(hRow);
           }
@@ -3035,9 +3686,9 @@ export function createStrategy({
             ...(basedOnReport !== null ? { based_on_report: basedOnReport } : {}),
             turns_kept: 1,
             roadmap: finalParsed.roadmap, goal: finalParsed.goal, why: finalParsed.why,
-            done_when: finalParsed.done_when, cautions: finalParsed.cautions, free: finalParsed.free,
+            done_when: finalParsed.done_when, cautions: finalParsed.cautions, action_rules: finalParsed.action_rules, free: finalParsed.free,
           };
-          const hRow = { id, rev, at_utc: atUtc, at_text: atText, ...(basedOnReport !== null ? { based_on_report: basedOnReport } : {}), play_sec: Math.round(frozen.playSec || 0), reasons: frozen.reasons, turns_kept: 1, roadmap: finalParsed.roadmap, goal: finalParsed.goal, why: finalParsed.why, done_when: finalParsed.done_when, cautions: finalParsed.cautions, free: finalParsed.free };
+          const hRow = { id, rev, at_utc: atUtc, at_text: atText, ...(basedOnReport !== null ? { based_on_report: basedOnReport } : {}), play_sec: Math.round(frozen.playSec || 0), reasons: frozen.reasons, turns_kept: 1, roadmap: finalParsed.roadmap, goal: finalParsed.goal, why: finalParsed.why, done_when: finalParsed.done_when, cautions: finalParsed.cautions, action_rules: finalParsed.action_rules, free: finalParsed.free };
           history.push(hRow);
           newHistLine = JSON.stringify(hRow);
         }
@@ -3088,7 +3739,8 @@ export function createStrategy({
               playSec: frozen.playSec || 0,
             })
             : null;
-          const contentWatchSig = `${m.text}\n${JSON.stringify(normWatch || null)}`;
+          const normWatchDedup = watchDedupKey(normWatch, frozen.playSec || 0) ?? 'null';
+          const contentWatchSig = `${m.text}\n${normWatchDedup}`;
           const sortedBased = [...basedOnList].sort();
           const batchSig = `${contentWatchSig}\n${supList.join(',')}\n${sortedBased.join(',')}`;
           if (batchSigs.has(batchSig)) continue;
@@ -3096,7 +3748,12 @@ export function createStrategy({
           const activeIdsNow = new Set(activeNow.map((am) => am.id));
           const liveSupHits = supList.filter((sid) => activeIdsNow.has(sid));
           if (!liveSupHits.length) {
-            const sameActive = activeNow.find((am) => `${am.text}\n${JSON.stringify(am.watch || null)}` === contentWatchSig);
+            const sameActive = activeNow.find((am) => {
+              const amWatchDedup = isWatchActive(am, { currentGoalId: latestBrief?.id || null, playSec: frozen.playSec })
+                ? (watchDedupKey(am.watch, am.play_sec || 0) ?? 'null')
+                : 'null';
+              return `${am.text}\n${amWatchDedup}` === contentWatchSig;
+            });
             if (sameActive) {
               const curBased = effectiveBasedOnOf(sameActive);
               const addedThisTurn = [];
@@ -3155,6 +3812,19 @@ export function createStrategy({
             deactivated.set(did, { kind: 'dropped', by: null });
             activeAfterCreate.delete(did);
             droppedMemoIds.push(did);
+            rewriteMemos = true;
+          }
+        }
+
+        if (finalParsed.dropWatches?.length) {
+          const activeAfterDropMemos = new Set(activeMemos(memos).map((am) => am.id));
+          for (const wid of finalParsed.dropWatches) {
+            if (!activeAfterDropMemos.has(wid)) continue;
+            const target = memoById.get(wid);
+            if (!target || !isObj(target.watch)) continue;
+            if (!isWatchActive(target, { currentGoalId: latestBrief?.id || null, playSec: frozen.playSec })) continue;
+            target.watch_dropped_at_rev = rev;
+            droppedWatchIds.push(wid);
             rewriteMemos = true;
           }
         }
@@ -3241,6 +3911,54 @@ export function createStrategy({
         badAngle = finalParsed.exploreAngle?.bad || '';
         const sessionAngle = newAngle || prevState?.explore_angle || null;
 
+        const freshHostUnix = execFreshHostHit?.unix || 0;
+        const freshHostToken = freshHostUnix > 0 ? (execFreshHostHit?.token || '') : '';
+        const prevHubOutQueue = normalizeHubOutQueue(prevState?.hub_out);
+        const nextHubOutQueue = finalParsed.hubRequest
+          ? appendHubOutQueue(prevHubOutQueue, {
+            at: Math.max(atMs, (prevHubOutQueue.at(-1)?.at || 0) + 1),
+            why: finalParsed.hubRequest.why,
+            host_directed: finalParsed.hubRequest.hostDirected === true,
+            host_unix: freshHostUnix,
+            ...(freshHostUnix > 0 && freshHostToken ? { host_token: freshHostToken } : {}),
+          })
+          : prevHubOutQueue;
+        nextHubOut = nextHubOutQueue.length ? nextHubOutQueue : null;
+        const openOrdersSnap = extractOpenOrdersSnapshot(frozen.side, frozen.report, frozen.answeredIds);
+
+        // Re-read latest durable state right before commit to block async death zero-clear races.
+        const latestEns = store.ensureDurableState(frozen.world, frozen.member);
+        const latestState = latestEns.ok ? latestEns.state : prevState;
+        const latestRetreatOut = normalizeRetreatOut(latestState?.retreat_out);
+        const latestZeroCleared = normalizeRetreatZeroCleared(latestState?.retreat_zero_cleared);
+        const lastZeroClearMs = latestZeroCleared?.at || 0;
+        const seenZeroClearAt = normalizeRetreatZeroCleared(prevState?.retreat_zero_cleared)?.at || 0;
+        let nextRetreatOut = latestRetreatOut;
+        retreatZeroRaceDropped = [];
+        if (finalParsed.hasExplicitRetreat) {
+          const outSceneAt = Math.round(sceneMs);
+          if (finalParsed.retreatClear) {
+            nextRetreatOut = { at: Math.max(atMs, (latestRetreatOut?.at || 0) + 1), scene_at: outSceneAt, patch: null };
+          } else {
+            const candidatePatch = { ...(finalParsed.retreatPatch || {}) };
+            if (lastZeroClearMs > 0 && sceneMs <= lastZeroClearMs) {
+              for (const k of ['hp_pct', 'hits']) {
+                if (candidatePatch[k] === 0) {
+                  delete candidatePatch[k];
+                  retreatZeroRaceDropped.push(k);
+                }
+              }
+            }
+            if (Object.keys(candidatePatch).length > 0) {
+              nextRetreatOut = { at: Math.max(atMs, (latestRetreatOut?.at || 0) + 1), scene_at: outSceneAt, patch: candidatePatch };
+            }
+          }
+        }
+        let nextRetreatZeroCleared = latestZeroCleared;
+        if (nextRetreatZeroCleared && seenZeroClearAt > 0 && nextRetreatZeroCleared.at <= seenZeroClearAt && !(nextRetreatZeroCleared.seen_rev > 0)) {
+          nextRetreatZeroCleared = { ...nextRetreatZeroCleared, seen_rev: rev };
+        }
+
         const lastEventId = execEvents.length ? execEvents.at(-1).id : Math.max(frozen.maxEventId || 0, prevState?.last_event_id || 0);
         const nextStateFields = {
           rev,
@@ -3248,6 +3966,10 @@ export function createStrategy({
           latest_brief: latestBrief,
           ...(gearSeen ? { gear_seen: gearSeen } : {}),
           ...(gearOut.length ? { gear_out: gearOut } : {}),
+          ...(nextRetreatOut ? { retreat_out: nextRetreatOut } : {}),
+          ...(nextRetreatZeroCleared ? { retreat_zero_cleared: nextRetreatZeroCleared } : {}),
+          hub_out: nextHubOut || null,
+          open_orders: openOrdersSnap,
           ...(sessionAngle ? { explore_angle: sessionAngle } : {}),
           ...(badAngle ? { explore_angle_bad: badAngle } : {}),
           host_mentioned_keys: [...execHostMentioned],
@@ -3319,6 +4041,7 @@ export function createStrategy({
 
       failStreaks.delete(pk);
       backoffUntil.delete(pk);
+      if (nextHubOut) drainHubOut(frozen.world, frozen.member, nextHubOut);
 
       // If our concurrent `direction` proposal yielded to a peer (`direction_already`), preserve all verbatim host utterances
       // from this window plus a 1-line conflict notice (without 180-char front truncation) so the latest host instruction is never lost.
@@ -3351,6 +4074,7 @@ export function createStrategy({
         context_tokens: lastContextTokens, usage: totalUsage, delta_cost_usd: deltaCostUsd,
         recalled_memos: [], saved_memos: savedMemoIds,
         ...(droppedMemoIds.length ? { dropped_memos: droppedMemoIds } : {}),
+        ...(droppedWatchIds.length ? { dropped_watches: droppedWatchIds } : {}),
         ...(savedWatchIds.length ? { saved_watches: savedWatchIds } : {}),
         ...(gearPieces.length ? { gear_saved: gearPieces.length } : {}),
         ...(stockKeep.length ? { gear_stock_saved: stockKeep.length } : {}),
@@ -3358,6 +4082,8 @@ export function createStrategy({
         ...(gearDropped.length ? { gear_dropped: gearDropped } : {}),
         ...(newAngle ? { explore_angle: newAngle.v } : {}),
         ...(badAngle ? { explore_angle_bad: badAngle } : {}),
+        ...(retreatZeroRaceDropped.length ? { retreat_zero_race_dropped: retreatZeroRaceDropped } : {}),
+        ...(finalParsed.retreatDrops?.length ? { retreat_dropped: finalParsed.retreatDrops } : {}),
         ...(lastingRes.applied?.length ? { lasting_applied: lastingRes.applied } : {}),
         brief_id: latestBrief?.id || null, brief_goal: latestBrief?.goal || '',
       });
@@ -3365,7 +4091,7 @@ export function createStrategy({
       return {
         ok: true, rev, ms: elapsedMs, compacted: compacted || recoveredFromResumeErr,
         lookupUsed, lookupRounds: lookupRoundsLog, stale: false, latestBrief,
-        savedMemos: savedMemoIds, droppedMemos: droppedMemoIds, savedWatches: savedWatchIds, recalledMemos: [], usage: totalUsage, deltaCostUsd,
+        savedMemos: savedMemoIds, droppedMemos: droppedMemoIds, droppedWatches: droppedWatchIds, savedWatches: savedWatchIds, recalledMemos: [], usage: totalUsage, deltaCostUsd,
       };
     } finally {
       store.releasePendingSnapshot(frozen.world, frozen.member);
@@ -3386,6 +4112,9 @@ export function createStrategy({
         ...frozen,
         turnHostRawTexts: mergedRawHost,
         latestHostAtSec: Math.max(cur.latestInput?.latestHostAtSec || 0, frozen.latestHostAtSec || 0),
+        freshHostHit: frozen.freshHostHit
+          ? pickNewerHostHit(cur.latestInput?.freshHostHit || null, frozen.freshHostHit.unix, frozen.freshHostHit.token)
+          : (cur.latestInput?.freshHostHit || null),
         currSnap: {
           ...frozen.currSnap,
           ...(mergedSpeech.length ? { recentHostSpeech: mergedSpeech } : {}),
@@ -3485,7 +4214,7 @@ export function createStrategy({
   function activeCliSessionIds() {
     const ids = new Set();
     if (!root || typeof root !== 'string') return [];
-    const compactLimit = Number(uCfg().compactTokens) > 0 ? Number(uCfg().compactTokens) : 180000;
+    const { compactLimit } = resolveContextLimits();
     const tNow = now();
     try {
       const stRoot = fs.lstatSync(root);
@@ -3518,22 +4247,88 @@ export function createStrategy({
     return [...ids];
   }
 
+  function drainHubOut(world, member, hubOutCandidate = null) {
+    if (!hubRef || typeof hubRef.submitRequest !== 'function') return false;
+    const ens = store.ensureDurableState(world, member);
+    const diskQueue = ens.ok ? normalizeHubOutQueue(ens.state?.hub_out) : [];
+    const candQueue = hubOutCandidate ? normalizeHubOutQueue(hubOutCandidate) : [];
+    const byAt = new Map();
+    for (const item of [...diskQueue, ...candQueue]) {
+      if (!byAt.has(item.at)) byAt.set(item.at, item);
+    }
+    const queue = [...byAt.values()];
+    if (!queue.length) return false;
+    let drainedUpToAt = 0;
+    let allOk = true;
+    for (const item of queue) {
+      try {
+        const res = hubRef.submitRequest({ world, member, ...item });
+        if (res?.ok) {
+          if (item.at > drainedUpToAt) drainedUpToAt = item.at;
+        } else {
+          allOk = false;
+          break;
+        }
+      } catch {
+        allOk = false;
+        break;
+      }
+    }
+    if (drainedUpToAt > 0) {
+      store.clearHubOut(world, member, drainedUpToAt);
+    }
+    return allOk && drainedUpToAt > 0;
+  }
+
+  function drainAllPendingHubOut() {
+    if (!hubRef || !root || typeof root !== 'string') return 0;
+    let drained = 0;
+    try {
+      const stRoot = fs.lstatSync(root);
+      if (stRoot.isSymbolicLink() || !stRoot.isDirectory()) return 0;
+      for (const wEnt of fs.readdirSync(root, { withFileTypes: true })) {
+        if (wEnt.isSymbolicLink() || !wEnt.isDirectory() || !WORLD_RE.test(wEnt.name)) continue;
+        for (const m of DEFAULT_STRATEGY_MEMBERS) {
+          const ens = store.ensureDurableState(wEnt.name, m);
+          const q = ens.ok ? normalizeHubOutQueue(ens.state?.hub_out) : [];
+          if (q.length && drainHubOut(wEnt.name, m, q)) drained++;
+        }
+      }
+    } catch { /* root not created yet */ }
+    return drained;
+  }
+
+  function setHub(nextHub) {
+    hubRef = nextHub || null;
+    if (hubRef) drainAllPendingHubOut();
+  }
+
+  if (hubRef) drainAllPendingHubOut();
+
   return {
     on: isOn,
     settings: modelEntryFor,
     status: entryStatusFor,
     activeCliSessionIds,
+    setHub,
+    drainHubOut,
+    drainAllPendingHubOut,
     isBusy: (world, member) => busy.has(`${world}/${member}`),
     runOnce: executeRefresh,
     activeMemosFor: (world, member) => {
       if (!WORLD_RE.test(String(world || ''))) return [];
       return activeMemos(store.readCommittedMemos(world, member));
     },
+    memoBundleFor: (world, member) => {
+      if (!WORLD_RE.test(String(world || ''))) return { active: [], all: [] };
+      const all = store.readCommittedMemos(world, member);
+      return { active: activeMemos(all), all };
+    },
     keyLabel: (k) => keyLabel(k, game),
 
     // The reply's `deep` for the mod: the list this member's deep thought last saw and its gear judgments newer than `applied` (the last batch the mod took).
     // The explore angle goes with every reply as it stands now, also while the deep thought is on but could not be called.
-    deepReply({ world, member, applied = 0 }) {
+    deepReply({ world, member, applied = 0, retreatApplied = 0 }) {
       if (!isOn(member) || !WORLD_RE.test(String(world || ''))) return { on: false };
       const ens = store.ensureDurableState(world, member);
       const state = ens.ok ? ens.state : null;
@@ -3541,7 +4336,11 @@ export function createStrategy({
       const explore = angle ? { explore_angle: angle } : {};
       if (!isEntryReady(member)) return { on: false, ...explore };
       const out = Array.isArray(state?.gear_out) ? state.gear_out.filter((b) => b.at > applied) : [];
-      return { on: true, ...(state?.gear_seen ? { seen: state.gear_seen } : {}), gear: out, ...explore };
+      const retreatOut = normalizeRetreatOut(state?.retreat_out);
+      const retreatReq = retreatOut && retreatOut.at > retreatApplied
+        ? { retreat: { at: retreatOut.at, ...(retreatOut.scene_at ? { scene_at: retreatOut.scene_at } : {}), patch: retreatOut.patch } }
+        : {};
+      return { on: true, ...(state?.gear_seen ? { seen: state.gear_seen } : {}), gear: out, ...explore, ...retreatReq };
     },
 
     // What the question of which way to explore (explore-dir.mjs) takes from this member's deep thought: its angle and its present course.
@@ -3587,6 +4386,15 @@ export function createStrategy({
           curJoinSess = prevJoin?.joinSess || '';
           curSessionEndId = prevJoin?.sessionEndId ?? null;
         }
+      }
+
+      const retreatDeep = side?.goal?.retreat_deep;
+      if (retreatDeep && retreatDeep.zero_cleared_at > 0) {
+        store.syncRetreatDeathZeroClear(world, member, {
+          applied: retreatDeep.applied || 0,
+          zeroClearedAt: retreatDeep.zero_cleared_at,
+          clearedKeys: retreatDeep.cleared_keys || [],
+        });
       }
 
       let pendingPlanResult = null;
@@ -3646,19 +4454,26 @@ export function createStrategy({
       const brief = state?.latest_brief || null;
       const systemTail = renderSurfaceSystemTail(worldLasting, member);
       const block = renderStrategyBlock(brief);
+      const compactBlock = renderStrategyCompactBlock(brief);
+      const briefMeta = brief ? { id: brief.id || null, goal: str(brief.goal), roadmap: Array.isArray(brief.roadmap) ? [...brief.roadmap] : [] } : null;
       const pausedLine = renderPausedSurfaceLine(state?.paused_work);
       const briefRev = brief?.brief_rev ?? brief?.rev ?? state?.rev ?? null;
       const version = brief?.id ? `${brief.id}:${briefRev ?? 1}` : null;
-      return { active: true, systemTail, block, pausedLine, compactBlock: '', omitProject: true, omitLasting: true, syncMs: 0, briefId: brief?.id || null, briefRev, version };
+      return { active: true, systemTail, block, pausedLine, compactBlock, brief: briefMeta, omitProject: true, omitLasting: true, syncMs: 0, briefId: brief?.id || null, briefRev, version };
     },
 
     // Called at the end of /v1/plan: buffers any host conversation, rejected plans, and blocked Surface searches for the
     // next Deep-Thought check, and schedules a non-blocking background refresh on initial no_brief, periodic, stalled_streak, down, or done/blocked signals.
-    afterPlan({ body, ctx, side = null, recallRounds = [], member, memberName, recvAt = now(), accepted, answer, strategySignal = null, stratId = null }) {
+    afterPlan({ body, ctx, side = null, recallRounds = [], member, memberName, recvAt = now(), accepted, answer, strategySignal = null, stratId = null, watchLog = null }) {
       const world = body?.world;
       if (!isOn(member) || !WORLD_RE.test(String(world || '')) || !isEntryReady(member)) return;
       const pk = `${world}/${member}`;
       const report = body?.report || {};
+
+      const preHubEns = store.ensureDurableState(world, member);
+      if (hubRef && preHubEns.ok && preHubEns.state?.hub_out) {
+        drainHubOut(world, member, preHubEns.state.hub_out);
+      }
 
       const answeredIds = new Set();
       if (accepted) {
@@ -3706,10 +4521,15 @@ export function createStrategy({
       const timelineRejections = extractTimelineRejections(report, translate);
       const blockedRecalls = extractBlockedSurfaceRecalls(recallRounds, translate);
       const turnHostSpeech = [];
+      const turnHostSpeechEntries = [];
       const turnHostRawTexts = [];
       let answeredHostText = '';
       let latestHostAtSec = 0;
+      let turnHostHit = null;
       const reportNowSec = Math.round(asOfSec(body, recvAt));
+      const prevRefreshCutoffSec = Number.isFinite(preHubEns.state?.last_refresh_ms) && preHubEns.state.last_refresh_ms > 0
+        ? Math.floor(preHubEns.state.last_refresh_ms / 1000) - 2
+        : 0;
       const tl = Array.isArray(report.timeline) ? report.timeline : [];
       if (accepted) {
         const rawHostOrders = Array.isArray(report?.state?.work?.host_orders) ? report.state.work.host_orders : [];
@@ -3721,8 +4541,20 @@ export function createStrategy({
           turnHostRawTexts.push(oText);
           if (answeredIds.has(o.id)) {
             answeredTexts.push(oText);
-            turnHostSpeech.push(`호스트 부탁 #${o.id}: "${oText}"`);
+            const line = `호스트 부탁 #${o.id}: "${oText}"`;
+            turnHostSpeech.push(line);
             latestHostAtSec = Math.max(latestHostAtSec, reportNowSec);
+            const sideOrd = side?.goal?.orders?.get?.(o.id);
+            const ordUnix = sideOrd && Number.isFinite(sideOrd.unix) && sideOrd.unix > 0
+              ? Math.floor(sideOrd.unix)
+              : (!side?.goal?.known && Number.isFinite(Number(o.ago_s)) ? Math.max(1, reportNowSec - Math.max(0, Math.round(Number(o.ago_s)))) : 0);
+            if (ordUnix > prevRefreshCutoffSec) {
+              const tok = makeHostToken(ordUnix, shortHostHash(oText), sideOrd?.line || '');
+              turnHostHit = pickNewerHostHit(turnHostHit, ordUnix, tok);
+              turnHostSpeechEntries.push({ text: line, atSec: ordUnix, hostToken: tok });
+            } else {
+              turnHostSpeechEntries.push(line);
+            }
           }
         }
         const hostChatsToMeTexts = [];
@@ -3730,8 +4562,11 @@ export function createStrategy({
           if (ev?.kind === 'chat' && ev.host && str(ev.text)) {
             const cText = str(ev.text);
             turnHostRawTexts.push(cText);
-            const agoSec = Number.isFinite(Number(ev.ago_s)) ? Math.max(0, Number(ev.ago_s)) : 0;
-            latestHostAtSec = Math.max(latestHostAtSec, Math.max(1, reportNowSec - agoSec));
+            const agoSec = Number.isFinite(Number(ev.ago_s)) ? Math.max(0, Math.round(Number(ev.ago_s))) : 0;
+            const cAtSec = Math.max(1, reportNowSec - agoSec);
+            latestHostAtSec = Math.max(latestHostAtSec, cAtSec);
+            const cTok = makeHostToken(cAtSec, shortHostHash(cText));
+            turnHostHit = pickNewerHostHit(turnHostHit, cAtSec, cTok);
             const rec = classifyHostChatRecipient(ev);
             const line = rec.toOtherOnly
               ? `동료${rec.label ? `(${rec.label})` : ''}에게 한 호스트 채팅: "${cText}"`
@@ -3740,25 +4575,34 @@ export function createStrategy({
               hostChatsToMeCount++;
               hostChatsToMeTexts.push(cText);
             }
-            if (!turnHostSpeech.includes(line)) turnHostSpeech.push(line);
+            if (!turnHostSpeech.includes(line)) {
+              turnHostSpeech.push(line);
+              turnHostSpeechEntries.push({ text: line, atSec: cAtSec, hostToken: cTok });
+            }
           }
         }
         if (str(answer?.say) && (answeredTexts.length > 0 || hostChatsToMeCount > 0)) {
-          turnHostSpeech.push(`내 현장 답(예정): "${cut(answer.say, 80)}"`);
+          const sayLine = `내 현장 답(예정): "${cut(answer.say, 80)}"`;
+          turnHostSpeech.push(sayLine);
+          turnHostSpeechEntries.push(sayLine);
         }
         if (answeredTexts.length === 1 && hostChatsToMeTexts.length === 0) {
           answeredHostText = answeredTexts[0];
         }
         if (strategySignal?.note) {
-          turnHostSpeech.push(`현장 전달 메모: "${cut(strategySignal.note, 100)}"`);
+          const noteLine = `현장 전달 메모: "${cut(strategySignal.note, 100)}"`;
+          turnHostSpeech.push(noteLine);
+          turnHostSpeechEntries.push(noteLine);
         }
       }
-      if (turnHostSpeech.length || turnHostRawTexts.length || timelineRejections.length || blockedRecalls.length) {
+      const watchEvents = buildWatchEventEntries(watchLog, answer, translate, reportNowSec);
+      if (turnHostSpeechEntries.length || turnHostRawTexts.length || timelineRejections.length || blockedRecalls.length || watchEvents.length) {
         store.appendPendingObs(world, member, {
-          hostSpeech: turnHostSpeech,
+          hostSpeech: turnHostSpeechEntries,
           hostRawTexts: turnHostRawTexts,
           rejectedPlans: timelineRejections,
           blockedRecalls,
+          watchEvents,
         });
       }
 
@@ -3918,13 +4762,17 @@ export function createStrategy({
       const mergedTurnSpeech = [...new Set([...(loIn?.currSnap?.recentHostSpeech || []), ...turnHostSpeech])];
       const mergedTurnRawHost = [...new Set([...(loIn?.turnHostRawTexts || []), ...turnHostRawTexts])];
       const mergedHostAtSec = Math.max(loIn?.latestHostAtSec || 0, latestHostAtSec);
+      const mergedTurnHostHit = turnHostHit
+        ? pickNewerHostHit(loIn?.freshHostHit || null, turnHostHit.unix, turnHostHit.token)
+        : (loIn?.freshHostHit || null);
 
       const frozen = freezeStrategyInput({
         ctx, side, game, itemNames, root, world, member, memberName, names, report, reportId: body.report_id, reportUnix: body.report_unix, recvAt,
         reasons, answeredIds, recentHostSpeech: mergedTurnSpeech,
         turnHostRawTexts: mergedTurnRawHost,
-        latestHostText: answeredHostText, latestHostAtSec: mergedHostAtSec,
+        latestHostText: answeredHostText, latestHostAtSec: mergedHostAtSec, turnHostHit: mergedTurnHostHit,
         sigGoalId, sigKind, lastingEnabled: isLastingOn(),
+        hubPolicy: hubRef ? hubRef.summaryForMember(world, member) : '',
       });
       scheduleBackground(frozen, { signalGoalId: sigGoalId, signalKind: sigKind });
     },

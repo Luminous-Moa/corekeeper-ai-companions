@@ -214,7 +214,7 @@ public class MineSkill : AISkill
         }
     }
 
-    // The wall is gone: stand still up to 3 s so the server's auto-pickup can move the drop into the bag, then
+    // The wall is gone: stand still up to 3 s so the server's auto-pickup can move the drop into the bag (not when none of the drops seen can come in), then
     // report the observed inventory difference and any drop left on the ground nearby.
     private BodyInput Done(World server, Entity player, float now, AITileReader tr)
     {
@@ -230,7 +230,8 @@ public class MineSkill : AISkill
         }
         var after = AIBody.InventoryCounts(server, player);
         string diff = AIBody.InventoryDiff(_invBefore, after);
-        if (diff == "변화 없음" && now - _goneAt < 3f && !NoPickupWait)
+        if (diff == "변화 없음" && now - _goneAt < 3f && !NoPickupWait
+            && !(now - _goneAt >= 0.25f && AIHubPolicyGame.AllVisibleDropsSkippedNear(server, player, (float2)_target, 2.5f, out _, out _)))
         {
             // step onto the cleared tile so the drop is within pickup range
             float3 pos = AIBody.Pos(server, player);

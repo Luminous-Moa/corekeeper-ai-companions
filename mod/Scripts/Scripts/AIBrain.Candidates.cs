@@ -36,6 +36,9 @@ public static partial class AIBrain
         S._planUnseen.Remove(k); S._planUnseen.Remove(WalkOnlyKey(k));
     }
 
+    internal static bool IsWantedNow(ObjectID id) =>
+        id != ObjectID.None && S._wantedNow != null && S._wantedNow.Contains(id);
+
     internal static void AddCommonControls(List<AICandidate> list, AILiveWorld w)
     {
         bool running = w.B(AIWorldKeys.Common.SkillOn);
@@ -83,24 +86,37 @@ public static partial class AIBrain
         internal bool CanMine => canMine;
         internal List<string> GatherFactsBase => gfacts;
         readonly ExpeditionQuery query = AIExpedition.BeginBuild();
+        // A target whose way is planned later: what CompleteRoute needs to say it
         private sealed class DeferredRoute
         {
             public string Key;
             public int2 Target;
-            public Action<TunnelPlan, string> Complete;
+            public string Label;       // the dig choice's target label
+            public bool Remembered;    // a remembered ore (Ore); else a wall in view (Goal, Main, GoalWord)
+            public AIMemory.Ore Ore;
+            public bool Goal, Main;    // the wall is a goal item; it is the main step's
+            public string GoalWord;    // the goal's word for the wall ("" when it is no goal item)
         }
         readonly List<DeferredRoute> deferredRoutes = new List<DeferredRoute>();
-        private bool DirectRoute(string key) =>
-            lCraft.Exists(c => c.key == key) ||
-            lEdge.Exists(c => c.key == key) || lCont.Exists(c => c.key == key) ||
-            (lLife != null && lLife.Exists(c => c.key == key)) || lCombat.Exists(c => c.key == key) ||
-            lDig.Exists(c => c.key == key && (c.entity != Entity.Null || c.life != null));
-        private void DeferRoute(string key, int2 target, string label, Action<TunnelPlan, string> complete, bool pending = true)
+        // Asked for every registered target, so the lists are read by loops (no delegate per ask)
+        private bool DirectRoute(string key)
         {
+            if (HasKey(lCraft, key) || HasKey(lEdge, key) || HasKey(lCont, key) || (lLife != null && HasKey(lLife, key)) || HasKey(lCombat, key)) return true;
+            foreach (var c in lDig) if (c.key == key && (c.entity != Entity.Null || c.life != null)) return true;
+            return false;
+        }
+        private static bool HasKey(List<AICandidate> list, string key)
+        {
+            foreach (var c in list) if (c.key == key) return true;
+            return false;
+        }
+        // label: the target's line in the catalog
+        private void DeferRoute(DeferredRoute route, string label, bool pending = true)
+        {
+            string key = route.Key;
             if (DirectRoute(key)) return;
-            var route = new DeferredRoute { Key = key, Target = target, Complete = complete };
             deferredRoutes.Add(route);
-            query.Add(key, "travel", "dig", target.x, target.y, label, route);
+            query.Add(key, "travel", "dig", route.Target.x, route.Target.y, label, route);
             if (pending) query.MarkDeferred(key);
         }
         // The goal's items with their word — the step's item, its missing materials, unfilled secondary goals
@@ -171,7 +187,7 @@ public static partial class AIBrain
                 foreach (var step in PreparePlan(server, player, route.Target)) yield return step;
                 var plan = PlanC(server, player, route.Target, out string why);
                 var says = AIWayLayer.Memory.PlanResult(route.Target, plan, route.Key, ref why);
-                route.Complete(says == WayPlanSays.None ? null : plan, why);
+                CompleteRoute(route, says == WayPlanSays.None ? null : plan, why);
                 AIExpedition.RouteResult(route.Key, says, why, route.Target.x, route.Target.y, query.Find(route.Key)?.Description, says == WayPlanSays.None && (why ?? "").Contains("도구 부족") ? plan?.toolShortRed ?? AITunnel.LastToolShortRed : 0);   // (A) a dead end leaves the list while it holds
                 if (says == WayPlanSays.None) query.ClearDeferred(route.Key);
                 else query.MarkEvaluatedFound(route.Key);
@@ -458,6 +474,26 @@ public static partial class AIBrain
                 TunnelSkill.TripMemoryNote(server, c.tile);
             }
             catch (Exception e) { AIPlayerSpikeMod.LogError("brain: wall risk failed", e); }
+        }
+
+        // Offers far keep-away when an agent's retreat policy raises FleeHpStart above the default 35% threshold.
+        public void CombatAwayFarForPolicy()
+        {
+            var sp = AIPlanner.StepParamsFor(AIAgent.Cur?.Id);
+            if (sp == null || sp.FleeHpStart <= 0.35f) return;
+            if (o.enemies.Count == 0 || o.maxHealth <= 0 || o.health > o.maxHealth * sp.FleeHpStart) return;
+            if (curKey == KeepAwaySkill.FarKey) return;
+            for (int i = 0; i < lCombat.Count; i++)
+            {
+                string ck = lCombat[i].kind;
+                if (ck == "retreat" || ck == "away") return;
+            }
+            SeenEnemy near = null;
+            foreach (var x in o.enemies)
+                if (x.dist <= sp.DangerEndTiles && !AIEdge.LastAssessedNoWay(x.entity) && !AIApproachRules.IsPassing(x.entity) && (near == null || x.dist < near.dist)) near = x;
+            if (near == null) return;
+            if (!KeepAwaySkill.PickTile(server, player, KeepAwaySkill.FarDist, out int2 to, out _, out _)) return;
+            lCombat.Add(AIChoiceFactory.Make(new ChoiceFacts { Kind = "away", Key = KeepAwaySkill.FarKey, TileX = to.x, TileY = to.y }));
         }
     }
 }

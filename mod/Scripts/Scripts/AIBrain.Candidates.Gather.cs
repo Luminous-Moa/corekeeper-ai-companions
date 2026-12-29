@@ -81,14 +81,26 @@ public static partial class AIBrain
                 // 재실기 확인 작은 것: the header by kind (ore / wall) and goal (main step / secondary goal)
                 string kindWord = t.isOre ? "광석" : "벽";
                 string goalWord = t.main ? $"보이는 목표 {kindWord}" : t.goal ? $"보이는 보조 목표 {kindWord}" : "";
-                DeferRoute(k, t.p, $"{label} ({t.p.x},{t.p.y})", (plan, why) =>
-                {
-                if (plan == null) { blocks.Add($"{(t.goal ? goalWord : "보이는 벽(목표 품목 아님)")} ({t.p.x},{t.p.y}): {why}"); if (t.main && why.Contains("도구 부족") && AITunnel.LastToolShortRed > 0) toolRed = MinRed(toolRed, AITunnel.LastToolShortRed); return; }
-                lDig.Add(new AICandidate { kind = "dig", key = k, tile = t.p, digWall = true, targetLabel = label, progress = t.main });
-                });
+                DeferRoute(new DeferredRoute { Key = k, Target = t.p, Label = label, Goal = t.goal, Main = t.main, GoalWord = goalWord }, $"{label} ({t.p.x},{t.p.y})");
                 yield return 0;
             }
             yield return 0;
+        }
+
+        // The planned way of a registered target: its dig choice, or (plan null) its blocked line and the tool the goal lacks
+        private void CompleteRoute(DeferredRoute route, TunnelPlan plan, string why)
+        {
+            string k = route.Key, label = route.Label; var p = route.Target;
+            if (route.Remembered)
+            {
+                var o = route.Ore;
+                if (plan == null) { blocks.Add($"기억한 광석 ({p.x},{p.y}): {why}"); if (gatherOre && o.ore == wantedFirst && why.Contains("도구 부족") && AITunnel.LastToolShortRed > 0) toolRed = MinRed(toolRed, AITunnel.LastToolShortRed); return; }
+                lRemember.Add(new AICandidate { kind = "dig", key = k, tile = p, digWall = true, targetLabel = label, itemId = o.ore, progress = gatherOre && wanted.Contains(o.ore),
+                    seenAgo = AIMemory.Ago(o.seenUnix) });
+                return;
+            }
+            if (plan == null) { blocks.Add($"{(route.Goal ? route.GoalWord : "보이는 벽(목표 품목 아님)")} ({p.x},{p.y}): {why}"); if (route.Main && why.Contains("도구 부족") && AITunnel.LastToolShortRed > 0) toolRed = MinRed(toolRed, AITunnel.LastToolShortRed); return; }
+            lDig.Add(new AICandidate { kind = "dig", key = k, tile = p, digWall = true, targetLabel = label, progress = route.Main });
         }
 
         public IEnumerable<int> BreakablesSteps()
@@ -278,12 +290,7 @@ public static partial class AIBrain
                     var words = AIMemory.WordsOf(r.p, r.o.ore);
                     string k = words.Key;
                     if (k == curKey) continue;
-                    Action<TunnelPlan, string> complete = (plan, why) =>
-                    {
-                    if (plan == null) { blocks.Add($"기억한 광석 ({r.p.x},{r.p.y}): {why}"); if (gatherOre && r.o.ore == wantedFirst && why.Contains("도구 부족") && AITunnel.LastToolShortRed > 0) toolRed = MinRed(toolRed, AITunnel.LastToolShortRed); return; }
-                    lRemember.Add(new AICandidate { kind = "dig", key = k, tile = r.p, digWall = true, targetLabel = words.Target, itemId = r.o.ore, progress = gatherOre && wanted.Contains(r.o.ore),
-                        seenAgo = AIMemory.Ago(r.o.seenUnix) });
-                    };
+                    var route = new DeferredRoute { Key = k, Target = r.p, Label = words.Target, Remembered = true, Ore = r.o };
                     bool goalOre = wanted.Contains(r.o.ore) || extraItems.Contains(words.Item);
                     // review 작은 것 4 (2026-11-08): direct routes only for a gather / craft step (follow, explore and others keep
                     // remembered ores in the list), and one per vein: an ore next to one already made direct is the same walk
@@ -300,10 +307,10 @@ public static partial class AIBrain
                         var says = AIWayLayer.Memory.PlanResult(r.p, p, k, ref pwhy);
                         if (says == WayPlanSays.None) p = null;   // a pocket's first leg is no way
                         if (p != null) { direct++; veinDone.Add(vein); }
-                        complete(p, pwhy);   // a failed route is a block note; the vein's next tile may still try
+                        CompleteRoute(route, p, pwhy);   // a failed route is a block note; the vein's next tile may still try
                         AIWayLayer.Memory.Planned(r.p, says, pwhy, k);
                     }
-                    else DeferRoute(k, r.p, words.Label, complete, pending: !veinTaken);
+                    else DeferRoute(route, words.Label, pending: !veinTaken);
                     yield return 0;
                 }
             }
@@ -314,6 +321,7 @@ public static partial class AIBrain
         {
             // Keep every observed executable pickup, including distinct walled-in targets.
             foodPicks = new HashSet<AICandidate>();   // hunger food on the ground while the bag has none
+            var giveObs = server.GetExistingSystemManaged<InventoryDeliverySourceObservationSystem>();
             for (int i = 0; i < o.items.Count; i++)
             {
                 var it = o.items[i];
@@ -321,6 +329,9 @@ public static partial class AIBrain
                 int2 t = AIBody.TileOf(it.pos);
                 bool isMatch = gatherOre && wanted.Contains(it.id);
                 if (AIBasePlan.MoveDropAt(t, it.id)) continue;   // 기지 설계 ②단계 N8 (4.6): a moved object dropped by its move — left to that move's search
+                Entity dropEnt = i < o.itemEntities.Count ? o.itemEntities[i] : Entity.Null;
+                if (AIHubPolicyGame.ShouldSkipExpeditionItem(server, AIAgent.Cur, player, o.pos, it.pos, dropEnt, it.id, o.hunger, wanted, giveObs))
+                    continue;
                 // the bag cannot take it (no empty slot, no stack of it): the body cannot pick it up — not offered, said once
                 if (!AIBody.BagHasRoomFor(server, player, it.id))
                 {

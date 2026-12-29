@@ -78,7 +78,10 @@ public abstract class AISkill
     public virtual bool CanDigOrFill => false;
     public virtual bool HoldsDoor => false;
     internal virtual bool TryGetActiveDigFillMine(out int wallObj, out int2 tile) { wallObj = 0; tile = default; return false; }
+    internal virtual bool TryGetActiveRootTile(out int2 tile) { tile = default; return false; }
     internal virtual bool HasDugCellFor(int obj, float2 pos, float radius = 2.5f) => false;
+    internal virtual bool TryFledDetourTarget(out int2 target, out bool walkOnly, out bool avoidExplosive) { target = default; walkOnly = false; avoidExplosive = false; return false; }
+    internal virtual bool TryGetDestFarLeft(out int left) { left = -1; return false; }
     // True when started directly by a host chat command.
     public bool UserCommand;
     // Returns false (and sets Status/Reason) when the start conditions are not met.

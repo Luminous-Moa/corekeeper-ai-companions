@@ -58,9 +58,13 @@ public sealed partial class CombatScriptSkill
     // A walk-map cell: open → clear, an object → object, a shut door → door, a tile I cannot walk → the tiles (an arrow wall or a wall layer
     // shuts; a fence, water, a pit, a root, bare ore do not — 2c-0 measured). Beyond the walk map only the tiles are read (objects not).
     internal static FireLineOut FireLineOf(World server, Entity player, AICombatSense.Reads sense, AICombatSense.Foe foe, FireMemory mem, float now)
-        => FireLineFrom(server, player, sense, foe, mem, now, sense.Me.x, sense.Me.z);
+        => FireLineToPoint(server, player, sense, foe.E, foe.Pos.x, foe.Pos.z, mem, now, sense.Me.x, sense.Me.z);
     // 원거리 R2 (design-2c 6): the same line from another place (a cell the line seek looks at)
     internal static FireLineOut FireLineFrom(World server, Entity player, AICombatSense.Reads sense, AICombatSense.Foe foe, FireMemory mem, float now, float fromX, float fromY)
+        => FireLineToPoint(server, player, sense, foe.E, foe.Pos.x, foe.Pos.z, mem, now, fromX, fromY);
+
+    // Evaluates a projectile fire line from (fromX, fromY) to (targetX, targetY), skipping targetEntity in enemy-body checks.
+    internal static FireLineOut FireLineToPoint(World server, Entity player, AICombatSense.Reads sense, Entity targetEntity, float targetX, float targetY, FireMemory mem, float now, float fromX, float fromY)
     {
         var P = CombatScriptParams.Default;
         var g = sense.Ground;
@@ -79,7 +83,7 @@ public sealed partial class CombatScriptSkill
             catch { return FireCell.Unread; }
         }
         var bodies = new List<FireBody>();
-        foreach (var f in sense.Foes) if (f.E != foe.E) bodies.Add(new FireBody { X = f.Pos.x, Y = f.Pos.z, Kind = FireBodyKind.Enemy, Name = f.Name });
+        foreach (var f in sense.Foes) if (f.E != targetEntity) bodies.Add(new FireBody { X = f.Pos.x, Y = f.Pos.z, Kind = FireBodyKind.Enemy, Name = f.Name });
         try
         {
             ShootQueries(server);
@@ -106,7 +110,7 @@ public sealed partial class CombatScriptSkill
             Add(_cattleQ, "cattle", false); Add(_petQ, "pet", true); Add(_critQ, "critter", true);
         }
         catch { }
-        return AICombatFire.FireLine(fromX, fromY, foe.Pos.x, foe.Pos.z, AICombatFire.WithLearned(cell, mem, now), bodies, P);
+        return AICombatFire.FireLine(fromX, fromY, targetX, targetY, AICombatFire.WithLearned(cell, mem, now), bodies, P);
     }
 
     // R1 실기 결함 2: whether a body of this kind stops a shot — a PhysicsCollider on layer 1 (the projectile's stop cast); once per kind, one line

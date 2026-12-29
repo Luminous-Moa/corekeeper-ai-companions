@@ -291,7 +291,7 @@ public static class AIObjects
             note = fc.note;
             return;
         }
-        var brk = new Dictionary<int2, Breakable>();
+        var brk = new Dictionary<int2, Breakable>(_breakFrame.TryGetValue(player, out var lastBrk) ? Room(lastBrk.Count) : 0);
         walkSet = Compute(server, player, me, true, out note, brk, out staticSet);
         _frame[player] = (frame, meTile, me.xz, walkSet, note);
         _staticFrame[player] = (frame, meTile, staticSet);
@@ -344,22 +344,30 @@ public static class AIObjects
         return _blockedQuery;
     }
 
+    /// <summary>The first size of a list or set that held last entries the time before: a little more, so it seldom grows.</summary>
+    internal static int Room(int last) => last + (last >> 3);
+
+    // What one Compute works with and nobody reads after it (main thread; emptied at its start)
+    private static readonly HashSet<int2> _solidWork = new HashSet<int2>(), _unbreakableWork = new HashSet<int2>();
+    private static readonly HashSet<long> _seenIdsWork = new HashSet<long>();
+    private static readonly List<string> _bigWork = new List<string>(), _pressedWork = new List<string>();
+
     private static HashSet<int2> Compute(World server, Entity player, float3 me, bool remember, out string note, Dictionary<int2, Breakable> breakable, out HashSet<int2> staticSet)
     {
-        var res = new HashSet<int2>();
+        var res = new HashSet<int2>(_staticFrame.TryGetValue(player, out var lastSet) ? Room(lastSet.set.Count) : 0);
         var what = new Dictionary<int2, ObjectID>();
         if (remember && !_what.TryGetValue(player, out what)) _what[player] = what = new Dictionary<int2, ObjectID>();
         what.Clear();
         var critters = new HashSet<int2>();
         if (remember && !_critterOnly.TryGetValue(player, out critters)) _critterOnly[player] = critters = new HashSet<int2>();
-        critters.Clear(); var solid = new HashSet<int2>();
-        var unbreakable = breakable != null ? new HashSet<int2>() : null;
+        critters.Clear(); var solid = _solidWork; solid.Clear();
+        var unbreakable = breakable != null ? _unbreakableWork : null; _unbreakableWork.Clear();
         var em = server.EntityManager;
         int2 meT = AIBody.TileOf(me);
         var playerLeaves = Leaves(em, player);
         int n = 0, triggers = 0, underMe = 0, pressed = 0;
-        var big = new List<string>(); var pressedLog = new List<string>();
-        var bigMem = remember ? BigSeen(player) : new BigObjectMemory(); var seenIds = new HashSet<long>();
+        var big = _bigWork; big.Clear(); var pressedLog = _pressedWork; pressedLog.Clear();
+        var bigMem = remember ? BigSeen(player) : new BigObjectMemory(); var seenIds = _seenIdsWork; seenIds.Clear();
         var q = BlockedQueryOf(server);
         using (var ents = q.ToEntityArray(Allocator.Temp))
         using (var posArr = q.ToComponentDataArray<LocalTransform>(Allocator.Temp))

@@ -29,8 +29,8 @@ public sealed class GearCalcFacts
     public List<(string Chest, string Item, int Variation, int State)> Odd = new List<(string Chest, string Item, int Variation, int State)>();   // chest gear that is upgraded, reinforced or broken
     public (string Item, int Variation, int State)? Tool, Held;   // the tool the body mines with (null: bare hands) and what the hand holds (null: nothing)
     public Dictionary<int, int> Last = new Dictionary<int, int>(), Timed = new Dictionary<int, int>(), Sum = new Dictionary<int, int>();   // by condition number: the lasting ones, the passing ones, the game's own sum of all
-    public List<(string Item, int Hit, bool Boss)> Foes = new List<(string Item, int Hit, bool Boss)>();   // the kinds seen: one hit before armor
-    public List<string> Recent = new List<string>();   // the kinds fought last, the latest first
+    public (string Item, int Variation, int State)? Bow;   // the ranged weapon the body shoots now (null: none)
+    public List<string> Shoots = new List<string>();   // the ranged weapons the body can shoot
     public List<GearCalcSet> Sets = new List<GearCalcSet>();
     public List<string> Others = new List<string>();   // what the other members' sets wait for, a name for each piece
 
@@ -53,9 +53,7 @@ public sealed class GearCalcFacts
         Each(Odd, x => $"[{S(x.Chest)},{S(x.Item)},{N(x.Variation)},{N(x.State)}]");
         sb.Append("],\"tool\":").Append(Piece(Tool)).Append(",\"held\":").Append(Piece(Held));
         Conditions("last", Last); Conditions("timed", Timed); Conditions("sum", Sum);
-        sb.Append(",\"foes\":{");
-        Each(Foes, x => $"{S(x.Item)}:[{N(x.Hit)},{(x.Boss ? 1 : 0)}]");
-        sb.Append("},\"recent\":["); Each(Recent, S);
+        sb.Append(",\"bow\":").Append(Piece(Bow)).Append(",\"shoots\":["); Each(Shoots, S);
         sb.Append("],\"sets\":[");
         Each(Sets, x => $"{{\"name\":{S(x.Name)},\"worn\":{(x.Worn ? "true" : "false")},\"want\":{{{string.Join(",", x.Want.ConvertAll(w => S(w.Part) + ":" + S(w.Item)))}}},\"weapon\":{S(x.Weapon)}}}");
         sb.Append("],\"others\":["); Each(Others, S);

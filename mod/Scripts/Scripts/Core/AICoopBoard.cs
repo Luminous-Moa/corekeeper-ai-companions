@@ -18,6 +18,9 @@ public static class CoopParams
     public const float OpenIdleExpireSeconds = 180f;
     public const float OpenTotalExpireSeconds = 300f;
     public const float ActiveMaxSeconds = 600f;
+    public const float EscortIdleExpireSeconds = 360f;
+    public const float EscortMaxSeconds = 1800f;
+    public const float EscortActiveProximityTiles = 30f;
     public const float ClosedDisplayKeepSeconds = 60f;
     public const float WaitActorReplyMaxSeconds = 10f;
     public const int MaxWhatChars = 100;
@@ -25,6 +28,9 @@ public static class CoopParams
     public const int MaxSnapshotItems = 4;
     public const float NearEnterTiles = 8f;
     public const float NearExitTiles = 28f;
+    public const float StraggleRejoinTiles = 20f;
+    public const float StraggleDistTiles = 40f;
+    public const float StraggleTroubledDistTiles = 28f;
     public const float ChatWakeCooldownSeconds = 20f;
     public const int ChatWakeHoldMaxCount = 2;
 }
@@ -92,6 +98,7 @@ public sealed class CoopRequest
     public Dictionary<string, CoopPeerResponse> Responses = new Dictionary<string, CoopPeerResponse>(StringComparer.Ordinal);
     public float CreatedAt;
     public float StartedAt;
+    public float LastActivityAt;
     public float UpdatedAt;
     public float ClosedAt;
     public long DoneSeq;
@@ -177,6 +184,7 @@ public sealed class CoopRequest
             GraveY = GraveY,
             CreatedAt = CreatedAt,
             StartedAt = StartedAt,
+            LastActivityAt = LastActivityAt,
             UpdatedAt = UpdatedAt,
             ClosedAt = ClosedAt,
             DoneSeq = DoneSeq,
@@ -196,6 +204,7 @@ public sealed class CoopAlertEvent
     public string RequestId = "";
     public CoopKind Kind;
     public string EventKind = "";
+    public string NoticeKind = "";
     public string ActorId = "";
     public string ActorName = "";
     public string Text = "";
@@ -212,6 +221,7 @@ public sealed class CoopAlertEvent
             RequestId = RequestId,
             Kind = Kind,
             EventKind = EventKind,
+            NoticeKind = NoticeKind,
             ActorId = ActorId,
             ActorName = ActorName,
             Text = Text,
@@ -285,6 +295,7 @@ public sealed class CoopProgressView
     public string MemberId = "";
     public bool Unknown;
     public bool Down;
+    public bool InBase;
     public string GoalVerb = "";
     public string FollowingId = "";
     public string Who = "";
@@ -302,6 +313,7 @@ public sealed class CoopView
     public string Id = "";
     public string Kind = "";
     public string State = "";
+    public string ById = "";
     public string ByName = "";
     public List<string> ToNames = new List<string>();
     public int Need;
@@ -317,6 +329,19 @@ public sealed class CoopView
     public string Role = "";
     public List<CoopProgressView> Progress = new List<CoopProgressView>();
     public bool Priority;
+}
+
+public sealed class EscortActivityMember
+{
+    public string MemberId = "";
+    public bool Alive;
+    public bool HasPos;
+    public float X;
+    public float Y;
+    public bool InBase;
+    public bool InCombat;
+    public string GoalVerb = "";
+    public string FollowingId = "";
 }
 
 public sealed class CoopBoardSnapshot
@@ -696,12 +721,14 @@ public sealed class AICoopBoard
             {
                 req.State = CoopState.Active;
                 req.StartedAt = now;
+                req.LastActivityAt = now;
                 string text = FormatNoteText($"[{req.Id}] {actorName}이(가) 동행 요청을 수락함(동행 시작)", note);
                 EnqueueAlert(req.ById, req, "accepted", actorId, actorName, text, now, now);
                 AdvanceCoalescedAlerts(req.ById, req.Id, now);
             }
             else
             {
+                req.LastActivityAt = now;
                 string text = FormatNoteText($"[{req.Id}] {actorName}이(가) 진행 중인 동행에 합류함", note);
                 EnqueueAlert(req.ById, req, "accepted", actorId, actorName, text, now, now);
                 AdvanceCoalescedAlerts(req.ById, req.Id, now);
@@ -996,6 +1023,7 @@ public sealed class AICoopBoard
             return CoopOpResult.Rejected("알림을 보낼 온라인 참여자가 없음", req);
 
         req.UpdatedAt = now;
+        if (req.Kind == CoopKind.Escort) req.LastActivityAt = now;
         string text = $"[{req.Id}] {actorName}의 알림: {note}";
         for (int i = 0; i < recipients.Count; i++)
             EnqueueAlert(recipients[i], req, "notified", actorId, actorName, text, now, now);
@@ -1103,6 +1131,7 @@ public sealed class AICoopBoard
             if (!req.NotifiedPartnerGraves.Add(dedupKey)) continue;
 
             req.UpdatedAt = now;
+            req.LastActivityAt = now;
             string text = confirmedOpened
                 ? $"[{req.Id}] {actorName}이(가) ({gx},{gy}) 자기 무덤을 엶"
                 : $"[{req.Id}] {actorName}의 ({gx},{gy}) 무덤이 사라진 것을 확인함";
@@ -1131,6 +1160,7 @@ public sealed class AICoopBoard
             if (req.State != CoopState.Active) continue;
             if (!string.Equals(req.ById, memberId, StringComparison.Ordinal) && !req.IsPartner(memberId)) continue;
             req.DownIds.Add(memberId);
+            if (req.Kind == CoopKind.Escort) req.LastActivityAt = now;
         }
     }
 
@@ -1147,6 +1177,7 @@ public sealed class AICoopBoard
             if (!req.DownIds.Remove(memberId)) continue;
 
             req.UpdatedAt = now;
+            if (req.Kind == CoopKind.Escort) req.LastActivityAt = now;
             string text = $"[{req.Id}] {actorName}이(가) 부활해 복귀함";
             if (!string.Equals(req.ById, memberId, StringComparison.Ordinal))
             {
@@ -1163,6 +1194,72 @@ public sealed class AICoopBoard
             }
         }
         return recipients;
+    }
+
+    private static bool IsEscortExpeditionVerb(string verb)
+        => verb == "goto" || verb == "home" || verb == "explore" || verb == "hunt" || verb == "recover_grave";
+
+    private static bool IsEscortActiveVerb(string verb)
+        => IsEscortExpeditionVerb(verb) || verb == "follow" || verb == "gather";
+
+    // True when an active escort has ongoing joint expedition activity (excluding in-base orphan follows).
+    public static bool IsEscortActivityLive(IList<EscortActivityMember> members)
+    {
+        if (members == null || members.Count < 2) return false;
+        for (int i = 0; i < members.Count; i++)
+        {
+            var m = members[i];
+            if (m == null || !m.Alive || m.GoalVerb != "follow" || string.IsNullOrEmpty(m.FollowingId)) continue;
+            for (int j = 0; j < members.Count; j++)
+            {
+                if (i == j) continue;
+                var t = members[j];
+                if (t == null || !t.Alive || !string.Equals(t.MemberId, m.FollowingId, StringComparison.Ordinal)) continue;
+                if (!m.InBase || !t.InBase || t.InCombat || IsEscortExpeditionVerb(t.GoalVerb)) return true;
+            }
+        }
+        float maxDistSq = CoopParams.EscortActiveProximityTiles * CoopParams.EscortActiveProximityTiles;
+        for (int i = 0; i < members.Count; i++)
+        {
+            var a = members[i];
+            if (a == null || !a.Alive || !a.HasPos || a.InBase) continue;
+            for (int j = i + 1; j < members.Count; j++)
+            {
+                var b = members[j];
+                if (b == null || !b.Alive || !b.HasPos || b.InBase) continue;
+                float dx = a.X - b.X, dy = a.Y - b.Y;
+                if (dx * dx + dy * dy > maxDistSq) continue;
+                if (a.InCombat || b.InCombat || IsEscortActiveVerb(a.GoalVerb) || IsEscortActiveVerb(b.GoalVerb))
+                    return true;
+            }
+        }
+        return false;
+    }
+
+    public bool TouchEscortActivity(string requestId, float now)
+    {
+        var req = FindRequest(requestId);
+        if (req == null || req.State != CoopState.Active || req.Kind != CoopKind.Escort) return false;
+        if (now <= req.LastActivityAt) return false;
+        req.LastActivityAt = now;
+        return true;
+    }
+
+    public bool SharesActiveRequest(string aId, string bId, CoopKind? kind = null)
+    {
+        if (string.IsNullOrEmpty(aId) || string.IsNullOrEmpty(bId) || string.Equals(aId, bId, StringComparison.Ordinal))
+            return false;
+        for (int i = 0; i < _requests.Count; i++)
+        {
+            var req = _requests[i];
+            if (req.State != CoopState.Active) continue;
+            if (kind.HasValue && req.Kind != kind.Value) continue;
+            bool aIn = string.Equals(req.ById, aId, StringComparison.Ordinal) || req.IsPartner(aId);
+            if (!aIn) continue;
+            bool bIn = string.Equals(req.ById, bId, StringComparison.Ordinal) || req.IsPartner(bId);
+            if (bIn) return true;
+        }
+        return false;
     }
 
     public bool HasPendingAlertsFor(string memberId, string requestId)
@@ -1351,10 +1448,26 @@ public sealed class AICoopBoard
             }
             else if (req.State == CoopState.Active)
             {
-                float baseAt = req.StartedAt > 0f ? req.StartedAt : req.CreatedAt;
-                if (now - baseAt >= CoopParams.ActiveMaxSeconds)
+                float startAt = req.StartedAt > 0f ? req.StartedAt : req.CreatedAt;
+                if (req.Kind == CoopKind.Escort)
                 {
-                    string text = $"[{req.Id}] 진행 중 협력 요청 시간 만료(10분)";
+                    float lastAct = req.LastActivityAt > 0f ? req.LastActivityAt : startAt;
+                    if (now - startAt >= CoopParams.EscortMaxSeconds)
+                    {
+                        string text = $"[{req.Id}] 진행 중 동행 요청 시간 상한 만료(30분)";
+                        CloseParty(req, CoopState.Expired, "진행 시간 상한 만료", now, req.ById, req.ByName,
+                            text, notifyRequester: true, online: onlineSet);
+                    }
+                    else if (now - lastAct >= CoopParams.EscortIdleExpireSeconds)
+                    {
+                        string text = $"[{req.Id}] 진행 중 동행 요청 유휴 만료(동행 활동 없음)";
+                        CloseParty(req, CoopState.Expired, "활동 없음 만료", now, req.ById, req.ByName,
+                            text, notifyRequester: true, online: onlineSet);
+                    }
+                }
+                else if (now - startAt >= CoopParams.ActiveMaxSeconds)
+                {
+                    string text = $"[{req.Id}] 진행 중 도움 요청 시간 만료";
                     CloseParty(req, CoopState.Expired, "진행 시간 만료", now, req.ById, req.ByName,
                         text, notifyRequester: true, online: onlineSet);
                 }
@@ -1443,6 +1556,7 @@ public sealed class AICoopBoard
                 Id = req.Id,
                 Kind = KindWire(req.Kind),
                 State = StateWire(req.State),
+                ById = req.ById,
                 ByName = ResolveName(req.ById, req.ByName, nameOf),
                 Need = req.Need,
                 What = req.What,

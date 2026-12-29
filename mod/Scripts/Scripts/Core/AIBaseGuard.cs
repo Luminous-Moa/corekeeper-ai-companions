@@ -220,9 +220,9 @@ public sealed class GuardGrid
     public bool In(int x, int y) => x >= loX && y >= loY && x < loX + n && y < loY + n;
     public int Idx(int x, int y) => (x - loX) * n + (y - loY);
     public GuardCell At(int x, int y) => In(x, y) ? cell[Idx(x, y)] : GuardCell.Unknown;
-    public static GuardGrid Make(int loX, int loY, int n, GuardCell fill)
+    public static GuardGrid Make(int loX, int loY, int n, GuardCell fill, GuardCell[] into = null)   // into: an array of n * n cells to write in
     {
-        var g = new GuardGrid { n = n, loX = loX, loY = loY, cell = new GuardCell[n * n] };
+        var g = new GuardGrid { n = n, loX = loX, loY = loY, cell = into ?? new GuardCell[n * n] };
         for (int i = 0; i < g.cell.Length; i++) g.cell[i] = fill;
         return g;
     }
@@ -306,6 +306,22 @@ public sealed class ReachMap
     public int[] near;              // 재실측 N-g: steps from the AI over open, unknown, fence and water tiles (-1 unreached)
     public int[] nearDoor;          // 검수 F6 / 재검수 R4: the same with closed doors passed too (own or not: a door between, not a wall)
     public int[] nearOwnDoor;       // 재검수 R4: ... own closed doors only
+    public ReachCells cells;        // the arrays this map is in; a later map built in them ends this one
+}
+
+// The per-cell arrays of a reach map and its grid, kept to build a later map in. Of gives an array with the last map's
+// values (the caller writes every cell), Cleared one of false.
+public sealed class ReachCells
+{
+    public GuardCell[] read, known;   // the grid as read; the same with the memory layer
+    public bool[] view, otherDoor, maybe, maybeDoor, fly, rawMaybe, rawFly;
+    public int[] open, door, via, flyKnown, near, nearDoor, nearOwnDoor;
+    public static V[] Of<V>(ref V[] a, int count)
+    {
+        if (a == null || a.Length != count) a = new V[count];
+        return a;
+    }
+    public static bool[] Cleared(ref bool[] a, int count) { var r = Of(ref a, count); Array.Clear(r, 0, count); return r; }
 }
 
 // Live-run fix 1 (14-단계3-측정 사실 1): the remembered base for the reach map. A base taller than the walk window had
@@ -497,8 +513,11 @@ public static class AIBaseGuard
     // big (optional, 검수 F3): large objects seen before — their tiles out of view are closed. Both are the memory layer:
     // the grid g is the tiles as read now (objects in view only), and the ways without the layer (rawMaybe) tell whether
     // memory decided an enemy's answer (MemoryNote), with a base or without one.
-    public static ReachMap Reach(GuardGrid g, (int x, int y) from, BaseMemory mem = null, BigObjectMemory big = null)
+    // cells (optional): the arrays to build the map in, of a map nobody reads any more; the answers do not depend on what is in them.
+    public static ReachMap Reach(GuardGrid g, (int x, int y) from, BaseMemory mem = null, BigObjectMemory big = null, ReachCells cells = null)
     {
+        cells = cells ?? new ReachCells();
+        int T = g.n * g.n;
         Func<int, bool> noBorder = null;
         int memEdge = 0, memBeyond = 0, memHidden = 0, memPlanned = 0, memSeenOpen = 0, memBig = 0; string bigNames = "";
         bool[] rawMaybe = null, rawFly = null;
@@ -506,9 +525,10 @@ public static class AIBaseGuard
         if (mem != null || bigLayer)
         {
             // recheck N3: the ways as they were without memory (whether memory changed an enemy's answer)
-            rawMaybe = Spread(g, from, c => c == GuardCell.Open || c == GuardCell.Unknown);
-            rawFly = Spread(g, from, c => c == GuardCell.Open || c == GuardCell.Unknown || c == GuardCell.Low);
-            var g2 = new GuardGrid { n = g.n, loX = g.loX, loY = g.loY, cell = (GuardCell[])g.cell.Clone() };
+            rawMaybe = Spread(g, from, c => c == GuardCell.Open || c == GuardCell.Unknown, null, ReachCells.Cleared(ref cells.rawMaybe, T));
+            rawFly = Spread(g, from, c => c == GuardCell.Open || c == GuardCell.Unknown || c == GuardCell.Low, null, ReachCells.Cleared(ref cells.rawFly, T));
+            var g2 = new GuardGrid { n = g.n, loX = g.loX, loY = g.loY, cell = ReachCells.Of(ref cells.known, T) };
+            Array.Copy(g.cell, g2.cell, T);
             if (mem != null)
             {
                 // 재검수 R5: the last looks are noted in one place, the breach scan (Breaches); the reach map only reads them
@@ -566,17 +586,16 @@ public static class AIBaseGuard
             g = g2;
             if (mem != null && !mem.OpenBeyond(g)) { noBorder = i => mem.InBase(g.loX + i / g.n, g.loY + i % g.n); foreach (var e in mem.shape.edge) if (!g.In(e.x, e.y)) memBeyond++; }
         }
-        var m = new ReachMap { g = g, baseMemory = mem != null, memEdge = memEdge, memBeyond = memBeyond, memHidden = memHidden, memPlanned = memPlanned, memSeenOpen = memSeenOpen, memBig = memBig, memBigNames = bigNames, rawMaybe = rawMaybe, rawFly = rawFly };
-        int T = g.n * g.n;
-        m.open = Bfs(g, from, c => c == GuardCell.Open, null, out _);
-        m.door = Bfs(g, from, c => c == GuardCell.Open || c == GuardCell.OwnDoor, m.via = new int[T], out _);
-        m.maybe = Spread(g, from, c => c == GuardCell.Open || c == GuardCell.Unknown, noBorder);
-        m.maybeDoor = Spread(g, from, c => c == GuardCell.Open || c == GuardCell.Unknown || c == GuardCell.OwnDoor, noBorder);
-        m.fly = Spread(g, from, c => c == GuardCell.Open || c == GuardCell.Unknown || c == GuardCell.Low, noBorder);
-        m.flyKnown = Bfs(g, from, c => c == GuardCell.Open || c == GuardCell.Low, null, out _);   // combat entry: known tiles only
-        m.near = Bfs(g, from, c => c == GuardCell.Open || c == GuardCell.Unknown || c == GuardCell.Low, null, out _);
-        m.nearDoor = Bfs(g, from, c => c == GuardCell.Open || c == GuardCell.Unknown || c == GuardCell.Low || c == GuardCell.OwnDoor || c == GuardCell.ShutDoor, null, out _);
-        m.nearOwnDoor = Bfs(g, from, c => c == GuardCell.Open || c == GuardCell.Unknown || c == GuardCell.Low || c == GuardCell.OwnDoor, null, out _);
+        var m = new ReachMap { g = g, baseMemory = mem != null, memEdge = memEdge, memBeyond = memBeyond, memHidden = memHidden, memPlanned = memPlanned, memSeenOpen = memSeenOpen, memBig = memBig, memBigNames = bigNames, rawMaybe = rawMaybe, rawFly = rawFly, cells = cells };
+        m.open = Bfs(g, from, c => c == GuardCell.Open, null, out _, ReachCells.Of(ref cells.open, T));
+        m.door = Bfs(g, from, c => c == GuardCell.Open || c == GuardCell.OwnDoor, m.via = ReachCells.Of(ref cells.via, T), out _, ReachCells.Of(ref cells.door, T));
+        m.maybe = Spread(g, from, c => c == GuardCell.Open || c == GuardCell.Unknown, noBorder, ReachCells.Cleared(ref cells.maybe, T));
+        m.maybeDoor = Spread(g, from, c => c == GuardCell.Open || c == GuardCell.Unknown || c == GuardCell.OwnDoor, noBorder, ReachCells.Cleared(ref cells.maybeDoor, T));
+        m.fly = Spread(g, from, c => c == GuardCell.Open || c == GuardCell.Unknown || c == GuardCell.Low, noBorder, ReachCells.Cleared(ref cells.fly, T));
+        m.flyKnown = Bfs(g, from, c => c == GuardCell.Open || c == GuardCell.Low, null, out _, ReachCells.Of(ref cells.flyKnown, T));   // combat entry: known tiles only
+        m.near = Bfs(g, from, c => c == GuardCell.Open || c == GuardCell.Unknown || c == GuardCell.Low, null, out _, ReachCells.Of(ref cells.near, T));
+        m.nearDoor = Bfs(g, from, c => c == GuardCell.Open || c == GuardCell.Unknown || c == GuardCell.Low || c == GuardCell.OwnDoor || c == GuardCell.ShutDoor, null, out _, ReachCells.Of(ref cells.nearDoor, T));
+        m.nearOwnDoor = Bfs(g, from, c => c == GuardCell.Open || c == GuardCell.Unknown || c == GuardCell.Low || c == GuardCell.OwnDoor, null, out _, ReachCells.Of(ref cells.nearOwnDoor, T));
         return m;
     }
 
@@ -689,11 +708,11 @@ public static class AIBaseGuard
     [ThreadStatic] static int[] _fifo;
     static int[] Fifo(int t) { var q = _fifo; if (q == null || q.Length < t) _fifo = q = new int[t]; return q; }   // written before read (qh < qt)
 
-    // 4-way BFS from `from` (its own cell always counts); via (optional) = the first OwnDoor cell on the path
-    private static int[] Bfs(GuardGrid g, (int x, int y) from, Func<GuardCell, bool> ok, int[] via, out bool border)
+    // 4-way BFS from `from` (its own cell always counts); via (optional) = the first OwnDoor cell on the path;
+    // d: the array the distances are written in (returned)
+    private static int[] Bfs(GuardGrid g, (int x, int y) from, Func<GuardCell, bool> ok, int[] via, out bool border, int[] d)
     {
         int n = g.n, T = n * n;
-        var d = new int[T];
         for (int i = 0; i < T; i++) { d[i] = -1; if (via != null) via[i] = -1; }
         border = false;
         if (!g.In(from.x, from.y)) return d;
@@ -719,11 +738,11 @@ public static class AIBaseGuard
     }
 
     // reachable cells where a way may also leave the window and come back (the window's border is one place outside);
-    // noBorder (live-run fix 1): cells (the remembered base) that neither leave by nor come back through the border
-    private static bool[] Spread(GuardGrid g, (int x, int y) from, Func<GuardCell, bool> ok, Func<int, bool> noBorder = null)
+    // noBorder (live-run fix 1): cells (the remembered base) that neither leave by nor come back through the border;
+    // r: the array the cells are marked in, all false before (returned)
+    private static bool[] Spread(GuardGrid g, (int x, int y) from, Func<GuardCell, bool> ok, Func<int, bool> noBorder, bool[] r)
     {
         int n = g.n, T = n * n;
-        var r = new bool[T];
         if (!g.In(from.x, from.y)) return r;
         var q = Fifo(T); int qh = 0, qt = 0;   // alloc1 A5 (as Bfs)
         int s = g.Idx(from.x, from.y); r[s] = true; q[qt++] = s;

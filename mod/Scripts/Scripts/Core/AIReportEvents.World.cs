@@ -12,7 +12,8 @@ public enum BaseWorldEventKind
     DigFillDropped = 3,
     HostDoorLeftOpen = 4,
     BasePlanSlotOpen = 5,
-    OtherGravePicked = 6
+    OtherGravePicked = 6,
+    ItemReceived = 7
 }
 
 public enum HostDoorOpenWhyKind
@@ -28,7 +29,8 @@ public enum CombatEventKind
     BossFled = 1,
     SelfDefence = 2,
     PlayerDown = 3,
-    UnwinnableFled = 4
+    UnwinnableFled = 4,
+    BossCrisis = 5
 }
 
 public enum ShareClaimEventKind
@@ -132,6 +134,28 @@ public sealed class OtherGravePickedPayload : IEventPayload
     }
 }
 
+public sealed class ItemReceivedPayload : IEventPayload
+{
+    public string SenderName { get; }
+    public bool Intercepted { get; }
+    public string IntendedName { get; }
+    public IReadOnlyDictionary<string, int> Items { get; }
+
+    public ItemReceivedPayload(string senderName, bool intercepted, string intendedName, IDictionary<string, int> items)
+    {
+        SenderName = senderName ?? "";
+        Intercepted = intercepted;
+        IntendedName = intendedName ?? "";
+        var copy = new Dictionary<string, int>(StringComparer.Ordinal);
+        if (items != null)
+        {
+            foreach (var kv in items)
+                if (!string.IsNullOrEmpty(kv.Key) && kv.Value > 0) copy[kv.Key] = kv.Value;
+        }
+        Items = new ReadOnlyDictionary<string, int>(copy);
+    }
+}
+
 public sealed class BossFledPayload : IEventPayload
 {
     public string BossName { get; }
@@ -139,6 +163,16 @@ public sealed class BossFledPayload : IEventPayload
     public BossFledPayload(string bossName)
     {
         BossName = bossName ?? "";
+    }
+}
+
+public sealed class BossCrisisPayload : IEventPayload
+{
+    public string Summary { get; }
+
+    public BossCrisisPayload(string summary)
+    {
+        Summary = summary ?? "";
     }
 }
 
@@ -225,8 +259,14 @@ public sealed partial class EventRecord
     public static EventRecord BaseWorldGravePicked(string ownerName, int graveX, int graveY, IDictionary<string, int> items, long unix = 0, int goalRev = 0)
         => new EventRecord(EventKind.BaseWorldEvent, unix: unix, goalRev: goalRev, subKind: (int)BaseWorldEventKind.OtherGravePicked, payload: new OtherGravePickedPayload(ownerName, graveX, graveY, items));
 
+    public static EventRecord BaseWorldItemReceived(string senderName, bool intercepted, string intendedName, IDictionary<string, int> items, long unix = 0, int goalRev = 0)
+        => new EventRecord(EventKind.BaseWorldEvent, unix: unix, goalRev: goalRev, subKind: (int)BaseWorldEventKind.ItemReceived, payload: new ItemReceivedPayload(senderName, intercepted, intendedName, items));
+
     public static EventRecord CombatBossFled(string bossName, long unix = 0, int goalRev = 0)
         => new EventRecord(EventKind.CombatEvent, unix: unix, goalRev: goalRev, subKind: (int)CombatEventKind.BossFled, payload: new BossFledPayload(bossName));
+
+    public static EventRecord CombatBossCrisis(string summary, long unix = 0, int goalRev = 0)
+        => new EventRecord(EventKind.CombatEvent, unix: unix, goalRev: goalRev, subKind: (int)CombatEventKind.BossCrisis, payload: new BossCrisisPayload(summary));
 
     public static EventRecord CombatUnwinnableFled(string foeName, int x, int y, long unix = 0, int goalRev = 0, bool inBase = false)
         => new EventRecord(EventKind.CombatEvent, unix: unix, goalRev: goalRev, subKind: (int)CombatEventKind.UnwinnableFled, payload: new UnwinnableFledPayload(foeName, x, y, inBase));
@@ -306,6 +346,11 @@ public static partial class AIReportEvents
                 var p = ev.Payload as OtherGravePickedPayload;
                 return p == null || p.Items.Count == 0 ? "" : AIGravePickupNotice.FormatEventText(p.OwnerName, p.GraveX, p.GraveY, p.Items);
             }
+            case BaseWorldEventKind.ItemReceived:
+            {
+                var p = ev.Payload as ItemReceivedPayload;
+                return p == null || p.Items.Count == 0 ? "" : AIItemReceivedNotice.FormatEventText(p.SenderName, p.Intercepted, p.IntendedName, p.Items);
+            }
             default:
                 return "";
         }
@@ -336,6 +381,11 @@ public static partial class AIReportEvents
                 if (p == null) return "";
                 string suffix = p.InBase ? "" : $"({FightSpotParams.Default.DeferSeconds:F0}초 회피)";
                 return $"({p.X},{p.Y}) 근처에서 감당 못 할 강적{(string.IsNullOrEmpty(p.FoeName) ? "" : $"({p.FoeName})")}을 만나 물러남{suffix}";
+            }
+            case CombatEventKind.BossCrisis:
+            {
+                var p = ev.Payload as BossCrisisPayload;
+                return p == null ? "" : p.Summary;
             }
             default:
                 return "";

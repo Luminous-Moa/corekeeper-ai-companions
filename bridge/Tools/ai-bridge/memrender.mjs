@@ -315,9 +315,18 @@ function evLine0(ctx, r, read) {
     case 'session_end': return `${head} 접속 끝(${r.reason || '까닭 모름'})${r.closed ? ` · 그때 열린 지시 ${r.closed}개를 닫음` : ''}`;
     case 'chat': return `${head} ${chatText(ctx, r)}${ownPlace(r, r.role === 'me' ? '내가 말한 자리' : '내가 들은 자리')}`;
     // (the tile on a boss record is the boss's; without one the place is where this character stood)
-    case 'boss_seen': return `${head} 보스를 봄${r.first ? '(처음 봄)' : ''} ${keyName(ctx, r.boss)} ${r.boss}${r.hp > 0 ? ` · 체력 ${r.hp}${r.max > 0 ? `/${r.max}` : ''}` : ''} · ${r.tile ? '보스가 있던 자리' : '볼 때 내가 서 있던 곳'} ${tileText(pl)}${inRun}`;
-    case 'boss_kill': return `${head} 보스가 쓰러지는 것을 봄 ${keyName(ctx, r.boss)} ${r.boss}${r.with?.length ? `(${r.meAt ? '그 무렵 ' : ''}함께 ${r.with.join('·')})` : ''} · ${r.tile ? `처치 자리 ${tileText(pl)}` : r.foe ? `처치 자리 모름${r.lastTile ? `, 마지막으로 본 자리 타일 ${r.lastTile.join(',')}` : ''}` : `본 내가 서 있던 곳 ${tileText(pl)}`}${r.max > 0 ? ` · 최대 체력 ${r.max}` : ''} · 누가 쳤는지 모름${inRun}`;
-    case 'boss_left': return `${head} 보스와 헤어짐 ${keyName(ctx, r.boss)} ${r.boss} · 마지막으로 본 자리 ${tileText(pl)} · 그때 체력 ${r.hp}${r.max > 0 ? `/${r.max}` : ''} · 처음 본 사건 e:${r.seen}${inRun}`;
+    case 'boss_seen': {
+      const showHp = !ctx.view || !r.boss || Boolean(ctx.view.fought?.has?.(r.boss));
+      return `${head} 보스를 봄${r.first ? '(처음 봄)' : ''} ${keyName(ctx, r.boss)} ${r.boss}${showHp && r.hp > 0 ? ` · 체력 ${r.hp}${r.max > 0 ? `/${r.max}` : ''}` : ''} · ${r.tile ? '보스가 있던 자리' : '볼 때 내가 서 있던 곳'} ${tileText(pl)}${inRun}`;
+    }
+    case 'boss_kill': {
+      const showHp = !ctx.view || !r.boss || Boolean(ctx.view.fought?.has?.(r.boss));
+      return `${head} 보스가 쓰러지는 것을 봄 ${keyName(ctx, r.boss)} ${r.boss}${r.with?.length ? `(${r.meAt ? '그 무렵 ' : ''}함께 ${r.with.join('·')})` : ''} · ${r.tile ? `처치 자리 ${tileText(pl)}` : r.foe ? `처치 자리 모름${r.lastTile ? `, 마지막으로 본 자리 타일 ${r.lastTile.join(',')}` : ''}` : `본 내가 서 있던 곳 ${tileText(pl)}`}${showHp && r.max > 0 ? ` · 최대 체력 ${r.max}` : ''} · 누가 쳤는지 모름${inRun}`;
+    }
+    case 'boss_left': {
+      const showHp = !ctx.view || !r.boss || Boolean(ctx.view.fought?.has?.(r.boss));
+      return `${head} 보스와 헤어짐 ${keyName(ctx, r.boss)} ${r.boss} · 마지막으로 본 자리 ${tileText(pl)}${showHp ? ` · 그때 체력 ${r.hp}${r.max > 0 ? `/${r.max}` : ''}` : ''} · 처음 본 사건 e:${r.seen}${inRun}`;
+    }
     case 'boss_absent': return `${head} 가 보니 보스 없음${r.boss ? ` ${keyName(ctx, r.boss)} ${r.boss}` : '(어느 보스인지 모름)'} · 본 자리 ${tileText(pl)}${r.me ? ` · 그때 내 자리 타일 ${r.me.join(',')}` : ''}${inRun}`;
     case 'area_enter': return `${head} 지역 들어감 ${areaName(r.area)}${r.first ? '(처음)' : ''} ${tileText(pl)}${r.from ? ` · ${areaName(r.from)}에서` : ''}${r.with?.length ? ` · 함께 ${r.with.join('·')}` : ''}`;
     case 'item_first': return `${head} 처음 손에 넣음 ${keyName(ctx, r.item)} ${r.item}${r.count > 0 ? `×${r.count}` : ''} · ${tileText(pl)}${r.tile && isInBaseBounds(ctx.stock, r.tile[0], r.tile[1]) ? ' · 지금 기지 범위 안' : ''}${inRun}`;
@@ -686,6 +695,9 @@ export function storedLine(ctx, r, d, read = {}) {
   if (r.kind === 'plan_result') said.add(d.why ? 'why' : 'say');
   if (r.kind === 'goal_end' && r.run) { const line = runLine0(ctx, ctx.store.run(r.run), true, { ...PLAIN_READ, wantTiles: !!read.wantTiles }); if (d.outcome !== 'completed' || line.includes(` · ${d.cause}`)) said.add('cause'); if (line.includes('과거 성공 위치') || !(d.acts || []).some((a) => String(a.act).startsWith('farm.'))) said.add('acts'); for (const k of ['took', 'moved']) if (line.includes(k === 'took' ? '꺼낸 수' : '옮긴 수')) said.add(k); }
   if (r.kind === 'item_from' && (r.from.k === 'chest' || r.from.via === 'chest')) said.add('me');
+  if ((r.kind === 'boss_seen' || r.kind === 'boss_kill' || r.kind === 'boss_left') && ctx.view && r.boss && !ctx.view.fought?.has?.(r.boss)) {
+    said.add('hp'); said.add('last_hp'); said.add('max');
+  }
   const out = [];
   if (r.unsure) {
     const u = r.unsure;

@@ -98,6 +98,8 @@ public class MoveRow : StepRow
     // memory is asked with them (the move rules)
     public (int x, int y, int dir)[] Mouth;
     public IReadOnlyList<int2> Route;
+    public bool GraveHazard;
+    public bool EntryDamageFloor;
 
     public void ReadExit(AIExploreJudge.Look look, AIExploreJudge.ExitVerdict verdict, AITravelRules.Cell gate,
         AITravelRules.Cell here, AIAreaRules.Area space, MoveScriptState state, ref int headWalk)
@@ -128,6 +130,7 @@ public class MoveFacts : StepFacts
     public IWayNow WayNow;             // what the member knows for it (the map, the body, the window; null: nothing known) — asked at Now
     public Func<int, int, int> RoomAt; // the space a cell lies in (AITravel.AreaId; null or 0: not known)
     public bool Partial;               // the row list was built only in part this frame (the fled places' gate keeps its last value)
+    public bool RelaxDetourDry;        // relaxes held-head detour limit and BackToGivenUp exclusion while detour_dry is active
 }
 
 public class MovePick : StepPick
@@ -187,6 +190,12 @@ public abstract partial class MoveScriptState : StepScriptState
     // Take, read by WanderWatch and the score
     protected string _repKey = ""; protected int _repN; protected float _repX, _repY;
     protected readonly List<(float t, string k, float x, float y)> _loop = new List<(float, string, float, float)>();
+    private bool _hasUnappliedExitPick;
+    private string _unappliedExitKey = "";
+    private string _prevRepKey = "";
+    private int _prevRepN;
+    private float _prevRepX, _prevRepY;
+    private int _prevLoopCount;
 
     // 커밋 2b (A1): the exploration to new ground the script took last through ExploreStep (R6c walking, R6d digging) — its
     // leave-out key, gate (a dig: its cell), new ground, steps as they were; Passed: the body was within NewGroundPassTiles
@@ -278,18 +287,9 @@ public abstract partial class MoveScriptState : StepScriptState
         return note;
     }
 
-    // Compares two dig-new candidates; optional destination ordering keeps observed digs ahead of blind digs and prefers nearer tiles.
-    static bool BetterDigNew(MoveRow cand, MoveRow cur, bool byTime, bool destDigOrder = false, (float x, float y)? dest = null)
+    // Compares two dig-new candidates by estimated time when enabled, preferring observed map-verdict digs over blind digs.
+    static bool BetterDigNew(MoveRow cand, MoveRow cur, bool byTime)
     {
-        if (destDigOrder && dest.HasValue)
-        {
-            bool cj = !cand.Blind && cand.DigMark == AIExploreJudge.DigNew;
-            bool bj = !cur.Blind && cur.DigMark == AIExploreJudge.DigNew;
-            if (cj != bj) return cj;
-            float cd = Tiles(cand.X, cand.Y, dest.Value.x, dest.Value.y);
-            float bd = Tiles(cur.X, cur.Y, dest.Value.x, dest.Value.y);
-            if (Math.Abs(cd - bd) > 1e-4f) return cd < bd;
-        }
         if (byTime)
         {
             bool ca = cand.EstSeconds > 0f, cb = cur.EstSeconds > 0f;
@@ -302,14 +302,20 @@ public abstract partial class MoveScriptState : StepScriptState
     }
 
     // Shared walk-new exit selection used by ExploreStep (mutate: true) and PeekWalkNewPath (mutate: false).
-    int ResolveWalkNew<TRow>(IList<TRow> rows, MoveFacts f, MoveScriptParams P, ExploreAsk ask, bool mutate,
+    protected int ResolveWalkNew<TRow>(IList<TRow> rows, MoveFacts f, MoveScriptParams P, ExploreAsk ask, bool mutate,
         out List<int> known, out int entrance, out int back, out float backUntil, out string backNote, out string walkRule, out string walkWhy) where TRow : MoveRow
+        => ResolveWalkNew(rows, f, P, ask, mutate, out known, out entrance, out back, out backUntil, out backNote, out walkRule, out walkWhy, out _);
+
+    protected int ResolveWalkNew<TRow>(IList<TRow> rows, MoveFacts f, MoveScriptParams P, ExploreAsk ask, bool mutate,
+        out List<int> known, out int entrance, out int back, out float backUntil, out string backNote, out string walkRule, out string walkWhy,
+        out bool headGiveUpImminent) where TRow : MoveRow
     {
         known = new List<int>();
         entrance = -1;
         back = -1;
         backUntil = 0f;
         backNote = "";
+        headGiveUpImminent = false;
         var walkCands = new List<int>();
         for (int i = 0; i < rows.Count; i++)
         {
@@ -323,15 +329,19 @@ public abstract partial class MoveScriptState : StepScriptState
                 else known.Add(i);
             }
         }
+        if (f.RelaxDetourDry && walkCands.Exists(i => !rows[i].EntryDamageFloor))
+            walkCands.RemoveAll(i => rows[i].EntryDamageFloor);
         var caught = new List<int>();
-        if (ask.GivenUpOnly)
+        bool checkGivenUp = ask.GivenUpOnly && !f.RelaxDetourDry;
+        if (checkGivenUp)
         {
             foreach (int i in walkCands) if (BackToGivenUpCore(rows[i], f.Now, P, out _, readOnly: !mutate)) caught.Add(i);
             if (caught.Count == walkCands.Count) caught.Clear(); else walkCands.RemoveAll(i => caught.Contains(i));
         }
         int walkNew = WalkNewPick(rows, walkCands, f, P, ask.Hint, ask.Dest, out walkRule, out walkWhy, mutate, out bool extraGiveUp, out float exGx, out float exGy);
+        headGiveUpImminent = extraGiveUp;
         bool useExtra = !mutate && extraGiveUp;
-        if (ask.GivenUpOnly && walkNew >= 0 && BackToGivenUpCore(rows[walkNew], f.Now, P, out backUntil, readOnly: !mutate, extraGiveUp: useExtra, exGx: exGx, exGy: exGy))
+        if (checkGivenUp && walkNew >= 0 && BackToGivenUpCore(rows[walkNew], f.Now, P, out backUntil, readOnly: !mutate, extraGiveUp: useExtra, exGx: exGx, exGy: exGy))
         {
             back = walkNew; walkNew = -1;
             if (mutate) backNote = $" [M-포기한땅뿐: 출구 '{rows[back].ExKey}'은(는) 직전에 머문 방({PrevRoom})으로 돌아가 포기한 땅({rows[back].FX:F0},{rows[back].FY:F0}) 쪽으로만 이어져 걷지 않음]";
@@ -367,7 +377,17 @@ public abstract partial class MoveScriptState : StepScriptState
     protected MovePick ExploreStep<TRow>(IList<TRow> rows, MoveFacts f, MoveScriptParams P, ExploreAsk ask, MovePick pick, out List<int> known) where TRow : MoveRow
     {
         int digNew = -1, digOut = -1, digBlind = -1, digWallMass = -1; bool hasJudgeDigNew = false; _backOnly = false;
+        int digNew0 = -1, digOut0 = -1, digBlind0 = -1;
+        int digNew1 = -1, digOut1 = -1, digBlind1 = -1;
         bool timeCmp = !ask.IsDest;
+        bool destMode = ask.DestDigOrder && ask.Dest.HasValue;
+        float destX = destMode ? ask.Dest.Value.x : 0f;
+        float destY = destMode ? ask.Dest.Value.y : 0f;
+        bool BetterDestDig(MoveRow cand, MoveRow cur)
+            => AIExploreJudge.CompareDigToward(
+                cand.X, cand.Y, cand.EstSeconds, 0, 0,
+                cur.X, cur.Y, cur.EstSeconds, 0, 0,
+                destX, destY, f.X, f.Y, hasFrom: true) < 0;
         for (int i = 0; i < rows.Count; i++)
         {
             var r = rows[i];
@@ -376,28 +396,43 @@ public abstract partial class MoveScriptState : StepScriptState
             {
                 bool judgeNew = !r.Blind && r.DigMark == AIExploreJudge.DigNew;
                 if (judgeNew) hasJudgeDigNew = true;
-                if (ask.DestDigOrder && r.Blind)
+                if (destMode)
                 {
-                    if (digBlind < 0 || BetterDigNew(r, rows[digBlind], timeCmp, true, ask.Dest)) digBlind = i;
+                    bool opp = AIExploreJudge.IsOppositeDig(r.X, r.Y, destX, destY, f.X, f.Y);
+                    if (r.Blind)
+                    {
+                        if (!opp) { if (digBlind0 < 0 || BetterDestDig(r, rows[digBlind0])) digBlind0 = i; }
+                        else { if (digBlind1 < 0 || BetterDestDig(r, rows[digBlind1])) digBlind1 = i; }
+                    }
+                    else
+                    {
+                        if (!opp) { if (digNew0 < 0 || BetterDestDig(r, rows[digNew0])) digNew0 = i; }
+                        else { if (digNew1 < 0 || BetterDestDig(r, rows[digNew1])) digNew1 = i; }
+                    }
+                }
+                else if (ask.DestDigOrder && r.Blind)
+                {
+                    if (digBlind < 0 || BetterDigNew(r, rows[digBlind], timeCmp)) digBlind = i;
                 }
                 else
                 {
-                    if (digNew < 0 || BetterDigNew(r, rows[digNew], timeCmp, ask.DestDigOrder, ask.Dest)) digNew = i;
+                    if (digNew < 0 || BetterDigNew(r, rows[digNew], timeCmp)) digNew = i;
                 }
-                if (ask.DigMode && r.IsPureWallMass && (digWallMass < 0 || BetterDigNew(r, rows[digWallMass], timeCmp, ask.DestDigOrder, ask.Dest))) digWallMass = i;
+                if (ask.DigMode && r.IsPureWallMass && (digWallMass < 0 || BetterDigNew(r, rows[digWallMass], timeCmp))) digWallMass = i;
             }
             else if (r.Kind == "dig" && !r.Blind && (r.DigMark == AIExploreJudge.DigOut || (r.DigMark == 0 && r.DigOut)))
             {
-                if (digOut < 0) digOut = i;
-                else if (ask.DestDigOrder && ask.Dest.HasValue)
+                if (destMode)
                 {
-                    float cd = Tiles(r.X, r.Y, ask.Dest.Value.x, ask.Dest.Value.y);
-                    float bd = Tiles(rows[digOut].X, rows[digOut].Y, ask.Dest.Value.x, ask.Dest.Value.y);
-                    if (cd < bd - 1e-4f) digOut = i;
+                    bool opp = AIExploreJudge.IsOppositeDig(r.X, r.Y, destX, destY, f.X, f.Y);
+                    if (!opp) { if (digOut0 < 0 || BetterDestDig(r, rows[digOut0])) digOut0 = i; }
+                    else { if (digOut1 < 0 || BetterDestDig(r, rows[digOut1])) digOut1 = i; }
                 }
+                else if (digOut < 0) digOut = i;
             }
         }
         int walkNew = ResolveWalkNew(rows, f, P, ask, mutate: true, out known, out int entrance, out int back, out float backUntil, out string backNote, out string walkRule, out string walkWhy);
+        if (f.RelaxDetourDry && known.Exists(i => !rows[i].EntryDamageFloor)) known.RemoveAll(i => rows[i].EntryDamageFloor);
         if (ask.GivenUpOnly && known.Exists(i => !LeadsBack(rows[i]))) known.RemoveAll(i => LeadsBack(rows[i]));
         if (ask.GivenUpOnly)
         {
@@ -418,31 +453,46 @@ public abstract partial class MoveScriptState : StepScriptState
         bool digFaster = !PreferDig && timeCmp && walkNew >= 0 && digNew >= 0
             && walkSec > 0f && digSec > 0f && digSec + P.DigFasterMarginSeconds < walkSec;
         bool digFirst = PreferDig || digFaster;
+        MovePick TakeDigNew(int idx)
+        {
+            NoteRun(rows[idx]);
+            string digWhy = PreferDig
+                ? (rows[idx].HasFill ? " 걸어서는 맴돌아 파기·메우기로 새 곳으로" : " 걸어서는 맴돌아 벽을 파서 새 곳으로")
+                : digFaster
+                    ? $" 열린 길({walkSec:F1}초)보다 파기·메우기({digSec:F1}초)가 빨라 새 곳으로"
+                    : (rows[idx].HasFill ? " 걸어서 갈 새 곳도 없어 메우고 새 곳으로" : " 걸어서 갈 새 곳도 없어 벽을 파서 새 곳으로");
+            return ask.Take(idx, RuleName(ask, "R6d-파서새곳"), rest + digWhy + backNote, CatExplore, "dig-new");
+        }
+        MovePick TakeDigOut(int idx)
+            => ask.Take(idx, RuleName(ask, "R6e-파서나감"), rest + (rows[idx].HasFill ? " 새 곳이 없어 파기·메우기로 이곳에서 나감" : " 새 곳이 없어 벽을 파서 이곳에서 나감") + backNote, CatExplore, "dig-out");
+        MovePick TakeDigBlind(int idx)
+        {
+            NoteRun(rows[idx]);
+            string blindWhy = PreferDig
+                ? (rows[idx].HasFill ? " 걸어서는 맴돌아 파기·메우기로 새 곳으로" : " 걸어서는 맴돌아 벽을 파서 새 곳으로")
+                : (rows[idx].HasFill ? " 걸어서 갈 새 곳도 없어 메우고 새 곳으로" : " 걸어서 갈 새 곳도 없어 벽을 파서 새 곳으로");
+            return ask.Take(idx, RuleName(ask, "R6d-파서새곳"), rest + blindWhy + backNote, CatExplore, "dig-new");
+        }
         for (int pass = 0; pass < 2; pass++)
         {
             if (pass == (digFirst ? 1 : 0) && walkNew >= 0) NoteRun(rows[walkNew]);
             if (pass == (digFirst ? 1 : 0) && walkNew >= 0) return ask.Take(walkNew, RuleName(ask, walkRule), rest + " 걸어서 갈 새 곳으로" + (walkWhy != "" ? " — " + walkWhy : ""), CatExplore, "walk-new");
             if (pass == (digFirst ? 0 : 1))
             {
-                if (digNew >= 0) NoteRun(rows[digNew]);
-                if (digNew >= 0)
+                if (destMode)
                 {
-                    string digWhy = PreferDig
-                        ? (rows[digNew].HasFill ? " 걸어서는 맴돌아 파기·메우기로 새 곳으로" : " 걸어서는 맴돌아 벽을 파서 새 곳으로")
-                        : digFaster
-                            ? $" 열린 길({walkSec:F1}초)보다 파기·메우기({digSec:F1}초)가 빨라 새 곳으로"
-                            : (rows[digNew].HasFill ? " 걸어서 갈 새 곳도 없어 메우고 새 곳으로" : " 걸어서 갈 새 곳도 없어 벽을 파서 새 곳으로");
-                    return ask.Take(digNew, RuleName(ask, "R6d-파서새곳"), rest + digWhy + backNote, CatExplore, "dig-new");
+                    if (digNew0 >= 0) return TakeDigNew(digNew0);
+                    if (digOut0 >= 0 && (PreferDig || walkNew < 0)) return TakeDigOut(digOut0);
+                    if (digBlind0 >= 0) return TakeDigBlind(digBlind0);
+                    if (digNew1 >= 0) return TakeDigNew(digNew1);
+                    if (digOut1 >= 0 && (PreferDig || walkNew < 0)) return TakeDigOut(digOut1);
+                    if (digBlind1 >= 0) return TakeDigBlind(digBlind1);
                 }
-                if (digOut >= 0 && (PreferDig || walkNew < 0))
-                    return ask.Take(digOut, RuleName(ask, "R6e-파서나감"), rest + (rows[digOut].HasFill ? " 새 곳이 없어 파기·메우기로 이곳에서 나감" : " 새 곳이 없어 벽을 파서 이곳에서 나감") + backNote, CatExplore, "dig-out");
-                if (digBlind >= 0)
+                else
                 {
-                    NoteRun(rows[digBlind]);
-                    string blindWhy = PreferDig
-                        ? (rows[digBlind].HasFill ? " 걸어서는 맴돌아 파기·메우기로 새 곳으로" : " 걸어서는 맴돌아 벽을 파서 새 곳으로")
-                        : (rows[digBlind].HasFill ? " 걸어서 갈 새 곳도 없어 메우고 새 곳으로" : " 걸어서 갈 새 곳도 없어 벽을 파서 새 곳으로");
-                    return ask.Take(digBlind, RuleName(ask, "R6d-파서새곳"), rest + blindWhy + backNote, CatExplore, "dig-new");
+                    if (digNew >= 0) return TakeDigNew(digNew);
+                    if (digOut >= 0 && (PreferDig || walkNew < 0)) return TakeDigOut(digOut);
+                    if (digBlind >= 0) return TakeDigBlind(digBlind);
                 }
             }
         }
@@ -491,7 +541,7 @@ public abstract partial class MoveScriptState : StepScriptState
     protected bool BackToGivenUp(MoveRow r, float now, MoveScriptParams P, out float until)
         => BackToGivenUpCore(r, now, P, out until, readOnly: false);
 
-    bool BackToGivenUpCore(MoveRow r, float now, MoveScriptParams P, out float until, bool readOnly, bool extraGiveUp = false, float exGx = 0f, float exGy = 0f)
+    protected bool BackToGivenUpCore(MoveRow r, float now, MoveScriptParams P, out float until, bool readOnly, bool extraGiveUp = false, float exGx = 0f, float exGy = 0f)
     {
         until = 0f;
         if (!r.HasFrontier) return false;
@@ -514,6 +564,13 @@ public abstract partial class MoveScriptState : StepScriptState
     // run of one exit ends. The callers: the gather script's Take, the move area's Take
     protected void NoteExitPick(string exKey, float now, float x, float y, bool explore, MoveScriptParams P)
     {
+        _prevRepKey = _repKey;
+        _prevRepN = _repN;
+        _prevRepX = _repX;
+        _prevRepY = _repY;
+        _prevLoopCount = _loop.Count;
+        _hasUnappliedExitPick = true;
+        _unappliedExitKey = exKey ?? "";
         if (explore)
         {
             _loop.Add((now, exKey, x, y));
@@ -522,6 +579,31 @@ public abstract partial class MoveScriptState : StepScriptState
         }
         else { _repKey = ""; _repN = 0; }
     }
+
+    public void ConfirmExitPickApplied(string expectedExKey = null)
+    {
+        if (!string.IsNullOrEmpty(expectedExKey) && _unappliedExitKey != expectedExKey) return;
+        _hasUnappliedExitPick = false;
+        _unappliedExitKey = "";
+    }
+
+    public void RollbackUnappliedExitPick(string expectedExKey = null)
+    {
+        if (!_hasUnappliedExitPick) return;
+        if (!string.IsNullOrEmpty(expectedExKey) && _unappliedExitKey != expectedExKey) return;
+        _hasUnappliedExitPick = false;
+        _unappliedExitKey = "";
+        _repKey = _prevRepKey;
+        _repN = _prevRepN;
+        _repX = _prevRepX;
+        _repY = _prevRepY;
+        if (_prevLoopCount >= 0 && _loop.Count > _prevLoopCount)
+            _loop.RemoveRange(_prevLoopCount, _loop.Count - _prevLoopCount);
+    }
+
+    public bool HasUnappliedExitPick => _hasUnappliedExitPick;
+    public int RepeatPickCount => _repN;
+    public int LoopPickCount => _loop.Count;
 
     void NoteRun(MoveRow r)
     {
@@ -592,5 +674,15 @@ public abstract partial class MoveScriptState : StepScriptState
             if (d < bestD - 1e-4f) { bestD = d; best = idx; }
         }
         return best;
+    }
+
+    // Checks whether an own-grave hazard cooldown is active, pruning expired entries.
+    public static bool IsGraveHazardCooling(Dictionary<string, float> map, string exKey, float now)
+    {
+        if (map == null || string.IsNullOrEmpty(exKey)) return false;
+        if (!map.TryGetValue(exKey, out float until)) return false;
+        if (now < until) return true;
+        map.Remove(exKey);
+        return false;
     }
 }

@@ -16,6 +16,7 @@ internal sealed class InFlightReport
     public long BuiltUnix;                // 구간 경계 후보 시각 (UTC Unix, Gather F.Unix)
     public long TimelineSeqAtGather;      // Gather 끝 시점 AITimelineSeq.Current() 스냅숏
     public int Rev, Downs, OrderSeq;
+    public int RetreatDownSeqAtGather;
     public string Trigger = "", PlanSource;
     public bool IsReask;
     public bool IsBackoff;
@@ -23,6 +24,7 @@ internal sealed class InFlightReport
     public float StartAt;
     public CoopNoticeBatch CoopShown;
     public World CoopServer;
+    public bool IsDirectChatWakeOrigin;
     public bool ThinkTold;
     public bool Dispatched;               // true only immediately after SendWebRequest() succeeds
     // 보류 창 (AIRecords.Writer.Barrier)
@@ -183,6 +185,7 @@ public static partial class AIPlanner
     internal static bool DropRequestForUpperOff()
     {
         _pendingTrigger = null;
+        S.LightweightWake.Clear();
         var d = S.Delivery;
         if (d == null)
         {
@@ -242,6 +245,7 @@ public static partial class AIPlanner
         S.Failures.Clear();
         S._chatSeen = Chat.LastSeq;
         ClearEvents();
+        S.LightweightWake.Clear();
     }
 
     // Incoming trigger during hold / return / _inAnswer accepts equal-or-higher priority (>=) so newer host_goal replaces older host_said.
@@ -325,11 +329,16 @@ public static partial class AIPlanner
         int rid = 0;
         UnityWebRequest req = null;
         InFlightReport d = null;
+        bool reaskDirectOrigin = isReask && S.LightweightWake.ReaskDirectChatOrigin;
+        S.LightweightWake.ReaskDirectChatOrigin = false;
         try
         {
             int chatSeenBefore = S._chatSeen;
             AIInventory.WatchSlots(server, player);   // BagShown's new pins take no move that was made before
             var built = BuildReport(server, player, trigger, out rid);
+            int directSeq = S.LightweightWake.DirectChatSeq;
+            bool carriedDirectChat = directSeq > S._chatSeen && built.ChatFacts != null && built.ChatFacts.MaxSeq >= directSeq;
+            bool isDirectChatWakeOrigin = trigger == ChatWakeTrigger || reaskDirectOrigin || carriedDirectChat;
             string report = built.ReportJson;
             float reportMs = (float)rsw.Elapsed.TotalMilliseconds;
             double cpu1 = AISysProbe.ThreadCpuMs();
@@ -363,6 +372,7 @@ public static partial class AIPlanner
                 TimelineSeqAtGather = built.TimelineSeqAtGather,
                 Rev = rev,
                 Downs = AIVitals.Downs,
+                RetreatDownSeqAtGather = S.Retreat.DownSeq,
                 OrderSeq = S.HostOrderSeq,
                 Trigger = trigger ?? "",
                 IsReask = isReask,
@@ -372,6 +382,7 @@ public static partial class AIPlanner
                 StartAt = Time.realtimeSinceStartup,
                 CoopShown = built.CoopShown,
                 CoopServer = server,
+                IsDirectChatWakeOrigin = isDirectChatWakeOrigin,
                 ThinkTold = false,
                 Dispatched = false,
                 Held = held,
@@ -404,6 +415,7 @@ public static partial class AIPlanner
         }
         catch
         {
+            if (reaskDirectOrigin) S.LightweightWake.ReaskDirectChatOrigin = true;
             // Restore taken trigger before RollbackUnbuilt so BagTidyAnswerEnd sees _pendingTrigger.
             RestoreTrigger(trigger, isReask, isBackoff);
             RollbackUnbuilt(rid, req);
@@ -471,6 +483,7 @@ public static partial class AIPlanner
         d.Dispatched = true;
         float now = Time.realtimeSinceStartup;
         d.StartAt = now;
+        if (d.Trigger == ChatWakeTrigger) ConsumeDirectChatWakeOnDispatch(now);
         // Publish last-dispatched metadata only after actual dispatch succeeds (OrderSeq was captured at build time).
         S._reqReport = d.ReportId;
         S._reqTrigger = d.Trigger;
@@ -552,15 +565,23 @@ public static partial class AIPlanner
             }
             return;
         }
-        if (d.Trigger == GravePickupTrigger && (!Watching || AIBrain.InCombatNow || S.Inbox.HasPending))
+        if ((d.Trigger == GravePickupTrigger || d.Trigger == ItemReceivedTrigger) && (!Watching || AIBrain.InCombatNow || S.Inbox.HasPending))
         {
+            string trig = d.Trigger;
             bool hasPending = S.Inbox.HasPending;
             SettleDelivery(SettleMode.Lost, now);
             if (Watching && !hasPending)
             {
-                RestoreTrigger(GravePickupTrigger, d.IsReask, d.IsBackoff);
-                if (_pendingTrigger == GravePickupTrigger) _retryAt = now + 2f;
+                RestoreTrigger(trig, d.IsReask, d.IsBackoff);
+                if (_pendingTrigger == trig) _retryAt = now + 2f;
             }
+            return;
+        }
+        if (d.Trigger == ChatWakeTrigger && (!Watching || S.Inbox.HasPending || !IsPureHeldWatch(AIAgent.Cur) || !CanDispatchDirectChatWake(now)))
+        {
+            SettleDelivery(SettleMode.Lost, now);
+            if (!IsPureHeldWatch(AIAgent.Cur) || !CanDispatchDirectChatWake(now)) S.LightweightWake.ClearDirectChat();
+            else if (S.Inbox.HasPending) S.LightweightWake.DirectChatWakeQueued = false;
             return;
         }
         SendHeldRequest(now, go == AIRecordGate.Go.SendLate, held);
@@ -671,6 +692,10 @@ public static partial class AIPlanner
             if (d.TimelineSeqAtGather > S.LastAnsweredTimelineSeq) S.LastAnsweredTimelineSeq = d.TimelineSeqAtGather;
             S.EndedInInterval.RemoveAll(r => r == null || (r.TimelineSeq <= d.TimelineSeqAtGather && r.AcceptedByTimelineSeq <= d.TimelineSeqAtGather));
             if (d.ChatSeenTarget > S._chatSeen) S._chatSeen = d.ChatSeenTarget;
+            if (S.LightweightWake.DirectChatSeq > 0 && S._chatSeen >= S.LightweightWake.DirectChatSeq)
+                S.LightweightWake.ClearDirectChat();
+            if (S.LightweightWake.PendingItemReceivedSeq > 0 && S.LastAnsweredEventSeq >= S.LightweightWake.PendingItemReceivedSeq)
+                S.LightweightWake.PendingItemReceivedSeq = 0;
             if (S._chestHostGen == d.ChestHostGenSnapshot) S.ChestHostEvent = false;
             if (S.DownGoalGen == d.DownGoalGenSnapshot) S.DownGoal = null;
             if (d.MaintOptSigNext != null) AIMaintenance.CommitOptionsSig(meName, d.MaintOptSigNext);
@@ -754,6 +779,7 @@ public static partial class AIPlanner
         _pendingTrigger = want;
         _retryAt = now;
         S._pendingIsReask = true;
+        S.LightweightWake.ReaskDirectChatOrigin = S.Delivery != null && S.Delivery.IsDirectChatWakeOrigin;
         return true;
     }
 }

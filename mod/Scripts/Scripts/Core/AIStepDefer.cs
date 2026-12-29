@@ -22,6 +22,7 @@ public enum DeferKind : byte
     RepeatDoneLimit, // Idle reflex repeated-completion cap.
     FollowFail = 16, // Temporary rest after a host-follow attempt failed.
     TripZoneRest = 17, // Temporary rest for far remembered ores near a stopped trip zone while revealing fog.
+    HazardExit = 18,   // Temporary deferral for an exploration exit bounced by damage-floor hazard step.
 }
 
 public readonly struct StepDeferEntry

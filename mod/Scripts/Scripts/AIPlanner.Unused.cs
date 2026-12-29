@@ -279,27 +279,35 @@ public static partial class AIPlanner
             var j = UnusedJudged(); if (j == null) return null;
             UnusedMatch(server, player);
             string me = AIAgent.Cur.Name ?? ""; var keys = new List<string>(); var slots = new HashSet<int>(); var fetched = new HashSet<string>(StringComparer.Ordinal);
+            var rest = new Dictionary<int, int>();   // slot → what the drop steps so far leave of its stack
             bool Add(int slot, ObjectID item)   // item None: whatever is there. false: it is not there
             {
                 if (!AIInventory.Read(server, player, slot, out var x) || x.objectID == ObjectID.None || item != ObjectID.None && item != x.objectID) return false;
                 slots.Add(slot); keys.Add(GearJudged.BagKey(me, slot, x.objectID.ToString(), x.variation)); return true;
             }
+            int Left(int slot) => rest.TryGetValue(slot, out int n) ? n : !slots.Contains(slot) && AIInventory.Read(server, player, slot, out var x) ? AIInventory.Quantity(x) : 0;
             for (int i = 0; i < steps.Count && i < taken; i++)
             {
                 var st = steps[i]; bool drop = st.Do == "drop";
                 if (!drop && (st.Do != "maintain" || st.Mode != "salvage" || st.From != null)) continue;
                 if (!drop && st.Slots != null && st.Slots.Length > 0) { foreach (int slot in AISlotPins.SlotsNow(st)) Add(slot, ObjectID.None); continue; }
                 if (!AIBrain.TryItemPublic(st.Item ?? "", out ObjectID id, out _) || id == ObjectID.None) continue;
-                if (st.Slot >= 0)
+                if (AISlotPins.Of(st, st.Slot)?.Out == true) continue;   // gone from the bag: the step does not take another piece
+                int at = st.Slot >= 0 ? AISlotPins.SlotNow(st) : -1;
+                if (drop)
                 {
-                    if (AISlotPins.Of(st, st.Slot)?.Out == true) continue;   // gone from the bag: the step does not take another piece
-                    if (!Add(AISlotPins.SlotNow(st), id) && steps.FindIndex(0, i, s => s.Do == "take" && AIBrain.TryItemPublic(s.Item ?? "", out ObjectID t, out _) && t == id) >= 0) fetched.Add(id.ToString());
-                    continue;
+                    int left = Math.Max(1, st.Count), others = 0;   // others: in the slots a drop that names one leaves alone (the plan's fill counts them as had)
+                    foreach (int slot in AIInventory.GiveSlots(server, player, id, drop: true))
+                    {
+                        int has = Left(slot);
+                        if (at >= 0 && slot != at) { others += has; continue; }
+                        if (left <= 0) break;
+                        if (at < 0 && !slots.Contains(slot)) Add(slot, id);
+                        int down = Math.Min(left, has); left -= down; rest[slot] = has - down;
+                    }
+                    if (left > others) fetched.Add(id.ToString());
                 }
-                if (!drop) continue;
-                int left = Math.Max(1, st.Count);
-                foreach (int slot in AIInventory.GiveSlots(server, player, id, drop: true)) { if (left <= 0) break; if (!slots.Contains(slot) && Add(slot, id)) left--; }
-                if (left > 0) fetched.Add(id.ToString());
+                if (at >= 0 && !Add(at, id) && steps.FindIndex(0, i, s => s.Do == "take" && AIBrain.TryItemPublic(s.Item ?? "", out ObjectID t, out _) && t == id) >= 0) fetched.Add(id.ToString());
             }
             if (fetched.Count > 0 && AIDeepGear.KeptInChests(j, fetched, null).Count > 0) keys.AddRange(AIDeepGear.KeptInChests(j, fetched, UnusedMatch(server, player, chests: true)?.ChestsRead));
             return AIDeepGear.KeepAsk(keys, j, S.DeepAsked);

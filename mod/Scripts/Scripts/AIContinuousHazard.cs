@@ -182,19 +182,43 @@ public static class AIContinuousHazard
     public static bool IsTileInHazard(World server, int tx, int ty, AITileReader tr, bool useNonCombatRadius = true, bool checkWallOcclusion = true)
         => IsPointInHazard(server, new float2(tx, ty), tr, useNonCombatRadius, checkWallOcclusion);
 
+    // Checks static damage-floor tile layers at tile (tx, ty).
+    public static bool IsTileDamageFloor(AITileReader tr, int tx, int ty)
+    {
+        if (tr == null || !tr.Ok) return false;
+        _tileLayersScratch.Clear();
+        tr.Read(new int2(tx, ty), out _, _tileLayersScratch);
+        for (int k = 0; k < _tileLayersScratch.Count; k++)
+            if (AIHazardStep.IsDamageFloor((int)_tileLayersScratch[k].tileType, _tileLayersScratch[k].tileset))
+                return true;
+        return false;
+    }
+
+    // Reads the static damage-floor kind and tick damage at tile (tx, ty) from AIGameFacts.StepEffects.
+    public static bool TryReadTileDamageFloorKind(AITileReader tr, int tx, int ty, out string kind, out int tickDmg)
+    {
+        kind = "";
+        tickDmg = 0;
+        if (tr == null || !tr.Ok) return false;
+        _tileLayersScratch.Clear();
+        tr.Read(new int2(tx, ty), out _, _tileLayersScratch);
+        for (int k = 0; k < _tileLayersScratch.Count; k++)
+        {
+            var layer = _tileLayersScratch[k];
+            if (!AIGameFacts.StepEffects((int)layer.tileType, layer.tileset, out var eff) || eff == null) continue;
+            for (int i = 0; i < eff.Count; i++)
+            {
+                int cid = eff[i].conditionId;
+                if (cid == AIHazardStep.BurningConditionId) { kind = "lava"; tickDmg = 18; return true; }
+                if (cid == AIHazardStep.AcidDamageConditionId) { kind = "acid"; tickDmg = 12; return true; }
+            }
+        }
+        return false;
+    }
+
     // Checks both static damage-floor tile layers and active continuous hazards at tile (tx, ty).
     public static bool IsTileHazardous(World server, AITileReader tr, int tx, int ty)
-    {
-        if (tr != null && tr.Ok)
-        {
-            _tileLayersScratch.Clear();
-            tr.Read(new int2(tx, ty), out _, _tileLayersScratch);
-            for (int k = 0; k < _tileLayersScratch.Count; k++)
-                if (AIHazardStep.IsDamageFloor((int)_tileLayersScratch[k].tileType, _tileLayersScratch[k].tileset))
-                    return true;
-        }
-        return IsTileInHazard(server, tx, ty, tr, useNonCombatRadius: true, checkWallOcclusion: true);
-    }
+        => IsTileDamageFloor(tr, tx, ty) || IsTileInHazard(server, tx, ty, tr, useNonCombatRadius: true, checkWallOcclusion: true);
 
     // Appends up to maxAdd nearest unoccluded active continuous hazards into the boss hazard buffer.
     public static void CollectIntoBossHazards(World server, float3 me, AITileReader tr, BossHazard[] hazards, ref int count, int maxAdd)

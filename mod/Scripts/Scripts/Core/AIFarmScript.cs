@@ -12,7 +12,7 @@ public sealed class FarmScriptParams : StepScriptParams
     public int WaterPerUse = 5;
 
     public static readonly FarmScriptParams Default = new FarmScriptParams();
-    public static FarmScriptParams For(string memberId) => Default;
+    public static FarmScriptParams For(string memberId) => CombatRetreatStepHook.Apply(memberId, Default);
 }
 
 public enum FarmRole
@@ -242,8 +242,89 @@ public struct FarmSeedChoice
     public int ChestX;
     public int ChestY;
     public int Rank;
+    public int Need;   // chest choice: the seeds to take out (its tiles my bag has no seed for)
 
     public static FarmSeedChoice Empty => new FarmSeedChoice { Found = false, Source = FarmSeedSource.None, Seed = "", Slot = -1 };
+}
+
+// The tiles seeds are wanted for: what a chest fetch counts its amount by.
+public sealed class FarmSeedDemand
+{
+    // seed -> the empty tiles it can be planted on now (a tile several seeds can take is under each of them)
+    public readonly Dictionary<string, HashSet<(int x, int y)>> Tiles = new Dictionary<string, HashSet<(int x, int y)>>(StringComparer.Ordinal);
+    // seed -> tiles this step tills and then plants it on
+    public readonly Dictionary<string, int> Till = new Dictionary<string, int>(StringComparer.Ordinal);
+    // the Till seeds whose tiles any of them can take: one's spare seeds stand in for another's
+    public readonly HashSet<string> TillShared = new HashSet<string>(StringComparer.Ordinal);
+    // the most tiles the goal still plants (its count); 0: no count
+    public int Limit;
+
+    public void AddTile(string seed, int x, int y)
+    {
+        string s = FarmSeedSelect.BaseSeedId(seed);
+        if (s.Length == 0) return;
+        if (!Tiles.TryGetValue(s, out var set)) Tiles[s] = set = new HashSet<(int x, int y)>();
+        set.Add((x, y));
+    }
+
+    // Seeds each allowed seed is short of: a bag seed is given to every tile it can cover first, and a tile left without one counts
+    // for each seed that could go on it. bag: base seed id -> count.
+    public Dictionary<string, int> Lacking(IReadOnlyDictionary<string, int> bag, Func<string, bool> allowed)
+    {
+        var lack = new Dictionary<string, int>(StringComparer.Ordinal);
+        var left = new Dictionary<string, int>(StringComparer.Ordinal);
+        foreach (var kv in bag) if (kv.Value > 0) left[kv.Key] = kv.Value;
+
+        var seedsOf = new Dictionary<(int x, int y), List<string>>();
+        foreach (var kv in Tiles)
+        {
+            if (!allowed(kv.Key)) continue;
+            foreach (var t in kv.Value)
+            {
+                if (!seedsOf.TryGetValue(t, out var l)) seedsOf[t] = l = new List<string>();
+                l.Add(kv.Key);
+            }
+        }
+        // the tiles with the fewest seeds first, and on each the seed with the fewest tiles: a seed only one tile takes is kept for it
+        var order = new List<(int x, int y)>(seedsOf.Keys);
+        order.Sort((a, b) =>
+        {
+            int c = seedsOf[a].Count.CompareTo(seedsOf[b].Count);
+            if (c != 0) return c;
+            return a.x != b.x ? a.x.CompareTo(b.x) : a.y.CompareTo(b.y);
+        });
+        int covered = 0;
+        foreach (var t in order)
+        {
+            string use = null;
+            foreach (var s in seedsOf[t])
+            {
+                if (!left.TryGetValue(s, out int n) || n <= 0) continue;
+                if (use == null || Tiles[s].Count < Tiles[use].Count
+                    || (Tiles[s].Count == Tiles[use].Count && string.CompareOrdinal(s, use) < 0))
+                    use = s;
+            }
+            if (use != null) { left[use]--; covered++; continue; }
+            foreach (var s in seedsOf[t]) lack[s] = (lack.TryGetValue(s, out int k) ? k : 0) + 1;
+        }
+        int sharedMore = 0;
+        foreach (var s in TillShared)
+            if (allowed(s)) sharedMore += (Till.TryGetValue(s, out int t) ? t : 0) - (left.TryGetValue(s, out int n) ? n : 0);
+        foreach (var kv in Till)
+        {
+            string s = kv.Key;
+            if (!allowed(s)) continue;
+            int more = kv.Value - (left.TryGetValue(s, out int n) ? n : 0);
+            if (TillShared.Contains(s)) more = Math.Min(more, sharedMore);
+            if (more > 0) lack[s] = (lack.TryGetValue(s, out int k) ? k : 0) + more;
+        }
+        if (Limit > 0)
+        {
+            int max = Math.Max(0, Limit - covered);
+            foreach (var s in new List<string>(lack.Keys)) lack[s] = Math.Min(lack[s], max);
+        }
+        return lack;
+    }
 }
 
 // Selects and ranks valid (seed, target) pairs from raw bag/chest/plan/eligibility inputs.
@@ -257,9 +338,9 @@ public static class FarmSeedSelect
         IReadOnlyList<FarmBagSeed> bagSeeds,
         int totalConfirmedBagSeeds,
         IReadOnlyList<FarmChestSeed> chestSeeds,
-        IReadOnlyDictionary<string, int> eligibleBySeed)
+        FarmSeedDemand demand)
     {
-        var ranked = Rank(goalItem, farmPlanExists, planActive, planOrder, bagSeeds, totalConfirmedBagSeeds, chestSeeds, eligibleBySeed);
+        var ranked = Rank(goalItem, farmPlanExists, planActive, planOrder, bagSeeds, totalConfirmedBagSeeds, chestSeeds, demand);
         return ranked.Count > 0 ? ranked[0] : FarmSeedChoice.Empty;
     }
 
@@ -271,10 +352,10 @@ public static class FarmSeedSelect
         IReadOnlyList<FarmBagSeed> bagSeeds,
         int totalConfirmedBagSeeds,
         IReadOnlyList<FarmChestSeed> chestSeeds,
-        IReadOnlyDictionary<string, int> eligibleBySeed)
+        FarmSeedDemand demand)
     {
         var result = new List<FarmSeedChoice>();
-        if (eligibleBySeed == null || eligibleBySeed.Count == 0) return result;
+        if (demand == null) return result;
 
         string targetItem = goalItem ?? "";
         bool hasGoalItem = targetItem.Length > 0;
@@ -306,13 +387,7 @@ public static class FarmSeedSelect
             return true;
         }
 
-        int EligibleOf(string seed)
-        {
-            if (string.IsNullOrEmpty(seed)) return 0;
-            if (eligibleBySeed.TryGetValue(seed, out int t) && t > 0) return t;
-            string baseId = BaseSeedId(seed);
-            return baseId != seed && eligibleBySeed.TryGetValue(baseId, out int tb) && tb > 0 ? tb : 0;
-        }
+        int EligibleOf(string seed) => demand.Tiles.TryGetValue(BaseSeedId(seed), out var on) ? on.Count : 0;
 
         int PlanOrderOf(string seed)
             => planIndex.TryGetValue(BaseSeedId(seed), out int idx) ? idx : int.MaxValue;
@@ -366,6 +441,14 @@ public static class FarmSeedSelect
         int effectiveBagTotal = totalConfirmedBagSeeds > bagListSum ? totalConfirmedBagSeeds : bagListSum;
         bool allowChest = hasGoalItem || usePlan || effectiveBagTotal <= 0;
 
+        var bagByBase = new Dictionary<string, int>(StringComparer.Ordinal);
+        foreach (var kv in bagAgg)
+        {
+            string s = BaseSeedId(kv.Key);
+            bagByBase[s] = (bagByBase.TryGetValue(s, out int n) ? n : 0) + kv.Value.count;
+        }
+        var lacking = demand.Lacking(bagByBase, IsAllowed);
+
         var chestChoices = new List<FarmSeedChoice>();
         if (allowChest && chestSeeds != null)
         {
@@ -381,18 +464,18 @@ public static class FarmSeedSelect
 
             foreach (var kv in chestAgg)
             {
-                int tiles = EligibleOf(kv.Key.seed);
-                if (tiles <= 0) continue;
+                if (!lacking.TryGetValue(BaseSeedId(kv.Key.seed), out int need) || need <= 0) continue;   // my bag already has a seed for every tile
                 chestChoices.Add(new FarmSeedChoice
                 {
                     Found = true,
                     Source = FarmSeedSource.Chest,
                     Seed = kv.Key.seed,
-                    EligibleTiles = tiles,
+                    EligibleTiles = EligibleOf(kv.Key.seed),
                     Count = kv.Value,
                     Slot = -1,
                     ChestX = kv.Key.cx,
                     ChestY = kv.Key.cy,
+                    Need = need,
                 });
             }
 

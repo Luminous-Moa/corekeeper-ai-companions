@@ -16,6 +16,18 @@ using System;
 using System.Collections.Generic;
 using Unity.Entities;
 
+public struct BossWeaponReadContext
+{
+    public CombatMyEffects Effects;
+    public int MeleeBaseDmg;
+    public float MeleeCooldown;
+    public bool MeleeIsMiningTool;
+    public bool MeleeWorking;
+    public int RangedBaseDmg;
+    public float RangedCooldown;
+    public bool RangedWorking;
+}
+
 public static class AICombatArms
 {
     public const int BareHandBaseDamage = 10;
@@ -142,17 +154,36 @@ public static class AICombatArms
         return res;
     }
 
-    // the target's damage reduction (R11) as the pick reckons through it
-    internal static CombatDealtIn ReductionOf(World server, AICombatSense.Foe foe)
+    // Reads target DamageReductionCD into CombatDealtIn (single source across melee pick, boss combat, and summon gates).
+    private static void FillReduction(World server, Entity target, ref CombatDealtIn di)
     {
-        var di = new CombatDealtIn { CapWindow = foe != null && AICombatCommit.HasCapWindow(foe.Id.ToString()) };   // 2d-1a (제안 14): capped charger's swing at its window value
         try
         {
             var em = server.EntityManager;
-            if (foe != null && em.Exists(foe.E) && em.HasComponent<DamageReductionCD>(foe.E))
-            { var dr = em.GetComponentData<DamageReductionCD>(foe.E); di.HasReduction = true; di.Reduction = dr.reduction; di.MaxPerHit = dr.maxDamagePerHit; di.MinPerHit = dr.minDamagePerHit; }
+            if (target != Entity.Null && em.Exists(target) && em.HasComponent<DamageReductionCD>(target))
+            {
+                var dr = em.GetComponentData<DamageReductionCD>(target);
+                di.HasReduction = true;
+                di.Reduction = dr.reduction;
+                di.MaxPerHit = dr.maxDamagePerHit;
+                di.MinPerHit = dr.minDamagePerHit;
+            }
         }
         catch { }
+    }
+
+    internal static CombatDealtIn ReductionOf(World server, Entity target, bool capWindow = false)
+    {
+        var di = new CombatDealtIn { CapWindow = capWindow };
+        FillReduction(server, target, ref di);
+        return di;
+    }
+
+    // the target's damage reduction (R11) as the pick reckons through it
+    internal static CombatDealtIn ReductionOf(World server, AICombatSense.Foe foe)
+    {
+        var di = new CombatDealtIn { CapWindow = foe != null && AICombatCommit.HasCapWindow(foe.Id.ToString()) };
+        FillReduction(server, foe != null ? foe.E : Entity.Null, ref di);
         return di;
     }
 
@@ -343,6 +374,21 @@ public static class AICombatArms
         }
         return res;
     }
+    // every ranged weapon of the game that is a candidate and stays after a shot (Core/AICombatFire RangedOk, Stays); made once
+    static List<string> _shootable;
+    internal static List<string> Shootable(World server)
+    {
+        if (_shootable != null) return _shootable;
+        var l = new List<string>();
+        foreach (ObjectID id in Enum.GetValues(typeof(ObjectID)))
+        {
+            var info = id == ObjectID.None ? null : PugDatabase.GetObjectInfo(id, 0);
+            if (info == null || info.objectType != ObjectType.RangeWeapon) continue;
+            var a = RangedKind(server, id, 0, ObjectType.RangeWeapon.ToString());
+            if (AICombatFire.Stays(a.MaxDurability, info.rarity == Rarity.Legendary) && AICombatFire.RangedOk(a, out _)) l.Add(id.ToString());
+        }
+        return _shootable = l;
+    }
     static CombatRangedArm RangedKind(World server, ObjectID id, int variation, string type)
     {
         if (_rangedKind.TryGetValue((id, variation), out var c)) return c;
@@ -411,7 +457,9 @@ public static class AICombatArms
         arm = default;
         var arms = ReadRanged(server, player);
         var P = CombatScriptParams.Default;
-        int k = AICombatFire.PickRanged(arms, P, out string pw, notSlot);
+        CombatMyEffects me = default;
+        try { me = AICombatRules.MyEffects(server, player, UnityEngine.Time.realtimeSinceStartup); } catch { }
+        int k = AICombatFire.PickRanged(arms, in me, P, out string pw, notSlot);
         AIPlayerSpikeMod.Log($"COMBAT-SCRIPT weapon fight=#{st.FightN} ranged={(k >= 0 ? $"slot{arms[k].Slot}:{arms[k].Id}" : "none")} why={why} pick='{pw}' candidates=[{AICombatFire.RangedText(arms, P)}]");
         if (k < 0) return -1;
         arm = arms[k];
@@ -421,14 +469,102 @@ public static class AICombatArms
     public static int PickRangedQuiet(World server, Entity player, int notSlot)
     {
         var arms = ReadRanged(server, player);
-        int k = AICombatFire.PickRanged(arms, CombatScriptParams.Default, out _, notSlot);
+        CombatMyEffects me = default;
+        try { me = AICombatRules.MyEffects(server, player, UnityEngine.Time.realtimeSinceStartup); } catch { }
+        int k = AICombatFire.PickRanged(arms, in me, CombatScriptParams.Default, out _, notSlot);
         return k >= 0 ? arms[k].Slot : -1;
     }
-    // the item now in a slot as a ranged arm (Read false: not a RangeWeapon item there)
+    // Direct O(1) single-slot ranged arm read without full bag list allocation (Read false when not a distance weapon).
     public static CombatRangedArm RangedAt(World server, Entity player, int slot)
     {
-        foreach (var a in ReadRanged(server, player)) if (a.Slot == slot) return a;
-        return default;
+        if (server == null || !server.IsCreated || slot < 0) return default;
+        var em = server.EntityManager;
+        if (!em.Exists(player) || !em.HasBuffer<ContainedObjectsBuffer>(player)) return default;
+        var buf = em.GetBuffer<ContainedObjectsBuffer>(player, true);
+        int end = AIBody.MainEnd(em, player, buf.Length);
+        if (slot >= end) return default;
+        var it = buf[slot];
+        if (it.objectID == ObjectID.None) return default;
+        var info = PugDatabase.GetObjectInfo(it.objectID, it.variation);
+        if (info == null) return default;
+        string type = info.objectType.ToString();
+        if (!AIHandCapabilities.IsDistanceWeapon(type)) return default;
+        var a = RangedKind(server, it.objectID, it.variation, type);
+        a.Slot = slot;
+        a.Broken = PlayerController.ItemIsBroken(it.objectData);
+        a.Durability = it.amount;
+        if (AIVitals.WeaponData(server, it.objectID, out int dmg, out float cd, it.variation)) { a.Damage = dmg; if (cd > 0f) a.Cooldown = cd; }
+        return a;
+    }
+
+    // Reads cached player condition effects and O(1) direct melee/ranged slot data for boss combat DPS evaluation.
+    public static BossWeaponReadContext ReadBossWeaponContext(World server, Entity player, int meleeSlot, int rangedSlot, float now)
+    {
+        var ctx = new BossWeaponReadContext();
+        if (server == null || !server.IsCreated || player == Entity.Null) return ctx;
+        try { ctx.Effects = AICombatRules.MyEffects(server, player, now); }
+        catch { ctx.Effects = default; }
+
+        try
+        {
+            var em = server.EntityManager;
+            if (!em.Exists(player) || !em.HasBuffer<ContainedObjectsBuffer>(player)) return ctx;
+            var buf = em.GetBuffer<ContainedObjectsBuffer>(player, true);
+
+            if (meleeSlot >= 0 && meleeSlot < buf.Length)
+            {
+                var it = buf[meleeSlot];
+                if (it.objectID != ObjectID.None && !PlayerController.ItemIsBroken(it.objectData))
+                {
+                    var info = PugDatabase.GetObjectInfo(it.objectID, it.variation);
+                    if (info != null)
+                    {
+                        string type = info.objectType.ToString();
+                        if (AICombatDecide.MeleeArm(type, false)
+                            && AIVitals.WeaponData(server, it.objectID, out int dmg, out float cd, it.variation)
+                            && dmg > 0)
+                        {
+                            int maxDur = AIGearState.MaxDurability(it);
+                            ctx.MeleeBaseDmg = AIGearWear.WeaponDamage(dmg, it.amount, maxDur);
+                            ctx.MeleeCooldown = cd > 0f ? cd : AIMotion.CooldownOf(it.objectID);
+                            ctx.MeleeIsMiningTool = AIHandCapabilities.IsMiningTool(type);
+                            ctx.MeleeWorking = ctx.MeleeBaseDmg > 0;
+                        }
+                    }
+                }
+            }
+
+            if (rangedSlot >= 0 && rangedSlot < buf.Length)
+            {
+                var it = buf[rangedSlot];
+                if (it.objectID != ObjectID.None && !PlayerController.ItemIsBroken(it.objectData))
+                {
+                    var info = PugDatabase.GetObjectInfo(it.objectID, it.variation);
+                    if (info != null)
+                    {
+                        string type = info.objectType.ToString();
+                        if (AIHandCapabilities.IsDistanceWeapon(type))
+                        {
+                            var a = RangedKind(server, it.objectID, it.variation, type);
+                            a.Slot = rangedSlot;
+                            a.Broken = false;
+                            a.Durability = it.amount;
+                            if (AICombatFire.RangedOk(in a, out _) && !AICombatFire.Worn(in a, CombatScriptParams.Default)
+                                && AIVitals.WeaponData(server, it.objectID, out int dmg, out float cd, it.variation)
+                                && dmg > 0)
+                            {
+                                ctx.RangedBaseDmg = AIGearWear.WeaponDamage(dmg, it.amount, a.MaxDurability);
+                                ctx.RangedCooldown = cd > 0f ? cd : a.Cooldown;
+                                ctx.RangedWorking = ctx.RangedBaseDmg > 0;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        catch { }
+
+        return ctx;
     }
 
     // Read-only lookup for the strongest unbroken single-tile mining tool (Sledge excluded) usable without displacing kept weapon slots.
@@ -488,6 +624,29 @@ public static class AICombatArms
         return true;
     }
 
+    private static List<CombatSlotItem> ReadHotbarSlots(DynamicBuffer<ContainedObjectsBuffer> buf)
+    {
+        var bar = new List<CombatSlotItem>(10);
+        for (int i = 0; i < 10 && i < buf.Length; i++)
+        {
+            var it = new CombatSlotItem { Empty = buf[i].objectID == ObjectID.None };
+            if (!it.Empty)
+            {
+                var info = PugDatabase.GetObjectInfo(buf[i].objectID, buf[i].variation);
+                string type = info != null ? info.objectType.ToString() : "";
+                it.Arm = info != null && (AIHandCapabilities.IsHandTool(type, buf[i].objectID.ToString()) || AICombatDecide.DamagingTool(type));
+                it.Weapon = info != null && AIHandCapabilities.IsWeapon(type);
+                it.Gear = info != null && AIHandCapabilities.IsGearKind(type);
+                it.Broken = PlayerController.ItemIsBroken(buf[i].objectData);
+            }
+            bar.Add(it);
+        }
+        return bar;
+    }
+
+    private static void NoteSlotSwap(int hot, ContainedObjectsBuffer a, int from, ContainedObjectsBuffer b)
+        => AIMaintenance.NoteSwap(hot, a, from, b);
+
     // ---- one bag slot into the hotbar, as a player drags it (the slots' contents are swapped, the way AIBody's weapon swap
     // does): the slot is Core's AICombatDecide.HotbarRoom (prefer → empty → last plain slot → last broken weapon / tool;
     // never keep / keep2, the held slot or gear). A hotbar slot is returned as it is. -1: no room.
@@ -500,28 +659,71 @@ public static class AICombatArms
         var buf = em.GetBuffer<ContainedObjectsBuffer>(player);
         if (from >= buf.Length || buf[from].objectID == ObjectID.None) return -1;
         int held = AIBody.HeldHotbarSlot(em, player);
-        // 검수 S4 / S5: the choice is Core's (AICombatDecide.HotbarRoom); here only the slots are read
-        var bar = new List<CombatSlotItem>(10);
-        for (int i = 0; i < 10 && i < buf.Length; i++)
-        {
-            var it = new CombatSlotItem { Empty = buf[i].objectID == ObjectID.None };
-            if (!it.Empty)
-            {
-                var info = PugDatabase.GetObjectInfo(buf[i].objectID, buf[i].variation);
-                string type = info != null ? info.objectType.ToString() : "";
-                it.Arm = info != null && (AIHandCapabilities.IsHandTool(type, buf[i].objectID.ToString()) || AICombatDecide.DamagingTool(type));
-                it.Gear = info != null && AIHandCapabilities.IsGearKind(type);
-                it.Broken = PlayerController.ItemIsBroken(buf[i].objectData);
-            }
-            bar.Add(it);
-        }
+        var bar = ReadHotbarSlots(buf);
         int hot = AICombatDecide.HotbarRoom(bar, keep, keep2, held, prefer);
         if (hot < 0) return -1;
         var a = buf[hot]; var b = buf[from];
         AIQuickStack.SwapSlots(em, player, buf, hot, from);
-        AIMaintenance.NoteSwap(hot, a, from, b);
+        NoteSlotSwap(hot, a, from, b);
         swap = $"moved {b.objectID} from bag slot {from} into hotbar slot {hot} ({(a.objectID == ObjectID.None ? "it was empty" : a.objectID + " went to slot " + from)})";
         return hot;
+    }
+
+    // Moves a bag food slot into a temporarily borrowed hotbar slot when HotbarRoom finds no room.
+    public static int ToHotbarTempEat(World server, Entity player, int from, int keep, int keep2, out InventoryStamp displacedStamp, out string swap)
+    {
+        displacedStamp = default;
+        swap = "";
+        if (server == null || !server.IsCreated) return -1;
+        var em = server.EntityManager;
+        if (from < 0 || !em.Exists(player) || !em.HasBuffer<ContainedObjectsBuffer>(player)) return -1;
+        if (from < 10) return from;
+        var buf = em.GetBuffer<ContainedObjectsBuffer>(player);
+        if (from >= buf.Length || buf[from].objectID == ObjectID.None) return -1;
+        int held = AIBody.HeldHotbarSlot(em, player);
+        var bar = ReadHotbarSlots(buf);
+        int hot = AICombatDecide.HotbarTempEatRoom(bar, keep, keep2, held);
+        if (hot < 0) return -1;
+        var a = buf[hot]; var b = buf[from];
+        displacedStamp = AIInventory.Stamp(a);
+        AIQuickStack.SwapSlots(em, player, buf, hot, from);
+        NoteSlotSwap(hot, a, from, b);
+        swap = $"temp-eat {b.objectID} bag{from}<->hot{hot} ({a.objectID})";
+        return hot;
+    }
+
+    // Read-only hotbar staging check matching ToHotbar and ToHotbarTempEat slot protection.
+    public static bool CanStageToHotbar(World server, Entity player, int from, int keep, int keep2 = -1)
+    {
+        if (server == null || !server.IsCreated || from < 0) return false;
+        if (from < 10) return true;
+        var em = server.EntityManager;
+        if (!em.Exists(player) || !em.HasBuffer<ContainedObjectsBuffer>(player)) return false;
+        var buf = em.GetBuffer<ContainedObjectsBuffer>(player, true);
+        if (from >= buf.Length || buf[from].objectID == ObjectID.None) return false;
+        int held = AIBody.HeldHotbarSlot(em, player);
+        var bar = ReadHotbarSlots(buf);
+        return AICombatDecide.HotbarRoom(bar, keep, keep2, held, -1) >= 0
+            || AICombatDecide.HotbarTempEatRoom(bar, keep, keep2, held) >= 0;
+    }
+
+    // Restores a temporarily displaced hotbar item after verifying both slots via InventoryStamp.
+    public static bool RestoreTempEatSlot(World server, Entity player, int hotbarSlot, int bagSlot, in InventoryStamp expectedDisplaced, ObjectID foodId, int foodVar, out string note)
+    {
+        note = "";
+        if (server == null || !server.IsCreated) { note = "no-world"; return false; }
+        var em = server.EntityManager;
+        if (player == Entity.Null || !em.Exists(player) || !em.HasBuffer<ContainedObjectsBuffer>(player)) { note = "no-player"; return false; }
+        var buf = em.GetBuffer<ContainedObjectsBuffer>(player);
+        if (hotbarSlot < 0 || hotbarSlot >= 10 || hotbarSlot >= buf.Length || bagSlot < 10 || bagSlot >= buf.Length) { note = "slot-range"; return false; }
+        var curBag = AIInventory.Stamp(buf[bagSlot]);
+        var curHot = AIInventory.Stamp(buf[hotbarSlot]);
+        if (!AICombatDecide.TempEatRestoreOk(curBag, expectedDisplaced, curHot, (int)foodId, foodVar, out string why)) { note = why; return false; }
+        var a = buf[hotbarSlot]; var b = buf[bagSlot];
+        AIQuickStack.SwapSlots(em, player, buf, hotbarSlot, bagSlot);
+        NoteSlotSwap(hotbarSlot, a, bagSlot, b);
+        note = $"restored {(ObjectID)expectedDisplaced.Id} bag{bagSlot}->hot{hotbarSlot}";
+        return true;
     }
 
     // ---- the eat (the user's no-waste rule): the healing foods on hand, one entry per kind (its first slot, hotbar first),
@@ -537,34 +739,75 @@ public static class AICombatArms
         var buf = em.GetBuffer<ContainedObjectsBuffer>(player, true);
         int end = AIBody.MainEnd(em, player, buf.Length);
         bool poisoned = IsPoisonedHealingReduced(server, player);
-        var seen = new HashSet<long>();
+        var seenIdx = new Dictionary<long, int>();
         for (int k = 0; k < end; k++)
         {
             var it = buf[k];
             if (it.objectID == ObjectID.None) continue;
             long key = ((long)it.objectID << 16) | (uint)(it.variation & 0xffff);
-            if (seen.Contains(key)) continue;
+            if (seenIdx.TryGetValue(key, out int existingIdx))
+            {
+                if (existingIdx >= 0)
+                {
+                    var prev = res[existingIdx];
+                    prev.Amount += Math.Max(1, it.amount);
+                    res[existingIdx] = prev;
+                }
+                continue;
+            }
             var info = PugDatabase.GetObjectInfo(it.objectID, it.variation);
-            if (info == null || info.objectType != ObjectType.Eatable) continue;
-            seen.Add(key);
-            // 재확인 S7: the conditions the game gives on eating — raw: the food's conditionData; cooked: Core's
-            // CookedConditions over the dish and its two ingredients (GameConds). Not readable → left out, said once.
+            if (info == null || info.objectType != ObjectType.Eatable) { seenIdx[key] = -1; continue; }
             var conds = GameConds(server, player, it.objectID, it.variation, out string skip);
-            if (conds == null) { if (_skipSaid.Add(it.objectID + ":" + it.variation)) AIPlayerSpikeMod.Log($"COMBAT-SCRIPT eat food {it.objectID}:{it.variation} left out of the eat candidates: {skip}"); continue; }
+            if (conds == null)
+            {
+                seenIdx[key] = -1;
+                if (_skipSaid.Add(it.objectID + ":" + it.variation)) AIPlayerSpikeMod.Log($"COMBAT-SCRIPT eat food {it.objectID}:{it.variation} left out of the eat candidates: {skip}");
+                continue;
+            }
             bool hot = false, hurts = false;
             foreach (var c in conds)
             {
                 if ((c.id == "HealOverTime" || c.id == "HealOverTimePercentage") && c.value > 0) hot = true;
                 if (c.value < 0 && (c.id == "HealthAddition" || c.id == "HealthAdditionPercentage" || c.id == "HealOverTime")) hurts = true;
             }
-            if (hurts) continue;
+            if (hurts) { seenIdx[key] = -1; continue; }
             int heal = AICombatDecide.FoodHeal(conds, maxHp, effectivenessPct, CombatScriptParams.Default.EatHotExtraTicks, poisoned);
-            if (heal <= 0) continue;
-            // 재검수 N2: a drink that heals and fills no hunger (HeartberrySoda, DistilledSlime) is a potion too
-            res.Add(new CombatFood { Slot = k, Id = it.objectID.ToString(), Variation = it.variation, Heal = heal, HealsOverTime = hot,
-                Medicine = StepHealRule.IsMedicine(it.objectID.ToString(), true, AIFood.HungerAdd(server, it.objectID, it.variation)) });
+            if (heal <= 0) { seenIdx[key] = -1; continue; }
+            seenIdx[key] = res.Count;
+            res.Add(new CombatFood
+            {
+                Slot = k,
+                Id = it.objectID.ToString(),
+                Variation = it.variation,
+                Heal = heal,
+                HealsOverTime = hot,
+                Medicine = StepHealRule.IsMedicine(it.objectID.ToString(), true, AIFood.HungerAdd(server, it.objectID, it.variation)),
+                Amount = Math.Max(1, it.amount),
+            });
         }
         return res;
+    }
+
+    // Returns remaining seconds on the shared healing potion cooldown timer, or 0 when ready/unavailable.
+    public static float HealingPotionCooldownLeft(World server, Entity player)
+    {
+        if (server == null || !server.IsCreated || player == Entity.Null) return 0f;
+        try
+        {
+            if (!AIMotion.TryServerTick(server, out var tick)) return 0f;
+            uint rate = AIMotion.TickRate(server);
+            if (rate == 0) return 0f;
+            var em = server.EntityManager;
+            if (!em.Exists(player) || !em.HasBuffer<SyncedPlayerSharedCooldownTimersCD>(player)) return 0f;
+            var b = em.GetBuffer<SyncedPlayerSharedCooldownTimersCD>(player, true);
+            int idx = (int)SyncedSharedCooldownType.HealingPotion;
+            if (idx < 0 || idx >= b.Length) return 0f;
+            var t = b[idx].cooldown;
+            if (!t.isRunning) return 0f;
+            int rem = (int)t.targetTicks - t.GetElapsedTicks(tick);
+            return rem > 0 ? rem / (float)rate : 0f;
+        }
+        catch { return 0f; }
     }
     // Returns true when live Poisoned reduces all healing (instant and over-time) to 25% without poison immunity.
     public static bool IsPoisonedHealingReduced(World server, Entity player)

@@ -218,6 +218,7 @@ public static partial class AIShare
         int d = (int)Math.Round(math.distance(pos.xz, new float2(bx, by)));
         if (BaseAt(pos.x, pos.z, out var sb) && !sb.Main) r.Where = $"전초기지 {sb.Id} {(int)Math.Round(math.distance(pos.xz, new float2(sb.X, sb.Y)))}칸";
         else r.Where = AIShareBases.InBase(AIShareBases.Main(SharedBases()), pos.x, pos.z, AIShareBases.WordsRadius) ? $"기지 {d}칸" : $"기지 밖 {d}칸";   // K2a (R7): the one base judgement
+        r.X = pos.x; r.Y = pos.z; r.HasPos = true;
         r.Wheres.AddRange(st.KeepsWheresAhead());   // a held plan's places too: another member's idle sort leaves them
         if (_hostStore.TryGetValue(a.Name ?? "", out var host) && g != null && ReferenceEquals(host.Goal, g)) foreach (var next in host.Next) r.Wheres.Add(AIStoreRoute.WhereOf(next));   // the host store's chests after this one
         r.GoalWhere = g != null && g.IsReal ? (g.kind == GoalKind.Smelt ? AISmelt.ActiveStationKeyOrGoal(g) : g.where ?? "") : "";

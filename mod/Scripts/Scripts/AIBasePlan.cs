@@ -125,6 +125,12 @@ public static partial class AIBasePlan
                 if (_set != null) TestJudge(m == "" ? null : m); else AIPlayerSpikeMod.Reply("[시험용] 기지 설계 판단 안 함: base-plan.json이 새 버전이라 읽지 않음");
             }
             AIBaseTidyRun.TellUntold();
+            if (on && _set != null && _farmExpandPending && AIBase.BasesLoaded(_world))
+            {
+                _farmExpandPending = false;
+                var el = LookNow();
+                SignalLook(server, _set.Find(el.BaseId), el, SignalNow.FarmKey);
+            }
             if (on && _set != null && now >= _lookAt && AIBase.BasesLoaded(_world))
             {
                 _lookAt = now + LookSec;
@@ -149,6 +155,10 @@ public static partial class AIBasePlan
                     // B10 (4.2): the farm plan's triggers — F1 · F2 · F6 (the seeds and blocks the members have now)
                     try { _brain.FarmLook(rec, l, () => FarmSeenNow(server), NowMs, () => FirstFarmSoil(server, rec), UnixSec); }
                     catch (Exception e) { AIPlayerSpikeMod.LogError("baseplan: farm look failed", e); }
+                    try { _brain.FarmDeepLook(rec, l, NowMs, UnixSec, () => FirstFarmSoil(server, rec), AIHubPolicyGame.HubOn); }
+                    catch (Exception e) { AIPlayerSpikeMod.LogError("baseplan: farm deep look failed", e); }
+                    try { FarmExpandDoneLook(server, rec, l); }
+                    catch (Exception e) { AIPlayerSpikeMod.LogError("baseplan: farm expand done look failed", e); }
                 }
                 bool changed = _brain.TakeChanged();                 // review-b8a 꼭 1: open dig jobs of another point stopped (B8b: or a gear release)
                 if (clearedPrefs > 0 || prefStamped || (rec != null && (rec.AreaRev != rev || changed))) Save(null);   // the record's area_rev taken to this session's (P4 not needed)
@@ -166,6 +176,8 @@ public static partial class AIBasePlan
         AttachWidenHooks();
         EnterPlacementSession();
         _set = null; _loaded = false; _retryAt = 0; _lookAt = 0;
+        ResetFarmDeepSavedApplied();
+        Writes.OnSaved = OnPlanSaved;
         EnterJudgeSession();
         if (!_brain.Registered) AIPlayerSpikeMod.LogError("baseplan: base_plan · farm_plan not registered on the world's runner", null);
         Log($"world {w}: base design on{(On ? "" : " (test command, baseplan.off)")}{(DigOn ? "" : " · digging off (baseplan-dig.off)")}");
@@ -227,6 +239,7 @@ public static partial class AIBasePlan
         Writes.FlushPending();
         if (letRequestGo) ReleaseJudgeRequest();
         _brain = null; _world = null; _set = null; _loaded = false; _used = false; _pendingJudge = null;
+        ResetFarmDeepSavedApplied();
         LeaveJudgeSession();
         _gearAt = 0;
         LeaveWidenSession();
@@ -255,6 +268,7 @@ public static partial class AIBasePlan
         _load = AIBasePlanStore.TryLoad(path, Files(), out _set, warnings);
         if (_load == AIBasePlanStore.Load.Unreadable) { _retryAt = now + ReadRetrySec; return false; }
         _loaded = true;
+        SeedFarmDeepSavedApplied(_set);
         foreach (var w in warnings) Log(w);
         Log(_load == AIBasePlanStore.Load.Future ? $"read {path}: a newer version — not judged, never written over"
             : $"read {path}: {_set.Bases.Count} base(s){(_load == AIBasePlanStore.Load.None ? " (none yet)" : _load == AIBasePlanStore.Load.Bad ? " (broken: kept as .bad, starts empty)" : "")}");

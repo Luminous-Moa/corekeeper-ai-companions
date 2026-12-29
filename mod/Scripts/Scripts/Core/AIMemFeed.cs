@@ -493,6 +493,94 @@ public sealed class AIMemFeed : IExpSink
         }
     }
 
+    public void SeenOne(string name, int id, long utc)
+    {
+        if (id == 0 || string.IsNullOrEmpty(name)) return;
+        Known("seen", new[] { name }, new[] { id }, utc);
+    }
+
+    public void Fought(string name, int id, long utc)
+    {
+        if (id == 0 || string.IsNullOrEmpty(name)) return;
+        Known("fought", new[] { name }, new[] { id }, utc);
+    }
+
+    public void Pattern(string key, long utc)
+    {
+        if (string.IsNullOrEmpty(key)) return;
+        Known("pattern", new[] { key }, null, utc, "creature_pattern");
+    }
+
+    public void Variant(string key, long utc)
+    {
+        if (string.IsNullOrEmpty(key)) return;
+        Known("variant", new[] { key }, null, utc, "creature_variant");
+    }
+
+    // Syncs persisted creature experience grants on attach idempotently (writer thread inserts only missing grants).
+    public void ExperienceSync(
+        IList<(int id, long t)> seenEntries,
+        IList<(int id, long t)> fought,
+        IList<(string key, long t)> patterns,
+        IList<(string key, long t)> variants,
+        Func<int, string> name,
+        HashSet<int> seen,
+        HashSet<int> foughtSet,
+        HashSet<string> patternsSet,
+        HashSet<string> variantsSet)
+    {
+        var rec = new AIMemExpSync { Member = Member };
+        if (seenEntries != null)
+        {
+            for (int k = 0; k < seenEntries.Count; k++)
+            {
+                var x = seenEntries[k];
+                if (x.id <= 0) continue;
+                seen.Add(x.id);
+                rec.Seen.Add((name(x.id), x.id, x.t));
+            }
+        }
+        if (fought != null)
+        {
+            for (int k = 0; k < fought.Count; k++)
+            {
+                var x = fought[k];
+                if (x.id <= 0) continue;
+                foughtSet.Add(x.id);
+                rec.Fought.Add((name(x.id), x.id, x.t));
+                if (seen.Add(x.id)) rec.Seen.Add((name(x.id), x.id, x.t));
+            }
+        }
+        if (patterns != null)
+        {
+            for (int k = 0; k < patterns.Count; k++)
+            {
+                var x = patterns[k];
+                if (string.IsNullOrEmpty(x.key)) continue;
+                patternsSet.Add(x.key);
+                rec.Patterns.Add((x.key, x.t));
+                if (AICreaturePatternKey.TryParsePattern(x.key, out int cid, out _) && seen.Add(cid))
+                    rec.Seen.Add((name(cid), cid, x.t));
+            }
+        }
+        if (variants != null)
+        {
+            for (int k = 0; k < variants.Count; k++)
+            {
+                var x = variants[k];
+                if (string.IsNullOrEmpty(x.key)) continue;
+                variantsSet.Add(x.key);
+                rec.Variants.Add((x.key, x.t));
+                if (AICreaturePatternKey.TryParseVariant(x.key, out int cid, out _, out _) && seen.Add(cid))
+                    rec.Seen.Add((name(cid), cid, x.t));
+            }
+        }
+        if (rec.Seen.Count == 0 && rec.Fought.Count == 0 && rec.Patterns.Count == 0 && rec.Variants.Count == 0) return;
+        var b = Batch("exp_sync", out bool own);
+        b.Add(rec);
+        Done(b, own);
+    }
+
     // A game-knowledge catalog version (stage C): a shared batch of its own (no member), imported by the writer thread
     // from the package file (AIMemCatalogImport). The accepted number, 0 when the writer drops it.
     public static long PostCatalog(AIMemWriter w, AIMemCatalogImport package)

@@ -22,6 +22,7 @@ public static partial class AIPlanner
     internal static void ResetCoop()
     {
         _coopBoard.Clear();
+        _mentionWake.Clear();
         _coopExpireNextAt = 0f;
         _ansCoopTxn = null;
         foreach (var a in AIAgent.All)
@@ -31,6 +32,8 @@ public static partial class AIPlanner
             {
                 st.CoopAlert.Clear();
                 st.CoopNotices.Clear();
+                st.ItemReceived.Clear();
+                st.LightweightWake.Clear();
                 st._coopNextAt = 0f;
             }
         }
@@ -40,12 +43,15 @@ public static partial class AIPlanner
     {
         if (string.IsNullOrEmpty(memberId)) return;
         _coopBoard.OnMemberLeft(memberId, now);
+        _mentionWake.OnMemberLeftHold(memberId);
         var a = AIAgent.ById(memberId);
         var st = a != null ? a.Peek<State>(AISlot.Planner) : null;
         if (st != null)
         {
             st.CoopAlert.Clear();
             st.CoopNotices.Clear();
+            st.ItemReceived.Clear();
+            st.LightweightWake.Clear();
             st._coopNextAt = 0f;
         }
         AIPlayerSpikeMod.Log($"COOP: member left cleaned up ({memberId})");
@@ -161,6 +167,11 @@ public static partial class AIPlanner
         switch (notice.Kind)
         {
             case "down": return actor + " 쓰러짐";
+            case "straggle":
+                string tail = !string.IsNullOrEmpty(notice.Detail)
+                    ? $"({notice.Dist}칸, {notice.Detail})"
+                    : notice.Dist > 0 ? $"({notice.Dist}칸)" : "";
+                return actor + " 동행에서 멀리 떨어짐" + tail;
             case "near_arrival": return actor + " 근처 도착";
             default: return actor + " 진행 상태 변경";
         }
@@ -174,29 +185,106 @@ public static partial class AIPlanner
             if (ev.EventKind != "progress" && !SupersededCoopAlert(ev, memberId)) pending.Add(ev);
         if (notices != null)
         {
+            string targetReqId = null;
             foreach (var notice in notices)
             {
                 string id = notice.RequestId;
-                // Only the first priority row is guaranteed to fit the team budget.
-                if (pending.Exists(e => e.RequestId == id)) break;
+                if (targetReqId == null)
+                {
+                    var req0 = _coopBoard.FindRequest(id);
+                    if (req0 == null || req0.IsClosed) continue;
+                    targetReqId = id;
+                }
+                else if (!string.Equals(id, targetReqId, StringComparison.Ordinal))
+                {
+                    continue;
+                }
                 var req = _coopBoard.FindRequest(id);
                 if (req == null || req.IsClosed) continue;
                 string actor = MemberNameOf(notice.ActorId);
                 string text = "[" + id + "] " + CoopNoticeReason(notice, actor);
                 CoopAlertEvent progress = null;
                 foreach (var ev in old)
-                    if (ev.EventKind == "progress" && ev.RequestId == id && ev.Text == text)
-                    { progress = ev; break; }
-                pending.Add(progress ?? new CoopAlertEvent
                 {
-                    RequestId = id, Kind = req.Kind, EventKind = "progress",
-                    ActorId = notice.ActorId, ActorName = actor, Text = text,
-                    CreatedAt = now, NotifyAt = now, TimelineSeq = AITimelineSeq.Next()
-                });
-                break;
+                    if (ev.EventKind == "progress"
+                        && string.Equals(ev.RequestId, id, StringComparison.Ordinal)
+                        && string.Equals(ev.ActorId, notice.ActorId, StringComparison.Ordinal)
+                        && string.Equals(ev.NoticeKind, notice.Kind, StringComparison.Ordinal))
+                    {
+                        progress = ev;
+                        break;
+                    }
+                }
+                if (progress != null)
+                {
+                    progress.Text = text;
+                    pending.Add(progress);
+                }
+                else
+                {
+                    pending.Add(new CoopAlertEvent
+                    {
+                        RequestId = id, Kind = req.Kind, EventKind = "progress", NoticeKind = notice.Kind,
+                        ActorId = notice.ActorId, ActorName = actor, Text = text,
+                        CreatedAt = now, NotifyAt = now, TimelineSeq = AITimelineSeq.Next()
+                    });
+                }
             }
         }
         S.CoopAlert.ReplacePending(pending);
+    }
+
+    private static EscortActivityMember ReadEscortActivityMember(World server, string id)
+    {
+        var m = new EscortActivityMember { MemberId = id ?? "" };
+        if (string.IsNullOrEmpty(id)) return m;
+        try
+        {
+            var agent = AIAgent.ById(id);
+            if (agent == null || !AIPlayerSpikeMod.IsJoined(agent)) return m;
+            if (!TryReadMemberSpatial(server, id, out float3 pos, out bool alive)) return m;
+            m.Alive = alive;
+            m.HasPos = true;
+            m.X = pos.x;
+            m.Y = pos.z;
+            m.InBase = AIShare.InSharedBase((int)math.round(pos.x), (int)math.round(pos.z));
+            if (!alive) return m;
+            using (AIAgent.Enter(agent))
+            {
+                m.InCombat = AIBrain.InCombatNow;
+                var goal = AIGoals.Goal;
+                if (goal != null && goal.IsReal)
+                {
+                    m.GoalVerb = AIGoalKinds.Of(goal.kind)?.WireName ?? "";
+                    if (goal.kind == GoalKind.Follow)
+                        m.FollowingId = ResolveMemberId(goal.where) ?? "";
+                }
+            }
+        }
+        catch (Exception e) { AIPlayerSpikeMod.LogError("coop: escort activity lookup failed", e); }
+        return m;
+    }
+
+    private static void RefreshEscortActivities(World server, float now)
+    {
+        if (server == null || !server.IsCreated) return;
+        try
+        {
+            var requests = _coopBoard.Requests;
+            for (int i = 0; i < requests.Count; i++)
+            {
+                var req = requests[i];
+                if (req.State != CoopState.Active || req.Kind != CoopKind.Escort) continue;
+                var partners = req.Partners();
+                var members = new List<EscortActivityMember>(1 + partners.Count);
+                members.Add(ReadEscortActivityMember(server, req.ById));
+                for (int p = 0; p < partners.Count; p++)
+                    members.Add(ReadEscortActivityMember(server, partners[p]));
+                if (AICoopBoard.IsEscortActivityLive(members))
+                    _coopBoard.TouchEscortActivity(req.Id, now);
+            }
+        }
+        catch (Exception e) { AIPlayerSpikeMod.LogError("coop: escort activity refresh failed", e); }
     }
 
     internal static void TickCoop(World server, Entity player, float now)
@@ -207,6 +295,7 @@ public static partial class AIPlanner
         if (now >= _coopExpireNextAt)
         {
             _coopExpireNextAt = now + CoopExpireIntervalSeconds;
+            RefreshEscortActivities(server, now);
             _coopBoard.TickExpire(now, CollectOnlineIds());
         }
 
@@ -318,6 +407,8 @@ public static partial class AIPlanner
         int completed = _coopBoard.OnItemDelivered(fromId, fromName, toId, itemId, count, now, seq);
         if (completed > 0)
             AIPlayerSpikeMod.Log($"COOP {fromName}: auto-completed {completed} help request(s) via give {itemId}x{count} -> {MemberNameOf(toId)}");
+        else
+            OnItemReceived(fromId, fromName, toId, itemId, count, now);
         AIAgent toAgent = AIAgent.ById(toId);
         if (toAgent != null)
         {
@@ -476,13 +567,24 @@ public static partial class AIPlanner
     {
         if (string.IsNullOrEmpty(id)) return;
         _coopBoard.OnMemberDown(id, now);
+        HashSet<string> activeCoopPeers = null;
         foreach (var req in _coopBoard.Requests)
         {
             if (req.State != CoopState.Active) continue;
-            if (req.ById != id && !req.IsPartner(id)) continue;
+            bool isRequester = string.Equals(req.ById, id, StringComparison.Ordinal);
+            bool isPartner = req.IsPartner(id);
+            if (!isRequester && !isPartner) continue;
+            if (activeCoopPeers == null) activeCoopPeers = new HashSet<string>(StringComparer.Ordinal);
+            if (isPartner && !isRequester) activeCoopPeers.Add(req.ById);
             WakeCoopTick(req.ById, id);
-            foreach (var pid in req.Partners()) WakeCoopTick(pid, id);
+            bool sharePartnerDown = isRequester || req.Kind == CoopKind.Escort;
+            foreach (var pid in req.Partners())
+            {
+                if (sharePartnerDown && !string.Equals(pid, id, StringComparison.Ordinal)) activeCoopPeers.Add(pid);
+                WakeCoopTick(pid, id);
+            }
         }
+        NotifyPeersBossDown(id, MemberNameOf(id), now, activeCoopPeers);
     }
 
     internal static void OnCoopRevived(string id, float now)
@@ -526,44 +628,38 @@ public static partial class AIPlanner
 
     private static void OnCoopPeerLeftHold(string memberId)
     {
-        if (!string.IsNullOrEmpty(memberId))
-            _coopBoard.OnMemberLeftHold(memberId);
+        if (string.IsNullOrEmpty(memberId)) return;
+        _coopBoard.OnMemberLeftHold(memberId);
+        _mentionWake.OnMemberLeftHold(memberId);
+        AIAgent.ById(memberId)?.Peek<State>(AISlot.Planner)?.LightweightWake.ClearDirectChat();
     }
 
     internal static bool SharesActiveEscortWith(string aId, string bId)
-    {
-        if (string.IsNullOrEmpty(aId) || string.IsNullOrEmpty(bId) || string.Equals(aId, bId, StringComparison.Ordinal))
-            return false;
-        var requests = _coopBoard.Requests;
-        for (int i = 0; i < requests.Count; i++)
-        {
-            var req = requests[i];
-            if (req.State != CoopState.Active || req.Kind != CoopKind.Escort) continue;
-            bool aIn = string.Equals(req.ById, aId, StringComparison.Ordinal) || req.IsPartner(aId);
-            if (!aIn) continue;
-            bool bIn = string.Equals(req.ById, bId, StringComparison.Ordinal) || req.IsPartner(bId);
-            if (bIn) return true;
-        }
-        return false;
-    }
+        => _coopBoard.SharesActiveRequest(aId, bId, CoopKind.Escort);
 
     private readonly struct CoopChatWakeScope : IDisposable
     {
         private readonly string _speakerId;
         private readonly string _speakerName;
+        private readonly string _say;
+        private readonly bool _suppressDirectWake;
         private readonly float _now;
 
-        public CoopChatWakeScope(string speakerId, string speakerName, float now)
+        public CoopChatWakeScope(string speakerId, string speakerName, string say, bool suppressDirectWake, float now)
         {
             _speakerId = speakerId;
             _speakerName = speakerName;
+            _say = say;
+            _suppressDirectWake = suppressDirectWake;
             _now = now;
         }
 
         public void Dispose()
         {
-            if (!string.IsNullOrEmpty(_speakerId))
-                OnCoopChatSaid(_speakerId, _speakerName, _now);
+            if (string.IsNullOrEmpty(_speakerId)) return;
+            OnCoopChatSaid(_speakerId, _speakerName, _now);
+            if (!_suppressDirectWake)
+                TryDirectMentionHoldWake(_speakerId, _say, Chat.LastSeq, _now);
         }
     }
 

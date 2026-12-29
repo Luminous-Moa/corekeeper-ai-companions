@@ -24,6 +24,12 @@ using UnityEngine;
 
 public static partial class AIBrain
 {
+    private sealed partial class State
+    {
+        public bool _msProgressing;
+        public int _msProgressingGoalRev;
+    }
+
     public const float MoveScriptHeartbeatSeconds = 5f;   // a running action is looked at again at least this often (as the gather script's)
     private sealed class MoveScriptRun : WalkingPickRun<MoveRunState>
     {
@@ -46,6 +52,11 @@ public static partial class AIBrain
         public bool ExploreNoTarget;
         public int2 ExploreNoTargetTile;
         public int ExploreNoTargetMapRev, ExploreNoTargetEdgeVer, ExploreNoTargetMineDmg;
+        public bool PendingContDetourSwitch;
+        public bool LastBlindWaiting;
+        public string DestFarBestKey = "";
+        public int DestFarBestLeft = -1;
+        public readonly Dictionary<int, float> GraveWakeAt = new Dictionary<int, float>();
         // (the host doors seen are no longer kept here: HostDoorBook _hostDoors below, per character apart from this run — 호스트 문 채집)
     }
 
@@ -150,6 +161,20 @@ public static partial class AIBrain
     internal static bool MoveScriptInCharge => MoveScriptGoal && !AICombatChoices.On && !S._inCombat && !AITestControl.Held;
     // the rules' last decision for this goal: nothing left to pick, near or far
     internal static bool MoveScriptNothing => _msRuns.TryGetValue(AIAgent.Cur.Id ?? "", out var r) && r.GoalRev == AIGoals.GoalRevision && r.Decision != null && r.Decision.Nothing;
+    internal static bool IsMoveScriptActivelyProgressing()
+    {
+        if (!MoveScriptInCharge) return false;
+        if (!_msRuns.TryGetValue(AIAgent.Cur?.Id ?? "", out var m)) return false;
+        if (m.GoalRev != AIGoals.GoalRevision || m.Decision == null || m.Decision.Nothing) return false;
+        return !MoveRunState.IsStallOrWaitRule(m.Decision.Rule)
+            || (m.Decision.Rule == "M-기다림" && m.LastBlindWaiting);
+    }
+    internal static bool PeekMoveScriptProgressing()
+    {
+        var cur = AIAgent.Cur;
+        var bs = cur != null && cur.Slots != null && AISlot.Brain < cur.Slots.Length ? cur.Slots[AISlot.Brain] as State : null;
+        return bs != null && bs._msProgressing && bs._msProgressingGoalRev == AIGoals.PeekGoalRevision(cur);
+    }
     internal static bool MoveScriptPeerGraveWaiting => MoveScriptInCharge
         && _msRuns.TryGetValue(AIAgent.Cur?.Id ?? "", out var r)
         && r.GoalRev == AIGoals.GoalRevision
@@ -358,6 +383,325 @@ public static partial class AIBrain
     }
     private const float MoveRoundWaitSeconds = 5f;
     private static void MoveRoundsClear() { _msRounds.Clear(); AIBodyPlans.DropNamedAll("round:"); }
+
+    private sealed class MoveFledRound { public float At; public int2 From; public int MapRev; public TunnelPlan Plan; public string Why; }
+    private const float MoveFledGuardBlockSeconds = 15f;
+    private static readonly Dictionary<string, MoveFledRound> _msFledRounds = new Dictionary<string, MoveFledRound>(StringComparer.Ordinal);
+    private static readonly Dictionary<string, (long sig, float until)> _msFledGuardBlocked = new Dictionary<string, (long sig, float until)>(StringComparer.Ordinal);
+    private static readonly Dictionary<string, Dictionary<string, float>> _graveHazardCooldowns = new Dictionary<string, Dictionary<string, float>>(StringComparer.Ordinal);
+    private static readonly int2[] GraveCardinals = { new int2(1, 0), new int2(-1, 0), new int2(0, 1), new int2(0, -1) };
+
+    internal static void MoveFledRoundsClear() { _msFledRounds.Clear(); _msFledGuardBlocked.Clear(); }
+
+    private static string FledGuardBlockKey(string member, int2 tile) => (member ?? "") + "|" + tile.x + "," + tile.y;
+
+    private static bool IsMoveFledGuardBlocked(string member, int2 tile, long fledSig, float now)
+    {
+        string k = FledGuardBlockKey(member, tile);
+        if (!_msFledGuardBlocked.TryGetValue(k, out var b)) return false;
+        if (b.sig == fledSig && now < b.until) return true;
+        if (now >= b.until) _msFledGuardBlocked.Remove(k);
+        return false;
+    }
+
+    internal static bool IsMoveFledGuardActive(int2 tile, long fledSig, float now)
+        => IsMoveFledGuardBlocked(MbWho, tile, fledSig, now);
+
+    internal static void InvalidateMoveFledRound(int2 tile, bool guardCancelled = false, long fledSig = 0, float now = 0f)
+    {
+        string who = AIAgent.Cur?.Id ?? "";
+        if (_msFledRounds.Count > 0)
+        {
+            string prefix = who + "|" + tile.x + "," + tile.y + "|";
+            List<string> drop = null;
+            foreach (var k in _msFledRounds.Keys)
+            {
+                if (!k.StartsWith(prefix, StringComparison.Ordinal)) continue;
+                if (drop == null) drop = new List<string>();
+                drop.Add(k);
+            }
+            if (drop != null)
+                for (int i = 0; i < drop.Count; i++) _msFledRounds.Remove(drop[i]);
+        }
+        if (guardCancelled)
+        {
+            float t = now > 0f ? now : Time.realtimeSinceStartup;
+            _msFledGuardBlocked[FledGuardBlockKey(who, tile)] = (fledSig, t + MoveFledGuardBlockSeconds);
+        }
+    }
+
+    private static Dictionary<string, float> GraveHazardCooldownsOf(string member)
+    {
+        string id = member ?? "";
+        if (!_graveHazardCooldowns.TryGetValue(id, out var map))
+            _graveHazardCooldowns[id] = map = new Dictionary<string, float>(StringComparer.Ordinal);
+        return map;
+    }
+
+    private static bool IsGraveHazardCooling(string member, string key, float now)
+        => _graveHazardCooldowns.TryGetValue(member ?? "", out var map) && MoveScriptState.IsGraveHazardCooling(map, key, now);
+
+    // Inspects an own grave tile and its walkable, unobstructed cardinal stands for floor hazards.
+    private static void InspectOwnGraveHazard(World server, Entity player, int2 meTile, int2 graveTile,
+        ref AITileReader tr, ref HashSet<int2> blockedInView,
+        out bool graveTileHaz, out bool anyAdjHaz, out bool foundSafeStand, out int2 safeStand)
+    {
+        graveTileHaz = false;
+        anyAdjHaz = false;
+        foundSafeStand = false;
+        safeStand = default;
+        if (server == null || !server.IsCreated) { foundSafeStand = true; return; }
+        if (tr == null) tr = new AITileReader(server);
+        graveTileHaz = AIContinuousHazard.IsTileHazardous(server, tr, graveTile.x, graveTile.y);
+        if (blockedInView == null)
+        {
+            try { blockedInView = AIObjects.BlockedInView(server, player, out _); }
+            catch { blockedInView = new HashSet<int2>(); }
+        }
+        var shut = AIEdge.ShutDoorsNear(server, graveTile, 1);
+        int bestDist = int.MaxValue;
+        for (int i = 0; i < GraveCardinals.Length; i++)
+        {
+            int2 nb = graveTile + GraveCardinals[i];
+            if (!AIEdge.StandOk(tr, nb, blockedInView, shut)) continue;
+            if (AIContinuousHazard.IsTileHazardous(server, tr, nb.x, nb.y))
+            {
+                anyAdjHaz = true;
+                continue;
+            }
+            int d = Math.Abs(nb.x - meTile.x) + Math.Abs(nb.y - meTile.y);
+            if (!foundSafeStand || d < bestDist)
+            {
+                foundSafeStand = true;
+                bestDist = d;
+                safeStand = nb;
+            }
+        }
+        if (!foundSafeStand && !graveTileHaz && meTile.x == graveTile.x && meTile.y == graveTile.y)
+        {
+            foundSafeStand = true;
+            safeStand = graveTile;
+        }
+    }
+
+    // Checks whether a detour path crosses any active LLM avoid zone (exempting headed graves).
+    private static bool FledDetourCrossesAvoidZone(IReadOnlyList<AvoidZone> avoidZones, float3 livePos, int2 tile, IReadOnlyList<int2> path, bool headedGrave)
+    {
+        if (headedGrave || avoidZones == null || avoidZones.Count == 0 || path == null || path.Count < 2) return false;
+        var pts = new List<(int x, int y)>(path.Count);
+        for (int i = 0; i < path.Count; i++) pts.Add((path[i].x, path[i].y));
+        return AIAvoidRules.CrossedZone(avoidZones, livePos.x, livePos.z, tile.x, tile.y, 0, pts) != null;
+    }
+
+    private static MoveFledRound MoveFledRoundOf(World server, Entity player, int2 tile, bool walkOnly, bool noExplosive,
+        (int x, int y, int r)[] fledZones, long fledSig, Func<int2, ObjectID, bool> closeWall = null)
+    {
+        float now = Time.realtimeSinceStartup;
+        int2 me = AIEdge.StandTile(server, AIBody.Pos(server, player));
+        int mapRev = AITravel.MapRev;
+        string key = $"{AIAgent.Cur?.Id ?? ""}|{tile.x},{tile.y}|{(walkOnly ? 1 : 0)}|{(noExplosive ? 1 : 0)}|{(closeWall != null ? 1 : 0)}|{fledSig}";
+        if (_msFledRounds.TryGetValue(key, out var rd)
+            && rd.MapRev == mapRev
+            && MoveStepRules.RoundKept(rd.Plan != null, now - rd.At, math.cmax(math.abs(rd.From - me)), rd.Plan != null ? rd.Plan.path.Count : 0, math.distance((float2)me, (float2)tile), true))
+            return rd;
+        TunnelPlan plan;
+        string why;
+        using (AIFrameProf.S("move.fled"))
+            plan = AITunnel.Plan(server, player, tile, out why, walkOnly: walkOnly, noExplosive: noExplosive, closeWall: closeWall, extraAvoidZones: fledZones);
+        rd = new MoveFledRound { At = now, From = me, MapRev = mapRev, Plan = plan, Why = why };
+        _msFledRounds[key] = rd;
+        if (_msFledRounds.Count > 64) MoveFledRoundsClear();
+        return rd;
+    }
+
+    // Searches detours avoiding active fled circles for destination walks, visible goal graves, and running walks before danger-row marking.
+    private static void MoveDestFledDetours(World server, Entity player, MoveScriptRun run, AIObservation o,
+        List<AICandidate> cands, List<MoveRow> rows, GoalKind moveStep, bool destStep, bool gateNow, float now,
+        Func<int2, ObjectID, bool> placed, AISkill cur)
+    {
+        run.PendingContDetourSwitch = false;
+        var mem = AIWayLayer.Memory.Of();
+        if (mem == null || mem.FledSpots.Count == 0) return;
+        TryLiveBodyPos(server, player, o, out float3 livePos);
+        var fledZones = AIWayLayer.Memory.ActiveFledAvoidZones(MbWho, livePos.x, livePos.z, gateNow, now);
+        if (fledZones == null || fledZones.Length == 0) return;
+        for (int i = 0; i < cands.Count && i < rows.Count; i++)
+        {
+            var c = cands[i];
+            if (c.kind == "grave" && rows[i] is MoveRunRow gr && gr.OwnGrave && !AIWayLayer.Memory.Home(c.tile.x, c.tile.y))
+                c.digAvoidFled = true;
+        }
+        if (!destStep || moveStep == GoalKind.Hunt) return;
+        long fledSig = AITravelRules.AvoidZonesHash(fledZones);
+        var fp = FightSpotParams.Default;
+        var avoidZones = AIPlanner.AvoidZonesNow();
+
+        bool TryFindSafeDetour(int2 tile, bool walkOnly, bool initNoExplosive, out TunnelPlan detour, out bool avoidExplosive)
+        {
+            detour = null;
+            avoidExplosive = initNoExplosive;
+            var rd = MoveFledRoundOf(server, player, tile, walkOnly, initNoExplosive, fledZones, fledSig);
+            var p = rd.Plan;
+            if (!CanUseDirectMovePlan(p) || p.path == null || p.path.Count < 2) return false;
+            if (mem.PeekDanger(livePos.x, livePos.z, tile.x, tile.y, gateNow, now, fp, out _, out _, p.path)) return false;
+            if (FledDetourCrossesAvoidZone(avoidZones, livePos, tile, p.path, headedGrave: false)) return false;
+            string risk = AIWallRisk.RouteText(p, q => q.RiskText(server));
+            if (risk != "" && !walkOnly && !initNoExplosive)
+            {
+                var rdNoExp = MoveFledRoundOf(server, player, tile, false, true, fledZones, fledSig);
+                var p2 = rdNoExp.Plan;
+                if (CanUseDirectMovePlan(p2) && p2.path != null && p2.path.Count >= 2
+                    && !mem.PeekDanger(livePos.x, livePos.z, tile.x, tile.y, gateNow, now, fp, out _, out _, p2.path)
+                    && !FledDetourCrossesAvoidZone(avoidZones, livePos, tile, p2.path, headedGrave: false)
+                    && AIWallRisk.RouteText(p2, q => q.RiskText(server)) == ""
+                    && AIDetonateRules.AvoidWayOk(p2.path.Count, p.path.Count))
+                {
+                    p = p2;
+                    avoidExplosive = true;
+                    risk = "";
+                }
+            }
+            if (risk != "") return false;
+            detour = p;
+            return true;
+        }
+
+        for (int i = 0; i < cands.Count && i < rows.Count; i++)
+        {
+            var c = cands[i];
+            var r = rows[i];
+            if (r is MoveRunRow mr && mr.Dest)
+            {
+                if (AIWayLayer.Memory.Home(c.tile.x, c.tile.y)) continue;
+                if (IsMoveFledGuardBlocked(MbWho, c.tile, fledSig, now)) continue;
+                if (!mem.PeekDanger(livePos.x, livePos.z, c.tile.x, c.tile.y, gateNow, now, fp, out _, out _, mr.Route)) continue;
+                bool walkOnly = c.digWalkOnly || DestApproachWalkOnly;
+                if (!TryFindSafeDetour(c.tile, walkOnly, c.digAvoidExplosive, out var detour, out bool avoidExplosive)) continue;
+
+                c.digAvoidExplosive = avoidExplosive;
+                c.digExplosive = false;
+                mr.Explosive = false;
+                if (c.digEdgeOk != null)
+                    c.digEdgeOk = AIPlaceGoal.DigEdge(detour).ConvertAll(e => new int2(e.t.x, e.t.y));
+                mr.Route = detour.path;
+                mr.Way = AIWayLayer.Facts.FromPlan(detour, now, placed);
+                mr.DestSteps = mr.Way.HasValue ? mr.Way.Value.KnownTiles : detour.path.Count;
+                mr.DestWalls = mr.Way.HasValue ? mr.Way.Value.KnownWalls.Total : detour.walls.Count;
+                mr.ViaDoor = MoveViaDoor(detour);
+                mr.OthersWalls = 0; mr.OthersAt = ""; mr.OthersRound = false;
+                MoveOthersOn(detour, mr, placed);
+                if (mr.OthersWalls > 0 && placed != null)
+                {
+                    var rdOthers = MoveFledRoundOf(server, player, c.tile, walkOnly, avoidExplosive, fledZones, fledSig, closeWall: placed);
+                    var pOthers = rdOthers.Plan;
+                    if (CanUseDirectMovePlan(pOthers) && pOthers.path != null && pOthers.path.Count >= 2
+                        && !mem.PeekDanger(livePos.x, livePos.z, c.tile.x, c.tile.y, gateNow, now, fp, out _, out _, pOthers.path)
+                        && !FledDetourCrossesAvoidZone(avoidZones, livePos, c.tile, pOthers.path, headedGrave: false)
+                        && AIWallRisk.RouteText(pOthers, q => q.RiskText(server)) == ""
+                        && !DigFillRules.KeepPlain(pOthers.TotalEst, detour.TotalEst, pOthers.partial, detour.partial))
+                    {
+                        detour = pOthers;
+                        if (c.digEdgeOk != null)
+                            c.digEdgeOk = AIPlaceGoal.DigEdge(detour).ConvertAll(e => new int2(e.t.x, e.t.y));
+                        mr.OthersRound = true; mr.OthersWalls = 0; mr.OthersAt = "";
+                        mr.Route = detour.path;
+                        mr.Way = AIWayLayer.Facts.FromPlan(detour, now, placed);
+                        mr.DestSteps = mr.Way.HasValue ? mr.Way.Value.KnownTiles : detour.path.Count;
+                        mr.DestWalls = mr.Way.HasValue ? mr.Way.Value.KnownWalls.Total : detour.walls.Count;
+                        mr.ViaDoor = MoveViaDoor(detour);
+                    }
+                }
+                c.digAvoidFled = true;
+            }
+            else if (moveStep == GoalKind.Grave && c.kind == "grave" && c.progress)
+            {
+                if (AIWayLayer.Memory.Home(c.tile.x, c.tile.y)) continue;
+                if (IsMoveFledGuardBlocked(MbWho, c.tile, fledSig, now)) continue;
+                int2 targetTile = c.graveHasSafeStand ? c.graveSafeStand : c.tile;
+                if (mem.HasActiveDangerAt(targetTile.x, targetTile.y, gateNow, now, fp, out _, out _)) continue;
+                if (!mem.PeekDanger(livePos.x, livePos.z, targetTile.x, targetTile.y, gateNow, now, fp, out _, out _, null)) continue;
+                var rd = MoveFledRoundOf(server, player, targetTile, walkOnly: true, noExplosive: false, fledZones, fledSig);
+                var detour = rd.Plan;
+                if (CanUseDirectMovePlan(detour) && detour.path != null && detour.path.Count >= 2
+                    && !mem.PeekDanger(livePos.x, livePos.z, targetTile.x, targetTile.y, gateNow, now, fp, out _, out _, detour.path))
+                {
+                    r.Route = detour.path;
+                    c.digAvoidFled = true;
+                }
+            }
+            else if (c.kind == "continue" && cur != null && cur.TryFledDetourTarget(out int2 rt, out bool contWalkOnly, out bool contAvoidExplosive))
+            {
+                if (AIWayLayer.Memory.Home(rt.x, rt.y)) continue;
+                if (IsMoveFledGuardBlocked(MbWho, rt, fledSig, now)) continue;
+                if (!mem.PeekDanger(livePos.x, livePos.z, rt.x, rt.y, gateNow, now, fp, out _, out _, r.Route)) continue;
+                if (TryFindSafeDetour(rt, contWalkOnly, contAvoidExplosive, out _, out _))
+                    run.PendingContDetourSwitch = true;
+            }
+        }
+    }
+
+    // Wakes the move script immediately when a safe, non-cooling own grave comes within MoveGraveMaxDist while moving.
+    private static void CheckNearbyOwnGraveWhileMoving(World server, Entity player, AIObservation o, float now)
+    {
+        if (!MoveScriptInCharge || Goal.kind == GoalKind.Grave) return;
+        if (!DestApproachOn && Goal.kind == GoalKind.Follow) return;
+        if (_inCombat || AICombatChoices.On || _needCall) return;
+        if (AIBody.Current is BreakSkill curBk && curBk.IsGrave) return;
+        var tracked = AIVitals.TrackedGraves();
+        if (tracked == null || tracked.Count == 0) return;
+        var P = MoveRunParams.For(AIAgent.Cur?.Id);
+        float hpFrac = o.maxHealth > 0 ? o.health / (float)o.maxHealth : 1f;
+        if (hpFrac <= P.FleeHpStart) return;
+        var run = MsRun;
+        if (run.St != null && run.GoalRev == AIGoals.GoalRevision && run.St.Careful) return;
+        int2 meTile = AIBody.TileOf(o.pos);
+        AIApproachRules.RowEnemies(true, meTile, o, P.DangerTiles, out _, out bool meOneHit);
+        if (meOneHit) return;
+        var lost = AIGrave.VisibleLostGraves(server, player, o.pos);
+        if (lost == null || lost.Count == 0) return;
+        string who = MbWho;
+        AITileReader tr = null;
+        HashSet<int2> blockedInView = null;
+        bool dangerRead = false;
+        int dHp = o.health, dMaxHp = o.maxHealth;
+        float dHot = 0f;
+        bool dHasFood = false;
+        var avoidZones = AIPlanner.AvoidZonesNow();
+        for (int i = 0; i < lost.Count; i++)
+        {
+            var g = lost[i];
+            if (g.dist > P.MoveGraveMaxDist) continue;
+            string key = "grave:" + g.e.Index;
+            if (IsGraveHazardCooling(who, key, now)) continue;
+            if (MoveScriptRowExcluded(key, now)) continue;
+            if (run.GraveWakeAt.TryGetValue(g.e.Index, out float wokeAt) && now - wokeAt < 3f) continue;
+            if (avoidZones != null && avoidZones.Count > 0 && !AIPlanner.IsMyEscortGrave(g.tile.x, g.tile.y)
+                && AIAvoidRules.CrossedZone(avoidZones, o.pos.x, o.pos.z, g.tile.x, g.tile.y, AIAvoidRules.GeneralMarginTiles) != null)
+                continue;
+            InspectOwnGraveHazard(server, player, meTile, g.tile, ref tr, ref blockedInView,
+                out bool gHaz, out bool adjHaz, out bool foundSafe, out int2 safeStand);
+            bool anyHaz = gHaz || adjHaz;
+            if (gHaz || (anyHaz && !foundSafe)) continue;
+            AIApproachRules.RowEnemies(true, g.tile, o, P.DangerTiles, out float eDist, out bool eOneHit);
+            if (eOneHit) continue;
+            if (eDist >= 0f && eDist <= P.DangerTiles && !AIWayLayer.Memory.Home(g.tile.x, g.tile.y)) continue;
+            if (AIWayLayer.Memory.HasFledSpots)
+            {
+                if (!dangerRead)
+                {
+                    ReadLiveDangerInput(server, player, out dHp, out dMaxHp, out dHot, out dHasFood);
+                    dangerRead = true;
+                }
+                if (AIWayLayer.Memory.HasActiveDangerForPoint(who, o.pos.x, o.pos.z, g.tile.x, g.tile.y, now, dHp, dMaxHp, dHot, dHasFood))
+                    continue;
+                if (anyHaz && foundSafe && AIWayLayer.Memory.HasActiveDangerForPoint(who, o.pos.x, o.pos.z, safeStand.x, safeStand.y, now, dHp, dMaxHp, dHot, dHasFood))
+                    continue;
+            }
+            run.GraveWakeAt[g.e.Index] = now;
+            MoveScriptWake("이동 중 8칸 안 내 무덤 발견");
+            return;
+        }
+    }
     // Registers host door callbacks on AIEdge at static initialization.
     private static readonly bool _msCloseHook = MoveCloseHook();
     private static bool MoveCloseHook() { AIEdge.ExtraWalkDoor = MoveScriptHostDoor; AIEdge.ExtraWalkDoorTiles = MoveScriptHostDoorTiles; return true; }
@@ -446,6 +790,7 @@ public static partial class AIBrain
         run.DigTrackInit = false; run.DigStartTile = default; run.DigWallsMined = 0;
         run.ConsecutiveErrors = 0; run.ErrorReported = false;
         run.St.Way = AIWayLayer.Memory.Of();   // the member's failure memory: the same whatever the goal
+        run.St.GraveHazardCooldowns = GraveHazardCooldownsOf(AIAgent.Cur?.Id);
         AIPlayerSpikeMod.Log($"SCRIPT move rules in charge of goal '{Goal.Text}' (rev {rev}); seed={run.St.Seed} area=move");
         if (hand != null)
         {
@@ -472,6 +817,8 @@ public static partial class AIBrain
         DestApproachFrame(server, player, now);
         AITeammates.SampleWorldHost(server, player, now);
         if (!MoveScriptInCharge) { run.PeerGraveWaiting = false; if (run.St != null) run.St.AwayAt(now); return; }
+        if (AIMoveTacticClient.HasPendingForCurrent())
+            TryPollMoveTactic(server, player, now);
         if (run.St == null) return;
         if (!running) run.Standing += dt;
         if (run.GoalRev == AIGoals.GoalRevision && now - run.LastStats >= 60f) MoveScriptStats(run, now, "60s");
@@ -482,20 +829,53 @@ public static partial class AIBrain
     {
         try { AIFarExplore.WalkEnded(s, now); }
         catch (Exception e) { AIPlayerSpikeMod.LogError("far exploration: walk end failed", e); }
+        try { AIDestGlobalPath.WalkEnded(s, now); }
+        catch (Exception e) { AIPlayerSpikeMod.LogError("dest global path: walk end failed", e); }
         if (!MoveScriptGoal || string.IsNullOrEmpty(s.Key)) return;
         if (!_msRuns.TryGetValue(AIAgent.Cur.Id ?? "", out var run) || run.St == null || run.GoalRev != AIGoals.GoalRevision) return;
         if (!_applying) run.IdleSince = now;
-        if (IsDigExploreMode && s is TunnelSkill dug) run.DigWallsMined += dug.WallsMined;
+        bool isTunnel = false;
+        if (s is TunnelSkill dug)
+        {
+            isTunnel = true;
+            if (IsDigExploreMode) run.DigWallsMined += dug.WallsMined;
+        }
         // 커밋 5 바꿈 2: the bag sort after the grave ended (done or failed): the step may end now (a cut one stays owed until the hold's limit)
         if (s.Key.StartsWith(MoveRunState.TidyKeyHead, StringComparison.Ordinal) && s.Status != SkillStatus.Cancelled)
         {
             run.TidyDoneRev = AIGoals.GoalRevision; AIGoals.CheckSoon();
             AIPlayerSpikeMod.Log($"SCRIPT move grave tidy: {s.Status} — {Trim(s.Reason, 200)} area=move");
         }
+        if (s is EatSkill mvEs)
+        {
+            if (!mvEs.Consumed) run.St.RollbackUnappliedEat(s.Key);
+            else run.St.ClearEatCommit();
+            if (mvEs.FailedByCooldown) { run.St.ClearCommit(); return; }
+        }
         int endStatus = s.Status == SkillStatus.Done ? 0 : s.Status == SkillStatus.Failed ? 1 : 2;
         if (AIDetonateRules.HeldByBlast(endStatus, s.Key, AIDetonate.BlastBlockAt, now)) endStatus = 2;   // a failure the blast move filter just held is no failure of the rules (as the gather script's)
-        try { run.St.NoteEnd(AIWayLayer.EndOf(s, now), endStatus, now, MoveRunParams.For(AIAgent.Cur.Id)); }
+        bool isGraveHaz = endStatus == 2 && s is BreakSkill grBk && grBk.IsGrave && HazardStepSkill.IsHazardCancelReason(s.Reason);
+        bool isTravelHaz = endStatus == 2 && s is TravelSkill && HazardStepSkill.IsHazardCancelReason(s.Reason);
+        bool isTunnelHaz = endStatus == 2 && isTunnel && HazardStepSkill.IsHazardCancelReason(s.Reason);
+        bool hazardCancelled = isGraveHaz || isTravelHaz || isTunnelHaz;
+        var walkEnd = AIWayLayer.EndOf(s, now);
+        string travelExitKey = isTravelHaz ? (!string.IsNullOrEmpty(walkEnd?.ChoiceKey) ? walkEnd.ChoiceKey : MoveRunState.RunExitKey(s.Key)) : null;
+        WayPlace travelExitPlace = !string.IsNullOrEmpty(travelExitKey) ? WayNotes.PlaceOfKey(travelExitKey) : default;
+        bool inBase = false;
+        if (travelExitPlace.Some)
+        {
+            inBase = AIWayLayer.Memory.Home(travelExitPlace.X, travelExitPlace.Y);
+        }
+        else if (walkEnd != null)
+        {
+            int bx = walkEnd.Place.Kind != WalkPlaceKind.None ? walkEnd.Place.X : walkEnd.At.x;
+            int by = walkEnd.Place.Kind != WalkPlaceKind.None ? walkEnd.Place.Y : walkEnd.At.y;
+            inBase = AIWayLayer.Memory.Home(bx, by);
+        }
+        try { run.St.NoteEnd(walkEnd, endStatus, now, MoveRunParams.For(AIAgent.Cur.Id), hazardCancelled, isTravel: isTravelHaz, isTunnel: isTunnelHaz, inBase: inBase); }
         catch (Exception e) { AIPlayerSpikeMod.LogError("move rules: end note failed", e); }
+        if ((endStatus == 1 || hazardCancelled) && AIMoveTacticClient.ActiveBlockForCurrent(now) != MoveTacticBlock.None)
+            AIMoveTacticClient.NoteBlockFailed(string.IsNullOrEmpty(s.Reason) ? s.Status.ToString() : Trim(s.Reason, 60), now);
     }
 
     // an exit's mouth cells and way out from the build's x · y · dir threes (null: not known)
@@ -542,11 +922,13 @@ public static partial class AIBrain
             run.Decision = null;
             if (hadSnap && run.St != null && run.GoalRev == AIGoals.GoalRevision)
             {
+                run.St.RollbackUnappliedExitPick();
                 run.St.RestoreCommit(in snap);
                 run.St.CancelPendingReplan();
             }
             else if (run.St != null)
             {
+                run.St.RollbackUnappliedExitPick();
                 run.St.ClearCommit();
                 run.St.CancelPendingReplan();
             }
@@ -692,6 +1074,9 @@ public static partial class AIBrain
         if (checkGotoTarget && gotoVerdict.Status != GoalTargetStatus.Valid)
         {
             run.Pending = false; run.Pick = null; run.Row = null; run.Decision = null;
+            run.LastBlindWaiting = false;
+            S._msProgressing = false;
+            S._msProgressingGoalRev = AIGoals.GoalRevision;
             run.SuppressAfterBuildRev = Revision;
             st.ClearCommit();
             AIGoals.CheckSoon();
@@ -700,6 +1085,10 @@ public static partial class AIBrain
             return;
         }
         var cur = AIBody.Current != null && AIBody.Current.Status == SkillStatus.Running ? AIBody.Current : null;
+        run.PendingContDetourSwitch = false;
+        int2 meTile = AIBody.TileOf(o.pos);
+        AITileReader graveTr = null;
+        HashSet<int2> graveBlocked = null;
         var rows = new List<MoveRow>(cands.Count);
         AIExploreJudge.Look look = null; AITravelRules.Cell at = AITravel.Cell(AIBody.TileOf(o.pos)); AIAreaRules.Map areas = null; int headWalk = -2;
         GoalKind moveStep = DestApproachOn ? GoalKind.Goto : Goal.kind;
@@ -725,7 +1114,6 @@ public static partial class AIBrain
                 r.WayLost = c.kind == "follow" && AIWayLayer.Choices.WayLost(c.key);
                 r.PathBlocker = c.pathBlocker;
                 r.HostWatchWait = c.kind == "wait" && c.entity != Entity.Null;
-                r.OwnGrave = c.kind == "grave";
                 r.BossStand = c.bossStand;
             }
             if (c.kind == "explore" || c.kind == "travel_turn")
@@ -739,6 +1127,21 @@ public static partial class AIBrain
             // 헤맴 상한 (DriftTiles) · 못 본 곳 파기: a dig's place (the target tile) — the fence reads it (MoveRunState.DriftAway); the
             // build's dig into ground not seen yet is marked (its way was checked for walls someone else made when it was offered)
             if (c.kind == "grave") { r.X = c.tile.x; r.Y = c.tile.y; }
+            if (c.kind == "grave")
+            {
+                bool isGround = c.key != null && c.key.StartsWith(AIGrave.GroundKeyHead, StringComparison.Ordinal);
+                r.OwnGrave = !isGround;
+                if (r.OwnGrave)
+                {
+                    bool isGoalGrave = moveStep == GoalKind.Grave && c.progress;
+                    InspectOwnGraveHazard(server, player, meTile, c.tile, ref graveTr, ref graveBlocked,
+                        out bool gHaz, out bool adjHaz, out bool foundSafe, out int2 safeStand);
+                    bool anyHaz = gHaz || adjHaz;
+                    c.graveHasSafeStand = anyHaz && foundSafe;
+                    c.graveSafeStand = c.graveHasSafeStand ? safeStand : default;
+                    r.GraveHazard = isGoalGrave ? (anyHaz && !foundSafe) : (gHaz || (anyHaz && !foundSafe));
+                }
+            }
             if (c.kind == "dig")
             {
                 r.X = c.tile.x; r.Y = c.tile.y; r.Blind = c.digBlind; r.DigWall = c.digWall; r.EstSeconds = c.exploreEstSeconds; r.HasFill = c.exploreHasFill; r.WalkOnly = c.digWalkOnly;
@@ -758,7 +1161,27 @@ public static partial class AIBrain
                 }
             }
             if (c.kind == "farwalk") { r.X = c.tile.x; r.Y = c.tile.y; r.Route = c.farRoute; }
-            if (c.kind == "continue") { r.WalkOnly = cur != null && cur.IsWalkOnly; r.Route = RunningPlannedRoute(server, player, o, cur); }
+            if (c.kind == "continue")
+            {
+                r.WalkOnly = cur != null && cur.IsWalkOnly;
+                r.Route = RunningPlannedRoute(server, player, o, cur);
+                if (cur is BreakSkill curGrave && curGrave.IsGrave)
+                {
+                    var gt = EntityTile(server, curGrave.Target);
+                    if (gt.HasValue)
+                    {
+                        r.X = gt.Value.x;
+                        r.Y = gt.Value.y;
+                        bool isGoalGrave = moveStep == GoalKind.Grave && c.progress;
+                        InspectOwnGraveHazard(server, player, meTile, gt.Value, ref graveTr, ref graveBlocked,
+                            out bool gHaz, out bool adjHaz, out bool foundSafe, out _);
+                        bool anyHaz = gHaz || adjHaz;
+                        bool standHaz = curGrave.SafeStand.HasValue
+                            && AIContinuousHazard.IsTileHazardous(server, graveTr ?? (graveTr = new AITileReader(server)), curGrave.SafeStand.Value.x, curGrave.SafeStand.Value.y);
+                        r.GraveHazard = standHaz || (isGoalGrave ? (anyHaz && !foundSafe) : (gHaz || (anyHaz && !foundSafe)));
+                    }
+                }
+            }
             // 커밋 5: a goto / home / grave step's destination walks (a goal dig: progress, not the map verdict's, not a way out),
             // the base keeping's repair rows and the wall blocks lying about (바꿈 1)
             if (destStep || followStep)
@@ -776,10 +1199,88 @@ public static partial class AIBrain
             if (moveStep == GoalKind.Hunt && r.Dest) { r.EnemyDist = -1f; r.OneHitEnemy = false; }
             rows.Add(r);
         }
-        var f = new MoveRunFacts { Step = moveStep, Now = now, X = o.pos.x, Y = o.pos.z, Hp = o.health, MaxHp = o.maxHealth, Hunger = o.hunger, ReplanPending = AIPlanner.ReplanPending, HeadWalk = Math.Max(-1, headWalk), DigMode = IsDigExploreMode, RunningKey = cur?.Key ?? "" };
+        bool hasGlobalDest = false;
+        int2 globalDestTile = default;
+        string globalDestLabel = "";
+        if (destStep)
+        {
+            if (checkGotoTarget && gotoVerdict.HasCenter)
+            {
+                hasGlobalDest = true;
+                globalDestTile = new int2(gotoVerdict.CenterX, gotoVerdict.CenterY);
+                globalDestLabel = gotoVerdict.Label ?? "";
+            }
+            else if (MoveDest(server, player, out int2 dt0, out string dl0))
+            {
+                hasGlobalDest = true;
+                globalDestTile = dt0;
+                globalDestLabel = dl0 ?? "";
+            }
+        }
+        else if (followStep && host.Known && !host.Near
+            && (!host.Visible || st.FollowVisibleNeedsDest(rows, host.Visible, host.Key ?? "", cur?.Key ?? "", DestApproachWalkOnly, now, P)))
+        {
+            hasGlobalDest = true;
+            globalDestTile = new int2((int)math.round(host.X), (int)math.round(host.Y));
+            globalDestLabel = host.Label ?? "";
+        }
+        if (hasGlobalDest && moveStep == GoalKind.Grave && !DestApproachOn
+            && rows.Exists(x => (x.Kind == "grave" || x.Kind == "continue") && x.Progress && x.GraveHazard))
+        {
+            hasGlobalDest = false;
+            AIDestGlobalPath.Invalidate();
+        }
+        DestGlobalFacts destFarFacts = null;
+        if (hasGlobalDest)
+        {
+            bool hasFullInWindow = rows.Exists(x => x is MoveRunRow dr && dr.Dest && dr.Way.HasValue && dr.Way.Value.Reaches && !dr.Way.Value.IsPartial);
+            int beforeDf = rows.Count;
+            try
+            {
+                AIDestGlobalPath.PrepareAndAddRow(
+                    server, player, moveStep, DestApproachOn,
+                    globalDestTile, globalDestLabel, hasFullInWindow,
+                    cands, rows, cur?.Key ?? "", now, out destFarFacts);
+            }
+            catch (Exception e) { AIPlayerSpikeMod.LogError("dest global path: prepare failed", e); }
+            for (int ri = beforeDf; ri < rows.Count && ri < cands.Count; ri++)
+            {
+                var dfCand = cands[ri];
+                var dfRow = rows[ri];
+                if (moveStep != GoalKind.Hunt)
+                {
+                    AIApproachRules.RowEnemies(dfCand.hasTile, dfCand.tile, o, P.DangerTiles, out dfRow.EnemyDist, out dfRow.OneHitEnemy);
+                    if (dfRow.EnemyDist >= 0f) dfRow.InBase = AIWayLayer.Memory.Home(dfCand.tile.x, dfCand.tile.y);
+                }
+            }
+        }
+        var f = new MoveRunFacts { Step = moveStep, Now = now, X = o.pos.x, Y = o.pos.z, Hp = o.health, MaxHp = o.maxHealth, Hunger = o.hunger, ReplanPending = AIPlanner.ReplanPending, HeadWalk = Math.Max(-1, headWalk), DigMode = IsDigExploreMode, RunningKey = cur?.Key ?? "", DestFar = destFarFacts, FightSpotParams = AIPlanner.FightSpotParamsFor(AIAgent.Cur?.Id) };
         f.WorkApproach = DestApproachOn;
         f.DestWalkOnly = DestApproachWalkOnly;
-        StepFoodFill(server, player, o, cands, rows, f);   // 체력 먹기 · 배고픔 먹기 순서: R3's heal numbers, R4's order facts
+        StepFoodFill(server, player, o, cands, rows, f,
+            beforeDangerMark: gateNow => MoveDestFledDetours(server, player, run, o, cands, rows, moveStep, destStep, gateNow, now, placed, cur));   // 체력 먹기 · 배고픔 먹기 순서: R3's heal numbers, R4's order facts
+        if (moveStep == GoalKind.Hunt && AIWayLayer.Memory.HasFledSpots)
+        {
+            var memHunt = AIWayLayer.Memory.Of();
+            if (memHunt != null && memHunt.FledSpots.Count > 0)
+            {
+                bool huntGate = AIWayLayer.Memory.EvalGateFor(rows, f);
+                var fpHunt = FightSpotParams.Default;
+                for (int i = 0; i < cands.Count && i < rows.Count; i++)
+                {
+                    var c = cands[i];
+                    if (c.kind != "grave" || !c.graveHasSafeStand) continue;
+                    if (!(rows[i] is MoveRunRow gr) || !gr.OwnGrave) continue;
+                    if (memHunt.HasActiveDangerAt(c.graveSafeStand.x, c.graveSafeStand.y, huntGate, now, fpHunt, out string hsWhy, out var hsSpot)
+                        || memHunt.PeekDanger(o.pos.x, o.pos.z, c.graveSafeStand.x, c.graveSafeStand.y, huntGate, now, fpHunt, out hsWhy, out hsSpot, gr.Route))
+                    {
+                        gr.InHotZone = true;
+                        gr.HotZoneWhy = hsWhy;
+                        gr.HotZoneSpotId = hsSpot != null ? hsSpot.Id : -1;
+                    }
+                }
+            }
+        }
         AIApproachRules.FillStepEnemies(o, f, P);   // EnemyDist / OneHitNear as before, EnemyDistWay (R1 while careful), EnemyDistAware (R3)
         try { f.SeenCells = AITravel.ProgressBucketCount; } catch { }
         f.BlindPending = S._blindPending; f.BlindNote = S._blindNote ?? "";   // 못 본 곳 파기 (this build's search for the digs into ground not seen yet)
@@ -877,6 +1378,37 @@ public static partial class AIBrain
             }
             catch (Exception e) { AIPlayerSpikeMod.LogError("move rules: running tunnel facts failed", e); }
         }
+        else if ((destStep || (followStep && host.Known && !host.Near))
+            && cur != null && cur.TryGetDestFarLeft(out int left))
+        {
+            f.WalkLeft = left;
+            f.WalkWallsLeft = 0;
+            f.WallsMined = 0;
+            if (DestApproachOn)
+            {
+                if (run.DestFarBestKey != cur.Key)
+                {
+                    run.DestFarBestKey = cur.Key ?? "";
+                    run.DestFarBestLeft = left;
+                }
+                else if (left <= run.DestFarBestLeft - 2)
+                {
+                    run.DestFarBestLeft = left;
+                    if (TryGetActiveDestApproach(out var daSt))
+                        NotifyDestApproachProgress(daSt.TargetKey);
+                }
+            }
+            else
+            {
+                run.DestFarBestKey = "";
+                run.DestFarBestLeft = -1;
+            }
+        }
+        else if (!DestApproachOn || cur == null)
+        {
+            run.DestFarBestKey = "";
+            run.DestFarBestLeft = -1;
+        }
         var np = NoProgressNow; f.WatchStalled = np.Stalled; f.WatchTravelLike = np.TravelLike;
         // the member's failure memory and what it knows now (its map, the body, the window); the space of a cell; the destination's
         // 'no known way' judged in the decision window (no walk offered there)
@@ -886,6 +1418,26 @@ public static partial class AIBrain
 
         try { f.Far = AIFarExplore.MoveFacts(server, player, now); }
         catch (Exception e) { AIPlayerSpikeMod.LogError("far exploration: facts failed", e); }
+        var activePre = AIMoveTacticClient.ActiveBlockForCurrent(now);
+        if (activePre == MoveTacticBlock.DetourDry && graveTr == null)
+            try { graveTr = new AITileReader(server); } catch { graveTr = null; }
+        for (int i = 0; i < rows.Count; i++)
+        {
+            var r = rows[i];
+            if (r.Kind == "explore" || r.Kind == "travel_turn")
+                r.EntryDamageFloor = IsExitEntryDamageFloor(graveTr, r);
+            else if (r is MoveRunRow mr && (mr.Dest || mr.DestFar) && mr.Route != null && mr.Route.Count > 0)
+                mr.DestDamageFloorTiles = CountRouteDamageFloor(graveTr, mr.Route, out _, out _);
+            else if (r.Kind == "continue" && r.Route != null && r.Route.Count > 0)
+                f.RunningRouteHasDamageFloor = CountRouteDamageFloor(graveTr, r.Route, out _, out _) > 0;
+        }
+        EvaluateMoveTacticBoundary(server, player, now, prepared, o, cands, rows, st, f, P, moveStep, followStep, meTile, ref graveTr);
+        f.ActiveMoveTacticBlock = AIMoveTacticClient.ActiveBlockForCurrent(now);
+        f.MoveTacticBlockStartedAt = AIMoveTacticClient.ActiveBlockStartedAtForCurrent(now);
+        f.MoveTacticInFlight = AIMoveTacticClient.HasPendingForCurrent();
+        f.MoveTacticBouncedKey = AIMoveTacticClient.ActiveBouncedKeyForCurrent(now);
+        if (string.IsNullOrEmpty(f.MoveTacticBouncedKey))
+            f.MoveTacticBouncedKey = st.LatestBouncedExitKey(now);
         var d = st.Decide(rows, f, P);
         if (f.Far != null) AIFarExplore.Decided(d, server, player, now);
         foreach (var ed in d.EndsDone) if (ed.Dropped) AIPlayerSpikeMod.Log($"SCRIPT move end dropped (old {ed.Age:F0}s) {ed.Kind} {ed.HaltId}{(ed.Mine ? " own" : "")} area=move");
@@ -895,9 +1447,487 @@ public static partial class AIBrain
         float prepMs = RecordScriptDecision(now, prepared, o, cands);
 
         run.Pick = d.Index >= 0 ? cands[d.Index] : null; run.Row = d.Index >= 0 ? rows[d.Index] : null; run.Decision = d; run.Pending = true; run.Id = _reqId; run.Rev = Revision;
+        run.LastBlindWaiting = f.BlindPending || MoveBlindRules.RoundWait(f.BlindRoundFor);
+        S._msProgressing = IsMoveScriptActivelyProgressing();
+        S._msProgressingGoalRev = AIGoals.GoalRevision;
         string stood = cur == null && run.IdleSince >= 0f ? $" stood={now - run.IdleSince:F2}s" : "";
         AIPlayerSpikeMod.Log($"DECISION #{_reqId} SCRIPT rule={d.Rule} pick={(run.Pick != null ? $"[{run.Pick.kind} {run.Pick.key}]" : d.Tidy ? "[bagtidy]" : "[none]")} tier={(d.Tier == "" ? "-" : d.Tier)} why='{d.Why}' trigger='{Trim(prepared.Trigger, 80)}' choices={cands.Count}"
             + $" similar={d.Similar} seed={d.Seed} draw={d.Draw} steps={st.StallSteps} excluded={st.ExcludedCount(now)} mem={d.MemSkips.Count} hp={o.health}/{o.maxHealth} hunger={o.hunger} room={f.Room} prev={st.PrevRoom} halt={(d.Halt == "" ? "-" : d.Halt)}{stood} running={(cur != null ? cur.Key : "-")} prep={prepMs:F1}ms area=move");
+    }
+
+    private static string MoveTacticApproachKey()
+        => TryGetActiveDestApproach(out var da) ? $"{da.AreaId}:{da.TargetKey}" : "";
+
+    private static void ReadMoveTacticMineStats(World server, Entity player, out bool canMine, out int pickDmg, out int pickDurPct)
+    {
+        ReadExploreDigCapability(server, player, out canMine, out pickDmg);
+        pickDurPct = canMine ? 100 : 0;
+        if (!canMine || server == null || !server.IsCreated || !server.EntityManager.Exists(player)) return;
+        try
+        {
+            if (AIBody.CanHoldAt(server, player, true, out _, out _, out int slot, wall: true)
+                && slot >= 0 && server.EntityManager.HasBuffer<ContainedObjectsBuffer>(player))
+            {
+                var buf = server.EntityManager.GetBuffer<ContainedObjectsBuffer>(player, true);
+                if (slot < buf.Length && buf[slot].objectID != ObjectID.None)
+                {
+                    int maxDur = AIGearState.MaxDurability(buf[slot]);
+                    if (maxDur > 0)
+                        pickDurPct = Math.Max(0, Math.Min(100, (int)Math.Round(100.0 * buf[slot].amount / maxDur)));
+                }
+            }
+        }
+        catch { }
+    }
+
+    private static bool TryReadMoveTacticLiveSafety(
+        World server, Entity player, float now,
+        out int liveHp, out int liveMaxHp, out float2 livePos, out int2 liveTile,
+        out bool hasThreat, out bool contHazard, out bool onDamageFloor)
+    {
+        liveHp = 0;
+        liveMaxHp = 1;
+        livePos = default;
+        liveTile = default;
+        hasThreat = false;
+        contHazard = false;
+        onDamageFloor = false;
+        if (server == null || !server.IsCreated || !server.EntityManager.Exists(player)) return false;
+        try
+        {
+            var em = server.EntityManager;
+            float3 pos3 = AIBody.Pos(server, player);
+            livePos = pos3.xz;
+            liveTile = AIEdge.StandTile(server, pos3);
+            liveHp = em.HasComponent<HealthCD>(player) ? em.GetComponentData<HealthCD>(player).health : 0;
+            liveMaxHp = Math.Max(1, CombatScriptMyMaxHp(server, player));
+            var sense = AICombatSense.Frame(server, player, now);
+            hasThreat = CombatScriptHasAnyThreat(server, player, sense, now);
+            AITileReader tr = null;
+            try { tr = new AITileReader(server); } catch { tr = null; }
+            contHazard = AIContinuousHazard.IsPointInHazard(server, livePos, tr, useNonCombatRadius: true, checkWallOcclusion: true);
+            onDamageFloor = AIContinuousHazard.IsTileDamageFloor(tr, liveTile.x, liveTile.y);
+            return true;
+        }
+        catch { return false; }
+    }
+
+    private static bool TryReadMoveTacticLiveBreachSafe(World server, Entity player, float now, out bool safe)
+    {
+        safe = false;
+        if (!TryReadMoveTacticLiveSafety(server, player, now, out int hp, out int maxHp, out _, out _, out bool hasThreat, out bool contHaz, out _))
+            return false;
+        safe = AIMoveTactic.IsSafeForBreach(hp, maxHp, _inCombat || AICombatChoices.On, hasThreat, contHaz);
+        return true;
+    }
+
+    private static bool IsExitEntryDamageFloor(AITileReader tr, MoveRow exitRow)
+    {
+        if (exitRow == null) return false;
+        bool TileIsDmg(int2 p) => AITravel.KnownDamageFloor(p) || (tr != null && AIContinuousHazard.IsTileDamageFloor(tr, p.x, p.y));
+        if (TileIsDmg(new int2((int)math.round(exitRow.X), (int)math.round(exitRow.Y)))) return true;
+        if (exitRow.Mouth != null)
+        {
+            for (int i = 0; i < exitRow.Mouth.Length; i++)
+            {
+                var m = exitRow.Mouth[i];
+                var mp = new int2(m.x, m.y);
+                if (TileIsDmg(mp)) return true;
+                if (m.dir >= 0 && m.dir < AITravelRules.Directions.Length)
+                {
+                    var d = AITravelRules.Directions[m.dir];
+                    for (int step = 1; step <= 3; step++)
+                    {
+                        var np = new int2(mp.x + d.X * step, mp.y + d.Y * step);
+                        if (TileIsDmg(np)) return true;
+                        if (!AITravel.KnownWalkable(np)) break;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    private static int CountRouteDamageFloor(AITileReader tr, IReadOnlyList<int2> route, out string kind, out int tickDmg)
+    {
+        kind = "";
+        tickDmg = 0;
+        if (route == null || route.Count == 0) return 0;
+        int count = 0;
+        for (int i = 0; i < route.Count; i++)
+        {
+            var pt = route[i];
+            bool isDmg = AITravel.KnownDamageFloor(pt) || (tr != null && AIContinuousHazard.IsTileDamageFloor(tr, pt.x, pt.y));
+            if (!isDmg) continue;
+            count++;
+            if (kind == "" && tr != null && AIContinuousHazard.TryReadTileDamageFloorKind(tr, pt.x, pt.y, out string pk, out int ptd))
+            {
+                kind = pk;
+                tickDmg = ptd;
+            }
+        }
+        if (count > 0 && kind == "") { kind = "hazard"; tickDmg = 0; }
+        return count;
+    }
+
+    private static int ScanExitDamageFloor(AITileReader tr, MoveRow exitRow, out string kind, out int tickDmg)
+    {
+        kind = "";
+        tickDmg = 0;
+        if (exitRow == null) return 0;
+        if (exitRow.Route != null && exitRow.Route.Count > 0)
+            return CountRouteDamageFloor(tr, exitRow.Route, out kind, out tickDmg);
+
+        int count = 0;
+        string foundKind = "";
+        int foundTickDmg = 0;
+        var seen = new HashSet<int2>();
+
+        bool CheckTile(int2 p, out bool walkable)
+        {
+            bool isDmg = AITravel.KnownDamageFloor(p) || (tr != null && AIContinuousHazard.IsTileDamageFloor(tr, p.x, p.y));
+            walkable = isDmg || AITravel.KnownWalkable(p);
+            if (!seen.Add(p) || !isDmg) return isDmg;
+            count++;
+            if (foundKind == "" && tr != null && AIContinuousHazard.TryReadTileDamageFloorKind(tr, p.x, p.y, out string k, out int td))
+            {
+                foundKind = k;
+                foundTickDmg = td;
+            }
+            return true;
+        }
+
+        CheckTile(new int2((int)math.round(exitRow.X), (int)math.round(exitRow.Y)), out _);
+        if (exitRow.Mouth != null)
+        {
+            for (int i = 0; i < exitRow.Mouth.Length; i++)
+            {
+                var m = exitRow.Mouth[i];
+                var mp = new int2(m.x, m.y);
+                bool seenFloor = CheckTile(mp, out _);
+                if (m.dir >= 0 && m.dir < AITravelRules.Directions.Length)
+                {
+                    var d = AITravelRules.Directions[m.dir];
+                    int dryAfter = 0;
+                    for (int step = 1; step < 8; step++)
+                    {
+                        var np = new int2(mp.x + d.X * step, mp.y + d.Y * step);
+                        bool isDmg = CheckTile(np, out bool walk);
+                        if (!walk) break;
+                        if (isDmg) { seenFloor = true; dryAfter = 0; }
+                        else if (seenFloor && ++dryAfter >= 2) break;
+                    }
+                }
+            }
+        }
+        if (count > 0 && foundKind == "") { foundKind = "hazard"; foundTickDmg = 0; }
+        kind = foundKind;
+        tickDmg = foundTickDmg;
+        return count;
+    }
+
+    private static void TryPollMoveTactic(World server, Entity player, float now)
+    {
+        int curGoalRev = AIGoals.GoalRevision;
+        string curWorld = AIPlayerSpikeMod.WorldId ?? "";
+        string curApproach = MoveTacticApproachKey();
+        byte curAllowedMask = AIMoveTacticClient.LastAllowedMaskForCurrent();
+        if (AIMoveTactic.HasBlock(curAllowedMask, MoveTacticBlock.BreachFloor)
+            && (!TryReadMoveTacticLiveBreachSafe(server, player, now, out bool breachSafe) || !breachSafe))
+        {
+            curAllowedMask = (byte)(curAllowedMask & ~AIMoveTactic.Bit(MoveTacticBlock.BreachFloor));
+        }
+        if (AIMoveTactic.HasBlock(curAllowedMask, MoveTacticBlock.DigThrough))
+        {
+            ReadMoveTacticMineStats(server, player, out bool canMineNow, out _, out _);
+            if (DestApproachWalkOnly || !canMineNow || AIMoveTacticClient.HasRecentBlockFailure(MoveTacticBlock.DigThrough, now))
+                curAllowedMask = (byte)(curAllowedMask & ~AIMoveTactic.Bit(MoveTacticBlock.DigThrough));
+        }
+        if (AIMoveTactic.HasBlock(curAllowedMask, MoveTacticBlock.SkipExit)
+            && string.IsNullOrEmpty(AIMoveTacticClient.PendingBouncedKeyForCurrent()))
+        {
+            curAllowedMask = (byte)(curAllowedMask & ~AIMoveTactic.Bit(MoveTacticBlock.SkipExit));
+        }
+
+        if (!AIMoveTacticClient.Poll(
+            curGoalRev, curWorld, curApproach, curAllowedMask,
+            S._inCombat || AICombatChoices.On, S._wasDown, now,
+            out var outcome, out var block, out int holdSec, out int askId, out string why,
+            out string bouncedKey, out var lastSnap))
+            return;
+
+        if (outcome == MoveTacticBook.ReplyOutcome.Accepted)
+        {
+            AIMoveTacticClient.ApplyBlock(block, holdSec, askId, curGoalRev, fromBridge: true, why, bouncedKey, now);
+            if (block == MoveTacticBlock.BreachFloor) AIDestGlobalPath.Invalidate();
+            MoveScriptWake("이동 경계 판정 적용(" + MoveTacticJson.BlockToWire(block) + ")");
+        }
+        else if (outcome == MoveTacticBook.ReplyOutcome.FailedFallback && AIMoveTacticClient.CanUseFallback(now))
+        {
+            var fb = AIMoveTactic.PickFallbackBlock(in lastSnap, curAllowedMask);
+            if (fb != MoveTacticBlock.None)
+            {
+                AIMoveTacticClient.NoteFallbackUsed(now);
+                AIMoveTacticClient.ApplyBlock(fb, MoveTacticBook.DefaultHoldSeconds, askId, curGoalRev, fromBridge: false, "fallback:" + why, bouncedKey, now);
+                if (fb == MoveTacticBlock.BreachFloor) AIDestGlobalPath.Invalidate();
+                MoveScriptWake("이동 경계 폴백 적용(" + MoveTacticJson.BlockToWire(fb) + ")");
+            }
+        }
+    }
+
+    private static void EvaluateMoveTacticBoundary(
+        World server, Entity player, float now, Preparation prepared, AIObservation o,
+        List<AICandidate> cands, List<MoveRow> rows, MoveRunState st, MoveRunFacts f, MoveRunParams P,
+        GoalKind moveStep, bool followStep, int2 meTile, ref AITileReader tr)
+    {
+        bool followDest = followStep && f.HostKnown && !f.HostNear
+            && (!f.HostVisible || st.FollowVisibleNeedsDest(rows, f.HostVisible, f.HostKey, f.RunningKey, f.DestWalkOnly, now, P));
+        if ((followStep && !followDest) || S._inCombat || AICombatChoices.On || S._wasDown || f.ReplanPending) return;
+        if (AIMoveTacticClient.ActiveBlockForCurrent(now) != MoveTacticBlock.None) return;
+        if (AIMoveTacticClient.HasPendingForCurrent()) return;
+
+        st.PruneHazardHits(now, f.X, f.Y);
+        int travelBounces = st.HazardExitBounceCount(now, out float exitWinSec, out string bouncedKey);
+        int pathBounces = st.HazardPathBounceCount(now, out float pathWinSec);
+        bool prevFailed = AIMoveTacticClient.HasRecentFailure(now, out var prevFailedBlock, out string prevFailedWhy);
+        st.PreviewBoundaryFlags(rows, f, P, out bool wallCapStalled, out bool oscImminent);
+        if (!prevFailed && travelBounces < 1 && pathBounces < 1 && !wallCapStalled && !oscImminent)
+            return;
+
+        if (tr == null) try { tr = new AITileReader(server); } catch { tr = null; }
+        int liveHp = Math.Max(0, o.health);
+        int liveMaxHp = Math.Max(1, o.maxHealth);
+        float2 livePos = o.pos.xz;
+        int2 liveTile = meTile;
+        bool liveThreat = f.EnemyDist >= 0f && f.EnemyDist <= P.DangerTiles;
+        bool liveContHaz = false;
+        bool liveOnDmgFloor = false;
+        if (TryReadMoveTacticLiveSafety(server, player, now, out int lHp, out int lMaxHp, out float2 lPos, out int2 lTile, out bool lThreat, out bool lCont, out bool lDmg))
+        {
+            liveHp = Math.Max(0, lHp);
+            liveMaxHp = Math.Max(1, lMaxHp);
+            livePos = lPos;
+            liveTile = lTile;
+            liveThreat = lThreat;
+            liveContHaz = lCont;
+            liveOnDmgFloor = lDmg;
+            st.PruneHazardHits(now, livePos.x, livePos.y);
+            travelBounces = st.HazardExitBounceCount(now, out exitWinSec, out bouncedKey);
+            pathBounces = st.HazardPathBounceCount(now, out pathWinSec);
+            if (!prevFailed && travelBounces < 1 && pathBounces < 1 && !wallCapStalled && !oscImminent)
+                return;
+        }
+        else
+        {
+            liveOnDmgFloor = AIContinuousHazard.IsTileDamageFloor(tr, liveTile.x, liveTile.y);
+            liveContHaz = AIContinuousHazard.IsPointInHazard(server, livePos, tr, useNonCombatRadius: true, checkWallOcclusion: true);
+        }
+        if (liveOnDmgFloor || liveContHaz) return;
+
+        for (int i = 0; i < rows.Count; i++)
+        {
+            var r = rows[i];
+            if (r.Kind == "explore" || r.Kind == "travel_turn")
+                r.EntryDamageFloor = IsExitEntryDamageFloor(tr, r);
+            else if (r is MoveRunRow mr && (mr.Dest || mr.DestFar) && mr.Route != null && mr.Route.Count > 0)
+                mr.DestDamageFloorTiles = CountRouteDamageFloor(tr, mr.Route, out _, out _);
+        }
+
+        ReadMoveTacticHealCounts(server, player, liveMaxHp, out int potions, out int healFoods);
+        ReadMoveTacticMineStats(server, player, out bool canMine, out int pickDmg, out int pickDurPct);
+
+        bool digPresent = false, digExplosive = false, digToolShort = false;
+        int digSteps = 0, digWalls = 0, digEstHits = 0, digFloorTiles = 0;
+        bool floorPresent = false;
+        string floorKind = "";
+        int floorTiles = 0, floorTickDmg = 0, floorRouteSteps = 0;
+        bool detourPresent = false;
+        int detourSteps = int.MaxValue;
+
+        for (int i = 0; i < rows.Count && i < cands.Count; i++)
+        {
+            if (!(rows[i] is MoveRunRow mr)) continue;
+            var c = cands[i];
+            if (mr.Dest || (mr.Kind == "dig" && !digPresent))
+            {
+                TunnelPlan plan = null;
+                if (prepared != null && prepared.Context != null && prepared.Context.Plans != null)
+                {
+                    long key = ((long)c.tile.x << 32) ^ (uint)c.tile.y;
+                    if (c.digWalkOnly && prepared.Context.Plans.TryGetValue(WalkOnlyKey(key), out var wp)) plan = wp.plan;
+                    else if (c.digAvoidExplosive && prepared.Context.Plans.TryGetValue(NoExplosiveKey(key), out var np)) plan = np.plan;
+                    else if (prepared.Context.Plans.TryGetValue(key, out var dp)) plan = dp.plan;
+                }
+                int wCnt = mr.Way.HasValue ? mr.Way.Value.KnownWalls.Total : (mr.DestWalls >= 0 ? mr.DestWalls : (plan != null ? plan.walls.Count : 0));
+                int sCnt = mr.Route != null && mr.Route.Count > 0 ? mr.Route.Count
+                    : mr.Way.HasValue ? mr.Way.Value.KnownTiles
+                    : (mr.DestSteps >= 0 ? mr.DestSteps : (plan != null ? plan.path.Count : 0));
+                string rFloorKind = "";
+                int rFloorTickDmg = 0;
+                int rFloorTiles = mr.Route != null && mr.Route.Count > 0
+                    ? CountRouteDamageFloor(tr, mr.Route, out rFloorKind, out rFloorTickDmg)
+                    : (plan != null ? plan.damageFloorTiles : 0);
+                if (rFloorTiles > 0 && rFloorKind == "") { rFloorKind = "hazard"; rFloorTickDmg = 0; }
+                if (!digPresent || mr.Dest)
+                {
+                    digPresent = sCnt > 0 || wCnt > 0;
+                    digSteps = sCnt;
+                    digWalls = wCnt;
+                    digEstHits = plan != null && mr.Route == plan.path ? plan.totalHits : (wCnt > 0 ? wCnt * 3 : 0);
+                    digFloorTiles = rFloorTiles;
+                    digExplosive = mr.Explosive || c.digExplosive;
+                    digToolShort = c.toolShort || !canMine || AIOutcomes.ToolShortText(f.DestWhy) || (plan != null && plan.partial && AIOutcomes.ToolShortText(plan.frontWords));
+                }
+                if (rFloorTiles > 0 && (!floorPresent || mr.Dest))
+                {
+                    floorPresent = true;
+                    floorTiles = rFloorTiles;
+                    floorRouteSteps = sCnt;
+                    floorKind = rFloorKind;
+                    floorTickDmg = rFloorTickDmg;
+                }
+            }
+            else if (mr.DestFar && !st.Excluded(mr.ExKey, now))
+            {
+                string dfKind = "";
+                int dfTick = 0;
+                int dfFloor = mr.Route != null && mr.Route.Count > 0
+                    ? CountRouteDamageFloor(tr, mr.Route, out dfKind, out dfTick)
+                    : mr.DestDamageFloorTiles;
+                int dfSteps = mr.Route != null && mr.Route.Count > 0 ? mr.Route.Count : mr.DestSteps;
+                if (dfFloor == 0 && !mr.DestFarFrontier && dfSteps > 0 && dfSteps < detourSteps)
+                {
+                    detourSteps = dfSteps;
+                    detourPresent = true;
+                }
+                else if (dfFloor > 0 && !floorPresent)
+                {
+                    floorPresent = true;
+                    floorTiles = dfFloor;
+                    floorRouteSteps = Math.Max(0, dfSteps);
+                    floorKind = dfKind != "" ? dfKind : "hazard";
+                    floorTickDmg = dfTick;
+                }
+            }
+        }
+
+        if (!floorPresent && !string.IsNullOrEmpty(bouncedKey))
+        {
+            for (int i = 0; i < rows.Count; i++)
+            {
+                var r = rows[i];
+                if ((r.Kind == "explore" || r.Kind == "travel_turn") && r.ExKey == bouncedKey)
+                {
+                    int ft = ScanExitDamageFloor(tr, r, out string ek, out int etd);
+                    if (ft > 0)
+                    {
+                        floorPresent = true;
+                        floorTiles = ft;
+                        floorKind = ek;
+                        floorTickDmg = etd;
+                        floorRouteSteps = r.Path > 0 ? r.Path : (r.GateSteps >= 0 ? r.GateSteps + Math.Max(0, r.ToHead) : 0);
+                    }
+                    break;
+                }
+            }
+        }
+
+        int otherDryExits = 0;
+        float goalDist = f.HasDest ? (float)Math.Sqrt((livePos.x - f.DestX) * (livePos.x - f.DestX) + (livePos.y - f.DestY) * (livePos.y - f.DestY)) : 0f;
+        for (int i = 0; i < rows.Count; i++)
+        {
+            var r = rows[i];
+            if (r.Kind != "explore" && r.Kind != "travel_turn") continue;
+            if (r.Entrance || r.DeadEnd) continue;
+            if (st.Excluded(r.ExKey, now)) continue;
+            if (!string.IsNullOrEmpty(bouncedKey) && r.ExKey == bouncedKey) continue;
+            if (r.EntryDamageFloor) continue;
+            otherDryExits++;
+            int estSteps = r.Path > 0 ? r.Path : (r.GateSteps >= 0 ? r.GateSteps + Math.Max(0, r.ToHeadOut >= 0 ? r.ToHeadOut : (r.ToHead >= 0 ? r.ToHead : 0)) : (int)math.round(r.Dist));
+            if (estSteps < detourSteps)
+            {
+                detourSteps = estSteps;
+                detourPresent = true;
+            }
+        }
+        if (!detourPresent) detourSteps = 0;
+
+        var snap = new MoveTacticSnapshot
+        {
+            Member = AIAgent.Cur?.Id ?? "",
+            World = AIPlayerSpikeMod.WorldId ?? "",
+            GoalRev = AIGoals.GoalRevision,
+            LimitMs = MoveTacticBook.RequestLimitMs,
+            GoalKind = moveStep.ToString().ToLowerInvariant(),
+            GoalLabel = f.DestLabel ?? "",
+            GoalDist = goalDist,
+            GoalWalkOnly = f.DestWalkOnly,
+            MeHp = liveHp,
+            MeMaxHp = liveMaxHp,
+            MeHpPct = Math.Max(0, Math.Min(100, (int)Math.Round(100.0 * liveHp / liveMaxHp))),
+            MePotions = potions,
+            MeHealFoods = healFoods,
+            MePickDmg = pickDmg,
+            MePickDurPct = pickDurPct,
+            MeCanMine = canMine,
+            FloorPresent = floorPresent,
+            FloorKind = floorKind,
+            FloorTiles = floorTiles,
+            FloorTickDmg = floorTickDmg,
+            FloorRouteSteps = floorRouteSteps,
+            DetourPresent = detourPresent,
+            DetourSteps = detourSteps,
+            DetourExtraSteps = detourPresent ? detourSteps - (int)Math.Round(goalDist) : 0,
+            DetourFloorTiles = 0,
+            DigPresent = digPresent,
+            DigSteps = digSteps,
+            DigWalls = digWalls,
+            DigWallCap = P.BreakMaxWalls,
+            DigEstHits = digEstHits,
+            DigFloorTiles = digFloorTiles,
+            DigExplosive = digExplosive,
+            OtherDryExits = otherDryExits,
+            RecentBounces = Math.Max(travelBounces, pathBounces),
+            RecentWindowSec = travelBounces >= pathBounces ? exitWinSec : pathWinSec,
+            PrevBlock = prevFailed ? prevFailedBlock : MoveTacticBlock.None,
+            PrevFailedWhy = prevFailed ? prevFailedWhy : "",
+        };
+
+        var trig = AIMoveTactic.CheckTrigger(in snap, travelBounces, pathBounces, wallCapStalled, oscImminent, prevFailed);
+        if (trig == MoveTacticTrigger.None) return;
+
+        byte allowedMask = AIMoveTactic.ComputeAllowedMask(
+            in snap, inCombat: S._inCombat || AICombatChoices.On, hasThreat: liveThreat, contPointHazard: liveContHaz,
+            toolShort: digToolShort, hasBouncedExit: !string.IsNullOrEmpty(bouncedKey),
+            digThroughFailedRecently: AIMoveTacticClient.HasRecentBlockFailure(MoveTacticBlock.DigThrough, now));
+        snap.Trigger = trig;
+        snap.AllowedMask = allowedMask;
+
+        int allowedCount = AIMoveTactic.CountBlocks(allowedMask);
+        if (allowedCount == 1)
+        {
+            var only = AIMoveTactic.FirstBlock(allowedMask);
+            AIMoveTacticClient.ApplyBlock(only, MoveTacticBook.DefaultHoldSeconds, 0, AIGoals.GoalRevision, fromBridge: false, "single-allowed", bouncedKey, now);
+            if (only == MoveTacticBlock.BreachFloor) AIDestGlobalPath.Invalidate();
+            return;
+        }
+
+        if (AIMoveTacticClient.CanAskBridge(AIGoals.GoalRevision, liveTile.x, liveTile.y, now))
+        {
+            if (AIMoveTacticClient.TryRequest(AIGoals.GoalRevision, AIPlayerSpikeMod.WorldId ?? "", MoveTacticApproachKey(), liveTile.x, liveTile.y, trig, allowedMask, in snap, bouncedKey, now))
+                return;
+        }
+
+        if (AIMoveTacticClient.CanUseFallback(now))
+        {
+            var fb = AIMoveTactic.PickFallbackBlock(in snap, allowedMask);
+            if (fb != MoveTacticBlock.None)
+            {
+                AIMoveTacticClient.NoteFallbackUsed(now);
+                AIMoveTacticClient.ApplyBlock(fb, MoveTacticBook.DefaultHoldSeconds, 0, AIGoals.GoalRevision, fromBridge: false, "offline-fallback", bouncedKey, now);
+                if (fb == MoveTacticBlock.BreachFloor) AIDestGlobalPath.Invalidate();
+            }
+        }
     }
 
     private static void SnapshotDestApproachForRun(MoveScriptRun run, AIObservation o, bool partial, bool replanPending)
@@ -1021,6 +2051,7 @@ public static partial class AIBrain
                     BlockTiles = chestSeal.BlockTiles,
                 };
                 AIDestApproachRules.MarkExhausted(approachState);
+                AIMoveTacticClient.AbortForCurrent();
                 DispatchDestApproachBlocked(server, player, now, block);
                 return;
             }
@@ -1033,7 +2064,7 @@ public static partial class AIBrain
         run.PeerGraveWaiting = d.PeerGraveWait;
         if (!DestApproachOn && Goal.kind == GoalKind.Explore)
         {
-            if (d.Nothing) { if (!d.FarZoneShut && !AIFarExplore.Relooking) RecordExploreNoTarget(server, player); }   // (shut by the danger zones it opens again, and a map that changed is looked at first: nothing is recorded)
+            if (d.Nothing && !d.MoveTacticReplan) { if (!d.FarZoneShut && !AIFarExplore.Relooking) RecordExploreNoTarget(server, player); }   // (shut by the danger zones it opens again, and a map that changed is looked at first: nothing is recorded)
             else if (c != null && c.kind != "wait") run.ExploreNoTarget = false;
         }
         if (d.Replan)
@@ -1045,6 +2076,8 @@ public static partial class AIBrain
             try
             {
                 AIPlanner.RequestReplan(server, player, ev);
+                if (d.MoveTacticReplan) AIMoveTacticClient.CancelActiveBlock("replan_upper 상위 인계 완료");
+                if (d.SaySpotId >= 0) MarkDangerWaitReported(d.SaySpotId);
                 if (run.St != null)
                 {
                     run.St.MarkFollowReported(d.FollowReportKey);
@@ -1063,17 +2096,30 @@ public static partial class AIBrain
             catch (Exception e) { AIPlayerSpikeMod.LogError("move rules: bag sort start failed", e); run.TidyDoneRev = AIGoals.GoalRevision; AIGoals.CheckSoon(); }
             return;
         }
-        if (d.FarWaiting && (c == null || c.kind == "wait"))
+        if ((d.FarWaiting || d.DestFarWaiting) && (c == null || c.kind == "wait"))
         {
-            _retryAt = now + 0.25f; _needCall = true; _needReason = "이동탐험 스크립트: 먼 새 땅을 찾거나 방향을 묻는 동안 다시 살핌";
+            _retryAt = now + 0.25f; _needCall = true; _needReason = d.DestFarWaiting ? "이동탐험 스크립트: 먼 목적지 전역 경로를 찾는 동안 다시 살핌" : "이동탐험 스크립트: 먼 새 땅을 찾거나 방향을 묻는 동안 다시 살핌";
             if (run.IdleSince < 0f) run.IdleSince = now;
             return;
         }
         if (c == null)
         {
             if (MoveRunState.IsDangerWaitRule(d.Rule)) StopSkillForDangerWait(server, player, now);
+            if (run.PendingContDetourSwitch && MoveRunState.IsDangerWaitRule(d.Rule))
+            {
+                _retryAt = 0f; _lastCallStart = -999f; _needCall = true; _needReason = "이동탐험 스크립트: 위험 구역 우회 경로 즉시 전환";
+                if (run.IdleSince < 0f) run.IdleSince = now;
+                return;
+            }
             // nothing to pick and nothing running: stand until the next look (the wait setting), then look again
             _retryAt = now + Settings().waitSeconds; _needCall = true; _needReason = "이동탐험 스크립트: 고를 것이 없어 다시 살핌";
+            if (run.IdleSince < 0f) run.IdleSince = now;
+            return;
+        }
+        if (run.PendingContDetourSwitch && MoveRunState.IsDangerWaitRule(d.Rule) && c.kind == "wait")
+        {
+            StopSkillForDangerWait(server, player, now);
+            _retryAt = 0f; _lastCallStart = -999f; _needCall = true; _needReason = "이동탐험 스크립트: 위험 구역 우회 경로 즉시 전환";
             if (run.IdleSince < 0f) run.IdleSince = now;
             return;
         }

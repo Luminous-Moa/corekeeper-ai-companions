@@ -74,7 +74,7 @@ internal sealed class ReportFacts
     public List<string> NearStationKeys;
     public int CraftMore, PlaceMore;
     public List<ObjectID> CraftIds;
-    public AIFarm.Snap Farm; public string CanFarmWhy; public CookFacts CookSnap;
+    public AIFarm.Snap Farm; public FarmLastSeen FarmLastSeen; public string CanFarmWhy; public CookFacts CookSnap;
     public List<AISmelt.Known> Stations; public List<SmeltCanDoStationFact> SmeltCanDoFacts; public List<SmeltStationFact> SmeltStationFacts;
     public Dictionary<string, BaseFurnaceReportState> BaseFurnaces;
     public Dictionary<string, SmeltUsablePair> SmeltUsable;
@@ -116,12 +116,16 @@ internal sealed class ReportFacts
     public List<string> FarmFixNotes;
     public bool FarmFixNotesTaken;
     public string FarmPlanText;
+    public WorldFarmDeepFacts FarmDeep;
+    public WorldHubFacts HubPolicy;
     public int FarmWaterKnown;
     public List<(int id, int x, int y)> NoPathLive;
     public PeerBaseLivePayload PeerBaseLive;
     public int MyPlannedDamage = -1;
     public List<ChestPeerSealFact> ChestPeerSeals;
     public List<BaseChestHealFood> BaseChestHealingFoods;
+    public List<BuffPotionFact> BagBuffPotions;
+    public List<BuffPotionFact> BaseChestBuffPotions;
     public RecoverySupplyFact Supply;
     public ReportFailRefSnapshot FailRefs;
     public List<FarmTileFailFact> FarmTileFails;
@@ -138,6 +142,11 @@ internal sealed class ReportFacts
     public DeepGearFacts DeepGear;
     public GearCalcFacts GearCalc;
     public ReportStockFacts Stock;
+    public bool HasBossCombat;
+    public BossCombatStatus BossCombat;
+    public float BossCombatResetRadius;
+    public bool HasCombatFlee;
+    public CombatFleeStatus CombatFlee;
     public ReportVitalsFacts Vitals;
     public ReportWorldFacts World;
     public List<ExpeditionLimitFact> PreparedExpeditionLimits;
@@ -253,6 +262,7 @@ internal static class AIReportGather
         AIPlanner.DroppedMark(F.ReportId);
         Lap.Mark("rg.plan");
         AIExperience.RecentFightsSnapshot(out F.FightRecords, out F.FightTally, out F.FightsNowT);
+        AIKnowledge.Save(false);
         Lap.Mark("rg.fights");
         F.TakenEvents = AIPlanner.TakeEventsForReport();   // take the current batch before gathering new events
         F.TakenFailures = AIPlanner.TakeRecentFailuresFacts(F.Unix, F.NowT);
@@ -275,6 +285,7 @@ internal static class AIReportGather
         AIBaseStockReader.ReadDue(server, "report");   // the base chests read before can_do and team.base (2 s)
         F.BaseGone = AIFacilityBook.ReportLines(server);
         F.Farm = AIFarm.Take(server, player, AIBody.Pos(server, player));
+        F.FarmLastSeen = AIFarmPlotBook.LastSeen(F.Farm, F.NowT);
         F.CanFarmWhy = AIFarm.CanFarm(F.Farm);   // can_do.farm: CanFarm notes the farm worker waiting on the widening (AIBasePlan.FarmWidenLine)
         F.BagFood = AIFood.InBag(server, player);
         F.CookSnap = AICook.CaptureReport(server, player, F.InvAll, F.BagFood.Count, F.O.hunger, F.Unix);
@@ -408,6 +419,8 @@ internal static class AIReportGather
         F.FarmFixNotes = AIBasePlan.FarmFixNotesTake(meId);
         F.FarmFixNotesTaken = F.FarmFixNotes != null && F.FarmFixNotes.Count > 0;
         F.FarmPlanText = AIBasePlan.FarmReportText(server);
+        F.FarmDeep = AIBasePlan.On ? AIBasePlan.FarmDeepStatus() : null;
+        F.HubPolicy = AIHubPolicyGame.CaptureWorldFacts(server);
         F.FarmWaterKnown = AIFarm.KnownWaterCount;
         F.FarmTileFails = CaptureFarmTileFails(F);
         Lap.Mark("rg.food");
@@ -441,6 +454,10 @@ internal static class AIReportGather
         F.Gear = AIMaintenance.GearFactsGather(server, player, F);   // reads only: gear, repair station and maintenance snapshots for Render (Core/AIReportGear)
         F.Stock = AIBase.StockFactsGather(server, player, F);   // reads only: chest, base, station, inventory and seed facts for Render and body.stock v2 (Core/AIReportStock)
         AIPlanner.PlanShortGather(server, player, F);   // reads only: current material shortage for report.plan.short while active or held
+        F.HasBossCombat = AICombatBossRead.TryGetActiveBossRetreatContext(server, out F.BossCombat, out _, out F.BossCombatResetRadius);
+        if (F.HasBossCombat && string.IsNullOrEmpty(F.BossCombat.BossName))
+            F.BossCombat.BossName = F.BossCombat.BossId.ToString();
+        F.HasCombatFlee = AIBrain.TryGetActiveFleeStatus(out F.CombatFlee);
         F.Vitals = AIVitals.VitalsFactsGather(server, player, F);   // reads only: HP, fights, downs, losses and grave ask facts for Render and body.vitals_facts v1 (Core/AIReportVitals)
         F.World = AIReportWorldGather.WorldFactsGather(F);
         (F.EventsFacts, F.ChatFacts) = AIPlanner.EventsFactsGather(F);   // reads only: taken events and chat snapshot for Render (Core/AIReportEvents)
@@ -1033,21 +1050,84 @@ internal static class AIReportGather
         catch (Exception e) { AIPlayerSpikeMod.LogError("report: peer chest seal memory unavailable", e); return null; }
     }
 
+    // Scans carried usable inventory slots (hotbar, unlocked bag, active pouches) for timed positive buff potions,
+    // caching per-(ObjectID, variation) consumption evaluation to avoid repeated ECS reads in the same tick.
+    private static List<BuffPotionFact> CaptureBagBuffPotions(World server, Entity player,
+        Dictionary<(ObjectID, int), (bool safe, string buffEffect)> edibleCache)
+    {
+        var res = new List<BuffPotionFact>();
+        if (server == null) return res;
+        var condTable = ConditionsTable.GetTable();
+        if (condTable == null) return res;
+        try
+        {
+            var em = server.EntityManager;
+            if (!em.HasBuffer<ContainedObjectsBuffer>(player)) return res;
+            var buf = em.GetBuffer<ContainedObjectsBuffer>(player, true);
+            var carried = AIInventory.CarriedSlots(server, player);
+            var seen = new Dictionary<string, int>(StringComparer.Ordinal);
+            for (int ci = 0; ci < carried.Count; ci++)
+            {
+                int slot = carried[ci];
+                if (slot < 0 || slot >= buf.Length) continue;
+                var id = buf[slot].objectID;
+                if (id == ObjectID.None) continue;
+                int variation = buf[slot].variation;
+                ObjectInfo info = PugDatabase.GetObjectInfo(id, variation);
+                if (info == null || info.objectType != ObjectType.Eatable) continue;
+                if (AICook.IsCookedFood(server, id, variation)) continue;
+                var cacheKey = (id, variation);
+                if (!edibleCache.TryGetValue(cacheKey, out var eval))
+                {
+                    eval = AIBase.EvalUncookedEdible(server, id, variation, condTable);
+                    edibleCache[cacheKey] = eval;
+                }
+                if (string.IsNullOrEmpty(eval.buffEffect)) continue;
+                string itemName = id.ToString();
+                string key = itemName + "\n" + eval.buffEffect;
+                int n = info.isStackable ? buf[slot].amount : 1;
+                if (n <= 0) continue;
+                if (seen.TryGetValue(key, out int idx)) res[idx].Count += n;
+                else
+                {
+                    seen[key] = res.Count;
+                    res.Add(new BuffPotionFact { ItemId = itemName, Count = n, EffectText = eval.buffEffect });
+                }
+            }
+            res.Sort((a, b) =>
+            {
+                int d = b.Count.CompareTo(a.Count);
+                return d != 0 ? d : string.CompareOrdinal(a.ItemId, b.ItemId);
+            });
+        }
+        catch (Exception e)
+        {
+            AIPlayerSpikeMod.LogError("buff potions in inventory failed", e);
+            res.Clear();
+        }
+        return res;
+    }
+
     private static void CaptureBaseChestFoods(World server, Entity player, ReportFacts f)
     {
         if (f == null) return;
         f.BagSafeEdibleCount = 0;
         f.BaseChestHealingFoods = null;
         f.BaseChestEdibleFoods = null;
+        f.BagBuffPotions = null;
+        f.BaseChestBuffPotions = null;
         f.BaseChestEdibleChecked = false;
         try
         {
             if (server == null || f.O == null) return;
             if (!string.IsNullOrEmpty(f.StandingBaseId))
                 f.Supply = new RecoverySupplyFact { BaseId = f.StandingBaseId };
-            f.BagSafeEdibleCount = AIBase.CountSafeBagEdible(server, f.BagFood);
+            var edibleCache = new Dictionary<(ObjectID, int), (bool safe, string buffEffect)>();
+            f.BagBuffPotions = CaptureBagBuffPotions(server, player, edibleCache);
+            f.BagSafeEdibleCount = AIBase.CountSafeBagEdible(server, f.BagFood, edibleCache);
             bool wantHeal = f.O.health < f.O.maxHealth && AIItems.HealingInInventory(server, player).Count == 0;
             bool wantEdible = f.O.hunger >= 0 && f.O.hunger < AIFood.EatBelow && f.BagSafeEdibleCount == 0;
+            bool wantBuff = f.StandingBase.main && f.StandingBaseId == "base";
             AIBase.CaptureConfirmedBaseChestFoods(
                 server,
                 f.StockSnap?.Mems,
@@ -1056,9 +1136,11 @@ internal static class AIReportGather
                 f.BaseAreaHook,
                 wantHeal,
                 wantEdible,
+                wantBuff,
                 f.Supply,
                 out f.BaseChestHealingFoods,
                 out f.BaseChestEdibleFoods,
+                out f.BaseChestBuffPotions,
                 out f.BaseChestEdibleChecked);
         }
         catch (Exception e)
@@ -1066,6 +1148,8 @@ internal static class AIReportGather
             AIPlayerSpikeMod.LogError("report: base chest foods capture failed", e);
             f.BaseChestHealingFoods = null;
             f.BaseChestEdibleFoods = null;
+            f.BagBuffPotions = null;
+            f.BaseChestBuffPotions = null;
             f.BaseChestEdibleChecked = false;
         }
     }

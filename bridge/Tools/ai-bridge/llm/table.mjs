@@ -9,8 +9,8 @@ import { bridgeHome } from './home.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 export const WAYS = ['claude-cli', 'codex-cli', 'anthropic-api', 'openai-api', 'gemini-api'];
-export const DECISION_WAYS = ['gemini-decision', 'liquid-decision'];   // answer one multiple-choice question (decision-api.mjs)
-const DECISION_ROLE = 'exploreDir';   // the only role whose question is one
+export const DECISION_WAYS = ['gemini-decision', 'liquid-decision', 'celeris-decision'];   // answer one multiple-choice question (decision-api.mjs)
+export const DECISION_ROLES = ['exploreDir', 'bossTactic', 'moveTactic'];   // roles whose question is a multiple-choice pick
 const CLAUDE_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'], OPENAI_EFFORTS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh'], GEMINI_EFFORTS = ['minimal', 'low', 'medium', 'high', 'xhigh'];
 export const EFFORTS = { 'claude-cli': CLAUDE_EFFORTS, 'anthropic-api': CLAUDE_EFFORTS, 'codex-cli': OPENAI_EFFORTS, 'openai-api': OPENAI_EFFORTS, 'gemini-api': GEMINI_EFFORTS, ...Object.fromEntries(DECISION_WAYS.map((w) => [w, ['none']])) };
 const FIELDS = ['way', 'model', 'effort'];
@@ -49,8 +49,8 @@ const isObj = (o) => !!o && typeof o === 'object' && !Array.isArray(o);
 // What is wrong with a way / model / effort, as '<field>: <why>' (null when nothing is). role: the role's name; none for a
 // character or the deep thought.
 export function entryProblem({ way, model, effort } = {}, role = null) {
-  const ways = role === DECISION_ROLE ? [...WAYS, ...DECISION_WAYS] : WAYS;
-  if (DECISION_WAYS.includes(way) && !ways.includes(way)) return `way: ${way}은 role:${DECISION_ROLE}에서만 쓸 수 있음 (${ways.join(', ')})`;
+  const ways = DECISION_ROLES.includes(role) ? [...WAYS, ...DECISION_WAYS] : WAYS;
+  if (DECISION_WAYS.includes(way) && !ways.includes(way)) return `way: ${way}은 ${DECISION_ROLES.map((r) => `role:${r}`).join('·')}에서만 쓸 수 있음 (${ways.join(', ')})`;
   if (!ways.includes(way)) return `way: 모르는 방식 ${JSON.stringify(way)} (${ways.join(', ')})`;
   if (typeof model !== 'string' || !MODEL_RE.test(model)) return `model: 모델 이름이 아님 ${JSON.stringify(model)}`;
   if (!EFFORTS[way].includes(effort)) return `effort: ${way}에 없는 강도 ${JSON.stringify(effort)} (${EFFORTS[way].join(', ')})`;

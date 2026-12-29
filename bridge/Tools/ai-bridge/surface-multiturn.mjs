@@ -10,11 +10,11 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { clockAbs } from './memrender.mjs';
-import { bearingFromBase, extractReportBase } from './explore-dir.mjs';
+import { bearingFromBase, extractGoalCoord, extractReportBase, renderBearingFactLine } from './explore-dir.mjs';
 import { DEFAULT_DIRECTION } from './lasting.mjs';
 import { reportTurn } from './recall-loop.mjs';
 import { cutReport } from './select-report.mjs';
-import { splitBrief, addonText, slimBrief } from './select-brief.mjs';
+import { splitBrief, addonText, slimBrief, stripSurfaceLastingAuthoring } from './select-brief.mjs';
 import { parseTileXY } from './strategy-watch.mjs';
 
 export const MARK_ON = 'surface-multiturn.on';
@@ -29,6 +29,7 @@ const DEFAULT_MAX_CONTEXT_TOKENS = 115000;
 const DEFAULT_MAX_TURNS = 30;
 const SUPPORTED_WAYS = new Set(['claude-cli', 'anthropic-api', 'codex-cli', 'openai-api', 'gemini-api']);
 const DEFAULT_SURFACE_MEMBERS = ['claude', 'gpt', 'gemini', 'grok'];
+const MOBILE_BOSS_IDS = new Set(['bosslarva']);
 const isCliWay = (w) => w === 'claude-cli' || w === 'codex-cli';
 const isApiWay = (w) => w === 'anthropic-api' || w === 'openai-api' || w === 'gemini-api';
 
@@ -38,7 +39,7 @@ const MULTITURN_GUIDE = [
   '- 지난 답은 당시의 판단이며 실제 게임 적용 여부는 다음 보고의 timeline(my_decision·effects·answer_rejected)과 직전 답 정산 안내로 확인된다.',
 ].join('\n');
 
-const STRATEGY_MULTITURN_GUIDE = '- 심층 생각 연결: 시스템 프롬프트 끝단의 공동 방향·맡은 역할과 세션 첫 보고 머리의 "심층 생각"(중간에 다듬어지면 갱신 블록)을 바탕으로 지금 행동을 고르며, 현재 방향과의 관계나 마무리·막힘을 답 JSON에 "strategy_align": "follow" | "detour" | "done" | "blocked"(선택 메모 "strategy_note")로 함께 적을 수 있다.';
+const STRATEGY_MULTITURN_GUIDE = '- 심층 생각 연결: 시스템 프롬프트 끝단의 공동 방향·맡은 역할과 세션 첫 보고 머리의 "심층 생각"(증분 턴에는 최상단 "심층 생각 요약" 유지, 바뀌면 갱신 블록)을 바탕으로 지금 행동을 고른다. 심층 생각이 있을 때는 답 JSON 앞머리에 "strategy_align": "follow" | "detour" | "done" | "blocked"(필요 시 "strategy_note") → "why" → "decision" 순서로, 심층 생각이 아직 없으면 "why"부터 적는다.';
 
 const DEFAULT_STRAT_SYSTEM_TAIL = [
   '## 공동 방향과 맡은 역할·약속',
@@ -48,12 +49,7 @@ const DEFAULT_STRAT_SYSTEM_TAIL = [
   '- 맡은 역할·약속: 따로 맡은 지속 역할·약속 없음',
 ].join('\n');
 
-// Strips legacy surface authoring rules for `direction` / `standing` / `project` when Deep-Thought manages them.
-export function stripSurfaceLastingAuthoring(text) {
-  return String(text || '')
-    .replace(/\r?\n\r?\n## 오래 가는 것 \(direction·standing·project\)\r?\n[\s\S]*?(?=\r?\n\r?\n## 기억 찾아보기|$)/, '')
-    .replace(/큰 방향이면 direction,\s*/g, '');
-}
+export { stripSurfaceLastingAuthoring };
 
 const isObj = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
 const str = (v) => (typeof v === 'string' ? v.trim() : '');
@@ -963,6 +959,56 @@ export function updateMoveTrack(prevTrack, {
     }
   }
 
+  const goalWhere = str(report?.state?.work?.goal_now?.where || g.now?.where || g.plan_now?.where);
+  let goalTargetKey = '';
+  let goalTargetXY = null;
+  let goalDistNow = null;
+  if (goalDo === 'home') {
+    goalTargetXY = [base.x, base.y];
+    goalTargetKey = `home:${base.x},${base.y}`;
+    goalDistNow = Math.round(Math.hypot(currXY[0] - base.x, currXY[1] - base.y));
+  } else if (goalDo === 'goto' || goalDo === 'recover_grave' || goalDo === 'hunt') {
+    const bm = goalDo === 'hunt' ? /^boss:([^@\s]+)/i.exec(goalWhere) : null;
+    const isMobileBoss = Boolean(bm && MOBILE_BOSS_IDS.has(bm[1].toLowerCase()));
+    if (!isMobileBoss) {
+      const targetXY = extractGoalCoord(goalWhere, base);
+      if (targetXY) {
+        goalTargetXY = targetXY;
+        goalTargetKey = `xy:${targetXY[0]},${targetXY[1]}`;
+        goalDistNow = Math.round(Math.hypot(currXY[0] - targetXY[0], currXY[1] - targetXY[1]));
+      }
+    }
+  } else if (goalDo === 'follow') {
+    const host = isObj(report?.state?.world?.host) ? report.state.world.host : null;
+    const hostName = str(host?.name);
+    const followsHost = !goalWhere || goalWhere.toLowerCase() === 'host' || (hostName && goalWhere === hostName);
+    if (followsHost && host?.in_world === true && Number.isFinite(host.distance)) {
+      goalTargetKey = 'host';
+      goalDistNow = Math.round(host.distance);
+    }
+  }
+
+  let goalDistStart = null;
+  let goalDistMin = null;
+  let goalDistComparePrev = null;
+  if (goalTargetKey && goalDistNow !== null) {
+    const sameGoalTarget = sameGoalRun
+      && prevActive.goal_target === goalTargetKey
+      && Number.isFinite(prevActive.goal_dist_start)
+      && Number.isFinite(prevActive.goal_dist_min);
+    if (sameGoalTarget) {
+      goalDistStart = prevActive.goal_dist_start;
+      goalDistMin = Math.min(prevActive.goal_dist_min, goalDistNow);
+      goalDistComparePrev = Number.isFinite(prevActive.goal_dist_prev) ? prevActive.goal_dist_prev : goalDistStart;
+    } else {
+      goalDistStart = goalTargetXY
+        ? Math.round(Math.hypot(startXY[0] - goalTargetXY[0], startXY[1] - goalTargetXY[1]))
+        : goalDistNow;
+      goalDistMin = Math.min(goalDistStart, goalDistNow);
+      goalDistComparePrev = goalDistStart;
+    }
+  }
+
   let line = '';
   if (MOVE_REPORT_TRIGGERS.has(trig)) {
     const currB = bearingFromBase(base, currXY[0], currXY[1]);
@@ -976,6 +1022,15 @@ export function updateMoveTrack(prevTrack, {
         : '직전 보고와 기준점 거리 같음';
     const baseName = base.main ? '본 기지' : '코어';
     line = `- 이동 경로 관측(기준: ${baseName} (${base.x},${base.y})): 목표 시작 ${formatMovePoint(base, startXY)} → 최대 도달 ${formatMovePoint(base, maxXY)} → 현재 ${formatMovePoint(base, currXY)} (${deltaWords}, 위치 변위 ${stepDisp}칸)`;
+    if (goalTargetKey && goalDistNow !== null) {
+      const goalDiff = goalDistNow - goalDistComparePrev;
+      const goalDeltaWords = goalDiff < 0
+        ? `직전 보고보다 목표에 ${Math.abs(goalDiff)}칸 가까워짐`
+        : goalDiff > 0
+          ? `직전 보고보다 목표에서 ${goalDiff}칸 멀어짐`
+          : '직전 보고와 목표 거리 같음';
+      line += `; 목표까지 남은 거리: 시작 ${goalDistStart}칸 → 최소 ${goalDistMin}칸 → 현재 ${goalDistNow}칸 (${goalDeltaWords})`;
+    }
   }
 
   const nextTrack = {
@@ -989,6 +1044,12 @@ export function updateMoveTrack(prevTrack, {
       start: startXY,
       max: maxXY,
       prev: [currXY[0], currXY[1]],
+      ...(goalTargetKey && goalDistNow !== null ? {
+        goal_target: goalTargetKey,
+        goal_dist_start: goalDistStart,
+        goal_dist_min: goalDistMin,
+        goal_dist_prev: goalDistNow,
+      } : {}),
     },
   };
   return { nextTrack, line };
@@ -1007,7 +1068,7 @@ export function renderSurfaceStrategyBlock(stratIn, { isFirstTurn = false, prevS
   if (!baseBlock) return '';
   const changed = prevStratVersion !== stratIn.version;
   if (changed) return `[방금 심층 생각이 새로 정리됨]\n${baseBlock}`;
-  return '';
+  return str(stratIn.compactBlock);
 }
 
 export function createSurfaceMultiturn({
@@ -1151,6 +1212,12 @@ export function createSurfaceMultiturn({
     const baseGrades = currExtracted.canonical.baseStock ? itemNames?.baseGrades(stock) || toldGrades : {};
 
     const timeText = clockAbs(Math.floor(nowSec > 0 ? nowSec : tMs / 1000), true);
+    const bearingLine = renderBearingFactLine({
+      report: rawReport,
+      stock,
+      goal,
+      stratBrief: stratIn?.active ? (stratIn.brief || null) : null,
+    });
 
     // Clean full reset: keep report.state 100% uncut so Turn 1 baseline state matches currCanonical byte-for-byte,
     // while allowing cutReport to cap oversized historical recent.* lists.
@@ -1162,7 +1229,9 @@ export function createSurfaceMultiturn({
         ...cutRes.report,
         state: rawReport.state,
       };
-      const headNotice = `[보고 시각: ${timeText} · 계기: ${trig} · 세션 기준 보고]`;
+      const headNotice = bearingLine
+        ? `[보고 시각: ${timeText} · 계기: ${trig} · 세션 기준 보고]\n${bearingLine}`
+        : `[보고 시각: ${timeText} · 계기: ${trig} · 세션 기준 보고]`;
       const stratBlock = renderSurfaceStrategyBlock(stratIn, { isFirstTurn: true, prevStratVersion: null });
       const displayBody = { ...body, report: trReport(baselineReport, itemNames?.baseGradeLines({}, baseGrades)) };
       const topLead = stratIn?.active && stratBlock
@@ -1220,6 +1289,7 @@ export function createSurfaceMultiturn({
         ...(prev.adopt_notice ? [prev.adopt_notice] : []),
         ...(settlement.notice ? [settlement.notice] : []),
         ...(settlement.redelivered ? ['[직전 미정산 구간의 사건 재전달 포함]'] : []),
+        ...(bearingLine ? [bearingLine] : []),
       ];
 
       const rawTimeline = Array.isArray(rawReport.timeline) ? rawReport.timeline : [];

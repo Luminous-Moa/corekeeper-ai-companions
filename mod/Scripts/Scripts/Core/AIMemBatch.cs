@@ -399,6 +399,25 @@ public sealed class AIMemCatalogImport : AIMemRec
     }
 }
 
+// Idempotent creature experience sync on attach: only missing knowledge_grants emit evidence events on the writer thread.
+public sealed class AIMemExpSync : AIMemRec
+{
+    public string Member;
+    public readonly List<(string Name, int Id, long Utc)> Seen = new List<(string, int, long)>();
+    public readonly List<(string Name, int Id, long Utc)> Fought = new List<(string, int, long)>();
+    public readonly List<(string Key, long Utc)> Patterns = new List<(string, long)>();
+    public readonly List<(string Key, long Utc)> Variants = new List<(string, long)>();
+    public override string Tag => "exs";
+    public override void Canon(StringBuilder sb)
+    {
+        F(sb, Tag); F(sb, Member);
+        F(sb, Seen.Count); foreach (var x in Seen) { F(sb, x.Name); F(sb, x.Id); F(sb, x.Utc); }
+        F(sb, Fought.Count); foreach (var x in Fought) { F(sb, x.Name); F(sb, x.Id); F(sb, x.Utc); }
+        F(sb, Patterns.Count); foreach (var x in Patterns) { F(sb, x.Key); F(sb, x.Utc); }
+        F(sb, Variants.Count); foreach (var x in Variants) { F(sb, x.Key); F(sb, x.Utc); }
+    }
+}
+
 public sealed class AIMemBatch
 {
     public readonly string Id;

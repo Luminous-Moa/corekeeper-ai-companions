@@ -388,6 +388,7 @@ public sealed class AIGatherRuntime : IAIGatherRuntime
                 if (!AIVision.CanSee(AIBody.Pos(server, player), pos.xz) || math.distance(pos.xz, (float2)target.Tile) > 1.5f) continue;
                 var contents = em.GetBuffer<ContainedObjectsBuffer>(entity, true);
                 if (contents.Length == 0 || contents[0].objectID == ObjectID.None || em.GetComponentData<PickUpItemCD>(entity).state == PickUpItemState.HasBeenPickedUp) continue;
+                if (AIHubPolicyGame.ShouldSkipRecoveryDrop(server, player, pos, entity, contents[0].objectID)) continue;
                 return TunnelSkill.FastWalk(target.Tile, "선택한 채집 대상 주변에 관측된 떨어진 물품 회수");
             }
         return null;
@@ -717,6 +718,12 @@ public sealed class AIGatherSkill : AISkill
         var amounts = new List<string>(); foreach (var pair in _received) amounts.Add(pair.Key + "+#");
         amounts.Sort(StringComparer.Ordinal);
         return AIRootFast.SummaryWordsShape(string.Join(", ", amounts), RootPull.FlyingShape());
+    }
+    internal override bool TryGetActiveRootTile(out int2 tile)
+    {
+        if (_child != null && _child.Status == SkillStatus.Running) return _child.TryGetActiveRootTile(out tile);
+        tile = default;
+        return false;
     }
     public override string Progress(World server, Entity player) => Summary() + (_child == null ? "" : "; " + _child.Progress(server, player));
     public override void Cleanup(World server) { if (_cleaned) return; _cleaned = true; CloseChild(server); }

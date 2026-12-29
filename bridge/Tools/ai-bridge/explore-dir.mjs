@@ -89,6 +89,82 @@ export function extractReportBase(report, stock = null) {
   if (mb) return { main: true, x: mb.x, y: mb.y };
   return { main: false, x: 0, y: 0 };
 }
+
+const MOVEMENT_BEARING_DOS = new Set(['goto', 'recover_grave', 'hunt', 'explore']);
+const DEEP_COORD_RE = /(?:tile:\s*(-?\d+)\s*,\s*(-?\d+)|\(\s*(-?\d+)\s*,\s*(-?\d+)\s*\))/g;
+
+export function angleDiffDeg(a, b) {
+  return Math.round(Math.abs(((a - b) % 360 + 540) % 360 - 180));
+}
+
+export function extractGoalCoord(where, base = { main: false, x: 0, y: 0 }) {
+  if (typeof where !== 'string') return null;
+  const w = where.trim();
+  if (!w) return null;
+  if (w === 'base' || w === 'base:main') return [Number(base?.x) || 0, Number(base?.y) || 0];
+  if (w === 'core') return [0, 0];
+  return parseTileXY(w);
+}
+
+export function extractDeepTargetCoord(stratBrief) {
+  if (!isObj(stratBrief)) return null;
+  const texts = [];
+  if (typeof stratBrief.goal === 'string' && stratBrief.goal.trim()) texts.push(stratBrief.goal);
+  if (Array.isArray(stratBrief.roadmap)) {
+    for (const step of stratBrief.roadmap) {
+      if (typeof step === 'string' && step.trim()) texts.push(step);
+    }
+  }
+  for (const text of texts) {
+    for (const m of text.matchAll(DEEP_COORD_RE)) {
+      const x = Number(m[1] ?? m[3]);
+      const y = Number(m[2] ?? m[4]);
+      if (isInt(x) && isInt(y) && Math.abs(x) <= 50000 && Math.abs(y) <= 50000) return [x, y];
+    }
+  }
+  return null;
+}
+
+export function renderBearingFactLine({ report, stock = null, goal = null, stratBrief = null } = {}) {
+  const goalDo = goal?.known ? (goal.plan_now?.do || goal.now?.do || '') : '';
+  if (!MOVEMENT_BEARING_DOS.has(goalDo)) return '';
+  const currXY = parseTileXY(report?.state?.body?.me?.tile);
+  if (!currXY) return '';
+  const base = extractReportBase(report, stock);
+  const baseLabel = base.main ? '본 기지' : '코어';
+  const where = report?.state?.work?.goal_now?.where || '';
+
+  if (goalDo !== 'explore') {
+    const targetXY = extractGoalCoord(where, base);
+    if (!targetXY) return '';
+    const relB = bearingFromBase({ x: currXY[0], y: currXY[1] }, targetXY[0], targetXY[1]);
+    if (relB.angle === null) return '';
+    const baseB = bearingFromBase(base, targetXY[0], targetXY[1]);
+    const basePart = baseB.angle !== null ? ` (${baseLabel}(${base.x},${base.y}) 기준 ${baseB.dir}쪽 ${baseB.angle}°)` : '';
+    return `[방위 사실] 현재 위치 (${currXY[0]},${currXY[1]}) · 목표 (${targetXY[0]},${targetXY[1]})은 현재에서 ${relB.dir}쪽(${relB.angle}°), ${relB.dist}칸${basePart} (좌표축 +x=동, +y=북)`;
+  }
+
+  const currB = bearingFromBase(base, currXY[0], currXY[1]);
+  const currBaseText = currB.angle !== null
+    ? `${baseLabel}(${base.x},${base.y})에서 ${currB.dir}쪽(${currB.angle}°), ${currB.dist}칸`
+    : `${baseLabel}(${base.x},${base.y}) 위치`;
+  const angM = /angle:(\d+)/i.exec(String(where || ''));
+  const exploreAngle = angM ? (Number(angM[1]) % 360) : null;
+  const explorePart = exploreAngle !== null ? ` · 탐험 희망 방향 ${exploreAngle}°(${DIRS[dirOfAngle(exploreAngle)]}쪽)` : '';
+  const deepXY = extractDeepTargetCoord(stratBrief);
+  let deepPart = '';
+  if (deepXY) {
+    const deepFromCurr = bearingFromBase({ x: currXY[0], y: currXY[1] }, deepXY[0], deepXY[1]);
+    if (deepFromCurr.angle !== null) {
+      const deepFromBase = bearingFromBase(base, deepXY[0], deepXY[1]);
+      const deepBasePart = deepFromBase.angle !== null
+        ? ` (${baseLabel} 기준 ${deepFromBase.dir}쪽 ${deepFromBase.angle}°${exploreAngle !== null ? `, 탐험 희망 방향과 ${angleDiffDeg(exploreAngle, deepFromBase.angle)}° 차이` : ''})`
+        : '';
+      deepPart = ` · 심층 목표 (${deepXY[0]},${deepXY[1]})은 현재에서 ${deepFromCurr.dir}쪽(${deepFromCurr.angle}°), ${deepFromCurr.dist}칸${deepBasePart}`;
+    }
+  }
+  return `[방위 사실] 현재 위치 (${currXY[0]},${currXY[1]}), ${currBaseText}${explorePart}${deepPart} (좌표축 +x=동, +y=북)`;
+}
 const dirFrom = (base, x, y) => { const b = bearingFromBase(base, x, y); return b.angle === null ? dirOfAngle(90) : dirOfAngle(b.angle); };
 const tile = (x, y) => `(${x},${y})`;
 const named = (d) => `${DIRS[d]}(${d * 45}도)`;

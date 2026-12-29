@@ -57,7 +57,7 @@ export async function status(ctx) {
   ctx.out(`  openai-api: SDK ${ver.openai || '없음'}, 키 ${st.openai_key.has ? `있음(받은 날 ${st.openai_key.saved})` : '없음'}`);
   ctx.out(`  gemini-api: 내장 fetch, 키 ${st.gemini_key.has ? `있음(받은 날 ${st.gemini_key.saved})` : '없음'}`);
   ctx.out(`  liquid-decision: 내장 fetch, 키 ${st.liquid_key.has ? `있음(받은 날 ${st.liquid_key.saved})` : '없음'}`);
-  ctx.out(`  celeris: 키 ${st.celeris_key.has ? '있음' : '없음(기억 앞단은 늘 "필요"로 돎)'}`);
+  ctx.out(`  celeris: 키 ${st.celeris_key.has ? `있음(기억 앞단·celeris-decision 공용${st.celeris_key.saved ? `, 받은 날 ${st.celeris_key.saved}` : ''})` : '없음(기억 앞단은 늘 "필요"로 돌며 celeris-decision 사용 불가)'}`);
   if (hasLegacyClaudeToken(secrets)) {
     ctx.out('참고: 예전 claude_token이 secrets.dat에 남아 있습니다 — setup.cmd login claude로 다시 로그인하면 자동 정리됩니다(setup.cmd forget claude는 현재 claude 로그인도 함께 해제합니다).');
   }

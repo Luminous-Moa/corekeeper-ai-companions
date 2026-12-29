@@ -32,6 +32,7 @@ public sealed class WatchVerdict
     public bool Rejudge;
     public bool Passed;                                        // the object guard: this round not compared
     public int Opened;                                         // a: edge wall tiles open now (not exempt)
+    public string OpenedWallNote = "";                         // a: report text with representative opened wall coordinates
 }
 
 /// <summary>6.9: the state of one base's wider rejudgement — since when the range reaches the edge, the steps done.</summary>
@@ -174,13 +175,21 @@ public static class AIBaseAreaWatch
         void Case(string c, string why, bool again) { if (!w.Cases.Contains(c)) w.Cases.Add(c); w.Why.Add(why); w.Rejudge |= again; }
 
         // a · the edge's walls open now (doors left out: a door's kind or an open door is no hole)
+        var openedTiles = new List<(int X, int Y)>();
         foreach (var t in rec.Edge)
         {
             if (doors.Contains(t) || exempt.Contains(t) || !a.In(t.x, t.y)) continue;
             char c = a.At(t.x, t.y);
-            if (AIBaseAreaMap.IsOpen(c)) w.Opened++;
+            if (AIBaseAreaMap.IsOpen(c)) { w.Opened++; openedTiles.Add((t.x, t.y)); }
         }
-        if (w.Opened >= OpenedMin) Case("a", $"기지 벽 {w.Opened}칸 열려 있음", false);
+        if (w.Opened >= OpenedMin)
+        {
+            var sample = AIReportWorld.SampleBoundaryTiles(openedTiles);
+            var coords = new string[sample.Count];
+            for (int i = 0; i < sample.Count; i++) coords[i] = $"({sample[i].X},{sample[i].Y})";
+            w.OpenedWallNote = $"기지 벽 {w.Opened}칸 열려 있음 (예: {string.Join(", ", coords)}{(openedTiles.Count > 4 ? " …" : "")})";
+            Case("a", w.OpenedWallNote, false);
+        }
 
         // the zones the old inside touches (by its tiles)
         var inZones = new HashSet<int>();

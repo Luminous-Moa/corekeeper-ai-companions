@@ -434,7 +434,7 @@ public sealed class StepLoss
 // Observed identity only. A target becomes an executable choice after its normal producer checks the current route.
 public sealed class ExpeditionTarget
 {
-    public readonly string Key, Branch, Item, Description, Order, SourceKind;
+    public readonly string Key, Branch, Item, Description, SourceKind;
     public readonly int X, Y;
     public readonly object Source;
     public readonly IReadOnlyList<string> Yields;
@@ -445,7 +445,6 @@ public sealed class ExpeditionTarget
         SourceKind = sourceKind ?? "";
         Yields = yields;
         ToolShort = toolShort;
-        Order = ((long)x - int.MinValue).ToString("X8") + ((long)y - int.MinValue).ToString("X8") + ":" + key;
     }
 }
 

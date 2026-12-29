@@ -28,6 +28,8 @@ public static partial class AIBrain
         public Func<bool> HasSafetyPick;            // true while this area holds an unapplied retreat/keep-away pick
         public Func<string> LastRule;               // rule name of this area's latest decision
         public Func<int> LastDangerSpotId;          // danger spot id blocking this area's latest decision (-1 none)
+        public Func<int> GoalRev;                   // goal revision owning this area's latest decision
+        public Func<bool> LastDangerWaitTransient;  // true when the latest danger wait is a self-expiring transient wait
     }
 
     // the table's order is the order the areas are asked in; their goal kinds do not overlap (each area's *StepRules.Owns)
@@ -50,6 +52,8 @@ public static partial class AIBrain
             HasSafetyPick = () => _gsRuns.TryGetValue(MbWho, out var g) && g.Pending && IsSafetyPick(g.Pick),
             LastRule = () => _gsRuns.TryGetValue(MbWho, out var g) ? (g.St?.LastRule ?? "") : "",
             LastDangerSpotId = () => _gsRuns.TryGetValue(MbWho, out var g) ? (g.St?.LastDangerSpotId ?? -1) : -1,
+            GoalRev = () => _gsRuns.TryGetValue(MbWho, out var g) ? g.GoalRev : -1,
+            LastDangerWaitTransient = () => _gsRuns.TryGetValue(MbWho, out var g) && g.St != null && g.St.LastDangerWaitTransient,
         },
         new StepArea
         {
@@ -69,6 +73,8 @@ public static partial class AIBrain
             HasSafetyPick = () => _csRuns.TryGetValue(MbWho, out var c) && c.Pending && IsSafetyPick(c.Pick),
             LastRule = () => _csRuns.TryGetValue(MbWho, out var c) ? (c.St?.LastRule ?? "") : "",
             LastDangerSpotId = () => _csRuns.TryGetValue(MbWho, out var c) ? (c.St?.LastDangerSpotId ?? -1) : -1,
+            GoalRev = () => _csRuns.TryGetValue(MbWho, out var c) ? c.GoalRev : -1,
+            LastDangerWaitTransient = () => _csRuns.TryGetValue(MbWho, out var c) && c.St != null && c.St.LastDangerWaitTransient,
         },
         // the move rules (AIBrain.MoveScript.cs) — third; for the steps they own only (MoveStepRules.Owns)
         new StepArea
@@ -92,6 +98,8 @@ public static partial class AIBrain
             HasSafetyPick = () => _msRuns.TryGetValue(MbWho, out var m) && m.Pending && IsSafetyPick(m.Pick),
             LastRule = () => _msRuns.TryGetValue(MbWho, out var m) ? (m.St?.LastRule ?? "") : "",
             LastDangerSpotId = () => _msRuns.TryGetValue(MbWho, out var m) ? (m.St?.LastDangerSpotId ?? -1) : -1,
+            GoalRev = () => _msRuns.TryGetValue(MbWho, out var m) ? m.GoalRev : -1,
+            LastDangerWaitTransient = () => _msRuns.TryGetValue(MbWho, out var m) && m.St != null && m.St.LastDangerWaitTransient,
         },
         // The farm rules (AIBrain.FarmScript.cs) — fourth
         new StepArea
@@ -117,6 +125,8 @@ public static partial class AIBrain
             HasSafetyPick = () => _fsRuns.TryGetValue(MbWho, out var f) && f.Pending && IsSafetyPick(f.Pick),
             LastRule = () => _fsRuns.TryGetValue(MbWho, out var f) ? (f.St?.LastRule ?? "") : "",
             LastDangerSpotId = () => _fsRuns.TryGetValue(MbWho, out var f) ? (f.St?.LastDangerSpotId ?? -1) : -1,
+            GoalRev = () => _fsRuns.TryGetValue(MbWho, out var f) ? f.GoalRev : -1,
+            LastDangerWaitTransient = () => _fsRuns.TryGetValue(MbWho, out var f) && f.St != null && f.St.LastDangerWaitTransient,
         },
         new StepArea
         {
@@ -140,6 +150,8 @@ public static partial class AIBrain
             HasSafetyPick = () => _mtsRuns.TryGetValue(MbWho, out var m) && m.Pending && IsSafetyPick(m.Pick),
             LastRule = () => _mtsRuns.TryGetValue(MbWho, out var m) ? (m.St?.LastRule ?? "") : "",
             LastDangerSpotId = () => _mtsRuns.TryGetValue(MbWho, out var m) ? (m.St?.LastDangerSpotId ?? -1) : -1,
+            GoalRev = () => _mtsRuns.TryGetValue(MbWho, out var m) ? m.GoalRev : -1,
+            LastDangerWaitTransient = () => _mtsRuns.TryGetValue(MbWho, out var m) && m.St != null && m.St.LastDangerWaitTransient,
         },
         new StepArea
         {
@@ -151,6 +163,8 @@ public static partial class AIBrain
             HasSafetyPick = () => _nsRuns.TryGetValue(MbWho, out var n) && n.Pending && IsSafetyPick(n.Pick),
             LastRule = () => _nsRuns.TryGetValue(MbWho, out var n) ? (n.St?.LastRule ?? "") : "",
             LastDangerSpotId = () => _nsRuns.TryGetValue(MbWho, out var n) ? (n.St?.LastDangerSpotId ?? -1) : -1,
+            GoalRev = () => AIGoals.GoalRevision,
+            LastDangerWaitTransient = () => false,
         },
     };
 
@@ -352,7 +366,7 @@ public static partial class AIBrain
         return owner.PickSafe(server, player, now, prepared, o, cands);
     }
 
-    private static void ReadLiveDangerInput(World server, Entity player, out int hp, out int maxHp, out float hotLeft, out bool hasHealFood)
+    internal static void ReadLiveDangerInput(World server, Entity player, out int hp, out int maxHp, out float hotLeft, out bool hasHealFood)
     {
         hp = 1; maxHp = 1; hotLeft = 0f; hasHealFood = false;
         try
@@ -405,34 +419,76 @@ public static partial class AIBrain
     private sealed class DangerWaitState
     {
         public int SpotId = -1;
+        public int GoalRev = -1;
         public float Since = -1f;
-        public readonly HashSet<int> ReportedSpotIds = new HashSet<int>();
+        public float LastSeenAt = -1f;
+        public readonly Dictionary<int, int> ReportedSpotGoalRev = new Dictionary<int, int>();
     }
     private static readonly Dictionary<string, DangerWaitState> _dangerWaits = new Dictionary<string, DangerWaitState>(StringComparer.Ordinal);
     private const float DangerWaitReportSeconds = 15f;
+    private const float DangerWaitGapResetSeconds = 4f;
 
-    private static void NoteDangerWaitReport(string rule, int spotId, float now)
+    private static void MarkDangerWaitReported(int spotId)
+    {
+        string who = MbWho;
+        if (string.IsNullOrEmpty(who) || spotId < 0) return;
+        if (!_dangerWaits.TryGetValue(who, out var dw)) _dangerWaits[who] = dw = new DangerWaitState();
+        dw.ReportedSpotGoalRev[spotId] = GoalRevision;
+    }
+
+    private static void NoteDangerWaitReport(World server, Entity player, string ownerName, int ownerGoalRev, string rule, int spotId, bool transientWait, float now)
     {
         string who = MbWho;
         if (string.IsNullOrEmpty(who)) return;
         if (!_dangerWaits.TryGetValue(who, out var dw)) _dangerWaits[who] = dw = new DangerWaitState();
-        if (dw.ReportedSpotIds.Count > 0)
-            dw.ReportedSpotIds.RemoveWhere(id => !AIWayLayer.Memory.IsDangerSpotLive(who, id));
-        if (rule != StepScriptState.RuleDangerWait || spotId < 0)
+        if (dw.ReportedSpotGoalRev.Count > 0)
+        {
+            List<int> dead = null;
+            foreach (int id in dw.ReportedSpotGoalRev.Keys)
+            {
+                if (!AIWayLayer.Memory.IsDangerSpotLive(who, id))
+                {
+                    if (dead == null) dead = new List<int>();
+                    dead.Add(id);
+                }
+            }
+            if (dead != null)
+                for (int i = 0; i < dead.Count; i++) dw.ReportedSpotGoalRev.Remove(dead[i]);
+        }
+        if (ownerGoalRev != GoalRevision || transientWait || rule != StepScriptState.RuleDangerWait || spotId < 0)
         {
             dw.SpotId = -1;
+            dw.GoalRev = -1;
             dw.Since = -1f;
+            dw.LastSeenAt = -1f;
             return;
         }
-        if (dw.SpotId != spotId) { dw.SpotId = spotId; dw.Since = now; }
-        if (dw.Since >= 0f && now - dw.Since >= DangerWaitReportSeconds && !dw.ReportedSpotIds.Contains(spotId))
+        if (dw.SpotId != spotId || dw.GoalRev != GoalRevision || (dw.LastSeenAt >= 0f && now - dw.LastSeenAt > DangerWaitGapResetSeconds))
         {
-            if (AIWayLayer.Memory.TryDangerSpotCoords(who, spotId, out float sx, out float sy))
-            {
-                dw.ReportedSpotIds.Add(spotId);
-                AIPlanner.AddEventRecord(EventRecord.ExecObserved($"위험 구역(({sx:F0},{sy:F0}) 근처) 때문에 작업 보류 중 — 안전거리 대기", GoalRevision));
-            }
+            dw.SpotId = spotId;
+            dw.GoalRev = GoalRevision;
+            dw.Since = now;
         }
+        dw.LastSeenAt = now;
+        if (dw.Since < 0f || now - dw.Since < DangerWaitReportSeconds) return;
+        if (dw.ReportedSpotGoalRev.TryGetValue(spotId, out int repRev) && repRev == GoalRevision) return;
+        ReadLiveDangerInput(server, player, out int hp, out int maxHp, out float hotLeft, out bool hasHealFood);
+        if (!AIWayLayer.Memory.TryActiveDangerSpotForReport(who, spotId, now, hp, maxHp, hotLeft, hasHealFood, out float sx, out float sy, out float deferLeftSec))
+        {
+            dw.SpotId = -1;
+            dw.GoalRev = -1;
+            dw.Since = -1f;
+            dw.LastSeenAt = -1f;
+            return;
+        }
+        dw.ReportedSpotGoalRev[spotId] = GoalRevision;
+        string cause = deferLeftSec > 0f ? $"회피 남은 시간 약 {deferLeftSec:F0}초" : "체력 회복 문 닫힘";
+        string text = $"위험 구역(({sx:F0},{sy:F0}) 근처, {cause}) 때문에 안전거리 대기 {now - dw.Since:F0}초째 — 현재 목표({Goal.Text}) 진행 보류";
+        var ev = EventRecord.ExecObserved(text, GoalRevision);
+        if (Goal.IsReal && ownerName != "none")
+            AIPlanner.RequestReplan(server, player, ev, aboutGoal: true);
+        else
+            AIPlanner.AddEventRecord(ev);
     }
 
     private static int2? EntityTile(World server, Entity e)
@@ -506,10 +562,11 @@ public static partial class AIBrain
 
     private static List<int2> RunningPlannedRoute(World server, Entity player, AIObservation o, AISkill cur)
     {
-        if (cur is TunnelSkill far && far.IsFarWalk) return far.FarRouteLeft();
+        if (cur is TunnelSkill far && far.HasFarRoute) return far.FarRouteLeft();
         if (cur is TunnelSkill tw && !tw.IsFastWalk && tw.PlanNow is TunnelPlan wp && wp.path != null && wp.path.Count >= 2
             && TryLiveBodyPos(server, player, o, out float3 pos))
             return MoveRunState.RemainingRoute(wp.path, AIEdge.StandTile(server, pos));
+        if (cur is BreakSkill bk && bk.IsGrave) return bk.ActiveWalkRoute;
         return null;
     }
 
@@ -541,7 +598,17 @@ public static partial class AIBrain
         foreach (var a in _stepAreas) if (a.Apply != null) a.Apply(server, player, now);
         var owner = StepScriptOwner();
         if (owner != null && owner.LastRule != null)
-            NoteDangerWaitReport(owner.LastRule(), owner.LastDangerSpotId != null ? owner.LastDangerSpotId() : -1, now);
+        {
+            if (owner.Name == "move" && _msRuns.TryGetValue(MbWho, out var msr) && msr.PendingContDetourSwitch)
+            {
+                msr.PendingContDetourSwitch = false;
+                return;
+            }
+            int ownerRev = owner.GoalRev != null ? owner.GoalRev() : GoalRevision;
+            int spotId = owner.LastDangerSpotId != null ? owner.LastDangerSpotId() : -1;
+            bool transientWait = owner.LastDangerWaitTransient != null && owner.LastDangerWaitTransient();
+            NoteDangerWaitReport(server, player, owner.Name, ownerRev, owner.LastRule(), spotId, transientWait, now);
+        }
     }
 
     private static void StepScriptFrame(World server, Entity player, float now, bool running)
@@ -562,7 +629,56 @@ public static partial class AIBrain
         var cur = AIBody.Current != null && AIBody.Current.Status == SkillStatus.Running ? AIBody.Current : null;
         // A pick can fail before posting a candidate. The live skill still owns its matching commit.
         if (cur == null || cur.Key != st.CommitRunKey || (pending && pick?.kind != "continue"))
+        {
+            if (pick?.kind == "eat") st.RollbackUnappliedEat(pick.key);
+            if (st is MoveScriptState ms) ms.RollbackUnappliedExitPick(pick != null ? MoveRunState.ExKeyOf(pick.kind ?? "", pick.key ?? "", pick.tile.x, pick.tile.y) : null);
             st.ClearCommit();
+        }
+    }
+
+    private static void StepScriptRollbackHeldEat(AICandidate c)
+    {
+        if (c == null || c.kind != "eat") return;
+        string key = c.key;
+        if (S._heldReflexPreempt)
+        {
+            if (_csRuns.TryGetValue(MbWho, out var cr)) cr.ReflexSt?.RollbackUnappliedEat(key);
+            return;
+        }
+        if (S._heldFromNone)
+        {
+            if (_nsRuns.TryGetValue(MbWho, out var nr)) nr.St?.RollbackUnappliedEat(key);
+            return;
+        }
+        switch (S._heldOwner)
+        {
+            case "gather": if (_gsRuns.TryGetValue(MbWho, out var g)) g.St?.RollbackUnappliedEat(key); break;
+            case "craft": if (_csRuns.TryGetValue(MbWho, out var cs)) cs.St?.RollbackUnappliedEat(key); break;
+            case "move": if (_msRuns.TryGetValue(MbWho, out var m)) m.St?.RollbackUnappliedEat(key); break;
+            case "farm": if (_fsRuns.TryGetValue(MbWho, out var f)) f.St?.RollbackUnappliedEat(key); break;
+            case "maintenance": if (_mtsRuns.TryGetValue(MbWho, out var mt)) mt.St?.RollbackUnappliedEat(key); break;
+            case "none": if (_nsRuns.TryGetValue(MbWho, out var n)) n.St?.RollbackUnappliedEat(key); break;
+        }
+    }
+
+    private static void StepScriptRollbackHeldExitPick(string owner, AICandidate c = null)
+    {
+        string exKey = c != null ? MoveRunState.ExKeyOf(c.kind ?? "", c.key ?? "", c.tile.x, c.tile.y) : null;
+        switch (owner)
+        {
+            case "gather": if (_gsRuns.TryGetValue(MbWho, out var g)) g.St?.RollbackUnappliedExitPick(exKey); break;
+            case "move": if (_msRuns.TryGetValue(MbWho, out var m)) m.St?.RollbackUnappliedExitPick(exKey); break;
+        }
+    }
+
+    private static void StepScriptConfirmHeldExitPick(string owner, AICandidate c = null)
+    {
+        string exKey = c != null ? MoveRunState.ExKeyOf(c.kind ?? "", c.key ?? "", c.tile.x, c.tile.y) : null;
+        switch (owner)
+        {
+            case "gather": if (_gsRuns.TryGetValue(MbWho, out var g)) g.St?.ConfirmExitPickApplied(exKey); break;
+            case "move": if (_msRuns.TryGetValue(MbWho, out var m)) m.St?.ConfirmExitPickApplied(exKey); break;
+        }
     }
 
     internal static void StepScriptDropPicks(string why)
@@ -646,7 +762,7 @@ public static partial class AIBrain
         _condPermanent[id] = r;
         return r;
     }
-    private static void StepFoodFill(World server, Entity player, AIObservation o, List<AICandidate> cands, IEnumerable<StepRow> rows, StepFacts f)
+    private static void StepFoodFill(World server, Entity player, AIObservation o, List<AICandidate> cands, IEnumerable<StepRow> rows, StepFacts f, Action<bool> beforeDangerMark = null)
     {
         f.RecoveryWait = AIWayLayer.Memory.RecoveryWait;
         bool any = false;
@@ -700,10 +816,53 @@ public static partial class AIBrain
             }
             catch (Exception e) { AIPlayerSpikeMod.LogError("step script: hot/food read failed", e); }
         }
-        f.DotPending = AIVitals.BurnDotNow;
+        f.DotPending = Math.Max(AIVitals.BurnDotNow, AIVitals.MaxActiveDotValue(server.EntityManager, player));
+        f.HurtRecent = AIVitals.HurtRecently(AIBaseGuard.HurtSeconds, f.Now) || RecentHurtNow(f.Now);
+        f.LastAteAgo = AIVitals.LastAteAgo(f.Now);
+        f.LastInstantPotionAteAgo = AIVitals.LastInstantPotionAteAgo(f.Now);
+        f.PotionCooldownLeft = 0f;
+        if (any)
+        {
+            bool hasInstantMed = false;
+            foreach (var r in rows)
+                if (r.Kind == "eat" && r.Medicine && !r.HealsOverTime && r.Heal) { hasInstantMed = true; break; }
+            if (hasInstantMed)
+            {
+                try { f.PotionCooldownLeft = AIVitals.HealingPotionCooldownLeft(server, player); }
+                catch (Exception e) { AIPlayerSpikeMod.LogError("step script: healing potion cooldown read failed", e); f.PotionCooldownLeft = 0f; }
+            }
+        }
         var runningDest = RunningWalkTarget(server, cands);
         TryLiveBodyPos(server, player, o, out float3 livePos);
-        AIWayLayer.Memory.MarkDangerRows(livePos.x, livePos.z, f.Now, f, cands, rows, exemptGoal: Goal.kind == GoalKind.Hunt || Goal.kind == GoalKind.Follow, runningDest: runningDest, candTile: c => CandidateDangerTile(server, c));
+        bool? gateNow = null;
+        if (AIWayLayer.Memory.HasFledSpots)
+        {
+            gateNow = AIWayLayer.Memory.EvalGateFor(rows, f);
+            beforeDangerMark?.Invoke(gateNow.Value);
+        }
+        AIWayLayer.Memory.MarkDangerRows(livePos.x, livePos.z, f.Now, f, cands, rows, exemptGoal: Goal.kind == GoalKind.Hunt || Goal.kind == GoalKind.Follow, runningDest: runningDest, candTile: c => CandidateDangerTile(server, c), gateNowOverride: gateNow);
         MarkUnguardedRangedDangerRows(server, player, f.Now, f, cands, rows, exemptGoal: Goal.kind == GoalKind.Hunt, runningDest: runningDest, candTile: c => CandidateDangerTile(server, c));
+    }
+
+    private static void ReadMoveTacticHealCounts(World server, Entity player, int maxHp, out int potions, out int healFoods)
+    {
+        potions = 0;
+        healFoods = 0;
+        if (server == null || !server.IsCreated || !server.EntityManager.Exists(player)) return;
+        try
+        {
+            float eff = AICombatArms.HealEffectiveness(server, player);
+            var foods = AICombatArms.Foods(server, player, Math.Max(1, maxHp), eff);
+            if (foods == null) return;
+            potions = AICombatBoss.CountInstantHealPotions(foods);
+            for (int i = 0; i < foods.Count; i++)
+            {
+                var cf = foods[i];
+                if (cf.Amount <= 0 || cf.Heal <= 0) continue;
+                if (!AICombatBoss.IsInstantHealPotion(in cf))
+                    healFoods += cf.Amount;
+            }
+        }
+        catch { }
     }
 }

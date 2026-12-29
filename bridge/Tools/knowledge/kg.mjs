@@ -23,6 +23,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import * as FL from './facts-lines.mjs';
+import { hasFought, hasPattern, runtimeRangeMatches, shooterExperiencedProj } from './pattern-keys.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 export const AIPLAYERS = path.join(os.homedir(), 'AppData/LocalLow/Pugstorm/Core Keeper/AIPlayers');
@@ -127,7 +128,9 @@ export function prefillFromMemory(mem) {
   for (let i = 0; i + 4 < d.length; i += 5) { S(d[i]); if (d[i + 1] > 0) { H(d[i + 1]); drops.push([d[i], d[i + 1]]); } }
   return {
     version: 1, seenId: [...seen.keys()], seenAt: [...seen.values()], heldId: [...held.keys()], heldAt: [...held.values()],
-    tiles: [], tilesAt: [], dropSrc: drops.map((x) => x[0]), dropItem: drops.map((x) => x[1]), prefilled: 'memory.json', updated: now,
+    tiles: [], tilesAt: [], dropSrc: drops.map((x) => x[0]), dropItem: drops.map((x) => x[1]),
+    foughtId: [], foughtAt: [], patterns: [], patternsAt: [], variants: [], variantsAt: [],
+    prefilled: 'memory.json', updated: now,
   };
 }
 
@@ -143,7 +146,31 @@ const isBossStatue = (g, k) => {
 // The part of the graph open to one character.
 export function openView(g, known) {
   const open = new Set(['o:6000']), stations = new Set(), recipes = new Set();   // the player itself (hand recipes) is always open
-  const seen = new Set((known.seenId || []).map((id) => `o:${id}`));   // seen with its own eyes (a monster's numbers open on this)
+  const seen = new Set((known.seenId || []).map((id) => `o:${id}`));
+  const fought = new Set((known.foughtId || []).map((id) => `o:${id}`));
+  const patterns = new Map();
+  for (const s of known.patterns || []) {
+    const str = String(s || '');
+    const sep = str.indexOf(':');
+    if (sep <= 0) continue;
+    const id = Number(str.slice(0, sep)), pat = str.slice(sep + 1);
+    if (!(id > 0) || !pat) continue;
+    const k = `o:${id}`;
+    if (!patterns.has(k)) patterns.set(k, new Set());
+    patterns.get(k).add(pat);
+  }
+  const variants = new Map();
+  for (const s of known.variants || []) {
+    const parts = String(s || '').split(':');
+    if (parts.length < 2) continue;
+    const id = Number(parts[0]), vr = Number(parts[1]), melee = parts.length >= 3 ? Number(parts[2]) : 0;
+    if (!(id > 0) || !Number.isInteger(vr) || vr < 0) continue;
+    const k = `o:${id}`;
+    if (!variants.has(k)) variants.set(k, new Map());
+    const vm = variants.get(k);
+    const val = Number.isFinite(melee) && melee > 0 ? melee : 0;
+    vm.set(vr, Math.max(vm.get(vr) || 0, val));
+  }
   for (const id of [...(known.seenId || []), ...(known.heldId || [])]) open.add(`o:${id}`);
   for (const t of known.tiles || []) for (const e of outE(g, `t:${t}`, 'tile_is')) open.add(e[2]);
   for (const k of open) if (inE(g, k, 'crafted_at').length && !isBossStatue(g, k)) stations.add(k);
@@ -153,20 +180,17 @@ export function openView(g, known) {
   for (const k of [...open]) for (const e of outE(g, k, 'uses_item')) open.add(e[2]);   // what an open facility works with (rules.json links)
   const drops = [];
   for (let i = 0; i < (known.dropSrc || []).length; i++) drops.push([`o:${known.dropSrc[i]}`, `o:${known.dropItem[i]}`]);
-  return { open, stations, recipes, drops, seen };
+  return { open, stations, recipes, drops, seen, fought, patterns, variants };
 }
 
-// Game facts (2026-11-10 정보추출): whether the facts on a node are open. Developer: all. A monster (dump type
-// Creature): once the character has seen it (user decision 2026-11-10); a monster never seen stays closed, and so
-// does a projectile only unseen monsters shoot, even when the projectile itself was seen. Anything else: the usual
-// open rule (seen, held, or on a seen station's recipe list).
+// Whether the facts on a node are open. Developer: all. Creatures open at seen for staged
+// experience-based rendering; projectiles open only when a shooter has experienced firing them.
 export function factsOpen(g, k, view) {
   if (!view) return true;
   const n = g.nodes[k];
   if (!n) return false;
-  if (n.type === 'Creature') return !!view.seen?.has(k);
-  // a projectile: its numbers are its shooter's, so it opens with a shooter whose facts are open (a seen monster)
-  if (n.shotBy?.length) return view.open.has(k) && n.shotBy.some((s) => s !== k && factsOpen(g, s, view));
+  if (n.type === 'Creature') return !!view.seen?.has?.(k);
+  if (n.shotBy?.length) return view.open.has(k) && n.shotBy.some((s) => s !== k && shooterExperiencedProj(g, s, k, view));
   return view.open.has(k);
 }
 
@@ -228,7 +252,16 @@ export function recipeOf(g, k, view) {
 // itself opens — its name, description, uses — but a station among them is not a seen station (its recipe list stays
 // closed until it is seen). Either way an opened facility opens what it works with (uses_item).
 export function widenView(g, view, keys, named = []) {
-  const v = { open: new Set(view.open), stations: new Set(view.stations), recipes: new Set(view.recipes), drops: view.drops || [], seen: view.seen || new Set() };
+  const v = {
+    open: new Set(view.open),
+    stations: new Set(view.stations),
+    recipes: new Set(view.recipes),
+    drops: view.drops || [],
+    seen: view.seen ? new Set(view.seen) : new Set(),
+    fought: view.fought ? new Set(view.fought) : new Set(),
+    patterns: new Map([...(view.patterns || [])].map(([k, s]) => [k, new Set(s)])),
+    variants: new Map([...(view.variants || [])].map(([k, m]) => [k, new Map(m)])),
+  };
   const link = (k) => { for (const e of outE(g, k, 'uses_item')) v.open.add(e[2]); };
   for (const k of keys) {
     if (!g.nodes[k]) continue;
@@ -315,6 +348,7 @@ const dmgRange = (d) => { const y = Math.max(1, Math.trunc(0.1 * Math.abs(d))); 
 export function healthText(g, k, view) {
   const n = g.nodes[k];
   if (!n?.hp || !factsOpen(g, k, view)) return '';
+  if (view && n.type === 'Creature' && !hasFought(view, k)) return '';
   const seen = view?.hpSeen?.get(k), at = seen?.t > 0 ? new Date(seen.t * 1000) : null, two = (x) => String(x).padStart(2, '0');
   const own = seen ? `직접 본 최대 ${seen.max}${at ? `, ${at.getMonth() + 1}/${at.getDate()} ${two(at.getHours())}:${two(at.getMinutes())}` : ''}` : '';
   const share = [n.facts?.behaviour, ...(n.variants || []).map((v) => v.facts)].map((f) => f?.healthPerPlayerScaling).find(Number.isFinite);
@@ -343,31 +377,49 @@ export function stats(g, k, view) {
     return `장비: ${slotName(g, n.slot)}${n.lv >= 0 ? `, 아이템 레벨 ${n.lv}` : ''}${ef.length ? ` · 효과: ${ef.join(', ')}` : ''}`;
   }
   if ((n.role || []).includes('creature') && (n.hp || n.atk || n.speed)) {
-    if (view && !view.seen?.has(k)) return null;
+    if (view && !view.seen?.has?.(k)) return null;
+    const isCreature = n.type === 'Creature';
+    const combat = FL.canHurt(n);
+    const fought = !view || !isCreature || hasFought(view, k);
     const p = [], a = n.atk || {}, at = [], iv = [];
     const hp = healthText(g, k, view);
     if (hp) p.push(hp);
-    if (n.red) p.push(`방어 ${n.red}`);
-    if (a.melee) at.push(`근접 ${a.melee}`);
-    if (a.touch) at.push(`접촉 ${a.touch}`);
-    if (a.jump) at.push(`점프 ${a.jump}`);
-    // (an attack the source switched off never fires: the extraction's facts say so, the dump does not)
+    if (n.red && fought) p.push(`방어 ${n.red}`);
+    const allowPat = (pat) => !view || !isCreature || hasPattern(view, k, pat);
+    if (a.melee && allowPat('melee')) at.push(`근접 ${a.melee}`);
+    if (a.touch && allowPat('touch')) at.push(`접촉 ${a.touch}`);
+    if (a.jump && allowPat('jump')) at.push(`점프 ${a.jump}`);
     const off = new Set((n.facts?.attacks?.attacks || []).filter((x) => x.disabled).map((x) => x.kind));
-    // range: the shooter's rangeDamage (the projectile has none of its own); a dump before 2026-11-13 has only the projectile
-    if (a.rangeProj && !off.has('range')) at.push(a.range ? `원거리 ${a.range}(탄 ${nameOf(g, `o:${a.rangeProj}`)})` : `원거리 탄 ${nameOf(g, `o:${a.rangeProj}`)}`);
-    else if (a.range && !off.has('range')) at.push(`원거리 ${a.range}`);
-    if (a.charge) at.push(`돌진 ${a.charge}`);
-    // no attack in the dump: "모름" only when the extraction has no attack line either (its 공격(…) lines follow)
+    const staticRangeOk = !off.has('range') && (!view || !isCreature || (a.rangeProj ? hasPattern(view, k, `range:${a.rangeProj}`) : hasPattern(view, k, 'range')));
+    const rtRangeIds = !off.has('range') && view && isCreature && !staticRangeOk ? runtimeRangeMatches(view, k, n) : [];
+    const rangeOk = staticRangeOk || rtRangeIds.length > 0;
+    if (staticRangeOk) {
+      if (a.rangeProj) at.push(a.range ? `원거리 ${a.range}(탄 ${nameOf(g, `o:${a.rangeProj}`)})` : `원거리 탄 ${nameOf(g, `o:${a.rangeProj}`)}`);
+      else if (a.range) at.push(`원거리 ${a.range}`);
+    } else if (rtRangeIds.length > 0) {
+      const rtNames = rtRangeIds.map((id) => nameOf(g, `o:${id}`)).join('·');
+      at.push(a.range ? `원거리 ${a.range}(탄 ${rtNames})` : `원거리 탄 ${rtNames}`);
+    }
+    if (a.charge && allowPat('charge')) at.push(`돌진 ${a.charge}`);
     const factAttacks = (n.facts?.attacks?.attacks || []).some((x) => x.kind !== 'boss' && !x.disabled);
+    const hasAnyRawAtk = Boolean(a.melee || a.touch || a.jump || (!off.has('range') && (a.range || a.rangeProj)) || a.charge);
     if (at.length) p.push(`공격력 ${at.join('·')}`);
-    else if (!factAttacks) p.push('공격력 모름');
-    if (a.touchCd) iv.push(`접촉 ${a.touchCd}초`);
-    if (a.rangeCdMin != null && !off.has('range')) iv.push(`원거리 ${a.rangeCdMin}~${a.rangeCdMax}초`);
+    else if (!view && !factAttacks) p.push('공격력 모름');
+    else if (view && fought && !hasAnyRawAtk && !factAttacks && combat) p.push('공격력 모름');
+    if (a.touchCd && allowPat('touch')) iv.push(`접촉 ${a.touchCd}초`);
+    if (a.rangeCdMin != null && rangeOk) iv.push(`원거리 ${a.rangeCdMin}~${a.rangeCdMax}초`);
     if (iv.length) p.push(`공격 간격 ${iv.join('·')}`);
-    // the dump's speed is the game's internal number; the extraction's tiles-per-second line (facts) replaces it
-    // A graph without the facts keeps the old wording exactly.
     if (n.speed && n.facts?.behaviour?.speedTilesPerSec == null) p.push(g.sources?.facts ? `이동 속도(게임 내부 값) ${n.speed}` : `이동 속도 ${n.speed}`);
-    return `몬스터: ${p.join(', ')}`;
+    if (view && isCreature && !fought) {
+      if (!combat) return p.length ? `생물: ${p.join(', ')}` : null;
+      if (!p.length) {
+        return (view.patterns?.get?.(k)?.size || 0) > 0
+          ? '몬스터: 아직 직접 싸워 보지 않아 체력·방어력은 모름'
+          : '몬스터: 아직 직접 싸워 보지 않아 체력·방어력·공격 정보는 모름';
+      }
+      p.push('체력·방어력 미확인(미교전)');
+    }
+    return p.length ? `몬스터: ${p.join(', ')}` : null;
   }
   return null;
 }

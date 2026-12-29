@@ -68,7 +68,16 @@ public sealed class BasePlanJudgeMap
     public int AreaRev; public string AreaSource = "";
 }
 // B10: Fit — the ground fit read with the facts (바닥 붙이기 at the accept); null: none (the crops as answered)
-public sealed class FarmPlanJudgeMap { public FarmPlanInput Input; public string Hash = ""; public FarmFit Fit; public bool RootConfirmed; public int BadAnswers; }
+public sealed class FarmPlanJudgeMap
+{
+    public FarmPlanInput Input;
+    public string Hash = "";
+    public FarmFit Fit;
+    public bool RootConfirmed;
+    public int BadAnswers;
+    public string SnapshotJson = "";
+    public List<(string Member, long At)> DeepConsumed;
+}
 
 /// <summary>B10 (4.2): what the members have now for the farm plan's triggers (F2 the seed kinds, F6 the blocks of a seed's ground).</summary>
 public sealed class FarmSeen
@@ -97,6 +106,7 @@ public sealed class BasePlanLook
 public sealed class SignalNow
 {
     public string Key = ""; public bool Stands; public int Short; public bool Worker;
+    public bool Urgent;
     public const string FarmKey = "farm";
     public const string FirstFarmKey = "farm:first";
     /// <summary>The mark the brain hands with the redesign a design made before any member joined gets (its input: MembersJoined, no widen signal).</summary>
@@ -175,6 +185,9 @@ public static class AIBasePlanFlow
     public const long DownRetryMs = 60 * 1000L;
     public const long FirstRetryMs = 60 * 1000L;          // 3판 2.1: two unreadable turn-1 answers of a first design — asked again after 1 min (not the 20 min auto gap)
     public const long BasePlanBridgeSec = 240, BasePlanRequestSec = 260, BasePlanLostMs = 280 * 1000L;   // 3판 2.1: bridge < mod request < runner (others 150 < 160 < 180)
+    public const long FarmDeepCooldownSec = 600;          // F9 world-wide cooldown between deep farm_plan runs (10 min)
+    public const string HubFarmMember = "hub";
+    public const string DigOffWhyKo = "기지 땅 파기 설정 꺼짐";
 
     // B8a (고침 4 결정 5 '기지 설계도 기본으로'): the three switches, as S4's AIBaseAreaFlow.SwitchOn — on unless the off file is
     // there (AIPlayers\baseplan.off; the dig · ground ones: the base design on and their own .off not there). An old baseplan.on
@@ -222,6 +235,7 @@ public static class AIBasePlanFlow
         Name = "farm_plan", LoadTag = "farmplan", Order = 2, Members = new[] { "claude", "gpt", "gemini", "grok" }, PassOn = true,
         PromptRev = AIFarmPlanRules.PromptRev, AutoGapMs = FarmAutoGapMs, HostGapMs = HostGapMs,
         Radius = AIBaseAreaMap.Radius, WideRadius = AIBaseAreaMap.WideRadius, Read = ReadFarmPlan,
+        LostMs = BasePlanLostMs,
     };
 
     /// <summary>The two kinds registered on the world's runner (by name, every value given). false: one was refused (logged by the flow).</summary>
@@ -620,6 +634,8 @@ public static class AIBasePlanFlow
             if (same)
             {
                 r.Farm = prev.Farm;
+                r.FarmDeep = prev.FarmDeep;
+                r.FarmExpandBlock = prev.FarmExpandBlock;
                 foreach (var s in prev.Signals) if (!AIBasePlanFlow.RecordedOnly(s)) r.Signals.Add(s);
                 r.HasWallsSeen = prev.HasWallsSeen; r.WallsSeenUnix = prev.WallsSeenUnix; r.WallsSeenHash = prev.WallsSeenHash; r.WallsSeenExtra = prev.WallsSeenExtra;
                 r.DoorWait.AddRange(prev.DoorWait);
@@ -741,8 +757,9 @@ public static class AIBasePlanFlow
     // beds: the beds to cut (Valid's); null — the answer's beds made valid on this fit
     static List<string> ApplyFarm(BasePlanRecord rec, FarmPlanVerdict v, List<FarmBed> beds, string inputHash, long unix, FarmFit fit, IEnumerable<string> seen, string by)
     {
-        var f = new BasePlanFarm { Unix = unix, By = string.IsNullOrEmpty(by) ? "" : by, PromptRev = AIFarmPlanRules.PromptRev, InputHash = inputHash ?? "", Why = v.Why ?? "" };
+        var f = new BasePlanFarm { Unix = unix, By = string.IsNullOrEmpty(by) ? "" : by, PromptRev = AIFarmPlanRules.PromptRev, InputHash = inputHash ?? "", Why = v.Why ?? "", LastF10Hash = rec?.Farm?.LastF10Hash ?? "" };
         var warnings = new List<string>();
+        if (v.Warnings != null) foreach (var vw in v.Warnings) if (!string.IsNullOrEmpty(vw)) warnings.Add(vw);
         if (beds == null) beds = AIFarmBeds.Valid(v.Beds, v, fit, warnings);
         var res = AIFarmBeds.Check(v, beds, fit, AIFarmBeds.StockOf(fit));
         warnings.AddRange(res.Warnings);
@@ -759,6 +776,20 @@ public static class AIBasePlanFlow
         f.Beds.AddRange(beds);
         f.Fixes.AddRange(res.Fixes);
         f.KeepSeeds.AddRange(v.KeepSeeds);
+        if (v.Expand != null)
+        {
+            var ex = new BasePlanFarmExpand { NeedTiles = v.Expand.NeedTiles, Why = v.Expand.Why ?? "", Asked = v.Expand.Asked };
+            ex.PreferGrounds.AddRange(v.Expand.PreferGrounds);
+            f.Expand = ex;
+        }
+        if (fit != null && fit.ZoneKnown && fit.Zone.Count > 0)
+        {
+            f.ZoneCoordHash = AIFarmBeds.ComputeZoneCoordHash(fit, out int tileCount);
+            f.ZoneTileCount = tileCount;
+        }
+        foreach (var w in warnings)
+            if (!string.IsNullOrEmpty(w) && f.LastWarnings.Count < 20 && !f.LastWarnings.Contains(w))
+                f.LastWarnings.Add(w);
         if (seen != null) foreach (var s in seen) if (!string.IsNullOrEmpty(s) && !f.Seen.Contains(s)) f.Seen.Add(s);
         rec.Farm = f;
         return warnings;
@@ -815,6 +846,85 @@ public static class AIBasePlanFlow
     /// <summary>True when a base record already has a farm plan (even if Total is 0 after refit), its first field is not ready, or a farm plan judgement is pending.</summary>
     public static bool HasFarmPlanOrPending(BasePlanRecord rec, bool pending)
         => rec != null && (rec.Farm != null || FirstFarmReady(rec, null) != true || pending);
+
+    /// <summary>Returns true when any open dig job targets a farm zone or is awaited by a farm signal.</summary>
+    public static bool HasOpenFarmDig(BasePlanRecord rec)
+    {
+        if (rec == null) return false;
+        string farmWait = rec.Signal(SignalNow.FarmKey)?.Wait ?? "";
+        string firstWait = rec.Signal(SignalNow.FirstFarmKey)?.Wait ?? "";
+        foreach (var d in rec.Digs)
+        {
+            if (d == null || !d.Open) continue;
+            if (!string.IsNullOrEmpty(d.Id) && (d.Id == farmWait || d.Id == firstWait)) return true;
+            if (!string.IsNullOrEmpty(d.For) && rec.Zone(d.For)?.Kind == "farm") return true;
+            foreach (var t in Tiles(d.Todo))
+                if (rec.Zones.Exists(z => z.Kind == "farm" && z.ContainsUsable(t.x, t.y))) return true;
+        }
+        return false;
+    }
+
+    /// <summary>Computes the current farm expansion status ("none" | "digging" | "waiting" | "stuck") and reason.</summary>
+    public static void ExpandStatusOf(BasePlanRecord rec, BasePlanBrain brain, string baseId, out string status, out string why)
+    {
+        status = "none";
+        why = "";
+        if (rec == null) return;
+        if (rec.FarmExpandBlock != null && rec.FarmExpandBlock.Blocked)
+        {
+            status = "stuck";
+            why = rec.FarmExpandBlock.Why == BasePlanSignal.DigOff ? DigOffWhyKo : (rec.FarmExpandBlock.Why ?? "");
+            return;
+        }
+        var sig = rec.Signal(SignalNow.FarmKey);
+        if (sig != null && sig.Stuck)
+        {
+            status = "stuck";
+            why = sig.StuckWhy == BasePlanSignal.DigOff ? DigOffWhyKo : (sig.StuckWhy ?? "");
+            return;
+        }
+        if (HasOpenFarmDig(rec))
+        {
+            status = "digging";
+            why = rec.Farm?.Expand?.Why ?? "";
+            return;
+        }
+        string bid = baseId ?? rec.BaseId ?? "base";
+        bool basePending = brain != null && brain.Pending(BasePlan, bid)
+            && (brain.SignalOf(bid) == SignalNow.FarmKey || brain.SignalOf(bid) == SignalNow.FirstFarmKey);
+        if (basePending || (rec.Farm?.Expand != null && !rec.Farm.Expand.Asked))
+        {
+            status = "waiting";
+            why = rec.Farm?.Expand?.Why ?? "";
+        }
+    }
+
+    /// <summary>Releases FarmExpandBlock only on allowed causes (never on ByFarmPlan).</summary>
+    public static bool ReleaseFarmExpandBlock(BasePlanRecord rec, string why, int bestDamage = 0)
+    {
+        var eb = rec?.FarmExpandBlock;
+        if (eb == null || !eb.Blocked) return false;
+        if (why == ByFarmPlan) return false;
+        if (why == ByDigOn)
+        {
+            if (!eb.DigOff) return false;
+            rec.FarmExpandBlock = null;
+            return true;
+        }
+        if (eb.DigOff && why != ByHostAgain) return false;
+        if (why == ByGear)
+        {
+            if (bestDamage <= 0 || eb.Pick <= 0 || bestDamage <= eb.Pick) return false;
+            rec.FarmExpandBlock = null;
+            return true;
+        }
+        if (why == ByHostAgain || why == ByArea || why == ByGround)
+        {
+            rec.FarmExpandBlock = null;
+            return true;
+        }
+        return false;
+    }
 
     public const string ByHostAgain = "host", ByGear = "gear", ByArea = "area", ByFarmPlan = "farm_plan", ByGround = "ground", ByDigOn = "dig_on";
     // only (review-b8b 확인 2): a key released only when it holds too (ByGear: the pickaxe now is better than the key's Pick)
@@ -988,7 +1098,7 @@ public sealed class BasePlanBrain
     // the host (F5) or FarmFailRestMs after it closed; an accepted plan takes it out
     // review-b10-fix 꼭 1: Blocks — the cut crops' ground blocks the failed judgement saw (seed → n; null: taken at the first look after
     // it closed); F6 calls during the rest only when a crop's blocks rise above them
-    sealed class FarmFail { public HashSet<string> Seeds; public long At; public Dictionary<string, int> Blocks; }
+    sealed class FarmFail { public HashSet<string> Seeds; public long At; public Dictionary<string, int> Blocks; public HashSet<(string member, long at)> DeepFailed; }
     readonly Dictionary<string, FarmFail> _farmFail = new Dictionary<string, FarmFail>(StringComparer.Ordinal);
     // review-b10-fix 꼭 1: base id → the cut crops' blocks when FarmLook last started a farm_plan (its failure keeps them)
     readonly Dictionary<string, Dictionary<string, int>> _farmAskBlocks = new Dictionary<string, Dictionary<string, int>>(StringComparer.Ordinal);
@@ -1002,6 +1112,9 @@ public sealed class BasePlanBrain
     // review-b10 좋음 6: "base|seed" → (the crop's recorded blocks, the blocks the last look saw) — the farm key's stuck is released when
     // they rise; review-b10-fix 좋음 3: kept every look (also while not more than recorded), used for the same recorded value only
     readonly Dictionary<string, (int rec, int n)> _blocksLast = new Dictionary<string, (int rec, int n)>(StringComparer.Ordinal);
+    readonly Dictionary<string, string> _farmTrigger = new Dictionary<string, string>(StringComparer.Ordinal);
+    readonly Dictionary<string, (long runUnix, long maxAt)> _farmDeepPrevCooldown = new Dictionary<string, (long, long)>(StringComparer.Ordinal);
+    public const string FarmDeepTrigger = "F9 deep";
     bool _changed;                                    // review-b8a 꼭 1: the look changed the record (open dig jobs of another point stopped)
     public bool Registered { get; }
     /// <summary>review-b8a 꼭 1: the look changed the record since the last call (the game saves it then).</summary>
@@ -1017,6 +1130,8 @@ public sealed class BasePlanBrain
     JudgeJob Job(JudgeKind k, string baseId) { foreach (var j in Flow.Jobs) if (j.Kind == k && j.BaseId == baseId) return j; return null; }
     /// <summary>A judgement of this kind for the base queued, waiting, being read or sent, or resting (4.1 first-design wait: kind base_plan).</summary>
     public bool Pending(JudgeKind k, string baseId) => Job(k, baseId) != null;
+    public bool IsPartial(string baseId) => _partial.ContainsKey(baseId ?? "base");
+    public string FarmTriggerOf(string baseId) => _farmTrigger.TryGetValue(baseId ?? "base", out var t) ? t : "";
     /// <summary>The key of the widen judgement pending for the base ("" none) — the game sets BasePlanInput.Signal from it at the read.</summary>
     public string SignalOf(string baseId) => _signalOf.TryGetValue(baseId ?? "base", out var s) && s.job == Job(AIBasePlanFlow.BasePlan, baseId ?? "base") ? s.key : "";
 
@@ -1074,6 +1189,13 @@ public sealed class BasePlanBrain
         }
         bool had = Job(k, baseId) != null;
         var tr = Flow.Trigger(k, baseId, x, y, why, now, 0, member, bypassCap: bypassCap, reread: reread);
+        if (k == AIBasePlanFlow.FarmPlan && (tr == JudgeTrig.Queued || tr == JudgeTrig.Later || tr == JudgeTrig.Restarted || tr == JudgeTrig.Merged))
+        {
+            string trigKey = baseId ?? "base";
+            _farmTrigger[trigKey] = what ?? "";
+            if (!string.Equals(what ?? "", FarmDeepTrigger, StringComparison.Ordinal))
+                _farmDeepPrevCooldown.Remove(trigKey);
+        }
         if (!had && (tr == JudgeTrig.Queued || tr == JudgeTrig.Later || tr == JudgeTrig.Restarted) && why != JudgeWhy.Test) _starts.Add((k.Name, now));
         if (!had && tr != JudgeTrig.Limited && tr != JudgeTrig.Refused) _downWaitSaid.Remove(baseId);
         Say($"{what}: {k.Name} {baseId} ({x},{y}) {why} → {tr}");
@@ -1108,6 +1230,7 @@ public sealed class BasePlanBrain
                 _revDirty.Remove(l.BaseId); _revWaitSaid.Remove(l.BaseId);
                 var freed = AIBasePlanFlow.Unstick(rec, AIBasePlanFlow.ByArea);
                 if (freed.Count > 0) Say($"stuck released (S4 Rev {from}→{l.AreaRev}): {string.Join(", ", freed)}");
+                if (AIBasePlanFlow.ReleaseFarmExpandBlock(rec, AIBasePlanFlow.ByArea)) { _changed = true; Say($"farm expand block released (S4 Rev {from}→{l.AreaRev})"); }
             }
         }
         // 재검수 HEAD 결정 5: digging on again (baseplan-dig.off gone) — the keys stuck because it was off are released
@@ -1115,6 +1238,7 @@ public sealed class BasePlanBrain
         {
             var freed = AIBasePlanFlow.Unstick(rec, AIBasePlanFlow.ByDigOn);
             if (freed.Count > 0) Say("stuck released (digging on): " + string.Join(", ", freed));
+            if (AIBasePlanFlow.ReleaseFarmExpandBlock(rec, AIBasePlanFlow.ByDigOn)) { _changed = true; Say("farm expand block released (digging on)"); }
         }
         // 재검수 꼭 2: P4 and the record taking the Rev only with S4's record of this point and its inside there — before that (S4
         // still loading its file after a start) the record's area_rev is kept, so a range changed while the game was off is still seen
@@ -1211,6 +1335,7 @@ public sealed class BasePlanBrain
         _signalOf.Remove(baseId); _moved.Add(baseId); _partial.Remove(baseId); _firstAgain.Remove(baseId);
         _firstFarmHost.RemoveWhere(p => p.id == baseId);
         _farmFail.Remove(baseId); _farmAskBlocks.Remove(baseId);   // review-b10 확인 2: the new point's farm plan is not held by the old one's failure
+        _farmTrigger.Remove(baseId); _farmDeepPrevCooldown.Remove(baseId);
         if (rec != null)
             foreach (var d in rec.Digs) if (d.Open) { d.State = BasePlanDig.Stopped; d.StopWhy = BasePlanDig.Moved; Say($"dig {d.Id} stopped (base moved)"); }
         if (rec != null) foreach (var id in AIBasePlanMove.BaseMoved(rec, unix)) Say($"move {id} ended or put back (base moved)");   // ②단계 N6 (P2)
@@ -1242,6 +1367,15 @@ public sealed class BasePlanBrain
             if (s.Pick <= 0) { s.Pick = bestDamage; _changed = true; continue; }   // not known when it went stuck: this is its value
             if (bestDamage > s.Pick) was.Add(s.Key + " " + s.Pick.ToString(CultureInfo.InvariantCulture));
         }
+        if (rec.FarmExpandBlock != null && rec.FarmExpandBlock.Blocked && !rec.FarmExpandBlock.DigOff)
+        {
+            if (rec.FarmExpandBlock.Pick <= 0) { rec.FarmExpandBlock.Pick = bestDamage; _changed = true; }
+            else if (bestDamage > rec.FarmExpandBlock.Pick && AIBasePlanFlow.ReleaseFarmExpandBlock(rec, AIBasePlanFlow.ByGear, bestDamage))
+            {
+                _changed = true;
+                Say($"farm expand block released (a better pickaxe: mining damage now {bestDamage})");
+            }
+        }
         if (was.Count == 0) return freed;
         freed = AIBasePlanFlow.Unstick(rec, AIBasePlanFlow.ByGear, k => k.Pick > 0 && bestDamage > k.Pick);
         if (freed.Count > 0) { _changed = true; Say($"stuck released (a better pickaxe: mining damage now {bestDamage}; was {string.Join(", ", was)})"); }
@@ -1254,6 +1388,7 @@ public sealed class BasePlanBrain
         if (l == null) return null;
         var freed = AIBasePlanFlow.Unstick(rec, AIBasePlanFlow.ByHostAgain);
         if (freed.Count > 0) Say("stuck released (host): " + string.Join(", ", freed));
+        if (AIBasePlanFlow.ReleaseFarmExpandBlock(rec, AIBasePlanFlow.ByHostAgain)) { _changed = true; Say("farm expand block released (host)"); }
         return Start(AIBasePlanFlow.BasePlan, l.BaseId, l.X, l.Y, test ? JudgeWhy.Test : JudgeWhy.HostAgain, now, test ? "P5 test" : "P5 host", member, host: true);
     }
 
@@ -1432,6 +1567,7 @@ public sealed class BasePlanBrain
         {
             var freed = AIBasePlanFlow.Unstick(rec, AIBasePlanFlow.ByGround);
             if (freed.Count > 0) { _changed = true; Say("stuck released (ground blocks): " + string.Join(", ", freed)); }
+            if (AIBasePlanFlow.ReleaseFarmExpandBlock(rec, AIBasePlanFlow.ByGround)) { _changed = true; Say("farm expand block released (ground blocks)"); }
         }
         if (failed)
         {
@@ -1443,6 +1579,224 @@ public sealed class BasePlanBrain
             return Ask(JudgeWhy.Changed, "F6 ground blocks since the failed judgement " + string.Join(", ", up));
         }
         return Ask(JudgeWhy.Changed, "F6 ground blocks " + string.Join(", ", more));
+    }
+
+    /// <summary>F9: accepts a member's deep farm_request, updates the member watermark, merges pending reasons, and starts farm_plan when allowed.</summary>
+    public JudgeTrig? FarmDeepAccept(BasePlanRecord rec, BasePlanLook l, string member, long at, string why, long nowMs, long unix, out bool recordChanged, Func<bool?> openSoil = null)
+    {
+        recordChanged = false;
+        if (l == null || !l.On || string.IsNullOrEmpty(member) || at <= 0) return null;
+        string trimmedWhy = (why ?? "").Trim();
+        if (trimmedWhy.Length == 0) return null;
+        if (trimmedWhy.Length > 300) trimmedWhy = trimmedWhy.Substring(0, 300);
+        if (!Here(rec, l) || !AIBasePlanFlow.HasFarmZone(rec)) return null;
+        var fd = rec.FarmDeep ?? (rec.FarmDeep = new BasePlanFarmDeep());
+        if (fd.Applied.TryGetValue(member, out long prevAt) && at <= prevAt) return null;
+        fd.Applied[member] = at;
+        fd.Pending.RemoveAll(p => string.Equals(p.Member, member, StringComparison.Ordinal));
+        fd.Pending.Add(new BasePlanFarmDeepReq { Member = member, At = at, Why = trimmedWhy });
+        PruneExpiredFarmDeep(fd, unix);
+        recordChanged = true;
+        _changed = true;
+        var tr = FarmDeepLook(rec, l, nowMs, unix, openSoil);
+        return tr;
+    }
+
+    static bool HasNonHubPending(BasePlanRecord rec)
+    {
+        if (rec?.FarmDeep == null) return false;
+        for (int i = 0; i < rec.FarmDeep.Pending.Count; i++)
+        {
+            var p = rec.FarmDeep.Pending[i];
+            if (p != null && !string.IsNullOrEmpty(p.Member) && !string.Equals(p.Member, AIBasePlanFlow.HubFarmMember, StringComparison.Ordinal))
+                return true;
+        }
+        return false;
+    }
+
+    static bool HasHubConsumed(FarmPlanJudgeMap fm)
+    {
+        if (fm?.DeepConsumed == null) return false;
+        for (int i = 0; i < fm.DeepConsumed.Count; i++)
+        {
+            if (string.Equals(fm.DeepConsumed[i].Member, AIBasePlanFlow.HubFarmMember, StringComparison.Ordinal))
+                return true;
+        }
+        return false;
+    }
+
+    void RestoreCancelledF9Cooldown(BasePlanRecord rec, string baseId)
+    {
+        if (_farmDeepPrevCooldown.TryGetValue(baseId, out var prev))
+        {
+            _farmDeepPrevCooldown.Remove(baseId);
+            if (rec?.FarmDeep != null)
+            {
+                rec.FarmDeep.LastRunUnix = prev.runUnix;
+                rec.FarmDeep.LastAttemptMaxAt = prev.maxAt;
+                _changed = true;
+            }
+        }
+        for (int i = _starts.Count - 1; i >= 0; i--)
+        {
+            if (_starts[i].kind == AIBasePlanFlow.FarmPlan.Name)
+            {
+                _starts.RemoveAt(i);
+                break;
+            }
+        }
+    }
+
+    bool CancelOrRefreshUnsentHubFarmJob(BasePlanRecord rec, string baseId)
+    {
+        baseId = baseId ?? "base";
+        var j = Job(AIBasePlanFlow.FarmPlan, baseId);
+        if (j == null || j.State == JudgeState.Sent) return false;
+
+        bool isHubOnlyF9 = string.Equals(FarmTriggerOf(baseId), FarmDeepTrigger, StringComparison.Ordinal) && !HasNonHubPending(rec);
+        if (isHubOnlyF9)
+        {
+            Flow.Bump(AIBasePlanFlow.FarmPlan.Name, baseId, "hub.off");
+            _farmTrigger.Remove(baseId);
+            RestoreCancelledF9Cooldown(rec, baseId);
+            Say($"F9 hub farm_plan #{j.Id} {baseId} cancelled before send (hub.off)");
+            return true;
+        }
+
+        if (j.Map is FarmPlanJudgeMap fm && HasHubConsumed(fm) && !j.Review && j.Asked == 0)
+        {
+            Flow.Trigger(AIBasePlanFlow.FarmPlan, baseId, j.X, j.Y, j.Why, j.NotBefore, 0, j.Only, bypassCap: j.BypassCap, reread: true);
+            Say($"farm_plan #{j.Id} {baseId} scheduled reread without hub deep_request (hub.off)");
+            return true;
+        }
+        return false;
+    }
+
+    /// <summary>Removes queued hub farm_request items and cancels or refreshes any unsent hub-triggered farm_plan job when the base hub is turned off.</summary>
+    public bool ClearPendingHubFarmRequests(BasePlanRecord rec)
+    {
+        string baseId = rec?.BaseId ?? "base";
+        int removed = 0;
+        if (rec?.FarmDeep != null && rec.FarmDeep.Pending.Count > 0)
+        {
+            removed = rec.FarmDeep.Pending.RemoveAll(p => p != null && string.Equals(p.Member, AIBasePlanFlow.HubFarmMember, StringComparison.Ordinal));
+            if (removed > 0) _changed = true;
+        }
+        bool flowChanged = CancelOrRefreshUnsentHubFarmJob(rec, baseId);
+        return removed > 0 || flowChanged;
+    }
+
+    /// <summary>Aborts a farm_plan JudgeAct.Send right before HTTP dispatch if hub.off turned off a hub-only F9 run (or refreshes a mixed snapshot containing hub).</summary>
+    public bool AbortHubFarmSendIfOff(BasePlanRecord rec, JudgeSend send, long now)
+    {
+        if (send == null || send.Kind != AIBasePlanFlow.FarmPlan.Name) return false;
+        string baseId = send.BaseId ?? rec?.BaseId ?? "base";
+        if (rec?.FarmDeep != null && rec.FarmDeep.Pending.Count > 0)
+        {
+            int removed = rec.FarmDeep.Pending.RemoveAll(p => p != null && string.Equals(p.Member, AIBasePlanFlow.HubFarmMember, StringComparison.Ordinal));
+            if (removed > 0) _changed = true;
+        }
+
+        bool isHubOnlyF9 = string.Equals(FarmTriggerOf(baseId), FarmDeepTrigger, StringComparison.Ordinal) && !HasNonHubPending(rec);
+        if (isHubOnlyF9)
+        {
+            Flow.Bump(AIBasePlanFlow.FarmPlan.Name, baseId, "hub.off");
+            Flow.Replied(send, new JudgeReply { Http = 0, Detail = "hub.off" }, now);
+            _farmTrigger.Remove(baseId);
+            RestoreCancelledF9Cooldown(rec, baseId);
+            Say($"F9 hub farm_plan send #{send.Seq} {baseId} aborted (hub.off)");
+            return true;
+        }
+
+        if (send.Map is FarmPlanJudgeMap fm && HasHubConsumed(fm) && send.Job != null && !send.Job.Review && send.Job.Asked == 0)
+        {
+            string prevTrig = FarmTriggerOf(baseId);
+            var j = send.Job;
+            Flow.Bump(AIBasePlanFlow.FarmPlan.Name, baseId, "hub.off reread");
+            Flow.Replied(send, new JudgeReply { Http = 0, Detail = "hub.off reread" }, now);
+            Start(AIBasePlanFlow.FarmPlan, baseId, j.X, j.Y, j.Why, now, prevTrig, j.Only, host: j.BypassCap);
+            return true;
+        }
+        return false;
+    }
+
+    /// <summary>F9: checks queued deep farm requests against the 10-minute shared cooldown and starts a combined farm_plan run.</summary>
+    public JudgeTrig? FarmDeepLook(BasePlanRecord rec, BasePlanLook l, long nowMs, long unix, Func<bool?> openSoil = null, bool hubOn = true)
+    {
+        if (!hubOn) ClearPendingHubFarmRequests(rec);
+        if (l == null || !l.On || !Here(rec, l) || rec.FarmDeep == null) return null;
+        var fd = rec.FarmDeep;
+        if (PruneExpiredFarmDeep(fd, unix)) _changed = true;
+        if (fd.Pending.Count == 0) return null;
+        if (AIBasePlanFlow.FirstFarmReady(rec, openSoil) != true) return null;
+        string baseId = l.BaseId ?? "base";
+        if (Pending(AIBasePlanFlow.FarmPlan, baseId)) return null;
+        if (fd.LastRunUnix > 0 && unix - fd.LastRunUnix < AIBasePlanFlow.FarmDeepCooldownSec) return null;
+        bool failed = _farmFail.TryGetValue(baseId, out var fail);
+        if (failed && fail.At >= 0 && nowMs - fail.At >= FarmFailRestMs) { _farmFail.Remove(baseId); failed = false; fail = null; }
+        else if (failed && fail.At < 0) fail.At = nowMs;
+        if (failed)
+        {
+            long cutoffAt = fd.LastAttemptMaxAt > 0 ? fd.LastAttemptMaxAt : (fd.LastRunUnix > 0 ? fd.LastRunUnix * 1000L : 0);
+            bool hasNewer = false;
+            foreach (var p in fd.Pending)
+            {
+                if (p == null) continue;
+                if (fail.DeepFailed != null && fail.DeepFailed.Contains((p.Member, p.At))) continue;
+                if (cutoffAt > 0 && p.At <= cutoffAt) continue;
+                hasNewer = true;
+                break;
+            }
+            if (!hasNewer) return null;
+        }
+        long prevRunUnix = fd.LastRunUnix;
+        long prevMaxAt = fd.LastAttemptMaxAt;
+        var tr = Start(AIBasePlanFlow.FarmPlan, baseId, l.X, l.Y, JudgeWhy.HostAgain, nowMs, FarmDeepTrigger);
+        if (tr == JudgeTrig.Queued || tr == JudgeTrig.Later || tr == JudgeTrig.Restarted)
+        {
+            _farmDeepPrevCooldown[baseId] = (prevRunUnix, prevMaxAt);
+            fd.LastRunUnix = unix;
+            long maxAt = unix * 1000L;
+            foreach (var p in fd.Pending) if (p != null && p.At > maxAt) maxAt = p.At;
+            if (maxAt > fd.LastAttemptMaxAt) fd.LastAttemptMaxAt = maxAt;
+            _changed = true;
+        }
+        return tr;
+    }
+
+    static bool PruneExpiredFarmDeep(BasePlanFarmDeep fd, long unix)
+    {
+        if (fd == null || fd.Pending.Count == 0 || unix <= 0) return false;
+        long nowUnixMs = unix * 1000L;
+        int removed = fd.Pending.RemoveAll(p => p == null || (p.At > 0 && nowUnixMs - p.At >= FarmFailRestMs));
+        return removed > 0;
+    }
+
+    /// <summary>F10: triggers a single farm_plan recomputation when the farm zone's land-coordinate hash changes with increased tile count after excavation finishes.</summary>
+    public JudgeTrig? FarmExpandDone(BasePlanRecord rec, BasePlanLook l, string zoneCoordHash, int zoneTileCount, bool hasOpenFarmDig, long nowMs)
+    {
+        if (l == null || !l.On || !Here(rec, l)) return null;
+        string baseId = l.BaseId ?? "base";
+        if (_partial.ContainsKey(baseId) || Pending(AIBasePlanFlow.BasePlan, baseId) || Pending(AIBasePlanFlow.FarmPlan, baseId)) return null;
+        if (hasOpenFarmDig) return null;
+        if (rec.Farm == null || string.IsNullOrEmpty(zoneCoordHash)) return null;
+        if (string.IsNullOrEmpty(rec.Farm.ZoneCoordHash))
+        {
+            rec.Farm.ZoneCoordHash = zoneCoordHash;
+            rec.Farm.ZoneTileCount = zoneTileCount;
+            _changed = true;
+            Say($"F10 init zone hash {zoneCoordHash} ({zoneTileCount} tiles)");
+            return null;
+        }
+        if (zoneCoordHash == rec.Farm.ZoneCoordHash || zoneCoordHash == rec.Farm.LastF10Hash || zoneTileCount <= rec.Farm.ZoneTileCount)
+            return null;
+        var tr = Start(AIBasePlanFlow.FarmPlan, baseId, l.X, l.Y, JudgeWhy.HostAgain, nowMs, $"F10 expand_done ({rec.Farm.ZoneTileCount}→{zoneTileCount})");
+        if (tr == JudgeTrig.Queued || tr == JudgeTrig.Later || tr == JudgeTrig.Restarted)
+        {
+            rec.Farm.LastF10Hash = zoneCoordHash;
+            _changed = true;
+        }
+        return tr;
     }
 
     // review-b10-fix 꼭 1: the blocks of each crop cut for blocks (seed → n) as the look sees them
@@ -1480,13 +1834,16 @@ public sealed class BasePlanBrain
                 if (s != null) { rec.Signals.Remove(s); Say($"signal {n.Key} cleared (tries {s.Tries}{(s.Stuck ? ", was stuck" : "")})"); }
                 continue;
             }
+            bool farm = n.Key == SignalNow.FarmKey;
+            if (farm && rec.FarmExpandBlock?.Blocked == true) continue;
             if (s == null) { s = new BasePlanSignal { Key = n.Key, Unix = unix }; rec.Signals.Add(s); }
             if (s.Recorded) { s.Recorded = false; s.N = 0; }   // review-b9-fix: the S-slot count (B13) takes a key the hook only recorded over
             s.N++;
             if (!AdvanceSignal(rec, l, s)) continue;
             if (s.Stuck) continue;
-            bool farm = n.Key == SignalNow.FarmKey;
-            if (farm && (s.N < 2 || !n.Worker)) { if (s.N >= 2) Say($"signal farm stands (short {n.Short}) — no waiting farm worker, not called"); continue; }
+            bool farmUrgent = farm && n.Urgent;
+            if (farmUrgent && rec.Farm?.Expand?.Asked == true) continue;
+            if (farm && !farmUrgent && (s.N < 2 || !n.Worker)) { if (s.N >= 2) Say($"signal farm stands (short {n.Short}) — no waiting farm worker, not called"); continue; }
             if (Pending(AIBasePlanFlow.BasePlan, l.BaseId)) continue;   // one judgement at a time: not again while one is open
             if (!farm && rec.Members0)
             {
@@ -1496,8 +1853,14 @@ public sealed class BasePlanBrain
                 if (tm == JudgeTrig.Queued || tm == JudgeTrig.Later || tm == JudgeTrig.Restarted) { SetSignal(l.BaseId, SignalNow.MembersKey); rec.Members0 = false; rec.Signals.Remove(s); _changed = true; called.Add(n.Key); }
                 continue;
             }
-            var tr = Start(AIBasePlanFlow.BasePlan, l.BaseId, l.X, l.Y, farm ? JudgeWhy.Changed : JudgeWhy.HostAgain, nowMs, farm ? "P3 farm" : $"P3 {n.Key} (S-slot: no auto gap)");
-            if (tr == JudgeTrig.Queued || tr == JudgeTrig.Later || tr == JudgeTrig.Restarted) { SetSignal(l.BaseId, n.Key); called.Add(n.Key); }
+            var tr = Start(AIBasePlanFlow.BasePlan, l.BaseId, l.X, l.Y, farm && !farmUrgent ? JudgeWhy.Changed : JudgeWhy.HostAgain, nowMs,
+                farmUrgent ? "P3 farm (expand)" : farm ? "P3 farm" : $"P3 {n.Key} (S-slot: no auto gap)");
+            if (tr == JudgeTrig.Queued || tr == JudgeTrig.Later || tr == JudgeTrig.Restarted)
+            {
+                SetSignal(l.BaseId, n.Key);
+                if (farmUrgent && rec.Farm?.Expand != null) { rec.Farm.Expand.Asked = true; _changed = true; }
+                called.Add(n.Key);
+            }
         }
         return called;
     }
@@ -1534,7 +1897,16 @@ public sealed class BasePlanBrain
         s.Recorded = false;   // review-b9-fix2 좋음 6: a key P3 tried is no longer recorded only (a new design keeps it)
         s.Tries++;
         Say($"signal {s.Key} still stands ({why}) — tries {s.Tries}{(digOff ? " (digging off)" : "")}");
-        if (s.Tries >= AIBasePlanFlow.StuckTries && !s.Stuck) { s.Stuck = true; s.StuckWhy = digOff ? BasePlanSignal.DigOff : ""; s.Pick = _pickNow; StuckNotice(s, AIBasePlanFlow.StuckText(s.Key), AIBasePlanFlow.StuckText(s.Key, false)); }
+        if (s.Tries >= AIBasePlanFlow.StuckTries && !s.Stuck)
+        {
+            s.Stuck = true; s.StuckWhy = digOff ? BasePlanSignal.DigOff : ""; s.Pick = _pickNow;
+            if (s.Key == SignalNow.FarmKey)
+            {
+                rec.FarmExpandBlock = new BasePlanFarmExpandBlock { Blocked = true, Why = digOff ? AIBasePlanFlow.DigOffWhyKo : (why ?? ""), DigOff = digOff, Pick = _pickNow };
+                _changed = true;
+            }
+            StuckNotice(s, AIBasePlanFlow.StuckText(s.Key), AIBasePlanFlow.StuckText(s.Key, false));
+        }
     }
     static string NoDigKey(BasePlanRecord rec, string key) => (rec?.BaseId ?? "base") + "|" + key;
     bool NoDigFor(BasePlanRecord rec, BasePlanLook l, string key) => l?.DigOn == false || _noDigJudged.Contains(NoDigKey(rec, key));
@@ -1563,15 +1935,33 @@ public sealed class BasePlanBrain
         string baseId = d.Job.BaseId;
         if (d.Job.Kind == AIBasePlanFlow.FarmPlan)
         {
+            _farmDeepPrevCooldown.Remove(baseId);
             if (d.Act == JudgeAct.StandIn)
             {
                 // review-b10 확인 2: no plan from it (two bad answers, a failed call — the runner may still try it again and give up):
                 // its facts' seed kinds held from F1 · F2 until a new kind, the host or the rest after it closes
                 var seeds = new HashSet<string>(StringComparer.Ordinal);
-                if (d.Map is FarmPlanJudgeMap sm && sm.Input != null) foreach (var s in sm.Input.Seeds) seeds.Add(s.Seed);
-                if (_farmFail.TryGetValue(baseId, out var had)) foreach (var s in had.Seeds) seeds.Add(s);
+                HashSet<(string member, long at)> deepFailed = null;
+                if (d.Map is FarmPlanJudgeMap sm)
+                {
+                    if (sm.Input != null) foreach (var s in sm.Input.Seeds) seeds.Add(s.Seed);
+                    if (sm.DeepConsumed != null && sm.DeepConsumed.Count > 0)
+                    {
+                        deepFailed = new HashSet<(string member, long at)>();
+                        foreach (var c in sm.DeepConsumed) deepFailed.Add((c.Member, c.At));
+                    }
+                }
+                if (_farmFail.TryGetValue(baseId, out var had))
+                {
+                    foreach (var s in had.Seeds) seeds.Add(s);
+                    if (had.DeepFailed != null)
+                    {
+                        if (deepFailed == null) deepFailed = new HashSet<(string member, long at)>();
+                        deepFailed.UnionWith(had.DeepFailed);
+                    }
+                }
                 // review-b10-fix 꼭 1: the cut crops' blocks it was asked with (F6 during the rest only above them; the host's: the next look)
-                _farmFail[baseId] = new FarmFail { Seeds = seeds, At = -1, Blocks = _farmAskBlocks.TryGetValue(baseId, out var ab) ? ab : null };
+                _farmFail[baseId] = new FarmFail { Seeds = seeds, At = -1, Blocks = _farmAskBlocks.TryGetValue(baseId, out var ab) ? ab : null, DeepFailed = deepFailed };
                 _farmAskBlocks.Remove(baseId);
                 Say($"farm_plan #{d.Job.Id} {baseId}: no plan ({(d.Final ? "final" : "the call failed")}: {d.Why}) — seeds {string.Join(", ", seeds)} call F1 · F2 no more for {FarmFailRestMs / 60000} min after it closes (a new kind or the host does), F6 only when blocks rise");
                 if (d.Final) { var had0 = set.Find(baseId)?.Farm; MemberAskEnded(baseId, unix, had0, had0, false); }
@@ -1586,6 +1976,16 @@ public sealed class BasePlanBrain
             if (fm?.Input != null) foreach (var s in fm.Input.Seeds) seen.Add(s.Seed);
             var before = rec0.Farm;
             var warn = AIBasePlanFlow.ApplyFarm(rec0, fv, fm?.Hash, unix, fm?.Fit, seen, AIBasePlanFlow.MemberOf(d.Job));
+            var farmSig = rec0.Signal(SignalNow.FarmKey);
+            if (farmSig != null && !farmSig.Stuck && before?.Expand != null && before.Expand.Asked
+                && fm?.Input != null && fm.Input.FarmRoom >= before.Expand.NeedTiles)
+            {
+                farmSig.Judged = false; farmSig.Wait = ""; farmSig.Tries = 0;
+            }
+            if (rec0.FarmDeep != null && fm?.DeepConsumed != null && fm.DeepConsumed.Count > 0)
+            {
+                rec0.FarmDeep.Pending.RemoveAll(p => fm.DeepConsumed.Exists(c => string.Equals(c.Member, p.Member, StringComparison.Ordinal) && c.At == p.At));
+            }
             MemberAskEnded(baseId, unix, before, rec0.Farm, true);
             Say($"farm plan #{d.Job.Id} {baseId}: {AIFarmPlanFacts.Report(rec0.Farm)}{(fm?.Fit == null || !fm.Fit.Known ? " (grounds not known: as answered)" : "")}{(warn.Count > 0 ? " — " + string.Join(" | ", warn) : "")}");
             var freed = AIBasePlanFlow.Unstick(rec0, AIBasePlanFlow.ByFarmPlan);
@@ -1690,6 +2090,12 @@ public sealed class BasePlanBrain
         if (v.DigTiles == 0)
         {
             s.Tries++; s.Wait = "";
+            if (key == SignalNow.FarmKey)
+            {
+                string blockWhy = v.DigOff ? AIBasePlanFlow.DigOffWhyKo : (string.IsNullOrEmpty(v.SignalWhy) ? "캘 벽 없음" : v.SignalWhy);
+                rec.FarmExpandBlock = new BasePlanFarmExpandBlock { Blocked = true, Why = blockWhy, DigOff = v.DigOff, Pick = _pickNow };
+                _changed = true;
+            }
             // HEAD 결정 5: stuck because digging is off (B8a's DigOff) — released when digging is on again (Look, DigOn)
             if (!s.Stuck) { s.Stuck = true; s.StuckWhy = v.DigOff ? BasePlanSignal.DigOff : ""; s.Pick = _pickNow; StuckNotice(s, AIBasePlanFlow.NoDigText(key, v), AIBasePlanFlow.NoDigText(key, v, false)); }
             Say($"signal {key}: the answer has no dig tile and does not solve it — stuck");

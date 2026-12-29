@@ -8,6 +8,13 @@ using Unity.Mathematics;
 public sealed class HazardStepSkill : AISkill
 {
     public const string SkillKey = "hazard_step";
+    public const string NameDamageFloor = "위험 바닥 비킴";
+    public const string NameContHazard = "지속 피해 비킴";
+
+    public static bool IsHazardCancelReason(string reason)
+        => !string.IsNullOrEmpty(reason)
+            && (reason.IndexOf(NameDamageFloor, StringComparison.Ordinal) >= 0
+                || reason.IndexOf(NameContHazard, StringComparison.Ordinal) >= 0);
 
     private NoThreatStepState _nth;
     private CombatWalkState _wk = CombatWalkState.Initial;
@@ -67,7 +74,7 @@ public sealed class HazardStepSkill : AISkill
 
     public HazardStepSkill()
     {
-        Name = "위험 바닥 비킴";
+        Name = NameDamageFloor;
         Key = SkillKey;
     }
 
@@ -95,7 +102,7 @@ public sealed class HazardStepSkill : AISkill
         _contHazardMode = contHazard;
         _contDest = contDest;
         _rangedFoeName = string.IsNullOrEmpty(foeName) ? "Enemy" : foeName;
-        Name = projDodge ? "비전투 탄 비킴" : rangedClear ? "원거리 사선 이탈" : "지속 피해 비킴";
+        Name = projDodge ? "비전투 탄 비킴" : rangedClear ? "원거리 사선 이탈" : NameContHazard;
         Key = SkillKey;
     }
 
@@ -529,7 +536,8 @@ public sealed class HazardStepSkill : AISkill
             {
                 _eatStage = 2;
                 ateNow = true;
-                try { AIVitals.NoteAte(_eatId, now); AIExperience.Ate(server, player, _eatId, _eatVar); }
+                bool isInstantPot = StepHealRule.IsMedicine(_eatId.ToString()) && !AIItems.HealOverTime(server, _eatId, _eatVar);
+                try { AIVitals.NoteAte(_eatId, now, isInstantPot); AIExperience.Ate(server, player, _eatId, _eatVar); }
                 catch (Exception e) { AIPlayerSpikeMod.LogError("hazard step: eat record failed", e); }
                 eo.Active = false;
                 eo.Secondary = false;

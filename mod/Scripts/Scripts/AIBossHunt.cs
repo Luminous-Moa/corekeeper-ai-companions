@@ -327,7 +327,11 @@ public static class AIBossHunt
         bool isMobileTarget = isMobile && EffectiveBossId(g, s) == bossId;
         if (isMobileTarget || !s.HasTarget || math.distance((float2)s.Target, pos.xz) <= TargetMatchRadius)
         {
-            if (s.BossId == ObjectID.None) s.BossId = bossId;
+            if (s.BossId == ObjectID.None)
+            {
+                s.BossId = bossId;
+                try { AICombatBossRead.OnHuntGoalStarted(bossId); } catch { }
+            }
             if (!s.HasTarget)
             {
                 s.Target = AIBody.TileOf(pos);

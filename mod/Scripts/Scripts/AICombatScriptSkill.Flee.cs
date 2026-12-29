@@ -42,6 +42,19 @@ public sealed partial class CombatScriptSkill
     private bool _fHasDoor; private int2 _fDoorTile;
     private bool _fFollowWay, _fDetourWay, _fThroughHazard, _fLastHazardRejected; private int _fWayIdx; private float _fWayRecheckAt = -99f;
     [ThreadStatic] private static bool _planNoHazardFallback;
+    [ThreadStatic] private static bool _planBossFlee;
+    [ThreadStatic] private static bool _planRetreatToEnd;
+    [ThreadStatic] private static bool _planRespawnEvacuate;
+    private string _fAnchorLabel = "";
+    private (int x, int y) _fAnchorTile;
+    private bool _fEmergencyOppositeDetour;
+
+    internal static bool SetPlanRespawnEvacuate(bool v)
+    {
+        bool prev = _planRespawnEvacuate;
+        _planRespawnEvacuate = v;
+        return prev;
+    }
     private readonly List<KeepAwayFoe> _fLiveFoes = new List<KeepAwayFoe>(16);
     private readonly List<(int x, int y)> _fLiveWay = new List<(int x, int y)>(20);
     private readonly List<(int x, int y)> _fPlanWay = new List<(int x, int y)>(20);
@@ -116,6 +129,7 @@ public sealed partial class CombatScriptSkill
     private float _fStartAt = -1f, _fClearSince = -1f, _fRuleAt = -99f; private float3 _fFrom;
     private int _fPlans, _fRetries; private bool _fDodging, _fDodgedInDoor;
     private bool _fBack; private int2 _fBackTo; private float _fBackUntil, _fNavTol = 0.5f; private CombatFlightKind _fKind; private bool _fUsedPlanned; private int _fContactSteps;   // 고침 B: the back-step out of contact
+    private bool _fStagedFallback;
     private int _fPlanFrame = -1; private double _fPlanMs, _fRetreatMs;   // 모드성능 S0: the first plan's frame and time (COMBAT-REACT)
     // 모드성능 S3: the retreat way's source of the leg taken (home= of COMBAT-REACT), and a flight planned while the home map was not
     // ready for my tile (_fHomeWait since _fHomeWaitFrame, toward _fHomeRp): it takes the retreat leg once the map is (COMBAT-HOME)
@@ -149,13 +163,18 @@ public sealed partial class CombatScriptSkill
         if (_fWalk != null) { try { _fWalk.Stop(); } catch { } _fWalk = null; }
         _fPath = null;
         _fFollowWay = false;
+        _fStagedFallback = false;
         _fDetourWay = false;
         _fThroughHazard = false;
         _fPlans = 0;
         _fRetries = 0;
+        _fAnchorLabel = "";
+        _fAnchorTile = default;
+        _fEmergencyOppositeDetour = false;
         _fWatch.Reset();
         _fBody.Reset();
         _st.FleePlanned = null;
+        AIBrain.ClearActiveFleeStatus();
         StopWalk();
     }
 
@@ -165,13 +184,30 @@ public sealed partial class CombatScriptSkill
 
     // 고침 A: the one "can a flight start" judgement. Plans the flight (kept for the body's first plan) or latches 'cannot flee'
     // ① with the plan's why. Called where a leave is decided: AICombatRules.Engage, CombatScriptSkill.Leave.
-    internal static bool FleeCanStart(World server, Entity player, AICombatSense.Reads sense, AICombatSense.Foe fallback, CombatScriptState st, float now, bool quiet = false, bool requireExit = false)
+    internal static bool FleeCanStart(World server, Entity player, AICombatSense.Reads sense, AICombatSense.Foe fallback, CombatScriptState st, float now, bool quiet = false, bool requireExit = false, bool allowStagedFallback = false)
     {
         var P = CombatScriptParams.Default;
         if (AICombatFlee.UsePlanned(st.FleePlanned, st.FightN, now)) return true;
         st.FleePlanned = null;
         bool reqExit = requireExit || st.CannotFleeCount > 0;
-        var plan = PlanFlight(server, player, sense, Chaser(sense, AIBrain.CombatScriptHeld, fallback), st.FightN, now, false, false, requireExit: reqExit);
+        bool prevBoss = _planBossFlee, prevRetreatEnd = _planRetreatToEnd, prevRespawn = _planRespawnEvacuate;
+        _planBossFlee = st.BossFlee || st.Category == CombatFightCategory.Boss || st.Category == CombatFightCategory.SlimeBoss;
+        _planRetreatToEnd = st.RetreatToEnd;
+        _planRespawnEvacuate = st.RespawnEvacuate;
+        CombatFlightPlan plan;
+        try
+        {
+            bool hasLastStaged = allowStagedFallback && st.HasLastStagedEscape && now - st.LastStagedAt < P.BossStagedPingPongSeconds;
+            plan = PlanFlight(server, player, sense, Chaser(sense, AIBrain.CombatScriptHeld, fallback), st.FightN, now, false, false,
+                requireExit: reqExit, allowStagedFallback: allowStagedFallback,
+                hasLastStagedFrom: hasLastStaged, lastStagedFromX: st.LastStagedFromX, lastStagedFromY: st.LastStagedFromY);
+        }
+        finally
+        {
+            _planBossFlee = prevBoss;
+            _planRetreatToEnd = prevRetreatEnd;
+            _planRespawnEvacuate = prevRespawn;
+        }
         if (plan.Ok) { st.FleePlanned = plan; return true; }
         if (plan.Pending)
         {
@@ -188,7 +224,7 @@ public sealed partial class CombatScriptSkill
     }
 
     // 고침 A/B/C: THE flight judgement — the reads into Core's AICombatFlee.PlanFlight
-    internal static CombatFlightPlan PlanFlight(World server, Entity player, AICombatSense.Reads sense, AICombatSense.Foe chaser, int fightN, float now, bool awayOnly, bool retreatOnly, bool wide = false, bool hasAvoid = false, (int x, int y) avoid = default, bool hasAvoidSpot = false, float avoidX = 0f, float avoidY = 0f, float avoidRadius = 0f, bool requireExit = false, bool noHazardFallback = false)
+    internal static CombatFlightPlan PlanFlight(World server, Entity player, AICombatSense.Reads sense, AICombatSense.Foe chaser, int fightN, float now, bool awayOnly, bool retreatOnly, bool wide = false, bool hasAvoid = false, (int x, int y) avoid = default, bool hasAvoidSpot = false, float avoidX = 0f, float avoidY = 0f, float avoidRadius = 0f, bool requireExit = false, bool noHazardFallback = false, bool allowStagedFallback = false, bool hasLastStagedFrom = false, int lastStagedFromX = 0, int lastStagedFromY = 0)
     {
         long t0 = System.Diagnostics.Stopwatch.GetTimestamp(); double retreatMs = 0;   // 모드성능 S0: COMBAT-REACT
         var P = CombatScriptParams.Default;
@@ -230,62 +266,180 @@ public sealed partial class CombatScriptSkill
             AwayOnly = awayOnly, RetreatOnly = retreatOnly, AwayWide = wide, HasAvoid = hasAvoid, AvoidTile = avoid, RequireExit = requireExit,
             Hazard = (x, y) => AIContinuousHazard.IsTileHazardous(server, tr, x, y),
             NoHazardFallback = noHazardFallback || _planNoHazardFallback,
+            Visited = _planRespawnEvacuate ? null : (Func<int, int, bool>)((x, y) => AITravel.HasVisited(x, y)),
+            AllowStagedFallback = allowStagedFallback,
+            HasLastStagedFrom = hasLastStagedFrom,
+            LastStagedFromX = lastStagedFromX,
+            LastStagedFromY = lastStagedFromY,
         };
+        var bossFoe = sense.Nearest(f => f.Hp > 0 && f.Kind != null && f.Kind.Boss);
+        if (bossFoe != null) { fi.HasBossPos = true; fi.BossX = bossFoe.Pos.x; fi.BossY = bossFoe.Pos.z; }
         // flee 고침 (c): the chaser is a charging beast — no leg nearer to it (AICombatFlee.NearerCharger); any other enemy: as before
         if (chaser != null && CommitKind(chaser)) { fi.HasCharger = true; fi.ChargerX = chaser.Pos.x; fi.ChargerY = chaser.Pos.z; }
-        CombatFlightPlan r = null;
-        if (!awayOnly)
+
+        bool hasLlmGoal = false;
+        FleeAnchor llmGoal = default;
+        if (!_planRespawnEvacuate && TryResolveLlmGoal(server, player, out llmGoal))
         {
-            int2 rp = AIBaseInside.RetreatPoint(server, player, out string label, out _);
-            bool retreatUnsafe = math.distance((float2)rp, (float2)me) <= 2f || FoeNearPoint(sense.Foes, rp, P.FleeClearTiles);
-            if (retreatUnsafe)
+            hasLlmGoal = true;
+            float2 gDelta = (float2)llmGoal.Tile - (float2)me;
+            float gDist = math.length(gDelta);
+            if (gDist > 2f)
             {
-                fi.HasRetreat = false;
-                fi.AwayWide = true;
+                fi.HasLlmGoalDir = true;
+                fi.LlmGoalDirX = gDelta.x / gDist;
+                fi.LlmGoalDirY = gDelta.y / gDist;
+                fi.LlmGoalLabel = llmGoal.Label;
+            }
+        }
+
+        var rawEp = _planRespawnEvacuate ? null : AIBrain.CombatScriptEpisode;
+        var ep = rawEp != null && rawEp.FlightOn && rawEp.FightN == fightN ? rawEp : null;
+        bool bossContext = !_planRespawnEvacuate && IsBossContext(sense, ep);
+        var anchors = new List<FleeAnchor>(3);
+        CollectRetreatAnchors(server, player, sense, me, P, awayOnly, hasLlmGoal, llmGoal, bossContext, ep, anchors);
+
+        void SetAnchorDir(ref CombatFlightIn target, int2 pt)
+        {
+            if (hasAvoid || _planRespawnEvacuate) { target.HasAnchorDir = false; return; }
+            float2 d = (float2)pt - (float2)me;
+            float len = math.length(d);
+            if (len > 2f) { target.HasAnchorDir = true; target.AnchorDirX = d.x / len; target.AnchorDirY = d.y / len; }
+            else target.HasAnchorDir = false;
+        }
+
+        CombatFlightPlan r = null;
+        FleeAnchor chosenAnchor = default;
+        CombatFlightPlan primaryPlan = null;
+        FleeAnchor primaryAnchor = default;
+        CombatFlightPlan fallbackAlt = null;
+        FleeAnchor fallbackAnchor = default;
+        bool origNoFallback = fi.NoHazardFallback;
+        int anchorIdx = 0;
+        bool tryAltHazard = false;
+
+        if (awayOnly)
+        {
+            if (anchors.Count > 0) { chosenAnchor = anchors[0]; SetAnchorDir(ref fi, anchors[0].Tile); }
+            else if (fi.HasLlmGoalDir) SetAnchorDir(ref fi, llmGoal.Tile);
+        }
+        else if (anchors.Count == 0)
+        {
+            fi.HasRetreat = false;
+            fi.AwayWide = true;
+            if (fi.HasLlmGoalDir) SetAnchorDir(ref fi, llmGoal.Tile);
+        }
+
+        while (true)
+        {
+            r = null;
+            if (!awayOnly && anchors.Count > 0)
+            {
+                var cand = anchors[anchorIdx];
+                int2 rp = cand.Tile;
+                fi.HasRetreat = true; fi.RetreatTile = (rp.x, rp.y); fi.RetreatLabel = cand.Label;
+                fi.RetreatWay = null; fi.RetreatFail = null; fi.HomeDist = null; fi.HomeStartCost = 0;
+                SetAnchorDir(ref fi, rp);
+                if (anchorIdx == 0)
+                {
+                    chosenAnchor = cand;
+                    primaryAnchor = cand;
+                    fi.NoHazardFallback = origNoFallback;
+                    bool allowHomePath = cand.IsBase || (math.max(math.abs(rp.x - me.x), math.abs(rp.y - me.y)) <= 48 && AITravel.KnownWalkable(rp));
+                    if (allowHomePath && math.distance((float2)rp, (float2)me) > 2f)
+                    {
+                        var home = AIHomePath.Ask(server, me, rp, P.FleeLegTiles + 1, mp, blocked);
+                        fi.HomeDist = AIHomePath.DistReader(me, rp, home, out fi.HomeStartCost);
+                        var hk = home.Kind == AIHomePath.Kind.Ready ? AICombatFlee.HomeWayKind.Ready : home.Kind == AIHomePath.Kind.Wait ? AICombatFlee.HomeWayKind.Wait : AICombatFlee.HomeWayKind.Unreachable;
+                        bool lastWayPending = false;
+                        r = AICombatFlee.PlanFlightHome(fi, P, hk, home.Way, home.Why, () =>
+                        {
+                            long x0 = System.Diagnostics.Stopwatch.GetTimestamp();
+                            var ft = AIBodyPlans.Named("flee.old");
+                            if (ft != null && (ft.FightN != fightN || math.cmax(math.abs(ft.Start - me)) > 1 || !math.all(ft.Target == rp) || ft.Changed)) { AIBodyPlans.Cancel(ft); ft = null; }
+                            if (ft == null) { ft = AIBodyPlans.Begin("flee.old", AITunnel.BeginBodyPlan(server, player, mp, rp, walkOnly: true), me, rp, true, AIPrepBudget.Combat(AIBrain.PreparationBudgetMs)); ft.FightN = fightN; AIBodyPlans.SetNamed("flee.old", ft); }
+                            retreatMs += (System.Diagnostics.Stopwatch.GetTimestamp() - x0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+                            if (!ft.Done) { lastWayPending = true; return (null, "물러날 곳 쪽 길을 창 안에서 계산하는 중(전투 차선)"); }
+                            AIBodyPlans.SetNamed("flee.old", null);
+                            var plan = ft.Result; string pwhy = ft.Reason;
+                            AIHomePath.CountExact();
+                            if (plan != null && plan.walls.Count == 0 && plan.path.Count > 0)
+                            {
+                                var w = new List<(int x, int y)>(plan.path.Count);
+                                foreach (var t in plan.path) w.Add((t.x, t.y));
+                                return (w, null);
+                            }
+                            return (null, plan == null ? pwhy : "열린 길 없음");
+                        }, out bool exact, () => lastWayPending);
+                        retreatMs += home.Ms;
+                        r.Home = exact ? "exact" : home.Word; r.HomeMs = home.Ms;
+                        if (home.Kind != AIHomePath.Kind.Ready) r.Home += $"({home.Why})";
+                    }
+                }
+                else
+                {
+                    fi.NoHazardFallback = !tryAltHazard;
+                    fi.PreferRetreat = true;
+                }
+            }
+            if (r == null) r = AICombatFlee.PlanFlight(fi, P);
+
+            if (awayOnly || anchors.Count <= 1) break;
+            if (anchorIdx == 0)
+            {
+                primaryPlan = r;
+                bool primaryDone = r.Pending
+                    || (r.Ok && !r.ThroughHazard && (r.Kind == CombatFlightKind.Retreat || r.Kind == CombatFlightKind.Toward));
+                if (primaryDone) break;
+                anchorIdx = 1;
+                tryAltHazard = false;
+                continue;
+            }
+            if (!tryAltHazard)
+            {
+                if (r.Ok && !r.ThroughHazard && (r.Kind == CombatFlightKind.Retreat || r.Kind == CombatFlightKind.Toward))
+                {
+                    chosenAnchor = anchors[anchorIdx];
+                    fallbackAlt = null;
+                    break;
+                }
+                if (!primaryPlan.Ok)
+                {
+                    if (r.Ok && (fallbackAlt == null || fallbackAlt.ThroughHazard))
+                    {
+                        fallbackAlt = r;
+                        fallbackAnchor = anchors[anchorIdx];
+                    }
+                    else if (!r.Ok && fallbackAlt == null && !origNoFallback)
+                    {
+                        tryAltHazard = true;
+                        continue;
+                    }
+                }
             }
             else
             {
-            fi.HasRetreat = true; fi.RetreatTile = (rp.x, rp.y); fi.RetreatLabel = label;
-            if (math.distance((float2)rp, (float2)me) > 2f)
-            {
-                // 모드성능 S3 (설계 4-2 2): the retreat way's first leg from the home distance map (AIHomePath), not a whole walk-only search
-                // to the point in this frame. Not ready for this tile: the plan goes on with the leg toward it over known tiles / the
-                // open tile away (HomeWait: the flight takes the retreat leg once the map is); only when neither gives a leg the old
-                // whole search runs here (as before: the decision is the same)
-                var home = AIHomePath.Ask(server, me, rp, P.FleeLegTiles + 1, mp, blocked);
-                fi.HomeDist = AIHomePath.DistReader(me, rp, home, out fi.HomeStartCost);
-                var hk = home.Kind == AIHomePath.Kind.Ready ? AICombatFlee.HomeWayKind.Ready : home.Kind == AIHomePath.Kind.Wait ? AICombatFlee.HomeWayKind.Wait : AICombatFlee.HomeWayKind.Unreachable;
-                bool lastWayPending = false;   // 검수 3 M4: the last way still searched — a short wait, not 'cannot flee' (CombatFlightPlan.Pending)
-                r = AICombatFlee.PlanFlightHome(fi, P, hk, home.Way, home.Why, () =>
+                if (r.Ok && fallbackAlt == null)
                 {
-                    long x0 = System.Diagnostics.Stopwatch.GetTimestamp();
-                    // 모드성능 S5 (설계 4-2, 5-1): the old walk-only search in the decision window (≤ 81² tiles), up to the combat share on the
-                    // spot (AIPrepBudget.Combat), the rest on the path worker's combat lane; a later plan from the same tile takes it.
-                    // Not there yet: no retreat way this time (the flight's other ways were none: as when no way is known)
-                    var ft = AIBodyPlans.Named("flee.old");
-                    // Discard delayed path plans from an earlier fight, shifted origin, different retreat target, or changed terrain.
-                    if (ft != null && (ft.FightN != fightN || math.cmax(math.abs(ft.Start - me)) > 1 || !math.all(ft.Target == rp) || ft.Changed)) { AIBodyPlans.Cancel(ft); ft = null; }
-                    if (ft == null) { ft = AIBodyPlans.Begin("flee.old", AITunnel.BeginBodyPlan(server, player, mp, rp, walkOnly: true), me, rp, true, AIPrepBudget.Combat(AIBrain.PreparationBudgetMs)); ft.FightN = fightN; AIBodyPlans.SetNamed("flee.old", ft); }
-                    retreatMs += (System.Diagnostics.Stopwatch.GetTimestamp() - x0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
-                    if (!ft.Done) { lastWayPending = true; return (null, "물러날 곳 쪽 길을 창 안에서 계산하는 중(전투 차선)"); }
-                    AIBodyPlans.SetNamed("flee.old", null);
-                    var plan = ft.Result; string pwhy = ft.Reason;
-                    AIHomePath.CountExact();
-                    if (plan != null && plan.walls.Count == 0 && plan.path.Count > 0)
-                    {
-                        var w = new List<(int x, int y)>(plan.path.Count);
-                        foreach (var t in plan.path) w.Add((t.x, t.y));
-                        return (w, null);
-                    }
-                    return (null, plan == null ? pwhy : "열린 길 없음");
-                }, out bool exact, () => lastWayPending);
-                retreatMs += home.Ms;
-                r.Home = exact ? "exact" : home.Word; r.HomeMs = home.Ms;
-                if (home.Kind != AIHomePath.Kind.Ready) r.Home += $"({home.Why})";
+                    fallbackAlt = r;
+                    fallbackAnchor = anchors[anchorIdx];
+                }
+                tryAltHazard = false;
             }
+            anchorIdx++;
+            if (anchorIdx >= anchors.Count)
+            {
+                if (fallbackAlt != null) { r = fallbackAlt; chosenAnchor = fallbackAnchor; }
+                else { r = primaryPlan; chosenAnchor = primaryAnchor; }
+                break;
             }
         }
-        if (r == null) r = AICombatFlee.PlanFlight(fi, P);
+        r.AnchorKind = chosenAnchor.Kind;
+        r.AnchorIsBase = chosenAnchor.IsBase;
+        r.AnchorTile = chosenAnchor.Kind != CombatFleeAnchorKind.None ? (chosenAnchor.Tile.x, chosenAnchor.Tile.y) : default;
+        r.AnchorLabel = chosenAnchor.Label ?? "";
+        r.LlmGoalLabel = fi.LlmGoalLabel ?? "";
+        r.EmergencyOppositeDetour = r.Ok && AICombatFlee.IsOppositeDetour(fi.HasLlmGoalDir, fi.LlmGoalDirX, fi.LlmGoalDirY, fi.MeX, fi.MeY, r.Dest.x, r.Dest.y);
         if (r.Ok && r.Way != null && walkDoors.Count > 0)
         {
             for (int k = 1; k < r.Way.Count; k++)
@@ -302,6 +456,106 @@ public sealed partial class CombatScriptSkill
         r.Frame = UnityEngine.Time.frameCount; r.RetreatMs = retreatMs;
         r.PlanMs = (System.Diagnostics.Stopwatch.GetTimestamp() - t0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
         return r;
+    }
+
+    private struct FleeAnchor
+    {
+        public CombatFleeAnchorKind Kind;
+        public int2 Tile;
+        public string Label;
+        public bool IsBase;
+    }
+
+    // Resolves the current upper LLM Home/Goto retreat target (excluding boss/shape/non-tile targets).
+    private static bool TryResolveLlmGoal(World server, Entity player, out FleeAnchor anchor)
+    {
+        anchor = default;
+        var g = AIBrain.Goal;
+        if (g == null) return false;
+        if (g.kind == GoalKind.Home)
+        {
+            int2 pt = AIBaseInside.RetreatPoint(server, player, out string lbl, out _);
+            anchor = new FleeAnchor { Kind = CombatFleeAnchorKind.LlmGoal, Tile = pt, Label = string.IsNullOrEmpty(lbl) ? "기지" : lbl, IsBase = true };
+            return true;
+        }
+        if (g.kind == GoalKind.Goto)
+        {
+            PlaceRef pr = null;
+            bool ok = false;
+            try { ok = AIPlaces.Parse(g.where, out pr, out _); } catch { ok = false; }
+            if (!ok || pr == null) return false;
+            if (pr.Kind == "base")
+            {
+                int2 pt = AIBaseInside.RetreatPoint(server, player, out string lbl, out _);
+                anchor = new FleeAnchor { Kind = CombatFleeAnchorKind.LlmGoal, Tile = pt, Label = string.IsNullOrEmpty(lbl) ? "기지" : lbl, IsBase = true };
+                return true;
+            }
+            if (pr.Kind == "core")
+            {
+                anchor = new FleeAnchor { Kind = CombatFleeAnchorKind.LlmGoal, Tile = int2.zero, Label = "코어", IsBase = false };
+                return true;
+            }
+            if (pr.Kind == "boss") return false;
+            if (pr.HasTile)
+            {
+                string lbl = pr.Kind == "tile" ? $"({pr.X},{pr.Y})" : pr.Kind;
+                anchor = new FleeAnchor { Kind = CombatFleeAnchorKind.LlmGoal, Tile = new int2(pr.X, pr.Y), Label = lbl, IsBase = false };
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static bool IsBossContext(AICombatSense.Reads sense, CombatEpisode ep)
+    {
+        if (_planBossFlee || (ep != null && ep.FlightKind == CombatFleeCause.Boss)) return true;
+        if (sense != null && sense.Foes != null)
+        {
+            for (int i = 0; i < sense.Foes.Count; i++)
+            {
+                var f = sense.Foes[i];
+                if (f != null && f.Kind != null && f.Kind.Boss) return true;
+            }
+        }
+        return false;
+    }
+
+    // Collects ordered safe retreat anchor candidates (1: LLM goal, 2: BossEntry in boss context, 3: Base).
+    private static void CollectRetreatAnchors(World server, Entity player, AICombatSense.Reads sense, int2 me, CombatScriptParams P, bool awayOnly, bool hasLlmGoal, in FleeAnchor llmGoal, bool bossContext, CombatEpisode ep, List<FleeAnchor> dst)
+    {
+        dst.Clear();
+        bool Safe(int2 pt) => math.distance((float2)pt, (float2)me) > 2f && !FoeNearPoint(sense.Foes, pt, P.FleeClearTiles);
+        if (_planRespawnEvacuate)
+        {
+            if (!awayOnly)
+            {
+                int2 rPt = AIBaseInside.RetreatPoint(server, player, out string rLbl, out _);
+                if (Safe(rPt)) dst.Add(new FleeAnchor { Kind = CombatFleeAnchorKind.Base, Tile = rPt, Label = rLbl, IsBase = true });
+            }
+            return;
+        }
+        if (_planRetreatToEnd)
+        {
+            int2 basePt = AIBaseInside.RetreatPoint(server, player, out string baseLbl, out _);
+            if (Safe(basePt)) dst.Add(new FleeAnchor { Kind = CombatFleeAnchorKind.Base, Tile = basePt, Label = baseLbl, IsBase = true });
+            return;
+        }
+        if (hasLlmGoal && !(!llmGoal.IsBase && ep != null && ep.LlmGoalReached) && Safe(llmGoal.Tile))
+            dst.Add(llmGoal);
+        if (bossContext && (ep == null || !ep.BossEntryReached))
+        {
+            bool gotEntry = false;
+            int2 entry = default;
+            try { gotEntry = AICombatBossRead.TryGetBossEntryTile(out entry); } catch { gotEntry = false; }
+            if (gotEntry && Safe(entry))
+                dst.Add(new FleeAnchor { Kind = CombatFleeAnchorKind.BossEntry, Tile = entry, Label = "보스 굴 입구", IsBase = false });
+        }
+        int2 bPt = AIBaseInside.RetreatPoint(server, player, out string bLbl, out _);
+        if (Safe(bPt))
+        {
+            bool dup = dst.Count > 0 && dst[0].IsBase && math.all(dst[0].Tile == bPt);
+            if (!dup) dst.Add(new FleeAnchor { Kind = CombatFleeAnchorKind.Base, Tile = bPt, Label = bLbl, IsBase = true });
+        }
     }
 
     private static bool FoeNearPoint(IList<AICombatSense.Foe> foes, int2 pt, float radius)
@@ -342,14 +596,15 @@ public sealed partial class CombatScriptSkill
             // P1a (전투 전종 설계 3.5.1-6, R2-S5): the third flight from the same enemy within 60 s walks to the retreat point (the core
             // side) to its end; with no way there it is an ordinary flight ('retreat none')
             bool retreatPlanned = false;
+            string why = "";
             if (_st.RetreatToEnd)
             {
                 retreatPlanned = FleePlan(server, player, sense, chaser, now, false, false, out string rwhy, true);
-                if (!retreatPlanned) { _st.RetreatToEnd = false; AIPlayerSpikeMod.Log($"COMBAT-SCRIPT flee retreat none fight=#{_st.FightN} why='{rwhy}' — the third flight from e={_st.HeldId} has no way to the retreat point: an ordinary flight"); }
+                if (!retreatPlanned && _fPending) why = rwhy;
+                else if (!retreatPlanned) { _st.RetreatToEnd = false; AIPlayerSpikeMod.Log($"COMBAT-SCRIPT flee retreat none fight=#{_st.FightN} why='{rwhy}' — the third flight from e={_st.HeldId} has no way to the retreat point: an ordinary flight"); }
                 else AIPlayerSpikeMod.Log($"COMBAT-SCRIPT flee retreat fight=#{_st.FightN} e={_st.HeldId} to={_fLabel} ({_fDest.x},{_fDest.y}) way={_fPath.Count} tiles — the third flight from it within {P.HealthEscWindowSeconds:F0}s: walked to the retreat point (the 3 s aggro end does not end it)");
             }
-            string why = "";
-            if (!retreatPlanned && !FleePlan(server, player, sense, chaser, now, false, false, out why)) return FleeCannot(server, player, now, "① " + why);
+            if (!retreatPlanned && (_fPending || !FleePlan(server, player, sense, chaser, now, false, false, out why))) return FleeCannot(server, player, now, "① " + why);
             if (ep != null) ep.Fled = true;
             AIPlayerSpikeMod.Log($"COMBAT-SCRIPT flee start fight=#{_st.FightN}{(newFlight ? "" : " (restarted skill, same flight)")} planned={(_fUsedPlanned ? 1 : 0)} why='{_st.FleeWhy}' health={(_st.FleeHealth ? 1 : 0)} route={_fRoute.Row} ('{_fRoute.Why}') to={_fLabel} kind={_fKind} ({_fDest.x},{_fDest.y}) way={_fPath.Count} tiles final={(_fFinal ? 1 : 0)} contact={(_fBack ? $"1 backstep to ({_fBackTo.x},{_fBackTo.y}) of {_fContactSteps} steps" : "0")} foe={(chaser != null ? $"{chaser.Name} {chaser.Dist:F1} tiles chase {(chaser.Kind != null ? chaser.Kind.Chase : -1f):F1}" : "-")} at=({sense.Me.x:F1},{sense.Me.z:F1})");
             // 모드성능 S0 (설계 4-5): frames from the plan the leave was decided with to this first flee input, and that plan's time
@@ -383,6 +638,7 @@ public sealed partial class CombatScriptSkill
         bool rDodge = RangeDodge(server, player, now, sense, "flee", out float2 rMove);
         // … and while it is stepped out of, the aggro end and the 10-tile end wait for it to pass (the time limit does not)
         if (_st.BossFlee) CheckBossBlockedReport(server, player, sense, chaser ?? target, now);
+        UpdateFleeStatusNow(now);
         if (bossPassBy && now - _fStartAt < limit)
         {
             _st.Dodging = true;
@@ -632,8 +888,10 @@ public sealed partial class CombatScriptSkill
                 if (_fWayIdx >= _fPath.Count)
                 {
                     _fFollowWay = false;
+                    bool replanAwayOnly = _fStagedFallback ? false : _fAway;
+                    _fStagedFallback = false;
                     string why = "", arrived = _fLabel;
-                    var arr = AICombatFlee.OnArrival(_fAway, stillNear, () => FleeReplan(server, player, sense, chaser, now, _fAway, false, out why));
+                    var arr = AICombatFlee.OnArrival(replanAwayOnly, stillNear, () => FleeReplan(server, player, sense, chaser, now, replanAwayOnly, false, out why));
                     if (arr == AICombatFlee.Arrival.Escaped) return FleeEnd(server, player, now, $"{arrived} 도착{(why != "" ? ", 다음 다리 없음" : "")}(쫓는 적 {(chaser != null ? chaser.Dist.ToString("F1") + "칸" : "없음")})", sense);
                     if (arr == AICombatFlee.Arrival.CannotFlee) return FleeNoLeg(server, player, now, sense, chaser, stillNear, why, arrived + " 도착");
                     return WithFleeEat(server, player, sense, now, bi);
@@ -670,7 +928,13 @@ public sealed partial class CombatScriptSkill
                     if (!_fRetreatDone && AICombatFlee.RetreatReached(_fKind, _fFinal, sense.Me.x, sense.Me.z, _fRetreatTile, _fHasRetreat, P))
                     {
                         if (!stillNear) return FleeEnd(server, player, now, $"{_fLabel} 도착", sense);
-                        _fRetreatDone = true;
+                        if (FEp.RetreatAnchorIsBase) _fRetreatDone = true;
+                        else
+                        {
+                            if (FEp.RetreatAnchorKind == CombatFleeAnchorKind.BossEntry) FEp.BossEntryReached = true;
+                            else if (FEp.RetreatAnchorKind == CombatFleeAnchorKind.LlmGoal) FEp.LlmGoalReached = true;
+                            _fAway = false;
+                        }
                     }
                     string why = "", arrived = _fLabel;
                     var arr = AICombatFlee.OnArrival(_fAway, stillNear, () => FleeReplan(server, player, sense, chaser, now, _fAway, false, out why));
@@ -729,8 +993,18 @@ public sealed partial class CombatScriptSkill
             if (!_fRetreatDone && AICombatFlee.RetreatReached(_fKind, _fFinal, sense.Me.x, sense.Me.z, _fRetreatTile, _fHasRetreat, P))
             {
                 if (!stillNear) return FleeEnd(server, player, now, $"{_fLabel} 도착", sense);
-                _fRetreatDone = true;
-                AIPlayerSpikeMod.Log($"COMBAT-SCRIPT flee retreat-reached fight=#{_st.FightN} {_fLabel} ({_fDest.x},{_fDest.y}) with {chaser.Name} {chaser.Dist:F1} tiles on me — on with open tiles away, never nearer to the retreat point ({_fRetreatTile.x},{_fRetreatTile.y})");
+                if (FEp.RetreatAnchorIsBase)
+                {
+                    _fRetreatDone = true;
+                    AIPlayerSpikeMod.Log($"COMBAT-SCRIPT flee retreat-reached fight=#{_st.FightN} {_fLabel} ({_fDest.x},{_fDest.y}) with {(chaser != null ? $"{chaser.Name} {chaser.Dist:F1} tiles" : "foe")} on me — on with open tiles away, never nearer to the retreat point ({_fRetreatTile.x},{_fRetreatTile.y})");
+                }
+                else
+                {
+                    if (FEp.RetreatAnchorKind == CombatFleeAnchorKind.BossEntry) FEp.BossEntryReached = true;
+                    else if (FEp.RetreatAnchorKind == CombatFleeAnchorKind.LlmGoal) FEp.LlmGoalReached = true;
+                    _fAway = false;
+                    AIPlayerSpikeMod.Log($"COMBAT-SCRIPT flee anchor-reached fight=#{_st.FightN} kind={FEp.RetreatAnchorKind} {_fLabel} ({_fDest.x},{_fDest.y}) — advancing to next retreat anchor");
+                }
             }
             // the next leg toward the retreat point, or another open tile away while it is still near (고침 C: its dead end re-targets once).
             // flee 고침 (b): an open tile away reached with nobody near ends at once; with no next leg the flight is escaped when
@@ -856,8 +1130,11 @@ public sealed partial class CombatScriptSkill
         bool hasAvoidSpot = false; float avoidX = 0f, avoidY = 0f, avoidR = 0f;
         if (!usePlanned && _st.RespawnEvacuate && chaser == null)
             hasAvoidSpot = AIBrain.TryActiveDangerSpotLive(server, player, sense.Me.x, sense.Me.z, now, out avoidX, out avoidY, out avoidR);
-        bool prevNoFallback = _planNoHazardFallback;
+        bool prevNoFallback = _planNoHazardFallback, prevBoss = _planBossFlee, prevRetreatEnd = _planRetreatToEnd, prevRespawn = _planRespawnEvacuate;
         _planNoHazardFallback = noHazardFallback;
+        _planBossFlee = _st.BossFlee || _st.Category == CombatFightCategory.Boss || _st.Category == CombatFightCategory.SlimeBoss;
+        _planRetreatToEnd = _st.RetreatToEnd;
+        _planRespawnEvacuate = _st.RespawnEvacuate;
         CombatFlightPlan plan;
         try
         {
@@ -866,6 +1143,9 @@ public sealed partial class CombatScriptSkill
         finally
         {
             _planNoHazardFallback = prevNoFallback;
+            _planBossFlee = prevBoss;
+            _planRetreatToEnd = prevRetreatEnd;
+            _planRespawnEvacuate = prevRespawn;
         }
         _fUsedPlanned = usePlanned;   // 검수 F2: the flee start line says whether the first plan was the handed one
         _fPlanFrame = plan.Frame; _fPlanMs = plan.PlanMs; _fRetreatMs = plan.RetreatMs;   // 모드성능 S0: COMBAT-REACT
@@ -885,15 +1165,29 @@ public sealed partial class CombatScriptSkill
         _fHome = plan.Home; _fHomeMs = plan.HomeMs;   // 모드성능 S3: COMBAT-REACT home=
         if (plan.HomeWait) { if (!_fHomeWait) _fHomeWaitFrame = plan.Frame >= 0 ? plan.Frame : UnityEngine.Time.frameCount; _fHomeWait = true; _fHomeRp = new int2(plan.RetreatTile.x, plan.RetreatTile.y); }
         else _fHomeWait = false;
-        if (plan.HasRetreat && !_fHasRetreat) { _fHasRetreat = true; _fRetreatTile = plan.RetreatTile; }   // the retreat point of this flight (its last leg's place)
+        if (plan.HasRetreat && !_fRetreatDone) { _fHasRetreat = true; _fRetreatTile = plan.RetreatTile; }
+        FEp.RetreatAnchorKind = plan.AnchorKind;
+        FEp.RetreatAnchorIsBase = plan.AnchorIsBase;
+        _fAnchorLabel = plan.AnchorLabel ?? "";
+        _fAnchorTile = plan.AnchorTile;
+        _fEmergencyOppositeDetour = plan.EmergencyOppositeDetour;
         _fContactSteps = plan.ContactSteps; _fKind = plan.Kind; _fAway = plan.Kind == CombatFlightKind.Away; _fFinal = plan.Final; _fDest = new int2(plan.Dest.x, plan.Dest.y); _fPath = plan.Way; _fLabel = plan.Label; _fSeg = 0;
         _fHasDoor = plan.HasDoor; _fDoorTile = new int2(plan.DoorTile.x, plan.DoorTile.y);
         _fFollowWay = plan.FollowWay && plan.Way != null && plan.Way.Count >= 2;
+        _fStagedFallback = plan.StagedFallback;
+        _bossFleeManyUntil = -999f;
         _fDetourWay = false;
         _fThroughHazard = plan.ThroughHazard;
         _fWayIdx = 1;
         _fWayRecheckAt = now;
         if (ep != null) ep.FlightTo = plan.Label;
+        if (plan.EmergencyOppositeDetour && ep != null && !ep.OppositeDetourReported)
+        {
+            ep.OppositeDetourReported = true;
+            string goalLbl = !string.IsNullOrEmpty(plan.LlmGoalLabel) ? plan.LlmGoalLabel : "지정 목표";
+            AIBrain.ReportCombatUpper(server, player, $"도주 중 목표({goalLbl}) 방향이 막혀 반대쪽({plan.Dest.x},{plan.Dest.y})으로 비상 우회 중", immediate: false);
+        }
+        UpdateFleeStatusNow(now);
         _fNavTol = plan.Kind == CombatFlightKind.Retreat && _fFinal ? 1.5f : plan.Kind == CombatFlightKind.Away ? 0.5f : 0.6f;
         if (_fFollowWay)
         {
@@ -1012,23 +1306,62 @@ public sealed partial class CombatScriptSkill
         BuildRemainingFromPlannedPath(me, pos, _fPath, startIdx, maxLook, dst, out destWithinLook);
     }
 
+    // Refreshes the active flee snapshot exposed for read-only upper reporting.
+    private void UpdateFleeStatusNow(float now)
+    {
+        if (_st.RespawnEvacuate) return;
+        var ep = AIBrain.CombatScriptEpisode;
+        if (ep == null || !ep.FlightOn) return;
+        var st = new CombatFleeStatus
+        {
+            Active = true,
+            FightN = _st.FightN,
+            Cause = ep.FlightKind.ToString(),
+            AnchorKind = ep.RetreatAnchorKind,
+            AnchorX = ep.RetreatAnchorKind != CombatFleeAnchorKind.None ? _fAnchorTile.x : 0,
+            AnchorY = ep.RetreatAnchorKind != CombatFleeAnchorKind.None ? _fAnchorTile.y : 0,
+            AnchorLabel = _fAnchorLabel ?? "",
+            DestX = _fDest.x,
+            DestY = _fDest.y,
+            FlightKind = _fKind,
+            ThroughHazard = _fThroughHazard,
+            EmergencyOppositeDetour = _fEmergencyOppositeDetour,
+            ElapsedSec = _fStartAt >= 0f ? Math.Max(0f, now - _fStartAt) : 0f,
+            UpdatedAt = UnityEngine.Time.realtimeSinceStartup,
+        };
+        AIBrain.UpdateActiveFleeStatus(in st);
+    }
+
     // 모드성능 S3: the home map answers my tile now — planned again with the retreat way; taken only when the plan is the retreat leg (a
     // way that crosses a zone or nears a charger leaves the leg walked as it is). Counted as a plan of the flight; COMBAT-HOME says the
     // frames from the plan that waited to this exact leg (설계 4-3: 120 Hz 25~50 ms, a 2x slower PC at 60 Hz 65~115 ms)
     private void FleeUpgrade(World server, Entity player, AICombatSense.Reads sense, AICombatSense.Foe chaser, float now)
     {
         _fHomeTryFrame = UnityEngine.Time.frameCount;
-        var up = PlanFlight(server, player, sense, chaser, _st.FightN, now, false, false, requireExit: _st.CannotFleeCount > 0);
-        int waited = _fHomeWaitFrame >= 0 ? UnityEngine.Time.frameCount - _fHomeWaitFrame : -1;
-        if (!up.Ok || up.Kind != CombatFlightKind.Retreat || (up.ThroughHazard && !_fThroughHazard))
+        bool prevBoss = _planBossFlee, prevRetreatEnd = _planRetreatToEnd, prevRespawn = _planRespawnEvacuate;
+        _planBossFlee = _st.BossFlee || _st.Category == CombatFightCategory.Boss || _st.Category == CombatFightCategory.SlimeBoss;
+        _planRetreatToEnd = _st.RetreatToEnd;
+        _planRespawnEvacuate = _st.RespawnEvacuate;
+        try
         {
-            if (!up.HomeWait) { _fHomeWait = false; AIPlayerSpikeMod.Log($"COMBAT-HOME fight=#{_st.FightN} frames={waited} taken=0 why='{(up.Ok ? (up.ThroughHazard && !_fThroughHazard ? "지속 피해·위험 바닥 통과 경로라 현재 안전 다리 유지" : up.Label) : up.Why)}' — the home map answers, the retreat leg is not taken: the {_fLabel} leg goes on"); }
-            return;
+            var up = PlanFlight(server, player, sense, chaser, _st.FightN, now, false, false, requireExit: _st.CannotFleeCount > 0);
+            int waited = _fHomeWaitFrame >= 0 ? UnityEngine.Time.frameCount - _fHomeWaitFrame : -1;
+            if (!up.Ok || up.Kind != CombatFlightKind.Retreat || (up.ThroughHazard && !_fThroughHazard))
+            {
+                if (!up.HomeWait) { _fHomeWait = false; AIPlayerSpikeMod.Log($"COMBAT-HOME fight=#{_st.FightN} frames={waited} taken=0 why='{(up.Ok ? (up.ThroughHazard && !_fThroughHazard ? "지속 피해·위험 바닥 통과 경로라 현재 안전 다리 유지" : up.Label) : up.Why)}' — the home map answers, the retreat leg is not taken: the {_fLabel} leg goes on"); }
+                return;
+            }
+            _fPlans++; var ep = _st.RespawnEvacuate ? null : AIBrain.CombatScriptEpisode; if (ep != null) ep.FlightPlans++;
+            AIPlayerSpikeMod.Log($"COMBAT-HOME fight=#{_st.FightN} frames={waited} taken=1 from={_fKind} to={up.Label} ({up.Dest.x},{up.Dest.y}) way={up.Way.Count} tiles homeMs={up.HomeMs:F2} — the exact way home replaces the leg planned while the home map was not ready");
+            _turn = 0; StopWalk();
+            FleeAdopt(server, player, up, now);
         }
-        _fPlans++; var ep = _st.RespawnEvacuate ? null : AIBrain.CombatScriptEpisode; if (ep != null) ep.FlightPlans++;
-        AIPlayerSpikeMod.Log($"COMBAT-HOME fight=#{_st.FightN} frames={waited} taken=1 from={_fKind} to={up.Label} ({up.Dest.x},{up.Dest.y}) way={up.Way.Count} tiles homeMs={up.HomeMs:F2} — the exact way home replaces the leg planned while the home map was not ready");
-        _turn = 0; StopWalk();
-        FleeAdopt(server, player, up, now);
+        finally
+        {
+            _planBossFlee = prevBoss;
+            _planRetreatToEnd = prevRetreatEnd;
+            _planRespawnEvacuate = prevRespawn;
+        }
     }
 
     // 고침 C: a dead end of the open tiles away (no farther open tile while it is still near) re-targets to the retreat point
@@ -1041,6 +1374,7 @@ public sealed partial class CombatScriptSkill
         if (canAltBeforeFallback)
         {
             if (FleePlan(server, player, sense, chaser, now, awayOnly, retry, out why, noHazardFallback: true)) return true;
+            if (_fPending) return false;
             bool primaryHadHazard = _fLastHazardRejected;
             string firstSafe = why;
             if (AICombatFlee.AwayRetry(awayOnly, _fAwayRetried, false))
@@ -1067,6 +1401,7 @@ public sealed partial class CombatScriptSkill
                     AIPlayerSpikeMod.Log($"COMBAT-SCRIPT flee retarget fight=#{_st.FightN} the open tiles away ran out ('{firstSafe}') — to the retreat point once: {_fLabel} ({_fDest.x},{_fDest.y}) way={_fPath.Count} tiles");
                     return true;
                 }
+                if (_fPending) { why = whySafe2; return false; }
                 if (!primaryHadHazard && !_fLastHazardRejected)
                 {
                     _fRetargeted = true;
@@ -1079,6 +1414,7 @@ public sealed partial class CombatScriptSkill
             retry = false;
         }
         if (FleePlan(server, player, sense, chaser, now, awayOnly, retry, out why)) return true;
+        if (_fPending) return false;
         bool replansOut = retry && _fRetries > CombatScriptParams.Default.FleeMaxReplans;
         bool towardSide = !awayOnly;   // the dead end was on the way to the retreat point (its leg / the leg toward it) or at it
         if (AICombatFlee.AwayRetry(!towardSide, _fAwayRetried, replansOut))
@@ -1095,6 +1431,7 @@ public sealed partial class CombatScriptSkill
         _fRetargeted = true;
         string first = why;
         bool ok = FleePlan(server, player, sense, chaser, now, false, false, out string why2, true);
+        if (!ok && _fPending) { _fRetargeted = false; why = why2; return false; }
         AIPlayerSpikeMod.Log($"COMBAT-SCRIPT flee retarget fight=#{_st.FightN} the open tiles away ran out ('{first}') — to the retreat point once: {(ok ? $"{_fLabel} ({_fDest.x},{_fDest.y}) way={_fPath.Count} tiles" : "none: " + why2)}");
         if (!ok) why = first + " · 물러날 곳으로 다시 겨눔: " + why2;
         return ok;
@@ -1136,7 +1473,7 @@ public sealed partial class CombatScriptSkill
             return BodyInput.Idle;
         }
         SettleEatenStage1(server, player, sense, now, fleeing: true);
-        _fActive = false; _fFollowWay = false; _fDetourWay = false; _fThroughHazard = false; _fWayIdx = 0;
+        _fActive = false; _fFollowWay = false; _fStagedFallback = false; _fDetourWay = false; _fThroughHazard = false; _fWayIdx = 0;
         if (_st.RespawnEvacuate)
         {
             _st.RespawnEvacuate = false; _st.FleeOrder = false; _st.Fleeing = false; _fBack = false;
@@ -1164,7 +1501,7 @@ public sealed partial class CombatScriptSkill
         if (!pending) _st.CannotFleeCount++;
         float3 at = _fFrom; try { at = AIBody.Pos(server, player); } catch { }
         if (!_st.CannotFlee(now)) { if (pending) _st.LatchFleePending(why, now, P); else _st.LatchCannotFlee(why, now, P, at.x, at.z); }
-        _st.Fleeing = false; _st.FleeOrder = false; _fActive = false; _fBack = false; _fFollowWay = false; _fDetourWay = false; _fThroughHazard = false; _fWayIdx = 0;
+        _st.Fleeing = false; _st.FleeOrder = false; _fActive = false; _fBack = false; _fFollowWay = false; _fStagedFallback = false; _fDetourWay = false; _fThroughHazard = false; _fWayIdx = 0;
         if (_fWalk != null) { try { _fWalk.Stop(); } catch { } _fWalk = null; }
         if (!_st.HasArm && LastResortPick(server, player, _st, now, why)) _st.FleeFightOn = true;   // R1 실기 결함 3: no way to run and no weapon — the last resort fights on
         bool fight = (_st.FleeHealth || _st.FleeFightOn) && _st.HasArm;   // 원거리 R1: a ranged weapon fights on too   // 2c-p (design 8.3): a non-health leave that answers 'cannot flee' with 'fight on' too
@@ -1190,7 +1527,15 @@ public sealed partial class CombatScriptSkill
         if (table == CombatHandAnswer.Hold || table == CombatHandAnswer.FleeRetry)
         {
             if (table == CombatHandAnswer.Hold) { _st.HoldNoStrike = true; _st.HoldStartAt = now; _st.HoldRetryTries = 0; }
-            else { _st.FleeRetry = true; _st.FleeRetryAt = now; _st.FleeRetries++; if (_st.BossFlee && _st.BossFleeStartAt < 0f) _st.BossFleeStartAt = now; }
+            else
+            {
+                _st.FleeRetry = true; _st.FleeRetryAt = now; _st.FleeRetryTries = 0; _st.FleeRetries++;
+                if (_st.BossFlee)
+                {
+                    if (_st.BossFleeStartAt < 0f) _st.BossFleeStartAt = now;
+                    _st.FleeRetryHasProbe = true; _st.FleeRetryProbeX = at.x; _st.FleeRetryProbeY = at.z;
+                }
+            }
             RecordCannotFleeAnswer(table.ToString(), $"leave='{_st.FleeWhy}' cannotFlee='{why}' cat={AICombatHandoff.Word(_st.Category)} weapon=slot{_st.MeleeSlot} — found while running: not released");
             _st.RestartProgressClock(now); _bodyStarted = false; _bodySaid = CombatBodyState.Idle; _body.Reset(); _turn = 0; StopWalk();
             _st.Stance = table == CombatHandAnswer.Hold ? "버팀" : "달아남 다시 시도";
@@ -1243,7 +1588,7 @@ public sealed partial class CombatScriptSkill
 
     private void FleeCleanup(World server)
     {
-        _fFollowWay = false; _fDetourWay = false; _fThroughHazard = false; _fWayIdx = 0;
+        _fFollowWay = false; _fStagedFallback = false; _fDetourWay = false; _fThroughHazard = false; _fWayIdx = 0;
         if (_fWalk != null) { try { _fWalk.Stop(); } catch { } _fWalk = null; }
     }
 }

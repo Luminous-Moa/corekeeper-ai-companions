@@ -10,11 +10,12 @@ import { createMemoryOpener, extractJoinBoundary, runQueries, freezeQueries, lin
 import { wantTilesFor } from './front.mjs';
 import { recallLoop, roomChars, PrefetchStore, usageSum } from './recall-loop.mjs';
 import { RecentGameStore } from './recent-game.mjs';
-import { assemble } from './assemble.mjs';
+import { assemble, applyOneShotStrategy as applyOneShotStrategyBlock } from './assemble.mjs';
 import { createItemNames } from './item-names.mjs';
 import { collectShown } from './fail-recheck.mjs';
 import { createStrategyWatch } from './strategy-watch.mjs';
-import { stripSurfaceLastingAuthoring, updateMoveTrack } from './surface-multiturn.mjs';
+import { renderBearingFactLine } from './explore-dir.mjs';
+import { updateMoveTrack } from './surface-multiturn.mjs';
 import { asOfSec, readSideBundle } from './select.mjs';
 import { viewForCall } from './select-retrieve.mjs';
 import { baseChestKeysOf } from './stock.mjs';
@@ -37,7 +38,7 @@ const WORLD_RE = /^[0-9a-f]{32}$/;
 // before roleCheck; carries unasked facts into the member's next turn.
 // memTime (optional): true enables wall-clock time formatting (ctx.memTime) and logs mem_time: true.
 // sceneRecord (scene-record.mjs, optional): records raw body, memory cut, blocks, and built prompt to logs/scenes/.
-export function createPlan({ MEMBERS, cfg, call, game, briefFor, busy, preflight, log, recallLog, selector = null, promptDump = null, front = null, lastJoin = null, nsobs = null, memRead = null, memTime = false, lasting = null, roleCheck = null, failRecheck = null, strategy = null, surface = null, sceneRecord = null, onSideWarnings = null, multiMember = undefined }) {
+export function createPlan({ MEMBERS, cfg, call, game, briefFor, busy, preflight, log, recallLog, selector = null, promptDump = null, front = null, lastJoin = null, nsobs = null, memRead = null, memTime = false, lasting = null, roleCheck = null, failRecheck = null, strategy = null, hub = null, surface = null, sceneRecord = null, onSideWarnings = null, multiMember = undefined }) {
   const explicitMultiMember = typeof multiMember === 'boolean' ? multiMember : undefined;
   const resolveMultiMember = (body, worldValid) => {
     if (typeof body?.multi_member === 'boolean') return body.multi_member;
@@ -62,12 +63,14 @@ export function createPlan({ MEMBERS, cfg, call, game, briefFor, busy, preflight
   const recentGame = new RecentGameStore();
   const strategyWatch = strategy ? createStrategyWatch({ strategy, game }) : null;
   const oneShotMoveTracks = new Map();
+  let nextPlanReqSeq = 0;
 
   return async function plan(body, recvAt = Date.now(), aborted = () => false, signal = null) {
     const member = body.member || 'claude';
     if (!Object.hasOwn(MEMBERS, member)) return errUnknownMember(MEMBERS);
     if (busy.has(member)) return errBusy();
     busy.add(member);   // reserved before the checks, so a second report of the same member waits (409)
+    const reqSeq = ++nextPlanReqSeq;
     let restorePrefetch;
     try {
       // ---- preflight (preflight.mjs): login, subscription, usage
@@ -206,9 +209,16 @@ export function createPlan({ MEMBERS, cfg, call, game, briefFor, busy, preflight
         if (worldValid) oneShotMoveTracks.set(pk, moveRes.nextTrack);
         return moveRes.line || '';
       };
+      const computeOneShotBearing = () => renderBearingFactLine({
+        report,
+        stock: side.stock,
+        goal: side.goal,
+        stratBrief: stratIn?.active ? (stratIn.brief || null) : null,
+      });
       let effectiveResultChain = surfOn
         ? resultChain
         : [resultChain, computeOneShotMoveLine()].filter(Boolean).join('\n');
+      if (!surfOn) blk.bearing = computeOneShotBearing();
       const runAssemble = (rc) => assemble(
         { selector, body, itemNames, brief: briefOf(), searchNote, ...((stratIn?.block && !stratIn?.active) ? { strategy: stratIn.block } : {}), lasting: surfaceLastingBlock, resultChain: rc, blocks: blk },
         { pk, report, view: ctx?.view || null, name: MEMBERS[member].name, hostName: ctx?.store.meta().hostName || '', recall: !noSearch, canRecall, mem: ctx, nowSec: asOfSec(body, recvAt), side, multiMember: callMultiMember },
@@ -217,14 +227,9 @@ export function createPlan({ MEMBERS, cfg, call, game, briefFor, busy, preflight
       let { sel, selErr, turnBody, facts, prefetched } = A;
       const applyOneShotStrategy = (b, t) => {
         if (!stratIn?.active) return [b, t];
-        const stripped = stripSurfaceLastingAuthoring(b).trimEnd();
-        const nextBrief = stratIn.systemTail ? `${stripped}\n\n${stratIn.systemTail.trim()}\n` : `${stripped}\n`;
         const pNames = new Set([...itemNames.protectedNames(report), ...Object.values(memberNames), ctx?.store.meta().hostName || ''].filter(Boolean));
-        const sBlock = stratIn.block
-          ? (itemNames?.enabled ? itemNames.translateText(stratIn.block, { protectedNames: pNames }) : stratIn.block)
-          : '';
-        const nextTurn = sBlock ? `${sBlock}\n\n${t}` : t;
-        return [nextBrief, nextTurn];
+        const res = applyOneShotStrategyBlock({ brief: b, turn: t, strategy: stratIn.block || '', systemTail: stratIn.systemTail || '', itemNames, protectedNames: pNames });
+        return [res.brief, res.turn];
       };
       let [brief, baseTurn] = surfOn ? [A.brief, A.turn] : applyOneShotStrategy(A.brief, A.turn);
       let surfPrep = null;
@@ -240,6 +245,7 @@ export function createPlan({ MEMBERS, cfg, call, game, briefFor, busy, preflight
           surfOn = false;
           surfPrep = null;
           effectiveResultChain = [resultChain, computeOneShotMoveLine()].filter(Boolean).join('\n');
+          blk.bearing = computeOneShotBearing();
           A = runAssemble(effectiveResultChain);
           ({ sel, selErr, turnBody, facts, prefetched } = A);
           [brief, baseTurn] = applyOneShotStrategy(A.brief, A.turn);
@@ -415,7 +421,7 @@ export function createPlan({ MEMBERS, cfg, call, game, briefFor, busy, preflight
       }
       const roleLog = role ? role.done(lastingApplied, !error && !aborted()) : undefined;   // after the apply: the check kept on what stayed, the log line
       const failLog = fail ? fail.done(!error && !aborted()) : undefined;   // the past-failure line (whether the answer went to the mod)
-      const watchLog = watchRes?.log?.matched?.length ? watchRes.log : undefined;
+      const watchLog = (watchRes?.log?.matched?.length || watchRes?.log?.cooldown_skipped?.length) ? watchRes.log : undefined;
       let surfLog;
       if (surfOn && surfPrep) {
         try {
@@ -447,8 +453,13 @@ export function createPlan({ MEMBERS, cfg, call, game, briefFor, busy, preflight
       }
       if (strategy?.on(member)) {
         try {
-          strategy.afterPlan({ body, ctx, side, recallRounds: loop.rounds, member, memberName: MEMBERS[member].name, recvAt, accepted, answer, strategySignal: loop.strategySignal || null, stratId: stratIn?.briefId || null, stratVersion: stratIn?.version || null, lastingApplied });
+          strategy.afterPlan({ body, ctx, side, recallRounds: loop.rounds, member, memberName: MEMBERS[member].name, recvAt, accepted, answer, strategySignal: loop.strategySignal || null, stratId: stratIn?.briefId || null, stratVersion: stratIn?.version || null, lastingApplied, watchLog: watchLog || null });
         } catch (e) { console.error(`strategy.afterPlan: ${String(e?.message || e).slice(0, 200)}`); }
+      }
+      if (hub && worldValid) {
+        try {
+          hub.afterPlan({ world: body.world, member, body, report, side, recvAt, reqSeq });
+        } catch (e) { console.error(`hub.afterPlan: ${String(e?.message || e).slice(0, 200)}`); }
       }
       const totalMs = Date.now() - recvAt;
       const lastTurnChars = surfOn ? lastSentChars : (loop.calls.length ? loop.calls[loop.calls.length - 1].chars : baseTurn.length);
@@ -456,8 +467,10 @@ export function createPlan({ MEMBERS, cfg, call, game, briefFor, busy, preflight
       const memdbNote = ctx?.memdbNote ? `[기억] ${MEMBERS[member].name}: ${ctx.memdbNote}` : undefined;   // memSqlRead state-change notice (on mode only)
       const shapeDropped = !error ? dropsText(shapeDrops) : undefined;   // capped at 8 lines + '외 n개' by dropsText()
       let deep = null;
-      try { deep = strategy?.deepReply({ world: body.world, member, applied: side.gear?.deep?.applied ?? 0 }) ?? null; } catch (e) { console.error(`strategy.deepReply: ${String(e?.message || e).slice(0, 200)}`); }
-      const out = envelope({ error, member, cli, r, totalMs, body, answer, bad, loop, brief, lastTurnChars, usage, pfUsed, memdbNote, shapeDropped, deep });
+      try { deep = strategy?.deepReply({ world: body.world, member, applied: side.gear?.deep?.applied ?? 0, retreatApplied: side.goal?.retreat_deep?.applied ?? 0 }) ?? null; } catch (e) { console.error(`strategy.deepReply: ${String(e?.message || e).slice(0, 200)}`); }
+      let hubOut = null;
+      try { hubOut = hub?.hubReply({ world: body.world, appliedRev: side.world?.hub?.appliedRev ?? -1, farmApplied: side.world?.farm?.deep?.applied ?? 0 }) ?? null; } catch (e) { console.error(`hub.hubReply: ${String(e?.message || e).slice(0, 200)}`); }
+      const out = envelope({ error, member, cli, r, totalMs, body, answer, bad, loop, brief, lastTurnChars, usage, pfUsed, memdbNote, shapeDropped, deep, hub: hubOut });
       // The envelope normally echoes the CLI's original text, even on a parse error.
       const rawHasExtra = loop.recallKeep != null || String(r.text || '').includes('recall_keep')
         || Boolean(stratIn?.active && lastingFields != null)
@@ -469,7 +482,7 @@ export function createPlan({ MEMBERS, cfg, call, game, briefFor, busy, preflight
         item_names: itemNames.enabled ? { call_idx: error ? null : loop.callIdx ?? null, raw: loop.raw, drops: loop.nameDrops?.length || 0, error: loop.nameError || undefined } : undefined,
         rounds: loop.rounds.length, recall: loop.rounds.map((x, i) => ({ round: i + 1, queries: x.log, ms: x.ms })), calls: loop.calls, prefetch_used: !!pfUsed, front: fr?.log ? { need: fr.log.need, why: fr.log.why, end: fr.log.end, calls: fr.log.rounds?.length, block_chars: fr.log.block_chars, ms: fr.log.total_ms, err: fr.log.err || fr.log.gate_err, skipped: fr.log.skipped } : undefined,
         select: sel ? sel.log : { on: false, error: selErr || undefined }, total_ms: totalMs, recall_end: loop.end, no_search: noSearch, mem_note: memNote || undefined, mem_src: ctx?.memSrc, count_is_dropped: countIsDropped.some((x) => !x.field) ? countIsDropped.filter((x) => !x.field) : undefined, maintain_where_dropped: countIsDropped.some((x) => x.field === 'where') ? countIsDropped.filter((x) => x.field === 'where') : undefined, angle_dropped: countIsDropped.some((x) => x.field === 'angle') ? countIsDropped.filter((x) => x.field === 'angle') : undefined, shape_dropped: shapeDropped,
-        answer: answer && { decision: answer.decision, goal: answer.goal, plan: answer.plan, order: answer.order, orders: answer.orders, problem: answer.problem, say: answer.say, step: answer.step, extra: answer.extra, avoid: answer.avoid, base: answer.base, plan_pref: answer.plan_pref, farm_plan: answer.farm_plan, about: answer.about, help: answer.help, valuable: answer.valuable, lock: answer.lock, gear: answer.gear, gone: answer.gone, coop: answer.coop }, prefetch: loop.prefetch || undefined,
+        answer: answer && { decision: answer.decision, goal: answer.goal, plan: answer.plan, order: answer.order, orders: answer.orders, problem: answer.problem, say: answer.say, step: answer.step, extra: answer.extra, avoid: answer.avoid, base: answer.base, plan_pref: answer.plan_pref, farm_plan: answer.farm_plan, about: answer.about, help: answer.help, valuable: answer.valuable, lock: answer.lock, gear: answer.gear, gone: answer.gone, coop: answer.coop, retreat: answer.retreat }, prefetch: loop.prefetch || undefined,
         ...(lastJoinLog ? { last_join: lastJoinLog } : {}), ...(memTime === true ? { mem_time: true } : {}), ...(lastingLog ? { lasting: lastingLog } : {}), ...(roleLog ? { role_check: roleLog } : {}), ...(failLog ? { fail_recheck: failLog } : {}), ...(watchLog ? { strategy_watch: watchLog } : {}), ...(stratIn?.active ? { strategy: { brief_id: stratIn.briefId, brief_rev: stratIn.briefRev, ...(stratIn.syncMs ? { sync_ms: stratIn.syncMs } : {}), ...(loop.strategySignal ? { align: loop.strategySignal.align, signal: loop.strategySignal.signal } : {}) } } : {}), ...(surfLog ? { surface: surfLog } : {}), ...(r.detail_raw ? { detail_raw: r.detail_raw } : {}) });
       if (nsLine) nsobs.write(nsLine, { loop, answer, error });
       if (loop.rounds.length || pfUsed) recallLog({ member, world: body.world, report_id: body.report_id, prefetched: pfUsed ? prefetched : undefined,

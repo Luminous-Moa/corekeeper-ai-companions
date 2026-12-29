@@ -47,6 +47,7 @@ internal sealed class AIMemApply
             case AIMemCellsSync cs: CellsSync(cs); break;
             case AIMemExpBackfill bf: ExpBackfill(bf); break;
             case AIMemFind fd: Find(fd, _eventIds[fd.EventIndex]); break;
+            case AIMemExpSync es: ExpSync(es); break;
             case AIMemCatalogImport cat: Catalog(cat, _packages.TryGetValue(i, out string text) ? text : null); break;
             default: throw new AIMemInvalid("unknown record " + b.Records[i].GetType().Name);
         }
@@ -1102,6 +1103,84 @@ ON CONFLICT(member_id, coord_sys, cell_size, cx, cy, state) DO UPDATE SET last_e
         // the first time stays (known_sequence / known_utc of the first evidence)
         _c.Run("INSERT OR IGNORE INTO knowledge_grants(member_id, catalog_id, target_entity, grant_type, evidence_event, known_utc, known_sequence) VALUES(?,?,?,?,?,?,?)",
             g.Member, g.Catalog ?? "", t, g.GrantType, evidence, g.KnownUtc == 0 ? (object)null : g.KnownUtc, _seq);
+    }
+
+    // Applies only creature experience grants missing from knowledge_grants; inserts 0 events when already synced.
+    private void ExpSync(AIMemExpSync s)
+    {
+        if (s == null || string.IsNullOrEmpty(s.Member)) return;
+        Member(s.Member);
+        var existing = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var r in _c.Rows(
+            "SELECT e.kind, e.source_id, g.grant_type FROM knowledge_grants g JOIN entities e ON e.entity_id = g.target_entity WHERE g.member_id = ? AND g.catalog_id = '' AND g.grant_type IN ('seen','fought','pattern','variant')",
+            s.Member))
+        {
+            existing.Add(r[0] + "\u001f" + r[1] + "\u001f" + r[2]);
+        }
+
+        var times = new SortedSet<long>();
+        var missSeen = new List<(string Name, int Id, long Utc)>();
+        var missFought = new List<(string Name, int Id, long Utc)>();
+        var missPat = new List<(string Key, long Utc)>();
+        var missVar = new List<(string Key, long Utc)>();
+        var batchSeen = new HashSet<string>(StringComparer.Ordinal);
+
+        foreach (var x in s.Seen)
+        {
+            if (x.Id <= 0 || string.IsNullOrEmpty(x.Name)) continue;
+            string ek = "object_kind\u001f" + x.Name + "\u001fseen";
+            if (existing.Contains(ek) || !batchSeen.Add(ek)) continue;
+            missSeen.Add(x); times.Add(x.Utc);
+        }
+        foreach (var x in s.Fought)
+        {
+            if (x.Id <= 0 || string.IsNullOrEmpty(x.Name)) continue;
+            string ek = "object_kind\u001f" + x.Name + "\u001ffought";
+            if (existing.Contains(ek) || !batchSeen.Add(ek)) continue;
+            missFought.Add(x); times.Add(x.Utc);
+        }
+        foreach (var x in s.Patterns)
+        {
+            if (string.IsNullOrEmpty(x.Key)) continue;
+            string ek = "creature_pattern\u001f" + x.Key + "\u001fpattern";
+            if (existing.Contains(ek) || !batchSeen.Add(ek)) continue;
+            missPat.Add(x); times.Add(x.Utc);
+        }
+        foreach (var x in s.Variants)
+        {
+            if (string.IsNullOrEmpty(x.Key)) continue;
+            string ek = "creature_variant\u001f" + x.Key + "\u001fvariant";
+            if (existing.Contains(ek) || !batchSeen.Add(ek)) continue;
+            missVar.Add(x); times.Add(x.Utc);
+        }
+        if (times.Count == 0) return;
+
+        void Emit(string grantType, string targetKind, List<string> names, List<int> ids, long utc)
+        {
+            if (names == null || names.Count == 0) return;
+            var ev = Event(new AIMemEvent
+            {
+                Member = s.Member, Source = "mem", Kind = "known_" + grantType, Src = "game",
+                OccurredUtc = utc, KnownUtc = utc, PayloadSchema = "mem.known/1",
+                PayloadJson = "{\"type\":" + AIMemJson.S(grantType) + ",\"kinds\":" + AIMemJson.Arr(names) + "}",
+            });
+            for (int i = 0; i < names.Count; i++)
+                Grant(new AIMemGrant { Member = s.Member, TargetKind = targetKind, Target = names[i], TargetId = ids != null && i < ids.Count ? ids[i] : 0, GrantType = grantType, KnownUtc = utc }, ev.id);
+        }
+
+        foreach (long t in times)
+        {
+            List<string> sn = null, fn = null, pl = null, vl = null;
+            List<int> si = null, fi = null;
+            foreach (var x in missSeen) if (x.Utc == t) { if (sn == null) { sn = new List<string>(); si = new List<int>(); } sn.Add(x.Name); si.Add(x.Id); }
+            foreach (var x in missFought) if (x.Utc == t) { if (fn == null) { fn = new List<string>(); fi = new List<int>(); } fn.Add(x.Name); fi.Add(x.Id); }
+            foreach (var x in missPat) if (x.Utc == t) { if (pl == null) pl = new List<string>(); pl.Add(x.Key); }
+            foreach (var x in missVar) if (x.Utc == t) { if (vl == null) vl = new List<string>(); vl.Add(x.Key); }
+            Emit("seen", "object_kind", sn, si, t);
+            Emit("fought", "object_kind", fn, fi, t);
+            Emit("pattern", "creature_pattern", pl, null, t);
+            Emit("variant", "creature_variant", vl, null, t);
+        }
     }
 
     // 기억 SQLite B11 검수 중요-1 (HEAD 2026-11-24): the attach snapshot's talk part. One state_snapshot event (part talk, payload

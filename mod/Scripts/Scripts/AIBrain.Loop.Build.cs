@@ -195,6 +195,7 @@ public static partial class AIBrain
         foreach (var step in TimedSteps(b.CombatRetreatAhead(), "cand.combat")) yield return step;
         yield return R2Split;
         using (AIFrameProf.S("cand.combat")) b.RetreatOptions();
+        using (AIFrameProf.S("cand.combat")) b.CombatAwayFarForPolicy();
         using (AIFrameProf.S("cand.healing")) b.Healing();
         yield return R2Split;
         using (AIFrameProf.S("cand.food")) b.Food();

@@ -131,6 +131,9 @@ public class AICandidate
     public float exploreEstSeconds = -1f;
     public bool exploreHasFill;
     public int digMaxFills = -1;
+    public bool digAvoidFled;
+    public bool graveHasSafeStand;
+    public int2 graveSafeStand;
     // 탐험 지도 판정 2026-11-11 (AIExploreJudge): exploreExit — a walking exit with its verdict (ExitNew: leads to new ground
     // on foot, ExitKnown: back to known ground; 0: not such a choice); exploreDig — a dig choice made from the map verdict
     // (DigNew: to new ground not reached on foot, DigOut: a way out to ground already stood on; 0: not such a choice)
@@ -195,7 +198,11 @@ public class AICandidate
     public bool toolShort;           // mine: the estimated damage does not exceed the wall's reduction
     public string craftWalk = "";    // dig to a remembered station: CraftRole.CheckWalk (look again) or CraftRole.StationWalk (craft there)
     public string seenAgo = "";      // remembered ore: elapsed time since last observed
-    public List<int2> farRoute;   // farwalk: the way over remembered ground to a far edge of the seen map (AIFarExplore)
+    public List<int2> farRoute;   // farwalk / destfarwalk: remembered-ground route
+    public bool farIsFrontier;
+    public bool farAvoidFled;
+    public bool farExemptAvoid;
+    public int2 farGoalTile;
     public bool digWalkOnly;   // 기지 설계 review-b9-fix 꼭 2: offered on a walk-only way (no wall to break) — every plan of the walk keeps to one (TunnelSkill.WalkOnly)
     public bool digFillOnly;   // crossfill2 (사용자 결정 2026-11-25 "물러나기 할때도 … 메우면서 가는게 빠르면"): a walk that fills but never mines a wall (TunnelSkill.CloseWall = WallsClosed)
     public List<int2> digEdgeOk;   // 제작대-놓기 실게임 D1: a goto / place / home walk: the edge walls its option stated (null: no edge check)

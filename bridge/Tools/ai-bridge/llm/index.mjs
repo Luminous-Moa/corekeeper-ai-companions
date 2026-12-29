@@ -78,13 +78,13 @@ export function createLlm({ table, secrets = {}, home = bridgeHome(), cliDir = r
 
   // One conversation, a turn at a time: say(turn, {timeoutMs?, signal?}) -> call()'s result. dir: the folder a CLI keeps the
   // conversation under. A turn that failed is not part of it, and nothing is tried again here.
-  function open({ tag, way, model, effort, system, dir, cacheTtl = '5m' }) {
+  function open({ tag, way, model, effort, system, dir, cacheTtl = '5m', noSeed = false }) {
     const cli = way.endsWith('-cli'), messages = [];
     let resumeId = '';
     return {
       async say(turn, { timeoutMs, signal } = {}) {
         const session = cli ? { dir, persist: true, resumeId, cacheTtl } : { persist: true, cacheTtl, messages: [...messages] };
-        const r = await call({ tag, way, model, effort, system, turn, session, timeoutMs, signal });
+        const r = await call({ tag, way, model, effort, system, turn, noSeed, session, timeoutMs, signal });
         if (r.ok && cli) resumeId = r.session_id || resumeId;
         else if (r.ok) messages.push({ role: 'user', content: turn }, { role: 'assistant', content: r.text.trim(), ...(r.raw_parts ? { parts: r.raw_parts } : {}) });
         return r;

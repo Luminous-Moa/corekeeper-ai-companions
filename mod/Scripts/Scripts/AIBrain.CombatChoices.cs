@@ -29,6 +29,16 @@ internal static class AICombatChoices
     internal static string Why => S.Why;
     internal static float BlockSince => S.BlockSince;
 
+    internal static bool TryPeekForAgent(AIAgent agent, out bool on, out int fightN)
+    {
+        on = false;
+        fightN = 0;
+        if (agent == null || !_states.TryGetValue(agent, out var s)) return false;
+        on = s.On;
+        fightN = s.N;
+        return true;
+    }
+
     internal static void ResetBlock() { var s = S; s.BlockKinds = ""; s.BlockSince = -1f; }
 
     // Steps the combat mode state machine for one threat observation.

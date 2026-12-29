@@ -206,6 +206,7 @@ public static class AIFarmGroundFixRun
             if (farm == null || farm.Fixes.Count == 0 || ft.Crop) return;
             int i = farm.Fixes.FindIndex(f => f.X == t.x && f.Y == t.y);
             if (i < 0) return;
+            if (!ft.InView) { var crops = CropsNow(server); if (crops == null || crops.ContainsKey((t.x, t.y))) return; }
             var top = tr.Top(t);
             bool ground = top.tileType == TileType.ground || top.tileType == TileType.dugUpGround || top.tileType == TileType.wateredGround;
             if (ground && ((Tileset)top.tileset).ToString() == farm.Fixes[i].To) return;

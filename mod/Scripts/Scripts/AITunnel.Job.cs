@@ -102,11 +102,28 @@ public static partial class AITunnel
         private readonly int maxFills;
         private readonly Func<int2, ObjectID, bool> closeWall;
         private readonly Func<int2, FillKind, bool> banFill;
+        private readonly (int x, int y, int r)[] extraAvoidZones;
         private readonly Dictionary<ObjectID, bool> explosiveObj = new Dictionary<ObjectID, bool>();
         private readonly TunnelPlan plan = new TunnelPlan();
-        private readonly HashSet<int2> visited = new HashSet<int2>();
-        private readonly HashSet<int2> toolShort = new HashSet<int2>();
-        private readonly HashSet<int2> immuneWalls = new HashSet<int2>();
+        // The tile sets of this job's own single search (NewSearch); null before it and after ReleaseSearch.
+        private HashSet<int2> visited, toolShort, immuneWalls;
+        private JobScratch scratch;
+        private static readonly HashSet<int2> NoTiles = new HashSet<int2>();
+        internal sealed class JobScratch
+        {
+            internal readonly HashSet<int2> Visited = new HashSet<int2>(), ToolShort = new HashSet<int2>(), ImmuneWalls = new HashSet<int2>();
+            internal const int PoolMax = 8, KeepMaxTiles = 1 << 14;
+            static readonly Stack<JobScratch> _pool = new Stack<JobScratch>();
+            internal static int Pooled => _pool.Count;
+            internal static JobScratch Take() => _pool.Count > 0 ? _pool.Pop() : new JobScratch();
+            internal static void Give(JobScratch s)
+            {
+                if (s.Visited.Count > KeepMaxTiles || _pool.Count >= PoolMax || _pool.Contains(s)) return;
+                s.Visited.Clear(); s.ToolShort.Clear(); s.ImmuneWalls.Clear();
+                _pool.Push(s);
+            }
+            internal static void ClearPool() => _pool.Clear();
+        }
         private readonly System.Diagnostics.Stopwatch searchTime = new System.Diagnostics.Stopwatch();
         private int unknown, toolShortN, immuneWallN, phase, fillIndex;
         private string reason = "", reasonShape = "", fillRisk = "";
@@ -134,6 +151,17 @@ public static partial class AITunnel
             finishedValidationCompleted = batch.ValidationCompleted;
             batch.Release();
         }
+        // The single search's tables back to their pools, once: at the job's end, Abandon or the batch's Release, whichever comes first.
+        internal void ReleaseSearch()
+        {
+            var s = scratch; if (s == null) return;
+            scratch = null;
+            batch.SearchReturned(this);
+            search.Release();
+            if (PlanBatch.KeepVisited) return;
+            visited = null; toolShort = null; immuneWalls = null;
+            JobScratch.Give(s);
+        }
         public void Abandon()
         {
             try
@@ -143,6 +171,7 @@ public static partial class AITunnel
             }
             finally
             {
+                ReleaseSearch();
                 ReleaseOwnedBatch();
             }
         }
@@ -160,14 +189,14 @@ public static partial class AITunnel
         public int PlannedDamageUsed => plan.damage;
         public (int x, int y)[] ConfirmedToolShortTiles { get; private set; }
 
-        public PlanJob(World server, Entity player, int2 target, int damageOverride = -1, bool allowEdge = false, bool walkOnly = false, bool noExplosive = false, Func<int2, ObjectID, bool> closeWall = null, AILegHint legHint = null, Func<int2, FillKind, bool> banFill = null, bool strictEdge = false, int maxFills = -1)
-            : this(new PlanBatch(server, player, null, true), target, damageOverride, allowEdge, true, false, walkOnly, noExplosive, closeWall, legHint, false, banFill, strictEdge, maxFills) { }
+        public PlanJob(World server, Entity player, int2 target, int damageOverride = -1, bool allowEdge = false, bool walkOnly = false, bool noExplosive = false, Func<int2, ObjectID, bool> closeWall = null, AILegHint legHint = null, Func<int2, FillKind, bool> banFill = null, bool strictEdge = false, int maxFills = -1, (int x, int y, int r)[] extraAvoidZones = null)
+            : this(new PlanBatch(server, player, null, true), target, damageOverride, allowEdge, true, false, walkOnly, noExplosive, closeWall, legHint, false, banFill, strictEdge, maxFills, extraAvoidZones: extraAvoidZones) { }
 
         private readonly AILegHint legHint;
         internal long PathCost { get; private set; } = -1;
         public PlanBatch Batch => batch;
 
-        internal PlanJob(PlanBatch batch, int2 target, int damageOverride, bool allowEdge, bool validateOnCompletion, bool useShared, bool walkOnly = false, bool noExplosive = false, Func<int2, ObjectID, bool> closeWall = null, AILegHint legHint = null, bool noFill = false, Func<int2, FillKind, bool> banFill = null, bool strictEdge = false, int maxFills = -1, bool material = false, bool ownsBatch = false)
+        internal PlanJob(PlanBatch batch, int2 target, int damageOverride, bool allowEdge, bool validateOnCompletion, bool useShared, bool walkOnly = false, bool noExplosive = false, Func<int2, ObjectID, bool> closeWall = null, AILegHint legHint = null, bool noFill = false, Func<int2, FillKind, bool> banFill = null, bool strictEdge = false, int maxFills = -1, bool material = false, bool ownsBatch = false, (int x, int y, int r)[] extraAvoidZones = null)
         {
             this.legHint = legHint;
             this.material = material;
@@ -178,6 +207,8 @@ public static partial class AITunnel
             if (noFill) useShared = false;
             if (strictEdge) useShared = false;
             if (maxFills >= 0) useShared = false;
+            if (extraAvoidZones != null && extraAvoidZones.Length > 0) useShared = false;
+            this.extraAvoidZones = extraAvoidZones;
             this.maxFills = maxFills;
             this.noFill = noFill;
             this.strictEdge = strictEdge && !allowEdge;
@@ -268,7 +299,7 @@ public static partial class AITunnel
                     bool validated = StepValidation(Math.Min(32, workBudget - LastStepWork));
                     LastStepWork += LastValidationWork;
                     if (!validated) return false;
-                    if (Changed) { Result = null; BlockKind = AITunnelSearch.PlanBlockKind.None; UnseenBlocked = false; ReleaseOwnedBatch(); IsCompleted = true; return true; }
+                    if (Changed) { Result = null; BlockKind = AITunnelSearch.PlanBlockKind.None; UnseenBlocked = false; ReleaseSearch(); ReleaseOwnedBatch(); IsCompleted = true; return true; }
                     phase = 10;
                     continue;
                 }
@@ -288,7 +319,7 @@ public static partial class AITunnel
                         phase = 3;
                         break;
                     case 3:
-                        if (!useShared && (!validateOnCompletion || material) && !PlanBatch.MergeOff && closeWall == null && banFill == null && !strictEdge && maxFills < 0 && (legHint == null || double.IsNaN(legHint.Best)))
+                        if (!useShared && (!validateOnCompletion || material) && !PlanBatch.MergeOff && closeWall == null && banFill == null && !strictEdge && maxFills < 0 && (extraAvoidZones == null || extraAvoidZones.Length == 0) && (legHint == null || double.IsNaN(legHint.Best)))
                         {
                             var g = batch.MergeGroupFor(plan.damage, walkOnly, noExplosive, noFill, allowEdge);
                             bool closedPass = !allowEdge;
@@ -352,6 +383,7 @@ public static partial class AITunnel
                         LastBlockKind = BlockKind;
                         Result = found == null ? null : plan;
                         if (noFillJob != null) FillShortResult();
+                        ReleaseSearch();
                         ReleaseOwnedBatch();
                         IsCompleted = true;
                         break;
@@ -362,10 +394,15 @@ public static partial class AITunnel
 
         private int Hits(PlanBatch.TileFact f) => batch.HitsOf(f, plan.damage);
 
-        private AITunnelSearch.FindAvoidingEdgeJob NewSearch() =>
-            new AITunnelSearch.FindAvoidingEdgeJob((batch.Start.x, batch.Start.y), (target.x, target.y),
+        private AITunnelSearch.FindAvoidingEdgeJob NewSearch()
+        {
+            var s = batch.Pooled ? JobScratch.Take() : new JobScratch();
+            visited = s.Visited; toolShort = s.ToolShort; immuneWalls = s.ImmuneWalls;
+            if (batch.Pooled) { scratch = s; batch.SearchTaken(this); }
+            return new AITunnelSearch.FindAvoidingEdgeJob((batch.Start.x, batch.Start.y), (target.x, target.y),
                 batch.WinLo, batch.WinHi,
-                (x, y) => Cost(new int2(x, y)), OpensEdgeAt, strictEdge: strictEdge);
+                (x, y) => Cost(new int2(x, y)), OpensEdgeAt, strictEdge: strictEdge, pooled: batch.Pooled);
+        }
 
         // ---- 모드성능 S4 (설계 2-A, AIWindowLeg): the window's first leg
         public static string WindowCutWords(int r) => $"; 판단 창(반경 {r}칸) 안에서 본 것이며 창 밖으로 돌아오는 길은 계산하지 않음";
@@ -454,7 +491,7 @@ public static partial class AITunnel
             if (!overCap && enough) return false;
             fillShort = (w, p, l, need, have);
             fillOverCap = overCap;
-            noFillJob = new PlanJob(batch, target, damageOverride, allowEdge, false, false, walkOnly, noExplosive, closeWall, legHint, true, banFill, strictEdge);
+            noFillJob = new PlanJob(batch, target, damageOverride, allowEdge, false, false, walkOnly, noExplosive, closeWall, legHint, true, banFill, strictEdge, extraAvoidZones: extraAvoidZones);
             return true;
         }
         private void FillShortResult()
@@ -664,6 +701,19 @@ public static partial class AITunnel
             if (!f.Walkable && (f.Break == PathBreak.None || f.Break == PathBreak.Fill)) { NoteFillWhy(x, y, f.Fill, f.WaterOverGround); return AIWindowLeg.Block.Water; }
             return AIWindowLeg.Block.Other;
         }
+        private int AvoidPenaltyAt(int x, int y)
+        {
+            int p = batch.AvoidPenalty(x, y);
+            var extra = extraAvoidZones;
+            if (extra == null || extra.Length == 0) return p;
+            for (int i = 0; i < extra.Length; i++)
+            {
+                var z = extra[i];
+                int ep = AIWayRules.AvoidTilePenalty(z.x, z.y, z.r, x, y, batch.Start.x, batch.Start.y);
+                if (ep > 0) return p + ep;
+            }
+            return p;
+        }
         private long RouteCost(List<(int x, int y)> route)
         {
             long c = 0;
@@ -671,7 +721,7 @@ public static partial class AITunnel
             {
                 if (!batch.TryFact(new int2(q.x, q.y), out var f)) return -1;
                 int step = walkOnly ? f.Cost : batch.CostOf(f, plan.damage);
-                if (step >= 0) step += batch.AvoidPenalty(q.x, q.y);
+                if (step >= 0) step += AvoidPenaltyAt(q.x, q.y);
                 c += step;
             }
             return c;
@@ -681,11 +731,12 @@ public static partial class AITunnel
         // order). A merged search: its separate search's set, built once from the shared expansion's records when the
         // search finished (mergesearch-review 1: a HashSet, no allocation per call). Read only.
         // alloc1 A3: built at the first read (the shared expansions only grow: the prefix it reads is the one at the finish)
+        // A pooled single search's set can be read until ReleaseSearch; after it a read throws.
         internal IReadOnlyCollection<int2> Visited
         {
             get
             {
-                if (merged == null || !mergedFinished) return visited;
+                if (merged == null || !mergedFinished) return search == null ? NoTiles : visited ?? throw new ObjectDisposedException(nameof(PlanJob));
                 if (mergedVisited == null)
                 {
                     mergedVisited = new HashSet<int2>();
@@ -698,7 +749,7 @@ public static partial class AITunnel
         private int Cost(int2 t)
         {
             var f = batch.Fact(t);
-            if (walkOnly) { if (visited.Add(t) && !f.Known) unknown++; if (f.Solid || f.Cost < 0) return -1; return f.Cost + batch.AvoidPenalty(t.x, t.y); }
+            if (walkOnly) { if (visited.Add(t) && !f.Known) unknown++; if (f.Solid || f.Cost < 0) return -1; return f.Cost + AvoidPenaltyAt(t.x, t.y); }
             if (!allowEdge && batch.IsProtectedRoot(t, f)) { visited.Add(t); return -1; }
             int cost = batch.CostOf(f, plan.damage);   // AIPathBreak (검수 작은 것 6·7: objects by the weapon, shared by their tiles)
             if (noExplosive && f.Wall && cost >= 0 && ExplosiveObj(f.Object)) { sawExplosive = true; visited.Add(t); return -1; }   // no way through an explosive wall
@@ -717,7 +768,7 @@ public static partial class AITunnel
                     if (f.WallOk) plan.toolShortRed = plan.toolShortRed == 0 ? f.Red : math.min(plan.toolShortRed, f.Red);
                 }
             }
-            if (cost >= 0) cost += batch.AvoidPenalty(t.x, t.y);
+            if (cost >= 0) cost += AvoidPenaltyAt(t.x, t.y);
             return cost;
         }
 
@@ -965,6 +1016,7 @@ public static partial class AITunnel
             var t = new int2(q.x, q.y);
             to.path.Add(t);
             bool known = batch.TryFact(t, out var f);
+            if (known && f.DamageFloor) to.damageFloorTiles++;
             if (known && f.Solid)
             {
                 if (f.Break == PathBreak.Fill) { if (ReferenceEquals(to.fills, TunnelPlan.NoFills)) to.fills = new List<(int2, FillKind)>(); to.fills.Add((t, f.Fill)); return true; }   // crossfill X2 (B1): a fill tile apart from the walls (S10: its own list now)

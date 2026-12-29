@@ -101,6 +101,18 @@ public sealed class LifeRepeatFailurePayload : IEventPayload
     }
 }
 
+public sealed class GoalBlockedEventPayload : IEventPayload
+{
+    public GoalBlockedKind Kind { get; }
+    public string Text { get; }
+
+    public GoalBlockedEventPayload(GoalBlockedKind kind, string text)
+    {
+        Kind = kind;
+        Text = text ?? "";
+    }
+}
+
 public enum PlanEventKind
 {
     AllDone = 1,
@@ -135,7 +147,8 @@ public enum PolicyEventKind
     BaseUnchanged = 11,
     BaseChanged = 12,
     FarmPlanAsk = 13,
-    BasePlanPref = 14
+    BasePlanPref = 14,
+    RetreatDeathZeroCleared = 15
 }
 
 public enum SessionEventKind
@@ -604,6 +617,14 @@ public sealed partial class EventRecord
             rawWhy: summary ?? "",
             subject: orderId > 0 ? new EventSubject(orderId: orderId) : null);
 
+    public static EventRecord PolicyRetreatDeathCleared(string detail, long unix = 0, int goalRev = 0)
+        => new EventRecord(
+            EventKind.PolicyChanged,
+            unix: unix,
+            goalRev: goalRev,
+            subKind: (int)PolicyEventKind.RetreatDeathZeroCleared,
+            rawWhy: detail ?? "");
+
     public static EventRecord SessionHostStopped(string why, IReadOnlyList<int> closedIds, bool hadPlan, long unix = 0, int goalRev = 0, long timelineSeq = 0)
         => new EventRecord(
             EventKind.SessionFlow,
@@ -638,6 +659,17 @@ public sealed partial class EventRecord
             goalRev: goalRev,
             subKind: (int)(isGoalCondition ? ExecEventKind.GoalCondition : ExecEventKind.General),
             obsText: obsText ?? "",
+            timelineSeq: timelineSeq,
+            obsSeq: obsSeq);
+
+    public static EventRecord ExecGoalBlocked(GoalBlockedKind kind, string obsText, int goalRev, long unix = 0, long obsSeq = 0, long timelineSeq = 0)
+        => new EventRecord(
+            EventKind.ExecutionObserved,
+            unix: unix,
+            goalRev: goalRev,
+            subKind: (int)ExecEventKind.General,
+            obsText: obsText ?? "",
+            payload: new GoalBlockedEventPayload(kind, obsText),
             timelineSeq: timelineSeq,
             obsSeq: obsSeq);
 
@@ -1085,6 +1117,10 @@ public static partial class AIReportEvents
                 return s.OrderId > 0
                     ? $"기지·밭 설계 선호 반영(호스트 지시 #{IdText(s.OrderId)}): {ev.RawWhy}"
                     : $"기지·밭 설계 선호 반영: {ev.RawWhy}";
+            case PolicyEventKind.RetreatDeathZeroCleared:
+                return string.IsNullOrEmpty(ev.RawWhy)
+                    ? "쓰러짐으로 심층 도주 끔 설정 자동 해제(기본값 복귀)"
+                    : $"쓰러짐으로 심층 도주 끔 설정 자동 해제: {ev.RawWhy}";
             default:
                 return "";
         }
@@ -1117,6 +1153,8 @@ public static partial class AIReportEvents
             case ExecEventKind.General:
                 if (ev.Payload is LifeRepeatFailurePayload life)
                     return $"실행 관측({AILifeWords.RepeatFailureText(life.Failure)})";
+                if (ev.Payload is GoalBlockedEventPayload gbp)
+                    return $"실행 관측({gbp.Text})";
                 return $"실행 관측({ev.ObsText})";
             case ExecEventKind.GoalCondition:
                 return $"실행 관측({AIPlanRules.GoalObservedHead}{ev.ObsText})";

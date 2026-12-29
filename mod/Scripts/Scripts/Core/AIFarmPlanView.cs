@@ -84,6 +84,10 @@ public sealed class FarmPlanView
     public readonly Dictionary<(int x, int y), string> SeedOf = new Dictionary<(int x, int y), string>();
     public readonly Dictionary<string, int> Short = new Dictionary<string, int>(StringComparer.Ordinal); // plan seed → its tiles − its tilled plan tiles
     public readonly List<string> Order = new List<string>();
+    /// <summary>Want by plan seed: the tiles still to till that each seed is then planted on.</summary>
+    public readonly Dictionary<string, int> TillFor = new Dictionary<string, int>(StringComparer.Ordinal);
+    /// <summary>The TillFor seeds whose tiles any of them can take (no patch of their own).</summary>
+    public readonly HashSet<string> TillShared = new HashSet<string>(StringComparer.Ordinal);
     readonly HashSet<string> _plan = new HashSet<string>(StringComparer.Ordinal), _noPatch = new HashSet<string>(StringComparer.Ordinal);
 
     /// <summary>Whether seed is planted on tile t by the plan: its group's crop (seed null: any of the group, as before). review-b11 확인 8: a
@@ -105,18 +109,29 @@ public sealed class FarmPlanView
     /// <summary>A plan crop's seed (one with tiles).</summary>
     public bool IsPlanSeed(string seed) => seed != null && _plan.Contains(seed);
 
-    /// <summary>Counts observed out-of-view empty plan tiles matching the given seed and optional area filter.</summary>
-    public int EmptyOutCountForSeed(string seed, Func<int, int, bool> inWhere = null)
+    /// <summary>TillFor within an area: at most the seed's tiles to till there (in view or not).</summary>
+    public int TillForSeed(string seed, Func<int, int, bool> inWhere)
     {
-        if (EmptyOut.Count == 0 || string.IsNullOrEmpty(seed)) return 0;
+        if (seed == null || !TillFor.TryGetValue(seed, out int till)) return 0;
         int n = 0;
+        foreach (var t in Hoe) if (PlantOn(t, seed) && inWhere(t.x, t.y)) n++;
+        foreach (var t in RoomOut) if (PlantOn(t, seed) && inWhere(t.x, t.y)) n++;
+        return Math.Min(till, n);
+    }
+
+    /// <summary>The observed out-of-view empty plan tiles matching the given seed and optional area filter; not the ones the walk to failed (NoWay).</summary>
+    public List<(int x, int y)> EmptyOutForSeed(string seed, Func<int, int, bool> inWhere = null)
+    {
+        var res = new List<(int x, int y)>();
+        if (EmptyOut.Count == 0 || string.IsNullOrEmpty(seed)) return res;
         for (int i = 0; i < EmptyOut.Count; i++)
         {
             var pt = EmptyOut[i];
+            if (NoWay.Contains(pt)) continue;
             if (inWhere != null && !inWhere(pt.x, pt.y)) continue;
-            if (PlantOn(pt, seed)) n++;
+            if (PlantOn(pt, seed)) res.Add(pt);
         }
-        return n;
+        return res;
     }
 
     /// <summary>Determines whether a seeder selection must obey the farm plan patch predicate.</summary>
@@ -297,6 +312,17 @@ public sealed class FarmPlanView
             int w = Math.Min(shortG, haveG - (emptyOf.TryGetValue(g, out int e) ? e : 0));
             want[g] = Math.Max(0, Math.Min(w, roomOf[g]));
             v.Want += want[g];
+            int give = want[g];
+            foreach (var c in i.Farm.Crops)   // a group of several crops: by each one's short, in the plan's order
+            {
+                string s = c.Seed ?? "";
+                if (give <= 0) break;
+                if (v.TillFor.ContainsKey(s) || !v.InGroup(g, s)) continue;
+                int n = Math.Min(give, Math.Min(v.Short.TryGetValue(s, out int sh) ? sh : 0, Have(s)));
+                if (n <= 0) continue;
+                v.TillFor[s] = n; give -= n;
+                if (g == Any || g == NoPatch) v.TillShared.Add(s);
+            }
         }
         foreach (var (t, key, g) in room)   // the hoe's and the walk's tiles, in the input's order, of the groups with a Want
         {

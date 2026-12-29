@@ -182,6 +182,13 @@ public static class AIInventoryRules
         return receiverGain;
     }
 
+    // Third-party AI intercept requires queued pickup receipt, actual floor decrease, and positive taker bag gain.
+    public static int ObservedOtherIntercept(bool otherPickupReceipt, int floorRemoved, int otherGain, int requested)
+    {
+        if (requested <= 0 || !otherPickupReceipt || floorRemoved <= 0 || floorRemoved > requested || otherGain <= 0) return 0;
+        return Math.Min(floorRemoved, otherGain);
+    }
+
     // Allows opening a chest on an errand only when within reach and no dug placed-wall fill is pending.
     public static bool ErrandOpenNow(float dist, float reach, bool fillPending) => !fillPending && dist <= reach;
 

@@ -245,7 +245,7 @@ public static partial class AIBrain
                         if (bonusOnly && (!isWall || plan.fills.Count > 0))
                             continue;
                         bool digWall = isWall || isRoot;
-                        float secs = plan.EstimatedSeconds;
+                        float secs = plan.ConfirmedSeconds;
                         TunnelSkill.TripMemoryNote(server, f.t);   // reading the member's trip record lets it go when its release condition is met
                         lDigExplore.Add(new AICandidate { kind = "dig", key = k, tile = f.t, digWall = digWall, digOut = true, targetLabel = $"{f.dir}쪽 기억한 탐색 끝", progress = Goal.kind == GoalKind.Explore,
                             exploreEstSeconds = secs, exploreHasFill = plan.fills.Count > 0, digMaxFills = maxFills });
@@ -396,15 +396,37 @@ public static partial class AIBrain
                 }
             }
             AIBrain.MoveCommonJudgeTrapped(trapped, judged: true);
-            (int x, int y)? toward = Goal.kind == GoalKind.Gather && AIBrain.GatherScriptInCharge
-                ? AIBrain.GatherExploreToward(lRemember, o.pos.xz, Time.realtimeSinceStartup)
-                : ((int, int)?)null;
+            (int x, int y)? toward = null;
+            (int x, int y)? from = null;
+            if (Goal.kind == GoalKind.Gather && AIBrain.GatherScriptInCharge)
+            {
+                toward = AIBrain.GatherExploreToward(lRemember, o.pos.xz, Time.realtimeSinceStartup);
+            }
+            else if (AIBrain.MoveScriptInCharge)
+            {
+                if (AIBrain.DestApproachOn && AIBrain.DestApproachDest(out int2 daDest, out _))
+                {
+                    toward = (daDest.x, daDest.y);
+                    from = (me.x, me.y);
+                }
+                else if ((Goal.kind == GoalKind.Goto || Goal.kind == GoalKind.Home || Goal.kind == GoalKind.Grave || Goal.kind == GoalKind.Hunt)
+                    && AIBrain.MoveDest(server, player, out int2 mdDest, out _))
+                {
+                    toward = (mdDest.x, mdDest.y);
+                    from = (me.x, me.y);
+                }
+                else if (Goal.kind == GoalKind.Follow && _followHost.Known && !_followHost.Near)
+                {
+                    toward = ((int)math.round(_followHost.X), (int)math.round(_followHost.Y));
+                    from = (me.x, me.y);
+                }
+            }
             var picked = AIExploreJudge.Pick(digs, wayOut, look.Walk.New, d =>
             {
                 string k = AIExploreJudge.DigKey(d);
                 if (k == curKey || lDigExplore.Exists(c => c.key == k) || DirectRoute(k)) return true;
                 return AIWayLayer.Choices.SkipSource(k, d.Target.X, d.Target.Y, AIBrain.MoveScriptInCharge);
-            }, toward);
+            }, toward, from);
             for (int pi = 0; pi < picked.Count; pi++)
             {
                 var d = picked[pi];

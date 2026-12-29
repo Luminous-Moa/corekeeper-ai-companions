@@ -20,18 +20,19 @@ public static class AIActions
         ["travel"] = new AIAction { Make = c => AITravel.Make(c), Stale = (w, p, c) => AITravel.Stale(w, p, c) },
         ["travel_turn"] = new AIAction { Stale = (w, p, c) => AITravel.Stale(w, p, c) },
         ["farwalk"] = new AIAction { Make = c => TunnelSkill.FarWalk(c.farRoute, c.targetLabel), Stale = (w, p, c) => AIFarExplore.Stale(w, p, c) },
+        ["destfarwalk"] = new AIAction { Make = c => TunnelSkill.DestFarWalk(c.farRoute, c.farGoalTile, c.targetLabel, c.farAvoidFled, c.farExemptAvoid, c.farIsFrontier), Stale = (w, p, c) => AIDestGlobalPath.Stale(w, p, c) },
         ["gather_group"] = new AIAction { Make = c => AIGathering.Make(c), Stale = (w, p, c) => AIGathering.Stale(w, p, c) },
         ["follow"] = new AIAction { Make = c => new FollowSkill(c.entity, string.IsNullOrEmpty(c.targetLabel) ? "호스트" : c.targetLabel, c.offScreen, c.lastKnown) },   // N2: off screen
         ["wait"] = new AIAction { Make = c => c.entity != Unity.Entities.Entity.Null ? (AISkill)new HostWatchSkill(c.entity, c.targetLabel) : new WaitSkill(AIBrain.Settings().waitSeconds) { Key = string.IsNullOrEmpty(c.key) ? "wait" : c.key } },
         // Gathering and exploration avoid explosive walls at entry and on every replan.
-        ["dig"] = new AIAction { Make = c => new TunnelSkill(c.tile, c.digWall, c.digOpenEnough, c.targetLabel) { CloseWall = c.digFillOnly ? TunnelSkill.WallsClosed : null, EdgeOk = c.digEdgeOk, Arrive = c.digArrive, AvoidExplosive = c.digAvoidExplosive, WalkOnly = c.digWalkOnly, NoExplosive = c.exploreDig != 0 || AIBrain.GatherScriptGoal, MaxFills = c.digMaxFills }, Stale = DigStale },
+        ["dig"] = new AIAction { Make = c => new TunnelSkill(c.tile, c.digWall, c.digOpenEnough, c.targetLabel) { CloseWall = c.digFillOnly ? TunnelSkill.WallsClosed : null, EdgeOk = c.digEdgeOk, AvoidFled = c.digAvoidFled, Arrive = c.digArrive, AvoidExplosive = c.digAvoidExplosive, WalkOnly = c.digWalkOnly, NoExplosive = c.exploreDig != 0 || AIBrain.GatherScriptGoal, MaxFills = c.digMaxFills }, Stale = DigStale },
         // 폭발 벽 2차 C5: the gather script's R6x: one swing at the way's explosive wall
         ["detonate"] = new AIAction { Make = c => new DetonateSkill(c.tile), Stale = (w, p, c) => AIDetonate.ScriptStale(w, c) },
         ["eat"] = new AIAction { Make = c => new EatSkill(c.itemId, c.itemVariation) { CombatOwned = c.combatHeal || AIBrain.InCombatNow || AICombatChoices.On }, Stale = EatStale },
         ["craft"] = new AIAction { Make = c => AICraft.Make(c), Stale = (w, p, c) => AICraft.Stale(w, p, c) },
         ["maintain"] = new AIAction { Make = c => AIMaintenance.Make(c), Stale = (w, p, c) => AIMaintenance.Stale(w, p, c) },
         ["break"] = new AIAction { Make = c => new BreakSkill(c.entity), Stale = BreakStale },
-        ["grave"] = new AIAction { Make = c => c.key != null && c.key.StartsWith(AIGrave.GroundKeyHead, StringComparison.Ordinal) ? (AISkill)new GroundWaitSkill(c.key) : new BreakSkill(c.entity, true), Stale = (w, p, c) => AIGrave.Stale(w, p, c) },
+        ["grave"] = new AIAction { Make = c => c.key != null && c.key.StartsWith(AIGrave.GroundKeyHead, StringComparison.Ordinal) ? (AISkill)new GroundWaitSkill(c.key) : new BreakSkill(c.entity, true) { SafeStand = c.graveHasSafeStand ? (int2?)c.graveSafeStand : null, AvoidFled = c.digAvoidFled }, Stale = (w, p, c) => AIGrave.Stale(w, p, c) },
         ["place"] = new AIAction { Make = c => c.placeAt ? MakePlaceAt(c) : new PlaceSkill(c.itemId), Stale = PlaceStale },
         // 코어-안전지대 단계 2: the base edge (AIEdge.cs)
         ["edgefill"] = new AIAction { Make = c => new EdgeFillSkill(c.edgeGap, c.tiles, null, c.key.EndsWith(":out")) },   // user decision A: ":out" closes from outside
@@ -174,6 +175,8 @@ public static class AIActions
     {
         AIBody.InventoryCounts(server, player).TryGetValue(c.itemId, out int have);
         if (have <= 0) return "먹을 것이 이미 없음";
+        if (AIVitals.IsInstantHealingPotionOnCooldown(server, player, c.itemId, c.itemVariation, out float cd))
+            return $"치유 물약 재사용 대기 중({cd:F1}초 남음)";
         return null;
     }
 

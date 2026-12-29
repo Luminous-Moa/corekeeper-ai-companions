@@ -18,6 +18,33 @@ public sealed class BaseChestHealFood
     public int Count;
 }
 
+public sealed class BuffPotionFact
+{
+    public string ItemId = "";
+    public int Count;
+    public string EffectText = "";
+}
+
+public readonly struct BuffCondInput
+{
+    public readonly int ConditionId;
+    public readonly string CondName;
+    public readonly int Value;
+    public readonly float DurationSec;
+    public readonly bool IsNegative;
+    public readonly bool IsPermanent;
+
+    public BuffCondInput(int conditionId, string condName, int value, float durationSec, bool isNegative, bool isPermanent)
+    {
+        ConditionId = conditionId;
+        CondName = condName ?? "";
+        Value = value;
+        DurationSec = durationSec;
+        IsNegative = isNegative;
+        IsPermanent = isPermanent;
+    }
+}
+
 public sealed class BaseChestHealInput
 {
     public string ItemId = "";
@@ -59,6 +86,8 @@ public sealed class HpFact
     public float StillSeconds;
     public List<BagHealFood> BagHeals = new List<BagHealFood>();
     public List<BaseChestHealFood> BaseChestHealingFoods = new List<BaseChestHealFood>();
+    public List<BuffPotionFact> BagBuffPotions = new List<BuffPotionFact>();
+    public List<BuffPotionFact> BaseChestBuffPotions = new List<BuffPotionFact>();
 }
 
 public sealed class FightFact
@@ -183,6 +212,36 @@ public sealed class GraveAskFact
     public bool Heard;
 }
 
+public sealed class BossCombatFact
+{
+    public string BossName = "";
+    public int Hp;
+    public int MaxHp;
+    public float HpPct;
+    public int ElapsedSec;
+    public int InstantHealPotionsLeft;
+    public int ConsecutiveDowns;
+    public BossAllowSource AllowSource;
+    public bool InArena;
+    public int ArenaX;
+    public int ArenaY;
+    public bool HasEntryTile;
+    public int EntryX;
+    public int EntryY;
+    public float ResetRadius;
+}
+
+public sealed class CombatFleeFact
+{
+    public bool Active;
+    public bool EmergencyOppositeDetour;
+    public string AnchorLabel = "";
+    public int DestX;
+    public int DestY;
+    public bool ThroughHazard;
+    public int ElapsedSec;
+}
+
 public sealed class ReportVitalsFacts
 {
     public long Unix;
@@ -190,6 +249,10 @@ public sealed class ReportVitalsFacts
     public HpFact Hp = new HpFact();
     public RecoverySupplyFact Supply;
     public bool CanRecoverGrave;
+    public bool HasBossCombat;
+    public BossCombatFact BossCombat;
+    public bool HasCombatFlee;
+    public CombatFleeFact CombatFlee;
     public List<FightFact> Fights = new List<FightFact>();
     public int FightsMore, LastFightMyDowns;
     public Dictionary<string, (int Fights, int Downs)> FightTally = new Dictionary<string, (int, int)>();
@@ -333,6 +396,66 @@ public static class AIReportVitals
         return hp == null ? "0,0" : $"{hp.TileX},{hp.TileY}";
     }
 
+    // Evaluates whether an edible item's conditions qualify as a timed positive buff potion and formats its Korean effect summary.
+    public static bool TryFormatBuffPotionSpec(
+        bool isEatable,
+        bool isCooked,
+        int hunger,
+        bool heals,
+        bool hurts,
+        IReadOnlyList<BuffCondInput> conds,
+        out string effectText)
+    {
+        effectText = "";
+        if (!isEatable || isCooked || hunger > 0 || heals || hurts) return false;
+        if (conds == null || conds.Count == 0) return false;
+        var buffs = new List<(string Text, int Sec)>(conds.Count);
+        for (int i = 0; i < conds.Count; i++)
+        {
+            var c = conds[i];
+            if (c.IsNegative || c.IsPermanent) return false;
+            if (c.DurationSec <= 0f || c.Value == 0) continue;
+            var cw = AIGearWords.Cond(c.ConditionId);
+            if (cw != null && cw.Hide) continue;
+            string text = AIGearWords.Text(c.CondName, c.Value, cw);
+            int sec = Math.Max(1, (int)Math.Round(c.DurationSec));
+            buffs.Add((text, sec));
+        }
+        if (buffs.Count == 0) return false;
+        bool sameSec = true;
+        int firstSec = buffs[0].Sec;
+        for (int i = 1; i < buffs.Count; i++)
+        {
+            if (buffs[i].Sec != firstSec) { sameSec = false; break; }
+        }
+        if (sameSec)
+        {
+            var texts = new string[buffs.Count];
+            for (int i = 0; i < buffs.Count; i++) texts[i] = buffs[i].Text;
+            effectText = $"{string.Join("·", texts)}, {firstSec}초";
+        }
+        else
+        {
+            var parts = new string[buffs.Count];
+            for (int i = 0; i < buffs.Count; i++) parts[i] = $"{buffs[i].Text}({buffs[i].Sec}초)";
+            effectText = string.Join("·", parts);
+        }
+        return true;
+    }
+
+    private static List<string> FormatBuffPotionList(IList<BuffPotionFact> list)
+    {
+        var parts = new List<string>();
+        if (list == null || list.Count == 0) return parts;
+        for (int i = 0; i < list.Count; i++)
+        {
+            var b = list[i];
+            if (b != null && b.Count > 0 && !string.IsNullOrEmpty(b.ItemId))
+                parts.Add(string.IsNullOrEmpty(b.EffectText) ? $"{b.ItemId} {b.Count}" : $"{b.ItemId} {b.Count}({b.EffectText})");
+        }
+        return parts;
+    }
+
     public static string HpNote(ReportVitalsFacts f)
     {
         var hp = f?.Hp ?? new HpFact();
@@ -378,7 +501,19 @@ public static class AIReportVitals
         string still = hp.Hp < hp.MaxHp && hp.HasHpSample && hp.StillSeconds >= 60f
             ? $" 지금 체력은 {(hp.StillSeconds / 60f).ToString("F0", CultureInfo.InvariantCulture)}분째 {hp.Hp}에서 그대로."
             : "";
-        return $"체력은 {regen}. 가방의 회복 음식: {bagHeal}.{chestHeal}{still}";
+        var bagBuffParts = FormatBuffPotionList(hp.BagBuffPotions);
+        var chestBuffParts = FormatBuffPotionList(hp.BaseChestBuffPotions);
+        string buffNote = "";
+        if (bagBuffParts.Count > 0)
+            buffNote += $" 가방의 버프 물약(전투 규칙 자동 미사용, 직접 use): {string.Join(", ", bagBuffParts)}.";
+        if (chestBuffParts.Count > 0)
+        {
+            string label = bagBuffParts.Count > 0
+                ? "본 기지 상자 가용 버프 물약(동료 몫 제외, 직접 take 후 use)"
+                : "본 기지 상자 가용 버프 물약(동료 몫 제외, 전투 규칙 자동 미사용·직접 take 후 use)";
+            buffNote += $" {label}: {string.Join(", ", chestBuffParts)}.";
+        }
+        return $"체력은 {regen}. 가방의 회복 음식: {bagHeal}.{chestHeal}{still}{buffNote}";
     }
 
     public static IReadOnlyDictionary<string, int> CopyMap(IDictionary<string, int> src)
@@ -412,6 +547,48 @@ public static class AIReportVitals
         if (f == null || f.OpenRequests == null || f.OpenRequests.Count == 0) return "";
         string j = AIGraveAsk.Json(f.OpenRequests, f.Unix, esc ?? (s => s ?? ""));
         return j == "" ? "" : $"\"open_requests\":{j},";
+    }
+
+    // Formats the active allowed boss combat summary for state.body.boss_combat; returns null when inactive.
+    public static string BossCombatLine(ReportVitalsFacts f)
+    {
+        if (f == null || !f.HasBossCombat || f.BossCombat == null) return null;
+        var b = f.BossCombat;
+        float clamped = float.IsNaN(b.HpPct) || float.IsInfinity(b.HpPct) ? 0f : Math.Max(0f, Math.Min(1f, b.HpPct));
+        int pct = (int)Math.Round(clamped * 100f);
+        string allowKo;
+        switch (b.AllowSource)
+        {
+            case BossAllowSource.HostEngaged: allowKo = "호스트 교전"; break;
+            case BossAllowSource.SelfHunt: allowKo = "직접 사냥"; break;
+            case BossAllowSource.AllyHunt: allowKo = "동료 사냥 가세"; break;
+            default: allowKo = "허용"; break;
+        }
+        float entrySafeRadius = (AICombatBoss.IsFinite(b.ResetRadius) && b.ResetRadius > 0f ? b.ResetRadius : 20f)
+            + AICombatBoss.ExplicitRetreatExitMarginTiles;
+        bool showEntry = b.HasEntryTile && AICombatBoss.IsBossRetreatGoal(
+            isHome: false,
+            hasDestTile: true,
+            destX: b.EntryX,
+            destY: b.EntryY,
+            arenaX: b.ArenaX,
+            arenaY: b.ArenaY,
+            resetRadius: entrySafeRadius);
+        string bossName = string.IsNullOrEmpty(b.BossName) ? "보스" : b.BossName;
+        string arenaText = b.InArena ? "보스방 안" : "보스방 밖";
+        string entryPart = showEntry ? $" · 진입 안전 자리 tile:{b.EntryX},{b.EntryY}" : "";
+        return $"{bossName} HP {b.Hp}/{b.MaxHp}({pct}%) · 경과 {Math.Max(0, b.ElapsedSec)}초 · 내 즉시 치유 물약 {Math.Max(0, b.InstantHealPotionsLeft)}개 · 연속 쓰러짐 {Math.Max(0, b.ConsecutiveDowns)}회 · 허용 {allowKo} · {arenaText}{entryPart}";
+    }
+
+    // Formats the active emergency opposite-detour flee summary for state.body.combat_flee; returns null otherwise.
+    public static string CombatFleeLine(ReportVitalsFacts f)
+    {
+        if (f == null || !f.HasCombatFlee || f.CombatFlee == null || !f.CombatFlee.Active || !f.CombatFlee.EmergencyOppositeDetour)
+            return null;
+        var cf = f.CombatFlee;
+        string anchor = string.IsNullOrEmpty(cf.AnchorLabel) ? "" : $", 선택 앵커 {cf.AnchorLabel}";
+        string hazard = cf.ThroughHazard ? ", 위험 지대 통과 중" : "";
+        return $"비상 반대 우회 진행 중(원래 진행 방향 막힘 → tile:{cf.DestX},{cf.DestY} 방향{anchor}, 경과 {Math.Max(0, cf.ElapsedSec)}초{hazard})";
     }
 
     public static string BridgeJson(ReportVitalsFacts f, Func<string, string> esc)

@@ -48,6 +48,9 @@ public struct ManyThreat
     public float AreaX, AreaY, AreaR;      // its danger area for the other threats' dodge check (a circle; AreaR ≤ 0: none)
     public bool HasLane; public float LaneX, LaneY, LaneDX, LaneDY, LaneW;   // a charge lane / a shot line: the start, the unit way, the half width
     public bool ShotGateOk;      // my shot may start as far as this one is concerned (the R1 gate: not targeting me, or its lead ≥ the gate; its own shot gate)
+    public bool HasGlobalGate;   // true when GlobalShotGateOk gates shots against other targets independently of ShotGateOk
+    public bool GlobalShotGateOk;
+    public bool NoOneShot;       // excludes special-mechanic Guess foes (jump/shot/charge) from one-shot finish bypass
     public bool MeleeQuiet;      // its next hit is later than my melee strike gate (a swing at another may start)
     public bool StrikeOpen;      // melee mode: my strike gate at it is open (the melee target pick)
 }
@@ -59,6 +62,7 @@ public struct ManyFrameIn
     public float SwingLeft;      // the rest of my running swing (0: none)
     public IReadOnlyList<AIHazardStep.NonCombatTellThreat> Tells;   // every attack foretold near me with its one hit — for a dodge's way only (null: not read)
     public Func<float, float, int> ShotCost;   // what the shots coming at me take on a dodge's way (dx, dy) (null: nothing)
+    public Func<int, float, float, bool> LineFrom;   // line-of-sight check from a candidate cell (targetId, fromX, fromY) (null: use CombatGround.IsLineShut)
     public IReadOnlyList<ManyThreat> T;
     public CombatGround G;
     public bool CanShoot;        // the hand holds the ranged weapon, its cooldown is over, the recoil is clear, no eat
@@ -71,6 +75,7 @@ public struct ManyFrameIn
     public bool NoCornerMelee;   // 검수 1 중요 5: the health flight's rest (Hold) — it shoots (design 3.8) but takes no melee switch
     public bool Reposition;      // actively moving toward an open direction to break encirclement
     public bool SafeRetreat;     // low-hit cannot-flee defensive mode: prioritize retreat and safe openings
+    public int HitsICanTake;     // confirmed hits I can survive now (0 = unknown / GuardOnly / disabled)
 }
 
 public struct ManyFrameOut
@@ -159,10 +164,14 @@ public sealed class ManyMemory
     public int OrbitSign; public float OrbitSignAt = -99f, OrbitAt = -99f, OrbitLastX, OrbitLastY; public int OrbitTurns, OrbitFrames;
     public int KiteWayKind = -1; public float KiteWayDeg;   // 검수 4 사소 1: the last kite walk's way (−1: none yet)
     public float[] ThreatDm = new float[16];                 // 검수 4 사소 8: my distance to each threat, once a frame in OrbitDir (grows only past 16 threats)
+    public bool LineSpotOn; public int LineSpotId = -1, LineSpotX, LineSpotY, LineSpotStepX, LineSpotStepY; public float LineSpotAt = -99f;
+    public float LineSeekFailAt = -99f; public int LineSeekFailTileX = int.MinValue, LineSeekFailTileY = int.MinValue;
 
     public void Reset()
     {
         OrbitSign = 0; OrbitSignAt = -99f; OrbitAt = -99f; OrbitTurns = 0; OrbitFrames = 0; KiteWayKind = -1; KiteWayDeg = 0f;
+        LineSpotOn = false; LineSpotId = -1; LineSpotX = 0; LineSpotY = 0; LineSpotStepX = 0; LineSpotStepY = 0; LineSpotAt = -99f;
+        LineSeekFailAt = -99f; LineSeekFailTileX = int.MinValue; LineSeekFailTileY = int.MinValue;
         Foes.Clear(); Mode = ManyMode.Stand; ModeAt = -99f; TargetId = -1; TargetAt = -99f; CornerSince = -1f; ReopenSince = -1f; DodgeTrapSince = -1f; DodgeChain = 0; LastDodgeBy = -1; DodgeShut = 0; DodgeShutAt = -99f;
         MeleeOkAt = -1f; DamageSum = 0; DmgAt = -1f; Kills = 0; StretchAt = -1f; StretchShots = 0; ShotsSeen = -1; StretchDmgAt = -2f; PrevOpenExits = -1; RepositionUntil = -1f; SafeCornered = false; SafeCorneredUntil = -1f; KiteRefAt = -1f; ModeFlips = 0; Cornered = 0; ForcedDodges = 0; Dodges = 0; DodgeTime = 0f; Time = 0f; LastAt = -1f; FoesMax = 0;
     }
@@ -183,12 +192,12 @@ public static class AICombatMany
 
     // design 3.3: a shot may start while I walk away — every threat stays out of its danger over the shot's slow-down
     //   Dist_i + ShotLen × (KBow × walk − Chase_i) ≥ Danger_i + KiteShotPad
-    public static bool KiteShotOk(IReadOnlyList<ManyThreat> t, float walkEff, CombatScriptParams P, out int worst)
+    public static bool KiteShotOk(IReadOnlyList<ManyThreat> t, float walkEff, CombatScriptParams P, out int worst, int skip = -1)
     {
         worst = -1; float least = float.MaxValue;
         for (int i = 0; i < t.Count; i++)
         {
-            if (t[i].Kind == ManyKind.Unknown) continue;
+            if (i == skip || t[i].Kind == ManyKind.Unknown) continue;
             float m = t[i].Dist + P.ShotLen * (P.KBow * walkEff - t[i].Chase) - (t[i].Danger + P.KiteShotPad);
             if (m < least) { least = m; worst = i; }
         }
@@ -207,11 +216,43 @@ public static class AICombatMany
         return next - Math.Max(0f, shotLeft) >= gate;
     }
 
-    // design 3.4: the shot gate over every threat (Unknown left out)
-    public static bool AllGate(IReadOnlyList<ManyThreat> t, out int shut)
+    // Shot gate for non-melee ranged-only GuessShot threats: open unless currently winding up at me.
+    public static bool GuessShotGateOk(RangePhase phase, bool notTargetingMe)
+        => notTargetingMe || phase != RangePhase.Windup;
+
+    // Returns whether a one-shot melee/plain-Guess target may safely bypass its own shot/kite gate while all other threats are safe.
+    public static bool OneShotFinishOk(in ManyFrameIn i, int tg, CombatScriptParams P)
+    {
+        if (tg < 0 || i.T == null || tg >= i.T.Count) return false;
+        if (i.NoStrike || i.SafeRetreat || i.Reposition || !i.CanShoot) return false;
+        if (i.HitsICanTake <= P.CarefulHits) return false;
+        var tgt = i.T[tg];
+        bool meleeTarget = tgt.Kind == ManyKind.Melee || (tgt.Kind == ManyKind.Guess && !tgt.NoOneShot);
+        if (!meleeTarget || tgt.HitsLeft != 1) return false;
+        if (!tgt.LineOpen || tgt.Dist > i.ShootMax) return false;
+        if (tgt.Hazard || tgt.HasLane) return false;
+        if (i.ShotCost != null && i.ShotCost(0f, 0f) > 0) return false;
+        if (!AllGate(i.T, out _, tg, skip: tg)) return false;
+        for (int k = 0; k < i.T.Count; k++)
+        {
+            if (k == tg || i.T[k].Kind == ManyKind.Unknown) continue;
+            if (i.T[k].TargetsMe && i.T[k].Dist <= i.T[k].Danger) return false;
+        }
+        return true;
+    }
+
+    // Evaluates the shot gate across threats (excluding Unknown and optional skip); uses GlobalShotGateOk for non-target threats with HasGlobalGate.
+    public static bool AllGate(IReadOnlyList<ManyThreat> t, out int shut, int targetIdx = -1, int skip = -1)
     {
         shut = -1;
-        for (int i = 0; i < t.Count; i++) if (t[i].Kind != ManyKind.Unknown && !t[i].ShotGateOk) { shut = i; return false; }
+        for (int i = 0; i < t.Count; i++)
+        {
+            if (i == skip || t[i].Kind == ManyKind.Unknown) continue;
+            bool ok = (t[i].HasGlobalGate && targetIdx >= 0 && i != targetIdx)
+                ? t[i].GlobalShotGateOk
+                : t[i].ShotGateOk;
+            if (!ok) { shut = i; return false; }
+        }
         return true;
     }
 
@@ -440,13 +481,13 @@ public static class AICombatMany
     }
 
     // 중요 1: KiteShotOk for a walk that is not straight away — each threat gains only my walk's part away from it (gain_i ≥ 0)
-    public static bool KiteShotOkDir(IReadOnlyList<ManyThreat> t, float meX, float meY, float wx, float wy, float walkEff, CombatScriptParams P, out int worst)
+    public static bool KiteShotOkDir(IReadOnlyList<ManyThreat> t, float meX, float meY, float wx, float wy, float walkEff, CombatScriptParams P, out int worst, int skip = -1)
     {
         worst = -1; float least = float.MaxValue;
-        if (!Norm(ref wx, ref wy)) return KiteShotOk(t, walkEff, P, out worst);
+        if (!Norm(ref wx, ref wy)) return KiteShotOk(t, walkEff, P, out worst, skip);
         for (int i = 0; i < t.Count; i++)
         {
-            if (t[i].Kind == ManyKind.Unknown) continue;
+            if (i == skip || t[i].Kind == ManyKind.Unknown) continue;
             float ux = meX - t[i].X, uy = meY - t[i].Y; float gn = Norm(ref ux, ref uy) ? Math.Max(0f, ux * wx + uy * wy) : 1f;
             float mm = t[i].Dist + P.ShotLen * (P.KBow * walkEff * gn - t[i].Chase) - (t[i].Danger + P.KiteShotPad);
             if (mm < least) { least = mm; worst = i; }
@@ -740,6 +781,7 @@ public static class AICombatMany
                 }
                 else m.DodgeTrapSince = -1f;
             }
+            m.LineSpotOn = false;
             m.LastMoved = dx * dx + dy * dy > 1e-6f;
             return o;
         }
@@ -750,6 +792,7 @@ public static class AICombatMany
         // the melee weapon (cornered): the skill's 1:1 melee body at the target; a new swing only while every other threat is quiet
         if (i.InMelee)
         {
+            m.LineSpotOn = false;
             if (i.SafeRetreat)
             {
                 if (!m.SafeCornered)
@@ -883,11 +926,18 @@ public static class AICombatMany
             float nearest = float.MaxValue; for (int k = 0; k < t.Count; k++) if (t[k].Kind != ManyKind.Unknown) nearest = Math.Min(nearest, t[k].Dist);
             bool reach = !m.Stuck || nearest <= P.SwingReach - P.ApproachInside;   // the melee body strikes from ApproachInside within its reach
             if (!reach) o.CornerWhy += ":noReach";
-            if (i.HasMelee && !i.NoStrike && !i.NoCornerMelee && reach) { o.ToMelee = true; m.Cornered++; m.CornerSince = -1f; m.KiteRefAt = -1f; m.ReopenSince = -1f; m.LastMoved = false; m.Stuck = false; m.WalkSince = -1f; return o; }
+            if (i.HasMelee && !i.NoStrike && !i.NoCornerMelee && reach) { o.ToMelee = true; m.Cornered++; m.CornerSince = -1f; m.KiteRefAt = -1f; m.ReopenSince = -1f; m.LineSpotOn = false; m.LastMoved = false; m.Stuck = false; m.WalkSince = -1f; return o; }
             noWay = true;   // no melee weapon: shoot where it stands (no zigzag)
         }
-        bool gate = AllGate(t, out int shut);
+        bool gate = AllGate(t, out int shut, tg);
+        bool oneShot = OneShotFinishOk(i, tg, P);
+        if (!gate && oneShot && shut == tg) gate = true;
         bool line = tg >= 0 && t[tg].LineOpen, far = tg >= 0 && t[tg].Dist > i.ShootMax;
+        if (o.Mode != ManyMode.Stand || line || o.NearN > 0 || i.NoStrike || i.SafeRetreat || i.Reposition || m.Stuck || tg < 0)
+        {
+            m.LineSpotOn = false;
+            if (line) m.LineSeekFailAt = -99f;
+        }
         string why = tg < 0 ? "noTarget" : i.NoStrike ? "retry" : !gate ? "gate:" + t[shut].Name : !line ? "line" : far ? "far" : !i.CanShoot ? "hand" : "";
         if (o.Mode == ManyMode.Kite && !noWay)
         {
@@ -906,6 +956,8 @@ public static class AICombatMany
             o.Kited = true; m.KiteWayKind = o.WayKind; m.KiteWayDeg = o.WayDeg;   // 검수 4 사소 1: the last kite walk, for the lines of frames that do not kite
             // 중요 1: A·B by the way walked; 검수 4 중요 2: B walking AwayDir's way (narrow / back / no ground) keeps C's gate, as C walks it
             bool kiteOk = P.ManyWay == 0 || P.ManyWay == 2 && o.WayKind != 2 ? KiteShotOk(t, i.WalkEff, P, out int kw) : KiteShotOkDir(t, i.MeX, i.MeY, kx, ky, i.WalkEff, P, out kw);
+            if (!kiteOk && oneShot && kw == tg)
+                kiteOk = P.ManyWay == 0 || P.ManyWay == 2 && o.WayKind != 2 ? KiteShotOk(t, i.WalkEff, P, out _, tg) : KiteShotOkDir(t, i.MeX, i.MeY, kx, ky, i.WalkEff, P, out _, tg);
             if (why == "" && !m.Stuck && !kiteOk) why = "kite:" + t[kw].Name;   // 재검수 2 중요 1: not moving — the stand's gate (AllGate, above) alone
         }
         else if (i.NoStrike && o.NearN > 0 && !noWay) { o.MoveX = ax; o.MoveY = ay; }
@@ -920,9 +972,106 @@ public static class AICombatMany
             }
             else if (i.Reposition) m.ClearReposition();
         }
-        else if (o.Mode == ManyMode.Stand && far && i.ShootMax > 0f && o.NearN == 0 && !i.NoStrike && !i.SafeRetreat && !i.Reposition && !m.Stuck && tg >= 0)
+        else if (o.Mode == ManyMode.Stand && (far || !line) && i.ShootMax > 0f && o.NearN == 0 && !i.NoStrike && !i.SafeRetreat && !i.Reposition && !m.Stuck && tg >= 0)
         {
-            if (PickStandApproachDir(i.MeX, i.MeY, t[tg].X, t[tg].Y, t, i.G, i.ShotCost, P, out float smx, out float smy))
+            if (!line)
+            {
+                var g = i.G;
+                var shotCost = i.ShotCost;
+                var lineFromCb = i.LineFrom;
+                float meX = i.MeX, meY = i.MeY;
+                bool standCellSafe(int nx, int ny)
+                {
+                    if (g.IsDamageFloor(nx, ny)) return false;
+                    for (int k = 0; k < t.Count; k++)
+                    {
+                        float safeR = t[k].Kind == ManyKind.Unknown ? P.UnknownAvoid : Math.Max(t[k].Band, t[k].Zone);
+                        if (Dist(nx, ny, t[k].X, t[k].Y) < safeR || InArea(t[k], nx, ny, P)) return false;
+                    }
+                    return true;
+                }
+                bool standStepOk(float dx, float dy)
+                {
+                    if (g != null && g.Built)
+                    {
+                        if (!g.StepOk(meX, meY, dx, dy, P.StepLook, out _, out _, out _)) return false;
+                        if (g.IsDamageFloor(CombatGround.TileOf(meX + dx * P.StepLook), CombatGround.TileOf(meY + dy * P.StepLook))) return false;
+                    }
+                    if (shotCost != null && shotCost(dx, dy) > 0) return false;
+                    return true;
+                }
+                bool movedLine = false;
+                if (m.LineSpotOn)
+                {
+                    bool valid = m.LineSpotId == t[tg].Id
+                        && i.Now - m.LineSpotAt < P.LineSeekSeconds
+                        && Dist(meX, meY, m.LineSpotX, m.LineSpotY) > 0.4f
+                        && g != null && g.Built && g.IsOpen(m.LineSpotX, m.LineSpotY)
+                        && standCellSafe(m.LineSpotX, m.LineSpotY);
+                    if (valid)
+                    {
+                        bool stepArrived = Dist(meX, meY, m.LineSpotStepX, m.LineSpotStepY) <= 0.4f;
+                        if (!stepArrived && g.IsOpen(m.LineSpotStepX, m.LineSpotStepY) && standCellSafe(m.LineSpotStepX, m.LineSpotStepY))
+                        {
+                            float dx = m.LineSpotStepX - meX, dy = m.LineSpotStepY - meY;
+                            if (Norm(ref dx, ref dy) && standStepOk(dx, dy))
+                            {
+                                o.MoveX = dx; o.MoveY = dy; o.MoveAsIs = true;
+                                movedLine = true;
+                            }
+                        }
+                        if (!movedLine)
+                        {
+                            float dx = m.LineSpotX - meX, dy = m.LineSpotY - meY;
+                            if (Norm(ref dx, ref dy) && standStepOk(dx, dy))
+                            {
+                                m.LineSpotStepX = m.LineSpotX; m.LineSpotStepY = m.LineSpotY;
+                                o.MoveX = dx; o.MoveY = dy; o.MoveAsIs = true;
+                                movedLine = true;
+                            }
+                            else m.LineSpotOn = false;
+                        }
+                    }
+                    else m.LineSpotOn = false;
+                }
+                int meTx = CombatGround.TileOf(meX), meTy = CombatGround.TileOf(meY);
+                bool seekCooling = m.LineSeekFailTileX == meTx && m.LineSeekFailTileY == meTy && i.Now - m.LineSeekFailAt < 0.25f;
+                if (!movedLine && !m.LineSpotOn && !seekCooling && g != null && g.Built)
+                {
+                    int tid = t[tg].Id;
+                    float tx = t[tg].X, ty = t[tg].Y;
+                    Func<float, float, bool> lineFrom = lineFromCb != null
+                        ? (Func<float, float, bool>)((x, y) => lineFromCb(tid, x, y))
+                        : ((x, y) => AICombatFire.FireLine(x, y, tx, ty, (cx, cy) => g.IsLineShut(cx, cy) ? FireCell.Wall : FireCell.Clear, null, P).Open);
+                    if (AICombatFire.FindLineSpot(g, meX, meY, tx, ty, t[tg].Zone, t[tg].Band, i.ShootMax, lineFrom, P, out int sx, out int sy, out _, out int fx, out int fy, standCellSafe))
+                    {
+                        float dx = fx - meX, dy = fy - meY;
+                        int stepX = fx, stepY = fy;
+                        bool stepOk = Norm(ref dx, ref dy) && standStepOk(dx, dy);
+                        if (!stepOk && (fx != sx || fy != sy))
+                        {
+                            dx = sx - meX; dy = sy - meY;
+                            stepX = sx; stepY = sy;
+                            stepOk = Norm(ref dx, ref dy) && standStepOk(dx, dy);
+                        }
+                        if (stepOk)
+                        {
+                            m.LineSpotOn = true; m.LineSpotId = tid; m.LineSpotX = sx; m.LineSpotY = sy; m.LineSpotStepX = stepX; m.LineSpotStepY = stepY; m.LineSpotAt = i.Now;
+                            m.LineSeekFailAt = -99f;
+                            o.MoveX = dx; o.MoveY = dy; o.MoveAsIs = true;
+                            movedLine = true;
+                        }
+                    }
+                    if (!movedLine) { m.LineSeekFailAt = i.Now; m.LineSeekFailTileX = meTx; m.LineSeekFailTileY = meTy; }
+                }
+                if (!movedLine && far && PickStandApproachDir(meX, meY, t[tg].X, t[tg].Y, t, g, shotCost, P, out float smx, out float smy))
+                {
+                    o.MoveX = smx;
+                    o.MoveY = smy;
+                    o.MoveAsIs = true;
+                }
+            }
+            else if (PickStandApproachDir(i.MeX, i.MeY, t[tg].X, t[tg].Y, t, i.G, i.ShotCost, P, out float smx, out float smy))
             {
                 o.MoveX = smx;
                 o.MoveY = smy;
@@ -962,6 +1111,7 @@ public static class AICombatMany
             if (g != null && g.Built && !g.StepOk(meX, meY, cx, cy, look, out _, out _, out _)) continue;
             if (shotCost != null && shotCost(cx, cy) > 0) continue;
             float px = meX + cx * look, py = meY + cy * look;
+            if (g != null && g.Built && g.IsDamageFloor(CombatGround.TileOf(px), CombatGround.TileOf(py))) continue;
             bool safe = true;
             for (int k = 0; k < t.Count; k++)
             {
@@ -1039,6 +1189,19 @@ public static class AICombatMany
         bool window = ChargeWindow(v, cp);
         return AICombatFire.CommitShot(s, v, dist, false, lineOpen, shootMax, P, out _, out _)
             || (!cp.NeedsCapOff && window && !live && lineOpen && dist <= shootMax);
+    }
+    // Returns whether a charger threat permits firing at other targets independently of its own target shot gate.
+    public static bool ChargeGlobalShotGateOk(ChargeView v, CommitProfile cp, float dist, bool notTargetingMe, bool lineOpen, CombatScriptParams P, bool chargePassed = false)
+    {
+        float safeStart = cp != null && cp.SafeStart > 0f ? cp.SafeStart : CommitProfile.Brute.SafeStart;
+        if (v == null) return notTargetingMe || !lineOpen || dist > safeStart;
+        if (v.phase == ChargePhase.Anticipation) return !(v.aimAtMe && (lineOpen || dist <= safeStart));
+        if (v.phase == ChargePhase.Charging) return chargePassed || !(v.aimAtMe && lineOpen);
+        if (notTargetingMe || !lineOpen || dist >= safeStart) return true;
+        float earliest = v.phase == ChargePhase.Vulnerable ? v.vulnLeft + P.ChargeCooldown
+            : v.phase == ChargePhase.Recover ? v.recoverLeft + P.ChargeCooldown
+            : v.phase == ChargePhase.Ready ? v.cooldownLeft : -1f;
+        return earliest >= P.ShotLen + P.KeepShotSide + P.KeepShotPad;
     }
     // seconds until a straight shooter's next wind-up can start (the fighting body's CooldownLeft; -1 unknown). The game starts its cooldown
     // (AttackCooldownTimerCD, minCooldown~maxCooldown) once the shot's attack and end are over: in the wind-up 0 (one runs now); from the shot

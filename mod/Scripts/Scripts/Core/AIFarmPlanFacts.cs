@@ -284,6 +284,13 @@ public static class AIFarmPlanFacts
             parts.Add($"{c.Seed} {I(c.Tiles)}칸" + (c.Ground.Count > 0 ? $"(심는 바닥 {string.Join("·", c.Ground)})" : ""));
         }
         l.Add($"밭 계획 합계 {I(f.Total)}칸: " + (parts.Count > 0 ? string.Join(", ", parts) : "없음"));
+        if (f.Expand != null && f.Expand.NeedTiles > 0)
+        {
+            var ep = new List<string> { $"총 {I(f.Expand.NeedTiles)}칸 필요" };
+            if (f.Expand.PreferGrounds.Count > 0) ep.Add($"선호 바닥: [{string.Join(", ", f.Expand.PreferGrounds)}]");
+            if (!string.IsNullOrEmpty(f.Expand.Why)) ep.Add($"이유: {f.Expand.Why}");
+            l.Add("확장 요청: " + string.Join(", ", ep));
+        }
         return l;
     }
 
@@ -352,5 +359,194 @@ public static class AIFarmPlanFacts
             if (now >= BlocksWanted(c)) l.Add($"{c.Seed} {I(c.Blocks)}→{I(now)}");
         }
         return l;
+    }
+}
+
+public sealed class FarmSnapshotSeed
+{
+    public string Seed = "", Crop = "";
+    public int Bag, Chest, Planted;
+    public readonly List<string> Grounds = new List<string>();
+}
+
+public sealed class FarmSnapshotCooked
+{
+    public string Food = "", Primary = "", Secondary = "";
+    public int Rarity;
+    public bool GoldenPair;
+    public int Count;
+}
+
+/// <summary>Pure DTO serialized as the farm_snapshot payload on /v1/judge (kind: farm_plan).</summary>
+public sealed class FarmSnapshotData
+{
+    public int V = 1;
+    public string Trigger = "";
+    public readonly List<string> Members = new List<string>();
+    public int MemberCount;
+    public readonly List<string> Prefs = new List<string>();
+    public readonly List<BasePlanFarmDeepReq> DeepRequests = new List<BasePlanFarmDeepReq>();
+    public string ExpandStatus = "none";
+    public string ExpandWhy = "";
+    public int FarmRoom;
+    public bool DigOn = true;
+    public bool GroundOn = true;
+    public int MaxFixes = AIFarmBeds.MaxFixes;
+    public readonly List<string> Stations = new List<string>();
+    public readonly List<FarmSnapshotSeed> Seeds = new List<FarmSnapshotSeed>();
+    public readonly SortedDictionary<string, int> ChestItems = new SortedDictionary<string, int>(StringComparer.Ordinal);
+    public readonly List<FarmSnapshotCooked> Cooked = new List<FarmSnapshotCooked>();
+    public int UnloadedChests;
+    public readonly SortedDictionary<string, (int chest, int bag, int host)> Blocks = new SortedDictionary<string, (int chest, int bag, int host)>(StringComparer.Ordinal);
+    public readonly List<string> RegionGrounds = new List<string>();
+    public string BedMapText = "";
+    public readonly List<string> PrevWarnings = new List<string>();
+    public bool HasPrevBeds;
+    public readonly List<(FarmBed bed, int done)> PrevBeds = new List<(FarmBed bed, int done)>();
+    public BasePlanFarm PrevPlan;
+
+    static string I(int v) => v.ToString(CultureInfo.InvariantCulture);
+    static string L(long v) => v.ToString(CultureInfo.InvariantCulture);
+    static string B(bool v) => v ? "true" : "false";
+
+    public string ToJson()
+    {
+        var sb = new StringBuilder(2048);
+        sb.Append("{\"v\":").Append(I(V))
+          .Append(",\"trigger\":").Append(ExpJson.S(Trigger))
+          .Append(",\"members\":").Append(ExpJson.Arr(Members))
+          .Append(",\"member_count\":").Append(I(MemberCount))
+          .Append(",\"prefs\":").Append(ExpJson.Arr(Prefs))
+          .Append(",\"deep_requests\":[");
+        for (int i = 0; i < DeepRequests.Count; i++)
+        {
+            var r = DeepRequests[i];
+            if (i > 0) sb.Append(',');
+            sb.Append("{\"member\":").Append(ExpJson.S(r.Member))
+              .Append(",\"at\":").Append(L(r.At))
+              .Append(",\"why\":").Append(ExpJson.S(r.Why)).Append('}');
+        }
+        sb.Append("],\"expand_status\":").Append(ExpJson.S(string.IsNullOrEmpty(ExpandStatus) ? "none" : ExpandStatus))
+          .Append(",\"expand_why\":").Append(ExpJson.S(ExpandWhy))
+          .Append(",\"farm_room\":").Append(I(FarmRoom))
+          .Append(",\"dig_on\":").Append(B(DigOn))
+          .Append(",\"ground_on\":").Append(B(GroundOn))
+          .Append(",\"max_fixes\":").Append(I(MaxFixes))
+          .Append(",\"stations\":").Append(ExpJson.Arr(Stations))
+          .Append(",\"seeds\":[");
+        for (int i = 0; i < Seeds.Count; i++)
+        {
+            var s = Seeds[i];
+            if (i > 0) sb.Append(',');
+            sb.Append("{\"seed\":").Append(ExpJson.S(s.Seed))
+              .Append(",\"crop\":").Append(ExpJson.S(s.Crop))
+              .Append(",\"bag\":").Append(I(s.Bag))
+              .Append(",\"chest\":").Append(I(s.Chest))
+              .Append(",\"planted\":").Append(I(s.Planted))
+              .Append(",\"grounds\":").Append(ExpJson.Arr(s.Grounds)).Append('}');
+        }
+        sb.Append("],\"chest_items\":{");
+        bool first = true;
+        foreach (var kv in ChestItems)
+        {
+            if (kv.Value <= 0 || string.IsNullOrEmpty(kv.Key)) continue;
+            if (!first) sb.Append(',');
+            first = false;
+            sb.Append(ExpJson.S(kv.Key)).Append(':').Append(I(kv.Value));
+        }
+        sb.Append("},\"cooked\":[");
+        for (int i = 0; i < Cooked.Count; i++)
+        {
+            var c = Cooked[i];
+            if (i > 0) sb.Append(',');
+            sb.Append("{\"food\":").Append(ExpJson.S(c.Food))
+              .Append(",\"primary\":").Append(ExpJson.S(c.Primary))
+              .Append(",\"secondary\":").Append(ExpJson.S(c.Secondary))
+              .Append(",\"rarity\":").Append(I(c.Rarity))
+              .Append(",\"golden_pair\":").Append(B(c.GoldenPair))
+              .Append(",\"count\":").Append(I(c.Count)).Append('}');
+        }
+        sb.Append("],\"unloaded_chests\":").Append(I(Math.Max(0, UnloadedChests)))
+          .Append(",\"blocks\":{");
+        first = true;
+        foreach (var kv in Blocks)
+        {
+            if (string.IsNullOrEmpty(kv.Key)) continue;
+            if (!first) sb.Append(',');
+            first = false;
+            sb.Append(ExpJson.S(kv.Key)).Append(":{\"chest\":").Append(I(kv.Value.chest))
+              .Append(",\"bag\":").Append(I(kv.Value.bag))
+              .Append(",\"host\":").Append(I(kv.Value.host)).Append('}');
+        }
+        sb.Append("},\"region_grounds\":").Append(ExpJson.Arr(RegionGrounds))
+          .Append(",\"bed_map_text\":").Append(ExpJson.S(BedMapText))
+          .Append(",\"prev_warnings\":").Append(ExpJson.Arr(PrevWarnings))
+          .Append(",\"prev_plan\":");
+        if (PrevPlan == null)
+        {
+            sb.Append("null");
+        }
+        else
+        {
+            sb.Append("{\"crops\":[");
+            for (int i = 0; i < PrevPlan.Crops.Count; i++)
+            {
+                var c = PrevPlan.Crops[i];
+                if (i > 0) sb.Append(',');
+                sb.Append("{\"seed\":").Append(ExpJson.S(c.Seed)).Append(",\"tiles\":").Append(I(c.Tiles)).Append('}');
+            }
+            sb.Append("],\"keep_seeds\":").Append(ExpJson.Arr(PrevPlan.KeepSeeds))
+              .Append(",\"beds\":[");
+            if (HasPrevBeds || PrevBeds.Count > 0)
+            {
+                bool firstBed = true;
+                for (int i = 0; i < PrevBeds.Count; i++)
+                {
+                    var (bd, done) = PrevBeds[i];
+                    if (bd == null) continue;
+                    if (!firstBed) sb.Append(',');
+                    firstBed = false;
+                    sb.Append("{\"seed\":").Append(ExpJson.S(bd.Seed))
+                      .Append(",\"ground\":").Append(ExpJson.S(bd.Ground))
+                      .Append(",\"rects\":[");
+                    for (int j = 0; j < bd.Rects.Count; j++)
+                    {
+                        var q = bd.Rects[j];
+                        if (j > 0) sb.Append(',');
+                        sb.Append('[').Append(I(q.x1)).Append(',').Append(I(q.y1)).Append(',').Append(I(q.x2)).Append(',').Append(I(q.y2)).Append(']');
+                    }
+                    sb.Append("],\"done\":").Append(I(Math.Max(0, done))).Append('}');
+                }
+            }
+            else
+            {
+                for (int i = 0; i < PrevPlan.Beds.Count; i++)
+                {
+                    var bd = PrevPlan.Beds[i];
+                    if (i > 0) sb.Append(',');
+                    sb.Append("{\"seed\":").Append(ExpJson.S(bd.Seed))
+                      .Append(",\"ground\":").Append(ExpJson.S(bd.Ground))
+                      .Append(",\"rects\":[");
+                    for (int j = 0; j < bd.Rects.Count; j++)
+                    {
+                        var q = bd.Rects[j];
+                        if (j > 0) sb.Append(',');
+                        sb.Append('[').Append(I(q.x1)).Append(',').Append(I(q.y1)).Append(',').Append(I(q.x2)).Append(',').Append(I(q.y2)).Append(']');
+                    }
+                    sb.Append("]}");
+                }
+            }
+            sb.Append("],\"expand\":");
+            if (PrevPlan.Expand == null) sb.Append("null");
+            else
+            {
+                sb.Append("{\"need_tiles\":").Append(I(PrevPlan.Expand.NeedTiles))
+                  .Append(",\"prefer_grounds\":").Append(ExpJson.Arr(PrevPlan.Expand.PreferGrounds))
+                  .Append(",\"why\":").Append(ExpJson.S(PrevPlan.Expand.Why)).Append('}');
+            }
+            sb.Append(",\"why\":").Append(ExpJson.S(PrevPlan.Why)).Append('}');
+        }
+        sb.Append('}');
+        return sb.ToString();
     }
 }

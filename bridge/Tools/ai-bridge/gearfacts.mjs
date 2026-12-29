@@ -13,6 +13,7 @@ const EMPTY = () => ({
   known: false,
   hand: { item: '', slot: -1, wear: 'none', broken: false, worn: false },
   worn: [],
+  emptySlots: null,   // null: not read
   usablePicks: null,
   brokenSlots: new Set(),
   hasDamagedGear: null,
@@ -50,6 +51,7 @@ export function readGearFacts(gearFacts) {
         worn: !!x.hand.worn,
       };
       const worn = x.worn.filter((s) => typeof s === 'string' && s);
+      const emptySlots = Array.isArray(x.empty_slots) ? x.empty_slots.filter((s) => typeof s === 'string' && s) : null;
       const brokenSlots = new Set(x.broken_bag_slots.filter((n) => Number.isInteger(n)));
       const alert = {
         has: !!x.alert.has,
@@ -87,7 +89,7 @@ export function readGearFacts(gearFacts) {
       };
       const deep = isObj(x.deep) ? x.deep : null;   // for the member's deep thought only (strategy.mjs)
       const calc = isObj(x.calc) ? x.calc : null;   // for its gear calculator (gear-calc.mjs)
-      return { value: { hand, worn, usablePicks: x.usable_picks, brokenSlots, hasDamagedGear: x.has_damaged_gear, alert, repairStation, maintainOptions, maintenance, shortages, firstRepair, deep, calc } };
+      return { value: { hand, worn, emptySlots, usablePicks: x.usable_picks, brokenSlots, hasDamagedGear: x.has_damaged_gear, alert, repairStation, maintainOptions, maintenance, shortages, firstRepair, deep, calc } };
     },
   });
   return markSide('gear_facts', r.known ? { known: true, ...r.value, warning: '' } : { ...EMPTY(), warning: r.warning }, { provided: gearFacts != null });

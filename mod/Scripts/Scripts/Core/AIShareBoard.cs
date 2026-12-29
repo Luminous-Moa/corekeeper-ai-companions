@@ -48,6 +48,8 @@ public sealed class BoardMember
 {
     public string Name = ""; public int Index;
     public string Goal = "", Now = "", Waiting = "", Claims = "", Owed = "", Where = "";
+    public float X, Y;
+    public bool HasPos;
     public List<string> Builds = new List<string>();   // the base stations its plan took first (Core/AIStationIntent.cs Builds), one item each
     public List<string> Wheres = new List<string>();   // the where of every step left (the waiting plan counts, 4-2)
     public string GoalWhere = "";                      // the running goal's resolved where
@@ -960,6 +962,17 @@ public static partial class AIShareBoard
             coop);
     }
 
+    public static string FormatMemberWhere(string baseWhere, bool hasPos, float memberX, float memberY, float viewerX, float viewerY)
+    {
+        if (string.IsNullOrEmpty(baseWhere) || !hasPos || float.IsNaN(viewerX) || float.IsNaN(viewerY)
+            || float.IsInfinity(viewerX) || float.IsInfinity(viewerY) || float.IsNaN(memberX) || float.IsNaN(memberY)
+            || float.IsInfinity(memberX) || float.IsInfinity(memberY))
+            return baseWhere ?? "";
+        double dx = memberX - viewerX, dy = memberY - viewerY;
+        int d = (int)Math.Round(Math.Sqrt(dx * dx + dy * dy));
+        return $"{baseWhere}(나와 {d}칸)";
+    }
+
     public static string StationKey(string kind, int x, int y) => $"station:{kind}@{x},{y}";
     public static string ChestKey(string kind, int x, int y) => $"chest:{kind}@{x},{y}";
     public static TeamFacts BuildTeam(ShareBoard b, string me, ICollection<string> mine, float bx, float by, List<TeamSharedRow> shared, IEnumerable<TeamOwedFact> mineOwed, Func<long, string> ago, long nowMs = 0)
@@ -969,7 +982,7 @@ public static partial class AIShareBoard
     public static TeamFacts BuildTeam(ShareBoard b, string me, ICollection<string> mine, IList<ShareBase> bases, float fromX, float fromY, List<TeamSharedRow> shared, IEnumerable<TeamOwedFact> mineOwed, Func<long, string> ago, out TeamBudgetMetrics metrics, long nowMs = 0, BaseStockState stock = null, Func<string, List<string>> builds = null, IList<StockPart> parts = null, IReadOnlyDictionary<string, BaseFurnaceReportState> baseFurnaces = null, IList<CoopView> coop = null)
     {
         var members = new List<BoardMember>();
-        if (b != null) foreach (var m in b.Members.Values) if (m.Name != me) members.Add(new BoardMember { Name = m.Name, Index = m.Index, Goal = m.Goal, Now = m.Now, Builds = builds?.Invoke(m.Name) ?? new List<string>(), Waiting = m.Waiting, Claims = m.Claims, Owed = m.Owed, Where = m.Where, Wheres = m.Wheres, GoalWhere = m.GoalWhere, Ms = m.Ms });
+        if (b != null) foreach (var m in b.Members.Values) if (m.Name != me) members.Add(new BoardMember { Name = m.Name, Index = m.Index, Goal = m.Goal, Now = m.Now, Builds = builds?.Invoke(m.Name) ?? new List<string>(), Waiting = m.Waiting, Claims = m.Claims, Owed = m.Owed, Where = FormatMemberWhere(m.Where, m.HasPos, m.X, m.Y, fromX, fromY), Wheres = m.Wheres, GoalWhere = m.GoalWhere, Ms = m.Ms });
         members.Sort((p, q) => p.Index.CompareTo(q.Index));
         var rows = BaseRows(b, mine, bases, fromX, fromY, ago, me, nowMs, stock, parts, baseFurnaces);
         var sort = b?.Sort;

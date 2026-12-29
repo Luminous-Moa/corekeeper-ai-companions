@@ -8,6 +8,17 @@ public sealed class NoneScriptParams : StepScriptParams
     public float RepeatWindowSeconds = 30f;
     public int MaxDeferReobserves = 2;
     public static readonly NoneScriptParams Default = new NoneScriptParams();
+    public static NoneScriptParams For(string memberId) => CombatRetreatStepHook.Apply(memberId, Default);
+    public static NoneScriptParams For(StepScriptParams step)
+    {
+        if (step == null || ReferenceEquals(step, RetreatPolicyStore.DefaultStepParamsShared)) return Default;
+        var copy = (NoneScriptParams)Default.CloneStepBase();
+        copy.FleeHpStart = step.FleeHpStart;
+        copy.FleeHpEnd = step.FleeHpEnd;
+        copy.PotionPct = step.PotionPct;
+        copy.HitsFleeOff = step.HitsFleeOff;
+        return copy;
+    }
 }
 
 public sealed class NoneRow : StepRow
@@ -217,9 +228,10 @@ public sealed class NoneIssueState : StepScriptState
         float now = f.Now;
         bool running = !string.IsNullOrEmpty(f.RunningKey);
         float hpFrac = f.MaxHp > 0 ? f.Hp / (float)f.MaxHp : 1f;
-        float ed = Careful && !float.IsNaN(f.EnemyDistWay) ? f.EnemyDistWay : f.EnemyDist;
+        bool carefulNow = P.FleeHpStart > 0f && Careful;
+        float ed = carefulNow && !float.IsNaN(f.EnemyDistWay) ? f.EnemyDistWay : f.EnemyDist;
         bool enemyNear = ed >= 0f && ed <= (Fleeing ? P.DangerEndTiles : P.DangerTiles);
-        bool danger = enemyNear && (Careful || f.OneHitNear || Fleeing);
+        bool danger = enemyNear && (carefulNow || f.OneHitNear || Fleeing);
         bool awareNear = float.IsNaN(f.EnemyDistAware) ? enemyNear : f.EnemyDistAware >= 0f && f.EnemyDistAware <= P.DangerTiles;
         bool retreatBlocked = now < _retreatCooldownUntil;
         bool Usable(NoneRow r) => r != null && !Excluded(r.ExKey, now)
@@ -234,12 +246,14 @@ public sealed class NoneIssueState : StepScriptState
             if (wait > 0f && wait < best) { best = wait; bestWhy = reason; }
         }
 
+        float settleFoodWait = f.LastAteAgo >= 0f ? P.RecentEatSettleSeconds - f.LastAteAgo : 0f;
+        float settlePotWait = f.LastInstantPotionAteAgo >= 0f ? P.RecentEatSettleSeconds - f.LastInstantPotionAteAgo : 0f;
         if (!awareNear)
         {
+            float gapWait = Math.Max(settleFoodWait, Math.Max(P.HealEatGapSeconds - (now - LastHealEatAt), P.EatGapSeconds - (now - LastEatAt)));
             var healFoods = HealFoods(rows, Usable);
             if (healFoods.Count > 0)
             {
-                float gapWait = Math.Max(P.HealEatGapSeconds - (now - LastHealEatAt), P.EatGapSeconds - (now - LastEatAt));
                 if (gapWait > 0f && StepHealRule.Pick(healFoods, f.Hp, f.MaxHp, hpFrac, f.HotPending, f.HotLeft, P.EatHpStart, P.EatFitShare, P.HotWaitSeconds, out _, out _) >= 0)
                     Offer(gapWait, "회복 먹기 간격이 끝난 뒤 다시 관측한다");
                 if (f.HotLeft > P.HotWaitSeconds)
@@ -249,6 +263,16 @@ public sealed class NoneIssueState : StepScriptState
                     if (StepHealRule.Pick(healFoods, hpAfter, f.MaxHp, fracAfter, 0, 0f, P.EatHpStart, P.EatFitShare, P.HotWaitSeconds, out _, out _) >= 0)
                         Offer(Math.Max(f.HotLeft - P.HotWaitSeconds, Math.Max(0f, gapWait)), "진행 중인 회복이 끝난 뒤 다시 관측한다");
                 }
+            }
+            Func<NoneRow, bool> potionUsable = f.PotionCooldownLeft > 0f
+                ? (Func<NoneRow, bool>)(r => r != null && !(running && r.Key == f.RunningKey) && (!r.InHotZone || r.Kind == "retreat"))
+                : Usable;
+            if (StepHealRule.PickEmergencyPotion(rows, potionUsable, f.Hp, f.MaxHp, hpFrac, f.DotPending, f.HurtRecent, 0f, P.EatHpStart, out _, out _, P.PotionPct) >= 0)
+            {
+                float potGapWait = Math.Max(settlePotWait, P.EmergencyPotionGapSeconds - (now - LastEmergencyPotionAt));
+                float pWait = Math.Max(potGapWait, f.PotionCooldownLeft);
+                if (pWait > 0f)
+                    Offer(pWait, "비상 치유 물약 쿨다운·간격이 끝난 뒤 다시 관측한다");
             }
         }
 
@@ -262,7 +286,7 @@ public sealed class NoneIssueState : StepScriptState
             if (k >= 0)
             {
                 int e = feedFoods[k].row;
-                float eatWait = P.EatGapSeconds - (now - LastEatAt);
+                float eatWait = Math.Max(settleFoodWait, P.EatGapSeconds - (now - LastEatAt));
                 float healWait = rows[e].Heal ? P.HealEatGapSeconds - (now - LastHealEatAt) : 0f;
                 float w = Math.Max(eatWait, healWait);
                 if (w > 0f) Offer(w, "배고픔 먹기 간격이 끝난 뒤 다시 관측한다");

@@ -26,7 +26,7 @@ public static class AIExperience
         public string world;
         public World server;
         public Entity player;
-        public float lastTick = -1f, nextScan, nextSlow, nextSave;
+        public float lastTick = -1f, nextScan, nextExpTick, nextSlow, nextSave;
         public int lastDowns = -1;
         public bool hpKnown, wasDown;
         public bool firstItemScan;
@@ -548,6 +548,7 @@ public static class AIExperience
             s.failRefs.Clear();
             s.inFight = false; s.fightSpan = null; s.bosses.Clear(); s.lastDowns = -1; s.hpKnown = false; s.lastTick = -1f;
             s.server = null; s.player = Entity.Null;
+            AICombatExperience.ResetCurrent();
         }
         catch (Exception e) { AIPlayerSpikeMod.LogError("exp: reset failed", e); }
     }
@@ -1186,6 +1187,7 @@ public static class AIExperience
         else if (downs > s.lastDowns) { s.lastDowns = downs; OnDown(server, player, s, r); }
         if (s.hpKnown && s.wasDown && hp > 0) r.Event("back_up", r.Open?.run, null, "game", $"{{\"hp\":{hp}{Here()}}}");   // where it stood up
         s.hpKnown = true; s.wasDown = hp <= 0;
+        if (now >= s.nextExpTick) { s.nextExpTick = now + AICombatExperience.TickEvery; AICombatExperience.Tick(server, player, now); }
         if (now >= s.nextScan) { s.nextScan = now + 1f; ScanFight(server, player, now, s, r); }
         if (now >= s.nextSlow) { s.nextSlow = now + 2f; ScanArea(server, player, now, s, r); ScanItems(server, player, s, r); }
         if (now >= s.nextSave) { s.nextSave = now + 30f; r.SaveState(); }

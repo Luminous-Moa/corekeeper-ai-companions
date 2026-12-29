@@ -9,6 +9,8 @@ public static partial class AIPlanner
     // force: planner events go into the next report regardless of Watching mode.
     internal static long AddEventRecord(EventRecord draft, bool force = true, bool preserveGoalRev = false)
     {
+        if (draft != null && draft.Kind == EventKind.CombatEvent && draft.SubKind == (int)CombatEventKind.PlayerDown)
+            OnPlayerDownRetreatReset(draft.Unix > 0 ? draft.Unix * 1000L : DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
         if (draft == null || !AIPlanRules.EventKept(Watching, force)) return 0;
         long unix = draft.Unix > 0 ? draft.Unix : UnixNow;
         int goalRev = preserveGoalRev ? draft.GoalRev : (draft.GoalRev > 0 ? draft.GoalRev : AIBrain.GoalRevision);
@@ -67,6 +69,19 @@ public static partial class AIPlanner
         {
             string head = string.IsNullOrEmpty(text) ? "" : (text.Length > 80 ? text.Substring(0, 80) : text);
             AIPlayerSpikeMod.Log($"PLANNER: exec-obs #{seq} goalRev={goalRev} curRev={AIBrain.GoalRevision} run={run} cond={(isGoalCondition ? 1 : 0)} text='{head}'");
+        }
+    }
+
+    internal static void AddGoalBlockedObservation(string text, GoalBlockedKind blockedKind, int goalRev, int run, long obsSeq = 0)
+    {
+        var ev = blockedKind != GoalBlockedKind.None
+            ? EventRecord.ExecGoalBlocked(blockedKind, text, goalRev, UnixNow, obsSeq: obsSeq, timelineSeq: obsSeq)
+            : EventRecord.ExecObserved(text, goalRev, false, UnixNow, obsSeq: obsSeq, timelineSeq: obsSeq);
+        long seq = AddEventRecord(ev, force: false, preserveGoalRev: true);
+        if (seq > 0)
+        {
+            string head = string.IsNullOrEmpty(text) ? "" : (text.Length > 80 ? text.Substring(0, 80) : text);
+            AIPlayerSpikeMod.Log($"PLANNER: exec-obs #{seq} goalRev={goalRev} curRev={AIBrain.GoalRevision} run={run} cond=0 blocked={blockedKind} text='{head}'");
         }
     }
 

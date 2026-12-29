@@ -24,6 +24,7 @@ export function contextMeter({ tokens = 0, chars = 0, limit } = {}) {
       if (n > 0) { tokens = n; chars = 0; } else chars += sent + got;
     },
     room: (extra = 0) => roomChars(tokens, chars + extra, limit),
+    estimate: () => tokens + Math.ceil(chars * TOKENS_PER_CHAR),
   };
 }
 
@@ -137,14 +138,14 @@ export function firstJson(text) {
 // most stable prefix for prompt caching).
 // lasting: the block of lasting.mjs ("오래 가는 것"), after the search note and before the last blank line — just above
 // the lines that ask for the answer, with numberLast or without.
-export function reportTurn(b, { time = '', prefetched = '', searchNote = '', facts = '', lead = '', numberLast = false, strategy = '', lasting = '' } = {}) {
+export function reportTurn(b, { time = '', bearing = '', prefetched = '', searchNote = '', facts = '', lead = '', numberLast = false, strategy = '', lasting = '' } = {}) {
   const num = `보고 번호 ${b.report_id}, 목표 수정 번호 ${b.goal_rev}.`;
   const gear = b.report?.state?.body?.tidy_ask?.gear;
   const tidy = Array.isArray(gear) && gear.length
     ? '이번 보고에 tidy_ask가 있으니 답에 "gear"(tidy_ask.gear의 u번호마다 keep|share|unused)도 넣는다.'
     : null;
   return [
-    ...(time ? [`[보고 시각: ${time}]`, ''] : []),
+    ...(time ? [`[보고 시각: ${time}]`, ...(bearing ? [bearing] : []), ''] : (bearing ? [bearing, ''] : [])),
     ...(lead ? [lead, ''] : []),
     ...(numberLast ? [] : [num]),
     '이번 구간 보고(JSON):',

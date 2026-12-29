@@ -25,9 +25,11 @@ public static class AITileBlocker
                 _entityQuery.Dispose();
             _entityQuery = server.EntityManager.CreateEntityQuery(new EntityQueryDesc
             {
-                All = new[] { ComponentType.ReadOnly<LocalTransform>() },
-                Any = new[] { ComponentType.ReadOnly<ObjectDataCD>(), ComponentType.ReadOnly<PlayerGhost>() },
-                None = new[] { ComponentType.ReadOnly<TileCD>(), ComponentType.ReadOnly<PickUpItemCD>(), ComponentType.ReadOnly<GroundDecorationCD>() },
+                All = new[] { ComponentType.ReadOnly<LocalTransform>(), ComponentType.ReadOnly<ObjectDataCD>() },
+                // The second line never holds a tile: every seed may be planted on a player (canBePlacedOnPlayer), pets, minions and
+                // critters are passed over (PlacementHandler.CheckEntityIsBlockingPlacement), a projectile is gone before the press.
+                None = new[] { ComponentType.ReadOnly<TileCD>(), ComponentType.ReadOnly<PickUpItemCD>(), ComponentType.ReadOnly<GroundDecorationCD>(),
+                    ComponentType.ReadOnly<PlayerGhost>(), ComponentType.ReadOnly<PetCD>(), ComponentType.ReadOnly<MinionCD>(), ComponentType.ReadOnly<CritterCD>(), ComponentType.ReadOnly<ProjectileCD>() },
             });
             _queryWorld = server;
         }
@@ -39,7 +41,7 @@ public static class AITileBlocker
         _frame.Clear();
     }
 
-    // Returns a frame-cached map of in-view tiles blocked by entities (movable creatures/players, roots, static objects).
+    // Returns a frame-cached map of in-view tiles blocked by entities (cattle, enemies, mounts, roots, static objects).
     public static Dictionary<int2, TileBlockerInfo> InspectInView(World server, Entity player)
     {
         if (server == null || !server.IsCreated || player == Entity.Null)
@@ -69,34 +71,22 @@ public static class AITileBlocker
                     float3 p = posArr[i].Position;
                     if (!AIVision.CanSee(me, p.xz)) continue;
 
-                    bool isPlayerGhost = em.HasComponent<PlayerGhost>(e);
                     bool isPlantOrGrowing = em.HasComponent<PlantCD>(e) || em.HasComponent<GrowingCD>(e);
                     bool isRoot = em.HasComponent<RootCD>(e);
                     bool hasPhysicsCollider = em.HasComponent<PhysicsCollider>(e) && em.GetComponentData<PhysicsCollider>(e).IsValid;
                     bool hasPhysicsVelocity = em.HasComponent<PhysicsVelocity>(e);
                     bool hasFaction = em.HasComponent<FactionCD>(e);
-                    bool isPet = em.HasComponent<PetCD>(e);
-                    bool isCritter = em.HasComponent<CritterCD>(e);
                     bool isMovableRole = em.HasComponent<CattleCD>(e)
-                        || isPet
                         || em.HasComponent<MountCD>(e)
-                        || isCritter
                         || em.HasComponent<EnemyCD>(e);
                     bool isDestructible = em.HasComponent<DestructibleObjectCD>(e);
 
-                    ObjectInfo objInfo = null;
-                    string name = isPlayerGhost ? "동료/플레이어" : "";
-                    if (em.HasComponent<ObjectDataCD>(e))
-                    {
-                        var od = em.GetComponentData<ObjectDataCD>(e);
-                        objInfo = PugDatabase.GetObjectInfo(od.objectID, od.variation) ?? PugDatabase.GetObjectInfo(od.objectID, 0);
-                        if (!isPlayerGhost && od.objectID != ObjectID.None)
-                            name = od.objectID.ToString();
-                    }
+                    var od = em.GetComponentData<ObjectDataCD>(e);
+                    var objInfo = PugDatabase.GetObjectInfo(od.objectID, od.variation) ?? PugDatabase.GetObjectInfo(od.objectID, 0);
+                    string name = od.objectID != ObjectID.None ? od.objectID.ToString() : "";
                     bool isPlaceablePrefab = objInfo != null && objInfo.objectType == ObjectType.PlaceablePrefab;
 
                     var kind = AITileBlockerRules.ClassifyEntity(
-                        isPlayerGhost: isPlayerGhost,
                         isPlantOrGrowing: isPlantOrGrowing,
                         isRoot: isRoot,
                         hasPhysicsCollider: hasPhysicsCollider,
@@ -107,9 +97,8 @@ public static class AITileBlocker
                         isDestructible: isDestructible);
                     if (kind == TileBlockerKind.None) continue;
 
-                    bool seederExempt = isPlayerGhost || isCritter || isPet;
                     AIObjects.FootprintOf(em, e, p, objInfo, out int2 baseT, out int2 size);
-                    var info = TileBlockerInfo.Of(kind, name, isSeederExempt: seederExempt);
+                    var info = TileBlockerInfo.Of(kind, name);
                     int prio = AITileBlockerRules.Priority(kind);
                     for (int x = 0; x < size.x; x++)
                     {
@@ -117,8 +106,6 @@ public static class AITileBlocker
                         {
                             var t = baseT + new int2(x, y);
                             if (!map.TryGetValue(t, out var prev) || prio > AITileBlockerRules.Priority(prev.Kind))
-                                map[t] = info;
-                            else if (prio == AITileBlockerRules.Priority(prev.Kind) && prev.IsSeederExempt && !info.IsSeederExempt)
                                 map[t] = info;
                         }
                     }
@@ -182,7 +169,6 @@ public static class AITileBlocker
         Entity player,
         List<int2> targets,
         string act,
-        bool useSeeder,
         out List<int2> blockedTiles,
         out string summary)
     {
@@ -197,7 +183,6 @@ public static class AITileBlocker
             targets,
             t => map.TryGetValue(t, out var info) ? info : TileBlockerInfo.None,
             act,
-            useSeeder,
             out blockedTiles,
             out summary);
     }

@@ -17,7 +17,11 @@ public sealed class CombatGround
     // own: the open / closed answer of a cell (StepOk, FreeRun) is the same as before, the jump body weighs a slow cell
     readonly bool[] _slow, _slowTmp;
     readonly bool[] _shut, _shutTmp;
+    readonly bool[] _dmgFloor, _dmgFloorTmp;
     public int SlowCount { get; private set; }
+    public int DamageFloorCount { get; private set; }
+
+    public delegate void CellReader(int tx, int ty, out byte cell, out bool slow, out bool lineShut, out bool damageFloor);
 
     public CombatGround(int half = 7)
     {
@@ -29,6 +33,8 @@ public sealed class CombatGround
         _slowTmp = new bool[_n * _n];
         _shut = new bool[_n * _n];
         _shutTmp = new bool[_n * _n];
+        _dmgFloor = new bool[_n * _n];
+        _dmgFloorTmp = new bool[_n * _n];
     }
 
     public static int TileOf(float v) => (int)Math.Round(v);
@@ -39,9 +45,9 @@ public sealed class CombatGround
 
     // cell(x, y) gives Open / Tile / Object / Door for one tile. A read that throws leaves the map as it was (no half-filled
     // map) and the exception goes on to the caller, who calls Failed.
-    public void Build(float x, float y, float now, Func<int, int, byte> cell, Func<int, int, bool> slow = null, Func<int, int, bool> lineShut = null)
+    public void Build(float x, float y, float now, Func<int, int, byte> cell, Func<int, int, bool> slow = null, Func<int, int, bool> lineShut = null, Func<int, int, bool> damageFloor = null)
     {
-        int cx = TileOf(x), cy = TileOf(y), ns = 0;
+        int cx = TileOf(x), cy = TileOf(y), ns = 0, nd = 0;
         for (int j = 0; j < _n; j++)
             for (int i = 0; i < _n; i++)
             {
@@ -52,8 +58,39 @@ public sealed class CombatGround
                 bool s = slow != null && c == Open && slow(tx, ty);
                 _slowTmp[idx] = s; if (s) ns++;
                 _shutTmp[idx] = c != Open && (lineShut == null || c == Object || c == Door || lineShut(tx, ty));
+                bool d = damageFloor != null && c == Open && damageFloor(tx, ty);
+                _dmgFloorTmp[idx] = d; if (d) nd++;
             }
-        Array.Copy(_tmp, _c, _c.Length); Array.Copy(_slowTmp, _slow, _slow.Length); Array.Copy(_shutTmp, _shut, _shut.Length); SlowCount = ns;
+        Array.Copy(_tmp, _c, _c.Length);
+        Array.Copy(_slowTmp, _slow, _slow.Length);
+        Array.Copy(_shutTmp, _shut, _shut.Length);
+        Array.Copy(_dmgFloorTmp, _dmgFloor, _dmgFloor.Length);
+        SlowCount = ns; DamageFloorCount = nd;
+        Cx = cx; Cy = cy; At = now; Built = true; Builds++; LastFailed = false;
+    }
+
+    // Single-pass build reading cell walkability, slow, line-of-sight block, and damage floor in one callback per tile.
+    public void Build(float x, float y, float now, CellReader readCell)
+    {
+        int cx = TileOf(x), cy = TileOf(y), ns = 0, nd = 0;
+        for (int j = 0; j < _n; j++)
+            for (int i = 0; i < _n; i++)
+            {
+                int tx = cx - Half + i, ty = cy - Half + j;
+                int idx = j * _n + i;
+                readCell(tx, ty, out byte c, out bool s, out bool sh, out bool d);
+                _tmp[idx] = c;
+                bool isSlow = c == Open && s;
+                _slowTmp[idx] = isSlow; if (isSlow) ns++;
+                _shutTmp[idx] = c != Open && (c == Object || c == Door || sh);
+                bool isDmg = c == Open && d;
+                _dmgFloorTmp[idx] = isDmg; if (isDmg) nd++;
+            }
+        Array.Copy(_tmp, _c, _c.Length);
+        Array.Copy(_slowTmp, _slow, _slow.Length);
+        Array.Copy(_shutTmp, _shut, _shut.Length);
+        Array.Copy(_dmgFloorTmp, _dmgFloor, _dmgFloor.Length);
+        SlowCount = ns; DamageFloorCount = nd;
         Cx = cx; Cy = cy; At = now; Built = true; Builds++; LastFailed = false;
     }
     // a read failed: not tried again before the next period (not on every frame); what was read before stays in use
@@ -83,6 +120,14 @@ public sealed class CombatGround
         return _slow[j * _n + i];
     }
     public bool IsSlowAt(float x, float y) => IsSlow(TileOf(x), TileOf(y));
+    // Returns whether an open tile inflicts step damage (acid slime, fire/burning floor); false outside the grid.
+    public bool IsDamageFloor(int tx, int ty)
+    {
+        int i = tx - Cx + Half, j = ty - Cy + Half;
+        if (!Built || i < 0 || j < 0 || i >= _n || j >= _n) return false;
+        return _dmgFloor[j * _n + i];
+    }
+    public bool IsDamageFloorAt(float x, float y) => IsDamageFloor(TileOf(x), TileOf(y));
     public int OpenCount { get { int n = 0; if (Built) foreach (byte b in _c) if (b == Open) n++; return n; } }
 
     // A step from (x, y) along (dx, dy): the tile `look` ahead must be open; staying on my own tile is always fine (the same

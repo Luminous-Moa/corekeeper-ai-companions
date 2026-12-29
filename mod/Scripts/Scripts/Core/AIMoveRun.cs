@@ -130,12 +130,14 @@ public sealed class MoveRunParams : MoveScriptParams
     public float PeerGraveWaitMaxSeconds = 18f;
     public float PeerGraveWaitCooldownSeconds = 60f;
     public float PeerGraveWaitMaxDist = 18f;
+    public float MoveGraveMaxDist = 8f;
+    public float GraveHazardCancelCooldownSeconds = 30f;
     public float FarSearchWaitSeconds = 10f;   // the search for a far destination is stood for this long before a known exit is walked to
     public float FarNearWaitSeconds = 15f;     // the near ground still looked at, or left out for a while, is waited for this long before a far walk
     public float FarGainTiles = 2f;            // progress of a far walk: its steps left fewer by more than this than ever before on it
     public MoveRunParams Clone() => (MoveRunParams)MemberwiseClone();
     public static readonly MoveRunParams Default = new MoveRunParams();
-    public static MoveRunParams For(string memberId) => Default;
+    public static MoveRunParams For(string memberId) => CombatRetreatStepHook.Apply(memberId, Default);
 }
 
 public sealed class MoveRunFacts : MoveFacts
@@ -177,6 +179,13 @@ public sealed class MoveRunFacts : MoveFacts
     public string PeerGraveLabel = "";
     public bool SelfOpeningOwnGrave;
     public FarMoveFacts Far;           // the far exploration (an exploration step only; null: none)
+    public DestGlobalFacts DestFar;    // the global walk-only destination search snapshot (null: inactive)
+    public FightSpotParams FightSpotParams;
+    public MoveTacticBlock ActiveMoveTacticBlock;
+    public float MoveTacticBlockStartedAt = -1f;
+    public bool MoveTacticInFlight;
+    public string MoveTacticBouncedKey = "";
+    public bool RunningRouteHasDamageFloor;
 }
 
 // 검수 4 K1: a row of the move rules' own. Explosive: a dig (not the map verdict's) whose planned way breaks an explosive wall —
@@ -198,6 +207,10 @@ public sealed class MoveRunRow : MoveRow
     public bool HostWatchWait;
     public bool OwnGrave;
     public bool BossStand;
+    public bool DestFar;
+    public bool DestFarFrontier;
+    public int DestFarGoalX, DestFarGoalY;
+    public int DestDamageFloorTiles;
 }
 
 // One held halt as a look dealt with it — its kind, whose run, dealt with after time away (Late), digging first set
@@ -301,6 +314,9 @@ public sealed class MoveRunPick : MovePick
     public string DestRest = "";       // the known way to the destination left out for a while (its key, why, seconds left; "" none)
     public DestState DestState;
     public bool DestRowExcluded;
+    public bool WallCapStalled;
+    public bool OscillationOrHeadLostImminent;
+    public bool MoveTacticReplan;
     public bool DestRestWait => DestState != null && DestState.Kind == DestStateKind.Resting;
     public string DestRestKey => DestState != null ? DestState.RestKey : "";
     public float DestRestUntil => DestState != null ? DestState.RestUntil : 0f;
@@ -318,10 +334,12 @@ public sealed class MoveRunPick : MovePick
     public bool BlindPendingTimedOut;
     public bool FarWanted;             // a far destination is wanted: the wiring searches, asks and picks
     public bool FarWaiting;            // … and the body stands for it
+    public bool DestFarWaiting;        // stands briefly while the global walk-only destination search finishes
     public string FarOff = "";         // why the held far destination is let go ("" it is not)
     public bool FarShut;               // the far destination picked is left out for a danger on the way there: another is picked
     public bool FarZero, FarZoneShut;  // nothing far either: none reached / only the danger zones in the way
     public List<(int x, int y)> FarExits;   // a far walk was picked: the new exits known now, those left out too
+    public int SaySpotId = -1;         // fled spot id announced by Way.TakeSay in this decision (-1 none)
 }
 
 // 사용자 결정 2026-11-14 (바꿈 2): the one bag sort after a grave's recovery and putting back what it took out of the hotbar.
@@ -406,7 +424,20 @@ public sealed class MoveRunState : MoveScriptState
     public const string CatDest = "dest", TidyKeyHead = "bagtidy:";
     public const string CatFollow = "follow", CatFollowBlock = "follow_block", CatFollowGrave = "follow_grave";
     public const string CatFar = "far", FarKeyHead = "far:";
+    public const string DestFarKeyHead = "destfar:";
     public static bool IsFarKey(string key) => !string.IsNullOrEmpty(key) && key.StartsWith(FarKeyHead, StringComparison.Ordinal);
+    public static bool IsDestFarKey(string key) => !string.IsNullOrEmpty(key) && key.StartsWith(DestFarKeyHead, StringComparison.Ordinal);
+    public static bool TryParseDestFarTile(string key, out int x, out int y)
+    {
+        x = 0; y = 0;
+        if (!IsDestFarKey(key)) return false;
+        string tail = key.Substring(DestFarKeyHead.Length);
+        int colon = tail.IndexOf(':');
+        if (colon >= 0) tail = tail.Substring(0, colon);
+        int comma = tail.IndexOf(',');
+        if (comma <= 0 || comma >= tail.Length - 1) return false;
+        return int.TryParse(tail.Substring(0, comma), out x) && int.TryParse(tail.Substring(comma + 1), out y);
+    }
     public static bool IsDest(GoalKind k) => k == GoalKind.Goto || k == GoalKind.Home || k == GoalKind.Grave || k == GoalKind.Hunt;
     public static string StepWord(GoalKind k) => k == GoalKind.Goto ? "가기" : k == GoalKind.Home ? "귀환" : k == GoalKind.Grave ? "무덤" : k == GoalKind.Hunt ? "사냥" : k == GoalKind.Follow ? "따라가기" : "탐험";
     // A running walk the build makes for a destination (AIPlaces Go / AIBase home walk / grave WalkTo).
@@ -435,7 +466,33 @@ public sealed class MoveRunState : MoveScriptState
         return rem;
     }
     public static bool IsDangerWaitRule(string rule) => rule == RuleDangerWait || rule == "M-따라가기위험대기";
+    public static bool IsStallOrWaitRule(string rule)
+        => string.IsNullOrEmpty(rule)
+            || rule == "M-기다림"
+            || rule == "M-할일없음"
+            || rule == "M-탐색멈춤"
+            || rule == "M-위험바닥무덤중단"
+            || IsDangerWaitRule(rule);
     public const float DestTakeoverMatchTiles = 6f;
+    static bool DestFarMatches(MoveRunFacts f, IList<MoveRow> rows, bool allowSearching = false)
+    {
+        if (!IsDestFarKey(f.RunningKey)) return false;
+        if (allowSearching && f.DestFar != null && f.DestFar.Kind == DestGlobalKind.Searching) return true;
+        for (int i = 0; i < rows.Count; i++)
+            if (rows[i] is MoveRunRow d && d.DestFar && d.Key == f.RunningKey) return true;
+        if (f.DestFar != null
+            && (f.DestFar.Kind == DestGlobalKind.Direct || f.DestFar.Kind == DestGlobalKind.Frontier)
+            && DestGlobalRules.KeyOf(f.DestFar.EndX, f.DestFar.EndY) == f.RunningKey)
+            return true;
+        if (f.HasDest && (f.DestFar == null || !f.DestFar.IsFrontier)
+            && TryParseDestFarTile(f.RunningKey, out int rx, out int ry))
+        {
+            float tol = (f.Step == GoalKind.Follow || f.Step == GoalKind.Hunt) && !f.WorkApproach
+                ? HuntDestSwitchTiles : DestTakeoverMatchTiles;
+            return Tiles(rx, ry, f.DestX, f.DestY) < tol;
+        }
+        return false;
+    }
     static bool DestWalkMatches(MoveRunFacts f, IList<MoveRow> rows)
     {
         if (!DestWalkKey(f.RunningKey)) return false;
@@ -474,7 +531,7 @@ public sealed class MoveRunState : MoveScriptState
         }
         return !hasDestWalk && IsHuntWaitKey(f.RunningKey);
     }
-    static bool MovingDestShifted(MoveRunFacts f, IList<MoveRow> rows, Func<MoveRow, bool> usable)
+    bool MovingDestShifted(MoveRunFacts f, IList<MoveRow> rows, Func<MoveRow, bool> usable)
     {
         if ((f.Step != GoalKind.Hunt && f.Step != GoalKind.Follow) || f.WorkApproach) return false;
         if (f.Step == GoalKind.Hunt && IsHuntWaitKey(f.RunningKey))
@@ -483,7 +540,19 @@ public sealed class MoveRunState : MoveScriptState
                 if (rows[i] is MoveRunRow d && d.Dest && usable(d)) return true;
             return false;
         }
-        if (!TryParseDigTile(f.RunningKey, out int rx, out int ry)) return false;
+        int rx, ry;
+        if (IsDestFarKey(f.RunningKey))
+        {
+            if (_commitDestFarFrontier || (f.DestFar != null && (f.DestFar.IsFrontier || f.DestFar.Kind == DestGlobalKind.Searching)))
+            {
+                if (!f.HasDest) return false;
+                if (_commitHasDestFarGoal)
+                    return Tiles(_commitDestFarGoalX, _commitDestFarGoalY, f.DestX, f.DestY) >= HuntDestSwitchTiles;
+                return false;
+            }
+            if (!TryParseDestFarTile(f.RunningKey, out rx, out ry)) return false;
+        }
+        else if (!TryParseDigTile(f.RunningKey, out rx, out ry)) return false;
         if (f.HasDest && Tiles(rx, ry, f.DestX, f.DestY) >= HuntDestSwitchTiles) return true;
         for (int i = 0; i < rows.Count; i++)
         {
@@ -540,34 +609,37 @@ public sealed class MoveRunState : MoveScriptState
 
     // True when visible follow cannot proceed via FollowSkill/PathBlocker and is not resting on its first failure.
     bool FollowVisibleNeedsDest(IList<MoveRow> rows, MoveRunFacts f, float now, MoveRunParams P)
+        => FollowVisibleNeedsDest(rows, f.HostVisible, f.HostKey, f.RunningKey, f.DestWalkOnly, now, P);
+
+    public bool FollowVisibleNeedsDest(IList<MoveRow> rows, bool hostVisible, string hostKey, string runningKey, bool destWalkOnly, float now, MoveRunParams P)
     {
-        if (!f.HostVisible) return true;
-        bool running = !string.IsNullOrEmpty(f.RunningKey);
-        if (running && !string.IsNullOrEmpty(f.HostKey) && f.RunningKey == f.HostKey) return false;
-        if (running && f.RunningKey == CommitRunKey && CommitCat == CatFollowBlock) return false;
-        if (running && f.RunningKey == CommitRunKey && (CommitCat == CatDest || CommitCat == CatExplore)) return true;
+        if (!hostVisible) return true;
+        bool running = !string.IsNullOrEmpty(runningKey);
+        if (running && !string.IsNullOrEmpty(hostKey) && runningKey == hostKey) return false;
+        if (running && runningKey == CommitRunKey && CommitCat == CatFollowBlock) return false;
+        if (running && runningKey == CommitRunKey && (CommitCat == CatDest || CommitCat == CatExplore)) return true;
         bool hasUsableDest = false;
         bool hasRestingDirect = false;
         bool capped = _followVisibleFails >= P.FollowVisibleMaxFails;
         for (int i = 0; i < rows.Count; i++)
         {
             if (!(rows[i] is MoveRunRow r)) continue;
-            if (r.FollowHost && r.Key == f.HostKey)
+            if (r.FollowHost && r.Key == hostKey)
             {
                 bool wayLost = r.WayLost && r.Key != _followWayLostReleasedKey;
                 bool excl = Excluded(r.ExKey, now);
-                if (!capped && !wayLost && !excl && !(running && r.Key == f.RunningKey)) return false;
+                if (!capped && !wayLost && !excl && !(running && r.Key == runningKey)) return false;
                 if (!capped && TryGetDefer(r.ExKey, now, out var fex) && (fex.Kind == DeferKind.FollowFail || fex.Kind == DeferKind.FailRest))
                     hasRestingDirect = true;
             }
             else if (r.PathBlocker)
             {
                 bool excl = Excluded(r.ExKey, now);
-                if (!r.Explosive && !excl && !(running && r.Key == f.RunningKey)) return false;
+                if (!r.Explosive && !excl && !(running && r.Key == runningKey)) return false;
                 if (!capped && TryGetDefer(r.ExKey, now, out var bex) && (bex.Kind == DeferKind.FollowFail || bex.Kind == DeferKind.FailRest))
                     hasRestingDirect = true;
             }
-            else if (r.Dest && !r.Explosive && !(f.DestWalkOnly && !r.WalkOnly) && !Excluded(r.ExKey, now) && !(running && r.Key == f.RunningKey))
+            else if (r.Dest && !r.Explosive && !(destWalkOnly && !r.WalkOnly) && !Excluded(r.ExKey, now) && !(running && r.Key == runningKey))
             {
                 hasUsableDest = true;
             }
@@ -681,18 +753,21 @@ public sealed class MoveRunState : MoveScriptState
         }
         if (f.Step == GoalKind.Follow) return "";
         if (Way.FledSpots.Count == 0) return "";
+        var fp = f.FightSpotParams ?? FightSpotParams.Default;
         bool isExploreDig = r.Kind == "dig" && !(r is MoveRunRow mr0 && mr0.Dest);
         if (r.Kind == "explore" || r.Kind == "travel_turn" || r.Kind == "farwalk" || isExploreDig)
         {
             var v = readOnly
-                ? Way.PeekFled(WayChooser.Code, dest, f.X, f.Y, r.X, r.Y, gate, now, FightSpotParams.Default, out string why, r.Route)
-                : Way.AskFled(WayChooser.Code, dest, f.X, f.Y, r.X, r.Y, gate, now, FightSpotParams.Default, out why, r.Route);
+                ? Way.PeekFled(WayChooser.Code, dest, f.X, f.Y, r.X, r.Y, gate, now, fp, out string why, r.Route)
+                : Way.AskFled(WayChooser.Code, dest, f.X, f.Y, r.X, r.Y, gate, now, fp, out why, r.Route);
             return v.Skip ? why : "";
         }
         if (f.Step == GoalKind.Hunt) return "";
-        if (r is MoveRunRow mr && (mr.Dest || mr.OwnGrave || mr.PathBlocker || r.Kind == "grave"))
+        if (r is MoveRunRow mr && (mr.Dest || mr.DestFar || mr.OwnGrave || mr.PathBlocker || r.Kind == "grave"))
         {
-            if (Way.PeekDanger(f.X, f.Y, r.X, r.Y, gate, now, FightSpotParams.Default, out string dwhy, out var dspot, r.Route))
+            float tx = mr.DestFar ? mr.DestFarGoalX : r.X;
+            float ty = mr.DestFar ? mr.DestFarGoalY : r.Y;
+            if (Way.PeekDanger(f.X, f.Y, tx, ty, gate, now, fp, out string dwhy, out var dspot, r.Route))
             {
                 if (dspot != null) spotId = dspot.Id;
                 return dwhy;
@@ -726,7 +801,23 @@ public sealed class MoveRunState : MoveScriptState
             break;
         }
         // 검수 1 K1: while the walk runs its rows are not built — the plan the running walk follows says it (TunnelSkill)
-        if (plan < 0 && f.WalkLeft >= 0) plan = f.WalkLeft;
+        if (plan < 0 && f.WalkLeft >= 0)
+        {
+            if (IsDestFarKey(f.RunningKey))
+            {
+                if (_destFarLeftKey != f.RunningKey) { _destFarLeftKey = f.RunningKey ?? ""; _destFarLeft = f.WalkLeft; }
+                else if (f.WalkLeft < _destFarLeft - P.ArriveGainTiles) { _destFarLeft = f.WalkLeft; better = true; }
+            }
+            else
+            {
+                _destFarLeftKey = "";
+                plan = f.WalkLeft;
+            }
+        }
+        else if (!IsDestFarKey(f.RunningKey))
+        {
+            _destFarLeftKey = "";
+        }
         if (walls < 0 && f.WalkWallsLeft >= 0) walls = f.WalkWallsLeft;
         if (plan >= 0) { if (_destPlan < 0) _destPlan = plan; else if (plan < _destPlan - P.ArriveGainTiles) { better = true; _destPlan = plan; } }
         if (walls >= 0) { if (_destWalls < 0) _destWalls = walls; else if (walls < _destWalls) { better = true; _destWalls = walls; } }
@@ -738,6 +829,7 @@ public sealed class MoveRunState : MoveScriptState
         return better;
     }
     int _destMined = -1; string _destMinedKey = "";
+    int _destFarLeft = -1; string _destFarLeftKey = "";
     readonly RestNotifyGate _destRestGate = new RestNotifyGate();
     // 사용자 결정 2026-11-15 (MoveRunParams.DriftTiles): the nearest the body came to this destination, the line now, the crossing
     // and its fact not said yet; the target of the exploration the script took (its new ground, else its gate)
@@ -751,8 +843,8 @@ public sealed class MoveRunState : MoveScriptState
     public static readonly string DigRange = $"지도 판정(본 땅까지 벽 {AIExploreJudge.DigMaxWalls}개·걸음 포함 {AIExploreJudge.DigMaxSteps}칸 안)으로 ";
     // the far walk: since when nothing near was to be picked / the search was stood for / a danger on the way was waited for (-1: not); the walk's fewest steps left so far
     float _farWaitSince = -1f, _farSearchSince = -1f, _farHotSince = -1f; int _farLeft; string _farLeftKey = "";
-    public int BlindDigs; bool _commitBlind, _commitDigWallMass, _commitFenceOk; float _commitEstSec = -1f, _digWaitSince = -1f, _blindWaitSince = -1f;
-    public override void ClearCommit() { base.ClearCommit(); _commitHasT = false; _commitBlind = false; _commitDigWallMass = false; _commitEstSec = -1f; _commitFenceOk = false; }
+    public int BlindDigs; bool _commitBlind, _commitDigWallMass, _commitFenceOk, _commitDestFarFrontier, _commitHasDestFarGoal; float _commitDestFarGoalX, _commitDestFarGoalY; float _commitEstSec = -1f, _digWaitSince = -1f, _blindWaitSince = -1f;
+    public override void ClearCommit() { base.ClearCommit(); _commitHasT = false; _commitBlind = false; _commitDigWallMass = false; _commitEstSec = -1f; _commitFenceOk = false; _commitDestFarFrontier = false; _commitHasDestFarGoal = false; }
     static (float x, float y) RowTarget(MoveRow r) => r.HasFrontier ? (r.FX, r.FY) : (r.X, r.Y);
     bool Fenced(float tx, float ty, MoveRunFacts f, MoveRunParams P)
     {
@@ -775,7 +867,7 @@ public sealed class MoveRunState : MoveScriptState
     bool ExploreUsable(MoveRow r, Func<MoveRow, bool> usable, bool dest, MoveRunFacts f, MoveRunParams P) => usable(r) && !(dest && DriftAway(r, f, P));
     bool NewExitPickable(MoveRow r, Func<MoveRow, bool> usable, bool dest, MoveRunFacts f, MoveRunParams P)
         => (r.Kind == "explore" || r.Kind == "travel_turn") && !r.Entrance && r.ExitMark == AIExploreJudge.ExitNew && ExploreUsable(r, usable, dest, f, P)
-           && !BackToGivenUp(r, f.Now, P, out _);
+           && (f.RelaxDetourDry || !BackToGivenUp(r, f.Now, P, out _));
     string DriftLook(MoveRunFacts f, MoveRunParams P, bool isFollow = false)
     {
         if (P.DriftTiles <= 0f || !f.HasDest) return "";
@@ -826,10 +918,10 @@ public sealed class MoveRunState : MoveScriptState
         return sp.Length == 2 && int.TryParse(sp[0], out int x) && int.TryParse(sp[1], out int y) ? ExKeyOf("explore", runKey, x, y) : null;
     }
 
-    // Returns destination tile and commit key when this state holds a valid destination commit for runKey.
+    // Returns destination tile and commit key when this state holds a valid non-frontier destination commit for runKey.
     public bool TryGetDestInfo(string runKey, out int x, out int y, out string commitKey)
     {
-        if (!string.IsNullOrEmpty(runKey) && CommitRunKey == runKey && CommitCat == CatDest && _destT)
+        if (!string.IsNullOrEmpty(runKey) && CommitRunKey == runKey && CommitCat == CatDest && _destT && !_commitDestFarFrontier)
         {
             x = _destTX; y = _destTY; commitKey = CommitKey ?? "";
             return true;
@@ -838,12 +930,152 @@ public sealed class MoveRunState : MoveScriptState
         return false;
     }
 
-    // Handles a finished skill commit: exploration drops its head and marks blind digs; follow and other commits defer locally.
-    public void NoteEnd(WalkEnd e, int status, float now, MoveRunParams P)
+    public Dictionary<string, float> GraveHazardCooldowns;
+
+    public bool IsGraveHazardCooling(string exKey, float now)
+        => MoveScriptState.IsGraveHazardCooling(GraveHazardCooldowns, exKey, now);
+
+    public const float ExitHazardCooldownSeconds = 12f;
+    public const float HazardBounceWindowSeconds = 20f;
+    public const float HazardBounceClearDistTiles = 4f;
+    public const float HazardBounceClearQuietSeconds = 4f;
+    private const int HazardHitCap = 16;
+
+    private struct HazardHit
+    {
+        public float Time;
+        public string ExKey;
+        public float GateX, GateY;
+    }
+
+    private readonly List<HazardHit> _hazardExitHits = new List<HazardHit>(HazardHitCap);
+    private readonly List<float> _hazardPathHits = new List<float>(HazardHitCap);
+    private string _lastBouncedExitKey = "";
+    private float _lastBouncedExitAt = -999f;
+    private float _lastBouncedGateX, _lastBouncedGateY;
+    private bool _hasLastBouncedGate;
+    private float _lastPathBounceAt = -999f;
+    private float _lastPathBounceX, _lastPathBounceY;
+    private bool _hasLastPathBounce;
+    private string _skipExitAppliedKey = "";
+    private float _skipExitAppliedStart = -1f;
+
+    public int HazardExitBounceCount(float now, out float windowSec, out string latestKey)
+    {
+        latestKey = "";
+        windowSec = 0f;
+        float minT = float.MaxValue;
+        int count = 0;
+        for (int i = _hazardExitHits.Count - 1; i >= 0; i--)
+        {
+            var h = _hazardExitHits[i];
+            if (now - h.Time > HazardBounceWindowSeconds) break;
+            if (latestKey == "") latestKey = h.ExKey ?? "";
+            if (h.ExKey == latestKey)
+            {
+                count++;
+                if (h.Time < minT) minT = h.Time;
+            }
+        }
+        if (count > 0 && minT < float.MaxValue) windowSec = Math.Max(0f, now - minT);
+        return count;
+    }
+
+    public int HazardPathBounceCount(float now, out float windowSec)
+    {
+        windowSec = 0f;
+        float minT = float.MaxValue;
+        int count = 0;
+        for (int i = _hazardPathHits.Count - 1; i >= 0; i--)
+        {
+            float t = _hazardPathHits[i];
+            if (now - t > HazardBounceWindowSeconds) break;
+            count++;
+            if (t < minT) minT = t;
+        }
+        if (count > 0 && minT < float.MaxValue) windowSec = Math.Max(0f, now - minT);
+        return count;
+    }
+
+    public string LatestBouncedExitKey(float now)
+        => now - _lastBouncedExitAt <= HazardBounceWindowSeconds ? _lastBouncedExitKey : "";
+
+    private void RecordHazardExitHit(string exKey, float gx, float gy, float now)
+    {
+        for (int i = _hazardExitHits.Count - 1; i >= 0; i--)
+            if (now - _hazardExitHits[i].Time > HazardBounceWindowSeconds) _hazardExitHits.RemoveAt(i);
+        if (_hazardExitHits.Count >= HazardHitCap) _hazardExitHits.RemoveAt(0);
+        _hazardExitHits.Add(new HazardHit { Time = now, ExKey = exKey, GateX = gx, GateY = gy });
+        _lastBouncedExitKey = exKey;
+        _lastBouncedExitAt = now;
+        _lastBouncedGateX = gx;
+        _lastBouncedGateY = gy;
+        _hasLastBouncedGate = true;
+    }
+
+    private void RecordHazardPathHit(float bx, float by, float now)
+    {
+        for (int i = _hazardPathHits.Count - 1; i >= 0; i--)
+            if (now - _hazardPathHits[i] > HazardBounceWindowSeconds) _hazardPathHits.RemoveAt(i);
+        if (_hazardPathHits.Count >= HazardHitCap) _hazardPathHits.RemoveAt(0);
+        _hazardPathHits.Add(now);
+        _lastPathBounceAt = now;
+        _lastPathBounceX = bx;
+        _lastPathBounceY = by;
+        _hasLastPathBounce = true;
+    }
+
+    public void PruneHazardHits(float now, float bodyX, float bodyY)
+    {
+        for (int i = _hazardExitHits.Count - 1; i >= 0; i--)
+            if (now - _hazardExitHits[i].Time > HazardBounceWindowSeconds) _hazardExitHits.RemoveAt(i);
+        for (int i = _hazardPathHits.Count - 1; i >= 0; i--)
+            if (now - _hazardPathHits[i] > HazardBounceWindowSeconds) _hazardPathHits.RemoveAt(i);
+        if (_hasLastBouncedGate && now - _lastBouncedExitAt >= HazardBounceClearQuietSeconds
+            && Tiles(bodyX, bodyY, _lastBouncedGateX, _lastBouncedGateY) >= HazardBounceClearDistTiles)
+        {
+            _hazardExitHits.Clear();
+            _lastBouncedExitKey = "";
+            _lastBouncedExitAt = -999f;
+            _hasLastBouncedGate = false;
+        }
+        if (_hasLastPathBounce && now - _lastPathBounceAt >= HazardBounceClearQuietSeconds
+            && Tiles(bodyX, bodyY, _lastPathBounceX, _lastPathBounceY) >= HazardBounceClearDistTiles)
+        {
+            _hazardPathHits.Clear();
+            _lastPathBounceAt = -999f;
+            _hasLastPathBounce = false;
+        }
+    }
+
+    // Handles a finished skill commit: records hazard cancellations before CommitRunKey filtering, then updates commit state.
+    public void NoteEnd(WalkEnd e, int status, float now, MoveRunParams P, bool hazardCancelled = false, bool isTravel = false, bool isTunnel = false, bool inBase = false)
     {
         string runKey = e?.RunKey, reason = e?.Reason ?? "";
+        if (status == 2 && hazardCancelled)
+        {
+            if (isTravel)
+            {
+                string exKey = !string.IsNullOrEmpty(e?.ChoiceKey) ? e.ChoiceKey : RunExitKey(runKey);
+                if (!string.IsNullOrEmpty(exKey) && !inBase)
+                {
+                    Defer(exKey, now + ExitHazardCooldownSeconds, DeferKind.HazardExit, "위험 바닥 비킴 출구");
+                    var keyPlace = WayNotes.PlaceOfKey(exKey);
+                    float gx = keyPlace.Some ? keyPlace.X : (e != null && e.Place.Kind != WalkPlaceKind.None ? e.Place.X : (e != null ? e.At.x : 0f));
+                    float gy = keyPlace.Some ? keyPlace.Y : (e != null && e.Place.Kind != WalkPlaceKind.None ? e.Place.Y : (e != null ? e.At.y : 0f));
+                    RecordHazardExitHit(exKey, gx, gy, now);
+                }
+            }
+            else if (isTunnel)
+            {
+                float hx = e != null ? e.At.x : _lastX;
+                float hy = e != null ? e.At.y : _lastY;
+                RecordHazardPathHit(hx, hy, now);
+            }
+        }
         if (string.IsNullOrEmpty(runKey) || runKey != CommitRunKey) return;
         string key = CommitKey, cat = CommitCat; bool blind = _commitBlind && cat == CatExplore; float bx = _commitTX, by = _commitTY;
+        bool wasDestFarFrontier = _commitDestFarFrontier;
         ClearCommit();
         if (cat == CatFollow && status == 0)
         {
@@ -862,6 +1094,15 @@ public sealed class MoveRunState : MoveScriptState
             _followReportedKey = "";
             return;
         }
+        if (status == 2 && hazardCancelled && cat == CatFollowGrave)
+        {
+            if (!string.IsNullOrEmpty(key))
+            {
+                if (GraveHazardCooldowns == null) GraveHazardCooldowns = new Dictionary<string, float>(StringComparer.Ordinal);
+                GraveHazardCooldowns[key] = now + P.GraveHazardCancelCooldownSeconds;
+            }
+            return;
+        }
         if (status != 1 || e.End == SkillEnd.Down || e.End == SkillEnd.TargetGone) return;
         if (cat == CatFollow)
         {
@@ -878,7 +1119,13 @@ public sealed class MoveRunState : MoveScriptState
             Defer(key, now + P.FailExcludeSeconds, DeferKind.FailRest, "실패: " + reason, reason.Trim());
             return;
         }
-        if (cat == CatFar) return;   // its end is in the failure memory already, and the far exploration's own
+        if (cat == CatFar) return;
+        if (IsDestFarKey(e.RunKey))
+        {
+            if (!wasDestFarFrontier)
+                Defer(key, now + DestGlobalRules.DirectFailCooldownSeconds, DeferKind.FailRest, "실패: " + reason, reason.Trim());
+            return;
+        }
         if (cat == CatExplore)
         {
             DropHead("탐험이 실패함: " + reason, now, true, P);
@@ -1052,9 +1299,15 @@ public sealed class MoveRunState : MoveScriptState
     }
 
     public MoveRunPick Decide(IList<MoveRow> rows, MoveRunFacts f, MoveRunParams P)
+        => Decide(rows, f, P, mutate: true);
+
+    public MoveRunPick Decide(IList<MoveRow> rows, MoveRunFacts f, MoveRunParams P, bool mutate)
     {
+        if (!mutate) return PreviewBoundary(rows, f, P);
         var pick = Pick1(rows, f, P, new MoveRunPick { Seed = Seed });
+        if (f.MoveTacticInFlight) return pick;
         float now = f.Now;
+        bool tacticReplan = f.ActiveMoveTacticBlock == MoveTacticBlock.ReplanUpper;
         // upward only when the rules cannot go on by themselves — nothing to pick, or the self-recovery is used up (also: no
         // new cell for GlobalStallSeconds) — as facts, at most once per ReplanGapSeconds (설계 2-0, 2-4-1)
         bool usedUp = StallSteps > P.MaxSelfSteps;
@@ -1087,12 +1340,13 @@ public sealed class MoveRunState : MoveScriptState
             }
             DestApproachCause cause = (pick.Nothing && !pick.BlindPendingTimedOut) ? DestApproachCause.Nothing
                 : pick.DestRestWait ? DestApproachCause.Rest
-                : usedUp ? DestApproachCause.Stall
+                : (usedUp || tacticReplan) ? DestApproachCause.Stall
                 : DestApproachCause.None;
             if (cause != DestApproachCause.None)
             {
                 pick.Replan = true;
                 pick.WorkCause = cause;
+                if (tacticReplan) pick.MoveTacticReplan = true;
                 string where = f.DestLabel != "" ? f.DestLabel : f.HasDest ? $"({f.DestX:F0},{f.DestY:F0})" : "목적지";
                 string far = f.HasDest ? $" 지금 목적지에서 {Tiles(f.X, f.Y, f.DestX, f.DestY):F0}칸." : "";
                 string rest = pick.DestRest != "" ? $" 아는 길 {pick.DestRest}은(는) 잠시 뺀 것." : "";
@@ -1198,11 +1452,12 @@ public sealed class MoveRunState : MoveScriptState
         }
         string followReportKey = follow && followReasonKind != "" ? $"{f.HostKey}|{followReasonKind}" : "";
         bool followSuppressed = follow && !deferSay && !hostAfkSay && followReportKey != "" && _followReportedKey == followReportKey;
-        if (!pick.FollowDangerWait && !followSuppressed && (hostAfkSay || pick.Nothing || usedUp || chain || deferSay || driftSay || destRestSay) && MayAskUpward(f, P))
+        if (!pick.FollowDangerWait && !followSuppressed && (tacticReplan || hostAfkSay || pick.Nothing || usedUp || chain || deferSay || driftSay || destRestSay) && MayAskUpward(f, P))
         {
             int chainN = _chainN; float chainFor = now - _chainFirst;
             _replanPrevAt = LastReplanAt; _replanPendingApply = true;
             pick.Replan = true; LastReplanAt = now; Replans++; _chainN = 0;
+            if (tacticReplan) pick.MoveTacticReplan = true;
             if (follow && !deferSay && !hostAfkSay && followReportKey != "") pick.FollowReportKey = followReportKey;
             if (hostAfkSay && !deferSay) { pick.HostAfkNotify = true; pick.HostAfkStillSince = f.HostStillSince; }
             if (_driftSay) { _driftSay = false; DriftSays++; }
@@ -1214,13 +1469,23 @@ public sealed class MoveRunState : MoveScriptState
             string restDetail = destRestHead && TryGetDefer(pick.DestRestKey, now, out var rex) ? $"{rex.Why}, {Math.Max(0f, rex.Until - now):F0}초 남음" : pick.DestRest;
             bool destRestInBody = destRestHead || (dest && usedUp && !deferSay && !driftSay && !pick.Nothing && rest != "");
             if (destRestSay && destRestInBody) _destRestGate.MarkNotified(pick.DestRestKey, pick.DestRestUntil);
-            string head = deferSay ? $"{sw}: {Way.TakeSay()}.{far}"
+            string deferSayText = "";
+            if (deferSay)
+            {
+                deferSayText = Way.TakeSay(out int saySpotId);
+                pick.SaySpotId = saySpotId;
+            }
+            string head = deferSay ? $"{sw}: {deferSayText}.{far}"
                 : hostAfkSay ? $"따라가기: 호스트{(f.HostLabel != "" ? " " + f.HostLabel : "")}이(가) 약 {(int)Math.Floor(f.HostStillSeconds)}초째 움직이지 않고 멈춰 있음(자리 비움 가능성) — 따라가기를 이어 갈지 다른 일로 전환할지 스스로 판단 가능."
                 : follow && followHead != "" ? followHead
                 : driftSay && !pick.Nothing && !usedUp && !chain ? $"{sw}: {where}에서 멀어짐 — 가장 가까웠던 {_nearLine:F0}칸에서 지금 {_lineNow:F0}칸(상한 +{P.DriftTiles:F0}). 목적지 쪽 탐험 {DestExplores}번, 파기 {DestDigs}번 해 봄."
                 : dest && pick.Nothing ? DestStateWords.ReplanHead(sw, where, pick.DestState, far, restPlace, restDetail)
                 : dest && usedUp ? $"{sw}: {where} 쪽으로 진척 없이 {now - _newAt:F0}초.{rest}{(pick.DestState != null && pick.DestState.Kind == DestStateKind.Held ? $" {DestStateWords.HeldWay(pick.DestState)} 길은 한도 {P.BreakMaxWalls}개를 넘어 미루는 중." : "")} 목적지 쪽 탐험 {DestExplores}번, 파기 {DestDigs}번 해 봄.{far}"
                 : destRestHead ? DestStateWords.ReplanHead(sw, where, pick.DestState, far, restPlace, restDetail)
+                : tacticReplan && !pick.Nothing && !usedUp && !chain
+                ? (dest
+                    ? $"{sw}: 이동 경계 판정으로 상위 재판단 인계({where}{far}).{(pick.DestState != null && pick.DestState.Way.HasValue ? $" 현재 경로 {DestStateWords.HeldWay(pick.DestState)}." : "")}"
+                    : $"탐험: 이동 경계 판정으로 상위 재판단 인계(걸어서 갈 새 곳 {(pick.WalkNew ? "있음" : "없음")}, {DigRange}파서 갈 새 곳 {(pick.DigNew ? "있음" : "없음")}, 가 본 출구 {pick.NKnown}개).")
                 : pick.Nothing
                 ? $"탐험: 본 땅 둘레에 걸어서 갈 새 곳 {(pick.WalkNew ? "있음" : "없음")}, {DigRange}파서 갈 새 곳 {(pick.DigNew ? "있음" : "없음")}, 가 본 출구 {pick.NKnown}개를 {KnownExitPicks}번 다녀옴(한도 {P.KnownExitTries}).{(pick.FarZoneShut ? " 걸어서 닿는 먼 새 땅은 위험 구역에 막힘." : pick.FarZero ? " 걸어서 닿는 먼 새 땅도 없음." : "")}"
                 : usedUp ? $"탐험: 새로 본 칸 없이 {now - _newAt:F0}초. 걸어서 갈 새 곳 {(pick.WalkNew ? "있음" : "없음")}, {DigRange}파서 갈 새 곳 {(pick.DigNew ? "있음" : "없음")}, 가 본 출구 {pick.NKnown}개."
@@ -1257,6 +1522,31 @@ public sealed class MoveRunState : MoveScriptState
         _blindWaitSince = -1f;
         // the failure memory of this look: the member's (kept for the ends between looks), what is known, the destination
         WayLook(f);
+        PruneHazardHits(now, f.X, f.Y);
+        if (f.ActiveMoveTacticBlock == MoveTacticBlock.BreachFloor && !string.IsNullOrEmpty(f.MoveTacticBouncedKey)
+            && TryGetDefer(f.MoveTacticBouncedKey, now, out var breachDef) && breachDef.Kind == DeferKind.HazardExit)
+        {
+            ReleaseDefer(f.MoveTacticBouncedKey);
+        }
+        if (f.ActiveMoveTacticBlock == MoveTacticBlock.DetourDry)
+            f.RelaxDetourDry = true;
+        if (f.ActiveMoveTacticBlock == MoveTacticBlock.SkipExit && !string.IsNullOrEmpty(f.MoveTacticBouncedKey))
+        {
+            bool sameActivation = _skipExitAppliedKey == f.MoveTacticBouncedKey
+                && (f.MoveTacticBlockStartedAt < 0f || Math.Abs(_skipExitAppliedStart - f.MoveTacticBlockStartedAt) < 0.01f);
+            if (!sameActivation)
+            {
+                float baseAt = f.MoveTacticBlockStartedAt >= 0f ? f.MoveTacticBlockStartedAt : now;
+                _skipExitAppliedKey = f.MoveTacticBouncedKey;
+                _skipExitAppliedStart = baseAt;
+                Defer(f.MoveTacticBouncedKey, baseAt + AIMoveTactic.SkipExitDeferSeconds, DeferKind.HazardExit, "위험 바닥 비킴 출구 건너뜀");
+            }
+        }
+        else
+        {
+            _skipExitAppliedKey = "";
+            _skipExitAppliedStart = -1f;
+        }
         bool follow = !f.WorkApproach && f.Step == GoalKind.Follow;
         bool followDest = follow && f.HostKnown && !f.HostNear && (!f.HostVisible || FollowVisibleNeedsDest(rows, f, now, P));
         bool dest = IsDest(f.Step) || f.WorkApproach || followDest;
@@ -1389,6 +1679,12 @@ public sealed class MoveRunState : MoveScriptState
             if (progressed)
             {
                 StallSteps = 0; if (!back) PreferDig = false; KnownExitPicks = 0;
+                if (_hasLastPathBounce && now - _lastPathBounceAt >= HazardBounceClearQuietSeconds)
+                {
+                    _hazardPathHits.Clear();
+                    _lastPathBounceAt = -999f;
+                    _hasLastPathBounce = false;
+                }
                 if (follow && (_followReportedKey.EndsWith("|no_way", StringComparison.Ordinal)
                     || _followReportedKey.EndsWith("|blind_timeout", StringComparison.Ordinal)
                     || _followReportedKey.EndsWith("|stall", StringComparison.Ordinal)
@@ -1423,7 +1719,7 @@ public sealed class MoveRunState : MoveScriptState
         bool ranMine = !string.IsNullOrEmpty(f.RunningKey) && f.RunningKey == CommitRunKey && CommitCat == CatExplore;
         // ---- self-recovery step: the exploration that was picked brought nothing for StallSeconds (or the watch says so)
         string stepNote = dest ? DriftLook(f, P, follow) : "";
-        if (CommitKey != "" && !peerGraveWaitActive && (CommitCat == CatExplore || CommitCat == CatFar || (CommitCat == CatDest && !huntWait) || (CommitCat == CatFollow && !f.HostNear))
+        if (!f.MoveTacticInFlight && CommitKey != "" && !peerGraveWaitActive && (CommitCat == CatExplore || CommitCat == CatFar || (CommitCat == CatDest && !huntWait) || (CommitCat == CatFollow && !f.HostNear))
             && (now - _progressAt >= P.StallSeconds || !progressed && f.WatchStalled && now - LastStepAt >= P.StallSeconds)
             && now - LastStepAt >= P.StallStepGapSeconds && now - CommitAt >= P.MinHoldSeconds && now - _newAt < P.GlobalStallSeconds)
         {
@@ -1439,7 +1735,7 @@ public sealed class MoveRunState : MoveScriptState
             if (CommitCat == CatFar) pick.FarOff = "stall";
             ClearCommit();
         }
-        if (!(follow && f.HostNear) && !huntWait && !peerGraveWaitActive && now - _newAt >= P.GlobalStallSeconds && StallSteps <= P.MaxSelfSteps) { StallSteps = P.MaxSelfSteps + 1; stepNote += $" [새로 본 칸 없이 {now - _newAt:F0}초: 자체 복구 한도로 봄]"; }
+        if (!f.MoveTacticInFlight && !(follow && f.HostNear) && !huntWait && !peerGraveWaitActive && now - _newAt >= P.GlobalStallSeconds && StallSteps <= P.MaxSelfSteps) { StallSteps = P.MaxSelfSteps + 1; stepNote += $" [새로 본 칸 없이 {now - _newAt:F0}초: 자체 복구 한도로 봄]"; }
 
         int cont = -1, wait = -1, stop = -1;
         for (int i = 0; i < rows.Count; i++)
@@ -1457,7 +1753,8 @@ public sealed class MoveRunState : MoveScriptState
             foreach (var h in held) stepNote += EndNote(h, now, dest, follow, blockFollowPreferDig, back, f, P, pick);
         }
         if (dest) stepNote += DriftLetGo(f, P, ranMine);   // 사용자 결정 2026-11-15 (MoveRunParams.DriftTiles), after the halt memory
-        stepNote += WanderWatch(now, P, suppressPreferDig: (progressed && !back) || blockFollowPreferDig);
+        if (!f.MoveTacticInFlight && f.ActiveMoveTacticBlock == MoveTacticBlock.None)
+            stepNote += WanderWatch(now, P, suppressPreferDig: (progressed && !back) || blockFollowPreferDig);
         float hpFrac = f.MaxHp > 0 ? f.Hp / (float)f.MaxHp : 1f;
         if (hpFrac <= P.FleeHpStart) Careful = true; else if (hpFrac >= P.FleeHpEnd) Careful = false;
         // a dead-end exit is left out LoopExcludeSeconds; in the danger state a place within DangerTiles of an enemy for
@@ -1473,10 +1770,11 @@ public sealed class MoveRunState : MoveScriptState
         }
         bool own = running && f.RunningKey == CommitRunKey && cont >= 0;
         // the fled places' gate (AIWayMemory.Gate: R3's usable foods, the heal still coming; a partial build keeps the last value)
+        var moveFp = f.FightSpotParams ?? FightSpotParams.Default;
         bool gate = false;
         if (Way.FledSpots.Count > 0)
         {
-            var FP = FightSpotParams.Default;
+            var FP = moveFp;
             Way.ExpireFled(now, FP, Unix(now));
             if (!follow)
             {
@@ -1541,14 +1839,15 @@ public sealed class MoveRunState : MoveScriptState
         MoveRunPick Take(int i, string rule, string why, string cat, string tier)
         {
             // going back through a fight spot under the gate's top: one usable healing food first (least waste, R3's waste rule not used)
-            if (!follow && (cat == CatExplore || cat == CatFar) && Way.FledSpots.Count > 0 && f.MaxHp > 0 && f.Hp < FightSpotParams.Default.GateHp * f.MaxHp)
+            if (!follow && (cat == CatExplore || cat == CatFar) && Way.FledSpots.Count > 0 && f.MaxHp > 0 && f.Hp < moveFp.GateHp * f.MaxHp
+                && !InRecentEatSettle(f.LastAteAgo, P) && now - LastHealEatAt >= P.HealEatGapSeconds && now - LastEatAt >= P.EatGapSeconds)
             {
-                var spot = Way.CrossedFled(f.X, f.Y, rows[i].X, rows[i].Y, now, FightSpotParams.Default, rows[i].Route)?.Ev.Fled;
+                var spot = Way.CrossedFled(f.X, f.Y, rows[i].X, rows[i].Y, now, moveFp, rows[i].Route)?.Ev.Fled;
                 if (spot != null && !spot.AteOnReturn && now >= spot.DeferUntil)
                 {
                     var heals = HealFoods(rows, Usable);
                     int eatK = AIWayMemory.EatPick(heals, f.MaxHp - f.Hp, f.HotPending, f.HotLeft, P.HotWaitSeconds);
-                    if (eatK >= 0) { spot.AteOnReturn = true; LastHealEatAt = now; LastEatAt = now; return Take(heals[eatK].row, "M-돌아가기전먹기", $"싸운 자리 ({spot.X:F0},{spot.Y:F0}) 쪽으로 돌아가기 전에 하나 먹음(체력 {f.Hp}/{f.MaxHp})", CatEat, ""); }
+                    if (eatK >= 0) { spot.AteOnReturn = true; RecordEatCommit(now, true, rows[heals[eatK].row].Key, onRollback: () => spot.AteOnReturn = false); return Take(heals[eatK].row, "M-돌아가기전먹기", $"싸운 자리 ({spot.X:F0},{spot.Y:F0}) 쪽으로 돌아가기 전에 하나 먹음(체력 {f.Hp}/{f.MaxHp})", CatEat, ""); }
                 }
             }
             // 커밋 5 (2-5의 5·6): in a goto / home / grave step the exploration rules walk toward the destination
@@ -1563,8 +1862,8 @@ public sealed class MoveRunState : MoveScriptState
                     rule = "M-목적지쪽파기";
                     why += fenceFallbackActive
                         ? " (울타리 밖 우회 파기: 목적지 직선거리 가까운 것 먼저)"
-                        : rows[i].HasFill ? " (판정 파기는 목적지 방향을 보지 않음: 부술 벽·메울 칸이 적은 것 먼저 — 채집판과 같은 규칙)"
-                        : " (판정 파기는 목적지 방향을 보지 않음: 부술 벽이 적은 것 먼저 — 채집판과 같은 규칙)";
+                        : rows[i].HasFill ? " (목적지 방향·파기·메우기 비용 균형 우선)"
+                        : " (목적지 방향·파기 비용 균형 우선)";
                 }
                 if (tier == "dig-new" || tier == "dig-out") DestDigs++; else DestExplores++;
             }
@@ -1591,6 +1890,19 @@ public sealed class MoveRunState : MoveScriptState
                 _commitBlind = blind;
                 _commitDigWallMass = r.IsPureWallMass;
                 _commitFenceOk = false;
+                bool isDestFarRow = cat == CatDest && r is MoveRunRow dfr && dfr.DestFar;
+                _commitDestFarFrontier = isDestFarRow && ((MoveRunRow)r).DestFarFrontier;
+                if (isDestFarRow)
+                {
+                    var dfRow = (MoveRunRow)r;
+                    _commitHasDestFarGoal = true;
+                    _commitDestFarGoalX = f.HasDest ? f.DestX : dfRow.DestFarGoalX;
+                    _commitDestFarGoalY = f.HasDest ? f.DestY : dfRow.DestFarGoalY;
+                }
+                else
+                {
+                    _commitHasDestFarGoal = false;
+                }
                 _digWaitSince = -1f;
                 CommitRunKey = r.Kind == "travel_turn" ? f.RunningKey : r.Key;
             }
@@ -1600,10 +1912,23 @@ public sealed class MoveRunState : MoveScriptState
 
         // ---- R1 danger → retreat, R3 / R4 eating: the frame's interrupts
         LastDangerSpotId = -1;
+        LastDangerWaitTransient = false;
         var interrupt = Interrupts<MoveRow, MoveRunPick>(rows, f, P, hpFrac, own, cont, Usable, Take, out string noRetreat, out string noFood);
         if (interrupt != null) { if (IsRetreatRule(interrupt.Rule)) DropHead("위급해 물러남", now, false, P); return interrupt; }
         if (avoided > 0) noFood += $" 위급 상태라 적 근처 {avoided}곳은 {P.AvoidSeconds:F0}초 뺌.";
         noFood += AvoidedInBaseSay(avoidedHome);
+
+        if (f.MoveTacticInFlight)
+        {
+            const string waitRule = "M-이동경계판정중";
+            const string waitText = "이동 경계 판정 응답을 기다리는 중";
+            pick.Nothing = false;
+            if (running && stop >= 0 && !f.RunningKey.StartsWith("wait", StringComparison.Ordinal))
+                return Take(stop, waitRule, waitText, null, "");
+            if (wait >= 0) return Take(wait, waitRule, waitText, null, "");
+            pick.Rule = waitRule; pick.Why = waitText + stepNote; Count(waitRule);
+            return pick;
+        }
 
         if (!follow)
         {
@@ -1647,9 +1972,10 @@ public sealed class MoveRunState : MoveScriptState
             }
         }
 
-        MoveRunPick DangerWait(string rule, string why, int spotId)
+        MoveRunPick DangerWait(string rule, string why, int spotId, bool transientWait = false)
         {
             LastDangerSpotId = spotId;
+            LastDangerWaitTransient = transientWait;
             ClearCommit();
             _progressAt = now; _newAt = now;
             pick.Nothing = false;
@@ -1658,25 +1984,16 @@ public sealed class MoveRunState : MoveScriptState
             return pick;
         }
 
+        bool contGraveHazard = cont >= 0 && rows[cont].GraveHazard;
+
         if (follow)
         {
             string followHotWhy = "";
             int followSpotId = -1;
             bool followHot = cont >= 0 && rows[cont].InHotZone;
             if (followHot) { followHotWhy = DangerWhy(rows[cont].HotZoneWhy); followSpotId = rows[cont].HotZoneSpotId; }
-            if (!Careful && !f.OneHitNear)
-            {
-                if (running && f.RunningKey == CommitRunKey && CommitCat == CatFollowGrave && cont >= 0 && !rows[cont].InHotZone)
-                    return Take(cont, "M-내무덤열기계속", "따라가기: 내 무덤 열기가 돌고 있어 이어 감", null, CommitTier);
-                int graveIdx = -1; float graveDist = float.MaxValue;
-                for (int i = 0; i < rows.Count; i++)
-                {
-                    if (rows[i] is MoveRunRow gr && gr.OwnGrave && Usable(gr) && gr.Dist < graveDist)
-                    { graveIdx = i; graveDist = gr.Dist; }
-                }
-                if (graveIdx >= 0)
-                    return Take(graveIdx, "M-내무덤열기", "따라가기: 보이는 내 무덤이 있어 먼저 엶", CatFollowGrave, "grave");
-            }
+            var followGrave = TryPickOwnGrave(rows, f, P, running, cont, contGraveHazard, gate, now, sw, float.PositiveInfinity, checkHuntFled: false, Usable, Take);
+            if (followGrave != null) return followGrave;
             MoveRunPick TryBossStandMove(string contWhy, string pickWhy)
             {
                 if (running && !string.IsNullOrEmpty(f.HostHuntStandKey) && f.RunningKey == f.HostHuntStandKey && cont >= 0 && !rows[cont].InHotZone)
@@ -1863,13 +2180,20 @@ public sealed class MoveRunState : MoveScriptState
             }
         }
 
+        if (!follow && f.Step != GoalKind.Grave)
+        {
+            var nearGrave = TryPickOwnGrave(rows, f, P, running, cont, contGraveHazard, gate, now, sw, P.MoveGraveMaxDist, checkHuntFled: f.Step == GoalKind.Hunt, Usable, Take);
+            if (nearGrave != null) return nearGrave;
+        }
+
         // ==== 커밋 5: goto · home · the grave (설계 2-5, 2-5-1; 사용자 결정 2026-11-14 바꿈 1 · 2) ====
         string destNote = "";
+        bool huntDestSwitch = false;
         if (dest)
         {
             // 2 M-목적지도착동작: the step's own grave in view is opened (the grave choice the build marks as the step's: progress)
             for (int i = 0; i < rows.Count; i++)
-                if (rows[i].Kind == "grave" && rows[i].Progress && Usable(rows[i])) return Take(i, "M-목적지도착동작", $"{sw}: 이 단계의 내 무덤이 보여 엶", CatDest, "arrive");
+                if (rows[i].Kind == "grave" && rows[i].Progress && !rows[i].GraveHazard && Usable(rows[i])) return Take(i, "M-목적지도착동작", $"{sw}: 이 단계의 내 무덤이 보여 엶", CatDest, "arrive");
             if (f.Step == GoalKind.Hunt)
             {
                 for (int i = 0; i < rows.Count; i++)
@@ -1888,50 +2212,130 @@ public sealed class MoveRunState : MoveScriptState
             bool contDanger = f.Step != GoalKind.Hunt && f.Step != GoalKind.Follow && cont >= 0 && rows[cont].InHotZone;
             if (contDanger) { contDangerWhy = DangerWhy(rows[cont].HotZoneWhy); contSpotId = rows[cont].HotZoneSpotId; }
             else if (f.Step != GoalKind.Hunt && f.Step != GoalKind.Follow && cont >= 0 && hasDest && Way.FledSpots.Count > 0
-                && Way.PeekDanger(f.X, f.Y, destX, destY, gate, now, FightSpotParams.Default, out contDangerWhy, out var cspot, rows[cont].Route))
+                && Way.PeekDanger(f.X, f.Y, destX, destY, gate, now, moveFp, out contDangerWhy, out var cspot, rows[cont].Route))
             {
                 contDanger = true;
                 if (cspot != null) contSpotId = cspot.Id;
             }
             if (contDanger)
                 return DangerWait(RuleDangerWait, $"{sw}: 목적지 쪽 활성 위험 구역({contDangerWhy}) — 안전거리 대기", contSpotId);
-            bool huntDestSwitch = MovingDestShifted(f, rows, Usable);
-            bool ownDest = !huntDestSwitch && !runningNonWalkOnlyDig && running && f.RunningKey == CommitRunKey && cont >= 0 && CommitCat == CatDest;
+            int walk = -1;
+            int destFarDirect = -1, destFarFrontier = -1;
+            string destHotWhy = "";
+            int destSpotId = -1;
+            for (int i = 0; i < rows.Count; i++)
+            {
+                if (!(rows[i] is MoveRunRow d)) continue;
+                if (d.Dest)
+                {
+                    if (walk < 0)
+                    {
+                        if (Usable(d)) walk = i;
+                        else if (destHotWhy == "" && f.Step != GoalKind.Hunt) destHotWhy = SpotOut(d, f, gate, true, now, out destSpotId, readOnly: true);
+                    }
+                }
+                else if (d.DestFar)
+                {
+                    if (Usable(d))
+                    {
+                        if (!d.DestFarFrontier && destFarDirect < 0) destFarDirect = i;
+                        else if (d.DestFarFrontier && destFarFrontier < 0) destFarFrontier = i;
+                    }
+                    else if (destHotWhy == "" && f.Step != GoalKind.Hunt && f.Step != GoalKind.Follow)
+                    {
+                        destHotWhy = SpotOut(d, f, gate, true, now, out destSpotId, readOnly: true);
+                    }
+                }
+            }
+            bool hasFullInWindow = walk >= 0 && rows[walk] is MoveRunRow wFull
+                && (!wFull.Way.HasValue || (wFull.Way.Value.Reaches && !wFull.Way.Value.IsPartial));
+            float windowLegDist = float.MaxValue;
+            if (walk >= 0 && !hasFullInWindow && hasDest && rows[walk] is MoveRunRow wPart)
+            {
+                if (wPart.Route != null && wPart.Route.Count > 0)
+                {
+                    var end = wPart.Route[wPart.Route.Count - 1];
+                    windowLegDist = Tiles(end.x, end.y, destX, destY);
+                }
+                else
+                {
+                    windowLegDist = Tiles(wPart.X, wPart.Y, destX, destY);
+                }
+            }
+            huntDestSwitch = MovingDestShifted(f, rows, Usable);
+            bool runningDestFar = running && IsDestFarKey(f.RunningKey);
+            bool runningDestFarFrontier = runningDestFar && (_commitDestFarFrontier || (f.DestFar != null && f.DestFar.IsFrontier));
+            bool frontierUpgraded = runningDestFarFrontier && (destFarDirect >= 0 || hasFullInWindow);
+            bool keepFrontierOnNoWay = _commitDestFarFrontier && f.DestFar != null && f.DestFar.Kind == DestGlobalKind.NoWay;
+            bool hasDryDetourExit = false;
+            if (f.ActiveMoveTacticBlock == MoveTacticBlock.DetourDry)
+            {
+                for (int i = 0; i < rows.Count; i++)
+                {
+                    var r = rows[i];
+                    if ((r.Kind == "explore" || r.Kind == "travel_turn") && !r.Entrance && !r.EntryDamageFloor
+                        && (string.IsNullOrEmpty(f.MoveTacticBouncedKey) || r.ExKey != f.MoveTacticBouncedKey)
+                        && Usable(r))
+                    {
+                        hasDryDetourExit = true;
+                        break;
+                    }
+                }
+            }
+            bool detourDryDropsRunning = f.ActiveMoveTacticBlock == MoveTacticBlock.DetourDry && hasDryDetourExit && f.RunningRouteHasDamageFloor;
+            bool ownDest = !huntDestSwitch && !frontierUpgraded && !runningNonWalkOnlyDig && !contGraveHazard && !detourDryDropsRunning
+                && running && f.RunningKey == CommitRunKey && cont >= 0 && CommitCat == CatDest
+                && (!runningDestFar || DestFarMatches(f, rows, allowSearching: true) || keepFrontierOnNoWay);
             if (ownDest)
             {
                 if (now - CommitAt < P.MinHoldSeconds) return Take(cont, "M-최소유지", $"시작한 지 {now - CommitAt:F1}초(최소 유지 {P.MinHoldSeconds:F0}초)", null, CommitTier);
                 return Take(cont, "M-가던길계속", $"{sw}: 시작한 목적지 걷기가 돌고 있어 이어 감", null, CommitTier);
             }
             bool takeoverHuntWait = f.Step == GoalKind.Hunt && !f.WorkApproach && IsHuntWaitKey(f.RunningKey);
-            if (!huntDestSwitch && !runningNonWalkOnlyDig && running && cont >= 0
-                && ((rows[cont].Progress && DestWalkMatches(f, rows)) || takeoverHuntWait)
+            if (!huntDestSwitch && !frontierUpgraded && !runningNonWalkOnlyDig && !contGraveHazard && !detourDryDropsRunning && running && cont >= 0
+                && ((rows[cont].Progress && (DestWalkMatches(f, rows) || DestFarMatches(f, rows))) || takeoverHuntWait)
                 && !Excluded(f.RunningKey, now))
             {
-                string tier = takeoverHuntWait ? "arrive" : "dest";
+                string tier = takeoverHuntWait ? "arrive" : runningDestFar ? "destfar" : "dest";
                 var kept = Take(cont, "M-가던길계속", $"{sw}: 스크립트가 시작하지 않은 목적지 걷기가 돌고 있어 이어 감", null, tier);
                 CommitKey = f.RunningKey; CommitRunKey = f.RunningKey; CommitCat = CatDest; CommitTier = tier; CommitAt = now;
+                _commitDestFarFrontier = runningDestFar && f.DestFar != null && f.DestFar.IsFrontier;
+                _commitHasDestFarGoal = runningDestFar && f.HasDest;
+                if (_commitHasDestFarGoal) { _commitDestFarGoalX = f.DestX; _commitDestFarGoalY = f.DestY; }
                 return kept;
             }
             string destPast = "";
             if (_destT && !follow) { var past = Way.Facts(WayPlace.Tile(_destTX, _destTY), NowAt(now)); foreach (var x in past) pick.NamedFacts.Add(WayFact.Of(x)); destPast = WayNotes.FactLine(past, Unix(now)); }
-            int walk = -1;
-            string destHotWhy = "";
-            int destSpotId = -1;
-            for (int i = 0; i < rows.Count; i++)
-            {
-                if (!(rows[i] is MoveRunRow d) || !d.Dest) continue;
-                if (Usable(d)) { walk = i; break; }
-                if (destHotWhy == "" && f.Step != GoalKind.Hunt) destHotWhy = SpotOut(d, f, gate, true, now, out destSpotId, readOnly: true);
-            }
-            if (walk < 0 && destHotWhy == "" && f.Step != GoalKind.Hunt && f.Step != GoalKind.Follow)
+            if (walk < 0 && destFarDirect < 0 && destFarFrontier < 0 && destHotWhy == "" && f.Step != GoalKind.Hunt && f.Step != GoalKind.Follow)
             {
                 for (int i = 0; i < rows.Count; i++)
                     if (rows[i].Kind == "grave" && rows[i].Progress)
                     { destHotWhy = SpotOut(rows[i], f, gate, true, now, out destSpotId, readOnly: true); if (destHotWhy != "") break; }
             }
-            if (walk < 0 && destHotWhy != "")
+            if (walk < 0 && destFarDirect < 0 && destFarFrontier < 0 && destHotWhy != "")
                 return DangerWait(RuleDangerWait, $"{sw}: 목적지 쪽 활성 위험 구역({destHotWhy}) — 안전거리 대기", destSpotId);
-            if (walk >= 0)
+            if (destFarDirect >= 0 && (OutsideUnjudged(f) || !hasFullInWindow))
+            {
+                var dfw = (MoveRunRow)rows[destFarDirect];
+                dst.Kind = DestStateKind.Known;
+                return Take(destFarDirect, "M-먼목적지로",
+                    $"{sw}: 이동 기억 전역 보행 경로로 {(destLabel != "" ? destLabel : $"({destX:F0},{destY:F0})")}(으)로 이동({dfw.DestSteps}걸음)" + (pick.NamedFacts.Count > 0 ? $" [지난 실패: {destPast}]" : ""),
+                    CatDest, "destfar");
+            }
+            if (f.DestFar != null && f.DestFar.Kind == DestGlobalKind.Searching && !hasFullInWindow
+                && f.DestFar.SearchElapsed < DestGlobalRules.MaxWaitSeconds
+                && (!running || cont < 0 || f.RunningKey.StartsWith("wait", StringComparison.Ordinal)))
+            {
+                pick.DestFarWaiting = true;
+                pick.Nothing = false;
+                string dfWaitWhy = $"{sw}: 이동 기억 전역 보행 경로 탐색 중({f.DestFar.SearchElapsed:F1}s/{DestGlobalRules.MaxWaitSeconds:F0}s)";
+                if (wait >= 0) return Take(wait, "M-먼목적지탐색중", dfWaitWhy, null, "");
+                pick.Rule = "M-먼목적지탐색중"; pick.Why = dfWaitWhy + stepNote; Count(pick.Rule);
+                return pick;
+            }
+            bool preferFrontier = destFarFrontier >= 0 && !hasFullInWindow
+                && (f.DestFar == null || DestGlobalRules.PreferFrontierOverWindowLeg(f.DestFar.FrontierDist, windowLegDist));
+            if (walk >= 0 && !preferFrontier)
             {
                 var w = (MoveRunRow)rows[walk];
                 bool newExit = false; int newFenced = 0, newBack = 0;
@@ -1941,18 +2345,30 @@ public sealed class MoveRunState : MoveScriptState
                     if (!((r.Kind == "explore" || r.Kind == "travel_turn") && (!askRows || r.Kind == "travel_turn") && !r.Entrance && r.ExitMark == AIExploreJudge.ExitNew && Usable(r))) continue;
                     if (NewExitPickable(r, Usable, dest, f, P)) newExit = true;
                     else if (DriftAway(r, f, P)) newFenced++;
-                    else if (BackToGivenUp(r, now, P, out _)) newBack++;
+                    else if (!f.RelaxDetourDry && BackToGivenUp(r, now, P, out _)) newBack++;
                 }
                 bool exploring = running && f.RunningKey == CommitRunKey && cont >= 0 && CommitCat == CatExplore && !_commitFenceOk;
                 var rowWay = RowWay(w, now);
                 int rowWalls = rowWay.KnownWalls.Total;
                 int rowSteps = w.Way.HasValue ? rowWay.KnownTiles : w.DestSteps;
-                if (rowWalls > P.BreakMaxWalls && (newExit || exploring))
+                int maxWalls = (f.ActiveMoveTacticBlock == MoveTacticBlock.DigThrough && !f.DestWalkOnly)
+                    ? AIMoveTactic.DigThroughMaxWalls
+                    : P.BreakMaxWalls;
+                if (f.ActiveMoveTacticBlock == MoveTacticBlock.DetourDry && hasDryDetourExit && w.DestDamageFloorTiles > 0)
                 {
-                    destNote += $" [목적지 길이 벽 {rowWalls}개를 부숨(한도 {P.BreakMaxWalls}) — 목적지 쪽 새 곳 출구 먼저]";
+                    destNote += $" [마른 우회 우선: 목적지 경로에 피해 바닥 {w.DestDamageFloorTiles}칸이 있어 마른 우회 출구 먼저]";
                     dst.Kind = DestStateKind.Held;
                     dst.Way = rowWay;
-                    dst.MaxWalls = P.BreakMaxWalls;
+                    dst.MaxWalls = maxWalls;
+                    dst.GivenUpExits = newBack;
+                    dst.NewExitsAllFenced = !newExit && newFenced > 0;
+                }
+                else if (rowWalls > maxWalls && (newExit || exploring))
+                {
+                    destNote += $" [목적지 길이 벽 {rowWalls}개를 부숨(한도 {maxWalls}) — 목적지 쪽 새 곳 출구 먼저]";
+                    dst.Kind = DestStateKind.Held;
+                    dst.Way = rowWay;
+                    dst.MaxWalls = maxWalls;
                     dst.GivenUpExits = newBack;
                     dst.NewExitsAllFenced = !newExit && newFenced > 0;
                 }
@@ -1962,10 +2378,17 @@ public sealed class MoveRunState : MoveScriptState
                     dst.Way = rowWay;
                     dst.GivenUpExits = newBack;
                     dst.NewExitsAllFenced = !newExit && newFenced > 0;
-                    if (rowWalls > P.BreakMaxWalls && newFenced + newBack > 0)
+                    if (rowWalls > maxWalls && newFenced + newBack > 0)
                         destNote += $" [목적지 쪽 새 곳 출구 {newFenced + newBack}개는 {(newFenced > 0 ? $"가장 가까웠던 {_nearLine:F0}칸 + 상한 {P.DriftTiles:F0}칸 밖" : "")}{(newFenced > 0 && newBack > 0 ? "·" : "")}{(newBack > 0 ? "포기한 땅 쪽" : "")}이라 벽 {rowWalls}개 길로 감]";
                     return Take(walk, "M-목적지로", $"{sw}: 목적지 {(destLabel != "" ? destLabel : "")}(으)로 아는 길{(rowSteps >= 0 ? $" {rowSteps}칸" : "")}{(rowWalls > 0 ? $", 부술 벽 {rowWalls}개" : "")}{(w.ViaDoor != "" ? $", 남의 문 {w.ViaDoor}으로(열고 지나가 원래 닫혀 있었으면 닫음)" : "")}{(w.OthersRound ? " — 놓인 벽을 피하는 길" : "")}" + destNote + (pick.NamedFacts.Count > 0 ? $" [지난 실패: {destPast}]" : ""), CatDest, "dest");
                 }
+            }
+            if (preferFrontier)
+            {
+                var dfw = (MoveRunRow)rows[destFarFrontier];
+                return Take(destFarFrontier, "M-먼목적지경계로",
+                    $"{sw}: 이동 기억으로 닿는 목표 최단 미탐험 경계 ({dfw.X:F0},{dfw.Y:F0})(으)로 이동({dfw.DestSteps}걸음)",
+                    CatDest, "destfar");
             }
             // 5 · 6: no known way (or new ground first) — the exploration rules toward the destination, below
         }
@@ -2023,7 +2446,7 @@ public sealed class MoveRunState : MoveScriptState
                 {
                     if (_farHotSince < 0f) _farHotSince = now;
                     if (now - _farHotSince < P.FarNearWaitSeconds)
-                        return DangerWait(RuleDangerWait, $"탐험: 먼 새 땅으로 가는 길이 활성 위험 구역({danger}) — 안전거리 대기 {now - _farHotSince:F0}/{P.FarNearWaitSeconds:F0}초", rows[farHot].HotZoneSpotId);
+                        return DangerWait(RuleDangerWait, $"탐험: 먼 새 땅으로 가는 길이 활성 위험 구역({danger}) — 안전거리 대기 {now - _farHotSince:F0}/{P.FarNearWaitSeconds:F0}초", rows[farHot].HotZoneSpotId, transientWait: true);
                     FarLeaveOut(farRuns ? f.RunningKey : rows[farHot].Key, danger);
                     _farHotSince = -1f; off = "danger";
                 }
@@ -2142,6 +2565,11 @@ public sealed class MoveRunState : MoveScriptState
                 fencedPickNote = $" 목적지에서 멀어지는 탐험 선택지 {fenced}개는 고르지 않음(목적지에서 가장 가까웠던 {_nearLine:F0}칸 + 상한 {P.DriftTiles:F0}칸 밖).";
             }
         }
+        if (contGraveHazard && stop >= 0)
+        {
+            ClearCommit();
+            return Take(stop, "M-위험바닥무덤중단", $"{sw}: 진행 중인 내 무덤 열기가 피해 바닥에 걸려 중단", null, "");
+        }
         if (!dest && !follow && f.DigMode && f.BlindPending)
         {
             if (_digWaitSince < 0f) _digWaitSince = now;
@@ -2149,7 +2577,7 @@ public sealed class MoveRunState : MoveScriptState
             if (now - _digWaitSince < P.DigPendingWaitSeconds)
             {
                 string waitWhy = $"채굴 모드: 벽 덩어리 탐색 결과 대기 중({now - _digWaitSince:F1}s/{P.DigPendingWaitSeconds:F0}s)";
-                if (cont >= 0 && !farRuns) return Take(cont, "M-채굴후보대기", waitWhy, null, "");
+                if (cont >= 0 && !farRuns && !contGraveHazard) return Take(cont, "M-채굴후보대기", waitWhy, null, "");
                 if (wait >= 0) return Take(wait, "M-채굴후보대기", waitWhy, null, "");
                 pick.Rule = "M-채굴후보대기"; pick.Why = waitWhy + stepNote; Count(pick.Rule);
                 return pick;
@@ -2183,9 +2611,9 @@ public sealed class MoveRunState : MoveScriptState
             Hint = null, Asks = asks, Usable = exUsable, Take = Take,
             Words = dest ? sw + ":" + destNote : follow ? "따라가기:" : "탐험:",
             MoveNames = true, GivenUpOnly = true, IsDest = dest || follow,
-            Dest = dest && hasDest ? (destX, destY) : ((float x, float y)?)null,
+            Dest = (dest || follow) && hasDest ? (destX, destY) : ((float x, float y)?)null,
             DigMode = !dest && !follow && f.DigMode,
-            DestDigOrder = false,
+            DestDigOrder = dest || follow,
             NearestKnownExit = dest,
             NoKnownExit = far != null && far.Found != FarFound.Zero && far.Found != FarFound.ZoneShut && far.Found != FarFound.Error && (far.Found == FarFound.Ready || far.Found == FarFound.Asking || !FarLate()),
         };
@@ -2309,12 +2737,14 @@ public sealed class MoveRunState : MoveScriptState
         }
         pick.FarZero = far != null && far.Found == FarFound.Zero; pick.FarZoneShut = far != null && far.Found == FarFound.ZoneShut;
         bool farOpen = far != null && !pick.FarZero && !pick.FarZoneShut;
-        pick.Nothing = rawNothing && (!f.BlindPending || blindWaitOver) && !farOpen;
+        bool destFarSearching = dest && f.DestFar != null && f.DestFar.Kind == DestGlobalKind.Searching;
+        pick.Nothing = rawNothing && (!f.BlindPending || blindWaitOver) && !farOpen && !destFarSearching;
         pick.BlindPendingTimedOut = blindWaitOver;
         string tailDestNote = knownFromFenceFallback ? destNoteBase + " [울타리 안 후보가 없어 울타리 밖 우회 출구 허용]" : destNote;
         string wwhy = (dest ? sw + ":" + tailDestNote + DestStateWords.WaitTail(dst, resting) : "") + (resting == 0 ? (dest ? "" : tailHead) + " 걸어서도 파서도 갈 새 곳이 없고 가 본 출구도 다 다녀옴(위쪽에 사실로 알림)"
             : destRest != "" ? $" 아는 길 {destRest}을(를) 잠시 뺐고 다른 고를 것이 없어 풀리기를 기다림" : $"{tailHead} 지금 고를 것은 없고 잠시 뺀 것 {resting}개가 풀리기를 기다림") + noRetreat + noFood;
         if (farOpen) wwhy = wwhy.Replace("(위쪽에 사실로 알림)", "") + (far.Found == FarFound.Resting ? " — 먼 새 땅은 모두 잠시 뺀 것이라 풀리기를 기다림" : far.Found == FarFound.Error ? " — 먼 새 땅 찾기가 실패해 잠시 쉼" : " — 먼 새 땅은 아직 찾는 중");
+        else if (destFarSearching) wwhy = wwhy.Replace("(위쪽에 사실로 알림)", "") + " — 먼 목적지 전역 보행 경로를 아직 찾는 중";
         bool canWalkKnown = HasWalkableKnown(known) && !nearLooking;
         if (canWalkKnown && noRetreat == "")
         {
@@ -2346,6 +2776,7 @@ public sealed class MoveRunState : MoveScriptState
         bool wrongFollowRunning = follow && running && f.RunningKey.StartsWith("follow:", StringComparison.Ordinal) && (f.RunningKey != f.HostKey || !f.HostVisible);
         bool takeoverHuntWaitTail = dest && f.Step == GoalKind.Hunt && !f.WorkApproach && IsHuntWaitKey(f.RunningKey);
         bool wrongDestRunning = dest && running && DestWalkKey(f.RunningKey) && !DestWalkMatches(f, rows) && !takeoverHuntWaitTail
+            || running && IsDestFarKey(f.RunningKey) && (!dest || huntDestSwitch || !DestFarMatches(f, rows))
             || running && IsFarKey(f.RunningKey) && (f.Step != GoalKind.Explore || f.WorkApproach);   // a far walk is an exploration's alone
         if (wrongFollowRunning && !f.HostVisible && stop >= 0)
         {
@@ -2363,12 +2794,193 @@ public sealed class MoveRunState : MoveScriptState
             ClearDestRest(pick, f);
             return Take(stop, "M-탐색멈춤", wwhy.Replace("(위쪽에 사실로 알림)", "(멈춘 뒤 선 자리에서 다시 봄)") + " — 현재 목적지와 맞지 않는 이전 이동을 멈춤", null, "");
         }
-        else if (cont >= 0 && !wrongFollowRunning && !runningNonWalkOnlyDig && !wrongDestRunning) { ClearDestRest(pick, f); return Take(cont, "M-하던일유지", wwhy + " — 하던 일은 이어 감", null, ""); }
+        else if (contGraveHazard && stop >= 0)
+        {
+            ClearCommit();
+            pick.Nothing = false;
+            pick.BlindPendingTimedOut = false;
+            ClearDestRest(pick, f);
+            return Take(stop, "M-위험바닥무덤중단", $"{sw}: 진행 중인 내 무덤 열기가 피해 바닥에 걸려 중단", null, "");
+        }
+        else if (cont >= 0 && !wrongFollowRunning && !runningNonWalkOnlyDig && !wrongDestRunning && !contGraveHazard) { ClearDestRest(pick, f); return Take(cont, "M-하던일유지", wwhy + " — 하던 일은 이어 감", null, ""); }
         if (stop >= 0 && f.Standing) { ClearCommit(); pick.Nothing = false; pick.BlindPendingTimedOut = false; ClearDestRest(pick, f); NoteStop(now, P); return Take(stop, "M-탐색멈춤", wwhy.Replace("(위쪽에 사실로 알림)", "(멈춘 뒤 선 자리에서 다시 봄)") + " — 서서 기다리기만 하는 탐색을 멈춤", null, ""); }
         if (blindHold) _blindWaitSince = nextBlindWait;
         if (wait >= 0) return Take(wait, "M-기다림", wwhy, null, "");
         pick.Rule = "M-할일없음"; pick.Why = wwhy + stepNote; Count(pick.Rule);
         return pick;
+    }
+
+    // Read-only row usability check shared with PreviewBoundaryFlags without mutating failure-memory or spot caches.
+    private bool IsRowUsablePeek(MoveRow r, MoveRunFacts f, float now, bool gate, bool destOrFollow, bool running)
+    {
+        if (r == null) return false;
+        if (f.DestWalkOnly && r.Kind == "dig" && !r.WalkOnly) return false;
+        if (r is MoveRunRow er && er.Explosive) return false;
+        if (r is MoveRunRow fwr && fwr.WayLost && !(fwr.FollowHost && fwr.Key == _followWayLostReleasedKey)) return false;
+        if (Excluded(r.ExKey, now)) return false;
+        if (running && r.Key == f.RunningKey) return false;
+        if (WayAskPeekReadOnly(r, f, now).Skip) return false;
+        if (SpotOut(r, f, gate, destOrFollow, now, readOnly: true) != "") return false;
+        return true;
+    }
+
+    private WayVerdict WayAskPeekReadOnly(MoveRow r, MoveRunFacts f, float now)
+    {
+        bool exit = r.Kind == "explore" || r.Kind == "travel_turn";
+        if (!exit && r.Kind != "dig") return default;
+        bool named = !exit && r is MoveRunRow nr && nr.Dest;
+        if (named && !f.HasDest) return default;
+        var mem = f.Way ?? Way;
+        var wayNow = new WayNowAt(f.WayNow ?? _wayNow, now);
+        var at = exit ? WayPlace.Exit(r.Mouth ?? new[] { (Round(r.X), Round(r.Y), -1) }, r.ExKey)
+            : named ? WayPlace.Tile(Round(f.DestX), Round(f.DestY), 0f, false, r.ExKey) : WayPlace.Tile(Round(r.X), Round(r.Y), 0f, r.Blind, r.ExKey);
+        return mem.PeekAsk(named ? WayChooser.Named : WayChooser.Code, at, wayNow, RowAsk);
+    }
+
+    // Non-destructive boundary preview used before mutating state to detect wall-cap stall and imminent oscillation/head-loss.
+    public void PreviewBoundaryFlags(IList<MoveRow> rows, MoveRunFacts f, MoveRunParams P, out bool wallCapStalled, out bool oscOrHeadLost)
+    {
+        wallCapStalled = false;
+        oscOrHeadLost = false;
+        if (rows == null || f == null || P == null) return;
+        float now = f.Now;
+        bool follow = !f.WorkApproach && f.Step == GoalKind.Follow;
+        bool running = !string.IsNullOrEmpty(f.RunningKey);
+        bool exploring = running && f.RunningKey == CommitRunKey && CommitCat == CatExplore && !_commitFenceOk;
+        bool followDest = follow && f.HostKnown && !f.HostNear && (!f.HostVisible || FollowVisibleNeedsDest(rows, f, now, P));
+        bool dest = IsDest(f.Step) || f.WorkApproach || followDest;
+
+        bool canWallCap = dest && !f.DestWalkOnly && !exploring;
+        int wallWalkIdx = -1;
+        if (canWallCap)
+        {
+            for (int i = 0; i < rows.Count; i++)
+            {
+                if (rows[i] is MoveRunRow d && d.Dest)
+                {
+                    int wCnt = d.Way.HasValue ? d.Way.Value.KnownWalls.Total : (d.DestWalls >= 0 ? d.DestWalls : 0);
+                    if (wCnt > P.BreakMaxWalls && wCnt <= AIMoveTactic.DigThroughMaxWalls)
+                    {
+                        wallWalkIdx = i;
+                        break;
+                    }
+                }
+            }
+        }
+        bool canOsc = (_repN >= P.RepeatPicks && _repKey != "")
+            || _loop.Count >= P.LoopPicks
+            || (!follow && HeadOn && Tiles(f.X, f.Y, HeadX, HeadY) > P.HeadArriveTiles);
+        if (wallWalkIdx < 0 && !canOsc) return;
+
+        bool gate = f.MaxHp > 0 && f.Hp >= (f.FightSpotParams ?? FightSpotParams.Default).GateHp * f.MaxHp;
+        bool PeekUsable(MoveRow r) => IsRowUsablePeek(r, f, now, gate, dest || follow, running);
+
+        bool osc = false;
+        if (_repN >= P.RepeatPicks && _repKey != "")
+        {
+            osc = true;
+        }
+        else if (_loop.Count >= P.LoopPicks)
+        {
+            var keys = new List<string>();
+            float x0 = float.MaxValue, x1 = float.MinValue, y0 = float.MaxValue, y1 = float.MinValue;
+            int valid = 0, back = 0;
+            string prev = null;
+            for (int i = 0; i < _loop.Count; i++)
+            {
+                var e = _loop[i];
+                if (now - e.t > P.LoopWindowSeconds) continue;
+                valid++;
+                if (!keys.Contains(e.k)) keys.Add(e.k);
+                else if (e.k != prev) back++;
+                prev = e.k;
+                if (e.x < x0) x0 = e.x; if (e.x > x1) x1 = e.x;
+                if (e.y < y0) y0 = e.y; if (e.y > y1) y1 = e.y;
+            }
+            if (valid >= P.LoopPicks && (keys.Count <= P.LoopExits || back >= keys.Count) && Math.Max(x1 - x0, y1 - y0) <= P.MoveTiles)
+                osc = true;
+        }
+
+        if (!osc && !follow && HeadOn && Tiles(f.X, f.Y, HeadX, HeadY) > P.HeadArriveTiles)
+        {
+            bool asks = false;
+            for (int i = 0; i < rows.Count; i++) if (rows[i].Kind == "travel_turn" && PeekUsable(rows[i])) { asks = true; break; }
+            var ask = new ExploreAsk
+            {
+                Asks = asks,
+                Usable = r => ExploreUsable(r, PeekUsable, dest, f, P),
+                GivenUpOnly = true,
+                IsDest = dest,
+                Dest = dest && f.HasDest ? (f.DestX, f.DestY) : ((float x, float y)?)null,
+            };
+            int walkNew = ResolveWalkNew(rows, f, P, ask, mutate: false, out _, out _, out int backIdx, out _, out _, out _, out _, out bool headGiveUpImminent);
+            if ((backIdx >= 0 && walkNew < 0) || headGiveUpImminent)
+                osc = true;
+        }
+
+        oscOrHeadLost = osc;
+
+        if (wallWalkIdx >= 0 && PeekUsable(rows[wallWalkIdx]))
+        {
+            bool askRows = false;
+            for (int i = 0; i < rows.Count; i++) if (rows[i].Kind == "travel_turn" && PeekUsable(rows[i])) { askRows = true; break; }
+            bool anyNewExit = false;
+            bool hasDryNewExit = false;
+            for (int i = 0; i < rows.Count; i++)
+            {
+                var r = rows[i];
+                if (!((r.Kind == "explore" || r.Kind == "travel_turn") && (!askRows || r.Kind == "travel_turn") && !r.Entrance && r.ExitMark == AIExploreJudge.ExitNew && PeekUsable(r))) continue;
+                if (ExploreUsable(r, PeekUsable, dest, f, P) && (f.RelaxDetourDry || !BackToGivenUpCore(r, now, P, out _, readOnly: true)))
+                {
+                    anyNewExit = true;
+                    if (!r.EntryDamageFloor) { hasDryNewExit = true; break; }
+                }
+            }
+            bool hasHazardBounce = HazardExitBounceCount(now, out _, out _) > 0 || HazardPathBounceCount(now, out _) > 0;
+            if (anyNewExit && (!hasDryNewExit || osc || hasHazardBounce))
+                wallCapStalled = true;
+        }
+    }
+
+    private MoveRunPick PreviewBoundary(IList<MoveRow> rows, MoveRunFacts f, MoveRunParams P)
+    {
+        var pick = new MoveRunPick { Seed = Seed };
+        PreviewBoundaryFlags(rows, f, P, out bool wallCapStalled, out bool oscOrHeadLost);
+        pick.WallCapStalled = wallCapStalled;
+        pick.OscillationOrHeadLostImminent = oscOrHeadLost;
+        return pick;
+    }
+
+    // Picks or continues opening a safe own grave within maxDist when healthy and clear of threats.
+    private MoveRunPick TryPickOwnGrave(IList<MoveRow> rows, MoveRunFacts f, MoveRunParams P,
+        bool running, int cont, bool contGraveHazard, bool gate, float now, string sw,
+        float maxDist, bool checkHuntFled, Func<MoveRow, bool> usable,
+        Func<int, string, string, string, string, MoveRunPick> take)
+    {
+        if (Careful || f.OneHitNear) return null;
+        if (running && f.RunningKey == CommitRunKey && CommitCat == CatFollowGrave && cont >= 0
+            && !rows[cont].InHotZone && !contGraveHazard
+            && (!checkHuntFled || !Way.PeekDanger(f.X, f.Y, rows[cont].X, rows[cont].Y, gate, now, FightSpotParams.Default, out _, out _, rows[cont].Route)))
+            return take(cont, "M-내무덤열기계속", $"{sw}: 내 무덤 열기가 돌고 있어 이어 감", null, CommitTier);
+        int graveIdx = -1;
+        float graveDist = float.MaxValue;
+        for (int i = 0; i < rows.Count; i++)
+        {
+            if (!(rows[i] is MoveRunRow gr) || !gr.OwnGrave || gr.GraveHazard) continue;
+            if (gr.Dist > maxDist || gr.Dist >= graveDist) continue;
+            if (IsGraveHazardCooling(gr.ExKey, now) || !usable(gr)) continue;
+            if (checkHuntFled && Way.PeekDanger(f.X, f.Y, gr.X, gr.Y, gate, now, FightSpotParams.Default, out _, out _, gr.Route)) continue;
+            graveIdx = i;
+            graveDist = gr.Dist;
+        }
+        if (graveIdx >= 0)
+        {
+            string why = float.IsPositiveInfinity(maxDist)
+                ? $"{sw}: 보이는 내 무덤이 있어 먼저 엶"
+                : $"{sw}: 가까운({graveDist:F1}칸) 내 무덤이 있어 먼저 엶";
+            return take(graveIdx, "M-내무덤열기", why, CatFollowGrave, "grave");
+        }
+        return null;
     }
 
     // new ground known already: seen from another door its nearest tile differs a little

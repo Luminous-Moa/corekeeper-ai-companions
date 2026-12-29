@@ -203,6 +203,13 @@ public static partial class AIBrain
         AIMemory.Save(false);
         AITravel.SaveNow();   // 기억고침묶음 4: travel-memory.json too, when dirty (the same place as memory.json)
         AIWayLayer.ResetMember();
+        MoveFledRoundsClear();
+        AIDestGlobalPath.Reset();
+        AIMoveTacticClient.AbortForCurrent();
+        S._msProgressing = false;
+        S._msProgressingGoalRev = 0;
+        _graveHazardCooldowns.Remove(MbWho);
+        _dangerWaits.Remove(MbWho);
         _npInstant.Remove(AIAgent.Cur.Id ?? "");
         SetBlockNote("");
         S._blockLogged = "";

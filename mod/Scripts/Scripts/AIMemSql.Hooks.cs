@@ -76,6 +76,31 @@ public static partial class AIMemSql
         if (m.dropsKnown.Add(key)) m.newDrops.Add(key);
     }
 
+    public static void Seen(ObjectID id, long unix)
+    {
+        var m = Cur; if (m == null || id == ObjectID.None) return;
+        if (m.kindsSeen.Add((int)id)) m.feed.SeenOne(KindName((int)id), (int)id, unix);
+    }
+
+    public static void Fought(ObjectID id, long unix)
+    {
+        var m = Cur; if (m == null || id == ObjectID.None) return;
+        if (m.kindsSeen.Add((int)id)) m.feed.SeenOne(KindName((int)id), (int)id, unix);
+        if (m.kindsFought.Add((int)id)) m.feed.Fought(KindName((int)id), (int)id, unix);
+    }
+
+    public static void Pattern(string key, long unix)
+    {
+        var m = Cur; if (m == null || string.IsNullOrEmpty(key)) return;
+        if (m.patternsKnown.Add(key)) m.feed.Pattern(key, unix);
+    }
+
+    public static void Variant(string key, long unix)
+    {
+        var m = Cur; if (m == null || string.IsNullOrEmpty(key)) return;
+        if (m.variantsKnown.Add(key)) m.feed.Variant(key, unix);
+    }
+
     // ------------------------------------------------------------------ chests (AIBase)
 
     private static string Key(World server, Entity e)
@@ -346,9 +371,18 @@ public static partial class AIMemSql
     {
         try
         {
-            if (_world == null || !AIKnowledge.PlayKnown(_world, out var kinds, out var tiles) || kinds.Count + tiles.Count == 0) return;
-            m.feed.KnownBefore(kinds, tiles, KindName, m.kindsSeen, m.kindsHeld, m.tilesKnown);
-            AIPlayerSpikeMod.Log($"MEMSQL: attach: kinds / tiles noted before the attach in this play posted: kinds {kinds.Count}, tiles {tiles.Count}");
+            if (_world == null) return;
+            if (AIKnowledge.PlayKnown(_world, out var kinds, out var tiles) && kinds.Count + tiles.Count > 0)
+            {
+                m.feed.KnownBefore(kinds, tiles, KindName, m.kindsSeen, m.kindsHeld, m.tilesKnown);
+                AIPlayerSpikeMod.Log($"MEMSQL: attach: kinds / tiles noted before the attach in this play posted: kinds {kinds.Count}, tiles {tiles.Count}");
+            }
+            if (AIKnowledge.AllExperience(_world, out var seenExp, out var fought, out var patterns, out var variants)
+                && fought.Count + patterns.Count + variants.Count > 0)
+            {
+                m.feed.ExperienceSync(seenExp, fought, patterns, variants, KindName, m.kindsSeen, m.kindsFought, m.patternsKnown, m.variantsKnown);
+                AIPlayerSpikeMod.Log($"MEMSQL: attach: creature experience synced: seen {seenExp.Count}, fought {fought.Count}, patterns {patterns.Count}, variants {variants.Count}");
+            }
         }
         catch (Exception ex) { AIPlayerSpikeMod.LogError("MEMSQL: kinds noted before the attach not posted", ex); }
     }

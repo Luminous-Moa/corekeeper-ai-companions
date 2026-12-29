@@ -136,6 +136,12 @@ public static partial class AIBrain
         if (!_applying) run.IdleSince = now;   // nothing runs from here until the next pick starts
         int endStatus = s.Status == SkillStatus.Done ? 0 : s.Status == SkillStatus.Failed ? 1 : 2;
         if (AIDetonateRules.HeldByBlast(endStatus, s.Key, AIDetonate.BlastBlockAt, now)) { endStatus = 2; AIPlayerSpikeMod.Log($"SCRIPT end of {s.Key} counted as cancelled (the blast move filter held it: {s.Reason})"); }   // 폭발 벽 2차 검수 반영 4
+        if (s is EatSkill gEs)
+        {
+            if (!gEs.Consumed) run.St.RollbackUnappliedEat(s.Key);
+            else run.St.ClearEatCommit();
+            if (gEs.FailedByCooldown) { run.St.ClearCommit(); return; }
+        }
         int obsNow = -1;
         try { obsNow = AITravel.ObservedCount; } catch { }
         try { run.St.NoteEnd(s.Key, endStatus, s.Reason, now, GatherScriptParams.For(AIAgent.Cur.Id), s.FailHead, s.End, s.EndValue?.WayId ?? -1, s.FailedUnseen, obsNow); }
@@ -250,7 +256,7 @@ public static partial class AIBrain
             if (r.EnemyDist >= 0f) r.InBase = AIWayLayer.Memory.Home(t.tile.x, t.tile.y);
             rows.Add(r);
         }
-        var f = new GatherFacts { Now = now, X = o.pos.x, Y = o.pos.z, Hp = o.health, MaxHp = o.maxHealth, Hunger = o.hunger, ReplanPending = AIPlanner.ReplanPending, HeadWalk = Math.Max(-1, headWalk) };
+        var f = new GatherFacts { Now = now, X = o.pos.x, Y = o.pos.z, Hp = o.health, MaxHp = o.maxHealth, Hunger = o.hunger, ReplanPending = AIPlanner.ReplanPending, HeadWalk = Math.Max(-1, headWalk), FightSpotParams = AIPlanner.FightSpotParamsFor(AIAgent.Cur?.Id) };
         f.RunningKey = cur?.Key ?? "";
         f.ToolShort = Goal.kind == GoalKind.Gather && _toolShortRed > 0;   // the build found main goal targets or ways the tool cannot break
         f.NoExplore = Goal.kind == GoalKind.Gather && _nonExploreGoal;

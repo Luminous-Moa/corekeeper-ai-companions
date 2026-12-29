@@ -520,7 +520,7 @@ public static class AIApproachRules
             {
                 if (f.EnemyDist < 0f || e.dist < f.EnemyDist) f.EnemyDist = e.dist;
                 int lethal = AIVitals.LethalHit(e.id);
-                if (e.dist <= P.DangerTiles && lethal > 0 && o.health <= lethal) f.OneHitNear = true;   // this kind took that much health to 0 in one hit
+                if (!P.HitsFleeOff && e.dist <= P.DangerTiles && lethal > 0 && o.health <= lethal) f.OneHitNear = true;   // this kind took that much health to 0 in one hit
             }
             if (AIEdge.LastAssessedNoWay(e.entity)) continue;
             AICombatSense.Foe sf = null;

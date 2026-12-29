@@ -535,8 +535,23 @@ public static class AIBasePlanMap
                 l.Add("앞 설계 줄: " + string.Join(" · ", openRows));
         }
         if (!string.IsNullOrEmpty(input.Signal))
-            l.Add(input.Signal == SignalNow.FirstFarmKey ? "넓힐 까닭: 씨앗을 처음 심을 수 있는 밭이 아직 없음." :
-                input.Signal == "farm" ? "넓힐 까닭: 밭 계획 칸 수가 밭 구역 자리보다 큼" : $"넓힐 까닭: {input.Signal.Substring(5)} 크기 자리가 남지 않음");
+        {
+            if (input.Signal == SignalNow.FirstFarmKey)
+                l.Add("넓힐 까닭: 씨앗을 처음 심을 수 있는 밭이 아직 없음.");
+            else if (input.Signal == "farm")
+            {
+                var ex = input.Previous?.Farm?.Expand;
+                if (ex != null && ex.NeedTiles > 0)
+                {
+                    var ep = new List<string> { $"목표 {ex.NeedTiles.ToString(CultureInfo.InvariantCulture)}칸" };
+                    if (ex.PreferGrounds.Count > 0) ep.Add("선호 바닥 " + string.Join(", ", ex.PreferGrounds));
+                    if (!string.IsNullOrEmpty(ex.Why)) ep.Add(ex.Why);
+                    l.Add("넓힐 까닭: 밭 확장 요청(" + string.Join(" · ", ep) + ")");
+                }
+                else l.Add("넓힐 까닭: 밭 계획 칸 수가 밭 구역 자리보다 큼");
+            }
+            else l.Add($"넓힐 까닭: {input.Signal.Substring(5)} 크기 자리가 남지 않음");
+        }
         l.Add("호스트 말: " + PlanHostNotes.Display(input.HostNotes));
         return l;
     }

@@ -6,8 +6,6 @@ using Unity.Entities;
 
 internal static class AIGearCalcFacts
 {
-    const int RecentMax = 5;
-
     // null: not readable
     internal static GearCalcFacts Read(World server, Entity player, ReportFacts f)
     {
@@ -24,10 +22,7 @@ internal static class AIGearCalcFacts
                 foreach (var x in m.odd) c.Odd.Add((key, x.Item, x.Variation, x.State));
             }
             Conditions(em, player, c);
-            Foes(c);
-            for (int i = f.FightRecords.Count - 1; i >= 0 && c.Recent.Count < RecentMax; i--)
-                foreach (string foe in f.FightRecords[i].Enemies.Keys)
-                    if (c.Recent.Count < RecentMax && !c.Recent.Contains(foe)) c.Recent.Add(foe);
+            Bow(server, player, c);
             foreach (var (name, worn, set) in AIGearSets.SetsNow(server, player))
             {
                 var s = new GearCalcSet { Name = name, Worn = worn, Weapon = set.Weapon };
@@ -71,7 +66,7 @@ internal static class AIGearCalcFacts
         switch (info.objectType)
         {
             case ObjectType.Helm: case ObjectType.BreastArmor: case ObjectType.PantsArmor: case ObjectType.Necklace: case ObjectType.Ring: case ObjectType.Offhand:
-            case ObjectType.MeleeWeapon: case ObjectType.Bag: case ObjectType.Lantern: return true;
+            case ObjectType.MeleeWeapon: case ObjectType.RangeWeapon: case ObjectType.Bag: case ObjectType.Lantern: return true;
             default: return false;
         }
     }
@@ -118,16 +113,11 @@ internal static class AIGearCalcFacts
         to.TryGetValue((int)d.conditionID, out int was); to[(int)d.conditionID] = was + d.value;
     }
 
-    // one hit of every kind seen, as the combat script reckons it from the game facts; a kind with no damage there is left out
-    static void Foes(GearCalcFacts c)
+    // the ranged weapon the body picks, and those it could
+    static void Bow(World server, Entity player, GearCalcFacts c)
     {
-        foreach (int id in AIKnowledge.SeenKinds())
-        {
-            if (AIGameFacts.Monster(id, 0, out var gm) != GameFactsHit.Found) continue;
-            string name = ((ObjectID)id).ToString();
-            var hit = AICombatFacts.TakenInFromFacts(gm, name);
-            if (hit.Data <= 0 && hit.KindData <= 0) continue;
-            c.Foes.Add((name, AICombatFacts.BaseOf(hit, CombatScriptParams.Default, out _), hit.Boss));
-        }
+        int slot = AICombatArms.PickRangedQuiet(server, player, -1);
+        if (slot >= 0) c.Bow = Thing(server.EntityManager.GetBuffer<ContainedObjectsBuffer>(player, true)[slot]);
+        c.Shoots = AICombatArms.Shootable(server);
     }
 }

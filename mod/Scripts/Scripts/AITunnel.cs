@@ -19,6 +19,7 @@ public class TunnelPlan
     // 2026-11-08 (AIPathBreak): route tiles in walls that are a big root (RootSkill) or a natural object (BreakSkill), not a wall
     public Dictionary<int2, (PathBreak kind, Entity e)> breaks = new Dictionary<int2, (PathBreak, Entity)>();
     public int totalHits;
+    public int damageFloorTiles;
     public int toolShortSeen;                           // undiggable walls observed by this search
     public bool sharedSearch;                           // diagnostic counts cover the shared search, not a target prefix
     public int toolShortRed;                            // lowest damage reduction among them (the easiest blocking wall; 0 = none)
@@ -128,6 +129,7 @@ public class TunnelPlan
     // (S4: a first leg counts the estimated rest as walking tiles)
     // crossfill2 X8 (설계 S7): a fill tile takes FillCost walking tiles (1 of them its step, in path.Count already); no fill tile: as before
     public int TotalEst => partial ? path.Count + estRestTiles : path.Count;
+    public float ConfirmedSeconds => AIMoveEstimate.Seconds(path.Count + fills.Count * (AIFillCross.FillCost - 1), totalHits);
     public float EstimatedSeconds => AIMoveEstimate.Seconds(path.Count + (partial ? estRestTiles : 0) + fills.Count * (AIFillCross.FillCost - 1), totalHits);
     public string RiskText(World server)
     {
@@ -725,16 +727,16 @@ public static partial class AITunnel
     // 모드성능 S4: in the decision window round the body's tile (PlanBatch.WindowRadius); a far target gets its first leg (partial)
     public static string LastReasonShape = "";
     public static TunnelPlan Plan(World server, Entity player, int2 target, out string reason, int damageOverride = -1, bool allowEdge = false, bool walkOnly = false, bool noExplosive = false, Func<int2, ObjectID, bool> closeWall = null,
-        AILegHint legHint = null, Func<int2, FillKind, bool> banFill = null, bool strictEdge = false, int maxFills = -1,
+        AILegHint legHint = null, Func<int2, FillKind, bool> banFill = null, bool strictEdge = false, int maxFills = -1, (int x, int y, int r)[] extraAvoidZones = null,
         [System.Runtime.CompilerServices.CallerFilePath] string callerFile = "", [System.Runtime.CompilerServices.CallerLineNumber] int callerLine = 0)
-        => PlanImpl(server, player, target, out reason, callerFile, callerLine, null, damageOverride, allowEdge, walkOnly, noExplosive, closeWall, legHint, banFill, strictEdge, maxFills);
+        => PlanImpl(server, player, target, out reason, callerFile, callerLine, null, damageOverride, allowEdge, walkOnly, noExplosive, closeWall, legHint, banFill, strictEdge, maxFills, extraAvoidZones);
 
     internal static TunnelPlan PlanMaterial(World server, Entity player, int2 target, out string reason, MaterialPlans materialPlans, string callerFile, int callerLine)
         => PlanImpl(server, player, target, out reason, callerFile, callerLine, materialPlans);
 
     private static TunnelPlan PlanImpl(World server, Entity player, int2 target, out string reason, string callerFile, int callerLine, MaterialPlans materialPlans,
         int damageOverride = -1, bool allowEdge = false, bool walkOnly = false, bool noExplosive = false, Func<int2, ObjectID, bool> closeWall = null,
-        AILegHint legHint = null, Func<int2, FillKind, bool> banFill = null, bool strictEdge = false, int maxFills = -1)
+        AILegHint legHint = null, Func<int2, FillKind, bool> banFill = null, bool strictEdge = false, int maxFills = -1, (int x, int y, int r)[] extraAvoidZones = null)
     {
         long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
         try
@@ -745,7 +747,7 @@ public static partial class AITunnel
                 if (materialPlans != null) job = materialPlans.Run(server, player, target);
                 else
                 {
-                    job = new PlanJob(new PlanBatch(server, player, null, true, pooled: true), target, damageOverride, allowEdge, true, false, walkOnly, noExplosive, closeWall, legHint, false, banFill, strictEdge, maxFills, ownsBatch: true);
+                    job = new PlanJob(new PlanBatch(server, player, null, true, pooled: true), target, damageOverride, allowEdge, true, false, walkOnly, noExplosive, closeWall, legHint, false, banFill, strictEdge, maxFills, ownsBatch: true, extraAvoidZones: extraAvoidZones);
                     try { job.RunUntilDone(); }
                     finally { job.Abandon(); }
                 }
@@ -762,8 +764,8 @@ public static partial class AITunnel
     public static PlanJob BeginPlan(World server, Entity player, int2 target, int damageOverride = -1, bool allowEdge = false, bool walkOnly = false, bool noExplosive = false, Func<int2, ObjectID, bool> closeWall = null, AILegHint legHint = null, Func<int2, FillKind, bool> banFill = null, bool strictEdge = false, int maxFills = -1) =>
         new PlanJob(server, player, target, damageOverride, allowEdge, walkOnly, noExplosive, closeWall, legHint, banFill, strictEdge, maxFills);
 
-    public static PlanJob BeginBodyPlan(World server, Entity player, float3 at, int2 target, int damageOverride = -1, bool allowEdge = false, bool walkOnly = false, bool noExplosive = false, Func<int2, ObjectID, bool> closeWall = null, AILegHint legHint = null, Func<int2, FillKind, bool> banFill = null, int maxFills = -1) =>
-        new PlanJob(new PlanBatch(server, player, at, false, pooled: true), target, damageOverride, allowEdge, true, false, walkOnly, noExplosive, closeWall, legHint, false, banFill, false, maxFills, ownsBatch: true);
+    public static PlanJob BeginBodyPlan(World server, Entity player, float3 at, int2 target, int damageOverride = -1, bool allowEdge = false, bool walkOnly = false, bool noExplosive = false, Func<int2, ObjectID, bool> closeWall = null, AILegHint legHint = null, Func<int2, FillKind, bool> banFill = null, int maxFills = -1, (int x, int y, int r)[] extraAvoidZones = null) =>
+        new PlanJob(new PlanBatch(server, player, at, false, pooled: true), target, damageOverride, allowEdge, true, false, walkOnly, noExplosive, closeWall, legHint, false, banFill, false, maxFills, ownsBatch: true, extraAvoidZones: extraAvoidZones);
 
     // Pooled batch for synchronous multi-stand callers sharing one capture and continued merge expansion within a frame.
     internal static PlanBatch BeginSyncBatch(World server, Entity player) =>
@@ -860,6 +862,8 @@ public static partial class AITunnel
     {
         PlanBatch.TileScratch.ClearPool();
         FrontierJob.FrontierScratch.ClearPool();
+        PlanJob.JobScratch.ClearPool();
+        AITunnelSearch.FindJob.Scratch.ClearPool();
     }
 
 }

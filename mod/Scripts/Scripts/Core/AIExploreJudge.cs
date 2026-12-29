@@ -46,6 +46,38 @@ public static class AIExploreJudge
     public const int DigMaxSteps = 30;
     public const int DigChoices = 2;
     public const int WayOutCells = 12;
+    public const float DigOppositeMarginTiles = 0.5f;
+    public const float DigCostWeightTilesPerSec = 0.75f;
+
+    public static bool IsOppositeDig(float tx, float ty, float destX, float destY, float fromX, float fromY)
+    {
+        float dTarget = (float)Math.Sqrt((tx - destX) * (tx - destX) + (ty - destY) * (ty - destY));
+        float dFrom = (float)Math.Sqrt((fromX - destX) * (fromX - destX) + (fromY - destY) * (fromY - destY));
+        return dTarget > dFrom + DigOppositeMarginTiles;
+    }
+
+    public static int CompareDigToward(
+        float ax, float ay, float aEstSec, int aObs, int aSteps,
+        float bx, float by, float bEstSec, int bObs, int bSteps,
+        float destX, float destY, float fromX, float fromY, bool hasFrom)
+    {
+        float da = (float)Math.Sqrt((ax - destX) * (ax - destX) + (ay - destY) * (ay - destY));
+        float db = (float)Math.Sqrt((bx - destX) * (bx - destX) + (by - destY) * (by - destY));
+        if (hasFrom)
+        {
+            bool aOpp = IsOppositeDig(ax, ay, destX, destY, fromX, fromY);
+            bool bOpp = IsOppositeDig(bx, by, destX, destY, fromX, fromY);
+            if (aOpp != bOpp) return aOpp ? 1 : -1;
+        }
+        float sa = da + DigCostWeightTilesPerSec * Math.Max(0f, aEstSec);
+        float sb = db + DigCostWeightTilesPerSec * Math.Max(0f, bEstSec);
+        if (Math.Abs(sa - sb) > 0.05f) return sa.CompareTo(sb);
+        if (aObs != bObs) return aObs.CompareTo(bObs);
+        if (aSteps != bSteps) return aSteps.CompareTo(bSteps);
+        if (Math.Abs(da - db) > 1e-4f) return da.CompareTo(db);
+        if (Math.Abs(ax - bx) > 1e-4f) return ax.CompareTo(bx);
+        return ay.CompareTo(by);
+    }
 
     // What a walk from one cell reaches. New: a walkable cell next to never-observed cells (the four sides; a cell that
     // touches one only at a corner is not: the walk does not go on from it), Steps away. Capped: the walk left the window
@@ -355,24 +387,57 @@ public static class AIExploreJudge
     // there is room when the watch asks for one (wayOut), and when there is no new ground at all, neither on foot
     // (walkNew false) nor behind walls (a closed place inside seen country: the way out is where the view moves on).
     // skip: a choice that is not offered now (the running action, one left out after failures).
-    public static List<Dig> Pick(List<Dig> digs, bool wayOut, bool walkNew, Func<Dig, bool> skip = null, (int x, int y)? toward = null)
+    public static List<Dig> Pick(List<Dig> digs, bool wayOut, bool walkNew, Func<Dig, bool> skip = null, (int x, int y)? toward = null, (int x, int y)? from = null)
     {
         var source = digs;
         if (toward.HasValue && digs != null && digs.Count > 1)
         {
             int tx = toward.Value.x, ty = toward.Value.y;
             source = new List<Dig>(digs);
-            source.Sort((a, b) =>
+            if (from.HasValue)
             {
-                long da = (long)(a.Target.X - tx) * (a.Target.X - tx) + (long)(a.Target.Y - ty) * (a.Target.Y - ty);
-                long db = (long)(b.Target.X - tx) * (b.Target.X - tx) + (long)(b.Target.Y - ty) * (b.Target.Y - ty);
-                if (da != db) return da.CompareTo(db);
-                if (a.Obstacles != b.Obstacles) return a.Obstacles.CompareTo(b.Obstacles);
-                if (a.Steps != b.Steps) return a.Steps.CompareTo(b.Steps);
-                return a.Target.Y != b.Target.Y ? a.Target.Y.CompareTo(b.Target.Y) : a.Target.X.CompareTo(b.Target.X);
-            });
+                int fx = from.Value.x, fy = from.Value.y;
+                source.Sort((a, b) => CompareDigToward(
+                    a.Target.X, a.Target.Y, a.EstimatedSeconds, a.Obstacles, a.Steps,
+                    b.Target.X, b.Target.Y, b.EstimatedSeconds, b.Obstacles, b.Steps,
+                    tx, ty, fx, fy, hasFrom: true));
+            }
+            else
+            {
+                source.Sort((a, b) =>
+                {
+                    long da = (long)(a.Target.X - tx) * (a.Target.X - tx) + (long)(a.Target.Y - ty) * (a.Target.Y - ty);
+                    long db = (long)(b.Target.X - tx) * (b.Target.X - tx) + (long)(b.Target.Y - ty) * (b.Target.Y - ty);
+                    if (da != db) return da.CompareTo(db);
+                    if (a.Obstacles != b.Obstacles) return a.Obstacles.CompareTo(b.Obstacles);
+                    if (a.Steps != b.Steps) return a.Steps.CompareTo(b.Steps);
+                    return a.Target.Y != b.Target.Y ? a.Target.Y.CompareTo(b.Target.Y) : a.Target.X.CompareTo(b.Target.X);
+                });
+            }
         }
         var res = new List<Dig>();
+        if (source == null) return res;
+        if (toward.HasValue && from.HasValue)
+        {
+            int tx = toward.Value.x, ty = toward.Value.y;
+            int fx = from.Value.x, fy = from.Value.y;
+            bool allowOut = wayOut || !walkNew;
+            foreach (var d in source)
+                if (d.New && res.Count < DigChoices && (skip == null || !skip(d)) && !IsOppositeDig(d.Target.X, d.Target.Y, tx, ty, fx, fy))
+                    res.Add(d);
+            if (allowOut && (wayOut || res.Count == 0))
+                foreach (var d in source)
+                    if (!d.New && res.Count < DigChoices && (skip == null || !skip(d)) && !IsOppositeDig(d.Target.X, d.Target.Y, tx, ty, fx, fy))
+                        res.Add(d);
+            foreach (var d in source)
+                if (d.New && res.Count < DigChoices && (skip == null || !skip(d)) && IsOppositeDig(d.Target.X, d.Target.Y, tx, ty, fx, fy))
+                    res.Add(d);
+            if (wayOut || (!walkNew && res.Count == 0))
+                foreach (var d in source)
+                    if (!d.New && res.Count < DigChoices && (skip == null || !skip(d)) && IsOppositeDig(d.Target.X, d.Target.Y, tx, ty, fx, fy))
+                        res.Add(d);
+            return res;
+        }
         foreach (var d in source) if (d.New && res.Count < DigChoices && (skip == null || !skip(d))) res.Add(d);
         if (wayOut || !walkNew && res.Count == 0) foreach (var d in source) if (!d.New && res.Count < DigChoices && (skip == null || !skip(d))) res.Add(d);
         return res;

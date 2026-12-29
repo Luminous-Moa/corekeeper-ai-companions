@@ -282,6 +282,7 @@ internal static class AIReportWorldGather
                 Dry = s.dry.Count,
                 Ripe = s.ripe.Count,
                 NextRipeSeconds = s.nextRipe < 0f ? -1 : (int)math.round(s.nextRipe),
+                LastSeen = f.FarmLastSeen,
                 Seeds = seeds,
                 SeedsInChests = AIReportStock.FarmSeedsCount(f.Stock),
                 Hoe = s.hoe.ToString(),
@@ -293,6 +294,7 @@ internal static class AIReportWorldGather
                 PlanText = f.FarmPlanText ?? "",
                 FixNotes = FarmFacts.CopyFixNotes(f.FarmFixNotes),
                 TileFails = f.FarmTileFails ?? new List<FarmTileFailFact>(),
+                Deep = f.FarmDeep,
             };
         }
         else
@@ -303,7 +305,8 @@ internal static class AIReportWorldGather
                 f.CanFarmWhy == null,
                 f.FarmPlanText,
                 f.FarmFixNotes,
-                f.FarmTileFails);
+                f.FarmTileFails,
+                f.FarmDeep);
         }
 
         return new ReportWorldFacts
@@ -311,6 +314,7 @@ internal static class AIReportWorldGather
             Unix = f.Unix,
             NoPathLive = f.NoPathLive,
             PeerBaseLive = f.PeerBaseLive,
+            Hub = f.HubPolicy,
             Finds = f.FindAlertFacts ?? new FindEventFacts(),
             BaseBoundary = f.BoundaryFacts,
             BaseGone = f.BaseGone,

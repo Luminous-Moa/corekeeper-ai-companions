@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { sameWords } from './lasting.mjs';
 import { settlePendingDecision } from './surface-multiturn.mjs';
+import { normalizeRetreat } from './protocol.mjs';
 
 export const STATE_FILE = 'strategy-state.json';
 export const SESSION_FILE = 'strategy-session.json';
@@ -13,6 +14,7 @@ export const HISTORY_FILE = 'strategy-history.jsonl';
 export const PENDING_FILE = 'strategy-pending.json';
 
 export const MAX_PAUSED_WORK = 4;
+export const MAX_HUB_OUT_QUEUE = 8;
 
 const WORLD_RE = /^[0-9a-f]{32}$/;
 const LEGACY_DURABLE_KEYS = [
@@ -24,6 +26,189 @@ const NON_SWITCHING_DECISIONS = new Set(['talk-only', 'set-refused', 'hold-refus
 
 const isObj = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
 const str = (v) => (typeof v === 'string' ? v.trim() : '');
+const OPEN_ORDER_STATES = new Set(['받음', '따름', '미룸', '막힘']);
+
+export function normalizeHubOut(raw) {
+  if (!isObj(raw)) return null;
+  if (!Number.isSafeInteger(raw.at) || raw.at <= 0) return null;
+  const why = str(raw.why).slice(0, 240);
+  if (!why) return null;
+  const host_directed = raw.host_directed === true;
+  const host_unix = Number.isSafeInteger(raw.host_unix) && raw.host_unix > 0 ? raw.host_unix : 0;
+  const host_token = host_unix > 0 && typeof raw.host_token === 'string' && raw.host_token.trim() ? raw.host_token.trim() : '';
+  return {
+    at: raw.at,
+    why,
+    host_directed,
+    host_unix,
+    ...(host_token ? { host_token } : {}),
+  };
+}
+
+export function normalizeHubOutQueue(raw) {
+  const list = Array.isArray(raw) ? raw : (isObj(raw) ? [raw] : []);
+  const byAt = new Map();
+  for (const r of list) {
+    const item = normalizeHubOut(r);
+    if (!item) continue;
+    if (byAt.has(item.at)) byAt.delete(item.at);
+    byAt.set(item.at, item);
+  }
+  const out = [...byAt.values()];
+  while (out.length > MAX_HUB_OUT_QUEUE) {
+    const nonHostIdx = out.findIndex((x) => !x.host_directed);
+    if (nonHostIdx >= 0) out.splice(nonHostIdx, 1);
+    else out.shift();
+  }
+  return out;
+}
+
+export function appendHubOutQueue(prevRaw, nextRaw) {
+  const q = normalizeHubOutQueue(prevRaw);
+  const item = normalizeHubOut(nextRaw);
+  if (!item) return q;
+  return normalizeHubOutQueue([...q, item]);
+}
+
+function serializeHubOutField(raw) {
+  const q = normalizeHubOutQueue(raw);
+  return q.length ? q : null;
+}
+
+export function normalizeOpenOrders(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  for (const o of raw) {
+    if (!isObj(o) || !Number.isInteger(o.id)) continue;
+    const state = str(o.state);
+    const text = str(o.text);
+    if (!OPEN_ORDER_STATES.has(state) || !text) continue;
+    const unix = Number.isFinite(o.unix) && o.unix > 0 ? Math.floor(o.unix) : 0;
+    const line = o.line !== undefined && o.line !== null && str(String(o.line)) ? str(String(o.line)) : '';
+    out.push({ id: o.id, state, text, unix, ...(line ? { line } : {}) });
+  }
+  return out;
+}
+
+export function normalizeRetreatOut(raw) {
+  if (!isObj(raw)) return null;
+  if (!Number.isSafeInteger(raw.at) || raw.at <= 0) return null;
+  const scene = Number.isSafeInteger(raw.scene_at) && raw.scene_at > 0 ? { scene_at: raw.scene_at } : {};
+  if (raw.patch === null) return { at: raw.at, ...scene, patch: null };
+  if (!isObj(raw.patch)) return null;
+  const r = normalizeRetreat(raw.patch);
+  if (r.clear) return { at: raw.at, ...scene, patch: null };
+  if (r.ok && r.patch) return { at: raw.at, ...scene, patch: r.patch };
+  return null;
+}
+
+export function normalizeRetreatZeroCleared(raw) {
+  if (!isObj(raw)) return null;
+  if (!Number.isSafeInteger(raw.at) || raw.at <= 0) return null;
+  const keys = Array.isArray(raw.keys)
+    ? [...new Set(raw.keys.filter((k) => k === 'hp_pct' || k === 'hits'))]
+    : [];
+  if (!keys.length) return null;
+  const seen_rev = Number.isInteger(raw.seen_rev) && raw.seen_rev >= 0 ? raw.seen_rev : 0;
+  return { at: raw.at, keys, seen_rev };
+}
+
+export function normalizeConsumedWatchPending(raw) {
+  if (!isObj(raw)) return null;
+  if (typeof raw.epoch !== 'string') return null;
+  if (!Number.isInteger(raw.seq) || raw.seq <= 0) return null;
+  return { epoch: raw.epoch, seq: raw.seq };
+}
+
+function normalizeWatchEventBucket(raw, nextSeqFn = null) {
+  if (!isObj(raw)) return null;
+  const memoId = str(raw.memoId);
+  if (!/^m\d+$/.test(memoId)) return null;
+  const toCount = (v) => (Number.isFinite(Number(v)) && Number(v) > 0 ? Math.floor(Number(v)) : 0);
+  const changed = toCount(raw.changed);
+  const unchanged = toCount(raw.unchanged);
+  const failed = toCount(raw.failed);
+  const cooldownSkipped = toCount(raw.cooldownSkipped);
+  if (changed + unchanged + failed + cooldownSkipped <= 0) return null;
+  const rawMin = raw.minMs !== null && raw.minMs !== undefined && Number.isFinite(Number(raw.minMs)) && Number(raw.minMs) >= 0
+    ? Math.round(Number(raw.minMs))
+    : null;
+  const rawMax = raw.maxMs !== null && raw.maxMs !== undefined && Number.isFinite(Number(raw.maxMs)) && Number(raw.maxMs) >= 0
+    ? Math.round(Number(raw.maxMs))
+    : null;
+  let minMs = rawMin;
+  let maxMs = rawMax;
+  if (minMs !== null && maxMs === null) maxMs = minMs;
+  else if (maxMs !== null && minMs === null) minMs = maxMs;
+  else if (minMs !== null && maxMs !== null && minMs > maxMs) [minMs, maxMs] = [maxMs, minMs];
+  const seq = Number.isInteger(raw.seq) && raw.seq > 0
+    ? raw.seq
+    : (typeof nextSeqFn === 'function' ? nextSeqFn() : 0);
+  return {
+    seq,
+    memoId,
+    changed,
+    unchanged,
+    failed,
+    cooldownSkipped,
+    minMs,
+    maxMs,
+    lastAction: str(raw.lastAction).slice(0, 120),
+    lastWhy: str(raw.lastWhy).slice(0, 200),
+    lastSay: str(raw.lastSay).slice(0, 200),
+    lastError: str(raw.lastError).slice(0, 160),
+    lastAtSec: Number.isFinite(Number(raw.lastAtSec)) && Number(raw.lastAtSec) > 0 ? Math.floor(Number(raw.lastAtSec)) : 0,
+  };
+}
+
+export function mergeWatchEventBucket(target, incoming) {
+  const inc = normalizeWatchEventBucket(incoming, null);
+  if (!inc) return target;
+  target.changed = (target.changed || 0) + inc.changed;
+  target.unchanged = (target.unchanged || 0) + inc.unchanged;
+  target.failed = (target.failed || 0) + inc.failed;
+  target.cooldownSkipped = (target.cooldownSkipped || 0) + inc.cooldownSkipped;
+  if (inc.minMs !== null) target.minMs = target.minMs === null || target.minMs === undefined ? inc.minMs : Math.min(target.minMs, inc.minMs);
+  if (inc.maxMs !== null) target.maxMs = target.maxMs === null || target.maxMs === undefined ? inc.maxMs : Math.max(target.maxMs, inc.maxMs);
+  const targetAt = Number(target.lastAtSec) || 0;
+  const incHasReask = (inc.changed + inc.unchanged + inc.failed) > 0;
+  const incHasResponse = Boolean(inc.lastAction || inc.lastWhy || inc.lastSay);
+  const targetHasResponse = Boolean(target.lastAction || target.lastWhy || target.lastSay || target.lastError);
+  if (inc.lastAtSec >= targetAt) {
+    target.lastAtSec = Math.max(targetAt, inc.lastAtSec);
+    if (incHasReask) {
+      target.lastAction = inc.lastAction;
+      target.lastWhy = inc.lastWhy;
+      target.lastSay = inc.lastSay;
+      target.lastError = inc.lastError;
+    } else if (incHasResponse) {
+      target.lastAction = inc.lastAction;
+      target.lastWhy = inc.lastWhy;
+      target.lastSay = inc.lastSay;
+      target.lastError = '';
+    }
+  } else if (!targetHasResponse && (incHasReask || incHasResponse)) {
+    target.lastAction = inc.lastAction;
+    target.lastWhy = inc.lastWhy;
+    target.lastSay = inc.lastSay;
+    target.lastError = incHasReask ? inc.lastError : '';
+  }
+  if (inc.seq > (target.seq || 0)) target.seq = inc.seq;
+  return target;
+}
+
+export function mergeWatchEventBuckets(list) {
+  if (!Array.isArray(list) || !list.length) return [];
+  const byMemo = new Map();
+  for (const raw of list) {
+    const norm = normalizeWatchEventBucket(raw, null);
+    if (!norm) continue;
+    const existing = byMemo.get(norm.memoId);
+    if (existing) mergeWatchEventBucket(existing, norm);
+    else byMemo.set(norm.memoId, norm);
+  }
+  return [...byMemo.values()];
+}
 
 export function atomicWrite(file, content) {
   const dir = path.dirname(file);
@@ -39,7 +224,7 @@ export function atomicWrite(file, content) {
   }
 }
 
-function readJsonDetailed(file) {
+export function readJsonDetailed(file) {
   let raw;
   try {
     raw = fs.readFileSync(file, 'utf8');
@@ -86,11 +271,20 @@ function readJsonlSafe(file) {
   return { ok: true, rows, hadCorruptLine };
 }
 
-function recoverCorruptSessionFile(sFile) {
+export function recoverCorruptFile(file) {
   try {
-    fs.copyFileSync(sFile, `${sFile}.corrupt`);
-    fs.rmSync(sFile, { force: true });
+    fs.copyFileSync(file, `${file}.corrupt`);
+    fs.rmSync(file, { force: true });
   } catch { /* best-effort backup */ }
+}
+
+export function readSessionFile(file) {
+  const res = readJsonDetailed(file);
+  if (res.kind === 'ok') return { ok: true, session: res.value, sessionCorruptRecovered: false };
+  if (res.kind === 'enoent') return { ok: true, session: null, sessionCorruptRecovered: false };
+  if (res.kind === 'io_error') return { ok: false, error: 'store_read', detail: `${path.basename(file)}: ${res.code}` };
+  recoverCorruptFile(file);
+  return { ok: true, session: null, sessionCorruptRecovered: true };
 }
 
 function extractDurableStateFromLegacy(sess) {
@@ -125,7 +319,26 @@ export function ensureDurableStateAt(root, world, member) {
   const stFile = path.join(dir, STATE_FILE);
   const stRes = readJsonDetailed(stFile);
   if (stRes.kind === 'ok') {
-    return { ok: true, state: stRes.value, migrated: false, sessionCorruptRecovered: false, allowDiskMaxRev: false };
+    const val = stRes.value;
+    if ('farm_out' in val) delete val.farm_out;
+    if ('hub_out' in val) val.hub_out = serializeHubOutField(val.hub_out);
+    if ('open_orders' in val) val.open_orders = normalizeOpenOrders(val.open_orders);
+    if ('retreat_out' in val) {
+      const norm = normalizeRetreatOut(val.retreat_out);
+      if (norm) val.retreat_out = norm;
+      else delete val.retreat_out;
+    }
+    if ('retreat_zero_cleared' in val) {
+      const norm = normalizeRetreatZeroCleared(val.retreat_zero_cleared);
+      if (norm) val.retreat_zero_cleared = norm;
+      else delete val.retreat_zero_cleared;
+    }
+    if ('consumed_watch_pending' in val) {
+      const norm = normalizeConsumedWatchPending(val.consumed_watch_pending);
+      if (norm) val.consumed_watch_pending = norm;
+      else delete val.consumed_watch_pending;
+    }
+    return { ok: true, state: val, migrated: false, sessionCorruptRecovered: false, allowDiskMaxRev: false };
   }
   if (stRes.kind === 'io_error') {
     return { ok: false, error: 'store_read', detail: `${STATE_FILE}: ${stRes.code}` };
@@ -143,7 +356,7 @@ export function ensureDurableStateAt(root, world, member) {
     return { ok: false, error: 'store_read', detail: `${SESSION_FILE}: ${sRes.code}` };
   }
   if (sRes.kind === 'corrupt') {
-    recoverCorruptSessionFile(sFile);
+    recoverCorruptFile(sFile);
     return { ok: true, state: null, migrated: false, sessionCorruptRecovered: true, allowDiskMaxRev: false };
   }
   if (LEGACY_DURABLE_KEYS.some((k) => sRes.value[k] !== undefined)) {
@@ -167,6 +380,7 @@ function computeDiskMaxRev(rawMemos, rawHistory) {
   for (const r of rawMemos) {
     if (Number.isInteger(r?.rev) && r.rev > diskMaxRev) diskMaxRev = r.rev;
     if (Number.isInteger(r?.dropped_at_rev) && r.dropped_at_rev > diskMaxRev) diskMaxRev = r.dropped_at_rev;
+    if (Number.isInteger(r?.watch_dropped_at_rev) && r.watch_dropped_at_rev > diskMaxRev) diskMaxRev = r.watch_dropped_at_rev;
     if (Number.isInteger(r?.stale?.at_rev) && r.stale.at_rev > diskMaxRev) diskMaxRev = r.stale.at_rev;
     if (Number.isInteger(r?.stale_cleared_at_rev) && r.stale_cleared_at_rev > diskMaxRev) diskMaxRev = r.stale_cleared_at_rev;
     if (Array.isArray(r?.based_on_added)) {
@@ -204,6 +418,11 @@ function resolveCommittedLedgers(prevState, rawMemos, rawHistory, { allowDiskMax
     if (Number.isInteger(row?.dropped_at_rev) && row.dropped_at_rev > committedRev) {
       ensureClone();
       delete row.dropped_at_rev;
+      hadUncommittedMemos = true;
+    }
+    if (Number.isInteger(row?.watch_dropped_at_rev) && row.watch_dropped_at_rev > committedRev) {
+      ensureClone();
+      delete row.watch_dropped_at_rev;
       hadUncommittedMemos = true;
     }
     if (isObj(row?.stale)) {
@@ -410,6 +629,8 @@ export function applyPausedWorkOps({
 
 export function createStrategyStore({ root }) {
   const pendingObs = new Map();
+  const dirtyPending = new Set();
+  const unverifiedWatchFilter = new Set();
   const unflushedPending = new Map();
   const activeTakenSeq = new Map();
   const pendingSettleFlush = new Map();
@@ -451,46 +672,75 @@ export function createStrategyStore({ root }) {
     if (!root || !WORLD_RE.test(String(world || '')) || !str(member)) {
       return { ok: true, session: null, sessionCorruptRecovered: false };
     }
-    const sFile = sessionPath(world, member);
-    const res = readJsonDetailed(sFile);
-    if (res.kind === 'ok') return { ok: true, session: res.value, sessionCorruptRecovered: false };
-    if (res.kind === 'enoent') return { ok: true, session: null, sessionCorruptRecovered: false };
-    if (res.kind === 'io_error') return { ok: false, error: 'store_read', detail: `${SESSION_FILE}: ${res.code}` };
-    recoverCorruptSessionFile(sFile);
-    return { ok: true, session: null, sessionCorruptRecovered: true };
+    return readSessionFile(sessionPath(world, member));
   }
 
   function pushIntoObs(obs, itemsObj, minFoldSeq = 0) {
     let dirty = false;
     const pushSeq = (arr, items, cap = 120) => {
       for (const raw of items || []) {
-        const s = str(raw);
+        const isEntryObj = isObj(raw);
+        const s = str(isEntryObj ? raw.text : raw);
         if (!s) continue;
+        const atSec = isEntryObj && Number.isSafeInteger(raw.atSec) && raw.atSec > 0 ? raw.atSec : 0;
+        const hostToken = isEntryObj && atSec > 0 && typeof raw.hostToken === 'string' && str(raw.hostToken) ? str(raw.hostToken) : '';
         const idx = arr.findIndex((e) => e.text === s && e.seq > minFoldSeq);
         if (idx >= 0) {
           const [existing] = arr.splice(idx, 1);
           existing.count = (existing.count || 1) + 1;
           existing.seq = ++obs.nextSeq;
+          if (atSec > 0 && atSec >= (existing.atSec || 0)) {
+            existing.atSec = atSec;
+            if (hostToken) existing.hostToken = hostToken;
+          }
           arr.push(existing);
           dirty = true;
           continue;
         }
-        arr.push({ seq: ++obs.nextSeq, text: s, count: 1 });
+        arr.push({
+          seq: ++obs.nextSeq,
+          text: s,
+          count: 1,
+          ...(atSec > 0 ? { atSec } : {}),
+          ...(hostToken ? { hostToken } : {}),
+        });
         if (arr.length > cap) arr.shift();
         dirty = true;
       }
     };
+    const pushWatchEvents = (arr, items) => {
+      for (const raw of items || []) {
+        const ev = normalizeWatchEventBucket(raw, null);
+        if (!ev) continue;
+        const idx = arr.findIndex((e) => e.memoId === ev.memoId && e.seq > minFoldSeq);
+        if (idx >= 0) {
+          const [existing] = arr.splice(idx, 1);
+          mergeWatchEventBucket(existing, ev);
+          existing.seq = ++obs.nextSeq;
+          arr.push(existing);
+          dirty = true;
+          continue;
+        }
+        arr.push({
+          ...ev,
+          seq: ++obs.nextSeq,
+        });
+        dirty = true;
+      }
+    };
+    if (!Array.isArray(obs.watchEvents)) obs.watchEvents = [];
     pushSeq(obs.hostSpeech, itemsObj.hostSpeech, 120);
     pushSeq(obs.hostRawTexts, itemsObj.hostRawTexts, 120);
     pushSeq(obs.rejectedPlans, itemsObj.rejectedPlans, 120);
     pushSeq(obs.blockedRecalls, itemsObj.blockedRecalls, 120);
+    pushWatchEvents(obs.watchEvents, itemsObj.watchEvents);
     return dirty;
   }
 
   function writeObsToDisk(file, obs) {
     const hasAny = obs && (
       obs.hostSpeech.length || obs.hostRawTexts.length || obs.rejectedPlans.length
-      || obs.blockedRecalls.length
+      || obs.blockedRecalls.length || (Array.isArray(obs.watchEvents) && obs.watchEvents.length)
     );
     if (!hasAny) {
       if (fs.existsSync(file)) fs.rmSync(file);
@@ -499,10 +749,88 @@ export function createStrategyStore({ root }) {
     atomicWrite(file, `${JSON.stringify(obs, null, 1)}\n`);
   }
 
-  function loadPendingObsDetailed(world, member) {
+  function filterConsumedWatchEvents(world, member, obs) {
+    if (!obs || !Array.isArray(obs.watchEvents) || !obs.watchEvents.length) {
+      return { obs, verified: true };
+    }
+    const ens = ensureDurableState(world, member);
+    if (!ens.ok) return { obs, verified: false };
+    const cwp = normalizeConsumedWatchPending(ens.state?.consumed_watch_pending);
+    if (!cwp || cwp.epoch !== (typeof obs.epoch === 'string' ? obs.epoch : '')) {
+      return { obs, verified: true };
+    }
+    const filtered = obs.watchEvents.filter((e) => e.seq > cwp.seq);
+    if (filtered.length === obs.watchEvents.length) return { obs, verified: true };
+    return { obs: { ...obs, watchEvents: filtered }, verified: true };
+  }
+
+  function bufferUnflushed(pk, {
+    hostSpeech = [], hostRawTexts = [], rejectedPlans = [], blockedRecalls = [], watchEvents = [],
+  } = {}) {
+    if (!hostSpeech.length && !hostRawTexts.length && !rejectedPlans.length && !blockedRecalls.length && !watchEvents.length) return;
+    const batches = unflushedPending.get(pk) || [];
+    batches.push({
+      hostSpeech: [...hostSpeech],
+      hostRawTexts: [...hostRawTexts],
+      rejectedPlans: [...rejectedPlans],
+      blockedRecalls: [...blockedRecalls],
+      watchEvents: [...watchEvents],
+    });
+    unflushedPending.set(pk, batches);
+  }
+
+  function loadPendingObsDetailed(world, member, { flushDirty = true } = {}) {
     const pk = `${world}/${member}`;
-    if (pendingObs.has(pk)) return { ok: true, obs: pendingObs.get(pk) };
     const pFile = pendingPath(world, member);
+    if (pendingObs.has(pk)) {
+      let cached = pendingObs.get(pk);
+      let verified = !unverifiedWatchFilter.has(pk);
+      if (!verified) {
+        const fRes = filterConsumedWatchEvents(world, member, cached);
+        if (fRes.verified) {
+          verified = true;
+          unverifiedWatchFilter.delete(pk);
+          if (fRes.obs !== cached) {
+            cached = fRes.obs;
+            pendingObs.set(pk, cached);
+            dirtyPending.add(pk);
+          }
+        }
+      }
+      const coldBatches = unflushedPending.get(pk);
+      if (coldBatches?.length) {
+        const merged = structuredClone(cached);
+        const minFold = verified ? (activeTakenSeq.get(pk) || 0) : Math.max(activeTakenSeq.get(pk) || 0, merged.nextSeq);
+        let dirty = false;
+        for (const batch of coldBatches) {
+          dirty = pushIntoObs(merged, batch, minFold) || dirty;
+        }
+        unflushedPending.delete(pk);
+        if (dirty) {
+          cached = merged;
+          pendingObs.set(pk, cached);
+          dirtyPending.add(pk);
+          if (!verified) unverifiedWatchFilter.add(pk);
+        }
+      }
+      if (dirtyPending.has(pk)) {
+        if (!flushDirty) {
+          return { ok: true, obs: cached, writeDeferred: true, watchFilterVerified: verified };
+        }
+        try {
+          writeObsToDisk(pFile, cached);
+          dirtyPending.delete(pk);
+          if (!verified) {
+            pendingObs.delete(pk);
+            unverifiedWatchFilter.delete(pk);
+          }
+          return { ok: true, obs: cached, watchFilterVerified: verified };
+        } catch {
+          return { ok: true, obs: cached, writeDeferred: true, watchFilterVerified: verified };
+        }
+      }
+      return { ok: true, obs: cached, watchFilterVerified: verified };
+    }
     const pRes = readJsonDetailed(pFile);
     if (pRes.kind === 'io_error') {
       return { ok: false, error: 'store_read', detail: `${PENDING_FILE}: ${pRes.code}` };
@@ -511,6 +839,7 @@ export function createStrategyStore({ root }) {
       return { ok: false, error: 'store_read', detail: `${PENDING_FILE}: corrupt (${pRes.detail})` };
     }
     const disk = pRes.kind === 'ok' ? pRes.value : null;
+    const epoch = disk ? (typeof disk.epoch === 'string' ? disk.epoch : '') : crypto.randomUUID();
     let nextSeq = Number.isInteger(disk?.nextSeq) && disk.nextSeq > 0 ? disk.nextSeq : 0;
     const normList = (arr) => {
       if (!Array.isArray(arr)) return [];
@@ -522,37 +851,85 @@ export function createStrategyStore({ root }) {
         } else if (isObj(it) && str(it.text)) {
           const seq = Number.isInteger(it.seq) && it.seq > 0 ? it.seq : ++nextSeq;
           if (seq > nextSeq) nextSeq = seq;
-          out.push({ seq, text: str(it.text), count: Math.max(1, Number(it.count) || 1) });
+          const atSec = Number.isSafeInteger(it.atSec) && it.atSec > 0 ? it.atSec : 0;
+          const hostToken = atSec > 0 && typeof it.hostToken === 'string' && str(it.hostToken) ? str(it.hostToken) : '';
+          out.push({
+            seq,
+            text: str(it.text),
+            count: Math.max(1, Number(it.count) || 1),
+            ...(atSec > 0 ? { atSec } : {}),
+            ...(hostToken ? { hostToken } : {}),
+          });
         }
       }
       return out;
     };
-    const obs = {
+    const normWatchEvents = (arr) => {
+      if (!Array.isArray(arr)) return [];
+      const out = [];
+      for (const it of arr) {
+        const norm = normalizeWatchEventBucket(it, () => ++nextSeq);
+        if (!norm) continue;
+        if (norm.seq > nextSeq) nextSeq = norm.seq;
+        out.push(norm);
+      }
+      return out;
+    };
+    const rawObs = {
+      epoch,
       nextSeq,
       hostSpeech: normList(disk?.hostSpeech),
       hostRawTexts: normList(disk?.hostRawTexts),
       rejectedPlans: normList(disk?.rejectedPlans),
       blockedRecalls: normList(disk?.blockedRecalls),
+      watchEvents: normWatchEvents(disk?.watchEvents),
     };
-    const buffered = unflushedPending.get(pk);
-    if (buffered) {
-      const dirty = pushIntoObs(obs, buffered, activeTakenSeq.get(pk) || 0);
+    rawObs.nextSeq = nextSeq;
+    const fRes = filterConsumedWatchEvents(world, member, rawObs);
+    const baseObs = fRes.obs;
+    const verified = fRes.verified;
+    const bufferedBatches = unflushedPending.get(pk);
+    if (bufferedBatches?.length) {
+      const merged = structuredClone(baseObs);
+      const minFold = verified ? (activeTakenSeq.get(pk) || 0) : Math.max(activeTakenSeq.get(pk) || 0, merged.nextSeq);
+      let dirty = false;
+      for (const batch of bufferedBatches) {
+        dirty = pushIntoObs(merged, batch, minFold) || dirty;
+      }
+      unflushedPending.delete(pk);
       if (dirty) {
+        if (!flushDirty) {
+          pendingObs.set(pk, merged);
+          dirtyPending.add(pk);
+          if (!verified) unverifiedWatchFilter.add(pk);
+          return { ok: true, obs: merged, writeDeferred: true, watchFilterVerified: verified };
+        }
         try {
-          writeObsToDisk(pFile, obs);
-          unflushedPending.delete(pk);
-        } catch { /* keep buffered until disk write succeeds */ }
-      } else {
-        unflushedPending.delete(pk);
+          writeObsToDisk(pFile, merged);
+          dirtyPending.delete(pk);
+          if (verified) {
+            pendingObs.set(pk, merged);
+            unverifiedWatchFilter.delete(pk);
+          }
+          return { ok: true, obs: merged, watchFilterVerified: verified };
+        } catch {
+          pendingObs.set(pk, merged);
+          dirtyPending.add(pk);
+          if (!verified) unverifiedWatchFilter.add(pk);
+          return { ok: true, obs: merged, writeDeferred: true, watchFilterVerified: verified };
+        }
       }
     }
-    pendingObs.set(pk, obs);
-    return { ok: true, obs };
+    if (verified) {
+      pendingObs.set(pk, baseObs);
+      unverifiedWatchFilter.delete(pk);
+    }
+    return { ok: true, obs: baseObs, watchFilterVerified: verified };
   }
 
   function loadPendingObs(world, member) {
     const res = loadPendingObsDetailed(world, member);
-    return res.ok ? res.obs : { nextSeq: 0, hostSpeech: [], hostRawTexts: [], rejectedPlans: [], blockedRecalls: [] };
+    return res.ok ? res.obs : { epoch: '', nextSeq: 0, hostSpeech: [], hostRawTexts: [], rejectedPlans: [], blockedRecalls: [], watchEvents: [] };
   }
 
   function loadForRefresh(world, member) {
@@ -617,62 +994,73 @@ export function createStrategyStore({ root }) {
     }
   }
 
-  // Appends pending observations while folding only entries past activeTakenSeq, never overwriting an unreadable pending file.
+  // Appends pending observations with fixed monotonic seq values; separates new entries from unverified pre-crash watch buckets.
   function appendPendingObs(world, member, {
-    hostSpeech = [], hostRawTexts = [], rejectedPlans = [], blockedRecalls = [],
+    hostSpeech = [], hostRawTexts = [], rejectedPlans = [], blockedRecalls = [], watchEvents = [],
   } = {}) {
     const pk = `${world}/${member}`;
-    const loaded = loadPendingObsDetailed(world, member);
+    const incoming = { hostSpeech, hostRawTexts, rejectedPlans, blockedRecalls, watchEvents };
+    const loaded = loadPendingObsDetailed(world, member, { flushDirty: false });
     if (!loaded.ok) {
-      const cur = unflushedPending.get(pk) || { hostSpeech: [], hostRawTexts: [], rejectedPlans: [], blockedRecalls: [] };
-      cur.hostSpeech.push(...hostSpeech);
-      cur.hostRawTexts.push(...hostRawTexts);
-      cur.rejectedPlans.push(...rejectedPlans);
-      cur.blockedRecalls.push(...blockedRecalls);
-      unflushedPending.set(pk, cur);
+      bufferUnflushed(pk, incoming);
       return false;
     }
     const obs = loaded.obs;
-    const minFoldSeq = activeTakenSeq.get(pk) || 0;
+    const verified = loaded.watchFilterVerified !== false;
+    const baseTaken = activeTakenSeq.get(pk) || 0;
+    const minFoldSeq = verified ? baseTaken : Math.max(baseTaken, obs.nextSeq);
     const nextObs = structuredClone(obs);
-    const dirty = pushIntoObs(nextObs, { hostSpeech, hostRawTexts, rejectedPlans, blockedRecalls }, minFoldSeq);
-    if (!dirty) return true;
+    const dirty = pushIntoObs(nextObs, incoming, minFoldSeq);
+    if (!dirty && !dirtyPending.has(pk)) return true;
     try {
       writeObsToDisk(pendingPath(world, member), nextObs);
-      pendingObs.set(pk, nextObs);
+      dirtyPending.delete(pk);
+      if (verified) {
+        pendingObs.set(pk, nextObs);
+        unverifiedWatchFilter.delete(pk);
+      } else {
+        pendingObs.delete(pk);
+        unverifiedWatchFilter.delete(pk);
+      }
       return true;
     } catch {
-      const cur = unflushedPending.get(pk) || { hostSpeech: [], hostRawTexts: [], rejectedPlans: [], blockedRecalls: [] };
-      cur.hostSpeech.push(...hostSpeech);
-      cur.hostRawTexts.push(...hostRawTexts);
-      cur.rejectedPlans.push(...rejectedPlans);
-      cur.blockedRecalls.push(...blockedRecalls);
-      unflushedPending.set(pk, cur);
+      pendingObs.set(pk, nextObs);
+      dirtyPending.add(pk);
+      if (!verified) unverifiedWatchFilter.add(pk);
       return false;
     }
   }
 
   function buildConsumedPendingObs(obs, takenMaxSeq) {
     if (!obs || !Number.isInteger(takenMaxSeq) || takenMaxSeq <= 0) return null;
-    const keepAfter = (arr) => arr.filter((e) => e.seq > takenMaxSeq);
+    const keepAfter = (arr) => (Array.isArray(arr) ? arr.filter((e) => e.seq > takenMaxSeq) : []);
     return {
+      epoch: typeof obs.epoch === 'string' ? obs.epoch : '',
       nextSeq: obs.nextSeq,
       hostSpeech: keepAfter(obs.hostSpeech),
       hostRawTexts: keepAfter(obs.hostRawTexts),
       rejectedPlans: keepAfter(obs.rejectedPlans),
       blockedRecalls: keepAfter(obs.blockedRecalls),
+      watchEvents: keepAfter(obs.watchEvents),
     };
   }
 
   function consumePendingObs(world, member, takenMaxSeq) {
     if (!Number.isInteger(takenMaxSeq) || takenMaxSeq <= 0) return { ok: true };
     const pk = `${world}/${member}`;
-    const loaded = loadPendingObsDetailed(world, member);
+    const loaded = loadPendingObsDetailed(world, member, { flushDirty: false });
     if (!loaded.ok) return loaded;
     const nextObs = buildConsumedPendingObs(loaded.obs, takenMaxSeq);
     try {
       writeObsToDisk(pendingPath(world, member), nextObs);
-      pendingObs.set(pk, nextObs);
+      dirtyPending.delete(pk);
+      if (loaded.watchFilterVerified !== false || !nextObs.watchEvents.length) {
+        pendingObs.set(pk, nextObs);
+        unverifiedWatchFilter.delete(pk);
+      } else {
+        pendingObs.delete(pk);
+        unverifiedWatchFilter.delete(pk);
+      }
       return { ok: true };
     } catch (e) {
       return { ok: false, error: 'session_write', detail: `${PENDING_FILE}: ${String(e?.message || e).slice(0, 140)}` };
@@ -683,7 +1071,8 @@ export function createStrategyStore({ root }) {
     const pk = `${world}/${member}`;
     const res = loadPendingObsDetailed(world, member);
     if (!res.ok) return { ok: false, error: res.error, detail: res.detail, obsNow: loadPendingObs(world, member), takenMaxSeq: 0 };
-    const obsNow = res.obs;
+    const filtered = filterConsumedWatchEvents(world, member, res.obs);
+    const obsNow = filtered.obs;
     const takenMaxSeq = obsNow.nextSeq;
     activeTakenSeq.set(pk, takenMaxSeq);
     return { ok: true, obsNow, takenMaxSeq };
@@ -755,12 +1144,14 @@ export function createStrategyStore({ root }) {
 
       const needPendingUpdate = Number.isInteger(takenMaxSeq) && takenMaxSeq > 0;
       let nextPendingObs = null;
+      let pendObsSnapshot = null;
       if (needPendingUpdate) {
-        const pendLoaded = loadPendingObsDetailed(world, member);
+        const pendLoaded = loadPendingObsDetailed(world, member, { flushDirty: false });
         if (!pendLoaded.ok) {
           errKind = pendLoaded.error || 'store_read';
           throw new Error(pendLoaded.detail || errKind);
         }
+        pendObsSnapshot = pendLoaded.obs;
         nextPendingObs = buildConsumedPendingObs(pendLoaded.obs, takenMaxSeq);
       }
 
@@ -787,12 +1178,31 @@ export function createStrategyStore({ root }) {
         keepPendingSnapshot: true,
       });
 
+      const prevConsumedWatch = normalizeConsumedWatchPending(diskState?.consumed_watch_pending);
+      const nextConsumedWatch = (needPendingUpdate && pendObsSnapshot)
+        ? { epoch: typeof pendObsSnapshot.epoch === 'string' ? pendObsSnapshot.epoch : '', seq: takenMaxSeq }
+        : prevConsumedWatch;
+
       const stateDoc = {
         v: 1,
         ...nextStateFields,
+        ...(nextConsumedWatch ? { consumed_watch_pending: nextConsumedWatch } : {}),
         paused_seq: mergedPaused.pausedSeq,
         paused_work: mergedPaused.pausedWork,
       };
+      if ('farm_out' in stateDoc) delete stateDoc.farm_out;
+      if ('hub_out' in stateDoc) stateDoc.hub_out = serializeHubOutField(stateDoc.hub_out);
+      if ('open_orders' in stateDoc) stateDoc.open_orders = normalizeOpenOrders(stateDoc.open_orders);
+      if ('retreat_out' in stateDoc) {
+        const normRetreat = normalizeRetreatOut(stateDoc.retreat_out);
+        if (normRetreat) stateDoc.retreat_out = normRetreat;
+        else delete stateDoc.retreat_out;
+      }
+      if ('retreat_zero_cleared' in stateDoc) {
+        const normZc = normalizeRetreatZeroCleared(stateDoc.retreat_zero_cleared);
+        if (normZc) stateDoc.retreat_zero_cleared = normZc;
+        else delete stateDoc.retreat_zero_cleared;
+      }
 
       const sessionDoc = {
         ...nextSession,
@@ -843,6 +1253,8 @@ export function createStrategyStore({ root }) {
       if (needPendingUpdate && nextPendingObs) {
         wrotePending = true;
         writeObsToDisk(pFilePath, nextPendingObs);
+        dirtyPending.delete(pk);
+        unverifiedWatchFilter.delete(pk);
         pendingObs.set(pk, nextPendingObs);
       }
 
@@ -1054,6 +1466,94 @@ export function createStrategyStore({ root }) {
     }
   }
 
+  // Synchronizes mod-side death zero-clear into strategy-state.json idempotently.
+  function syncRetreatDeathZeroClear(world, member, { applied = 0, zeroClearedAt = 0, clearedKeys = [] } = {}) {
+    if (!WORLD_RE.test(String(world || '')) || !str(member)) return { ok: true, changed: false, state: null };
+    if (!Number.isSafeInteger(zeroClearedAt) || zeroClearedAt <= 0) return { ok: true, changed: false, state: null };
+    const ens = ensureDurableState(world, member);
+    if (!ens.ok) return ens;
+    const baseState = ens.state || { v: 1, rev: 0 };
+    const curOut = normalizeRetreatOut(baseState.retreat_out);
+    const curZc = normalizeRetreatZeroCleared(baseState.retreat_zero_cleared);
+
+    let keys = Array.isArray(clearedKeys)
+      ? [...new Set(clearedKeys.filter((k) => k === 'hp_pct' || k === 'hits'))]
+      : [];
+    if (!keys.length && curOut?.patch) {
+      keys = ['hp_pct', 'hits'].filter((k) => curOut.patch[k] === 0);
+    }
+    if (!keys.length) keys = ['hp_pct', 'hits'];
+
+    let changed = false;
+    let nextZc = curZc;
+    if (!curZc || zeroClearedAt > curZc.at) {
+      nextZc = { at: zeroClearedAt, keys, seen_rev: 0 };
+      changed = true;
+    }
+
+    let nextOut = curOut;
+    const staleZeroOut = curOut && curOut.patch && (curOut.patch.hp_pct === 0 || curOut.patch.hits === 0)
+      && ((Number.isSafeInteger(applied) && applied > 0 && curOut.at <= applied)
+        || (Number.isSafeInteger(curOut.scene_at) && curOut.scene_at > 0 && curOut.scene_at <= zeroClearedAt)
+        || (!curOut.scene_at && curOut.at <= zeroClearedAt));
+    if (staleZeroOut) {
+      const nextPatch = { ...curOut.patch };
+      if (nextPatch.hp_pct === 0) delete nextPatch.hp_pct;
+      if (nextPatch.hits === 0) delete nextPatch.hits;
+      nextOut = {
+        at: curOut.at,
+        ...(curOut.scene_at ? { scene_at: curOut.scene_at } : {}),
+        patch: Object.keys(nextPatch).length ? nextPatch : null,
+      };
+      changed = true;
+    }
+
+    if (!changed) return { ok: true, changed: false, state: ens.state };
+    const nextState = {
+      ...baseState,
+      v: 1,
+      rev: Number.isInteger(baseState.rev) ? baseState.rev : 0,
+      ...(nextOut ? { retreat_out: nextOut } : {}),
+      ...(nextZc ? { retreat_zero_cleared: nextZc } : {}),
+    };
+    try {
+      atomicWrite(statePath(world, member), `${JSON.stringify(nextState, null, 1)}\n`);
+      return { ok: true, changed: true, state: nextState };
+    } catch (e) {
+      return { ok: false, error: 'store_write', detail: String(e?.message || e).slice(0, 160) };
+    }
+  }
+
+  function clearHubOut(world, member, upToAt = 0) {
+    const ens = ensureDurableState(world, member);
+    if (!ens.ok || !ens.state) return ens;
+    const curQueue = normalizeHubOutQueue(ens.state.hub_out);
+    if (!curQueue.length) {
+      if (ens.state.hub_out === null || !('hub_out' in ens.state)) {
+        return { ok: true, cleared: false, state: ens.state };
+      }
+    }
+    const remaining = Number.isSafeInteger(upToAt) && upToAt > 0
+      ? curQueue.filter((it) => it.at > upToAt)
+      : [];
+    if (curQueue.length > 0 && remaining.length === curQueue.length) {
+      return { ok: true, cleared: false, state: ens.state };
+    }
+    const nextState = {
+      ...ens.state,
+      v: 1,
+      rev: Number.isInteger(ens.state.rev) ? ens.state.rev : 0,
+      hub_out: remaining.length ? remaining : null,
+    };
+    delete nextState.farm_out;
+    try {
+      atomicWrite(statePath(world, member), `${JSON.stringify(nextState, null, 1)}\n`);
+      return { ok: true, cleared: true, state: nextState };
+    } catch (e) {
+      return { ok: false, error: 'store_write', detail: String(e?.message || e).slice(0, 160) };
+    }
+  }
+
   return {
     memberDir,
     statePath,
@@ -1072,7 +1572,9 @@ export function createStrategyStore({ root }) {
     takePendingSnapshot,
     releasePendingSnapshot,
     commitTurn,
+    clearHubOut,
     settleAutoBookmark,
     recordAutoBookmark,
+    syncRetreatDeathZeroClear,
   };
 }

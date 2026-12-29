@@ -142,6 +142,16 @@ public struct BossHazard
         => new BossHazard { Kind = BossHazardKind.Line, X = x, Y = y, DirX = dirX, DirY = dirY, HalfW = halfW, HalfH = length, IsNonBossTell = isNonBossTell };
 }
 
+public enum BossPriorityKind : byte
+{
+    None = 0,
+    HealingOrb = 1,
+    Exploder = 2,
+    SummonEgg = 3,
+    SummonCocoon = 4,
+    Add = 5,
+}
+
 public struct BossPriorityTarget
 {
     public float X;
@@ -149,6 +159,33 @@ public struct BossPriorityTarget
     public float Dist;
     public bool IsHealingOrb;
     public bool LineOpen;
+    public BossPriorityKind Kind;
+    public int Hp;
+    public int MaxHp;
+    public float RemainingHatchSec;
+    public float DistToBoss;
+    public int EntityIndex;
+    public bool TargetsMeOrContact;
+}
+
+public enum BossPathGoal : byte
+{
+    None = 0,
+    MeleeTarget = 1,
+    RangedLos = 2,
+    ArenaEntry = 3,
+}
+
+public struct BossPathSummary
+{
+    public bool Found;
+    public int BestCost;
+    public int BestSteps;
+    public int MinDamageTiles;
+    public float FirstMoveX;
+    public float FirstMoveY;
+    public bool NextStepDamage;
+    public bool GoalInGrid;
 }
 
 public struct BossFrameIn
@@ -186,7 +223,24 @@ public struct BossFrameIn
     public float AimX;
     public float AimY;
     public bool AimLineOpen;
+    public bool HasPotionCount;
+    public int InstantPotionsLeft;
+    public bool InPotionSettle;
+    public float PotionCooldownLeft;
+    public BossEmergencyBlockKind EmergencyBlock;
+    public int DownedAllies;
+    public float MeleeEffDps;
+    public float RangedEffDps;
+    public float FrameDamageFrac;
+    public int FrameHitCount;
+    public int ArenaAllyCount;
+    public int ArenaAddCount;
+    public int ArenaAttackableAddCount;
+    public bool DownedAlliesObserved;
+    public BossTacticBlock ActiveBlock;
 }
+
+public enum BossEmergencyBlockKind { None = 0, HotbarFull = 1, EatRetryCooling = 2 }
 
 public struct BossStepOut
 {
@@ -200,22 +254,27 @@ public struct BossStepOut
     public bool TargetPriority;
     public bool AllWaysBlocked;
     public bool IsLocalDetour;
+    public bool AllowDamageFloorStep;
+    public bool IsHardHazardEvade;
+    public BossPathSummary PathSummary;
     public string Why;
 }
 
 public sealed class BossMemory
 {
-    public const int BfsSide = 15;
-    public const int BfsCells = BfsSide * BfsSide;
+    public const int DjkSide = 15;
+    public const int DjkCells = DjkSide * DjkSide;
 
     public readonly float[] WayRun = new float[16];
-    public readonly int[] BfsStamp = new int[BfsCells];
-    public readonly int[] BfsDist = new int[BfsCells];
-    public readonly int[] BfsQueueX = new int[BfsCells];
-    public readonly int[] BfsQueueY = new int[BfsCells];
-    public readonly sbyte[] BfsFirstX = new sbyte[BfsCells];
-    public readonly sbyte[] BfsFirstY = new sbyte[BfsCells];
-    public int BfsStampGen;
+    public readonly int[] DjkStamp = new int[DjkCells];
+    public readonly int[] DjkCost = new int[DjkCells];
+    public readonly int[] DjkDmg = new int[DjkCells];
+    public readonly int[] DjkSteps = new int[DjkCells];
+    public readonly int[] DjkHeapCell = new int[DjkCells];
+    public readonly int[] DjkHeapPos = new int[DjkCells];
+    public readonly sbyte[] DjkFirstX = new sbyte[DjkCells];
+    public readonly sbyte[] DjkFirstY = new sbyte[DjkCells];
+    public int DjkStampGen;
 
     public int OrbitSign = 1;
     public float OrbitSignAt = -99f;
@@ -234,6 +293,68 @@ public sealed class BossMemory
     public float OutsideSince = -1f;
     public float BestOutsideDist = float.MaxValue;
     public float NoProgressSince = -1f;
+    public float LastStallTickAt = -1f;
+    public float OutsideElapsed;
+    public float NoProgressElapsed;
+    public float OwnNoAttackElapsed;
+    public float OwnBestGoalDist = float.MaxValue;
+    public float LastOwnAttackAt = -99f;
+    public float FightStartedAt = -1f;
+    public float StallPauseAttackAt = float.NegativeInfinity;
+    public int StallPauseAskId;
+
+    public float DamageFloorTraverseUntil = -99f;
+    public float DamageFloorStaySince = -1f;
+    public float DamageFloorExitCooldownUntil = -99f;
+    public bool LastTickSoftDmgEvade;
+    public bool LastTickInDamageFloor;
+
+    public readonly float[] WeaponFlipTimes = new float[8];
+    public int WeaponFlipHead;
+    public readonly float[] DmgEvadeTimes = new float[12];
+    public int DmgEvadeHead;
+
+    public BossPathSummary LastPathSummary;
+    public BossTacticOverride ActiveTactic;
+
+    public readonly int[] BurstBucketTick = new int[AICombatBoss.BurstBucketCount];
+    public readonly float[] BurstBucketFrac = new float[AICombatBoss.BurstBucketCount];
+    public readonly int[] BurstBucketHits = new int[AICombatBoss.BurstBucketCount];
+    public float MeleeFallbackUntil = -99f;
+    public bool HasLastWeaponMode;
+    public bool LastWeaponRanged;
+    public float LastWeaponSwitchAt = -99f;
+    public float LastMeleeDamageTrackUntil = -99f;
+    public readonly int[] SkipPriorityIds = new int[AICombatBoss.PrioritySkipSlots];
+    public readonly float[] SkipPriorityUntil = new float[AICombatBoss.PrioritySkipSlots];
+    public int PrioStallEntityIndex = -1;
+    public float PrioStallStartAt = -99f;
+    public float PrioStallBestDist = float.MaxValue;
+
+    public BossMemory()
+    {
+        for (int i = 0; i < BurstBucketTick.Length; i++)
+            BurstBucketTick[i] = int.MinValue;
+        for (int i = 0; i < SkipPriorityIds.Length; i++)
+        {
+            SkipPriorityIds[i] = -1;
+            SkipPriorityUntil[i] = -99f;
+        }
+        for (int i = 0; i < WeaponFlipTimes.Length; i++)
+            WeaponFlipTimes[i] = -99f;
+        for (int i = 0; i < DmgEvadeTimes.Length; i++)
+            DmgEvadeTimes[i] = -99f;
+    }
+
+    public void ClearFlapHistory()
+    {
+        for (int i = 0; i < WeaponFlipTimes.Length; i++)
+            WeaponFlipTimes[i] = -99f;
+        WeaponFlipHead = 0;
+        for (int i = 0; i < DmgEvadeTimes.Length; i++)
+            DmgEvadeTimes[i] = -99f;
+        DmgEvadeHead = 0;
+    }
 
     public void Reset()
     {
@@ -253,6 +374,47 @@ public sealed class BossMemory
         OutsideSince = -1f;
         BestOutsideDist = float.MaxValue;
         NoProgressSince = -1f;
+        LastStallTickAt = -1f;
+        OutsideElapsed = 0f;
+        NoProgressElapsed = 0f;
+        OwnNoAttackElapsed = 0f;
+        OwnBestGoalDist = float.MaxValue;
+        LastOwnAttackAt = -99f;
+        FightStartedAt = -1f;
+        StallPauseAttackAt = float.NegativeInfinity;
+        StallPauseAskId = 0;
+        DamageFloorTraverseUntil = -99f;
+        DamageFloorStaySince = -1f;
+        DamageFloorExitCooldownUntil = -99f;
+        LastTickSoftDmgEvade = false;
+        LastTickInDamageFloor = false;
+        ClearFlapHistory();
+        LastPathSummary = default;
+        ActiveTactic = default;
+        for (int i = 0; i < BurstBucketTick.Length; i++)
+        {
+            BurstBucketTick[i] = int.MinValue;
+            BurstBucketFrac[i] = 0f;
+            BurstBucketHits[i] = 0;
+        }
+        MeleeFallbackUntil = -99f;
+        HasLastWeaponMode = false;
+        LastWeaponRanged = false;
+        LastWeaponSwitchAt = -99f;
+        LastMeleeDamageTrackUntil = -99f;
+        for (int i = 0; i < SkipPriorityIds.Length; i++)
+        {
+            SkipPriorityIds[i] = -1;
+            SkipPriorityUntil[i] = -99f;
+        }
+        PrioStallEntityIndex = -1;
+        PrioStallStartAt = -99f;
+        PrioStallBestDist = float.MaxValue;
+    }
+
+    public void ClearTacticOverride()
+    {
+        ActiveTactic = default;
     }
 }
 
@@ -301,6 +463,13 @@ public struct BossPatrolPassTracker
     }
 }
 
+public struct BossWalkSample
+{
+    public int X;
+    public int Y;
+    public float At;
+}
+
 public static class AICombatBoss
 {
     public const int SlimeBossId = 3020;
@@ -326,7 +495,12 @@ public static class AICombatBoss
     public const float MinionPriorityDist = 5.0f;
     public const float AddContactDist = 1.6f;
     public const float HealPriorityHpFrac = 0.55f;
-    public const float GiveUpHpFrac = 0.25f;
+    public const float GiveUpHpFrac = 0.35f;
+    public const float PotionCooldownBlockSeconds = 1.5f;
+    public const float ExplicitRetreatMinHoldSeconds = 10f;
+    public const float ExplicitRetreatExitMarginTiles = 10f;
+    public const float BossEntryTrailMaxAgeSeconds = 60f;
+    public const float BossEntryTrailMaxStepGapTiles = 8f;
     public const int GiveUpDowns = 2;
     public const float StallBlockedSeconds = 3.0f;
     public const float StallOutsideSeconds = 4.0f;
@@ -345,12 +519,50 @@ public static class AICombatBoss
     public const float CompanionNoAssistMobileMinTiles = 10.0f;
     public const float CompanionNoAssistStationaryMinTiles = 12.0f;
     public const float CompanionNoAssistFarSafeTiles = 25.0f;
+    public const float MeleeOverRangedDpsRatio = 1.25f;
+    public const float WeaponModeHysteresisSeconds = 1.2f;
+    public const int BurstBucketCount = 16;
+    public const float BurstBucketSeconds = 0.25f;
+    public const float MeleeBurstHpFracThreshold = 0.35f;
+    public const int MeleeBurstRepeatHits = 3;
+    public const float MeleeBurstRepeatHpFrac = 0.25f;
+    public const float MeleeFallbackCooldownSeconds = 10.0f;
+    public const float MeleeDamageTrackGraceSeconds = 0.6f;
+    public const float PriorityStallSeconds = 2.5f;
+    public const float PrioritySkipSeconds = 4.0f;
+    public const int PrioritySkipSlots = 4;
+    public const float PriorityStallProgressEps = 0.35f;
+    public const float ExploderThreatDist = 12.0f;
+    public const float ExploderAllyThreatDist = 6.0f;
+    public const int ArenaAddSwarmThreshold = 3;
+    public const float AddMateAssistDist = 6.5f;
+    public const float PriorityMeleeEnterDist = 6.5f;
+    public const float PriorityMeleeExitDist = 7.5f;
+    public const int CostDry = 1;
+    public const int CostSlow = 2;
+    public const int CostDamageFloor = 6;
+    public const int CostDamageFloorCooldown = 12;
+    public const int CostAddHazard = 3;
+    public const float DamageFloorMaxStaySeconds = 1.2f;
+    public const float DamageFloorTraverseGraceSeconds = 0.9f;
+    public const float DamageFloorExitCooldownSeconds = 0.45f;
+    public const float OuterStallTriggerSeconds = 2.5f;
+    public const float CombatStallTriggerSeconds = 4.5f;
+    public const float ModeFlapWindowSeconds = 3.0f;
+    public const int ModeFlapWeaponFlipThreshold = 3;
+    public const int ModeFlapDmgEvadeThreshold = 4;
+    public const float SummonTeamAllyFactor = 0.50f;
+    public const float SummonTeamDpsCapMult = 3.0f;
+    public const float SummonHatchTimeSafetyFrac = 0.85f;
+    public const float SummonWalkSpeedEstimate = 4.5f;
+    public const float CocoonAllyWakeRadius = 6.0f;
+    public const float CocoonQuickKillMaxSeconds = 2.55f;
 
     static readonly BossSpec[] SupportedSpecs = BuildSpecs();
     static readonly float[] Cos16 = BuildTrig(true);
     static readonly float[] Sin16 = BuildTrig(false);
-    static readonly int[] BfsDx = { 1, -1, 0, 0 };
-    static readonly int[] BfsDy = { 0, 0, 1, -1 };
+    static readonly int[] DjkDx = { 1, -1, 0, 0, 1, 1, -1, -1 };
+    static readonly int[] DjkDy = { 0, 0, 1, -1, 1, -1, 1, -1 };
 
     public static int SupportedCount => SupportedSpecs.Length;
     public static float MaxBossScanRange { get; } = ComputeMaxBossScanRange();
@@ -1041,18 +1253,192 @@ public static class AICombatBoss
         return anyBoss;
     }
 
-    // Evaluates whether any carried food or potion is usable at the emergency HP threshold under EatRule.
-    public static bool HasEmergencyRecovery(IReadOnlyList<CombatFood> foods, int maxHp, CombatScriptParams P)
+    // Returns whether a food item is an instant-heal potion usable for emergency recovery.
+    public static bool IsInstantHealPotion(in CombatFood f)
+        => f.Medicine && !f.HealsOverTime && f.Heal > 0;
+
+    // Counts total carried instant-heal potions across all food entries.
+    public static int CountInstantHealPotions(IReadOnlyList<CombatFood> foods)
     {
-        if (foods == null || foods.Count == 0 || maxHp <= 0) return false;
+        if (foods == null || foods.Count == 0) return 0;
+        int total = 0;
+        for (int i = 0; i < foods.Count; i++)
+        {
+            var f = foods[i];
+            if (IsInstantHealPotion(in f) && f.Amount > 0)
+                total += f.Amount;
+        }
+        return total;
+    }
+
+    // Evaluates whether an instant-heal potion can be consumed right now at curHp under the active policy.
+    public static bool HasReadyInstantPotionAtHp(IReadOnlyList<CombatFood> foods, int curHp, int maxHp, CombatScriptParams P, float potionCooldownLeft)
+        => HasReadyInstantPotionAtHp(foods, curHp, maxHp, P, potionCooldownLeft, out _);
+
+    public static bool HasReadyInstantPotionAtHp(IReadOnlyList<CombatFood> foods, int curHp, int maxHp, CombatScriptParams P, float potionCooldownLeft, out int pickedIndex)
+    {
+        pickedIndex = -1;
+        if (foods == null || foods.Count == 0 || maxHp <= 0 || curHp <= 0) return false;
+        if (potionCooldownLeft > PotionCooldownBlockSeconds) return false;
         if (P == null) P = CombatScriptParams.Default;
-        int emergencyHp = Math.Max(1, (int)Math.Floor(maxHp * GiveUpHpFrac));
-        int emergencyMissing = Math.Max(0, maxHp - emergencyHp);
-        return AICombatDecide.PickFoodOrPotion(foods, emergencyHp, maxHp, emergencyMissing, P, out _) >= 0;
+        if (P.Retreat.PotionOff) return false;
+        int missing = Math.Max(0, maxHp - curHp);
+        if (missing <= 0) return false;
+        bool explicitPct = P.Retreat.PotionPct.HasValue && P.Retreat.PotionPct.Value > 0;
+        int pctLine = explicitPct ? AICombatRetreatPolicy.PotionLineFor(0, maxHp, P) : 0;
+        for (int i = 0; i < foods.Count; i++)
+        {
+            var f = foods[i];
+            if (!IsInstantHealPotion(in f)) continue;
+            if (explicitPct)
+            {
+                if (curHp <= pctLine) { pickedIndex = i; return true; }
+                continue;
+            }
+            if (f.Heal > missing + P.EatWasteAllowed) continue;
+            if (curHp <= AICombatDecide.PotionLine(f.Heal, maxHp, P)) { pickedIndex = i; return true; }
+        }
+        return false;
+    }
+
+    // Updates arena-exit latch and evaluates whether an explicit boss retreat suppression can be released.
+    public static bool UpdateAndCheckExplicitRetreatReleased(
+        ref bool leftArena,
+        float markedAt,
+        float now,
+        float distToBossOrArena,
+        float resetRadius,
+        bool isRetreatGoal,
+        bool bossDeadOrGone,
+        bool recoveredForRetry)
+    {
+        if (bossDeadOrGone) return true;
+        float safeExitDist = Math.Max(1f, resetRadius) + ExplicitRetreatExitMarginTiles;
+        if (IsFinite(distToBossOrArena) && distToBossOrArena >= safeExitDist)
+            leftArena = true;
+        return leftArena && (now - markedAt >= ExplicitRetreatMinHoldSeconds) && !isRetreatGoal && recoveredForRetry;
+    }
+
+    // Selects the safest recent pre-entry tile along the continuous walk trail before entering a boss arena.
+    public static bool PickBossEntryTile(
+        IReadOnlyList<BossWalkSample> recentChronological,
+        float now,
+        int arenaX,
+        int arenaY,
+        float safeRadius,
+        float resetRadius,
+        bool fallbackValid,
+        int fallbackX,
+        int fallbackY,
+        out int entryX,
+        out int entryY)
+    {
+        entryX = 0;
+        entryY = 0;
+        bool hasSafe = false;
+        int safeX = 0, safeY = 0;
+        bool hasFar = false;
+        int farX = 0, farY = 0;
+        float bestFarDist = -1f;
+
+        if (recentChronological != null && recentChronological.Count > 0)
+        {
+            bool hasPrev = false;
+            int prevX = 0, prevY = 0;
+            for (int i = recentChronological.Count - 1; i >= 0; i--)
+            {
+                var s = recentChronological[i];
+                if (now - s.At > BossEntryTrailMaxAgeSeconds || s.At > now + 1f) break;
+                if (hasPrev && Dist(s.X, s.Y, prevX, prevY) > BossEntryTrailMaxStepGapTiles) break;
+                hasPrev = true;
+                prevX = s.X;
+                prevY = s.Y;
+
+                float d = Dist(s.X, s.Y, arenaX, arenaY);
+                if (d >= resetRadius + 1.0f)
+                {
+                    entryX = s.X;
+                    entryY = s.Y;
+                    return true;
+                }
+                if (!hasSafe && d >= safeRadius)
+                {
+                    hasSafe = true;
+                    safeX = s.X;
+                    safeY = s.Y;
+                }
+                if (d > bestFarDist)
+                {
+                    hasFar = true;
+                    bestFarDist = d;
+                    farX = s.X;
+                    farY = s.Y;
+                }
+            }
+        }
+
+        if (hasSafe) { entryX = safeX; entryY = safeY; return true; }
+        if (hasFar) { entryX = farX; entryY = farY; return true; }
+        if (fallbackValid) { entryX = fallbackX; entryY = fallbackY; return true; }
+        return false;
     }
 
     public static bool ShouldGiveUp(bool hasEmergencyRecovery, float hpFrac, int consecutiveDowns)
         => (!hasEmergencyRecovery && hpFrac <= GiveUpHpFrac + 1e-4f) || consecutiveDowns >= GiveUpDowns;
+
+    public static bool ShouldGiveUp(in BossFrameIn f, CombatScriptParams P, out string why)
+    {
+        why = "";
+        var cp = P ?? CombatScriptParams.Default;
+        if (f.ConsecutiveDowns >= GiveUpDowns)
+        {
+            why = "연속 2회 쓰러짐";
+            return true;
+        }
+        if (cp.Retreat.AllyDown >= 1 && f.DownedAllies >= cp.Retreat.AllyDown)
+        {
+            why = "아군 쓰러짐 기준 도달 — 함께 철수";
+            return true;
+        }
+        if (cp.Retreat.MinPotions >= 1 && f.HasPotionCount && !f.InPotionSettle && f.InstantPotionsLeft < cp.Retreat.MinPotions)
+        {
+            why = "즉시 치유 물약 부족 — 선제 철수";
+            return true;
+        }
+        if (cp.Retreat.HpPct > 0 && !f.HasEmergencyRecovery && f.HpFrac <= cp.Retreat.HpFracThreshold + 1e-4f)
+        {
+            if (f.HasPotionCount && f.InstantPotionsLeft <= 0)
+                why = "즉시 치유 물약 소진·체력 부족";
+            else if (cp.Retreat.PotionOff)
+                why = "치유 물약 미사용 설정·체력 부족";
+            else if (f.PotionCooldownLeft > PotionCooldownBlockSeconds)
+                why = "치유 물약 쿨다운 중·체력 부족";
+            else if (f.EmergencyBlock == BossEmergencyBlockKind.HotbarFull)
+                why = "체력 후퇴 기준 도달(물약 사용 불가·핫바 공간 부족)";
+            else if (f.EmergencyBlock == BossEmergencyBlockKind.EatRetryCooling)
+                why = "체력 후퇴 기준 도달(물약 복용 재시도 대기)";
+            else
+                why = "체력 후퇴 기준 도달";
+            return true;
+        }
+        return false;
+    }
+
+    // Returns true when a boss body circle intercepts the player-to-target segment strictly between them.
+    public static bool IsBlockedByBossBody(float meX, float meY, float targetX, float targetY, float bossX, float bossY, float bodyRadius)
+    {
+        if (bodyRadius <= 0.1f) return false;
+        float dx = targetX - meX, dy = targetY - meY;
+        float lenSq = dx * dx + dy * dy;
+        if (lenSq < 1e-4f) return false;
+        float len = (float)Math.Sqrt(lenSq);
+        float ux = dx / len, uy = dy / len;
+        float vx = bossX - meX, vy = bossY - meY;
+        float along = vx * ux + vy * uy;
+        if (along <= 0.1f || along >= len - 0.1f) return false;
+        float perp = Math.Abs(vx * uy - vy * ux);
+        return perp <= bodyRadius;
+    }
 
     // Shared confirmation gate for boss kills; rejects non-loot despawns, chunk unloads, respawns, and unrelated bosses.
     public static bool IsConfirmedBossKill(
@@ -1078,6 +1464,15 @@ public static class AICombatBoss
         return true;
     }
 
+    // Computes the proactive boss-engagement radius capped by actual ranged/melee reach and arena SafeRadius.
+    public static float ComputeProactiveEnterRadius(in BossSpec spec, float actualShootMax)
+    {
+        float effRanged = actualShootMax > 0f ? Math.Min(spec.RangedMax, actualShootMax) : spec.RangedMax;
+        float weaponEdge = Math.Max(effRanged, spec.MeleeMax) + 1.0f;
+        float arenaCap = spec.SafeRadius + 0.5f;
+        return Math.Min(arenaCap, Math.Max(weaponEdge, spec.BodyRadius + 4.0f));
+    }
+
     // Detects wall-blocked or outside-arena approach stalls and classifies the stall cause for clean vs flee exit.
     public static bool CheckStall(
         float now,
@@ -1087,6 +1482,7 @@ public static class AICombatBoss
         bool hpProgress,
         bool invulnOrHeal,
         bool lineBlocked,
+        bool pauseTimers,
         BossMemory m,
         out BossStallKind kind,
         out string why)
@@ -1094,6 +1490,9 @@ public static class AICombatBoss
         kind = BossStallKind.None;
         why = "";
         if (m == null) return false;
+
+        float dt = (m.LastStallTickAt >= 0f && now > m.LastStallTickAt) ? (now - m.LastStallTickAt) : 0f;
+        m.LastStallTickAt = now;
 
         if (allWaysBlocked)
         {
@@ -1115,37 +1514,174 @@ public static class AICombatBoss
             if (m.OutsideSince < 0f || curArenaDist < m.BestOutsideDist - 1.5f)
             {
                 m.OutsideSince = now;
+                m.OutsideElapsed = 0f;
                 m.BestOutsideDist = curArenaDist;
             }
-            else if (now - m.OutsideSince >= StallOutsideSeconds)
+            else
             {
-                kind = BossStallKind.OutsideApproach;
-                why = "보스방 밖 접근 정체";
-                return true;
+                if (!pauseTimers) m.OutsideElapsed += dt;
+                if (m.OutsideElapsed >= StallOutsideSeconds)
+                {
+                    kind = BossStallKind.OutsideApproach;
+                    why = "보스방 밖 접근 정체";
+                    return true;
+                }
             }
         }
         else
         {
             m.OutsideSince = -1f;
+            m.OutsideElapsed = 0f;
             m.BestOutsideDist = float.MaxValue;
         }
 
         if (!invulnOrHeal && !hpProgress && (lineBlocked || allWaysBlocked))
         {
-            if (m.NoProgressSince < 0f) m.NoProgressSince = now;
-            else if (now - m.NoProgressSince >= StallNoProgressSeconds)
+            if (m.NoProgressSince < 0f)
             {
-                kind = BossStallKind.InsideNoProgress;
-                why = "벽 막힘 무진척 정체";
-                return true;
+                m.NoProgressSince = now;
+                m.NoProgressElapsed = 0f;
+            }
+            else
+            {
+                if (!pauseTimers) m.NoProgressElapsed += dt;
+                if (m.NoProgressElapsed >= StallNoProgressSeconds)
+                {
+                    kind = BossStallKind.InsideNoProgress;
+                    why = "벽 막힘 무진척 정체";
+                    return true;
+                }
             }
         }
         else
         {
             m.NoProgressSince = -1f;
+            m.NoProgressElapsed = 0f;
         }
 
         return false;
+    }
+
+    public static void RecordWeaponFlip(BossMemory m, float now)
+    {
+        if (m == null) return;
+        m.WeaponFlipTimes[m.WeaponFlipHead] = now;
+        m.WeaponFlipHead = (m.WeaponFlipHead + 1) % m.WeaponFlipTimes.Length;
+    }
+
+    public static int CountRecentWeaponFlips(BossMemory m, float now, float windowSec = ModeFlapWindowSeconds)
+    {
+        if (m == null) return 0;
+        int n = 0;
+        for (int i = 0; i < m.WeaponFlipTimes.Length; i++)
+        {
+            float t = m.WeaponFlipTimes[i];
+            if (t >= 0f && now - t >= 0f && now - t <= windowSec) n++;
+        }
+        return n;
+    }
+
+    public static void RecordDmgEvade(BossMemory m, float now)
+    {
+        if (m == null) return;
+        m.DmgEvadeTimes[m.DmgEvadeHead] = now;
+        m.DmgEvadeHead = (m.DmgEvadeHead + 1) % m.DmgEvadeTimes.Length;
+    }
+
+    public static int CountRecentDmgEvades(BossMemory m, float now, float windowSec = ModeFlapWindowSeconds)
+    {
+        if (m == null) return 0;
+        int n = 0;
+        for (int i = 0; i < m.DmgEvadeTimes.Length; i++)
+        {
+            float t = m.DmgEvadeTimes[i];
+            if (t >= 0f && now - t >= 0f && now - t <= windowSec) n++;
+        }
+        return n;
+    }
+
+    // Allows at most one remote request/block stall-timer pause cycle per continuous no-attack streak; never pauses for fallbacks.
+    public static bool ShouldPauseStallTimers(BossMemory m, bool hasPendingRemote, int pendingAskId, float now)
+    {
+        if (m == null) return false;
+        bool hasRemoteBlock = m.ActiveTactic.IsActive(now) && m.ActiveTactic.FromBridge;
+        int curAskId = hasPendingRemote ? pendingAskId : (hasRemoteBlock ? m.ActiveTactic.AskId : 0);
+        if (curAskId <= 0) return false;
+        if (m.StallPauseAttackAt != m.LastOwnAttackAt)
+        {
+            m.StallPauseAttackAt = m.LastOwnAttackAt;
+            m.StallPauseAskId = curAskId;
+            return true;
+        }
+        return m.StallPauseAskId == curAskId;
+    }
+
+    // True when outside both the proactive arena-entry radius and effective reach (eligible for outer_stall / GlobalApproach).
+    public static bool IsOutsideProactiveRange(
+        bool arenaBound,
+        float curArenaDist,
+        float safeRadius,
+        float enterRadius,
+        float goalDist,
+        float weaponRange)
+    {
+        float refDist = arenaBound ? curArenaDist : goalDist;
+        if (enterRadius > 0f && refDist <= enterRadius) return false;
+        return (arenaBound && curArenaDist > safeRadius + 1f)
+            || (weaponRange > 0f && goalDist > weaponRange + 1.5f);
+    }
+
+    // Updates personal no-attack / distance-closure tracking used solely for boss tactic boundary triggers.
+    public static void UpdateOwnAttackProgress(BossMemory m, float now, float dt, float goalDist, bool ownAttackStarted, bool pauseNoAttack = false)
+    {
+        if (m == null) return;
+        if (m.FightStartedAt < 0f) m.FightStartedAt = now;
+        if (ownAttackStarted)
+        {
+            m.LastOwnAttackAt = now;
+            m.OwnNoAttackElapsed = 0f;
+            if (IsFinite(goalDist)) m.OwnBestGoalDist = goalDist;
+            return;
+        }
+        if (pauseNoAttack)
+        {
+            if (IsFinite(goalDist)) m.OwnBestGoalDist = goalDist;
+            return;
+        }
+        if (IsFinite(goalDist) && goalDist < m.OwnBestGoalDist - 1.0f)
+        {
+            m.OwnBestGoalDist = goalDist;
+            m.OwnNoAttackElapsed = 0f;
+            return;
+        }
+        if (dt > 0f) m.OwnNoAttackElapsed += dt;
+    }
+
+    // Evaluates boundary/stall trigger conditions for the boss tactic arbiter (0 triggers during normal combat).
+    public static BossTacticTrigger EvaluateTacticTrigger(
+        BossMemory m,
+        float now,
+        float curArenaDist,
+        float safeRadius,
+        float goalDist,
+        float weaponRange,
+        float enterRadius = 0f,
+        bool arenaBound = true)
+    {
+        if (m == null) return BossTacticTrigger.None;
+        bool outer = IsOutsideProactiveRange(arenaBound, curArenaDist, safeRadius, enterRadius, goalDist, weaponRange);
+        if (outer && m.OwnNoAttackElapsed >= OuterStallTriggerSeconds)
+            return BossTacticTrigger.OuterStall;
+        if (!outer && m.OwnNoAttackElapsed >= CombatStallTriggerSeconds)
+            return BossTacticTrigger.CombatStall;
+        float noAttackRef = m.LastOwnAttackAt >= 0f ? m.LastOwnAttackAt : m.FightStartedAt;
+        if (noAttackRef >= 0f && now - noAttackRef >= ModeFlapWindowSeconds)
+        {
+            if (CountRecentWeaponFlips(m, now) >= ModeFlapWeaponFlipThreshold
+                || CountRecentDmgEvades(m, now) >= ModeFlapDmgEvadeThreshold)
+                return BossTacticTrigger.ModeFlap;
+        }
+        return BossTacticTrigger.None;
     }
 
     // Matches a boss attempt record; mobile single bosses match strictly by ID and are excluded from spatial fallback queries.
@@ -1246,170 +1782,376 @@ public static class AICombatBoss
         return AICombatFire.LineShut(ax, ay, bx, by, sx, sy, tx, ty, ref reader, out _, out _, out _);
     }
 
-    // Zero-allocation 15x15 BFS over CombatGround for pillar/wall LOS recovery and outside-arena corner entry.
-    public static bool FindLocalBossDetour(
+    // Single-pass zero-allocation 15x15 weighted Dijkstra over integer tile coordinates (tx, ty).
+    public static BossPathSummary ComputeWeightedBossPath(
         in BossFrameIn f, CombatGround g, BossMemory m, int hazCount,
-        bool approachArena, float aimX, float aimY, float shootMax, float prefMid,
-        out float mx, out float my)
+        BossPathGoal goalKind, float targetX, float targetY, float goalDist,
+        bool skipDamageFloor)
     {
-        mx = 0f; my = 0f;
-        if (g == null || !g.Built || m == null) return false;
-        if (!IsFinite(f.MeX, f.MeY) || !IsFinite(aimX, aimY)) return false;
+        var summary = default(BossPathSummary);
+        if (g == null || !g.Built || m == null || goalKind == BossPathGoal.None) return summary;
+        if (!IsFinite(f.MeX, f.MeY) || !IsFinite(targetX, targetY)) return summary;
 
-        int half = Math.Min(g.Half, BossMemory.BfsSide / 2);
-        const int side = BossMemory.BfsSide;
-        const int mid = BossMemory.BfsSide / 2;
-        int sx = CombatGround.TileOf(f.MeX), sy = CombatGround.TileOf(f.MeY);
+        const int side = BossMemory.DjkSide;
+        const int mid = side / 2;
+        int half = Math.Min(g.Half, mid);
+        int sx = CombatGround.TileOf(f.MeX);
+        int sy = CombatGround.TileOf(f.MeY);
 
-        int stamp = ++m.BfsStampGen;
-        if (stamp <= 0)
+        int targetTx = CombatGround.TileOf(targetX);
+        int targetTy = CombatGround.TileOf(targetY);
+        summary.GoalInGrid = Math.Abs(targetTx - g.Cx) <= g.Half && Math.Abs(targetTy - g.Cy) <= g.Half;
+
+        int stamp = ++m.DjkStampGen;
+        if (stamp <= 0 || stamp >= int.MaxValue - 2)
         {
-            Array.Clear(m.BfsStamp, 0, m.BfsStamp.Length);
-            stamp = m.BfsStampGen = 1;
+            Array.Clear(m.DjkStamp, 0, BossMemory.DjkCells);
+            stamp = m.DjkStampGen = 1;
         }
 
         bool arenaBound = IsArenaBound(in f);
         float safeR = f.Spec.SafeRadius;
         float resetLimit = Math.Max(safeR, f.Spec.ResetRadius - 0.5f);
-        float curArenaDist = arenaBound ? Dist(f.MeX, f.MeY, f.ArenaX, f.ArenaY) : 0f;
-        int aimCellX = AICombatFire.CellOf(aimX), aimCellY = AICombatFire.CellOf(aimY);
+        bool exitCooldown = f.ActiveBlock != BossTacticBlock.BreachFloor && f.Now < m.DamageFloorExitCooldownUntil;
+        int dmgStepCost = exitCooldown ? CostDamageFloorCooldown : CostDamageFloor;
+        int aimCellX = AICombatFire.CellOf(targetX), aimCellY = AICombatFire.CellOf(targetY);
         var lineReader = new GroundLineReader { Ground = g };
+        float startTargetDist = Dist(sx, sy, targetX, targetY);
+        float startArenaDist = arenaBound ? Dist(sx, sy, f.ArenaX, f.ArenaY) : 0f;
+        bool outsideArena = arenaBound && startArenaDist > safeR + 0.05f;
+        bool targetOutsideArena = arenaBound && Dist(targetX, targetY, f.ArenaX, f.ArenaY) > resetLimit;
+        bool useArenaWp = goalKind == BossPathGoal.ArenaEntry && outsideArena;
 
-        int startIdx = mid * side + mid;
-        m.BfsStamp[startIdx] = stamp;
-        m.BfsDist[startIdx] = 0;
-        m.BfsFirstX[startIdx] = 0;
-        m.BfsFirstY[startIdx] = 0;
-        m.BfsQueueX[0] = sx;
-        m.BfsQueueY[0] = sy;
-        int head = 0, tail = 1;
+        int sIdx = mid * side + mid;
+        m.DjkStamp[sIdx] = stamp;
+        m.DjkCost[sIdx] = 0;
+        m.DjkDmg[sIdx] = 0;
+        m.DjkSteps[sIdx] = 0;
+        m.DjkFirstX[sIdx] = 0;
+        m.DjkFirstY[sIdx] = 0;
+
+        int heapSize = 1;
+        m.DjkHeapCell[0] = sIdx;
+        m.DjkHeapPos[sIdx] = 0;
 
         bool foundGoal = false;
-        int bestGoalSteps = int.MaxValue;
-        float bestGoalScore = float.NegativeInfinity;
-        sbyte bestGoalFx = 0, bestGoalFy = 0;
+        int bestCost = int.MaxValue;
+        int bestDmg = int.MaxValue;
+        int bestSteps = int.MaxValue;
+        float bestTargetDistSq = float.MaxValue;
+        sbyte bestFx = 0, bestFy = 0;
 
-        bool foundProgress = false;
-        float bestProgressDist = curArenaDist - 1.0f;
-        int bestProgressSteps = int.MaxValue;
-        float bestProgressTie = float.NegativeInfinity;
-        sbyte bestProgFx = 0, bestProgFy = 0;
+        bool foundWp = false;
+        float bestWpScore = float.MaxValue;
+        int wpCost = int.MaxValue;
+        int wpDmg = int.MaxValue;
+        int wpSteps = int.MaxValue;
+        sbyte wpFx = 0, wpFy = 0;
 
-        while (head < tail)
+        while (heapSize > 0)
         {
-            int px = m.BfsQueueX[head];
-            int py = m.BfsQueueY[head];
-            head++;
-            int pIdx = (py - sy + mid) * side + (px - sx + mid);
-            int pSteps = m.BfsDist[pIdx];
-
-            if (pSteps > 0)
+            int pIdx = m.DjkHeapCell[0];
+            heapSize--;
+            if (heapSize > 0)
             {
-                if (foundGoal && pSteps > bestGoalSteps) break;
-                sbyte fx = m.BfsFirstX[pIdx], fy = m.BfsFirstY[pIdx];
-                int bHaz = CountBossHazardsAt(px, py, f.Hazards, hazCount);
-                if (bHaz == 0)
-                {
-                    int aHaz = CountAddHazardsAt(px, py, f.Hazards, hazCount);
-                    float moveDot = m.HasLastMove ? (fx * m.LastMoveX + fy * m.LastMoveY) : 0f;
-                    float slowPen = g.IsSlow(px, py) ? 4f : 0f;
-                    float dArena = arenaBound ? Dist(px, py, f.ArenaX, f.ArenaY) : 0f;
+                int last = m.DjkHeapCell[heapSize];
+                m.DjkHeapCell[0] = last;
+                m.DjkHeapPos[last] = 0;
+                DjkSiftDown(m, heapSize, 0);
+            }
+            m.DjkHeapPos[pIdx] = -1;
 
-                    if (approachArena)
+            int pCost = m.DjkCost[pIdx];
+            if (foundGoal && pCost > bestCost) break;
+
+            int ox = (pIdx % side) - mid;
+            int oy = (pIdx / side) - mid;
+            int px = sx + ox;
+            int py = sy + oy;
+            int pDmg = m.DjkDmg[pIdx];
+            int pSteps = m.DjkSteps[pIdx];
+            sbyte pFx = m.DjkFirstX[pIdx];
+            sbyte pFy = m.DjkFirstY[pIdx];
+
+            float dxT = px - targetX, dyT = py - targetY;
+            float dTargetSq = dxT * dxT + dyT * dyT;
+            float dTarget = (float)Math.Sqrt(dTargetSq);
+
+            bool isGoal = false;
+            if (goalKind == BossPathGoal.MeleeTarget)
+            {
+                if (dTarget <= goalDist + 0.05f
+                    && (pSteps > 0 || CountBossHazardsAt(px, py, f.Hazards, hazCount) == 0))
+                    isGoal = true;
+            }
+            else if (goalKind == BossPathGoal.RangedLos)
+            {
+                if (pSteps > 0 && dTarget <= goalDist + 0.05f && dTarget >= 0.8f
+                    && (!arenaBound || Dist(px, py, f.ArenaX, f.ArenaY) <= safeR + 0.05f)
+                    && !AICombatFire.LineShut(px, py, targetX, targetY, px, py, aimCellX, aimCellY, ref lineReader, out _, out _, out _))
+                    isGoal = true;
+            }
+            else if (goalKind == BossPathGoal.ArenaEntry)
+            {
+                if (pSteps > 0
+                    && (!arenaBound || Dist(px, py, f.ArenaX, f.ArenaY) <= safeR + 0.05f)
+                    && (targetOutsideArena || goalDist <= 0f || dTarget <= goalDist + 0.05f))
+                    isGoal = true;
+            }
+
+            if (isGoal)
+            {
+                bool betterGoal = !foundGoal
+                    || pCost < bestCost
+                    || (pCost == bestCost && (pDmg < bestDmg
+                        || (pDmg == bestDmg && dTargetSq < bestTargetDistSq)));
+                if (betterGoal)
+                {
+                    foundGoal = true;
+                    bestCost = pCost;
+                    bestDmg = pDmg;
+                    bestSteps = pSteps;
+                    bestTargetDistSq = dTargetSq;
+                    bestFx = pFx;
+                    bestFy = pFy;
+                }
+            }
+
+            if (!foundGoal && pSteps > 0 && (goalKind == BossPathGoal.MeleeTarget || goalKind == BossPathGoal.ArenaEntry))
+            {
+                float wpDist = useArenaWp ? Dist(px, py, f.ArenaX, f.ArenaY) : dTarget;
+                float wpStart = useArenaWp ? startArenaDist : startTargetDist;
+                if (wpDist <= wpStart - 0.5f)
+                {
+                    float wpScore = pCost * 1.0f + wpDist * 1.4f;
+                    bool betterWp = !foundWp
+                        || wpScore < bestWpScore - 1e-4f
+                        || (Math.Abs(wpScore - bestWpScore) <= 1e-4f && pDmg < wpDmg);
+                    if (betterWp)
                     {
-                        if (!arenaBound || dArena <= safeR + 0.05f)
-                        {
-                            float score = -aHaz * 10f - slowPen - dArena * 0.25f + moveDot * 1.5f;
-                            if (!foundGoal || pSteps < bestGoalSteps || (pSteps == bestGoalSteps && score > bestGoalScore))
-                            {
-                                foundGoal = true;
-                                bestGoalSteps = pSteps;
-                                bestGoalScore = score;
-                                bestGoalFx = fx;
-                                bestGoalFy = fy;
-                            }
-                        }
-                        else if (dArena <= bestProgressDist + 0.05f)
-                        {
-                            float tie = -aHaz * 10f - slowPen + moveDot * 1.5f;
-                            bool better = !foundProgress
-                                || dArena < bestProgressDist - 0.05f
-                                || (Math.Abs(dArena - bestProgressDist) <= 0.05f && (pSteps < bestProgressSteps || (pSteps == bestProgressSteps && tie > bestProgressTie)));
-                            if (better)
-                            {
-                                foundProgress = true;
-                                bestProgressDist = dArena;
-                                bestProgressSteps = pSteps;
-                                bestProgressTie = tie;
-                                bestProgFx = fx;
-                                bestProgFy = fy;
-                            }
-                        }
-                    }
-                    else
-                    {
-                        bool inSafe = !arenaBound || dArena <= safeR + 0.05f;
-                        float dAim = Dist(px, py, aimX, aimY);
-                        bool rangeOk = !f.HasRanged || (dAim <= shootMax && dAim >= 0.8f);
-                        if (inSafe && rangeOk
-                            && !AICombatFire.LineShut(px, py, aimX, aimY, px, py, aimCellX, aimCellY, ref lineReader, out _, out _, out _))
-                        {
-                            float score = -aHaz * 10f - slowPen - Math.Abs(dAim - prefMid) * 0.5f + moveDot * 1.5f;
-                            if (!foundGoal || pSteps < bestGoalSteps || (pSteps == bestGoalSteps && score > bestGoalScore))
-                            {
-                                foundGoal = true;
-                                bestGoalSteps = pSteps;
-                                bestGoalScore = score;
-                                bestGoalFx = fx;
-                                bestGoalFy = fy;
-                            }
-                        }
+                        foundWp = true;
+                        bestWpScore = wpScore;
+                        wpCost = pCost;
+                        wpDmg = pDmg;
+                        wpSteps = pSteps;
+                        wpFx = pFx;
+                        wpFy = pFy;
                     }
                 }
             }
 
-            if (pSteps >= half) continue;
-            for (int d = 0; d < 4; d++)
+            for (int d = 0; d < 8; d++)
             {
-                int nx = px + BfsDx[d];
-                int ny = py + BfsDy[d];
-                int ox = nx - sx, oy = ny - sy;
-                if (ox < -half || ox > half || oy < -half || oy > half) continue;
-                int nIdx = (oy + mid) * side + (ox + mid);
-                if (m.BfsStamp[nIdx] == stamp) continue;
-                if (!g.IsOpen(nx, ny)) continue;
-                if (arenaBound && !approachArena && Dist(nx, ny, f.ArenaX, f.ArenaY) > resetLimit) continue;
-                if (CountBossHazardsAt(nx, ny, f.Hazards, hazCount) > 0) continue;
-
-                m.BfsStamp[nIdx] = stamp;
-                m.BfsDist[nIdx] = pSteps + 1;
-                if (pSteps == 0)
+                int ddx = DjkDx[d];
+                int ddy = DjkDy[d];
+                int nx = px + ddx;
+                int ny = py + ddy;
+                int nox = nx - sx;
+                int noy = ny - sy;
+                if (nox < -half || nox > half || noy < -half || noy > half) continue;
+                if (!DjkCellPassable(in f, g, hazCount, goalKind, arenaBound, resetLimit, skipDamageFloor, nx, ny)) continue;
+                if (ddx != 0 && ddy != 0)
                 {
-                    m.BfsFirstX[nIdx] = (sbyte)ox;
-                    m.BfsFirstY[nIdx] = (sbyte)oy;
+                    if (!DjkCellPassable(in f, g, hazCount, goalKind, arenaBound, resetLimit, skipDamageFloor, px, ny)
+                        || !DjkCellPassable(in f, g, hazCount, goalKind, arenaBound, resetLimit, skipDamageFloor, nx, py))
+                        continue;
+                }
+
+                int stepCost;
+                int stepDmg;
+                if (g.IsDamageFloor(nx, ny))
+                {
+                    stepCost = dmgStepCost;
+                    stepDmg = 1;
+                }
+                else if (g.IsSlow(nx, ny))
+                {
+                    stepCost = CostSlow;
+                    stepDmg = 0;
                 }
                 else
                 {
-                    m.BfsFirstX[nIdx] = m.BfsFirstX[pIdx];
-                    m.BfsFirstY[nIdx] = m.BfsFirstY[pIdx];
+                    stepCost = CostDry;
+                    stepDmg = 0;
                 }
-                m.BfsQueueX[tail] = nx;
-                m.BfsQueueY[tail] = ny;
-                tail++;
+                if (CountAddHazardsAt(nx, ny, f.Hazards, hazCount) > 0)
+                    stepCost += CostAddHazard;
+
+                int nCost = pCost + stepCost;
+                int nDmg = pDmg + stepDmg;
+                int nSteps = pSteps + 1;
+                int nIdx = (noy + mid) * side + (nox + mid);
+
+                if (m.DjkStamp[nIdx] != stamp)
+                {
+                    m.DjkStamp[nIdx] = stamp;
+                    m.DjkCost[nIdx] = nCost;
+                    m.DjkDmg[nIdx] = nDmg;
+                    m.DjkSteps[nIdx] = nSteps;
+                    if (pSteps == 0)
+                    {
+                        m.DjkFirstX[nIdx] = (sbyte)ddx;
+                        m.DjkFirstY[nIdx] = (sbyte)ddy;
+                    }
+                    else
+                    {
+                        m.DjkFirstX[nIdx] = pFx;
+                        m.DjkFirstY[nIdx] = pFy;
+                    }
+                    m.DjkHeapCell[heapSize] = nIdx;
+                    m.DjkHeapPos[nIdx] = heapSize;
+                    DjkSiftUp(m, heapSize);
+                    heapSize++;
+                }
+                else if (nCost < m.DjkCost[nIdx]
+                    || (nCost == m.DjkCost[nIdx] && (nDmg < m.DjkDmg[nIdx]
+                        || (nDmg == m.DjkDmg[nIdx] && nSteps < m.DjkSteps[nIdx]))))
+                {
+                    m.DjkCost[nIdx] = nCost;
+                    m.DjkDmg[nIdx] = nDmg;
+                    m.DjkSteps[nIdx] = nSteps;
+                    if (pSteps == 0)
+                    {
+                        m.DjkFirstX[nIdx] = (sbyte)ddx;
+                        m.DjkFirstY[nIdx] = (sbyte)ddy;
+                    }
+                    else
+                    {
+                        m.DjkFirstX[nIdx] = pFx;
+                        m.DjkFirstY[nIdx] = pFy;
+                    }
+                    int pos = m.DjkHeapPos[nIdx];
+                    if (pos >= 0 && pos < heapSize)
+                        DjkSiftUp(m, pos);
+                }
             }
         }
 
-        if (foundGoal && (bestGoalFx != 0 || bestGoalFy != 0))
+        if (foundGoal)
         {
-            mx = bestGoalFx;
-            my = bestGoalFy;
-            return true;
+            float fx = bestFx, fy = bestFy;
+            if (bestFx != 0 || bestFy != 0) Norm(ref fx, ref fy);
+            summary.Found = true;
+            summary.BestCost = bestCost;
+            summary.BestSteps = bestSteps;
+            summary.MinDamageTiles = bestDmg;
+            summary.FirstMoveX = fx;
+            summary.FirstMoveY = fy;
+            summary.NextStepDamage = (bestFx != 0 || bestFy != 0) && g.IsDamageFloor(sx + bestFx, sy + bestFy);
+            return summary;
         }
-        if (approachArena && foundProgress && (bestProgFx != 0 || bestProgFy != 0))
+
+        if (foundWp && (wpFx != 0 || wpFy != 0))
         {
-            mx = bestProgFx;
-            my = bestProgFy;
-            return true;
+            float fx = wpFx, fy = wpFy;
+            Norm(ref fx, ref fy);
+            summary.Found = true;
+            summary.BestCost = wpCost;
+            summary.BestSteps = wpSteps;
+            summary.MinDamageTiles = wpDmg;
+            summary.FirstMoveX = fx;
+            summary.FirstMoveY = fy;
+            summary.NextStepDamage = g.IsDamageFloor(sx + wpFx, sy + wpFy);
+            return summary;
+        }
+
+        return summary;
+    }
+
+    static bool DjkCellPassable(
+        in BossFrameIn f, CombatGround g, int hazCount, BossPathGoal goalKind,
+        bool arenaBound, float resetLimit, bool skipDamageFloor, int tx, int ty)
+    {
+        if (Math.Abs(tx - g.Cx) > g.Half || Math.Abs(ty - g.Cy) > g.Half) return false;
+        if (!g.IsOpen(tx, ty)) return false;
+        if (skipDamageFloor && g.IsDamageFloor(tx, ty)) return false;
+        if (arenaBound && goalKind != BossPathGoal.ArenaEntry && Dist(tx, ty, f.ArenaX, f.ArenaY) > resetLimit) return false;
+        if (CountBossHazardsAt(tx, ty, f.Hazards, hazCount) > 0) return false;
+        return true;
+    }
+
+    static bool DjkBetter(BossMemory m, int cellA, int cellB)
+    {
+        int ca = m.DjkCost[cellA], cb = m.DjkCost[cellB];
+        if (ca != cb) return ca < cb;
+        int da = m.DjkDmg[cellA], db = m.DjkDmg[cellB];
+        if (da != db) return da < db;
+        return m.DjkSteps[cellA] < m.DjkSteps[cellB];
+    }
+
+    static void DjkSiftUp(BossMemory m, int pos)
+    {
+        int cell = m.DjkHeapCell[pos];
+        while (pos > 0)
+        {
+            int parent = (pos - 1) >> 1;
+            int pCell = m.DjkHeapCell[parent];
+            if (!DjkBetter(m, cell, pCell)) break;
+            m.DjkHeapCell[pos] = pCell;
+            m.DjkHeapPos[pCell] = pos;
+            pos = parent;
+        }
+        m.DjkHeapCell[pos] = cell;
+        m.DjkHeapPos[cell] = pos;
+    }
+
+    static void DjkSiftDown(BossMemory m, int heapSize, int pos)
+    {
+        int cell = m.DjkHeapCell[pos];
+        int half = heapSize >> 1;
+        while (pos < half)
+        {
+            int left = (pos << 1) + 1;
+            int right = left + 1;
+            int best = left;
+            if (right < heapSize && DjkBetter(m, m.DjkHeapCell[right], m.DjkHeapCell[left]))
+                best = right;
+            int bCell = m.DjkHeapCell[best];
+            if (!DjkBetter(m, bCell, cell)) break;
+            m.DjkHeapCell[pos] = bCell;
+            m.DjkHeapPos[bCell] = pos;
+            pos = best;
+        }
+        m.DjkHeapCell[pos] = cell;
+        m.DjkHeapPos[cell] = pos;
+    }
+
+    static int CountDamageFloorRay(CombatGround g, float meX, float meY, float wx, float wy, float s1, float s2, float s3, int w1, int w2, int w3)
+    {
+        if (g == null || !g.Built || g.DamageFloorCount == 0) return 0;
+        int sum = 0;
+        if (w1 > 0 && g.IsDamageFloorAt(meX + wx * s1, meY + wy * s1)) sum += w1;
+        if (w2 > 0 && g.IsDamageFloorAt(meX + wx * s2, meY + wy * s2)) sum += w2;
+        if (w3 > 0 && g.IsDamageFloorAt(meX + wx * s3, meY + wy * s3)) sum += w3;
+        return sum;
+    }
+
+    static bool HasCleanDamageFloorEscape(in BossFrameIn f, CombatGround g, BossMemory m, bool arenaBound)
+    {
+        if (g == null || !g.Built) return false;
+        float safeR = f.Spec.SafeRadius;
+        float resetLimit = Math.Max(safeR, f.Spec.ResetRadius - 0.5f);
+        float curArenaDist = arenaBound ? Dist(f.MeX, f.MeY, f.ArenaX, f.ArenaY) : 0f;
+        bool outside = arenaBound && curArenaDist > resetLimit;
+        for (int i = 0; i < 16; i++)
+        {
+            float wx = Cos16[i];
+            float wy = Sin16[i];
+            float run = m != null ? m.WayRun[i] : g.FreeRun(f.MeX, f.MeY, wx, wy, 4.0f);
+            if (run < 0.75f) continue;
+            for (int k = 0; k < 5; k++)
+            {
+                float s = k == 0 ? 0.75f : k == 1 ? 1.5f : k == 2 ? 3.0f : k == 3 ? 4.0f : run;
+                if (s > run + 1e-4f) continue;
+                float sx = f.MeX + wx * s, sy = f.MeY + wy * s;
+                if (!outside && arenaBound)
+                {
+                    float nd = Dist(sx, sy, f.ArenaX, f.ArenaY);
+                    if (nd > resetLimit && nd > curArenaDist - 0.05f) continue;
+                }
+                int tx = CombatGround.TileOf(sx), ty = CombatGround.TileOf(sy);
+                if (g.IsOpen(tx, ty) && !g.IsDamageFloor(tx, ty)) return true;
+            }
         }
         return false;
     }
@@ -1443,6 +2185,383 @@ public static class AICombatBoss
     public static bool IsArenaBound(in BossFrameIn f)
         => !f.ArenaUnbound && IsFinite(f.ArenaX, f.ArenaY);
 
+    // Tracks melee-engagement burst damage in 16 x 0.25s buckets (4.0s window) and triggers a 10s ranged safety fallback.
+    public static bool RecordMeleeDamageAndCheckFallback(BossMemory m, float now, float frameDamageFrac, int frameHitCount)
+    {
+        if (m == null || !IsFinite(now)) return false;
+        int curTick = (int)Math.Floor(now / BurstBucketSeconds);
+        bool meleeTracked = now <= m.LastMeleeDamageTrackUntil;
+        if (meleeTracked && frameDamageFrac > 0f && IsFinite(frameDamageFrac))
+        {
+            int idx = ((curTick % BurstBucketCount) + BurstBucketCount) % BurstBucketCount;
+            if (m.BurstBucketTick[idx] != curTick)
+            {
+                m.BurstBucketTick[idx] = curTick;
+                m.BurstBucketFrac[idx] = 0f;
+                m.BurstBucketHits[idx] = 0;
+            }
+            m.BurstBucketFrac[idx] += frameDamageFrac;
+            m.BurstBucketHits[idx] += frameHitCount > 0 ? frameHitCount : 1;
+        }
+        float sumFrac = 0f;
+        int sumHits = 0;
+        for (int i = 0; i < BurstBucketCount; i++)
+        {
+            int t = m.BurstBucketTick[i];
+            if (t != int.MinValue && curTick - t >= 0 && curTick - t < BurstBucketCount)
+            {
+                sumFrac += m.BurstBucketFrac[i];
+                sumHits += m.BurstBucketHits[i];
+            }
+        }
+        if (sumFrac >= MeleeBurstHpFracThreshold || (sumHits >= MeleeBurstRepeatHits && sumFrac >= MeleeBurstRepeatHpFrac))
+        {
+            m.MeleeFallbackUntil = Math.Max(m.MeleeFallbackUntil, now + MeleeFallbackCooldownSeconds);
+            for (int i = 0; i < BurstBucketCount; i++)
+            {
+                m.BurstBucketTick[i] = int.MinValue;
+                m.BurstBucketFrac[i] = 0f;
+                m.BurstBucketHits[i] = 0;
+            }
+        }
+        return now < m.MeleeFallbackUntil;
+    }
+
+    // Returns true when direct melee approach hits damage floors and no clean open strike spot exists around the target.
+    public static bool IsMeleeApproachBlockedByDamageFloor(in BossFrameIn f, CombatGround g, float targetX, float targetY, float strikeDist)
+    {
+        if (g == null || !g.Built || g.DamageFloorCount == 0) return false;
+        if (!IsFinite(f.MeX, f.MeY) || !IsFinite(targetX, targetY) || !IsFinite(strikeDist)) return false;
+
+        float dx = targetX - f.MeX, dy = targetY - f.MeY;
+        float dist = (float)Math.Sqrt(dx * dx + dy * dy);
+        float ringR = Math.Max(0.8f, strikeDist * 0.85f);
+        float approachDist = Math.Max(0f, dist - ringR);
+
+        float endX, endY;
+        if (dist > 1e-4f && approachDist > 1e-4f)
+        {
+            float inv = 1f / dist;
+            endX = f.MeX + dx * inv * approachDist;
+            endY = f.MeY + dy * inv * approachDist;
+        }
+        else
+        {
+            endX = f.MeX;
+            endY = f.MeY;
+        }
+
+        bool s1 = g.IsDamageFloorAt(f.MeX + (endX - f.MeX) * 0.33f, f.MeY + (endY - f.MeY) * 0.33f);
+        bool s2 = g.IsDamageFloorAt(f.MeX + (endX - f.MeX) * 0.66f, f.MeY + (endY - f.MeY) * 0.66f);
+        bool s3 = g.IsDamageFloorAt(endX, endY);
+        int hits = (s1 ? 1 : 0) + (s2 ? 1 : 0) + (s3 ? 1 : 0);
+        if (!s3 && hits < 2) return false;
+
+        int inBoundsSamples = 0;
+        for (int i = 0; i < 16; i += 2)
+        {
+            float sx = targetX + Cos16[i] * ringR;
+            float sy = targetY + Sin16[i] * ringR;
+            int tx = CombatGround.TileOf(sx), ty = CombatGround.TileOf(sy);
+            if (Math.Abs(tx - g.Cx) <= g.Half && Math.Abs(ty - g.Cy) <= g.Half)
+            {
+                inBoundsSamples++;
+                if (g.IsOpen(tx, ty) && !g.IsDamageFloor(tx, ty))
+                    return false;
+            }
+        }
+        if (inBoundsSamples == 0) return false;
+        return true;
+    }
+
+    // Shared melee decision helper for priority targets (used by Step and summon-destroy checks).
+    public static bool ShouldUseMeleeForPriority(
+        in BossFrameIn f,
+        CombatGround g,
+        BossMemory m,
+        int hazCount,
+        float prioX,
+        float prioY,
+        float prioDist,
+        float meleeReach,
+        bool wantMeleePrimary,
+        bool forceRangedPrio,
+        bool meleeFallbackActive,
+        float shootMax,
+        out BossPathSummary prioPath,
+        bool safeMeleeWindow = true)
+    {
+        prioPath = default;
+        if (!f.HasMelee || forceRangedPrio || meleeFallbackActive) return false;
+        if (!f.HasRanged) return true;
+        if (f.ActiveBlock == BossTacticBlock.RangedLock) return false;
+        if (!safeMeleeWindow) return false;
+
+        bool currentlyMelee = m != null && m.HasLastWeaponMode && !m.LastWeaponRanged;
+        float closeLimit = currentlyMelee ? PriorityMeleeExitDist : PriorityMeleeEnterDist;
+        bool wantClose = wantMeleePrimary || f.ActiveBlock == BossTacticBlock.MeleePath;
+        if (!wantClose || prioDist > closeLimit) return false;
+
+        if (prioDist <= shootMax && g != null && g.Built)
+        {
+            if (m != null)
+            {
+                prioPath = ComputeWeightedBossPath(in f, g, m, hazCount, BossPathGoal.MeleeTarget, prioX, prioY, meleeReach, skipDamageFloor: false);
+                if (!prioPath.Found || prioPath.MinDamageTiles >= 2)
+                    return false;
+            }
+            else if (IsMeleeApproachBlockedByDamageFloor(in f, g, prioX, prioY, meleeReach))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // Resolves actual priority-target weapon mode including melee fallback, melee window, and weapon hysteresis.
+    public static bool ResolvePriorityWeaponRanged(
+        in BossFrameIn f,
+        CombatGround g,
+        BossMemory m,
+        int hazCount,
+        float prioX,
+        float prioY,
+        float prioDist,
+        float meleeReach,
+        bool wantMeleePrimary,
+        bool forceRangedPrio,
+        bool meleeFallbackActive,
+        bool safeMeleeWindow,
+        float shootMax,
+        out BossPathSummary prioPath,
+        out bool urgentPrio)
+    {
+        bool preferMeleePrio = ShouldUseMeleeForPriority(
+            in f, g, m, hazCount, prioX, prioY, prioDist, meleeReach,
+            wantMeleePrimary, forceRangedPrio, meleeFallbackActive, shootMax, out prioPath, safeMeleeWindow);
+        bool desiredRangedPrio = f.HasRanged ? !preferMeleePrio : false;
+        urgentPrio = !f.HasRanged || !f.HasMelee || forceRangedPrio || meleeFallbackActive || (!safeMeleeWindow && f.HasRanged);
+        return ApplyWeaponHysteresis(m, f.Now, desiredRangedPrio, urgentPrio, meleeSafeNow: safeMeleeWindow && !forceRangedPrio && !meleeFallbackActive);
+    }
+
+    // Remaining destructible seconds for LarvaHiveEggHatchStateCD (states 0..6 only; state >= 7 switches collider layer 512).
+    public static float ComputeLarvaEggRemainingSeconds(int internalState, float timerRemaining, float stateTransitionDuration)
+    {
+        if (internalState < 0 || internalState >= 7) return -1f;
+        float t = IsFinite(timerRemaining) ? Math.Max(0f, timerRemaining) : 0f;
+        float tr = IsFinite(stateTransitionDuration) ? Math.Max(0f, stateTransitionDuration) : 0f;
+        switch (internalState)
+        {
+            case 0: return 3f * tr + 6f;
+            case 1: return t + 2f * tr + 6f;
+            case 2: return t + 2f * tr + 4f;
+            case 3: return t + tr + 4f;
+            case 4: return t + tr + 2f;
+            case 5: return t + 2f;
+            case 6: return t;
+            default: return -1f;
+        }
+    }
+
+    // True for unhatched active cocoons (excludes hatched/empty shells with state >= 2 or amount == 100).
+    public static bool IsActiveCocoonSummon(int internalState, int objectDataAmount)
+        => internalState >= 0 && internalState < 2 && objectDataAmount != 100;
+
+    // True for enemies carrying active impact or state-based self-destruct components.
+    public static bool IsActiveExploder(bool hasExplodeOnImpact, bool hasExplodeState, int explodeInternalState)
+        => hasExplodeOnImpact || (hasExplodeState && explodeInternalState < 2);
+
+    // Stage-2 personal DPS gate: checks whether this AI's actual weapon and conservative team factor can break the summon in time.
+    public static bool CanDestroySummonBeforeHatch(
+        BossPriorityKind kind,
+        int hp,
+        float remainingSec,
+        float actualWeaponDps,
+        int arenaAllyCount,
+        float distToMe,
+        bool willUseMelee,
+        float shootMax,
+        float meleeReach)
+    {
+        if (hp <= 0 || actualWeaponDps <= 0f || !IsFinite(actualWeaponDps) || !IsFinite(distToMe)) return false;
+        float teamMult = Math.Min(SummonTeamDpsCapMult, 1f + SummonTeamAllyFactor * Math.Max(0, arenaAllyCount - 1));
+        float ttk = hp / (actualWeaponDps * teamMult);
+        float reach = willUseMelee ? meleeReach : Math.Max(1f, shootMax);
+        float travel = Math.Max(0f, (distToMe - reach) / SummonWalkSpeedEstimate);
+        if (kind == BossPriorityKind.SummonEgg)
+            return IsFinite(remainingSec) && remainingSec > 0.3f && (ttk + travel) <= remainingSec * SummonHatchTimeSafetyFrac;
+        if (kind == BossPriorityKind.SummonCocoon)
+        {
+            if (remainingSec >= 0f && IsFinite(remainingSec))
+                return (ttk + travel) <= remainingSec * SummonHatchTimeSafetyFrac;
+            return (ttk + travel) <= CocoonQuickKillMaxSeconds;
+        }
+        return false;
+    }
+
+    // Stage-1 party-deterministic summon ordering (position-free: damaged/low HP% -> remaining time -> boss dist -> EntityIndex).
+    public static int CompareSummonFocusOrder(in BossPriorityTarget a, in BossPriorityTarget b)
+    {
+        bool aDmg = a.MaxHp > 0 && a.Hp < a.MaxHp;
+        bool bDmg = b.MaxHp > 0 && b.Hp < b.MaxHp;
+        if (aDmg != bDmg) return aDmg ? -1 : 1;
+        if (aDmg)
+        {
+            float aFrac = (float)a.Hp / a.MaxHp;
+            float bFrac = (float)b.Hp / b.MaxHp;
+            if (Math.Abs(aFrac - bFrac) > 1e-4f) return aFrac < bFrac ? -1 : 1;
+        }
+
+        bool aTimed = a.RemainingHatchSec >= 0f;
+        bool bTimed = b.RemainingHatchSec >= 0f;
+        if (aTimed != bTimed) return aTimed ? -1 : 1;
+        if (aTimed && Math.Abs(a.RemainingHatchSec - b.RemainingHatchSec) > 0.1f)
+            return a.RemainingHatchSec < b.RemainingHatchSec ? -1 : 1;
+
+        if (Math.Abs(a.DistToBoss - b.DistToBoss) > 0.5f)
+            return a.DistToBoss < b.DistToBoss ? -1 : 1;
+
+        return a.EntityIndex.CompareTo(b.EntityIndex);
+    }
+
+    static int PriorityTier(in BossPriorityTarget t)
+    {
+        BossPriorityKind kind = t.Kind != BossPriorityKind.None
+            ? t.Kind
+            : (t.IsHealingOrb ? BossPriorityKind.HealingOrb : BossPriorityKind.None);
+        switch (kind)
+        {
+            case BossPriorityKind.HealingOrb: return 1;
+            case BossPriorityKind.Exploder: return 2;
+            case BossPriorityKind.SummonEgg:
+            case BossPriorityKind.SummonCocoon: return 3;
+            case BossPriorityKind.Add: return 4;
+            default: return 99;
+        }
+    }
+
+    // Compares two priority candidates across the 4-tier boss arena hierarchy.
+    public static int ComparePriorityCandidate(in BossPriorityTarget a, in BossPriorityTarget b)
+    {
+        int ta = PriorityTier(in a);
+        int tb = PriorityTier(in b);
+        if (ta != tb) return ta < tb ? -1 : 1;
+        if (ta == 3) return CompareSummonFocusOrder(in a, in b);
+        if (ta == 4 && a.TargetsMeOrContact != b.TargetsMeOrContact)
+            return a.TargetsMeOrContact ? -1 : 1;
+        if (Math.Abs(a.Dist - b.Dist) > 1e-3f)
+            return a.Dist < b.Dist ? -1 : 1;
+        return a.EntityIndex.CompareTo(b.EntityIndex);
+    }
+
+    // True when entityIndex is currently inside one of the 4 temporary priority skip slots.
+    public static bool IsPrioritySkipped(BossMemory m, int entityIndex, float now)
+    {
+        if (m == null || entityIndex < 0 || !IsFinite(now)) return false;
+        for (int i = 0; i < PrioritySkipSlots; i++)
+        {
+            if (m.SkipPriorityIds[i] == entityIndex && now < m.SkipPriorityUntil[i])
+                return true;
+        }
+        return false;
+    }
+
+    // Stores a temporary priority skip in an existing, empty, or earliest-expiring slot (0-byte allocation).
+    public static void AddPrioritySkip(BossMemory m, int entityIndex, float until)
+    {
+        if (m == null || entityIndex < 0 || !IsFinite(until)) return;
+        int pick = -1;
+        float minUntil = float.MaxValue;
+        for (int i = 0; i < PrioritySkipSlots; i++)
+        {
+            if (m.SkipPriorityIds[i] == entityIndex)
+            {
+                if (until > m.SkipPriorityUntil[i]) m.SkipPriorityUntil[i] = until;
+                return;
+            }
+            if (m.SkipPriorityIds[i] < 0)
+            {
+                if (pick < 0 || m.SkipPriorityIds[pick] >= 0) pick = i;
+            }
+            else if (pick < 0 || (m.SkipPriorityIds[pick] >= 0 && m.SkipPriorityUntil[i] < minUntil))
+            {
+                minUntil = m.SkipPriorityUntil[i];
+                pick = i;
+            }
+        }
+        if (pick < 0) pick = 0;
+        m.SkipPriorityIds[pick] = entityIndex;
+        m.SkipPriorityUntil[pick] = until;
+    }
+
+    // Resets active priority stall tracking when not executing an AttackPriority action.
+    public static void ClearPriorityStall(BossMemory m)
+    {
+        if (m == null) return;
+        m.PrioStallEntityIndex = -1;
+        m.PrioStallStartAt = -99f;
+        m.PrioStallBestDist = float.MaxValue;
+    }
+
+    // Tracks unattackable priority target stalls using actual attack execution and adds a 4s skip after PriorityStallSeconds without progress.
+    public static bool UpdatePriorityStall(BossMemory m, int prioEntityIndex, float prioDist, bool actualAttack, float now)
+    {
+        if (m == null || prioEntityIndex < 0 || !IsFinite(now) || !IsFinite(prioDist)) return false;
+        if (actualAttack)
+        {
+            ClearPriorityStall(m);
+            return false;
+        }
+        if (m.PrioStallEntityIndex != prioEntityIndex)
+        {
+            m.PrioStallEntityIndex = prioEntityIndex;
+            m.PrioStallStartAt = now;
+            m.PrioStallBestDist = prioDist;
+            return false;
+        }
+        if (prioDist < m.PrioStallBestDist - PriorityStallProgressEps)
+        {
+            m.PrioStallBestDist = prioDist;
+            m.PrioStallStartAt = now;
+            return false;
+        }
+        if (now - m.PrioStallStartAt >= PriorityStallSeconds)
+        {
+            AddPrioritySkip(m, prioEntityIndex, now + PrioritySkipSeconds);
+            ClearPriorityStall(m);
+            return true;
+        }
+        return false;
+    }
+
+    static bool ApplyWeaponHysteresis(BossMemory m, float now, bool desiredRanged, bool urgent, bool meleeSafeNow)
+    {
+        if (m == null || !m.HasLastWeaponMode) return desiredRanged;
+        if (desiredRanged == m.LastWeaponRanged) return desiredRanged;
+        if (urgent) return desiredRanged;
+        if (!meleeSafeNow) return true;
+        float dt = now - m.LastWeaponSwitchAt;
+        if (dt >= 0f && dt < WeaponModeHysteresisSeconds)
+            return m.LastWeaponRanged;
+        return desiredRanged;
+    }
+
+    static void NoteWeaponMode(BossMemory m, float now, bool useRanged, bool meleeEngaging, bool wasUrgent)
+    {
+        if (m == null) return;
+        bool changed = m.HasLastWeaponMode && m.LastWeaponRanged != useRanged;
+        if (!m.HasLastWeaponMode || changed)
+        {
+            m.HasLastWeaponMode = true;
+            m.LastWeaponRanged = useRanged;
+            m.LastWeaponSwitchAt = now;
+            if (changed && !wasUrgent)
+                RecordWeaponFlip(m, now);
+        }
+        if (meleeEngaging)
+            m.LastMeleeDamageTrackUntil = now + MeleeDamageTrackGraceSeconds;
+    }
+
     // Evaluates one frame of arena-bound boss combat with zero heap allocations.
     public static BossStepOut Step(in BossFrameIn f, CombatGround g, BossMemory m, CombatScriptParams P)
     {
@@ -1451,6 +2570,24 @@ public static class AICombatBoss
 
         if (!IsFinite(f.MeX, f.MeY) || !IsFinite(f.BossX, f.BossY))
             return o;
+
+        if (m != null)
+        {
+            if (m.FightStartedAt < 0f) m.FightStartedAt = f.Now;
+            m.LastPathSummary = default;
+        }
+
+        bool meleeFallbackActive = RecordMeleeDamageAndCheckFallback(m, f.Now, f.FrameDamageFrac, f.FrameHitCount);
+        float shootMax = f.ShootMax > 0f ? f.ShootMax : P.ShootMaxTiles;
+
+        bool wantMeleePrimary;
+        if (!f.HasMelee) wantMeleePrimary = false;
+        else if (!f.HasRanged) wantMeleePrimary = true;
+        else if (f.Spec.HasMultiSegments) wantMeleePrimary = false;
+        else if (f.MeleeEffDps <= 0f || f.RangedEffDps <= 0f) wantMeleePrimary = false;
+        else wantMeleePrimary = !meleeFallbackActive && f.MeleeEffDps >= f.RangedEffDps * MeleeOverRangedDpsRatio;
+
+        bool holdRangedMode = (m != null && m.HasLastWeaponMode) ? m.LastWeaponRanged : !wantMeleePrimary;
 
         float toBossX = f.BossX - f.MeX, toBossY = f.BossY - f.MeY;
         float bossDist = (float)Math.Sqrt(toBossX * toBossX + toBossY * toBossY);
@@ -1468,21 +2605,28 @@ public static class AICombatBoss
         if (!Norm(ref faceAimX, ref faceAimY)) { faceAimX = faceBossX; faceAimY = faceBossY; }
         bool aimLineOpen = hasAim ? f.AimLineOpen : f.BossLineOpen;
 
-        if (ShouldGiveUp(f.HasEmergencyRecovery, f.HpFrac, f.ConsecutiveDowns))
+        if (ShouldGiveUp(in f, P, out string giveUpWhy))
         {
+            if (m != null)
+            {
+                m.LastTickSoftDmgEvade = false;
+                m.LastTickInDamageFloor = false;
+            }
             float ax = f.MeX - f.BossX, ay = f.MeY - f.BossY;
             if (!Norm(ref ax, ref ay)) { ax = f.MeX - f.ArenaX; ay = f.MeY - f.ArenaY; if (!Norm(ref ax, ref ay)) { ax = 1f; ay = 0f; } }
             o.Action = BossAction.Retreat;
             o.MoveX = ax; o.MoveY = ay;
             o.FaceX = faceAimX; o.FaceY = faceAimY;
-            o.Why = f.ConsecutiveDowns >= GiveUpDowns ? "연속 2회 쓰러짐" : "회복 수단 소진·체력 부족";
+            o.Why = giveUpWhy;
             return o;
         }
 
         int hazCount = f.Hazards != null ? Math.Min(f.HazardCount, f.Hazards.Length) : 0;
-        bool inHazard = CountHazardsAt(f.MeX, f.MeY, f.Hazards, hazCount) > 0;
+        bool inBossHazard = CountBossHazardsAt(f.MeX, f.MeY, f.Hazards, hazCount) > 0;
+        bool inAddHazard = !inBossHazard && CountAddHazardsAt(f.MeX, f.MeY, f.Hazards, hazCount) > 0;
         bool meleeWindupEvade = f.Spec.EvadesMeleeWindup && f.Spec.MeleeEvadeDist > 0f && f.BossMeleeWinding && bossDist <= f.Spec.MeleeEvadeDist;
         bool teleportEvade = f.Spec.DetectPositionJumpTeleport && f.Spec.TeleportEvadeDist > 0f && f.BossJustTeleported && bossDist < f.Spec.TeleportEvadeDist;
+        bool hardHazard = inBossHazard || meleeWindupEvade || teleportEvade;
         bool needHeal = f.WantEatNow;
         bool invuln = f.PhaseInvulnerable;
 
@@ -1506,16 +2650,53 @@ public static class AICombatBoss
         }
         o.AllWaysBlocked = !anyWayOpen;
 
-        if (inHazard || meleeWindupEvade || teleportEvade)
+        bool inDamageFloor = groundBuilt && g.DamageFloorCount > 0 && g.IsDamageFloorAt(f.MeX, f.MeY);
+        if (m != null)
         {
-            PickEvadeDir(f, g, m, hazCount, bossDist, inHazard, meleeWindupEvade, teleportEvade, arenaBound, out float mx, out float my);
+            if (m.LastTickInDamageFloor && !inDamageFloor)
+                m.DamageFloorExitCooldownUntil = Math.Max(m.DamageFloorExitCooldownUntil, f.Now + DamageFloorExitCooldownSeconds);
+            m.LastTickInDamageFloor = inDamageFloor;
+            if (inDamageFloor)
+            {
+                if (m.DamageFloorStaySince < 0f) m.DamageFloorStaySince = f.Now;
+            }
+            else
+            {
+                m.DamageFloorStaySince = -1f;
+            }
+        }
+        float stay = (inDamageFloor && m != null && m.DamageFloorStaySince >= 0f) ? (f.Now - m.DamageFloorStaySince) : 0f;
+        bool allowSoftStep = f.ActiveBlock != BossTacticBlock.RangedLock
+            && ((m != null && f.Now <= m.DamageFloorTraverseUntil) || f.ActiveBlock == BossTacticBlock.BreachFloor)
+            && stay < DamageFloorMaxStaySeconds;
+        bool evadeDamageFloor = inDamageFloor && !allowSoftStep && HasCleanDamageFloorEscape(in f, g, m, arenaBound);
+
+        if (hardHazard || inAddHazard || evadeDamageFloor)
+        {
+            bool softDamageFloorOnly = !hardHazard && !inAddHazard && evadeDamageFloor;
+            if (m != null)
+            {
+                if (softDamageFloorOnly)
+                {
+                    m.DamageFloorExitCooldownUntil = Math.Max(m.DamageFloorExitCooldownUntil, f.Now + DamageFloorExitCooldownSeconds);
+                    if (!m.LastTickSoftDmgEvade)
+                        RecordDmgEvade(m, f.Now);
+                }
+                m.LastTickSoftDmgEvade = softDamageFloorOnly;
+            }
+            PickEvadeDir(f, g, m, hazCount, bossDist, inBossHazard || inAddHazard || evadeDamageFloor, meleeWindupEvade, teleportEvade, arenaBound, softDamageFloorOnly, out float mx, out float my);
             o.Action = BossAction.EvadeHazard;
+            o.IsHardHazardEvade = hardHazard;
             o.MoveX = mx; o.MoveY = my;
             o.FaceX = faceAimX; o.FaceY = faceAimY;
-            o.Why = inHazard ? "위험 구역 이탈" : meleeWindupEvade ? "보스 근접 측면 회피" : "텔레포트 직후 이탈";
+            o.UseRanged = holdRangedMode;
+            o.Why = (inBossHazard || inAddHazard) ? "위험 구역 이탈" : meleeWindupEvade ? "보스 근접 측면 회피" : teleportEvade ? "텔레포트 직후 이탈" : "피해 바닥 회피";
             RememberMove(m, mx, my);
+            if (m != null && !m.HasLastWeaponMode)
+                NoteWeaponMode(m, f.Now, holdRangedMode, meleeEngaging: false, wasUrgent: true);
             return o;
         }
+        if (m != null) m.LastTickSoftDmgEvade = false;
 
         if (needHeal || invuln)
         {
@@ -1529,12 +2710,16 @@ public static class AICombatBoss
             o.Action = BossAction.EvadeAndHeal;
             o.MoveX = mx; o.MoveY = my;
             o.FaceX = faceAimX; o.FaceY = faceAimY;
+            o.UseRanged = holdRangedMode;
             o.Why = invuln ? "페이즈 전환 무적 대기" : "보스방 안 회복 회피";
             RememberMove(m, mx, my);
+            if (m != null && !m.HasLastWeaponMode)
+                NoteWeaponMode(m, f.Now, holdRangedMode, meleeEngaging: false, wasUrgent: true);
             return o;
         }
 
-        float shootMax = f.ShootMax > 0f ? f.ShootMax : P.ShootMaxTiles;
+        bool safeMeleeWindow = f.HasMelee && IsMeleeWindow(in f, aimDist);
+        bool strictRangedLock = f.ActiveBlock == BossTacticBlock.RangedLock;
 
         if (f.HasPriority)
         {
@@ -1543,54 +2728,211 @@ public static class AICombatBoss
             float facePrX = toPrX, facePrY = toPrY;
             if (!Norm(ref facePrX, ref facePrY)) { facePrX = faceAimX; facePrY = faceAimY; }
 
-            bool rangedOk = f.HasRanged && pr.LineOpen && pr.Dist <= shootMax;
+            BossPriorityKind effKind = pr.Kind != BossPriorityKind.None
+                ? pr.Kind
+                : (pr.IsHealingOrb ? BossPriorityKind.HealingOrb : BossPriorityKind.Add);
+            bool forceRangedPrio = effKind == BossPriorityKind.HealingOrb || effKind == BossPriorityKind.Exploder;
+            float meleeReach = P.SwingReach + (effKind == BossPriorityKind.HealingOrb ? 0.6f : 0.35f);
+            bool useRangedPrio = ResolvePriorityWeaponRanged(
+                in f, g, m, hazCount, pr.X, pr.Y, pr.Dist, meleeReach,
+                wantMeleePrimary, forceRangedPrio, meleeFallbackActive, safeMeleeWindow, shootMax,
+                out BossPathSummary prioPath, out bool urgentPrio);
+
             o.Action = BossAction.AttackPriority;
             o.TargetPriority = true;
             o.FaceX = facePrX; o.FaceY = facePrY;
-            o.Why = pr.IsHealingOrb ? "힐링 오브 요격" : "근접 소환 쫄 정리";
+            o.Why = effKind == BossPriorityKind.HealingOrb ? "힐링 오브 요격"
+                : effKind == BossPriorityKind.Exploder ? "자폭 쫄 원거리 요격"
+                : effKind == BossPriorityKind.SummonEgg ? "소환 알 파괴"
+                : effKind == BossPriorityKind.SummonCocoon ? "위험 고치 파괴"
+                : "근접 소환 쫄 정리";
 
-            if (rangedOk)
+            if (useRangedPrio && f.HasRanged)
             {
-                PickOrbitDir(f, g, m, hazCount, aimDist, f.Spec.RangedMin, Math.Min(f.Spec.RangedMax, shootMax), aimX, aimY, false, arenaBound, out float mx, out float my);
-                o.MoveX = mx; o.MoveY = my;
-                o.UseRanged = true;
-                o.WantAttack = true;
-                RememberMove(m, mx, my);
+                bool rangedOk = pr.LineOpen && pr.Dist <= shootMax;
+                if (rangedOk)
+                {
+                    PickOrbitDir(f, g, m, hazCount, pr.Dist, f.Spec.RangedMin, Math.Min(f.Spec.RangedMax, shootMax), pr.X, pr.Y, false, arenaBound, out float mx, out float my);
+                    o.MoveX = mx; o.MoveY = my;
+                    o.UseRanged = true;
+                    o.WantAttack = true;
+                    o.PathSummary = prioPath;
+                    RememberMove(m, mx, my);
+                }
+                else if (pr.Dist <= shootMax)
+                {
+                    float orbMax = Math.Min(f.Spec.RangedMax, shootMax);
+                    float orbMin = Math.Min(f.Spec.RangedMin, Math.Max(0.8f, shootMax - 1f));
+                    if (orbMin > orbMax) orbMin = orbMax;
+                    PickOrbitDir(f, g, m, hazCount, pr.Dist, orbMin, orbMax, pr.X, pr.Y, false, arenaBound, out float mx, out float my);
+                    o.MoveX = mx; o.MoveY = my;
+                    o.UseRanged = true;
+                    o.WantAttack = false;
+                    o.PathSummary = prioPath;
+                    RememberMove(m, mx, my);
+                }
+                else
+                {
+                    bool usedWeighted = false;
+                    if (groundBuilt && m != null)
+                    {
+                        var prEntry = ComputeWeightedBossPath(in f, g, m, hazCount, BossPathGoal.ArenaEntry, pr.X, pr.Y, Math.Min(shootMax - 1f, f.Spec.RangedMax), skipDamageFloor: strictRangedLock);
+                        o.PathSummary = prEntry;
+                        if (prEntry.Found && (prEntry.FirstMoveX != 0f || prEntry.FirstMoveY != 0f))
+                        {
+                            o.MoveX = prEntry.FirstMoveX;
+                            o.MoveY = prEntry.FirstMoveY;
+                            o.IsLocalDetour = true;
+                            if (!strictRangedLock && prEntry.NextStepDamage)
+                            {
+                                o.AllowDamageFloorStep = true;
+                                m.DamageFloorTraverseUntil = f.Now + DamageFloorTraverseGraceSeconds;
+                            }
+                            usedWeighted = true;
+                        }
+                    }
+                    if (!usedWeighted)
+                    {
+                        float mx, my;
+                        if (strictRangedLock)
+                            PickOrbitDir(f, g, m, hazCount, pr.Dist, f.Spec.RangedMin, Math.Min(f.Spec.RangedMax, shootMax), pr.X, pr.Y, false, arenaBound, out mx, out my);
+                        else
+                            PickTowardPoint(f, g, m, hazCount, pr.X, pr.Y, Math.Min(shootMax - 1f, f.Spec.RangedMin), arenaBound, out mx, out my);
+                        o.MoveX = mx; o.MoveY = my;
+                    }
+                    o.UseRanged = true;
+                    o.WantAttack = false;
+                    RememberMove(m, o.MoveX, o.MoveY);
+                }
+                if (m != null) m.LastPathSummary = o.PathSummary;
+                NoteWeaponMode(m, f.Now, o.UseRanged, meleeEngaging: false, wasUrgent: urgentPrio);
                 return o;
             }
 
             if (f.HasMelee)
             {
-                float meleeReach = P.SwingReach + (pr.IsHealingOrb ? 0.6f : 0.35f);
-                PickTowardPoint(f, g, m, hazCount, pr.X, pr.Y, meleeReach * 0.8f, arenaBound, out float mx, out float my);
-                o.MoveX = mx; o.MoveY = my;
+                bool usedWeighted = false;
+                if (groundBuilt && m != null)
+                {
+                    if ((strictRangedLock || !prioPath.Found) && pr.Dist > meleeReach * 0.8f)
+                        prioPath = ComputeWeightedBossPath(in f, g, m, hazCount, BossPathGoal.MeleeTarget, pr.X, pr.Y, meleeReach, skipDamageFloor: strictRangedLock);
+                    o.PathSummary = prioPath;
+                    if (pr.Dist > meleeReach * 0.8f && prioPath.Found && (prioPath.FirstMoveX != 0f || prioPath.FirstMoveY != 0f))
+                    {
+                        o.MoveX = prioPath.FirstMoveX;
+                        o.MoveY = prioPath.FirstMoveY;
+                        if (!strictRangedLock && prioPath.NextStepDamage)
+                        {
+                            o.AllowDamageFloorStep = true;
+                            m.DamageFloorTraverseUntil = f.Now + DamageFloorTraverseGraceSeconds;
+                        }
+                        usedWeighted = true;
+                    }
+                }
+                if (!usedWeighted)
+                {
+                    float mx, my;
+                    if (strictRangedLock)
+                        PickOrbitDir(f, g, m, hazCount, pr.Dist, f.Spec.RangedMin, Math.Min(f.Spec.RangedMax, shootMax), pr.X, pr.Y, false, arenaBound, out mx, out my);
+                    else
+                        PickTowardPoint(f, g, m, hazCount, pr.X, pr.Y, meleeReach * 0.8f, arenaBound, out mx, out my);
+                    o.MoveX = mx; o.MoveY = my;
+                }
                 o.UseRanged = false;
                 o.WantAttack = pr.Dist <= meleeReach;
-                RememberMove(m, mx, my);
-                return o;
-            }
-
-            if (f.HasRanged)
-            {
-                PickTowardPoint(f, g, m, hazCount, pr.X, pr.Y, Math.Min(shootMax - 1f, f.Spec.RangedMin), arenaBound, out float mx, out float my);
-                o.MoveX = mx; o.MoveY = my;
-                o.UseRanged = true;
-                o.WantAttack = false;
-                RememberMove(m, mx, my);
+                RememberMove(m, o.MoveX, o.MoveY);
+                if (m != null) m.LastPathSummary = o.PathSummary;
+                NoteWeaponMode(m, f.Now, o.UseRanged, meleeEngaging: true, wasUrgent: urgentPrio);
                 return o;
             }
         }
 
-        bool preferRanged = f.HasRanged;
+        bool multiSeg = f.Spec.HasMultiSegments;
+        float strikeDist = multiSeg
+            ? f.Spec.MeleeMax
+            : f.Spec.BodyRadius + P.SwingReach + 0.35f;
+
+        BossPathSummary meleePath = default;
+        bool computedMeleePath = false;
+        if (groundBuilt && m != null && f.HasMelee && safeMeleeWindow && (wantMeleePrimary || f.ActiveBlock == BossTacticBlock.MeleePath))
+        {
+            meleePath = ComputeWeightedBossPath(in f, g, m, hazCount, BossPathGoal.MeleeTarget, aimX, aimY, strikeDist, skipDamageFloor: strictRangedLock);
+            computedMeleePath = true;
+        }
+
+        bool meleeBlockedByFloor = false;
+        if (aimDist <= shootMax && wantMeleePrimary && safeMeleeWindow
+            && f.ActiveBlock != BossTacticBlock.MeleePath
+            && f.ActiveBlock != BossTacticBlock.BreachFloor)
+        {
+            if (computedMeleePath)
+                meleeBlockedByFloor = !meleePath.Found || meleePath.MinDamageTiles >= 2;
+            else
+                meleeBlockedByFloor = IsMeleeApproachBlockedByDamageFloor(in f, g, aimX, aimY, strikeDist);
+        }
+
+        bool desiredRanged;
+        bool urgentSwitch;
+        if (!f.HasRanged)
+        {
+            desiredRanged = false;
+            urgentSwitch = true;
+        }
+        else if (!f.HasMelee)
+        {
+            desiredRanged = true;
+            urgentSwitch = true;
+        }
+        else if (f.ActiveBlock == BossTacticBlock.RangedLock)
+        {
+            desiredRanged = true;
+            urgentSwitch = meleeFallbackActive || !safeMeleeWindow;
+        }
+        else if (f.ActiveBlock == BossTacticBlock.MeleePath && !multiSeg && !meleeFallbackActive)
+        {
+            if (safeMeleeWindow)
+            {
+                desiredRanged = false;
+                urgentSwitch = false;
+            }
+            else
+            {
+                desiredRanged = true;
+                urgentSwitch = true;
+            }
+        }
+        else if (wantMeleePrimary)
+        {
+            if (!safeMeleeWindow)
+            {
+                desiredRanged = true;
+                urgentSwitch = true;
+            }
+            else if (meleeBlockedByFloor)
+            {
+                desiredRanged = true;
+                urgentSwitch = false;
+            }
+            else
+            {
+                desiredRanged = false;
+                urgentSwitch = false;
+            }
+        }
+        else
+        {
+            desiredRanged = true;
+            urgentSwitch = meleeFallbackActive;
+        }
+
+        bool preferRanged = ApplyWeaponHysteresis(m, f.Now, desiredRanged, urgentSwitch, meleeSafeNow: safeMeleeWindow && !meleeFallbackActive);
         o.Action = BossAction.OrbitAttack;
         o.FaceX = faceAimX; o.FaceY = faceAimY;
 
+        bool skipDmgForRanged = strictRangedLock;
         if (groundBuilt && m != null)
         {
             float prefMax = preferRanged ? Math.Min(f.Spec.RangedMax, shootMax) : f.Spec.MeleeMax;
-            float prefMin = preferRanged ? Math.Min(f.Spec.RangedMin, prefMax) : f.Spec.MeleeMin;
-            float prefMid = 0.5f * (prefMin + prefMax);
-
             bool outsideBlocked = false;
             if (arenaBound && Dist(f.MeX, f.MeY, f.ArenaX, f.ArenaY) > f.Spec.SafeRadius)
             {
@@ -1598,32 +2940,67 @@ public static class AICombatBoss
                 if (Norm(ref tax, ref tay) && g.FreeRun(f.MeX, f.MeY, tax, tay, 2.0f) < 1.25f)
                     outsideBlocked = true;
             }
-            if (outsideBlocked
-                && FindLocalBossDetour(f, g, m, hazCount, approachArena: true, aimX, aimY, shootMax, prefMid, out float amx, out float amy))
+            bool outOfShootRange = preferRanged && aimDist > shootMax;
+            bool breachFloor = f.ActiveBlock == BossTacticBlock.BreachFloor;
+            bool breachNeedsEntry = breachFloor && (outOfShootRange || (!preferRanged && safeMeleeWindow && aimDist > strikeDist));
+
+            if (outsideBlocked || outOfShootRange || breachNeedsEntry)
             {
-                o.MoveX = amx; o.MoveY = amy;
-                o.IsLocalDetour = true;
-                o.UseRanged = preferRanged;
-                o.WantAttack = false;
-                o.Why = "아레나 입구 로컬 우회";
-                RememberMove(m, amx, amy);
-                return o;
+                BossPathGoal entryGoal = (!preferRanged && breachNeedsEntry) ? BossPathGoal.MeleeTarget : BossPathGoal.ArenaEntry;
+                float entryDist = (!preferRanged && breachNeedsEntry) ? strikeDist : prefMax;
+                BossPathSummary entryPath = (entryGoal == BossPathGoal.MeleeTarget && computedMeleePath)
+                    ? meleePath
+                    : ComputeWeightedBossPath(in f, g, m, hazCount, entryGoal, aimX, aimY, entryDist, skipDamageFloor: skipDmgForRanged);
+                o.PathSummary = entryPath;
+                m.LastPathSummary = entryPath;
+                if (entryPath.Found && (entryPath.FirstMoveX != 0f || entryPath.FirstMoveY != 0f))
+                {
+                    o.MoveX = entryPath.FirstMoveX;
+                    o.MoveY = entryPath.FirstMoveY;
+                    o.IsLocalDetour = true;
+                    if (!strictRangedLock && entryPath.NextStepDamage)
+                    {
+                        o.AllowDamageFloorStep = true;
+                        m.DamageFloorTraverseUntil = f.Now + DamageFloorTraverseGraceSeconds;
+                    }
+                    o.UseRanged = preferRanged;
+                    o.WantAttack = preferRanged
+                        ? (aimLineOpen && aimDist <= shootMax && aimDist >= 0.8f)
+                        : (safeMeleeWindow && aimDist <= strikeDist);
+                    o.Why = breachNeedsEntry ? "피해 바닥 돌파 접근" : (outsideBlocked ? "아레나 입구 로컬 우회" : "사거리 안 가중치 접근");
+                    RememberMove(m, o.MoveX, o.MoveY);
+                    NoteWeaponMode(m, f.Now, o.UseRanged, meleeEngaging: !o.UseRanged && f.HasMelee, wasUrgent: urgentSwitch);
+                    return o;
+                }
             }
+
             bool needLosDetour = !aimLineOpen && (preferRanged || hasAim || GroundLineShut(g, f.MeX, f.MeY, aimX, aimY));
-            if (needLosDetour
-                && FindLocalBossDetour(f, g, m, hazCount, approachArena: false, aimX, aimY, shootMax, prefMid, out float lmx, out float lmy))
+            if (needLosDetour)
             {
-                o.MoveX = lmx; o.MoveY = lmy;
-                o.IsLocalDetour = true;
-                o.UseRanged = preferRanged;
-                o.WantAttack = false;
-                o.Why = "벽 우회 시선 확보";
-                RememberMove(m, lmx, lmy);
-                return o;
+                var losPath = ComputeWeightedBossPath(in f, g, m, hazCount, BossPathGoal.RangedLos, aimX, aimY, shootMax, skipDamageFloor: skipDmgForRanged);
+                o.PathSummary = losPath;
+                m.LastPathSummary = losPath;
+                if (losPath.Found && (losPath.FirstMoveX != 0f || losPath.FirstMoveY != 0f))
+                {
+                    o.MoveX = losPath.FirstMoveX;
+                    o.MoveY = losPath.FirstMoveY;
+                    o.IsLocalDetour = true;
+                    if (!strictRangedLock && losPath.NextStepDamage)
+                    {
+                        o.AllowDamageFloorStep = true;
+                        m.DamageFloorTraverseUntil = f.Now + DamageFloorTraverseGraceSeconds;
+                    }
+                    o.UseRanged = preferRanged;
+                    o.WantAttack = false;
+                    o.Why = "벽 우회 시선 확보";
+                    RememberMove(m, o.MoveX, o.MoveY);
+                    NoteWeaponMode(m, f.Now, o.UseRanged, meleeEngaging: !o.UseRanged && f.HasMelee, wasUrgent: urgentSwitch);
+                    return o;
+                }
             }
         }
 
-        if (preferRanged)
+        if (preferRanged && f.HasRanged)
         {
             float prefMax = Math.Min(f.Spec.RangedMax, shootMax);
             float prefMin = Math.Min(f.Spec.RangedMin, prefMax);
@@ -1632,28 +3009,62 @@ public static class AICombatBoss
             o.UseRanged = true;
             o.WantAttack = aimLineOpen && aimDist <= shootMax && aimDist >= 0.8f;
             o.Why = o.WantAttack ? "원거리 원 돌기 사격" : "원거리 위치 잡기";
+            if (computedMeleePath)
+            {
+                o.PathSummary = meleePath;
+                if (m != null) m.LastPathSummary = meleePath;
+            }
             RememberMove(m, mx, my);
+            NoteWeaponMode(m, f.Now, o.UseRanged, meleeEngaging: false, wasUrgent: urgentSwitch);
             return o;
         }
 
         if (f.HasMelee)
         {
-            bool safeWindow = IsMeleeWindow(f, aimDist);
-            bool multiSeg = f.Spec.HasMultiSegments;
-            float strikeDist = multiSeg
-                ? f.Spec.MeleeMax
-                : f.Spec.BodyRadius + P.SwingReach + 0.35f;
-            if (safeWindow)
+            if (safeMeleeWindow)
             {
                 float stopDist = multiSeg
                     ? Math.Max(f.Spec.MeleeMin, GhormMeleeSegmentHazardRadius + 0.1f)
                     : Math.Max(0.8f, strikeDist - 0.3f);
-                PickTowardPoint(f, g, m, hazCount, aimX, aimY, stopDist, arenaBound, out float mx, out float my);
-                o.MoveX = mx; o.MoveY = my;
+                bool usedWeighted = false;
+                bool useDirectMultiSeg = multiSeg
+                    && !strictRangedLock
+                    && (!groundBuilt || g.DamageFloorCount == 0 || !IsMeleeApproachBlockedByDamageFloor(in f, g, aimX, aimY, strikeDist));
+                if (!useDirectMultiSeg && groundBuilt && m != null)
+                {
+                    if (!computedMeleePath && aimDist > stopDist)
+                    {
+                        meleePath = ComputeWeightedBossPath(in f, g, m, hazCount, BossPathGoal.MeleeTarget, aimX, aimY, strikeDist, skipDamageFloor: strictRangedLock);
+                        computedMeleePath = true;
+                    }
+                    o.PathSummary = meleePath;
+                    m.LastPathSummary = meleePath;
+                    if (aimDist > stopDist && meleePath.Found && (meleePath.FirstMoveX != 0f || meleePath.FirstMoveY != 0f))
+                    {
+                        o.MoveX = meleePath.FirstMoveX;
+                        o.MoveY = meleePath.FirstMoveY;
+                        if (!strictRangedLock && meleePath.NextStepDamage)
+                        {
+                            o.AllowDamageFloorStep = true;
+                            m.DamageFloorTraverseUntil = f.Now + DamageFloorTraverseGraceSeconds;
+                        }
+                        usedWeighted = true;
+                    }
+                }
+                if (!usedWeighted)
+                {
+                    float mx, my;
+                    if (strictRangedLock)
+                        PickOrbitDir(f, g, m, hazCount, aimDist, f.Spec.RangedMin, Math.Min(f.Spec.RangedMax, shootMax), aimX, aimY, false, arenaBound, out mx, out my);
+                    else
+                        PickTowardPoint(f, g, m, hazCount, aimX, aimY, stopDist, arenaBound, out mx, out my);
+                    o.MoveX = mx; o.MoveY = my;
+                }
                 o.UseRanged = false;
                 o.WantAttack = aimDist <= strikeDist;
                 o.Why = o.WantAttack ? "근접 안전 구간 타격" : "근접 안전 구간 접근";
-                RememberMove(m, mx, my);
+                RememberMove(m, o.MoveX, o.MoveY);
+                NoteWeaponMode(m, f.Now, o.UseRanged, meleeEngaging: true, wasUrgent: urgentSwitch);
                 return o;
             }
 
@@ -1663,6 +3074,7 @@ public static class AICombatBoss
             o.WantAttack = false;
             o.Why = "근접 패턴 대기 원 돌기";
             RememberMove(m, omx, omy);
+            NoteWeaponMode(m, f.Now, o.UseRanged, meleeEngaging: true, wasUrgent: urgentSwitch);
             return o;
         }
 
@@ -1832,7 +3244,7 @@ public static class AICombatBoss
         }
     }
 
-    static void PickEvadeDir(in BossFrameIn f, CombatGround g, BossMemory m, int hazCount, float bossDist, bool inHazard, bool meleeWindupEvade, bool teleportEvade, bool arenaBound, out float mx, out float my)
+    static void PickEvadeDir(in BossFrameIn f, CombatGround g, BossMemory m, int hazCount, float bossDist, bool inHazard, bool meleeWindupEvade, bool teleportEvade, bool arenaBound, bool softDamageFloorOnly, out float mx, out float my)
     {
         float safeR = f.Spec.SafeRadius;
         float resetLimit = Math.Max(safeR, f.Spec.ResetRadius - 0.5f);
@@ -1887,6 +3299,7 @@ public static class AICombatBoss
         int bestIdx = -1;
         int bestArenaTier = int.MaxValue;
         int bestBossHaz = int.MaxValue;
+        int bestDmgFloor = int.MaxValue;
         float bestScore = float.NegativeInfinity;
 
         for (int pass = 0; pass < 3 && bestIdx < 0; pass++)
@@ -1906,7 +3319,7 @@ public static class AICombatBoss
 
                 // Keep in-arena evasions strictly inside ResetRadius; only allow outward escape when already outside and standing in a hazard.
                 if (!outsideInHazard && arenaBound && projArenaDist > resetLimit && projArenaDist > curArenaDist - 0.05f) continue;
-                if (pass == 0 && g != null && g.Built && g.IsSlowAt(px, py)) continue;
+                if (pass == 0 && !inHazard && g != null && g.Built && g.IsSlowAt(px, py) && !g.IsDamageFloorAt(px, py)) continue;
 
                 float farStep = segLineEvade && run >= 3.95f
                     ? Math.Max(lineHalfW + 0.5f, 4.0f)
@@ -1926,8 +3339,10 @@ public static class AICombatBoss
                     ? 0
                     : (nextArenaDist <= resetLimit ? 1 : 2);
                 int bossHazWeighted = bNear * 8 + bMid * 14 + bFar * 24;
+                int dmgFloorWeighted = CountDamageFloorRay(g, f.MeX, f.MeY, wx, wy, sNear, sMid, sFar, 4, 8, 14);
 
                 float score = -bossHazWeighted;
+                if (dmgFloorWeighted > 0) score -= dmgFloorWeighted;
                 if (run >= 2.0f && bFar == 0 && bMid == 0) score += 20f;
                 else if (run >= 1.0f && bFar == 0) score += 12f;
 
@@ -1960,6 +3375,11 @@ public static class AICombatBoss
                     else if (curArenaDist > safeR * 0.85f && hasToArena)
                     {
                         score += 6f * (wx * toArenaX + wy * toArenaY);
+                    }
+                    if (softDamageFloorOnly && curArenaDist > safeR * 0.75f && hasToArena)
+                    {
+                        float inDot = wx * toArenaX + wy * toArenaY;
+                        if (inDot < -0.1f) score -= 2.0f;
                     }
                 }
 
@@ -2015,11 +3435,14 @@ public static class AICombatBoss
 
                 bool better = bestIdx < 0
                     || arenaTier < bestArenaTier
-                    || (arenaTier == bestArenaTier && (bossHazWeighted < bestBossHaz || (bossHazWeighted == bestBossHaz && score > bestScore)));
+                    || (arenaTier == bestArenaTier && (bossHazWeighted < bestBossHaz
+                        || (bossHazWeighted == bestBossHaz && (dmgFloorWeighted < bestDmgFloor
+                            || (dmgFloorWeighted == bestDmgFloor && score > bestScore)))));
                 if (better)
                 {
                     bestArenaTier = arenaTier;
                     bestBossHaz = bossHazWeighted;
+                    bestDmgFloor = dmgFloorWeighted;
                     bestScore = score;
                     bestIdx = i;
                 }
@@ -2061,7 +3484,12 @@ public static class AICombatBoss
         {
             float fwdRun = g.FreeRun(f.MeX, f.MeY, tanX, tanY, 3.0f);
             float revRun = g.FreeRun(f.MeX, f.MeY, -tanX, -tanY, 3.0f);
-            if (fwdRun < 1.2f && revRun > fwdRun + 1.0f)
+            bool flipWall = fwdRun < 1.2f && revRun > fwdRun + 1.0f;
+            bool flipDmg = !flipWall && g.DamageFloorCount > 0
+                && g.IsDamageFloorAt(f.MeX + tanX * 1.5f, f.MeY + tanY * 1.5f)
+                && revRun >= 1.5f
+                && !g.IsDamageFloorAt(f.MeX - tanX * 1.5f, f.MeY - tanY * 1.5f);
+            if (flipWall || flipDmg)
             {
                 sign = -sign;
                 m.OrbitSign = sign;
@@ -2084,6 +3512,7 @@ public static class AICombatBoss
         int bestIdx = -1;
         int bestArenaTier = int.MaxValue;
         int bestBossHaz = int.MaxValue;
+        int bestDmgFloor = int.MaxValue;
         float bestScore = float.NegativeInfinity;
 
         for (int pass = 0; pass < 2 && bestIdx < 0; pass++)
@@ -2097,7 +3526,7 @@ public static class AICombatBoss
 
                 float step = Math.Min(Math.Max(0.5f, run), 2.0f);
                 float px = f.MeX + wx * step, py = f.MeY + wy * step;
-                if (pass == 0 && g != null && g.Built && g.IsSlowAt(px, py)) continue;
+                if (pass == 0 && g != null && g.Built && g.IsSlowAt(px, py) && !g.IsDamageFloorAt(px, py)) continue;
 
                 float nextArenaDist = arenaBound ? Dist(px, py, f.ArenaX, f.ArenaY) : 0f;
                 if (arenaBound && pass == 0 && nextArenaDist > safeR && nextArenaDist > curArenaDist - 0.05f) continue;
@@ -2136,6 +3565,21 @@ public static class AICombatBoss
                     + CountAddHazardsAt(f.MeX + wx * s2, f.MeY + wy * s2, f.Hazards, hazCount)
                     + CountAddHazardsAt(px, py, f.Hazards, hazCount);
                 if (aHaz > 0) score -= 24f * aHaz;
+                bool inDmgExitCooldown = m != null && f.ActiveBlock != BossTacticBlock.BreachFloor && f.Now < m.DamageFloorExitCooldownUntil;
+                int dmgFloorDirect = CountDamageFloorRay(g, f.MeX, f.MeY, wx, wy, s1, s2, step, 1, 1, 1);
+                if (g != null && g.Built && g.DamageFloorCount > 0 && g.IsDamageFloorAt(f.MeX + wx * 0.5f, f.MeY + wy * 0.5f))
+                    dmgFloorDirect++;
+                if (f.ActiveBlock == BossTacticBlock.RangedLock && dmgFloorDirect > 0) continue;
+                int dmgFloor = dmgFloorDirect;
+                if (inDmgExitCooldown && g != null && g.Built && g.DamageFloorCount > 0)
+                {
+                    if (g.IsDamageFloorAt(f.MeX + wx * 1.0f, f.MeY + wy * 1.0f)) dmgFloor++;
+                    if (g.IsDamageFloorAt(px + wx * 0.5f, py + wy * 0.5f)) dmgFloor++;
+                    if (g.IsDamageFloorAt(px - wy * 0.5f, py + wx * 0.5f)) dmgFloor++;
+                    if (g.IsDamageFloorAt(px + wy * 0.5f, py - wx * 0.5f)) dmgFloor++;
+                }
+                float dmgMult = inDmgExitCooldown ? 2.0f : 1.0f;
+                if (dmgFloor > 0) score -= 22f * dmgMult * dmgFloor;
 
                 float nextBossDist = Dist(px, py, refX, refY);
                 if (bossDist < prefMin)
@@ -2166,11 +3610,14 @@ public static class AICombatBoss
 
                 bool better = bestIdx < 0
                     || arenaTier < bestArenaTier
-                    || (arenaTier == bestArenaTier && (bHaz < bestBossHaz || (bHaz == bestBossHaz && score > bestScore)));
+                    || (arenaTier == bestArenaTier && (bHaz < bestBossHaz
+                        || (bHaz == bestBossHaz && (dmgFloor < bestDmgFloor
+                            || (dmgFloor == bestDmgFloor && score > bestScore)))));
                 if (better)
                 {
                     bestArenaTier = arenaTier;
                     bestBossHaz = bHaz;
+                    bestDmgFloor = dmgFloor;
                     bestScore = score;
                     bestIdx = i;
                 }
@@ -2181,6 +3628,11 @@ public static class AICombatBoss
         {
             mx = Cos16[bestIdx];
             my = Sin16[bestIdx];
+        }
+        else if (f.ActiveBlock == BossTacticBlock.RangedLock && g != null && g.Built && g.DamageFloorCount > 0)
+        {
+            mx = 0f;
+            my = 0f;
         }
         else if (arenaBound && curArenaDist > safeR * 0.85f && hasToArena)
         {
@@ -2214,6 +3666,7 @@ public static class AICombatBoss
         int bestIdx = -1;
         int bestArenaTier = int.MaxValue;
         int bestBossHaz = int.MaxValue;
+        int bestDmgFloor = int.MaxValue;
         float bestScore = float.NegativeInfinity;
         float remain = Math.Max(0.25f, dist - stopDist);
 
@@ -2228,7 +3681,7 @@ public static class AICombatBoss
 
                 float step = Math.Min(Math.Max(0.25f, run), Math.Min(2.0f, remain));
                 float px = f.MeX + wx * step, py = f.MeY + wy * step;
-                if (pass == 0 && g != null && g.Built && g.IsSlowAt(px, py)) continue;
+                if (pass == 0 && g != null && g.Built && g.IsSlowAt(px, py) && !g.IsDamageFloorAt(px, py)) continue;
 
                 float nextArenaDist = arenaBound ? Dist(px, py, f.ArenaX, f.ArenaY) : 0f;
                 if (arenaBound && pass == 0 && nextArenaDist > safeR && nextArenaDist > curArenaDist - 0.05f) continue;
@@ -2247,15 +3700,22 @@ public static class AICombatBoss
                 int aHaz = CountAddHazardsAt(f.MeX + wx * midStep, f.MeY + wy * midStep, f.Hazards, hazCount)
                     + CountAddHazardsAt(px, py, f.Hazards, hazCount);
                 if (aHaz > 0) score -= 24f * aHaz;
+                int dmgFloor = (g != null && g.Built && g.DamageFloorCount > 0)
+                    ? ((g.IsDamageFloorAt(f.MeX + wx * midStep, f.MeY + wy * midStep) ? 1 : 0) + (g.IsDamageFloorAt(px, py) ? 1 : 0))
+                    : 0;
+                if (dmgFloor > 0) score -= 22f * dmgFloor;
 
                 score += (Math.Min(run, 4.0f) / 4.0f) * 0.5f;
                 bool better = bestIdx < 0
                     || arenaTier < bestArenaTier
-                    || (arenaTier == bestArenaTier && (bHaz < bestBossHaz || (bHaz == bestBossHaz && score > bestScore)));
+                    || (arenaTier == bestArenaTier && (bHaz < bestBossHaz
+                        || (bHaz == bestBossHaz && (dmgFloor < bestDmgFloor
+                            || (dmgFloor == bestDmgFloor && score > bestScore)))));
                 if (better)
                 {
                     bestArenaTier = arenaTier;
                     bestBossHaz = bHaz;
+                    bestDmgFloor = dmgFloor;
                     bestScore = score;
                     bestIdx = i;
                 }
@@ -2595,6 +4055,53 @@ public static class AICombatBoss
         float t = Math.Max(0f, Math.Min(1f, (apx * abx + apy * aby) / lenSq));
         float cx = ax + abx * t - px, cy = ay + aby * t - py;
         return cx * cx + cy * cy;
+    }
+
+    // Returns true when the goal exits the boss arena (home or destination strictly outside resetRadius).
+    public static bool IsBossRetreatGoal(
+        bool isHome,
+        bool hasDestTile,
+        int destX,
+        int destY,
+        int arenaX,
+        int arenaY,
+        float resetRadius)
+    {
+        if (isHome) return true;
+        if (!hasDestTile) return false;
+        float r = IsFinite(resetRadius) && resetRadius > 0f ? resetRadius : 20f;
+        float dx = destX - arenaX;
+        float dy = destY - arenaY;
+        return dx * dx + dy * dy > r * r;
+    }
+}
+
+public static class BossCrisisRules
+{
+    public const float PeerCrisisCooldownSeconds = 15f;
+
+    // Triggers once per boss attempt when instant healing potions are exhausted and HP is at or below 50%.
+    public static bool ShouldTriggerPotionLowHpCrisis(
+        bool bossAllowed,
+        int hp,
+        int maxHp,
+        int potionsLeft,
+        bool alreadyLatched)
+    {
+        if (!bossAllowed || alreadyLatched) return false;
+        if (hp <= 0 || maxHp <= 0) return false;
+        if (potionsLeft != 0) return false;
+        return (long)hp * 2L <= maxHp;
+    }
+
+    // Enforces per-recipient cooldown on peer boss crisis wake triggers.
+    public static bool ShouldAllowPeerCrisisWake(
+        float now,
+        float lastPeerWakeAt,
+        float cooldownSec = PeerCrisisCooldownSeconds)
+    {
+        if (cooldownSec <= 0f) return true;
+        return now - lastPeerWakeAt >= cooldownSec;
     }
 }
 

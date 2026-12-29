@@ -87,6 +87,7 @@ public static partial class AITunnel
         internal bool edgeActive;
         private int edgeVer;
         private bool usesEdgePolicy;
+        private bool breachFloor;
         internal int Damage, MiningEffect;
         internal string DamageNote;
         internal int BreakDamage; internal string BreakNote = "";   // 검수 작은 것 7: natural objects are broken with the attack weapon
@@ -106,8 +107,9 @@ public static partial class AITunnel
             public PathBreak Break; public int BreakIndex, BreakVersion, BreakSpan;
             public FillKind Fill;
             public bool WaterOverGround;
+            public bool DamageFloor;
             public bool Solid => Wall || Break != PathBreak.None;
-            public bool Equals(TileFact other) => Break == other.Break && BreakIndex == other.BreakIndex && BreakVersion == other.BreakVersion && BreakSpan == other.BreakSpan && Fill == other.Fill && WaterOverGround == other.WaterOverGround &&
+            public bool Equals(TileFact other) => Break == other.Break && BreakIndex == other.BreakIndex && BreakVersion == other.BreakVersion && BreakSpan == other.BreakSpan && Fill == other.Fill && WaterOverGround == other.WaterOverGround && DamageFloor == other.DamageFloor &&
                 Known == other.Known && Seen == other.Seen && Wall == other.Wall && Immune == other.Immune && Mapped == other.Mapped && MapWhy == other.MapWhy &&
                 Walkable == other.Walkable && WalkDoor == other.WalkDoor && Blocked == other.Blocked &&
                 DoorThere == other.DoorThere && WallOk == other.WallOk && Explosive == other.Explosive && Tileset == other.Tileset &&
@@ -169,6 +171,7 @@ public static partial class AITunnel
             avoidZones = null; capturedAvoidFor = null;
             foreach (var g in mergeGroups.Values) g.Release();
             foreach (var t in sharedTrees.Values) t.Release();
+            for (int i = searching.Count - 1; i >= 0; i--) searching[i].ReleaseSearch();
             if (scratch == null) return;
             capturedAtRelease = tileFacts.Count;
             var s = scratch; scratch = null;
@@ -176,6 +179,10 @@ public static partial class AITunnel
             if (forFrontier) TileScratch.GiveForFrontier(s);
             else TileScratch.Give(s);
         }
+        // The jobs whose pooled search tables are out: a job dropped before its end gives them back at Release.
+        private readonly List<PlanJob> searching = new List<PlanJob>();
+        internal void SearchTaken(PlanJob job) => searching.Add(job);
+        internal void SearchReturned(PlanJob job) => searching.Remove(job);
         internal static Func<int> FrameClock;
         private int capturedFrame = -1, capturedMapRev = -1, validatedCount;
         private int validationPhase, validationIndex;
@@ -227,6 +234,7 @@ public static partial class AITunnel
                 b.Start = AIEdge.StandTile(server, b.Position);
                 b.edgeActive = !allowEdge && AIEdge.AnyPlanActive;
                 b.edgeVer = AIEdge.PlanMutationVer;
+                b.breachFloor = AIMoveTacticClient.IsBreachFloorActiveForCurrent();
                 b.Damage = PlannedDamage(server, player, out b.MiningEffect, out b.DamageNote);
                 bool canRoot = AIBody.CanHold(server, player, true, out _, out _, wall: false);
                 b.RootDamage = canRoot ? PlannedDamage(server, player, out _, out b.RootNote, wall: false) : 0;
@@ -277,6 +285,7 @@ public static partial class AITunnel
                         Start = AIEdge.StandTile(server, Position);
                         edgeActive = AIEdge.AnyPlanActive;
                         edgeVer = AIEdge.PlanMutationVer;
+                        breachFloor = AIMoveTacticClient.IsBreachFloorActiveForCurrent();
                         if (WindowRadius > 0) { WinLo = AIWindowLeg.Lo((Start.x, Start.y), WindowRadius); WinHi = AIWindowLeg.Hi((Start.x, Start.y), WindowRadius); }
                         break;
                     case 1:
@@ -335,10 +344,10 @@ public static partial class AITunnel
 
         // Small synchronous consumers can use the captured batch facts without warming the whole map.
         // The batch still owns final validation, just as it does for shared-tree plans.
-        public PlanJob BeginSinglePlan(int2 target, int damageOverride = -1, bool allowEdge = false, bool walkOnly = false, bool noExplosive = false, Func<int2, ObjectID, bool> closeWall = null, Func<int2, FillKind, bool> banFill = null, bool strictEdge = false, int maxFills = -1)
+        public PlanJob BeginSinglePlan(int2 target, int damageOverride = -1, bool allowEdge = false, bool walkOnly = false, bool noExplosive = false, Func<int2, ObjectID, bool> closeWall = null, Func<int2, FillKind, bool> banFill = null, bool strictEdge = false, int maxFills = -1, (int x, int y, int r)[] extraAvoidZones = null)
         {
             if (validationStarted) throw new InvalidOperationException("Batch validation has already started.");
-            return new PlanJob(this, target, damageOverride, allowEdge, false, false, walkOnly, noExplosive, closeWall, null, false, banFill, strictEdge, maxFills);
+            return new PlanJob(this, target, damageOverride, allowEdge, false, false, walkOnly, noExplosive, closeWall, null, false, banFill, strictEdge, maxFills, extraAvoidZones: extraAvoidZones);
         }
 
         // Validated merged single plan for synchronous multi-stand callers sharing one batch across sequential stands.
@@ -362,6 +371,7 @@ public static partial class AITunnel
             if (AITravel.MapRev != capturedMapRev) return false;
             if (!math.all(AIBody.Pos(server, player) == Position) || !math.all(AIEdge.StandTile(server, Position) == Start)) return false;
             if (AIEdge.AnyPlanActive != edgeActive || AIEdge.PlanMutationVer != edgeVer) return false;
+            if (AIMoveTacticClient.IsBreachFloorActiveForCurrent() != breachFloor) return false;
             if (!ReferenceEquals(capturedCapsFor, FillCapsFor) || !ReferenceEquals(capturedAvoidFor, AvoidZonesFor)) return false;
             try
             {
@@ -401,7 +411,7 @@ public static partial class AITunnel
             ReferenceEquals(server, other.server) && player == other.player &&
             math.all(Position == other.Position) && math.all(Start == other.Start) &&
             WindowRadius == other.WindowRadius && WinLo == other.WinLo && WinHi == other.WinHi &&
-            edgeActive == other.edgeActive && edgeVer == other.edgeVer &&
+            edgeActive == other.edgeActive && edgeVer == other.edgeVer && breachFloor == other.breachFloor &&
             Damage == other.Damage && MiningEffect == other.MiningEffect && DamageNote == other.DamageNote &&
             RootDamage == other.RootDamage && RootNote == other.RootNote &&
             BreakDamage == other.BreakDamage && BreakNote == other.BreakNote &&
@@ -464,6 +474,8 @@ public static partial class AITunnel
         // explosive walls closed) continue one expansion per graph (AITunnelMerge) instead of each searching from the
         // start again. Same results as the separate searches (Tools/merge-search-tests). MergeOff: TEST ONLY, the old way.
         public static bool MergeOff;
+        // TEST ONLY: a finished single search keeps its asked tiles (PlanJob.Visited) instead of giving their sets back.
+        public static bool KeepVisited;
         private readonly Dictionary<(int damage, bool walkOnly, bool noExplosive, bool noFill, bool allowEdge), MergeGroup> mergeGroups = new Dictionary<(int, bool, bool, bool, bool), MergeGroup>();   // crossfill X2 (M3): noFill its own group
         internal int MergeRequests, MergeExpansions, MergeFromExisting, MergeFallbacks;
         internal long MergeSingleExpanded;
@@ -612,14 +624,17 @@ public static partial class AITunnel
                     }
                     return f;
                 }
+                f.DamageFloor = cell.HasDamageFloor;
                 f.WalkDoor = AIEdge.PassDoorTile(t);
                 f.Blocked = blocked.Contains(t);
                 if (f.WalkDoor)
                 {
                     f.DoorThere = f.Blocked && AIEdge.DoorAt(server, t, Position) != null;
                     f.Cost = AIWayRules.DoorCost(true, f.Blocked, f.DoorThere);
+                    if (!breachFloor && f.DamageFloor && f.Cost > 0 && f.Cost < AIWayRules.DamageFloorStepCost)
+                        f.Cost = AIWayRules.DamageFloorStepCost;
                 }
-                else if (!f.Blocked) f.Cost = 1;
+                else if (!f.Blocked) f.Cost = (!breachFloor && f.DamageFloor) ? AIWayRules.DamageFloorStepCost : 1;
                 else if (breakables != null && breakables.TryGetValue(t, out var b))
                 {
                     f.Break = PathBreak.Object; f.WallOk = true; f.Hp = b.hp; f.Red = b.red; f.Object = b.id; f.BreakIndex = b.e.Index; f.BreakVersion = b.e.Version; f.BreakSpan = b.span;
@@ -695,14 +710,21 @@ public static partial class AITunnel
             {
                 f.Walkable = true;
                 f.WalkDoor = true;
+                f.DamageFloor = validated.HasValue ? validated.Value.DamageFloor : AITravel.KnownDamageFloor(t);
                 f.Cost = AIWayRules.DoorCost(false, false, false);
+                if (!breachFloor && f.DamageFloor && f.Cost > 0 && f.Cost < AIWayRules.DamageFloorStepCost)
+                    f.Cost = AIWayRules.DamageFloorStepCost;
                 return f;
             }
             if (mapped == AITravel.MapWalk)
             {
                 f.Walkable = true;
                 f.WalkDoor = passDoor;
-                f.Cost = AIWayRules.WalkSurfaceCost(false, passDoor, false, false);
+                f.DamageFloor = validated.HasValue ? validated.Value.DamageFloor : AITravel.KnownDamageFloor(t);
+                int baseCost = AIWayRules.WalkSurfaceCost(false, passDoor, false, false);
+                f.Cost = (!breachFloor && f.DamageFloor && baseCost > 0 && baseCost < AIWayRules.DamageFloorStepCost)
+                    ? AIWayRules.DamageFloorStepCost
+                    : baseCost;
                 return f;
             }
             if (why == AIMapWhy.Other) { f.Walkable = false; return f; }
