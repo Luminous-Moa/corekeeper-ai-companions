@@ -48,6 +48,8 @@ public sealed partial class AIWayMemory
         if (goalKind == GoalKind.Follow) return candKind == "follow" && progress;
         if (goalKind == GoalKind.Goto || goalKind == GoalKind.Home || goalKind == GoalKind.Grave || goalKind == GoalKind.Hunt || goalKind == GoalKind.Pickup)
             return progress && (candKind == "grave" || candKind == "dropwait" || plainDig);
+        if (goalKind == GoalKind.ClearFloor)
+            return progress && (candKind == "clear_floor" || plainDig);
         if (goalKind == GoalKind.Farm)
             return HasFarmCoordWhere(goalWhere) && progress && (candKind == "farm" || candKind == "farmwait" || candKind == "root" || (plainDig && !chestWalk));
         if (goalKind == GoalKind.Maintenance)

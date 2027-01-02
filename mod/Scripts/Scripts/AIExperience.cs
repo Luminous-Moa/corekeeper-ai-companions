@@ -316,7 +316,7 @@ public static class AIExperience
     }
 
     // The biome at a tile (the game's BiomeSamplesCD, else BiomeRangesCD), cached per 16-tile cell; "" if unknown.
-    private static string BiomeAt(World server, int2 t)
+    internal static string BiomeAt(World server, int2 t)
     {
         var s = S;
         string key = $"{(int)math.floor(t.x / 16f)},{(int)math.floor(t.y / 16f)}";

@@ -118,7 +118,7 @@ public sealed class FarmScriptFacts : StepFacts
     public bool TransientBlockedDeferred;
     public string TransientBlockedWhy = "";
 
-    public string EmptyCode = "", EmptyWhy = "", EmptyActKey = "";
+    public string EmptyCode = "", EmptyWhy = "";
     public bool GoalDoneNow;
     public string GoalDoneWhy = "", StallWhy = "";
     public FarmGoalDoneFact GoalDoneFact;
@@ -254,8 +254,9 @@ public sealed class FarmSeedDemand
     public readonly Dictionary<string, HashSet<(int x, int y)>> Tiles = new Dictionary<string, HashSet<(int x, int y)>>(StringComparer.Ordinal);
     // seed -> tiles this step tills and then plants it on
     public readonly Dictionary<string, int> Till = new Dictionary<string, int>(StringComparer.Ordinal);
-    // the Till seeds whose tiles any of them can take: one's spare seeds stand in for another's
+    // the seeds that can each take the shared tiles to till, and how many of those there are: any of them in the bag covers one
     public readonly HashSet<string> TillShared = new HashSet<string>(StringComparer.Ordinal);
+    public int TillSharedTiles;
     // the most tiles the goal still plants (its count); 0: no count
     public int Limit;
 
@@ -307,9 +308,9 @@ public sealed class FarmSeedDemand
             if (use != null) { left[use]--; covered++; continue; }
             foreach (var s in seedsOf[t]) lack[s] = (lack.TryGetValue(s, out int k) ? k : 0) + 1;
         }
-        int sharedMore = 0;
+        int sharedMore = TillSharedTiles;
         foreach (var s in TillShared)
-            if (allowed(s)) sharedMore += (Till.TryGetValue(s, out int t) ? t : 0) - (left.TryGetValue(s, out int n) ? n : 0);
+            if (allowed(s) && left.TryGetValue(s, out int spare)) sharedMore -= spare;
         foreach (var kv in Till)
         {
             string s = kv.Key;

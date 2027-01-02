@@ -15,6 +15,36 @@ public static class AIFarmPlotOrder
     /// (the remembered water tile, FillWalk).</summary>
     public static bool CanWantsWater(bool hasCan, int water, int max) => hasCan && !(max > 0 && water >= max);
 
+    // Only failure reporting is scoped by the planned crop. An explicit seed can still be planted on any suitable ground.
+    public static Dictionary<string, List<int2>> GroundChecks(FarmPlanView plan, IList<int2> bare, string requested, string fallback, bool designated)
+    {
+        var groups = new Dictionary<string, List<int2>>(System.StringComparer.Ordinal);
+        if (bare == null) return groups;
+        foreach (var t in bare)
+        {
+            string patch = plan?.PlanSeedOf(t.x, t.y);
+            bool assigned = !string.IsNullOrEmpty(patch) && patch != FarmPlanView.NoPatch;
+            string seed = requested;
+            if (string.IsNullOrEmpty(seed)) seed = assigned ? patch : fallback;
+            else if (!designated && assigned && !string.Equals(patch, seed, System.StringComparison.Ordinal)) continue;
+            if (string.IsNullOrEmpty(seed)) continue;
+            if (!groups.TryGetValue(seed, out var tiles)) groups[seed] = tiles = new List<int2>();
+            tiles.Add(t);
+        }
+        return groups;
+    }
+
+    // Cuts also include held plots and tiles awaiting a fix. Only subtract actual planting candidates.
+    public static int PlantEligibleCount(IReadOnlyList<int2> candidates, IReadOnlyList<(int x, int y, string ground)> cuts)
+    {
+        if (candidates.Count == 0 || cuts == null || cuts.Count == 0) return candidates.Count;
+        var blocked = new HashSet<int2>();
+        foreach (var t in cuts) blocked.Add(new int2(t.x, t.y));
+        int n = 0;
+        foreach (var t in candidates) if (!blocked.Contains(t)) n++;
+        return n;
+    }
+
     // farmflow C2 (farmfix-14e2-review.md N1): new plots worth digging = the seeds less every empty own plot in view —
     // also the ones planting leaves out for a while (plant failure memory): they are still places for the seeds, so a
     // 120 s hold does not make the field grow

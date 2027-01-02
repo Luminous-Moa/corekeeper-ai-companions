@@ -82,7 +82,13 @@ public sealed class FarmPlanJudgeMap
 /// <summary>B10 (4.2): what the members have now for the farm plan's triggers (F2 the seed kinds, F6 the blocks of a seed's ground).</summary>
 public sealed class FarmSeen
 {
-    public readonly List<string> Seeds = new List<string>();   // seed kinds in the bags and the main base's chests remembered (review-b10 확인 4)
+    public readonly List<string> Seeds = new List<string>();   // stock, plus planted crops for manual requests
+    public void AddPlanSeeds(FarmPlanInput input, IEnumerable<FarmSeedFact> candidates)
+    {
+        foreach (var seed in candidates)
+            if (input.CanPlan(seed) && !Seeds.Contains(seed.Seed)) Seeds.Add(seed.Seed);
+    }
+
     public bool WantsField;                                    // a member's goal needs a main-base field
     public Func<string, int> BlocksFor;                         // seed → the usable blocks of its grounds to spare (AIFarmBeds.Spare; null: not known)
     public bool GroundOn = true;                                // review-b10 꼭 1: the ground fix on (no baseplan-ground.off) — F6 only then

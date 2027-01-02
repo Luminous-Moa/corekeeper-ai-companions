@@ -95,21 +95,21 @@ public static partial class AIShare
         {
             debtKeep.TryGetValue((int)kv.Key, out int debt);
             // a wall kind with dug-out spots to refill is counted by its plain blocks (the refill places those): its variations stay with it
-            var row = TidyRowOf(w, kv.Key, debt > 0 ? plain[kv.Key] : kv.Value, me, needs, keepCarried, keepWiden, debt, ref widenLeft);
+            var row = TidyRowOf(w, p, kv.Key, debt > 0 ? plain[kv.Key] : kv.Value, me, needs, keepCarried, keepWiden, debt, ref widenLeft);
             if (row != null) items.Add(row);
         }
         return items;
     }
 
     // One bag item's tidy row (null: all of it is carried for the plan — nothing of it is free to put).
-    private static TidyItem TidyRowOf(World w, ObjectID id, int count, string me, TidyBagNeeds needs, bool keepCarried, bool keepWiden, int debt, ref int widenLeft)
+    private static TidyItem TidyRowOf(World w, Entity p, ObjectID id, int count, string me, TidyBagNeeds needs, bool keepCarried, bool keepWiden, int debt, ref int widenLeft)
     {
         string it = id.ToString();
         int available = count - (keepCarried ? AIBasePlan.Carried(me, it) : 0);
         if (keepCarried && available <= 0) return null;
         var row = needs.Row(it, KindOn(w, id), available, OwedCount(it), out _);
         if (keepWiden) row.PlanNeed += AIBaseWiden.KeepShare(AIBasePlan.WidenKeep(me, id), available, ref widenLeft);
-        row.Lock = AIPlanner.LockKeep(it);
+        row.Lock = AIPlanner.EffectiveStoreKeep(w, p, it);
         row.DebtKeep = Math.Max(0, debt);
         return row;
     }

@@ -418,7 +418,7 @@ public static partial class AIPlanner
         {
             if (!S.OverlapAlert.HasPending) { S.OverlapAlert.Drop(); AIPlayerSpikeMod.Log($"PLAN {AIAgent.Cur.Name}: smelt overlap not sent (no words wait)"); return false; }
             double nowU = UnixNowF;
-            if (AIBrain.InCombatNow || AIPlanLockGate.DeferFirstStep(AIDetonate.LockedFor(AIAgent.Cur))) { _pendingTrigger = SmeltOverlap.Trigger; _retryAt = now + 2f; return false; }
+            if (AIBrain.InCombatNow || AIPlanLockGate.DeferFirstStep(AIDetonate.LockedFor(AIAgent.Cur) || AIWarpRuntime.IsTeleportLockedFor(AIAgent.Cur))) { _pendingTrigger = SmeltOverlap.Trigger; _retryAt = now + 2f; return false; }
             var g = AIBrain.Goal;
             var all = OverlapCounts(server, player);
             var counts = !S.OverlapAlert.HasPendingKeys ? all : all.FindAll(x => S.OverlapAlert.ContainsPendingKey(x.Key));

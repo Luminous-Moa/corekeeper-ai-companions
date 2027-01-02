@@ -23,6 +23,8 @@ public enum DeferKind : byte
     FollowFail = 16, // Temporary rest after a host-follow attempt failed.
     TripZoneRest = 17, // Temporary rest for far remembered ores near a stopped trip zone while revealing fog.
     HazardExit = 18,   // Temporary deferral for an exploration exit bounced by damage-floor hazard step.
+    WarpPairRest = 19,
+    WarpUnlockRest = 20,
 }
 
 public readonly struct StepDeferEntry

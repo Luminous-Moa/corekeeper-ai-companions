@@ -433,7 +433,7 @@ export const GOAL_VERBS = Object.freeze({
   goto: ['when', ['가기', 'goto']], place: ['when', ['놓기', 'place']], equip: ['when', ['장착', 'equip']], unequip: ['when', ['벗기', 'unequip']],
   hold: ['always', ['들기', 'hold']], take: ['always', ['꺼내기', 'take']], drop: ['always', ['내려놓기', 'drop']], give: ['always', ['건네기', 'give']],
   maintain: ['when', []], smelt: ['when', []], recover_grave: ['none', ['무덤', 'recover_grave']], sleep: ['none', []], use: ['always', []],
-  look: ['none', []], sort_chest: ['none', []], hunt: ['when', ['사냥', '보스', 'hunt']], pickup: ['none', []],
+  look: ['none', []], sort_chest: ['none', []], hunt: ['when', ['사냥', '보스', 'hunt']], pickup: ['none', []], clear_floor: ['when', []],
 });
 export const GOAL_VERB_ALIAS = Object.freeze({ hoe: 'farm', stash: 'store', mine: 'gather' });
 // 2차 검수 반영 (review-2 중요-1, HEAD 2026-11-25): the verbs whose goal takes no item in the mod (AIGoalKinds GoalItemMode.None;

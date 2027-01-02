@@ -12,6 +12,9 @@ public enum MoveTacticBlock : byte
     DigThrough = 3,
     SkipExit = 4,
     ReplanUpper = 5,
+    HoeFloor = 6,
+    FledPush = 7,
+    FledWait = 8,
 }
 
 public enum MoveTacticTrigger : byte
@@ -22,6 +25,16 @@ public enum MoveTacticTrigger : byte
     WallCapVsDetour = 3,
     MoveOscillation = 4,
     BlockFailedRetry = 5,
+    FledZoneBlocked = 6,
+}
+
+public enum MoveTacticAskGate : byte
+{
+    Allowed = 0,
+    WaitGap = 1,
+    FuseSameSpot = 2,
+    FuseNoProgress = 3,
+    BridgeOffline = 4,
 }
 
 public struct MoveTacticSnapshot
@@ -46,6 +59,12 @@ public struct MoveTacticSnapshot
     public int MePickDmg;
     public int MePickDurPct;
     public bool MeCanMine;
+    public bool MeHasHoe, HoePresent, DetourConfirmed;
+    public int MeHoeSize, MeHoeDurPct, HoeTiles, HoeEstPresses, FloorBreachDmg;
+    public bool FledPresent, FledHadDown, FledGateOpen;
+    public int FledSpotId, FledFlights;
+    public CombatFleeCause FledKind;
+    public float FledDeferLeftSec, FledDistToBase;
 
     public bool FloorPresent;
     public string FloorKind;
@@ -101,6 +120,7 @@ public struct MoveTacticActiveState
     public int GoalRev;
     public bool FromBridge;
     public string Reason;
+    public int FledSpotId;
     public string BouncedKey;
 
     public bool IsActive(float now) => Block != MoveTacticBlock.None && now < Until;
@@ -112,6 +132,12 @@ public sealed class MoveTacticBook
     public const float FallbackCooldownSeconds = 3f;
     public const int SameSpotRadius = 8;
     public const int MaxCallsSameSpot = 4;
+    public const int MaxCallsWithoutProgress = 5;
+    public const float ProgressGainTiles = 12f;
+    public const float HoeFloorMaxSeconds = 25f;
+    public const float FledPushMaxSeconds = 20f;
+    public const float FledWaitMaxSeconds = 15f;
+    public const float DetourDryExploreMaxSeconds = 25f;
     public const int RequestLimitMs = 10000;
     public const float RequestTimeoutSeconds = 10f;
     public const int DefaultHoldSeconds = 6;
@@ -146,11 +172,18 @@ public sealed class MoveTacticBook
     public int LastCallX { get; private set; }
     public int LastCallY { get; private set; }
     public int CallsAtSameSpot { get; private set; }
+    public int CallsWithoutProgress { get; private set; }
+    public bool HasProgressBaseline { get; private set; }
+    public bool ProgressBaselineHasDest { get; private set; }
+    public float BestGoalDist { get; private set; } = -1f;
+    public int StreakStartX { get; private set; }
+    public int StreakStartY { get; private set; }
 
+    public int FuseReplanSentRev { get; private set; } = -1;
     public MoveTacticBlock LastFailedBlock { get; private set; }
     public string LastFailedWhy { get; private set; } = "";
     public float LastFailedAt { get; private set; } = -999f;
-    private readonly float[] _blockFailedAt = { -999f, -999f, -999f, -999f, -999f, -999f };
+    private readonly float[] _blockFailedAt = { -999f, -999f, -999f, -999f, -999f, -999f, -999f, -999f, -999f };
 
     public void Reset()
     {
@@ -164,6 +197,13 @@ public sealed class MoveTacticBook
         LastCallX = 0;
         LastCallY = 0;
         CallsAtSameSpot = 0;
+        CallsWithoutProgress = 0;
+        HasProgressBaseline = false;
+        ProgressBaselineHasDest = false;
+        BestGoalDist = -1f;
+        StreakStartX = 0;
+        StreakStartY = 0;
+        FuseReplanSentRev = -1;
         ClearAllFailures();
     }
 
@@ -222,13 +262,32 @@ public sealed class MoveTacticBook
     public bool IsSameSpot(int x, int y)
         => HasLastCallSpot && Math.Abs(x - LastCallX) <= SameSpotRadius && Math.Abs(y - LastCallY) <= SameSpotRadius;
 
-    public bool CanAskBridge(int goalRev, int curX, int curY, float now)
+    private bool HasProgressReset(int curX, int curY, bool hasDest, float goalDist)
     {
-        if (HasPending || now < NextAllowedAt) return false;
-        if (CallsGoalRev == goalRev && IsSameSpot(curX, curY))
-            return CallsAtSameSpot < MaxCallsSameSpot;
-        return true;
+        if (!HasProgressBaseline) return true;
+        if (ProgressBaselineHasDest != hasDest) return true;
+        if (hasDest)
+            return !float.IsNaN(goalDist) && !float.IsInfinity(goalDist) && goalDist <= BestGoalDist - ProgressGainTiles;
+        return Math.Max(Math.Abs(curX - StreakStartX), Math.Abs(curY - StreakStartY)) >= ProgressGainTiles;
     }
+
+    public MoveTacticAskGate CheckAskGate(int goalRev, int curX, int curY, bool hasDest, float goalDist, float now, bool bridgeUsable = true)
+    {
+        if (!bridgeUsable) return MoveTacticAskGate.BridgeOffline;
+        if (HasPending) return MoveTacticAskGate.WaitGap;
+        if (CallsGoalRev == goalRev)
+        {
+            if (IsSameSpot(curX, curY) && CallsAtSameSpot >= MaxCallsSameSpot)
+                return MoveTacticAskGate.FuseSameSpot;
+            if (CallsWithoutProgress >= MaxCallsWithoutProgress && !HasProgressReset(curX, curY, hasDest, goalDist))
+                return MoveTacticAskGate.FuseNoProgress;
+        }
+        if (now < NextAllowedAt) return MoveTacticAskGate.WaitGap;
+        return MoveTacticAskGate.Allowed;
+    }
+
+    public bool CanBypassReplanGapForFuse(int goalRev) => FuseReplanSentRev != goalRev;
+    public void NoteFuseReplanSent(int goalRev) { FuseReplanSentRev = goalRev; }
 
     public bool CanUseFallback(float now) => now >= FallbackCooldownUntil;
     public void NoteFallbackUsed(float now) { FallbackCooldownUntil = now + FallbackCooldownSeconds; }
@@ -241,20 +300,38 @@ public sealed class MoveTacticBook
         int curX,
         int curY,
         MoveTacticTrigger trigger,
-        byte allowedMask)
+        byte allowedMask,
+        bool hasDest = false,
+        float goalDist = 0f)
     {
         if (CallsGoalRev != goalRev)
         {
             CallsGoalRev = goalRev;
             CallsAtSameSpot = 0;
             HasLastCallSpot = false;
+            CallsWithoutProgress = 0;
+            HasProgressBaseline = false;
+            ProgressBaselineHasDest = false;
+            BestGoalDist = -1f;
+            StreakStartX = 0;
+            StreakStartY = 0;
             ClearAllFailures();
         }
         else if (!IsSameSpot(curX, curY))
         {
             CallsAtSameSpot = 0;
         }
+        if (HasProgressReset(curX, curY, hasDest, goalDist))
+        {
+            CallsWithoutProgress = 0;
+            HasProgressBaseline = true;
+            ProgressBaselineHasDest = hasDest;
+            BestGoalDist = hasDest ? Math.Max(0f, goalDist) : -1f;
+            StreakStartX = curX;
+            StreakStartY = curY;
+        }
         CallsAtSameSpot++;
+        CallsWithoutProgress++;
         LastCallX = curX;
         LastCallY = curY;
         HasLastCallSpot = true;
@@ -381,6 +458,8 @@ public sealed class MoveTacticBook
 
 public static class AIMoveTactic
 {
+    public const MoveTacticBlock LastBlock = MoveTacticBlock.FledWait;
+    public const int FledShortDetourMaxExtraSteps = 25;
     public const int DigThroughMaxWalls = 12;
     public const float SkipExitDeferSeconds = 20f;
 
@@ -393,14 +472,14 @@ public static class AIMoveTactic
     public static int CountBlocks(byte mask)
     {
         int n = 0;
-        for (int i = (int)MoveTacticBlock.DetourDry; i <= (int)MoveTacticBlock.ReplanUpper; i++)
+        for (int i = (int)MoveTacticBlock.DetourDry; i <= (int)AIMoveTactic.LastBlock; i++)
             if (HasBlock(mask, (MoveTacticBlock)i)) n++;
         return n;
     }
 
     public static MoveTacticBlock FirstBlock(byte mask)
     {
-        for (int i = (int)MoveTacticBlock.DetourDry; i <= (int)MoveTacticBlock.ReplanUpper; i++)
+        for (int i = (int)MoveTacticBlock.DetourDry; i <= (int)AIMoveTactic.LastBlock; i++)
         {
             var b = (MoveTacticBlock)i;
             if (HasBlock(mask, b)) return b;
@@ -416,6 +495,26 @@ public static class AIMoveTactic
         return (long)hp * 100L > (long)maxHp * 30L;
     }
 
+    public static bool CanBypassFledBoundary(bool globalDirect, bool searching, bool localDetour,
+        int plainSteps, int detourSteps, int walls, int wallCap)
+        => globalDirect || (!localDetour && searching)
+            || (localDetour && plainSteps > 0 && detourSteps > 0 && walls <= wallCap
+                && detourSteps - plainSteps <= FledShortDetourMaxExtraSteps);
+
+    public static bool IsSafeForFledPushLive(int hp, int maxHp, int potions, int healFoods, bool inCombat, bool hasThreat, bool contPointHazard)
+        => !inCombat && !hasThreat && !contPointHazard && maxHp > 0 && hp > 65
+            && hp * 100L >= maxHp * 60L && potions + healFoods > 0;
+
+    public static bool IsSafeForFledPush(int flights, CombatFleeCause kind, bool hadDown, float deferLeftSec,
+        int hp, int maxHp, int potions, int healFoods, bool inCombat, bool hasThreat, bool contPointHazard)
+        => flights == 1 && kind == CombatFleeCause.Health && !hadDown && deferLeftSec <= 0f
+            && IsSafeForFledPushLive(hp, maxHp, potions, healFoods, inCombat, hasThreat, contPointHazard);
+
+    private static bool CanSkipExit(in MoveTacticSnapshot snap)
+        => snap.OtherDryExits > 0 && !(snap.DetourPresent && snap.DetourConfirmed)
+            && ((!snap.FledPresent && snap.Trigger != MoveTacticTrigger.FledZoneBlocked)
+                || string.Equals(snap.GoalKind, "explore", StringComparison.OrdinalIgnoreCase));
+
     public static byte ComputeAllowedMask(
         in MoveTacticSnapshot snap,
         bool inCombat,
@@ -423,19 +522,33 @@ public static class AIMoveTactic
         bool contPointHazard,
         bool toolShort,
         bool hasBouncedExit,
-        bool digThroughFailedRecently)
+        bool digThroughFailedRecently,
+        bool hoeFloorFailedRecently = false, bool fledPushFailedRecently = false, bool fledWaitFailedRecently = false,
+        bool detourDryFailedRecently = false)
     {
         byte mask = 0;
-        if (snap.DetourPresent)
+        if (snap.DetourPresent && snap.DetourConfirmed)
             mask |= Bit(MoveTacticBlock.DetourDry);
+        else if (hasBouncedExit && CanSkipExit(in snap))
+            mask |= Bit(MoveTacticBlock.SkipExit);
+        else if (snap.DetourPresent && !snap.FledPresent && !hasBouncedExit && !detourDryFailedRecently)
+            mask |= Bit(MoveTacticBlock.DetourDry);
+        if (snap.HoePresent && snap.MeHasHoe && !string.Equals(snap.GoalKind, "hunt", StringComparison.OrdinalIgnoreCase)
+            && !inCombat && !hasThreat && !contPointHazard && !hoeFloorFailedRecently)
+            mask |= Bit(MoveTacticBlock.HoeFloor);
         if (snap.FloorPresent && snap.FloorTiles > 0
             && IsSafeForBreach(snap.MeHp, snap.MeMaxHp, inCombat, hasThreat, contPointHazard))
             mask |= Bit(MoveTacticBlock.BreachFloor);
         if (snap.DigPresent && !snap.GoalWalkOnly && !snap.DigExplosive && !toolShort && snap.MeCanMine
             && snap.DigWalls > snap.DigWallCap && snap.DigWalls <= DigThroughMaxWalls && !digThroughFailedRecently)
             mask |= Bit(MoveTacticBlock.DigThrough);
-        if (hasBouncedExit && snap.OtherDryExits > 0)
-            mask |= Bit(MoveTacticBlock.SkipExit);
+        if (snap.FledPresent && snap.FledSpotId >= 0)
+        {
+            if (!fledPushFailedRecently && IsSafeForFledPush(snap.FledFlights, snap.FledKind, snap.FledHadDown,
+                snap.FledDeferLeftSec, snap.MeHp, snap.MeMaxHp, snap.MePotions, snap.MeHealFoods, inCombat, hasThreat, contPointHazard))
+                mask |= Bit(MoveTacticBlock.FledPush);
+            if (!fledWaitFailedRecently) mask |= Bit(MoveTacticBlock.FledWait);
+        }
         mask |= Bit(MoveTacticBlock.ReplanUpper);
         return mask;
     }
@@ -446,12 +559,13 @@ public static class AIMoveTactic
         int pathBounceCount,
         bool wallCapStalled,
         bool oscillationOrHeadLostImminent,
-        bool prevBlockFailed)
+        bool prevBlockFailed, bool fledZoneBlocked = false)
     {
+        if (fledZoneBlocked) return MoveTacticTrigger.FledZoneBlocked;
         if (prevBlockFailed) return MoveTacticTrigger.BlockFailedRetry;
         bool noDryAlt = snap.OtherDryExits == 0 && !snap.DetourPresent;
         if (travelBounceCount >= 2 || (travelBounceCount >= 1 && noDryAlt)) return MoveTacticTrigger.HazardExitBounce;
-        if (pathBounceCount >= 2 || (pathBounceCount >= 1 && noDryAlt)) return MoveTacticTrigger.HazardPathBlocked;
+        if (pathBounceCount >= 2 || (pathBounceCount >= 1 && (noDryAlt || (snap.FloorPresent && !snap.DetourConfirmed)))) return MoveTacticTrigger.HazardPathBlocked;
         if (wallCapStalled) return MoveTacticTrigger.WallCapVsDetour;
         if (oscillationOrHeadLostImminent) return MoveTacticTrigger.MoveOscillation;
         return MoveTacticTrigger.None;
@@ -459,16 +573,27 @@ public static class AIMoveTactic
 
     public static MoveTacticBlock PickFallbackBlock(in MoveTacticSnapshot snap, byte allowedMask)
     {
-        if (HasBlock(allowedMask, MoveTacticBlock.SkipExit) && snap.OtherDryExits > 0)
-            return MoveTacticBlock.SkipExit;
+        if (HasBlock(allowedMask, MoveTacticBlock.SkipExit))
+        {
+            if (CanSkipExit(in snap)) return MoveTacticBlock.SkipExit;
+            allowedMask = (byte)(allowedMask & ~Bit(MoveTacticBlock.SkipExit));
+        }
         if (HasBlock(allowedMask, MoveTacticBlock.DetourDry) && snap.DetourPresent && snap.DetourExtraSteps <= 20)
             return MoveTacticBlock.DetourDry;
+        if (HasBlock(allowedMask, MoveTacticBlock.HoeFloor) && snap.HoePresent && snap.HoeEstPresses <= 6)
+            return MoveTacticBlock.HoeFloor;
         if (HasBlock(allowedMask, MoveTacticBlock.BreachFloor) && snap.FloorPresent && snap.FloorTiles > 0 && snap.FloorTiles <= 4)
             return MoveTacticBlock.BreachFloor;
         if (HasBlock(allowedMask, MoveTacticBlock.DigThrough) && snap.DigPresent && snap.DigWalls <= DigThroughMaxWalls)
             return MoveTacticBlock.DigThrough;
+        if (HasBlock(allowedMask, MoveTacticBlock.FledPush) && snap.FledPresent)
+            return MoveTacticBlock.FledPush;
         if (HasBlock(allowedMask, MoveTacticBlock.DetourDry))
             return MoveTacticBlock.DetourDry;
+        if (HasBlock(allowedMask, MoveTacticBlock.HoeFloor))
+            return MoveTacticBlock.HoeFloor;
+        if (HasBlock(allowedMask, MoveTacticBlock.FledWait) && snap.FledPresent && snap.FledDeferLeftSec <= 20f)
+            return MoveTacticBlock.FledWait;
         if (HasBlock(allowedMask, MoveTacticBlock.BreachFloor))
             return MoveTacticBlock.BreachFloor;
         if (HasBlock(allowedMask, MoveTacticBlock.ReplanUpper))
@@ -488,6 +613,9 @@ public static class MoveTacticJson
             case MoveTacticBlock.DigThrough: return "dig_through";
             case MoveTacticBlock.SkipExit: return "skip_exit";
             case MoveTacticBlock.ReplanUpper: return "replan_upper";
+            case MoveTacticBlock.HoeFloor: return "hoe_floor";
+            case MoveTacticBlock.FledPush: return "fled_push";
+            case MoveTacticBlock.FledWait: return "fled_wait";
             default: return "";
         }
     }
@@ -501,6 +629,9 @@ public static class MoveTacticJson
             case "dig_through": block = MoveTacticBlock.DigThrough; return true;
             case "skip_exit": block = MoveTacticBlock.SkipExit; return true;
             case "replan_upper": block = MoveTacticBlock.ReplanUpper; return true;
+            case "hoe_floor": block = MoveTacticBlock.HoeFloor; return true;
+            case "fled_push": block = MoveTacticBlock.FledPush; return true;
+            case "fled_wait": block = MoveTacticBlock.FledWait; return true;
             default: block = MoveTacticBlock.None; return false;
         }
     }
@@ -513,8 +644,23 @@ public static class MoveTacticJson
             case MoveTacticTrigger.HazardPathBlocked: return "hazard_path_blocked";
             case MoveTacticTrigger.WallCapVsDetour: return "wall_cap_vs_detour";
             case MoveTacticTrigger.MoveOscillation: return "move_oscillation";
+            case MoveTacticTrigger.FledZoneBlocked: return "fled_zone_blocked";
             case MoveTacticTrigger.BlockFailedRetry: return "block_failed_retry";
             default: return "";
+        }
+    }
+
+    static string Cause(CombatFleeCause kind)
+    {
+        switch (kind)
+        {
+            case CombatFleeCause.Health: return "health";
+            case CombatFleeCause.EarlyHealth: return "early_health";
+            case CombatFleeCause.Boss: return "boss";
+            case CombatFleeCause.Unwinnable: return "unwinnable";
+            case CombatFleeCause.Down: return "down";
+            case CombatFleeCause.None: return "";
+            default: return "other";
         }
     }
 
@@ -539,11 +685,19 @@ public static class MoveTacticJson
           .Append(",\"pick_dmg\":").Append(I(Math.Max(0, s.MePickDmg)))
           .Append(",\"pick_dur_pct\":").Append(I(Math.Max(0, s.MePickDurPct)))
           .Append(",\"can_mine\":").Append(B(s.MeCanMine))
+          .Append(",\"has_hoe\":").Append(B(s.MeHasHoe))
+          .Append(",\"hoe_size\":").Append(I(s.MeHoeSize))
+          .Append(",\"hoe_dur_pct\":").Append(I(s.MeHoeDurPct))
           .Append("},\"options\":{\"floor\":{\"present\":").Append(B(s.FloorPresent))
           .Append(",\"kind\":").Append(ExpJson.S(s.FloorKind ?? ""))
           .Append(",\"tiles\":").Append(I(Math.Max(0, s.FloorTiles)))
           .Append(",\"tick_dmg\":").Append(I(Math.Max(0, s.FloorTickDmg)))
+          .Append(",\"breach_dmg\":").Append(I(s.FloorBreachDmg))
           .Append(",\"route_steps\":").Append(I(Math.Max(0, s.FloorRouteSteps)))
+          .Append("},\"hoe\":{\"present\":").Append(B(s.HoePresent))
+          .Append(",\"tiles\":").Append(I(s.HoeTiles))
+          .Append(",\"est_presses\":").Append(I(s.HoeEstPresses))
+          .Append(",\"hoe_dmg\":0")
           .Append("},\"detour\":{\"present\":").Append(B(s.DetourPresent))
           .Append(",\"steps\":").Append(I(Math.Max(0, s.DetourSteps)))
           .Append(",\"extra_steps\":").Append(I(s.DetourExtraSteps))
@@ -555,6 +709,12 @@ public static class MoveTacticJson
           .Append(",\"est_hits\":").Append(I(Math.Max(0, s.DigEstHits)))
           .Append(",\"floor_tiles\":").Append(I(Math.Max(0, s.DigFloorTiles)))
           .Append(",\"explosive\":").Append(B(s.DigExplosive))
+          .Append("},\"fled\":{\"present\":").Append(B(s.FledPresent))
+          .Append(",\"flights\":").Append(I(s.FledFlights))
+          .Append(",\"cause\":").Append(ExpJson.S(Cause(s.FledKind)))
+          .Append(",\"defer_left_sec\":").Append(F1(s.FledDeferLeftSec))
+          .Append(",\"gate_open\":").Append(B(s.FledGateOpen))
+          .Append(",\"dist_to_base\":").Append(F1(s.FledDistToBase))
           .Append("},\"other_dry_exits\":").Append(I(Math.Max(0, s.OtherDryExits)))
           .Append("},\"recent\":{\"bounces\":").Append(I(Math.Max(0, s.RecentBounces)))
           .Append(",\"window_sec\":").Append(F1(Math.Max(0f, s.RecentWindowSec)))
@@ -563,7 +723,7 @@ public static class MoveTacticJson
           .Append("},\"allowed_blocks\":[");
 
         bool first = true;
-        for (int i = (int)MoveTacticBlock.DetourDry; i <= (int)MoveTacticBlock.ReplanUpper; i++)
+        for (int i = (int)MoveTacticBlock.DetourDry; i <= (int)AIMoveTactic.LastBlock; i++)
         {
             var blk = (MoveTacticBlock)i;
             if (!AIMoveTactic.HasBlock(s.AllowedMask, blk)) continue;

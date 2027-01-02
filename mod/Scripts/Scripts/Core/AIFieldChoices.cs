@@ -40,7 +40,7 @@ public sealed class FieldGoal
 
 public static class AIFieldChoices
 {
-    public static readonly string[] GatherKinds = { "mine", "break", "root", "pickup", "gather_group" };
+    public static readonly string[] GatherKinds = { "mine", "break", "root", "pickup", "gather_group", "hoe_tile" };
     public const string RememberedOreLabel = "기억한 광석 ";
 
     // D6 (2026-11-09): steps whose missing items are gathered directly (the nearest goal targets and remembered goal ores are

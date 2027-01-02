@@ -110,7 +110,7 @@ public static partial class AIInventoryMenu
         string route = "";
         if (!_probeNoRoute)
         {
-            route = ChestApproachRoute(world, player, memory, out routeSteps);
+            route = ChestApproachRoute(world, player, memory, out routeSteps, out _, out _);
             if (routeSteps >= 0) route = AIInventory.ErrandRoute(world, player, memory, out routeSteps);
             if (routeSteps < 0) { block = new ChestBlock(StepWhy.ChestNoWay, route, true); return null; }
         }
@@ -187,6 +187,7 @@ public static partial class AIInventoryMenu
             return GoalUnequipDirectLeaf(world, player, currentKey, g);
         }
         if (g.item == ObjectID.None || g.kind != GoalKind.Hold && g.kind != GoalKind.Equip) return null;
+        int pinnedMask = g.kind == GoalKind.Hold ? AIHotbarPinGame.ProtectedMask(world, player) : 0;
         AIInventoryMove best = null; int bestRank = int.MaxValue;
         foreach (var item in Items(world, player))
         {
@@ -194,7 +195,8 @@ public static partial class AIInventoryMenu
             foreach (var move in AIInventory.MenuMoves(world, player, player, item.slot, g.kind == GoalKind.Hold ? "hold" : "equip", Entity.Null, Entity.Null, "", 1, AIGearSets.PresetOf(g.gearSet)))
             {
                 if (move.goal == null || move.key == currentKey) continue;
-                int rank = move.from == move.to ? 0 : move.beforeTo.objectID == ObjectID.None ? 1 : 2;
+                int rank = move.from == move.to ? 0 : 1 + AIHotbarPin.HoldHotbarRank(move.beforeTo.objectID == ObjectID.None,
+                    (pinnedMask & (1 << move.to)) != 0);
                 if (rank < bestRank) { best = move; bestRank = rank; }
             }
         }
@@ -483,11 +485,21 @@ public static partial class AIInventoryMenu
         return StoreRow(world, player, currentKey, memory, it, g.slot < 0 ? -1 : g.slot, math.max(0, left), g.keep, directNamed || allowStaleOutOfViewFull, blocks, out _);
     }
 
+    private static List<Item> StoreItems(World world, Entity player)
+    {
+        var items = new List<Item>();
+        if (!Readable(world, player)) return items;
+        foreach (int slot in AIInventory.StoreCarriedSlots(world, player))
+            if (AIInventory.Read(world, player, slot, out var value) && value.objectID != ObjectID.None)
+                items.Add(new Item { source = player, slot = slot, value = value });
+        return items;
+    }
+
     // The carried slots of an item in the order StoreRow puts them (slot -1: every slot of it).
     internal static List<StackPart> StoreParts(World world, Entity player, ObjectID item, int slot = -1)
     {
         var parts = new List<StackPart>();
-        foreach (var i in Items(world, player))
+        foreach (var i in StoreItems(world, player))
             if (i.value.objectID == item && AIInventory.IsCarried(world, player, i.slot) && (slot == -1 || i.slot == slot))
                 parts.Add(new StackPart { Key = AIInventory.KeyOf(i.value), N = AIInventory.Quantity(i.value) });
         return parts;
@@ -496,7 +508,7 @@ public static partial class AIInventoryMenu
     private static AICandidate StoreRow(World world, Entity player, string currentKey, AIBase.ChestMem memory, ObjectID item, int slot,
         int left, int keep, bool confirmedOnly, ChestBlocks blocks, out ChestBlock block)
     {
-        var carried = Items(world, player).Find(i => i.value.objectID == item && AIInventory.IsCarried(world, player, i.slot) && (slot == -1 || i.slot == slot));
+        var carried = StoreItems(world, player).Find(i => i.value.objectID == item && AIInventory.IsCarried(world, player, i.slot) && (slot == -1 || i.slot == slot));
         int quantity = carried == null ? 0 : AIInventory.Quantity(carried.value);
         int count = AIInventoryRules.MoveCount(keep < 0 ? quantity : AIInventory.Available(world, player, item), quantity, left, keep);
         var visible = AIInventory.MenuVisibleChest(world, player, memory);

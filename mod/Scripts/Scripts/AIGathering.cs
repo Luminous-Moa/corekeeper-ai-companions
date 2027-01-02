@@ -108,10 +108,17 @@ public static class AIGathering
                     data.objectID, data.variation, 0, false, 0, candidate.progress);
             }
             else if (candidate.kind == "pickup")
+            {
                 foreach (var drop in drops)
                     if (math.all(drop.Tile == candidate.tile) && (candidate.itemId == ObjectID.None || candidate.itemId == drop.Item) && keys.Add(drop.Key))
                         targets.Add(new AIGatherTarget(drop.Kind, drop.Key, drop.Family, drop.Tile, drop.Entity,
                             drop.Item, drop.Variation, 0, false, 0, candidate.progress, drop.MaxYield));
+            }
+            else if (candidate.kind == "hoe_tile" && !candidate.toolShort)
+            {
+                target = new AIGatherTarget("hoe_tile", candidate.key, $"hoe_tile:{candidate.tileType}:{candidate.tileset}",
+                    candidate.tile, Entity.Null, candidate.itemId, 0, candidate.tileset, false, candidate.tileType, candidate.progress, maxYield: 1);
+            }
             if (target != null)
             {
                 candidate.itemId = target.Item;
@@ -161,6 +168,16 @@ public static class AIGathering
             return WallLimit(server, player, candidate.tile, candidate.kind);
         if (candidate.kind == "root") return RootLimit(server, player, candidate.tile, candidate.kind);
         if (candidate.kind == "break") return ObjectLimit(server, player, candidate.entity, candidate.kind);
+        if (candidate.kind == "hoe_tile")
+        {
+            foreach (var limit in AIExpedition.ActiveLimits())
+                if (string.Equals(limit.Item, candidate.itemId.ToString(), StringComparison.OrdinalIgnoreCase))
+                {
+                    string reason = AIGatheringRules.LimitReason(limit.Maximum, limit.Acquired, 1);
+                    if (reason != null) return $"원부탁#{limit.OrderId} {limit.Item}: " + reason;
+                }
+            return null;
+        }
         if (candidate.kind == "farm" && candidate.actionMode == "harvest") return HarvestCandidateLimit(server, player, candidate);
         if (candidate.kind == "dig")
         {
@@ -209,7 +226,7 @@ public static class AIGathering
         foreach (var limit in AIExpedition.ActiveLimits())
             if (string.Equals(limit.Item, target.Item.ToString(), StringComparison.OrdinalIgnoreCase))
             {
-                string reason = AIGatheringRules.LimitReason(limit.Maximum, acquired == null ? limit.Acquired : acquired(limit), target.Kind == "pickup" ? target.MaxYield : -1);
+                string reason = AIGatheringRules.LimitReason(limit.Maximum, acquired == null ? limit.Acquired : acquired(limit), target.Kind == "pickup" ? target.MaxYield : target.Kind == "hoe_tile" ? 1 : -1);
                 if (reason != null) return $"원부탁#{limit.OrderId} {limit.Item}: " + reason;
             }
         return null;
@@ -326,6 +343,8 @@ public sealed class AIGatherRuntime : IAIGatherRuntime
         if (!AIVision.CanSee(AIBody.Pos(server, player), target.Tile)) return "선택한 대상이 현재 시야 밖임";
         if ((target.Kind == "mine" || target.Kind == "root") && AIBrain.GatherMoreOnActive && !AIBrain.GatherMoreHasWorkingPick(server, player, wall: target.Kind == "mine"))
             return "이어 캐기 중 사용할 곡괭이가 없어 채집 중단";
+        if (target.Kind == "hoe_tile" && AIBrain.GatherMoreOnActive && !AIHoeFloor.HasWorkingHoe(server, player))
+            return "이어 캐기 중 사용할 괭이가 없어 채집 중단";
         var em = server.EntityManager; var tr = new AITileReader(server);
         if (target.Kind == "mine")
         {
@@ -340,6 +359,13 @@ public sealed class AIGatherRuntime : IAIGatherRuntime
             if (AIEdge.IsProtectedRoot(target.Tile)) return "공용 기지 둘레·문 옆 큰 뿌리라 채집 제외";
             foreach (var layer in tr.Layers(target.Tile)) if (layer.tileType == TileType.bigRoot && layer.tileset == target.Tileset) return null;
             return "선택한 뿌리가 이미 없거나 종류가 바뀜";
+        }
+        if (target.Kind == "hoe_tile")
+        {
+            if (!AIHoeFloor.HasWorkingHoe(server, player)) return "자연 바닥을 캘 수 있는 괭이가 없음";
+            if (!AIHoeFloor.TryNaturalFloorAt(server, tr, default, target.Tile, out var tt, out int ts, out var oid, out bool immune) || immune)
+                return "선택한 자연 바닥이 이미 없거나 면역임";
+            return (int)tt != target.OreTileset || ts != target.Tileset || oid != target.Item ? "선택한 자연 바닥 종류가 바뀜" : null;
         }
         if (!em.Exists(target.Entity) || em.HasComponent<Disabled>(target.Entity)) return "선택한 물체가 이미 없음";
         if (em.HasComponent<EntityDestroyedCD>(target.Entity) && em.IsComponentEnabled<EntityDestroyedCD>(target.Entity)) return "선택한 물체가 파괴됨";
@@ -363,7 +389,7 @@ public sealed class AIGatherRuntime : IAIGatherRuntime
     }
     public AISkill Begin(AIGatherTarget target)
     {
-        if (AIBrain.DestApproachWalkOnlyForBody && (target.Kind == "mine" || target.Kind == "root" || target.Kind == "break"))
+        if (AIBrain.DestApproachWalkOnlyForBody && (target.Kind == "mine" || target.Kind == "root" || target.Kind == "break" || target.Kind == "hoe_tile"))
             return null;
         switch (target.Kind)
         {
@@ -371,12 +397,13 @@ public sealed class AIGatherRuntime : IAIGatherRuntime
             case "root": return new RootSkill(target.Tile);
             case "break": return new BreakSkill(target.Entity);
             case "pickup": return TunnelSkill.FastWalk(target.Tile, "선택한 바닥 물품 회수");
+            case "hoe_tile": return new HoeFloorSkill(AIHoeFloor.GatherRequest(target.Tile, target.Item, target.Key));
             default: return null;
         }
     }
     public AISkill Recovery(World server, Entity player, AIGatherTarget target)
     {
-        if (target.Kind == "pickup") return null;
+        if (target.Kind == "pickup" || target.Kind == "hoe_tile") return null;
         // Individual mining/harvesting already observes the normal pickup transfer. Only approach again when
         // an actual visible drop remains at the selected target, rather than inserting a wait after every hit.
         var em = server.EntityManager;

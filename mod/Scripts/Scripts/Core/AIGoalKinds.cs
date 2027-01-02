@@ -3,10 +3,10 @@ using System;
 using System.Collections.Generic;
 
 // Free is kept only to keep the stored numbers of the later kinds (experience keys); free time was removed 2026-11-08.
-public enum GoalKind { None, Gather, Explore, Follow, Craft, Store, Home, Farm, Cook, Free, Goto, Place, Equip, Unequip, Hold, Take, Drop, Give, Maintenance, Smelt, Grave, Sleep, Use, Look, SortChest, Hunt, Pickup }
+public enum GoalKind { None, Gather, Explore, Follow, Craft, Store, Home, Farm, Cook, Free, Goto, Place, Equip, Unequip, Hold, Take, Drop, Give, Maintenance, Smelt, Grave, Sleep, Use, Look, SortChest, Hunt, Pickup, ClearFloor }
 public enum GoalItemMode { None, Required, Optional }
 public enum GoalCompletion { None, Inventory, Feature, FollowTimeout }
-public enum GoalFeature { None, Base, Farm, Cook, Place, Inventory, Maintenance, Smelt, Grave, Boss }
+public enum GoalFeature { None, Base, Farm, Cook, Place, Inventory, Maintenance, Smelt, Grave, Boss, ClearFloor }
 public enum GoalExperienceItem { None, Always, WhenPresent }
 
 public sealed class AIGoalKindInfo
@@ -66,6 +66,7 @@ public static class AIGoalKinds
         new AIGoalKindInfo(GoalKind.SortChest, "sort_chest", GoalItemMode.None, 0, GoalCompletion.Feature, GoalFeature.None, true, GoalExperienceItem.None),
         new AIGoalKindInfo(GoalKind.Hunt, "hunt", GoalItemMode.Optional, 0, GoalCompletion.Feature, GoalFeature.Boss, true, GoalExperienceItem.WhenPresent, "사냥", "보스", "hunt"),
         new AIGoalKindInfo(GoalKind.Pickup, "pickup", GoalItemMode.None, 0, GoalCompletion.Feature, GoalFeature.Place, true, GoalExperienceItem.None),
+        new AIGoalKindInfo(GoalKind.ClearFloor, "clear_floor", GoalItemMode.Optional, 0, GoalCompletion.Feature, GoalFeature.ClearFloor, true, GoalExperienceItem.WhenPresent),
     });
 
     public static AIGoalKindInfo Of(GoalKind kind)

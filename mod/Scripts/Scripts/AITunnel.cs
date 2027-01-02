@@ -77,8 +77,11 @@ public class TunnelPlan
     public bool noFill { get => _fx != null && _fx.noFill; set { if (value || _fx != null) Fx.noFill = value; } }
     public string fillNote { get => _fx?.note ?? ""; set { if (!string.IsNullOrEmpty(value) || _fx != null) Fx.note = value ?? ""; } }
     public int FillsOf(FillKind k) { int n = 0; foreach (var f in fills) if (f.kind == k) n++; return n; }
-    // True when the route requires no mining, breaking, or filling.
-    public bool Open => walls.Count == 0 && fills.Count == 0;
+    // True when the route requires only walking.
+    public List<bool> pathOnBoat;
+    public List<int2> shoreMineWalls;
+    public bool usesBoat;
+    public bool Open => walls.Count == 0 && fills.Count == 0 && !usesBoat;
     // crossfill2 F1 (실기 3 P1:2410→2416): a front gate's leg that ends in a pocket — the known ground stops at shut ground (water not
     // filled, tool-short walls, blocked tiles), no unseen ground and no window edge next to its end (Gate.Open false). Nothing past its end is
     // known to walk

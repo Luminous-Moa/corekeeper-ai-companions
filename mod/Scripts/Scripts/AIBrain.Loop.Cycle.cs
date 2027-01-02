@@ -104,6 +104,8 @@ public static partial class AIBrain
         // v2 §5: choosing the same action and target again continues it instead of restarting it
         if (AIBody.Current != null && AIBody.Current.Status == SkillStatus.Running && !string.IsNullOrEmpty(s.Key) && s.Key == AIBody.Current.Key)
         {
+            if (MoveRunState.IsDestFarKey(s.Key))
+                AIMoveTacticClient.TryExtendDetourDryForPendingDirectWalk(s.Key);
             AIPlayerSpikeMod.Log($"BRAIN: chose the running action again ({s.Key}); continuing it");
             return;
         }
@@ -113,9 +115,14 @@ public static partial class AIBrain
             AIPlayerSpikeMod.Log($"BRAIN: chose {c.key} while the closing tail closes that door; continuing the tail");
             return;
         }
+        AIMoveTacticClient.SetApplyingSkillKey(c.farIsFrontier ? "" : (s.Key ?? ""));
         _applying = true;
         try { AILife.Starting(c, s); AIExpedition.Starting(server, player, c, s, now); FarmScriptOnStarting(server, player, c, s); AIBody.StartSkill(server, player, s, now); }
-        finally { _applying = false; }
+        finally { _applying = false; AIMoveTacticClient.SetApplyingSkillKey(""); }
+        if (AIBody.Current != null && AIBody.Current.Status == SkillStatus.Running && MoveRunState.IsDestFarKey(AIBody.Current.Key))
+            AIMoveTacticClient.TryExtendDetourDryForPendingDirectWalk(AIBody.Current.Key);
+        else if (!c.farIsFrontier && MoveRunState.IsDestFarKey(s.Key))
+            AIMoveTacticClient.ClearDetourDryDirectWalkPending(s.Key);
         S._runKey = s.Key ?? ""; S._runProgress = c.progress;
     }
 }

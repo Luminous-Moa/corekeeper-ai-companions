@@ -52,6 +52,8 @@ public static class AIFarmRange
         public bool Object;             // OB: an object stands there (the ground under it is no target — or it is: two readings)
         public bool Immune;             // IM: an immune layer (a press starting there has no target at all, N13)
         public bool Unknown;            // UK: not seen or not read
+        public bool Chrysalis;          // top tile is chrysalis (natural floor dug up by a hoe)
+        public int FloorItemId;         // natural floor ObjectID (0 = none / not read)
     }
     // FL: a floor-like tile the hoe digs up (floor, rug, lit floor, loose flooring, chrysalis): NonGround, no rail, no slime
     public static bool Floor(Cell x) => x.NonGround && !x.Rail && !x.Slime;

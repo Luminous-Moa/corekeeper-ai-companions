@@ -168,7 +168,7 @@ public class BaseStoreSkill : BaseStepSkill
         // the dug wall blocks in the bag that are not locked (KeepFor gives 0 in store: T1 would tidy them too — this puts them in once, 결정 21)
         if (++_steps > 12) return Done(d);   // a safety cap on one turn (a chest that keeps no room, chests made one after another)
         _block = ObjectID.None; int n = 0;
-        foreach (var b in AIEdge.WallBlocks(server, player)) if (!_done.Contains(b.id) && AIBaseWidenSteps.IsWallItem(b.id) && AIPlanner.LockKeep(b.id.ToString()) == 0) { _block = b.id; n = b.n; break; }
+        foreach (var b in AIEdge.WallBlocks(server, player)) if (!_done.Contains(b.id) && AIBaseWidenSteps.IsWallItem(b.id) && !AIPlanner.HasStoreProtection(b.id.ToString())) { _block = b.id; n = b.n; break; }
         if (_block == ObjectID.None) return Done(d);
         var pick = AIBaseWidenStoreRun.Pick(server, player, d, _block, n);
         if (pick.kind == AIBaseWiden.StoreChest)

@@ -4,7 +4,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createLlm } from '../../ai-bridge/llm/index.mjs';
-import { makeTable, readConfig, waysOf, upperStrategyEntries, upperStrategyEntryProblem, modelWarning, WAYS } from '../../ai-bridge/llm/table.mjs';
+import { makeTable, readConfig, waysOf, requiredWaysOf, upperStrategyEntries, upperStrategyEntryProblem, modelWarning, WAYS } from '../../ai-bridge/llm/table.mjs';
 import { readSecrets, secretStatus, hasLegacyClaudeToken } from '../../ai-bridge/llm/secrets.mjs';
 import { readJson, cliDirOf } from './common.mjs';
 import { formatTableRow, tableLines, warningLines } from './table-cmd.mjs';
@@ -61,7 +61,10 @@ export async function status(ctx) {
   if (hasLegacyClaudeToken(secrets)) {
     ctx.out('참고: 예전 claude_token이 secrets.dat에 남아 있습니다 — setup.cmd login claude로 다시 로그인하면 자동 정리됩니다(setup.cmd forget claude는 현재 claude 로그인도 함께 해제합니다).');
   }
-  const notReady = [...used.filter((w) => !checked[w].ok), ...stratProblems];
+  const pt = llm.status('role:precisionTactic');
+  ctx.out(`  정밀행동 (role:precisionTactic): ${pt.ready ? `활성 (${pt.model})` : '비활성 (키 없음 — 자동 숨김)'}`);
+  const required = [...new Set([...requiredWaysOf(table), ...stratWays])];
+  const notReady = [...required.filter((w) => !checked[w].ok), ...stratProblems];
   const warn = [...warningLines(table), ...stratWarns];
   for (const l of warn) ctx.out(l);
   if (secretsBad) {

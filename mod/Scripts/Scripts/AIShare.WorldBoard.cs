@@ -16,6 +16,7 @@ public static partial class AIShare
     // a tile inside a shared base — §11 여러 기지: any of the world's bases (BaseChestRadius round the main base or an outpost)
     public static bool InSharedBase(int x, int y) => AIShareBases.InAny(SharedBases(), x, y);
     // the tidy's place: inside the main base (T1 · T2 and their chests are the main base's only)
+    public static bool InMainBaseWithin(float x, float y, int marginTiles) => AIShareBases.InMainWithin(SharedBases(), x, y, marginTiles);
     public static bool InMainBase(float x, float y) => AIShareBases.InMain(SharedBases(), x, y);
     // explicit bag tidy: inside the main base or within MainTidyMarginTiles of its boundary (excluding outposts)
     public static bool CanTidyAt(float x, float y) => AIShareBases.CanTidyAt(SharedBases(), x, y);
@@ -84,6 +85,8 @@ public static partial class AIShare
     // ------------------------------------------------------------------ the board from this member's memory (4-1)
     private static void UploadMemory(World server, string me, long ms)
     {
+        AIMemory.PruneActivatedWarps(server);
+        foreach (var w in AIMemory.AllLockedWarps()) Board.PutWarp(w.Share(me));
         var seen = new HashSet<string>(StringComparer.Ordinal);
         foreach (var f in AISmelt.SeenFacts(server))
         {

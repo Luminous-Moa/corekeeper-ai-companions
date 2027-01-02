@@ -15,18 +15,62 @@ public static partial class AIFarm
     // per goal object (a goal is one character's): the last judgement of its range that found it done
     static readonly ConditionalWeakTable<AIGoal, AreaVerdictNow> _areaVerdicts = new ConditionalWeakTable<AIGoal, AreaVerdictNow>();
 
-    // AreaJudge, the range found done: what is done and what is not (basis: the end's words, AreaJudge's text), and the range's ground
-    static void AreaVerdictNote(World server, Entity player, AIGoal g, LifeSelection request, Snap snap, List<int2> area, List<int2> held, List<int2> rootLeft, string text)
+    static bool InStepRange(int2 t, LifeSelection request, string upper)
+    {
+        return InWhere(t, request?.Where) && InWhere(t, upper);
+    }
+
+    internal sealed class PlantGroundCuts
+    {
+        public readonly List<(ObjectID seed, List<string> grounds, List<(int x, int y, string ground)> tiles)> Groups
+            = new List<(ObjectID, List<string>, List<(int, int, string)>)>();
+        public readonly List<(int x, int y, string ground)> Tiles = new List<(int, int, string)>();
+
+        public void Add(ObjectID seed, List<string> grounds, List<(int x, int y, string ground)> tiles)
+        {
+            if (tiles.Count == 0) return;
+            Groups.Add((seed, grounds, tiles));
+            Tiles.AddRange(tiles);
+        }
+
+        public PlantGroundCuts Within(List<int2> mine)
+        {
+            var result = new PlantGroundCuts();
+            if (mine.Count == 0 || Tiles.Count == 0) return result;
+            var visible = new HashSet<int2>(mine);
+            foreach (var group in Groups)
+                result.Add(group.seed, group.grounds, group.tiles.FindAll(t => visible.Contains(new int2(t.x, t.y))));
+            return result;
+        }
+    }
+
+    static PlantGroundCuts ReadGroundCuts(World w, Entity p, LifeSelection request, Snap snap, List<int2> bare)
+    {
+        var result = new PlantGroundCuts();
+        if (request?.Mode != "plant" || bare == null || bare.Count == 0) return result;
+        // The script may have filled Item with its last seed. Only the original goal names a requested seed.
+        var goal = request.Goal as AIGoal ?? AIBrain.Goal;
+        var item = AIFarmSeedGround.SeedOf(request.Item);
+        var specified = goal != null ? goal.item : item;
+        if (specified == ObjectID.None && item == ObjectID.None && !AIBrain.FarmScriptInCharge) return result;
+        string requested = specified == ObjectID.None ? "" : specified.ToString();
+        string fallback = item == ObjectID.None ? "" : item.ToString();
+        bool designated = IsDesignatedFarm(request, GoalWhere(request));
+        foreach (var group in AIFarmPlotOrder.GroundChecks(snap?.plan, bare, requested, fallback, designated))
+        {
+            var seed = AIFarmSeedGround.SeedOf(group.Key);
+            var cut = AIFarmSeedGround.Cut(w, p, seed, group.Value, out var grounds);
+            result.Add(seed, grounds, cut);
+        }
+        return result;
+    }
+
+    // AreaJudge, the range found done: what is done and what is not, and the range's ground.
+    static void AreaVerdictNote(World server, AIGoal g, PlantGroundCuts cuts, List<int2> area, List<int2> held, List<int2> rootLeft, string text)
     {
         if (g == null) return;
-        var cut = new List<(int x, int y, string ground)>();
-        if (g.mode == "plant" && snap != null)
-        {
-            var seed = AIFarmSeedGround.SeedOf(request?.Item);
-            if (seed != ObjectID.None) cut = AIFarmSeedGround.Cut(server, player, seed, snap.bare.FindAll(t => area.Contains(t)), out _);
-        }
         var inArea = new HashSet<int2>(area);
-        var count = AIAreaVerdict.Of(AILife.ConfirmedWork(g), cut, held.ConvertAll(t => (t.x, t.y)), (x, y) => inArea.Contains(new int2(x, y)), rootLeft?.ConvertAll(t => (t.x, t.y)));
+        var count = AIAreaVerdict.Of(AILife.ConfirmedWork(g), cuts?.Tiles, held.ConvertAll(t => (t.x, t.y)), (x, y) => inArea.Contains(new int2(x, y)), rootLeft?.ConvertAll(t => (t.x, t.y)));
         _areaVerdicts.Remove(g);
         _areaVerdicts.Add(g, new AreaVerdictNow { Count = count, Basis = text, Ground = AIAreaVerdict.GroundSign(RangeGround(server, area)) });
     }
@@ -52,7 +96,7 @@ public static partial class AIFarm
 
     // Records AreaVerdictNote for non-range countless farm steps with remaining not-done tiles so
     // AIGoals.EndGoal(StepPath.Finished) -> AreaVerdictFor -> StepPath.AreaEnd delivers blocked n/m.
-    internal static void RecordAreaVerdictForScript(World server, Entity player, AIGoal g, LifeSelection request, Snap snap, List<int2> held, List<int2> rootLeft, string text)
+    internal static void RecordAreaVerdictForScript(World server, Entity player, AIGoal g, LifeSelection request, Snap snap, List<int2> held, List<int2> rootLeft, string text, PlantGroundCuts cuts = null)
     {
         if (g == null) return;
         var area = new List<int2>();
@@ -67,12 +111,12 @@ public static partial class AIFarm
         {
             string upper = GoalWhere(request);
             foreach (var t in snap.field)
-                if (InWhere(t, request?.Where) && InWhere(t, upper)) Add(t);
+                if (InStepRange(t, request, upper)) Add(t);
         }
         if (held != null) foreach (var t in held) Add(t);
         if (rootLeft != null) foreach (var t in rootLeft) Add(t);
 
-        AreaVerdictNote(server, player, g, request, snap, area, held ?? new List<int2>(), rootLeft ?? new List<int2>(), text ?? "");
+        AreaVerdictNote(server, g, cuts, area, held ?? new List<int2>(), rootLeft ?? new List<int2>(), text ?? "");
     }
 
     // The goal's end reads the range's verdict: the step result is AreaEnd with its n/m and tiles (false: not a judged range step)

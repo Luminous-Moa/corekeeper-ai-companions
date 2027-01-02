@@ -15,6 +15,7 @@ import { createItemNames, displayKo, normKey } from './item-names.mjs';
 import { STOP_AFTER, contextMeter, createRepeatGuard, firstJson, listed, narrowNote, seenNote } from './recall-loop.mjs';
 import { readState as readLastingState, fileOf as lastingFileOf, sameWords, DEFAULT_DIRECTION } from './lasting.mjs';
 import { parseTeamBase } from './surface-multiturn.mjs';
+import { STRATEGY_PRECISION_TACTIC_BRIEF_TAIL, cleanRejection, stripPrecisionTacticReport } from './precision-tactic.mjs';
 import { asOfSec } from './select.mjs';
 import { viewForCall } from './select-retrieve.mjs';
 import { baseChestKeysOf } from './stock.mjs';
@@ -102,8 +103,9 @@ function readDiskJoinTail(evFile) {
   }
 }
 
-export function strategyBriefFor(name) {
-  return loadBriefTpl().split('{{name}}').join(name || 'Claude');
+export function strategyBriefFor(name, { precisionTacticReady = false } = {}) {
+  const brief = loadBriefTpl().split('{{name}}').join(name || 'Claude');
+  return precisionTacticReady ? `${brief}\n\n${STRATEGY_PRECISION_TACTIC_BRIEF_TAIL}` : brief;
 }
 
 export function tileToCellKey(tileStr) {
@@ -453,7 +455,7 @@ function formatClockHM(ms) {
 }
 
 // Extracts a compact, JSON-comparable strategic state snapshot from a 4-zone report.
-export function extractSnapshot(report = {}, { worldLasting = null, member = 'claude', names = DEFAULT_MEMBER_NAMES, hostName = '', answeredIds = null, recentHostSpeech = null, retreatOut = null, retreatZeroCleared = null, hubPolicy = '' } = {}) {
+export function extractSnapshot(report = {}, { worldLasting = null, member = 'claude', names = DEFAULT_MEMBER_NAMES, hostName = '', answeredIds = null, recentHostSpeech = null, retreatOut = null, retreatZeroCleared = null, hubPolicy = '', precisionTacticReady = false } = {}) {
   const work = report?.state?.work || {};
   const body = report?.state?.body || {};
   const world = report?.state?.world || {};
@@ -485,13 +487,21 @@ export function extractSnapshot(report = {}, { worldLasting = null, member = 'cl
     gather: world?.can_do?.gather ?? null,
     craft: world?.can_do?.craft ?? null,
     craft_short: world?.can_do?.craft_short ?? null,
+    ...(precisionTacticReady ? { tactic: world?.can_do?.tactic ?? null } : {}),
   };
-  const places = Array.isArray(world.places) ? [...world.places] : [];
+  const places = [], warps = [];
+  for (const p of Array.isArray(world.places) ? world.places : []) {
+    (String(p).trimStart().startsWith('warp:') ? warps : places).push(p);
+  }
   const mates = isObj(world?.team?.members) || Array.isArray(world?.team?.members)
     ? world.team.members
     : null;
   const coop = world?.team?.coop ?? null;
-  const workNow = (work.goal_now || work.plan) ? { goal_now: work.goal_now ?? null, plan: work.plan ?? null } : null;
+  const activeTactic = precisionTacticReady && isObj(work.tactic) ? work.tactic : null;
+  const workNow = (work.goal_now || work.plan || activeTactic) ? {
+    goal_now: work.goal_now ?? null, plan: work.plan ?? null,
+    ...(activeTactic ? { tactic: activeTactic } : {}),
+  } : null;
   const hostOrders = Array.isArray(work.host_orders)
     ? work.host_orders.filter((o) => o && o.closed !== true && !['답함', '끝남', '밀려남'].includes(o.state) && !(answeredIds && answeredIds.has(o.id)))
     : [];
@@ -526,7 +536,7 @@ export function extractSnapshot(report = {}, { worldLasting = null, member = 'cl
 
   return {
     hubPolicy: str(hubPolicy),
-    vitals, worn, gear, bag, bagFree, graves, stockLines, facilities, canDo, places, mates, coop, workNow,
+    vitals, worn, gear, bag, bagFree, graves, stockLines, facilities, canDo, places, warps, mates, coop, workNow,
     host: world.host ?? (hostName ? { name: hostName } : null),
     hostOrders, avoid,
     ...(deepRetreatPatch ? { retreatDeep: deepRetreatPatch } : {}),
@@ -654,6 +664,7 @@ export function formatStateDelta(curr, prev = null) {
     const ks = curr.retreatZeroCleared.keys.map((k) => `${k}=0`).join(', ');
     retreatLines.push(`최근 쓰러짐 자동 해제(retreat): ${hm} 쓰러짐으로 ${ks} 해제됨(기본값 복귀)`);
   }
+  const warpLine = curr.warps?.length ? `워프 지점: ${curr.warps.join(' / ')}` : '';
   if (!prev) {
     const lines = [
       `내 몸: ${vitalsLine}`,
@@ -666,6 +677,7 @@ export function formatStateDelta(curr, prev = null) {
     lines.push(`기지·시설: ${JSON.stringify(curr.facilities)}`);
     if (curr.stockLines?.length) lines.push(`기지 상자·재고 요약:\n${curr.stockLines.map((l) => `  ${l}`).join('\n')}`);
     lines.push(`가능한 일(열린 범위): ${JSON.stringify(curr.canDo)}`);
+    if (warpLine) lines.push(warpLine);
     if (curr.places?.length) lines.push(`알려진 주요 위치: ${curr.places.join(' / ')}`);
     if (curr.workNow) lines.push(`지금 진행 중인 작업: ${JSON.stringify(curr.workNow)}`);
     if (curr.mates) lines.push(`동료 상태: ${JSON.stringify(curr.mates)}`);
@@ -691,11 +703,12 @@ export function formatStateDelta(curr, prev = null) {
   if (JSON.stringify(curr.facilities) !== JSON.stringify(prev.facilities)) changes.push(`기지·시설 변경: ${JSON.stringify(curr.facilities)}`);
   const stockAdded = diffStockLines(curr.stockLines, prev.stockLines);
   if (stockAdded.length) changes.push(`기지 상자·재고 갱신 줄:\n${stockAdded.map((l) => `  ${l}`).join('\n')}`);
-  for (const sub of ['hunt', 'smelt', 'craft', 'craft_short', 'gather']) {
+  for (const sub of ['hunt', 'smelt', 'craft', 'craft_short', 'gather', 'tactic']) {
     if (JSON.stringify(curr.canDo?.[sub]) !== JSON.stringify(prev.canDo?.[sub])) {
       changes.push(`가능한 일(${sub}) 변경: ${JSON.stringify(curr.canDo?.[sub])}`);
     }
   }
+  if (warpLine) changes.push(warpLine);
   const placeIdOf = (p) => String(p || '').trim().split(/\s+/)[0] || '';
   const prevPlaceById = new Map((prev.places || []).map((p) => [placeIdOf(p), p]));
   const currPlaceById = new Map((curr.places || []).map((p) => [placeIdOf(p), p]));
@@ -951,6 +964,31 @@ export function stripEphemeralStrategyBlocks(turnText) {
       && !blk.startsWith('[걸려 있는 재확인 조건]')
     ))
     .join('\n\n');
+}
+
+function stripRecoveryTacticState(text) {
+  if (typeof text !== 'string' || !text.includes('tactic')) return text;
+  return text.split('\n')
+    .filter(line => !line.startsWith('- 가능한 일(tactic) 변경:'))
+    .map(line => {
+      const prefix = line.startsWith('- ') ? '- ' : '';
+      const body = line.slice(prefix.length);
+      if (REJECTION_LABEL.test(body)) {
+        const cleaned = cleanPendingRejection(body);
+        return cleaned ? prefix + cleaned : null;
+      }
+      const match = /^(가능한 일\(열린 범위\): |지금 진행 중인 작업: |- 진행 중인 작업 변경: )(\{.*)$/.exec(line);
+      if (!match || !match[2].includes('"tactic":')) return line;
+      try {
+        const state = JSON.parse(match[2]);
+        if (!Object.hasOwn(state, 'tactic')) return line;
+        delete state.tactic;
+        return match[1] + JSON.stringify(state);
+      } catch {
+        // A nested recovery prefix may have clipped the final field at its character limit.
+        return line.replace(/,"tactic":.* …\(생략\)$/, ' …(생략)');
+      }
+    }).filter(line => line !== null).join('\n');
 }
 
 export function buildRecoveryPrefix({ history = [], memos = [], latestBrief = null, prevTurns = [], completedExchanges = null, currLasting = null, game = null, budgetChars = 14000 } = {}) {
@@ -1514,6 +1552,14 @@ export function extractBlockedSurfaceRecalls(recallRounds = [], translate = (x) 
   return out;
 }
 
+const REJECTION_LABEL = /^(?:시작 전 반려|일부 단계 반려):\s*/;
+
+function cleanPendingRejection(text) {
+  const label = text.match(REJECTION_LABEL)?.[0] || '';
+  const reason = cleanRejection(text.slice(label.length));
+  return reason ? label + reason : '';
+}
+
 function extractTimelineRejections(report = {}, translate = (x) => x) {
   const tl = Array.isArray(report?.timeline) ? report.timeline : [];
   const lines = [];
@@ -1941,7 +1987,7 @@ export function formatEventDigest(events = [], afterId = 0, { initialTail = 0, m
   if (repeat > 0) folded.push(`  (비슷한 사건 ${repeat}회 이어짐)`);
 
   const joinedBody = folded.join('\n');
-  const dedupRej = (extraRejectedLines || []).filter((line) => line && !joinedBody.includes(line.replace(/^(?:시작 전 반려|일부 단계 반려):\s*/, '')));
+  const dedupRej = (extraRejectedLines || []).filter((line) => line && !joinedBody.includes(line.replace(REJECTION_LABEL, '')));
   if (dedupRej.length) {
     folded.push('[시작 전 반려·축소된 계획]', ...dedupRej.map((l) => `- ${l}`));
   }
@@ -2384,6 +2430,8 @@ export function resolveLookupRound(lookupItems, {
   const histById = new Map(history.map((h) => [h.id, h]));
   const activeList = activeMemos(memos);
   const activeIds = new Set(activeList.map((m) => m.id));
+  const formatDetail = (m) => formatMemoDetailLine(m, game, { currentGoalId, playSec, activeIds });
+  const formatLinkedMemos = (linked) => `\n[연결된 심층 메모]\n${linked.map((m) => `  ${formatDetail(m)}`).join('\n')}`;
 
   const matchingMemosForKeys = (keys) => {
     if (!keys?.length) return [];
@@ -2432,7 +2480,7 @@ export function resolveLookupRound(lookupItems, {
           const linkKeys = normalizeLinkToken(normalizeAreaInQueryString(rawAboutTgt || prepAboutTgt), linkEnv);
           const relMemos = matchingMemosForKeys(linkKeys);
           if (relMemos.length) {
-            body += `\n[연결된 심층 메모]\n${relMemos.map((m) => `  ${formatMemoDetailLine(m, game, { currentGoalId, playSec, activeIds })}`).join('\n')}`;
+            body += formatLinkedMemos(relMemos);
             hits += relMemos.length;
           }
         }
@@ -2498,7 +2546,7 @@ export function resolveLookupRound(lookupItems, {
         const n = Number(String(m?.id || '').replace(/\D+/g, ''));
         return n >= lo && n <= hi;
       });
-      const memoLines = hitMemos.map((m) => formatMemoDetailLine(m, game, { currentGoalId, playSec, activeIds }));
+      const memoLines = hitMemos.map(formatDetail);
       cutList(memoLines, hitMemos, (m) => m.id, `m${hi}`);
       const body = hitMemos.length
         ? memoLines.join('\n')
@@ -2512,7 +2560,7 @@ export function resolveLookupRound(lookupItems, {
       const id = `m${qTrim.replace(/^m:?/i, '')}`;
       if (memoById.has(id)) {
         const m = memoById.get(id);
-        const lines = [formatMemoDetailLine(m, game, { currentGoalId, playSec, activeIds })];
+        const lines = [formatDetail(m)];
         if (isObj(m.stale) && Array.isArray(m.stale.changes) && m.stale.changes.length) {
           const chDesc = m.stale.changes.map((c) => `${c.from} → ${c.by || '정리됨'}`).join(', ');
           lines.push(`  바뀐 근거: ${chDesc}`);
@@ -2584,7 +2632,7 @@ export function resolveLookupRound(lookupItems, {
       let hits = rq.log?.[0]?.hits ?? 0;
       const err = rq.log?.[0]?.err || null;
       if (relMemos.length) {
-        body += `\n[연결된 심층 메모]\n${relMemos.map((m) => `  ${formatMemoDetailLine(m, game, { currentGoalId, playSec, replacedSet })}`).join('\n')}`;
+        body += formatLinkedMemos(relMemos);
         hits += relMemos.length;
       } else if (hits === 0 && findUnopenedGameObjectHint(raw, game, linkEnv?.allowedObjects)) {
         body = `[조회 "${raw}"] 아직 이 캐릭터의 열린 게임 지식·관측 기록에 없음(직접 보거나 관련 제작대가 열리기 전)`;
@@ -2620,7 +2668,7 @@ export function resolveLookupRound(lookupItems, {
       // All matching events without any `.slice(-8)` cutoff.
       const matchedEvs = events.filter((e) => !linkedEvIds.has(e.id) && ((e.keys || []).includes(k) || (e.namedKeys || []).includes(k)));
       const lines = [`[조회 ${keyLabel(k, game)} (${k})]`];
-      for (const m of kMemos) lines.push(`  ${formatMemoDetailLine(m, game, { currentGoalId, playSec, replacedSet })}`);
+      for (const m of kMemos) lines.push(`  ${formatDetail(m)}`);
       for (const e of [...relEvs, ...matchedEvs]) lines.push(`  ${e.line}`);
       const hits = kMemos.length + relEvs.length + matchedEvs.length;
       if (lines.length === 1) lines.push('  연결된 메모나 사건 없음');
@@ -2641,6 +2689,7 @@ export function createStrategy({
   llmCall,   // async ({ tag, way, model, effort, system, turn, session, timeoutMs, signal }) -> llm result
   wayReady = null,
   wayRecheck = null,
+  precisionTacticReady = null,
   lastingOn = null,
   hub = null,
   now = () => Date.now(),
@@ -2823,14 +2872,14 @@ export function createStrategy({
     catch { /* log errors never stop bridge operation */ }
   };
 
-  function openIsolatedQueryCtx(frozen) {
+  function openIsolatedQueryCtx(frozen, report) {
     if (frozen.fallbackCtx) return frozen.fallbackCtx;
     const evFile = root && frozen.world && frozen.member ? path.join(root, frozen.world, frozen.member, 'events.jsonl') : '';
     if (evFile && fs.existsSync(evFile)) {
       try {
         const c = strategyOpenMemory({
           root, world: frozen.world, member: frozen.member, game,
-          tile: frozen.tile, report: frozen.report, side: frozen.side,
+          tile: frozen.tile, report, side: frozen.side,
           recvAt: frozen.recvAt, joinEnd: true, includeReportView: true, reportId: frozen.reportId,
         });
         if (c && typeof c.then !== 'function') {
@@ -2870,7 +2919,9 @@ export function createStrategy({
 
   // Executes one complete strategy refresh (with deterministic session recovery when needed and unlimited lookup rounds when allowLookup=true).
   async function executeRefresh(frozen, { sync = false, allowLookup = !sync, signal = null } = {}) {
+    const ptReady = typeof precisionTacticReady === 'function' ? Boolean(await precisionTacticReady()) : false;
     if (!(await ensureEntryReady(frozen.member))) return { ok: false, error: 'not_ready', ms: 0 };
+    const execReport = ptReady ? frozen.report : stripPrecisionTacticReport(frozen.report);
     const pk = `${frozen.world}/${frozen.member}`;
     const t0 = now();
     const { way, model, effort } = modelEntryFor(frozen.member);
@@ -2901,6 +2952,7 @@ export function createStrategy({
     const expectedDirText = isObj(liveLasting?.direction) ? str(liveLasting.direction.text) : '';
     const pendingSnap = store.takePendingSnapshot(frozen.world, frozen.member);
     if (!pendingSnap.ok) {
+      backoffUntil.set(pk, now() + 30_000);
       writeLog({
         world: frozen.world, member: frozen.member, sync, reasons: frozen.reasons,
         ok: false, error: pendingSnap.error || 'store_read', ...(pendingSnap.detail ? { detail: pendingSnap.detail } : {}), ms: now() - t0,
@@ -2908,11 +2960,11 @@ export function createStrategy({
       return { ok: false, error: pendingSnap.error || 'store_read', ...(pendingSnap.detail ? { detail: pendingSnap.detail } : {}), ms: now() - t0 };
     }
     const { obsNow, takenMaxSeq } = pendingSnap;
-    const fmtEntry = (e, withCount = false) => (withCount && e.count > 1 ? `${e.text} (${e.count}회)` : e.text);
+    const fmtEntry = (e, withCount = false, text = e.text) => (text && withCount && e.count > 1 ? `${text} (${e.count}회)` : text);
     const takenObs = {
       hostSpeech: obsNow.hostSpeech.map((e) => fmtEntry(e, false)),
       hostRawTexts: obsNow.hostRawTexts.map((e) => e.text),
-      rejectedPlans: obsNow.rejectedPlans.map((e) => fmtEntry(e, true)),
+      rejectedPlans: obsNow.rejectedPlans.map((e) => fmtEntry(e, true, ptReady ? e.text : cleanPendingRejection(e.text))).filter(Boolean),
       blockedRecalls: obsNow.blockedRecalls.map((e) => fmtEntry(e, true)),
       watchEvents: Array.isArray(obsNow.watchEvents) ? obsNow.watchEvents : [],
     };
@@ -2920,8 +2972,9 @@ export function createStrategy({
     const liveHubPolicy = hubRef && typeof hubRef.summaryForMember === 'function'
       ? hubRef.summaryForMember(frozen.world, frozen.member)
       : (frozen.currSnap?.hubPolicy || '');
-    const execSnap = frozen.report
-      ? extractSnapshot(frozen.report, {
+    const execSnap = execReport
+      ? extractSnapshot(execReport, {
+        precisionTacticReady: ptReady,
         worldLasting: liveLasting, member: frozen.member, names: frozen.names || names,
         hostName: frozen.hostName, answeredIds: frozen.answeredIds, recentHostSpeech: mergedHostSpeech,
         retreatOut: prevState?.retreat_out || null,
@@ -2934,7 +2987,19 @@ export function createStrategy({
         ...(mergedHostSpeech.length ? { recentHostSpeech: mergedHostSpeech } : {}),
       };
 
-    const queryCtx = openIsolatedQueryCtx(frozen);
+    if (!execReport && !ptReady) {
+      if (execSnap.canDo?.tactic !== undefined) {
+        execSnap.canDo = { ...execSnap.canDo };
+        delete execSnap.canDo.tactic;
+      }
+      if (execSnap.workNow?.tactic !== undefined) {
+        execSnap.workNow = { ...execSnap.workNow };
+        delete execSnap.workNow.tactic;
+        if (!execSnap.workNow.goal_now && !execSnap.workNow.plan) execSnap.workNow = null;
+      }
+    }
+
+    const queryCtx = openIsolatedQueryCtx(frozen, execReport);
     let execEvents = frozen.events;
     let execAllEventIds = frozen.allEventIds;
     let execHostAtSec = frozen.latestHostAtSec || 0;
@@ -2954,8 +3019,8 @@ export function createStrategy({
           execFreshHostHit = pickNewerHostHit(execFreshHostHit, ou, shortHostHash(o.text), o.line || '');
         }
       }
-    } else if (!frozen.side?.goal?.known && Array.isArray(frozen.report?.state?.work?.host_orders)) {
-      for (const o of frozen.report.state.work.host_orders) {
+    } else if (!frozen.side?.goal?.known && Array.isArray(execReport?.state?.work?.host_orders)) {
+      for (const o of execReport.state.work.host_orders) {
         if (o && o.closed !== true && str(o.state) === '받음' && Math.floor(Number(o.unix) || 0) > refreshCutoffSec) {
           const ou = Math.floor(Number(o.unix));
           execFreshHostHit = pickNewerHostHit(execFreshHostHit, ou, shortHostHash(o.text), o.line || '');
@@ -3017,7 +3082,7 @@ export function createStrategy({
     });
 
     try {
-      const system = strategyBriefFor(frozen.memberName);
+      const system = strategyBriefFor(frozen.memberName, { precisionTacticReady: ptReady });
       const sysHash = crypto.createHash('sha256').update(system).digest('hex').slice(0, 8);
       const sysHashChanged = Boolean(prevSession?.sys_hash && prevSession.sys_hash !== sysHash)
         || Boolean(prevSession && !prevSession.sys_hash && isCliWay(way));
@@ -3056,12 +3121,20 @@ export function createStrategy({
         ? `[직전 점검에서 저장된 내 메모 ID] ${prevState.last_saved_memos.map((s) => `${s.id}(${s.situation || '경험'}${s.watch ? '·재확인' : ''})`).join(', ')}`
         : '';
 
+      // A fresh session can still replay raw [상태] blocks from the previous exchanges.
+      const tacticDisabled = !ptReady && prevSession?.base_snapshot?.canDo?.tactic !== undefined;
+      let prevTurns = prevSession?.turns || [];
+      let prevExchanges = Array.isArray(prevSession?.completed_exchanges) ? prevSession.completed_exchanges : [];
+      if (tacticDisabled) {
+        prevTurns = prevTurns.map(turn => turn?.role === 'user'
+          ? { ...turn, content: stripRecoveryTacticState(turn.content) } : turn);
+        prevExchanges = prevExchanges.map(ex => ({ ...ex, user: stripRecoveryTacticState(ex?.user) }));
+      }
       const recoveryPrefix = (needFreshSession && hasPriorContext)
         ? buildRecoveryPrefix({
           history, memos,
           latestBrief: prevState?.latest_brief || null,
-          prevTurns: prevSession?.turns || [],
-          completedExchanges: prevSession?.completed_exchanges || null,
+          prevTurns, completedExchanges: prevExchanges,
           currLasting: execSnap?.lasting || null,
           game,
         })
@@ -3091,17 +3164,43 @@ export function createStrategy({
       const workDir = path.join(home, 'strategy-work', `${frozen.world}-${frozen.member}`);
       const tag = `strategy:${frozen.world}:${frozen.member}`;
 
-      const callOnce = async (turnText, resumeId, priorMessages) => llmCall({
-        tag, way, model, effort, system, turn: turnText,
-        ...(signal ? { signal } : {}),
-        session: {
-          dir: workDir,
-          persist: true,
-          resumeId: isCliWay(way) ? (resumeId || '') : '',
-          cacheTtl: '1h',
-          messages: isApiWay(way) ? priorMessages : null,
-        },
-      });
+      const addUsage = (acc, u) => {
+        if (!u) return acc;
+        if (!acc) return { ...u };
+        const sumNullable = (a, b) => (typeof a === 'number' || typeof b === 'number' ? (Number(a) || 0) + (Number(b) || 0) : null);
+        const apiMs = sumNullable(acc.api_ms, u.api_ms);
+        // Claude reports the running session cost, not a per-call charge.
+        const costUsd = typeof u.cost_usd === 'number' ? u.cost_usd : acc.cost_usd;
+        return {
+          input: (acc.input || 0) + (u.input || 0),
+          cached: (acc.cached || 0) + (u.cached || 0),
+          cache_write: sumNullable(acc.cache_write, u.cache_write),
+          output: (acc.output || 0) + (u.output || 0),
+          reasoning: sumNullable(acc.reasoning, u.reasoning),
+          ...(apiMs !== null ? { api_ms: apiMs } : {}),
+          ...(typeof costUsd === 'number' ? { cost_usd: costUsd } : {}),
+        };
+      };
+      // Count every attempt, but only feed the successful response's usage to the context meter.
+      let totalUsage = null;
+      let lastCliCost = null;
+      const callOnce = async (turnText, resumeId, priorMessages) => {
+        const r = await llmCall({
+          tag, way, model, effort, system, turn: turnText,
+          ...(way === 'gemini-api' ? { responseMimeType: 'application/json' } : {}),
+          ...(signal ? { signal } : {}),
+          session: {
+            dir: workDir,
+            persist: true,
+            resumeId: isCliWay(way) ? (resumeId || '') : '',
+            cacheTtl: '1h',
+            messages: isApiWay(way) ? priorMessages : null,
+          },
+        });
+        totalUsage = addUsage(totalUsage, r.usage);
+        if (typeof r.usage?.cost_usd === 'number') lastCliCost = r.usage.cost_usd;
+        return r;
+      };
 
       let resumeId = needFreshSession ? '' : (prevSession?.cli_session_id || '');
       let priorTurns = needFreshSession ? [] : [...(prevSession?.turns || [])];
@@ -3188,15 +3287,15 @@ export function createStrategy({
 
       if (shouldAbortMidRefresh()) {
         if (resumedExistingCli || !needFreshSession || r1?.session_id) markTouchedCliForRecovery();
-        return discardAsStale(compacted, false, r1?.usage || null);
+        return discardAsStale(compacted, false, totalUsage);
       }
 
       // If --resume failed on a stale/missing CLI session file, recover once with a fresh deterministic recovery turn.
       let recoveredFromResumeErr = false;
-      if (!r1.ok && resumeId && !['login', 'limit', 'aborted', 'timeout'].includes(r1.error) && !shouldAbortMidRefresh()) {
+      if (!r1.ok && isCliWay(way) && resumeId && !['login', 'limit', 'aborted', 'timeout'].includes(r1.error) && !shouldAbortMidRefresh()) {
         const recPrefix = buildRecoveryPrefix({
           history, memos, latestBrief: prevState?.latest_brief || null,
-          prevTurns: prevSession?.turns || [], completedExchanges: prevSession?.completed_exchanges || null,
+          prevTurns, completedExchanges: prevExchanges,
           currLasting: execSnap?.lasting || null, game,
         });
         const freshState = frozen.translate(formatStateDelta(execSnap, null));
@@ -3208,9 +3307,14 @@ export function createStrategy({
         recoveredFromResumeErr = true;
       }
 
+      // Retry only the effective first turn, never a failed CLI --resume.
+      if (!r1.ok && r1.error === 'empty' && (isApiWay(way) || !resumeId) && !shouldAbortMidRefresh()) {
+        r1 = await callOnce(sentTurn1, resumeId, priorTurns);
+      }
+
       if (shouldAbortMidRefresh()) {
         if (resumedExistingCli || !needFreshSession || recoveredFromResumeErr || r1?.session_id) markTouchedCliForRecovery();
-        return discardAsStale(compacted || recoveredFromResumeErr, false, r1?.usage || null);
+        return discardAsStale(compacted || recoveredFromResumeErr, false, totalUsage);
       }
 
       if (!r1.ok) {
@@ -3220,7 +3324,11 @@ export function createStrategy({
         const schedule = [30_000, 120_000, 300_000];
         const waitMs = ['login', 'limit'].includes(r1.error) ? 10 * 60_000 : schedule[Math.min(schedule.length - 1, streak - 1)];
         backoffUntil.set(pk, now() + waitMs);
-        writeLog({ world: frozen.world, member: frozen.member, sync, reasons: frozen.reasons, ok: false, error: r1.error, detail: r1.detail, ...(r1.detail_raw ? { detail_raw: r1.detail_raw } : {}), ms: now() - t0, usage: r1.usage || null });
+        writeLog({
+          world: frozen.world, member: frozen.member, sync, reasons: frozen.reasons, ok: false,
+          way, model, compacted: compacted || recoveredFromResumeErr,
+          error: r1.error, detail: r1.detail, ...(r1.detail_raw ? { detail_raw: r1.detail_raw } : {}), ms: now() - t0, usage: totalUsage,
+        });
         return { ok: false, error: r1.error, ms: now() - t0 };
       }
 
@@ -3231,22 +3339,13 @@ export function createStrategy({
         failStreaks.set(pk, streak);
         const schedule = [30_000, 120_000, 300_000];
         backoffUntil.set(pk, now() + schedule[Math.min(schedule.length - 1, streak - 1)]);
-        writeLog({ world: frozen.world, member: frozen.member, sync, reasons: frozen.reasons, ok: false, error: 'parse', ms: now() - t0, usage: r1.usage || null });
+        writeLog({
+          world: frozen.world, member: frozen.member, sync, reasons: frozen.reasons, ok: false,
+          way, model, compacted: compacted || recoveredFromResumeErr,
+          error: 'parse', ms: now() - t0, usage: totalUsage,
+        });
         return { ok: false, error: 'parse', ms: now() - t0 };
       }
-
-      const addUsage = (acc, u) => {
-        if (!u) return acc;
-        if (!acc) return { ...u };
-        const sumNullable = (a, b) => (typeof a === 'number' || typeof b === 'number' ? (Number(a) || 0) + (Number(b) || 0) : null);
-        return {
-          input: (acc.input || 0) + (u.input || 0),
-          cached: (acc.cached || 0) + (u.cached || 0),
-          cache_write: sumNullable(acc.cache_write, u.cache_write),
-          output: (acc.output || 0) + (u.output || 0),
-          reasoning: sumNullable(acc.reasoning, u.reasoning),
-        };
-      };
 
       const assistantTurn = (r) => ({
         role: 'assistant',
@@ -3310,8 +3409,6 @@ export function createStrategy({
         if (p.hasExplicitDirection) draftDirection = { has: true, val: p.direction };
         if (p.hasExplicitStanding) draftStanding = { has: true, val: p.standing };
       };
-      let totalUsage = r1.usage ? { ...r1.usage } : null;
-      let lastCliCost = typeof r1.usage?.cost_usd === 'number' ? r1.usage.cost_usd : null;
       let lookupUsed = false;
       const lookupRoundsLog = [];
 
@@ -3393,9 +3490,12 @@ export function createStrategy({
           break;
         }
 
-        const rNext = await callOnce(lookupTurn, cliSessionId, newTurns);
-        totalUsage = addUsage(totalUsage, rNext.usage);
-        if (typeof rNext.usage?.cost_usd === 'number') lastCliCost = rNext.usage.cost_usd;
+        let rNext = await callOnce(lookupTurn, cliSessionId, newTurns);
+        if (!rNext.ok && rNext.error === 'empty' && !shouldAbortMidRefresh()) {
+          // The CLI may have recorded the empty turn in the resumed session.
+          if (isCliWay(way)) cliDirty = true;
+          rNext = await callOnce(lookupTurn, cliSessionId, newTurns);
+        }
 
         if (shouldAbortMidRefresh()) {
           abortedMidLookup = true;
@@ -3415,8 +3515,6 @@ export function createStrategy({
             const effectiveWrapTurn = needInlineLookup ? `${lookupTurn}\n\n[마무리 안내]\n${wrapNotice}` : wrapNotice;
             if (isCliWay(way)) cliDirty = true;
             const rWrap = await callOnce(effectiveWrapTurn, cliSessionId, newTurns);
-            totalUsage = addUsage(totalUsage, rWrap.usage);
-            if (typeof rWrap.usage?.cost_usd === 'number') lastCliCost = rWrap.usage.cost_usd;
             if (shouldAbortMidRefresh()) {
               abortedMidLookup = true;
               if (isCliWay(way) && (rWrap.session_id || cliSessionId)) cliDirty = true;
@@ -3512,6 +3610,7 @@ export function createStrategy({
         const errCode = isQuotaOrAuth ? lastLookupFailErr : 'incomplete_lookup';
         writeLog({
           world: frozen.world, member: frozen.member, sync, reasons: frozen.reasons, ok: false, error: errCode,
+          way, model, compacted: compacted || recoveredFromResumeErr,
           ...(lastLookupFailErr && errCode !== lastLookupFailErr ? { cause_error: lastLookupFailErr } : {}),
           ...(lastLookupFailDetail ? { detail: lastLookupFailDetail } : {}),
           ...(lookupRoundsLog.length ? { lookup_rounds: lookupRoundsLog } : {}),
@@ -3885,7 +3984,6 @@ export function createStrategy({
           };
         }
 
-        const prevExchanges = Array.isArray(prevSession?.completed_exchanges) ? prevSession.completed_exchanges : [];
         const cleanedUserTurn = stripEphemeralStrategyBlocks(sentTurn1);
         const completedExchanges = finalAssistant
           ? [...prevExchanges, { user: cleanedUserTurn, assistant: finalAssistant }].slice(-4)
@@ -3924,7 +4022,7 @@ export function createStrategy({
           })
           : prevHubOutQueue;
         nextHubOut = nextHubOutQueue.length ? nextHubOutQueue : null;
-        const openOrdersSnap = extractOpenOrdersSnapshot(frozen.side, frozen.report, frozen.answeredIds);
+        const openOrdersSnap = extractOpenOrdersSnapshot(frozen.side, execReport, frozen.answeredIds);
 
         // Re-read latest durable state right before commit to block async death zero-clear races.
         const latestEns = store.ensureDurableState(frozen.world, frozen.member);
@@ -4188,8 +4286,19 @@ export function createStrategy({
           if (res?.ok && !res.stale && runGoalId) {
             justHandledSig = { goalId: runGoalId, kind: runSigKind };
           }
-          // If executeRefresh failed and entered backoff, keep `pending` intact so queued signals are evaluated after backoff expires.
-          if ((backoffUntil.get(pk) || 0) > now()) break;
+          if ((backoffUntil.get(pk) || 0) > now()) {
+            // Retry the failed trigger with the next report, preserving any newer queued input and signal.
+            if (!res?.ok && !isJobJoinStale(nextJob)) {
+              const retry = pending.get(pk) || { reasons: new Set(), latestInput: nextJob };
+              for (const reason of nextJob.reasons) retry.reasons.add(reason);
+              if (!retry.signalGoalId) {
+                retry.signalGoalId = runGoalId;
+                retry.signalKind = runSigKind;
+              }
+              pending.set(pk, retry);
+            }
+            break;
+          }
           const p = pending.get(pk);
           if (p) {
             pending.delete(pk);
@@ -4464,7 +4573,7 @@ export function createStrategy({
 
     // Called at the end of /v1/plan: buffers any host conversation, rejected plans, and blocked Surface searches for the
     // next Deep-Thought check, and schedules a non-blocking background refresh on initial no_brief, periodic, stalled_streak, down, or done/blocked signals.
-    afterPlan({ body, ctx, side = null, recallRounds = [], member, memberName, recvAt = now(), accepted, answer, strategySignal = null, stratId = null, watchLog = null }) {
+    afterPlan({ body, rawReport = null, ctx, side = null, recallRounds = [], member, memberName, recvAt = now(), accepted, answer, strategySignal = null, stratId = null, watchLog = null }) {
       const world = body?.world;
       if (!isOn(member) || !WORLD_RE.test(String(world || '')) || !isEntryReady(member)) return;
       const pk = `${world}/${member}`;
@@ -4743,15 +4852,12 @@ export function createStrategy({
 
       if (carriedLeftover) {
         if (carriedLeftover.reasons.has('down') && !reasons.includes('down')) reasons.push('down');
-        if (carriedLeftover.signalGoalId && curBrief?.id && carriedLeftover.signalGoalId === curBrief.id) {
-          for (const r of carriedLeftover.reasons) {
-            if (r.startsWith('signal_') && !reasons.some((x) => x.startsWith('signal_'))) {
-              reasons.push(r);
-              if (!sigGoalId) {
-                sigGoalId = carriedLeftover.signalGoalId;
-                sigKind = carriedLeftover.signalKind || null;
-              }
-            }
+        if (!sigGoalId && carriedLeftover.signalGoalId && carriedLeftover.signalGoalId === curBrief?.id) {
+          const reason = [...carriedLeftover.reasons].find((r) => r.startsWith(`signal_${carriedLeftover.signalKind}`));
+          if (reason) {
+            reasons.push(reason);
+            sigGoalId = carriedLeftover.signalGoalId;
+            sigKind = carriedLeftover.signalKind;
           }
         }
       }
@@ -4767,7 +4873,7 @@ export function createStrategy({
         : (loIn?.freshHostHit || null);
 
       const frozen = freezeStrategyInput({
-        ctx, side, game, itemNames, root, world, member, memberName, names, report, reportId: body.report_id, reportUnix: body.report_unix, recvAt,
+        ctx, side, game, itemNames, root, world, member, memberName, names, report: rawReport || report, reportId: body.report_id, reportUnix: body.report_unix, recvAt,
         reasons, answeredIds, recentHostSpeech: mergedTurnSpeech,
         turnHostRawTexts: mergedTurnRawHost,
         latestHostText: answeredHostText, latestHostAtSec: mergedHostAtSec, turnHostHit: mergedTurnHostHit,

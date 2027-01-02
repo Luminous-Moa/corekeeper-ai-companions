@@ -8,6 +8,7 @@ using System.Text;
 public sealed class FourZoneInput
 {
     public string Trigger = "";
+    public string BoatLine;
     public bool Slim;
     public long Unix;
     public float NowT;
@@ -24,6 +25,7 @@ public sealed class FourZoneInput
     public MeBodyFacts Me;
     public BagTidyDraft BagTidyDraft;
     public string BagLockText;
+    public string HotbarPinText;
     public IReadOnlyList<string> GearSets;   // a line per gear set (null or empty: the member has none)
     public Func<string, string> ChatNameOf;
     public Func<string, string> Esc;
@@ -1293,6 +1295,7 @@ public static class AIReportFourZone
         // retreat (conditional, omit when effective policy equals default).
         if (!string.IsNullOrEmpty(g?.RetreatSummary))
             parts.Add($"\"retreat\":\"{E(esc, g.RetreatSummary)}\"");
+        if (g?.Tactic != null) parts.Add("\"tactic\":" + PrecisionTacticJson.Surface(g.Tactic));
 
         // craft_needed (conditional, omit when empty).
         string craftNeeded = AIReportObs.CraftNeededText(input.Obs?.Prep);
@@ -1421,6 +1424,7 @@ public static class AIReportFourZone
         string combatFlee = input.Vitals != null ? AIReportVitals.CombatFleeLine(input.Vitals) : null;
         if (!string.IsNullOrEmpty(combatFlee))
             parts.Add($"\"combat_flee\":\"{E(esc, combatFlee)}\"");
+        if (!string.IsNullOrEmpty(input.BoatLine)) parts.Add($"\"boat\":\"{E(esc, input.BoatLine)}\"");
 
         string hungerNote = AIReportWorld.HungerNoteText(input.World);
         if (!string.IsNullOrEmpty(hungerNote))
@@ -1444,6 +1448,7 @@ public static class AIReportFourZone
         if (!string.IsNullOrEmpty(bagTidy)) parts.Add(bagTidy);
 
         parts.Add($"\"lock\":\"{E(esc, string.IsNullOrEmpty(input.BagLockText) ? AIBagLock.NoneText : input.BagLockText)}\"");
+        parts.Add($"\"hotbar\":\"{E(esc, string.IsNullOrEmpty(input.HotbarPinText) ? AIHotbarPin.NoneText : input.HotbarPinText)}\"");
 
         if (input.Vitals?.Losses != null && input.Vitals.Losses.Count > 0)
             parts.Add("\"lost_on_down\":" + AIReportVitals.LostOnDownJson(input.Vitals, esc));

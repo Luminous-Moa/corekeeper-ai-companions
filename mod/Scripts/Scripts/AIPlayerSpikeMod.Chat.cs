@@ -390,6 +390,26 @@ public partial class AIPlayerSpikeMod
         LogError($"chat file: {what} not written (logged once; the chat window and the other records go on)", e);
     }
 
+    private static bool CanRenderChatDirectly()
+    {
+        if (!_chatDirectTried)
+        {
+            _chatDirectTried = true;
+            try
+            {
+                const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.ExactBinding;
+                _allocChatText = typeof(ChatWindow).GetMethod("AllocPugText", flags, null,
+                    new[] { typeof(ChatWindow.MessageTextType), typeof(PugTextEffectMaxFade).MakeByRefType(), typeof(Transform) }, null);
+                _addChatText = typeof(ChatWindow).GetMethod("AddPugText", flags, null,
+                    new[] { typeof(ChatWindow.MessageTextType), typeof(PugText) }, null);
+                _chatInputActive = typeof(ChatWindow).GetField("textInputActive", flags);
+            }
+            catch (Exception) { return false; }
+        }
+        return _allocChatText?.ReturnType == typeof(PugText) && _addChatText?.ReturnType == typeof(void)
+            && _chatInputActive?.FieldType == typeof(bool);
+    }
+
     private static void FlushReplies()
     {
         while (_pendingReplies.Count > 0)
@@ -398,13 +418,40 @@ public partial class AIPlayerSpikeMod
             try
             {
                 var cw = Manager.ui != null ? Manager.ui.chatWindow : null;
-                if (_renderChatText == null) _renderChatText = AccessTools.Method(typeof(ChatWindow), "RenderText");
-                if (cw == null || _renderChatText == null)
+                if (cw == null)
                 {
-                    LogError($"chat reply not shown (chatWindow={(cw != null)}, RenderText={(_renderChatText != null)}): {msg}");
+                    LogError("chat reply not shown (no chat window): " + msg);
                     continue;
                 }
-                _renderChatText.Invoke(cw, new object[] { msg });
+                if (!CanRenderChatDirectly())
+                {
+                    if (!_chatDirectFallbackLogged)
+                    {
+                        _chatDirectFallbackLogged = true;
+                        LogInfo("chat reply: direct rendering unavailable, using ChatWindow.RenderText");
+                        _renderChatText = AccessTools.Method(typeof(ChatWindow), "RenderText", new[] { typeof(string) });
+                    }
+                    if (_renderChatText == null) LogError("chat reply not shown (no RenderText): " + msg);
+                    else _renderChatText.Invoke(cw, new object[] { msg });
+                    continue;
+                }
+
+                // Mirror ChatWindow.RenderText with its MESSAGE line sent through the mod's log queue.
+                Emit(AILogQueue.KLog, "MESSAGE: " + msg);
+                const ChatWindow.MessageTextType type = ChatWindow.MessageTextType.Received;
+                object[] args = { type, null, null };
+                var pugText = (PugText)_allocChatText.Invoke(cw, args);
+                if (pugText == null)
+                {
+                    LogError("chat reply not shown (AllocPugText returned null): " + msg);
+                    continue;
+                }
+                var fadeEffect = (PugTextEffectMaxFade)args[1];
+                pugText.Render(msg, false, false, true);
+                _addChatText.Invoke(cw, new object[] { type, pugText });
+                if (cw.messageTextParent != null && cw.messageTextParent.gameObject.activeSelf
+                    && !(bool)_chatInputActive.GetValue(cw) && fadeEffect != null)
+                    fadeEffect.FadeOut();
             }
             catch (Exception e)
             {

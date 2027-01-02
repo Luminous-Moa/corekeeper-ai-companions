@@ -76,6 +76,9 @@ public static partial class AIVitals
         public float _probeLogAt = -999f; public bool _probeOff, _evidenceErr;
         // 아군 화살 오인 (2026-11-12): LastDamageTakenTimeCD's tick as read at the last drop (-1: none yet), and the once-only
         // log of a failed read of the game's damage record
+        public AIObservation _combatObservation;
+        public HurtEvidence _combatEvidence;
+        public int _combatEvidenceFrame = -1;
         public long _lastDmgTick = -1; public bool _recordErr;
         // 실기 D9: the bag at the last sample alive, the down waiting for its stand-up, and the losses not got back
         public Dictionary<ObjectID, int> _bagAlive;
@@ -88,7 +91,6 @@ public static partial class AIVitals
         public readonly List<GraveAsk> Asks = new List<GraveAsk>();   // 무덤 도움 요청 ((라) 2026-11-16, Core/AIGraveAsk): this connection's
         public int _hpSeen = -1, BurnDotNow;
         public float _hpSince;
-        public readonly List<TileCD> _floorLayers = new List<TileCD>(8);
     }
     private static State StateOf(AIAgent a) => a.Get<State>(AISlot.Vitals);
     private static State S => StateOf(AIAgent.Cur);
@@ -212,6 +214,7 @@ public static partial class AIVitals
     {
         _hist.Clear(); _down = false; _prevHp = -1; Downs = 0; _choices.Clear(); S.BurnDotNow = 0;
         S._hits.Clear(); S._blasts.Clear(); S._expNear.Clear(); S._lastDown = null; S._evidenceErr = false;
+        S._combatObservation = null; S._combatEvidence = null; S._combatEvidenceFrame = -1;
         S._lastDmgTick = -1; S._recordErr = false;
         S._bagAlive = null; S._gravesAlive = null; S._downLoss = null; S.Losses.Clear(); S.Graves.Clear();
         int askEnded = AIGraveAsk.Close(S.Asks, AIGraveAsk.StSessionEnd);   // 무덤 도움 요청: the connection ends, its open requests close
@@ -567,7 +570,8 @@ public static partial class AIVitals
         HurtHit hit = null;   // 쓰러진 원인: this frame's drop with what did it (null: no drop)
         if (lost > 0)
         {
-            var o = AIObservation.Take(server, player, false);
+            var o = S._combatEvidenceFrame == Time.frameCount && S._combatObservation != null
+                ? S._combatObservation : AIObservation.Take(server, player, false);
             // 쓰러진 원인 (2026-11-11): every drop is put on what did it — an explosion, an enemy that targets the AI
             // within reach, a condition, a projectile — whether or not an enemy is in view (the down sums them)
             hit = NoteHit(server, player, pos, now, o, lost, _prevHp, h.health, hunger, prevMax, maxC);
@@ -587,7 +591,9 @@ public static partial class AIVitals
             // 전투-동료보호 (AITakenFacts.Credit): only an enemy of one kind that targets this AI gets the drop, and only when
             // nothing else explains it (live run 3: two drops of 1 near a Caveling became "약 1/번"; review G2: a shot)
             // 아군 화살 오인 (2026-11-12): not when the game's record put the drop on another enemy kind
-            if (near.Count > 0 && near.TrueForAll(e => e.id == near[0].id) && AITakenFacts.Credit(1, near.Exists(e => TargetsMeSafe(server, e.entity, player)), HitFromElsewhere(server, player, pos, o, near[0]))
+            bool confirmedAttacker = AIDownCause.ConfirmedAttacker(hit);
+            if (near.Count > 0 && near.TrueForAll(e => e.id == near[0].id)
+                && (confirmedAttacker || AITakenFacts.Credit(1, near.Exists(e => TargetsMeSafe(server, e.entity, player)), HitFromElsewhere(server, player, pos, o, near[0])))
                 && AIDownCause.TakenMayCredit(hit, near[0].id.ToString()))
             {
                 _taken.TryGetValue(near[0].id, out var t);
@@ -633,6 +639,7 @@ public static partial class AIVitals
             AIPlanner.OnBackUp(server, player);
         }
         _prevHp = h.health;
+        S._combatObservation = null; S._combatEvidence = null;
 
         if (now - _lastSample < 0.5f) return;
         _lastSample = now;
@@ -716,9 +723,21 @@ public static partial class AIVitals
         catch (Exception e) { AIPlayerSpikeMod.LogError("vitals: explosive wall watch failed", e); }
     }
 
+    // Combat sense runs before the vitals tick. Share the evidence so both see the same damage record.
+    internal static bool EnvironmentalDrop(World server, Entity player, float3 pos, float now, int hp, int drop)
+    {
+        if (drop <= 0) return false;
+        var st = S; var em = server.EntityManager;
+        int hunger = em.HasComponent<HungerCD>(player) ? em.GetComponentData<HungerCD>(player).hunger : -1;
+        var obs = AIObservation.Take(server, player, false); var ev = Evidence(server, player, pos, now, obs, hunger);
+        st._combatObservation = obs; st._combatEvidence = ev; st._combatEvidenceFrame = Time.frameCount;
+        return AIDownCause.EnvironmentalDrop(AIDownCause.Preview(st._hits, st._blasts, ev, pos.x, pos.z, now, drop, hp + drop, hp), ev.DamageFloorHere);
+    }
+
     // What was around the AI at this frame's health drop (read only at a drop).
     private static HurtEvidence Evidence(World server, Entity player, float3 pos, float now, AIObservation o, int hunger)
     {
+        if (S._combatEvidenceFrame == Time.frameCount && S._combatEvidence != null) return S._combatEvidence;
         var ev = new HurtEvidence { Hunger = hunger };
         try
         {
@@ -770,6 +789,7 @@ public static partial class AIVitals
                     if (cd.value > ev.DotValue) ev.DotValue = cd.value;
                 }
             }
+            ev.DamageFloorName = DamageFloorNear(server, pos, out ev.DamageFloorHere, out ev.DamageFloorConditionId, out ev.DamageFloorTickDmg);
             // 아군 화살 오인 (2026-11-12): a player's shot is left out while PvP is off (AIShots; unread owner/faction/PvP: kept)
             int pvp = PvpOn(em);
             foreach (var s in ShotsNear(em, pos, player, 16)) AIShots.Add(ev, s.shot, pvp);
@@ -829,7 +849,7 @@ public static partial class AIVitals
         if (a == Entity.Null) { r.Kind = "none"; return r; }
         if (a == player) { r.Kind = "self"; r.Name = "나"; return r; }
         if (!em.Exists(a)) { r.Kind = "gone"; r.Name = "사라짐"; return r; }
-        if (viaShot && em.HasComponent<ProjectileCD>(a) && em.HasComponent<OwnerReferenceCD>(a))
+        if (viaShot && em.HasComponent<OwnerReferenceCD>(a) && (em.HasComponent<ProjectileCD>(a) || (!em.HasComponent<EnemyCD>(a) && (em.HasComponent<MortarProjectileCD>(a) || em.HasComponent<ExplosionCD>(a) || em.HasComponent<AttackContinuouslyCD>(a)))))
         {
             var o = em.GetComponentData<OwnerReferenceCD>(a).owner;
             if (o != Entity.Null && o != a && em.Exists(o)) return AttackerOf(em, o, player, pos, tick, false);
@@ -909,38 +929,27 @@ public static partial class AIVitals
         catch (Exception e) { if (!S._recordErr) { S._recordErr = true; AIPlayerSpikeMod.LogError("vitals: damage tick read failed", e); } return true; }
     }
 
-    private static string DamageFloorAt(AITileReader tr, int2 t, List<TileCD> layers)
+    private static bool ReadDamageFloorAt(AITileReader tr, int2 t, out int condId, out int tickDmg, out string label)
     {
-        layers.Clear(); tr.Read(t, out _, layers);
-        for (int i = 0; i < layers.Count; i++)
-        {
-            int tt = (int)layers[i].tileType, ts = layers[i].tileset;
-            if (!AIHazardStep.IsDamageFloor(tt, ts)) continue;
-            if (AIGameFacts.StepEffects(tt, ts, out var eff) && eff != null)
-                for (int j = 0; j < eff.Count; j++)
-                {
-                    if (eff[j].conditionId == AIHazardStep.AcidDamageConditionId) return "산성 바닥";
-                    if (eff[j].conditionId == AIHazardStep.BurningConditionId) return "화염 바닥";
-                }
-            return "위험 바닥";
-        }
-        return "";
+        condId = 0; tickDmg = 0; label = "";
+        if (!AIContinuousHazard.TryReadTileDamageFloorKind(tr, t.x, t.y, out string kind, out tickDmg)) return false;
+        condId = kind == "acid" ? AIHazardStep.AcidDamageConditionId : kind == "lava" ? AIHazardStep.BurningConditionId : 0;
+        label = kind == "acid" ? "산성 바닥" : kind == "lava" ? "화염 바닥" : "위험 바닥"; return true;
     }
-
-    private static string DamageFloorNear(World server, float3 pos)
+    private static string DamageFloorNear(World server, float3 pos, out bool here, out int condId, out int tickDmg)
     {
-        try
-        {
+        here = false; condId = 0; tickDmg = 0;
+        try {
             var tr = new AITileReader(server); if (!tr.Ok) return "";
-            int2 c = AIBody.TileOf(pos); var layers = S._floorLayers;
-            string here = DamageFloorAt(tr, c, layers); if (here != "") return here;
-            for (int dy = -1; dy <= 1; dy++)
-                for (int dx = -1; dx <= 1; dx++)
-                    if (dx != 0 || dy != 0) { string adj = DamageFloorAt(tr, new int2(c.x + dx, c.y + dy), layers); if (adj != "") return adj + "(인접)"; }
+            int2 c = AIBody.TileOf(pos);
+            if (ReadDamageFloorAt(tr, c, out condId, out tickDmg, out string h)) { here = true; return h; }
+            for (int dy = -1; dy <= 1; dy++) for (int dx = -1; dx <= 1; dx++)
+                if ((dx != 0 || dy != 0) && ReadDamageFloorAt(tr, new int2(c.x + dx, c.y + dy), out condId, out tickDmg, out string adj)) return adj;
             return "";
-        }
-        catch { return ""; }
+        } catch { return ""; }
     }
+    private static string DamageFloorNear(World server, float3 pos)
+    { string f = DamageFloorNear(server, pos, out bool here, out _, out _); return f == "" ? "" : (here ? f : f + "(인접)"); }
 
     // One health drop on record, with the probe line of what the game itself kept of it. Which gone wall it may be put
     // on, whether that mark is used, and whether it follows the drop before it: AIDownCause.Note (Unity-free, tested).
@@ -1079,6 +1088,7 @@ public static partial class AIVitals
     private static bool HitFromElsewhere(World server, Entity player, float3 pos, AIObservation o, SeenEnemy nearOne)
     {
         if (DamageOverTimeOn(server, player)) return true;
+        if (DamageFloorNear(server, pos, out bool onFloor, out _, out _) != "" && onFloor) return true;
         try
         {
             var em = server.EntityManager;
@@ -1105,7 +1115,7 @@ public static partial class AIVitals
         }
         catch (Exception) { return true; }
     }
-    internal static bool IsDot(string n) => n == "Poisoned" || n == "Burning" || n == "AuraBurning" || n.EndsWith("DamageOverTime") && !n.Contains("Immune") && !n.Contains("Apply");
+    internal static bool IsDot(string n) => n == "AcidDamage" || n == "Poisoned" || n == "Burning" || n == "AuraBurning" || n.EndsWith("DamageOverTime") && !n.Contains("Immune") && !n.Contains("Apply");
 
     private static string HurtWhy(World server, Entity player, float3 pos)
     {
@@ -1334,15 +1344,12 @@ public static class AIItems
         for (int i = 0; i < buf.Length; i++) if (buf[i].objectID == id && buf[i].variation == variation && AIInventory.Can(server, player, i, SlotAct.Whole)) { at = i; break; }
         if (at < 0) return -1;
         if (at < 10) return at;
-        int hot = -1;
-        for (int i = 0; i < 10 && i < buf.Length; i++) if (buf[i].objectID == ObjectID.None) { hot = i; break; }
-        if (hot < 0)
+        int hot = AIHotbarPinGame.WorkSlot(server, player, buf);
+        if (hot < 0 && AIHotbarPinGame.TryBorrowHotbarSlot(server, player, buf, at, -1, -1,
+            AIBody.HeldHotbarSlot(em, player), true, "items-to-hotbar", out int borrowed))
         {
-            for (int i = 9; i >= 0; i--)
-            {
-                ObjectInfo info = PugDatabase.GetObjectInfo(buf[i].objectID, buf[i].variation);
-                if (info == null || (info.objectType != ObjectType.MiningPick && info.objectType != ObjectType.MeleeWeapon)) { hot = i; break; }
-            }
+            swap = $"borrowed hotbar slot {borrowed} for bag slot {at}";
+            return borrowed;
         }
         if (hot < 0) return -1;
         var a = buf[hot]; var b = buf[at];

@@ -59,12 +59,14 @@ internal sealed class ReportFacts
     public bool CanRecoverGrave;
     public List<PlaceBossFact> BossPlaces;
     public List<string> HuntTargets;
+    public List<string> TacticCodes;
     public bool CanSleep;   // can_do.sleep: a visible bed that is mine or free (AIBed.SleepBed)
     public bool CanExplore = true;
     public string ExploreNote = "";
     public BagTidyDraft BagTidyDraft;
     public IReadOnlyList<AvoidZone> AvoidZones;
     public string BagLockText;
+    public string HotbarPinText;
     public List<string> GearSets;   // a line per gear set (null: none)
     public MemoryFacts MemoryCounts;
     public List<AICraft.Station> Near;
@@ -142,6 +144,7 @@ internal sealed class ReportFacts
     public DeepGearFacts DeepGear;
     public GearCalcFacts GearCalc;
     public ReportStockFacts Stock;
+    public string BoatLine;
     public bool HasBossCombat;
     public BossCombatStatus BossCombat;
     public float BossCombatResetRadius;
@@ -210,6 +213,7 @@ internal static class AIReportGather
         F.OTiles = AIObservation.Take(server, player, true);
         F.O = F.OTiles.WithoutTiles();
         F.InvAll = AIBody.InventoryCounts(server, player);
+        F.BoatLine = AIBoat.BodyBoatLine(server, player);
         var bagItems = new List<(string Item, int Count)>();
         foreach (var kv in AIBody.MainCounts(server, player)) bagItems.Add((kv.Key.ToString(), kv.Value));
         var (bagFree, bagTotal) = AIBody.MainBagSlots(server, player);
@@ -275,6 +279,7 @@ internal static class AIReportGather
         AIVitals.SettleAsks(F.Unix);
         F.AvoidZones = AIPlanner.AvoidZonesNow();
         F.BagLockText = AIPlanner.BagLockText();
+        F.HotbarPinText = AIPlanner.HotbarPinText();
         F.GearSets = AIGearSets.ReportLines(server, player);
         F.MemoryCounts = AIMemory.CaptureReportCounts();
         Lap.Mark("rg.me");
@@ -286,7 +291,7 @@ internal static class AIReportGather
         F.BaseGone = AIFacilityBook.ReportLines(server);
         F.Farm = AIFarm.Take(server, player, AIBody.Pos(server, player));
         F.FarmLastSeen = AIFarmPlotBook.LastSeen(F.Farm, F.NowT);
-        F.CanFarmWhy = AIFarm.CanFarm(F.Farm);   // can_do.farm: CanFarm notes the farm worker waiting on the widening (AIBasePlan.FarmWidenLine)
+        F.CanFarmWhy = AIFarm.CanFarm(F.Farm, toolFacts: false);   // can_do uses only nullness; still note a worker waiting for widening
         F.BagFood = AIFood.InBag(server, player);
         F.CookSnap = AICook.CaptureReport(server, player, F.InvAll, F.BagFood.Count, F.O.hunger, F.Unix);
         try { F.Stations = AISmelt.KnownStations(server, player, record: true, reuseBaseFresh: true); }   // can_do.smelt and smelt_stations read it
@@ -325,6 +330,7 @@ internal static class AIReportGather
             F.CanExplore = true;
             F.ExploreNote = "";
         }
+        F.TacticCodes = AIBrain.GatherCanDoTacticCodes(server, player, F.NowT);
         Lap.Mark("rg.cando");
         F.SentChestHostGen = S._chestHostGen;
         AIShare.ChestSortTeamPrep(server, S.ChestHostEvent);
@@ -418,7 +424,7 @@ internal static class AIReportGather
         string meId = AIAgent.Cur?.Id ?? "";
         F.FarmFixNotes = AIBasePlan.FarmFixNotesTake(meId);
         F.FarmFixNotesTaken = F.FarmFixNotes != null && F.FarmFixNotes.Count > 0;
-        F.FarmPlanText = AIBasePlan.FarmReportText(server);
+        F.FarmPlanText = AIBasePlan.FarmReportText(server, player);
         F.FarmDeep = AIBasePlan.On ? AIBasePlan.FarmDeepStatus() : null;
         F.HubPolicy = AIHubPolicyGame.CaptureWorldFacts(server);
         F.FarmWaterKnown = AIFarm.KnownWaterCount;

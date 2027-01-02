@@ -260,7 +260,7 @@ public static class AICombatBody
         o.Gate = gate; o.NextTell = next; o.Lead = lead; o.NextSrc = foeNotOnMe ? "notTargetingMe" : src; o.GateOpen = open; o.ShotWhy = why;
         m.Approaching = false;
         if (why == "") { Set(m, CombatBodyState.Strike, i.Now); o.Primary = true; }
-        else if (why == "far" && i.ApproachFar && !i.NoStrike && !i.NoApproach) { Set(m, CombatBodyState.Approach, i.Now); o.MoveX = ux; o.MoveY = uy; }
+        else if ((why == "far" || (why == "line" && d > max)) && i.ApproachFar && !i.NoStrike && !i.NoApproach) { Set(m, CombatBodyState.Approach, i.Now); o.MoveX = ux; o.MoveY = uy; }
         else if (why == "keep")
         {
             // design-2c 5.3: inside KeepMin of a slow enemy — walk away (the dodge's choice of way); none runs CornerRun → cornered

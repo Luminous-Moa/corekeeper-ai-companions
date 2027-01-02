@@ -60,6 +60,7 @@ public static partial class AIPlaces
             case "station":
             case "chest":
             case "pot": return stationRange;
+            case "warp": return AIWarpRules.UnlockRadius;
             case "boss": return 10f;
             default: return 1.5f;
         }
@@ -81,25 +82,33 @@ public static partial class AIPlaces
         }
     }
 
+    public static bool WarpArrived(bool requireWarpUnlock, int liveAmount, float distance)
+        => liveAmount >= 0 && distance <= AIWarpRules.UnlockRadius && (!requireWarpUnlock || liveAmount >= AIWarpRules.ChargeFull);
+
     public static GoalTargetVerdict EvaluateGotoTarget(
         bool parsed, string parseErr, PlaceRef r,
         bool resolved, string resolveErr, bool definiteLoss, bool itemValid,
         bool arrivedResolved, float distResolved, int resolvedCenterX, int resolvedCenterY, string labelResolved, bool rangeArrivedExtra,
-        bool hasFallbackPos, float distToFallback, float minStandDist, float fallbackArriveR, string fallbackLabel)
+        bool hasFallbackPos, float distToFallback, float minStandDist, float fallbackArriveR, string fallbackLabel,
+        bool requireWarpUnlock = false, int liveAmount = -1, string warpNote = "")
     {
         if (!parsed || r == null)
             return GoalTargetVerdict.Lost(string.IsNullOrEmpty(parseErr) ? "목적지 형식을 읽을 수 없음" : parseErr, StepWhy.WrongWhere, "");
 
         if (resolved)
         {
-            if (arrivedResolved)
+            if (r.Kind == "warp" && WarpArrived(requireWarpUnlock, liveAmount, distResolved))
+                return GoalTargetVerdict.Arrived($"{labelResolved} 도착(" + (string.IsNullOrEmpty(warpNote) ? $"{distResolved:F1}칸" : warpNote) + ")");
+            if (arrivedResolved && r.Kind != "warp")
                 return GoalTargetVerdict.Arrived(rangeArrivedExtra
                     ? AIFarDest.RangeDoneText(labelResolved, distResolved)
                     : $"{labelResolved} 도착({distResolved:F1}칸)");
             return GoalTargetVerdict.Valid(resolvedCenterX, resolvedCenterY, labelResolved);
         }
 
-        if (hasFallbackPos && itemValid && ArrivedAt(distToFallback, fallbackArriveR, minStandDist))
+        if (hasFallbackPos && itemValid && (r.Kind == "warp"
+            ? WarpArrived(requireWarpUnlock, liveAmount, distToFallback)
+            : ArrivedAt(distToFallback, fallbackArriveR, minStandDist)))
         {
             string label = string.IsNullOrEmpty(fallbackLabel) ? FallbackTargetLabel(r) : fallbackLabel;
             return GoalTargetVerdict.Arrived($"{label} 도착({distToFallback:F1}칸)");

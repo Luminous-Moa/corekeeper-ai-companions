@@ -815,6 +815,7 @@ VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(member_id, coord_sys, cell_size, cx,
         if (raw == "sort_chest") return "sortchest";
         if (raw == "recover_grave") return "grave";
         if (raw == "maintain") return "maintenance";
+        if (raw == "clear_floor") return "clearfloor";
         return raw;
     }
 

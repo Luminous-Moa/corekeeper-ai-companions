@@ -41,6 +41,17 @@ public static partial class AIInventory
     private static State S { get { var a = AIAgent.Cur; if (!States.TryGetValue(a, out var s)) States[a] = s = new State(); return s; } }
     public static void Reset() { States.Remove(AIAgent.Cur); InventorySkill.ClearSpotMemo(); }   // the give's failed spots go with the world
 
+    internal static int SlotLookTurn => S.look.Turn;
+
+    internal static IEnumerable<int> StoreCarriedSlots(World world, Entity player)
+    {
+        var pouches = new List<int>();
+        foreach (var pouch in Pouches(world, player))
+            for (int i = pouch.start; i < pouch.end; i++) pouches.Add(i);
+        return AIHotbarPin.StoreSlotOrder(MainEnd(world, player), AIHotbarPinGame.ProtectedMask(world, player),
+            pouches, MainStart(world, player));
+    }
+
     public static bool OwnsGoal(AIGoal g) => g != null && (g.kind == GoalKind.Equip || g.kind == GoalKind.Unequip || g.kind == GoalKind.Hold || g.kind == GoalKind.Take || g.kind == GoalKind.Drop || g.kind == GoalKind.Give || g.kind == GoalKind.Use || g.kind == GoalKind.Store && (g.item != ObjectID.None || g.count > 0 || g.keep >= 0 || g.slot >= 0 || !string.IsNullOrEmpty(g.where)));
     public static void GoalSet(World world, Entity player, AIGoal g)
     {
@@ -61,8 +72,7 @@ public static partial class AIInventory
         var s = S;
         if (!ReferenceEquals(s.goal, g)) return;
         s.movedOther = math.max(s.movedOther, done);
-        int target = math.max(1, g.count);
-        s.done = s.moved >= target;
+        s.done = AIInventoryRules.UseGoalMet(g.item == ObjectID.RecallIdol, g.count, s.moved);
     }
     internal static bool DropUnconfirmed(PlanStep step) => S.drop?.Owns(step) == true && S.drop.Unconfirmed;
     internal static InventoryDropProgress DropFor(AIGoal g)
@@ -219,14 +229,19 @@ public static partial class AIInventory
         foreach (int n in hot) if (NamedHoldSlot(item, n) && (allowed == null || allowed(n))) return n;
         foreach (int h in hot) if ((allowed == null || allowed(h)) && Read(world, player, h, out var x) && x.objectID == ObjectID.None) return h;
         int held = HeldSlot(world, player);
+        int mask = AIHotbarPinGame.ProtectedMask(world, player);
+        int best = -1, bestRank = int.MaxValue;
         for (int k = hot.Count - 1; k >= 0; k--)
         {
             int h = hot[k];
             if (h == held || allowed != null && !allowed(h) || !Read(world, player, h, out var x)) continue;
             var info = Info(x);
-            if (info == null || !AIHandCapabilities.IsHandTool(info.objectType.ToString(), x.objectID.ToString()) && !AIHandCapabilities.IsGearKind(info.objectType.ToString())) return h;
+            if (info != null && (AIHandCapabilities.IsHandTool(info.objectType.ToString(), x.objectID.ToString())
+                || AIHandCapabilities.IsGearKind(info.objectType.ToString()))) continue;
+            int rank = AIHotbarPin.HoldHotbarRank(false, (mask & (1 << h)) != 0);
+            if (rank < bestRank) { best = h; bestRank = rank; }
         }
-        return -1;
+        return best;
     }
     // The combat hand takes precedence only during combat.
     private static Hand WeaponHand() => S.combatOn ? (S.combatWeapon ?? S.weapon) : S.weapon;
@@ -254,6 +269,7 @@ public static partial class AIInventory
         int start = MainStart(world, player), end = MainEnd(world, player);
         if (!own || g.kind == GoalKind.Equip || g.kind == GoalKind.Hold)
         {
+            int holdMask = -1;
             for (int i = start; i < end; i++)
             {
                 if (!Read(world, player, i, out var a) || a.objectID == ObjectID.None) continue;
@@ -276,7 +292,15 @@ public static partial class AIInventory
                     else
                     {
                         for (int h = start; h < math.min(10, end); h++) if (Read(world, player, h, out var v) && v.objectID == ObjectID.None) targets.Add(h);
-                        if (targets.Count == 0) for (int h = start; h < math.min(10, end); h++) targets.Add(h);
+                        if (targets.Count == 0)
+                        {
+                            if (holdMask < 0) holdMask = AIHotbarPinGame.ProtectedMask(world, player);
+                            for (int rank = 1; rank <= 2; rank++)
+                                for (int h = start; h < math.min(10, end); h++)
+                                    if (AIHotbarPin.HoldHotbarRank(false, (holdMask & (1 << h)) != 0) == rank
+                                        && Read(world, player, h, out var dest)
+                                        && !AIHandCapabilities.IsGearKind(Info(dest)?.objectType.ToString())) targets.Add(h);
+                        }
                     }
                     foreach (int h in targets)
                     {
@@ -397,7 +421,7 @@ public static partial class AIInventory
             }
             return result;
         }
-        foreach (int slot in CarriedSlots(world, player))
+        foreach (int slot in StoreCarriedSlots(world, player))
         {
             if (!Read(world, player, slot, out var item) || item.objectID == ObjectID.None || wanted != ObjectID.None && item.objectID != wanted || selection.Slot >= 0 && selection.Slot != slot) continue;
             // 검수 1 F8 (2026-11-10): the storage rules of the bound path — an unnamed store only of what AIBase.BareStoreTakes says, and the
@@ -695,6 +719,7 @@ public static partial class AIInventory
     // summoning idol (ScannerCD) are consumed when they work (Casting.cs Scan / SummonEntity make ScanRequestCD
     // consumeItemFromInventory = true; PugScanServerSystem.cs:243-253 and 793-803 take one).
     internal static bool CastWithoutConsuming(World world, ContainedObjectsBuffer item) => item.objectID == ObjectID.Leash;
+    internal static bool RecallIdolItem(ContainedObjectsBuffer item) => item.objectID == ObjectID.RecallIdol;
     internal static bool ScanItem(World world, ContainedObjectsBuffer item)
     {
         var prefab = Prefab(world, item); var em = world.EntityManager;
@@ -889,7 +914,10 @@ public static partial class AIInventory
             Entity source = storing ? player : chest.entity, target = storing ? chest.entity : player;
             int start = storing ? MainStart(world, player) : ci[0].startIndex;
             int end = storing ? MainEnd(world, player) : ci[0].startIndex + ci[0].size;
-            for (int i = start; i < end; i++)
+            IEnumerable<int> slots = storing && g.slot < 0
+                ? AIHotbarPin.StoreSlotOrder(end, AIHotbarPinGame.ProtectedMask(world, player), start: start)
+                : System.Linq.Enumerable.Range(start, math.max(0, end - start));
+            foreach (int i in slots)
             {
                 if ((g.slot >= 0 && g.slot != (storing ? i : i - start)) || !Read(world, source, i, out var item) || item.objectID == ObjectID.None || (g.item != ObjectID.None && item.objectID != g.item)) continue;
                 if (storing && g.item == ObjectID.None && g.slot < 0 && !AIBase.BareStoreTakes(world, item.objectID, item.variation)) continue;
@@ -975,13 +1003,13 @@ public static partial class AIInventory
             var info = Info(item);
             if (!UseKind(info)) continue;
             usable = true;
-            bool singleAttempt = info.objectType == ObjectType.Instrument || CastWithoutConsuming(world, item) || ScanItem(world, item);
-            int want = singleAttempt ? 1 : math.min(rem, math.max(1, Quantity(item)));
+            bool singleAttempt = RecallIdolItem(item) || info.objectType == ObjectType.Instrument || CastWithoutConsuming(world, item) || ScanItem(world, item);
+            int want = AIInventoryRules.UseAttempts(singleAttempt, rem, Quantity(item));
             AIInventoryMove best = null; int bestRank = int.MaxValue;
             foreach (var move in MenuMoves(world, player, player, from, "use", Entity.Null, Entity.Null, "", want))
             {
                 if (move.goal == null) continue;
-                int rank = UseHotbarMoveRank(move);
+                int rank = UseHotbarMoveRank(world, player, move);
                 if (rank < bestRank) { best = move; bestRank = rank; }
             }
             if (best != null) { why = null; return MenuCandidate(best); }
@@ -1044,12 +1072,22 @@ public static partial class AIInventory
         return found ? null : "지정한 물품이 현재 요청한 가방/장비 슬롯에 없음";
     }
 
+    internal static Func<World, Entity, bool> RidingBoat;
+    internal static bool BoatUseBlocked(World world, Entity player, AIInventoryMove m)
+    {
+        if (m?.mode != "use" || RidingBoat?.Invoke(world, player) != true) return false;
+        var id = m.beforeFrom.objectID;
+        var info = PugDatabase.GetObjectInfo(id, m.beforeFrom.variation);
+        return !AIBoatRules.CanUseInBoat(id.ToString()) || !AIBoatRules.CanUseInBoat(info?.objectType.ToString());
+    }
+
     public static string Stale(World world, Entity player, AIInventoryMove m) => StaleFact(world, player, m)?.Text;
     public static FailureReasonFact? StaleFact(World world, Entity player, AIInventoryMove m) => StaleFact(world, player, m, out _);
     internal static FailureReasonFact? StaleFact(World world, Entity player, AIInventoryMove m, out ErrandFailKind kind)
     {
         kind = ErrandFailKind.Other;
         if (m == null) return FailureReasonFact.Fixed("물품 선택 없음");
+        if (BoatUseBlocked(world, player, m)) return FailureReasonFact.Fixed("보트 탑승 중 사용할 수 없는 물품");
         if (m.goal != null && !ReferenceEquals(m.goal, AIGoals.Goal)) return FailureReasonFact.Fixed("이 물품 선택의 원래 목표가 이미 바뀜");
         if (Errand(m.mode)) return ErrandStaleFact(world, player, m, out kind);
         if (m.mode == "take" && m.goal?.kind == GoalKind.Take && !CurrentTake(world, player, m, m.goal))
@@ -1404,7 +1442,7 @@ public sealed partial class InventorySkill : AISkill, ILifeResult
     public bool ErrandUnseen { get; private set; }
     public bool SortRequested { get; private set; }
     public bool SortTimedOut { get; private set; }
-    public bool DirectUnconfirmed => SortTimedOut && MoveGoalKind == GoalKind.SortChest;
+    public bool DirectUnconfirmed => _recallConsumed && !DirectUseEarlyDone || SortTimedOut && MoveGoalKind == GoalKind.SortChest;
     internal bool BulkSent => _sent && _move != null && AIInventoryBulk.Owns(_move.mode); internal bool BulkTimedOut { get; private set; }
     internal void RebindErrandGoal(AIGoal g) { if (_move == null || !AIInventory.Errand(_move.mode)) return; _move.goal = g; if (_errandGoal != null) _errandGoal = g; }
     private readonly AIInventoryMove _move;
@@ -1457,6 +1495,7 @@ public sealed partial class InventorySkill : AISkill, ILifeResult
     public override BodyInput Tick(World world, Entity player, float now)
     {
         _pressSlot = -1;
+        if (AIInventory.BoatUseBlocked(world, player, _move)) return Finish(SkillStatus.Failed, "보트 탑승 중 사용할 수 없는 물품");
         if (!_sent && _move.mode == "take" && _move.goal?.kind == GoalKind.Take && !AIInventory.CurrentTake(world, player, _move, _move.goal))
             return Finish(SkillStatus.Cancelled, "꺼내기 목표가 바뀌어 전송 중단");
         if (_move.mode == "inspect") return InspectTick(world, player, now);
@@ -1998,6 +2037,11 @@ public sealed partial class InventorySkill : AISkill, ILifeResult
         }
         if (!_sent)
         {
+            if (_move.mode == "store" && !AIHotbarPinGame.RefreshStoreMove(world, player, _move))
+            {
+                ErrandFail = ErrandFailKind.NoItem;
+                return Finish(SkillStatus.Failed, "남길 수량이 바뀌어 보관할 수량이 줄어듦");
+            }
             var stale = AIInventory.StaleFact(world, player, _move, out var kind);
             if (stale.HasValue) { ErrandFail = kind; return Finish(SkillStatus.Failed, stale.Value); }
             var em = world.EntityManager; var inventory = em.GetBuffer<InventoryBuffer>(_move.toEntity, true);

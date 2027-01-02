@@ -4,15 +4,16 @@ using System.Text;
 
 public static class AIMapWhy
 {
-    public const byte Unknown = 0, Object = 1, Critter = 2, Wall = 3, Root = 4, Lava = 5, Water = 6, Pit = 7, Other = 8, Walk = 9, ImmuneWall = 10;
-    public const byte MaxCode = ImmuneWall;
+    public const byte Unknown = 0, Object = 1, Critter = 2, Wall = 3, Root = 4, Lava = 5, Water = 6, Pit = 7, Other = 8, Walk = 9, ImmuneWall = 10, SeaWater = 11;
+    public const byte MaxCode = SeaWater;
+    public const int SeaTileset = 10;
     public const string ImmuneWallReason = "게임 보호(피해 면역) 벽이라 채굴 불가";
     public const int LavaTileset = 3;
     public const char WaterOverGroundChar = '~';
     public const byte UnknownTileset = 255;
     public const int MaxEncodedTileset = 90;
     public const char UnknownTilesetChar = '.';
-    const string Letters = "?OCXRLWPG.I";
+    const string Letters = "?OCXRLWPG.IS";
     static readonly string TilesetAlphabet = BuildTilesetAlphabet();
     static readonly byte[] TilesetDecodeTable = BuildTilesetDecodeTable(TilesetAlphabet);
 
@@ -36,12 +37,12 @@ public static class AIMapWhy
     }
 
     /// <summary>Classifies why a blocked tile is blocked from the object state and tile layers.</summary>
-    public static byte Classify(bool objectThere, bool hasWall, bool hasRoot, bool topWater, int topTileset, bool topPit, bool hasImmune = false)
+    public static byte Classify(bool objectThere, bool hasWall, bool hasRoot, bool topWater, int topTileset, bool topPit, bool hasImmune = false, bool isSeaBiome = false)
     {
         if (objectThere) return Object;
         if (hasWall) return hasImmune ? ImmuneWall : Wall;
         if (hasRoot) return Root;
-        if (topWater) return topTileset == LavaTileset ? Lava : Water;
+        if (topWater) return topTileset == LavaTileset ? Lava : topTileset == SeaTileset || isSeaBiome ? SeaWater : Water;
         if (topPit) return Pit;
         return Other;
     }
@@ -50,13 +51,15 @@ public static class AIMapWhy
     public static char Letter(byte code) => code < Letters.Length ? Letters[code] : '?';
     /// <summary>Returns the reason code for a file letter (Unknown when unrecognized).</summary>
     public static byte Code(char c) { int i = Letters.IndexOf(c); return i < 0 ? Unknown : (byte)i; }
-    /// <summary>Returns true for blocked tile reason codes (Object through Other, plus ImmuneWall).</summary>
-    public static bool IsBlockedReason(byte code) => (code >= Object && code <= Other) || code == ImmuneWall;
+    /// <summary>Returns true for blocked tile reason codes (Object through Other, ImmuneWall and SeaWater).</summary>
+    public static bool IsBlockedReason(byte code) => (code >= Object && code <= Other) || code == ImmuneWall || code == SeaWater;
+    public static bool IsWater(byte code) => code == Water || code == SeaWater;
+    public static bool IsSeaWater(byte code) => code == SeaWater;
     /// <summary>Returns true for reason codes that carry a remembered tileset (Wall, ImmuneWall, or Root).</summary>
     public static bool HasTileset(byte code) => code == Wall || code == Root || code == ImmuneWall;
     /// <summary>Converts a remembered reason code into its fillable terrain kind, or None.</summary>
     public static FillKind FillKindFromWhy(byte code)
-        => code == Water ? FillKind.Water : code == Pit ? FillKind.Pit : code == Lava ? FillKind.Lava : FillKind.None;
+        => IsWater(code) ? FillKind.Water : code == Pit ? FillKind.Pit : code == Lava ? FillKind.Lava : FillKind.None;
 
     /// <summary>Returns the serialized why character for a tile: '~' for water over ground, '.' for walkable, else the reason letter.</summary>
     public static char WriteChar(bool walk, byte code, bool waterOverGround = false)

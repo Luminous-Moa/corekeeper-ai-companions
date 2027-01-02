@@ -24,11 +24,11 @@ export const tableLines = (t) => [
 export const warningLines = (t) => [...Object.entries(t.characters), ...Object.entries(t.roles).map(([id, e]) => [`role:${id}`, e])]
   .map(([id, e]) => [id, modelWarning(e)]).filter(([, w]) => w).map(([id, w]) => `경고: ${id} — ${w}`);
 
-// set <member> <way> [model] [effort] / set role:<front|roleCheck|exploreDir|bossTactic|moveTactic> <way> [model] [effort]. Without a model the entry
+// set <member> <way> [model] [effort] / set role:<front|roleCheck|exploreDir|bossTactic|moveTactic|precisionTactic> <way> [model] [effort]. Without a model the entry
 // takes the way's default model and effort (wayDefault), so a way change never keeps the other company's model. A way change
 // with a model and no effort takes the new way's default effort.
 export async function set(ctx, [who, way, model, effort]) {
-  if (!who || !way) { ctx.out('쓰는 법: setup.cmd set <claude|gpt|gemini|grok|role:front|role:roleCheck|role:exploreDir|role:bossTactic|role:moveTactic> <방식> [모델] [강도]'); return 1; }
+  if (!who || !way) { ctx.out('쓰는 법: setup.cmd set <claude|gpt|gemini|grok|role:front|role:roleCheck|role:exploreDir|role:bossTactic|role:moveTactic|role:precisionTactic> <방식> [모델] [강도]'); return 1; }
   const f = configPath(ctx.env);
   let cfg;
   try { cfg = readConfig(ctx.env); } catch (e) { ctx.out(e.message); return 1; }

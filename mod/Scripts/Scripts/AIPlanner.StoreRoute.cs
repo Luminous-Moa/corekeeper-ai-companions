@@ -225,11 +225,11 @@ public static partial class AIPlanner
         bool bare = kind == AIPlanCode.Route && S.Plan.OriginOf(st)?.Step is PlanStep o && AIInventoryGoalForm.NoItem(o.Item) && o.Slot < 0;
         if (kind != AIPlanShare.Tidy && kind != AIPlanShare.Deposit && !bare || st.Do != "store" || st.Slot >= 0) return false;
         if (!AIBrain.TryItemPublic(st.Item, out ObjectID id, out _)) return false;
-        if (bare && LockKeep(id.ToString()) == 0) return false;
+        if (bare && !HasStoreProtection(id.ToString())) return false;
         int bag = AIInventory.Available(server, player, id);
         if (kind == AIPlanShare.Tidy)
         {
-            int keep = LockKeep(id.ToString());
+            int keep = EffectiveStoreKeep(server, player, st.Item);
             if (keep != AIBagLock.All)
             {
                 st.Keep = Math.Max(0, st.Keep + keep - st.KeepLock);
@@ -240,7 +240,7 @@ public static partial class AIPlanner
         }
         else if (!bare)
         {
-            if (LockKeep(id.ToString()) == 0 || !AIPlanCode.TileOf(st.Where, out int x, out int y)) return false;
+            if (!HasStoreProtection(id.ToString()) || !AIPlanCode.TileOf(st.Where, out int x, out int y)) return false;
             st.Count = AIShare.LockCap(id.ToString(), st.Count > 0 ? st.Count : bag, bag, AIShareBases.IndexAt(AIShare.SharedBases(), x, y));
             if (st.Count > 0) return false;
         }

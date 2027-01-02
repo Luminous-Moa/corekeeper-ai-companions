@@ -230,7 +230,7 @@ public static partial class AIBrain
             f.GoalItems = items.ToArray();
         }
         var tiles = new AITileReader(server);
-        int est = 0, rootDmg = 0, breakDmg = 0, pickDur = GatherMorePickDur(server, player, wall: true), rootPickDur = GatherMorePickDur(server, player, wall: false);
+        int est = 0, rootDmg = 0, breakDmg = 0, pickDur = GatherMorePickDur(server, player, wall: true), rootPickDur = GatherMorePickDur(server, player, wall: false), hoeDur = AIHoeFloor.BestHoeDurability(server, player);
         try { est = AITunnel.PlannedDamage(server, player, out _, out _); rootDmg = AITunnel.PlannedDamage(server, player, out _, out _, wall: false); breakDmg = AITunnel.PlannedBreakDamage(server, player, rootDmg, out _); } catch (Exception e) { AIPlayerSpikeMod.LogError("gather more: damage read failed", e); }
         var room = new Dictionary<ObjectID, bool>();
         bool Room(ObjectID id) { if (!room.TryGetValue(id, out bool r)) { int u = -1; try { u = RootPull.RoomUnits(server, player, id, 0); } catch { } room[id] = r = u != 0; } return r; }
@@ -243,14 +243,16 @@ public static partial class AIBrain
             bool extra = false; foreach (var id in items) if (extras.Contains(id)) extra = true;
             r.More = r.Progress || extra;
             if (!r.More) continue;
-            int hits = -1; bool pick = t.kind == "mine" || t.kind == "dig" || t.kind == "root" || t.kind == "gather_group";
-            try { hits = GatherMoreHits(server, player, prepared, tiles, t, r, est, rootDmg, breakDmg); } catch { hits = -1; }
+            var gatherTargets = t.kind == "gather_group" && t.gather != null ? t.gather.Targets : null;
+            bool isHoe = t.kind == "hoe_tile" || (gatherTargets != null && gatherTargets.Length > 0 && gatherTargets[0].Kind == "hoe_tile");
+            int hits = -1; bool pick = isHoe || t.kind == "mine" || t.kind == "dig" || t.kind == "root" || t.kind == "gather_group";
+            try { hits = isHoe ? 1 : GatherMoreHits(server, player, prepared, tiles, t, r, est, rootDmg, breakDmg); } catch { hits = -1; }
             bool noRoom = items.Count > 0; foreach (var id in items) if (Room(id)) noRoom = false;
             bool inBase = false;
-            try { inBase = t.kind != "pickup" && (AIEdge.IsProtectedRoot(t.tile) || AIEdge.IsProtectedGatherWall(t.tile)); } catch { }
+            try { inBase = !isHoe && t.kind != "pickup" && (AIEdge.IsProtectedRoot(t.tile) || AIEdge.IsProtectedGatherWall(t.tile)); } catch { }
             var names = new List<string>(); foreach (var id in items) names.Add(id.ToString());
             bool yields = AIGatherMore.Yields(me, names, t.tile.x, t.tile.y, now);
-            int usePickDur = t.kind == "root" ? rootPickDur : pickDur;
+            int usePickDur = isHoe ? hoeDur : t.kind == "root" ? rootPickDur : pickDur;
             r.MoreOut = AIGatherMore.TargetOut(hits, usePickDur, pick, inBase, yields, noRoom) ?? "";
             if (r.MoreOut == "" && hits == 0 && (t.kind == "mine" || t.kind == "root" || t.kind == "break")) r.MoreOut = "tool";   // its tool does no damage to it (an extra item's wall the build did not judge)
         }

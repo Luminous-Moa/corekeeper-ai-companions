@@ -35,7 +35,7 @@ public sealed class AITravelSave
     // Leaving the world: the spare goes; one still being written is not touched.
     public static void ClearSpare() => Interlocked.Exchange(ref _spare, null);
 
-    private const string ToXy = "{\"version\":6,\"xy\":[", ToWalk = "],\"walk\":[", ToWhy = "],\"why\":\"", ToMat = "\",\"mat\":\"", ToRest = "\",";
+    private const string ToXy = "{\"version\":7,\"xy\":[", ToWalk = "],\"walk\":[", ToWhy = "],\"why\":\"", ToMat = "\",\"mat\":\"", ToRest = "\",";
     // how JsonUtility's text of a save without cells starts
     public const string Head = ToXy + ToWalk + ToWhy + ToMat + ToRest;
 

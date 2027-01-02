@@ -14,7 +14,7 @@ internal static class AIHomeCost
         if (obs.WaterOverGround) return -1;
         if (obs.State != AITravel.MapWalk
             && (obs.Why == AIMapWhy.Wall || obs.Why == AIMapWhy.ImmuneWall || obs.Why == AIMapWhy.Root
-                || obs.Why == AIMapWhy.Water || obs.Why == AIMapWhy.Pit || obs.Why == AIMapWhy.Lava))
+                || AIMapWhy.IsWater(obs.Why) || obs.Why == AIMapWhy.Pit || obs.Why == AIMapWhy.Lava))
             return -1;
         bool pass = AIEdge.PassDoorTile(t);
         if (!AIWayRules.OutOfViewWalkAllowed(obs.State, pass, pass && AIEdge.IsWalkDoorTile(t))) return -1;

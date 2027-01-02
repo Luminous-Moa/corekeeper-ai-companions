@@ -368,22 +368,10 @@ public static partial class AIFarm
         return mem == null ? 0f : mem.FarmTileCap(act, t.x, t.y, AIWayLayer.Memory.NowHere());
     }
 
-    static void NoteAreaGroundMismatch(World server, Entity player, string itemKey, List<int2> empty)
+    static void NoteGroundMismatch(PlantGroundCuts cuts)
     {
-        var seed = AIFarmSeedGround.SeedOf(itemKey);
-        if (seed == ObjectID.None || empty == null || empty.Count == 0) return;
-        var cut = AIFarmSeedGround.Cut(server, player, seed, empty, out var grounds);
-        if (cut.Count == 0) return;
-        NoteGroundMismatch(seed, cut, grounds);
-    }
-
-    static void NoteEmptyGroundMismatch(World server, Entity player, string itemKey, List<int2> empty, string key)
-    {
-        var seed = AIFarmSeedGround.SeedOf(itemKey);
-        if (seed == ObjectID.None || empty == null || empty.Count == 0) return;
-        var cut = AIFarmSeedGround.Cut(server, player, seed, empty, out var grounds);
-        if (cut.Count == 0) return;
-        NoteGroundMismatch(seed, cut, grounds);
+        if (cuts == null) return;
+        foreach (var group in cuts.Groups) NoteGroundMismatch(group.seed, group.tiles, group.grounds);
     }
 
     static void NoteGroundMismatch(ObjectID seed, List<(int x, int y, string ground)> cut, List<string> seedGrounds)

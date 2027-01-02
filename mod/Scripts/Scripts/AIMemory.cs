@@ -29,6 +29,7 @@ public static class AIMemory
     {
         public readonly Dictionary<int2, Station> _stations = new Dictionary<int2, Station>();
         public readonly Dictionary<(int id, int2 t), long> _noDamage = new Dictionary<(int, int2), long>();
+        public readonly Dictionary<int2, LockedWarpMem> _warps = new Dictionary<int2, LockedWarpMem>();
         public readonly List<BossMem> _bosses = new List<BossMem>();
         public string _world;
         public string _path;
@@ -130,6 +131,9 @@ public static class AIMemory
         public int[] bossId = new int[0];
         public int[] bossXY = new int[0];
         public long[] bossSeen = new long[0];
+        public int[] warpId = new int[0];
+        public int[] warpXY = new int[0];
+        public long[] warpSeen = new long[0];
         // 희귀 자연 채집물 (Core/AIRareFinds.cs, 2026-11-23): where this character saw rare natural gatherables — ObjectID, base tile
         // [x, y], size [w, h] (from the game's object info), first and last seen (unix). The LAST fields: a file that never had a
         // find is written without them (AIRareFinds.StripEmptyTail), byte for byte as before. Add no field after them (core-tests RF10).
@@ -141,6 +145,72 @@ public static class AIMemory
     }
 
     public struct Ore { public ObjectID ore; public int tileset; public long seenUnix; }
+    internal sealed class LockedWarpMem
+    {
+        internal ObjectID id;
+        internal int2 tile;
+        internal long seenUnix;
+        internal int goneSeen;
+        internal string Key => AIPlaces.ObjectId("warp", id.ToString(), tile.x, tile.y);
+        internal BoardWarp Share(string me) => new BoardWarp { Key = Key, Id = id.ToString(), X = tile.x, Y = tile.y, SeenBy = me, SeenMs = seenUnix * 1000 };
+    }
+
+    internal static IEnumerable<LockedWarpMem> AllLockedWarps() => S._warps.Values;
+
+    internal static long WarpSeen(string key, int2 tile)
+    {
+        Ensure();
+        long seen = AIShare.Board.Warps.TryGetValue(key, out var shared) ? shared.SeenMs / 1000 : 0;
+        if (S._warps.TryGetValue(tile, out var w) && w.Key == key && !AIShare.Board.IsGoneAfter(key, w.seenUnix * 1000))
+            seen = Math.Max(seen, w.seenUnix);
+        return seen;
+    }
+
+    internal static void PruneActivatedWarps(World server)
+    {
+        if (server == null || !server.IsCreated || !Ensure()) return;
+        long ms = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        foreach (var w in AIWarpWorld.Snapshot(server))
+            if (w.Point.State == WarpStateKind.Active) AIShare.Board.MarkGone(w.Key, ms);
+        List<int2> gone = null;
+        foreach (var w in S._warps.Values)
+            if (AIShare.Board.IsGoneAfter(w.Key, w.seenUnix * 1000)) (gone ??= new List<int2>()).Add(w.tile);
+        if (gone == null) return;
+        foreach (var tile in gone) S._warps.Remove(tile);
+        _dirty = true;
+    }
+
+    private static void NoteLockedWarp(ObjectID id, int2 tile, long unix)
+    {
+        if (!S._warps.TryGetValue(tile, out var w) || w.id != id)
+        {
+            S._warps[tile] = w = new LockedWarpMem { id = id, tile = tile };
+            _dirty = true;
+        }
+        if (unix - w.seenUnix >= 30) _dirty = true;
+        w.seenUnix = unix;
+        w.goneSeen = 0;
+        AIShare.Board.PutWarp(w.Share(AIAgent.Cur.Name));
+    }
+
+    private static void ObserveWarps(World server, float3 pos, long unix)
+    {
+        PruneActivatedWarps(server);
+        foreach (var w in AIWarpWorld.Snapshot(server))
+            if (w.Point.State != WarpStateKind.Active && AIVision.CanSee(pos, w.Tile)) NoteLockedWarp(w.Id, w.Tile, unix);
+        List<int2> gone = null;
+        foreach (var w in S._warps.Values)
+        {
+            if (!AIVision.CanSee(pos, w.tile) || AIWarpWorld.Find(server, w.tile, out var live) && live.Id == w.id) continue;
+            if (++w.goneSeen < 2) continue;
+            AIShare.Board.MarkGone(w.Key, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+            (gone ??= new List<int2>()).Add(w.tile);
+        }
+        if (gone == null) return;
+        foreach (var tile in gone) S._warps.Remove(tile);
+        _dirty = true;
+    }
+
     public struct BossMem { public ObjectID id; public int2 tile; public long seenUnix; public int goneSeen; }
     private static List<BossMem> _bosses => S._bosses;
 
@@ -201,7 +271,7 @@ public static class AIMemory
         if (w == _world) return true;
         if (_world != null) Save(true);
         _world = w;
-        _ores.Clear(); S._oreGoneVer = -1; _stations.Clear(); _noDamage.Clear(); _bosses.Clear(); S._findBook.Clear(); S._cattlePurged = false; S._cattlePurgedPendingSql.Clear(); AIDrops.Clear(); AIObjects.ClearMemory(); AIWalkStep.ClearFailedDoorCache(); AIWalkStep.ResetRecentStuckEdgesForMember(w, AIAgent.Cur?.Id); AIBlastWatch.Clear(); AIDetonateRules.UnlitWorld(w); AIBase.ClearMemory(); AIFarm.ClearMemory(); AICook.ClearMemory(); AISmelt.ClearMemory(); AIEdge.ClearWorld(); _dirty = false;   // Clears per-world memory and edge/door state on world change.
+        _ores.Clear(); S._oreGoneVer = -1; _stations.Clear(); _noDamage.Clear(); _bosses.Clear(); S._warps.Clear(); S._findBook.Clear(); S._cattlePurged = false; S._cattlePurgedPendingSql.Clear(); AIDrops.Clear(); AIObjects.ClearMemory(); AIWalkStep.ClearFailedDoorCache(); AIWalkStep.ResetRecentStuckEdgesForMember(w, AIAgent.Cur?.Id); AIBlastWatch.Clear(); AIDetonateRules.UnlitWorld(w); AIBase.ClearMemory(); AIFarm.ClearMemory(); AICook.ClearMemory(); AISmelt.ClearMemory(); AIEdge.ClearWorld(); _dirty = false;   // Clears per-world memory and edge/door state on world change.
         _path = Path.Combine(CharDir(w, true), "memory.json");
         try
         {
@@ -226,6 +296,11 @@ public static class AIMemory
                     AIDrops.Import(d.drops);
                     for (int i = 0; d.noDmgId != null && d.noDmgXY != null && d.noDmgSeen != null && i < d.noDmgId.Length && 2 * i + 1 < d.noDmgXY.Length && i < d.noDmgSeen.Length; i++)
                         _noDamage[(d.noDmgId[i], new int2(d.noDmgXY[2 * i], d.noDmgXY[2 * i + 1]))] = d.noDmgSeen[i];
+                    for (int i = 0; i < (d.warpId?.Length ?? 0) && i < (d.warpSeen?.Length ?? 0) && 2 * i + 1 < (d.warpXY?.Length ?? 0); i++)
+                    {
+                        var tile = new int2(d.warpXY[2 * i], d.warpXY[2 * i + 1]);
+                        S._warps[tile] = new LockedWarpMem { id = (ObjectID)d.warpId[i], tile = tile, seenUnix = d.warpSeen[i] };
+                    }
                     foreach (var b in AIBossMemRules.SanitizeLoaded(d.bossId, d.bossXY, d.bossSeen, IsValidBossId))
                         _bosses.Add(new BossMem { id = (ObjectID)b.Id, tile = new int2(b.X, b.Y), seenUnix = b.SeenUnix });
                     AIBase.Import(d);
@@ -251,6 +326,7 @@ public static class AIMemory
     {
         AIKnowledge.Save(force);   // known.json saves with memory.json on leave / world change
         if (_world == null || _path == null) return;
+        if (_world == AIPlayerSpikeMod.WorldId) PruneActivatedWarps(TryServerWorld());
         PruneSharedGoneOresStandalone();
         if (!_dirty && !force) return;
         using (AIFrameProf.S("memory.save"))
@@ -283,6 +359,14 @@ public static class AIMemory
             var bid = new List<int>(_bosses.Count); var bxy = new List<int>(_bosses.Count * 2); var bsn = new List<long>(_bosses.Count);
             foreach (var b in _bosses) { bid.Add((int)b.id); bxy.Add(b.tile.x); bxy.Add(b.tile.y); bsn.Add(b.seenUnix); }
             d.bossId = bid.ToArray(); d.bossXY = bxy.ToArray(); d.bossSeen = bsn.ToArray();
+            int nw = S._warps.Count, wi = 0;
+            d.warpId = new int[nw]; d.warpXY = new int[nw * 2]; d.warpSeen = new long[nw];
+            foreach (var w in S._warps.Values)
+            {
+                d.warpId[wi] = (int)w.id;
+                d.warpXY[2 * wi] = w.tile.x; d.warpXY[2 * wi + 1] = w.tile.y;
+                d.warpSeen[wi++] = w.seenUnix;
+            }
             var finds = S._findBook;
             finds.Export(out d.findId, out d.findXY, out d.findWH, out d.findFirst, out d.findSeen);
             string json = JsonUtility.ToJson(d);
@@ -349,6 +433,7 @@ public static class AIMemory
         PruneSharedGoneOres(changes);
         ObserveStations(server, player, pos, unix, changes);
         ObserveFinds(server, player, pos, unix, now, tr, changes);
+        ObserveWarps(server, pos, unix);
         try { ObserveBosses(server, pos, unix); } catch (Exception e) { AIPlayerSpikeMod.LogError("MEMORY: bosses in view failed", e); }
         try { AIBase.Observe(server, player, pos, unix); } catch (Exception e) { AIPlayerSpikeMod.LogError("MEMORY: chests in view failed", e); }
         AIKnowledge.Note(server, player, now);   // seen/held for the knowledge graph (own file, own timer)

@@ -473,6 +473,9 @@ public static class AIGrave
     // ------------------------------------------------------------------ options for the action model
 
     // Offers reachable own graves in view (any goal); under a recover_grave step, walks to an unseen or unreachable step grave.
+    internal static bool IsWaterGrave(World server, Entity player, int2 tile)
+        => AIBoat.WaterAt(server, player, tile);
+
     public static List<AICandidate> Candidates(World server, Entity player, AIObservation o, string curKey, Func<int2, bool> canReach)
     {
         var res = new List<AICandidate>();
@@ -492,7 +495,10 @@ public static class AIGrave
             if (forStep) { seenStepGrave = true; stepGraveTile = g.tile; }
             string k = "grave:" + g.e.Index;
             if (k == curKey) continue;   // opening it now ("continue")
-            if (canReach != null && !canReach(g.tile)) continue;
+            bool riding = AIBoat.IsRiding(server, player);
+            bool close = math.distance(o.pos.xz, (float2)g.tile) <= AIBreakStand.Reach;
+            if (riding && !IsWaterGrave(server, player, g.tile)) continue;
+            if (!close && !riding && canReach != null && !canReach(g.tile)) continue;
             // N9: only a grave of this session's lost_on_down (the nearest few) or the step's; the old ones are one fact line
             bool known = lostOnDown.Contains(g.e);
             if (!AIGraveRules.Offer(known, forStep, offered)) { if (known) far++; else old++; continue; }
@@ -521,6 +527,40 @@ public static class AIGrave
                 int others = 0; foreach (var g in vis) if (!g.mine && Near(g.tile, s.Target)) others++;
                 var known = Known(server, out _);
                 s.LastWhy = AIGraveRules.NotThere(s.Target.x, s.Target.y, true, others, AIGraveRules.GoneAt(known, s.Target.x, s.Target.y) >= 0);
+                return res;
+            }
+        }
+        if (IsWaterGrave(server, player, stepGraveTile))
+        {
+            int2? bestStand = null;
+            TunnelPlan bestRoute = null;
+            foreach (var d in AIBoat.Dirs)
+            {
+                var stand = stepGraveTile + d;
+                if (AITravel.MapState(stand) == AITravel.MapUnknown) continue;
+                var route = AIBrain.PlanC(server, player, stand, out _);
+                if (route == null || route.noCloser || route.ShutLeg) continue;
+                if (route.partial && (seenStepGrave || !AITravel.KnownWalkable(stand) || !AIBrain.CanUseDirectMovePlan(route))) continue;
+                if (bestRoute == null || bestRoute.usesBoat && !route.usesBoat
+                    || bestRoute.usesBoat == route.usesBoat && route.EstimatedSeconds < bestRoute.EstimatedSeconds)
+                { bestStand = stand; bestRoute = route; }
+            }
+            if (bestStand.HasValue)
+            {
+                var stand = bestStand.Value;
+                string key = $"dig:{stand.x},{stand.y}";
+                if (curKey != key)
+                    res.Add(new AICandidate { kind = "dig", key = key, tile = stand, progress = true,
+                        digArrive = 0.35f, targetLabel = "물 위 내 무덤 접근" });
+                s.LastWhy = "";
+                return res;
+            }
+            bool confirmed = seenStepGrave || AITravel.KnownWater(stepGraveTile)
+                && (s.Found || tracked.Exists(t => !t.loss.Gone && t.loss.GraveX == stepGraveTile.x && t.loss.GraveZ == stepGraveTile.y));
+            if (confirmed && !AIBoat.HasAnyBoatOption(server, player) && !AIBoat.IsRiding(server, player))
+            {
+                AIBoat.NoteBlock(stepGraveTile, waterGrave: true);
+                s.LastWhy = $"물 위 내 무덤 tile:{stepGraveTile.x},{stepGraveTile.y} 회수에 보트가 없음";
                 return res;
             }
         }

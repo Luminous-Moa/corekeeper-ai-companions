@@ -36,7 +36,6 @@ public static partial class AIBrain
         float posX = mePos.HasValue ? mePos.Value.x : me.x;
         float posY = mePos.HasValue ? mePos.Value.y : me.y;
         float tnow = now >= 0f ? now : UnityEngine.Time.realtimeSinceStartup;
-        var fledZones = Goal.kind == GoalKind.Follow ? null : AIWayLayer.Memory.ActiveFledZones(tnow, posX, posY, destOrFollow);
         var avoidZones = AIPlanner.AvoidZonesNow();
         List<(float x, float y, float r)> blindAvoidZones = null;
         if (avoidZones != null && avoidZones.Count > 0)
@@ -60,6 +59,13 @@ public static partial class AIBrain
             useFence = true;
             dest = new int2((int)math.round(followHost.X), (int)math.round(followHost.Y));
         }
+        var policy = AIWayLayer.Memory.ResolveGoalFledPolicy(server, player, Goal.kind, DestApproachOn,
+            followHost.Known, followHost.Key, followHost.X, followHost.Y);
+        bool followFled = !DestApproachOn && Goal.kind == GoalKind.Follow && policy.avoidFled;
+        bool? gateNow = followFled && AIWayLayer.Memory.HasFledSpots ? AIWayLayer.Memory.LiveFledGate(server, player) : (bool?)null;
+        var fledZones = !policy.avoidFled ? null : AIWayLayer.Memory.ActiveFledZones(tnow, posX, posY, destOrFollow && !followFled,
+            policy.hasAllyPos || hasDest, policy.hasAllyPos ? policy.allyX : dest.x, policy.hasAllyPos ? policy.allyY : dest.y,
+            AIMoveTacticClient.ActiveFledPushSpotIdForCurrent(tnow), exemptNearDest: policy.exemptNearDest, gateNow: gateNow);
         float fence = -1f;
         if (useFence)
         {

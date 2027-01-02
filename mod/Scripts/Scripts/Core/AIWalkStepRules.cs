@@ -419,6 +419,11 @@ public static class AIWalkStepRules
     public static bool ShouldDropFrameInput(bool hadSkill, bool sameSkill, bool running, bool tailBefore, bool tailAfter)
         => hadSkill && (!sameSkill || !running || tailBefore != tailAfter);
 
+    public static bool ShouldNotifyMoveHeld(float rawX, float rawY, float filteredX, float filteredY)
+        => rawX * rawX + rawY * rawY >= 1e-6f && filteredX * filteredX + filteredY * filteredY < 1e-6f;
+
+    public static float ClampHoldDelta(float dt) => dt <= 0f ? 0f : Math.Min(dt, 0.25f);
+
     // Classifies whether a child walk failure belongs to walk/route failure (including Tunnel plan failures) vs non-walk execution failure.
     public static bool IsErrandWalkFailure(bool walkOwnsReason, SkillEnd end, WalkStop stop)
         => walkOwnsReason || AIOutcomes.NoPath(end) || stop != WalkStop.None;

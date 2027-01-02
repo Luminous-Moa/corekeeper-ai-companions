@@ -149,6 +149,8 @@ public sealed class GatherFacts : MoveFacts
     public List<(string key, int x, int y)> LeftTargets;
     // the main goal item's targets or their ways that the tool now cannot break were found (the build's tool-short reduction > 0)
     public bool ToolShort;
+    // natural floor targets of the goal item were found but no working hoe is available
+    public bool HoeShort;
     // non-explorable gather target (e.g. PlayerGrave): never wanders caves or known exits; ends blocked when absent in view.
     public bool NoExplore, NoExploreVisible;
 }
@@ -249,6 +251,7 @@ public sealed class GatherPick : MovePick
     public float HandAskAt = -1f;
     public string ReplanReasonHead = "", ReplanReasonTail = "";
     public bool Blocked;   // R5t: the step ends blocked
+    public bool HoeMissing; // R5h: natural floor target exists but no working hoe is available
     public bool BagFull;   // R5: the bag takes no more of the goal item, nothing is picked
 }
 
@@ -569,7 +572,7 @@ public sealed partial class GatherScriptState : MoveScriptState
             if (!string.IsNullOrEmpty(runObject) && Array.IndexOf(members, runObject) >= 0) { res.Add(MemberObjectKey(runObject)); return res; }
             foreach (var m in members) { string k = MemberObjectKey(m); if (k != "" && !res.Contains(k)) res.Add(k); }
         }
-        else if (!string.IsNullOrEmpty(exKey) && (exKey.StartsWith("break:", StringComparison.Ordinal) || exKey.StartsWith("mine:", StringComparison.Ordinal) || exKey.StartsWith("root:", StringComparison.Ordinal)))
+        else if (!string.IsNullOrEmpty(exKey) && (exKey.StartsWith("break:", StringComparison.Ordinal) || exKey.StartsWith("mine:", StringComparison.Ordinal) || exKey.StartsWith("root:", StringComparison.Ordinal) || exKey.StartsWith("hoe_tile:", StringComparison.Ordinal)))
             res.Add(exKey);
         return res;
     }
@@ -713,7 +716,7 @@ public sealed partial class GatherScriptState : MoveScriptState
         }
         else if (status == 0 && (cat == CatTarget || cat == CatExplore)) { _doneKey = key; _doneCat = cat; if (cat == CatTarget) _targetDoneAt = now; }   // judged at the next look: a gain or not (12판 E1b: the drop's moment)
     }
-    static bool TargetKind(string k) => k == "gather_group" || k == "mine" || k == "break" || k == "root" || k == "pickup" || k == "dig";
+    static bool TargetKind(string k) => k == "gather_group" || k == "mine" || k == "break" || k == "root" || k == "pickup" || k == "dig" || k == "hoe_tile";
     // choices that are never a "goal step of another kind": controls, moves, fight, food
     static readonly HashSet<string> NotStep = new HashSet<string>(StringComparer.Ordinal) {
         "continue", "wait", "stop_action", "finish_goal", "request_plan", "travel_turn", "explore",
@@ -744,6 +747,7 @@ public sealed partial class GatherScriptState : MoveScriptState
     {
         var pick = Pick1(rows, f, P, new GatherPick { Seed = Seed });
         if (pick.Blocked) return pick;
+        if (pick.Tier == "warp") return pick;
         float now = f.Now;
         if (pick.Nothing) pick.Notes += HandNote();   // lines 1 · 4: the fact goes with the request of R5
         // R5: upward only when the script cannot go on by itself — nothing to pick, or its self-recovery steps are used up
@@ -925,8 +929,14 @@ public sealed partial class GatherScriptState : MoveScriptState
         // is shut or its deferral runs (AIWayMemory.AskFled, the move rules' one judgement); the gate of this look reads R3's foods
         var FP = f.FightSpotParams ?? FightSpotParams.Default; bool gate = false;
         bool Placed(GatherRow r) => r.Kind == "explore" || r.Kind == "travel_turn" || r.HasPos;
-        bool ToHome(GatherRow r) => r.Kind != "explore" && r.Kind != "travel_turn" && Way.Home(r.X, r.Y);   // an exit goes on from its place
-        string SpotOut(GatherRow r) => Way.FledSpots.Count == 0 || !Placed(r) || ToHome(r) ? "" : (Way.AskFled(WayChooser.Code, false, f.X, f.Y, r.X, r.Y, gate, now, FP, out string sw, r.Route).Skip ? sw : "");
+
+        string SpotOut(GatherRow r)
+        {
+            if (Way.FledSpots.Count == 0 || !Placed(r)) return "";
+            bool checkHome = r.Kind != "explore" && r.Kind != "travel_turn";
+            return Way.AskFled(WayChooser.Code, false, f.X, f.Y, r.X, r.Y, gate, now, FP, out string sw,
+                r.Route, checkHomeExempt: checkHome).Skip ? sw : "";
+        }
         if (Way.FledSpots.Count > 0)
         {
             Way.ExpireFled(now, FP, Unix(now));
@@ -1008,6 +1018,9 @@ public sealed partial class GatherScriptState : MoveScriptState
         var interrupt = Interrupts(rows, f, P, hpFrac, own, cont, Usable, Take, out string noRetreat, out string noFood);
         if (interrupt != null) { if (IsRetreatRule(interrupt.Rule)) DropHead("위급해 물러남", now, false, P); return interrupt; }
 
+        if (!Fleeing && !f.OneHitNear)
+            for (int i = 0; i < rows.Count; i++)
+                if (rows[i].WarpUnlock) return Take(i, "G-워프해금", "안전한 미해금 워프 지점에 접근", null, "warp");
         if (avoided > 0) noFood += $" 위급 상태라 적 근처 {avoided}곳은 {P.AvoidSeconds:F0}초 뺌(방금 싸운 자리 근처 포함).";
         noFood += AvoidedInBaseSay(avoidedHome);
         // ---- 검수 1-5: the bag takes no more of the goal item — mining on gains nothing: said upward as a fact, the body stops
@@ -1041,6 +1054,9 @@ public sealed partial class GatherScriptState : MoveScriptState
             else if (step < 0 && !NotStep.Contains(r.Kind)) step = i;
         }
         if (f.More) MoreLists(rows, f, P, Usable, visible, remembered, byItself, ref step, ref resume);   // gathermore: the keep-going targets
+        if (targetsOk && !Fleeing && !f.OneHitNear && visible.Count == 0 && byItself.Count == 0 && resume < 0)
+            for (int i = 0; i < rows.Count; i++)
+                if (rows[i].WarpApproach) return Take(i, "G-워프경유", "기억한 광석까지 워프 경유", null, "warp");
         bool anyTarget = targetsOk && (visible.Count > 0 || remembered.Count > 0 || resume >= 0);
         // 검수 1-2: a corridor run that asks for an exit (travel_turn choices in the build) is answered now — "continue" would
         // only walk the body to the middle of the space and stand; the exits are then the run's own turns, not a restart
@@ -1122,6 +1138,12 @@ public sealed partial class GatherScriptState : MoveScriptState
         if (f.ToolShort && !f.More && progressTargets == 0 && step < 0)
         {
             pick.Blocked = true; pick.BlockWhy = StepWhy.ToolWeak; pick.Rule = "R5t-도구부족막힘"; pick.Why = "캘 수 있는 목표 대상이 없고 남은 목표 대상은 지금 가진 캐는 도구로 못 캠" + stepNote; Count(pick.Rule);
+            return pick;
+        }
+        // ---- R5h: natural floor targets exist but no working hoe is available
+        if (f.HoeShort && !f.More && progressTargets == 0 && step < 0)
+        {
+            pick.Blocked = true; pick.HoeMissing = true; pick.BlockWhy = StepWhy.NoItem; pick.Rule = "R5h-괭이부족막힘"; pick.Why = "자연 바닥을 캘 수 있는 괭이가 없음" + stepNote; Count(pick.Rule);
             return pick;
         }
         // ---- R5g: non-explorable target (e.g. PlayerGrave) is absent in view — end blocked instead of exploring caves

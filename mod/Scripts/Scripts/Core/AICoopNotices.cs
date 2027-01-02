@@ -153,6 +153,11 @@ public sealed class CoopNoticeTracker
                             st.Grouped = false;
                             st.Notice = null;
                         }
+                        else if (peer.WarpPursuing) st.Notice = null;
+                        else if (self.GoalVerb == "home" && peer.GoalVerb == "home")
+                        {
+                            if (st.Notice != null && !st.Notice.Told) st.Notice = null;
+                        }
                         else
                         {
                             int dist = peer.Dist.Value;

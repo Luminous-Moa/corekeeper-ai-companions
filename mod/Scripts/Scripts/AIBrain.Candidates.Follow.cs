@@ -15,7 +15,7 @@ public static partial class AIBrain
 {
     internal struct FollowHostState
     {
-        public bool Known, Visible, Alive, Near, IsAi;
+        public bool Known, Visible, Alive, Near, IsAi, NeedsBoatDisembark;
         public Entity Entity;
         public string Key, Label;
         public float X, Y, Dist;
@@ -36,12 +36,14 @@ public static partial class AIBrain
                 if (!AITeammates.MatchesSeenPlayer(targetWhere, p)) continue;
                 if (p.maxHealth <= 0 || p.health > 0)
                 {
+                    bool needsLand = FollowSkill.NeedsLandDisembark(server, player, p.pos);
                     return new FollowHostState
                     {
                         Known = true,
                         Visible = true,
                         Alive = true,
-                        Near = AIRunGate.HostWatch(Goal.kind == GoalKind.Follow, true, p.dist),
+                        Near = !needsLand && AIRunGate.HostWatch(Goal.kind == GoalKind.Follow, true, p.dist),
+                        NeedsBoatDisembark = needsLand,
                         IsAi = p.isAi,
                         Entity = p.entity,
                         Key = "follow:" + p.entity.Index,
@@ -99,6 +101,7 @@ public static partial class AIBrain
             Visible = false,
             Alive = true,
             Near = false,
+            NeedsBoatDisembark = FollowSkill.NeedsLandDisembark(server, player, tpos),
             IsAi = isAi,
             Entity = te,
             Key = "follow:" + te.Index,
@@ -116,6 +119,7 @@ public static partial class AIBrain
             // other players on this character's own screen (host, other AI characters)
             mates = AITeammates.Visible(server, player, o.enemies);
             _followHost = Goal.kind == GoalKind.Follow ? ResolveFollowTarget(server, player, mates, Goal.where) : default;
+            if (Goal.kind == GoalKind.Follow) AIWayLayer.Memory.RememberFollowHost(_followHost);
             if (_buildingJob != null) _buildingJob.FollowHost = _followHost;
             // a running retreat: the open plan to its point is asked first in the build (the retreat option reads the same plan)
             if (cur is RetreatSkill rsAhead)
@@ -245,10 +249,35 @@ public static partial class AIBrain
             foreach (var p in mates)
             {
                 if (p.maxHealth > 0 && p.health <= 0) continue;
-                if (p.dist <= 3f) continue;
+                if (p.dist <= 3f && !(Goal.kind == GoalKind.Follow && p.entity == _followHost.Entity && FollowSkill.NeedsLandDisembark(server, player, p.pos))) continue;
                 string k = "follow:" + p.entity.Index;
                 if (k == curKey) continue;
                 bool isTarget = Goal.kind == GoalKind.Follow && _followHost.Known && p.entity == _followHost.Entity;
+                if (isTarget && !AIBoat.IsRiding(server, player) && !AIBoat.HasBagBoat(server, player))
+                {
+                    int2 hostTile = AIBody.TileOf(p.pos);
+                    if (AIBoat.WaterAt(server, player, hostTile))
+                    {
+                        var caps = EnsureFillCaps();
+                        if (caps?.IsSeaWideWater?.Invoke(hostTile.x, hostTile.y) == true)
+                        {
+                            foreach (var dir in AIBoat.Dirs)
+                            {
+                                int2 side = hostTile + dir;
+                                if (!AITravel.KnownWater(side)) continue;
+                                foreach (var step in PreparePlan(server, player, side)) yield return step;
+                                var sidePlan = PlanC(server, player, side, out _);
+                                if (AIBrain.CanUseDirectMovePlan(sidePlan))
+                                {
+                                    AIBoat.ClearBlock();
+                                    break;
+                                }
+                                if (AITunnel.LastBlockKind == AITunnelSearch.PlanBlockKind.SeaNeedsBoat)
+                                    AIBoat.NoteBlock(hostTile);
+                            }
+                        }
+                    }
+                }
                 // Records walls along a failed follow route and offers shared destination approach when direct follow is blocked.
                 bool wayLost = isTarget && AIWayLayer.Choices.WayLost(k);
                 bool directBlocked = isTarget && (wayLost || MoveScriptRowExcluded(k, Time.realtimeSinceStartup) || MoveScriptFollowVisibleCapped());

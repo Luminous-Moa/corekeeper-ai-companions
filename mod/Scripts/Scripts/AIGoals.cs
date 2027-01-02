@@ -11,6 +11,11 @@ using UnityEngine;
 
 public static class AIGoals
 {
+    internal static Func<bool> BoatTransitionActive;
+    internal static Func<World, Entity, string, EventRecord> BoatBlockEvent;
+    internal static Action ClearBoatBlock;
+    internal static Func<World, Entity, bool> RidingBoat;
+    internal static Func<AITileReader, int2, bool> WaterStand;
     // "/ai goal 없음" words (also used by the chat command to stop every member, 검수 F3)
     public static bool IsNoGoalWord(string w) { w = (w ?? "").ToLowerInvariant(); return w == "없음" || w == "none" || w == "off" || w == "해제"; }
 
@@ -139,6 +144,7 @@ public static class AIGoals
         AIBrain.FarmScriptOnGoalEnded(Time.realtimeSinceStartup);
         AIBrain.MaintenanceScriptOnGoalEnded(Time.realtimeSinceStartup);
         AIPlanner.OnGoalClearedRetreat(clearedSource);
+        AIPlanner.OnGoalClearedPrecisionTactic(clearedSource);
         S.Completion = S.Blocked = "";
         S.CompletionTimelineSeq = 0; S.BlockedTimelineSeq = 0;
         S.CompletionUnix = 0; S.BlockedUnix = 0;
@@ -440,6 +446,7 @@ public static class AIGoals
         { g.item = item; g.itemName = itemName; g.count = math.max(0, count); g.where = AILifeGoalForm.Text(where) ?? ""; AISmelt.OnGoalSet(server, player, g); }
         // 제작대-놓기: the place of a goto / place goal (no where = base for place); a shape's count is its tiles
         if (kind == GoalKind.Goto || kind == GoalKind.Place || kind == GoalKind.Pickup) { g.where = AIPlaces.Parse(where, out var pr, out _) ? pr.ToString() : (where ?? ""); AIPlaceGoal.OnGoalSet(server, player, g, pr); }
+        if (kind == GoalKind.ClearFloor) { g.item = item; g.itemName = itemName; g.where = AIPlaces.Parse(where, out var pr, out _) ? pr.ToString() : (where ?? ""); AIClearFloor.OnGoalSet(server, player, g, pr); }
         // 실기 D9: open the own grave; a left-out where becomes the latest tracked grave's tile (AIGrave)
         if (kind == GoalKind.Grave) { g.where = AILifeGoalForm.Text(where) ?? ""; AIGrave.OnGoalSet(server, player, g); }
         ObjectID prevHuntBossId = Goal.kind == GoalKind.Hunt ? AIBossHunt.PeekCurrentBossId() : ObjectID.None;
@@ -490,6 +497,7 @@ public static class AIGoals
         AIBrain.OnGoalObservationChanged();
         AILife.OnGoalChanged();
         AIPlanner.OnGoalSetRetreat(g.source);
+        AIPlanner.OnGoalSetPrecisionTactic(g.source);
         if (AIInventory.OwnsGoal(g)) AIInventory.GoalSet(server, player, g);
         if (carriedUseDone > 0 && g.kind == GoalKind.Use) AIInventory.CarryUseProgress(g, carriedUseDone);
         AIBrain.CancelPendingChoices("new goal");
@@ -687,6 +695,7 @@ public static class AIGoals
         if (!MeasuredStep(Goal) || !CompletionObserved || AIBrain.InCombatNow) return false;   // re-review A: count-less farm/cook mode is unmeasured
         // Hold completion while an explicit gather-PlayerGrave break is still settling own-grave recovery/bag-tidy/AIGrave.Opened.
         if (Goal.kind == GoalKind.Gather && AIBody.Current is BreakSkill graveBreak && graveBreak.GraveRecoveryPending) return false;
+        if (BoatTransitionActive?.Invoke() == true) return false;
         string detail = S.Completion;
         if (AIBrain.GatherMoreHold(server, player, now, ref detail)) return false;   // gathermore: past the count the step goes on until a stop condition (Core/AIGatherMore.cs); detail = the stop's words
         AIPlayerSpikeMod.Log("GOAL completed by its observed condition: " + detail);
@@ -917,7 +926,7 @@ public static class AIGoals
     // stops and the planner applies the result (AIPlanner.Settle: the plan goes on, holds or reports).
     public static void EndGoal(World server, Entity player, float now, StepEndIn x, EndOrder order, string stopReason)
     {
-        if (x.Path == StepPath.Finished) AIFarm.AreaVerdictFor(Goal, ref x);   // a count-less range farm step: done n/n, or blocked with the tiles not done
+        if (x.Path == StepPath.Finished) { if (!AIFarm.AreaVerdictFor(Goal, ref x)) AIClearFloor.AreaVerdictFor(Goal, ref x); }
         if (x.Path == StepPath.Finished) AIGearSets.NoteHand(server, player, Goal);
         if (x.FromGoal && x.Path != StepPath.CannotStart && x.Path != StepPath.Orphaned) x.Done = EndingDone(server, player, Goal);
         var r = AIPlanner.DecideNow(x);

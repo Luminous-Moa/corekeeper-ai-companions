@@ -99,7 +99,7 @@ export const itemQueryFields = {
 export const findQueryFields = { text: ['target', 'query', 'word', 'key', 'name', 'q2'] };
 const trim = s => s.replace(/^[\s\u0085]+|[\s\u0085]+$/g, '');
 const ITEM_NAME = /^[A-Za-z][A-Za-z0-9_]{0,63}$/;
-const itemVerbs = new Set('gather craft smelt cook store take drop give place equip unequip hold use farm hunt maintain'.split(' '));
+const itemVerbs = new Set('gather craft smelt cook store take drop give place equip unequip hold use farm hunt maintain clear_floor'.split(' '));
 
 // The fields holding words to look for, not one item's name.
 function wordFields(q) {
@@ -114,7 +114,8 @@ function queryFields(q) {
 }
 
 function itemPosition(left, right) {
-  if (/\b(?:(?:station|chest|pot|ore|boss|n|g:[a-z_]+):|second=)$/.test(left)) return true;
+  if (right.startsWith(' 적용 안 됨')) return true;
+  if (/\b(?:(?:station|chest|pot|ore|boss|warp|n|g:[a-z_]+):|second=)$/.test(left)) return true;
   const verb = /\b([a-z_]+)(?::|\s+)$/.exec(left);
   if (verb && itemVerbs.has(verb[1])) return true;
   return !right.startsWith('에서') && !/지대\)·\s*$/.test(left)
@@ -128,6 +129,7 @@ function protectedNames(report) {
 }
 
 const protectedFields = new Set([
+  'state.work.tactic.intent', 'state.work.tactic.anchor', 'state.world.can_do.tactic',
   'state.world.host.name', 'state.world.visible_players[].name', 'state.world.team.members[].name',
   'state.world.team.coop[].by', 'state.world.team.coop[].what', 'state.world.team.coop[].where',
   'state.world.team.coop[].to', 'state.world.team.coop[].partners',
@@ -257,6 +259,7 @@ export function createItemNames(game) {
     const item = v => idToDisplay.get(v) || translateText(v, { protectQuotes: false });
     function visit(v, path) {
       if (typeof v === 'string') {
+        if (path === 'state.body.hotbar') return v.replace(/\b[A-Za-z][A-Za-z0-9_]{0,63}\b/g, id => idToDisplay.get(id) || id);
         if (path.startsWith('state.work.goal_ground.')) {
           // Glass is also an item ID. In terrain and seed conditions it denotes the tileset.
           const terrain = path.endsWith('.ground') || path.endsWith('.seed_fit');
@@ -316,7 +319,7 @@ export function createItemNames(game) {
   function resolvePlaceToken(raw) {
     if (!game || typeof raw !== 'string') return { ok: true, id: raw };
     const s = raw.trim();
-    const prefix = /^(station|chest|pot|ore|boss):/i.exec(s);
+    const prefix = /^(station|chest|pot|ore|boss|warp):/i.exec(s);
     if (!prefix) return { ok: true, id: s };
     const kind = prefix[1].toLowerCase(), rest = s.slice(prefix[0].length);
     if (kind === 'chest' && /^[+-]?\d+,\s*[+-]?\d+$/.test(rest)) return { ok: true, id: 'chest:' + rest };
@@ -383,7 +386,10 @@ export function createItemNames(game) {
     const drops = [];
     let error = null;
     if (!answer) return { answer, raw, drops, error, prefetch };
-    if (!game) { byItem('lock', (name) => ({ ok: true, id: name })); return { answer, raw, drops, error, prefetch }; }
+    if (!game) {
+      for (const key of ['lock', 'hotbar']) byItem(key, name => ({ ok: true, id: name }));
+      return { answer, raw, drops, error, prefetch };
+    }
 
     // answer[key] ({ item: value }) with its names read by resolve, one entry an item
     function byItem(key, resolve) {
@@ -394,7 +400,7 @@ export function createItemNames(game) {
       for (const [name, v] of Object.entries(value)) {
         const r = resolve(name);
         if (!r.ok) { drops.push(key + ' ' + explain(name, r)); continue; }
-        const id = key === 'lock' ? r.id.replace(/#v\d+$/, '') : r.id;   // a lock holds an item with all its variations
+        const id = key === 'lock' || key === 'hotbar' ? r.id.replace(/#v\d+$/, '') : r.id;   // locks and pins include all variations
         if (items.has(id)) {
           if (!valid(items.get(id)) && valid(v)) items.set(id, v);
           drops.push(key + ' ‘' + id + '’ 중복 품목 뺌');
@@ -442,7 +448,7 @@ export function createItemNames(game) {
         if (!convert(answer.coop, 'item', 'coop')) delete answer.coop;
       }
     }
-    for (const key of ['valuable', 'lock']) byItem(key, resolveOne);
+    for (const key of ['valuable', 'lock', 'hotbar']) byItem(key, resolveOne);
     if (Array.isArray(answer.about)) {
       const keys = new Set();
       for (const value of answer.about) {

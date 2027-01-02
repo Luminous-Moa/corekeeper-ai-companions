@@ -170,6 +170,8 @@ public class AICandidate
     public bool healOverTime; // eat: the food gives the game's HealOverTime condition
     public int itemVariation; // eat: item variant
     public int itemCount;     // craft / take / cook: amount
+    public int tileType, tileset;
+    public HoeFloorRequest clearFloor;
     public AIInventoryMove inventory; // exact observed inventory action, checked again before applying
     public AICandidate resume;
     public AIGatherSelection gather;
@@ -198,6 +200,7 @@ public class AICandidate
     public bool toolShort;           // mine: the estimated damage does not exceed the wall's reduction
     public string craftWalk = "";    // dig to a remembered station: CraftRole.CheckWalk (look again) or CraftRole.StationWalk (craft there)
     public string seenAgo = "";      // remembered ore: elapsed time since last observed
+    public List<bool> farRouteOnBoat;
     public List<int2> farRoute;   // farwalk / destfarwalk: remembered-ground route
     public bool farIsFrontier;
     public bool farAvoidFled;

@@ -654,7 +654,7 @@ public static partial class AIBase
 
     // What a store that names neither an item nor a slot takes: a storable kind that is not locked.
     public static bool BareStoreTakes(World server, ObjectID id, int variation)
-        => StorableKind(server, id, variation) && AIPlanner.LockKeep(id.ToString()) == 0;
+        => StorableKind(server, id, variation) && !AIPlanner.HasStoreProtection(id.ToString());
 
     // Bag slots (hotbar included, the cursor slot not) a store puts in: those of filter, None = what BareStoreTakes says.
     public static List<(int slot, ObjectID id, int amount)> Storable(World server, Entity player, ObjectID filter)
@@ -669,7 +669,7 @@ public static partial class AIBase
         if (!em.HasBuffer<ContainedObjectsBuffer>(player)) return res;
         var buf = em.GetBuffer<ContainedObjectsBuffer>(player, true);
         int end = AIBody.MainEnd(em, player, buf.Length);
-        for (int i = 0; i < end; i++)
+        foreach (int i in AIHotbarPin.StoreSlotOrder(end, AIHotbarPinGame.ProtectedMask(server, player, buf)))
         {
             var id = buf[i].objectID;
             if (id == ObjectID.None || !takes(id, buf[i].variation)) continue;

@@ -104,6 +104,12 @@ public static partial class AIBrain
     }
 
     // Every frame of the brain tick: the seconds the body stood with nothing running while the script was in charge.
+    internal static void GatherScriptWake(string why)
+    {
+        if (!GatherScriptInCharge) return;
+        _needCall = true; _needReason = why; _retryAt = 0f; _lastCallStart = -999f;
+    }
+
     private static void GatherScriptFrame(World server, Entity player, float now, bool running)
     {
         var run = GsRun;
@@ -190,7 +196,7 @@ public static partial class AIBrain
             };
             // 채집 동선 2026-11-11: where the target is, and for a dig the way this build planned to it (tiles of the route,
             // cells to break) — the script takes the target whose way costs least. Only this build's own plans are read.
-            if (t.kind == "dig" || t.kind == "mine" || t.kind == "break" || t.kind == "root" || t.kind == "pickup" || t.kind == "gather_group") { r.X = t.tile.x; r.Y = t.tile.y; r.HasPos = true; }
+            if (t.kind == "dig" || t.kind == "mine" || t.kind == "break" || t.kind == "root" || t.kind == "pickup" || t.kind == "gather_group" || t.kind == "hoe_tile") { r.X = t.tile.x; r.Y = t.tile.y; r.HasPos = true; }
             if (t.kind == "dig")
             {
                 if (t.digBlind)
@@ -259,6 +265,7 @@ public static partial class AIBrain
         var f = new GatherFacts { Now = now, X = o.pos.x, Y = o.pos.z, Hp = o.health, MaxHp = o.maxHealth, Hunger = o.hunger, ReplanPending = AIPlanner.ReplanPending, HeadWalk = Math.Max(-1, headWalk), FightSpotParams = AIPlanner.FightSpotParamsFor(AIAgent.Cur?.Id) };
         f.RunningKey = cur?.Key ?? "";
         f.ToolShort = Goal.kind == GoalKind.Gather && _toolShortRed > 0;   // the build found main goal targets or ways the tool cannot break
+        f.HoeShort = Goal.kind == GoalKind.Gather && S._hoeShort;
         f.NoExplore = Goal.kind == GoalKind.Gather && _nonExploreGoal;
         f.NoExploreVisible = f.NoExplore && _nonExploreVisible;
         StepFoodFill(server, player, o, cands, rows, f);   // 체력 먹기 · 배고픔 먹기 순서: R3's heal numbers, R4's order facts
@@ -300,6 +307,20 @@ public static partial class AIBrain
             else if (run.TidyWaitAt < 0f) run.TidyWaitAt = now;
             if (run.TidyWaitAt < 0f || now - run.TidyWaitAt < GatherTidyWaitSeconds) f.ReplanPending = true;
         }
+        var unlockRow = new GatherRow();
+        if (AIWarpRuntime.TryUnlockRow(server, player, o, st, now, unlockRow)) rows.Add(unlockRow);
+        else if (!rows.Exists(r => r.Progress && !r.Remembered && r.HasPos && r.DigMark == 0 && r.ExitMark == 0))
+        {
+            for (int i = 0; i < rows.Count; i++)
+            {
+                var ore = rows[i];
+                if (!ore.Progress || !ore.Remembered || ore.InHotZone || st.Excluded(ore.ExKey, now)) continue;
+                var warpRow = new GatherRow();
+                if (!AIWarpRuntime.TryBuildWarpRow(server, player, cands[i].tile, st, now, warpRow, false, null)) continue;
+                rows.Add(warpRow);
+                break;
+            }
+        }
         var d = st.Decide(rows, f, P);
         GatherMoreAfter(st, d, f);   // gathermore: a retreat, a one-hit enemy near or the script's verdict stops the keep-going
         // the request upward's "갈 수 없는 대상": the left-out goal ways' line keeps only the targets '잠시 뺀 것' does not count
@@ -308,7 +329,7 @@ public static partial class AIBrain
 
         float prepMs = RecordScriptDecision(now, prepared, o, cands);
 
-        run.Pick = d.Index >= 0 ? cands[d.Index] : null; run.Row = d.Index >= 0 ? rows[d.Index] : null; run.Decision = d; run.Pending = true; run.Id = _reqId; run.Rev = Revision;
+        run.Pick = d.Index >= 0 && d.Index < cands.Count ? cands[d.Index] : null; run.Row = d.Index >= 0 ? rows[d.Index] : null; run.Decision = d; run.Pending = true; run.Id = _reqId; run.Rev = Revision;
         string stood = cur == null && run.IdleSince >= 0f ? $" stood={now - run.IdleSince:F2}s" : "";
         AIPlayerSpikeMod.Log($"DECISION #{_reqId} SCRIPT rule={d.Rule} pick={(run.Pick != null ? $"[{run.Pick.kind} {run.Pick.key}]" : "[none]")} tier={(d.Tier == "" ? "-" : d.Tier)} why='{d.Why}' trigger='{Trim(prepared.Trigger, 80)}' choices={cands.Count}"
             + $" similar={d.Similar} seed={d.Seed} draw={d.Draw} steps={st.StallSteps} fails={st.FailsInRow} excluded={st.ExcludedCount(now)} mem={d.MemSkips.Count} hp={o.health}/{o.maxHealth} hunger={o.hunger} have={f.GoalCount}{stood} running={(cur != null ? cur.Key : "-")} prep={prepMs:F1}ms");
@@ -333,12 +354,19 @@ public static partial class AIBrain
             if (!StepScriptBlockedByCombat && !S._inCombat) { _needCall = true; _needReason = "채집 스크립트 선택 버림(상태가 바뀜)"; }
             return;
         }
+        if (!d.Replan && (d.Tier == "warp" || c != null && c.kind != "wait")) AIGoals.ClearBoatBlock?.Invoke();
+        if (d.Tier != "warp") AIWarpRuntime.ReleaseCompletedApproach();
+        if (d.Tier == "warp")
+        {
+            AIWarpRuntime.Apply(server, player, now, row, run.St);
+            return;
+        }
         if (d.Blocked) { GatherScriptBlocked(server, player, now, d); return; }
         if (d.Replan)
         {
             run.UpperCalls++;
             string reason = run.St.FinalizeReplanReason(d);
-            var ev = EventRecord.ReplanGatherScriptStall(reason, AIStallText.SplitTargets(run.Blocked), S._gatherFacts);
+            var ev = AIGoals.BoatBlockEvent?.Invoke(server, player, reason) ?? EventRecord.ReplanGatherScriptStall(reason, AIStallText.SplitTargets(run.Blocked), S._gatherFacts);
             AIPlayerSpikeMod.Log($"SCRIPT-REPLAN #{run.UpperCalls} (decision #{run.Id}): {AIReportEvents.RenderEvent(ev, 0, 0)}");
             try { AIPlanner.RequestReplan(server, player, ev); } catch (Exception e) { AIPlayerSpikeMod.LogError("gather script: re-plan request failed", e); }
         }
@@ -374,7 +402,18 @@ public static partial class AIBrain
         StepWhy kind = d.BlockWhy == StepWhy.NothingToDo ? StepWhy.NothingToDo : StepWhy.ToolWeak;
         string why;
         List<string> rel;
-        if (kind == StepWhy.NothingToDo)
+        if (d.HoeMissing)
+        {
+            if (AIHoeFloor.HasWorkingHoe(server, player))
+            {
+                AIPlayerSpikeMod.Log("SCRIPT-BLOCKED skipped: working hoe available now area=gather");
+                _needCall = true; _needReason = "채집 스크립트: 지금 괭이가 있어 다시 살핌";
+                return;
+            }
+            kind = StepWhy.NoItem;
+            why = AIToolFacts.Missing(server, player, ToolKind.Hoe, out rel);
+        }
+        else if (kind == StepWhy.NothingToDo)
         {
             why = string.IsNullOrEmpty(d.Why) ? "시야 안에 치울 무덤이나 떨어진 묘비석이 없음 — 탐험으로 찾을 수 없는 대상이라 중단" : d.Why;
             rel = Goal.item != ObjectID.None ? new List<string> { Goal.item.ToString() } : new List<string>();

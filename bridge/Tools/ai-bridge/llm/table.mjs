@@ -10,7 +10,8 @@ import { bridgeHome } from './home.mjs';
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 export const WAYS = ['claude-cli', 'codex-cli', 'anthropic-api', 'openai-api', 'gemini-api'];
 export const DECISION_WAYS = ['gemini-decision', 'liquid-decision', 'celeris-decision'];   // answer one multiple-choice question (decision-api.mjs)
-export const DECISION_ROLES = ['exploreDir', 'bossTactic', 'moveTactic'];   // roles whose question is a multiple-choice pick
+export const DECISION_ONLY_ROLES = ['precisionTactic'];
+export const DECISION_ROLES = ['exploreDir', 'bossTactic', 'moveTactic', ...DECISION_ONLY_ROLES];   // roles whose question is a multiple-choice pick
 const CLAUDE_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'], OPENAI_EFFORTS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh'], GEMINI_EFFORTS = ['minimal', 'low', 'medium', 'high', 'xhigh'];
 export const EFFORTS = { 'claude-cli': CLAUDE_EFFORTS, 'anthropic-api': CLAUDE_EFFORTS, 'codex-cli': OPENAI_EFFORTS, 'openai-api': OPENAI_EFFORTS, 'gemini-api': GEMINI_EFFORTS, ...Object.fromEntries(DECISION_WAYS.map((w) => [w, ['none']])) };
 const FIELDS = ['way', 'model', 'effort'];
@@ -49,6 +50,8 @@ const isObj = (o) => !!o && typeof o === 'object' && !Array.isArray(o);
 // What is wrong with a way / model / effort, as '<field>: <why>' (null when nothing is). role: the role's name; none for a
 // character or the deep thought.
 export function entryProblem({ way, model, effort } = {}, role = null) {
+  if (DECISION_ONLY_ROLES.includes(role) && !DECISION_WAYS.includes(way))
+    return `way: role:${role}은 결정모델(${DECISION_WAYS.join(', ')})만 쓸 수 있음 (받은 값: ${JSON.stringify(way)})`;
   const ways = DECISION_ROLES.includes(role) ? [...WAYS, ...DECISION_WAYS] : WAYS;
   if (DECISION_WAYS.includes(way) && !ways.includes(way)) return `way: ${way}은 ${DECISION_ROLES.map((r) => `role:${r}`).join('·')}에서만 쓸 수 있음 (${ways.join(', ')})`;
   if (!ways.includes(way)) return `way: 모르는 방식 ${JSON.stringify(way)} (${ways.join(', ')})`;
@@ -98,6 +101,11 @@ export const cliName = (way) => ({ 'claude-cli': 'claude', 'codex-cli': 'codex' 
 
 // The ways the table uses, each once.
 export const waysOf = (table) => [...new Set([...Object.values(table.characters), ...Object.values(table.roles)].map((e) => e.way))];
+
+export const requiredWaysOf = (table) => waysOf({
+  characters: table.characters,
+  roles: Object.fromEntries(Object.entries(table.roles).filter(([id]) => !DECISION_ONLY_ROLES.includes(id))),
+});
 
 const DEFAULT_UPPER_MEMBERS = ['claude', 'gpt', 'gemini', 'grok'];
 const isOpenAiWay = (w) => w === 'codex-cli' || w === 'openai-api';

@@ -69,6 +69,8 @@ public sealed class AIWalkStep
     private HashSet<int2> _planBlocked;
     private bool _wantPath;   // the target changed: the walk goes on along its path until the new one is found
     private float _stepAt;
+    private float _prevStepAt;
+    private string _stepAgentId;
     private readonly HashSet<string> _observations = new HashSet<string>();
 
     private StallPolicy _stall;
@@ -76,6 +78,7 @@ public sealed class AIWalkStep
     private bool _doorsPassable;
     private bool _hostOwed;
     private int2 _doorFrom;
+    private bool _boatMode;
     private DoorPassState _doorStep;
     private int2 _doorTile;
     private float2 _doorDir;
@@ -162,10 +165,27 @@ public sealed class AIWalkStep
     private static readonly Dictionary<(string id, int2 t), float> _doorNotPassableAt = new Dictionary<(string id, int2 t), float>();
     private static readonly Dictionary<(string id, int2 t), BlockedDoorSnapshot> _failedDoorCache = new Dictionary<(string id, int2 t), BlockedDoorSnapshot>();
     private static readonly RecentStuckEdgeMemory _recentStuckEdges = new RecentStuckEdgeMemory();
+    private static readonly Dictionary<string, (AIWalkStep Step, int Frame, float Dt)> _lastMoves
+        = new Dictionary<string, (AIWalkStep, int, float)>();
+
+    internal static void NotifyMoveHeld(string agentId)
+    {
+        if (agentId == null || !_lastMoves.TryGetValue(agentId, out var move)
+            || move.Frame != Time.frameCount || !move.Step.Active || move.Dt <= 0f) return;
+        _lastMoves.Remove(agentId);
+        move.Step.Waited(move.Dt);
+    }
+
+    private void ForgetLastMove()
+    {
+        if (_stepAgentId != null && _lastMoves.TryGetValue(_stepAgentId, out var move) && move.Step == this)
+            _lastMoves.Remove(_stepAgentId);
+    }
 
     // Clears cached failed-door snapshots across all agents (called on world switch).
     public static void ClearFailedDoorCache()
     {
+        _lastMoves.Clear();
         _failedDoorCache.Clear();
         _doorNotPassableAt.Clear();
     }
@@ -174,6 +194,7 @@ public sealed class AIWalkStep
     public static void ClearFailedDoorCacheFor(string agentId)
     {
         string id = agentId ?? "";
+        _lastMoves.Remove(id);
         RemoveForAgent(_failedDoorCache, id);
         RemoveForAgent(_doorNotPassableAt, id);
         _recentStuckEdges.ClearAgent(id);
@@ -271,8 +292,12 @@ public sealed class AIWalkStep
         }
     }
 
-    public void Start(World server, Entity player, int2 target, float tolerance, float now, StallPolicy stall = default)
+    public void Start(World server, Entity player, int2 target, float tolerance, float now, StallPolicy stall = default, bool boatMode = false)
     {
+        ForgetLastMove();
+        _stepAgentId = AIAgent.Cur?.Id;
+        _prevStepAt = now;
+        _boatMode = boatMode || AIFastWalkRunner.RidingBoat(server, player);
         Target = target;
         Tolerance = tolerance;
         _start = now;
@@ -415,6 +440,7 @@ public sealed class AIWalkStep
     // Stops the walk, checks host door close owe, and releases door observation only if this driver owns it.
     public void Stop()
     {
+        ForgetLastMove();
         if (_doorStep != null)
         {
             EnsureHostDoorOwed(_lastServer, _lastPlayer);
@@ -515,6 +541,9 @@ public sealed class AIWalkStep
     {
         _lastServer = server;
         _lastPlayer = player;
+        // Waited shifts the search clock, so measure frame intervals independently.
+        float dt = AIWalkStepRules.ClampHoldDelta(now - _prevStepAt);
+        _prevStepAt = now;
         if (Searching) ShiftClocks(now - _stepAt);
         Searching = false;
         _stepAt = now;
@@ -527,11 +556,20 @@ public sealed class AIWalkStep
         }
         input = new BodyInput { slot = holdSlot };
         AITravel.ObserveView(server, player);
+        if (_boatMode) { _doorsPassable = false; _mustPassDoor = null; }
         var st = StepInner(server, player, now, out input, arriveNow, bypassDoorWait, holdSlot, directOk, directDir);
-        int2 cur = AIBody.TileOf(AIBody.Pos(server, player));
+        var bodyPos = AIBody.Pos(server, player);
+        if (_boatMode && st == WalkStatus.Moving)
+        {
+            input.usePress = 0;
+            input.move = AITravel.Steer?.Invoke(server, player, input.move, math.distance(bodyPos.xz, (float2)Target)) ?? input.move;
+        }
+        int2 cur = AIBody.TileOf(bodyPos);
         if (_walkedTiles.Add(cur) && !KnownAtStart(cur)) _unknownSteps++;
         if (st == WalkStatus.Arrived) LogArrivedOnce();
         else if (st == WalkStatus.Failed) LogLeak(WalkStatus.Failed);
+        else if (_stepAgentId != null && math.lengthsq(input.move) > 0f)
+            _lastMoves[_stepAgentId] = (this, Time.frameCount, dt);
         return st;
     }
 
@@ -543,7 +581,7 @@ public sealed class AIWalkStep
         float3 pos = AIBody.Pos(server, player);
         int2 cur = AIBody.TileOf(pos);
         float dist = math.distance(pos.xz, (float2)Target);
-        bool tolReached = dist <= Tolerance && AITravel.CanApproach(cur, Target, Tolerance);
+        bool tolReached = dist <= Tolerance && AITravel.CanApproach(cur, Target, Tolerance, _boatMode);
         bool reachedAtEntry = arriveNow.HasValue
             ? (arriveNow.Value || (tolReached && directOk == null))
             : tolReached;
@@ -736,7 +774,11 @@ public sealed class AIWalkStep
                         ClearPath();
                         break;
                     }
-                    if (AITravel.KnownWalkable(_path[i]) && (math.all(_path[i] == Target) || !ob.Contains(_path[i]))) continue;
+                    if (_boatMode)
+                    {
+                        if (AITravel.KnownWater(_path[i]) && !ob.Contains(_path[i])) continue;
+                    }
+                    else if (AITravel.KnownWalkable(_path[i]) && (math.all(_path[i] == Target) || !ob.Contains(_path[i]))) continue;
                     if (_doorsPassable && AIEdge.PassDoorTile(_path[i])) continue;
                     AIPlayerSpikeMod.Log($"nav: object now in view on the planned path at ({_path[i].x},{_path[i].y}); replanning — {AIObjects.BlockWhat(player, _path[i], ob)}");
                     ClearPath();
@@ -847,7 +889,7 @@ public sealed class AIWalkStep
             ? (Func<(int x, int y), (int x, int y), bool>)null
             : (a, b) => edgeAllowed(new int2(a.x, a.y), new int2(b.x, b.y));
         var shutA = AIEdge.ShutDoorsNear(server, cur, 2);
-        Func<(int x, int y), bool> canStandA = u => { var v = new int2(u.x, u.y); return !shutA.Contains(v) && trA.Walkable(v); };
+        Func<(int x, int y), bool> canStandA = u => { var v = new int2(u.x, u.y); return _boatMode ? AITravel.Navigable(trA, v) : !shutA.Contains(v) && trA.Walkable(v); };
         var stTuple = AIBaseGuard.StandTile(pos.x, pos.z, canStandA);
         int2 standT = new int2(stTuple.x, stTuple.y);
         var pfrom = AIBaseGuard.PlanFrom(pos.x, pos.z, canStandA, u => allowed(new int2(u.x, u.y)), (Target.x, Target.y), edgeAllowedTuple);
@@ -862,12 +904,14 @@ public sealed class AIWalkStep
         float tol = _segGoal.HasValue ? 0f : Tolerance;
         var openToo = _doorsPassable ? (Func<int2, bool>)DoorOpenToo : null;
         var tries = new List<WalkTry>(2);
-        var try0 = AITravel.WalkTryOf(from, _planGoal, allowed, tol, openToo, _planZones, edgeAllowed);
+        var try0 = _boatMode
+            ? AITravel.WalkTryOf(from, _planGoal, allowed, tol, null, _planZones, edgeAllowed, boatMode: true)
+            : AITravel.WalkTryOf(from, _planGoal, allowed, tol, openToo, _planZones, edgeAllowed);
         try0.StepCost = _softAvoidDamageFloor ? SoftDamageFloorCost : null;
         tries.Add(try0);
         if (!math.all(from == standT) && canStandA(stTuple))
         {
-            var try1 = AITravel.WalkTryOf(standT, _planGoal, allowed, tol, openToo, _planZones, edgeAllowed);
+            var try1 = AITravel.WalkTryOf(standT, _planGoal, allowed, tol, openToo, _planZones, edgeAllowed, _boatMode);
             try1.StepCost = _softAvoidDamageFloor ? SoftDamageFloorCost : null;
             tries.Add(try1);
         }
@@ -1362,7 +1406,8 @@ public sealed class AIWalkStep
                 int2 t = new int2((int)math.round(corner.x), (int)math.round(corner.y));
                 if (!_walkCache.TryGetValue(t, out bool w))
                 {
-                    w = !IsDoorBlocked(t) && AITravel.KnownWalkable(t) && !_objBlockedNow.Contains(t);
+                    if (_boatMode) w = AITravel.KnownWater(t) && !_objBlockedNow.Contains(t);
+                    else w = !IsDoorBlocked(t) && AITravel.KnownWalkable(t) && !_objBlockedNow.Contains(t);
                     if (w && _softAvoidDamageFloor && AITravel.KnownDamageFloor(t)) w = false;
                     if (w && !_avoidFallback && AITravelRules.AvoidTileBlocked(_avoidZonesNow, t.x, t.y, _avoidOrigin.x, _avoidOrigin.y)) w = false;
                     _walkCache[t] = w;
@@ -1477,6 +1522,9 @@ public sealed class AIWalkStep
 
     private Func<int2, bool> BuildWalkAllowed()
     {
+        if (_boatMode)
+            return n => AITravel.KnownWater(n) && (!_knownOnly || KnownAtStart(n))
+                && (math.all(n == Target) || !_objBlockedNow.Contains(n));
         Func<int2, bool> allowed = n => (AITravel.KnownWalkable(n) || _doorsPassable && AIEdge.PassDoorTile(n) && !AIEdge.IsWalkDoorTile(n))
             && (!_knownOnly || KnownAtStart(n))
             && (math.all(n == Target) || (_doorsPassable && AIEdge.PassDoorTile(n)) || !_objBlockedNow.Contains(n));
@@ -1504,7 +1552,7 @@ public sealed class AIWalkStep
             var bt = AITravel.WalkTryOf(side, goal, allowed, tol, openToo, _avoidZonesNow, (a, b) =>
                 !(math.all(a == cur) && math.all(b == intendedNext))
                 && !(math.all(a == side) && math.all(b == cur))
-                && !_stuckMem.IsEdgeBlocked(a.x, a.y, b.x, b.y, _stepAt));
+                && !_stuckMem.IsEdgeBlocked(a.x, a.y, b.x, b.y, _stepAt), _boatMode);
             bt.StepCost = _softAvoidDamageFloor ? SoftDamageFloorCost : null;
             tries.Add(bt);
         }
@@ -1597,7 +1645,7 @@ public sealed class AIWalkStep
             if (math.all(d == intendedDir)) continue;
             if (lateralOnly && d.x * intendedDir.x + d.y * intendedDir.y != 0) continue;
             if (_stuckMem.IsEdgeBlocked(cur.x, cur.y, cand.x, cand.y, now)) continue;
-            if (!tr.Walkable(cand) || AITravel.OverGroundAt(tr, cand) || _objBlockedStatic.Contains(cand) || IsDoorBlocked(cand)) continue;
+            if (!(_boatMode ? AITravel.Navigable(tr, cand) : tr.Walkable(cand)) || AITravel.OverGroundAt(tr, cand) || _objBlockedStatic.Contains(cand) || IsDoorBlocked(cand)) continue;
             if (AITravelRules.AvoidTileBlocked(avoidZones, cand.x, cand.y, cur.x, cur.y)) continue;
             if (candidateFilter != null && !candidateFilter(cand)) continue;
             float dist = math.distancesq((float2)cand, (float2)goal);
@@ -1900,6 +1948,7 @@ public sealed class AIWalkStep
 
     private bool NoPathRetry(World server, Entity player, float3 pos, string why, bool stuck = false)
     {
+        if (_boatMode) return false;
         AIBrain.HostDoorLookNow(server, player);
         if (!_knownPathStale) return NoPathTry(server, player, why, stuck);
         int2 from = AIEdge.StandTile(server, pos);
@@ -2112,6 +2161,7 @@ public sealed class AIWalkStep
                 try { baseWall = placed != null && placed(n, ObjectID.None); } catch { }
                 return (baseWall ? NoWayBlock.BaseWall : NoWayBlock.Wall, "", "기억, 피해 면역(보호) 벽");
             case AIMapWhy.Root: return (NoWayBlock.Root, "", "기억");
+            case AIMapWhy.SeaWater: return (NoWayBlock.Water, "", "기억(잠긴 바다)");
             case AIMapWhy.Water: return (NoWayBlock.Water, "", "기억");
             case AIMapWhy.Lava: return (NoWayBlock.Lava, "", "기억");
             case AIMapWhy.Pit: return (NoWayBlock.Pit, "", "기억");

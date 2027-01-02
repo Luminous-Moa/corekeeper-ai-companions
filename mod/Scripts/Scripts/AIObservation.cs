@@ -33,6 +33,7 @@ public class AIObservation
     public int walls, walkable, ores;
     public readonly List<(int2 p, int tileset, bool ore, int oreTileset, bool immune)> wallTiles = new List<(int2, int, bool, int, bool)>();
     public readonly List<(int2 p, int tileset)> rootTiles = new List<(int2, int)>();
+    public readonly List<(int2 p, TileType type, int tileset, bool immune)> naturalFloorTiles = new List<(int2, TileType, int, bool)>();
     public readonly List<SeenEnemy> enemies = new List<SeenEnemy>();
     // pull: 0 = lying, 1 = being pulled into the AI (the game's auto pickup started; a player sees it fly in), 2 = pulled
     // toward another player
@@ -88,7 +89,7 @@ public class AIObservation
         return again;
     }
     // How many entries each list of the character's last observation had (walls, roots: of the last one with tiles)
-    private struct Counts { public int walls, roots, enemies, items, objects; }
+    private struct Counts { public int walls, roots, naturalFloors, enemies, items, objects; }
     private static readonly Dictionary<Entity, Counts> _lastCounts = new Dictionary<Entity, Counts>();
     private static AIObservation TakeImpl(World server, Entity player, bool withTiles, bool grid)
     {
@@ -96,7 +97,7 @@ public class AIObservation
         var o = new AIObservation();
         _lastCounts.TryGetValue(player, out var last);
         o.enemies.Capacity = AIObjects.Room(last.enemies); o.items.Capacity = AIObjects.Room(last.items); o.itemEntities.Capacity = AIObjects.Room(last.items); o.objects.Capacity = AIObjects.Room(last.objects);
-        if (withTiles) { o.wallTiles.Capacity = AIObjects.Room(last.walls); o.rootTiles.Capacity = AIObjects.Room(last.roots); }
+        if (withTiles) { o.wallTiles.Capacity = AIObjects.Room(last.walls); o.rootTiles.Capacity = AIObjects.Room(last.roots); o.naturalFloorTiles.Capacity = AIObjects.Room(last.naturalFloors); }
         if (grid && withTiles)
         {
             o.grid = _poolGrid ?? new List<(int2, int, int)>(1024); o.gridLayers = _poolLayers ?? new List<(int, int)>(2048);
@@ -135,6 +136,8 @@ public class AIObservation
                         o.wallTiles.Add((p, cell.Wall.tileset, cell.HasOre, cell.OreTileset, cell.HasImmune));
                     }
                     else if (cell.Walkable) o.walkable++;
+                    if (cell.Top.tileType == TileType.groundSlime || cell.Top.tileType == TileType.chrysalis)
+                        o.naturalFloorTiles.Add((p, cell.Top.tileType, cell.Top.tileset, cell.HasImmune));
                 }
             }
         }
@@ -201,7 +204,7 @@ public class AIObservation
             }
         }
         o.objects.Sort((a, b) => a.dist.CompareTo(b.dist));
-        if (withTiles) { last.walls = o.wallTiles.Count; last.roots = o.rootTiles.Count; }
+        if (withTiles) { last.walls = o.wallTiles.Count; last.roots = o.rootTiles.Count; last.naturalFloors = o.naturalFloorTiles.Count; }
         last.enemies = o.enemies.Count; last.items = o.items.Count; last.objects = o.objects.Count;
         _lastCounts[player] = last;
         return o;

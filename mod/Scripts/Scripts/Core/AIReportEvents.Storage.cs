@@ -36,7 +36,8 @@ public enum StorageEventKind
     TidyQuickStack = 35,
     LockRefused = 36,
     DeepGearDecided = 37,
-    DeepStockDecided = 38
+    DeepStockDecided = 38,
+    HotbarPinRefused = 39
 }
 
 public sealed class BaseWidenStoreNoChestPayload : IEventPayload
@@ -113,6 +114,16 @@ public sealed class LockRefusedPayload : IEventPayload
     public LockRefusedPayload(IReadOnlyList<LockRefusal> refused)
     {
         Refused = EventLists.Of(refused, new LockRefusal("", LockRefuseKind.BadForm));
+    }
+}
+
+public sealed class HotbarPinRefusedPayload : IEventPayload
+{
+    public IReadOnlyList<HotbarPinRefusal> Refused { get; }
+
+    public HotbarPinRefusedPayload(IReadOnlyList<HotbarPinRefusal> refused)
+    {
+        Refused = EventLists.Of(refused, new HotbarPinRefusal("", HotbarPinRefuseKind.BadForm));
     }
 }
 
@@ -526,6 +537,8 @@ public sealed partial class EventRecord
 
     public static EventRecord StorageLockRefused(int answerReport, IReadOnlyList<LockRefusal> refused, long unix = 0, int goalRev = 0)
         => new EventRecord(EventKind.StorageEvent, unix: unix, goalRev: goalRev, answerReport: answerReport, subKind: (int)StorageEventKind.LockRefused, payload: new LockRefusedPayload(refused));
+    public static EventRecord StorageHotbarPinRefused(int answerReport, IReadOnlyList<HotbarPinRefusal> refused, long unix = 0, int goalRev = 0)
+        => new EventRecord(EventKind.StorageEvent, unix: unix, goalRev: goalRev, answerReport: answerReport, subKind: (int)StorageEventKind.HotbarPinRefused, payload: new HotbarPinRefusedPayload(refused));
 
     public static EventRecord StorageOwedStoreHeld(OwedStoreHeldFact fact, string causeId = "", long unix = 0, int goalRev = 0)
         => new EventRecord(EventKind.StorageEvent, unix: unix, goalRev: goalRev, causeId: causeId ?? "", subKind: (int)StorageEventKind.OwedStoreHeld, payload: fact ?? OwedStoreHeldFact.Error);
@@ -637,6 +650,8 @@ public static partial class AIReportEvents
             }
             case StorageEventKind.LockRefused:
                 return ev.Payload is LockRefusedPayload locks ? LockRefusal.Line(locks.Refused) : "";
+            case StorageEventKind.HotbarPinRefused:
+                return ev.Payload is HotbarPinRefusedPayload pins ? HotbarPinRefusal.Line(pins.Refused) : "";
             case StorageEventKind.OwedStoreHeld:
             {
                 var p = ev.Payload as OwedStoreHeldFact;

@@ -1,15 +1,15 @@
 // AIToolPick — the best tool of a kind among those this character can make now, and the blocked step's words about the tool it
-// lacks (a mining tool too weak or none, no hoe, no water can). Unity-free: core-tests TOOLPICK. The game side (AIToolFacts) reads
+// lacks (a mining tool too weak or none, no hoe, water can or shovel). Unity-free: core-tests TOOLPICK. The game side (AIToolFacts) reads
 // the options from AICraftChain and the game data.
 using System;
 using System.Collections.Generic;
 
-public enum ToolKind { Mining, Hoe, WaterCan }
+public enum ToolKind { Mining, Hoe, WaterCan, Shovel }
 
 public struct ToolOption
 {
     public string Id;
-    public int Score1;   // mining bonus (Mining), item level (Hoe), water capacity (WaterCan)
+    public int Score1;   // mining bonus (Mining), item level (Hoe), water capacity (WaterCan), digging damage (Shovel)
     public float Score2;   // mining efficiency (Mining); 0 otherwise
     public string PlaceWords;   // where it is made now
     public List<(string Item, int Need, int Have)> Mats;
@@ -33,9 +33,9 @@ public static class AIToolPick
         return best;
     }
 
-    public static string KindWord(ToolKind k) => k == ToolKind.Mining ? "캐는 도구" : k == ToolKind.Hoe ? "괭이" : "물뿌리개";
+    public static string KindWord(ToolKind k) => k == ToolKind.Mining ? "캐는 도구" : k == ToolKind.Hoe ? "괭이" : k == ToolKind.Shovel ? "삽" : "물뿌리개";
 
-    // A hoe or a water can is missing. head: start with '{kind} 없음 — ' (false where the words before already say so).
+    // A farming tool is missing. head: start with '{kind} 없음 — ' (false where the words before already say so).
     public static string MissingWords(ToolKind k, ToolOption? best, string fallbackId, string fallbackChain, string brokenId, string repairWords, bool head = true)
     {
         string kw = KindWord(k);

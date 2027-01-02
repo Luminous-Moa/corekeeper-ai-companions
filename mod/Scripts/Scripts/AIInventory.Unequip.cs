@@ -448,7 +448,7 @@ public static partial class AIInventory
         return null;
     }
 
-    internal static int UseHotbarMoveRank(AIInventoryMove move)
+    internal static int UseHotbarMoveRank(World world, Entity player, AIInventoryMove move)
     {
         bool destEmpty = move.beforeTo.objectID == ObjectID.None;
         bool destProtected = false;
@@ -461,7 +461,7 @@ public static partial class AIInventory
                 destProtected = AIHandCapabilities.IsGearKind(toType) || HoldKind(move.beforeTo.objectID, toType);
             }
         }
-        return AIInventoryRules.UseHotbarRank(move.from == move.to, destEmpty, destProtected);
+        return AIInventoryRules.UseHotbarRank(move.from == move.to, destEmpty, destProtected, AIHotbarPinGame.IsSlotProtected(world, player, move.to));
     }
 
     // Collects worn gear slots and empty functional gear slots (excluding vanity_*) in a single pass.

@@ -76,13 +76,26 @@ public class TunnelSkill : AISkill
         return true;
     }
 
-    internal static (int x, int y, int r)[] ExtraAvoidZonesNowFor(World server, Entity player, int2 target)
+    private static GoalKind FledStep(bool graveApproach)
+        => graveApproach && AIBrain.Goal.kind == GoalKind.Hunt ? GoalKind.Grave : AIBrain.Goal.kind;
+
+    internal static (int x, int y, int r)[] ExtraAvoidZonesNowFor(World server, Entity player, int2? target, bool graveApproach = false)
     {
-        if (!AIWayLayer.Memory.HasFledSpots || AIWayLayer.Memory.Home(target.x, target.y)) return null;
+        if (!AIWayLayer.Memory.HasFledSpots) return null;
+        var policy = AIWayLayer.Memory.ResolveGoalFledPolicy(server, player, FledStep(graveApproach), AIBrain.DestApproachOn);
+        return !policy.avoidFled ? null : ExtraAvoidZonesForPolicy(server, player, target, policy.exemptNearDest, policy.allyX, policy.allyY);
+    }
+
+    internal static (int x, int y, int r)[] ExtraAvoidZonesForPolicy(World server, Entity player, int2? target,
+        bool exemptNearDest, float allyX, float allyY)
+    {
+        if (!AIWayLayer.Memory.HasFledSpots) return null;
         float now = Time.realtimeSinceStartup;
         float3 pos = AIBody.Pos(server, player);
-        AIBrain.ReadLiveDangerInput(server, player, out int hp, out int maxHp, out float hotLeft, out bool hasHealFood);
-        var zones = AIWayLayer.Memory.ActiveFledAvoidZonesForLive(AIAgent.Cur?.Id, pos.x, pos.z, now, hp, maxHp, hotLeft, hasHealFood);
+        bool gate = AIWayLayer.Memory.LiveFledGate(server, player);
+        var zones = AIWayLayer.Memory.ActiveFledAvoidZones(AIAgent.Cur?.Id, pos.x, pos.z, gate, now,
+            exemptNearDest || target.HasValue, exemptNearDest ? allyX : target?.x ?? 0,
+            exemptNearDest ? allyY : target?.y ?? 0, AIMoveTacticClient.ActiveFledPushSpotIdForCurrent(now), exemptNearDest);
         return zones != null && zones.Length > 0 ? zones : null;
     }
 
@@ -96,19 +109,28 @@ public class TunnelSkill : AISkill
         return res;
     }
 
-    internal static bool WalkPathCrossesActiveFled(World server, Entity player, int2 target, AIWalkStep walk, float now)
+    internal static bool WalkPathCrossesActiveFled(World server, Entity player, int2 target, AIWalkStep walk, float now, bool graveApproach = false)
+        => WalkPathCrossesActiveFled(server, player, target, walk, now, out _, graveApproach);
+
+    private static bool WalkPathCrossesActiveFled(World server, Entity player, int2 target, AIWalkStep walk, float now, out int spotId, bool graveApproach = false)
     {
-        if (walk == null || !AIWayLayer.Memory.HasFledSpots || AIWayLayer.Memory.Home(target.x, target.y)) return false;
+        spotId = -1;
+        if (walk == null || !AIWayLayer.Memory.HasFledSpots) return false;
+        var policy = AIWayLayer.Memory.ResolveGoalFledPolicy(server, player, FledStep(graveApproach), AIBrain.DestApproachOn);
+        if (!policy.avoidFled) return false;
         var rem = walk.RemainingPath();
         if (rem == null || rem.Count == 0) return false;
         float3 pos = AIBody.Pos(server, player);
-        AIBrain.ReadLiveDangerInput(server, player, out int hp, out int maxHp, out float hotLeft, out bool hasHealFood);
+        bool gate = AIWayLayer.Memory.LiveFledGate(server, player);
         int2 end = rem[rem.Count - 1];
-        return AIWayLayer.Memory.HasActiveDangerForRoute(
+        bool blocked = AIWayLayer.Memory.HasActiveDangerForRoute(
             AIAgent.Cur?.Id, pos.x, pos.z,
-            rem.Count >= 2 ? target.x : end.x, rem.Count >= 2 ? target.y : end.y,
-            now, hp, maxHp, hotLeft, hasHealFood,
-            rem.Count >= 2 ? rem : null);
+            end.x, end.y,
+            now, gate,
+            rem.Count >= 2 ? rem : null, out var spot, true, policy.hasAllyPos ? policy.allyX : target.x,
+            policy.hasAllyPos ? policy.allyY : target.y, policy.exemptNearDest);
+        spotId = spot?.Id ?? -1;
+        return blocked;
     }
     private int RemainingMaxFills => MoveBlindRules.RemainingFillBudget(MaxFills, _crossFilled);
     // Walls this walk keeps closed in every plan (null: none). Populated at Start via AIWayLayer.WalkPolicy.
@@ -209,6 +231,74 @@ public class TunnelSkill : AISkill
 
     // ---- multi-segment walk along a remembered route (AIFarExplore "far:" or AIDestGlobalPath "destfar:")
     private readonly List<int2> _farRoute;
+    private List<bool> _farModes;
+    private int _consecutiveSeaFills;
+    private bool _limitedFill;
+    private readonly HashSet<int2> _waterFilled = new HashSet<int2>();
+    private int2 _fillOrigin;
+    private bool FarBoat(int i) => _farModes != null && _farModes[i];
+    private bool _shoreMine;
+    private bool StartBoatChild(World server, Entity player, float now, AISkill child)
+    {
+        _segWalk.Stop();
+        _child = child;
+        _child.StartTime = now;
+        _child.StartPos = AIBody.Pos(server, player);
+        if (_child.Start(server, player, now)) return true;
+        AIBoat.CleanupChild(server, player, _child);
+        Finish(SkillStatus.Failed, Carry(_child, ""), _child.End);
+        _child = null;
+        return false;
+    }
+
+    private BodyInput TickBoatChild(World server, Entity player, float now)
+    {
+        var c = _child;
+        var input = c.Status == SkillStatus.Running ? c.Tick(server, player, now) : BodyInput.Idle;
+        if (c.Status == SkillStatus.Running) return input;
+        _child = null;
+        AIBoat.CleanupChild(server, player, c);
+        bool mined = _shoreMine;
+        _shoreMine = false;
+        if (c.Status != SkillStatus.Done) return Finish(SkillStatus.Failed, Carry(c, ""), c.End);
+        _lastProgress = now;
+        if (mined && !(_targetIsWall && _childTarget.Equals(_target)))
+            StartBoatChild(server, player, now, BoatTransitionSkill.DisembarkAndRecover(_childTarget));
+        else if (_farRoute != null) StartLeg(server, player, now);
+        else
+        {
+            if (mined) _minedTarget = true;
+            _plan = null;
+            DropTicket(ref _ahead, _aheadAsk0);
+            NextStep(server, player, now, null);
+        }
+        return BodyInput.Idle;
+    }
+
+    private bool? BoatSegment(World w, Entity p, float now, TunnelPlan plan)
+    {
+        bool riding = AIBoat.IsRiding(w, p);
+        int boundary = plan.pathOnBoat.FindIndex(b => b != riding);
+        int len = boundary < 0 ? plan.path.Count : boundary;
+        if (!riding && plan.walls.Count > 0 && plan.path.IndexOf(plan.walls[0].p) < len) return null;
+        if (len > 0)
+        {
+            int2 end = plan.path[Math.Min(len, MaxWalkSegment) - 1];
+            if (riding) AIPlayerSpikeMod.Log($"BOAT-SAIL {end}");
+            return StartWalkSegment(w, p, now, end, riding ? "보트 항해" : "진수 지점", 0.4f, -1);
+        }
+        if (boundary < 0) { Finish(SkillStatus.Done, "목적지 도착"); return false; }
+        _childTarget = plan.path[0];
+        if (!riding) return StartBoatChild(w, p, now, BoatTransitionSkill.LaunchAndBoard(AIBoat.StandTile(w, p), _childTarget));
+        if (plan.shoreMineWalls.Contains(_childTarget))
+        {
+            var limit = AIGathering.WallLimitFact(w, p, _childTarget, "보트에서 해안 벽 채굴");
+            if (limit.HasValue) { Finish(SkillStatus.Failed, limit.Value); return false; }
+            _shoreMine = true;
+            return StartBoatChild(w, p, now, new MineSkill(_childTarget, false, fromBoat: true) { NoPickupWait = true });
+        }
+        return StartBoatChild(w, p, now, BoatTransitionSkill.DisembarkAndRecover(_childTarget));
+    }
     private readonly bool _isDestFar;
     private readonly bool _destFarFrontier;
     private readonly bool _destExemptAvoid;
@@ -220,6 +310,7 @@ public class TunnelSkill : AISkill
     public bool IsDestFarWalk => _farRoute != null && _isDestFar;
     public bool HasFarRoute => _farRoute != null;
     internal override bool TryGetDestFarLeft(out int left) { if (IsDestFarWalk) { left = FarLeft; return true; } left = -1; return false; }
+    internal override bool HasCompleteLocalDestPlan => !HasFarRoute && PlanNow is TunnelPlan p && !p.partial && p.path != null && p.path.Count > 0;
     internal int FarLeft => _farRoute.Count - 1 - _farAt;
     private readonly HashSet<int2> _farWalked;   // the tiles the body stood on, over every leg and door
     internal IReadOnlyCollection<int2> FarWalked => _farWalked;
@@ -231,7 +322,7 @@ public class TunnelSkill : AISkill
         _farRoute = route; _farWalked = new HashSet<int2>();
         SetWorkKey($"{MoveRunState.FarKeyHead}{_target.x},{_target.y}", FailureWorkKeyFact.AtTile(MoveRunState.FarKeyHead + "#,#", _target.x, _target.y));
     }
-    public static TunnelSkill FarWalk(List<int2> route, string what) => new TunnelSkill(route, what);
+    public static TunnelSkill FarWalk(List<int2> route, string what, List<bool> modes = null) => new TunnelSkill(route, what) { _farModes = modes };
 
     private TunnelSkill(List<int2> route, int2 goalTile, string what, bool avoidFled, bool exemptAvoid, bool isFrontier)
         : this(route[route.Count - 1], what, AIFarDest.OldTolerance, false, true)
@@ -246,16 +337,21 @@ public class TunnelSkill : AISkill
         AvoidFled = avoidFled;
         SetWorkKey($"{MoveRunState.DestFarKeyHead}{_target.x},{_target.y}", FailureWorkKeyFact.AtTile(MoveRunState.DestFarKeyHead + "#,#", _target.x, _target.y));
     }
-    public static TunnelSkill DestFarWalk(List<int2> route, int2 goalTile, string what, bool avoidFled, bool exemptAvoid, bool isFrontier)
-        => new TunnelSkill(route, goalTile, what, avoidFled, exemptAvoid, isFrontier);
+    public static TunnelSkill DestFarWalk(List<int2> route, int2 goalTile, string what, bool avoidFled, bool exemptAvoid, bool isFrontier, List<bool> modes = null)
+        => new TunnelSkill(route, goalTile, what, avoidFled, exemptAvoid, isFrontier) { _farModes = modes };
 
-    private static bool RouteSliceCrossesZones((int x, int y, int r)[] zones, List<int2> route, int fromIdx, int toIdx, int2 me)
+    private static bool RouteSliceCrossesZones((int x, int y, int r)[] zones, List<int2> route, int fromIdx, int toIdx, int2 me, out int spotId)
     {
+        spotId = -1;
         if (zones == null || zones.Length == 0 || route == null || route.Count == 0) return false;
         int start = math.clamp(fromIdx, 0, route.Count - 1);
         int end = math.clamp(toIdx, start, route.Count - 1);
         for (int i = start; i <= end; i++)
-            if (AITravelRules.AvoidTileBlocked(zones, route[i].x, route[i].y, me.x, me.y)) return true;
+            if (AITravelRules.AvoidTileBlocked(zones, route[i].x, route[i].y, me.x, me.y))
+            {
+                spotId = AIWayLayer.Memory.BlockingFledSpotId(zones, route[i].x, route[i].y, me);
+                return true;
+            }
         return false;
     }
 
@@ -272,13 +368,20 @@ public class TunnelSkill : AISkill
             AIFarExplore.Started(Key);
             _segWalk.Walk.ZonesOverride = () => AIFarExplore.Zones(server, player);
         }
-        _farAt = math.max(0, MoveRunState.NearestRouteIndex(_farRoute, AIEdge.StandTile(server, AIBody.Pos(server, player)), out _));
+        _farAt = math.max(0, MoveRunState.NearestRouteIndex(_farRoute, AIBoat.StandTile(server, player), out _));
         return StartLeg(server, player, now);
     }
     private bool StartLeg(World server, Entity player, float now)
     {
+        bool riding = AIBoat.IsRiding(server, player);
+        if (FarBoat(_farAt) != riding)
+        {
+            var tile = _farRoute[_farAt];
+            return StartBoatChild(server, player, now, riding ? BoatTransitionSkill.DisembarkAndRecover(tile)
+                : BoatTransitionSkill.LaunchAndBoard(AIBoat.StandTile(server, player), tile));
+        }
         _farLeg = NextLeg(server, player);
-        bool ok = _segWalk.Start(server, player, _farRoute[_farLeg], _what, _fastTol, _allowBlockedTarget, now, out string startFact, out string failReason);
+        bool ok = _segWalk.Start(server, player, _farRoute[_farLeg], _what, _farModes == null ? _fastTol : 0.4f, _allowBlockedTarget, now, out string startFact, out string failReason, riding);
         Facts.Add(startFact);
         if (!ok) Finish(SkillStatus.Failed, failReason, SkillEnd.NoPath);
         return ok;
@@ -288,36 +391,39 @@ public class TunnelSkill : AISkill
         var zones = _isDestFar
             ? (_destZones != null ? _destZones() : AIDestGlobalPath.Zones(server, player, _destGoalTile, AvoidFled, _destExemptAvoid))
             : AIFarExplore.Zones(server, player);
-        int2 me = AIEdge.StandTile(server, AIBody.Pos(server, player));
-        return FarExploreRules.LegIndex(_farRoute, _farAt, t => !AITravel.KnownWalkable(t) || AIEdge.PassDoorTile(t), t => AITravelRules.AvoidTileBlocked(zones, t.x, t.y, me.x, me.y));
+        int2 me = AIBoat.StandTile(server, player);
+        return FarExploreRules.LegIndex(_farRoute, _farAt, t => FarBoat(_farAt) ? !AITravel.KnownWater(t) : !AITravel.KnownWalkable(t) || AIEdge.PassDoorTile(t),
+            t => AITravelRules.AvoidTileBlocked(zones, t.x, t.y, me.x, me.y), _farModes == null ? (Func<int, bool>)null : i => FarBoat(i) != FarBoat(_farAt));
     }
     private BodyInput TickFar(World server, Entity player, float now)
     {
         int last = _farRoute.Count - 1;
-        int2 me = AIEdge.StandTile(server, AIBody.Pos(server, player));
+        int2 me = AIBoat.StandTile(server, player);
         _farWalked.Add(me);
         for (int i = _farAt, best = int.MaxValue, to = math.min(last, _farLeg + FarExploreRules.LegNextTiles); i <= to; i++)
         {
+            if (FarBoat(i) != FarBoat(_farAt)) break;
             int d = math.abs(_farRoute[i].x - me.x) + math.abs(_farRoute[i].y - me.y);
             if (d <= best) { best = d; _farAt = i; }
         }
         if (_farLeg < last && _farLeg - _farAt <= FarExploreRules.LegNextTiles && now >= _farLegAt)
         {
             int next = NextLeg(server, player);
-            if (_segWalk.Retarget(server, _farRoute[next], now)) _farLeg = next; else _farLegAt = now + 0.25f;
+            if (_segWalk.Retarget(server, _farRoute[next], now, FarBoat(next))) _farLeg = next; else _farLegAt = now + 0.25f;
         }
         var res = _segWalk.Step(server, player, now, withNavTail: _withNavTail);
         if (_segWalk.Walk.ThroughZones)
         {
+            int blockedId = -1;
             bool fledBlocked = _isDestFar && AvoidFled
-                && (WalkPathCrossesActiveFled(server, player, _destGoalTile, _segWalk.Walk, now)
-                    || RouteSliceCrossesZones(ExtraAvoidZonesNowFor(server, player, _destGoalTile), _farRoute, _farAt, _farLeg, me));
+                && (WalkPathCrossesActiveFled(server, player, _destGoalTile, _segWalk.Walk, now, out blockedId)
+                    || RouteSliceCrossesZones(ExtraAvoidZonesNowFor(server, player, _destGoalTile), _farRoute, _farAt, _farLeg, me, out blockedId));
             _segWalk.Stop();
             if (_isDestFar) AIDestGlobalPath.Invalidate();
             if (fledBlocked)
             {
                 long sig = AITravelRules.AvoidZonesHash(ExtraAvoidZonesNowFor(server, player, _destGoalTile));
-                AIBrain.InvalidateMoveFledRound(_destGoalTile, guardCancelled: true, fledSig: sig, now: now);
+                AIBrain.InvalidateMoveFledRound(_destGoalTile, guardCancelled: true, fledSig: sig, now: now, spotId: blockedId);
                 return Finish(SkillStatus.Cancelled, "위험 구역을 피해 가는 보행 경로가 막힘", SkillEnd.None);
             }
             return Finish(SkillStatus.Failed, "위험 구역을 피해 가는 길이 막힘", SkillEnd.NoPath);
@@ -326,7 +432,7 @@ public class TunnelSkill : AISkill
         {
             Facts.Add(res.ArrivedFact);
             if (_farLeg >= last) { _farAt = last; return Finish(SkillStatus.Done, res.ArrivedReason); }
-            _farAt = _farLeg;
+            _farAt = FarBoat(_farLeg) != FarBoat(_farLeg + 1) ? _farLeg + 1 : _farLeg;
             StartLeg(server, player, now);
             return BodyInput.Idle;
         }
@@ -340,7 +446,7 @@ public class TunnelSkill : AISkill
 
     public bool Retarget(World server, int2 target, float now)
     {
-        if (!_fastWalk || !_segWalk.Retarget(server, target, now)) return false;
+        if (!_fastWalk || !_segWalk.Retarget(server, target, now, AIBoat.S.ActiveRiding != null)) return false;
         _target = target;
         return true;
     }
@@ -351,6 +457,8 @@ public class TunnelSkill : AISkill
     public override bool Start(World server, Entity player, float now)
     {
         if (_farRoute != null) return StartFar(server, player, now);
+        if (AvoidFled)
+            _segWalk.Walk.ZonesOverride = () => MergeAvoidZones(AIWalkStep.AvoidZonesFor?.Invoke(), ExtraAvoidZonesNowFor(server, player, _target));
         if (_fastWalk)
         {
             if (!_segWalk.Start(server, player, _target, _what, _fastTol, _allowBlockedTarget, now, out string startFact, out string failReason))
@@ -365,8 +473,6 @@ public class TunnelSkill : AISkill
             return true;
         }
         _invBefore = AIBody.InventoryCounts(server, player);
-        if (AvoidFled)
-            _segWalk.Walk.ZonesOverride = () => MergeAvoidZones(AIWalkStep.AvoidZonesFor?.Invoke(), ExtraAvoidZonesNowFor(server, player, _target));
         _lastProgress = now;
         _who = AIAgent.Cur?.Id ?? "";
         _originWorld = AIPlayerSpikeMod.WorldIdNow ?? "";
@@ -558,7 +664,7 @@ public class TunnelSkill : AISkill
     {
         rest = null;
         bool confirmed = _plan != null && !_plan.partial && _plan.front.ConfirmedDetour;
-        if (!_lastWalkDone || _plan == null || (!_plan.partial && !confirmed) || _plan.path.Count == 0) return false;
+        if (!_lastWalkDone || _plan == null || _plan.usesBoat || (!_plan.partial && !confirmed) || _plan.path.Count == 0) return false;
         int2 me = AIEdge.StandTile(server, AIBody.Pos(server, player));
         // walkfix A1: the rest begins after the tile the walk was sent to (the body within a tile of it), not after the last route tile within a
         // tile of the body — that skipped the wall / fill tile / unseen tile in front of a walk to it (AITrip.RestStart)
@@ -839,6 +945,21 @@ public class TunnelSkill : AISkill
             alive = NextStep(server, player, now, null); return false;
         }
         if (pv != AIFillCross.Press.Press) { alive = CrossFailed(server, player, now, at, k, AIFillCross.PressWords(pv), true); return false; }   // (재검수 R2: the tile's own fault)
+        _limitedFill = false;
+        if (k == FillKind.Water)
+        {
+            var pos = AIBody.Pos(server, player);
+            var caps = AIFillCrossGame.Capture(server, player, pos);
+            _limitedFill = caps != null && (caps.HasBagBoat || caps.RidingBoat || caps.IsSeaWater(at.x, at.y));
+            if (!AIFillCross.Fillable(caps, k, at.x, at.y) || _limitedFill && caps.RemainingSeaFillBudget == 0)
+            {
+                AIPlayerSpikeMod.Log($"BOAT-SEA-FILL-BLOCK {at}");
+                Finish(SkillStatus.Failed, "현재 수면 메우기 불가");
+                alive = false;
+                return false;
+            }
+            if (_consecutiveSeaFills == 0) _fillOrigin = AIBody.TileOf(pos);
+        }
         var bag = AIFillCrossGame.Bag(server, player);
         int i = AIFillCross.Pick(bag, k);
         if (i < 0) { alive = CrossFailed(server, player, now, at, k, "가방에 이 칸을 메울 블록 없음", false); return false; }   // (재검수 R2: no fault of the tile — not kept 10 min)
@@ -897,6 +1018,7 @@ public class TunnelSkill : AISkill
             }
             return false;
         }
+        if (AIBoat.IsTransitionActive || AIBoat.IsRiding(server, player) && !AIBoat.WaterAt(server, player, _target)) return false;
         if (math.distance(pos.xz, (float2)_target) <= ArriveTiles)
         {
             var checkPlan = plan ?? _plan;
@@ -1026,6 +1148,11 @@ public class TunnelSkill : AISkill
         _plan = plan;
         _steps++;
         _childMine = false;
+        if (plan.usesBoat)
+        {
+            bool? started = BoatSegment(server, player, now, plan);
+            if (started.HasValue) return started.Value;
+        }
         if (plan.walls.Count == 0 && plan.fills.Count == 0)
         {
             if (_openIsEnough && !plan.partial) { Finish(SkillStatus.Done, Summary(server, player, "길이 열림(이제 걸어서 갈 수 있음)")); return false; }
@@ -1067,6 +1194,9 @@ public class TunnelSkill : AISkill
                 before = plan.path[reach];
                 if (reach < last) AIPlayerSpikeMod.Log($"SKILL 파들어가기: step {_steps}: walk cut at ({before.x},{before.y}): route tile ({plan.path[reach + 1].x},{plan.path[reach + 1].y}) not observed walkable");
             }
+            if (fillFirst && idx > 0 && _consecutiveSeaFills > 0 && !_waterFilled.Contains(before)
+                && !before.Equals(_fillOrigin) && !AIBody.TileOf(pos).Equals(before))
+                return StartWalkSegment(server, player, now, before, "수역 사이 육지", 0.3f, -1);
             if (idx > 0 && math.distance(pos.xz, (float2)before) > 1.0f)
             {
                 // The route is open up to the first wall: walk there first (the wall may still be out of view).
@@ -1326,7 +1456,7 @@ public class TunnelSkill : AISkill
     {
         _childTarget = target;
         _segHoldSlot = holdSlot;
-        if (_segWalk.Start(server, player, target, what, tolerance, allowBlockedTarget: false, now, out _, out string failReason))
+        if (_segWalk.Start(server, player, target, what, tolerance, allowBlockedTarget: false, now, out _, out string failReason, boatMode: AIBoat.IsRiding(server, player)))
             return true;
         _segHoldSlot = -1;
         AIPlayerSpikeMod.Log($"SKILL 파들어가기: child 걷기 goto:{target.x},{target.y} 실패: {failReason}");
@@ -1347,7 +1477,7 @@ public class TunnelSkill : AISkill
         return false;
     }
 
-    // Handles a failed planned-route walk segment: retarget beside objects, retry critter/object blocks, or finish carrying walk failure words.
+    // Retry temporary blockers before refreshing a boat route or propagating the walk failure.
     private bool WalkSegmentFailed(World server, Entity player, float now, in FastWalkStepResult res)
     {
         _segHoldSlot = -1;
@@ -1362,14 +1492,21 @@ public class TunnelSkill : AISkill
             if (blockedAt.HasValue && ObjectRetry(server, player, now, "the walk found no way", blockedAt.Value)) return true;
         }
         int2 k = _childTarget;
-        int2 at = AIEdge.StandTile(server, AIBody.Pos(server, player));
-        string lead = $"({at.x},{at.y})에 서서 ({k.x},{k.y}) 쪽으로 가다가 같은 곳에서 실행 실패: ";
-        string leadShape = "(#,#)에 서서 (#,#) 쪽으로 가다가 같은 곳에서 실행 실패: ";
-        SummaryTail(server, player, out string tail, out string tailShape);
-        Stop = WalkStop.None;
-        StopFacts = null;
-        Finish(SkillStatus.Failed, NoteWalk(WalkFailWords.Carry(res.FailWords, reason, lead, tail, leadShape, tailShape, $"({at.x},{at.y})")), res.FailEnd);
-        return false;
+        bool replanBoat = _walkMismatchReplans < MaxWalkMismatchReplan && (_plan?.usesBoat == true || AIBoat.IsRiding(server, player));
+        if (!replanBoat)
+        {
+            int2 at = AIEdge.StandTile(server, AIBody.Pos(server, player));
+            string lead = $"({at.x},{at.y})에 서서 ({k.x},{k.y}) 쪽으로 가다가 같은 곳에서 실행 실패: ";
+            string leadShape = "(#,#)에 서서 (#,#) 쪽으로 가다가 같은 곳에서 실행 실패: ";
+            SummaryTail(server, player, out string tail, out string tailShape);
+            Stop = WalkStop.None;
+            StopFacts = null;
+            Finish(SkillStatus.Failed, NoteWalk(WalkFailWords.Carry(res.FailWords, reason, lead, tail, leadShape, tailShape, $"({at.x},{at.y})")), res.FailEnd);
+            return false;
+        }
+        _walkMismatchReplans++;
+        AIPlayerSpikeMod.Log($"BOAT-REPLAN 구간 ({k.x},{k.y}) 이동 실패, 시야 갱신 후 재계획 ({_walkMismatchReplans}/{MaxWalkMismatchReplan})");
+        return ReplanFresh(server, player, now);
     }
 
     // Handles a finished child; returns false when this skill finished.
@@ -1391,7 +1528,18 @@ public class TunnelSkill : AISkill
                 already ? "already" : c.Status == SkillStatus.Done ? "filled" : "fail:" + (c.Reason ?? "").Replace(' ', '_'), LayersText(server, at)));
             if (c.Status == SkillStatus.Done)
             {
-                _lastProgress = now; if (!already) _crossFilled++;
+                _lastProgress = now;
+                if (!already)
+                {
+                    _crossFilled++;
+                    if (_limitedFill)
+                    {
+                        _waterFilled.Add(at);
+                        AIBoat.S.FilledWater = _waterFilled;
+                        AIBoat.S.SeaFillBudget = Math.Max(0, AIBoatRules.SeaWaterMaxFillWidth - ++_consecutiveSeaFills);
+                        DropTicket(ref _ahead, _aheadAsk0);
+                    }
+                }
                 Facts.Add($"{_crossKind} ({at.x},{at.y}) {(already ? "already filled" : $"filled with {_crossItem}")}");
                 if (_plan != null && !_plan.partial && _plan.front.ConfirmedDetour) _lastWalkDone = true;
                 return NextStep(server, player, now, null);
@@ -1520,6 +1668,12 @@ public class TunnelSkill : AISkill
     internal BodyInput TickFast(World server, Entity player, float now, bool arriveNow)
     {
         var res = _segWalk.Step(server, player, now, arriveNow: arriveNow, holdSlot: -1, withNavTail: _withNavTail);
+        if (res.Status == WalkStatus.Moving && AvoidFled && _segWalk.Walk.ThroughZones
+            && WalkPathCrossesActiveFled(server, player, _target, _segWalk.Walk, now))
+        {
+            _segWalk.Stop();
+            return Finish(SkillStatus.Failed, "위험 구역을 피해 가는 보행 경로가 막힘", SkillEnd.NoPath);
+        }
         if (res.Status == WalkStatus.Arrived)
         {
             Facts.Add(res.ArrivedFact);
@@ -1535,6 +1689,18 @@ public class TunnelSkill : AISkill
 
     public override BodyInput Tick(World server, Entity player, float now)
     {
+        if (_child is BoatTransitionSkill || _shoreMine) return TickBoatChild(server, player, now);
+        if (_consecutiveSeaFills > 0)
+        {
+            var t = AIBody.TileOf(AIBody.Pos(server, player));
+            if (!t.Equals(_fillOrigin) && !_waterFilled.Contains(t) && AITravel.KnownWalkable(t))
+            {
+                _consecutiveSeaFills = 0;
+                _waterFilled.Clear();
+                AIBoat.S.FilledWater = null;
+                AIBoat.S.SeaFillBudget = AIBoatRules.SeaWaterMaxFillWidth;
+            }
+        }
         if (_farRoute != null) return TickFar(server, player, now);
         if (_fastWalk) return TickFast(server, player, now, false);
         if (!WalkOnly && !UserCommand && AIBrain.DestApproachWalkOnlyForBody && !_fillChild)
@@ -1602,7 +1768,8 @@ public class TunnelSkill : AISkill
             if (!NextStep(server, player, now, null)) return BodyInput.Idle;
             if (!HasRunningStep) return BodyInput.Idle;   // 모드성능 S5: waits for its plan
         }
-        MaybeAhead(server, player);   // 모드성능 S5: the next plan measured ahead of the segment's end
+        if (_child is BoatTransitionSkill || _shoreMine) return TickBoatChild(server, player, now);
+        if (_plan?.usesBoat != true) MaybeAhead(server, player);   // 모드성능 S5: the next plan measured ahead of the segment's end
         if (_segWalk.Active)
         {
             FastWalkStepResult res;
@@ -1621,12 +1788,12 @@ public class TunnelSkill : AISkill
                 Finish(SkillStatus.Failed, SummaryFact(server, player, lead + "오류 " + e.GetType().Name, leadShape + "오류 " + e.GetType().Name), SkillEnd.None);
                 return BodyInput.Idle;
             }
-            if (res.Status == WalkStatus.Moving && AvoidFled && _segWalk.Walk.ThroughZones && WalkPathCrossesActiveFled(server, player, _target, _segWalk.Walk, now))
+            if (res.Status == WalkStatus.Moving && AvoidFled && _segWalk.Walk.ThroughZones && WalkPathCrossesActiveFled(server, player, _target, _segWalk.Walk, now, out int guardSpotId))
             {
                 _segWalk.Stop();
                 _segHoldSlot = -1;
                 long sig = AITravelRules.AvoidZonesHash(ExtraAvoidZonesNowFor(server, player, _target));
-                AIBrain.InvalidateMoveFledRound(_target, guardCancelled: true, fledSig: sig, now: now);
+                AIBrain.InvalidateMoveFledRound(_target, guardCancelled: true, fledSig: sig, now: now, spotId: guardSpotId);
                 Finish(SkillStatus.Cancelled, SummaryFact(server, player, "위험 구역을 피해 가는 보행 경로가 막힘", "위험 구역을 피해 가는 보행 경로가 막힘"), SkillEnd.None);
                 return BodyInput.Idle;
             }
@@ -1697,8 +1864,18 @@ public class TunnelSkill : AISkill
 
     public override void Cleanup(World server)
     {
+        if (_consecutiveSeaFills > 0)
+        {
+            AIBoat.S.FilledWater = null;
+            AIBoat.S.SeaFillBudget = AIBoatRules.SeaWaterMaxFillWidth;
+        }
         _segWalk.Stop();
         _segHoldSlot = -1;
+        if (_farRoute != null && _child != null)
+        {
+            _child.Cleanup(server);
+            _child = null;
+        }
         if (_fastWalk) return;
         // crossfill2 C2 (실기 P1:9230·9250): a fill child cut with the walk (a fight, another choice) says its end too — the tile as it is now
         // (the block may have gone down: result=cut-filled, else cut), so the TUNNEL-FILL lines count every block the walk put

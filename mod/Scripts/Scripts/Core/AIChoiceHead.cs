@@ -143,6 +143,8 @@ public static class AIChoiceHead
             case "basedig": return "기지 파기";
             case "basemove": return "기지 옮기기";
             case "groundfix": return "바닥 정비";
+            case "hoe_tile": return "바닥 캐기";
+            case "clear_floor": return "바닥 청소";
             default: return "대상";
         }
     }

@@ -110,10 +110,11 @@ public static partial class AIPlanner
         }
     }
 
-    private static bool TryDirectMentionHoldWake(string speakerId, string say, int mentionChatSeq, float now)
+    private static bool TryDirectMentionHoldWake(string speakerId, List<string> mentioned, bool mentionAll, int mentionChatSeq, float now)
     {
-        if (string.IsNullOrEmpty(speakerId) || string.IsNullOrEmpty(say) || mentionChatSeq <= 0) return false;
-        if (!AIMention.TrySinglePeer(say, speakerId, AIPlayerSpikeMod.MentionNames, out string targetId)) return false;
+        if (string.IsNullOrEmpty(speakerId) || mentionChatSeq <= 0) return false;
+        if (mentionAll || mentioned.Count != 1 || mentioned[0] == speakerId) return false;
+        string targetId = mentioned[0];
         if (_coopBoard.SharesActiveRequest(speakerId, targetId) || _coopBoard.HasPendingAlertsFor(targetId, null)) return false;
 
         var target = AIAgent.ById(targetId);

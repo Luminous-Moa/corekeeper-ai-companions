@@ -368,7 +368,13 @@ public static partial class AIBrain
 
     internal static void ReadLiveDangerInput(World server, Entity player, out int hp, out int maxHp, out float hotLeft, out bool hasHealFood)
     {
-        hp = 1; maxHp = 1; hotLeft = 0f; hasHealFood = false;
+        ReadLiveDangerFoods(server, player, out hp, out maxHp, out _, out hotLeft, out hasHealFood);
+    }
+
+    internal static List<CombatFood> ReadLiveDangerFoods(World server, Entity player, out int hp, out int maxHp,
+        out int hotPending, out float hotLeft, out bool hasHealFood)
+    {
+        hp = 1; maxHp = 1; hotPending = 0; hotLeft = 0f; hasHealFood = false;
         try
         {
             var em = server.EntityManager;
@@ -378,9 +384,10 @@ public static partial class AIBrain
                 hp = h.health;
                 maxHp = AIExperience.MaxHp(em, player, h);
             }
-            ReadHotAndFoods(server, player, maxHp, out _, out _, out hotLeft, out hasHealFood);
+            ReadHotAndFoods(server, player, maxHp, out var foods, out hotPending, out hotLeft, out hasHealFood);
+            return foods;
         }
-        catch (Exception e) { AIPlayerSpikeMod.LogError("step script: live danger input read failed", e); }
+        catch (Exception e) { AIPlayerSpikeMod.LogError("step script: live danger input read failed", e); return null; }
     }
 
     private static void ReadHotAndFoods(World server, Entity player, int maxHp, out List<CombatFood> foods, out int hotPending, out float hotLeft, out bool hasHealFood)
@@ -397,12 +404,13 @@ public static partial class AIBrain
     internal static bool HasActiveDangerAtLive(World server, Entity player, float x, float y, float now)
         => TryActiveDangerSpotLive(server, player, x, y, now, out _, out _, out _);
 
-    internal static bool TryActiveDangerSpotLive(World server, Entity player, float x, float y, float now, out float sx, out float sy, out float sr)
+    internal static bool TryActiveDangerSpotLive(World server, Entity player, float x, float y, float now, out float sx, out float sy, out float sr,
+        bool exemptNearDest = false, float allyX = 0f, float allyY = 0f)
     {
         sx = 0f; sy = 0f; sr = 0f;
         if (!AIWayLayer.Memory.HasFledSpots) return false;
         ReadLiveDangerInput(server, player, out int hp, out int maxHp, out float hotLeft, out bool hasHealFood);
-        return AIWayLayer.Memory.TryActiveDangerSpotAt(x, y, now, hp, maxHp, hotLeft, hasHealFood, out sx, out sy, out sr);
+        return AIWayLayer.Memory.TryActiveDangerSpotAt(x, y, now, hp, maxHp, hotLeft, hasHealFood, out sx, out sy, out sr, exemptNearDest, allyX, allyY);
     }
 
     private static void StopSkillForDangerWait(World server, Entity player, float now)
@@ -427,6 +435,10 @@ public static partial class AIBrain
     private static readonly Dictionary<string, DangerWaitState> _dangerWaits = new Dictionary<string, DangerWaitState>(StringComparer.Ordinal);
     private const float DangerWaitReportSeconds = 15f;
     private const float DangerWaitGapResetSeconds = 4f;
+
+    private static bool IsDangerWaitReported(int spotId)
+        => spotId >= 0 && !string.IsNullOrEmpty(MbWho) && _dangerWaits.TryGetValue(MbWho, out var dw)
+            && dw.ReportedSpotGoalRev.TryGetValue(spotId, out int rev) && rev == GoalRevision;
 
     private static void MarkDangerWaitReported(int spotId)
     {
@@ -471,9 +483,10 @@ public static partial class AIBrain
         }
         dw.LastSeenAt = now;
         if (dw.Since < 0f || now - dw.Since < DangerWaitReportSeconds) return;
-        if (dw.ReportedSpotGoalRev.TryGetValue(spotId, out int repRev) && repRev == GoalRevision) return;
+        if (IsDangerWaitReported(spotId)) return;
         ReadLiveDangerInput(server, player, out int hp, out int maxHp, out float hotLeft, out bool hasHealFood);
-        if (!AIWayLayer.Memory.TryActiveDangerSpotForReport(who, spotId, now, hp, maxHp, hotLeft, hasHealFood, out float sx, out float sy, out float deferLeftSec))
+        if ((Goal.kind == GoalKind.Follow && !MoveDangerActive(server, player, spotId, now))
+            || !AIWayLayer.Memory.TryActiveDangerSpotForReport(who, spotId, now, hp, maxHp, hotLeft, hasHealFood, out float sx, out float sy, out float deferLeftSec))
         {
             dw.SpotId = -1;
             dw.GoalRev = -1;
@@ -481,7 +494,7 @@ public static partial class AIBrain
             dw.LastSeenAt = -1f;
             return;
         }
-        dw.ReportedSpotGoalRev[spotId] = GoalRevision;
+        MarkDangerWaitReported(spotId);
         string cause = deferLeftSec > 0f ? $"회피 남은 시간 약 {deferLeftSec:F0}초" : "체력 회복 문 닫힘";
         string text = $"위험 구역(({sx:F0},{sy:F0}) 근처, {cause}) 때문에 안전거리 대기 {now - dw.Since:F0}초째 — 현재 목표({Goal.Text}) 진행 보류";
         var ev = EventRecord.ExecObserved(text, GoalRevision);
@@ -524,6 +537,8 @@ public static partial class AIBrain
 
     private static int2? RunningWalkTarget(World server, List<AICandidate> cands)
     {
+        if (AIBody.Current is TravelSkill travel && travel.Status == SkillStatus.Running && travel.ActiveNavTarget.HasValue)
+            return travel.ActiveNavTarget;
         if (cands != null)
             for (int i = 0; i < cands.Count; i++)
                 if (cands[i] != null && cands[i].kind == "continue")
@@ -533,6 +548,7 @@ public static partial class AIBrain
                 }
         var cur = AIBody.Current;
         if (cur == null || cur.Status != SkillStatus.Running || string.IsNullOrEmpty(cur.Key)) return null;
+        if (MoveRunState.TryParseDestFarTile(cur.Key, out int farX, out int farY)) return new int2(farX, farY);
         var place = WayNotes.PlaceOfKey(cur is AIGatherSkill group && group.NowKey != "" ? group.NowKey : cur.Key);   // a gather group: the member worked on now
         if (place.Kind == WayPlaceKind.Tile) return new int2(place.X, place.Y);
         if (WayNotes.ErrandChestTile(cur.Key, out int ex, out int ey)) return new int2(ex, ey);
@@ -562,6 +578,8 @@ public static partial class AIBrain
 
     private static List<int2> RunningPlannedRoute(World server, Entity player, AIObservation o, AISkill cur)
     {
+        if (cur is TravelSkill travel && travel.ActiveNavPath != null && TryLiveBodyPos(server, player, o, out var travelPos))
+            return MoveRunState.RemainingRoute(travel.ActiveNavPath, AIEdge.StandTile(server, travelPos));
         if (cur is TunnelSkill far && far.HasFarRoute) return far.FarRouteLeft();
         if (cur is TunnelSkill tw && !tw.IsFastWalk && tw.PlanNow is TunnelPlan wp && wp.path != null && wp.path.Count >= 2
             && TryLiveBodyPos(server, player, o, out float3 pos))
@@ -834,13 +852,25 @@ public static partial class AIBrain
         }
         var runningDest = RunningWalkTarget(server, cands);
         TryLiveBodyPos(server, player, o, out float3 livePos);
+        if (f is MoveRunFacts && (f.RunningKey ?? "").StartsWith("travel:", StringComparison.Ordinal))
+            foreach (var row in rows)
+                if (row is MoveRow moving && moving.Kind == "continue")
+                {
+                    moving.X = runningDest.HasValue ? runningDest.Value.x : livePos.x;
+                    moving.Y = runningDest.HasValue ? runningDest.Value.y : livePos.z;
+                }
         bool? gateNow = null;
         if (AIWayLayer.Memory.HasFledSpots)
         {
             gateNow = AIWayLayer.Memory.EvalGateFor(rows, f);
             beforeDangerMark?.Invoke(gateNow.Value);
         }
-        AIWayLayer.Memory.MarkDangerRows(livePos.x, livePos.z, f.Now, f, cands, rows, exemptGoal: Goal.kind == GoalKind.Hunt || Goal.kind == GoalKind.Follow, runningDest: runningDest, candTile: c => CandidateDangerTile(server, c), gateNowOverride: gateNow);
+        var moveFacts = f as MoveRunFacts;
+        var policy = moveFacts == null ? AIWayLayer.Memory.ResolveGoalFledPolicy(server, player, Goal.kind, DestApproachOn) : default;
+        AIWayLayer.Memory.MarkDangerRows(livePos.x, livePos.z, f.Now, f, cands, rows, exemptGoal: !(moveFacts?.AvoidFled ?? policy.avoidFled),
+            runningDest: runningDest, candTile: c => CandidateDangerTile(server, c), gateNowOverride: gateNow,
+            exemptNearDest: moveFacts?.ExemptNearDest ?? policy.exemptNearDest,
+            allyX: moveFacts?.HostX ?? policy.allyX, allyY: moveFacts?.HostY ?? policy.allyY);
         MarkUnguardedRangedDangerRows(server, player, f.Now, f, cands, rows, exemptGoal: Goal.kind == GoalKind.Hunt, runningDest: runningDest, candTile: c => CandidateDangerTile(server, c));
     }
 

@@ -133,6 +133,7 @@ public static partial class AIPlanner
                 bool blocked = held ? !itemHelp || CoopItemStep(req, plan.HeldStep)
                     : visibleGoal && goal.kind == GoalKind.Follow && followBlocked == true;
                 bool following = current?.Do == "follow";
+                result.WarpPursuing = goal.kind == GoalKind.Follow && AIWarpRuntime.IsWarpPursuingFor(agent);
                 result.GoalVerb = current != null ? current.Do : (!goal.IsReal && state.HeldWatch ? "hold" : "");
                 result.FollowingId = following ? (ResolveMemberId(current.Where) ?? "") : "";
                 result.Now = visibleGoal ? CoopAction(current) : (!goal.IsReal && state.HeldWatch ? "hold" : "");
@@ -141,6 +142,7 @@ public static partial class AIPlanner
                 result.Next = next;
                 result.MoreSteps = steps.Count > next.Count;
                 result.Blocked = blocked;
+                result.FollowBlocked = goal.kind == GoalKind.Follow && followBlocked == true;
                 result.Unknown = false;
             }
         }

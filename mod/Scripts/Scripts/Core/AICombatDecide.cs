@@ -56,6 +56,7 @@ public struct CombatEngageFacts
     public bool OtherThreats;        // true when another active threat besides this target remains
     public bool ImminentHit;         // true when an incoming attack is about to land before a 1-swing finish can complete
     public bool BaseFight;           // true when fighting a non-boss main-base foe (latched per entity)
+    public bool BossRetreatDisengage;
     public bool HasHpFrac;
     public float HpFrac;
     public bool HasPotionCount;
@@ -159,6 +160,7 @@ public struct CombatEatFacts
 public struct CombatSlotItem
 {
     public bool Empty;
+    public bool Pinned;
     public bool Arm;                 // a weapon (any) or a tool (pick, sledge, drill, shovel, hoe, beam weapon)
     public bool Weapon;              // an actual *Weapon item (as opposed to non-weapon hand tools)
     public bool Broken;
@@ -202,6 +204,21 @@ public static class AICombatDecide
         return maxHpHitsICanTake < P.RecoveryMinHitsICanTake && hpRatio >= P.RecoveryFullHpRatio;
     }
 
+    public static bool IsRecoveryFlight(CombatScriptState st, float now)
+        => st != null && (st.IsFleeingNow || st.HoldNoStrike || st.BossFlee || st.FleePending(now));
+
+    public static bool CanClearRecoveryInCombat(in CombatEngageFacts f, CombatScriptParams P)
+    {
+        if (f.HpRatio <= 0f || (f.Boss && !f.BossAllowed) || f.BossRetreatDisengage) return false;
+        var retreat = P.Retreat;
+        if (retreat.AllyDown >= 1 && f.DownedAllies >= retreat.AllyDown) return false;
+        if (retreat.MinPotions >= 1 && f.HasPotionCount && !f.InPotionSettle && f.InstantPotionsLeft < retreat.MinPotions) return false;
+        // A ready potion does not count as recovered HP.
+        float hpFloor = retreat.HasExplicitHpPct ? retreat.HpFracThreshold : CombatRetreatPolicy.DefaultBossHpPct / 100f;
+        if (!retreat.HpFleeOff && f.HpRatio <= hpFloor + 1e-4f) return false;
+        return RecoveryAllows(f.HitsICanTake, f.MaxHpHitsICanTake, f.HpRatio, P);
+    }
+
     private static bool TryPolicyRetreat(
         bool hasHpFrac, float hpFrac, bool hasPotCount, int potLeft, bool hasReadyPot, bool inPotionSettle, int downedAllies,
         CombatScriptParams P, string potWhySuffix, string hpWhySuffix, out CombatCall call)
@@ -237,6 +254,7 @@ public static class AICombatDecide
         }
         if (f.Boss || !f.HasWeapon || f.NoDamage)
             return Leave("guard-avoid", f.RecoveryWait ? "회복 대기 중 — 동료 돕기 보류" : "호스트·동료를 노리는 적 — 돕기 조건 미달", false);
+        if (f.BossRetreatDisengage) return Leave("boss-retreat-disengage", "보스 철수 직후 동료 돕기 보류 — 안전 이탈", false);
         if (TryPolicyRetreat(f.HasHpFrac, f.HpFrac, f.HasPotionCount, f.InstantPotionsLeft, f.HasReadyInstantPotion, f.InPotionSettle, f.DownedAllies, P, "동료 지원 보류", "동료 지원 보류", out var policyCall))
             return policyCall;
         bool hitsOk = P.Retreat.HitsFleeOff
@@ -328,9 +346,10 @@ public static class AICombatDecide
         if (f.NoDamage) return Leave("no-damage", "내 무기 피해가 들어가지 않음", false);
         if (f.OnlyOthers) return GuardRule(f, P);
         if (f.BaseFight) return Fight("base-fight", "본 기지 안 적 — 무조건 교전");
-        if (f.HitsToKill == 1 && !f.OtherThreats && !f.ImminentHit) return Fight("one-swing", "한 타면 잡음");
+        if (f.HitsToKill == 1 && !f.OtherThreats && !f.ImminentHit && !f.BossRetreatDisengage) return Fight("one-swing", "한 타면 잡음");
         if (f.CannotFlee) return Fight("cannot-flee", "달아날 수 없음");
         if (f.Pursued) return Fight("ranged-pursuit", "달아나는 동안 원거리 추격자의 탄에 쓰러짐 — 남아 싸움");
+        if (f.BossRetreatDisengage) return Leave("boss-retreat-disengage", "보스 철수 직후 보스방 주변 적 교전 보류 — 안전 이탈", true);
         if (TryPolicyRetreat(f.HasHpFrac, f.HpFrac, f.HasPotionCount, f.InstantPotionsLeft, f.HasReadyInstantPotion, f.InPotionSettle, f.DownedAllies, P, "선제 도주", "선제 도주", out var policyCall))
             return policyCall;
         if (!P.Retreat.HitsFleeOff)
@@ -587,7 +606,7 @@ public static class AICombatDecide
     {
         if (hotbar == null) return -1;
         int n = Math.Min(10, hotbar.Count);
-        bool kept(int i) => i == keep || i == keep2;
+        bool kept(int i) => i == keep || i == keep2 || hotbar[i].Pinned;
         if (prefer >= 0 && prefer < n && !kept(prefer)) return prefer;
         for (int i = 0; i < n; i++) if (hotbar[i].Empty && !kept(i)) return i;
         for (int i = n - 1; i >= 0; i--) if (!kept(i) && i != held && !hotbar[i].Empty && !hotbar[i].Arm && !hotbar[i].Gear) return i;
@@ -595,16 +614,21 @@ public static class AICombatDecide
         return -1;
     }
 
-    // Picks a temporary hotbar slot for in-combat eating when HotbarRoom finds no free slot (Gear -> non-weapon tool -> spare weapon).
+    // Temporary eating exhausts unpinned equipment before borrowing a protected slot.
     public static int HotbarTempEatRoom(IReadOnlyList<CombatSlotItem> hotbar, int keep, int keep2, int held)
     {
         if (hotbar == null) return -1;
-        int n = Math.Min(10, hotbar.Count);
-        bool skip(int i) => i == keep || i == keep2 || i == held || hotbar[i].Empty;
-        for (int i = n - 1; i >= 0; i--) if (!skip(i) && hotbar[i].Gear) return i;
-        for (int i = n - 1; i >= 0; i--) if (!skip(i) && hotbar[i].Arm && !hotbar[i].Weapon) return i;
-        for (int i = n - 1; i >= 0; i--) if (!skip(i) && hotbar[i].Weapon) return i;
-        return -1;
+        int best = -1, rank = int.MaxValue;
+        for (int i = Math.Min(10, hotbar.Count) - 1; i >= 0; i--)
+        {
+            var it = hotbar[i];
+            if (i == keep || i == keep2 || i == held || it.Empty) continue;
+            int r = it.Gear ? 1 : it.Weapon ? 3 : it.Arm ? 2 : 0;
+            if (!it.Pinned && r == 0) continue;
+            if (it.Pinned) r += 4;
+            if (r < rank) { best = i; rank = r; }
+        }
+        return best;
     }
 
     // Verifies the displaced item is still intact in the bag slot and the hotbar slot holds either the eaten food or is empty.
@@ -612,6 +636,23 @@ public static class AICombatDecide
     {
         if (expectedDisplaced.Id == 0 || !curBag.Exact(expectedDisplaced)) { why = "bag-mismatch"; return false; }
         if (curHot.Id != 0 && (curHot.Id != foodId || curHot.Variation != foodVar)) { why = "hot-mismatch"; return false; }
+        why = "ok";
+        return true;
+    }
+
+    public static bool TempToolRestoreOk(in InventoryStamp curBag, in InventoryStamp expectedDisplaced,
+        in InventoryStamp curHot, int toolId, int toolVar, bool hotIsSameToolType, out string why)
+    {
+        if (expectedDisplaced.Id == 0)
+        {
+            if (curBag.Id != 0) { why = "bag-occupied"; return false; }
+        }
+        else if (!curBag.Exact(expectedDisplaced)) { why = "bag-mismatch"; return false; }
+        if (toolId == 0 || curHot.Id == 0 || (!hotIsSameToolType && (curHot.Id != toolId || curHot.Variation != toolVar)))
+        {
+            why = "hot-mismatch";
+            return false;
+        }
         why = "ok";
         return true;
     }

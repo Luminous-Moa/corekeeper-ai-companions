@@ -34,9 +34,25 @@ public static partial class AIPlanner
     // The report's state.body.lock.
     internal static string BagLockText() => S.BagLock.Text();
 
+    private static void ApplyLock(World server, Entity player, PlanAnswer an)
+    {
+        if (an?.Lock == null && an?.Hotbar == null) return;
+        var deferItems = new HashSet<string>(StringComparer.Ordinal);
+        ApplyLock(server, player, an, deferItems);
+        bool hotbarChanged = ApplyHotbarPin(server, player, an, deferItems);
+        if (deferItems.Count == 0) return;
+        try
+        {
+            foreach (var item in deferItems)
+                if (EffectiveStoreKeep(server, player, item) != 0) AIShare.DeferLock(server, player, item);
+            if (hotbarChanged) RefreshRunningStoreKeep(server, player);
+        }
+        catch (Exception e) { AIPlayerSpikeMod.LogError("planner: store protection update failed", e); }
+    }
+
     // The answer's "lock": each named item's value (an item not named stays as it is). An entry that cannot be applied is left out and
     // told in one event.
-    private static void ApplyLock(World server, Entity player, PlanAnswer an)
+    private static void ApplyLock(World server, Entity player, PlanAnswer an, HashSet<string> deferItems)
     {
         if (an?.Lock == null) return;
         try
@@ -58,8 +74,7 @@ public static partial class AIPlanner
             {
                 SaveLock(locks);
                 AIPlayerSpikeMod.Log($"PLANNER: report #{_reqReport} lock changed ({string.Join(", ", changed)}) -> {locks.Text()}");
-                foreach (var item in changed)
-                    if (locks.KeepOf(item) != 0) AIShare.DeferLock(server, player, item);
+                foreach (var item in changed) deferItems.Add(item);
             }
             if (refused.Count > 0) AddEventRecord(EventRecord.StorageLockRefused(_reqReport, refused), force: true);
         }

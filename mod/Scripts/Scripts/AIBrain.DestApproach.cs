@@ -121,6 +121,7 @@ public static partial class AIBrain
     internal static bool DestApproachOwnsSkill(AISkill s)
     {
         if (s == null || string.IsNullOrEmpty(s.Key) || !DestApproachOwnsBody) return false;
+        if (s.Key.StartsWith("warp_src:", StringComparison.Ordinal) || s is WarpUnlockSkill) return true;
         if (MoveRunState.DestWalkKey(s.Key) || MoveRunState.IsDestFarKey(s.Key)) return true;
         return _msRuns.TryGetValue(AIAgent.Cur?.Id ?? "", out var run) && run.St != null && run.GoalRev == AIGoals.GoalRevision && run.St.CommitRunKey == s.Key;
     }
@@ -321,6 +322,13 @@ public static partial class AIBrain
         try
         {
             probe = area.Probe(server, player, o, stickyKey);
+            if (probe.Eligible && !probe.CanActNow && !probe.WarpPreferred)
+            {
+                var tile = new int2(probe.X, probe.Y);
+                probe.WarpPreferred = probe.WarpDirect.Dist > 0
+                    ? AIWarpRuntime.HasAdvantageousWarp(server, player, tile, probe.WarpDirect.Dist, probe.WarpDirect.Seconds, probe.RouteSteps < 0)
+                    : AIWarpRuntime.HasAdvantageousWarp(server, player, tile, probe.RouteSteps < 0);
+            }
         }
         catch (PreparationChanged)
         {
@@ -510,7 +518,8 @@ public static partial class AIBrain
     {
         if (cur == null) return false;
         if (cur is InventorySkill || cur is CraftSkill || cur is SmeltSkill
-            || cur is PlaceSkill || cur is PlaceTilesSkill || cur is CookSkill)
+            || cur is PlaceSkill || cur is PlaceTilesSkill || cur is CookSkill
+            || (cur is HoeFloorSkill && !(cur.Key ?? "").StartsWith(MoveRunState.MoveHoeKeyHead, StringComparison.Ordinal)))
             return true;
         if (cur is WaitSkill)
         {
@@ -682,6 +691,8 @@ public static partial class AIBrain
                     CraftScriptPlaceFails(), CraftScriptParams.For(AIAgent.Cur.Id).PlaceTileFails);
             case GoalKind.Pickup:
                 return AIPlaceGoal.EvaluatePickupApproach(server, player, obs, Goal, stickyTargetKey);
+            case GoalKind.ClearFloor:
+                return AIClearFloor.EvaluateApproach(server, player, obs, Goal, stickyTargetKey);
             case GoalKind.Cook:
                 return AICook.EvaluateCookApproach(server, player, obs, Goal, stickyTargetKey, hasPlanWait, IsDestApproachExhausted,
                     () => HasBagPlaceSpotAlternative(server, player, ObjectID.CookingPot));

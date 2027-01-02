@@ -9,28 +9,20 @@ using Unity.Mathematics;
 
 public static partial class AIFarm
 {
-    // the empty facts recorded last for each character (RecordEmptyActNow, which then calls EmptyActWrite)
-    sealed class EmptyActNote { public string Key, Code, Why; public LifeSelection Request; public Snap Snap; public float3 Me; }
-    static readonly Dictionary<AIAgent, EmptyActNote> _emptyActs = new Dictionary<AIAgent, EmptyActNote>();
-
-    static void NoteEmptyAct(LifeSelection request, Snap snap, float3 me, string code, string why, string key)
-    {
-        if (!AIActLog.On || AIAgent.Cur == null) return;
-        _emptyActs[AIAgent.Cur] = new EmptyActNote { Key = key, Code = code, Why = why, Request = request.Copy(), Snap = snap, Me = me };
-    }
-
-    // Records and immediately writes the range failure act log once when the farm script ends blocked or with ground-cut tiles.
-    internal static void RecordEmptyActNow(World w, Entity p, LifeSelection request, Snap snap, float3 me, string code, string why, string key)
+    // Record the script's range failure once, using the cuts captured when it chose the outcome.
+    internal static void RecordEmptyActNow(World w, Entity p, LifeSelection request, Snap snap, float3 me, string code, string why, PlantGroundCuts cuts)
     {
         if (!AIActLog.On || AIAgent.Cur == null || request == null) return;
-        string actKey = string.IsNullOrEmpty(key) ? $"{request.Mode}|{request.Item}|{request.Where}|{code}" : key;
-        if (code == "0" && request.Mode == "plant" && snap != null)
+        string where = ActWhere(request);
+        if (code == "0")
         {
-            string upper = GoalWhere(request);
-            NoteEmptyGroundMismatch(w, p, request.Item, snap.bare.FindAll(t => InWhere(t, request.Where) && InWhere(t, upper)), actKey);
+            NoteGroundMismatch(cuts);
+            WriteGroundActs(w, p, where, snap, me, cuts, why, code);
+            return;
         }
-        NoteEmptyAct(request, snap, me, code ?? "", why ?? "", actKey);
-        EmptyActWrite(w, p, actKey);
+        string act = "farm." + request.Mode, item = ItemOf(request.Item);
+        if (!AIActFact.EmptyIsFail(code, 0) || AIActLog.Written(w, p, act, item, where, code)) return;
+        AIActLog.WriteNow(w, p, RangeFact(act, item, where, snap, me, null, null, 0, null, why, code), true);
     }
 
     // the goal's where for the record (the step's range as the goal gave it), else the request's
@@ -38,42 +30,22 @@ public static partial class AIFarm
     static string StepItemName() { var g = AIBrain.Goal; return g != null && g.kind == GoalKind.Farm && g.item != ObjectID.None ? AIActFact.ItemName(g.item.ToString()) : ""; }
     static string ItemOf(string itemKey) => itemKey == "all" || itemKey == "ground" ? "" : AIActFact.ItemName(itemKey);
 
-    /// <summary>RecordEmptyActNow, when the farm step's empty facts of key are recorded: a range failure act when the step cannot be done, or
-    /// when nothing is left to do while tiles of the step's own range (its where and the goal's bound, as its choice of tiles) were left
-    /// out for their ground. Nothing to do now with no such tile is no failure.</summary>
-    internal static void EmptyActWrite(World w, Entity p, string key)
-    {
-        if (!AIActLog.On || AIAgent.Cur == null || !_emptyActs.TryGetValue(AIAgent.Cur, out var n) || n.Key != key) return;
-        _emptyActs.Remove(AIAgent.Cur);
-        var request = n.Request; var snap = n.Snap;
-        string act = "farm." + request.Mode, item = ItemOf(request.Item), where = ActWhere(request);
-        if (AIActLog.Written(w, p, act, item, where, n.Code)) return;
-        Dictionary<string, int> cut = null; List<(int x, int y, string ground)> tiles = null; int more = 0; List<string> grounds = null;
-        var seed = request.Mode == "plant" ? AIFarmSeedGround.SeedOf(request.Item) : ObjectID.None;
-        if (seed != ObjectID.None && snap != null)
-        {
-            var leftOut = AIFarmSeedGround.Cut(w, p, seed, snap.bare, out grounds);
-            string upper = GoalWhere(request);
-            if (!AIActFact.RangeFails(n.Code, leftOut, (x, y) => InWhere(new int2(x, y), request.Where) && InWhere(new int2(x, y), upper), out cut, out tiles, out more)) return;
-            if (tiles.Count == 0) grounds = null;   // a failure of another cause than the ground: no seed's grounds either
-        }
-        else if (!AIActFact.EmptyIsFail(n.Code, 0)) return;
-        var f = RangeFact(act, item, where, snap, n.Me, cut, tiles, more, grounds, n.Why, n.Code);
-        AIActLog.WriteNow(w, p, f, true);
-    }
-
-    // AreaJudge: a count-less plant step over an area ended (Done / DoneHeld) with tiles of the area its named seed's ground left out
-    static void AreaAct(World w, Entity p, AIGoal g, LifeSelection request, Snap snap, List<int2> area, string text)
+    static void AreaAct(World w, Entity p, AIGoal g, Snap snap, PlantGroundCuts cuts, string text)
     {
         if (!AIActLog.On || g == null || g.mode != "plant" || snap == null) return;
-        var seed = AIFarmSeedGround.SeedOf(request.Item);
-        if (seed == ObjectID.None) return;
-        string act = "farm.plant", item = ItemOf(request.Item), where = g.where ?? "";
-        if (AIActLog.Written(w, p, act, item, where, "area_done")) return;
-        var inArea = new HashSet<int2>(area);
-        var leftOut = AIFarmSeedGround.Cut(w, p, seed, snap.bare, out var grounds);
-        if (!AIActFact.RangeFails("area_done", leftOut, (x, y) => inArea.Contains(new int2(x, y)), out var cut, out var tiles, out int more)) return;
-        AIActLog.WriteNow(w, p, RangeFact(act, item, where, snap, snap.me, cut, tiles, more, grounds, text, "area_done"), true);
+        WriteGroundActs(w, p, g.where ?? "", snap, snap.me, cuts, text, "area_done");
+    }
+
+    static void WriteGroundActs(World w, Entity p, string where, Snap snap, float3 me, PlantGroundCuts cuts, string text, string code)
+    {
+        if (cuts == null) return;
+        foreach (var group in cuts.Groups)
+        {
+            string item = ItemOf(group.seed.ToString());
+            if (AIActLog.Written(w, p, "farm.plant", item, where, code)) continue;
+            if (!AIActFact.RangeFails(code, group.tiles, null, out var cut, out var tiles, out int more)) continue;
+            AIActLog.WriteNow(w, p, RangeFact("farm.plant", item, where, snap, me, cut, tiles, more, group.grounds, text, code), true);
+        }
     }
 
     static AIActFact RangeFact(string act, string item, string where, Snap snap, float3 me, Dictionary<string, int> cut, List<(int x, int y, string ground)> tiles, int more, List<string> grounds, string why, string code)

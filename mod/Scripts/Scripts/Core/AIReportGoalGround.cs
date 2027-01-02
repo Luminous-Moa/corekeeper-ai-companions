@@ -30,7 +30,7 @@ public static class AIReportGoalGround
 
     public static Spec TryResolveSpec(string verb, string where, Func<string, BasePlanSlot> slot = null)
     {
-        if (verb != "farm" && verb != "place" && verb != "goto") return null;
+        if (verb != "farm" && verb != "place" && verb != "goto" && verb != "clear_floor") return null;
         if (verb == "farm" && where != null && where.StartsWith("region:", StringComparison.Ordinal))
         {
             var points = new Dictionary<(int, int), byte>();
@@ -40,6 +40,7 @@ public static class AIReportGoalGround
         }
         if (!AIPlaces.Read(where, out var r, out _)) return null;
         if (verb == "farm" && r.Kind != "tile" && r.Kind != "rect") return null;
+        if (verb == "clear_floor" && r.Kind != "tile" && r.Kind != "rect" && r.Kind != "line") return null;
         if (verb == "goto" && !r.HasTile) return null;
         if (verb == "place" && r.Kind == "plan")
         {
@@ -80,7 +81,7 @@ public static class AIReportGoalGround
 
     public sealed class Tile
     {
-        public string Ground, Wall, Crop;
+        public string Ground, Wall, Crop, Cover;
         public bool? Hoeable, InPlan, Fits;
         public bool Dug, Wet, Ripe, Root, Field, Water, Lava, Pit, Bridge, Ore, Fence, Immune, Pad;
         public readonly HashSet<string> Objects = new HashSet<string>();
@@ -106,6 +107,7 @@ public static class AIReportGoalGround
     {
         var parts = new List<string>();
         if (t.Ground != null) parts.Add(t.Ground);
+        if (t.Cover != null) parts.Add("덮개 " + t.Cover);
         if (t.Wall != null) parts.Add("벽 " + t.Wall);
         if (t.Ore) parts.Add("광석");
         if (t.Water) parts.Add("물");

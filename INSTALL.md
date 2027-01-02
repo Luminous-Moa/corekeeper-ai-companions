@@ -58,18 +58,19 @@
 ## 6. 캐릭터별 AI 및 결정모델 정하기 [에이전트]
 - 할 일: 사용자에게 어느 구독(Claude·ChatGPT)을 쓸지, API 방식을 쓸지, 그리고 선택적으로 전용 결정모델 키(`Celeris` 또는 `Liquid`)가 있는지 묻는다(키가 있는지만 묻고 값은 묻지 않는다; 키는 9~10단계에서 사용자가 직접 넣는다). 바꿀 칸만 `SETUP set <대상> <방식> [모델] [강도]`. 모델을 안 주면 그 방식의 기본 모델이 들어간다.
   - 일반 캐릭터·보조 역할(6칸): `claude`, `gpt`, `gemini`, `grok`, `role:front`, `role:roleCheck` → 방식: `claude-cli`, `codex-cli`, `anthropic-api`, `openai-api`, `gemini-api`
-  - **결정모델 3역할** (`role:exploreDir`, `role:moveTactic`, `role:bossTactic`) — 각 역할이 게임 안에서 수행하는 일(에이전트는 사용자에게 아래 역할을 짧게 설명하고 설정을 돕는다):
+  - **결정모델 4역할** (`role:exploreDir`, `role:moveTactic`, `role:bossTactic`, `role:precisionTactic`) — 각 역할이 게임 안에서 수행하는 일(에이전트는 사용자에게 아래 역할을 짧게 설명하고 설정을 돕는다):
     - `role:exploreDir` (**먼 탐험 방향 선택**): 근처에 새 땅이 없을 때 시야 밖 미탐험 구역 중 진출 방향을 선택한다.
-    - `role:moveTactic` (**이동 경계 판정기**): 평상시 이동에는 호출하지 않으며, 산성·용암 같은 피해 바닥·벽·우회 거리가 상충해 일반 길찾기만으로 풀리지 않는 이동 교착 시 체력·물약·도구를 보고 `마른 우회 / 짧은 돌파 / 벽 파기 / 출구 건너뛰기 / 상위 재계획` 중 하나를 빠르게 선택한다.
+    - `role:moveTactic` (**이동 경계 판정기**): 평상시 이동에는 호출하지 않으며, 산성·용암 같은 피해 바닥·벽·우회 거리가 상충해 일반 길찾기만으로 풀리지 않는 이동 교착 시 체력·물약·도구를 보고 `마른 우회 / 짧은 돌파 / 바닥 괭이질 / 벽 파기 / 출구 건너뛰기 / 상위 재계획` 중 하나를 빠르게 선택한다.
     - `role:bossTactic` (**보스전 경계 판정기**): 보스전 외곽 정체·교착·무기 전환 반복 시 `전역 접근 / 바닥 돌파 / 근접 우회 / 원거리 고정 / 우선 표적 정리 / 철수` 중 하나를 선택한다.
-  - **결정모델 3역할 권장 설정 (환경별 규칙)**:
-    - **전용 결정모델 키가 있을 때 (권장)**: 가장 저렴하고 빠르며 성능이 좋은 **`celeris-decision`** (`celeris-1.1-decision`, 10단계의 `celeris` 키 공용 재사용) 또는 **`liquid-decision`** (`d1.3-ultra`, 9단계 `key liquid`) 둘 중 하나를 위 3역할에 설정한다.
-      - 예(Celeris 결정모델): `SETUP set role:exploreDir celeris-decision`, `SETUP set role:moveTactic celeris-decision`, `SETUP set role:bossTactic celeris-decision`
-      - 예(Liquid 결정모델): `SETUP set role:exploreDir liquid-decision`, `SETUP set role:moveTactic liquid-decision`, `SETUP set role:bossTactic liquid-decision`
-    - **전용 결정모델 키가 없을 때 (사용 중인 주 AI 백엔드에 맞춰 설정 — 별도 키 없이 정상 동작)**:
-      - **Claude 구독·API 사용 시**: 기본값(`claude-haiku-5-5` `low`)을 그대로 둔다(Anthropic API 전용이면 `SETUP set role:exploreDir anthropic-api claude-haiku-5-5 low` 등으로 전환).
-      - **ChatGPT / OpenAI만 활성 시**: 3역할 모두 **`gpt-6.1-luna` `low`**로 설정한다. 예: `SETUP set role:exploreDir codex-cli gpt-6.1-luna low`, `SETUP set role:moveTactic codex-cli gpt-6.1-luna low`, `SETUP set role:bossTactic codex-cli gpt-6.1-luna low` (OpenAI API 전용이면 `codex-cli` 대신 `openai-api`).
-      - **Gemini API만 활성 시**: 이미 `gemini` 키를 사용하므로 3역할 모두 **`gemini-decision`** (`gemini-decision-1` `none`)으로 설정한다. 예: `SETUP set role:exploreDir gemini-decision`, `SETUP set role:moveTactic gemini-decision`, `SETUP set role:bossTactic gemini-decision`.
+    - `role:precisionTactic` (**실시간 정밀행동 — 전용 결정모델 전용, 기본 `celeris-decision`**): 전용 결정모델 키가 연결되어 있을 때만 자동 활성화되며, 표층 AI가 의도를 적으면 전투·기동·산개·소환물 집중·돌파·바닥 괭이질 등 10개 정밀 동작을 ~0.2초대로 실시간 선택한다. **전용 결정모델 키가 없으면 자동으로 비활성화(오류 없음)되므로 일반 LLM으로 바꿀 필요가 없다.**
+  - **결정모델 역할 권장 설정 (환경별 규칙)**:
+    - **전용 결정모델 키가 있을 때 (권장)**: 가장 저렴하고 빠르며 성능이 좋은 **`celeris-decision`** (`celeris-1.1-decision`, 10단계의 `celeris` 키 공용 재사용) 또는 **`liquid-decision`** (`d1.3-ultra`, 9단계 `key liquid`) 둘 중 하나를 위 4역할에 설정한다.
+      - 예(Celeris 결정모델): `SETUP set role:exploreDir celeris-decision`, `SETUP set role:moveTactic celeris-decision`, `SETUP set role:bossTactic celeris-decision` *(참고: `role:precisionTactic`은 기본값이 이미 `celeris-decision`)*
+      - 예(Liquid 결정모델): `SETUP set role:exploreDir liquid-decision`, `SETUP set role:moveTactic liquid-decision`, `SETUP set role:bossTactic liquid-decision`, `SETUP set role:precisionTactic liquid-decision`
+    - **전용 결정모델 키가 없을 때 (사용 중인 주 AI 백엔드에 맞춰 앞 3역할만 설정 — `role:precisionTactic`은 자동 OFF 유지)**:
+      - **Claude 구독·API 사용 시**: 앞 3역할은 기본값(`claude-haiku-5-5` `low`)을 그대로 둔다(Anthropic API 전용이면 `SETUP set role:exploreDir anthropic-api claude-haiku-5-5 low` 등으로 전환).
+      - **ChatGPT / OpenAI만 활성 시**: 앞 3역할(`exploreDir`·`moveTactic`·`bossTactic`)을 **`gpt-6.1-luna` `low`**로 설정한다. 예: `SETUP set role:exploreDir codex-cli gpt-6.1-luna low`, `SETUP set role:moveTactic codex-cli gpt-6.1-luna low`, `SETUP set role:bossTactic codex-cli gpt-6.1-luna low` (OpenAI API 전용이면 `codex-cli` 대신 `openai-api`).
+      - **Gemini API만 활성 시**: 이미 `gemini` 키를 사용하므로 4역할 모두 **`gemini-decision`** (`gemini-decision-1` `none`)으로 설정할 수 있다(정밀행동까지 켜려면 `role:precisionTactic` 포함). 예: `SETUP set role:exploreDir gemini-decision`, `SETUP set role:moveTactic gemini-decision`, `SETUP set role:bossTactic gemini-decision`.
   - 주 AI 환경별 전체 예시:
     - 예(Claude 구독만 있을 때): `SETUP set gpt claude-cli`, `SETUP set gemini claude-cli`, `SETUP set grok claude-cli` *(결정모델 3역할은 기본 `claude-cli claude-haiku-5-5 low` 유지, Celeris/Liquid 키가 있으면 위 결정모델 명령 추가)*.
     - 예(ChatGPT 구독만 있을 때): `SETUP set claude codex-cli`, `SETUP set role:front codex-cli`, `SETUP set role:roleCheck codex-cli`, `SETUP set role:exploreDir codex-cli gpt-6.1-luna low`, `SETUP set role:moveTactic codex-cli gpt-6.1-luna low`, `SETUP set role:bossTactic codex-cli gpt-6.1-luna low`.

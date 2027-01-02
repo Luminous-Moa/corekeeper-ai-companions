@@ -129,6 +129,9 @@ public static class AIKnowledge
             if (AIWallData.TryGet(world, wall.tileset, out _, out _, out ObjectID block)) known.Add(block);
             if (wall.ore && AIBrain.TryOreObject(world, wall.oreTileset, out ObjectID ore)) known.Add(ore);
         }
+        var nfMap = AIHoeFloor.ReadTileMap(world);
+        foreach (var nf in observation.naturalFloorTiles)
+            if (AIHoeFloor.TryNaturalFloorObject(world, nf.type, nf.tileset, out ObjectID nfId, nfMap)) known.Add(nfId);
         foreach (var tile in S.tiles.Keys)
         {
             var fields = tile.Split(':');
@@ -136,6 +139,7 @@ public static class AIKnowledge
             {
                 if (type == (int)TileType.ore && AIBrain.TryOreObject(world, tileset, out ObjectID ore)) known.Add(ore);
                 else if (type == (int)TileType.wall && AIWallData.TryGet(world, tileset, out _, out _, out ObjectID block)) known.Add(block);
+                else if ((type == (int)TileType.groundSlime || type == (int)TileType.chrysalis) && AIHoeFloor.TryNaturalFloorObject(world, (TileType)type, tileset, out ObjectID nfObj, nfMap)) known.Add(nfObj);
             }
         }
         foreach (var s in AICraft.KnownMemoryAndBaseStations(observation.pos)) known.Add(s.id);
@@ -259,6 +263,12 @@ public static class AIKnowledge
                         if (!s.tiles.ContainsKey(ok)) { s.tiles[ok] = unix; s.dirty = true; s.playTiles.Add((ok, unix)); if (AISceneLog.On) AIWState.Note("AIKnowledge.State.tiles", ok, unix); }
                         if (memSql) AIMemSql.Tile(ok);
                     }
+                }
+                foreach (var nf in o.naturalFloorTiles)
+                {
+                    string nk = $"{nf.tileset}:{(int)nf.type}";
+                    if (!s.tiles.ContainsKey(nk)) { s.tiles[nk] = unix; s.dirty = true; s.playTiles.Add((nk, unix)); if (AISceneLog.On) AIWState.Note("AIKnowledge.State.tiles", nk, unix); }
+                    if (memSql) AIMemSql.Tile(nk);
                 }
             }
             foreach (var (src, item) in DropPairs()) { if (s.drops.Add((src, item))) s.dirty = true; if (memSql) AIMemSql.Drop(src, item); }

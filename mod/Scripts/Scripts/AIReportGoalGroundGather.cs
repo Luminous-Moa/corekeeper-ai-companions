@@ -111,6 +111,11 @@ internal static class AIReportGoalGroundGather
                 tile.Ground = lookup.IsCreated && lookup.TryGetValue((TileType.ground, (Tileset)ts), out ObjectDataCD gd)
                     && gd.objectID != ObjectID.None ? gd.objectID.ToString() : ((Tileset)ts).ToString();
             }
+            if ((cell.Top.tileType == TileType.groundSlime || cell.Top.tileType == TileType.chrysalis)
+                && map.Data.lookup.IsCreated
+                && map.Data.lookup.TryGetValue((cell.Top.tileType, (Tileset)cell.Top.tileset), out ObjectDataCD cd)
+                && cd.objectID != ObjectID.None)
+                tile.Cover = cd.objectID.ToString();
             if (ts >= 0 && input.Hoeable != null) tile.Hoeable = input.Hoeable.Contains(ts);
             if (input.Grounds != null) tile.Fits = ts >= 0 && input.Grounds.Contains(((Tileset)ts).ToString());
             if (input.Plan != null) tile.InPlan = input.Plan.Contains(p);

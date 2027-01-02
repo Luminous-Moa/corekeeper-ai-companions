@@ -17,6 +17,7 @@ public enum DestGlobalKind
 
 public sealed class DestGlobalFacts
 {
+    public int ZoneShutSpotId = -1;
     public DestGlobalKind Kind;
     public bool IsFrontier;
     public int EndX, EndY, Steps;
@@ -40,6 +41,18 @@ public static class DestGlobalRules
     public const float DirectFailCooldownSeconds = 30f;
     public const float MaxWaitSeconds = 3.0f;
     public const float SearchErrorSeconds = 10f;
+
+    public const float NoWayRecheckMinSeconds = 3.0f;
+    public static int BoxPadFor(float dist) => Math.Min(256, Math.Max(64, 64 + (int)Math.Ceiling(dist * 0.75f)));
+    public static int MaxTilesFor(float dist) => Math.Min(49152, Math.Max(8192, 8192 + (int)Math.Ceiling(dist * 120f)));
+
+    public static bool AlreadyAtStand(int2 me, IReadOnlyList<(int x, int y)> stands)
+    {
+        if (stands != null)
+            for (int i = 0; i < stands.Count; i++)
+                if (stands[i].x == me.x && stands[i].y == me.y) return true;
+        return false;
+    }
 
     public static string KeyOf(int x, int y) => MoveRunState.DestFarKeyHead + x + "," + y;
 
@@ -83,14 +96,16 @@ public static class DestGlobalRules
         int searchTargetX, int searchTargetY, int targetX, int targetY, bool movingTarget,
         long searchZonesHash, long zonesHash,
         bool searchExemptAvoid, bool exemptAvoid,
-        bool searchAvoidFled, bool avoidFled,
+        bool searchAvoidFled, bool avoidFled, bool searchExemptNearDest, bool exemptNearDest,
         int startX, int startY, int meX, int meY,
-        bool checkMoveDistance = true)
+        bool checkMoveDistance = true, bool searchHasBoat = false, bool hasBoat = false,
+        bool searchRidingBoat = false, bool ridingBoat = false)
     {
+        if (searchHasBoat != hasBoat || searchRidingBoat != ridingBoat) return true;
         if (searchGoalRev != goalRev) return true;
         if (TargetMoved(searchTargetX, searchTargetY, targetX, targetY, movingTarget)) return true;
         if (searchZonesHash != zonesHash) return true;
-        if (searchExemptAvoid != exemptAvoid || searchAvoidFled != avoidFled) return true;
+        if (searchExemptAvoid != exemptAvoid || searchAvoidFled != avoidFled || searchExemptNearDest != exemptNearDest) return true;
         if (checkMoveDistance && Math.Max(Math.Abs(meX - startX), Math.Abs(meY - startY)) > MoveTiles) return true;
         return false;
     }
@@ -100,24 +115,28 @@ public static class DestGlobalRules
         int cacheTargetX, int cacheTargetY, int targetX, int targetY, bool movingTarget,
         long cacheZonesHash, long zonesHash,
         bool cacheExemptAvoid, bool exemptAvoid,
-        bool cacheAvoidFled, bool avoidFled,
+        bool cacheAvoidFled, bool avoidFled, bool cacheExemptNearDest, bool exemptNearDest,
         int startX, int startY, int meX, int meY,
         int seenAt, int observedNow,
-        int mapRevAt = 0, int mapRevNow = 0,
-        bool checkMoveDistance = true)
+        DestGlobalKind readyKind, float readyAt, float now,
+        int walkOpenRevAt, int walkOpenRevNow, int walkChangedRevAt, int walkChangedRevNow,
+        bool checkMoveDistance = true, bool searchHasBoat = false, bool hasBoat = false,
+        bool searchRidingBoat = false, bool ridingBoat = false)
     {
         if (ShouldCancelSearch(
             cacheGoalRev, goalRev,
             cacheTargetX, cacheTargetY, targetX, targetY, movingTarget,
             cacheZonesHash, zonesHash,
             cacheExemptAvoid, exemptAvoid,
-            cacheAvoidFled, avoidFled,
+            cacheAvoidFled, avoidFled, cacheExemptNearDest, exemptNearDest,
             startX, startY, meX, meY,
-            checkMoveDistance))
+            checkMoveDistance, searchHasBoat, hasBoat, searchRidingBoat, ridingBoat))
             return true;
         int seenDelta = observedNow - seenAt;
-        int mapDelta = mapRevNow - mapRevAt;
-        return seenDelta < 0 || seenDelta > NewSeenTiles || mapDelta < 0 || mapDelta > seenDelta;
+        if (seenDelta < 0) return true;
+        if (readyKind == DestGlobalKind.NoWay || readyKind == DestGlobalKind.ZoneShut)
+            return now - readyAt >= NoWayRecheckMinSeconds && (walkOpenRevNow != walkOpenRevAt || seenDelta > NewSeenTiles);
+        return walkChangedRevNow != walkChangedRevAt || seenDelta > NewSeenTiles;
     }
 
     public static bool AcceptFrontier(float startDist, float frontierDist, int frontierSteps, bool noInWindowRoute)
@@ -139,8 +158,13 @@ public sealed class DestGlobalLook
     private readonly Func<int, int, bool> _seen, _door, _isFrontierCooling, _isDirectCooling;
     private readonly Func<int, int, int> _cost;
     private readonly (int x, int y, int r)[] _zones;
+    private readonly Func<int, int, int> _blockingFledSpot;
     private readonly bool _noInWindowRoute;
     private readonly AIHomeMap _map;
+    private readonly AIBoatSearch.BoatGlobalMap _boat;
+    private readonly Func<int, int, bool> _water;
+    public List<bool> RouteOnBoat { get; private set; }
+    private int Distance(int x, int y) => _boat?.DistAt(x, y) ?? _map.DistAt(x, y);
     private readonly List<(int x, int y)> _targets = new List<(int x, int y)>();
     private readonly List<(int x, int y)> _unseen = new List<(int x, int y)>();
     private readonly HashSet<long> _endKeys = new HashSet<long>();
@@ -160,7 +184,10 @@ public sealed class DestGlobalLook
     public int Steps { get; private set; } = -1;
     public float FrontierDist { get; private set; } = float.MaxValue;
     public bool ZoneShut { get; private set; }
-    public int Tiles => _map.Tiles;
+    public int ZoneShutSpotId { get; private set; } = -1;
+    public int Tiles => _boat?.Tiles ?? _map.Tiles;
+    public bool Capped => _boat?.Capped ?? _map.Capped;
+    private readonly int _minX, _maxX, _minY, _maxY, _maxTargetH;
 
     public DestGlobalLook(
         (int x, int y) start,
@@ -173,7 +200,7 @@ public sealed class DestGlobalLook
         bool noInWindowRoute = false,
         Func<int, int, bool> isFrontierCooling = null,
         Func<int, int, bool> isDirectCooling = null,
-        AIHomeMap.BlockPool pool = null)
+        AIHomeMap.BlockPool pool = null, Func<int, int, int> blockingFledSpot = null, AIBoatSearch.Options boat = null)
     {
         Start = start;
         Target = target;
@@ -182,6 +209,7 @@ public sealed class DestGlobalLook
         _cost = cost;
         _door = door;
         _zones = zones;
+        _blockingFledSpot = blockingFledSpot;
         _noInWindowRoute = noInWindowRoute;
         _isFrontierCooling = isFrontierCooling;
         _isDirectCooling = isDirectCooling;
@@ -199,18 +227,43 @@ public sealed class DestGlobalLook
             }
         }
 
-        _map = new AIHomeMap(CostOf, int.MaxValue, pool);
-        _map.Begin(start);
+        int pad = DestGlobalRules.BoxPadFor(StartDist);
+        _minX = start.x - pad; _maxX = start.x + pad;
+        _minY = start.y - pad; _maxY = start.y + pad;
+        foreach (var s in _targets)
+        {
+            _maxTargetH = Math.Max(_maxTargetH, Math.Abs(s.x - target.x) + Math.Abs(s.y - target.y));
+            _minX = Math.Min(_minX, s.x - pad); _maxX = Math.Max(_maxX, s.x + pad);
+            _minY = Math.Min(_minY, s.y - pad); _maxY = Math.Max(_maxY, s.y + pad);
+        }
+        if (boat != null)
+        {
+            _water = boat.Water;
+            _boat = new AIBoatSearch.BoatGlobalMap(start, CostOf, boat, DestGlobalRules.MaxTilesFor(StartDist), (x, y) => CostOf(x, y) >= 0);
+        }
+        else
+        {
+            _map = new AIHomeMap(CostOf, DestGlobalRules.MaxTilesFor(StartDist), pool);
+            _map.Begin(start, target);
+        }
     }
 
     private int CostOf(int x, int y)
     {
         if (x != Start.x || y != Start.y)
         {
+            if (x < _minX || x > _maxX || y < _minY || y > _maxY) return -1;
             if (!_seen(x, y)) { _unseen.Add((x, y)); return -1; }
             int c = _cost(x, y);
+            if (c < 0 && _water?.Invoke(x, y) == true) c = 1;
             if (c < 0) return -1;
-            if (AITravelRules.AvoidTileBlocked(_zones, x, y, Start.x, Start.y)) { ZoneShut = true; return -1; }
+            if (AITravelRules.AvoidTileBlocked(_zones, x, y, Start.x, Start.y))
+            {
+                ZoneShut = true;
+                if (ZoneShutSpotId < 0 && _blockingFledSpot != null)
+                    ZoneShutSpotId = _blockingFledSpot(x, y);
+                return -1;
+            }
             return c;
         }
         return 1;
@@ -223,22 +276,28 @@ public sealed class DestGlobalLook
         if (Done) return true;
         if (!_mapDone)
         {
-            _mapDone = _map.Step(units);
+            _mapDone = _boat?.Step(units) ?? _map.Step(units);
+            if (Capped)
+            {
+                ZoneShut = false;
+                ZoneShutSpotId = -1;
+            }
             int bestD = AIHomeMap.None;
             (int x, int y) bestStand = default;
             for (int i = 0; i < _targets.Count; i++)
             {
                 var s = _targets[i];
                 if (_isDirectCooling != null && _isDirectCooling(s.x, s.y)) continue;
-                int d = _map.DistAt(s.x, s.y);
-                if (d != AIHomeMap.None && d < bestD)
+                int d = Distance(s.x, s.y);
+                if (d > 0 && d < bestD)
                 {
                     bestD = d;
                     bestStand = s;
                 }
             }
-            int front = _map.Frontier;
-            if (bestD != AIHomeMap.None && (_mapDone || bestD <= front))
+            int front = _boat?.Frontier ?? _map.Frontier;
+            // Every unsettled stand costs at least frontier - max H.
+            if (bestD != AIHomeMap.None && (_mapDone || (long)bestD + _maxTargetH <= front))
             {
                 Kind = DestGlobalKind.Direct;
                 EndTile = bestStand;
@@ -284,7 +343,7 @@ public sealed class DestGlobalLook
         for (int dir = 0; dir < 4; dir++)
         {
             int x = u.x + Dx[dir], y = u.y + Dy[dir];
-            int d = _map.DistAt(x, y);
+            int d = Distance(x, y);
             if (d == AIHomeMap.None || d <= 0 || (_door != null && _door(x, y))) continue;
             if (!_endKeys.Add(Key(x, y))) continue;
             if (_isFrontierCooling != null && _isFrontierCooling(x, y)) continue;
@@ -307,12 +366,18 @@ public sealed class DestGlobalLook
 
     public int StepsTo(int x, int y)
     {
-        int d = _map.DistAt(x, y);
+        int d = Distance(x, y);
         return d == AIHomeMap.None ? -1 : d;
     }
 
     public List<int2> Route(int x, int y)
     {
+        if (_boat != null)
+        {
+            var result = _boat.Route(x, y);
+            RouteOnBoat = result?.pathOnBoat;
+            return result?.path.ConvertAll(t => new int2(t.x, t.y));
+        }
         if (!_map.HasSource || StepsTo(x, y) <= 0) return null;
         var way = new List<(int x, int y)>();
         if (_map.Leg((x, y), int.MaxValue, way, out _, out bool reached) != AIHomeMap.Answer.Ready || !reached) return null;
@@ -323,5 +388,5 @@ public sealed class DestGlobalLook
         return route;
     }
 
-    public void Release() => _map.Release();
+    public void Release() { _boat?.Release(); _map?.Release(); }
 }

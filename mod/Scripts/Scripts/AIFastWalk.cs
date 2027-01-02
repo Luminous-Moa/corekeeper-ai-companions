@@ -35,11 +35,14 @@ internal readonly struct FastWalkStepResult
 // Shared walking runner used by TunnelSkill.FastWalk and TunnelSkill planned-route walk segments.
 internal sealed class AIFastWalkRunner
 {
+    internal static Func<World, Entity, bool> RidingBoat = (w, p) => false;
+    internal static Func<int2, bool> KnownWater = t => false;
     private readonly AIWalkStep _walk = new AIWalkStep();
     private int2 _target;
     private string _what = "";
     private float _lastLog;
     private bool _active;
+    private bool _boatMode;
 
     public bool Active => _active;
     public bool HoldsDoor => _walk.HoldsDoor;
@@ -66,14 +69,24 @@ internal sealed class AIFastWalkRunner
     }
 
     // Starts a direct walk on known-walkable geometry (or skips target walkability check when allowBlockedTarget is true).
-    public bool Start(World server, Entity player, int2 target, string what, float tolerance, bool allowBlockedTarget, float now, out string startFact, out string failReason)
+    public bool Start(World server, Entity player, int2 target, string what, float tolerance, bool allowBlockedTarget, float now, out string startFact, out string failReason, bool boatMode = false)
     {
         failReason = "";
         AITravel.ObserveView(server, player, true);
         var tr = new AITileReader(server);
         bool visible = AIVision.CanSee(AIBody.Pos(server, player), target);
         startFact = $"target={what} ({target.x},{target.y}) basis={(visible ? "현재 관측" : "마지막 통행 기억(현재 상태 미확인)")}";
-        if (!allowBlockedTarget && !AITravel.KnownWalkable(target))
+        boatMode |= RidingBoat(server, player);
+        if (boatMode)
+        {
+            if (!KnownWater(target))
+            {
+                _active = false;
+                failReason = "수면 경로의 끝 칸이 항해 가능한 물이 아님";
+                return false;
+            }
+        }
+        else if (!allowBlockedTarget && !AITravel.KnownWalkable(target))
         {
             _active = false;
             failReason = visible
@@ -82,6 +95,7 @@ internal sealed class AIFastWalkRunner
             return false;
         }
         _target = target;
+        _boatMode = boatMode;
         _what = what ?? "";
         _lastLog = 0f;
         _active = true;
@@ -125,12 +139,16 @@ internal sealed class AIFastWalkRunner
     // Updates the walk target in place while keeping door state and timers.
     public bool Retarget(World server, int2 target, float now)
     {
-        if (!AITravel.KnownWalkable(target)) return false;
+        if (!(_boatMode ? KnownWater(target) : AITravel.KnownWalkable(target))) return false;
         if (math.all(target == _target)) return true;
         _walk.Retarget(server, target, now);
         _target = target;
         return true;
     }
+
+    // A change of travel mode starts a new segment after boarding or landing.
+    public bool Retarget(World server, int2 target, float now, bool boatMode)
+        => boatMode == _boatMode && Retarget(server, target, now);
 
     public void Stop()
     {

@@ -132,6 +132,7 @@ public static partial class AIPlanner
                     string endedPlanSrc = S.Plan.Source;
                     S.Plan.Clear();
                     OnPlanEndedRetreat(endedPlanSrc);
+                    OnPlanEndedPrecisionTactic(endedPlanSrc);
                     FacilityReleaseSpills();
                     S._startCurrent = false; S._shareFrontPending = false;
                     break;
@@ -288,6 +289,7 @@ public static partial class AIPlanner
             AIPlayerSpikeMod.Log($"PLAN {AIAgent.Cur.Name}: accepts held step '{held?.Text}' (report #{_reqReport}); plan closed by acceptance (no plan_done)");
             BagTidyPlanDone(src);
             OnPlanEndedRetreat(src);
+            OnPlanEndedPrecisionTactic(src);
             IdleStart(server, player, $"{held?.Text}: 받아들임", true, endReport: false);   // no end report goes (the IDLE line says so)
             return HeldAnswerOutcome.AcceptedClosed;
         }

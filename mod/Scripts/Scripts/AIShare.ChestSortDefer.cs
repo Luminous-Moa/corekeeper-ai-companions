@@ -58,7 +58,7 @@ public static partial class AIShare
             if (items.Count == 0) return null;
             string me = AIAgent.Cur.Name;
             DeferLoad();
-            _defer.Add(me, items, it => AIPlanner.LockKeep(it) != 0); _deferDirty = true;
+            _defer.Add(me, items, it => AIPlanner.HasStoreProtection(it)); _deferDirty = true;
             DeferRecount(server, player, me, true);
             DeferSave();
             AIPlayerSpikeMod.Log($"STORE-DEFER {me}: '{st.Text}' outside every base — carried until the main base: {AIChestSortDefer.ListText(items)}; the list now [{AIChestSortDefer.ListText(_defer.Of(me))}]");
@@ -184,7 +184,7 @@ public static partial class AIShare
         if (!DeferActive || server == null) return;
         try
         {
-            string me = AIAgent.Cur.Name; int keep = AIPlanner.LockKeep(item);
+            string me = AIAgent.Cur.Name; int keep = AIPlanner.EffectiveStoreKeep(server, player, item);
             DeferLoad();
             _defer.LockChanged(me, item);
             if (keep == 0 || _defer.Count(me, item) <= 0) return;

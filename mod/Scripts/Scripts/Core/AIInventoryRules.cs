@@ -114,8 +114,39 @@ public sealed class InventoryDropProgress
     }
 }
 
+public enum RecallPhase { Casting, Entered, Waiting, Arrived, Cancelled, Incomplete }
+
 public static class AIInventoryRules
 {
+    public static int UseAttempts(bool singleAttempt, int remaining, int quantity)
+        => singleAttempt ? 1 : Math.Min(remaining, Math.Max(1, quantity));
+
+    public static bool UseGoalMet(bool recall, int count, int confirmed)
+        => confirmed >= (recall ? 1 : Math.Max(1, count));
+
+    public static RecallPhase? RecallCut(bool arrived, bool consumed, bool sent, int before, int current)
+    {
+        if (arrived) return RecallPhase.Arrived;
+        if (consumed) return RecallPhase.Incomplete;
+        if (!sent || before < 0 || current < 0) return null;
+        return current >= before ? RecallPhase.Cancelled : RecallPhase.Incomplete;
+    }
+
+    public static RecallPhase RecallStep(bool entered, bool consumed, bool casting, bool castSeen,
+        bool teleporting, bool alive, float elapsed, float coreDistance)
+    {
+        if (entered)
+        {
+            if (!alive || elapsed >= 12f) return RecallPhase.Incomplete;
+            if (teleporting) return RecallPhase.Waiting;
+            return coreDistance <= 6f ? RecallPhase.Arrived : RecallPhase.Incomplete;
+        }
+        if (consumed && teleporting) return RecallPhase.Entered;
+        if (elapsed >= 12f || castSeen && !casting && !teleporting && !consumed)
+            return consumed ? RecallPhase.Incomplete : RecallPhase.Cancelled;
+        return RecallPhase.Casting;
+    }
+
     // requestedRemaining <= 0 means all available beyond reserve. A stack is a single chosen body operation.
     // 가방상자 실기3 결함 5 (S8c 8b, 2026-11-11): the upper LLM's places name a chest "chest:<ID>@x,y" (brief.md places), the
     // chest ids of the bag report "chest:x,y"; a store / take where is kept in the one form "chest:x,y" (the tile is the chest's
@@ -164,9 +195,9 @@ public static class AIInventoryRules
         return 0;
     }
 
-    // Ranks hotbar swap targets for a use goal: already on hotbar (0), empty (1), non-gear/non-tool (2), gear/tool/weapon (3).
-    public static int UseHotbarRank(bool sameSlot, bool destEmpty, bool destIsGearOrTool)
-        => sameSlot ? 0 : destEmpty ? 1 : destIsGearOrTool ? 3 : 2;
+    // A use first tries the source, then empty slots, then unprotected targets.
+    public static int UseHotbarRank(bool sameSlot, bool destEmpty, bool destIsGearOrTool, bool destIsHotbarPinned = false)
+        => sameSlot ? 0 : destEmpty ? 1 : (destIsHotbarPinned ? 4 : 2) + (destIsGearOrTool ? 1 : 0);
 
     public const float AutoBagSortNoChangeSettleSeconds = 0.2f;
 

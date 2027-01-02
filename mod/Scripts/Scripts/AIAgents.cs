@@ -47,7 +47,9 @@ internal static class AISlot
     public const int FarExplore = 28;      // AIFarExplore (walking to a far edge of the seen map)
     public const int BossTactic = 29;      // AIBossTacticClient (boss combat boundary/stall arbiter)
     public const int MoveTactic = 30;      // AIMoveTacticClient (movement boundary/stall arbiter)
-    public const int Count = 31;
+    public const int PrecisionTactic = 31;
+    public const int Boat = 32;
+    public const int Count = 33;
 }
 
 public sealed class AIAgent
@@ -110,6 +112,7 @@ public sealed class AIAgent
 
     static AIAgent()
     {
+        AIBoat.Bind();
         AITeammates.AiMemberLookup = token =>
         {
             var a = Find(token);
@@ -312,6 +315,7 @@ public static class AIPerf
         public Unity.Profiling.ProfilerRecorder Rec;
         public bool Valid;
         public bool IsNs;
+        public bool IsBytes;
     }
     private static bool _gcSaid;
     private static Unity.Profiling.ProfilerRecorder _frameAlloc;
@@ -323,32 +327,39 @@ public static class AIPerf
         {
             var r = Unity.Profiling.ProfilerRecorder.StartNew(cat, name, 1, Unity.Profiling.ProfilerRecorderOptions.Default);
             if (r.Valid)
-                return new HitchRec { Tag = tag, Rec = r, Valid = true, IsNs = r.UnitType == Unity.Profiling.ProfilerMarkerDataUnit.TimeNanoseconds };
+                return new HitchRec
+                {
+                    Tag = tag, Rec = r, Valid = true,
+                    IsNs = r.UnitType == Unity.Profiling.ProfilerMarkerDataUnit.TimeNanoseconds,
+                    IsBytes = r.UnitType == Unity.Profiling.ProfilerMarkerDataUnit.Bytes
+                };
             r.Dispose();
         }
         catch (System.Exception) { }
         return new HitchRec { Tag = tag };
     }
 
+    private static void AppendHitchPair(System.Text.StringBuilder sb, long cur, long prev, bool isBytes)
+    {
+        double scale = isBytes ? 1048576.0 : 1000000.0;
+        sb.Append((cur / scale).ToString("F1", System.Globalization.CultureInfo.InvariantCulture))
+          .Append('/')
+          .Append((prev / scale).ToString("F1", System.Globalization.CultureInfo.InvariantCulture))
+          .Append(isBytes ? "MB" : "ms");
+    }
+
     private static string FormatHitchRecorders()
     {
         var recs = _hitchRecs;
         if (recs == null) return "";
-        System.Text.StringBuilder sb = null;
+        var sb = new System.Text.StringBuilder(192).Append("; rec");
         for (int i = 0; i < recs.Length; i++)
         {
             if (!recs[i].Valid) continue;
             long cur = recs[i].Rec.CurrentValue;
             long prev = recs[i].Rec.LastValue;
-            if (sb == null) sb = new System.Text.StringBuilder(96).Append("; rec");
             sb.Append(' ').Append(recs[i].Tag).Append('=');
-            if (recs[i].IsNs)
-            {
-                sb.Append((cur / 1000000.0).ToString("F1", System.Globalization.CultureInfo.InvariantCulture))
-                  .Append('/')
-                  .Append((prev / 1000000.0).ToString("F1", System.Globalization.CultureInfo.InvariantCulture))
-                  .Append("ms");
-            }
+            if (recs[i].IsNs || recs[i].IsBytes) AppendHitchPair(sb, cur, prev, recs[i].IsBytes);
             else
             {
                 sb.Append(cur.ToString(System.Globalization.CultureInfo.InvariantCulture))
@@ -356,7 +367,12 @@ public static class AIPerf
                   .Append(prev.ToString(System.Globalization.CultureInfo.InvariantCulture));
             }
         }
-        return sb != null ? sb.ToString() : "";
+        if (_frameAlloc.Valid)
+        {
+            sb.Append(" gcAlloc=");
+            AppendHitchPair(sb, _frameAlloc.CurrentValue, _frameAlloc.LastValue, isBytes: true);
+        }
+        return sb.ToString();
     }
 
     public static void Shutdown()
@@ -396,18 +412,21 @@ public static class AIPerf
         _hitchRecs = new[]
         {
             TryStartRec("gc", Unity.Profiling.ProfilerCategory.Memory, "GC.Collect"),
+            TryStartRec("gcinc", Unity.Profiling.ProfilerCategory.Memory, "GC.MarkIncremental"),
+            TryStartRec("gcUsed", Unity.Profiling.ProfilerCategory.Memory, "GC Used Memory"),
+            TryStartRec("gcRes", Unity.Profiling.ProfilerCategory.Memory, "GC Reserved Memory"),
             TryStartRec("job", Unity.Profiling.ProfilerCategory.Internal, "WaitForJobGroupID"),
             TryStartRec("sem", Unity.Profiling.ProfilerCategory.Internal, "Semaphore.WaitForSignal"),
             TryStartRec("gfx", Unity.Profiling.ProfilerCategory.Render, "Gfx.WaitForPresentOnGfxThread"),
         };
-        var recDesc = new System.Collections.Generic.List<string>(4);
+        var recDesc = new System.Collections.Generic.List<string>(_hitchRecs.Length);
         for (int i = 0; i < _hitchRecs.Length; i++)
         {
             if (!_hitchRecs[i].Valid) continue;
             string unit = _hitchRecs[i].IsNs ? "ns" : _hitchRecs[i].Rec.UnitType.ToString().ToLowerInvariant();
             recDesc.Add(_hitchRecs[i].Tag + "(" + unit + ")");
         }
-        if (recDesc.Count > 0) AIFrameProf.HitchRecorders = FormatHitchRecorders;
+        if (recDesc.Count > 0 || _frameAlloc.Valid) AIFrameProf.HitchRecorders = FormatHitchRecorders;
         string recSummary = recDesc.Count > 0 ? string.Join(",", recDesc) : "none";
         using (AIAgent.Enter(null)) AIPlayerSpikeMod.Log($"GCSTAT start: incremental={inc} sliceNs={slice} {AIFrameProf.AllocNote} frameAlloc={rec} rec={recSummary} {MemNote()}");
     }
@@ -927,7 +946,15 @@ public class FollowSkill : AISkill
         tile = default;
         return false;
     }
+    internal static Func<Unity.Entities.World, Unity.Entities.Entity, bool> Riding = (w, p) => false, HasBoat = (w, p) => false;
+    internal static Func<bool> Transition = () => false;
+    internal static Func<Unity.Entities.World, Unity.Entities.Entity, Unity.Mathematics.int2, bool> WaterAt = (w, p, t) => false;
+    internal static Func<Unity.Mathematics.int2, bool> WaterStand = t => false;
+    private bool _needsLand;
+    internal static bool NeedsLandDisembark(Unity.Entities.World server, Unity.Entities.Entity player, Unity.Mathematics.float3 hostPos)
+        => Transition() || Riding(server, player) && !WaterAt(server, player, AIBody.TileOf(hostPos));
     private bool Holding => HoldsDoor || (_child != null && _child.FillPendingDug);
+    private bool HoldingTravel => Holding || _needsLand;
 
     public FollowSkill(Unity.Entities.Entity who, string name, bool offScreen = false, Unity.Mathematics.float3? lastKnown = null)
     { Name = "따라가기"; _who = who; _name = name; string rawKey = "follow:" + who.Index; SetWorkKey(rawKey, FailureWorkKeyFact.Named(rawKey, "follow:#")); _offScreen = offScreen; _lastKnown = offScreen ? lastKnown : null; }
@@ -957,13 +984,15 @@ public class FollowSkill : AISkill
     private bool ResolveFollowAim(Unity.Entities.World server, Unity.Entities.Entity player, Unity.Mathematics.float3 hostPos, Unity.Mathematics.float3 mePos, out Unity.Mathematics.int2 hostTile, out Unity.Mathematics.int2 aim, bool excludeMe = true)
     {
         ObserveOncePerFrame(server, player);
-        hostTile = AIEdge.StandTile(server, hostPos);
-        var mt = AIEdge.StandTile(server, mePos);
+        var actual = AIBody.TileOf(hostPos);
+        bool sea = WaterAt(server, player, actual) && (HasBoat(server, player) || Riding(server, player));
+        hostTile = sea ? actual : AIEdge.StandTile(server, hostPos);
+        var mt = Riding(server, player) ? AIBody.TileOf(mePos) : AIEdge.StandTile(server, mePos);
         var inView = AIObjects.BlockedInView(server, player, out _);
         Func<int, int, bool> standable = (x, y) =>
         {
             var q = new Unity.Mathematics.int2(x, y);
-            return AITravel.KnownWalkable(q) && (inView == null || !inView.Contains(q));
+            return (sea ? !q.Equals(actual) && WaterStand(q) : AITravel.KnownWalkable(q)) && (inView == null || !inView.Contains(q));
         };
         var near = AIFollowFar.NearStandable((hostTile.x, hostTile.y), (mt.x, mt.y), standable, excludeMe: excludeMe);
         if (near.HasValue)
@@ -1169,6 +1198,7 @@ public class FollowSkill : AISkill
 
         var dig = new TunnelSkill(target, targetIsWall: false, openIsEnough: false, _name)
         {
+            AvoidFled = AIBrain.Goal.kind == GoalKind.Follow,
             NoExplosive = AIBrain.GatherScriptGoal || AIBrain.Goal.kind == GoalKind.Follow,
             WalkOnly = AIBrain.DestApproachWalkOnlyForBody
         };
@@ -1190,7 +1220,7 @@ public class FollowSkill : AISkill
         {
             try { dig.Cleanup(server); } catch { }
             _state.MarkTunnelTried((target.x, target.y));
-            if (d <= 2.5f && !Holding)
+            if (d <= 2.5f && !HoldingTravel)
             {
                 finished = true;
                 return Finish(SkillStatus.Done, $"{_name} 곁에 옴({d:F1}칸)");
@@ -1240,11 +1270,15 @@ public class FollowSkill : AISkill
         }
         var me = AIBody.Pos(server, player);
         float d = Unity.Mathematics.math.distance(me.xz, p.xz);
+        _needsLand = NeedsLandDisembark(server, player, p);
         if (AIVision.CanSee(me, p.xz)) _lastSeen = now;
         else if (!_offScreen && now - _lastSeen > 3f && !Holding)
         {
-            Cleanup(server);
-            return Finish(SkillStatus.Failed, $"{_name}이(가) 화면 밖으로 감");
+            if (!Transition())
+            {
+                Cleanup(server);
+                return Finish(SkillStatus.Failed, $"{_name}이(가) 화면 밖으로 감");
+            }
         }
 
         if (_state.NoteProgress(now, (me.x, me.z), (p.x, p.z)))
@@ -1258,17 +1292,17 @@ public class FollowSkill : AISkill
             _state.NoteWorkProgress(now, (me.x, me.z));
         }
 
-        if (d <= 2.5f && !Holding)
+        if (d <= 2.5f && !HoldingTravel)
         {
             Cleanup(server);
             return Finish(SkillStatus.Done, $"{_name} 곁에 옴({d:F1}칸)");
         }
-        if (!Holding && _state.IsNoWayExpired(now))
+        if (!Holding && !Transition() && _state.IsNoWayExpired(now))
         {
             Cleanup(server);
             return FinishNoWay(d, is30sLimit: false);
         }
-        var lim30 = _state.Check30s(now, StartTime + _searched, Holding);
+        var lim30 = Transition() ? Limit30Result.Continue : _state.Check30s(now, StartTime + _searched, Holding);
         if (lim30 == Limit30Result.FailNoPath)
         {
             Cleanup(server);
@@ -1302,6 +1336,8 @@ public class FollowSkill : AISkill
             }
         }
 
+        if (!running && _state.Mode == FollowMode.Fast && (_needsLand || WaterAt(server, player, AIBody.TileOf(p))))
+            _state.Mode = FollowMode.TryTunnel;
         bool needFastStart = !running && _state.Mode == FollowMode.Fast;
         var curHostTile = AIEdge.StandTile(server, p);
         bool needRetarget = running && _child.IsFastWalk && Unity.Mathematics.math.cmax(Unity.Mathematics.math.abs(curHostTile - _aimFrom)) >= 2;
@@ -1323,6 +1359,7 @@ public class FollowSkill : AISkill
                 {
                     _state.MarkTriedFast();
                     var fast = TunnelSkill.FastWalk(aim, _name);
+                    fast.AvoidFled = AIBrain.Goal.kind == GoalKind.Follow;
                     fast.StartTime = now;
                     fast.StartPos = me;
                     if (fast.Start(server, player, now))

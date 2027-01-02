@@ -294,7 +294,7 @@ public static class AICombatRules
         foreach (var f in sense.Foes)
             if (f.Kind != null && AICombatFlee.FastNear(f.Dist, f.TargetsMe || f.E == held, f.Kind.Chase, P))
             {
-                st.LatchCannotFlee($"② {f.Name} {f.Dist:F1}칸, 쫓는 속도 {f.Kind.Chase:F1} ≥ 내 걷기 {P.Walk:F1}", now, P, sense.Me.x, sense.Me.z);
+                st.LatchCannotFlee($"② {f.Name} {f.Dist:F1}칸, 쫓는 속도 {f.Kind.Chase:F1} ≥ 내 걷기 {P.Walk:F1}", now, P, sense.Me.x, sense.Me.z, CannotFleeKind.FastChaser);
                 if (!quiet) AIPlayerSpikeMod.Log($"COMBAT-SCRIPT cannotflee fight=#{st.FightN} why='{st.CannotFleeWhy}' held {P.CannotFleeHoldSeconds:F0}s");
                 return true;
             }
@@ -529,6 +529,7 @@ public static class AICombatRules
                     avoid: avoid, lineOpen: true, dist: dist, shootMax: P.ShootMaxTiles, zone: zone,
                     isCharger: isCharger, threatsTargetingMe: activeThreats, recoveryWait: recoveryWait, P: P);
             }
+            float3 mePos = AIBody.Pos(server, player);
             string preRejectWhy = boss ? "보스" : (bareNoDamage && rangedSlot < 0) ? "맨손 피해 0" : "양수 피해 무기 없음";
             if (!recheckWhileGuarding)
             {
@@ -543,6 +544,7 @@ public static class AICombatRules
                         HitsICanTake = meleeHict, MaxHpHitsICanTake = meleeMaxHict,
                         HpRatio = hpRatio, OnlyOthers = true, RecoveryWait = recoveryWait,
                         BaseFight = inBase,
+                        BossRetreatDisengage = !boss && !inBase && AIBrain.CombatScriptInBossRetreatDisengage(mePos.x, mePos.z, now),
                     }, P);
                     if (!mCall.Decided || !mCall.Fight) { meleePreOk = false; preRejectWhy = mCall.Why; }
                 }
@@ -564,6 +566,7 @@ public static class AICombatRules
                             HitsICanTake = rangedHict, MaxHpHitsICanTake = rangedMaxHict,
                             HpRatio = hpRatio, OnlyOthers = true, RecoveryWait = recoveryWait,
                             RangedKiteOk = rangedKiteOk, BaseFight = inBase,
+                            BossRetreatDisengage = !boss && !inBase && AIBrain.CombatScriptInBossRetreatDisengage(mePos.x, mePos.z, now),
                         }, P);
                         if (!rCall.Decided || !rCall.Fight) { rangedPreOk = false; if (meleeSlot < 0) preRejectWhy = rCall.Why; }
                     }
@@ -587,7 +590,6 @@ public static class AICombatRules
             bool meleeFastOpen = false;
             if (!boss && meleeSlot >= 0 && meleePreOk)
             {
-                float3 mePos = AIBody.Pos(server, player);
                 int2 meTile = AIEdge.StandTile(server, mePos);
                 int2 foeTile = AIEdge.EnemyTile(server, pos);
                 int manhattan = math.abs(meTile.x - foeTile.x) + math.abs(meTile.y - foeTile.y);
@@ -812,6 +814,7 @@ public static class AICombatRules
                 RecoveryWait = recoveryWait,
                 RangedKiteOk = eval.RangedKiteOnly,
                 BaseFight = false,
+                BossRetreatDisengage = !boss && !inBase && AIBrain.CombatScriptInBossRetreatDisengage(mePos.x, mePos.z, now),
                 HasHpFrac = myMaxHp > 0,
                 HpFrac = hpFrac,
                 HasPotionCount = hasPotCount,
@@ -1028,18 +1031,23 @@ public static class AICombatRules
         bool baseFight = st.BaseFight && !f.Boss;
         float hpFracNow = f.MyMaxHp > 0 && f.MyHp > 0 ? f.MyHp / (float)f.MyMaxHp : 0f;
         SampleRetreatFightFacts(server, player, sense.Me, f.MyHp, f.MyMaxHp, st, P, now, 24f, out bool hasPotCount, out int potLeft, out bool hasReadyPot, out int downedAllies);
-        var ef = new CombatEngageFacts { HasWeapon = !effNoMelee, OtherArms = otherArms, Boss = f.Boss, BossAllowed = st.BossAllowed, NoDamage = rangedKiteOk ? false : f.Dealt.NoDamage, HitsToKill = f.HitsToKill, HitsICanTake = f.HitsICanTake, Avoid = f.Avoid, CannotFlee = CannotFleeNow(sense, st, now), Pursued = PursuedNow(server, player, sense, st, now), OnlyOthers = false /* the hook takes only a fight with an enemy that targets me (stage 5) */, HpRatio = hpFracNow, RecoveryWait = AIBrain.CombatScriptRecoveryWait, MaxHpHitsICanTake = f.MyMaxHp > 0 ? AICombatFacts.HitsICanTake(f.MyMaxHp, f.Taken.OneHit) : int.MaxValue, RangedKiteOk = rangedKiteOk, OtherThreats = otherThreats, ImminentHit = imminentHit, BaseFight = baseFight, HasHpFrac = f.MyMaxHp > 0, HpFrac = hpFracNow, HasPotionCount = hasPotCount, InstantPotionsLeft = potLeft, HasReadyInstantPotion = hasReadyPot, InPotionSettle = st.IsInPotionSettle(now), DownedAllies = downedAllies };
+        var ef = new CombatEngageFacts { HasWeapon = !effNoMelee, OtherArms = otherArms, Boss = f.Boss, BossAllowed = st.BossAllowed, NoDamage = rangedKiteOk ? false : f.Dealt.NoDamage, HitsToKill = f.HitsToKill, HitsICanTake = f.HitsICanTake, Avoid = f.Avoid, CannotFlee = CannotFleeNow(sense, st, now), Pursued = PursuedNow(server, player, sense, st, now), OnlyOthers = false /* the hook takes only a fight with an enemy that targets me (stage 5) */, HpRatio = hpFracNow, RecoveryWait = AIBrain.CombatScriptRecoveryWait, MaxHpHitsICanTake = f.MyMaxHp > 0 ? AICombatFacts.HitsICanTake(f.MyMaxHp, f.Taken.OneHit) : int.MaxValue, RangedKiteOk = rangedKiteOk, OtherThreats = otherThreats, ImminentHit = imminentHit, BaseFight = baseFight, BossRetreatDisengage = !f.Boss && !baseFight && AIBrain.CombatScriptInBossRetreatDisengage(sense.Me.x, sense.Me.z, now), HasHpFrac = f.MyMaxHp > 0, HpFrac = hpFracNow, HasPotionCount = hasPotCount, InstantPotionsLeft = potLeft, HasReadyInstantPotion = hasReadyPot, InPotionSettle = st.IsInPotionSettle(now), DownedAllies = downedAllies };
         var call = effNoMelee || f.Ok ? AICombatDecide.Engage(ef, P) : new CombatCall { Rule = "no-facts", Why = "" };
         bool acts = AICombatDecide.Acts(call, P);
         // 실기 뒤 고침 A: a leave that would run away plans the flight HERE with the body's own function (CombatScriptSkill.
         // FleeCanStart → PlanFlight; the plan is handed to the body). No place → 'cannot flee' ① now, and the rules decide again
         // with it (the line says cannotFlee=1) — never a take followed by a same-frame ① drop.
+        st.FleeByBossDisengage = call.Decided && !call.Fight && acts && call.Rule == "boss-retreat-disengage";
         if (AICombatFlee.WouldFlee(call, acts, ef.CannotFlee) && !CombatScriptSkill.FleeCanStart(server, player, sense, foe, st, now))
         {
-            ef.CannotFlee = true;
-            call = effNoMelee || f.Ok ? AICombatDecide.Engage(ef, P) : call;
-            acts = AICombatDecide.Acts(call, P);
+            if (call.Rule != "boss-retreat-disengage" || !st.FleePending(now))
+            {
+                ef.CannotFlee = true;
+                call = effNoMelee || f.Ok ? AICombatDecide.Engage(ef, P) : call;
+                acts = AICombatDecide.Acts(call, P);
+            }
         }
+        st.FleeByBossDisengage = call.Decided && !call.Fight && acts && !ef.CannotFlee && !call.NoFlee && call.Rule == "boss-retreat-disengage";
         st.RangedKiteOnly = call.Decided && call.Fight && call.Rule == "ranged-one-hit-kite";
         bool baseRangedStart = baseFight && call.Decided && call.Fight && rangedKiteOk && !st.Ranged;
         if (st.RangedKiteOnly || baseRangedStart)

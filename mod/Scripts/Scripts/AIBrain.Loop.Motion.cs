@@ -78,6 +78,7 @@ public static partial class AIBrain
         StepScriptRollbackHeldEat(_held);
         if (!S._heldFromNone && !S._heldReflexPreempt) StepScriptRollbackHeldExitPick(S._heldOwner, _held);
         FarmScriptClearPendingStartIf(_held);
+        AIMoveTacticClient.ClearDetourDryDirectWalkPending(_held.key);
         HeldDropped++;
         AIPlayerSpikeMod.Log($"DECISION #{_heldId} held switch dropped ({why}): {Trim(Summary(_held), 60)}");
         ClearHeld();

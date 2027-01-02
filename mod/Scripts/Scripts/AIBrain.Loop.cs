@@ -277,29 +277,11 @@ public static partial class AIBrain
         return false;
     }
 
-    private static bool? ObserveBagFullTick(World server, Entity player)
+    private static bool SafeForBagChanges(World server, Entity player, float now, bool allowActiveSkill = false)
     {
-        using var prof = AIFrameProf.D("brain", "bag");
-        if (S._bagTidyRunning) return null;
-        bool? full = ReadCarriedBagFull(server, player);
-        if (full == false) S._autoTidyTried = false;
-        return full;
-    }
-
-    private static bool IsSafetyPick(AICandidate c)
-        => c != null && (c.kind == "retreat" || c.kind == "away" || StepScriptState.IsRetreatKey(c.key));
-
-    private static bool TryStartAutoBagTidy(World server, Entity player, float now, bool? carriedFull = null)
-    {
-        if (S._autoTidyTried || S._bagTidyRunning) return false;
-        if (AIBody.Current != null) return false;
-        if (StepScriptBlockedByCombat || _sd || S._needEmergency || AIDetonate.Waiting || AIDetonate.Locked || AITestControl.Held) return false;
-        if (SalvTakeHostStopped) return false;
-        if (IsSafetyPick(_held) || StepScriptHasSafetyPick()) return false;
-        var g = Goal;
-        if (g != null && (g.kind == GoalKind.Grave || GoalHasPinnedSlot(g))) return false;
-        if (CraftScriptDirectBusy()) return false;
-        if ((carriedFull ?? ReadCarriedBagFull(server, player)) != true) return false;
+        if ((!allowActiveSkill && AIBody.Current != null) || StepScriptBlockedByCombat || _sd || S._needEmergency
+            || AIDetonate.Waiting || AIDetonate.Locked || AITestControl.Held || SalvTakeHostStopped
+            || IsSafetyPick(_held) || StepScriptHasSafetyPick() || GoalHasPinnedSlot(Goal)) return false;
         if (AIMaintenance.Waiting(server, player)) return false;
         float3 mePos = AIBody.Pos(server, player);
         if (HasUnguardedRangedHazardAt(server, player, mePos.xz, now, out _))
@@ -312,12 +294,56 @@ public static partial class AIBrain
         if (AIContinuousHazard.IsPointInHazard(server, mePos.xz, tidyTr, useNonCombatRadius: true, checkWallOcclusion: true)
             || AIContinuousHazard.IsTileDamageFloor(tidyTr, meTile.x, meTile.y))
             return false;
+        return true;
+    }
+
+    private static void CheckHotbarPins(World server, Entity player, float now)
+    {
+        if (AIPlanner.HotbarPinCount == 0 || !AIPlanner.NeedHotbarPinCheck(now, AIInventory.SlotLookTurn)
+            || !SafeForBagChanges(server, player, now)) return;
+        AIHotbarPinGame.TryEnsurePins(server, player, "safe-boundary");
+        AIPlanner.MarkHotbarPinChecked(now, AIInventory.SlotLookTurn);
+    }
+
+    private static bool? ObserveBagFullTick(World server, Entity player)
+    {
+        using var prof = AIFrameProf.D("brain", "bag");
+        if (S._bagTidyRunning) return null;
+        bool? full = ReadCarriedBagFull(server, player);
+        if (full == false) S._autoTidyTried = false;
+        return full;
+    }
+
+    private static bool IsSafetyPick(AICandidate c)
+        => c != null && (c.kind == "retreat" || c.kind == "away" || StepScriptState.IsRetreatKey(c.key));
+
+    internal static bool CanStartAutoBagTidyNow(World server, Entity player, float now, bool allowActiveSkill = false)
+        => TryStartAutoBagTidy(server, player, now, allowActiveSkill: allowActiveSkill, checkOnly: true);
+
+    private static bool TryStartAutoBagTidy(World server, Entity player, float now, bool? carriedFull = null,
+        bool allowActiveSkill = false, bool checkOnly = false, bool recovery = false)
+    {
+        if (S._bagTidyRunning || (!recovery && S._autoTidyTried)) return false;
+        if (Goal?.kind == GoalKind.Grave || CraftScriptDirectBusy()) return false;
+        if (!recovery && (carriedFull ?? ReadCarriedBagFull(server, player)) != true) return false;
+        if (!SafeForBagChanges(server, player, now, allowActiveSkill)) return false;
+        if (checkOnly || recovery) return true;
         const string why = "가방 가득 참 자동 정렬";
         CancelPendingChoices(why);
         StepScriptDropPicks(why);
         var skill = BagTidySkill.Auto(knownFull: true);
         AIBody.StartSkill(server, player, skill, now);
         return skill.EnteredStart;
+    }
+
+    private static bool TryStartBoatAutoRecover(World server, Entity player, float now)
+    {
+        if (AIBody.Current != null || !AIBoat.TryFindRecoverableUnrecovered(server, player, 12f, out var rec)
+            || !TryStartAutoBagTidy(server, player, now, checkOnly: true, recovery: true)) return false;
+        CancelPendingChoices("자기 보트 재회수");
+        StepScriptDropPicks("자기 보트 재회수");
+        AIBody.StartSkill(server, player, BoatTransitionSkill.RecoverExisting(rec), now);
+        return AIBody.Current is BoatTransitionSkill;
     }
 
     public static void Tick(World server, Entity player, float now)
@@ -329,7 +355,9 @@ public static partial class AIBrain
             StepScriptDropPicks("player entity gone");
             return;
         }
+        AIPlanner.HotbarPinSync();
         // TEST ONLY: /ai hold (no decisions, self-defence, reflex, goal checks or reports) and a /ai tp on its way
+        if (AIWarpRuntime.TickAndBlocksBrain(server, player, now)) return;
         if (AITestControl.BlocksBrain(server, player, now)) return;
         // 폭발 벽 터뜨리기 1차 (2-3): no script pick while the body backs off from a lit wall
         if (AIDetonate.Locked) return;
@@ -408,11 +436,14 @@ public static partial class AIBrain
                 AIPlanner.OnCoopDown(AIAgent.Cur?.Id, now);
                 S._seenGraves.Clear();
                 S._reflexStart = false;
+                S._externalMoveCancel = false;
                 AIPlayerSpikeMod.Log("BRAIN: AI is down (health 0); waiting for recovery");
                 CancelPendingChoices("AI down");
                 StepScriptDropPicks("AI down");
                 AIMoveTacticClient.AbortForCurrent();
+                AIPrecisionTacticRuntime.AbortForAgent(AIAgent.Cur.Id, "down");
                 CombatScriptOnDown(server, player, now);
+                AIHotbarPinGame.RestoreAllBorrows(server, player, "down");
                 CombatTrack(now, false, "쓰러짐");
                 BrainBlocked("down", now);   // 결함 4: no reading of the combat mode until the stand-up (CombatAfterBlock there)
                 if (Verbose) AIPlayerSpikeMod.Reply("AI: 쓰러졌습니다. 다시 일어날 때까지 판단을 쉽니다.", ChatKind.Status);
@@ -426,6 +457,7 @@ public static partial class AIBrain
             _seenEnemies.Clear();
             S._seenGraves.Clear();
             S._reflexStart = false;
+            S._externalMoveCancel = false;
             _hpAtLastCall = -1;
             _needCall = true;
             _needReason = "쓰러졌다가 코어에서 다시 일어남";
@@ -440,6 +472,13 @@ public static partial class AIBrain
         if (AIPlanner.TickPendingStop(server, player, now)) return;   // review 고칠 것-4: an upper LLM stop held through a fight
         if (CombatScriptTick(server, player, now)) return;
         if (NonCombatHazardTick(server, player, now)) return;
+        if (AIPlaceGoal.WaitingForWarpUnlock)
+        {
+            if (AIBody.Current?.IsWalkSkill == true) AIBody.Stop(server, player, now, "워프 해금 확인 대기");
+            AIGoals.CheckSoon();
+            return;
+        }
+        if (TickNonCombatPrecisionTactic(server, player, now)) return;
         if (_held != null && !StepScriptBlockedByCombat)
             using (AIFrameProf.S("decision.held")) TryApplyHeld(server, player, now);
         // 기지 설계 ②단계 N9 (Q1 (가)) · review-D 꼭1: a move of the base design taken at the step boundary, or one going on — here, after the
@@ -451,6 +490,10 @@ public static partial class AIBrain
         if (AIFarmGroundFixRun.Owns(server, player, now)) return;   // the ground fix: a pit it left filled first by a member at its step boundary (same rules as the widen line above)
         FlushMaintenanceAutoExits(server, player, now);
         if (SalvTakeOwns(server, player, now)) return;   // 분해대 되찾기 자동 (2026-11-25, AIBrain.SalvTake.cs): an item left in the salvage station taken back at a step boundary (under any goal that does not salvage it; near and in view)
+
+        if (AIBody.Current == null && hpNow > 0 && !_wasDown && AIHotbarPinGame.HasActiveTempBorrows)
+            AIHotbarPinGame.RestoreAllBorrows(server, player, "safe-boundary");
+        if (hpNow > 0 && !_wasDown) CheckHotbarPins(server, player, now);
 
         if (AIBody.Current is TravelSkill moving && moving.Moving && now - S._lastTravelWatch >= 0.5f)
         {
@@ -469,9 +512,10 @@ public static partial class AIBrain
         if (blastWait) DestApproachAway(AIAgent.Cur?.Id);
         FlushPendingDestApproachBlock(server, player, now);
         bool autoTidyStarted = TryStartAutoBagTidy(server, player, now, carriedFull);
-        bool autoTidyActive = autoTidyStarted || IsAutoBagTidyRunning();
+        bool autoTidyActive = autoTidyStarted || IsAutoBagTidyRunning() || AIBoat.IsTransitionActive || TryStartBoatAutoRecover(server, player, now);
         if (!autoTidyActive) StepScriptApply(server, player, now);   // 실행 스크립트(채집·①, AIBrain.StepScript.cs): the pick of the build that just finished
 
+        if (AIWarpRuntime.IsTeleportLocked) return;
         bool running = AIBody.Current != null && AIBody.Current.Status == SkillStatus.Running;
         var ssBeat = StepScriptHeartbeat();
         StepScriptFrame(server, player, now, running);   // 실행 스크립트: every frame (the gather script: its seconds standing, a fight's place)
@@ -487,7 +531,8 @@ public static partial class AIBrain
             var o = AIObservation.Take(server, player, gathering != null);
             gathering?.ObserveDiscoveries(o);
             // 단계 3: enemies that cannot come do not make a fight; 전투 선택지정비: the reading goes through the combat mode (3 s end)
-            _inCombat = AICombatChoices.Observe(server, AIEdge.ObserveAnyThreat(server, player, o.enemies, Settings().combatRange) || CombatScriptRangedOpenAny(now), now, "watch");   // 재실기 결함 1: an open-line straight shooter
+            if (!AIPrecisionTacticRuntime.SuppressThreat)
+                _inCombat = AICombatChoices.Observe(server, AIEdge.ObserveAnyThreat(server, player, o.enemies, Settings().combatRange) || CombatScriptRangedOpenAny(now), now, "watch");
             bool suppressHurt = CombatScriptSuppressesHurt(now);
             foreach (var e in o.enemies)
             {
@@ -515,6 +560,7 @@ public static partial class AIBrain
                 _hpAtLastCall = o.health;
             }
             CheckNearbyOwnGraveWhileMoving(server, player, o, now);
+            CheckNearbyLockedWarpWhileMoving(server, player, o, now);
         }
 
         // nothing running: the watch above does not run, so look for enemies within combatRange here (light query) —
@@ -528,7 +574,8 @@ public static partial class AIBrain
             float2 vh = AIVision.HalfExtents();
             foreach (var enemy in EnemiesWithin(server, player, math.max(Settings().combatRange, math.length(vh))))
                 if (AIEdge.ObserveThreat(server, player, enemy.e, enemy.id, server.EntityManager.GetComponentData<LocalTransform>(enemy.e).Position, enemy.d, Settings().combatRange)) threats.Add(enemy.e);
-            _inCombat = AICombatChoices.Observe(server, threats.Count > 0 || CombatScriptRangedOpenAny(now), now, "idle watch");   // 재실기 결함 1   // 전투 선택지정비: the combat mode
+            if (!AIPrecisionTacticRuntime.SuppressThreat)
+                _inCombat = AICombatChoices.Observe(server, threats.Count > 0 || CombatScriptRangedOpenAny(now), now, "idle watch");
             if (S.Preparation != null && S.Preparation.Observation != null && !S.Preparation.Threats.SetEquals(threats))
                 PrepChanged(PrepChange.ThreatSet, "idle threat set changed", now);
             if (Goal.kind == GoalKind.None) NoGoalWatch(server, player, hpNow, now);
@@ -543,7 +590,7 @@ public static partial class AIBrain
         CombatTrack(now, _inCombat, "적이 범위 밖");
         if (StepScriptBlockedByCombat)
         {
-            AIMoveTacticClient.AbortForCurrent();
+            AIMoveTacticClient.AbortForCurrent(clearBlockFailures: false);
             if (S.Preparation != null || _held != null || StepScriptHasPendingPick())
             {
                 CancelPendingChoices("전투 모드 진입");
@@ -657,6 +704,13 @@ public static partial class AIBrain
             if (id != ObjectID.None) visible.Add((id.ToString(), w.p.x, w.p.y));
         }
         foreach (var root in o.rootTiles) visible.Add((ObjectID.Wood.ToString(), root.p.x, root.p.y));
+        if (o.naturalFloorTiles != null && o.naturalFloorTiles.Count > 0)
+        {
+            var nfMap = AIHoeFloor.ReadTileMap(server);
+            foreach (var nf in o.naturalFloorTiles)
+                if (!nf.immune && AIHoeFloor.TryNaturalFloorObject(server, nf.type, nf.tileset, out ObjectID nfId, nfMap))
+                    visible.Add((nfId.ToString(), nf.p.x, nf.p.y));
+        }
         foreach (var item in o.items) { var t = AIBody.TileOf(item.pos); visible.Add((item.id.ToString(), t.x, t.y)); }
         // 사실 수정 2026-11-09 (재실기 #486 LarvaHiveBossStatue): an object no choice can break (a boss statue, a station) is no resource sighting
         foreach (var obj in o.objects) { if (!obj.breakable) continue; var t = AIBody.TileOf(obj.pos); visible.Add((obj.id.ToString(), t.x, t.y)); }

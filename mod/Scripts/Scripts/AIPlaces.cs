@@ -27,6 +27,9 @@ public sealed class PlaceTarget
     public PlaceRef Ref;
     public string Label = "";
     public int2 Center;
+    public bool RequireWarpUnlock;
+    internal AIWarpWorld.Site Warp;
+    public string WarpNote = "";
     public float ArriveR = 1.5f;   // "there" for goto (distance from the centre)
     public float AreaR = 5f;       // a placing counts within this of the centre (0 = anywhere: here)
     public readonly List<int2> Stands = new List<int2>();
@@ -74,6 +77,8 @@ public static partial class AIPlaceGoal
         public (FacilityDrop drop, FacilityGone line) Went;
         // 검수 중요 1·2: the range's stands as AreaGo last gave them (arrived on one of them too, the walk's own stand rule) and the point's reason
         public readonly List<(int x, int y)> RangeStands = new List<(int x, int y)>(); public string RangeWhy = "";
+        public bool RequireWarpUnlock;
+        public float WarpWaitAt = -1f;
         public int LastTargetRev = -1;
         public bool HasLastTarget;
         public int2 LastCenter;
@@ -104,9 +109,19 @@ public static partial class AIPlaceGoal
     }
     private static State S => AIAgent.Cur.Get<State>(AISlot.PlaceGoal);
 
+    internal static IReadOnlyList<int2> LastStandsFor(int2 center)
+    {
+        var s = S;
+        return s.HasLastTarget && s.LastTargetRev == AIGoals.GoalRevision && s.LastCenter.Equals(center)
+            ? s.LastStands : null;
+    }
+
     public static void OnGoalSet(World server, Entity player, AIGoal g, PlaceRef r)
     {
         var s = S;
+        s.RequireWarpUnlock = r?.Kind == "warp" && AIWarpWorld.Find(server, new int2(r.X, r.Y), out var site)
+            && site.Point.State == WarpStateKind.UnlockReady;
+        s.WarpWaitAt = -1f;
         s.Ref = r; s.Start = g.startTime; s.LastWhy = PlaceNoChoiceFact.Empty; s.LastWhyNoWay = false; s.NoChoice = PlaceNoChoiceFact.Empty; s.NoChoiceNoWay = false;
         s.Placed.Clear(); s.Skipped.Clear(); s.RouteFact = ""; s.ShapeCursor = 0;
         s.Area.Clear(); s.FullWhy = s.FullKey = ""; s.FullFilled = 0; s.NoWalkAsk = ""; s.NoWalkWhy = PlaceNoChoiceFact.Empty; s.NoWalkNoWay = false;
@@ -328,7 +343,8 @@ public static partial class AIPlaceGoal
             }
             case "tile":
                 t.Label = $"칸 ({r.X},{r.Y})"; t.Center = new int2(r.X, r.Y); t.ArriveR = 1.5f; t.AreaR = 3f;
-                if (tr.Walkable(t.Center) && !ObjectOnTile(server, player, t.Center)) t.Stands.Add(t.Center); else SideStands(tr, me, t.Center, t.Stands);   // crossfill2 C4: a chest / station on it — the walk ends beside it
+                if (AIBoat.WaterAt(server, player, t.Center) && (AIBoat.HasAnyBoatOption(server, player) || AIBoat.IsRiding(server, player))) t.Stands.Add(t.Center);
+                else if (tr.Walkable(t.Center) && !ObjectOnTile(server, player, t.Center)) t.Stands.Add(t.Center); else SideStands(tr, me, t.Center, t.Stands);   // crossfill2 C4: a chest / station on it — the walk ends beside it
                 return null;
             case "water":
             {
@@ -414,6 +430,24 @@ public static partial class AIPlaceGoal
                 if (tr.Walkable(destTile) && !ObjectOnTile(server, player, destTile)) t.Stands.Add(destTile); else SideStands(tr, me, destTile, t.Stands);
                 return null;
             }
+            case "warp":
+            {
+                if (r.Item != "WayPoint" && r.Item != "Portal" && r.Item != "AFPortal")
+                    return $"{AIPlaces.Format(r)} — 워프 지점이 아닌 품목(고대 웨이포인트·포털·안테버스 포털만 가능)";
+                var at = new int2(r.X, r.Y);
+                if (!AIWarpWorld.Find(server, at, out var w) || w.Id.ToString() != r.Item ||
+                    w.Point.State != WarpStateKind.Active && AIMemory.WarpSeen(w.Key, at) == 0)
+                    return $"{AIPlaces.Format(r)} — 월드 활성 목록과 발견 기억에 없는 워프 지점";
+                t.Warp = w;
+                t.Center = at;
+                t.Label = $"{w.Id} ({r.X},{r.Y})";
+                t.RequireWarpUnlock = w.Point.State == WarpStateKind.UnlockReady || ReferenceEquals(r, S.Ref) && S.RequireWarpUnlock;
+                t.ArriveR = t.RequireWarpUnlock ? AIWarpRules.UnlockStandRadius : AIWarpRules.UnlockRadius;
+                if (w.Point.State == WarpStateKind.CoreLocked) t.WarpNote = "다른 워프 지점이 활성화되면 열림";
+                if (w.Point.State == WarpStateKind.Charging) t.WarpNote = $"충전 중, 약 {AIWarpRules.ChargeFull - w.Amount}초 남음";
+                SideStands(tr, me, at, t.Stands);
+                return null;
+            }
             case "station": case "chest": case "pot":
             {
                 var at = new int2(r.X, r.Y);
@@ -470,7 +504,15 @@ public static partial class AIPlaceGoal
     public static bool Arrived(World server, Entity player, PlaceTarget t, out float dist)
     {
         float3 me = AIBody.Pos(server, player);
+        if (t.Ref.Kind == "warp")
+        {
+            if (AIWarpRuntime.BlockedByBoat(server, player)) { dist = float.MaxValue; return false; }
+            dist = math.distance(me.xz, t.Warp.Point.Pos);
+            return AIPlaces.WarpArrived(t.RequireWarpUnlock, t.Warp.LiveAmount(server), dist);
+        }
         dist = math.distance(me.xz, (float2)t.Center);
+        if (t.Ref.Kind != "water" && (AIBoat.IsTransitionActive || AIBoat.IsRiding(server, player))
+            && !AIBoat.WaterAt(server, player, t.Center)) return false;
         if (t.Ref.Kind == "here") return true;
         if (t.Plots != null) { float m = float.MaxValue; foreach (var p in t.Plots) m = math.min(m, math.distance(me.xz, (float2)p)); dist = m; return m <= 2f; }
         // 검수 F1: on a stand the walk aimed at is there too (a big station's far side, a base stand out to ring 6)
@@ -533,7 +575,11 @@ public static partial class AIPlaceGoal
         string err = Resolve(server, player, r, out var t);
         if (err != null) { if (!string.IsNullOrEmpty(r?.Item)) AIStepRefusal.AddItem(r.Item); return AIStepRefusal.WhereWords(err); }
         if (r.Kind == "here") return AIStepRefusal.MetWords("goto here — 이미 지금 자리");
-        if (Arrived(server, player, t, out float d)) return AIStepRefusal.MetWords($"이미 {t.Label}에 있음({d:F1}칸)");
+        if (Arrived(server, player, t, out float d))
+        {
+            if (t.WarpNote != "") return AIStepRefusal.MetWords($"{t.Label} 도착({t.WarpNote})");
+            return AIStepRefusal.MetWords($"이미 {t.Label}에 있음({d:F1}칸)");
+        }
         return null;
     }
 
@@ -663,7 +709,11 @@ public static partial class AIPlaceGoal
                 s.LastLabel = t.Label ?? "";
                 s.LastStands.Clear();
                 s.LastStands.AddRange(t.Stands);
+                if (t.RequireWarpUnlock) s.RequireWarpUnlock = true;
                 arrivedResolved = Arrived(server, player, t, out distResolved);
+                if (t.RequireWarpUnlock && distResolved <= AIWarpRules.UnlockRadius && s.WarpWaitAt < 0)
+                    s.WarpWaitAt = Time.realtimeSinceStartup;
+                if (distResolved > AIWarpRules.UnlockRadius) s.WarpWaitAt = -1f;
                 rangeExtra = arrivedResolved && InRange(t) && distResolved > t.ArriveR;
             }
             bool itemValid = TryTargetRefItemValid(r, out ObjectID parsedId);
@@ -699,7 +749,18 @@ public static partial class AIPlaceGoal
                 resolved, err, definiteLoss, itemValid,
                 arrivedResolved, distResolved,
                 resolved ? t.Center.x : 0, resolved ? t.Center.y : 0, resolved ? t.Label : "", rangeExtra,
-                hasFallbackPos, distToFallback, minStandDist, fallbackArriveR, fallbackLabel);
+                hasFallbackPos, distToFallback, minStandDist, fallbackArriveR, fallbackLabel,
+                s.RequireWarpUnlock, resolved && r.Kind == "warp" ? t.Warp.LiveAmount(server) : -1, t?.WarpNote);
+            if (resolved && s.RequireWarpUnlock)
+            {
+                if (v.Status == GoalTargetStatus.Arrived)
+                {
+                    AIWarpWorld.Unlocked(server, t.Warp);
+                    s.RequireWarpUnlock = false;
+                }
+                else if (s.WarpWaitAt >= 0 && Time.realtimeSinceStartup - s.WarpWaitAt >= 2f)
+                    v = GoalTargetVerdict.Lost($"{t.Label} 도착 후 2초 동안 워프 해금 미확인", StepWhy.WrongWhere, r.Item);
+            }
             if (v.Status == GoalTargetStatus.Arrived && rangeExtra)
             {
                 int2 at = AIEdge.StandTile(server, me);
@@ -711,6 +772,9 @@ public static partial class AIPlaceGoal
         s.EvalVerdict = v;
         return v;
     }
+
+    internal static bool WaitingForWarpUnlock => AIBrain.Goal.kind == GoalKind.Goto
+        && S.LastTargetRev == AIGoals.GoalRevision && S.RequireWarpUnlock && S.WarpWaitAt >= 0f;
 
     public static bool TryEndGotoTargetLost(World server, Entity player, out string why, out StepWhy stepWhy, out IReadOnlyList<string> relatedItems)
     {
@@ -734,7 +798,8 @@ public static partial class AIPlaceGoal
         if (g.kind == GoalKind.Goto)
         {
             var v = EvaluateGotoTarget(server, player);
-            if (v.Status != GoalTargetStatus.Arrived) return false;
+            if (v.Status != GoalTargetStatus.Arrived || AIBoat.IsTransitionActive) return false;
+            if (AIBoat.IsRiding(server, player) && v.HasCenter && !AIBoat.WaterAt(server, player, new int2(v.CenterX, v.CenterY))) return false;
             text = v.Detail;
             return true;
         }
@@ -1248,6 +1313,11 @@ public static partial class AIPlaceGoal
         bool running = !string.IsNullOrEmpty(curKey) && (curKey.StartsWith("place", StringComparison.Ordinal) || curKey.StartsWith("dig", StringComparison.Ordinal) || MoveRunState.IsDestFarKey(curKey) || curKey.StartsWith("root:", StringComparison.Ordinal) || curKey.StartsWith("dropwait:", StringComparison.Ordinal));
         bool has = running || res.Exists(c => c.progress);
         bool isGoto = g.kind == GoalKind.Goto;
+        if (isGoto && s.LastWhyNoWay && !has)
+        {
+            var target = Target(server, player, out _);
+            if (target != null) AIBrain.NoteMoveRoute(target.Center, target.Stands, false);
+        }
         if (has || PlacingDone || WaitingForBagTidy || (g.kind != GoalKind.Place && !isGoto && g.kind != GoalKind.Pickup))
             s.NoChoice = PlaceNoChoiceFact.Empty;
         else if (s.LastWhy == null || s.LastWhy.IsEmpty)
@@ -1681,6 +1751,8 @@ public static partial class AIPlaceGoal
         try { Go(server, player, curKey, t, purpose, res); }
         finally { s.WalkToDirect = prevDirect; }
         string why = res.Count > before ? "" : (s.LastWhy?.Detail ?? "");
+        if (AIBrain.Goal.kind == GoalKind.Follow || AIBrain.Goal.kind == GoalKind.Hunt || AIBrain.Goal.kind == GoalKind.Grave)
+            AIBrain.NoteMoveRoute(tile, t.Stands, res.Count > before);
         s.LastWhy = lastWhy; s.LastWhyNoWay = lastWhyNoWay; s.RouteFact = routeFact;
         return why;
     }

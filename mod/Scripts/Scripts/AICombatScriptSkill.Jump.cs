@@ -171,7 +171,10 @@ public sealed partial class CombatScriptSkill
         bi.primary = o.Primary && !eat.Active && !fleePending;
         bi.secondary = eat.Active && eat.Secondary;
         var want = new float2(o.MoveX, o.MoveY);
-        if (math.lengthsq(want) > 1e-6f)
+        bool floorEsc = ApplyCombatFloorEscape(server, player, sense, target, now,
+            o.Dodging || o.State == CombatJumpState.Dodge || _rLast.Dodging, ref want, ref bi.primary);
+        if (floorEsc) bi.move = Walk(server, player, sense, want, now, avoidHazard: false);
+        else if (math.lengthsq(want) > 1e-6f)
         {
             bi.move = (o.State == CombatJumpState.Approach || o.State == CombatJumpState.Strike)
                 ? WalkToAttack(server, player, sense, target, want, _st.BareHand ? P.BareHandSwingReach : J.SwingReach, now, 5)

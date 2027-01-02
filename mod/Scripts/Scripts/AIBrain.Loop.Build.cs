@@ -206,6 +206,7 @@ public static partial class AIBrain
         AIFrameProf.Phase = "cands:breakables";
         foreach (var step in b.BreakablesSteps()) yield return step;
         using (AIFrameProf.S("cand.roots")) b.Roots();
+        using (AIFrameProf.S("cand.natfloors")) b.NaturalFloors();
         AIFrameProf.Phase = "cands:memores";
         foreach (var step in b.RememberedOresSteps()) yield return step;
         AIFrameProf.Phase = "cands:items";

@@ -72,6 +72,13 @@ public class MoveScriptParams : StepScriptParams
 // The row fields of a walking exit and of a dig the map verdict offers (as they were in GatherRow).
 public class MoveRow : StepRow
 {
+    public bool WarpApproach, WarpUnlock;
+    public float WarpArrive;
+    public float WarpDirectEst = -1;
+    public float WarpDirectSeconds;
+    public bool WarpDirectBlocked;
+    public string WarpFarKey;
+    public int WarpSrcX, WarpSrcY, WarpDstX, WarpDstY;
     public bool Progress, DigOut, Blind, DigWall, HasFill, WalkOnly;
     public bool IsPureWallMass => Kind == "dig" && Blind && DigWall && !HasFill;
     public float EstSeconds = -1f;
@@ -130,7 +137,9 @@ public class MoveFacts : StepFacts
     public IWayNow WayNow;             // what the member knows for it (the map, the body, the window; null: nothing known) — asked at Now
     public Func<int, int, int> RoomAt; // the space a cell lies in (AITravel.AreaId; null or 0: not known)
     public bool Partial;               // the row list was built only in part this frame (the fled places' gate keeps its last value)
-    public bool RelaxDetourDry;        // relaxes held-head detour limit and BackToGivenUp exclusion while detour_dry is active
+    public bool RelaxDetourDry;        // relaxes held-head detour limit and strictly excludes EntryDamageFloor exits while detour_dry is active
+    internal float PreviewHeadHold;
+    internal bool PreviewDropHead, PreviewGiveUpHead, PreviewClearLoop;
 }
 
 public class MovePick : StepPick
@@ -183,6 +192,10 @@ public struct NewGround
 // (StepScriptState, Core/AIStepScript.cs); what follows is looking for new ground. The head is in Core/AIGatherHead.cs.
 public abstract partial class MoveScriptState : StepScriptState
 {
+    public void DeferWarp(string key, float now, bool unlock, string why)
+        => Defer(key, now + (unlock ? AIWarpRules.WarpUnlockDeferSeconds : AIWarpRules.WarpPairDeferSeconds),
+            unlock ? DeferKind.WarpUnlockRest : DeferKind.WarpPairRest, why);
+
     public const string CatExplore = "explore";
     public bool PreferDig;             // digging is looked at before walking (the caller's self-recovery and the wander watch set it)
     public int KnownExitPicks;
@@ -190,12 +203,16 @@ public abstract partial class MoveScriptState : StepScriptState
     // Take, read by WanderWatch and the score
     protected string _repKey = ""; protected int _repN; protected float _repX, _repY;
     protected readonly List<(float t, string k, float x, float y)> _loop = new List<(float, string, float, float)>();
-    private bool _hasUnappliedExitPick;
+    private bool _hasUnappliedExitPick, _unappliedExplore;
     private string _unappliedExitKey = "";
+    private float _unappliedLoopT;
     private string _prevRepKey = "";
     private int _prevRepN;
     private float _prevRepX, _prevRepY;
     private int _prevLoopCount;
+    // A pending choice may replace the commit before the running skill ends.
+    private bool _hasAppliedExploreUndo;
+    private (string runKey, float t, string k, string repKey, int repN, float repX, float repY) _appliedExplorePick;
 
     // 커밋 2b (A1): the exploration to new ground the script took last through ExploreStep (R6c walking, R6d digging) — its
     // leave-out key, gate (a dig: its cell), new ground, steps as they were; Passed: the body was within NewGroundPassTiles
@@ -256,6 +273,16 @@ public abstract partial class MoveScriptState : StepScriptState
     // loop over the rows: 설계 3-1, the line stays where it was)
     protected static bool DeadEndExit(MoveRow r) => r.DeadEnd && (r.Kind == "explore" || r.Kind == "travel_turn");
 
+    protected void ClearWanderHistory()
+    {
+        ClearAppliedExplorePickUndo();
+        _loop.Clear();
+        _repKey = "";
+        _repN = 0;
+        _hasUnappliedExitPick = false;
+        _unappliedExitKey = "";
+    }
+
     // The two wander watches of a look, before anything is picked. Returns what they did as the notes for the pick's reason
     // ("" nothing): exits picked in turn — left out, digging first; one exit again and again in place — left out.
     protected string WanderWatch(float now, MoveScriptParams P, bool suppressPreferDig = false)
@@ -273,6 +300,7 @@ public abstract partial class MoveScriptState : StepScriptState
                 note += $" [자체 복구 {StallSteps}단계: 출구 {keys.Count}곳({string.Join(", ", keys)})을 {now - _loop[0].t:F0}초 동안 {_loop.Count}번 번갈아 골랐는데{(keys.Count > P.LoopExits ? $"(다시 돌아와 고른 것 {back}번)" : "")} {P.MoveTiles:F0}칸 안을 맴돎 — {P.LoopExcludeSeconds:F0}초 빼고 파기를 먼저 봄]";
                 foreach (var k in keys) Defer(k, now + P.LoopExcludeSeconds, DeferKind.Wander, "맴돌기");
                 if (keys.Contains(CommitKey)) ClearCommit();
+                ClearAppliedExplorePickUndo();
                 _loop.Clear(); _repKey = ""; _repN = 0;
             }
         }
@@ -282,6 +310,7 @@ public abstract partial class MoveScriptState : StepScriptState
             note += $" [자체 복구 {StallSteps}단계: 같은 출구 '{_repKey}'을(를) {_repN}번 잇달아 골랐는데 {P.RepeatTiles:F0}칸 안에 머묾 — {P.StallExcludeSeconds:F0}초 뺌]";
             Defer(_repKey, now + P.StallExcludeSeconds, DeferKind.Wander, "같은 출구를 되풀이");
             if (_repKey == CommitKey) ClearCommit();
+            ClearAppliedExplorePickUndo();
             _repKey = ""; _repN = 0;
         }
         return note;
@@ -329,24 +358,24 @@ public abstract partial class MoveScriptState : StepScriptState
                 else known.Add(i);
             }
         }
-        if (f.RelaxDetourDry && walkCands.Exists(i => !rows[i].EntryDamageFloor))
+        if (f.RelaxDetourDry)
             walkCands.RemoveAll(i => rows[i].EntryDamageFloor);
         var caught = new List<int>();
-        bool checkGivenUp = ask.GivenUpOnly && !f.RelaxDetourDry;
+        bool checkGivenUp = ask.GivenUpOnly;
         if (checkGivenUp)
         {
-            foreach (int i in walkCands) if (BackToGivenUpCore(rows[i], f.Now, P, out _, readOnly: !mutate)) caught.Add(i);
+            foreach (int i in walkCands) if (BackToGivenUpCore(rows[i], f, P, out _, readOnly: !mutate)) caught.Add(i);
             if (caught.Count == walkCands.Count) caught.Clear(); else walkCands.RemoveAll(i => caught.Contains(i));
         }
         int walkNew = WalkNewPick(rows, walkCands, f, P, ask.Hint, ask.Dest, out walkRule, out walkWhy, mutate, out bool extraGiveUp, out float exGx, out float exGy);
         headGiveUpImminent = extraGiveUp;
         bool useExtra = !mutate && extraGiveUp;
-        if (checkGivenUp && walkNew >= 0 && BackToGivenUpCore(rows[walkNew], f.Now, P, out backUntil, readOnly: !mutate, extraGiveUp: useExtra, exGx: exGx, exGy: exGy))
+        if (checkGivenUp && walkNew >= 0 && BackToGivenUpCore(rows[walkNew], f, P, out backUntil, readOnly: !mutate, extraGiveUp: useExtra, exGx: exGx, exGy: exGy))
         {
             back = walkNew; walkNew = -1;
             if (mutate) backNote = $" [M-포기한땅뿐: 출구 '{rows[back].ExKey}'은(는) 직전에 머문 방({PrevRoom})으로 돌아가 포기한 땅({rows[back].FX:F0},{rows[back].FY:F0}) 쪽으로만 이어져 걷지 않음]";
             int next = -1;
-            foreach (int i in walkCands) if (i != back && !BackToGivenUpCore(rows[i], f.Now, P, out _, readOnly: !mutate, extraGiveUp: useExtra, exGx: exGx, exGy: exGy) && (next < 0 || rows[i].Path < rows[next].Path)) next = i;
+            foreach (int i in walkCands) if (i != back && !BackToGivenUpCore(rows[i], f, P, out _, readOnly: !mutate, extraGiveUp: useExtra, exGx: exGx, exGy: exGy) && (next < 0 || rows[i].Path < rows[next].Path)) next = i;
             if (next >= 0)
             {
                 walkNew = next; walkRule = "R6c-걸어서새곳";
@@ -432,15 +461,8 @@ public abstract partial class MoveScriptState : StepScriptState
             }
         }
         int walkNew = ResolveWalkNew(rows, f, P, ask, mutate: true, out known, out int entrance, out int back, out float backUntil, out string backNote, out string walkRule, out string walkWhy);
-        if (f.RelaxDetourDry && known.Exists(i => !rows[i].EntryDamageFloor)) known.RemoveAll(i => rows[i].EntryDamageFloor);
-        if (ask.GivenUpOnly && known.Exists(i => !LeadsBack(rows[i]))) known.RemoveAll(i => LeadsBack(rows[i]));
-        if (ask.GivenUpOnly)
-        {
-            var gone = GivenUpRooms(f.Now);
-            bool ToGivenUp(MoveRow r) => gone != null && gone.Count > 0 && r.ToRooms != null && r.ToRooms.Length > 0 && Array.TrueForAll(r.ToRooms, gone.Contains);
-            if (known.Exists(i => !ToGivenUp(rows[i]))) known.RemoveAll(i => ToGivenUp(rows[i]));
-        }
-        if (known.Count == 0 && entrance >= 0) known.Add(entrance);
+        FilterKnownExits(rows, known, f, ask, readOnly: false);
+        if (known.Count == 0 && entrance >= 0 && !(f.RelaxDetourDry && rows[entrance].EntryDamageFloor)) known.Add(entrance);
         pick.NKnown = known.Count; pick.WalkNew = walkNew >= 0; pick.DigNew = hasJudgeDigNew;
         string rest = ask.Words;
         if (ask.DigMode && digWallMass >= 0)
@@ -496,7 +518,7 @@ public abstract partial class MoveScriptState : StepScriptState
                 }
             }
         }
-        if (!ask.NoKnownExit && known.Count > 0 && KnownExitPicks < P.KnownExitTries)
+        if (known.Count > 0 && CanPickKnownExit(ask, P))
         {
             KnownExitPicks++;
             int k = ask.NearestKnownExit && ask.Dest.HasValue
@@ -522,41 +544,70 @@ public abstract partial class MoveScriptState : StepScriptState
     public int Room => _room;
     // this look's ExploreStep took no row because its only walk to new ground was M-포기한땅뿐 (the caller stands: no walk of a known exit while waiting)
     public bool BackOnly => _backOnly;
-    // the spaces (AITravel.AreaId) where ground given up lies now (the failure memory's ground records with their space known)
-    protected ICollection<int> GivenUpRooms(float now)
+    protected bool CanPickKnownExit(ExploreAsk ask, MoveScriptParams P, int? previewPicks = null)
+        => !ask.NoKnownExit && (previewPicks ?? KnownExitPicks) < P.KnownExitTries;
+
+    protected void FilterKnownExits<TRow>(IList<TRow> rows, List<int> known, MoveFacts f, ExploreAsk ask, bool readOnly) where TRow : MoveRow
     {
+        if (f.RelaxDetourDry) known.RemoveAll(i => rows[i].EntryDamageFloor);
+        if (!ask.GivenUpOnly) return;
+        bool Back(int i) => LeadsBack(rows[i], readOnly ? f : null);
+        if (known.Exists(i => !Back(i))) known.RemoveAll(Back);
+        var gone = GivenUpRooms(f, readOnly);
+        bool ToGivenUp(MoveRow r) => gone.Count > 0 && r.ToRooms != null && r.ToRooms.Length > 0 && Array.TrueForAll(r.ToRooms, gone.Contains);
+        if (known.Exists(i => !ToGivenUp(rows[i]))) known.RemoveAll(i => ToGivenUp(rows[i]));
+    }
+    // the spaces (AITravel.AreaId) where ground given up lies now (the failure memory's ground records with their space known)
+    protected ICollection<int> GivenUpRooms(MoveFacts f, bool readOnly)
+    {
+        bool GivenUp(WayFail w) => w.Place.Kind == WayPlaceKind.Ground && w.Ev.PlaceRoom != 0
+            && (w.Reason == WayReason.HeadLost || w.Reason == WayReason.SideNone || w.Reason == WayReason.DarkEnd);
+        var records = readOnly
+            ? (f.Way ?? Way).PeekLiveWhere(GivenUp, new WayNowAt(f.WayNow ?? _wayNow, f.Now))
+            : Way.LiveWhere(GivenUp, NowAt(f.Now));
         var set = new HashSet<int>();
-        foreach (var r in Way.LiveWhere(w => w.Place.Kind == WayPlaceKind.Ground && w.Ev.PlaceRoom != 0 && (w.Reason == WayReason.HeadLost || w.Reason == WayReason.SideNone || w.Reason == WayReason.DarkEnd), NowAt(now)))
-            set.Add(r.Ev.PlaceRoom);
+        foreach (var r in records) set.Add(r.Ev.PlaceRoom);
+        if (readOnly && f.PreviewGiveUpHead && f.RoomAt != null)
+        {
+            int room = f.RoomAt(Round(HeadX), Round(HeadY));
+            if (room != 0) set.Add(room);
+        }
         return set;
     }
     public void NoteRoom(int id) { if (id == 0 || id == _room) return; if (_room != 0) _prevRoom = _room; _room = id; }
     // the exit leads into the room stood in before: by its rooms when known; else (a corridor way) it is the exit picked
     // before the last one (the score's BackTiles key)
-    protected bool LeadsBack(MoveRow r)
+    protected bool LeadsBack(MoveRow r, MoveFacts preview = null)
     {
-        if (r.ToRooms != null && r.ToRooms.Length > 0) return _prevRoom != 0 && Array.IndexOf(r.ToRooms, _prevRoom) >= 0;
-        return false;
+        int previous = preview is MoveRunFacts move && move.Room != 0 && move.Room != _room && _room != 0 ? _room : _prevRoom;
+        return previous != 0 && r.ToRooms != null && Array.IndexOf(r.ToRooms, previous) >= 0;
     }
-    protected bool BackToGivenUp(MoveRow r, float now, MoveScriptParams P, out float until)
-        => BackToGivenUpCore(r, now, P, out until, readOnly: false);
+    protected bool BackToGivenUp(MoveRow r, MoveFacts f, MoveScriptParams P, out float until)
+        => BackToGivenUpCore(r, f, P, out until, readOnly: false);
 
-    protected bool BackToGivenUpCore(MoveRow r, float now, MoveScriptParams P, out float until, bool readOnly, bool extraGiveUp = false, float exGx = 0f, float exGy = 0f)
+    protected bool BackToGivenUpCore(MoveRow r, MoveFacts f, MoveScriptParams P, out float until, bool readOnly, bool extraGiveUp = false, float exGx = 0f, float exGy = 0f)
     {
         until = 0f;
         if (!r.HasFrontier) return false;
-        float left = GivenUpFor(r.FX, r.FY, now, P, readOnly);
+        float now = f.Now;
+        float left = GivenUpFor(r.FX, r.FY, now, P, readOnly ? f : null);
         if (left <= 0f && extraGiveUp && NearGiveUpCell(r.FX, r.FY, exGx, exGy, P))
             left = Math.Max(P.HeadDropSeconds, 0.001f);
         if (left > 0f) until = now + left;
         if (until <= now) return false;
-        if (r.ToRooms != null && r.ToRooms.Length > 0) return LeadsBack(r);
-        // no rooms on the row: the latest exit picked that is not the last one, within BackSeconds (as the score's '방금 나온 출구')
-        if (_loop.Count < 2) return false;
+        if (r.ToRooms != null && r.ToRooms.Length > 0) return LeadsBack(r, readOnly ? f : null);
+        string previous = PreviousExitKey(f, P, readOnly);
+        return previous != null && previous == r.ExKey;
+    }
+
+    // A corridor's way back is the most recent different exit still inside the backtrack window.
+    string PreviousExitKey(MoveFacts f, MoveScriptParams P, bool readOnly)
+    {
+        if ((readOnly && f.PreviewClearLoop) || _loop.Count < 2) return null;
         string last = _loop[_loop.Count - 1].k;
         for (int j = _loop.Count - 2; j >= 0; j--)
-            if (_loop[j].k != last) return now - _loop[j].t <= Math.Min(P.BackSeconds, P.LoopWindowSeconds) && _loop[j].k == r.ExKey;
-        return false;
+            if (_loop[j].k != last) return f.Now - _loop[j].t <= Math.Min(P.BackSeconds, P.LoopWindowSeconds) ? _loop[j].k : null;
+        return null;
     }
 
     // ---- (검수 2 고치면 좋음 3) an exit pick's record, in one place: the picks of the last LoopWindowSeconds (WanderWatch, the
@@ -571,8 +622,10 @@ public abstract partial class MoveScriptState : StepScriptState
         _prevLoopCount = _loop.Count;
         _hasUnappliedExitPick = true;
         _unappliedExitKey = exKey ?? "";
+        _unappliedExplore = explore;
         if (explore)
         {
+            _unappliedLoopT = now;
             _loop.Add((now, exKey, x, y));
             if (exKey == _repKey && Math.Max(Math.Abs(x - _repX), Math.Abs(y - _repY)) <= P.RepeatTiles) _repN++;
             else { _repKey = exKey; _repN = 1; _repX = x; _repY = y; }
@@ -582,7 +635,11 @@ public abstract partial class MoveScriptState : StepScriptState
 
     public void ConfirmExitPickApplied(string expectedExKey = null)
     {
+        if (!_hasUnappliedExitPick) return;
         if (!string.IsNullOrEmpty(expectedExKey) && _unappliedExitKey != expectedExKey) return;
+        _hasAppliedExploreUndo = _unappliedExplore;
+        if (_unappliedExplore)
+            _appliedExplorePick = (CommitRunKey, _unappliedLoopT, _unappliedExitKey, _prevRepKey, _prevRepN, _prevRepX, _prevRepY);
         _hasUnappliedExitPick = false;
         _unappliedExitKey = "";
     }
@@ -599,6 +656,27 @@ public abstract partial class MoveScriptState : StepScriptState
         _repY = _prevRepY;
         if (_prevLoopCount >= 0 && _loop.Count > _prevLoopCount)
             _loop.RemoveRange(_prevLoopCount, _loop.Count - _prevLoopCount);
+    }
+
+    protected void ClearAppliedExplorePickUndo() => _hasAppliedExploreUndo = false;
+
+    protected bool MatchesAppliedExploreUndo(string runKey)
+        => _hasAppliedExploreUndo && !string.IsNullOrEmpty(runKey) && _appliedExplorePick.runKey == runKey;
+
+    protected void RollbackAppliedExplorePick(string runKey)
+    {
+        if (!MatchesAppliedExploreUndo(runKey)) return;
+        RollbackUnappliedExitPick();
+        var pick = _appliedExplorePick;
+        (_repKey, _repN, _repX, _repY) = (pick.repKey, pick.repN, pick.repX, pick.repY);
+        // WanderWatch may have trimmed older entries since this pick.
+        for (int i = _loop.Count - 1; i >= 0; i--)
+        {
+            if (_loop[i].t != pick.t || _loop[i].k != pick.k) continue;
+            _loop.RemoveAt(i);
+            break;
+        }
+        ClearAppliedExplorePickUndo();
     }
 
     public bool HasUnappliedExitPick => _hasUnappliedExitPick;

@@ -373,6 +373,8 @@ public static class AIHubPolicyGame
             && sourceObserver != null
             && sourceObserver.TryGetActiveGiveRecipient(dropEntity, out Entity recip)
             && recip == player;
+        checkInput.IsOwnBoatRecovery = AIBoatRules.IsSupportedBoat((int)itemId)
+            && AIBoat.IsOwnBoatDropNear(agent, itemId, dropPos, UnityEngine.Time.realtimeSinceStartup);
         checkInput.IsOwnGraveOriginDrop = dropEntity != Entity.Null
             && AIDeathWatch.Told(server, dropEntity, out var org)
             && org != null
@@ -417,6 +419,7 @@ public static class AIHubPolicyGame
             checkInput.IsUnderActiveLimit = AIHubPolicy.IsUnderActiveLimit(AIExpedition.ActiveLimits(), itemName);
             checkInput.IsFollowedHostOrderItem = AIHubPolicy.HasFollowedHostOrderItem(AIPlanner.Cur?.Orders, itemName);
             checkInput.IsBagLocked = AIPlanner.LockSync().KeepOf(itemName) != 0;
+            checkInput.IsHotbarPinned = AIPlanner.HotbarPinSync().IsPinned(itemName);
 
             if (player != Entity.Null && AIHubPolicy.ShouldSkipPure(in checkInput))
             {

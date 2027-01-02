@@ -328,6 +328,7 @@ public static partial class AIBrain
             if (!wantExplore || (cur is TunnelSkill ts && !ts.IsFastWalk) || !canMine) return;
             AITravel.ObserveView(server, player, AIBrain.JudgeViewMoved(me));
             var at = AITravel.Cell(me);
+            AITravel.CaptureBoatMode(server, player);
             var look = AITravel.Judge(at);
             JudgeWalk = look.Walk; _judgedNow = true;
             var fillCaps = EnsureFillCaps();
@@ -353,8 +354,13 @@ public static partial class AIBrain
                 { rh = AIPathBreak.Hits(AIWallData.TryGetTile(server, TileType.bigRoot, ts, out int rhp, out int rred, out _), rhp, rred, rootDmg); byRoot[ts] = rh; }
                 return rh > 0 ? new AIExploreJudge.DigStep(AIExploreJudge.DigStepKind.Root, rh) : default;
             }
+            int2? seaBlock = null;
             AIExploreJudge.DigStep FillStep(int2 t, FillKind fk)
             {
+                if (!seaBlock.HasValue && Goal.kind == GoalKind.Explore && fk == FillKind.Water && fillCaps != null
+                    && !fillCaps.HasBagBoat && !fillCaps.RidingBoat && !fillCaps.HasUnrecoveredInWindow
+                    && fillCaps.InBase?.Invoke(t.x, t.y) != true && fillCaps.IsSeaWideWater?.Invoke(t.x, t.y) == true)
+                    seaBlock = t;
                 if (fillCaps == null || !AIFillCross.Fillable(fillCaps, fk, t.x, t.y)) return default;
                 return new AIExploreJudge.DigStep(fk == FillKind.Water ? AIExploreJudge.DigStepKind.FillWater : fk == FillKind.Pit ? AIExploreJudge.DigStepKind.FillPit : AIExploreJudge.DigStepKind.FillLava);
             }
@@ -377,6 +383,7 @@ public static partial class AIBrain
             };
             int fillSig = MoveBlindRules.FillSig(fillCaps, AIExploreJudge.DigMaxWalls, fillCaps?.BanHash ?? 0);
             int digKey = unchecked((dmg * 4096 + rootDmg) * 397 ^ fillSig);
+            digKey ^= fillCaps?.RemainingSeaFillBudget ?? 0;
             var digs = look.Digs(stepOf, fillCaps, digKey);
             bool trapped = false;
             TrappedVerdict trappedVerdict = default;
@@ -427,6 +434,7 @@ public static partial class AIBrain
                 if (k == curKey || lDigExplore.Exists(c => c.key == k) || DirectRoute(k)) return true;
                 return AIWayLayer.Choices.SkipSource(k, d.Target.X, d.Target.Y, AIBrain.MoveScriptInCharge);
             }, toward, from);
+            if (!look.Walk.New && picked.Count == 0 && seaBlock.HasValue) AIBoat.NoteBlock(seaBlock.Value);
             for (int pi = 0; pi < picked.Count; pi++)
             {
                 var d = picked[pi];

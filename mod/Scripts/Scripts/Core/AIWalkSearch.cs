@@ -37,6 +37,7 @@ public sealed class KnownPathSearch : IWalkSearch
     private readonly Func<Cell, Cell, bool> _edgeAllowed;
     private readonly Func<Cell, int> _stepCost;
     private readonly float _tolerance;
+    private readonly Func<Cell, bool> _water;
     private readonly int _cut;
     private Scratch _sc;
 
@@ -44,13 +45,14 @@ public sealed class KnownPathSearch : IWalkSearch
     public List<Cell> Path { get; private set; }
     public int Dequeued { get; private set; }
 
-    public KnownPathSearch(Cell start, Cell goal, IDictionary<Cell, bool> observed, Func<Cell, bool> allowed, float tolerance, Func<Cell, bool> openToo, Func<Cell, Cell, bool> edgeAllowed = null, Func<Cell, int> stepCost = null)
+    public KnownPathSearch(Cell start, Cell goal, IDictionary<Cell, bool> observed, Func<Cell, bool> allowed, float tolerance, Func<Cell, bool> openToo, Func<Cell, Cell, bool> edgeAllowed = null, Func<Cell, int> stepCost = null, Func<Cell, bool> waterPassable = null)
     {
+        _water = waterPassable;
         _start = start; _goal = goal; _observed = observed; _allowed = allowed; _tolerance = tolerance; _openToo = openToo; _edgeAllowed = edgeAllowed; _stepCost = stepCost;
         _cut = tolerance > 0f && !float.IsInfinity(tolerance) && !float.IsNaN(tolerance)
             ? (tolerance > int.MaxValue / 4 ? int.MaxValue / 2 : 2 * (int)Math.Ceiling(tolerance))
             : 0;
-        if (!AITravelRules.HasReachableApproach(goal, tolerance, observed, allowed, openToo)) { Done = true; return; }
+        if (!AITravelRules.HasReachableApproach(goal, tolerance, observed, allowed, openToo, _water)) { Done = true; return; }
         _sc = _free ?? new Scratch();
         _free = null;
         _sc.G[start] = 0;
@@ -85,7 +87,7 @@ public sealed class KnownPathSearch : IWalkSearch
                     if (!Neighbour(at, d, out var n)) continue;
                     if (_edgeAllowed != null && !_edgeAllowed(at, n)) continue;
                     if (g.TryGetValue(n, out int og) && og <= minNg) continue;
-                    if (!_observed.TryGetValue(n, out bool no) || (!no && (_openToo == null || !_openToo(n)))) continue;
+                    if (_water != null ? !_water(n) : !_observed.TryGetValue(n, out bool no) || (!no && (_openToo == null || !_openToo(n)))) continue;
                     if (_allowed != null && !_allowed(n)) continue;
                     int ng = minNg;
                     if (_stepCost != null)
@@ -122,8 +124,8 @@ public sealed class KnownPathSearch : IWalkSearch
     public void Abandon() { Done = true; Release(); }
 
     private bool Reaches(Cell at, Cell goal)
-        => AITravelRules.Approach(at, goal, _tolerance, _observed, _allowed)
-           || (_openToo != null && at.Equals(goal) && _observed.TryGetValue(at, out bool open) && (open || _openToo(at)) && (_allowed == null || _allowed(at)));
+        => AITravelRules.Approach(at, goal, _tolerance, _observed, _allowed, _water)
+           || (_water == null && _openToo != null && at.Equals(goal) && _observed.TryGetValue(at, out bool open) && (open || _openToo(at)) && (_allowed == null || _allowed(at)));
 
     private void Release()
     {
@@ -175,7 +177,7 @@ public struct WalkTry
 {
     public Cell Start, Goal;
     public IDictionary<Cell, bool> Observed;
-    public Func<Cell, bool> Allowed, OpenToo;
+    public Func<Cell, bool> Allowed, OpenToo, WaterPassable;
     public Func<Cell, Cell, bool> EdgeAllowed;
     public Func<Cell, int> StepCost;
     public float Tolerance;
@@ -242,11 +244,11 @@ public sealed class WalkPlanSearch : IWalkSearch
         var t = _tries[_at];
         _fallback = false;
         var zones = t.AvoidZones;
-        if (zones != null && zones.Length > 0 && AITravelRules.HasReachableApproach(t.Goal, t.Tolerance, t.Observed, t.Allowed, t.OpenToo))
+        if (zones != null && zones.Length > 0 && AITravelRules.HasReachableApproach(t.Goal, t.Tolerance, t.Observed, t.Allowed, t.OpenToo, t.WaterPassable))
         {
             Func<Cell, bool> round = n => (t.Allowed == null || t.Allowed(n)) && !AITravelRules.AvoidTileBlocked(zones, n.X, n.Y, t.Start.X, t.Start.Y);
             _open = round;
-            _now = new KnownPathSearch(t.Start, t.Goal, t.Observed, round, t.Tolerance, t.OpenToo, t.EdgeAllowed, t.StepCost);
+            _now = new KnownPathSearch(t.Start, t.Goal, t.Observed, round, t.Tolerance, t.OpenToo, t.EdgeAllowed, t.StepCost, t.WaterPassable);
             _through = null;
             return;
         }
@@ -254,7 +256,7 @@ public sealed class WalkPlanSearch : IWalkSearch
     }
 
     private void Through() { _fallback = true; Search(_tries[_at]); }
-    private void Search(WalkTry t) { _open = t.Allowed; _now = _through = new KnownPathSearch(t.Start, t.Goal, t.Observed, t.Allowed, t.Tolerance, t.OpenToo, t.EdgeAllowed, t.StepCost); }
+    private void Search(WalkTry t) { _open = t.Allowed; _now = _through = new KnownPathSearch(t.Start, t.Goal, t.Observed, t.Allowed, t.Tolerance, t.OpenToo, t.EdgeAllowed, t.StepCost, t.WaterPassable); }
 
     private void End()
     {
@@ -306,7 +308,7 @@ public sealed class PathJoinSearch : IWalkSearch
         if (_t.EdgeAllowed != null && !_t.EdgeAllowed(at, n)) return false;
         if (!n.Equals(_t.Start))
         {
-            if (!_t.Observed.TryGetValue(n, out bool open) || (!open && (_t.OpenToo == null || !_t.OpenToo(n)))) return false;
+            if (_t.WaterPassable != null ? !_t.WaterPassable(n) : !_t.Observed.TryGetValue(n, out bool open) || (!open && (_t.OpenToo == null || !_t.OpenToo(n)))) return false;
             if (_t.Allowed != null && !_t.Allowed(n)) return false;
         }
         return true;

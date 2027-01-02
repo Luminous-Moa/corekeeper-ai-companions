@@ -49,7 +49,7 @@ export const LISTS = [
 // kinds are capped to their nearest entries.
 export const PLACE_ORE = 6, PLACE_WATER = 2, PLACE_OTHER = 40;
 const placeKind = (x) => { const t = String(x), m = t.match(/^([a-z_]+):([A-Za-z0-9]+)?/); return !m ? 'fixed' : m[1] === 'ore' ? `ore:${m[2] || ''}` : m[1]; };
-const placeCap = (k) => (k === 'fixed' ? Infinity : k.startsWith('ore:') ? PLACE_ORE : k === 'water' ? PLACE_WATER : PLACE_OTHER);
+const placeCap = (k) => (k === 'fixed' || k === 'warp' ? Infinity : k.startsWith('ore:') ? PLACE_ORE : k === 'water' ? PLACE_WATER : PLACE_OTHER);
 function placesBase(a) {
   const by = new Map();
   a.forEach((x, i) => { const k = placeKind(x); (by.get(k) || by.set(k, []).get(k)).push(i); });

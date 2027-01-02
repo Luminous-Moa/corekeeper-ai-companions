@@ -8,7 +8,7 @@ using System.Collections.Generic;
 
 public static class AITunnelSearch
 {
-    public enum PlanBlockKind : byte { None = 0, BaseEdge = 1, Explosive = 2, Other = 3, FillLimit = 4 }
+    public enum PlanBlockKind : byte { None = 0, BaseEdge = 1, Explosive = 2, Other = 3, FillLimit = 4, SeaNeedsBoat = 5 }
 
     public const int DoorStepCost = 2;   // 실게임 D1: an own / my door tile on a dig route (the open / close time)
     // the pop cap of every route search (FindJob, the shared trees, AITunnelMerge's expansions): a search that reaches it is

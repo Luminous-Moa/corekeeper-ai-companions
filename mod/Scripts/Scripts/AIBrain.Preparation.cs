@@ -8,6 +8,7 @@ using UnityEngine;
 
 public static partial class AIBrain
 {
+    internal static Func<World, Entity, TunnelPlan, bool> BoatPlanStale;
     static int _slowLogged;   // scene replay S0 formal run: SCENE-SLOW lines so far (at most 20 per process)
     // One scheduler budget is shared by all characters in this Unity frame. Each yielded
     // unit includes at most 32 search expansions; a route is never reported as absent
@@ -757,6 +758,7 @@ public static partial class AIBrain
         var plans = _building != null ? _building.Plans : S._plans;
         TunnelPlan plan;
         bool okC = plans.TryGetValue(k, out var c);
+        if (okC && _building == null && BoatPlanStale?.Invoke(server, player, c.plan) == true) okC = false;
         if (_building != null && okC)
         {
             _nPlansCached++;

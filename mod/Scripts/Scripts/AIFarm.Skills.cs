@@ -141,13 +141,9 @@ public partial class FarmSkill : AISkill, ILifeResult, IFarmGame, IFailureFacts
                     var before = _selection.SourceItems[_sourceIndex];
                     _boundSlot = _sourceSlots[_sourceIndex];
                     if (!AIInventory.Read(server, player, _boundSlot, out var seed)) return ObjectID.None;
-                    int remaining = before.amount - _sourceUsed;
-                    if (remaining == 0)
-                    {
-                        if (seed.objectID != ObjectID.None && (!AIInventory.Identity(seed, before) || seed.amount != 0)) return ObjectID.None;
-                        _sourceIndex++; _sourceUsed = 0; continue;
-                    }
-                    return AIInventory.Identity(seed, before) && seed.amount == remaining ? seed.objectID : ObjectID.None;
+                    var stack = AIFarmSeedStack.Judge(AIInventory.Identity(seed, before), seed.amount, before.amount - _sourceUsed);
+                    if (stack == FarmSeedStack.Next) { _sourceIndex++; _sourceUsed = 0; continue; }
+                    return stack == FarmSeedStack.Use ? seed.objectID : ObjectID.None;
                 }
                 return ObjectID.None;
             }
@@ -758,16 +754,17 @@ public partial class FarmSkill : AISkill, ILifeResult, IFarmGame, IFailureFacts
         swap = "";
         if (_boundSlot >= 0 && _boundSlot < 10) return _boundSlot;
         var buffer = w.EntityManager.GetBuffer<ContainedObjectsBuffer>(p);
-        int hot = -1;
-        for (int i = 0; i < 10 && i < buffer.Length; i++) if (buffer[i].objectID == ObjectID.None) { hot = i; break; }
-        if (hot < 0) for (int i = math.min(9, buffer.Length - 1); i >= 0; i--)
+        int hot = AIHotbarPinGame.WorkSlot(w, p, buffer);
+        if (hot < 0)
         {
-            var info = PugDatabase.GetObjectInfo(buffer[i].objectID, buffer[i].variation);
-            if (info == null || info.objectType != ObjectType.MiningPick && info.objectType != ObjectType.MeleeWeapon) { hot = i; break; }
+            if (!AIHotbarPinGame.TryBorrowHotbarSlot(w, p, buffer, _boundSlot, -1, -1,
+                AIBody.HeldHotbarSlot(w.EntityManager, p), true, "farm-selected-hotbar", out hot)) return -1;
         }
-        if (hot < 0) return -1;
-        var held = buffer[hot]; AIQuickStack.SwapSlots(w.EntityManager, p, buffer, hot, _boundSlot);
-        AIMaintenance.NoteSwap(hot, held, _boundSlot, buffer[hot]);
+        else
+        {
+            var held = buffer[hot]; AIQuickStack.SwapSlots(w.EntityManager, p, buffer, hot, _boundSlot);
+            AIMaintenance.NoteSwap(hot, held, _boundSlot, buffer[hot]);
+        }
         for (int i = 0; i < _sourceSlots.Count; i++)
             if (i != _sourceIndex && _sourceSlots[i] == hot) _sourceSlots[i] = _boundSlot;
         if (_sourceIndex < _sourceSlots.Count) _sourceSlots[_sourceIndex] = hot;

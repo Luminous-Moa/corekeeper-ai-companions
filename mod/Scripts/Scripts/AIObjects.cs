@@ -243,6 +243,7 @@ public static class AIObjects
                 if (e == player || em.HasComponent<PlayerGhost>(e) || em.HasComponent<EnemyCD>(e) || em.HasComponent<PickUpItemCD>(e) || em.HasComponent<TileCD>(e) || em.HasComponent<CritterCD>(e) || IsDestroyed(em, e)) continue;
                 float3 p = em.GetComponentData<LocalTransform>(e).Position;
                 if (!AIVision.CanSee(position, p.xz)) continue;
+                if (em.HasComponent<BoatCD>(e) && (AIBoat.IsOwnBoat(AIAgent.Cur, e) || AIBoat.Controlled(em, player) == e)) continue;
                 var od = em.GetComponentData<ObjectDataCD>(e);
                 ObjectInfo info = PugDatabase.GetObjectInfo(od.objectID, od.variation) ?? PugDatabase.GetObjectInfo(od.objectID, 0);
                 if (info == null || info.objectType != ObjectType.PlaceablePrefab) continue;
@@ -368,6 +369,7 @@ public static class AIObjects
         int n = 0, triggers = 0, underMe = 0, pressed = 0;
         var big = _bigWork; big.Clear(); var pressedLog = _pressedWork; pressedLog.Clear();
         var bigMem = remember ? BigSeen(player) : new BigObjectMemory(); var seenIds = _seenIdsWork; seenIds.Clear();
+        HashSet<int2> otherBoats = null;
         var q = BlockedQueryOf(server);
         using (var ents = q.ToEntityArray(Allocator.Temp))
         using (var posArr = q.ToComponentDataArray<LocalTransform>(Allocator.Temp))
@@ -380,6 +382,12 @@ public static class AIObjects
                 if (isEnemy && !IsImmobileEnemy(em, e)) continue;
                 float3 p = posArr[i].Position;
                 if (!AIVision.CanSee(me, p.xz)) continue;
+                if (em.HasComponent<BoatCD>(e))
+                {
+                    if (!AIBoat.IsOwnBoat(AIAgent.Cur, e) && AIBoat.Controlled(em, player) != e)
+                        (otherBoats ?? (otherBoats = new HashSet<int2>())).Add(AIBody.TileOf(p));
+                    continue;
+                }
                 var od = em.GetComponentData<ObjectDataCD>(e);
                 ObjectInfo info = PugDatabase.GetObjectInfo(od.objectID, od.variation) ?? PugDatabase.GetObjectInfo(od.objectID, 0);
                 FootprintOf(em, e, p, info, out int2 baseT, out int2 size);
@@ -432,6 +440,7 @@ public static class AIObjects
         bigMem.Forget(seenIds, (x, y) => AIVision.CanSee(me, new float2(x, y)));
         note = $"objects {n} (+{triggers} trigger-only, {underMe} under the AI{(pressed > 0 ? $", {pressed} pressed against: {string.Join("; ", pressedLog)}" : "")}), blocked tiles {res.Count}{(big.Count > 0 ? ", large: " + string.Join("; ", big) : "")}";
         staticSet = res;
+        if (otherBoats != null) { res = new HashSet<int2>(res); res.UnionWith(otherBoats); }
         if (underMe > 0 && res.Contains(meT))
         {
             var walkRes = new HashSet<int2>(res);

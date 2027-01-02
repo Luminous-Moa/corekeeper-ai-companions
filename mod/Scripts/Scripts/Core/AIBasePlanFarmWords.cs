@@ -4,6 +4,8 @@ using System.Collections.Generic;
 
 public static class BasePlanFarmWords
 {
+    public const string NoSeeds = "가방·기지 상자에서 씨앗을 찾지 못했고 밭에 심긴 작물도 확인되지 않아 밭을 정할 수 없음";
+
     /// <summary>Each seed with what the plan made of it: "계획 작물" (a crop with tiles), "상자에 남길 씨앗" (keep_seeds), else
     /// "계획에 없음"; joined with ", ". The plan null: every seed "계획에 없음".</summary>
     public static string SeedsOnPlan(BasePlanFarm plan, IEnumerable<string> seeds) => SeedsText(SeedPlaces(plan, seeds));
@@ -37,7 +39,7 @@ public static class BasePlanFarmWords
         {
             case FarmAskReplyKind.Off: return "밭 계획 다시: 기지 설계가 꺼져 있거나 아직 읽지 못함";
             case FarmAskReplyKind.NoDesign: return "밭 계획 다시: 본 기지에 기지 설계가 아직 없음";
-            case FarmAskReplyKind.NoSeeds: return "밭 계획 다시: 씨앗이 없어 정할 수 없음(가방이나 기지 상자에 씨앗이 있어야 함)";
+            case FarmAskReplyKind.NoSeeds: return "밭 계획 다시: " + NoSeeds;
             case FarmAskReplyKind.Same: return $"밭 계획 다시: 안 함 — {r.AgoMin}분 전 다시 정한 계획이 이미 이 씨앗들을 보고 정했음: {SeedsText(r.Seeds)}";
             case FarmAskReplyKind.NoField: return "밭 계획 다시: 기지에 아직 밭 구역이 없음 — 밭 일을 고르면 프로그램이 첫 밭 자리를 요청함";
             case FarmAskReplyKind.FieldWait: return "밭 계획 다시: 첫 밭 자리를 파는 중이거나 흙을 아직 읽지 못함 — 첫 밭이 생기면 씨앗을 보고 계획을 정함";

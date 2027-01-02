@@ -281,7 +281,7 @@ public static class AIAvoidRules
     public const int AvoidDetourCost = AIWayRules.AvoidDetourCost;
 
     // The options with a destination judged by the rule (the walk to an enemy, "dig" labelled "적 …", is a combat approach).
-    public static readonly string[] MoveKinds = { "dig", "explore", "travel_turn", "mine", "break", "root", "pickup", "gather_group", "grave" };
+    public static readonly string[] MoveKinds = { "dig", "explore", "travel_turn", "mine", "break", "root", "pickup", "gather_group", "grave", "hoe_tile" };
     public const string EnemyLabel = "적 ";
     public static bool Judged(AvoidRow r) => r != null && r.hasTile && Array.IndexOf(MoveKinds, r.kind ?? "") >= 0
         && !(r.kind == "dig" && (r.label ?? "").StartsWith(EnemyLabel, StringComparison.Ordinal));

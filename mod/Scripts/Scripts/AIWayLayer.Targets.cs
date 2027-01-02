@@ -47,6 +47,8 @@ internal static partial class AIWayLayer
         // a far walk stopped on its way to the target (TunnelSkill); its fact on the target's option; the target reached
         internal static void NoteTripStop(int2 target, (int x, int y) stopAt, (int x, int y) closest, double best, string why, string runKey)
         {
+            if (runKey != null && (runKey.StartsWith("warp_src:", System.StringComparison.Ordinal)
+                || runKey.StartsWith("warp_unlock:", System.StringComparison.Ordinal))) return;
             try
             {
                 var m = Of(); if (m == null) { AIPlayerSpikeMod.Log($"TUNNEL-TRIP-MEMO trip={runKey} not noted (no member memory in scope)"); return; }

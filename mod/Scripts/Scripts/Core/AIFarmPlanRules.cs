@@ -1,8 +1,8 @@
 // AIFarmPlanRules — 기지 설계 ①단계 B6 (설계 2026-11-15-기지설계-1단계 design.md 5.2 · 4.2, 9장 B6 · B10 줄): the farm_plan judge's
 // text and the answer read again. Unity-free: core-tests FARMPLAN and the offline run (BasePlanTool, judge-run --kind farm_plan).
-// The game makes the facts (seeds in bags and remembered chests, GrowData, the raw effects, the grounds, the zone's ground map and
+// The game makes the facts (seeds in bags, remembered chests and farm tiles, GrowData, the raw effects, the grounds, the zone's ground map and
 // the blocks: the fit); F1 · F2 · F5 · F6 · F8 call it. The answer's beds are read here and checked by AIFarmBeds.
-//   FarmPlanInput  one FarmSeedFact per seed kind the members have (the given list is the real seeds: AIFarm.IsSeed made it),
+//   FarmPlanInput  one FarmSeedFact per available seed kind, retaining previous crops if the zone is unread,
 //                  the farm zones' room (FarmRoom, 6A.8), the plan before, the host's words
 //   Prompt         the instructions (5.2: not every seed; by effect, hunger, growing time, ground; a total over the room is fine —
 //                  the base is widened then; a total of 10 tiles at least — the harvest brings seeds back), the seed lines, the answer shape
@@ -34,6 +34,9 @@ public sealed class FarmPlanInput
     public readonly List<(string seed, int tiles)> Previous = new List<(string seed, int tiles)>();   // the plan before (crops)
     public readonly List<(FarmBed bed, int done)> PreviousBeds = new List<(FarmBed bed, int done)>();   // the plan before: its beds and the fix tiles done in each
     public readonly List<string> HostNotes = new List<string>();
+
+    public bool CanPlan(FarmSeedFact seed) => seed.Count > 0 || seed.Planted > 0
+        || (FarmRoom == -2 && Previous.Exists(c => c.seed == seed.Seed));
 }
 
 public sealed class FarmPlanVerdict
@@ -95,6 +98,7 @@ public static class AIFarmPlanRules
             sb.Append("- 칸을 파면 그 칸의 원래 바닥 블록(Wall…Block) 1개가 나오고, 다른 칸을 그 바닥으로 바꾸는 데 쓸 수 있다.\n");
             sb.Append("- #(쓸 수 없음) 칸은 쓰지 않고, @(작물) 칸과 '못 바꿈' 줄의 칸은 바닥을 바꾸지 않는다(이미 바닥이 맞는 @(작물) 칸은 그 작물 구역에 넣을 수 있다). 이미 맞는 칸을 먼저 쓴다. 한 번에 바꾸는 칸은 ").Append(I(AIFarmBeds.MaxFixes)).Append("칸까지. 앞서 바꾼 칸은 되도록 그대로 둔다.\n");
             sb.Append("- 블록은 기지 안 것만 쓴다. 모자라면 그만큼 줄이고 why에 적는다.\n");
+            sb.Append("- 같은 작물·같은 바닥의 맞붙은 칸은 가능하면 큰 직사각형으로 합쳐 rects 수를 줄여 적는다(구역당 최대 ").Append(I(AIFarmBeds.MaxRects)).Append("개).\n");
             sb.Append("- beds의 rects는 직사각형 [x1,y1,x2,y2](양끝 포함) 목록이고, [밭 구역] 지도의 월드 칸 좌표로 준다: x는 지도 머리의 x= 범위 안 값, y는 줄 앞 숫자. 맨 윗줄의 끝자리 숫자를 그대로 좌표로 쓰지 않는다.\n");
             sb.Append("답은 JSON 하나만: {\"crops\":[{\"seed\":\"씨앗 이름\",\"tiles\":12,\"why\":\"한 줄\"}],\"beds\":[{\"seed\":\"씨앗 이름\",\"ground\":\"바닥 이름\",\"rects\":[[x1,y1,x2,y2]]}],\"keep_seeds\":[\"씨앗 이름\"],\"why\":\"한두 문장\"}\n\n");
         }
@@ -155,6 +159,7 @@ public static class AIFarmPlanRules
         bool hasNonRoot = false;
         foreach (var s in input.Seeds)
         {
+            if (!input.CanPlan(s)) continue;
             known.Add(s.Seed);
             if (s.RootSpreads) rootSpread.Add(s.Seed);
             else hasNonRoot = true;

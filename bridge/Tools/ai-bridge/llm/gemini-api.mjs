@@ -12,7 +12,7 @@ const REFUSAL_REASONS = new Set(['SAFETY', 'RECITATION', 'PROHIBITED_CONTENT', '
 export const endpoint = (model) => `${BASE_URL}/models/${encodeURIComponent(model)}:generateContent`;
 
 // The request body (exported for the tests).
-export function body({ effort, system, turn, turnPrefix = '', session = null }) {
+export function body({ effort, system, turn, turnPrefix = '', session = null, responseMimeType = '' }) {
   const history = Array.isArray(session?.messages)
     ? session.messages.filter((m) => m && (m.role === 'user' || m.role === 'assistant')
       && (typeof m.content === 'string' || (m.role === 'assistant' && Array.isArray(m.parts) && m.parts.length > 0)))
@@ -35,7 +35,12 @@ export function body({ effort, system, turn, turnPrefix = '', session = null }) 
   return {
     ...(system ? { systemInstruction: { parts: [{ text: system }] } } : {}),
     contents,
-    ...(effort ? { generationConfig: { thinkingConfig: { thinkingLevel: effort } } } : {}),
+    ...(effort || responseMimeType ? {
+      generationConfig: {
+        ...(effort ? { thinkingConfig: { thinkingLevel: effort } } : {}),
+        ...(responseMimeType ? { responseMimeType } : {}),
+      },
+    } : {}),
   };
 }
 
@@ -86,7 +91,7 @@ function classifyHttpError(status, statusText, rawText) {
 }
 
 // One call. Resolves {ok, text, usage, error, detail, detail_raw}; never throws. fetch: tests only.
-export async function call({ model, effort, system, turn, turnPrefix = '', session = null, timeoutMs, signal, key, fetch: fetchFn = globalThis.fetch } = {}) {
+export async function call({ model, effort, system, turn, turnPrefix = '', session = null, responseMimeType = '', timeoutMs, signal, key, fetch: fetchFn = globalThis.fetch } = {}) {
   if (badLimit(timeoutMs)) return result({ error: 'spawn', detail: `spawn: ${BAD_LIMIT}` }, key);
   if (typeof key !== 'string' || !key) return result({ error: 'login', detail: `not logged in: ${WHO} 키 없음 — ${KEY_CMD}` }, key);
   if (typeof fetchFn !== 'function') return result({ error: 'spawn', detail: `spawn: ${WHO} fetch 없음` }, key);
@@ -102,7 +107,7 @@ export async function call({ model, effort, system, turn, turnPrefix = '', sessi
     res = await fetchFn(endpoint(model), {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'x-goog-api-key': key },
-      body: JSON.stringify(body({ effort, system, turn, turnPrefix, session })),
+      body: JSON.stringify(body({ effort, system, turn, turnPrefix, session, responseMimeType })),
       redirect: 'error',
       signal: sig,
     });

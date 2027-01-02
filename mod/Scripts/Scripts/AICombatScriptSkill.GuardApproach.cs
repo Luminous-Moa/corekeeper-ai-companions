@@ -224,20 +224,30 @@ public sealed partial class CombatScriptSkill
         }
         _st.Stance = target == null ? "동료 돕기: 도울 적 살핌" : "동료 돕기: 표적 바꿈";
         var bi = GuardHandInput(server, player, sense, target, now, out var eat);
+        _st.Dodging = false;
         if (TryPassByBossDodge(server, player, sense, eat, now, out var pass)) bi.move = pass.move;
         else if (RangeDodgeOnce(server, player, now, sense, "guard", out float2 shotMove) && !_rLast.Waits && math.lengthsq(shotMove) > 1e-6f)
         {
             NoteLiveDodgeUsed("guard", sense.Hp);
+            _st.Dodging = true;
             bi.move = Walk(server, player, sense, shotMove, now, 3);
+            _st.Dodging = math.lengthsq(bi.move) > 1e-6f;
         }
         else if (AIBrain.TryReadNonCombatTellSidestep(server, player, sense, now, out float2 tellMove, out _, out _, out _))
         {
+            _st.Dodging = true;
             bi.move = Walk(server, player, sense, tellMove, now, 3);
             if (!RangeKeepsClear(sense, bi.move)) { bi.move = float2.zero; StopWalk(); }   // the walk as it is turned, not as it was asked for
+            _st.Dodging = math.lengthsq(bi.move) > 1e-6f;
         }
-        else StopWalk();
-        _st.Dodging = math.lengthsq(bi.move) > 1e-6f;
-        if (_st.Dodging) bi.face = bi.move;
+        else
+        {
+            float2 escape = float2.zero;
+            if (ApplyCombatFloorEscape(server, player, sense, target, now, _rLast.Dodging, ref escape, ref bi.primary))
+                bi.move = Walk(server, player, sense, escape, now, avoidHazard: false);
+            else StopWalk();
+        }
+        if (math.lengthsq(bi.move) > 1e-6f) bi.face = bi.move;
         return bi;
     }
 

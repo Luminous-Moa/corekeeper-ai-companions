@@ -1,3 +1,4 @@
+import { PRECISION_TACTIC_BRIEF_TAIL, appendPrecisionTacticBrief, stripPrecisionTacticReport } from './precision-tactic.mjs';
 // plan.mjs — executes one POST /v1/plan decision: reserve member (busy) → preflight → validate side facts once →
 // memory context → front → strategy → what lasts, the join-end hint, carried failures → what the front read and the prefetch →
 // assemble → recallLoop → failRecheck → roleCheck →
@@ -15,12 +16,12 @@ import { createItemNames } from './item-names.mjs';
 import { collectShown } from './fail-recheck.mjs';
 import { createStrategyWatch } from './strategy-watch.mjs';
 import { renderBearingFactLine } from './explore-dir.mjs';
-import { updateMoveTrack } from './surface-multiturn.mjs';
+import { surfaceAssistantMessage, updateMoveTrack } from './surface-multiturn.mjs';
 import { asOfSec, readSideBundle } from './select.mjs';
 import { viewForCall } from './select-retrieve.mjs';
 import { baseChestKeysOf } from './stock.mjs';
 import { isSlim, slimBrief } from './select-brief.mjs';
-import { shape, dropsText, cliErr, envelope, errUnknownMember, errBusy, errSpawn, errLogin, errAuth } from './protocol.mjs';
+import { shape as shapeAnswer, dropsText, cliErr, envelope, errUnknownMember, errBusy, errSpawn, errLogin, errAuth } from './protocol.mjs';
 
 const WORLD_RE = /^[0-9a-f]{32}$/;
 
@@ -38,7 +39,7 @@ const WORLD_RE = /^[0-9a-f]{32}$/;
 // before roleCheck; carries unasked facts into the member's next turn.
 // memTime (optional): true enables wall-clock time formatting (ctx.memTime) and logs mem_time: true.
 // sceneRecord (scene-record.mjs, optional): records raw body, memory cut, blocks, and built prompt to logs/scenes/.
-export function createPlan({ MEMBERS, cfg, call, game, briefFor, busy, preflight, log, recallLog, selector = null, promptDump = null, front = null, lastJoin = null, nsobs = null, memRead = null, memTime = false, lasting = null, roleCheck = null, failRecheck = null, strategy = null, hub = null, surface = null, sceneRecord = null, onSideWarnings = null, multiMember = undefined }) {
+export function createPlan({ llm = null, MEMBERS, cfg, call, game, briefFor, busy, preflight, log, recallLog, selector = null, promptDump = null, front = null, lastJoin = null, nsobs = null, memRead = null, memTime = false, lasting = null, roleCheck = null, failRecheck = null, strategy = null, hub = null, surface = null, sceneRecord = null, onSideWarnings = null, multiMember = undefined }) {
   const explicitMultiMember = typeof multiMember === 'boolean' ? multiMember : undefined;
   const resolveMultiMember = (body, worldValid) => {
     if (typeof body?.multi_member === 'boolean') return body.multi_member;
@@ -65,8 +66,8 @@ export function createPlan({ MEMBERS, cfg, call, game, briefFor, busy, preflight
   const oneShotMoveTracks = new Map();
   let nextPlanReqSeq = 0;
 
-  return async function plan(body, recvAt = Date.now(), aborted = () => false, signal = null) {
-    const member = body.member || 'claude';
+  return async function plan(rawBody, recvAt = Date.now(), aborted = () => false, signal = null) {
+    const member = rawBody.member || 'claude';
     if (!Object.hasOwn(MEMBERS, member)) return errUnknownMember(MEMBERS);
     if (busy.has(member)) return errBusy();
     busy.add(member);   // reserved before the checks, so a second report of the same member waits (409)
@@ -74,6 +75,10 @@ export function createPlan({ MEMBERS, cfg, call, game, briefFor, busy, preflight
     let restorePrefetch;
     try {
       // ---- preflight (preflight.mjs): login, subscription, usage
+      await llm?.refreshSecretsIfChanged?.();
+      const ptReady = Boolean(llm?.status?.('role:precisionTactic')?.ready);
+      const cleanReport = ptReady ? rawBody.report : stripPrecisionTacticReport(rawBody.report);
+      const body = cleanReport === rawBody.report ? rawBody : { ...rawBody, report: cleanReport };
       const m = await preflight.check(member);
       const cli = MEMBERS[member].cli;
       if (!m.found) return errSpawn(cli, m);
@@ -131,7 +136,7 @@ export function createPlan({ MEMBERS, cfg, call, game, briefFor, busy, preflight
       if (!surfOn) surface?.noteOffCall?.(body.world, member);
       const join = extractJoinBoundary(ctx?.store);
       const prevMoveTrackInMem = worldValid ? (oneShotMoveTracks.get(pk) || null) : null;
-      const surfArgs = surfOn ? { body, member, memberName: MEMBERS[member].name, way: MEMBERS[member].way, sw: selector ? selector.switches() : { cut: false, facts: false }, itemNames, stock: side.stock, goal: side.goal, externalMoveTrack: prevMoveTrackInMem, stratIn, joinSess: join.joinSess, sessionEndId: join.sessionEndId ?? 0 } : null;
+      const surfArgs = surfOn ? { precisionTacticReady: ptReady, body, member, memberName: MEMBERS[member].name, way: MEMBERS[member].way, sw: selector ? selector.switches() : { cut: false, facts: false }, itemNames, stock: side.stock, goal: side.goal, externalMoveTrack: prevMoveTrackInMem, stratIn, joinSess: join.joinSess, sessionEndId: join.sessionEndId ?? 0 } : null;
       // ---- lasting (lasting.mjs): read once per decision; requires no memory context.
       const lastingOn = !!lasting?.usable(body.world);
       let lastingIn = null;
@@ -251,6 +256,7 @@ export function createPlan({ MEMBERS, cfg, call, game, briefFor, busy, preflight
           [brief, baseTurn] = applyOneShotStrategy(A.brief, A.turn);
         }
       }
+      if (!surfOn) brief = appendPrecisionTacticBrief(brief, ptReady);
       const stripStrategy = !!(stratIn?.active || surfOn);
       if (onSideWarnings) {
         onSideWarnings({
@@ -277,7 +283,7 @@ export function createPlan({ MEMBERS, cfg, call, game, briefFor, busy, preflight
         try {
           sceneRecord.write({ body, recvAt, member, name: MEMBERS[member].name, ctx, joinEnd, memTime: memTime === true,
             select: { on: !!sel, error: selErr || undefined, switches: sel ? sel.log.switches : selector?.switches() || null, recall: !noSearch, canRecall, multiMember: callMultiMember, hostName: ctx?.store.meta().hostName || '', log: sel ? sel.log : null },
-            blocks: { ...blk, searchNote, ...(stratIn?.block ? { strategy: stratIn.block } : {}), ...(stratIn?.systemTail ? { strategy_system_tail: stratIn.systemTail } : {}), lasting: surfaceLastingBlock, resultChain: effectiveResultChain },
+            blocks: { ...blk, searchNote, ...(ptReady ? { precision_system_tail: PRECISION_TACTIC_BRIEF_TAIL } : {}), ...(stratIn?.block ? { strategy: stratIn.block } : {}), ...(stratIn?.systemTail ? { strategy_system_tail: stratIn.systemTail } : {}), lasting: surfaceLastingBlock, resultChain: effectiveResultChain },
             ...(surfPrep ? { surface: { turn_idx: surfPrep.turnIdx, is_delta: surfPrep.isDelta, rotated: surfPrep.rotated, rotate_reason: surfPrep.rotateReason } } : {}),
             out: { brief, turn: baseTurn, sys_hash: sysHash } });
         } catch (e) { console.error(`scene-record: ${String(e?.message || e).slice(0, 200)}`); }   // the record never stops a decision
@@ -326,11 +332,7 @@ export function createPlan({ MEMBERS, cfg, call, game, briefFor, busy, preflight
             liveApiMessages = [
               ...liveApiMessages,
               { role: 'user', content: actualTurn },
-              {
-                role: 'assistant',
-                content: String(reply.text || '').trim(),
-                ...(Array.isArray(reply.raw_parts) && reply.raw_parts.length ? { parts: reply.raw_parts } : {}),
-              },
+              surfaceAssistantMessage(reply, ptReady),
             ];
           }
         }
@@ -392,10 +394,13 @@ export function createPlan({ MEMBERS, cfg, call, game, briefFor, busy, preflight
       // ---- after the loop: prefetch, answer validation (protocol.mjs shape/cliErr)
       const r = loop.last || { ok: false, text: '', ms: 0, detail: loop.detail || '' };
       const answer = loop.answer || null;
+      const hideTactic = !ptReady && (loop.raw?.tactic !== undefined || /"tactic"\s*:/.test(r.text || ''));
+      if (hideTactic && loop.raw) delete loop.raw.tactic;
       const lastingFields = lasting && answer ? lasting.take(answer) : null;   // before shape() and the envelope: never to the mod
       if (stratIn?.active && lasting && loop.raw && typeof loop.raw === 'object') lasting.take(loop.raw);
       const countIsDropped = [];   // count_is and invalid maintain.where / explore angle values stripped by shape() (logged; answer is kept)
       const shapeDrops = [...(loop.nameDrops || [])];
+      const shape = (ans, warnings, dropped) => shapeAnswer(ans, warnings, dropped, { precisionTacticReady: ptReady });
       const bad = loop.error ? null : (loop.nameError || shape(answer, countIsDropped, shapeDrops));
       if (selector && answer) { try { selector.note(pk, answer); } catch { /* never fails a decision */ } }   // after shape(): normalized goal kinds bring their usage sections with the next reports
       const error = loop.error === 'cli' ? cliErr(r.detail || '', r.error) : loop.error ? loop.error : bad ? 'parse' : null;
@@ -415,7 +420,7 @@ export function createPlan({ MEMBERS, cfg, call, game, briefFor, busy, preflight
           lastingLog = { ...(lastingIn?.log || { shown: false }) };
           try {
             if (lastingIn?.block && loop.calls.some((c) => c.ok)) lasting.shown(pk);
-            if (!error && lastingFields && !aborted()) Object.assign(lastingLog, lastingApplied = lasting.apply({ world: body.world, member, key: pk, fields: lastingFields, report, side, reportId: body.report_id, trigger: trig, hostName: ctx?.store.meta().hostName || '', nowSec: recvAt / 1000, say: typeof answer?.say === 'string' && !!answer.say.trim() }));
+            if (accepted && lastingFields) Object.assign(lastingLog, lastingApplied = lasting.apply({ world: body.world, member, key: pk, fields: lastingFields, report, side, reportId: body.report_id, trigger: trig, hostName: ctx?.store.meta().hostName || '', nowSec: recvAt / 1000, say: typeof answer?.say === 'string' && !!answer.say.trim() }));
           } catch (e) { lastingLog.error = String(e?.message || e).slice(0, 200); }
         }
       }
@@ -453,7 +458,7 @@ export function createPlan({ MEMBERS, cfg, call, game, briefFor, busy, preflight
       }
       if (strategy?.on(member)) {
         try {
-          strategy.afterPlan({ body, ctx, side, recallRounds: loop.rounds, member, memberName: MEMBERS[member].name, recvAt, accepted, answer, strategySignal: loop.strategySignal || null, stratId: stratIn?.briefId || null, stratVersion: stratIn?.version || null, lastingApplied, watchLog: watchLog || null });
+          strategy.afterPlan({ body, rawReport: rawBody.report, ctx, side, recallRounds: loop.rounds, member, memberName: MEMBERS[member].name, recvAt, accepted, answer, strategySignal: loop.strategySignal || null, stratId: stratIn?.briefId || null, stratVersion: stratIn?.version || null, lastingApplied, watchLog: watchLog || null });
         } catch (e) { console.error(`strategy.afterPlan: ${String(e?.message || e).slice(0, 200)}`); }
       }
       if (hub && worldValid) {
@@ -471,18 +476,19 @@ export function createPlan({ MEMBERS, cfg, call, game, briefFor, busy, preflight
       let hubOut = null;
       try { hubOut = hub?.hubReply({ world: body.world, appliedRev: side.world?.hub?.appliedRev ?? -1, farmApplied: side.world?.farm?.deep?.applied ?? 0 }) ?? null; } catch (e) { console.error(`hub.hubReply: ${String(e?.message || e).slice(0, 200)}`); }
       const out = envelope({ error, member, cli, r, totalMs, body, answer, bad, loop, brief, lastTurnChars, usage, pfUsed, memdbNote, shapeDropped, deep, hub: hubOut });
+      if (ptReady) out.precision_tactic = true;
       // The envelope normally echoes the CLI's original text, even on a parse error.
       const rawHasExtra = loop.recallKeep != null || String(r.text || '').includes('recall_keep')
         || Boolean(stratIn?.active && lastingFields != null)
         || (stripStrategy && (loop.strategySignal != null || /"(?:strategy_align|strategy_signal|strategy_note)"/.test(String(r.text || ''))));
-      if (rawHasExtra) out.raw = loop.raw ? JSON.stringify(loop.raw).slice(0, 1500) : '';
+      if (rawHasExtra || hideTactic) out.raw = loop.raw ? JSON.stringify(loop.raw).slice(0, 1500) : '';
       if (memdbNote) ctx.memdbSent?.(!aborted());   // keep the notice for the next decision if the mod closed the connection
       log({ member, cli, model: r.model, ms: totalMs, ok: out.ok, error, world: body.world, report_id: body.report_id, goal_rev: body.goal_rev, trigger: trig,
         turn_chars: out.turn_chars, prompt_chars: out.prompt_chars, answer_chars: out.answer_chars, sys_chars: brief.length, sys_hash: sysHash, usage,
         item_names: itemNames.enabled ? { call_idx: error ? null : loop.callIdx ?? null, raw: loop.raw, drops: loop.nameDrops?.length || 0, error: loop.nameError || undefined } : undefined,
         rounds: loop.rounds.length, recall: loop.rounds.map((x, i) => ({ round: i + 1, queries: x.log, ms: x.ms })), calls: loop.calls, prefetch_used: !!pfUsed, front: fr?.log ? { need: fr.log.need, why: fr.log.why, end: fr.log.end, calls: fr.log.rounds?.length, block_chars: fr.log.block_chars, ms: fr.log.total_ms, err: fr.log.err || fr.log.gate_err, skipped: fr.log.skipped } : undefined,
         select: sel ? sel.log : { on: false, error: selErr || undefined }, total_ms: totalMs, recall_end: loop.end, no_search: noSearch, mem_note: memNote || undefined, mem_src: ctx?.memSrc, count_is_dropped: countIsDropped.some((x) => !x.field) ? countIsDropped.filter((x) => !x.field) : undefined, maintain_where_dropped: countIsDropped.some((x) => x.field === 'where') ? countIsDropped.filter((x) => x.field === 'where') : undefined, angle_dropped: countIsDropped.some((x) => x.field === 'angle') ? countIsDropped.filter((x) => x.field === 'angle') : undefined, shape_dropped: shapeDropped,
-        answer: answer && { decision: answer.decision, goal: answer.goal, plan: answer.plan, order: answer.order, orders: answer.orders, problem: answer.problem, say: answer.say, step: answer.step, extra: answer.extra, avoid: answer.avoid, base: answer.base, plan_pref: answer.plan_pref, farm_plan: answer.farm_plan, about: answer.about, help: answer.help, valuable: answer.valuable, lock: answer.lock, gear: answer.gear, gone: answer.gone, coop: answer.coop, retreat: answer.retreat }, prefetch: loop.prefetch || undefined,
+        answer: answer && { decision: answer.decision, goal: answer.goal, plan: answer.plan, order: answer.order, orders: answer.orders, problem: answer.problem, say: answer.say, step: answer.step, extra: answer.extra, avoid: answer.avoid, base: answer.base, plan_pref: answer.plan_pref, farm_plan: answer.farm_plan, about: answer.about, help: answer.help, valuable: answer.valuable, lock: answer.lock, hotbar: answer.hotbar, gear: answer.gear, gone: answer.gone, coop: answer.coop, retreat: answer.retreat, tactic: answer.tactic }, prefetch: loop.prefetch || undefined,
         ...(lastJoinLog ? { last_join: lastJoinLog } : {}), ...(memTime === true ? { mem_time: true } : {}), ...(lastingLog ? { lasting: lastingLog } : {}), ...(roleLog ? { role_check: roleLog } : {}), ...(failLog ? { fail_recheck: failLog } : {}), ...(watchLog ? { strategy_watch: watchLog } : {}), ...(stratIn?.active ? { strategy: { brief_id: stratIn.briefId, brief_rev: stratIn.briefRev, ...(stratIn.syncMs ? { sync_ms: stratIn.syncMs } : {}), ...(loop.strategySignal ? { align: loop.strategySignal.align, signal: loop.strategySignal.signal } : {}) } } : {}), ...(surfLog ? { surface: surfLog } : {}), ...(r.detail_raw ? { detail_raw: r.detail_raw } : {}) });
       if (nsLine) nsobs.write(nsLine, { loop, answer, error });
       if (loop.rounds.length || pfUsed) recallLog({ member, world: body.world, report_id: body.report_id, prefetched: pfUsed ? prefetched : undefined,

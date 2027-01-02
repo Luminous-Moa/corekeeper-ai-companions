@@ -313,7 +313,9 @@ public sealed partial class CombatScriptSkill
         {
             string why = $"noProgress:{AIFmt.F(now - Math.Max(_st.TargetHpAt, _shStretchAt), 0)}s/{_shStretchShots}shots";
             _shStretchShots = 0; _shStretchAt = now;
-            return ToMelee(server, player, target, now, why) ? null : $"원거리 진척 없음 — {AIFmt.F(P.RangedStuckSeconds, 0)}초 동안 쏘아도 대상 체력 그대로, 근접 무기 없음";
+            if (ToMelee(server, player, target, now, why)) return null;
+            if (_st.BaseFight && !_st.GuardOnly && !IsStuckBoss(target)) return null;
+            return $"원거리 진척 없음 — {AIFmt.F(P.RangedStuckSeconds, 0)}초 동안 쏘아도 대상 체력 그대로, 근접 무기 없음";
         }
         // 3.2 ①: an enemy taken as one I cannot walk to — a way open now: the melee weapon
         if (_st.RangedWhy == "unreachable" && _st.MeleeSlot >= 0 && target != null && now - _shReachAt >= P.ReachRecheckSeconds)
@@ -327,6 +329,20 @@ public sealed partial class CombatScriptSkill
         }
         return null;
     }
+    internal static string ToMeleeLogNote(string why)
+    {
+        string w = why ?? "";
+        if (w.StartsWith("reach", StringComparison.Ordinal)) return "3.2 ① the way is open";
+        if (w.StartsWith("noProgress", StringComparison.Ordinal)) return "design-2c 8.2-4";
+        if (w.StartsWith("durability:", StringComparison.Ordinal) || w.StartsWith("gone:", StringComparison.Ordinal)
+            || w == "none" || w == "bag-no-room") return "4.5 the ranged weapon is worn / gone";
+        if (w == "many-corner" || w == "guard-many-corner" || w == "cornered") return "cornered / blocked";
+        if (w == "many-one" || w == "many-ranged-stuck") return "many tactical switch";
+        if (w.StartsWith("close:", StringComparison.Ordinal) || w.StartsWith("stall:", StringComparison.Ordinal)
+            || w.StartsWith("lineShut", StringComparison.Ordinal) || w == "charge") return "close / line / charge";
+        return "tactical switch";
+    }
+
     // the switch to the melee weapon (the picked one, else a pick now); false: none
     private bool ToMelee(World server, Entity player, AICombatSense.Foe target, float now, string why)
     {
@@ -351,7 +367,8 @@ public sealed partial class CombatScriptSkill
         }
         if (_st.MeleeSlot < 0) return false;
         _st.Ranged = false; _st.Wields++; _shSwapAt = now; _st.SwapAt = now; _st.MeleeWhy = why ?? ""; _body.Reset(); _bodySaid = CombatBodyState.Idle; _armAt = -99f;
-        AIPlayerSpikeMod.Log($"COMBAT-SCRIPT wield fight=#{_st.FightN} to=melee why={why} slot{_st.RangedSlot}->slot{_st.MeleeSlot} wields={_st.Wields} (원거리 R1: {(why.StartsWith("reach", StringComparison.Ordinal) ? "3.2 ① the way is open" : why.StartsWith("noProgress", StringComparison.Ordinal) ? "design-2c 8.2-4" : "4.5 the ranged weapon is worn / gone")})");
+        string w = _st.MeleeWhy;
+        AIPlayerSpikeMod.Log($"COMBAT-SCRIPT wield fight=#{_st.FightN} to=melee why={w} slot{_st.RangedSlot}->slot{_st.MeleeSlot} wields={_st.Wields} (원거리 R1: {ToMeleeLogNote(w)})");
         return true;
     }
 
@@ -556,7 +573,16 @@ public sealed partial class CombatScriptSkill
         }
         var bi = BodyInput.Idle;
         if (eat.Active) bi.slot = eat.Slot; else if (_slot >= 0 && _slot < 10) bi.slot = _slot;
-        if (target == null) { ShotWatch(server, player, now, sense, null, start, handReady, new FireLineOut(), default); StopWalk(); return bi; }
+        if (target == null)
+        {
+            ShotWatch(server, player, now, sense, null, start, handReady, new FireLineOut(), default);
+            _st.Dodging = false;
+            float2 escape = float2.zero;
+            if (ApplyCombatFloorEscape(server, player, sense, null, now, _rLast.Dodging, ref escape, ref bi.primary))
+                bi.move = Walk(server, player, sense, escape, now, avoidHazard: false);
+            else StopWalk();
+            return bi;
+        }
         if (commit && !_st.RangedLast)   // 결함 3: the last resort shoots a charger too (the dodges are the body's)
         {
             // a charging kind is R2's (Keep shots): the melee weapon, else away
@@ -633,7 +659,9 @@ public sealed partial class CombatScriptSkill
         Aim(ref bi, sense, target);
         bi.secondary = eat.Active && eat.Secondary;
         var want = new float2(o.MoveX, o.MoveY);
-        if (math.lengthsq(want) > 1e-6f) bi.move = Walk(server, player, sense, want, now); else StopWalk();
+        bool floorEsc = ApplyCombatFloorEscape(server, player, sense, target, now,
+            o.State == CombatBodyState.Dodge || _rLast.Dodging, ref want, ref bi.primary);
+        if (math.lengthsq(want) > 1e-6f) bi.move = Walk(server, player, sense, want, now, avoidHazard: !floorEsc); else StopWalk();
         GuardFinalRangeHold(sense, target, o.State == CombatBodyState.Dodge, ref bi.move);
         return bi;
     }
@@ -713,8 +741,11 @@ public sealed partial class CombatScriptSkill
         bi.primary = why == "" && !eat.Active;
         Aim(ref bi, sense, target);
         bi.secondary = eat.Active && eat.Secondary;
-        var want = o.Dodging ? new float2(o.MoveX, o.MoveY) : keep ? sense.Me.xz - target.Pos.xz : (_st.BaseFight && _st.RangedWhy != "unreachable" && why == "far") ? target.Pos.xz - sense.Me.xz : float2.zero;
-        if (math.lengthsq(want) > 1e-6f) { bi.move = Walk(server, player, sense, want, now, o.Dodging ? 3 : 5); if (o.Dodging && math.lengthsq(bi.move) > 1e-6f) bi.face = bi.move; }
+        bool approach = _st.BaseFight && _st.RangedWhy != "unreachable" && (why == "far" || (why == "line" && target.Dist > _st.Fire.Max(P)));
+        var want = o.Dodging ? new float2(o.MoveX, o.MoveY) : keep ? sense.Me.xz - target.Pos.xz : approach ? target.Pos.xz - sense.Me.xz : float2.zero;
+        bool floorEsc = ApplyCombatFloorEscape(server, player, sense, target, now,
+            o.Dodging || _rLast.Dodging, ref want, ref bi.primary);
+        if (math.lengthsq(want) > 1e-6f) { bi.move = Walk(server, player, sense, want, now, o.Dodging ? 3 : 5, avoidHazard: !floorEsc); if (o.Dodging && math.lengthsq(bi.move) > 1e-6f) bi.face = bi.move; }
         else StopWalk();
         ApplyLiveRangeOverFinal(server, player, sense, target, now, "shoot-jump", o.Dodging, ref bi);
         SlowCellLine(sense, now, math.lengthsq(bi.move) > 1e-6f);

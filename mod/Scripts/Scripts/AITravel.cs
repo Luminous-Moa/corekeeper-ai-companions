@@ -49,23 +49,22 @@ public static class AITravel
         // 탐험 지도 판정: MapRev counts the changes of Map; a look (AIExploreJudge) is kept while the map and the cell it
         // was made from are the same. Two are kept: a choice build reads from the cell of its observation and the running
         // travel from the cell it last ticked on (a cell apart at times).
-        public int MapRev, JudgeNext; public readonly JudgeSlot[] Judges = { new JudgeSlot(), new JudgeSlot() };
+        public int WalkOpenRev, WalkChangedRev;
+        public int MapRev, JudgeNext, JudgeBoatMode; public readonly JudgeSlot[] Judges = { new JudgeSlot(), new JudgeSlot() };
         // 모드성능 S3: the cells this map changed since the home distance map (AIHomePath) last took them; HomeGen counts the whole-map
         // changes (another world, a load) after which it is built again; HomeOverflow: more changes than kept (built again too)
         public readonly List<AITravelRules.Cell> HomeChanges = new List<AITravelRules.Cell>(); public int HomeGen; public bool HomeOverflow;
     }
-    private sealed class JudgeSlot { public AIExploreJudge.Look Look; public int Rev = -1; public int EdgeVer = -1; public int NoNewGen = -1; public AITravelRules.Cell At; }
+    private sealed class JudgeSlot { public int BoatMode; public AIExploreJudge.Look Look; public int Rev = -1; public int EdgeVer = -1; public int NoNewGen = -1; public AITravelRules.Cell At; }
     public const float AnalyzeSeconds = 0.5f;
     internal const float SaveIntervalSecs = 60f;
     // What this character actually found after taking an exit, kept across runs and sessions (keyed by the exit's gate
     // cell and the direction it was taken in). Each exit keeps its observed history.
     private sealed class ExitRecord { public int Visits, Steps, Seq; public string Outcome = ""; public ExitOutcome Kind; }
-    // version 6: "mat" encodes wall/root tilesets (0..90, '.' unknown) and "why" encodes water-over-ground as '~' while walk keeps true.
-    // Older files (v1..v5) still load: missing/mismatched "why" defaults to Unknown, missing/mismatched "mat" leaves wall/root tilesets unknown,
-    // and legacy 'C' (Critter) entries migrate to walkable ground.
+    // 'S' marks sea water, 'W' ordinary water and '~' water over walkable ground.
     [Serializable] public class MemoryData
     {
-        public int version = 6; public int[] xy = new int[0]; public bool[] walk = new bool[0];
+        public int version = 7; public int[] xy = new int[0]; public bool[] walk = new bool[0];
         public string why = "";
         public string mat = "";
         public string[] exitKeys = new string[0]; public int[] exitVisits = new int[0]; public int[] exitSteps = new int[0]; public int[] exitSeq = new int[0]; public string[] exitOutcomes = new string[0];
@@ -73,6 +72,8 @@ public static class AITravel
         public int[] areaIds = new int[0]; public int[] areaAnchors = new int[0]; public int[] areaVisits = new int[0]; public int[] areaSeq = new int[0];
     }
     private static State S => AIAgent.Cur.Get<State>(AISlot.Travel);
+    internal static int WalkOpenRev => S.WalkOpenRev;
+    internal static int WalkChangedRev => S.WalkChangedRev;
     internal static int MapRev => S.MapRev;   // the member's map changes so far (the failure memory's recheck reads it)
     internal static AITravelRules.Cell Cell(int2 p) => new AITravelRules.Cell(p.x, p.y);
     internal static int2 Tile(AITravelRules.Cell p) => new int2(p.X, p.Y);
@@ -119,6 +120,7 @@ public static class AITravel
         Save(s); // retain the last observation before switching worlds, even inside the periodic-save window
         s.World = world; s.Map.Clear(); s.OverGround.Clear(); s.Why.Clear(); s.Tileset.Clear(); s.DamageFloor.Clear(); s.FirstSeenSeq.Clear(); s.SeenSeq = 0; s.ResetGen++; s.Visited.Clear(); s.VisitedOrder.Clear(); s.HasLastVisitedTile = false; s.LastVisitedTile = default; s.Grid.Clear(); s.Exits.Clear(); s.ExitSeq = 0; s.NextObserve = 0; s.NextSave = Time.realtimeSinceStartup + SaveIntervalSecs; s.HasObsTile = false; s.Dirty = false; s.ExitDirty = false; s.ExitPendingSeq = 0;
         RequestTravelHooksFull();
+        s.WalkOpenRev++; s.WalkChangedRev++;
         s.Areas.Reset(); s.Analysis = null; s.Ids.Clear(); s.AnalysisDirty = true; s.NextAnalyze = s.NextOutside = 0; s.MapRev++; s.HomeGen++; s.HomeChanges.Clear(); s.HomeOverflow = false; foreach (var j in s.Judges) j.Look = null;
         s.Path = string.IsNullOrEmpty(world) ? null : System.IO.Path.Combine(AIMemory.CharDir(world), FileName);
         _ahead.TryGetValue(AIAgent.Cur.Id, out var ahead); _ahead.Remove(AIAgent.Cur.Id);   // travelload: used once (or not at all)
@@ -317,7 +319,9 @@ public static class AITravel
                     if (cell.HasDamageFloor) s.DamageFloor.Add(key); else s.DamageFloor.Remove(key);
                     bool og = walk && cell.HasWater && !cell.HasBridge;
                     bool ogChanged = og ? s.OverGround.Add(key) : s.OverGround.Remove(key);
-                    byte why = walk ? AIMapWhy.Walk : AIMapWhy.Classify(blockedObj, cell.HasWall, cell.HasRoot, cell.Top.tileType == PugTilemap.TileType.water, cell.Top.tileset, cell.Top.tileType == PugTilemap.TileType.pit, cell.HasImmune);
+                    byte why = walk ? AIMapWhy.Walk : AIMapWhy.Classify(blockedObj, cell.HasWall, cell.HasRoot, cell.Top.tileType == PugTilemap.TileType.water, cell.Top.tileset, cell.Top.tileType == PugTilemap.TileType.pit, cell.HasImmune,
+                        isSeaBiome: cell.Top.tileType == PugTilemap.TileType.water && cell.Top.tileset != AIMapWhy.LavaTileset
+                            && (cell.Top.tileset == AIMapWhy.SeaTileset || SeaBiome?.Invoke(server, p) == true));
                     byte ts = (why == AIMapWhy.Wall || why == AIMapWhy.ImmuneWall) ? AIMapWhy.ClampTileset(cell.Wall.tileset)
                         : why == AIMapWhy.Root ? AIMapWhy.ClampTileset(cell.Root.tileset)
                         : AIMapWhy.UnknownTileset;
@@ -326,6 +330,13 @@ public static class AITravel
                     if (hadOldWhy && oldWhy == AIMapWhy.ImmuneWall && (walk || why != AIMapWhy.ImmuneWall)) OnImmuneCleared?.Invoke(p);
                     bool tsChanged = AIMapWhy.NoteTileset(s.Tileset, key, walk, why, ts);
                     bool hadKey = s.Map.TryGetValue(key, out bool old);
+                    bool prevWalkable = hadKey && old && !(og ^ ogChanged);
+                    bool newWalkable = walk && !og;
+                    if (hadKey && prevWalkable != newWalkable)
+                    {
+                        s.WalkChangedRev++;
+                        if (newWalkable) s.WalkOpenRev++;
+                    }
                     bool mapChanged = !hadKey || old != walk;
                     if (mapChanged)
                     {
@@ -401,6 +412,9 @@ public static class AITravel
     private static Func<TextWriter, long> WriteTravel(AITravelSave snap, MemoryData rest) => w => AITravelSave.Write(w, snap, JsonUtility.ToJson(rest));
     private static Action GiveBack(AITravelSave snap) => () => AITravelSave.Return(snap);
     private static Action<string> MarkTravelDirty(State s, int savedGen, bool hadExitDirty) => p => { if (s.Path == p && s.ResetGen == savedGen) { s.Dirty = true; if (hadExitDirty) s.ExitDirty = true; } };
+    internal static bool KnownWater(int2 p) => TryGetObservedTile(p, out var v) && !v.WaterOverGround && AIMapWhy.IsWater(v.Why);
+    internal static bool KnownSeaWater(int2 p) => TryGetObservedTile(p, out var v) && !v.WaterOverGround && AIMapWhy.IsSeaWater(v.Why);
+    private static bool WaterPassable(AITravelRules.Cell c) => KnownWater(Tile(c));
     internal static bool KnownWalkable(int2 p) { var s = Ensure(); return s.Map.TryGetValue(Cell(p), out bool w) && w && !(s.OverGround.Count > 0 && s.OverGround.Contains(Cell(p))); }   // (crossfill2 재검수 S-c: water over ground, read time)
     internal static bool KnownDamageFloor(int2 p) { var s = Ensure(); return s.DamageFloor.Count > 0 && s.DamageFloor.Contains(Cell(p)); }
     internal static bool KnownDamageFloor(AITravelRules.Cell c) { var s = Ensure(); return s.DamageFloor.Count > 0 && s.DamageFloor.Contains(c); }
@@ -436,6 +450,12 @@ public static class AITravel
         return Ensure().Grid.ForwardAndTotalNovelty(t.x, t.y, dir.x, dir.y, rect.X0, rect.Y0, rect.X1, rect.Y1);
     }
     internal static Action<int2> OnImmuneCleared;
+    internal static Func<World, int2, bool> SeaBiome;
+    internal static Func<World, Entity, int> BoatMode;
+    internal static Func<int, int, bool> OwnBoatAt;
+    internal static Func<int2, AICandidate> WaterFrontier;
+    internal static Func<AITileReader, int2, bool> Navigable = (tr, t) => false;
+    internal static Func<World, Entity, float2, float, float2> Steer;
     internal static byte MapWhy(int2 p) { var s = Ensure(); return s.Why.Count > 0 && s.Why.TryGetValue(Cell(p), out byte k) ? k : AIMapWhy.Unknown; }
     internal static List<int2> ImmuneWallTiles()
     {
@@ -502,12 +522,13 @@ public static class AITravel
     }
 
     // One try of a walk's search over this member's observed map (Core/AIWalkSearch.cs).
-    internal static WalkTry WalkTryOf(int2 start, int2 goal, Func<int2, bool> allowed, float tolerance, Func<int2, bool> openToo = null, (int x, int y, int r)[] avoidZones = null, Func<int2, int2, bool> edgeAllowed = null)
+    internal static WalkTry WalkTryOf(int2 start, int2 goal, Func<int2, bool> allowed, float tolerance, Func<int2, bool> openToo = null, (int x, int y, int r)[] avoidZones = null, Func<int2, int2, bool> edgeAllowed = null, bool boatMode = false)
     {
         var s = Ensure();
         Func<AITravelRules.Cell, bool> openTooCell = openToo == null ? (Func<AITravelRules.Cell, bool>)null : p => openToo(Tile(p));
         return new WalkTry
         {
+            WaterPassable = boatMode ? (Func<AITravelRules.Cell, bool>)WaterPassable : null,
             Start = Cell(start), Goal = Cell(goal), Observed = s.Map, Allowed = WrapPathAllowed(s, allowed, openTooCell), OpenToo = openTooCell, Tolerance = tolerance, AvoidZones = avoidZones,
             EdgeAllowed = edgeAllowed == null ? (Func<AITravelRules.Cell, AITravelRules.Cell, bool>)null : (a, b) => edgeAllowed(Tile(a), Tile(b)),
         };
@@ -518,8 +539,8 @@ public static class AITravel
         var s = Ensure(); var open = WrapPathAllowed(s, allowed, null);
         return new ConnectedSearch(Cell(from), Cell(to), c => s.Map.TryGetValue(c, out bool w) && w && (open == null || open(c)));
     }
-    internal static bool CanApproach(int2 at, int2 goal, float tolerance)
-        => AITravelRules.Approach(Cell(at), Cell(goal), tolerance, Ensure().Map, null);
+    internal static bool CanApproach(int2 at, int2 goal, float tolerance, bool boatMode = false)
+        => AITravelRules.Approach(Cell(at), Cell(goal), tolerance, Ensure().Map, null, boatMode ? (Func<AITravelRules.Cell, bool>)WaterPassable : null);
 
 
     // ---- areas and exits (observed cells only)
@@ -720,15 +741,40 @@ public static class AITravel
     // stands on — made again only when the map changed (MapRev) or the character is on another cell; every choice build
     // in between reads the same one. Known and new are judged by sight (the observed map alone; 사용자 지시 2026-11-11).
     internal static float LastJudgeMs; internal static int JudgeCount;
+    // All exit verdicts for this build use the same travel capabilities.
+    internal static void CaptureBoatMode(World server, Entity player)
+    {
+        var s = Ensure();
+        s.JudgeBoatMode = WaterFrontier != null && (JudgeExits || AIBrain.Goal.kind == GoalKind.Gather)
+            ? BoatMode?.Invoke(server, player) ?? 0 : 0;
+    }
     internal static AIExploreJudge.Look Judge(AITravelRules.Cell at)
     {
         var s = Ensure();
+        int mode = s.JudgeBoatMode;
         int edgeVer = AIEdge.PlanMutationVer;
         int nonewGen = _nonewGen;
-        foreach (var j in s.Judges) if (j.Look != null && j.Rev == s.MapRev && j.EdgeVer == edgeVer && j.NoNewGen == nonewGen && j.At.Equals(at)) return j.Look;
+        foreach (var j in s.Judges)
+            if (j.BoatMode == mode)
+                if (j.Look != null && j.Rev == s.MapRev && j.EdgeVer == edgeVer && j.NoNewGen == nonewGen && j.At.Equals(at)) return j.Look;
         var sw = System.Diagnostics.Stopwatch.StartNew();
         var slot = s.Judges[s.JudgeNext++ & 1];
-        slot.Look = AIExploreJudge.LookFrom(at, s.Grid, AIExploreJudge.Radius, TestOnlyNothingNew);
+        slot.BoatMode = mode;
+        sbyte[] water = null;
+        if (mode != 0)
+        {
+            const int r = AIExploreJudge.Radius, width = 2 * r + 1;
+            water = new sbyte[width * width];
+            for (int y = 0; y < width; y++)
+                for (int x = 0; x < width; x++)
+                {
+                    var c = new AITravelRules.Cell(at.X + x - r, at.Y + y - r);
+                    if (s.Why.TryGetValue(c, out byte code) && AIMapWhy.IsWater(code))
+                        water[y * width + x] = OwnBoatAt?.Invoke(c.X, c.Y) == true ? (sbyte)2 : (sbyte)1;
+                }
+        }
+        if (water == null) slot.Look = AIExploreJudge.LookFrom(at, s.Grid, AIExploreJudge.Radius, TestOnlyNothingNew);
+        else slot.Look = AIExploreJudge.LookFrom(at, s.Grid, AIExploreJudge.Radius, TestOnlyNothingNew, water, mode == 2);
         slot.Rev = s.MapRev; slot.EdgeVer = edgeVer; slot.NoNewGen = nonewGen; slot.At = at;
         LastJudgeMs = (float)sw.Elapsed.TotalMilliseconds; JudgeCount++;
         return slot.Look;
@@ -745,6 +791,7 @@ public static class AITravel
     }
     // A corridor way (no space): what a walk through 'next' reaches without coming back over the cell the character stands on.
     internal static AIExploreJudge.ExitVerdict WayVerdict(AITravelRules.Cell at, AITravelRules.Cell next) => Judge(at).Exit(next, c => c.Equals(at));
+    internal static bool JudgeTravelExit => JudgeExits || S.JudgeBoatMode > 0;
     internal static int ExitMark(AIExploreJudge.ExitVerdict v) => !v.Judged ? 0 : v.New ? AIExploreJudge.ExitNew : AIExploreJudge.ExitKnown;
     // The exits of a space as choices under an exploration goal: those that lead to new ground first (the way in last
     // among them, then the shorter way), then the others in the order of OrderExits. Other goals: OrderExits as it is.
@@ -840,13 +887,26 @@ public static class AITravel
     {
         ObserveView(server, player);
         candidates.RemoveAll(c => c.kind == "explore");
+        CaptureBoatMode(server, player);
+        var pos = observation.pos; var at = Cell(AIBody.TileOf(pos));
+        AIWayLayer.Memory.BodyAt(at.X, at.Y);   // the zero-step starts made on another cell let go (every build; ObserveView is at most every 0.5 s)
+        bool riding = AIFastWalkRunner.RidingBoat(server, player);
+        if (S.JudgeBoatMode > 0)
+        {
+            var look = Judge(at);
+            if (look.WaterFront)
+            {
+                int2 t = Tile(look.WaterEnd);
+                var candidate = WaterFrontier(t);
+                if (!candidates.Exists(c => c.key == candidate.key)) candidates.Add(candidate);
+            }
+        }
         if (AIBody.Current is TravelSkill active && active.Status == SkillStatus.Running)
         {
             active.AddChoices(server, player, candidates);
             return candidates;
         }
-        var pos = observation.pos; var at = Cell(AIBody.TileOf(pos));
-        AIWayLayer.Memory.BodyAt(at.X, at.Y);   // the zero-step starts made on another cell let go (every build; ObserveView is at most every 0.5 s)
+        if (riding) return candidates;
         var map = Areas(at, true); var area = map.AreaAt(at);
         if (area != null)
         {
@@ -858,7 +918,7 @@ public static class AITravel
                 var e = ordered[i];
                 candidates.Add(new AICandidate { kind = "explore", key = "travel:area:" + AreaId(area) + ":" + e.Gate, tile = Tile(e.Gate),
                     exploreDirection = AIAreaRules.SectorNames[e.Sector], progress = AIBrain.Goal.kind == GoalKind.Explore,
-                    exploreExit = JudgeExits ? ExitMark(ExitVerdict(at, area, e, out _)) : 0, exploreArea = AreaId(area) });
+                    exploreExit = JudgeTravelExit ? ExitMark(ExitVerdict(at, area, e, out _)) : 0, exploreArea = AreaId(area) });
             }
             FillExitValues(candidates, exitsFrom, map, area, at);
             return candidates;
@@ -870,7 +930,7 @@ public static class AITravel
         {
             string dir = AITravelRules.Direction(at, next);
             if (!RestartOffered(next, AITravelRules.DirIndex(at, next), at)) continue;   // 가방상자 실기5 고칠 것 2
-            var way = JudgeExits ? WayVerdict(at, next) : default(AIExploreJudge.ExitVerdict);   // 탐험 지도 판정
+            var way = JudgeTravelExit ? WayVerdict(at, next) : default(AIExploreJudge.ExitVerdict);   // 탐험 지도 판정
             candidates.Add(new AICandidate { kind = "explore", key = "travel:explore:" + at + ":" + next,
                 tile = Tile(next), exploreDirection = dir, progress = AIBrain.Goal.kind == GoalKind.Explore, exploreExit = ExitMark(way) });
         }
@@ -892,7 +952,7 @@ public static class AITravel
         if (c.key != null && c.key.StartsWith("travel:area:", StringComparison.Ordinal)) return "고른 출구가 지금 이 공간의 출구로 보이지 않음";
         if (Math.Abs(at.X - target.X) + Math.Abs(at.Y - target.Y) > 1 || !AIVision.CanSee(pos, c.tile)) return "출발 위치 또는 보이는 통로가 바뀜";
         var tr = new AITileReader(server);
-        return tr.Walkable(c.tile) && !AIObjects.BlockedInView(server, player, out _).Contains(c.tile) ? null : "선택한 통로가 지금 막힘";
+        return (AIFastWalkRunner.RidingBoat(server, player) ? AITravel.Navigable(tr, c.tile) : tr.Walkable(c.tile)) && !AIObjects.BlockedInView(server, player, out _).Contains(c.tile) ? null : "선택한 통로가 지금 막힘";
     }
     public static bool TryApplyTurn(World server, Entity player, AICandidate c, out string why)
     {
@@ -920,6 +980,8 @@ public sealed class TravelSkill : AISkill
     private bool _started, _halted, _leftArea;
     private readonly AIWalkStep _walk = new AIWalkStep();
     private AITravelRules.Cell _navTarget;
+    internal int2? ActiveNavTarget => _walk.Active ? AITravel.Tile(_navTarget) : (int2?)null;
+    internal IReadOnlyList<int2> ActiveNavPath => _walk.Active ? _walk.PathTiles : null;
     public override bool IsWalkSkill => true;
     private string _haltObservationKey, _haltObservationReason;
     private int _visitArea;                 // the area of the current visit (id; 0 = none)
@@ -1042,12 +1104,13 @@ public sealed class TravelSkill : AISkill
     {
         var pos = AIBody.Pos(server, player); var tr = new AITileReader(server);
         var blocked = AIObjects.BlockedInView(server, player, out _);
+        bool onBoat = AIFastWalkRunner.RidingBoat(server, player);
         var cache = new Dictionary<AITravelRules.Cell, bool>();
         return p =>
         {
             if (cache.TryGetValue(p, out bool open)) return open;
             var tile = AITravel.Tile(p);
-            open = AIVision.CanSee(pos, tile) && tr.Walkable(tile) && !blocked.Contains(tile);
+            open = AIVision.CanSee(pos, tile) && (onBoat ? AITravel.Navigable(tr, tile) : tr.Walkable(tile)) && !blocked.Contains(tile);
             cache[p] = open; return open;
         };
     }
@@ -1169,13 +1232,13 @@ public sealed class TravelSkill : AISkill
                 foreach (var e in AITravel.JudgedOrder(here, area, x => IsEntrance(map, x)))   // 반복오류 A: the way in last, the less taken first; 탐험 지도 판정: new ground first
                     if (AITravel.RestartOffered(e.Gate, e.GateOut, here))   // D: a gate whose last run halted without a step (실기5 고칠 것 2의 bar)
                     restarts.Add(new AICandidate { kind = "explore", key = "travel:restart:" + Run + ":" + e.Gate, tile = AITravel.Tile(e.Gate), progress = AIBrain.Goal.kind == GoalKind.Explore,
-                        exploreExit = AITravel.JudgeExits ? AITravel.ExitMark(AITravel.ExitVerdict(here, area, e, out _)) : 0, exploreArea = AITravel.AreaId(area) });
+                        exploreExit = AITravel.JudgeTravelExit ? AITravel.ExitMark(AITravel.ExitVerdict(here, area, e, out _)) : 0, exploreArea = AITravel.AreaId(area) });
             }
             else
                 foreach (var exit in AITravelRules.Exits(here, null, VisiblePredicate(server, player)))
                     if (AITravel.RestartOffered(exit, AITravelRules.DirIndex(here, exit), here))   // 가방상자 실기4 결함 1 / 실기5 고칠 것 2 (the bar, from the cell the body stands on); 반복오류 D: every halt without a step
                     {
-                    var way = AITravel.JudgeExits ? AITravel.WayVerdict(here, exit) : default(AIExploreJudge.ExitVerdict);   // 탐험 지도 판정
+                    var way = AITravel.JudgeTravelExit ? AITravel.WayVerdict(here, exit) : default(AIExploreJudge.ExitVerdict);   // 탐험 지도 판정
                     restarts.Add(new AICandidate { kind = "explore", key = "travel:restart:" + Run + ":" + exit, tile = AITravel.Tile(exit), progress = AIBrain.Goal.kind == GoalKind.Explore, exploreExit = AITravel.ExitMark(way) });
                     }
             // 이동탐험 커밋 4: the value fields (설계 4-2); a corridor way back to the cell the run came from is the way in for the
@@ -1194,7 +1257,7 @@ public sealed class TravelSkill : AISkill
             string key = "travel:turn:" + Run + ":" + _askToken + ":" + e.Gate;
             _offered[key] = ChoiceOf(e, asked.Centre);
             candidates.Add(new AICandidate { kind = "travel_turn", key = key, run = Run, tile = AITravel.Tile(e.Gate), actionMode = _askToken, progress = true,
-                exploreExit = AITravel.JudgeExits ? AITravel.ExitMark(AITravel.ExitVerdict(_at, asked, e, out _)) : 0, exploreArea = AITravel.AreaId(asked),
+                exploreExit = AITravel.JudgeTravelExit ? AITravel.ExitMark(AITravel.ExitVerdict(_at, asked, e, out _)) : 0, exploreArea = AITravel.AreaId(asked),
                 exploreDirection = AIAreaRules.SectorNames[e.Sector] });
         }
         // 이동탐험 커밋 4: the value fields. For the move rules the way in of a room asked ahead is known too — the exit whose

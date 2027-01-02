@@ -1,13 +1,13 @@
 // AIToolFacts — the tool facts of a blocked step (AIToolPick words): the best tool of a kind this character can make now
 // (AICraftChain.Craftable), the best known one with no place to make it and its chain, a broken one of the kind it carries and
-// that piece's repair words. Scores: mining bonus then efficiency (Mining), item level (Hoe), water capacity (WaterCan).
+// that piece's repair words. Scores: mining bonus then efficiency (Mining), item level (Hoe), water capacity (WaterCan), digging damage (Shovel).
 using System;
 using System.Collections.Generic;
 using Unity.Entities;
 
 internal static class AIToolFacts
 {
-    // The step's words for a missing hoe or water can; related: the tool it names and a broken one carried.
+    // The step's words for a missing farm tool; related: the tool it names and a broken one carried.
     internal static string Missing(World server, Entity player, ToolKind k, out List<string> related, bool head = true)
     {
         related = new List<string>();
@@ -24,7 +24,7 @@ internal static class AIToolFacts
             return AIToolPick.MissingWords(k, best, fbId, fbChain, broken, repair, head);
         }
         catch (Exception e) { AIPlayerSpikeMod.LogError("tool facts failed", e); related = new List<string>(); }
-        return $"{AIToolPick.KindWord(k)} 없음";
+        return k == ToolKind.Shovel && !head ? "" : $"{AIToolPick.KindWord(k)} 없음";
     }
 
     // The step's words when the mining tool cannot break a wall of reduction needRed, with the same tool and damage the build
@@ -101,7 +101,7 @@ internal static class AIToolFacts
     }
 
     // The broken piece of the kind among the carried slots with the highest Score1 (its id, "" none); slot: its bag slot.
-    static string Broken(World server, Entity player, ToolKind k, out int slot)
+    internal static string Broken(World server, Entity player, ToolKind k, out int slot)
     {
         slot = -1;
         string best = "";
@@ -119,12 +119,14 @@ internal static class AIToolFacts
         return best;
     }
 
-    static bool OfKind(ObjectID id, int variation, ToolKind k)
+    internal static bool OfKind(ObjectID id, int variation, ToolKind k)
     {
         if (k == ToolKind.Mining) return AIMiningData.IsMiningItem(id);
         ObjectInfo info = null;
         try { info = PugDatabase.GetObjectInfo(id, variation); } catch { return false; }
-        return info != null && info.objectType == (k == ToolKind.Hoe ? ObjectType.Hoe : ObjectType.WaterCan);
+        if (info == null) return false;
+        if (k == ToolKind.Shovel) return info.objectType == ObjectType.Shovel;
+        return info.objectType == (k == ToolKind.Hoe ? ObjectType.Hoe : ObjectType.WaterCan);
     }
 
     static void Score(World server, ObjectID id, int variation, ToolKind k, out int s1, out float s2)
@@ -142,6 +144,7 @@ internal static class AIToolFacts
             AIGameData.LevelEntity(em, AIGameData.PrimaryPrefab(em, id, variation), variation, out int level);
             s1 = level;
         }
+        else if (k == ToolKind.Shovel) s1 = AIFarmGroundFixRun.ShovelDamage(server, id, variation);
         else s1 = AIFarm.CanCapacity(server, id);
     }
 }

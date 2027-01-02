@@ -133,6 +133,7 @@ public static class AIApproachRules
         // the retreat loop's health line on every frame: a recovery between step builds clears it too (this frame's sense reads)
         if (sense != null && run.Loop.Any && sense.Hp >= 0 && sense.PrevMax > 0 && sense.Hp >= LoopP.FleeHpEnd * sense.PrevMax) run.Loop.Recovered();
         if (modeOn || sense == null) return;
+        if (AIPrecisionTacticRuntime.SuppressThreat) return;
         run.Loop.DropStale(now);
         if (run.Loop.FightAsk >= 0 && JudgeLoop(server, player, sense, now, range, run))
         {

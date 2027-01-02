@@ -68,6 +68,7 @@ public static class CraftRole
     // 기지 설계 B9 (design 6.1 '스크립트 차례', M1): the walk to a base design slot that is far (AIBasePlanPlace, a base item in the main
     // base) — C4 · C9 · the chest (C6) · C5 take it; with no slot the step waits (CraftFacts.PlanWait) or ends blocked (PlanStop)
     public const string PlanSlotWalk = "plan_slot_walk";
+    public const string ClearFloor = "clear_floor";
 }
 
 public sealed class CraftRow : StepRow
@@ -112,6 +113,7 @@ public sealed class CraftFacts : StepFacts
     // no way to the station …; "" none) — said in the take's blocked words so the upper LLM can store first or take another way
     public string SmeltWhy = "";
     public string PlaceWhy = "";
+    public bool HoeMissing, ZeroTargets;
     public bool CookNamedWhere;
     public bool CookPuttingWait;
     public string CookShortWhy = "";
@@ -201,8 +203,11 @@ public static class DirectStepRules
         bool inputSent,
         bool isScanItem,
         bool upperStop = false,
-        bool earlyDone = false)
+        bool earlyDone = false,
+        RecallPhase? recallCut = null)
     {
+        if (cancelled && recallCut.HasValue)
+            return recallCut == RecallPhase.Arrived && confirmedWork > 0 && earlyDone ? UseEndOutcome.Succeeded : UseEndOutcome.Blocked;
         int target = Math.Max(1, goalCount);
         int total = Math.Max(totalConfirmed, Math.Max(0, confirmedWork));
         if (failed) return total >= target && confirmedWork > 0 ? UseEndOutcome.Succeeded : UseEndOutcome.Blocked;
@@ -354,7 +359,7 @@ public sealed class CraftScriptState : StepScriptState
         {
             case GoalKind.Craft: return P.CraftClockSeconds;
             case GoalKind.Smelt: return f.Mode == "take" ? -1f : P.SmeltPutClockSeconds;   // take: the stall verdict decides
-            case GoalKind.Place: case GoalKind.Pickup: return P.PlaceClockSeconds;
+            case GoalKind.Place: case GoalKind.Pickup: case GoalKind.ClearFloor: return P.PlaceClockSeconds;
             case GoalKind.Store: case GoalKind.Take: return P.ChestClockSeconds;
             case GoalKind.Equip: case GoalKind.Hold: case GoalKind.Unequip: return P.EquipClockSeconds;
             case GoalKind.Cook: return P.CookClockSeconds;                                 // 요리 스크립트: the pot's own progress counts (Progressed)
@@ -374,7 +379,7 @@ public sealed class CraftScriptState : StepScriptState
         bool nearer = before.TargetDist >= 0f && now.TargetDist >= 0f && now.TargetDist < before.TargetDist - 0.5f;
         switch (now.Step)
         {
-            case GoalKind.Craft: case GoalKind.Place: case GoalKind.Pickup: return now.Going && nearer;
+            case GoalKind.Craft: case GoalKind.Place: case GoalKind.Pickup: case GoalKind.ClearFloor: return now.Going && nearer;
             case GoalKind.Smelt: return now.Mode == "take" ? now.SmeltOut > before.SmeltOut || now.SmeltLeft >= 0f && before.SmeltLeft >= 0f && now.SmeltLeft < before.SmeltLeft : now.Going && nearer;
             case GoalKind.Store: case GoalKind.Take: case GoalKind.Give: case GoalKind.Drop:
             case GoalKind.Look: case GoalKind.SortChest:
@@ -707,6 +712,20 @@ public sealed class CraftScriptState : StepScriptState
                 bool pickupMove = f.PlaceNoWay || HasLeftOutWalk(rows, now, CraftRole.StationWalk);
                 return Block(string.IsNullOrEmpty(pickupWhy) ? "바닥 내용물 줍기 후보 없음" : pickupWhy, StepWhy.NothingToDo, moveBlocked: pickupMove);
             }
+            case GoalKind.ClearFloor:
+            {
+                int i = Find(CraftRole.ClearFloor);
+                if (i >= 0) return Step(i, "C5-바닥청소", "구역 내 자연 바닥을 괭이로 청소");
+                i = Find(CraftRole.StationWalk);
+                if (i >= 0) return Step(i, "C5-청소구역으로", "구역의 남은 칸을 확인·청소하러 감");
+                if (f.HoeMissing)
+                    return Block(string.IsNullOrEmpty(f.PlaceWhy) ? "자연 바닥을 치울 괭이가 없음" : f.PlaceWhy, StepWhy.NoItem);
+                if (f.ZeroTargets)
+                    return Block(string.IsNullOrEmpty(f.PlaceWhy) ? "지정 구역에 치울 자연 바닥이 없음" : f.PlaceWhy, StepWhy.WrongWhere);
+                string clearWhy = !string.IsNullOrEmpty(f.PlaceWhy) ? f.PlaceWhy : LeftOutReason(rows, now, CraftRole.ClearFloor, CraftRole.StationWalk);
+                bool clearMove = f.PlaceNoWay || HasLeftOutWalk(rows, now, CraftRole.StationWalk);
+                return Block(string.IsNullOrEmpty(clearWhy) ? "바닥 청소 후보 없음" : clearWhy, StepWhy.HeldTiles, moveBlocked: clearMove);
+            }
             case GoalKind.Store: case GoalKind.Take:
             {
                 // a chest errand of this goal failed: tried once — the step ends blocked, not on to another chest (the upper model decides)
@@ -1008,7 +1027,7 @@ public sealed class CraftStepRules
 {
     public static readonly CraftStepRules It = new CraftStepRules();
     CraftStepRules() { }
-    public bool Owns(GoalKind kind) => kind == GoalKind.Craft || kind == GoalKind.Smelt || kind == GoalKind.Place || kind == GoalKind.Pickup || kind == GoalKind.Store || kind == GoalKind.Take
+    public bool Owns(GoalKind kind) => kind == GoalKind.Craft || kind == GoalKind.Smelt || kind == GoalKind.Place || kind == GoalKind.Pickup || kind == GoalKind.ClearFloor || kind == GoalKind.Store || kind == GoalKind.Take
         || kind == GoalKind.Give || kind == GoalKind.Drop || kind == GoalKind.Equip || kind == GoalKind.Hold || kind == GoalKind.Unequip || kind == GoalKind.Cook
         || kind == GoalKind.Sleep || kind == GoalKind.Use || kind == GoalKind.Look || kind == GoalKind.SortChest;
 }
@@ -1022,7 +1041,7 @@ public struct StepPickMemo
     {
         if (kind == "continue") return default;
         var m = new StepPickMemo { Key = key ?? "", X = x, Y = y, Walk = kind == "dig" };
-        m.HasTile = kind == "dig" || kind == "place" || kind == "placetiles" || kind == "smelt" || kind == "smeltwait" || kind == "craft" || kind == "root" || hasEntity;
+        m.HasTile = kind == "dig" || kind == "place" || kind == "placetiles" || kind == "smelt" || kind == "smeltwait" || kind == "craft" || kind == "root" || kind == "clear_floor" || hasEntity;
         if (errand) { m.X = errandX; m.Y = errandY; m.HasTile = true; m.Walk = true; }
         return m;
     }

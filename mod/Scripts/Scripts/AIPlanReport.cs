@@ -104,6 +104,7 @@ public static partial class AIPlanReport
         var input = new FourZoneInput
         {
             Trigger = f.Trigger,
+            BoatLine = f.BoatLine,
             Slim = f.Slim,
             Unix = f.Unix,
             NowT = f.NowT,
@@ -120,6 +121,7 @@ public static partial class AIPlanReport
             Me = f.Me,
             BagTidyDraft = f.BagTidyDraft,
             BagLockText = f.BagLockText,
+            HotbarPinText = f.HotbarPinText,
             GearSets = f.GearSets,
             ChatNameOf = id => AIAgent.ById(id)?.Name ?? id,
             Esc = AIReportStock.Esc,

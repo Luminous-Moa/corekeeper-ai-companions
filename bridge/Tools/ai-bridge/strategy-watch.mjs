@@ -13,7 +13,7 @@ import { displayKo, normKey } from './item-names.mjs';
 export const VALID_WATCH_DO = new Set([
   'gather', 'craft', 'smelt', 'store', 'take', 'give', 'drop', 'place',
   'equip', 'unequip', 'hold', 'use', 'farm', 'cook', 'goto', 'home',
-  'maintain', 'explore', 'follow', 'recover_grave', 'sleep', 'look', 'sort_chest', 'hunt', 'pickup',
+  'maintain', 'explore', 'follow', 'recover_grave', 'sleep', 'look', 'sort_chest', 'hunt', 'pickup', 'clear_floor',
 ]);
 export const WATCH_UNCHANGED_COOLDOWN_PLAY_SEC = 900;
 
@@ -470,7 +470,7 @@ export function extractAnswerStepTargets(answer, {
         if (stepDo === 'goto' && targetBase) cursorCell = targetBase;
       } else if (parsedWhere.cells.length) {
         for (const c of parsedWhere.cells) addCellWithArea(keys, c);
-        if (parsedWhere.destCell && (stepDo === 'goto' || stepDo === 'explore' || stepDo === 'gather' || stepDo === 'hunt' || stepDo === 'pickup')) {
+        if (parsedWhere.destCell && (stepDo === 'goto' || stepDo === 'explore' || stepDo === 'gather' || stepDo === 'hunt' || stepDo === 'pickup' || stepDo === 'clear_floor')) {
           cursorCell = parsedWhere.destCell;
         }
       } else {

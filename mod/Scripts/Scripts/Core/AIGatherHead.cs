@@ -63,7 +63,7 @@ public abstract partial class MoveScriptState
     // HeadMaxSeconds. Nothing without a head; nothing else of the head changes.
     protected void HoldHeadClock(float seconds) { if (_headOn && seconds > 0f) _headAt += seconds; }
     public bool GaveUpNear(float x, float y, float now, MoveScriptParams P) => GivenUpFor(x, y, now, P) > 0f;
-    bool GaveUpNear(float x, float y, float now, MoveScriptParams P, bool readOnly) => GivenUpFor(x, y, now, P, readOnly) > 0f;
+    bool GaveUpNear(float x, float y, MoveFacts f, MoveScriptParams P, bool readOnly) => GivenUpFor(x, y, f.Now, P, readOnly ? f : null) > 0f;
     // The ground given up is the failure memory's (ground records within HeadMatchTiles, the space it lies in kept): given up for
     // SideNone or DarkEnd — FloorSeconds, then until the ring around it changes; for anything else — HeadLost (HeadDropSeconds).
     // GivenUpFor: the seconds left of a give-up within HeadMatchTiles (+∞: until its evidence changes; 0: none)
@@ -75,11 +75,14 @@ public abstract partial class MoveScriptState
         ev.From = me.Body; ev.FromKnown = WayNowAt.BodyKnown(me); ev.FromRoom = me.Room; ev.PlaceRoom = _roomAt != null ? _roomAt(gx, gy) : 0;
         NoteWay(WayPlace.Ground(gx, gy, P.HeadMatchTiles, $"head:{gx},{gy}"), side ? why : WayReason.HeadLost, "", ev, words, now);
     }
-    protected float GivenUpFor(float x, float y, float now, MoveScriptParams P) => GivenUpFor(x, y, now, P, false);
-    float GivenUpFor(float x, float y, float now, MoveScriptParams P, bool readOnly)
+    protected float GivenUpFor(float x, float y, float now, MoveScriptParams P, MoveFacts preview = null)
     {
+        if (preview != null && preview.PreviewGiveUpHead && NearGiveUpCell(x, y, HeadX, HeadY, P))
+            return Math.Max(P.HeadDropSeconds, 0.001f);
         var place = WayPlace.Ground((int)Math.Round(x), (int)Math.Round(y), 0f);
-        var v = readOnly ? Way.PeekAsk(WayChooser.Code, place, NowAt(now)) : Way.Ask(WayChooser.Code, place, NowAt(now));
+        var v = preview != null
+            ? (preview.Way ?? Way).PeekAsk(WayChooser.Code, place, new WayNowAt(preview.WayNow ?? _wayNow, preview.Now))
+            : Way.Ask(WayChooser.Code, place, NowAt(now));
         return v.Skip ? Math.Max(v.ReleaseIn, 0.001f) : 0f;
     }
 
@@ -162,13 +165,15 @@ public abstract partial class MoveScriptState
         float now = f.Now;
         bool headOn = _headOn; float hx = _headX, hy = _headY;
         bool hasLastDir = _hasLastDir; float lastDx = _lastDx, lastDy = _lastDy;
+        if (!mutate && f.PreviewGiveUpHead) { headOn = false; hasLastDir = false; }
         // ---- a head held: arrived, too old, still offered?
-        if (headOn && Tiles(f.X, f.Y, hx, hy) <= P.HeadArriveTiles)
+        if (headOn && ((!mutate && f.PreviewDropHead) || Tiles(f.X, f.Y, hx, hy) <= P.HeadArriveTiles))
         {
             if (mutate) DropHead($"갈래 끝({_headX:F0},{_headY:F0})에 닿음", now, false, P);
             headOn = false; lastDx = _headDx; lastDy = _headDy; hasLastDir = _headDx != 0f || _headDy != 0f;
         }
-        if (headOn && now - _headAt > P.HeadMaxSeconds)
+        float headAt = mutate ? _headAt : _headAt + f.PreviewHeadHold;
+        if (headOn && now - headAt > P.HeadMaxSeconds)
         {
             if (mutate) DropHead($"갈래({_headX:F0},{_headY:F0})를 {now - _headAt:F0}초 따라가도 못 닿음 — {P.HeadDropSeconds:F0}초 뺌", now, true, P);
             headOn = false; hasLastDir = false; extraGiveUp = true; exGx = hx; exGy = hy;
@@ -239,13 +244,7 @@ public abstract partial class MoveScriptState
         }
         // ---- no head: score the walk-new exits
         bool res = hint.HasValue; float rx = res ? hint.Value.x : 0f, ry = res ? hint.Value.y : 0f;
-        string twoAgo = null;
-        if (_loop.Count >= 2)
-        {
-            string last = _loop[_loop.Count - 1].k;
-            for (int j = _loop.Count - 2; j >= 0; j--)
-                if (_loop[j].k != last) { if (now - _loop[j].t <= Math.Min(P.BackSeconds, P.LoopWindowSeconds)) twoAgo = _loop[j].k; break; }
-        }
+        string twoAgo = PreviousExitKey(f, P, readOnly: !mutate);
         int pick = -1; float ps = float.MaxValue; string pwhy = "";
         foreach (int i in cands)
         {
@@ -257,7 +256,7 @@ public abstract partial class MoveScriptState
                 float fx = r.FX - f.X, fy = r.FY - f.Y;
                 if (hasLastDir) dir = P.DirTiles * Math.Max(0f, Cos(fx, fy, lastDx, lastDy));
                 if (res) toRes = P.ResTiles * Math.Max(0f, Cos(fx, fy, rx - f.X, ry - f.Y));
-                if (GaveUpNear(r.FX, r.FY, now, P, readOnly: !mutate) || (!mutate && extraGiveUp && NearGiveUpCell(r.FX, r.FY, exGx, exGy, P))) gave = P.GiveUpTiles;
+                if (GaveUpNear(r.FX, r.FY, f, P, readOnly: !mutate) || (!mutate && extraGiveUp && NearGiveUpCell(r.FX, r.FY, exGx, exGy, P))) gave = P.GiveUpTiles;
             }
             if (twoAgo != null && r.ExKey == twoAgo) back = P.BackTiles;
             if (dest.HasValue) toDest = (P is MoveRunParams mp ? mp.DestTiles : 1f) * Tiles(r.HasFrontier ? r.FX : r.X, r.HasFrontier ? r.FY : r.Y, dest.Value.x, dest.Value.y);

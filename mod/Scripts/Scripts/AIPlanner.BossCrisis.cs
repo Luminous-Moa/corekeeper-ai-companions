@@ -143,19 +143,18 @@ public static partial class AIPlanner
     }
 
     // Applies per-agent explicit boss retreat when an upper or host goal targets home or a resolved tile outside resetRadius.
-    internal static void TryApplyBossExplicitRetreatForGoal(World server, Entity player, AIGoal goal, string source)
+    internal static bool IsBossRetreatGoal(World server, Entity player, bool isHome, string where,
+        out BossCombatStatus status, out Entity bossEntity)
     {
-        if (goal == null || !goal.IsReal || (goal.kind != GoalKind.Home && goal.kind != GoalKind.Goto)) return;
-        if (!AICombatBossRead.TryGetActiveBossRetreatContext(server, out var status, out var bossEntity, out float resetRadius))
-            return;
+        if (!AICombatBossRead.TryGetActiveBossRetreatContext(server, out status, out bossEntity, out float resetRadius))
+            return false;
 
-        bool isHome = goal.kind == GoalKind.Home;
         bool hasDest = false;
         int destX = 0, destY = 0;
         if (!isHome)
         {
-            if (!AIPlaces.Parse(goal.where, out PlaceRef pr, out _) || pr == null) return;
-            if (pr.Kind == "boss" || pr.Kind == "here") return;
+            if (!AIPlaces.Parse(where, out PlaceRef pr, out _) || pr == null) return false;
+            if (pr.Kind == "boss" || pr.Kind == "here") return false;
             if (AIPlaceGoal.Resolve(server, player, pr, out PlaceTarget target) == null && target != null)
             {
                 hasDest = true;
@@ -164,7 +163,17 @@ public static partial class AIPlanner
             }
         }
 
-        if (!AICombatBoss.IsBossRetreatGoal(isHome, hasDest, destX, destY, status.ArenaTile.x, status.ArenaTile.y, resetRadius))
+        return AICombatBoss.IsBossRetreatGoal(isHome, hasDest, destX, destY, status.ArenaTile.x, status.ArenaTile.y, resetRadius);
+    }
+
+    internal static bool IsBossRetreatStep(World server, Entity player, PlanStep step)
+        => step != null && (step.Do == "home" || step.Do == "goto")
+            && IsBossRetreatGoal(server, player, step.Do == "home", step.Where, out _, out _);
+
+    internal static void TryApplyBossExplicitRetreatForGoal(World server, Entity player, AIGoal goal, string source)
+    {
+        if (goal == null || !goal.IsReal || (goal.kind != GoalKind.Home && goal.kind != GoalKind.Goto)) return;
+        if (!IsBossRetreatGoal(server, player, goal.kind == GoalKind.Home, goal.where, out var status, out var bossEntity))
             return;
 
         bool ok = AICombatBossRead.MarkExplicitRetreat(status.BossId, status.ArenaTile, bossEntity, $"상위 철수 결정({source}:{goal.Text})");

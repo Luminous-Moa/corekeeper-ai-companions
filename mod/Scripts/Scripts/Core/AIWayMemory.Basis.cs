@@ -46,7 +46,7 @@ public sealed class StepBasisWay : IStepBasis
                 var basis = AreaGroundBasis(mem, x);
                 if (!string.IsNullOrEmpty(basis.Words)) return basis;
             }
-            if (x.HeldCut > 0 && x.HeldTiles != null && x.HeldTiles.Count > 0)
+            if (x.GoalDo == "farm" && x.HeldCut > 0 && x.HeldTiles != null && x.HeldTiles.Count > 0)
             {
                 var basis = AreaHeldBasis(mem, x);
                 if (!string.IsNullOrEmpty(basis.Words)) return basis;

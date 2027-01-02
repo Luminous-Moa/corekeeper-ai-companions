@@ -542,6 +542,7 @@ public sealed class CanDoCoreFacts
     public bool CanHome;
     public bool CanCook;
     public List<string> Hunt = new List<string>();
+    public List<string> Tactic;
     public bool CanSleep;   // a visible bed that is mine or free
     public bool CanExplore = true;
     public string ExploreNote = "";
@@ -590,6 +591,14 @@ public sealed class PlaceBossFact
     public long SeenUnix;
 }
 
+public sealed class PlaceWarpFact
+{
+    public string Id, Location;
+    public int X, Y, Amount;
+    public long SeenUnix;
+    public WarpStateKind State;
+}
+
 public sealed class PlacesFacts
 {
     public float MeX, MeZ;
@@ -606,6 +615,7 @@ public sealed class PlacesFacts
     public List<PlaceStationFact> Stations = new List<PlaceStationFact>();
     public List<PlaceOreFact> Ores = new List<PlaceOreFact>();
     public List<PlaceWaterFact> Waters = new List<PlaceWaterFact>();
+    public List<PlaceWarpFact> Warps = new List<PlaceWarpFact>();
     public List<PlaceBossFact> Bosses = new List<PlaceBossFact>();
 
     public static PlacesFacts WithChestLines(PlacesFacts src, List<PlaceLine> chestLines)
@@ -631,6 +641,7 @@ public sealed class PlacesFacts
             Ores = s.Ores,
             Waters = s.Waters,
             Bosses = s.Bosses,
+            Warps = s.Warps,
         };
     }
 }
@@ -789,6 +800,9 @@ public sealed class ReportWorldFacts
 
 public static class AIReportWorld
 {
+    private static string TacticField(CanDoCoreFacts c)
+        => c.Tactic != null && c.Tactic.Count > 0 ? "\"tactic\":" + PrecisionTacticJson.CodeArray(c.Tactic) + "," : "";
+
     public const int SideV = 5;
 
     public static bool FarmHasWork(FarmFacts f) => f != null && f.CanFarm;
@@ -1346,6 +1360,20 @@ public static class AIReportWorld
                 });
             }
         }
+        foreach (var w in p.Warps)
+        {
+            string status = w.State == WarpStateKind.Active ? "활성"
+                : w.State == WarpStateKind.UnlockReady ? "미해금"
+                : w.State == WarpStateKind.CoreLocked ? "미해금, 다른 워프 지점이 활성화되면 열림"
+                : $"충전 중 약 {Math.Max(1, AIWarpRules.ChargeFull - w.Amount)}초 남음";
+            lines.Add(new PlaceLine
+            {
+                Group = "other", Sub = "warp", Key = AIPlaces.ObjectId("warp", w.Id, w.X, w.Y),
+                Dist = D(w.X, w.Y), FormatKind = PlaceLine.FmtWarp,
+                FmtExtra = string.IsNullOrEmpty(w.Location) ? status : status + ", " + w.Location,
+                FmtSeenUnix = w.State == WarpStateKind.Active ? 0 : w.SeenUnix, FmtNowUnix = nowUnix
+            });
+        }
         if (p.Bosses != null)
         {
             foreach (var b in p.Bosses)
@@ -1414,6 +1442,7 @@ public static class AIReportWorld
             case PlaceLine.FmtWater: return $"water:{l.FmtX},{l.FmtY} 아는 물, {AIFmt.F(l.Dist, 0)}칸";
             case PlaceLine.FmtStation: return $"{l.Key} 제작대, {AIFmt.F(l.Dist, 0)}칸{(l.FmtInMain ? ", 기지 안" : "")}{ago}";
             case PlaceLine.FmtPot: return $"{l.Key} 요리 솥, {AIFmt.F(l.Dist, 0)}칸{(l.FmtInMain ? ", 기지 안" : "")}{(l.FmtExtra == null ? "" : ", " + l.FmtExtra)}{ago}";
+            case PlaceLine.FmtWarp: return $"{l.Key} 워프({l.FmtExtra}), {AIFmt.F(l.Dist, 0)}칸{ago}";
             case PlaceLine.FmtBoss: return $"{l.Key} 보스, {AIFmt.F(l.Dist, 0)}칸{ago}";
             default: return l.Text;
         }
@@ -1658,6 +1687,7 @@ public static class AIReportWorld
             sb.Append("],");
         }
         sb.Append('"').Append(AIGoalKinds.Of(GoalKind.Grave).WireName).Append("\":").Append(canRecoverGrave ? "true," : "false,");
+        sb.Append(TacticField(c));
         sb.Append('"').Append(AIGoalKinds.Of(GoalKind.Sleep).WireName).Append("\":").Append(c.CanSleep ? "true}" : "false}");
         return sb.ToString();
     }
@@ -1820,6 +1850,7 @@ public static class AIReportWorld
             + $"\"{AIGoalKinds.Of(GoalKind.Smelt).WireName}\":{smeltJson},"
             + $"\"{AIGoalKinds.Of(GoalKind.Hunt).WireName}\":[{string.Join(",", huntParts)}],"
             + $"\"{AIGoalKinds.Of(GoalKind.Grave).WireName}\":{(canRecoverGrave ? "true" : "false")},"
+            + TacticField(c)
             + $"\"{AIGoalKinds.Of(GoalKind.Sleep).WireName}\":{(c.CanSleep ? "true" : "false")}"
             + "},";
     }

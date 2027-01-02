@@ -239,6 +239,8 @@ public class CombatScriptParams : StepScriptParams
     // line shut — an enemy counts while it targets me or did / hit me this recently; 결함 2 after an escape the script keeps the member
     // while the fight lingers with nobody targeting me, at most this long
     public float RangedClearPad = 1.5f, RangedMemorySeconds = 10f;
+    public float RangedFlightSenseMaxTiles = 36f;
+    public float RangedWalkAvoidRangedTiles = 8f;
     public float EscapeQuietSeconds = 5f;
     public float RangedWalkLook = 1.5f;                 // 검수 4 S14: the walk away from a ranged enemy looks this far ahead for another enemy's zone
     // ace247e3 실기 결함 1 (6 downs: the Shaman's shot 74~82 + Burning 2~3 ticks = 26~39; the × 1.25 of e96808fd added 21): a ranged
@@ -366,6 +368,7 @@ public struct CombatHitTime
 // NotYet: no enemy that targets me (only one after the host or a mate, one that has not turned to me yet, or a fight that
 // began with a hit and no enemy read) — nothing is taken now and nothing is released; the hook looks again at an event.
 public enum CombatSafety { Ok, NotYet, ManyThreats, Unsupported, UnknownKind }
+public enum CannotFleeKind { None, NoPath, FastChaser, NoGain }
 
 // What one threat enemy attacks with: its kind's components (read once per kind), the game facts' record of the kind, and
 // this entity's own melee switch.
@@ -582,6 +585,7 @@ public sealed class CombatScriptState : StepScriptState
     public bool FleeByNoDamage;
     public bool FleeByStuck;
     public bool FleeByBoss;
+    public bool FleeByBossDisengage;
     public readonly HashSet<CombatEntityKey> BaseFoes = new HashSet<CombatEntityKey>();
     public bool BaseFight;
     public bool BareHand;
@@ -593,6 +597,7 @@ public sealed class CombatScriptState : StepScriptState
     public CombatFlightPlan FleePlanned;
     // General cannot-flee latch for the current fight (cleared on a new fight number, and early-reopened when a valid route opens).
     public float CannotFleeUntil = -1f; public string CannotFleeWhy = "";
+    public CannotFleeKind CannotFleeKind;
     public int CannotFleeFightN = -1;
     public int CannotFleeCount;
     public int CannotFleeRetryTries;
@@ -602,10 +607,20 @@ public sealed class CombatScriptState : StepScriptState
     public bool CannotFlee(float now) => now < CannotFleeUntil;
     public bool IsSafeCombat(float now, CombatScriptParams P)
         => CannotFlee(now) && !BaseFight && !BossAllowed && !GuardOnly && HitsICanTakeNow != int.MaxValue && HitsICanTakeNow <= P.EscapeMaxHitsToLeave;
-    public void LatchCannotFlee(string why, float now, CombatScriptParams P, float meX = 0f, float meY = 0f)
+    public void LatchCannotFlee(string why, float now, CombatScriptParams P, float meX = 0f, float meY = 0f, CannotFleeKind kind = CannotFleeKind.None)
     {
         CannotFleeUntil = now + P.CannotFleeHoldSeconds;
         CannotFleeWhy = why ?? "";
+        if (kind == CannotFleeKind.None && CannotFleeWhy.Length > 0)
+        {
+            switch (CannotFleeWhy[0])
+            {
+                case '①': kind = CannotFleeKind.NoPath; break;
+                case '②': kind = CannotFleeKind.FastChaser; break;
+                case '③': kind = CannotFleeKind.NoGain; break;
+            }
+        }
+        CannotFleeKind = kind;
         CannotFleeFightN = FightN;
         CannotFleeFromX = meX;
         CannotFleeFromY = meY;
@@ -619,6 +634,7 @@ public sealed class CombatScriptState : StepScriptState
     {
         CannotFleeUntil = -1f;
         CannotFleeWhy = "";
+        CannotFleeKind = CannotFleeKind.None;
         CannotFleeFightN = -1;
         CannotFleeRetryTries = 0;
         CannotFleeLastProbeX = 0f;
@@ -627,6 +643,7 @@ public sealed class CombatScriptState : StepScriptState
     }
     public bool CanProbeCannotFleeReopen(float meX, float meY, float now, CombatScriptParams P)
     {
+        if (CannotFleeKind == CannotFleeKind.NoGain) return false;
         if (!CannotFlee(now) || CannotFleeFightN != FightN) return false;
         if (now - CannotFleeProbeAt < P.CannotFleeReopenSeconds) return false;
         float dx = meX - CannotFleeFromX, dy = meY - CannotFleeFromY;
@@ -635,6 +652,7 @@ public sealed class CombatScriptState : StepScriptState
     public void NoteCannotFleeProbe(float now) => CannotFleeProbeAt = now;
     public bool CanProbeDangerFleeReopen(float meX, float meY, float now, CombatScriptParams P)
     {
+        if (CannotFleeKind == CannotFleeKind.NoGain) return false;
         if (!CannotFlee(now) || CannotFleeFightN != FightN) return false;
         float dx = meX - CannotFleeLastProbeX, dy = meY - CannotFleeLastProbeY;
         if (dx * dx + dy * dy >= P.CannotFleeReopenMoveTiles * P.CannotFleeReopenMoveTiles
@@ -687,6 +705,7 @@ public sealed class CombatScriptState : StepScriptState
     public bool RetreatToEnd;            // 3.5.1-6: this flight walks to the retreat point (the 3 s aggro end does not end it)
     public bool BossFlee;                // 3.5.1-7: the fight was taken to run away from a boss
     public bool EndedByEscape;           // 3.5.1-6: the last stretch ended by an escape (the fight goes on for the round line)
+    public bool EscapeQuietDone;
     public string EscapeWhy = "";        // reason recorded when the stretch ended via EscapeEnd
     public float EscapedAt = -999f;      // TPC 실기 결함 2: when it ended (the quiet after it)
     public int LeaveHelds, FleeRetries, BossFlees;   // the round line: leaveHeld= fleeRetry= bossFlee=
@@ -708,6 +727,7 @@ public sealed class CombatScriptState : StepScriptState
     public float ShiftSeenSince = -1f, ShiftAt = -1f; public int CategoryShifts, DownShifts;
     public bool ShiftDeferredByDodge;
     public bool EscapedByHealth;
+    public bool EscapedByBossRetreat;
     public bool IsFleeingNow => Fleeing || FleeOrder || FleeRetry;
     public void ClearFleeReasons()
     {
@@ -720,6 +740,7 @@ public sealed class CombatScriptState : StepScriptState
         FleeByNoDamage = false;
         FleeByStuck = false;
         FleeByBoss = false;
+        FleeByBossDisengage = false;
     }
 
     // Latches a non-boss foe seen inside the main base for this fight.
@@ -863,6 +884,7 @@ public sealed class CombatScriptState : StepScriptState
         MyHitSum = 0; MyHitN = 0; EngageRule = ""; RetreatRule = ""; LeaveRule = ""; RetreatSaid = -1; HeldBackSaid = false; EngageNoted = false; HpAtFight = -1;
         EngageNoteKey = ""; EngageSeq = 0; EngageAt = -1f; EngageHits0 = 0; EngageKilledAt = -1f; EscapeHp = -1; EscapeHits = -1; EngageRetreatRule = ""; EngageLeaveRule = "";
         FleeOrder = false; Fleeing = false; RespawnEvacuate = false; FleeWhy = ""; FleePlanned = null; EscapedByHealth = false; ShiftDeferredByDodge = false; ClearFleeReasons();
+        EscapedByBossRetreat = false;
         BaseFoes.Clear(); BaseFight = false; BareHand = false;
         InstantPotionEating = false; LastInstantPotionAteAt = -99f;
         FightHasHpFrac = false; FightHpFrac = 1f; FightHasPotionCount = false; FightInstantPotionsLeft = 0; FightHasReadyInstantPotion = false; FightDownedAllies = 0;
@@ -877,6 +899,7 @@ public sealed class CombatScriptState : StepScriptState
         StallSteps = 0;
         CommitBody.Reset(); CommitCharges0 = -1; CommitCharges = -1; PunishSwings = 0; OffWindowSwings = 0;
         LeaveCheckAt = -999f; LeaveObserveAt = -999f; LeaveAsk = false; LeaveTaken = false; ReleaseEmergency = false; FleeRetry = false; FleeRetryAt = -999f; FleeRetryTries = 0; FleeRetryHasProbe = false; FleeRetryProbeX = 0f; FleeRetryProbeY = 0f; HasLastStagedEscape = false; LastStagedFromX = 0; LastStagedFromY = 0; LastStagedAt = -999f; JumpKeepingAway = false; HoldRetryAt = -999f; HoldRetryTries = 0; RetreatToEnd = false; BossFlee = false; EndedByEscape = false; EscapeWhy = "";
+        EscapeQuietDone = false;
         LeaveHelds = 0; FleeRetries = 0; BossFlees = 0;
         Dodging = false; Jumps = 0; JumpHits = 0; JumpForced = 0; JumpKeepAways = 0; JumpRelocations = 0; RangeShots = 0; RangeHits = 0; RangeDodges = 0; RangeForced = 0; RangeRecTicks.Clear(); PendingRangeRecHits.Clear();
         RangedSlot = -1; Ranged = false; RangedLast = false; RangedFirst = false; RangedKiteOnly = false; SwitchBacks = 0; HitsICanTakeNow = int.MaxValue; LastOneHit = 0; LineShutFor = 0f; MeleeWhy = ""; SwapAt = -99f; RangedWhy = ""; RangedRecoil = 0f; Shots = 0; ShotHits = 0; ShotStopped = 0; ShotLost = 0; ShotOther = 0; ShotUnread = 0; ShotsLineShut = 0; Wields = 0; Fire.Reset();
@@ -890,10 +913,12 @@ public sealed class CombatScriptState : StepScriptState
 
     public void TakeOver(float now)
     {
+        EscapeQuietDone = false;
         InCharge = true; Waiting = false; Starts++;
         if (!NoThreatOnly)
         {
             EndedByEscape = false; EscapeWhy = ""; EscapeHp = -1; EscapeHits = -1;
+            EscapedByBossRetreat = false;
         }
         if (SafetyHeld) { SafetyHeld = false; Retakes++; Count("retake"); }
         CommitBody.ClearTransient();   // review-2d1a 좋음-3: the charge body starts its moves over at a (re)take; its counts stay (H15)
@@ -985,6 +1010,8 @@ public sealed class CombatScriptState : StepScriptState
     // hook frame observes again (a new take, which judges the leave first); the Released(Escaped) event is sent as before.
     public void EscapeEnd(float now, string why = "", int hp = -1, int hits = -1)
     {
+        EscapeQuietDone = false;
+        EscapedByBossRetreat = BossFlee || FleeByBoss;
         EscapedByHealth = FleeHealth;
         InCharge = false; Released = false; Waiting = false; SafetyHeld = false; HoldNoStrike = false;
         FleeOrder = false; Fleeing = false; RespawnEvacuate = false; FleeRetry = false; LeaveTaken = false; RetreatToEnd = false; BossFlee = false; RangedKiteOnly = false;
@@ -998,6 +1025,12 @@ public sealed class CombatScriptState : StepScriptState
         BossAllowed = false; BossAllowNoGrace = false; BossAllowGraceUntil = -1f; BossAllowedId = -1; SuppressAssistEndBossId = -1;
         ObserveOwed = true; LeaveAsk = true; EndedByEscape = true; EscapeWhy = why ?? ""; EscapedAt = now; EscapeHp = hp; EscapeHits = hits;
         Count("escapeEnd");
+    }
+
+    public void FinishEscapeQuiet()
+    {
+        EscapeQuietDone = true;
+        if (Waiting) ObserveOwed = true;
     }
 
     // Starts or resets the engage clock and initial threat snapshot for an attack takeover or fight-on resume.
@@ -1362,13 +1395,13 @@ public static class AICombatScript
             if (ob.Safety == CombatSafety.NotYet)
             {
                 st.OkSince = -1f;
-                if (EscapeQuiet(st, i.Now, P))
+                if (EscapeQuiet(st, i.Now, P) && !st.EscapedByBossRetreat)
                 {
                     st.Waiting = true; st.WaitWhy = ob.SafetyWhy ?? ""; o.Waiting = true; o.Note = st.WaitWhy;
                     o.Handled = true;
                     return o;
                 }
-                if (i.HurtNow && !i.NoThreatCooling)
+                if (i.HurtNow && !i.NoThreatCooling && !st.EscapedByBossRetreat)
                 {
                     st.NoThreatOnly = true; st.NoThreatPromoting = false; st.Waiting = false; st.WaitWhy = "";
                     st.TakeOver(i.Now);
@@ -1638,12 +1671,18 @@ public static class AICombatScript
     // 검수 1 I2: the third flight's retreat holds for the flight tried again too (its flight, when it starts, walks to the retreat point)
     public static bool LeaveRetreat(bool third, CombatHandAnswer ans) => third && (ans == CombatHandAnswer.Flee || ans == CombatHandAnswer.FleeRetry);
 
-    // After an escape, hold the brain tick for EscapeQuietSeconds while no enemy targets this character.
-    public static bool EscapeQuiet(CombatScriptState st, float now, CombatScriptParams P) => st != null && st.EndedByEscape && now - st.EscapedAt < P.EscapeQuietSeconds;
+    // Allow time for a post-escape meal, up to EscapeQuietSeconds.
+    public static bool EscapeQuiet(CombatScriptState st, float now, CombatScriptParams P) => st != null && st.EndedByEscape && !st.EscapeQuietDone && now - st.EscapedAt < P.EscapeQuietSeconds;
+    public static bool ShouldFinishEscapeQuiet(CombatScriptState st, float now, bool quietEatChecked, bool eatRunning, CombatScriptParams P)
+    {
+        if (!EscapeQuiet(st, now, P) || eatRunning) return false;
+        if (st.EscapedByHealth) return quietEatChecked;
+        return true;
+    }
     // e96808fd 실기 결함 2: an enemy that hit me within HitTargetsMeSeconds targets me (whatever its target fields say)
     public static bool HitTargetsMe(bool read, float hitMeAgo, CombatScriptParams P) => read || hitMeAgo >= 0f && hitMeAgo <= P.HitTargetsMeSeconds;
     // Keep the same quiet interval after an escape even if combat mode has ended.
-    public static bool QuietAfterFight(CombatScriptState st, bool fightOn, float now, CombatScriptParams P) => !fightOn && EscapeQuiet(st, now, P);
+    public static bool QuietAfterFight(CombatScriptState st, bool fightOn, float now, CombatScriptParams P) => !fightOn && st != null && !st.EscapedByBossRetreat && EscapeQuiet(st, now, P);
 
     // 검수 4 S15: in that quiet after a HEALTH flight's escape the script may eat once (the no-waste food rule; eatenFor: the escape time
     // an eat was already tried for)
@@ -1676,6 +1715,7 @@ public static class AICombatScript
     public static bool HoldRetryDue(CombatScriptState st, float now, CombatScriptParams P)
     {
         if (st == null || !st.HoldNoStrike || !(!st.HasArm || st.Category == CombatFightCategory.Jump)) return false;
+        if (st.CannotFleeKind == CannotFleeKind.NoGain && st.CannotFlee(now)) return false;
         if (st.HoldRetryTries == 0) return !st.CannotFlee(now);
         return now - st.HoldRetryAt >= FleeRetryGap(st.HoldRetryTries - 1, P) - 1e-4f;
     }

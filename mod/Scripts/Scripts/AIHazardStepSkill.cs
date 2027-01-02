@@ -231,16 +231,17 @@ public sealed class HazardStepSkill : AISkill
 
         // Shared immediate dodge (live projectiles + nearby attack tells) across all non-boss modes.
         bool immDodge = AIBrain.EvaluateNonCombatImmediateDodge(server, player, sense, now, out var immOut, out _);
+        bool activeImmDodge = immDodge && !AIHazardStep.IsPassiveProjectileHold(in immOut);
 
         if (_projDodgeMode)
         {
-            if (immDodge)
+            if (activeImmDodge)
             {
                 _passByClearSince = -1f;
                 if (now - _passByStartAt < AIHazardStep.ProjDodgeMaxSeconds)
                     return ImmediateDodgeInput(server, player, sense, now, immOut);
             }
-            else
+            else if (!immDodge)
             {
                 if (_passByClearSince < 0f) _passByClearSince = now;
                 if (now - _passByClearSince < 0.20f) return BodyInput.Idle;
@@ -253,13 +254,13 @@ public sealed class HazardStepSkill : AISkill
 
         if (_tellStepMode)
         {
-            if (immDodge)
+            if (activeImmDodge)
             {
                 _passByClearSince = -1f;
                 if (now - _passByStartAt < 2.5f)
                     return ImmediateDodgeInput(server, player, sense, now, immOut);
             }
-            else
+            else if (!immDodge)
             {
                 if (_passByClearSince < 0f) _passByClearSince = now;
                 if (now - _passByClearSince < 0.20f) return BodyInput.Idle;
@@ -272,7 +273,7 @@ public sealed class HazardStepSkill : AISkill
 
         if (_contHazardMode)
         {
-            if (immDodge)
+            if (activeImmDodge)
             {
                 _passByClearSince = -1f;
                 _contProgressPos = sense.Me.xz;
@@ -330,7 +331,7 @@ public sealed class HazardStepSkill : AISkill
             if (math.lengthsq(want) > 1e-6f)
             {
                 var cg = AICombatSense.Ground(server, player, sense, now);
-                if (!TryPickContHazardStepDir(server, ctr, cg, sense.Me, meTileNow, want, P.StepLook, out float2 safeDir))
+                if (!TryPickContHazardStepDir(server, player, now, ctr, cg, sense.Me, meTileNow, want, P.StepLook, out float2 safeDir))
                 {
                     AIBrain.SetNonCombatContHazardRetry(now + AIHazardStep.ContHazardBoxedRetrySeconds);
                     float movedAllHaz = math.distance(sense.Me.xz, _passByStartPos.xz);
@@ -356,7 +357,7 @@ public sealed class HazardStepSkill : AISkill
                 if (AIBrain.Goal.kind == GoalKind.None) AIBrain.NoteNoneReobserveAfterCombat();
                 return Finish(SkillStatus.Done, $"원거리 사선 이탈 종료(cap, 이동 {AIFmt.F(movedCap, 1)}칸)");
             }
-            if (immDodge)
+            if (activeImmDodge)
             {
                 _passByClearSince = -1f;
                 _rangedProgressPos = sense.Me.xz;
@@ -442,7 +443,7 @@ public sealed class HazardStepSkill : AISkill
             return rbi;
         }
 
-        if (immDodge)
+        if (activeImmDodge)
             return ImmediateDodgeInput(server, player, sense, now, immOut);
 
         if (_nth.Stage == NoThreatStage.StepOff)
@@ -559,7 +560,7 @@ public sealed class HazardStepSkill : AISkill
         ResetEat();
     }
 
-    private static bool TryPickContHazardStepDir(World server, AITileReader tr, CombatGround g, float3 me, int2 meTile, float2 want, float stepLook, out float2 dir)
+    private static bool TryPickContHazardStepDir(World server, Entity player, float now, AITileReader tr, CombatGround g, float3 me, int2 meTile, float2 want, float stepLook, out float2 dir)
     {
         dir = float2.zero;
         int altCount = AICombatScript.AltTurnsDeg.Length;
@@ -572,9 +573,11 @@ public sealed class HazardStepSkill : AISkill
             if (nxt.x == meTile.x && nxt.y == meTile.y)
                 nxt = new int2(meTile.x + (int)math.round(rx), meTile.y + (int)math.round(ry));
             if (g != null && g.Built && !g.IsOpen(nxt.x, nxt.y)) continue;
-            if (!AIContinuousHazard.IsTileHazardous(server, tr, nxt.x, nxt.y))
+            var candidate = new float2(rx, ry);
+            if (!AIContinuousHazard.IsTileHazardous(server, tr, nxt.x, nxt.y)
+                && math.lengthsq(AIBrain.FilterNonCombatProjectileMove(server, player, candidate, now)) > 1e-6f)
             {
-                dir = new float2(rx, ry);
+                dir = candidate;
                 return true;
             }
         }

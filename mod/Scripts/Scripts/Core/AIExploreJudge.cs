@@ -132,8 +132,16 @@ public static class AIExploreJudge
         List<Dig> _digs; int _digsKey = int.MinValue; bool _digsWithFill;
         readonly Dictionary<long, ExitVerdict> _exits = new Dictionary<long, ExitVerdict>();
 
-        internal Look(AITravelRules.Cell at, sbyte[] st, int radius, bool forceNothingNew = false)
+        private readonly sbyte[] _water;
+        private readonly bool _hasBoat;
+        public bool WaterFront { get; private set; }
+        public AITravelRules.Cell WaterEnd { get; private set; }
+        private bool Water(int i) => _water != null && _water[i] > 0;
+        private bool Open(int i) => _st[i] == 1 || Water(i);
+
+        internal Look(AITravelRules.Cell at, sbyte[] st, int radius, bool forceNothingNew = false, sbyte[] water = null, bool hasBoat = false)
         {
+            _water = water; _hasBoat = hasBoat;
             At = at; W = radius * 2 + 1; Ox = at.X - radius; Oy = at.Y - radius; _st = st; _forceNothingNew = forceNothingNew;
             int n = W * W;
             _walk = new short[n];
@@ -142,6 +150,12 @@ public static class AIExploreJudge
             Walk = Flood(start, null, int.MaxValue, out int tail, out bool complete);
             for (int i = 0; i < tail; i++) _walk[_queue[i]] = (short)Math.Min(_dist[_queue[i]], short.MaxValue);
             Reached = tail; WalkComplete = complete;
+            if (_water != null && !_forceNothingNew)
+                for (int i = 0; i < tail; i++)
+                {
+                    int q = _queue[i];
+                    if (q != start && Water(q) && Frontier(q)) { WaterFront = true; WaterEnd = CellOf(q); break; }
+                }
         }
 
         int Idx(AITravelRules.Cell c) { int x = c.X - Ox, y = c.Y - Oy; return x < 0 || y < 0 || x >= W || y >= W ? -1 : y * W + x; }
@@ -174,7 +188,7 @@ public static class AIExploreJudge
                 for (int k = 0; k < 4; k++)
                 {
                     int nb = k == 0 ? (x < W - 1 ? i + 1 : -1) : k == 1 ? (x > 0 ? i - 1 : -1) : k == 2 ? (y < W - 1 ? i + W : -1) : (y > 0 ? i - W : -1);
-                    if (nb < 0 || _st[nb] != 1 || _mark[nb] == stamp || forbidden != null && forbidden(nb)) continue;
+                    if (nb < 0 || !Open(nb) || Water(nb) && !Water(i) && !_hasBoat && _water[nb] != 2 || _mark[nb] == stamp || forbidden != null && forbidden(nb)) continue;
                     if (d >= maxSteps) { complete = false; continue; }
                     _mark[nb] = stamp; _dist[nb] = d + 1; _queue[tail++] = nb;
                 }
@@ -184,7 +198,7 @@ public static class AIExploreJudge
             for (int qi = 0; qi < tail; qi++)
             {
                 int i = _queue[qi];
-                if (_st[i] != 1) continue;   // the start itself may be a cell held as blocked (standing on an object's cell)
+                if (!Open(i)) continue;   // the start itself may be a cell held as blocked (standing on an object's cell)
                 if (Frontier(i)) { v.New = true; v.Steps = _dist[i]; v.Cell = CellOf(i); break; }
             }
             v.Capped = !v.New && !complete;
@@ -202,7 +216,7 @@ public static class AIExploreJudge
         public ExitVerdict Exit(AITravelRules.Cell gate, Func<AITravelRules.Cell, bool> forbidden, int areaKey = 0)
         {
             int g = Idx(gate);
-            if (g < 0 || _st[g] != 1) return new ExitVerdict();
+            if (g < 0 || !Open(g)) return new ExitVerdict();
             long key = ((long)areaKey << 32) | (uint)g;
             if (_exits.TryGetValue(key, out var v)) return v;
             v = Flood(g, forbidden == null ? (Func<int, bool>)null : i => i != g && forbidden(CellOf(i)), int.MaxValue, out _, out _);
@@ -290,6 +304,19 @@ public static class AIExploreJudge
                             if (step.IsFill)
                             {
                                 if (fillCaps == null) continue;
+                                if (step.Kind == DigStepKind.FillWater)
+                                {
+                                    var t = CellOf(nb);
+                                    if (!AIFillCross.Fillable(fillCaps, FillKind.Water, t.X, t.Y)) continue;
+                                    if (fillCaps.HasBagBoat || fillCaps.RidingBoat || fillCaps.IsSeaWater?.Invoke(t.X, t.Y) == true)
+                                    {
+                                        int count = 0, parent = i;
+                                        while (count < fillCaps.RemainingSeaFillBudget && parent != start && _st[parent] == 0
+                                            && steps.TryGetValue(parent, out var prevStep) && prevStep.Kind == DigStepKind.FillWater)
+                                        { count++; parent = _prev[parent]; }
+                                        if (count >= fillCaps.RemainingSeaFillBudget) continue;
+                                    }
+                                }
                                 int nnw = (fpack & 0xF) + (step.Kind == DigStepKind.FillWater ? 1 : 0);
                                 int nnp = ((fpack >> 4) & 0xF) + (step.Kind == DigStepKind.FillPit ? 1 : 0);
                                 int nnl = ((fpack >> 8) & 0xF) + (step.Kind == DigStepKind.FillLava ? 1 : 0);
@@ -362,12 +389,12 @@ public static class AIExploreJudge
         }
     }
 
-    public static Look LookFrom(AITravelRules.Cell at, ObservedGrid grid, int radius = Radius, bool forceNothingNew = false)
+    public static Look LookFrom(AITravelRules.Cell at, ObservedGrid grid, int radius = Radius, bool forceNothingNew = false, sbyte[] water = null, bool hasBoat = false)
     {
         int W = radius * 2 + 1;
         var st = new sbyte[W * W];
         grid.Fill(at.X - radius, at.Y - radius, W, st);
-        return new Look(at, st, radius, forceNothingNew);
+        return new Look(at, st, radius, forceNothingNew, water, hasBoat);
     }
     // The same from per-cell answers (tests, small maps): state 1 walkable / 0 blocked / -1 never observed.
     public static Look LookFrom(AITravelRules.Cell at, Func<AITravelRules.Cell, int> state, int radius = Radius, bool forceNothingNew = false)

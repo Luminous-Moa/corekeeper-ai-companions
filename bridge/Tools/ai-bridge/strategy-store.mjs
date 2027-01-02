@@ -750,18 +750,19 @@ export function createStrategyStore({ root }) {
   }
 
   function filterConsumedWatchEvents(world, member, obs) {
-    if (!obs || !Array.isArray(obs.watchEvents) || !obs.watchEvents.length) {
-      return { obs, verified: true };
-    }
+    if (!obs || !Array.isArray(obs.watchEvents)) return { obs, verified: true };
     const ens = ensureDurableState(world, member);
-    if (!ens.ok) return { obs, verified: false };
+    // An empty snapshot is safe to deliver, but its nextSeq must be checked again before reuse.
+    if (!ens.ok) return { obs, verified: obs.watchEvents.length === 0, seqUnverified: true };
     const cwp = normalizeConsumedWatchPending(ens.state?.consumed_watch_pending);
     if (!cwp || cwp.epoch !== (typeof obs.epoch === 'string' ? obs.epoch : '')) {
       return { obs, verified: true };
     }
-    const filtered = obs.watchEvents.filter((e) => e.seq > cwp.seq);
-    if (filtered.length === obs.watchEvents.length) return { obs, verified: true };
-    return { obs: { ...obs, watchEvents: filtered }, verified: true };
+    // A crash can leave STATE_FILE ahead of PENDING_FILE, even when no watch buckets remain.
+    const nextSeq = Math.max(obs.nextSeq, cwp.seq);
+    const watchEvents = obs.watchEvents.filter((e) => e.seq > cwp.seq);
+    if (nextSeq === obs.nextSeq && watchEvents.length === obs.watchEvents.length) return { obs, verified: true };
+    return { obs: { ...obs, nextSeq, watchEvents }, verified: true };
   }
 
   function bufferUnflushed(pk, {
@@ -787,7 +788,7 @@ export function createStrategyStore({ root }) {
       let verified = !unverifiedWatchFilter.has(pk);
       if (!verified) {
         const fRes = filterConsumedWatchEvents(world, member, cached);
-        if (fRes.verified) {
+        if (fRes.verified && !fRes.seqUnverified) {
           verified = true;
           unverifiedWatchFilter.delete(pk);
           if (fRes.obs !== cached) {
@@ -887,7 +888,7 @@ export function createStrategyStore({ root }) {
     rawObs.nextSeq = nextSeq;
     const fRes = filterConsumedWatchEvents(world, member, rawObs);
     const baseObs = fRes.obs;
-    const verified = fRes.verified;
+    const verified = fRes.verified && !fRes.seqUnverified;
     const bufferedBatches = unflushedPending.get(pk);
     if (bufferedBatches?.length) {
       const merged = structuredClone(baseObs);
@@ -1072,6 +1073,12 @@ export function createStrategyStore({ root }) {
     const res = loadPendingObsDetailed(world, member);
     if (!res.ok) return { ok: false, error: res.error, detail: res.detail, obsNow: loadPendingObs(world, member), takenMaxSeq: 0 };
     const filtered = filterConsumedWatchEvents(world, member, res.obs);
+    if (!filtered.verified) {
+      return {
+        ok: false, error: 'store_read', detail: `${STATE_FILE}: watch_filter_unverified`,
+        obsNow: filtered.obs, takenMaxSeq: 0,
+      };
+    }
     const obsNow = filtered.obs;
     const takenMaxSeq = obsNow.nextSeq;
     activeTakenSeq.set(pk, takenMaxSeq);

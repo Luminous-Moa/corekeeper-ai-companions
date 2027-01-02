@@ -21,19 +21,25 @@ internal static class AIDestGlobalPath
         public bool MovingTarget;
         public long ZonesHash;
         public int SeenAt;
-        public int MapRevAt;
+        public int WalkOpenRevAt, WalkChangedRevAt;
+        public float ReadyAt;
+        public bool ExemptNearDest;
         public DestGlobalLook Look;
+        public readonly List<(int x, int y)> Stands = new List<(int x, int y)>();
         public float LookAt = -99f;
         public int LookFrames;
         public double LookMs;
         public float WaitStartAt = -99f;
         public int WaitGoalRev = -1;
         public DestGlobalKind ReadyKind;
+        public int ZoneShutSpotId = -1;
         public int2 ReadyEnd;
         public int ReadySteps = -1;
         public float ReadyFrontierDist = float.MaxValue;
         public float ReadyStartDist;
         public List<int2> ReadyRoute;
+        public List<bool> ReadyModes;
+        public bool HasBoat, RidingBoat;
         public float NextCooldownExpiry = float.MaxValue;
         public float ErrorAt = -99f;
         public string RunningKey = "";
@@ -71,6 +77,7 @@ internal static class AIDestGlobalPath
     {
         if (slot == null) return;
         slot.ReadyKind = DestGlobalKind.None;
+        slot.ZoneShutSpotId = -1;
         slot.ReadyEnd = default;
         slot.ReadySteps = -1;
         slot.ReadyFrontierDist = float.MaxValue;
@@ -124,16 +131,22 @@ internal static class AIDestGlobalPath
             CancelLook(slot);
             return false;
         }
-        int2 me = AIEdge.StandTile(server, AIBody.Pos(server, player));
-        var zones = Zones(server, player, slot.Target, slot.AvoidFled, slot.ExemptAvoid);
+        int2 me = AIBoat.StandTile(server, player);
+        var policy = AIWayLayer.Memory.ResolveGoalFledPolicy(server, player, AIBrain.Goal.kind, AIBrain.DestApproachOn);
+        var fledZones = policy.avoidFled ? TunnelSkill.ExtraAvoidZonesForPolicy(server, player, slot.Target,
+            policy.exemptNearDest, policy.allyX, policy.allyY) : null;
+        var zones = TunnelSkill.MergeAvoidZones(slot.ExemptAvoid ? null : AIWalkStep.AvoidZonesFor?.Invoke(), fledZones);
         long zHash = AITravelRules.AvoidZonesHash(zones);
         if (DestGlobalRules.ShouldCancelSearch(
             slot.GoalRev, AIGoals.GoalRevision,
-            slot.Target.x, slot.Target.y, slot.Target.x, slot.Target.y, slot.MovingTarget,
+            slot.Target.x, slot.Target.y,
+            policy.hasAllyPos ? (int)math.round(policy.allyX) : slot.Target.x,
+            policy.hasAllyPos ? (int)math.round(policy.allyY) : slot.Target.y, slot.MovingTarget,
             slot.ZonesHash, zHash,
             slot.ExemptAvoid, slot.ExemptAvoid,
-            slot.AvoidFled, slot.AvoidFled,
-            slot.StartAt.x, slot.StartAt.y, me.x, me.y))
+            slot.AvoidFled, policy.avoidFled, slot.ExemptNearDest, policy.exemptNearDest,
+            slot.StartAt.x, slot.StartAt.y, me.x, me.y, true,
+            slot.HasBoat, AIBoat.HasAnyBoatOption(server, player), slot.RidingBoat, AIBoat.IsRiding(server, player)))
         {
             CancelLook(slot);
             return false;
@@ -165,23 +178,27 @@ internal static class AIDestGlobalPath
                     if (kind == DestGlobalKind.Direct || kind == DestGlobalKind.Frontier)
                     {
                         route = look.Route(look.EndTile.x, look.EndTile.y);
+                        slot.ReadyModes = look.RouteOnBoat;
                         if (route == null || route.Count == 0)
                             kind = look.ZoneShut ? DestGlobalKind.ZoneShut : DestGlobalKind.NoWay;
                     }
                     slot.ReadyKind = kind;
+                    slot.ReadyAt = now;
+                    slot.ZoneShutSpotId = kind == DestGlobalKind.ZoneShut ? look.ZoneShutSpotId : -1;
                     slot.ReadyEnd = new int2(look.EndTile.x, look.EndTile.y);
                     slot.ReadySteps = kind == DestGlobalKind.Direct || kind == DestGlobalKind.Frontier ? look.Steps : -1;
                     slot.ReadyFrontierDist = kind == DestGlobalKind.Frontier ? look.FrontierDist : (kind == DestGlobalKind.Direct ? 0f : float.MaxValue);
                     slot.ReadyStartDist = look.StartDist;
                     slot.ReadyRoute = route;
                     slot.WaitStartAt = -99f;
-                    slot.NextCooldownExpiry = kind == DestGlobalKind.NoWay
-                        ? DestGlobalRules.EarliestExpiry(now, slot.FailedFrontiers, slot.FailedDirects)
+                    slot.NextCooldownExpiry = kind == DestGlobalKind.NoWay || kind == DestGlobalKind.ZoneShut
+                        ? DestGlobalRules.EarliestExpiry(slot.LookAt, slot.FailedFrontiers, slot.FailedDirects)
                         : float.MaxValue;
                     int tiles = look.Tiles;
+                    bool capped = look.Capped;
                     look.Release();
                     float destDist = kind == DestGlobalKind.Direct ? 0f : (kind == DestGlobalKind.Frontier ? slot.ReadyFrontierDist : slot.ReadyStartDist);
-                    AIPlayerSpikeMod.Log($"DEST-GLOBAL-READY agent={id} kind={kind} steps={slot.ReadySteps} end=({slot.ReadyEnd.x},{slot.ReadyEnd.y}) destDist={destDist:F1} tiles={tiles} frames={slot.LookFrames} ms={slot.LookMs:F1}");
+                    AIPlayerSpikeMod.Log($"DEST-GLOBAL-READY agent={id} kind={kind} steps={slot.ReadySteps} end=({slot.ReadyEnd.x},{slot.ReadyEnd.y}) destDist={destDist:F1} tiles={tiles} frames={slot.LookFrames} ms={slot.LookMs:F1} capped={(capped ? 1 : 0)}");
                     if (kind == DestGlobalKind.Direct || kind == DestGlobalKind.Frontier)
                         AIBrain.MoveScriptWake("먼 목적지 전역 보행 경로 찾음");
                 }
@@ -199,15 +216,11 @@ internal static class AIDestGlobalPath
         return sw.Elapsed.TotalMilliseconds;
     }
 
-    private static List<(int x, int y)> BuildStands(World server, Entity player, GoalKind moveStep, bool workApproach, int2 destTile)
+    private static void BuildStands(World server, Entity player, GoalKind moveStep, bool workApproach, int2 destTile, int2 me,
+        List<(int x, int y)> stands)
     {
-        var stands = new List<(int x, int y)>();
-        var seen = new HashSet<long>();
-        void AddStand(int2 t)
-        {
-            if (seen.Add(TileKey(t.x, t.y)))
-                stands.Add((t.x, t.y));
-        }
+        stands.Clear();
+        void AddStand(int2 t) => stands.Add((t.x, t.y));
 
         if (!workApproach && moveStep == GoalKind.Home)
         {
@@ -215,33 +228,34 @@ internal static class AIDestGlobalPath
                 AddStand(baseStand);
             if (AITravel.KnownWalkable(destTile))
                 AddStand(destTile);
-            return stands;
+            return;
         }
 
         if (!workApproach && moveStep == GoalKind.Goto)
         {
-            if (AIPlaces.Parse(AIBrain.Goal.where, out var pr, out _)
-                && AIPlaceGoal.Resolve(server, player, pr, out var pt) == null
-                && pt != null && pt.Stands != null && pt.Stands.Count > 0)
+            var resolved = AIPlaceGoal.LastStandsFor(destTile);
+            if (resolved == null && AIPlaces.Parse(AIBrain.Goal.where, out var pr, out _)
+                && AIPlaceGoal.Resolve(server, player, pr, out var pt) == null)
+                resolved = pt?.Stands;
+            if (resolved != null && resolved.Count > 0)
             {
-                for (int i = 0; i < pt.Stands.Count; i++)
-                    AddStand(pt.Stands[i]);
-                return stands;
+                for (int i = 0; i < resolved.Count; i++) AddStand(resolved[i]);
+                return;
             }
         }
 
         if (!workApproach && moveStep == GoalKind.Follow)
         {
-            for (int dx = -3; dx <= 3; dx++)
+            for (int dx = -2; dx <= 2; dx++)
             {
-                for (int dy = -3; dy <= 3; dy++)
+                for (int dy = -2; dy <= 2; dy++)
                 {
                     int2 t = destTile + new int2(dx, dy);
-                    if (AITravel.KnownWalkable(t)) AddStand(t);
+                    if (dx * dx + dy * dy <= 4 && !t.Equals(me) && AITravel.KnownWalkable(t)) AddStand(t);
                 }
             }
-            if (stands.Count == 0) AddStand(destTile);
-            return stands;
+            if (stands.Count == 0 && !destTile.Equals(me)) AddStand(destTile);
+            return;
         }
 
         AddStand(destTile);
@@ -250,12 +264,11 @@ internal static class AIDestGlobalPath
             int2 n = destTile + Cardinals[i];
             if (AITravel.KnownWalkable(n)) AddStand(n);
         }
-        return stands;
     }
 
     internal static void PrepareAndAddRow(
         World server, Entity player,
-        GoalKind moveStep, bool workApproach,
+        MoveRunFacts f,
         int2 destTile, string destLabel,
         bool hasFullInWindow,
         List<AICandidate> cands, List<MoveRow> rows,
@@ -266,29 +279,46 @@ internal static class AIDestGlobalPath
         if (server == null || !server.IsCreated || player == Entity.Null) return;
         string id = AgentId;
         var slot = SlotOf(id);
-        int2 me = AIEdge.StandTile(server, AIBody.Pos(server, player));
+        int2 me = AIBoat.StandTile(server, player);
+        GoalKind moveStep = f.Step;
+        bool workApproach = f.WorkApproach;
         int cheb = math.cmax(math.abs(destTile - me));
-
+        bool follow = !workApproach && moveStep == GoalKind.Follow;
         if (cheb <= AIWindowLeg.Radius && hasFullInWindow)
         {
-            if (slot.Look != null) CancelLook(slot);
+            CancelLook(slot);
+            ClearReady(slot);
             slot.WaitStartAt = -99f;
             return;
         }
 
+        var stands = slot.Stands;
+        if (!follow)
+        {
+            BuildStands(server, player, moveStep, workApproach, destTile, me, stands);
+            if (DestGlobalRules.AlreadyAtStand(me, stands))
+            {
+                CancelLook(slot);
+                ClearReady(slot);
+                slot.WaitStartAt = -99f;
+                return;
+            }
+        }
+
         bool exemptAvoid = moveStep == GoalKind.Grave && !workApproach;
-        bool avoidFled = !(!workApproach && (moveStep == GoalKind.Hunt
-            || moveStep == GoalKind.Follow
-            || (moveStep == GoalKind.Home && AIWayLayer.Memory.Home(destTile.x, destTile.y))));
+        bool avoidFled = f.AvoidFled;
+        bool exemptNearDest = f.ExemptNearDest;
         bool movingTarget = !workApproach && (moveStep == GoalKind.Follow || moveStep == GoalKind.Hunt);
         var baseZones = exemptAvoid ? null : AIWalkStep.AvoidZonesFor?.Invoke();
-        var fledZones = avoidFled ? TunnelSkill.ExtraAvoidZonesNowFor(server, player, destTile) : null;
+        var fledZones = avoidFled ? TunnelSkill.ExtraAvoidZonesForPolicy(server, player, destTile, exemptNearDest, f.HostX, f.HostY) : null;
         var zones = TunnelSkill.MergeAvoidZones(baseZones, fledZones);
+        int BlockedSpot(int x, int y) => AIWayLayer.Memory.BlockingFledSpotId(fledZones, x, y, me);
         long zonesHash = AITravelRules.AvoidZonesHash(zones);
         long fledSig = fledZones != null ? AITravelRules.AvoidZonesHash(fledZones) : 0L;
         int goalRev = AIGoals.GoalRevision;
         int observed = AITravel.ObservedCount;
-        int mapRev = AITravel.MapRev;
+        int walkOpenRev = AITravel.WalkOpenRev;
+        int walkChangedRev = AITravel.WalkChangedRev;
 
         if (avoidFled && fledZones != null && fledZones.Length > 0 && AIBrain.IsMoveFledGuardActive(destTile, fledSig, now))
         {
@@ -298,6 +328,7 @@ internal static class AIDestGlobalPath
             facts = new DestGlobalFacts
             {
                 Kind = DestGlobalKind.ZoneShut,
+                ZoneShutSpotId = AIBrain.MoveFledGuardSpotId(destTile),
                 StartDist = DestGlobalRules.Dist(me.x, me.y, destTile.x, destTile.y),
             };
             return;
@@ -319,8 +350,9 @@ internal static class AIDestGlobalPath
                 slot.Target.x, slot.Target.y, destTile.x, destTile.y, movingTarget,
                 slot.ZonesHash, zonesHash,
                 slot.ExemptAvoid, exemptAvoid,
-                slot.AvoidFled, avoidFled,
-                slot.StartAt.x, slot.StartAt.y, me.x, me.y))
+                slot.AvoidFled, avoidFled, slot.ExemptNearDest, exemptNearDest,
+                slot.StartAt.x, slot.StartAt.y, me.x, me.y, true,
+                slot.HasBoat, AIBoat.HasAnyBoatOption(server, player), slot.RidingBoat, AIBoat.IsRiding(server, player)))
             {
                 CancelLook(slot);
             }
@@ -350,12 +382,14 @@ internal static class AIDestGlobalPath
                 slot.Target.x, slot.Target.y, destTile.x, destTile.y, movingTarget,
                 slot.ZonesHash, zonesHash,
                 slot.ExemptAvoid, exemptAvoid,
-                slot.AvoidFled, avoidFled,
+                slot.AvoidFled, avoidFled, slot.ExemptNearDest, exemptNearDest,
                 slot.StartAt.x, slot.StartAt.y, me.x, me.y,
                 slot.SeenAt, observed,
-                slot.MapRevAt, mapRev,
-                checkMoveDistance: !runningActiveFrontier);
-            if (!invalid && slot.ReadyKind == DestGlobalKind.NoWay && now >= slot.NextCooldownExpiry)
+                slot.ReadyKind, slot.ReadyAt, now,
+                slot.WalkOpenRevAt, walkOpenRev, slot.WalkChangedRevAt, walkChangedRev,
+                checkMoveDistance: !runningActiveFrontier, searchHasBoat: slot.HasBoat, hasBoat: AIBoat.HasAnyBoatOption(server, player),
+                searchRidingBoat: slot.RidingBoat, ridingBoat: AIBoat.IsRiding(server, player));
+            if (!invalid && now >= slot.NextCooldownExpiry)
                 invalid = true;
             if (!invalid && (slot.ReadyKind == DestGlobalKind.Direct || slot.ReadyKind == DestGlobalKind.Frontier))
             {
@@ -376,16 +410,20 @@ internal static class AIDestGlobalPath
         {
             PruneCooling(slot.FailedFrontiers, now);
             PruneCooling(slot.FailedDirects, now);
-            var stands = BuildStands(server, player, moveStep, workApproach, destTile);
+            if (follow) BuildStands(server, player, moveStep, workApproach, destTile, me, stands);
             slot.GoalRev = goalRev;
             slot.Target = destTile;
             slot.StartAt = me;
+            slot.HasBoat = AIBoat.HasAnyBoatOption(server, player);
+            slot.RidingBoat = AIBoat.IsRiding(server, player);
             slot.AvoidFled = avoidFled;
             slot.ExemptAvoid = exemptAvoid;
             slot.MovingTarget = movingTarget;
             slot.ZonesHash = zonesHash;
             slot.SeenAt = observed;
-            slot.MapRevAt = mapRev;
+            slot.WalkOpenRevAt = walkOpenRev;
+            slot.WalkChangedRevAt = walkChangedRev;
+            slot.ExemptNearDest = exemptNearDest;
             slot.LookAt = now;
             slot.LookFrames = 0;
             slot.LookMs = 0d;
@@ -398,7 +436,8 @@ internal static class AIDestGlobalPath
                 noInWindowRoute: !hasFullInWindow,
                 isFrontierCooling: (x, y) => IsFrontierCooling(slot, x, y, now),
                 isDirectCooling: (x, y) => IsDirectCooling(slot, x, y, now),
-                pool: _pool);
+                pool: _pool, blockingFledSpot: fledZones == null ? null : (Func<int, int, int>)BlockedSpot,
+                boat: AIBoat.GlobalOptions(server, player, destTile));
             AIPlayerSpikeMod.Log($"DEST-GLOBAL-START agent={id} goal={moveStep} dest=({destTile.x},{destTile.y}) stands={stands.Count} avoidFled={(avoidFled ? 1 : 0)} exemptAvoid={(exemptAvoid ? 1 : 0)}");
             float waitElapsed = DestGlobalRules.AdvanceWaitStart(ref slot.WaitStartAt, ref slot.WaitGoalRev, goalRev, now);
             facts = new DestGlobalFacts
@@ -414,6 +453,7 @@ internal static class AIDestGlobalPath
         facts = new DestGlobalFacts
         {
             Kind = slot.ReadyKind,
+            ZoneShutSpotId = slot.ZoneShutSpotId,
             IsFrontier = slot.ReadyKind == DestGlobalKind.Frontier,
             EndX = slot.ReadyEnd.x,
             EndY = slot.ReadyEnd.y,
@@ -433,8 +473,9 @@ internal static class AIDestGlobalPath
                 key = key,
                 tile = slot.ReadyEnd,
                 farRoute = rejoinedRoute,
+                farRouteOnBoat = AIBoat.RouteModes(slot.ReadyModes, rejoinedRoute),
                 farIsFrontier = slot.ReadyKind == DestGlobalKind.Frontier,
-                farAvoidFled = avoidFled,
+                farAvoidFled = avoidFled || follow,
                 farExemptAvoid = exemptAvoid,
                 farGoalTile = destTile,
                 progress = true,
@@ -464,12 +505,12 @@ internal static class AIDestGlobalPath
     internal static string Stale(World server, Entity player, AICandidate c)
     {
         if (c == null || c.farRoute == null || c.farRoute.Count == 0) return "먼 목적지 경로 없음";
-        if (!AITravel.KnownWalkable(c.tile))
+        if (!AIBoat.KnownEnd(c))
         {
             Invalidate();
             return "먼 목적지 끝 칸이 지금 걸을 수 없는 곳";
         }
-        int2 me = AIEdge.StandTile(server, AIBody.Pos(server, player));
+        int2 me = AIBoat.StandTile(server, player);
         if (DestGlobalRules.RouteFrom(c.farRoute, me, DestGlobalRules.RejoinTiles) == null)
         {
             Invalidate();

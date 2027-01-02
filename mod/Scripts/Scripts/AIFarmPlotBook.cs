@@ -482,15 +482,25 @@ public static class AIFarmPlotBook
     public static bool Away(AIFarm.Snap s) => s != null && BaseAt(AIBody.TileOf(s.me)) < 0;
 
     /// <summary>What the farm goal with the plan says when nothing is left for this member (CanFarm's refusal, GoalDone's end, the hoe
-    /// step's room fact): the widening on its way when the plan wants more tiles than its room (AIBasePlan.FarmWidenLine), else the
-    /// seeds that fit no plan tile (SeedsUnfit); null with neither.</summary>
-    public static string PlanWait(AIFarm.Snap s)
+    /// step's room fact): widening, a blocked ground fix, or seeds that fit no plan tile.</summary>
+    public static string PlanWait(AIFarm.Snap s, out List<string> shovelItems, bool toolFacts = true)
     {
+        shovelItems = null;
         if (s?.plan == null) return null;
-        if (s.plan.Room == 0 && s.plan.Left > 0) { string widen = AIBasePlan.FarmWidenLine(AIBody.TileOf(s.me)); if (widen != "") return widen; }
+        string widen = s.plan.Room == 0 && s.plan.Left > 0 ? AIBasePlan.FarmWidenLine(AIBody.TileOf(s.me)) : "";
         if (s.plan.GroundFixLeft > 0 && s.plan.GroundTodo == 0 && !string.IsNullOrEmpty(s.plan.GroundFixBlockedWhy))
-            return $"바닥 고르기 남은 {s.plan.GroundFixLeft}칸을 지금 할 수 없음({s.plan.GroundFixBlockedWhy})";
-        return SeedsUnfit(s);
+        {
+            string why = s.plan.GroundFixBlockedWhy;
+            if (toolFacts && s.plan.GroundFixNoShovel)
+            {
+                string fact = AIFarmGroundFixRun.ShovelFact(s.server, s.player, true, out shovelItems);
+                if (fact != "") why = fact;
+            }
+            if (widen != "" && !s.plan.GroundFixNoShovel) return widen;
+            string blocked = $"바닥 고르기 남은 {s.plan.GroundFixLeft}칸을 지금 할 수 없음({why})";
+            return widen == "" ? blocked : blocked + " — " + widen;
+        }
+        return widen != "" ? widen : SeedsUnfit(s);
     }
 
     /// <summary>When this member's seeds (keep_seeds left out) fit no plan tile (FarmPlanView.Stuck) — the plan all tilled and planted
@@ -542,15 +552,16 @@ public static class AIFarmPlotBook
     /// <summary>The farm room of the base tended, for a hoe step with nothing to till (", 기지 밭 자리: …"): from outside the base, that
     /// base and the walk there; with the plan, its counts and the widen request waited on, or the seeds that fit no plan tile and how to ask for the plan again; else the
     /// main base's design (the first field asked for, the farm zones) or the base's own ground.</summary>
-    public static string RoomFact(AIFarm.Snap s)
+    public static string RoomFact(AIFarm.Snap s, out List<string> shovelItems)
     {
+        shovelItems = null;
         if (s == null) return "";
         var at = PickPoint(s.pick);
         if (s.plan == null && s.zoneOnly == null && BaseAt(AIBody.TileOf(s.me)) < 0)
             return $", 기지 밭 자리: 새 밭 칸은 기지 ({at.x},{at.y})의 밭 자리에서 일굼 — where를 비우거나 farm으로 두면 그 기지로 가서 일굼";
         if (s.plan != null)
         {
-            string wait = PlanWait(s) ?? "";
+            string wait = PlanWait(s, out shovelItems) ?? "";
             return $", 기지 밭 자리: 밭 계획 {s.planNow.Farm.Total}칸 중 일군 칸 {s.plan.Tilled}, 남은 계획 칸 {s.plan.Room}{(wait != "" ? " — " + wait : "")}";
         }
         var l = AIBase.WorldBases();

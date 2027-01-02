@@ -18,10 +18,14 @@ public sealed class CombatGround
     readonly bool[] _slow, _slowTmp;
     readonly bool[] _shut, _shutTmp;
     readonly bool[] _dmgFloor, _dmgFloorTmp;
+    readonly bool[] _natFloor, _natFloorTmp;
+    public int NaturalFloorCount { get; private set; }
     public int SlowCount { get; private set; }
     public int DamageFloorCount { get; private set; }
 
     public delegate void CellReader(int tx, int ty, out byte cell, out bool slow, out bool lineShut, out bool damageFloor);
+
+    public delegate void CellReaderEx(int tx, int ty, out byte cell, out bool slow, out bool lineShut, out bool damageFloor, out bool naturalFloor);
 
     public CombatGround(int half = 7)
     {
@@ -35,6 +39,8 @@ public sealed class CombatGround
         _shutTmp = new bool[_n * _n];
         _dmgFloor = new bool[_n * _n];
         _dmgFloorTmp = new bool[_n * _n];
+        _natFloor = new bool[_n * _n];
+        _natFloorTmp = new bool[_n * _n];
     }
 
     public static int TileOf(float v) => (int)Math.Round(v);
@@ -45,9 +51,9 @@ public sealed class CombatGround
 
     // cell(x, y) gives Open / Tile / Object / Door for one tile. A read that throws leaves the map as it was (no half-filled
     // map) and the exception goes on to the caller, who calls Failed.
-    public void Build(float x, float y, float now, Func<int, int, byte> cell, Func<int, int, bool> slow = null, Func<int, int, bool> lineShut = null, Func<int, int, bool> damageFloor = null)
+    public void Build(float x, float y, float now, Func<int, int, byte> cell, Func<int, int, bool> slow = null, Func<int, int, bool> lineShut = null, Func<int, int, bool> damageFloor = null, Func<int, int, bool> naturalFloor = null)
     {
-        int cx = TileOf(x), cy = TileOf(y), ns = 0, nd = 0;
+        int cx = TileOf(x), cy = TileOf(y), ns = 0, nd = 0, nn = 0;
         for (int j = 0; j < _n; j++)
             for (int i = 0; i < _n; i++)
             {
@@ -60,25 +66,33 @@ public sealed class CombatGround
                 _shutTmp[idx] = c != Open && (lineShut == null || c == Object || c == Door || lineShut(tx, ty));
                 bool d = damageFloor != null && c == Open && damageFloor(tx, ty);
                 _dmgFloorTmp[idx] = d; if (d) nd++;
+                bool nat = naturalFloor != null && c == Open && naturalFloor(tx, ty);
+                _natFloorTmp[idx] = nat; if (nat) nn++;
             }
-        Array.Copy(_tmp, _c, _c.Length);
-        Array.Copy(_slowTmp, _slow, _slow.Length);
-        Array.Copy(_shutTmp, _shut, _shut.Length);
-        Array.Copy(_dmgFloorTmp, _dmgFloor, _dmgFloor.Length);
-        SlowCount = ns; DamageFloorCount = nd;
-        Cx = cx; Cy = cy; At = now; Built = true; Builds++; LastFailed = false;
+        Publish(cx, cy, now, ns, nd, nn);
     }
 
-    // Single-pass build reading cell walkability, slow, line-of-sight block, and damage floor in one callback per tile.
+    // Read all layers in one pass and publish only after the entire grid succeeds.
     public void Build(float x, float y, float now, CellReader readCell)
+        => BuildLayers(x, y, now, readCell, null);
+
+    public void Build(float x, float y, float now, CellReaderEx readCell)
+        => BuildLayers(x, y, now, null, readCell);
+
+    private void BuildLayers(float x, float y, float now, CellReader readCell, CellReaderEx readEx)
     {
-        int cx = TileOf(x), cy = TileOf(y), ns = 0, nd = 0;
+        int cx = TileOf(x), cy = TileOf(y), ns = 0, nd = 0, nn = 0;
         for (int j = 0; j < _n; j++)
             for (int i = 0; i < _n; i++)
             {
                 int tx = cx - Half + i, ty = cy - Half + j;
                 int idx = j * _n + i;
-                readCell(tx, ty, out byte c, out bool s, out bool sh, out bool d);
+                byte c;
+                bool s, sh, d, nat = false;
+                if (readEx != null) readEx(tx, ty, out c, out s, out sh, out d, out nat);
+                else readCell(tx, ty, out c, out s, out sh, out d);
+                _natFloorTmp[idx] = c == Open && nat;
+                if (_natFloorTmp[idx]) nn++;
                 _tmp[idx] = c;
                 bool isSlow = c == Open && s;
                 _slowTmp[idx] = isSlow; if (isSlow) ns++;
@@ -86,13 +100,30 @@ public sealed class CombatGround
                 bool isDmg = c == Open && d;
                 _dmgFloorTmp[idx] = isDmg; if (isDmg) nd++;
             }
+        Publish(cx, cy, now, ns, nd, nn);
+    }
+
+    private void Publish(int cx, int cy, float now, int ns, int nd, int nn)
+    {
         Array.Copy(_tmp, _c, _c.Length);
         Array.Copy(_slowTmp, _slow, _slow.Length);
         Array.Copy(_shutTmp, _shut, _shut.Length);
         Array.Copy(_dmgFloorTmp, _dmgFloor, _dmgFloor.Length);
+        Array.Copy(_natFloorTmp, _natFloor, _natFloor.Length);
+        NaturalFloorCount = nn;
         SlowCount = ns; DamageFloorCount = nd;
         Cx = cx; Cy = cy; At = now; Built = true; Builds++; LastFailed = false;
     }
+
+    public void Invalidate() { At = -999f; Built = false; }
+
+    public bool IsNaturalFloor(int tx, int ty)
+    {
+        int i = tx - Cx + Half, j = ty - Cy + Half;
+        return Built && i >= 0 && j >= 0 && i < _n && j < _n && _natFloor[j * _n + i];
+    }
+    public bool IsNaturalFloorAt(float x, float y) => IsNaturalFloor(TileOf(x), TileOf(y));
+
     // a read failed: not tried again before the next period (not on every frame); what was read before stays in use
     public void Failed(float now) { Fails++; LastFailed = true; At = now; }
     // read now? Stale, and after a failed read not before the period is over (also when my tile changed meanwhile)

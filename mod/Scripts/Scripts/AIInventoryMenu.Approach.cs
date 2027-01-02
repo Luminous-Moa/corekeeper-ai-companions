@@ -6,9 +6,12 @@ using Unity.Mathematics;
 public static partial class AIInventoryMenu
 {
     // Read-only chest route check for destination approach probes using the shared approach-route rule.
-    private static string ChestApproachRoute(World world, Entity player, AIBase.ChestMem memory, out int steps)
+    private static string ChestApproachRoute(World world, Entity player, AIBase.ChestMem memory, out int steps,
+        out bool warpPreferred, out (float Dist, float Seconds) warpDirect)
     {
         steps = -1;
+        warpPreferred = false;
+        warpDirect = default;
         var view = AIChestPair.Visible(world, player, memory, own: false);
         if (view != null && view.dist <= AIBase.ChestReach)
         {
@@ -17,6 +20,9 @@ public static partial class AIInventoryMenu
         }
         var stands = AIInventory.ChestStands(world, player, memory, out _);
         var plan = AIApproach.FirstCached(world, player, stands, out _, out string why);
+        warpDirect = AIWarpRuntime.EstimateDirect(world, player, memory.tile, plan);
+        warpPreferred = AIWarpRuntime.HasAdvantageousWarp(world, player, memory.tile, warpDirect.Dist, warpDirect.Seconds,
+            plan == null || plan.ShutLeg);
         if (!AIBrain.CanUseApproachPlan(plan))
         {
             string rejectWhy = AIBrain.ApproachRouteRejectWhy(plan, why);
@@ -36,7 +42,7 @@ public static partial class AIInventoryMenu
         {
             if (!CanNamedChestErrandExceptRoute(world, player, obs, g, out var namedMem) || namedMem == null) return p;
             if (allowChest != null && !allowChest(namedMem.tile)) return p;
-            string routeNote = ChestApproachRoute(world, player, namedMem, out int steps);
+            string routeNote = ChestApproachRoute(world, player, namedMem, out int steps, out p.WarpPreferred, out p.WarpDirect);
             p.Eligible = true;
             p.DirectNamed = true;
             p.HasAlternative = false;
@@ -96,7 +102,7 @@ public static partial class AIInventoryMenu
         {
             if (!CanNamedChestErrandExceptRoute(world, player, obs, g, out var namedMem) || namedMem == null) return p;
             if (allowChest != null && !allowChest(namedMem.tile)) return p;
-            string routeNote = ChestApproachRoute(world, player, namedMem, out int steps);
+            string routeNote = ChestApproachRoute(world, player, namedMem, out int steps, out p.WarpPreferred, out p.WarpDirect);
             p.Eligible = true;
             p.DirectNamed = true;
             p.HasAlternative = false;
@@ -152,7 +158,7 @@ public static partial class AIInventoryMenu
         var memory = AIChestStock.MemAt(tile.x, tile.y);
         if (memory == null) return p;
         if (allowChest != null && !allowChest(memory.tile)) return p;
-        string routeNote = ChestApproachRoute(world, player, memory, out int steps);
+        string routeNote = ChestApproachRoute(world, player, memory, out int steps, out p.WarpPreferred, out p.WarpDirect);
         p.Eligible = true;
         p.DirectNamed = true;
         p.HasAlternative = false;
@@ -171,52 +177,34 @@ public static partial class AIInventoryMenu
     {
         var p = new DestApproachProbe();
         bool hasAlt = hasExtraAlternative;
-        AIBase.ChestMem stickyNoRoute = null; string stickyWhy = "";
-        AIBase.ChestMem stickyRoutable = null; int stickyRoutableSteps = -1;
-        AIBase.ChestMem firstNoRoute = null; string firstWhy = "";
-        AIBase.ChestMem firstRoutable = null; int firstRoutableSteps = -1;
+        int bestRank = int.MaxValue;
         for (int i = 0; i < eligibleChests.Count; i++)
         {
             var mem = eligibleChests[i];
             string key = $"chest:{mem.tile.x},{mem.tile.y}";
             bool isSticky = !string.IsNullOrEmpty(stickyTargetKey) && string.Equals(stickyTargetKey, key, StringComparison.Ordinal);
-            string routeNote = ChestApproachRoute(world, player, mem, out int steps);
-            if (steps >= 0)
-            {
-                hasAlt = true;
-                if (isSticky && stickyRoutable == null) { stickyRoutable = mem; stickyRoutableSteps = steps; }
-                if (firstRoutable == null) { firstRoutable = mem; firstRoutableSteps = steps; }
-                continue;
-            }
-            if (isExhausted != null && isExhausted(key)) continue;
-            if (isSticky)
-            {
-                stickyNoRoute = mem;
-                stickyWhy = routeNote ?? "";
-            }
-            if (firstNoRoute == null)
-            {
-                firstNoRoute = mem;
-                firstWhy = routeNote ?? "";
-            }
+            string routeNote = ChestApproachRoute(world, player, mem, out int steps, out bool warpPreferred, out var warpDirect);
+            if (steps >= 0) hasAlt = true;
+            else if (isExhausted != null && isExhausted(key)) continue;
+
+            // Keep the sticky chest first, then prefer a chest needing approach. First wins ties.
+            int rank = (isSticky ? 0 : 2) + (steps < 0 ? 0 : 1);
+            if (rank >= bestRank) continue;
+            bestRank = rank;
+            p.Eligible = true;
+            p.X = mem.tile.x;
+            p.Y = mem.tile.y;
+            p.TargetKey = key;
+            p.RouteSteps = steps;
+            p.RouteWhy = steps < 0 ? routeNote ?? "" : "";
+            p.WarpPreferred = warpPreferred;
+            p.WarpDirect = warpDirect;
         }
 
-        var chosen = stickyNoRoute ?? stickyRoutable ?? firstNoRoute ?? firstRoutable;
-        if (chosen == null) return p;
-        int chosenSteps = ReferenceEquals(chosen, stickyRoutable) ? stickyRoutableSteps
-            : ReferenceEquals(chosen, firstRoutable) && stickyNoRoute == null && firstNoRoute == null ? firstRoutableSteps : -1;
-        string chosenWhy = ReferenceEquals(chosen, stickyNoRoute) ? stickyWhy : ReferenceEquals(chosen, firstNoRoute) ? firstWhy : "";
-        p.Eligible = true;
-        p.DirectNamed = false;
+        if (!p.Eligible) return p;
         p.HasAlternative = hasAlt;
-        p.CanActNow = false;
-        p.RouteSteps = chosenSteps;
-        p.X = chosen.tile.x;
-        p.Y = chosen.tile.y;
         p.Prefix = "상자 접근";
-        p.TargetLabel = $"상자 ({chosen.tile.x},{chosen.tile.y})";
-        p.TargetKey = $"chest:{chosen.tile.x},{chosen.tile.y}";
-        p.RouteWhy = chosenSteps < 0 ? chosenWhy : "";
+        p.TargetLabel = $"상자 ({p.X},{p.Y})";
         return p;
     }
 

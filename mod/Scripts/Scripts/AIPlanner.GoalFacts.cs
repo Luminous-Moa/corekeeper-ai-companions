@@ -55,6 +55,7 @@ public static partial class AIPlanner
             Do = cg.IsReal ? AIGoalKinds.Of(cg.kind)?.WireName ?? "" : "", Item = cg.item == ObjectID.None ? "" : cg.item.ToString(),
             RetreatSummary = RetreatReportSummary(),
             RetreatDeep = RetreatDeepFactsNow(),
+            Tactic = PrecisionTacticReportFact(),
         }, f?.FailRefs);
     }
 

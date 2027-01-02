@@ -1,3 +1,4 @@
+import { appendPrecisionTacticBrief } from './precision-tactic.mjs';
 // surface-multiturn.mjs — stateful multi-turn surface session for /v1/plan (Sonnet):
 //   1. Full fixed system prompt (selectBrief split off + brief-slim + factual multi-turn reading guide; constant sys_hash).
 //   2. Turn 1 full baseline state + Turn 2..N timeline log and lossless recursive report.state delta.
@@ -12,7 +13,7 @@ import path from 'node:path';
 import { clockAbs } from './memrender.mjs';
 import { bearingFromBase, extractGoalCoord, extractReportBase, renderBearingFactLine } from './explore-dir.mjs';
 import { DEFAULT_DIRECTION } from './lasting.mjs';
-import { reportTurn } from './recall-loop.mjs';
+import { firstJson, reportTurn } from './recall-loop.mjs';
 import { cutReport } from './select-report.mjs';
 import { splitBrief, addonText, slimBrief, stripSurfaceLastingAuthoring } from './select-brief.mjs';
 import { parseTileXY } from './strategy-watch.mjs';
@@ -81,7 +82,7 @@ function readJsonOr(file, fallback = null) {
 }
 
 // Builds the ON-only complete fixed system prompt (identical bytes across all turns and rounds of a session).
-export function buildSurfaceSystemBrief(split, { name = 'Claude', sw = { cut: true, facts: true }, itemNames = null, stratSystemTail = '' } = {}) {
+export function buildSurfaceSystemBrief(split, { name = 'Claude', sw = { cut: true, facts: true }, itemNames = null, stratSystemTail = '', precisionTacticReady = false } = {}) {
   const hasStratTail = Boolean(str(stratSystemTail));
   const rawWhole = slimBrief(split.whole);
   const baseWhole = hasStratTail ? stripSurfaceLastingAuthoring(rawWhole) : rawWhole;
@@ -91,7 +92,8 @@ export function buildSurfaceSystemBrief(split, { name = 'Claude', sw = { cut: tr
   const translated = itemNames?.enabled
     ? itemNames.translateText(raw, { protectedNames: [], protectQuotes: false })
     : raw;
-  return hasStratTail ? `${translated.trimEnd()}\n\n${stratSystemTail.trim()}\n` : translated;
+  const brief = hasStratTail ? `${translated.trimEnd()}\n\n${stratSystemTail.trim()}\n` : translated;
+  return appendPrecisionTacticBrief(brief, precisionTacticReady);
 }
 
 // ---------------- Canonical State, Lossless Diff & Exact Reconstruction ----------------
@@ -1071,6 +1073,20 @@ export function renderSurfaceStrategyBlock(stratIn, { isFirstTurn = false, prevS
   return str(stratIn.compactBlock);
 }
 
+export function surfaceAssistantMessage(reply, precisionTacticReady) {
+  const content = String(reply.text || '').trim();
+  if (!precisionTacticReady) {
+    const answer = firstJson(content);
+    if (answer && Object.hasOwn(answer, 'tactic')) {
+      delete answer.tactic;
+      // Gemini replays parts in preference to content. Keep only the cleaned answer.
+      return { role: 'assistant', content: JSON.stringify(answer) };
+    }
+  }
+  return { role: 'assistant', content,
+    ...(Array.isArray(reply.raw_parts) && reply.raw_parts.length ? { parts: reply.raw_parts } : {}) };
+}
+
 export function createSurfaceMultiturn({
   root,
   logsDir = null,
@@ -1109,7 +1125,7 @@ export function createSurfaceMultiturn({
 
   // The conversation the next /v1/plan call of a member goes into: the stored session, the system prompt, and why a new one
   // starts (rotateReason; '': the stored one goes on).
-  function sessionFor({ body, member, memberName, way, sw = { cut: true, facts: true }, itemNames = null, stratIn = null, joinSess = '', sessionEndId = 0 }) {
+  function sessionFor({ precisionTacticReady, body, member, memberName, way, sw = { cut: true, facts: true }, itemNames = null, stratIn = null, joinSess = '', sessionEndId = 0 }) {
     const world = String(body?.world || '');
     const pk = `${world}/${member}`;
     const tMs = now();
@@ -1117,7 +1133,7 @@ export function createSurfaceMultiturn({
     const prev = sFile ? readJsonOr(sFile, null) : null;
 
     const stratSystemTail = stratIn?.active ? (str(stratIn.systemTail) || DEFAULT_STRAT_SYSTEM_TAIL) : '';
-    const system = buildSurfaceSystemBrief(split, { name: memberName, sw, itemNames, stratSystemTail });
+    const system = buildSurfaceSystemBrief(split, { name: memberName, sw, itemNames, stratSystemTail, precisionTacticReady });
     const sysHash = crypto.createHash('sha256').update(system).digest('hex').slice(0, 8);
 
     const cacheTtl = sCfg().cacheTtl === '1h' ? '1h' : '5m';
@@ -1157,6 +1173,7 @@ export function createSurfaceMultiturn({
   // holds before this turn (recall-loop.mjs contextMeter) — the tokens of its last call, the system text among them, or that text's
   // characters when none are known.
   function prepareTurn({
+    precisionTacticReady = false,
     body,
     member,
     memberName,
@@ -1177,7 +1194,7 @@ export function createSurfaceMultiturn({
     joinSess = '',
     sessionEndId = 0,
   }) {
-    const { world, pk, tMs, prev, wasOff, system, sysHash, cacheTtl, trig, currStratId, rotateReason } = sessionFor({ body, member, memberName, way, sw, itemNames, stratIn, joinSess, sessionEndId });
+    const { world, pk, tMs, prev, wasOff, system, sysHash, cacheTtl, trig, currStratId, rotateReason } = sessionFor({ precisionTacticReady, body, member, memberName, way, sw, itemNames, stratIn, joinSess, sessionEndId });
     const rawReport = withHostName(body?.report || {}, hostName);
 
     const currExtracted = canonicalizeReportState(rawReport, { hostName });

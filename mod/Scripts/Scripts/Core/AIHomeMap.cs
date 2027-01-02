@@ -132,10 +132,16 @@ public sealed class AIHomeMap
         _seq = 0; Tiles = 0; Capped = false; Pops = 0; CostReads = 0; Repairs = 0; Reset = 0; HasSource = false;
         _changes.Clear(); _changeAt = 0; _sub.Clear(); if (_sub.Capacity > 65536) _sub.Capacity = 4096; _subPhase = 0; _floor = None; RepairWork = 0;
     }
-    // a fresh map toward source (everything before is dropped)
-    public void Begin((int x, int y) source)
+    private bool _hasGoal;
+    private (int x, int y) _goal;
+    private int H(int x, int y) => _hasGoal ? Math.Abs(x - _goal.x) + Math.Abs(y - _goal.y) : 0;
+    public void Begin((int x, int y) source) => Begin(source, default, false);
+    public void Begin((int x, int y) source, (int x, int y) goal) => Begin(source, goal, true);
+    private void Begin((int x, int y) source, (int x, int y) goal, bool hasGoal)
     {
         Clear();
+        _hasGoal = hasGoal;
+        _goal = goal;
         Source = source; HasSource = true;
         if (CostAt(source.x, source.y) < 0) return;   // the forward search never enters a closed target: no way to it from anywhere
         var b = BlockOf(source.x, source.y, true); int i = Idx(source.x, source.y);
@@ -154,10 +160,11 @@ public sealed class AIHomeMap
             if (_heap.Count == 0) return true;
             var it = PopTop(); work++; Pops++;
             var b = BlockOf(it.X, it.Y, false);
-            if (b == null || b.D[Idx(it.X, it.Y)] != it.Key) continue;   // a stale entry (lowered since, or emptied)
+            int g = b == null ? None : b.D[Idx(it.X, it.Y)];
+            if (g == None || g + H(it.X, it.Y) != it.Key) continue;   // a stale entry (lowered since, or emptied)
             int cu = CostAt(it.X, it.Y);
             if (cu < 0) continue;
-            int nd = it.Key + cu;
+            int nd = g + cu;
             for (int d = 0; d < 4; d++) Offer(it.X + Dx[d], it.Y + Dy[d], nd, (byte)(d ^ 1));
         }
         CleanTop();
@@ -273,7 +280,7 @@ public sealed class AIHomeMap
     // ---- the query
     // the smallest key still waiting (None when nothing waits): a tile at or under it is final
     public int Frontier { get { CleanTop(); int h = _heap.Count == 0 ? None : _heap[0].Key; return Repairing && _floor < h ? _floor : h; } }
-    public bool Final(int x, int y) { int d = DistAt(x, y); return d != None && d <= Frontier; }
+    public bool Final(int x, int y) { int d = DistAt(x, y); return d != None && d + H(x, y) <= Frontier; }
 
     // The first maxTiles tiles of the cheapest way from start to the source, start not included (as AITunnel's plan path), into
     // way; total: that whole way's cost (every tile entered); reached: the way given ends at the source. The start's own cost
@@ -290,12 +297,13 @@ public sealed class AIHomeMap
         {
             int vx = start.x + Dx[d], vy = start.y + Dy[d];
             int dv = DistAt(vx, vy);
-            if (dv == None || dv > front) continue;   // none, or not final yet
+            if (dv == None || dv + H(vx, vy) > front) continue;   // none, or not final yet
             int c = dv + CostAt(vx, vy);
             if (c < best) { best = c; bd = d; }
         }
-        // a neighbour not final yet ends at the frontier or later, so its way is at least frontier + 1 (a cost is at least 1)
-        if (front != None && (best == None || best > front + 1)) return Answer.NotReady;
+        // A* needs a settled start cost. Dijkstra can also answer one step beyond the frontier.
+        if (front != None && (best == None || (_hasGoal ? best + H(start.x, start.y) > front : best > front + 1)))
+            return Answer.NotReady;
         if (best == None) return Capped ? Answer.Capped : Answer.Unreachable;
         total = best;
         int x = start.x + Dx[bd], y = start.y + Dy[bd];
@@ -310,14 +318,23 @@ public sealed class AIHomeMap
         return Answer.Ready;
     }
 
-    // ---- heap (key, then push order)
+    // Equal A* keys prefer the goal. Dijkstra ties keep insertion order.
     void Push(int key, int x, int y)
     {
-        _heap.Add(new Item { Key = key, Seq = _seq++, X = x, Y = y });
+        _heap.Add(new Item { Key = key + H(x, y), Seq = _seq++, X = x, Y = y });
         int i = _heap.Count - 1;
         while (i > 0) { int up = (i - 1) / 2; if (!Less(_heap[i], _heap[up])) break; var t = _heap[up]; _heap[up] = _heap[i]; _heap[i] = t; i = up; }
     }
-    static bool Less(Item a, Item b) => a.Key < b.Key || a.Key == b.Key && a.Seq < b.Seq;
+    bool Less(Item a, Item b)
+    {
+        if (a.Key != b.Key) return a.Key < b.Key;
+        if (_hasGoal)
+        {
+            int ha = H(a.X, a.Y), hb = H(b.X, b.Y);
+            if (ha != hb) return ha < hb;
+        }
+        return a.Seq < b.Seq;
+    }
     Item PopTop()
     {
         var top = _heap[0];
@@ -345,7 +362,8 @@ public sealed class AIHomeMap
         {
             var it = _heap[0];
             var b = BlockOf(it.X, it.Y, false);
-            if (b != null && b.D[Idx(it.X, it.Y)] == it.Key) return;
+            int g = b == null ? None : b.D[Idx(it.X, it.Y)];
+            if (g != None && g + H(it.X, it.Y) == it.Key) return;
             PopTop();
         }
         if (_heap.Capacity > 65536) _heap.Capacity = 4096;

@@ -1,7 +1,7 @@
 // ai-bridge — local HTTP bridge (127.0.0.1:8331) between the Core Keeper AI mod and the LLM layer (llm/).
 //
 // - Each character and role calls through llm/index.mjs according to the character/role table (llm/defaults.json +
-//   user config.json). Secrets are decrypted once at start from <AI_BRIDGE_HOME>\secrets.dat via DPAPI; API-key
+//   user config.json). Secrets are decrypted at start and on file changes from <AI_BRIDGE_HOME>\secrets.dat via DPAPI; API-key
 //   environment variables are stripped at start and child CLIs run in isolated config folders.
 // - One plan per member at a time (409 busy); different members run concurrently. Memory recall (recall-loop.mjs)
 //   and prompt assembly (assemble.mjs, select.mjs) run inside /v1/plan. The answer has no time limit; the mod closing the
@@ -17,7 +17,8 @@
 //                  -> {ok:true, ask_id, fight_n, block, hold_sec, why, ms, way, model} or {ok:false, ask_id, fight_n, error, detail}
 //   POST /v1/move-tactic {v:1, member, world, ask_id, goal_rev, limit_ms, trigger, goal, me, options, recent, allowed_blocks}
 //                  -> {ok:true, block, hold_sec, why, ask_id, goal_rev, ms, way, model} or {ok:false, error, detail, ask_id, goal_rev, ms, way, model}
-// - Logs: logs/plan.jsonl, logs/judge.jsonl, logs/explore-dir.jsonl, logs/boss-tactic.jsonl, logs/move-tactic.jsonl, logs/recall.jsonl, logs/prompts/ (when dump is on).
+//   POST /v1/precision-tactic {v:1, member, world, ask_id, goal_rev, tactic_seq, limit_ms, tactic, situation, choices}
+// - Logs: logs/plan.jsonl, logs/judge.jsonl, logs/explore-dir.jsonl, logs/boss-tactic.jsonl, logs/move-tactic.jsonl, logs/precision-tactic.jsonl, logs/recall.jsonl, logs/prompts/ (when dump is on).
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -95,6 +96,7 @@ async function start() {
     { createExploreDir },
     { createBossTactic },
     { createMoveTactic },
+    { createPrecisionTactic },
     { createLlm },
     { configPath, readConfig, makeTable, cliName, waysOf, WAYS, modelWarning, resolvePort },
     { readSecrets, secretValue },
@@ -120,6 +122,7 @@ async function start() {
     import('./explore-dir.mjs'),
     import('./boss-tactic.mjs'),
     import('./move-tactic.mjs'),
+    import('./precision-tactic.mjs'),
     import('./llm/index.mjs'),
     import('./llm/table.mjs'),
     import('./llm/secrets.mjs'),
@@ -327,6 +330,10 @@ async function start() {
   const strategy = createStrategy({
     root: cfg.aiPlayers, logsDir: LOGS, home: HOME, cfg, table, names: memberNames, game, itemNames,
     llmCall: strategyLlmCall,
+    precisionTacticReady: llm ? async () => {
+      await llm.refreshSecretsIfChanged();
+      return Boolean(llm.status('role:precisionTactic')?.ready);
+    } : null,
     wayReady: llm ? (w) => llm.wayStatus(w) : null,
     wayRecheck: (!FAKE_CHAT && llm) ? (w) => preflight.recheckWay(w) : null,
     lastingOn: () => lasting.on(),
@@ -376,7 +383,7 @@ async function start() {
   if (Object.keys(MEMBERS).some((id) => surface.on(id))) {
     console.log(`ai-bridge: surface multiturn ON (${Object.keys(MEMBERS).filter((id) => surface.on(id)).join(',')}; files ${SURF_ON}/${SURF_OFF} in ${LOGS})`);
   }
-  const plan = createPlan({ MEMBERS, cfg, call, game, briefFor, busy, preflight, log, recallLog, selector, promptDump, front, lastJoin, nsobs, memRead, memTime: true, lasting, roleCheck, failRecheck, strategy, hub, surface, sceneRecord, onSideWarnings, multiMember });
+  const plan = createPlan({ llm, MEMBERS, cfg, call, game, briefFor, busy, preflight, log, recallLog, selector, promptDump, front, lastJoin, nsobs, memRead, memTime: true, lasting, roleCheck, failRecheck, strategy, hub, surface, sceneRecord, onSideWarnings, multiMember });
   const judgeLog = (o) => fs.appendFileSync(path.join(LOGS, 'judge.jsonl'), JSON.stringify({ t: new Date().toISOString(), ...o }) + '\n');
   const judge = createJudge({ MEMBERS, cfg, table, call, llm, game, itemNames, home: HOME, aiPlayers: cfg.aiPlayers, busy, preflight, log: judgeLog });
   const exploreLog = (o) => fs.appendFileSync(path.join(LOGS, 'explore-dir.jsonl'), JSON.stringify({ t: new Date().toISOString(), ...o }) + '\n');
@@ -391,13 +398,20 @@ async function start() {
   const moveTactic = createMoveTactic({ llm: llm || { call: async () => ({ ok: false, error: 'spawn', detail: 'no llm', text: '', usage: null }) }, table, names: memberNames, log: moveTacticLog });
   { const e = table.roles.moveTactic, st = llm ? llm.status('role:moveTactic') : { ready: false, detail: 'fake' };
     console.log(`ai-bridge: move tactic ${e.way} ${e.model} ${e.effort} ${st.ready ? 'ready' : `NOT READY (${st.detail})`}, log move-tactic.jsonl in ${LOGS}`); }
+  const precisionTacticLog = (o) => fs.appendFileSync(path.join(LOGS, 'precision-tactic.jsonl'), JSON.stringify({ t: new Date().toISOString(), ...o }) + '\n');
+  const precisionTactic = createPrecisionTactic({ llm, table, names: memberNames, log: precisionTacticLog });
+  { const e = table.roles.precisionTactic, st = llm?.status('role:precisionTactic');
+    console.log(`ai-bridge: precision tactic ${e.way} ${e.model} ${e.effort} ${st?.ready ? 'ready' : `off (${st?.detail || 'no key'})`}, log precision-tactic.jsonl in ${LOGS}`); }
 
   const server = http.createServer(async (req, res) => {
     const send = (status, o) => { res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' }); res.end(JSON.stringify(o)); };
     try {
       const blocked = httpGuard(req);
       if (blocked) return send(blocked.status, blocked.out);
-      if (req.method === 'GET' && req.url === '/v1/health') return send(200, health());
+      if (req.method === 'GET' && req.url === '/v1/health') {
+        await llm?.refreshSecretsIfChanged();
+        return send(200, health());
+      }
       if (req.method === 'POST' && req.url === '/v1/plan') {
         const recvAt = Date.now();
         const parts = [];
@@ -454,14 +468,15 @@ async function start() {
         const { status, out } = await bossTactic(body, { signal: reqAc.signal });
         return send(status, out);
       }
-      if (req.method === 'POST' && req.url === '/v1/move-tactic') {
+      if (req.method === 'POST' && (req.url === '/v1/move-tactic' || req.url === '/v1/precision-tactic')) {
         const parts = [];
         for await (const c of req) parts.push(typeof c === 'string' ? Buffer.from(c) : c);
         let body = null;
         try { body = JSON.parse(Buffer.concat(parts).toString('utf8')); } catch { /* not JSON: refused as no body */ }
         const reqAc = new AbortController();
         res.on('close', () => { if (!res.writableEnded) reqAc.abort(); });
-        const { status, out } = await moveTactic(body, { signal: reqAc.signal });
+        const pick = req.url === '/v1/precision-tactic' ? precisionTactic : moveTactic;
+        const { status, out } = await pick(body, { signal: reqAc.signal });
         return send(status, out);
       }
       const nf = errNotFound();

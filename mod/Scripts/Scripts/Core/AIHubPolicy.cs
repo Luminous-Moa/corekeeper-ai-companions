@@ -247,6 +247,7 @@ public struct HubSkipCheckInput
     public bool AgentInMainBase;
     public bool DropInMainBase;
     public bool IsActiveGiveToMe;
+    public bool IsOwnBoatRecovery;
     public bool IsOwnGraveOriginDrop;
     public string ItemName;
     public float DropX;
@@ -266,6 +267,7 @@ public struct HubSkipCheckInput
     public bool IsUnderActiveLimit;
     public bool IsFollowedHostOrderItem;
     public bool IsBagLocked;
+    public bool IsHotbarPinned;
     public bool AgentNeedsGearSetItem;
     public bool NeedsHungerFoodNow;
     public bool IsEdibleHungerFood;
@@ -452,6 +454,7 @@ public static class AIHubPolicy
         if (!x.IsActiveSkip) return false;
         if (x.AgentInMainBase || x.DropInMainBase) return false;
         if (x.IsActiveGiveToMe) return false;
+        if (x.IsOwnBoatRecovery) return false;
         if (x.IsOwnGraveOriginDrop) return false;
 
         if (x.HasRealGoal && x.GoalKind == GoalKind.Pickup
@@ -476,6 +479,7 @@ public static class AIHubPolicy
         if (x.IsUnderActiveLimit) return false;
         if (x.IsFollowedHostOrderItem) return false;
         if (x.IsBagLocked) return false;
+        if (x.IsHotbarPinned) return false;
         if (x.AgentNeedsGearSetItem) return false;
         if (x.NeedsHungerFoodNow && x.IsEdibleHungerFood) return false;
 

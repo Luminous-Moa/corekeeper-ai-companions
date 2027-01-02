@@ -1,7 +1,7 @@
 // AIFarmBeds — the farm_plan answer's beds (which farm zone tiles take which crop on which ground) read and checked against the
 // zone and the blocks. Unity-free (core-tests FARMBEDS).
 //   Read     beds:[{seed, ground, rects:[[x1,y1,x2,y2],…]}] — an item not an object, no seed, no rects, a rect not four whole
-//            numbers: dropped (a warning); over MaxRects rects: the first MaxRects. No beds: none (the crops take the tiles of their
+//            numbers: dropped (a warning); aligned neighbors merged before keeping the first MaxRects. No beds: none (the crops take the tiles of their
 //            ground only)
 //   Valid    the seed one of the accepted crops; the ground one of the seed's (hoeable) grounds; no ground: the seed's one ground,
 //            or with several no ground (that bed takes tiles already of a ground of the seed only)
@@ -58,7 +58,7 @@ public sealed class FarmBedsResult
 
 public static class AIFarmBeds
 {
-    public const int MaxRects = 4, MaxFixes = 40;
+    public const int MaxRects = 16, MaxFixes = 40;
 
     static string I(int v) => v.ToString(CultureInfo.InvariantCulture);
     static bool Num(object o, out int v) { v = 0; if (!(o is double d) || d != Math.Floor(d) || Math.Abs(d) > 1e9) return false; v = (int)d; return true; }
@@ -77,15 +77,38 @@ public static class AIFarmBeds
             if (!(d.TryGetValue("rects", out var rv) && rv is List<object> rl) || rl.Count == 0) { warn?.Add($"beds[{I(i)}] {b.Seed} 버림: rects가 없음"); continue; }
             foreach (var r in rl)
             {
-                if (b.Rects.Count == MaxRects) { warn?.Add($"beds[{I(i)}] {b.Seed}: 직사각형 {I(rl.Count)}개 중 앞 {I(MaxRects)}개만 씀"); break; }
                 if (!(r is List<object> p) || p.Count != 4 || !Num(p[0], out int a) || !Num(p[1], out int c) || !Num(p[2], out int e) || !Num(p[3], out int f))
                 { warn?.Add($"beds[{I(i)}] {b.Seed}: 직사각형이 정수 네 개가 아님 — 그 직사각형 버림"); continue; }
-                b.Rects.Add((Math.Min(a, e), Math.Min(c, f), Math.Max(a, e), Math.Max(c, f)));
+                AddRect(b, (Math.Min(a, e), Math.Min(c, f), Math.Max(a, e), Math.Max(c, f)));
             }
             if (b.Rects.Count == 0) { warn?.Add($"beds[{I(i)}] {b.Seed} 버림: 쓸 직사각형이 없음"); continue; }
+            if (b.Rects.Count > MaxRects)
+            {
+                warn?.Add($"beds[{I(i)}] {b.Seed}: 직사각형 {I(b.Rects.Count)}개 중 앞 {I(MaxRects)}개만 씀");
+                b.Rects.RemoveRange(MaxRects, b.Rects.Count - MaxRects);
+            }
             l.Add(b);
         }
         return l;
+    }
+
+    // Keep the earliest position. Each merge can make a previously unmatched edge line up.
+    static void AddRect(FarmBed bed, (int x1, int y1, int x2, int y2) r)
+    {
+        var rects = bed.Rects;
+        int at = rects.Count;
+        for (int i = 0; i < rects.Count;)
+        {
+            var o = rects[i];
+            bool vertical = r.x1 == o.x1 && r.x2 == o.x2 && r.y1 <= o.y2 + 1 && o.y1 <= r.y2 + 1;
+            bool horizontal = r.y1 == o.y1 && r.y2 == o.y2 && r.x1 <= o.x2 + 1 && o.x1 <= r.x2 + 1;
+            if (!vertical && !horizontal) { i++; continue; }
+            r = (Math.Min(r.x1, o.x1), Math.Min(r.y1, o.y1), Math.Max(r.x2, o.x2), Math.Max(r.y2, o.y2));
+            at = Math.Min(at, i);
+            rects.RemoveAt(i);
+            i = 0;
+        }
+        rects.Insert(at, r);
     }
 
     /// <summary>The beds of accepted crops on one of their grounds (the ground filled when the seed has one); the others dropped.</summary>

@@ -1056,6 +1056,9 @@ public static class AICraft
         return QueueObservedUIAction(server, player, new UIInputActionData { action = UIInputAction.InventoryChange, inventoryChangeData = change }, out postedTick, out why);
     }
 
+    internal static bool QueueTeleportAction(World server, Entity player, float3 destination, out Unity.NetCode.NetworkTick postedTick, out string why)
+        => QueueObservedUIAction(server, player, new UIInputActionData { action = UIInputAction.Teleport, position = destination.xz }, out postedTick, out why);
+
     private static bool QueueObservedUIAction(World server, Entity player, UIInputActionData action, out Unity.NetCode.NetworkTick postedTick, out string why)
     {
         postedTick = Unity.NetCode.NetworkTick.Invalid;
@@ -1265,11 +1268,13 @@ public static class AICraft
     }
 
     // Plans a non-walkOnly approach route to a station: tries StandTilesFor first and falls back to RootStandTilesFor only on failure.
-    internal static bool TryApproachPlan(World server, Entity player, AIMemory.Station s, out int2 stand, out int steps, out string rejectWhy)
+    internal static bool TryApproachPlan(World server, Entity player, AIMemory.Station s, out int2 stand, out int steps,
+        out string rejectWhy, Action<(float Dist, float Seconds)> routeCost = null)
     {
         var plan = AIApproach.FirstCached(server, player, StandTilesFor(server, player, s), out stand, out string why);
         if (AIBrain.CanUseApproachPlan(plan))
         {
+            routeCost?.Invoke(AIWarpRuntime.EstimateDirect(server, player, s.tile, plan));
             steps = plan.path.Count;
             rejectWhy = "";
             return true;
@@ -1281,6 +1286,7 @@ public static class AICraft
             if (AIBrain.CanUseApproachPlan(rootPlan))
             {
                 stand = rootStand;
+                routeCost?.Invoke(AIWarpRuntime.EstimateDirect(server, player, s.tile, rootPlan));
                 steps = rootPlan.path.Count;
                 rejectWhy = "";
                 return true;
@@ -1314,6 +1320,12 @@ public static class AICraft
         var hand = HandRecipes(world, player);
         if (!directNamed && where == "" && hand.Contains(g.item)) return p;
 
+        Action<(float Dist, float Seconds)> saveFirstRoute = null;
+        saveFirstRoute = direct =>
+        {
+            saveFirstRoute = null;
+            p.WarpDirect = direct;
+        };
         var inView = StationsInView(world, player);
         if (directNamed)
         {
@@ -1325,7 +1337,7 @@ public static class AICraft
                 var tile = AIBody.TileOf(seen.pos);
                 bool canAct = CanReachVisibleStationWalkOnly(world, player, seen.id, tile);
                 int steps = 0; string routeWhy = "";
-                bool usable = canAct || TryApproachPlan(world, player, new AIMemory.Station { id = seen.id, tile = tile }, out _, out steps, out routeWhy);
+                bool usable = canAct || TryApproachPlan(world, player, new AIMemory.Station { id = seen.id, tile = tile }, out _, out steps, out routeWhy, saveFirstRoute);
                 p.Eligible = true;
                 p.DirectNamed = true;
                 p.HasAlternative = false;
@@ -1350,7 +1362,7 @@ public static class AICraft
             var target = memFound.Value;
             if (!PrefabRecipes(world, target.id).Contains(g.item) || !PrefabManual(world, target.id)) return p;
             if (IsMaterialShortAt(world, player, g.item, target.tile, where, target.id)) return p;
-            bool memUsable = TryApproachPlan(world, player, target, out _, out int memSteps, out string memRouteWhy);
+            bool memUsable = TryApproachPlan(world, player, target, out _, out int memSteps, out string memRouteWhy, saveFirstRoute);
             p.Eligible = true;
             p.DirectNamed = true;
             p.HasAlternative = false;
@@ -1383,7 +1395,7 @@ public static class AICraft
             seenChecked.Add(sid);
             if (CanReachVisibleStationWalkOnly(world, player, s.id, tile)) { canActNow = true; hasAlt = true; break; }
             var smem = new AIMemory.Station { id = s.id, tile = tile };
-            if (TryApproachPlan(world, player, smem, out _, out int visSteps, out string rejectWhy))
+            if (TryApproachPlan(world, player, smem, out _, out int visSteps, out string rejectWhy, saveFirstRoute))
             {
                 hasAlt = true;
                 if (!firstRoutable.HasValue) { firstRoutable = smem; firstRoutableKey = sid; firstRoutableSteps = visSteps; }
@@ -1408,7 +1420,7 @@ public static class AICraft
             string mid = AIPlaces.ObjectId("station", mem.id.ToString(), mem.tile.x, mem.tile.y);
             if (seenChecked.Contains(mid)) continue;
             if (IsMaterialShortAt(world, player, g.item, mem.tile, mid, mem.id)) continue;
-            if (TryApproachPlan(world, player, mem, out _, out int remSteps, out string rejectWhy))
+            if (TryApproachPlan(world, player, mem, out _, out int remSteps, out string rejectWhy, saveFirstRoute))
             {
                 hasAlt = true;
                 if (!firstRoutable.HasValue) { firstRoutable = mem; firstRoutableKey = mid; firstRoutableSteps = remSteps; }
@@ -1464,6 +1476,7 @@ public static class AICraft
         p.HasAlternative = hasAlt;
         p.CanActNow = canActNow;
         p.RouteSteps = useSticky || useFirstNoRoute ? -1 : firstRoutableSteps;
+        if (p.RouteSteps < 0) p.WarpDirect = default;
         p.X = ch.tile.x;
         p.Y = ch.tile.y;
         p.Prefix = "제작대 접근";
@@ -1664,17 +1677,13 @@ public static class AICraft
             for (int i = 10; i < buf.Length; i++) if (buf[i].objectID == item && AIInventory.Can(server, player, i, SlotAct.Whole)) { bag = i; break; }
             if (bag < 0) return -1;
         }
-        int hot = -1;
-        for (int i = 0; i < 10 && i < buf.Length; i++) if (buf[i].objectID == ObjectID.None) { hot = i; break; }
-        if (hot < 0 && fromSlot >= 0)
-            for (int i = 9; i >= 0 && i < buf.Length; i--)
-                if (buf[i].objectID == item && PlayerController.ItemIsBroken(buf[i].objectData)) { hot = i; break; }
-        if (hot < 0)
-            for (int i = 9; i >= 0; i--)
-            {
-                ObjectInfo info = PugDatabase.GetObjectInfo(buf[i].objectID, buf[i].variation);
-                if (info == null || (info.objectType != ObjectType.MiningPick && info.objectType != ObjectType.MeleeWeapon)) { hot = i; break; }
-            }
+        int hot = AIHotbarPinGame.WorkSlot(server, player, buf, fromSlot);
+        if (hot < 0 && AIHotbarPinGame.TryBorrowHotbarSlot(server, player, buf, bag, -1, -1,
+            AIInventory.HeldSlot(server, player), true, "craft-hotbar", out int borrowed))
+        {
+            swap = $"borrowed hotbar slot {borrowed} for bag slot {bag}";
+            return borrowed;
+        }
         if (hot < 0) return -1;
         var a = buf[hot]; var b = buf[bag];
         AIQuickStack.SwapSlots(em, player, buf, hot, bag);

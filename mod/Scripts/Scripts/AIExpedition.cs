@@ -79,7 +79,7 @@ public static class AIExpedition
     private const int ItemNameCacheCap = 4096;
     private const int MaxWorkRecords = 16;
     private static readonly Dictionary<ObjectID, string> _itemNames = new Dictionary<ObjectID, string>();
-    private static string ItemName(ObjectID id)
+    internal static string ItemName(ObjectID id)
     {
         if (_itemNames.TryGetValue(id, out string name)) return name;
         name = id.ToString();
@@ -101,7 +101,7 @@ public static class AIExpedition
         return Math.Sqrt(dx * dx + dy * dy);
     }
     internal static string SourceKindOf(string kind)
-        => kind == "root" ? "root" : (kind == "pickup" || kind == "edgepickup") ? "pickup" : "";
+        => kind == "root" ? "root" : (kind == "pickup" || kind == "edgepickup") ? "pickup" : kind == "hoe_tile" ? "hoe_tile" : "";
     internal static IReadOnlyList<string> YieldNamesOf(List<ObjectID> gives)
     {
         if (gives == null || gives.Count == 0) return null;
@@ -282,7 +282,7 @@ public static class AIExpedition
         }
         return s;
     }
-    private static bool Gather(AICandidate c) => c != null && (c.kind == "gather_group" || c.kind == "mine" || c.kind == "root" || c.kind == "break" || c.kind == "pickup" || c.kind == "edgepickup" || c.kind == "farm" && c.actionMode == "harvest");
+    private static bool Gather(AICandidate c) => c != null && (c.kind == "gather_group" || c.kind == "mine" || c.kind == "root" || c.kind == "break" || c.kind == "pickup" || c.kind == "edgepickup" || c.kind == "hoe_tile" || c.kind == "farm" && c.actionMode == "harvest");
     private static bool Receives(AICandidate c) => Gather(c) || c != null && (c.kind == "dig" || c.kind == "edgemat");
     private static bool Travel(AICandidate c) => c != null && (c.kind == "explore" || c.kind == "travel" || c.kind == "travel_turn" || c.kind == "dig" || c.kind == "retreat");
     private static bool MainWork(AICandidate c) => c != null && (c.progress || AIGoals.Goal.kind == GoalKind.Explore && Travel(c));
@@ -455,7 +455,7 @@ public static class AIExpedition
         var goalDirect = new HashSet<AICandidate>();
         float px = o.pos.x, pz = o.pos.z;
         float D2(AICandidate c) { float dx = c.tile.x - px, dz = c.tile.y - pz; return dx * dx + dz * dz; }
-        bool TargetKind(AICandidate c) => c.kind == "mine" || c.kind == "break" || c.kind == "root" || c.kind == "pickup";
+        bool TargetKind(AICandidate c) => c.kind == "mine" || c.kind == "break" || c.kind == "root" || c.kind == "pickup" || c.kind == "hoe_tile";
         if (AIFieldChoices.StepGathers(s.Goal.kind))   // D6: a smelt put short of ore keeps its nearest ore targets direct
         {
             var near = list.FindAll(c => c.progress && query.Contains(c.key) && TargetKind(c));

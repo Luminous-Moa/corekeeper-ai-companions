@@ -87,7 +87,7 @@ public enum WayReason
 public enum FromRule { Fixed12, Scaled }
 
 // the facts of a flight (Core/AIWayMemory.Fled.cs)
-public sealed class FledFacts { public float X, Y; public int Flights; public float FirstAt, LastAt; public float DeferUntil = -1f; public CombatFleeCause Kind; public bool AteOnReturn, GateWasOpen, CommitCut; }
+public sealed class FledFacts { public float X, Y; public int Flights; public float FirstAt, LastAt; public float DeferUntil = -1f; public CombatFleeCause Kind; public bool HadDown, AteOnReturn, GateWasOpen, CommitCut; }
 
 // What a record is compared with now. Each piece has a 'not known' value; a piece compares only when known when noted and now
 public sealed class WayEvidence
@@ -579,7 +579,6 @@ public sealed partial class AIWayMemory
             _byId.Remove(r.Id);
             dropped++;
         }
-        _say = "";
         _saySpot = null;
         LastGate = false;
         DropDanger();
@@ -880,6 +879,13 @@ public sealed partial class AIWayMemory
         foreach (var g in gone) Let(g.r, g.by, me.Now, me.Unix);
         Took(t0);
         return l;
+    }
+    public List<WayFail> PeekLiveWhere(Func<WayFail, bool> which, IWayNow me)
+    {
+        var live = new List<WayFail>();
+        foreach (var r in _live)
+            if ((which == null || which(r)) && !LetsGoCore(r, me, readOnly: true, out _)) live.Add(r);
+        return live;
     }
     // the facts of a place: its live records and its tombstones, the latest first
     public List<WayFail> Facts(in WayPlace at, IWayNow me, int max = 4)

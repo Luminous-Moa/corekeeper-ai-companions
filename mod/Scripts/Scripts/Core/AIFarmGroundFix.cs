@@ -33,6 +33,26 @@ public struct GroundFixBlock
     public GroundFixBlock(string name, string tileset, bool ground, bool inChest, int n) { Name = name; Tileset = tileset; Ground = ground; InChest = inChest; N = n; }
 }
 
+/// <summary>Prefer a reachable chest, then higher digging damage within the same reachability group.</summary>
+public struct GroundFixChestShovel
+{
+    public string Id { get; private set; }
+    public bool NoPath { get; private set; }
+    int _damage;
+
+    public void Consider(string id, int damage, bool noPath)
+    {
+        if (Id != null)
+        {
+            if (noPath && !NoPath) return;
+            if (noPath == NoPath && (damage < _damage || (damage == _damage && string.CompareOrdinal(id, Id) >= 0))) return;
+        }
+        Id = id;
+        NoPath = noPath;
+        _damage = damage;
+    }
+}
+
 /// <summary>A tile as the game read it now.</summary>
 public struct GroundFixTile
 {
@@ -58,10 +78,11 @@ public sealed class GroundFixMember
 {
     public string Name = "";
     public bool InWorld = true, InBase, Down, Combat, Danger, Host;
+    public bool NewTile;      // finishing the pit this farm skill recorded
     public bool HostFarm;     // the host's work is a farm goal (the ground fix is that work: not let go for it)
     public bool Off;          // it does not take the open row now (the host stopped it there lately: HostStopSeconds)
     public bool Busy;         // another skill of it runs
-    public bool Running;      // its ground fix skill runs
+    public bool Running;      // its ground fix skill holds a pit
     public float OffFor;      // seconds since its ground fix skill stopped (GroundFixWatch; 0 while it runs)
     public bool Pick;         // it has a pickaxe
     public bool BagBlock;     // a block that makes ground in its bag
@@ -261,10 +282,14 @@ public static class AIFarmGroundFix
     /// <summary>Why this member digs no new tile now ("" it may): the ground fix off, out of the main base, no shovel, an open
     /// row in the base.</summary>
     public static string MemberWhy(bool groundOn, bool inBase, bool shovel, IList<BasePlanGround> grounds)
+        => MemberWhy(groundOn, inBase, shovel, grounds, out _);
+
+    public static string MemberWhy(bool groundOn, bool inBase, bool shovel, IList<BasePlanGround> grounds, out bool noShovel)
     {
+        noShovel = false;
         if (!groundOn) return "바닥 고르기 꺼짐";
         if (!inBase) return "본 기지 밖";
-        if (!shovel) return "삽 없음";
+        if (!shovel) { noShovel = true; return "삽 없음"; }
         if (OpenRow(grounds) != null) return "기지에 메우지 않은 구덩이가 있음";
         return "";
     }
@@ -411,9 +436,8 @@ public static class AIFarmGroundFix
 
     // ---- the pit fill
 
-    /// <summary>While its skill runs a member lets go (the skill stopped, the row kept) when it is down, in a fight, in danger or
-    /// working what the host asked — but not when that work is a farm goal (the ground fix is part of it).</summary>
-    public static bool LetGo(GroundFixMember m) => m == null || m.Down || m.Combat || m.Danger || m.Host && !m.HostFarm;
+    /// <summary>Down, combat or non-farm host work interrupts either skill. Danger alone interrupts only a leftover pit fill.</summary>
+    public static bool LetGo(GroundFixMember m) => m == null || m.Down || m.Combat || (!m.NewTile && m.Danger) || m.Host && !m.HostFarm;
 
     /// <summary>The owner touches its row's unix every second while its skill runs. True: changed.</summary>
     public static bool Touch(BasePlanGround g, string me, long unix)
@@ -518,12 +542,28 @@ public static class AIFarmGroundFix
     public static string StopText(int x, int y) => $"밭 바닥 고르기를 멈춤 — ({x},{y}) 구덩이를 메우지 못함";
     public static string NoBlockText() => "밭 구덩이를 메울 땅 블록이 가방에도 기지 상자에도 없음";
     public static string LavaNoBlockText(int x, int y) => $"밭 구덩이 ({x},{y})에 용암 — 용암을 받는 블록이 가방에 없음";
+    public static string ShovelFact(GroundFixChestShovel chest, IList<string> peers, string brokenId)
+    {
+        bool shared = peers != null && peers.Count > 0;
+        string fact;
+        if (chest.Id != null && !chest.NoPath) fact = $"내 가방 삽 없음, 기지 상자에 {chest.Id} 있음";
+        else if (chest.NoPath && shared) fact = $"내 가방 삽 없음, 동료 {string.Join("·", peers)} 보유(기지 상자에 {chest.Id} 있음·가는 길 없음)";
+        else if (chest.NoPath) fact = $"내 가방 삽 없음, 기지 상자에 {chest.Id} 있음(가는 길 없음)";
+        else if (shared) fact = $"내 가방·기지 상자에 삽 없음, 동료 {string.Join("·", peers)} 보유";
+        else fact = "가방·기지 상자·동료 모두 삽 없음";
+        return string.IsNullOrEmpty(brokenId) ? fact : $"{fact}, 가방의 {brokenId} 망가짐";
+    }
+
     /// <summary>The farm report's ground fix part: "바닥 고르기 남은 4칸(Stone) · 블록 모자람: WallStoneBlock 3개 더 있으면 CarrockSeed 3칸(호스트 가방에 5) · …"
     /// (the fix tiles left and their targets, each crop cut for blocks — its words saved at the judgement, the water lines not said yet); "" with none.</summary>
-    public static string ReportLine(int left, IList<string> targets, IList<string> blockShort, IList<string> water)
+    public static string ReportLine(int left, IList<string> targets, IList<string> blockShort, IList<string> water, string shovelFact = null)
     {
         var parts = new List<string>();
-        if (left > 0) parts.Add($"바닥 고르기 남은 {left}칸({string.Join("·", targets ?? new List<string>())})");
+        if (left > 0)
+        {
+            string fact = string.IsNullOrEmpty(shovelFact) ? "" : " · " + shovelFact;
+            parts.Add($"바닥 고르기 남은 {left}칸({string.Join("·", targets ?? new List<string>())}{fact})");
+        }
         if (blockShort != null && blockShort.Count > 0) parts.Add("블록 모자람: " + string.Join(", ", blockShort));
         if (water != null) parts.AddRange(water);
         return string.Join(" · ", parts);

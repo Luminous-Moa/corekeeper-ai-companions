@@ -11,6 +11,9 @@ using System.Collections.Generic;
 public sealed partial class AIWayMemory
 {
     public Func<float, float, bool> InMain;   // whether a place is inside the main base (null: none known)
+    public Func<float, float, int, bool> InMainWithin;
+    public bool NearBase(float x, float y, float marginTiles)
+        => InMainWithin != null && InMainWithin(x, y, Math.Max(0, (int)Math.Ceiling(marginTiles)));
     public bool InBase(float x, float y) => InMain != null && InMain(x, y);
     // a destination inside the main base or touching it: a walk to an object ends beside it, so the object's tile and the tile stood on answer alike
     public bool Home(float x, float y)

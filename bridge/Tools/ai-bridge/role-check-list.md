@@ -1,9 +1,10 @@
 ## 참고 자료: 캐릭터 LLM이 고를 수 있는 목표
-gather(모으기)·craft(제작)·smelt(자동 가공)·take(상자에서 꺼내기)·store(상자에 보관)·place(놓기)·pickup(기지 상자 복구 후 바닥 잔존 내용물 수거, where tile:x,y)·farm(농사)·cook(요리)·maintain(장비 정비)·equip·unequip·hold(장비 착용·해제·손에 들기)·drop(내려놓기)·give(건네기)·sleep(침대에서 자기)·use(가방 물건 직접 쓰기, count 선택)·look(상자 열어 내용 보기)·sort_chest(상자 안 정렬)·recover_grave(내 무덤 열기)·hunt(보스 사냥)·goto(가기)·explore(탐험)·follow(호스트 따라가기)·home(기지로). 목표 밖에 답에 적는 칸: say(채팅으로 말하기)·avoid(피할 곳)·lock(가방에 남길 품목 잠금)·valuable(값진 것 목록)·hold로 기다리기.
+gather(모으기)·craft(제작)·smelt(자동 가공)·take(상자에서 꺼내기)·store(상자에 보관)·place(놓기)·pickup(기지 상자 복구 후 바닥 잔존 내용물 수거, where tile:x,y)·clear_floor(지정 구역 자연 바닥 괭이 청소, where 필수·item 선택)·farm(농사)·cook(요리)·maintain(장비 정비)·equip·unequip·hold(장비 착용·해제·손에 들기)·drop(내려놓기)·give(건네기)·sleep(침대에서 자기)·use(가방 물건 직접 쓰기, count 선택)·look(상자 열어 내용 보기)·sort_chest(상자 안 정렬)·recover_grave(내 무덤 열기)·hunt(보스 사냥)·goto(가기)·explore(탐험)·follow(호스트 따라가기)·home(기지로). 목표 밖에 답에 적는 칸: say(채팅으로 말하기)·avoid(피할 곳)·lock(가방에 남길 품목 잠금)·valuable(값진 것 목록)·hold로 기다리기.
 
 ## 참고 자료: 일의 목록과 판정
 [가능]
-- 채광·자원 모으기(광석·나무·재료·음식 재료)
+- 채광·자원 모으기(광석·나무·재료·음식 재료·자연 바닥)
+- 지정 구역 자연 바닥 청소(clear_floor: 괭이로 슬라임·이끼·점액 등 자연 바닥 제거, 작물·인공 바닥·설치물 보호)
 - 제작(도구·장비·물건 만들기)
 - 제련·자동 가공(용광로에 넣고 꺼내기)
 - 농사(자기 밭 일구기·심기·물 주기·거두기)

@@ -28,7 +28,7 @@ export function createPreflight({ MEMBERS, llm = null, busy = new Set(), fake = 
 
   function health() {
     const members = Object.fromEntries(Object.keys(MEMBERS).map((id) => [id, memberHealth(id)]));
-    const out = { ok: Object.values(members).some((m) => m.ok), members, busy: [...busy] };
+    const out = { ok: Object.values(members).some((m) => m.ok), members, busy: [...busy], precision_tactic: !fake && Boolean(llm?.status('role:precisionTactic')?.ready) };
     if (versions) {
       out.cli_versions = { 'claude-cli': versions['claude-cli'] ?? null, 'codex-cli': versions['codex-cli'] ?? null };
       if (testedVersions) {

@@ -200,6 +200,7 @@ const tileText = (pl) => (pl ? `${pl.est ? '(장소 추정) ' : ''}타일 ${pl.t
 // 쓰러진 원인 (2026-11-11): one cause of a down as the record's d.by gives it
 function byText(ctx, b) {
   const what = b.kind === 'explosion' ? `폭발${b.key ? ` ${keyName(ctx, b.key)} ${b.key}` : b.name ? ` ${b.name}` : ''}` : b.kind === 'enemy' ? `${keyName(ctx, b.key)} ${b.key}` : b.kind === 'dot' ? `지속 피해 상태 ${b.name}`
+    : b.kind === 'floor' ? `위험 바닥 ${b.name}`
     : b.kind === 'projectile' ? `투사체 ${b.name}` : b.kind === 'hunger' ? '배고픔 0' : '모름';
   return `${what}${b.dmg > 0 ? ` 피해 ${b.dmg}${b.n > 1 ? `(${b.n}번)` : ''}` : ''}`;
 }

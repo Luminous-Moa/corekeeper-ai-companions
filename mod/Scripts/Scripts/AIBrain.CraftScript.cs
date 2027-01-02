@@ -277,7 +277,12 @@ public static partial class AIBrain
         if (AIBody.Current != null && AIBody.Current.Status == SkillStatus.Running) return false;
         if (AIPlanner.HasSentPendingStopFor(Goal)) return false;
         if (!_csRuns.TryGetValue(AIAgent.Cur?.Id ?? "", out var run) || run.GoalRev != AIGoals.GoalRevision || run.DirectEnd == DirectEndKind.None)
-            return false;
+        {
+            if (Goal.kind != GoalKind.Use || Goal.item != ObjectID.RecallIdol
+                || !AIInventoryRules.UseGoalMet(true, Goal.count, AIInventory.MovedForGoal(Goal))) return false;
+            SettleDirectEnd(server, player, now, null, DirectEndKind.Succeeded, "소환 우상 코어 귀환 완료", 0);
+            return true;
+        }
         if (run.DirectEnd == DirectEndKind.Blocked && AIPlanner.ReplanPending) return false;
         SettleDirectEnd(server, player, now, run, run.DirectEnd, run.DirectEndReason, 0);
         return true;
@@ -411,7 +416,7 @@ public static partial class AIBrain
                         inv.UseInputSent,
                         inv.DirectUseScanItem,
                         upperStop,
-                        inv.DirectUseEarlyDone);
+                        inv.DirectUseEarlyDone, inv.RecallCut);
                     switch (outcome)
                     {
                         case UseEndOutcome.Continue:
@@ -641,6 +646,10 @@ public static partial class AIBrain
                 return "";
             case GoalKind.Pickup:
                 if ((k == "dig" || k == "dropwait") && c.progress) return CraftRole.StationWalk;
+                return "";
+            case GoalKind.ClearFloor:
+                if (k == "clear_floor" && c.progress) return CraftRole.ClearFloor;
+                if (k == "dig" && c.progress) return CraftRole.StationWalk;
                 return "";
             case GoalKind.Store: case GoalKind.Take:
                 if (AIInventoryMenu.IsGoalChestDirect(c) || _csLoaded.Contains(c.key ?? "") && c.inventory != null && AIInventory.Errand(c.inventory.mode)) return CraftRole.Chest;
@@ -914,6 +923,7 @@ public static partial class AIBrain
             else if (Goal.kind == GoalKind.Smelt) { AISmelt.StepProgress(out int put, out int got); f.Done = Goal.mode == "take" ? got : put; }   // 검수 반영 2
             else if (Goal.kind == GoalKind.Place) f.Done = AIPlaceGoal.PlacedSinceStart(Goal.item);
             else if (Goal.kind == GoalKind.Pickup) f.Done = AIPlaceGoal.PickupPickedCount();
+            else if (Goal.kind == GoalKind.ClearFloor) f.Done = AIClearFloor.DoneCount();
             else if (Goal.kind == GoalKind.Cook && Goal.count > 0) f.Done = Math.Max(0, Goal.count - AILife.Remaining(AILife.ForGoal(Goal)));   // 요리 스크립트: the confirmed pairs / dishes
         }
         catch { }
@@ -952,6 +962,13 @@ public static partial class AIBrain
         }
         if (Goal.kind == GoalKind.Place) { f.PlaceWhy = AIPlaceGoal.NoChoiceWhy; f.PlaceNoWay = AIPlaceGoal.NoChoiceNoWay; }
         else if (Goal.kind == GoalKind.Pickup) { f.PlaceWhy = AIPlaceGoal.NoChoiceWhy; f.PlaceNoWay = AIPlaceGoal.NoChoiceNoWay; }
+        else if (Goal.kind == GoalKind.ClearFloor)
+        {
+            f.PlaceWhy = AIClearFloor.NoChoiceWhy;
+            f.HoeMissing = AIClearFloor.HoeMissing;
+            f.ZeroTargets = AIClearFloor.ZeroTargets;
+            if (AIClearFloor.HoeMissing && AIClearFloor.HoeMissingRelated != null) f.ShortItems.AddRange(AIClearFloor.HoeMissingRelated);
+        }
         if ((Goal.kind == GoalKind.Place || Goal.kind == GoalKind.Pickup) && AIPlaceGoal.WaitingForBagTidy) f.ReplanPending = true;
         if (Goal.kind == GoalKind.Unequip) AIInventory.UnequipBlockFact(server, player, Goal, out f.UnequipBlock, out f.UnequipBlockWhy);
         f.GearSetAsked = AIGearSets.PickWaits(Goal);
@@ -1265,6 +1282,7 @@ public static partial class AIBrain
                 AIInventory.AllowShareShort(Goal);
             if (Goal.kind == GoalKind.Place) AIPlaceGoal.EndContents(server, "the walk to them is blocked");   // placed: what is left on the ground does not make the step fail
             if (Goal.kind == GoalKind.Pickup && AIPlaceGoal.PickupPickedCount() > 0) AIPlaceGoal.FinishPickupShort(why);
+            if (Goal.kind == GoalKind.ClearFloor) AIClearFloor.FinalizeBeforeBlock(why);
             AIGoals.CheckSoon();
             if (AIGoals.CheckDone(server, player, now)) { AIPlayerSpikeMod.Log($"SCRIPT blocked candidate set aside: step='{stepText}' why='{why}' — its completion condition holds (completed) area=craft"); CraftScriptStats(run, now, "end"); return; }
             // 공용 검수 B-2 (impl-6): the press would use another's share in the bag — the owed deposit goes in before this step (at the
@@ -1468,6 +1486,11 @@ public static partial class AIBrain
                     {
                         string pickupFact = AIPlaceGoal.NoChoiceWhy;
                         if (!string.IsNullOrEmpty(pickupFact)) fullWhy += ". " + pickupFact;
+                        break;
+                    }
+                    case GoalKind.ClearFloor:
+                    {
+                        AIClearFloor.NoteApproachBlocked(Goal, new int2(block.X, block.Y), block.Why);
                         break;
                     }
                     case GoalKind.Cook:

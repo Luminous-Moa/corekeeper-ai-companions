@@ -8,7 +8,7 @@ import { recallSummary } from './recall-loop.mjs';
 // Shape check only (the mod checks the facts). An "order" outside the five values is removed from the answer, and so is
 // an "orders" entry; each removal is told (drops → shape_dropped).
 export const ORDER_VALUES = ['follow', 'defer', 'drop', 'done', 'answered'];
-const GOAL_DO = ['gather', 'explore', 'follow', 'craft', 'store', 'home', 'farm', 'cook', 'goto', 'place', 'equip', 'unequip', 'hold', 'take', 'drop', 'give', 'maintain', 'smelt', 'recover_grave', 'sleep', 'use', 'look', 'sort_chest', 'hunt', 'pickup'];
+const GOAL_DO = ['gather', 'explore', 'follow', 'craft', 'store', 'home', 'farm', 'cook', 'goto', 'place', 'equip', 'unequip', 'hold', 'take', 'drop', 'give', 'maintain', 'smelt', 'recover_grave', 'sleep', 'use', 'look', 'sort_chest', 'hunt', 'pickup', 'clear_floor'];
 // look / sort_chest: the where's four forms (Core/AIChestPoint.cs Parse) — chest:x,y · chest:<ID>@x,y · area:x,y,size · base:area:x,y,size;
 // a number has no plus sign, no leading zero, at most nine digits; a size is 1 or more
 const CHEST_POINT_DO = ['look', 'sort_chest'];
@@ -25,6 +25,21 @@ function parseTileWhere(str) {
   const x = Number(m[1]), y = Number(m[2]);
   if (!Number.isInteger(x) || !Number.isInteger(y) || x < -2147483648 || x > 2147483647 || y < -2147483648 || y > 2147483647) return null;
   return { x, y, norm: t };
+}
+const CLEAR_FLOOR_KEYS = ['do', 'where', 'item', 'count_is'];
+function parseClearFloorWhere(str) {
+  if (typeof str !== 'string') return null;
+  const tile = parseTileWhere(str);
+  if (tile) return tile.norm;
+  const t = str.trim();
+  const m = /^(rect|line):([+-]?\d+),([+-]?\d+),([+-]?\d+),([+-]?\d+)$/.exec(t);
+  if (!m) return null;
+  const nums = m.slice(2).map(Number);
+  if (nums.some(n => !Number.isInteger(n) || n < -2147483648 || n > 2147483647)) return null;
+  if (m[1] === 'line' && nums[0] !== nums[2] && nums[1] !== nums[3]) return null;
+  const w = Math.abs(nums[2] - nums[0]) + 1, h = Math.abs(nums[3] - nums[1]) + 1;
+  if (w * h > 2147483647) return null;
+  return t;
 }
 const INVENTORY_DO = ['equip', 'unequip', 'hold', 'take', 'drop', 'give'];
 // 목표 수 규칙 (2026-11-12, goalcount-design.md 2-1 F8·R1): count_is is "total" / "more" on a gather / craft step only.
@@ -112,6 +127,23 @@ function angleShape(g, warn, at) {
 export function goalShape(g, warn, at = 'goal') {
   if (!g || !GOAL_DO.includes(g.do)) return 'bad goal.do';
   countIsShape(g, warn, at);
+  if (g.do === 'clear_floor') {
+    for (const k of Object.keys(g)) if (!CLEAR_FLOOR_KEYS.includes(k) && g[k] != null) return 'clear_floor takes where and optional item only';
+    if (typeof g.where !== 'string' || !g.where.trim()) return 'clear_floor needs where: tile:x,y, rect:x1,y1,x2,y2, or line:x1,y1,x2,y2';
+    const w = parseClearFloorWhere(g.where);
+    if (!w) return 'clear_floor where must be tile:x,y, rect:x1,y1,x2,y2, or line:x1,y1,x2,y2';
+    g.where = w;
+    if (Object.hasOwn(g, 'item')) {
+      if (g.item === null || g.item === undefined) delete g.item;
+      else {
+        if (typeof g.item !== 'string') return 'clear_floor item must be a nonempty string';
+        const it = g.item.trim();
+        if (!it || it === 'null') return 'clear_floor item must be a nonempty string';
+        g.item = it;
+      }
+    }
+    return null;
+  }
   angleShape(g, warn, at);
   if (g.max_count != null) {
     if (g.do !== 'gather') return 'max_count is only for an explicit gather ceiling';
@@ -388,7 +420,27 @@ const ITEM_NAME = /^[A-Za-z][A-Za-z0-9_]{0,63}$/;
 const NAME_WHY = '영문자로 시작하고 영문·숫자·_만 쓰는 ObjectID 이름', ORDER_WHY = `값은 ${ORDER_VALUES.join('·')} 가운데 하나`;
 const posInt = (v) => Number.isInteger(v) && v >= 1 && v <= 2147483647;
 
-export function shape(a, warn, drops) {
+export function normalizeTactic(raw, { decision, onDrop = () => {} }) {
+  const reject = (why) => { onDrop(why); return undefined; };
+  if (!['set', 'keep', 'hold'].includes(decision)) return reject('tactic: set·keep·hold 답에서만 쓸 수 있어 제외함');
+  if (raw === null) return null;
+  if (typeof raw !== 'object' || Array.isArray(raw)) return reject('tactic: 객체 또는 null이 아니어서 제외함');
+  if (!Object.keys(raw).length) return null;
+  for (const [k, value] of Object.entries(raw)) {
+    if (k !== 'intent' && k !== 'anchor' && value != null) onDrop(`tactic.${k}: 지원하지 않는 칸 제외(intent·anchor만 사용)`);
+  }
+  const intent = typeof raw.intent === 'string' ? raw.intent.replace(/[\x00-\x1f\x7f]/g, ' ').trim().slice(0, 120) : '';
+  if (!intent) return reject('tactic.intent: 비어 있어 tactic을 제외함');
+  const patch = { intent };
+  if (raw.anchor != null && raw.anchor !== '') {
+    const tw = parseTileWhere(raw.anchor);
+    if (tw) patch.anchor = tw.norm;
+    else onDrop(`tactic.anchor: 잘못된 타일 좌표 '${String(raw.anchor).slice(0, 40)}' 제외`);
+  }
+  return patch;
+}
+
+export function shape(a, warn, drops, opts = null) {
   const drop = (t) => { if (drops) drops.push(t); };
   if (!a || typeof a !== 'object') return 'no-json';
   if (!['set', 'keep', 'hold', 'ask'].includes(a.decision)) return 'bad decision';   // keep: go on (자연어 명령)
@@ -438,6 +490,16 @@ export function shape(a, warn, drops) {
       if (Object.keys(a.lock).length === 0) delete a.lock;
     }
   }
+  if (a.hotbar != null) {
+    if (typeof a.hotbar !== 'object' || Array.isArray(a.hotbar)) { drop(`hotbar ${show(a.hotbar)} 뺌(객체가 아님: {"<품목>": true|false} 꼴)`); delete a.hotbar; }
+    else {
+      for (const [k, v] of Object.entries(a.hotbar)) {
+        const why = !ITEM_NAME.test(k) ? NAME_WHY : typeof v !== 'boolean' ? '값은 true·false' : null;
+        if (why) { drop(`hotbar의 ${show(k)}: ${show(v)} 뺌(${why})`); delete a.hotbar[k]; }
+      }
+      if (Object.keys(a.hotbar).length === 0) delete a.hotbar;
+    }
+  } else delete a.hotbar;
   // 안 쓰는 물건 정리 X6 (2026-11-19, design.md 4-3, 결정 N3): "gear": {"u1": "keep" | "share" | "unused"} — the LLM's judgment of the gear pieces
   // its report numbered in tidy_ask.gear. A value is read without case and spaces at the ends (kept lower case); an entry of a bad key
   // (^u[0-9]{1,3}$) or value is dropped (the rest stays), a non-object or an empty one too. The mod reads it the same way
@@ -792,6 +854,12 @@ export function shape(a, warn, drops) {
     if (r.clear) a.retreat = {};
     else if (r.ok && r.patch) a.retreat = r.patch;
     else delete a.retreat;
+  }
+  if (opts?.precisionTacticReady === false) delete a.tactic;
+  else if (a.tactic !== undefined) {
+    const patch = normalizeTactic(a.tactic, { decision: a.decision, onDrop: drop });
+    if (patch === undefined) delete a.tactic;
+    else a.tactic = patch;
   }
   return null;
 }

@@ -224,11 +224,26 @@ public sealed partial class InventorySkill
 
     private void CleanupUseRestore(World world)
     {
-        RestoreOnCut(world);
         if (!DirectUse || world == null || !world.IsCreated || _move == null) return;
+        Entity player = _usePlayer != Entity.Null ? _usePlayer : _move.toEntity;
+        if (Status == SkillStatus.Cancelled && AIInventory.RecallIdolItem(_move.beforeFrom))
+        {
+            int count = UseInputSent && !_recallConsumed ? AIInventory.MatchingCount(world, player, _move.beforeFrom) : -1;
+            RecallCut = AIInventoryRules.RecallCut(DirectUseEarlyDone, _recallConsumed, UseInputSent, _useBefore, count);
+            if (RecallCut.HasValue) UseInputSent = false;
+            if (RecallCut == RecallPhase.Cancelled) Reason = "시전 중단 · 소환 우상 미소모";
+            if (RecallCut == RecallPhase.Incomplete)
+            {
+                _recallConsumed = true;
+                Reason = "소환 우상 1개 소비 후 코어 귀환 미완료";
+            }
+            if (RecallCut == RecallPhase.Arrived) Reason = "소환 우상 1개 소비 후 코어 귀환 완료 · 핫바 복원 확인 전 중단";
+        }
+        RestoreOnCut(world);
+        if (_recallTeleporting) AIWarpRuntime.EndExternalTeleport();
+        if (_recallConsumed && !DirectUseEarlyDone) return;
         if (_useCompletedMarked && ConfirmedWork <= _useCommittedWork) return;
         if (!_useMarkCompleted && ConfirmedWork <= _useCommittedWork) return;
-        Entity player = _usePlayer != Entity.Null ? _usePlayer : _move.toEntity;
         string doneReason = !string.IsNullOrEmpty(_useEndReason) ? _useEndReason : Reason ?? "";
         if (!string.IsNullOrEmpty(_swapNote) && !doneReason.Contains(_swapNote)) doneReason += " · " + _swapNote;
         MarkUseCompleted(world, player, doneReason);
@@ -385,6 +400,51 @@ public sealed partial class InventorySkill
         return EndUse(world, player, now, SkillStatus.Done, earlyUsed, earlyShape, markCompleted: true);
     }
 
+    internal RecallPhase? RecallCut { get; private set; }
+    private bool _recallConsumed, _recallTeleporting, _recallCastSeen;
+    private float _recallTpStart;
+
+    private BodyInput RecallTick(World world, Entity player, float now, int count, bool target)
+    {
+        var em = world.EntityManager;
+        var state = em.GetComponentData<PlayerState.PlayerStateCD>(player);
+        bool casting = state.HasAnyState(PlayerState.PlayerStateEnum.Casting) || state.IsNextState(PlayerState.PlayerStateEnum.Casting);
+        _recallCastSeen |= UseInputSent && casting;
+        bool consumed = _recallConsumed || UseInputSent && count >= 0 && count < _useBefore;
+        var phase = AIInventoryRules.RecallStep(_recallTeleporting, consumed, casting, _recallCastSeen,
+            AIWarpRuntime.IsTeleporting(world, player), em.GetComponentData<HealthCD>(player).health > 0,
+            now - (_recallTeleporting ? _recallTpStart : _useStart), math.length(AIBody.Pos(world, player).xz));
+        switch (phase)
+        {
+            case RecallPhase.Entered:
+                UseInputSent = false;
+                _recallConsumed = _recallTeleporting = true;
+                _recallTpStart = now;
+                AIWarpRuntime.BeginExternalTeleport(now, float2.zero);
+                ResultStage = "소환 우상 소비 확인, 코어 귀환 중";
+                return BodyInput.Idle;
+            case RecallPhase.Waiting: return BodyInput.Idle;
+            case RecallPhase.Arrived:
+                UseInputSent = false;
+                AIWarpRuntime.EndExternalTeleport();
+                _recallTeleporting = false;
+                ConfirmedWork = 1;
+                DirectUseEarlyDone = true;
+                AIBrain.ForgetPlace("소환 우상 코어 도착");
+                return EndUse(world, player, now, SkillStatus.Done, "RecallIdol 사용 확인: 3초 시전·1개 소비 후 코어(0,0) 귀환 완료", markCompleted: true);
+            case RecallPhase.Incomplete:
+                AIWarpRuntime.EndExternalTeleport();
+                _recallTeleporting = false;
+                _recallConsumed = true;
+                return EndUse(world, player, now, SkillStatus.Failed, "RecallIdol 1개 소비 후 코어 귀환 미완료(사망/타임아웃/코어 미도착)", markCompleted: false);
+            case RecallPhase.Cancelled:
+                return EndUse(world, player, now, SkillStatus.Failed, "RecallIdol 시전이 중단되어 소비되지 않고 코어 귀환에 실패함", markCompleted: false);
+        }
+        bool press = !consumed && target && now - _useStart > 0.4f && count > 0;
+        if (press) { _pressSlot = _move.to; _pressPrimary = false; _pressCount = count; }
+        return new BodyInput { slot = _move.to, secondary = press, move = float2.zero };
+    }
+
     private BodyInput DirectUseTick(World world, Entity player, float now)
     {
         if (_useStart < 0f) { _useStart = now; _useTarget = math.max(1, _move.count); }
@@ -392,13 +452,14 @@ public sealed partial class InventorySkill
         var info = AIInventory.Info(_move.beforeFrom);
         bool instrument = info?.objectType == ObjectType.Instrument;
         bool cast = !instrument && AIInventory.CastWithoutConsuming(world, _move.beforeFrom);
-        bool scan = !instrument && !cast && AIInventory.ScanItem(world, _move.beforeFrom);
+        bool scan = !instrument && !cast && !AIInventory.RecallIdolItem(_move.beforeFrom) && AIInventory.ScanItem(world, _move.beforeFrom);
         if (scan) DirectUseScanItem = true;
         string item = _move.beforeFrom.objectID.ToString();
         int count = AIInventory.MatchingCount(world, player, _move.beforeFrom);
         bool held = AIInventory.Read(world, player, _move.to, out var there);
         bool target = held && AIInventory.Identity(there, _move.beforeFrom);
 
+        if (AIInventory.RecallIdolItem(_move.beforeFrom)) return RecallTick(world, player, now, count, target);
         if (UseInputSent && !instrument && !cast && count >= 0 && count < _useBefore)
         {
             int delta = _useBefore - count;

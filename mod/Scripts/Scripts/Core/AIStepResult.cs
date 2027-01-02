@@ -441,7 +441,7 @@ public static partial class AIStepResult
                 r.Where = TilesWords(x.CutTiles, x.HeldTiles, x.RootTiles, ground + held + root);
                 break;
             }
-            case StepPath.ExecBlocked: Set(r, "blocked", "막힘", "goal_stalled", false); r.Cls = ClsOf(x.Why); break;
+            case StepPath.ExecBlocked: Set(r, "blocked", "막힘", "goal_stalled", false); r.Cls = ClsOf(x.Why); r.PlaceBound = PlaceBoundCls(r.Cls); break;
             case StepPath.Unconfirmed: Set(r, "unknown", "결과 모름", "goal_stalled", false); break;
             case StepPath.CannotStart:   // its where the cause: a place-bound block; else by its kind
                 Set(r, "blocked", "막힘", "plan_step_failed", false); r.Cls = StartClass(x); r.PlaceBound = PlaceBoundCls(r.Cls); break;
@@ -660,7 +660,7 @@ public static partial class AIStepResult
         {
             case StepPath.Finished: return ExpRun.ProgramCompletedWhy;
             case StepPath.UpperStop: return ExpRun.UpperStopWhy;
-            case StepPath.AreaEnd: return r.Outcome == "completed" ? ExpRun.ProgramCompletedWhy : $"밭 범위 막힘(된 칸 {r.DoneN}/{r.DoneM})";
+            case StepPath.AreaEnd: return r.Outcome == "completed" ? ExpRun.ProgramCompletedWhy : (r.GoalDo == "clear_floor" ? $"바닥 청소 범위 막힘(된 칸 {r.DoneN}/{r.DoneM})" : $"밭 범위 막힘(된 칸 {r.DoneN}/{r.DoneM})");
             default: return r.What ?? "";
         }
     }

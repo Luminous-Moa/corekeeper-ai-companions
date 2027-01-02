@@ -472,3 +472,17 @@ public sealed class AIFarmFixedStartGuard
         return _holds >= HoldMax ? FarmCheck.Skip : FarmCheck.Hold;
     }
 }
+
+public enum FarmSeedStack { Use, Next, Lost }
+
+// The chosen seed slot at the next tile of a hand planting run. remaining: the seeds the slot had when chosen minus the
+// ones this run planted from it. Dropped seeds of the same kind can join the slot while the run is on, so more than
+// remaining is still this slot's seed; fewer means something else took them.
+public static class AIFarmSeedStack
+{
+    public static FarmSeedStack Judge(bool sameSeed, int amount, int remaining)
+    {
+        if (sameSeed && amount > 0 && amount >= remaining) return FarmSeedStack.Use;
+        return remaining <= 0 ? FarmSeedStack.Next : FarmSeedStack.Lost;
+    }
+}

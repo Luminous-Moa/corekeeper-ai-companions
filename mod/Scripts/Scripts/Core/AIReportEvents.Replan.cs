@@ -12,7 +12,10 @@ public enum ReplanKind
     MaintenanceLost = 20,
     SmeltTakeStall = 21,
     OrderCompletionConflict = 22,
-    SalvageStationGone = 23
+    SalvageStationGone = 23,
+    BoatUnrecovered = 24,
+    SeaNeedsBoat = 25,
+    WaterGraveNeedsBoat = 26
 }
 
 public enum LimitOwnerErrorKind
@@ -145,8 +148,77 @@ public sealed class OrderCompletionConflictReplanPayload : IEventPayload
     }
 }
 
+public sealed class BoatUnrecoveredReplanPayload : IEventPayload
+{
+    public string BoatItem { get; }
+    public int TileX { get; }
+    public int TileY { get; }
+    public int BagFree { get; }
+    public int BagTotal { get; }
+    public string Reason { get; }
+    public bool DroppedAsItem { get; }
+
+    public BoatUnrecoveredReplanPayload(string boatItem, int tileX, int tileY, int bagFree, int bagTotal, string reason, bool droppedAsItem)
+    {
+        BoatItem = boatItem ?? "";
+        TileX = tileX;
+        TileY = tileY;
+        BagFree = bagFree;
+        BagTotal = bagTotal;
+        Reason = reason ?? "";
+        DroppedAsItem = droppedAsItem;
+    }
+}
+
+public sealed class SeaNeedsBoatReplanPayload : IEventPayload
+{
+    public string GoalText { get; }
+    public int TargetX { get; }
+    public int TargetY { get; }
+    public bool HasTarget { get; }
+    public string Reason { get; }
+
+    public SeaNeedsBoatReplanPayload(string goalText, int targetX, int targetY, bool hasTarget, string reason)
+    {
+        GoalText = goalText ?? "";
+        TargetX = targetX;
+        TargetY = targetY;
+        HasTarget = hasTarget;
+        Reason = reason ?? "";
+    }
+}
+
+public sealed class WaterGraveNeedsBoatReplanPayload : IEventPayload
+{
+    public int GraveX { get; }
+    public int GraveY { get; }
+    public string Reason { get; }
+
+    public WaterGraveNeedsBoatReplanPayload(int graveX, int graveY, string reason)
+    {
+        GraveX = graveX;
+        GraveY = graveY;
+        Reason = reason ?? "";
+    }
+}
+
 public sealed partial class EventRecord
 {
+    public static EventRecord ReplanBoatUnrecovered(string boatItem, int tileX, int tileY, int bagFree, int bagTotal, string reason, bool droppedAsItem, string causeId = "", long unix = 0, int goalRev = 0)
+        => new EventRecord(EventKind.ReplanRequest, unix: unix, goalRev: goalRev, causeId: causeId,
+            subKind: (int)ReplanKind.BoatUnrecovered, subject: new EventSubject(flag: false),
+            payload: new BoatUnrecoveredReplanPayload(boatItem, tileX, tileY, bagFree, bagTotal, reason, droppedAsItem));
+
+    public static EventRecord ReplanSeaNeedsBoat(string goalText, int targetX, int targetY, bool hasTarget, string reason, string causeId = "", long unix = 0, int goalRev = 0)
+        => new EventRecord(EventKind.ReplanRequest, unix: unix, goalRev: goalRev, causeId: causeId,
+            subKind: (int)ReplanKind.SeaNeedsBoat, subject: new EventSubject(flag: true),
+            payload: new SeaNeedsBoatReplanPayload(goalText, targetX, targetY, hasTarget, reason));
+
+    public static EventRecord ReplanWaterGraveNeedsBoat(int graveX, int graveY, string reason, string causeId = "", long unix = 0, int goalRev = 0)
+        => new EventRecord(EventKind.ReplanRequest, unix: unix, goalRev: goalRev, causeId: causeId,
+            subKind: (int)ReplanKind.WaterGraveNeedsBoat, subject: new EventSubject(flag: true),
+            payload: new WaterGraveNeedsBoatReplanPayload(graveX, graveY, reason));
+
     public static EventRecord ReplanGatherScriptStall(string scriptReason, IReadOnlyList<string> blockedTargets, string gatherFacts, string causeId = "", long unix = 0, int goalRev = 0)
         => new EventRecord(EventKind.ReplanRequest, unix: unix, goalRev: goalRev, causeId: causeId,
             subKind: (int)ReplanKind.GatherScriptStall, subject: new EventSubject(flag: true),
@@ -223,6 +295,24 @@ public static class AIReportEventsReplan
         if (ev == null) return "";
         switch ((ReplanKind)ev.SubKind)
         {
+            case ReplanKind.BoatUnrecovered:
+            {
+                var p = ev.Payload as BoatUnrecoveredReplanPayload;
+                if (p == null) return "";
+                return $"하선 뒤 자기 {p.BoatItem}을(를) 회수하지 못해 tile:{p.TileX},{p.TileY} 물가에 {(p.DroppedAsItem ? "드롭으로 남음" : "둠")}({p.Reason}, 가방 빈칸 {p.BagFree}/{p.BagTotal})";
+            }
+            case ReplanKind.SeaNeedsBoat:
+            {
+                var p = ev.Payload as SeaNeedsBoatReplanPayload;
+                if (p == null) return "";
+                return $"잠긴 바다 넓은 수역(연속 3칸 초과) 이동에 보트가 없음 — {p.GoalText}{(p.HasTarget ? $" tile:{p.TargetX},{p.TargetY}" : "")} ({p.Reason})";
+            }
+            case ReplanKind.WaterGraveNeedsBoat:
+            {
+                var p = ev.Payload as WaterGraveNeedsBoatReplanPayload;
+                if (p == null) return "";
+                return $"물 위 내 무덤 tile:{p.GraveX},{p.GraveY} 회수에 보트가 없음({p.Reason})";
+            }
             case ReplanKind.GatherScriptStall:
             {
                 var p = ev.Payload as GatherScriptStallReplanPayload;

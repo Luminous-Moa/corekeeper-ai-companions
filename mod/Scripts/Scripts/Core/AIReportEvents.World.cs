@@ -13,7 +13,8 @@ public enum BaseWorldEventKind
     HostDoorLeftOpen = 4,
     BasePlanSlotOpen = 5,
     OtherGravePicked = 6,
-    ItemReceived = 7
+    ItemReceived = 7,
+    WarpUnlocked = 8
 }
 
 public enum HostDoorOpenWhyKind
@@ -134,6 +135,14 @@ public sealed class OtherGravePickedPayload : IEventPayload
     }
 }
 
+public sealed class WarpUnlockedPayload : IEventPayload
+{
+    public readonly string WarpId, Location;
+    public readonly int X, Y;
+    public WarpUnlockedPayload(string warpId, int x, int y, string locTag)
+    { WarpId = warpId; X = x; Y = y; Location = locTag; }
+}
+
 public sealed class ItemReceivedPayload : IEventPayload
 {
     public string SenderName { get; }
@@ -182,13 +191,15 @@ public sealed class UnwinnableFledPayload : IEventPayload
     public int X { get; }
     public int Y { get; }
     public bool InBase { get; }
+    public bool NoAvoid { get; }
 
-    public UnwinnableFledPayload(string foeName, int x, int y, bool inBase = false)
+    public UnwinnableFledPayload(string foeName, int x, int y, bool inBase = false, bool noAvoid = false)
     {
         FoeName = foeName ?? "";
         X = x;
         Y = y;
         InBase = inBase;
+        NoAvoid = noAvoid;
     }
 }
 
@@ -241,6 +252,10 @@ public sealed class PlayerDownPayload : IEventPayload
 
 public sealed partial class EventRecord
 {
+    public static EventRecord WarpUnlocked(string id, int x, int y, string location)
+        => new EventRecord(EventKind.BaseWorldEvent, subKind: (int)BaseWorldEventKind.WarpUnlocked,
+            payload: new WarpUnlockedPayload(id, x, y, location));
+
     public static EventRecord BaseWorldFarmAskDone(BasePlanFarmAskDone done, long unix = 0, int goalRev = 0)
         => new EventRecord(EventKind.BaseWorldEvent, unix: unix, goalRev: goalRev, subKind: (int)BaseWorldEventKind.FarmAskDone, payload: done ?? new BasePlanFarmAskDone(false, null, null));
 
@@ -268,8 +283,8 @@ public sealed partial class EventRecord
     public static EventRecord CombatBossCrisis(string summary, long unix = 0, int goalRev = 0)
         => new EventRecord(EventKind.CombatEvent, unix: unix, goalRev: goalRev, subKind: (int)CombatEventKind.BossCrisis, payload: new BossCrisisPayload(summary));
 
-    public static EventRecord CombatUnwinnableFled(string foeName, int x, int y, long unix = 0, int goalRev = 0, bool inBase = false)
-        => new EventRecord(EventKind.CombatEvent, unix: unix, goalRev: goalRev, subKind: (int)CombatEventKind.UnwinnableFled, payload: new UnwinnableFledPayload(foeName, x, y, inBase));
+    public static EventRecord CombatUnwinnableFled(string foeName, int x, int y, long unix = 0, int goalRev = 0, bool inBase = false, bool noAvoid = false)
+        => new EventRecord(EventKind.CombatEvent, unix: unix, goalRev: goalRev, subKind: (int)CombatEventKind.UnwinnableFled, payload: new UnwinnableFledPayload(foeName, x, y, inBase, noAvoid));
 
     public static EventRecord CombatSelfDefence(SelfDefenceFact fact, long unix = 0, int goalRev = 0)
         => new EventRecord(EventKind.CombatEvent, unix: unix, goalRev: goalRev, subKind: (int)CombatEventKind.SelfDefence, payload: fact ?? new SelfDefenceFact(false, 0, "", 0f));
@@ -346,6 +361,11 @@ public static partial class AIReportEvents
                 var p = ev.Payload as OtherGravePickedPayload;
                 return p == null || p.Items.Count == 0 ? "" : AIGravePickupNotice.FormatEventText(p.OwnerName, p.GraveX, p.GraveY, p.Items);
             }
+            case BaseWorldEventKind.WarpUnlocked:
+            {
+                var p = (WarpUnlockedPayload)ev.Payload;
+                return $"워프 지점 해금: {p.WarpId} ({p.X},{p.Y})" + (string.IsNullOrEmpty(p.Location) ? "" : ", " + p.Location);
+            }
             case BaseWorldEventKind.ItemReceived:
             {
                 var p = ev.Payload as ItemReceivedPayload;
@@ -379,7 +399,7 @@ public static partial class AIReportEvents
             {
                 var p = ev.Payload as UnwinnableFledPayload;
                 if (p == null) return "";
-                string suffix = p.InBase ? "" : $"({FightSpotParams.Default.DeferSeconds:F0}초 회피)";
+                string suffix = (p.InBase || p.NoAvoid) ? "" : $"({FightSpotParams.Default.DeferSeconds:F0}초 회피)";
                 return $"({p.X},{p.Y}) 근처에서 감당 못 할 강적{(string.IsNullOrEmpty(p.FoeName) ? "" : $"({p.FoeName})")}을 만나 물러남{suffix}";
             }
             case CombatEventKind.BossCrisis:

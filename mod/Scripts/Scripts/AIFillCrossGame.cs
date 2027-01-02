@@ -91,6 +91,34 @@ public static class AIFillCrossGame
         try { caps.Items.AddRange(Bag(server, player)); } catch (Exception e) { AIPlayerSpikeMod.LogError("crossfill: the bag read failed (no fill)", e); return null; }
         // (an empty bag too: the tiles' kinds are read for the facts — "블록 없음" — and nothing is a fill tile)
         caps.InBase = BaseTest();
+        caps.HasBagBoat = AIBoat.HasBagBoat(server, player);
+        caps.RidingBoat = AIBoat.IsRiding(server, player);
+        caps.HasUnrecoveredInWindow = AIBoat.HasBoardableInWindow(server, pos);
+        caps.HasOwnBoatAt = AIBoat.HasBoardableBoatAt;
+        caps.RemainingSeaFillBudget = AIBoat.RemainingSeaFillBudget;
+        if (AIBoat.S.FilledWater != null)
+        {
+            var filled = new HashSet<int2>(AIBoat.S.FilledWater);
+            caps.AlreadyBridged = (x, y) => filled.Contains(new int2(x, y));
+        }
+        AITileReader reader = null;
+        bool? Water(int x, int y)
+        {
+            var t = new int2(x, y);
+            if (!AIVision.CanSee(pos, t)) return AITravel.TryGetObservedTile(t, out var v)
+                ? (bool?)(!v.WaterOverGround && AIMapWhy.IsWater(v.Why)) : null;
+            if (reader == null) reader = new AITileReader(server);
+            return AIBoat.IsNavigableWaterTile(reader, t);
+        }
+        caps.IsSeaWater = (x, y) =>
+        {
+            var t = new int2(x, y);
+            if (!AIVision.CanSee(pos, t)) return AITravel.KnownSeaWater(t);
+            if (reader == null) reader = new AITileReader(server);
+            return AIBoat.IsSeaWaterTile(server, reader, t);
+        };
+        caps.IsSeaWideWater = (x, y) => caps.IsSeaWater(x, y) && AIBoatRules.IsWideWaterSpan(x, y, Water, true);
+        caps.IsNonSeaWideWater = (x, y) => !caps.IsSeaWater(x, y) && AIBoatRules.IsWideWaterSpan(x, y, Water, false);
         // 검수 I3 (다): the cells this member failed to fill and the kinds it turned off, as its failure memory holds them (10 min, a cell
         // sooner when its layers change) — no fill tile (every plan of it: options and walks alike)
         var bans = AIWayLayer.Memory.FillBans();

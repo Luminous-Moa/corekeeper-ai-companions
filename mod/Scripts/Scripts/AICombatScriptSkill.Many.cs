@@ -149,21 +149,26 @@ public sealed partial class CombatScriptSkill
                 : oneSided
                 ? $"진척 없음 {AIFmt.F(_st.OneSidedStuckFor(now), 0)}초(여럿: 적에게 피해를 못 주고 일방 피격 정체)"
                 : $"진척 없음 {AIFmt.F(_st.StuckFor(now), 0)}초(여럿: 어느 위협 체력도 그대로이고 처치도 없고 나도 안 맞음)";
-            if (!_st.GuardOnly) ManyEnd(now, "stuck");   // a guard fight goes on without the stuck one
             return HandleStuck(server, player, sense, target, sw, now, oneSided);
         }
         // 3.8 / 검수 1 중요 4: RangedStuckSeconds from the first shot after the last damage on any threat, with a shot in it and none still flying
         _mm.NoteShots(_st.Shots, now, _st.GuardOnly ? _gGainAt : (float?)null);
         if (_st.Ranged && _mEmptySince < 0f && _mm.RangedStuck(now, _shots.Count > 0, P))
         {
-            if (AllowBareHand(target) && ToMelee(server, player, target, now, "many-ranged-stuck"))
+            if (AllowBareHand(target) && ToMelee(server, player, target, now, _st.GuardOnly ? "many-ranged-stuck" : "noProgress:many-ranged-stuck"))
             {
-                _mm.ResetRangedStuck(_st.Shots);
+                if (_st.GuardOnly) _mm.ResetRangedStuck(_st.Shots);
+                else ResetFightOnClocks(now);
                 return BodyInput.Idle;
             }
             if (_st.GuardOnly)
             {
                 return HandleGuardApproachFail(server, player, sense, target, $"원거리 진척 없음(여럿) {AIFmt.F(P.RangedStuckSeconds, 0)}초", now, allowAltDetour: false);
+            }
+            if (_st.BaseFight && !IsStuckBoss(target))
+            {
+                _mm.ResetRangedStuck(_st.Shots);
+                return BodyInput.Idle;
             }
             if (_st.CannotFlee(now) && _st.HasArm)
             {
@@ -177,7 +182,7 @@ public sealed partial class CombatScriptSkill
             }
         }
         if (_st.HoldNoStrike && _st.HasArm && (hurt || now - _st.HoldStartAt >= P.HoldMaxSeconds)) { _st.EndHold(now); AIPlayerSpikeMod.Log($"COMBAT-SCRIPT hold end fight=#{_st.FightN} why={(hurt ? "hit" : "cap")} (⑥r)"); }
-        if (!_st.GuardOnly)
+        if (!_st.GuardOnly && !AIPrecisionTacticRuntime.HoeInProgress)
         {
             string noArm = _st.Ranged ? KeepRanged(server, player, sense, target, now) : KeepWeapon(server, player, target, now);
             if (noArm != null) { ManyEnd(now, "weapon"); return Leave(server, player, sense, target, "무기 — " + noArm, now); }
@@ -247,6 +252,17 @@ public sealed partial class CombatScriptSkill
         if (GuardApproachStep(server, player, now, sense, target, eat, dodgeFirst, out var gaIn)) return gaIn;
         if (TryPassByBossDodge(server, player, sense, eat, now, out var passOut)) return passOut;
         if (!_st.GuardOnly && TrySideTellDodge(server, player, sense, null, eat, now, out var sideOut, onlyNonMine: true)) return sideOut;
+        if (AIPrecisionTacticRuntime.PrepareMany != null)
+        {
+            var previousHeld = AIBrain.CombatScriptHeld;
+            int chosen = AIPrecisionTacticRuntime.PrepareMany(eat.Active);
+            if (chosen >= 0)
+            {
+                if (_st.GuardOnly && previousHeld != AIBrain.CombatScriptHeld)
+                    ManyThreats(server, player, now, sense, hurt);
+                foreach (var foe in _mF) if (foe.E.Index == chosen) { target = foe; break; }
+            }
+        }
 
         // ---- the frame
         uint st0 = 0; float cdLeft = _st.Ranged ? RangedLeft(server, player, out st0) : 0f;
@@ -398,9 +414,14 @@ public sealed partial class CombatScriptSkill
         }
         float wx = want.x, wy = want.y;
         if (walkInReach <= 0f && AICombatMany.FilterClearMove(o.Dodging, RangeKeepsClear(sense, want), ref wx, ref wy)) want = new float2(wx, wy);
+        _st.Dodging = o.Dodging || _mLiveRangeDodge;
+        bool floorEsc = ApplyCombatFloorEscape(server, player, sense, tf ?? target, now,
+            o.Mode == ManyMode.Dodge || o.Dodging || _mLiveRangeDodge || _rLast.Dodging, ref want, ref bi.primary);
+        if (floorEsc) walkInReach = 0f;
         if (math.lengthsq(want) > 1e-6f)
         {
-            bi.move = walkInReach > 0f ? WalkToAttack(server, player, sense, tf, want, walkInReach, now)
+            bi.move = floorEsc ? Walk(server, player, sense, want, now, avoidHazard: false)
+                : walkInReach > 0f ? WalkToAttack(server, player, sense, tf, want, walkInReach, now)
                 : o.MoveAsIs ? Walk(server, player, sense, want, now, 1)
                 : Walk(server, player, sense, want, now, o.DodgeAsIs ? 1 : o.Dodging ? 3 : 5);
             // the step as the walk turned it: the shot has the last word, but over a dodge that weighed it, or one of a larger hit
@@ -446,8 +467,9 @@ public sealed partial class CombatScriptSkill
             // any other near one while it attacks, are still dodged
             bool guardT = _st.GuardOnly && GuardHelpables(server, player, sense, now).Contains(f);
             bool inBasePos = AIWayLayer.Memory.InBase(f.Pos.x, f.Pos.z);
+            bool stuckPassed = AIApproachRules.IsStuckPassed(f.E, now);
             bool baseFoe = _st.IsBaseFoe(AIBrain.EntityKey(f.E)) && (f.Kind == null || !f.Kind.Boss)
-                && !AIApproachRules.IsStuckPassed(f.E, now)
+                && !stuckPassed
                 && (inBasePos || on || lately || guardT || AIBrain.CombatScriptBaseFoeEngaged(f.E, now));
             bool heldCommitPursuit = f.E == AIBrain.CombatScriptHeld && CommitKind(f) && AICombatCommit.KeepsHeldPursuit(true, true, f.Dist, P.RangedSenseTiles, now - Math.Max(f.TargetsMeAt, f.HitMeAt), CommitView(f, player, out _), CommitProfileOf(f));
             if (!baseFoe && f.Dist > P.ManyDropTiles) continue;
@@ -472,7 +494,11 @@ public sealed partial class CombatScriptSkill
             bool bossExcluded = bossFleeRetry && f.Kind != null && f.Kind.Boss;
             bool nonBlockingAdd = bossFleeRetry && !IsBossFleeBlockingMeleeAdd(f, sense, escDir, hasEscDir, P);
             var k = bossExcluded ? (f.Kind.Melee ? ManyKind.Melee : ManyKind.Unknown) : ManyKindOf(server, f);
-            var t = new ManyThreat { Id = f.E.Index, Name = f.Name, Kind = k, X = f.Pos.x, Y = f.Pos.z, Dist = f.Dist, Hp = f.Hp, TargetsMe = on, NoTarget = (_st.GuardOnly && f.E != AIBrain.CombatScriptHeld) || dodgeOnlySide || bossExcluded || nonBlockingAdd, HitIn = 99f };
+            var t = new ManyThreat { Id = f.E.Index, Name = f.Name, Kind = k, X = f.Pos.x, Y = f.Pos.z, Dist = f.Dist, Hp = f.Hp, TargetsMe = on, NoTarget = (_st.GuardOnly && f.E != AIBrain.CombatScriptHeld) || dodgeOnlySide || bossExcluded || nonBlockingAdd || stuckPassed, HitIn = 99f };
+            bool nonMeleeBody = k != ManyKind.Jump && k != ManyKind.Charge
+                && !(k == ManyKind.Guess && (_mGuessJump.Contains(f.E) || _mGuessCharge.Contains(f.E)));
+            t.NoMelee = nonMeleeBody && f.Kind != null && AICombatMany.IsNoMelee(f.Kind.Known, f.Kind.Melee,
+                ManyMeleeDisabled(server, f), f.Kind.Jump, f.Kind.Charge, f.Kind.Touch);
             t.Chase = f.Kind != null && f.Kind.Chase > 0f ? f.Kind.Chase : P.FoeChaseFallback;
             t.HitsLeft = shotPer > 0 ? (f.Hp + shotPer - 1) / shotPer : f.Hp;
             if (on) _mNotOnMe.Remove(f.E); else if (!_mNotOnMe.ContainsKey(f.E)) _mNotOnMe[f.E] = now;
@@ -533,7 +559,7 @@ public sealed partial class CombatScriptSkill
                     t.AreaX = f.Pos.x; t.AreaY = f.Pos.z; t.AreaR = zone + (attacking ? 0.3f : 0f);
                     bool isGuessShot = k == ManyKind.Guess && _mGuessShot.Contains(f.E);
                     if (isGuessShot || (k == ManyKind.Guess && f.Kind != null && !f.Kind.Melee)) t.NoOneShot = true;
-                    t.ShotGateOk = isGuessShot
+                    t.ShotGateOk = isGuessShot || t.NoMelee
                         ? AICombatMany.GuessShotGateOk(f.RangePhase, notOnMe)
                         : AICombatMany.MeleeGateOk(r, f.Dist, zone, reach, t.Chase, 0f, notOnMe, P);
                     t.MeleeQuiet = k == ManyKind.Guess && _mGuessBlind.Contains(f.E) || AICombatMany.MeleeGateOk(r, f.Dist, zone, reach, t.Chase, swingRest, notOnMe, P, (_swingLen > 0f ? _swingLen : P.SwingSeconds) + P.Margin);
@@ -612,11 +638,30 @@ public sealed partial class CombatScriptSkill
         }
     }
 
+    private bool ManyMeleeDisabled(World server, AICombatSense.Foe f)
+    {
+        try
+        {
+            return f.Kind != null && f.Kind.Melee && server.EntityManager.HasComponent<MeleeAttackStateCD>(f.E)
+                && server.EntityManager.GetComponentData<MeleeAttackStateCD>(f.E).isDisabled;
+        }
+        catch { return false; }
+    }
+
     // the body kind of one enemy (AICombatMany.KindOf over the safety valve's reading), once per entity
     private ManyKind ManyKindOf(World server, AICombatSense.Foe f)
     {
         if (_mKind.TryGetValue(f.E, out var k)) return k;
-        try { var th = AICombatSense.ThreatOf(server.EntityManager, f.E, f.Id); k = AICombatMany.KindOf(th); if (k == ManyKind.Guess && (!th.Known || !th.Melee)) _mGuessBlind.Add(f.E); if (AICombatMany.GuessJump(th)) GuessJumpSeen(f); if (AICombatMany.GuessShot(th)) GuessShotSeen(f); if (AICombatMany.GuessCharge(th)) GuessChargeSeen(f); } catch { k = ManyKind.Guess; _mGuessBlind.Add(f.E); }
+        try
+        {
+            var th = AICombatSense.ThreatOf(server.EntityManager, f.E, f.Id);
+            k = AICombatMany.KindOf(th);
+            if (k == ManyKind.Guess && (!th.Known || !th.Melee)) _mGuessBlind.Add(f.E);
+            if (AICombatMany.GuessJump(th)) GuessJumpSeen(f);
+            if (AICombatMany.GuessShot(th)) GuessShotSeen(f);
+            if (AICombatMany.GuessCharge(th)) GuessChargeSeen(f);
+        }
+        catch { k = ManyKind.Guess; _mGuessBlind.Add(f.E); }
         _mKind[f.E] = k; return k;
     }
     // the line to one threat: active target uses FireNow immediately; other threats use the 0.3 s cache
@@ -833,6 +878,7 @@ public sealed partial class CombatScriptSkill
     // the end line of a ⑥r stretch (a shift out, a leave, the fight's end — Cleanup)
     private void ManyEnd(float now, string why)
     {
+        _mLiveRangeDodge = false;
         if (!_mStarted || _mEndSaid) return;
         _mEndSaid = true;
         _mStarted = false;

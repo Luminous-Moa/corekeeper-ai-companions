@@ -21,7 +21,7 @@ public static partial class AIBasePlan
 
     /// <summary>
     /// The farm_plan's read (JudgeAct.Read, the game thread, one frame): the facts (5.2: every seed kind in the host's and the joined
-    /// members' bags and in the main base's chests of the shared table, its crop, growing time, raw effects, its grounds and the zone's
+    /// members' bags, in base chests or planted in the farm, its crop, growing time, raw effects, its grounds and the zone's
     /// tiles of them, the tiles planted) and the ground fit (AIFarmPlanFacts) — handed to the runner as the map. No member needs to be
     /// in the world (AIBaseArea.ReadPlayer). No design of the base point now: not judged.
     /// </summary>
@@ -75,12 +75,8 @@ public static partial class AIBasePlan
         var seeds = SeedsNow(server, table, out var blockItems);
         foreach (var ts in table.Hoeable) fit.BlockParts.AddRange(BlockPartsOf(table, ts, blockItems));
         AIFarmPlanFacts.SumBlocks(fit);
-        var fitSeeds = new List<ObjectID>(seeds.Keys);
-        if (rec?.Farm != null)
-            foreach (var pc in rec.Farm.Crops)
-                if (Enum.TryParse(pc.Seed ?? "", out ObjectID sid) && sid != ObjectID.None && !seeds.ContainsKey(sid) && !fitSeeds.Contains(sid))
-                    fitSeeds.Add(sid);
-        foreach (var s in fitSeeds)
+        var candidates = ReadFarmSeeds(server, player, rec, fit, seeds, input);
+        foreach (var s in candidates.Keys)
         {
             var g = SeedGround(s, table);
             fit.SeedGrounds[s.ToString()] = g;
@@ -88,45 +84,21 @@ public static partial class AIBasePlan
             if (_seedUnread.Contains(s)) fit.SeedUnknown.Add(s.ToString());
         }
         if (AIFarmPlanFacts.Settle(fit)) Log("farm facts: every seed's ground came back empty — the lists taken as not read (the crops as answered)");
-        var crops = FarmZoneRead(server, player, rec, fit);
-        var harvestToSeed = new Dictionary<ObjectID, string>();
-        var knownSeeds = new HashSet<ObjectID>();
-        foreach (var kv in seeds)
+        foreach (var candidate in candidates)
         {
-            AIFarm.IsSeed(server, kv.Key, out ObjectID harvest);
-            knownSeeds.Add(kv.Key);
-            if (harvest != ObjectID.None && !harvestToSeed.ContainsKey(harvest)) harvestToSeed[harvest] = kv.Key.ToString();
-            var f = new FarmSeedFact
-            {
-                Seed = kv.Key.ToString(), Crop = harvest == ObjectID.None ? "" : harvest.ToString(), Bag = kv.Value.bag, Chest = kv.Value.chest,
-                GrowSec = AIFarm.GrowSeconds(server, kv.Key), Raw = RawText(server, harvest),
-                RootSpreads = AIFarm.IsRootPlantSeed(server, kv.Key),
-            };
-            foreach (var c in crops.Values) if (c.id == kv.Key || harvest != ObjectID.None && c.harvest == harvest) f.Planted++;
+            var s = candidate.Key;
+            var f = candidate.Value;
+            if (!input.CanPlan(f)) continue;
+            AIFarm.IsSeed(server, s, out ObjectID harvest);
+            f.Crop = harvest == ObjectID.None ? "" : harvest.ToString();
+            f.GrowSec = AIFarm.GrowSeconds(server, s);
+            f.Raw = RawText(server, harvest);
+            f.RootSpreads = AIFarm.IsRootPlantSeed(server, s);
             AIFarmPlanFacts.Fill(f, fit);
             input.Seeds.Add(f);
         }
-        if (rec?.Farm != null)
-            foreach (var pc in rec.Farm.Crops)
-                if (Enum.TryParse(pc.Seed ?? "", out ObjectID sid) && sid != ObjectID.None && !knownSeeds.Contains(sid))
-                {
-                    knownSeeds.Add(sid);
-                    if (AIFarm.IsSeed(server, sid, out ObjectID h) && h != ObjectID.None && !harvestToSeed.ContainsKey(h)) harvestToSeed[h] = sid.ToString();
-                }
-        if (crops.Count > 0)
-            for (int i = 0; i < fit.Zone.Count; i++)
-            {
-                var z = fit.Zone[i];
-                if (z.Code != 'p' || !crops.TryGetValue((z.X, z.Y), out var c)) continue;
-                if (knownSeeds.Contains(c.id)) z.CropSeed = c.id.ToString();
-                else if (c.harvest != ObjectID.None && harvestToSeed.TryGetValue(c.harvest, out var sName)) z.CropSeed = sName;
-                else if (AIFarm.IsSeed(server, c.id)) z.CropSeed = c.id.ToString();
-                fit.Zone[i] = z;
-            }
         input.Seeds.Sort((a, b) => a.Count != b.Count ? b.Count.CompareTo(a.Count) : string.CompareOrdinal(a.Seed, b.Seed));
-        input.FarmRoom = AIFarmPlanFacts.Room(fit, AIBasePlanFlow.HasFarmZone(rec));
         input.ExpandBlocked = rec?.FarmExpandBlock?.Blocked == true || rec?.Signal(SignalNow.FarmKey)?.Stuck == true;
-        if (rec.Farm != null) foreach (var c in rec.Farm.Crops) input.Previous.Add((c.Seed, c.Tiles));
         if (rec.Farm != null && rec.Farm.PromptRev >= AIFarmPlanRules.BedsCoordsRev)   // beds judged on the map with its x range only
             foreach (var b in rec.Farm.Beds)
             {
@@ -135,6 +107,78 @@ public static partial class AIBasePlan
                 input.PreviousBeds.Add((b, done));
             }
         return input;
+    }
+
+    static Dictionary<ObjectID, FarmSeedFact> ReadFarmSeeds(World server, Entity player, BasePlanRecord rec, FarmFit fit,
+        Dictionary<ObjectID, (int bag, int chest)> seeds, FarmPlanInput input)
+    {
+        var crops = FarmZoneRead(server, player, rec, fit);
+        input.FarmRoom = AIFarmPlanFacts.Room(fit, AIBasePlanFlow.HasFarmZone(rec));
+        var fitSeeds = new HashSet<ObjectID>(seeds.Keys);
+        if (rec?.Farm != null)
+            foreach (var pc in rec.Farm.Crops)
+            {
+                input.Previous.Add((pc.Seed, pc.Tiles));
+                if (Enum.TryParse(pc.Seed, out ObjectID sid) && sid != ObjectID.None) fitSeeds.Add(sid);
+            }
+        var planted = PlantedSeeds(server, rec?.Farm, seeds.Keys, crops, fit);
+        fitSeeds.UnionWith(planted.Keys);
+        var candidates = new Dictionary<ObjectID, FarmSeedFact>();
+        foreach (var s in fitSeeds)
+        {
+            seeds.TryGetValue(s, out var stock);
+            planted.TryGetValue(s, out int count);
+            candidates[s] = new FarmSeedFact { Seed = s.ToString(), Bag = stock.bag, Chest = stock.chest, Planted = count };
+        }
+        return candidates;
+    }
+
+    // Resolve each occupied tile once for both the seed counts and the bed map.
+    static Dictionary<ObjectID, int> PlantedSeeds(World server, BasePlanFarm farm, IEnumerable<ObjectID> stock,
+        Dictionary<(int x, int y), (ObjectID id, ObjectID harvest)> crops, FarmFit fit)
+    {
+        var counts = new Dictionary<ObjectID, int>();
+        if (crops.Count == 0) return counts;
+        var known = new HashSet<ObjectID>();
+        var byHarvest = new Dictionary<ObjectID, ObjectID>();
+        void Register(ObjectID seed)
+        {
+            if (seed == ObjectID.None || known.Contains(seed) || !AIFarm.IsSeed(server, seed, out var harvest)) return;
+            known.Add(seed);
+            if (harvest != ObjectID.None && !byHarvest.ContainsKey(harvest)) byHarvest[harvest] = seed;
+        }
+        if (farm != null)
+            foreach (var pc in farm.Crops)
+                if (Enum.TryParse(pc.Seed, out ObjectID seed)) Register(seed);
+        foreach (var id in stock) Register(id);
+        if (farm != null)
+            foreach (var name in farm.Seen)
+                if (Enum.TryParse(name, out ObjectID seen)) Register(seen);
+
+        bool searched = false;
+        for (int i = 0; i < fit.Zone.Count; i++)
+        {
+            var z = fit.Zone[i];
+            if (!crops.TryGetValue((z.X, z.Y), out var c)) continue;
+            if (!known.Contains(c.id) && (c.harvest == ObjectID.None || c.id.ToString().EndsWith("Seed", StringComparison.Ordinal)))
+                Register(c.id);
+            ObjectID seed = c.id;
+            if (!known.Contains(seed))
+            {
+                if (c.harvest == ObjectID.None) continue;
+                if (!searched && !byHarvest.ContainsKey(c.harvest))
+                {
+                    searched = true;
+                    foreach (var name in Enum.GetNames(typeof(ObjectID)))
+                        if (name.EndsWith("Seed", StringComparison.Ordinal) && Enum.TryParse(name, out ObjectID id)) Register(id);
+                }
+                if (!byHarvest.TryGetValue(c.harvest, out seed)) continue;
+            }
+            counts[seed] = (counts.TryGetValue(seed, out int n) ? n : 0) + 1;
+            z.CropSeed = seed.ToString();
+            fit.Zone[i] = z;
+        }
+        return counts;
     }
 
     // a tileset's ground block and wall block with their counts (the chests, the members' bags, the host's bag) — the ones the game lets on
@@ -455,7 +499,7 @@ public static partial class AIBasePlan
     }
 
     // B10 (4.2): what the farm triggers read every 10 s — the seed kinds now, and a seed's ground blocks (null while the grounds are not known)
-    static FarmSeen FarmSeenNow(World server)
+    static FarmSeen FarmSeenNow(World server, BasePlanRecord request = null)
     {
         var seen = new FarmSeen { GroundOn = GroundOn };   // review-b10 꼭 1: F6 only with the ground fix on
         if (server == null || !server.IsCreated) return seen;
@@ -474,6 +518,13 @@ public static partial class AIBasePlan
         var table = GroundTable(server, player);
         var seeds = SeedsNow(server, table, out var blocks);
         foreach (var s in seeds.Keys) seen.Seeds.Add(s.ToString());
+        // Manual requests include the field even when other seeds are in stock.
+        if (request != null && AIBasePlanFlow.HasFarmZone(request))
+        {
+            var input = new FarmPlanInput();
+            var candidates = ReadFarmSeeds(server, player, request, new FarmFit(), seeds, input);
+            seen.AddPlanSeeds(input, candidates.Values);
+        }
         seen.Seeds.Sort(StringComparer.Ordinal);
         if (table.Known)
         {
@@ -520,14 +571,12 @@ public static partial class AIBasePlan
     }
 
     /// <summary>The farm plan and ground-fix text for the report's farm.plan field without one-shot fix notes; null with baseplan.off or no farm plan at the base point.</summary>
-    public static string FarmReportText(World server)
+    public static string FarmReportText(World server, Entity player)
     {
         var rec = FarmRecordNow();
         if (rec == null) return null;
-        return AIFarmPlanFacts.Report(rec.Farm, RootSpreadPredicate(server)) + AIFarmGroundFixRun.ReportPart(rec, null);
+        return AIFarmPlanFacts.Report(rec.Farm, RootSpreadPredicate(server)) + AIFarmGroundFixRun.ReportPart(rec, null, server, player);
     }
-
-    public static string FarmReportText() => FarmReportText(null);
 
     /// <summary>The current main base's farm plan record (null when off, unloaded, or absent).</summary>
     internal static BasePlanFarm MainFarmPlan() => FarmRecordNow()?.Farm;
@@ -818,8 +867,7 @@ public static partial class AIBasePlan
                 : "밭 계획: 먼저 기지에 첫 밭 자리를 정할게");
             return;
         }
-        // review-b10 좋음 8: no seed in the bags or the main base's chests — said so, no judgement started (its read would rest up to 60 min)
-        if (FarmSeenNow(server).Seeds.Count == 0) { AIPlayerSpikeMod.Reply("밭 계획: 씨앗이 없어 밭을 정할 수 없음(가방이나 기지 상자에 씨앗이 있어야 함)"); return; }
+        if (FarmSeenNow(server, rec).Seeds.Count == 0) { AIPlayerSpikeMod.Reply("밭 계획: " + BasePlanFarmWords.NoSeeds); return; }
         var tr = _brain.Farm(l, JudgeWhy.HostAgain, now, "F5 host", host: true);
         Log($"F5 host again: {tr}");
         long left = Math.Max(1, (_brain.Flow.NextAllowed(AIBasePlanFlow.FarmPlan, l.BaseId, JudgeWhy.HostAgain, now) - now + 999) / 1000);
@@ -845,8 +893,8 @@ public static partial class AIBasePlan
         var ready = AIBasePlanFlow.FirstFarmReady(rec, () => FirstFarmSoil(server, rec));
         if (ready != true)
             return "밭 계획: 첫 밭 자리가 아직 준비되지 않아 다시 정하지 못함";
-        if (FarmSeenNow(server).Seeds.Count == 0)
-            return "밭 계획: 씨앗이 없어 밭을 정할 수 없음";
+        if (FarmSeenNow(server, rec).Seeds.Count == 0)
+            return "밭 계획: " + BasePlanFarmWords.NoSeeds;
         var tr = _brain.PlanPrefFarm(l, now, reread: reread);
         Log($"plan_pref farm redesign: {tr}");
         tried = tr == JudgeTrig.Queued || tr == JudgeTrig.Later || tr == JudgeTrig.Restarted || tr == JudgeTrig.Merged;
@@ -870,7 +918,7 @@ public static partial class AIBasePlan
         if (!On || _world == null || !CurrentWorldLoaded) return new FarmAskReply(FarmAskReplyKind.Off);
         var l = LookNow(); var rec = _set.Find(l.BaseId);
         if (rec == null || !rec.AtPoint(l.X, l.Y)) return new FarmAskReply(FarmAskReplyKind.NoDesign);
-        var seen = FarmSeenNow(server);
+        var seen = FarmSeenNow(server, rec);
         if (seen.Seeds.Count == 0) return new FarmAskReply(FarmAskReplyKind.NoSeeds);
         var kinds = new List<string>();
         foreach (var s in seen.Seeds) if (rec.Farm == null || !rec.Farm.KeepSeeds.Contains(s)) kinds.Add(s);

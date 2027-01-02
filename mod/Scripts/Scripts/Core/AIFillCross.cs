@@ -25,6 +25,9 @@ public struct FillItem
 public sealed class FillCaps
 {
     public readonly List<FillItem> Items = new List<FillItem>();
+    public bool HasBagBoat, RidingBoat, HasUnrecoveredInWindow;
+    public int RemainingSeaFillBudget = 3;
+    public Func<int, int, bool> IsSeaWideWater, IsNonSeaWideWater, IsSeaWater, HasOwnBoatAt, AlreadyBridged;
     public Func<int, int, bool> InBase;
     // 검수 I3 (c): the cells this member failed to fill, as its failure memory holds them (FillFailed; null: none) — no fill tile, as a base's water
     public Func<int, int, bool> Banned;
@@ -100,7 +103,13 @@ public static class AIFillCross
 
     /// <summary>The planner's question (ReadFact): a tile of this kind at (x, y) is a fill tile — the bag can fill its kind and no base
     /// covers it. caps null (a batch with nothing): never.</summary>
-    public static bool Fillable(FillCaps caps, FillKind k, int x, int y) => caps != null && k != FillKind.None && caps.Can(k) && !(caps.InBase != null && caps.InBase(x, y)) && !(caps.Banned != null && caps.Banned(x, y));
+    public static bool Fillable(FillCaps caps, FillKind k, int x, int y)
+    {
+        if (caps == null || k == FillKind.None || !caps.Can(k) || caps.InBase?.Invoke(x, y) == true || caps.Banned?.Invoke(x, y) == true) return false;
+        if (k != FillKind.Water) return true;
+        bool boat = caps.HasBagBoat || caps.RidingBoat;
+        return caps.IsSeaWideWater?.Invoke(x, y) != true && (!boat || caps.IsNonSeaWideWater?.Invoke(x, y) != true);
+    }
 
     /// <summary>The item to fill a tile of this kind with (design 3-4b): on water a bridge first (the most), else the fill block with the
     /// most in the bag. -1: none.</summary>
@@ -231,8 +240,9 @@ public static class AIFillCross
         return parts;
     }
     /// <summary>5절: why a water / pit tile on the target's side was not a fill tile ("" it was one or it is no such tile).</summary>
-    public static string WhyNot(FillCaps caps, FillKind k, bool inBase, bool banned = false)
+    public static string WhyNot(FillCaps caps, FillKind k, bool inBase, bool banned = false, bool seaWide = false)
     {
+        if (k == FillKind.Water && seaWide) return "잠긴 바다 넓은 물(3칸 초과 — 보트 필요)";
         if (k == FillKind.None) return "";
         if (caps != null && caps.KindOff != null && caps.KindOff(k))
             return k == FillKind.Pit
@@ -314,6 +324,7 @@ public static class AIFillCross
         private readonly HashSet<(int x, int y)> _seen = new HashSet<(int x, int y)>();
         public readonly HashSet<(int x, int y)> OverGround = new HashSet<(int x, int y)>();
         public int WaterN, PitN, LavaN;
+        public bool SeaWide { get; private set; }
         public Dictionary<string, int> WaterWhy, PitWhy, LavaWhy;
 
         public void Reset()
@@ -321,6 +332,7 @@ public static class AIFillCross
             _seen.Clear();
             OverGround.Clear();
             WaterN = 0; PitN = 0; LavaN = 0;
+            SeaWide = false;
             WaterWhy = null; PitWhy = null; LavaWhy = null;
         }
 
@@ -333,7 +345,10 @@ public static class AIFillCross
             if (k == FillKind.Water) WaterN++;
             else if (k == FillKind.Pit) PitN++;
             else if (k == FillKind.Lava) LavaN++;
-            string why = WhyNot(caps, k, caps.InBase != null && caps.InBase(x, y), caps.Banned?.Invoke(x, y) == true);
+            bool inBase = caps.InBase?.Invoke(x, y) == true, banned = caps.Banned?.Invoke(x, y) == true;
+            bool wide = k == FillKind.Water && !inBase && !banned && caps.IsSeaWideWater?.Invoke(x, y) == true;
+            SeaWide |= wide;
+            string why = WhyNot(caps, k, inBase, banned, seaWide: wide);
             if (why == "") return;
             var map = k == FillKind.Water ? (WaterWhy ?? (WaterWhy = new Dictionary<string, int>()))
                 : k == FillKind.Pit ? (PitWhy ?? (PitWhy = new Dictionary<string, int>()))

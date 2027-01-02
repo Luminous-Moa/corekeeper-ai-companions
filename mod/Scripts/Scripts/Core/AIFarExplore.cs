@@ -52,6 +52,10 @@ public sealed class FarExploreLook
     private readonly Func<int, int, int> _cost;
     private readonly (int x, int y, int r)[] _zones;
     private readonly AIHomeMap _map;
+    private readonly AIBoatSearch.BoatGlobalMap _boat;
+    private readonly Func<int, int, bool> _water;
+    public List<bool> RouteOnBoat { get; private set; }
+    private int Distance(int x, int y) => _boat?.DistAt(x, y) ?? _map.DistAt(x, y);
     private readonly List<(int x, int y)> _unseen = new List<(int x, int y)>();
     private readonly HashSet<long> _endKeys = new HashSet<long>();
     private bool _mapDone;
@@ -63,9 +67,11 @@ public sealed class FarExploreLook
     public List<FarEnd> Ends { get; } = new List<FarEnd>();
     /// <summary>A walked tile lay in a danger zone and was not entered.</summary>
     public bool ZoneShut { get; private set; }
-    public int Tiles => _map.Tiles;
-    public long Bytes => _map.Bytes;
-    public bool HasMap => _map.HasSource;
+    public int Tiles => _boat?.Tiles ?? _map.Tiles;
+    public long Bytes => _boat?.Bytes ?? _map.Bytes;
+    public bool HasMap => _boat != null ? _boat.Tiles > 0 : _map.HasSource;
+    public bool HasBoat { get; }
+    public bool RidingBoat { get; }
     public bool OresDone { get; private set; }
     public int OreCells { get; private set; }
     public Dictionary<(int dir, string item), (int n, int near)> Ores { get; } = new Dictionary<(int dir, string item), (int n, int near)>();
@@ -74,11 +80,21 @@ public sealed class FarExploreLook
     /// <param name="cost">the walk's cost of a tile (&lt; 0 no way); every open one counts as one step</param>
     /// <param name="door">a door tile: walked through, never an end</param>
     public FarExploreLook((int x, int y) start, Func<int, int, bool> seen, Func<int, int, int> cost, Func<int, int, bool> door,
-        (int x, int y, int r)[] zones, AIHomeMap.BlockPool pool = null)
+        (int x, int y, int r)[] zones, AIHomeMap.BlockPool pool = null, AIBoatSearch.Options boat = null)
     {
         Start = start; _seen = seen; _cost = cost; _door = door; _zones = zones;
-        _map = new AIHomeMap(CostOf, int.MaxValue, pool);
-        _map.Begin(start);
+        if (boat != null)
+        {
+            HasBoat = boat.HasBagBoat;
+            RidingBoat = boat.RidingBoat;
+            _water = boat.Water;
+            _boat = new AIBoatSearch.BoatGlobalMap(start, CostOf, boat, int.MaxValue, (x, y) => CostOf(x, y) >= 0);
+        }
+        else
+        {
+            _map = new AIHomeMap(CostOf, int.MaxValue, pool);
+            _map.Begin(start);
+        }
     }
 
     private int CostOf(int x, int y)
@@ -86,7 +102,7 @@ public sealed class FarExploreLook
         if (x != Start.x || y != Start.y)
         {
             if (!_seen(x, y)) { _unseen.Add((x, y)); return -1; }
-            if (_cost(x, y) < 0) return -1;
+            if (_cost(x, y) < 0 && _water?.Invoke(x, y) != true) return -1;
             if (AITravelRules.AvoidTileBlocked(_zones, x, y, Start.x, Start.y)) { ZoneShut = true; return -1; }
         }
         return 1;
@@ -97,7 +113,7 @@ public sealed class FarExploreLook
     public bool Step(int units)
     {
         if (Done) return true;
-        if (!_mapDone) { _mapDone = _map.Step(units); return false; }
+        if (!_mapDone) { _mapDone = _boat?.Step(units) ?? _map.Step(units); return false; }
         for (; units > 0 && _at < _unseen.Count; units--) EndsBeside(_unseen[_at++]);
         if (_at < _unseen.Count) return false;
         Ends.Sort((a, b) => a.Steps != b.Steps ? a.Steps.CompareTo(b.Steps) : a.X != b.X ? a.X.CompareTo(b.X) : a.Y.CompareTo(b.Y));
@@ -112,17 +128,23 @@ public sealed class FarExploreLook
         if (_seen(u.x, u.y)) return;
         for (int d = 0; d < 4; d++)
         {
-            int x = u.x + Dx[d], y = u.y + Dy[d], steps = _map.DistAt(x, y);
+            int x = u.x + Dx[d], y = u.y + Dy[d], steps = Distance(x, y);
             if (steps == AIHomeMap.None || steps == 0 || _door(x, y)) continue;
             if (_endKeys.Add(Key(x, y))) Ends.Add(new FarEnd(x, y, steps));
         }
     }
 
     /// <summary>The steps to a tile (-1: not reached, or the map was given back).</summary>
-    public int StepsTo(int x, int y) { int d = _map.DistAt(x, y); return d == AIHomeMap.None ? -1 : d; }
+    public int StepsTo(int x, int y) { int d = Distance(x, y); return d == AIHomeMap.None ? -1 : d; }
     /// <summary>The way from beside the start to the tile, the tile included; null: none, or the map was given back.</summary>
     public List<int2> Route(int x, int y)
     {
+        if (_boat != null)
+        {
+            var result = _boat.Route(x, y);
+            RouteOnBoat = result?.pathOnBoat;
+            return result?.path.ConvertAll(t => new int2(t.x, t.y));
+        }
         if (!_map.HasSource || StepsTo(x, y) <= 0) return null;
         var way = new List<(int x, int y)>();
         if (_map.Leg((x, y), int.MaxValue, way, out _, out bool reached) != AIHomeMap.Answer.Ready || !reached) return null;
@@ -134,7 +156,7 @@ public sealed class FarExploreLook
     /// <summary>The remembered ore tiles to count (OreStep), from the start.</summary>
     public void CountOres(IReadOnlyList<int2> tiles) { _oreTiles = tiles; _oreAt = 0; OreCells = 0; OresDone = false; Ores.Clear(); }
     /// <summary>The distance map's blocks go back to the pool; the ends and the ores stay.</summary>
-    public void Release() => _map.Release();
+    public void Release() { _boat?.Release(); _map?.Release(); }
 
     /// <summary>Counts `cells` more of the ore tiles by their direction; true when all were counted.</summary>
     public bool OreStep(int cells, Func<int, int, string> oreAt, (int x, int y) basePoint)
@@ -487,9 +509,14 @@ public static class FarExploreRules
     // ---- the walk along the route
     /// <summary>The route's index the walk heads for next from index `at` (-1: before it): LegTiles on, drawn back from a door or a tile that cannot be
     /// walked now; in a zone the first tile past it. The last tile is taken as it is.</summary>
-    public static int LegIndex(IReadOnlyList<int2> route, int at, Func<int2, bool> shut, Func<int2, bool> inZone)
+    public static int LegIndex(IReadOnlyList<int2> route, int at, Func<int2, bool> shut, Func<int2, bool> inZone, Func<int, bool> stopBefore = null)
     {
         int last = route.Count - 1, far = at + LegTiles;
+        if (stopBefore != null)
+        {
+            for (int j = at + 1; j <= last; j++)
+                if (stopBefore(j)) { last = j - 1; break; }
+        }
         if (far >= last) return last;
         int i = far;
         while (i > at + LegNextTiles && shut(route[i])) i--;

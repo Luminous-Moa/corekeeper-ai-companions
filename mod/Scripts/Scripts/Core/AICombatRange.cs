@@ -88,12 +88,12 @@ public sealed class ProjectileLagTail
             }
             var dir = AICombatRange.Norm(new V2(p.DirX, p.DirY), new V2(0f, 0f));
             float rad = p.Radius > 0.05f ? p.Radius : 0.5f;
-            float spd = p.Speed > 0.05f ? p.Speed : 10f;
+            float spd = AICombatRange.LiveSpeed(in p);
             float absGap = Math.Abs(AICombatRange.LineGap(new V2(p.X, p.Y), dir, me, out float along));
             float physPass = -(body + rad + AICombatRange.LivePassPad);
             float aPass = physPass - lag * spd;
             bool inWindow = !(dir.x == 0f && dir.y == 0f)
-                && along >= aPass && along <= 18f
+                && along >= aPass && along <= AICombatRange.LiveMaxAhead(body, rad, spd, isGhost: false)
                 && absGap <= rad + AICombatRange.LiveClearPad + AICombatRange.LiveReactPad;
             if (inWindow)
             {
@@ -131,9 +131,9 @@ public sealed class ProjectileLagTail
             {
                 var dir = AICombatRange.Norm(new V2(e.Proj.DirX, e.Proj.DirY), new V2(0f, 0f));
                 float rad = e.Proj.Radius > 0.05f ? e.Proj.Radius : 0.5f;
-                float spd = e.Proj.Speed > 0.05f ? e.Proj.Speed : 10f;
+                float spd = AICombatRange.LiveSpeed(in e.Proj);
                 float absGap = Math.Abs(AICombatRange.LineGap(new V2(e.Proj.X, e.Proj.Y), dir, me, out float along));
-                float physMax = body + rad + AICombatRange.LivePassPad;
+                float physMax = AICombatRange.LiveMaxAhead(body, rad, spd, isGhost: true);
                 float aPass = -physMax - lag * spd;
                 if ((dir.x == 0f && dir.y == 0f) || along > physMax || along < aPass
                     || absGap > rad + AICombatRange.LiveClearPad + AICombatRange.LiveReactPad)
@@ -683,6 +683,24 @@ public static class AICombatRange
     public const float LiveHoldPad = 0.15f;
     public const float LivePassPad = 0.35f;
     public const float LiveReactPad = 1.0f;
+    public const float LiveDefaultSpeed = 10f;
+    public const float LiveMaxAheadTiles = 18f;
+    public const float LiveAheadHorizonSeconds = 2.0f;
+    public const float LiveMaxImpactSeconds = 10f;
+
+    public static float LiveSpeed(in LiveProjectile p)
+    {
+        float v = p.Speed;
+        bool finite = !float.IsNaN(v) && !float.IsInfinity(v);
+        if (p.SpeedRead) return finite && v > 0f ? v : 0f;
+        return finite && v > 0.05f ? v : LiveDefaultSpeed;
+    }
+
+    public static float LiveMaxAhead(float body, float rad, float spd, bool isGhost)
+    {
+        float physMax = body + rad + LivePassPad;
+        return isGhost ? physMax : Math.Min(LiveMaxAheadTiles, physMax + Math.Max(0f, spd) * LiveAheadHorizonSeconds);
+    }
 
     // Returns true if any live projectile owned by ownerId is still approaching or inside its hit-lag tail near me.
     public static bool HasLiveProjectileForOwner(V2 me, float body, IReadOnlyList<LiveProjectile> projs, int ownerId, float hitLagSec = 0f)
@@ -697,9 +715,9 @@ public static class AICombatRange
             if (dir.x == 0f && dir.y == 0f) continue;
             float absGap = Math.Abs(LineGap(new V2(p.X, p.Y), dir, me, out float along));
             float rad = p.Radius > 0.05f ? p.Radius : 0.5f;
-            float spd = p.Speed > 0.05f ? p.Speed : 10f;
+            float spd = LiveSpeed(in p);
             float aPass = -(body + rad + LivePassPad) - lag * spd;
-            float aMax = p.IsGhost ? (body + rad + LivePassPad) : 18f;
+            float aMax = LiveMaxAhead(body, rad, spd, p.IsGhost);
             if (along >= aPass && along <= aMax && absGap <= rad + LiveClearPad + LiveReactPad)
                 return true;
         }
@@ -737,21 +755,29 @@ public static class AICombatRange
             var dir = Norm(new V2(p.DirX, p.DirY), new V2(0f, 0f));
             if (dir.x == 0f && dir.y == 0f) continue;
             float rad = p.Radius > 0.05f ? p.Radius : 0.5f;
-            float spd = p.Speed > 0.05f ? p.Speed : 10f;
+            float spd = LiveSpeed(in p);
             float need = rad + LiveClearPad;
             var from = new V2(p.X, p.Y);
             float gap = LineGap(from, dir, me, out float along);
             float physPass = -(body + rad + LivePassPad);
             float aPass = physPass - lag * spd;
-            float aMax = p.IsGhost ? (body + rad + LivePassPad) : 18f;
+            float aMax = LiveMaxAhead(body, rad, spd, p.IsGhost);
             if (along < aPass || along > aMax) continue;
             float absGap = Math.Abs(gap);
             if (absGap > need + LiveReactPad) continue;
             bool inTail = p.IsGhost || along < physPass;
-            float impactIn = inTail
-                ? (p.IsGhost ? (p.TailLeft > 0f ? p.TailLeft : lag) : Math.Max(0f, (along - aPass) / spd))
-                : Math.Max(0f, along - body - rad) / spd;
-            if (!inTail && impactIn > 2.0f && along > 14f) continue;
+            float impactIn;
+            if (p.IsGhost)
+                impactIn = p.TailLeft > 0f ? p.TailLeft : lag;
+            else if (inTail)
+                impactIn = spd > 1e-4f ? Math.Max(0f, (along - aPass) / spd) : 0f;
+            else
+            {
+                float distToHit = Math.Max(0f, along - body - rad);
+                impactIn = distToHit <= 0f ? 0f
+                    : spd > 1e-4f ? Math.Min(LiveMaxImpactSeconds, distToHit / spd) : LiveMaxImpactSeconds;
+                if (impactIn > LiveAheadHorizonSeconds && along > 14f) continue;
+            }
 
             activeCount++;
             if (!inTail) anyNonTail = true;
@@ -822,15 +848,21 @@ public static class AICombatRange
         bool posFirst = prefer >= 0;
         var sides = posFirst ? LivePickSidesPos : LivePickSidesNeg;
         var names = posFirst ? LivePickNamesPos : LivePickNamesNeg;
+        float primarySpd = LiveSpeed(projs[primaryIdx]);
+        bool canRetreat = primarySpd < Math.Max(0.5f, walk) * 0.5f;
+        float primaryAlong = V2.Dot(me - primaryFrom, primaryDir);
+        var awayDir = primaryAlong >= 0f ? primaryDir : primaryDir * -1f;
 
         int bestIdx = -1;
         V2 bestDir = posFirst ? perpP : perpM;
         float bestScore = float.NegativeInfinity;
         bool bestClear = false;
 
-        for (int k = 0; k < 4; k++)
+        for (int k = 0; k < (canRetreat ? 5 : 4); k++)
         {
-            V2 d = posFirst
+            // Keep a safe lateral dodge when one is available.
+            if (k == 4 && bestClear) break;
+            V2 d = k == 4 ? awayDir : posFirst
                 ? (k == 0 ? perpP : k == 1 ? diagP : k == 2 ? perpM : diagM)
                 : (k == 0 ? perpM : k == 1 ? diagM : k == 2 ? perpP : diagP);
             bool clearsAll = LiveWayClears(me, d, body, walk, g, projs, o, out float run, out float minMargin, out bool stepOk, hitLagSec: lag, stepLook: stepLook);
@@ -846,16 +878,15 @@ public static class AICombatRange
         }
 
         if (bestIdx < 0) bestIdx = 0;
-        lastSide = sides[bestIdx];
+        lastSide = bestIdx == 4 ? prefer : sides[bestIdx];
         o.MoveX = bestDir.x;
         o.MoveY = bestDir.y;
-        o.Pick = names[bestIdx];
+        o.Pick = bestIdx == 4 ? "away" : names[bestIdx];
         o.Forced = !bestClear;
         return true;
     }
 
-    // One way (d: unit; (0, 0): stand) of a walk out of the shots in the air, `o` the most urgent of them. true: its step ends clear of that one's
-    // line (need + LiveHoldPad) and of every other's, meets none of them on the way, and passes StepOk.
+    // A step must clear the primary shot sideways or beyond its reach, avoid all shots in transit and pass StepOk.
     static bool LiveWayClears(V2 me, V2 d, float body, float walk, CombatGround g, IReadOnlyList<LiveProjectile> projs, in RangeLiveOut o, out float run, out float minMargin, out bool stepOk, List<int> met = null, float hitLagSec = 0f, float stepLook = 0.7f)
     {
         float targetClear = o.Need + LiveHoldPad;
@@ -872,9 +903,9 @@ public static class AICombatRange
 
         // Evaluate clearance against ALL active approaching and lag-tail projectiles at both endpoint and intermediate transit samples.
         minMargin = float.MaxValue;
-        float primaryEndGap = Math.Abs(LineGap(o.From, o.Dir, end, out _));
-        bool primaryFail = !(primaryEndGap >= targetClear - 0.05f && stepOk && run >= effLook);
-        bool clearsAll = !primaryFail;
+        float primaryEndGap = Math.Abs(LineGap(o.From, o.Dir, end, out float primaryEndAlong));
+        bool primaryCleared = primaryEndGap >= targetClear - 0.05f;
+        bool clearsAll = true;
         bool primaryAdded = false;
         float lag = Math.Max(0f, hitLagSec);
         for (int j = 0; j < projs.Count; j++)
@@ -883,21 +914,31 @@ public static class AICombatRange
             var dj = Norm(new V2(pj.DirX, pj.DirY), new V2(0f, 0f));
             if (dj.x == 0f && dj.y == 0f) continue;
             float rj = pj.Radius > 0.05f ? pj.Radius : 0.5f;
-            float spdj = pj.Speed > 0.05f ? pj.Speed : 10f;
+            float spdj = LiveSpeed(in pj);
             float nj = rj + LiveClearPad;
             var pjFrom = new V2(pj.X, pj.Y);
             if (FliesOff(pjFrom, dj, spdj, me, moveEffWalk, body + rj, lag, pj.IsGhost)) continue;
             bool clears = true;
             float gjEnd = Math.Abs(LineGap(pjFrom, dj, end, out float ajEnd));
             float aPassJ = -(body + rj + LivePassPad) - lag * spdj;
-            float aMaxJ = pj.IsGhost ? (body + rj + LivePassPad) : 18f;
+            float aMaxJ = LiveMaxAhead(body, rj, spdj, pj.IsGhost);
+            float effSpd = pj.IsGhost ? 0f : spdj;
+            if (j == o.At && !primaryCleared)
+            {
+                ajEnd = primaryEndAlong - effSpd * moveDur;
+                if (ajEnd < aPassJ - 0.05f || ajEnd > aMaxJ + 0.05f)
+                {
+                    primaryCleared = true;
+                    float alongMargin = Math.Max(aPassJ - ajEnd, ajEnd - aMaxJ);
+                    minMargin = Math.Min(minMargin, alongMargin);
+                }
+            }
             if (ajEnd >= aPassJ && ajEnd <= aMaxJ)
             {
                 float marginEnd = gjEnd - nj;
                 if (marginEnd < minMargin) minMargin = marginEnd;
                 if (gjEnd < nj) clears = false;
             }
-            float effSpd = pj.IsGhost ? 0f : spdj;
             // Check intermediate transit samples for every approaching projectile (including primary) so stepping across an imminent shot is rejected.
             float gjStartSigned = LineGap(pjFrom, dj, me, out _);
             float gjEndSigned = LineGap(pjFrom, dj, end, out _);
@@ -930,9 +971,10 @@ public static class AICombatRange
             if (j == o.At) primaryAdded = true;
             if (met != null) met.Add(pj.OwnerId);
         }
+        bool primaryFail = !(primaryCleared && stepOk && run >= effLook);
         if (primaryFail && !primaryAdded && met != null) met.Add(projs[o.At].OwnerId);
         if (minMargin == float.MaxValue) minMargin = primaryEndGap - o.Need;
-        return clearsAll;
+        return clearsAll && !primaryFail;
     }
 
     // Any walk (one that cannot be walked: a stand) judged as the live dodge judges its own ways: whether it gets me out of the shots `o`
@@ -949,7 +991,7 @@ public static class AICombatRange
     }
 
     // Returns false if stepping along move for look seconds would re-enter or cross any approaching or lag-tail live projectile corridor.
-    public static bool LiveKeepsClear(V2 me, V2 move, float walk, float body, IReadOnlyList<LiveProjectile> projs, float look = HoldLook, List<int> met = null, float hitLagSec = 0f)
+    public static bool LiveKeepsClear(V2 me, V2 move, float walk, float body, IReadOnlyList<LiveProjectile> projs, float look = HoldLook, List<int> met = null, float hitLagSec = 0f, float extraClearPad = 0f)
     {
         bool clear = true;
         if (projs == null || projs.Count == 0) return true;
@@ -964,20 +1006,21 @@ public static class AICombatRange
             var dir = Norm(new V2(p.DirX, p.DirY), new V2(0f, 0f));
             if (dir.x == 0f && dir.y == 0f) continue;
             float rad = p.Radius > 0.05f ? p.Radius : 0.5f;
-            float spd = p.Speed > 0.05f ? p.Speed : 10f;
-            float need = rad + LiveClearPad;
+            float spd = LiveSpeed(in p);
+            float need = rad + LiveClearPad + Math.Max(0f, extraClearPad);
             float aPass = -(body + rad + LivePassPad) - lag * spd;
-            float aMax = p.IsGhost ? (body + rad + LivePassPad) : 18f;
+            float aMax = LiveMaxAhead(body, rad, spd, p.IsGhost);
             var from = new V2(p.X, p.Y);
             if (FliesOff(from, dir, spd, me, walk, body + rad, lag, p.IsGhost)) continue;
             float s0 = LineGap(from, dir, me, out float a0);
+            bool startedOutside = a0 < aPass || a0 > aMax;
             float da = V2.Dot(delta, dir);
             float ds = V2.Cross(dir, delta);
             // Clip t in [0, 1] to the longitudinal window a(t) in [aPass, aMax].
             float t0 = 0f, t1 = 1f;
             if (Math.Abs(da) < 1e-6f)
             {
-                if (a0 < aPass || a0 > aMax) continue;
+                if (startedOutside) continue;
             }
             else if (da > 0f)
             {
@@ -997,7 +1040,8 @@ public static class AICombatRange
             float sStart = s0 + ds * t0, sEnd = s0 + ds * t1;
             bool crosses = sStart * sEnd < 0f && (Math.Abs(sStart) > 0.05f || Math.Abs(sEnd) > 0.05f);
             float gStart = Math.Abs(sStart), gEnd = Math.Abs(sEnd);
-            if (!crosses && !(gEnd < need && gEnd <= gStart + 1e-4f)) continue;
+            bool enters = startedOutside ? Math.Min(gStart, gEnd) < need : gEnd < need && gEnd <= gStart + 1e-4f;
+            if (!crosses && !enters) continue;
             clear = false;
             if (met == null) return false;
             met.Add(p.OwnerId);

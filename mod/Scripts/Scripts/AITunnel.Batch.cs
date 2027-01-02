@@ -106,10 +106,10 @@ public static partial class AITunnel
             public ObjectID Object;
             public PathBreak Break; public int BreakIndex, BreakVersion, BreakSpan;
             public FillKind Fill;
-            public bool WaterOverGround;
+            public bool WaterOverGround, NavWater, SeaWater, HasOwnBoatAt;
             public bool DamageFloor;
             public bool Solid => Wall || Break != PathBreak.None;
-            public bool Equals(TileFact other) => Break == other.Break && BreakIndex == other.BreakIndex && BreakVersion == other.BreakVersion && BreakSpan == other.BreakSpan && Fill == other.Fill && WaterOverGround == other.WaterOverGround && DamageFloor == other.DamageFloor &&
+            public bool Equals(TileFact other) => Break == other.Break && BreakIndex == other.BreakIndex && BreakVersion == other.BreakVersion && BreakSpan == other.BreakSpan && Fill == other.Fill && NavWater == other.NavWater && SeaWater == other.SeaWater && HasOwnBoatAt == other.HasOwnBoatAt && WaterOverGround == other.WaterOverGround && DamageFloor == other.DamageFloor &&
                 Known == other.Known && Seen == other.Seen && Wall == other.Wall && Immune == other.Immune && Mapped == other.Mapped && MapWhy == other.MapWhy &&
                 Walkable == other.Walkable && WalkDoor == other.WalkDoor && Blocked == other.Blocked &&
                 DoorThere == other.DoorThere && WallOk == other.WallOk && Explosive == other.Explosive && Tileset == other.Tileset &&
@@ -253,6 +253,7 @@ public static partial class AITunnel
                     else b.FillCaps = null;
                 }
                 else b.FillCaps = null;
+                if (b.FillCaps?.RidingBoat == true) b.Start = new int2((int)Math.Round(b.Position.x), (int)Math.Round(b.Position.z));
                 b.capturedAvoidFor = AvoidZonesFor;
                 if (b.capturedAvoidFor != null) { try { b.avoidZones = b.capturedAvoidFor(); } catch { b.avoidZones = null; } }
                 b.Ready = true;
@@ -303,6 +304,11 @@ public static partial class AITunnel
                         // crossfill X2: the fill caps once (null with no hook: the test tools)
                         capturedCapsFor = FillCapsFor;
                         if (capturedCapsFor != null) { try { FillCaps = capturedCapsFor(server, player, Position); } catch { FillCaps = null; } }
+                        if (FillCaps?.RidingBoat == true)
+                        {
+                            Start = new int2((int)Math.Round(Position.x), (int)Math.Round(Position.z));
+                            if (WindowRadius > 0) { WinLo = AIWindowLeg.Lo((Start.x, Start.y), WindowRadius); WinHi = AIWindowLeg.Hi((Start.x, Start.y), WindowRadius); }
+                        }
                         capturedAvoidFor = AvoidZonesFor;
                         if (capturedAvoidFor != null) { try { avoidZones = capturedAvoidFor(); } catch { avoidZones = null; } }
                         capturedFrame = FrameClock != null ? FrameClock() : -1;
@@ -369,7 +375,7 @@ public static partial class AITunnel
             if (!ReferenceEquals(this.server, server) || this.player != player) return false;
             if (WindowRadius != (WindowOff ? 0 : AIWindowLeg.Radius)) return false;
             if (AITravel.MapRev != capturedMapRev) return false;
-            if (!math.all(AIBody.Pos(server, player) == Position) || !math.all(AIEdge.StandTile(server, Position) == Start)) return false;
+            if (!math.all(AIBody.Pos(server, player) == Position) || FillCaps?.RidingBoat != true && !math.all(AIEdge.StandTile(server, Position) == Start)) return false;
             if (AIEdge.AnyPlanActive != edgeActive || AIEdge.PlanMutationVer != edgeVer) return false;
             if (AIMoveTacticClient.IsBreachFloorActiveForCurrent() != breachFloor) return false;
             if (!ReferenceEquals(capturedCapsFor, FillCapsFor) || !ReferenceEquals(capturedAvoidFor, AvoidZonesFor)) return false;
@@ -446,6 +452,8 @@ public static partial class AITunnel
 
         private static bool SameFillCaps(FillCaps a, FillCaps b)
         {
+            if (a != null && b != null && (a.HasBagBoat != b.HasBagBoat || a.RidingBoat != b.RidingBoat
+                || a.HasUnrecoveredInWindow != b.HasUnrecoveredInWindow || a.RemainingSeaFillBudget != b.RemainingSeaFillBudget)) return false;
             if (a == null || b == null) return a == b;
             if (a.BanHash != b.BanHash || a.Items.Count != b.Items.Count) return false;
             for (int i = 0; i < a.Items.Count; i++)
@@ -589,6 +597,15 @@ public static partial class AITunnel
 
         // Builds an immutable TileFact. In-view tiles read live tile layers; out-of-view tiles read only AITravel memory and static prefab data.
         // During validation, out-of-view tiles reuse the original observed memory fields so concurrent map growth does not cause false invalidation.
+        internal bool HasNavWater { get; private set; }
+        private void ReadWater(ref TileFact f, int2 t)
+        {
+            HasNavWater = true;
+            f.NavWater = true;
+            f.SeaWater = FillCaps.IsSeaWater?.Invoke(t.x, t.y) == true;
+            f.HasOwnBoatAt = FillCaps.HasOwnBoatAt?.Invoke(t.x, t.y) == true;
+        }
+
         private TileFact ReadFact(int2 t, HashSet<int2> blocked, HashSet<int2> occupied, TileFact? validated = null)
         {
             var f = new TileFact { Cost = -1 };
@@ -620,6 +637,7 @@ public static partial class AITunnel
                     {
                         var top = cell.Top;
                         f.Fill = AIFillCross.KindOf(top.tileType == TileType.water, top.tileset, top.tileType == TileType.pit);
+                        if (f.Fill == FillKind.Water && !cell.HasBridge) ReadWater(ref f, t);
                         if (AIFillCross.Fillable(FillCaps, f.Fill, t.x, t.y)) { f.Break = PathBreak.Fill; f.Tileset = top.tileset; f.Cost = AIFillCross.FillCost; }
                     }
                     return f;
@@ -688,12 +706,13 @@ public static partial class AITunnel
                     PopulateRootFact(ref f, tileset);
                     return f;
                 }
-                if (why == AIMapWhy.Water || why == AIMapWhy.Pit || why == AIMapWhy.Lava)
+                if (AIMapWhy.IsWater(why) || why == AIMapWhy.Pit || why == AIMapWhy.Lava)
                 {
                     f.Walkable = false;
                     if (FillCaps != null)
                     {
                         f.Fill = AIMapWhy.FillKindFromWhy(why);
+                        if (f.Fill == FillKind.Water) ReadWater(ref f, t);
                         if (AIFillCross.Fillable(FillCaps, f.Fill, t.x, t.y))
                         {
                             f.Break = PathBreak.Fill;
@@ -771,7 +790,7 @@ public static partial class AITunnel
                 {
                     case 0:
                         if ((checkMovement && !math.all(AIBody.Pos(server, player) == Position)) ||
-                            !math.all(AIEdge.StandTile(server, Position) == Start) ||
+                            FillCaps?.RidingBoat != true && !math.all(AIEdge.StandTile(server, Position) == Start) ||
                             (usesEdgePolicy && (AIEdge.AnyPlanActive != edgeActive || AIEdge.PlanMutationVer != edgeVer)))
                         { MarkChanged("위치 또는 경계 조건"); break; }
                         int damage = PlannedDamage(server, player, out int effect, out string note);
@@ -805,7 +824,7 @@ public static partial class AITunnel
                     case 4:
                         // Recheck moving/tool inputs at the end as validation itself may span several frames.
                         if ((checkMovement && !math.all(AIBody.Pos(server, player) == Position)) ||
-                            !math.all(AIEdge.StandTile(server, Position) == Start) ||
+                            FillCaps?.RidingBoat != true && !math.all(AIEdge.StandTile(server, Position) == Start) ||
                             (usesEdgePolicy && (AIEdge.AnyPlanActive != edgeActive || AIEdge.PlanMutationVer != edgeVer)))
                         { MarkChanged("검증 중 위치"); break; }
                         int finalDamage = PlannedDamage(server, player, out int finalEffect, out string finalNote);
@@ -830,6 +849,7 @@ public static partial class AITunnel
         private readonly PlanBatch batch;
         private readonly int damage;
         private readonly bool allowEdge;
+        internal IEnumerable<int2> AskedTiles => costs.Keys;
         private readonly Dictionary<int2, int> costs;   // alloc1 A7: the batch's pooled table for its first damage (read by key)
         private AITunnelSearch.SharedSearchJob closed, open;
         public int Unknown { get; private set; }

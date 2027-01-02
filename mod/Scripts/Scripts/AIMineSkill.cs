@@ -37,10 +37,12 @@ public class MineSkill : AISkill
     private float _lastLog;
     private float _lastHpChange;
 
-    public MineSkill(int2? target, bool oreOnly) { Name = "캐기"; _requested = target; _oreOnly = oreOnly; }
+    public bool FromBoat { get; private set; }
+    public MineSkill(int2? target, bool oreOnly, bool fromBoat = false) { FromBoat = fromBoat; Name = "캐기"; _requested = target; _oreOnly = oreOnly; }
 
     public override bool Start(World server, Entity player, float now)
     {
+        FromBoat |= AIBoat.IsRiding(server, player);
         var tr = new AITileReader(server);
         float3 pos = AIBody.Pos(server, player);
         var shut = AIEdge.ShutDoorsNear(server, AIBody.TileOf(pos), 30);   // 재실측 N-c: a shut door tile is no stand
@@ -101,7 +103,8 @@ public class MineSkill : AISkill
         AIDeathWatch.Breaking(_target, TileType.wall);
         _slotSince = AIBody.HeldSlot == _slot ? now - 1f : now;
         Facts.Add($"target=({_target.x},{_target.y}) wall={(Tileset)_wallTileset} obj={_wallObj} hp={_hp} reduction={_reduction} ore={_wallOre} stand=({_stand.x},{_stand.y}) tool={_tool} slot={_slot}");
-        _walk.Start(server, player, _stand, AIMineAim.Arrive, now);
+        if (FromBoat) _walk.Start(server, player, _stand, AIMineAim.Arrive, now, boatMode: true);
+        else _walk.Start(server, player, _stand, AIMineAim.Arrive, now);
         _phase = Phase.Approach;
         _phaseStart = now;
         return true;
@@ -109,7 +112,7 @@ public class MineSkill : AISkill
 
     // A walkable 4-neighbour of the wall to stand on, nearest to the AI. 재실측 N-c: not a shut door tile (an own door
     // next to the wall was taken as the stand: the walk there could never arrive)
-    private static bool TryStandFor(AITileReader tr, int2 wall, float3 aiPos, HashSet<int2> shut, HashSet<int2> blocked, out int2 stand)
+    private bool TryStandFor(AITileReader tr, int2 wall, float3 aiPos, HashSet<int2> shut, HashSet<int2> blocked, out int2 stand)
     {
         stand = default;
         float best = float.MaxValue;
@@ -118,7 +121,7 @@ public class MineSkill : AISkill
         foreach (var d in dirs)
         {
             int2 n = wall + d;
-            if (!AIEdge.StandOk(tr, n, blocked, shut)) continue;   // 검수 S2: the one stand rule
+            if (FromBoat ? !AIBoat.IsNavigableWaterTile(tr, n) || blocked?.Contains(n) == true : !AIEdge.StandOk(tr, n, blocked, shut)) continue;
             float dist = math.distance(aiPos.xz, (float2)n);
             if (dist < best) { best = dist; stand = n; ok = true; }
         }
@@ -159,6 +162,7 @@ public class MineSkill : AISkill
             }
             case Phase.Equip:
             {
+                if (FromBoat && AIBoat.SpeedSq(server, player) > 9f) return new BodyInput { face = face, slot = _slot };
                 // turn to the wall (2 server ticks); wait for the tool switch only if the slot was not already held
                 // for 0.6 s (the approach walk sends the slot from the start, so after a walk there is no extra stop)
                 if (!handReady || now - _phaseStart < 0.1f || now - _slotSince < 0.6f) return new BodyInput { face = face, slot = _slot };
@@ -230,7 +234,7 @@ public class MineSkill : AISkill
         }
         var after = AIBody.InventoryCounts(server, player);
         string diff = AIBody.InventoryDiff(_invBefore, after);
-        if (diff == "변화 없음" && now - _goneAt < 3f && !NoPickupWait
+        if (!FromBoat && diff == "변화 없음" && now - _goneAt < 3f && !NoPickupWait
             && !(now - _goneAt >= 0.25f && AIHubPolicyGame.AllVisibleDropsSkippedNear(server, player, (float2)_target, 2.5f, out _, out _)))
         {
             // step onto the cleared tile so the drop is within pickup range

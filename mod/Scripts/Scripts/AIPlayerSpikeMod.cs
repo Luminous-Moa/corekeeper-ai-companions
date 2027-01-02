@@ -114,6 +114,11 @@ public partial class AIPlayerSpikeMod : IMod
     private static bool _worldIdWaitLogged;
     private static readonly Queue<string> _pendingReplies = new Queue<string>();
     private static MethodInfo _renderChatText;
+    private static bool _chatDirectTried;
+    private static MethodInfo _allocChatText;
+    private static MethodInfo _addChatText;
+    private static FieldInfo _chatInputActive;
+    private static bool _chatDirectFallbackLogged;
     internal static bool ChatPatched;
     private static World _thinWorld { get => S._thinWorld; set => S._thinWorld = value; }
     private static Harmony _harmony;
@@ -293,6 +298,7 @@ public partial class AIPlayerSpikeMod : IMod
         AIExpedition.ValuablePath = () => string.IsNullOrEmpty(WorldId) ? null : Path.Combine(AIMemory.CharDir(WorldId), ValuableStore.FileName);
         AIPlanner.AvoidPath = () => string.IsNullOrEmpty(WorldId) ? null : Path.Combine(AIMemory.CharDir(WorldId), AvoidStore.FileName);   // 실기 D7
         AIPlanner.LockPath = () => string.IsNullOrEmpty(WorldId) ? null : Path.Combine(AIMemory.CharDir(WorldId), BagLockStore.FileName);
+        AIPlanner.HotbarPinPath = () => string.IsNullOrEmpty(WorldId) ? null : Path.Combine(AIMemory.CharDir(WorldId), HotbarPinStore.FileName);
         AIGearSets.SetPath = () => string.IsNullOrEmpty(WorldId) ? null : Path.Combine(AIMemory.CharDir(WorldId), GearSetBook.FileName);
         // 기록 쪽 엮기 M2 L9 (2026-11-15): the world talk also on disk, AIPlayers/<world>/chat.jsonl (Core/AIChatLog AIChatFile),
         // only while this process hosts the world, through the shared record writer (its thread; never the main thread's IO)
@@ -515,6 +521,7 @@ public partial class AIPlayerSpikeMod : IMod
         // the world's talk goes with the world (검수 F5); the line numbers keep counting, so "new" stays right
         AIPlanner.Chat.Clear();
         AIPlanner.ResetCoop();
+        AIWarpRuntime.ResetWorld();
         AIHubPolicyGame.Reset();
         AIBaseTidyRun.ForgetUntold();
         AIMemory.ForgetWords();
@@ -1295,6 +1302,7 @@ public partial class AIPlayerSpikeMod : IMod
         var sem = server.EntityManager;
         if (!sem.Exists(_serverPlayer) || _thinWorld == null || !_thinWorld.IsCreated)
         {
+            AIWarpRuntime.ClearAgent(AIAgent.Cur.Id);
             AIBrain.CancelPendingChoices("server player or thin world gone");
             LogError("STEP 3: server player or thin world gone; stopping");
             SetStage(Stage.Stopped);
@@ -1437,6 +1445,7 @@ public partial class AIPlayerSpikeMod : IMod
 
     internal static void DisposeThinWorld(string reason)
     {
+        AIWarpRuntime.ClearAgent(AIAgent.Cur.Id);
         if (_thinWorld == null) return;
         // Save the AI character before anything is torn down (the server player entity still exists here).
         try

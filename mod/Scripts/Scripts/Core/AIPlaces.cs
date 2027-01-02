@@ -32,14 +32,14 @@ public sealed class PlaceRef
     public int X, Y, X2, Y2;
     public bool IsShape => Kind == "rect" || Kind == "line";
     public bool IsObject => Kind == "station" || Kind == "chest" || Kind == "pot";
-    public bool HasTile => Kind == "tile" || Kind == "water" || IsObject || Kind == "ore" || Kind == "boss";
+    public bool HasTile => Kind == "tile" || Kind == "water" || IsObject || Kind == "ore" || Kind == "boss" || Kind == "warp";
     public override string ToString() => AIPlaces.Format(this);
 }
 
 // One line of the report's places list (the game side fills it; Pick chooses what goes in).
 public sealed class PlaceLine
 {
-    public const byte FmtText = 0, FmtOre = 1, FmtWater = 2, FmtStation = 3, FmtPot = 4, FmtBoss = 5;
+    public const byte FmtText = 0, FmtOre = 1, FmtWater = 2, FmtStation = 3, FmtPot = 4, FmtBoss = 5, FmtWarp = 6;
     public string Group;   // fixed · mine · other · ore · water
     public string Sub;     // ore kind (one per kind), else ""
     public string Key;     // object identifier ("station:..." / "chest:..." / "pot:..."), null when none
@@ -59,7 +59,7 @@ public static partial class AIPlaces
     public const int PlacesMax = int.MaxValue;           // §2.6: lines of the report's places list
     public const int MineMax = int.MaxValue, OtherMax = int.MaxValue, OreKinds = int.MaxValue, WaterMax = int.MaxValue;
     public static readonly string[] Fixed = { "here", "base", "core", "farm" };
-    public static readonly string[] ObjectKinds = { "station", "chest", "pot", "ore", "boss" };
+    public static readonly string[] ObjectKinds = { "station", "chest", "pot", "ore", "boss", "warp" };
 
     public static string ObjectId(string kind, string item, int x, int y) => $"{kind}:{item}@{x},{y}";
     public static string TileId(int x, int y) => $"tile:{x},{y}";
@@ -73,7 +73,7 @@ public static partial class AIPlaces
             case "tile": return TileId(r.X, r.Y);
             case "water": return $"water:{r.X},{r.Y}";
             case "rect": case "line": return $"{r.Kind}:{r.X},{r.Y},{r.X2},{r.Y2}";
-            case "station": case "chest": case "pot": case "ore": case "boss": return ObjectId(r.Kind, r.Item, r.X, r.Y);
+            case "station": case "chest": case "pot": case "ore": case "boss": case "warp": return ObjectId(r.Kind, r.Item, r.X, r.Y);
             case "plan": return PlanId(r.Item);
             default: return r.Kind;
         }
@@ -169,6 +169,8 @@ public static partial class AIPlaces
         if (!Parse(where, out var r, out string err)) return err;
         if (doKind == "goto" && r.IsShape) return $"goto의 where는 한 곳(rect·line은 place만)";
         if (doKind == "goto" && r.Kind == "plan") return "goto의 where에 plan:은 안 됨(기지 설계 자리는 place만)";   // 기지 설계 B9
+        if (doKind == "place" && r.Kind == "warp") return "place의 where에 warp:은 안 됨";
+        if (doKind == "hunt" && r.Kind == "warp") return "hunt where must be boss:<ObjectID>@x,y or tile:x,y";
         if (doKind == "place" && r.Kind == "boss") return "place의 where에 boss:는 안 됨";
         return null;
     }

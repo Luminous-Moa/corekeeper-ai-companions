@@ -36,6 +36,7 @@ public static partial class AIBrain
         public int _heldNoneObsSeq, _heldNoneRev;
         public bool _heldReflexPreempt;
         public bool _reflexStart;
+        public bool _externalMoveCancel;
         public bool _inCombat;
         public bool _autoTidyTried;
         public bool _bagTidyRunning;
@@ -44,6 +45,17 @@ public static partial class AIBrain
     }
     private static State StateOf(AIAgent a) => a.Get<State>(AISlot.Brain);
     private static State S => StateOf(AIAgent.Cur);
+
+    internal static bool IsExternalMoveCancelActive => S._reflexStart || S._externalMoveCancel;
+
+    internal static void RunExternalMoveCancel(Action act)
+    {
+        var state = S;
+        bool prev = state._externalMoveCancel;
+        state._externalMoveCancel = true;
+        try { act(); }
+        finally { state._externalMoveCancel = prev; }
+    }
 
     public static DecisionsSettings Settings() => AIDecisionsApi.Settings();
     internal static DecisionsUsage Usage() => AIDecisionsApi.Usage();
@@ -221,6 +233,7 @@ public static partial class AIBrain
         _retryAt = 0f;
         S.PrepRestarts = 0;
         S._reflexStart = false;
+        S._externalMoveCancel = false;
         S._autoTidyTried = false;
         S._bagTidyRunning = false;
         _seenEnemies.Clear();
@@ -265,6 +278,7 @@ public static partial class AIBrain
         S.PrepRestarts = 0;
         S.AskedExecutionRevision = S.ExecutionRevision;
         S._reflexStart = false;
+        S._externalMoveCancel = false;
         _retryAt = 0f;
         AIEdge.WithPendingBreach("");
         _needCall = false; _needReason = ""; _treeStepNext = false;
@@ -300,9 +314,11 @@ public static partial class AIBrain
         InstantDoneNote(s, now);   // 반복오류 C: a walk that ended in its Start already "there"
         // a sort_chest goal's sort that ended at its time limit: the result is unknown — not an end the way memory or the failure list keeps
         bool resultUnknown = s is InventorySkill unknownSort && unknownSort.DirectUnconfirmed;
-        if (!resultUnknown) AIWayLayer.Ended(s, now, S._offerTiles.TryGetValue(s.Key ?? "", out var wayTile) ? wayTile : ((int x, int y)?)null, MoveScriptDestInfo(s.Key));
-        StepScriptEnded(s, now);   // 실행 스크립트(채집·①): how what it started ended
-        bool ignoredSkill = resultUnknown || s is LookSkill || s is InvSkill || s.SuppressFailureReport;
+        bool warpManaged = s is WarpSkill || s is WarpUnlockSkill || (s.Key != null && s.Key.StartsWith("warp_src:", StringComparison.Ordinal));
+        if (warpManaged) AIWarpRuntime.Ended(s, now);
+        if (!resultUnknown && !warpManaged) AIWayLayer.Ended(s, now, S._offerTiles.TryGetValue(s.Key ?? "", out var wayTile) ? wayTile : ((int x, int y)?)null, MoveScriptDestInfo(s.Key));
+        if (!warpManaged) StepScriptEnded(s, now);   // 실행 스크립트(채집·①): how what it started ended
+        bool ignoredSkill = warpManaged || resultUnknown || s is LookSkill || s is InvSkill || s.SuppressFailureReport;
         bool isDown = s.Status == SkillStatus.Failed && SkillRule("skill-down", s, AIOutcomes.DownText(s.Reason), s.End == SkillEnd.Down);
         bool goneOther = s.End == SkillEnd.TargetGone;
         if (s.Status == SkillStatus.Failed && !ignoredSkill && !isDown && !AIOutcomes.DownText(s.Reason) && !goneOther)

@@ -330,7 +330,7 @@ public static class AIDetonate
         // G6·R2: nothing chosen from the look before the blast is applied after it
         AIBrain.CancelPendingChoices("폭발 피하기");
         AIBrain.StepScriptDropPicks("폭발 피하기");
-        AIBody.StartSkill(server, player, new DodgeSkill(go.ConvertAll(l => l.Id), go[0].L, cut), now);
+        AIBrain.RunExternalMoveCancel(() => AIBody.StartSkill(server, player, new DodgeSkill(go.ConvertAll(l => l.Id), go[0].L, cut), now));
     }
 
     // 검수 반영 4 (6), 반영 2 R-a: when the blast move filter last cut a step of this character (-99: never)

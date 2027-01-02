@@ -93,6 +93,7 @@ public static partial class AIBody
                 AIFarmGroundFixRun.HostStop();   // the ground fix: this member lets go of its pit row (it stays open for any member)
                 int[] stopOrders = AIPlanner.CarriedIds(AIBrain.Goal.source);
                 long stopCauseSeq = AITimelineSeq.Next();
+                AIWarpRuntime.MarkHostStopDuringTeleport();
                 AIPlanner.Disable("/ai stop", server, player, stopCauseSeq);
                 AIBrain.ClearGoal(new GoalEnd("/ai stop", "cancelled") { By = EndBy.Host, Orders = stopOrders, CauseSeq = stopCauseSeq });
                 AIBrain.SalvTakeHostStop();   // 분해대 되찾기 자동 검수 중-2: the code's take let go (no failure), none started until a new goal (after the clear: its goal revision)

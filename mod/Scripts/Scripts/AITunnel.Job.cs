@@ -139,6 +139,135 @@ public static partial class AITunnel
         private bool mergedFinished;
         private List<(int x, int y)> found;
         private bool allCapped, sawExplosive;
+        private AIBoatSearch.WaterFillGuard waterGuard;
+        private bool triedBoat;
+        private AIBoatSearch.BoatFindJob boatJob;
+        private int boatCost;
+        private (int x, int y)? boatGate;
+        private bool InWindow(int x, int y) => x >= batch.WinLo.x && x <= batch.WinHi.x && y >= batch.WinLo.y && y <= batch.WinHi.y;
+
+        private bool CheckWater => batch.FillCaps != null && batch.HasNavWater && !walkOnly && !noFill && !plan.usesBoat
+            && (batch.FillCaps.IsSeaWater != null || batch.FillCaps.HasBagBoat || batch.FillCaps.RidingBoat);
+        private bool WaterFill(int x, int y) => batch.TryFact(new int2(x, y), out var f)
+            && f.Break == PathBreak.Fill && f.Fill == FillKind.Water;
+
+        private bool RetryWater()
+        {
+            if (!CheckWater) return false;
+            if (waterGuard == null) waterGuard = new AIBoatSearch.WaterFillGuard();
+            var verdict = waterGuard.Review(found, batch.FillCaps, WaterFill, out var fourth);
+            if (verdict == AIBoatSearch.WaterFillGuard.Verdict.Accept) return false;
+            if (waterGuard.SeaBlocked) AIPlayerSpikeMod.Log($"BOAT-SEA-FILL-BLOCK {fourth.x},{fourth.y}");
+            found = null;
+            if (verdict == AIBoatSearch.WaterFillGuard.Verdict.Blocked)
+            {
+                phase = BeginBoat() ? 14 : 8;
+                return true;
+            }
+            ReleaseSearch();
+            merged = null; sharedSearch = null; mergedVisited = null; mergedFinished = false;
+            plan.sharedSearch = plan.partial = plan.frontRun = plan.gateFront = plan.noCloser = false;
+            frontJob = null; shutEdge = null; fullRoute = null;
+            unknown = 0;
+            search = NewSearch();
+            phase = 4;
+            return true;
+        }
+
+        private bool BeginBoat()
+        {
+            var caps = batch.FillCaps;
+            if (triedBoat || walkOnly || caps == null || !caps.RidingBoat && (!batch.HasNavWater || !caps.HasBagBoat && !caps.HasUnrecoveredInWindow)) return false;
+            triedBoat = true;
+            bool outside = caps.InBase?.Invoke(target.x, target.y) != true;
+            PlanBatch.TileFact Tile(int x, int y) => batch.Fact(new int2(x, y));
+            int Land(int x, int y)
+            {
+                if (!InWindow(x, y)) return -1;
+                var t = new int2(x, y);
+                var f = Tile(x, y);
+                if (f.NavWater || f.Immune || f.Break == PathBreak.Fill || !allowEdge && batch.IsProtectedRoot(t, f)) return -1;
+                if (f.Wall && (OpensEdgeAt(x, y) || closeWall?.Invoke(t, f.Object) == true || noExplosive && ExplosiveObj(f.Object))) return -1;
+                int c = batch.CostOf(f, plan.damage);
+                return c < 0 ? -1 : c + AvoidPenaltyAt(x, y);
+            }
+            var options = new AIBoatSearch.Options
+            {
+                HasBagBoat = caps.HasBagBoat, RidingBoat = caps.RidingBoat,
+                Own = (x, y) => Tile(x, y).HasOwnBoatAt,
+                Water = (x, y) => InWindow(x, y) && Tile(x, y).NavWater && AvoidPenaltyAt(x, y) == 0,
+                CanLaunch = (x, y) => outside || caps.InBase?.Invoke(x, y) != true,
+                Wall = (x, y) => Tile(x, y).Wall,
+                CanLand = (x, y) => Tile(x, y).Wall || Tile(x, y).Walkable && !Tile(x, y).Solid
+            };
+            bool far = !InWindow(target.x, target.y);
+            long best = AIWindowLeg.H((batch.Start.x, batch.Start.y), (target.x, target.y));
+            bool Goal(int x, int y, bool riding)
+            {
+                if (!far) return x == target.x && y == target.y && boatJob.SailedTo(x, y);
+                if (x != batch.WinLo.x && x != batch.WinHi.x && y != batch.WinLo.y && y != batch.WinHi.y) return false;
+                if (!riding && !boatJob.SailedTo(x, y)) return false;
+                long distance = AIWindowLeg.H((x, y), (target.x, target.y));
+                if (distance < best) { boatGate = (x, y); best = distance; }
+                return false;
+            }
+            boatJob = new AIBoatSearch.BoatFindJob((batch.Start.x, batch.Start.y), Goal, Land, options);
+            return true;
+        }
+
+        private void FinishLandLeg()
+        {
+            if (plan.passes == 2) TwoPass++;
+            if ((found == null || plan.ShutLeg || plan.noCloser || plan.nearFront) && BeginBoat())
+            {
+                phase = 14;
+                return;
+            }
+            phase = found == null ? 8 : 6;
+        }
+
+        private bool LandingLeg()
+        {
+            if (found.Count == 0) return false;
+            var t = new int2(found[0].x, found[0].y);
+            var f = batch.Fact(t);
+            if (!f.Wall && (!f.Walkable || f.Solid)) return false;
+            plan.usesBoat = true;
+            plan.pathOnBoat = new List<bool>(new bool[found.Count]);
+            plan.shoreMineWalls = new List<int2>();
+            if (f.Wall) plan.shoreMineWalls.Add(t);
+            boatCost = (int)Math.Min(int.MaxValue, RouteCost(found) + AIBoatRules.DisembarkRecoverCost);
+            return true;
+        }
+
+        private void ClassifySeaBlock()
+        {
+            var caps = batch.FillCaps;
+            if (found != null && !plan.ShutLeg && !plan.noCloser || !batch.HasNavWater || walkOnly || caps?.IsSeaWideWater == null
+                || allCapped || caps.HasBagBoat || caps.RidingBoat) return;
+            bool wide = fs?.frontTally?.SeaWide == true;
+            if (!wide && waterGuard?.SeaBlocked != true && (!plan.frontRun || plan.front.Settled == 0))
+            {
+                IEnumerable<int2> asked = sharedSearch != null ? sharedSearch.Trees.AskedTiles : (IEnumerable<int2>)Visited;
+                foreach (var t in asked)
+                {
+                    if (!batch.TryFact(t, out var f) || !f.SeaWater || caps.InBase?.Invoke(t.x, t.y) == true
+                        || caps.Banned?.Invoke(t.x, t.y) == true || !caps.IsSeaWideWater(t.x, t.y)) continue;
+                    if (AIWindowLeg.H((t.x, t.y), (target.x, target.y)) >= AIWindowLeg.H((batch.Start.x, batch.Start.y), (target.x, target.y))) continue;
+                    wide = true;
+                    break;
+                }
+            }
+            if (!wide && waterGuard?.SeaBlocked != true) return;
+            var guard = waterGuard ?? new AIBoatSearch.WaterFillGuard();
+            var kind = guard.Classify(wide, allCapped, strictEdge && plan.edgeClosed > 0,
+                noExplosive && sawExplosive, ConfirmedToolShort, plan.frontRun ? plan.frontFacts.Immune > 0 : immuneWallN > 0,
+                caps.HasBagBoat, caps.RidingBoat);
+            if (kind != AITunnelSearch.PlanBlockKind.SeaNeedsBoat) return;
+            BlockKind = kind;
+            reason = reasonShape = AIFillCross.WhyNot(caps, FillKind.Water, false, seaWide: true);
+            AIPlaceGoal.LogChangedBy($"boat:{target.x},{target.y}", reason, $"BOAT-SEA-FILL-BLOCK {target.x},{target.y}");
+        }
         private double ms1, ms2;
         public bool IsCompleted { get; private set; }
         private bool jobReleased;
@@ -154,6 +283,7 @@ public static partial class AITunnel
         // The single search's tables back to their pools, once: at the job's end, Abandon or the batch's Release, whichever comes first.
         internal void ReleaseSearch()
         {
+            boatJob?.Release(); boatJob = null;
             var s = scratch; if (s == null) return;
             scratch = null;
             batch.SearchReturned(this);
@@ -236,6 +366,43 @@ public static partial class AITunnel
             if (IsCompleted || batchReleased || workBudget <= 0) return IsCompleted;
             while (!IsCompleted && LastStepWork < workBudget)
             {
+                if (phase == 14)
+                {
+                    batch.BeginReadStep();
+                    int units = workBudget - LastStepWork;
+                    bool done = boatJob.Step(units);
+                    LastStepWork += units;
+                    if (!done) return false;
+                    var route = boatJob.Result;
+                    if (route == null && !boatJob.Capped && boatGate.HasValue)
+                    {
+                        var gate = boatGate.Value;
+                        route = boatJob.Route(gate.x, gate.y);
+                        plan.partial = true;
+                        plan.gate = new int2(gate.x, gate.y);
+                        plan.estRestTiles = (int)Math.Min(int.MaxValue, AIWindowLeg.H(gate, (target.x, target.y)));
+                        plan.FrontAtEdge = true;
+                    }
+                    allCapped |= boatJob.Capped;
+                    boatJob.Release(); boatJob = null;
+                    if (route == null)
+                    {
+                        phase = batch.FillCaps.RidingBoat ? 3 : found == null ? 8 : 6;
+                        continue;
+                    }
+                    plan.partial = boatGate.HasValue;
+                    plan.gateFront = plan.frontRun = plan.nearFront = plan.noCloser = plan.oldAway = plan.windowCut = false;
+                    plan.front = default; plan.frontFacts = default;
+                    plan.frontWords = plan.frontWordsShape = "";
+                    shutEdge = null;
+                    found = route.path;
+                    plan.usesBoat = true;
+                    plan.pathOnBoat = route.pathOnBoat;
+                    plan.shoreMineWalls = route.shoreMineWalls.ConvertAll(t => new int2(t.x, t.y));
+                    boatCost = route.Cost;
+                    phase = 6;
+                    continue;
+                }
                 if (phase == 4)
                 {
                     batch.BeginReadStep();
@@ -279,8 +446,7 @@ public static partial class AITunnel
                     LastStepWork += frontJob.LastStepWork;
                     if (!scanned) return false;
                     if (!FrontDone()) continue;   // pass 2's scan begun
-                    if (plan.passes == 2) TwoPass++;
-                    phase = found == null ? 8 : 6;
+                    FinishLandLeg();
                     continue;
                 }
                 if (phase == 12)
@@ -319,6 +485,7 @@ public static partial class AITunnel
                         phase = 3;
                         break;
                     case 3:
+                        if (batch.FillCaps?.RidingBoat == true && BeginBoat()) { phase = 14; break; }
                         if (!useShared && (!validateOnCompletion || material) && !PlanBatch.MergeOff && closeWall == null && banFill == null && !strictEdge && maxFills < 0 && (extraAvoidZones == null || extraAvoidZones.Length == 0) && (legHint == null || double.IsNaN(legHint.Best)))
                         {
                             var g = batch.MergeGroupFor(plan.damage, walkOnly, noExplosive, noFill, allowEdge);
@@ -334,16 +501,19 @@ public static partial class AITunnel
                         ReadSearchResult();
                         if (found == null && batch.WindowRadius > 0 && WindowLeg()) { phase = 11; break; }   // 모드성능 S4: a far target's first leg (one unit: ≤ 4·2R edge reads + the leg's parents); farleg: the front scan stepped (phase 11)
                         if (found != null && batch.WindowRadius > 0 && CheckFullRouteDrift()) { phase = 11; break; }
-                        if (plan.passes == 2) TwoPass++;
-                        phase = found == null ? 8 : 6;
+                        FinishLandLeg();
                         break;
                     case 6:
+                        if (fillIndex == 0 && RetryWater()) break;
+                        if (fillIndex == 0 && !walkOnly && !plan.usesBoat && batch.FillCaps?.RidingBoat == true && !LandingLeg())
+                        { found = null; phase = 8; break; }
                         if (FillNext(plan, found)) break;
                         plan.SetRiskText(server, fillRisk);
                         foreach (var b in plan.breaks.Values) if (b.kind == PathBreak.Object) { plan.damageNote += "; " + batch.BreakNote; break; }   // 검수 작은 것 7
                         if (batch.RootNote != batch.DamageNote) foreach (var b in plan.breaks.Values) if (b.kind == PathBreak.RootTile) { plan.damageNote += $"; 뿌리는 {batch.RootNote}(피해 {batch.RootDamage}, 광선 무기는 벽만)"; break; }   // 실기결함 1
                         if (batch.FillCaps != null && plan.fills.Count > 0) plan.fillBag = batch.FillCaps.Total;   // crossfill X4: the bag's fill items said with the plan (재검수 N1: only a plan that fills — no side object else)
                         if (!noFill && FillShort()) { phase = 12; break; }   // crossfill X4 (3-3): more fill tiles than the bag's items — the plan with them closed
+                        if (shutEdge != null && CheckWater && AIBoatSearch.WaterFillGuard.Violates(shutEdge, batch.FillCaps, WaterFill, out _)) shutEdge = null;
                         if (shutEdge != null && plan.edgeLeg == null)   // crossfill2 검수5 I1: a pocket's leg — its old edge leg
                         {
                             var og = oldGate;
@@ -377,8 +547,9 @@ public static partial class AITunnel
                         break;
                     case 10:
                         FinishSearch();
+                        ClassifySeaBlock();
                         if (found == null && plan.windowCut) reason += WindowCutWords(batch.WindowRadius);   // 모드성능 S4
-                        if (found != null) PathCost = RouteCost(found);
+                        if (found != null) PathCost = plan.usesBoat ? boatCost : RouteCost(found);
                         LastToolShortRed = plan.toolShortRed;
                         LastBlockKind = BlockKind;
                         Result = found == null ? null : plan;
@@ -754,6 +925,7 @@ public static partial class AITunnel
             int cost = batch.CostOf(f, plan.damage);   // AIPathBreak (검수 작은 것 6·7: objects by the weapon, shared by their tiles)
             if (noExplosive && f.Wall && cost >= 0 && ExplosiveObj(f.Object)) { sawExplosive = true; visited.Add(t); return -1; }   // no way through an explosive wall
             if (noFill && f.Break == PathBreak.Fill) { visited.Add(t); return -1; }   // crossfill X2 (3-3): the fill tiles closed
+            if (waterGuard?.Banned(t.x, t.y) == true && f.Break == PathBreak.Fill) { visited.Add(t); return -1; }
             if (banFill != null && f.Break == PathBreak.Fill && cost >= 0 && banFill(t, f.Fill)) { visited.Add(t); return -1; }
             if (closeWall != null && f.Wall && cost >= 0 && closeWall(t, f.Object)) { visited.Add(t); return -1; }
             if (visited.Add(t))
@@ -1015,6 +1187,7 @@ public static partial class AITunnel
             var q = route[fillIndex++];
             var t = new int2(q.x, q.y);
             to.path.Add(t);
+            if (to.usesBoat && to.pathOnBoat[fillIndex - 1]) return true;
             bool known = batch.TryFact(t, out var f);
             if (known && f.DamageFloor) to.damageFloorTiles++;
             if (known && f.Solid)

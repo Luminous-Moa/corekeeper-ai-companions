@@ -276,8 +276,16 @@ public sealed partial class CombatScriptSkill
                 if (now - _ceHeldSaidAt >= 1f) { _ceHeldSaidAt = now; AIPlayerSpikeMod.Log($"COMBAT-SCRIPT eat held fight=#{_st.FightN} rule={c.Rule}: {(isInstantPot ? $"instant potion {potAgo:F2}s ago" : $"a food was eaten {ateAgo:F2}s ago")} — its buff may not be on yet (looked at again in {P.RuleSeconds:F2}s)"); }
                 return eo;
             }
+            if (_bossHoeActive)
+            {
+                int restoredSlot = _bossHoeTempSwap && slot == _bossHoeBagSlot ? _bossHoeSlot : slot;
+                if (!AbortBossHoe(server, player, "eat-stage")) return eo;
+                slot = restoredSlot;
+                if (!AIInventory.Read(server, player, slot, out var stagedFood)
+                    || stagedFood.objectID != id || stagedFood.variation != variation) return eo;
+            }
             string swap;
-            _ceSlot = AICombatArms.ToHotbar(server, player, slot, _st.WeaponSlot, -1, out swap, _st.Ranged ? _st.MeleeSlot : _st.RangedSlot);   // 원거리 R1: both weapon slots kept (design-2c 3.1, 검수 하-3)
+            _ceSlot = AICombatArms.ToHotbarNoBorrow(server, player, slot, _st.WeaponSlot, -1, out swap, _st.Ranged ? _st.MeleeSlot : _st.RangedSlot);   // 원거리 R1: both weapon slots kept (design-2c 3.1, 검수 하-3)
             if (_ceSlot < 0 && slot >= 10)
             {
                 _ceSlot = AICombatArms.ToHotbarTempEat(server, player, slot, _st.WeaponSlot, _st.Ranged ? _st.MeleeSlot : _st.RangedSlot, out var disp, out swap);
@@ -381,11 +389,14 @@ public sealed partial class CombatScriptSkill
         if (_st.Stance == "싸움: 먹기" || _st.Stance == "달아남: 먹기") _st.Stance = "싸움";
     }
 
+    private const float BossPotionInputLeadSeconds = 0.05f;
+
     // Builds eat-decision facts (missing HP, best food/potion, heal buff left, threat attachment, and gap).
     private CombatEatFacts EatFacts(World server, Entity player, AICombatSense.Reads sense, AICombatSense.Foe target, float now, out ObjectID id, out int variation, out int slot, out string foods, bool checkAttached = true)
-        => BuildEatFacts(server, player, sense, target, now, out id, out variation, out slot, out foods, checkAttached: checkAttached, oneHit: _st.LastOneHit);
+        => BuildEatFacts(server, player, sense, target, now, out id, out variation, out slot, out foods, checkAttached: checkAttached, oneHit: _st.LastOneHit,
+            finishingPotionHold: _st.BossAllowed && !_st.BossFlee && _st.BossBody.PotionCdHoldSince >= 0f);
 
-    internal static CombatEatFacts BuildEatFacts(World server, Entity player, AICombatSense.Reads sense, AICombatSense.Foe target, float now, out ObjectID id, out int variation, out int slot, out string foods, bool checkAttached = true, int oneHit = 0)
+    internal static CombatEatFacts BuildEatFacts(World server, Entity player, AICombatSense.Reads sense, AICombatSense.Foe target, float now, out ObjectID id, out int variation, out int slot, out string foods, bool checkAttached = true, int oneHit = 0, bool finishingPotionHold = false)
     {
         var P = AIPlanner.CombatParamsFor(AIAgent.Cur?.Id);
         var em = server.EntityManager;
@@ -397,7 +408,9 @@ public sealed partial class CombatScriptSkill
             AICombatSense.RefreshBurnNow(server, player, sense);
         f.Missing = Math.Max(0, max - hp);
         var list = AICombatArms.Foods(server, player, max, AICombatArms.HealEffectiveness(server, player));
-        if (AICombatArms.HealingPotionCooldownLeft(server, player) > 0f)
+        if (finishingPotionHold
+            ? AICombatArms.HealingPotionCooldownLeft(server, player) > BossPotionInputLeadSeconds
+            : AICombatArms.HealingPotionCooldownLeft(server, player) > 0f)
             list.RemoveAll(x => StepHealRule.IsMedicine(x.Id) && !x.HealsOverTime);
         f.HasFood = list.Count > 0;
         var parts = new System.Collections.Generic.List<string>(); f.SmallestHeal = 0;

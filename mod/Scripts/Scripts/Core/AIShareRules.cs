@@ -553,7 +553,15 @@ public static class AIShareBases
     {
         int at = IndexAt(bases, x, y, r, area);
         if (at >= 0) return bases[at].Main;
+        return InMainWithin(bases, x, y, marginTiles, r, area, areaWithin);
+    }
+    public static bool InMainWithin(IList<ShareBase> bases, float x, float y, int marginTiles, float r = R)
+        => marginTiles <= 0 ? InBase(Main(bases), x, y, r) : InMainWithin(bases, x, y, marginTiles, r, Area, AreaWithin);
+    public static bool InMainWithin(IList<ShareBase> bases, float x, float y, int marginTiles, float r,
+        Func<ShareBase, float, float, bool?> area, Func<ShareBase, float, float, int, bool?> areaWithin)
+    {
         var main = Main(bases);
+        if (marginTiles <= 0) return area?.Invoke(main, x, y) ?? AIShareRules.InRadius(x, y, main.X, main.Y, r);
         bool? within = areaWithin?.Invoke(main, x, y, marginTiles);
         if (within.HasValue) return within.Value;
         bool? exact = area?.Invoke(main, x, y);

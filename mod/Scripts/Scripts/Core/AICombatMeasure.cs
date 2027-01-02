@@ -35,6 +35,7 @@ public struct CombatMeSample
     public double T;                  // seconds of the clock the game's attack timers run on (CombatClock)
     public long Tick; public float TickRate;   // server tick and ticks per second (0 unknown)
     public int Hp;
+    public bool EnvironmentalDrop;
     public bool HpIsHit;              // the drop of this frame is a hit (not a lower max health)
     public float X, Y;
     public int DotTick;               // largest active DoT condition value on this hurt frame (0 none)
@@ -140,6 +141,7 @@ public sealed class CombatMeasure
             if (t.Open && t.DistAtHit < 0f && !double.IsNaN(t.StrikeStart) && me.T >= t.StrikeStart + HitDelay - 1e-6) t.DistAtHit = d;
             // the game's own damage record of this enemy on me moved on: a hit, whatever my health shows
             if (!t.RecInit) { t.RecInit = true; t.RecTick = f.RecTick; }
+            else if (me.EnvironmentalDrop) t.RecTick = Math.Max(t.RecTick, f.RecTick);
             else if (f.RecTick > t.RecTick)
             {
                 t.RecTick = f.RecTick; t.RecFrame = _frame;
@@ -156,7 +158,7 @@ public sealed class CombatMeasure
             t.Phase = f.Phase;
         }
         // my health dropped: on which attack (the one whose wind-up ended most recently, at most 1.5 s ago)
-        if (_hp > 0 && me.Hp < _hp && me.HpIsHit)
+        if (_hp > 0 && me.Hp < _hp && me.HpIsHit && !me.EnvironmentalDrop)
         {
             int best = -1; double bestAge = double.MaxValue;
             foreach (var kv in _tracks)

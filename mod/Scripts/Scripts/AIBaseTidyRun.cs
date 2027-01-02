@@ -201,9 +201,8 @@ public static class AIBaseTidyRun
         catch (Exception e) { AIPlayerSpikeMod.LogError("baseplan: take stop failed", e); }
     }
 
-    // review-CD2 꼭3 (a) · 확인6: an enemy within 8 tiles, hit in the last 10 s, or health under half — no new move, a running one put down
-    // first (read twice a second for each member; the observation only then)
-    static readonly Dictionary<string, (float at, bool danger, int hp, float hitAt)> _danger = new Dictionary<string, (float at, bool danger, int hp, float hitAt)>(StringComparer.Ordinal);
+    // Cache each member's danger check twice a second. AIVitals filters out health lost to a lower maximum.
+    static readonly Dictionary<string, (float at, bool danger)> _danger = new Dictionary<string, (float at, bool danger)>(StringComparer.Ordinal);
     const float DangerEvery = 0.5f, EnemyNearTiles = 8f, HitSeconds = 10f;
     internal static bool Danger(World server, Entity player, float now)
     {
@@ -215,13 +214,15 @@ public static class AIBaseTidyRun
             var em = server.EntityManager;
             if (!em.Exists(player) || !em.HasComponent<HealthCD>(player)) return false;
             var h = em.GetComponentData<HealthCD>(player);
-            float hitAt = d.hitAt; if (d.at > 0 && h.health < d.hp) hitAt = now;
+            float lastHurtAt = AIAgent.Cur != null ? AIVitals.LastHurtAt : -1f;
+            bool recentHit = lastHurtAt >= 0f && now >= lastHurtAt && now - lastHurtAt < HitSeconds;
             bool near = false;
             var o = AIObservation.Take(server, player, false);
             foreach (var e in o.enemies) if (e.dist <= EnemyNearTiles && e.health > 0) { near = true; break; }
             bool hot = AIBrain.HasActiveDangerAtLive(server, player, o.pos.x, o.pos.z, now);
-            bool danger = near || hot || hitAt > 0 && now - hitAt < HitSeconds || h.maxHealth > 0 && h.health * 2 < h.maxHealth;
-            _danger[me] = (now, danger, h.health, hitAt);
+            int maxHp = o.maxHealth > 0 ? o.maxHealth : h.maxHealth;
+            bool danger = near || hot || recentHit || maxHp > 0 && h.health * 2 < maxHp;
+            _danger[me] = (now, danger);
             return danger;
         }
         catch (Exception e) { AIPlayerSpikeMod.LogError("baseplan: danger read failed (none)", e); return false; }

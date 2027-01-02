@@ -33,6 +33,13 @@ public sealed partial class CombatScriptSkill
     private int _bossInstantPotionsCache;
     private float _bossLastInstantPotionAteAt = -99f;
     private bool _bossWantEatCache;
+    private bool _bossStageablePotionForCdCache;
+    private int _bossRecoveryCheckHp = -1, _bossStageablePotionIndex = -1;
+    private int _bossEstimatedOneHit, _bossCachedMeleeSlot = -1, _bossCachedRangedSlot = -1;
+    private int _bossMetricTicks, _bossMetricZeroMoveNoAtk, _bossMetricFloorEvadeEntries, _bossMetricFloorBounce05s;
+    private int _bossMetricWeaponFlips, _bossMetricWeaponFlip1s;
+    private float _bossMetricLastFloorEvadeAt = -99f, _bossMetricLastWeaponFlipAt = -99f;
+    private bool _bossMetricLastRanged, _bossMetricWasFloorEvade;
     private float _bossAllowCheckAt = -99f;
 
     private Entity _bossPrioLineEntity = Entity.Null;
@@ -43,10 +50,57 @@ public sealed partial class CombatScriptSkill
     private int _bossLastLoggedPrioId = -1;
     private bool _bossLastLoggedFb;
     private bool _bossLastHardEvade;
+    private bool _bossLastSoftEvade;
+    private bool _bossMetricWasAnyEvade;
+    private int _bossMetricFloorInternalSwitches;
     private float _bossLastTickAt = -1f;
+
+    private void RecordBossMetrics(in BossStepOut bo, float now, bool moveZero, bool hoeOwned, BossTacticBlock activeBlock)
+    {
+        if (moveZero && !bo.WantAttack && !hoeOwned && activeBlock != BossTacticBlock.RangedLock && bo.Action != BossAction.EvadeAndHeal)
+            _bossMetricZeroMoveNoAtk++;
+        bool anyEvade = bo.Action == BossAction.EvadeHazard;
+        bool floorEvade = anyEvade && bo.Why == "피해 바닥 회피";
+        if (floorEvade && !_bossMetricWasFloorEvade)
+        {
+            _bossMetricFloorEvadeEntries++;
+            if (_bossMetricWasAnyEvade) _bossMetricFloorInternalSwitches++;
+            else if (now - _bossMetricLastFloorEvadeAt <= 0.5f) _bossMetricFloorBounce05s++;
+            _bossMetricLastFloorEvadeAt = now;
+        }
+        if (_bossMetricTicks > 0 && bo.UseRanged != _bossMetricLastRanged)
+        {
+            _bossMetricWeaponFlips++;
+            if (now - _bossMetricLastWeaponFlipAt <= 1f) _bossMetricWeaponFlip1s++;
+            _bossMetricLastWeaponFlipAt = now;
+        }
+        _bossMetricTicks++;
+        _bossMetricWasAnyEvade = anyEvade;
+        _bossMetricWasFloorEvade = floorEvade;
+        _bossMetricLastRanged = bo.UseRanged;
+    }
+
+    private void FlushBossMetrics()
+    {
+        _bossLastSoftEvade = false;
+        _bossMetricWasAnyEvade = false;
+        if (_bossMetricTicks <= 0) return;
+        AIPlayerSpikeMod.Log($"COMBAT-SCRIPT boss metrics fight=#{_st.FightN} ticks={_bossMetricTicks} floorEvadeEntries={_bossMetricFloorEvadeEntries} floorBounce05s={_bossMetricFloorBounce05s} weaponFlips={_bossMetricWeaponFlips} weaponFlip1s={_bossMetricWeaponFlip1s} zeroMoveNoAtkTicks={_bossMetricZeroMoveNoAtk} floorInternalSwitches={_bossMetricFloorInternalSwitches}");
+        _bossMetricTicks = _bossMetricZeroMoveNoAtk = _bossMetricFloorEvadeEntries = _bossMetricFloorBounce05s = 0;
+        _bossMetricFloorInternalSwitches = 0;
+        _bossMetricWeaponFlips = _bossMetricWeaponFlip1s = 0;
+        _bossMetricLastFloorEvadeAt = _bossMetricLastWeaponFlipAt = -99f;
+        _bossMetricLastRanged = _bossMetricWasFloorEvade = false;
+    }
 
     private void ResetBossTargetState()
     {
+        AbortBossHoe(_bossHoeWorld, _bossHoePlayer, "reset-target");
+        FlushBossMetrics();
+        _bossStageablePotionForCdCache = false;
+        _bossRecoveryCheckHp = _bossStageablePotionIndex = -1;
+        _bossEstimatedOneHit = 0;
+        _bossCachedMeleeSlot = _bossCachedRangedSlot = -1;
         AIBossTacticClient.AbortForCurrent();
         _bossEntity = Entity.Null;
         _bossId = ObjectID.None;
@@ -80,6 +134,7 @@ public sealed partial class CombatScriptSkill
     // Shared clean exit from boss combat back to global A* approach (used by OutsideApproach and global_approach).
     private BodyInput ExitBossToGlobalApproach(EntityManager em, AICombatSense.Foe boss, float effBossDist, float now, bool fromStall, string why)
     {
+        AbortBossHoe(_bossHoeWorld, _bossHoePlayer, "global-approach");
         if (fromStall)
             AICombatBossRead.OnBossStallExit(em, boss.Id, boss.E, effBossDist, now);
         AIBossTacticClient.AbortForCurrent();
@@ -121,9 +176,27 @@ public sealed partial class CombatScriptSkill
             m.NoProgressSince = -1f;
             m.NoProgressElapsed = 0f;
         }
+        if (block == BossTacticBlock.BreachFloor)
+        {
+            m.DamageFloorStaySince = -1f;
+            m.DamageFloorExitCooldownUntil = -99f;
+            m.LastTickSoftDmgEvade = false;
+            m.SoftDmgEvadeExitSince = -1f;
+        }
         m.OwnNoAttackElapsed = 0f;
         m.ClearFlapHistory();
         if (AICombatBoss.IsFinite(goalDistNow)) m.OwnBestGoalDist = goalDistNow;
+    }
+
+    private bool CanStageBossPotion(World server, Entity player, int readyPotIdx)
+    {
+        if (_bossStageablePotionIndex != readyPotIdx)
+        {
+            int otherWeaponSlot = _st.Ranged ? _st.MeleeSlot : _st.RangedSlot;
+            _bossStageablePotionForCdCache = AICombatArms.CanStageToHotbar(server, player, _bossFoodsCache[readyPotIdx].Slot, _st.WeaponSlot, otherWeaponSlot);
+            _bossStageablePotionIndex = readyPotIdx;
+        }
+        return _bossStageablePotionForCdCache;
     }
 
     private BodyInput BossFight(World server, Entity player, float now, AICombatSense.Reads sense, AICombatSense.Foe target)
@@ -262,10 +335,10 @@ public sealed partial class CombatScriptSkill
 
         _st.Progress(boss.E.Index, boss.Hp, hurt, now);
 
-        MaintainBossWeapons(server, player, sense, boss, in spec, now);
+        if (!_bossHoeActive) MaintainBossWeapons(server, player, sense, boss, in spec, now);
 
         var wCtx = AICombatArms.ReadBossWeaponContext(server, player, _st.MeleeSlot, _st.RangedSlot, now);
-        if (!wCtx.MeleeWorking && (_st.MeleeSlot >= 0 || !wCtx.RangedWorking) && _ceStage != 1)
+        if (!_bossHoeActive && !wCtx.MeleeWorking && (_st.MeleeSlot >= 0 || !wCtx.RangedWorking) && _ceStage != 1)
         {
             _armAt = -99f;
             KeepWeapon(server, player, boss, now);
@@ -308,16 +381,38 @@ public sealed partial class CombatScriptSkill
         catch { }
         float hpFrac = myMaxHp > 0 ? math.clamp((float)myHp / myMaxHp, 0f, 1f) : 1f;
 
+        bool wasPotionHold = _st.BossBody.PotionCdHoldSince >= 0f;
+        bool checkPotCd = wasPotionHold || (P.Retreat.HpPct > 0 && hpFrac <= P.Retreat.HpFracThreshold + 1e-4f)
+            || (_ceStage == 1 && _ceIsInstantPotion);
+        float potCdNow = checkPotCd ? AICombatArms.HealingPotionCooldownLeft(server, player) : 0f;
+        bool finishPotionHold = wasPotionHold && potCdNow <= BossPotionInputLeadSeconds;
+        if (finishPotionHold) _ceRuleAt = -99f;
+        if (finishPotionHold || myHp < _bossRecoveryCheckHp
+            || _bossCachedMeleeSlot != _st.MeleeSlot || _bossCachedRangedSlot != _st.RangedSlot)
+            _bossRecoveryCheckAt = -99f;
         if (_bossRecoveryCheckAt < 0f || now - _bossRecoveryCheckAt >= P.RuleSeconds)
         {
             _bossRecoveryCheckAt = now;
+            _bossRecoveryCheckHp = myHp;
+            _bossStageablePotionIndex = -1;
+            _bossCachedMeleeSlot = _st.MeleeSlot;
+            _bossCachedRangedSlot = _st.RangedSlot;
+            _bossStageablePotionForCdCache = false;
+            int obsBossHit = AIBrain.CombatScriptSeen(boss.E.Index);
+            _bossEstimatedOneHit = obsBossHit;
+            try
+            {
+                int takenHit = EstimateBossOneHit(server, player, boss, wCtx.Effects, myMaxHp, now);
+                _bossEstimatedOneHit = math.max(obsBossHit, takenHit);
+            }
+            catch { }
             try
             {
                 var foods = AICombatArms.Foods(server, player, myMaxHp, AICombatArms.HealEffectiveness(server, player));
                 _bossFoodsCache.Clear();
                 _bossFoodsCache.AddRange(foods);
                 _bossInstantPotionsCache = AICombatBoss.CountInstantHealPotions(_bossFoodsCache);
-                var eatFacts = BuildEatFacts(server, player, sense, boss, now, out _, out _, out _, out _, checkAttached: true);
+                var eatFacts = BuildEatFacts(server, player, sense, boss, now, out _, out _, out _, out _, checkAttached: true, finishingPotionHold: finishPotionHold);
                 var eatCall = AICombatDecide.EatRule(eatFacts, P);
                 _bossWantEatCache = eatCall.Eat || eatCall.Wait;
             }
@@ -326,8 +421,13 @@ public sealed partial class CombatScriptSkill
                 _bossFoodsCache.Clear();
                 _bossInstantPotionsCache = 0;
                 _bossWantEatCache = false;
+                _bossStageablePotionForCdCache = false;
             }
         }
+
+        // Eligibility follows current HP; only the chosen slot's staging check is cached.
+        bool eligibleAtHp = AICombatBoss.HasReadyInstantPotionAtHp(_bossFoodsCache, myHp, myMaxHp, P, 0f, out int cdPotIdx);
+        bool stageableAtHp = eligibleAtHp && CanStageBossPotion(server, player, cdPotIdx);
 
         var eat = EatStep(server, player, sense, boss, now);
         if (eat.JustAteInstantPotion)
@@ -382,25 +482,21 @@ public sealed partial class CombatScriptSkill
         frame.HpFrac = hpFrac;
         frame.WantEatNow = eat.Active || (hpFrac <= AICombatBoss.HealPriorityHpFrac && _bossWantEatCache);
         bool drinkingInstant = eat.Active && _ceStage == 1 && _ceIsInstantPotion;
-        bool checkPotCd = (P.Retreat.HpPct > 0 && hpFrac <= P.Retreat.HpFracThreshold + 1e-4f) || drinkingInstant;
-        float potCdNow = checkPotCd
-            ? AICombatArms.HealingPotionCooldownLeft(server, player)
-            : 0f;
         bool bossEmergSettle = (drinkingInstant && potCdNow <= AICombatBoss.PotionCooldownBlockSeconds)
             || (now - _bossLastInstantPotionAteAt < P.BuffReadSeconds)
             || _st.IsInBossPotionSettle(now, P.BuffReadSeconds);
-        bool readyAtHp = AICombatBoss.HasReadyInstantPotionAtHp(_bossFoodsCache, myHp, myMaxHp, P, potCdNow, out int readyPotIdx);
+        bool readyAtHp = eligibleAtHp && potCdNow <= AICombatBoss.PotionCooldownBlockSeconds;
         var emergBlock = BossEmergencyBlockKind.None;
         bool hasEmerg = false;
         if (readyAtHp)
         {
-            int otherWeaponSlot = _st.Ranged ? _st.MeleeSlot : _st.RangedSlot;
-            bool hotbarOk = AICombatArms.CanStageToHotbar(server, player, _bossFoodsCache[readyPotIdx].Slot, _st.WeaponSlot, otherWeaponSlot);
-            if (!hotbarOk) emergBlock = BossEmergencyBlockKind.HotbarFull;
+            if (!stageableAtHp) emergBlock = BossEmergencyBlockKind.HotbarFull;
             else if (now < _ceRetryAt) emergBlock = BossEmergencyBlockKind.EatRetryCooling;
             else hasEmerg = true;
         }
         frame.HasEmergencyRecovery = bossEmergSettle || hasEmerg;
+        frame.HasStageableInstantPotionForCooldown = stageableAtHp && now >= _ceRetryAt && _bossInstantPotionsCache > 0;
+        frame.EstimatedOneHitFrac = myMaxHp > 0 ? math.clamp(_bossEstimatedOneHit / (float)myMaxHp, 0f, 1f) : 0f;
         frame.HasPotionCount = true;
         frame.InstantPotionsLeft = _bossInstantPotionsCache;
         frame.PotionCooldownLeft = potCdNow;
@@ -449,6 +545,29 @@ public sealed partial class CombatScriptSkill
         {
             frame.BossLineOpen = frame.AimLineOpen;
         }
+        float2 bossAimPos = frame.HasAimPoint ? new float2(frame.AimX, frame.AimY) : boss.Pos.xz;
+        float aimDistNow = math.distance(sense.Me.xz, bossAimPos);
+        bool safeMeleeNow = hasMelee && AICombatBoss.IsMeleeWindow(in frame, aimDistNow);
+        PrecisionChoice precision = default;
+        if (AIPlanner.Precision?.Active != null && !eat.Active && !_bossHoeActive)
+        {
+            precision = AIPrecisionTacticClient.Tick(server, player, sense, now, "보스전", sense.Foes, false,
+                now >= _bossHoeCooldownUntil, dir => ShotCost(server, player, sense, now, dir, false) == 0,
+                boss, frame, !frame.Spec.HasMultiSegments && safeMeleeNow && now >= _st.BossBody.MeleeFallbackUntil);
+        }
+        if (precision.Code == PrecisionCode.FocusSummon || precision.Code == PrecisionCode.MarkApart)
+        {
+            foreach (var candidate in AICombatBossRead.PrecisionTargets)
+            {
+                if (precision.Target.Foe != candidate.key) continue;
+                hasPriority = frame.HasPriority = true;
+                priority = frame.Priority = candidate.target;
+                priorityEntity = candidate.entity;
+                break;
+            }
+        }
+        else if (precision.Code == PrecisionCode.EngageMelee || precision.Code == PrecisionCode.EngageRanged)
+            hasPriority = frame.HasPriority = false;
         if (hasPriority && hasRanged && priorityEntity != Entity.Null)
         {
             priority.LineOpen = BossPriorityLineOpen(server, player, sense, priorityEntity, priority.X, priority.Y, frame.BossX, frame.BossY, frame.Spec.BodyRadius, now);
@@ -463,10 +582,46 @@ public sealed partial class CombatScriptSkill
             }
         }
 
+        bool precisionSlot = false, pausePrecision = false;
+        var precisionState = AIPrecisionTacticClient.Peek;
+        if (precisionState != null)
+        {
+            var book = precisionState.Book;
+            precisionSlot = book.HasPending || book.HasActiveLatch(now);
+            if (precisionSlot && !precisionState.BossSlot)
+            {
+                AIBossTacticClient.AbortForCurrent();
+                _st.BossBody.ActiveTactic = default;
+            }
+            precisionState.BossSlot = precisionSlot;
+            bool deliberate = precision.Code == PrecisionCode.MoveSpot || precision.Code == PrecisionCode.HoldSpot
+                || precision.Code == PrecisionCode.HoeHazard || _precisionHoeActive;
+            if (!deliberate) precisionState.PauseSince = -1f;
+            else if (precisionState.PauseSince < 0) precisionState.PauseSince = now;
+            pausePrecision = book.HasPending || (deliberate && now - precisionState.PauseSince < 2.8f);
+        }
+        var precisionBlock = precision.Code == PrecisionCode.EngageMelee ? BossTacticBlock.MeleePath
+            : precision.Code == PrecisionCode.EngageRanged ? BossTacticBlock.RangedLock
+            : hasPriority && (precision.Code == PrecisionCode.FocusSummon || precision.Code == PrecisionCode.MarkApart)
+                ? BossTacticBlock.PriorityClear : BossTacticBlock.None;
+        if (precisionBlock != BossTacticBlock.None && precisionState.Book.HasActiveLatch(now))
+        {
+            if (_st.BossBody.ActiveTactic.Block != precisionBlock || !_st.BossBody.ActiveTactic.IsActive(now))
+                ApplyBossTacticBlock(precisionBlock, precisionState.Book.Until - now, false, -1, now,
+                    precisionBlock == BossTacticBlock.PriorityClear ? priority.Dist : aimDistNow);
+        }
+        else if (_st.BossBody.ActiveTactic.AskId == -1) _st.BossBody.ActiveTactic = default;
+        frame.ActiveBlock = _st.BossBody.ActiveTactic.Block;
+
         var bo = AICombatBoss.Step(frame, ground, _st.BossBody, P);
         _st.Dodging = bo.Action == BossAction.EvadeHazard;
+        bool healEvade = bo.Action == BossAction.EvadeAndHeal;
+        if (bo.Action == BossAction.Retreat) AbortBossHoe(server, player, "retreat");
+        else if (bo.IsPotionCooldownHold) AbortBossHoe(server, player, "potion-cd-hold");
+        else if (bo.IsHardHazardEvade) AbortBossHoe(server, player, "hard-hazard");
+        else if (eat.Active) AbortBossHoe(server, player, "eat");
+        else if ((_st.Dodging || healEvade) && _precisionHoeActive) AbortBossHoe(server, player, "precision-evade");
 
-        float2 bossAimPos = frame.HasAimPoint ? new float2(frame.AimX, frame.AimY) : boss.Pos.xz;
         bool handReady = false;
         bool recoilOk = true;
         float2 rangedTargetPos = bossAimPos;
@@ -498,7 +653,6 @@ public sealed partial class CombatScriptSkill
 
         bool arenaBound = AICombatBoss.IsArenaBound(in frame);
         float curArenaDist = arenaBound ? math.distance(sense.Me.xz, new float2(frame.ArenaX, frame.ArenaY)) : 0f;
-        float aimDistNow = math.distance(sense.Me.xz, bossAimPos);
         float goalDistNow = bo.TargetPriority && hasPriority ? priority.Dist : aimDistNow;
         if (ownAttackStarted && AICombatBoss.IsFinite(goalDistNow))
             _st.BossBody.OwnBestGoalDist = goalDistNow;
@@ -507,6 +661,7 @@ public sealed partial class CombatScriptSkill
             : frame.Spec.BodyRadius + P.SwingReach + 0.35f;
         float weaponRangeNow = hasRanged ? shootMax : strikeDistNow;
 
+        bool inDmgFloorNow = ground != null && ground.Built && ground.DamageFloorCount > 0 && ground.IsDamageFloorAt(sense.Me.x, sense.Me.z);
         if (bo.Action != BossAction.Retreat && !bo.IsHardHazardEvade)
         {
             bool aimLineOpenNow = frame.HasAimPoint ? frame.AimLineOpen : frame.BossLineOpen;
@@ -529,7 +684,7 @@ public sealed partial class CombatScriptSkill
                 }
                 else if (_st.BossBody.ActiveTactic.Block == BossTacticBlock.BreachFloor)
                 {
-                    bool rangedReady = bo.UseRanged && hasRanged && aimDistNow <= shootMax && aimLineOpenNow;
+                    bool rangedReady = bo.UseRanged && !bo.TargetPriority && actualAttack && !inDmgFloorNow && hasRanged && aimDistNow <= shootMax && aimLineOpenNow;
                     if (rangedReady
                         || (_st.BossBody.ActiveTactic.HadOwnAttack
                             && now - _st.BossBody.ActiveTactic.StartedAt >= 2.0f
@@ -540,15 +695,13 @@ public sealed partial class CombatScriptSkill
                 }
             }
 
-            bool invulnOrHeal = frame.PhaseInvulnerable || frame.WantEatNow || eat.Active;
+            bool invulnOrHeal = frame.PhaseInvulnerable || frame.WantEatNow || eat.Active || bo.IsPotionCooldownHold;
             bool lineBlocked = (bo.Action == BossAction.AttackPriority && actualAttack)
                 ? false
                 : !aimLineOpenNow;
             bool hitMeRecent = AICombatBossRead.BossHitMeRecently(boss.E, now);
-            bool inDmgFloorNow = ground != null && ground.Built && ground.DamageFloorCount > 0 && ground.IsDamageFloorAt(sense.Me.x, sense.Me.z);
             float enterR = AICombatBoss.ComputeProactiveEnterRadius(in frame.Spec, shootMax);
             bool outOfRangeNow = AICombatBoss.IsOutsideProactiveRange(arenaBound, curArenaDist, frame.Spec.SafeRadius, enterR, goalDistNow, weaponRangeNow);
-            bool safeMeleeNow = hasMelee && AICombatBoss.IsMeleeWindow(in frame, aimDistNow);
             bool meleeFbNow = now < _st.BossBody.MeleeFallbackUntil;
             BossPathSummary curPath = bo.PathSummary.Found ? bo.PathSummary : _st.BossBody.LastPathSummary;
             byte allowedMask = AICombatBossTactic.ComputeAllowedMask(
@@ -556,7 +709,7 @@ public sealed partial class CombatScriptSkill
                 hasMelee, frame.Spec.HasMultiSegments, safeMeleeNow, meleeFbNow,
                 hasRanged, hasPriority, frame.ArenaAttackableAddCount);
 
-            if (AIBossTacticClient.Poll(boss.E, _st.FightN, allowedMask, now,
+            if (!precisionSlot && AIBossTacticClient.Poll(boss.E, _st.FightN, allowedMask, now,
                 out var pollOutcome, out var pollBlock, out int pollHoldSec, out var pollTrigger,
                 out int pollAskId, out _))
             {
@@ -593,7 +746,7 @@ public sealed partial class CombatScriptSkill
                 }
             }
 
-            bool pauseStallTimers = AICombatBoss.ShouldPauseStallTimers(
+            bool pauseStallTimers = pausePrecision || AICombatBoss.ShouldPauseStallTimers(
                 _st.BossBody,
                 AIBossTacticClient.HasPendingForCurrent(),
                 AIBossTacticClient.PendingAskIdForCurrent(),
@@ -608,6 +761,12 @@ public sealed partial class CombatScriptSkill
                     return ExitBossToGlobalApproach(em, boss, effBossDist, now, fromStall: true, "보스방 밖 접근 정체 — 이동 복귀");
                 }
                 AICombatBossRead.OnBossStallExit(em, boss.Id, boss.E, effBossDist, now);
+                try
+                {
+                    if (AIBossHunt.IsHuntTarget(boss.Id, boss.Pos))
+                        AIBossHunt.NotifyBossRetreat(boss.Id, boss.Pos, "보스 접근 정체 — " + stallWhy);
+                }
+                catch (Exception e) { AIPlayerSpikeMod.LogError("boss stall retreat notify failed", e); }
                 ResetBossTargetState();
                 _st.BossAllowed = false;
                 _st.BossAllowNoGrace = false;
@@ -623,9 +782,11 @@ public sealed partial class CombatScriptSkill
             }
             else
             {
-                bool waitingMeleeWindow = !safeMeleeNow && !bo.UseRanged;
-                AICombatBoss.UpdateOwnAttackProgress(_st.BossBody, now, tacticDt, goalDistNow, ownAttackStarted, pauseNoAttack: waitingMeleeWindow);
-                if (!_st.BossBody.ActiveTactic.IsActive(now) && !AIBossTacticClient.HasPendingForCurrent())
+                bool safeMeleeForCurrent = bo.TargetPriority
+                    ? hasMelee && AICombatBoss.IsMeleeWindowForPriority(in frame, aimDistNow) : safeMeleeNow;
+                bool waitingMeleeWindow = !safeMeleeForCurrent && !bo.UseRanged;
+                AICombatBoss.UpdateOwnAttackProgress(_st.BossBody, now, tacticDt, goalDistNow, ownAttackStarted, pauseNoAttack: waitingMeleeWindow || _bossHoeActive || pausePrecision);
+                if (!precisionSlot && !_st.BossBody.ActiveTactic.IsActive(now) && !AIBossTacticClient.HasPendingForCurrent())
                 {
                     var trig = AICombatBoss.EvaluateTacticTrigger(_st.BossBody, now, curArenaDist, frame.Spec.SafeRadius, goalDistNow, weaponRangeNow, enterR, arenaBound);
                     if (trig != BossTacticTrigger.None)
@@ -698,14 +859,18 @@ public sealed partial class CombatScriptSkill
         int prioId = bo.TargetPriority && priorityEntity != Entity.Null ? priorityEntity.Index : -1;
         bool fbNow = now < _st.BossBody.MeleeFallbackUntil;
         bool hardEvadeNow = bo.Action == BossAction.EvadeHazard && bo.IsHardHazardEvade;
+        bool softEvadeNow = bo.Action == BossAction.EvadeHazard && !bo.IsHardHazardEvade;
         bool hardEvadeChanged = hardEvadeNow != _bossLastHardEvade;
+        bool softEvadeChanged = softEvadeNow != _bossLastSoftEvade;
         bool actionChanged = bo.Action != _bossSaid;
-        if (actionChanged || hardEvadeChanged)
+        if (actionChanged || hardEvadeChanged || softEvadeChanged)
         {
             bool majorShift = hardEvadeNow || bo.Action == BossAction.Retreat || _bossLastHardEvade;
             _bossSaid = bo.Action;
             _bossLastHardEvade = hardEvadeNow;
+            _bossLastSoftEvade = softEvadeNow;
             if (majorShift) { _turn = 0; StopWalk(); ClearWalkFlags(); }
+            else if (softEvadeChanged) { _wk.Turn = 0; }
             if (actionChanged) _st.Stance = "보스전: " + bo.Action;
         }
 
@@ -715,7 +880,7 @@ public sealed partial class CombatScriptSkill
             _bossLastLoggedRanged = bo.UseRanged;
             _bossLastLoggedPrioId = prioId;
             _bossLastLoggedFb = fbNow;
-            AIPlayerSpikeMod.Log($"COMBAT-SCRIPT boss fight=#{_st.FightN} action={bo.Action} why='{bo.Why}' boss={boss.Name} d={boss.Dist:F1} haz={hazCount} hp={myHp}/{myMaxHp} bossHp={boss.Hp} ranged={(bo.UseRanged ? 1 : 0)} prio={(bo.TargetPriority ? 1 : 0)} pKind={priority.Kind} pId={prioId} wantAtk={(bo.WantAttack ? 1 : 0)} handReady=0 mDps={frame.MeleeEffDps:F0} rDps={frame.RangedEffDps:F0} fb={(fbNow ? 1 : 0)}");
+            AIPlayerSpikeMod.Log($"COMBAT-SCRIPT boss fight=#{_st.FightN} action={bo.Action} why='{bo.Why}' boss={boss.Name} d={boss.Dist:F1} haz={hazCount} hp={myHp}/{myMaxHp} bossHp={boss.Hp} ranged={(bo.UseRanged ? 1 : 0)} prio={(bo.TargetPriority ? 1 : 0)} pKind={priority.Kind} pId={prioId} wantAtk={(bo.WantAttack ? 1 : 0)} handReady=0 moveZero={(bo.MoveX == 0f && bo.MoveY == 0f ? 1 : 0)} mDps={frame.MeleeEffDps:F0} rDps={frame.RangedEffDps:F0} fb={(fbNow ? 1 : 0)}");
             return TriggerBossRetreat(server, player, sense, boss, bo.Why, now);
         }
 
@@ -724,11 +889,35 @@ public sealed partial class CombatScriptSkill
         if (math.lengthsq(face) < 1e-6f) face = AIBody.DirTo(sense.Me, bossAimPos);
         bi.face = face;
 
+        float arenaMax = math.max(frame.Spec.SafeRadius, frame.Spec.ResetRadius - 0.5f);
+        float2 want = new float2(bo.MoveX, bo.MoveY);
+        bool inHazard = AICombatBoss.CountHazardsAt(sense.Me.x, sense.Me.z, _bossHazards, hazCount) > 0;
+        bool allowOutwardEscape = (bo.Action == BossAction.EvadeHazard && (inHazard || inDmgFloorNow)) || bo.IsLocalDetour;
+        BossTacticBlock activeBlock = _st.BossBody.ActiveTactic.Block;
+        bool strictNoDmg = !inHazard && !inDmgFloorNow && !bo.IsHardHazardEvade
+            && activeBlock == BossTacticBlock.RangedLock;
+        bool avoidDmgFloor = ground != null && ground.Built && ground.DamageFloorCount > 0 && !inHazard && (strictNoDmg || !bo.AllowDamageFloorStep);
+        if (math.lengthsq(want) > 1e-6f) bi.move = WalkBoss(server, player, sense, want, now, arenaBound, new float2(frame.ArenaX, frame.ArenaY), arenaMax, allowOutwardEscape: allowOutwardEscape, avoidDamageFloor: avoidDmgFloor, strictNoDamageFloor: strictNoDmg, hazards: _bossHazards, hazardCount: hazCount);
+        else StopWalk();
+        bool hoeOwned = false;
         if (eat.Active)
         {
             bi.slot = eat.Slot;
             bi.secondary = eat.Secondary;
             bi.primary = false;
+        }
+        else if (hardEvadeNow || bo.IsPotionCooldownHold || ((_st.Dodging || healEvade) && precisionState != null))
+        {
+            bi.slot = _st.WeaponSlot;
+        }
+        else if (_bossHoeActive
+            || (precision.Code == PrecisionCode.HoeHazard && TryStartPrecisionHoe(server, player, sense, precision.Target.Tile,
+                false, hpFrac, P.Retreat.HpFracThreshold, now))
+            || (!PrecisionChoicePacker.IsMovementCode(precision.Code) && precision.Code != PrecisionCode.HoeHazard
+                && TryStartBossHoe(server, player, sense, in bo, in frame, want, eat.Active, now, P)))
+        {
+            hoeOwned = true;
+            TickBossHoe(server, player, sense, now, ref bi);
         }
         else if (bo.UseRanged && hasRanged)
         {
@@ -752,6 +941,10 @@ public sealed partial class CombatScriptSkill
                 bi.face = math.normalizesafe(bossAimPos - sense.Me.xz, bi.face);
         }
 
+        if (!hoeOwned && !eat.Active && !_st.Dodging && !healEvade && !bo.IsHardHazardEvade && !bo.IsPotionCooldownHold)
+            PrecisionMove(server, player, sense, now, precision, ref bi, true, frame);
+        bool moveZero = math.lengthsq(bi.move) < 1e-6f;
+        RecordBossMetrics(in bo, now, moveZero, hoeOwned, activeBlock);
         bool rangedChanged = bo.UseRanged != _bossLastLoggedRanged;
         bool prioChanged = prioId != _bossLastLoggedPrioId;
         bool fbChanged = fbNow != _bossLastLoggedFb;
@@ -761,18 +954,8 @@ public sealed partial class CombatScriptSkill
             _bossLastLoggedRanged = bo.UseRanged;
             _bossLastLoggedPrioId = prioId;
             _bossLastLoggedFb = fbNow;
-            AIPlayerSpikeMod.Log($"COMBAT-SCRIPT boss fight=#{_st.FightN} action={bo.Action} why='{bo.Why}' boss={boss.Name} d={boss.Dist:F1} haz={hazCount} hp={myHp}/{myMaxHp} bossHp={boss.Hp} ranged={(bo.UseRanged ? 1 : 0)} prio={(bo.TargetPriority ? 1 : 0)} pKind={priority.Kind} pId={prioId} wantAtk={(bo.WantAttack ? 1 : 0)} handReady={(handReady ? 1 : 0)} mDps={frame.MeleeEffDps:F0} rDps={frame.RangedEffDps:F0} fb={(fbNow ? 1 : 0)}");
+            AIPlayerSpikeMod.Log($"COMBAT-SCRIPT boss fight=#{_st.FightN} action={bo.Action} why='{bo.Why}' boss={boss.Name} d={boss.Dist:F1} haz={hazCount} hp={myHp}/{myMaxHp} bossHp={boss.Hp} ranged={(bo.UseRanged ? 1 : 0)} prio={(bo.TargetPriority ? 1 : 0)} pKind={priority.Kind} pId={prioId} wantAtk={(bo.WantAttack ? 1 : 0)} handReady={(handReady ? 1 : 0)} moveZero={(moveZero ? 1 : 0)} mDps={frame.MeleeEffDps:F0} rDps={frame.RangedEffDps:F0} fb={(fbNow ? 1 : 0)}");
         }
-
-        float arenaMax = math.max(frame.Spec.SafeRadius, frame.Spec.ResetRadius - 0.5f);
-        float2 want = new float2(bo.MoveX, bo.MoveY);
-        bool inHazard = AICombatBoss.CountHazardsAt(sense.Me.x, sense.Me.z, _bossHazards, hazCount) > 0;
-        bool inDmgFloor = ground != null && ground.Built && ground.DamageFloorCount > 0 && ground.IsDamageFloorAt(sense.Me.x, sense.Me.z);
-        bool allowOutwardEscape = (bo.Action == BossAction.EvadeHazard && (inHazard || inDmgFloor)) || bo.IsLocalDetour;
-        bool strictNoDmg = frame.ActiveBlock == BossTacticBlock.RangedLock && !inHazard;
-        bool avoidDmgFloor = ground != null && ground.Built && ground.DamageFloorCount > 0 && !inHazard && (strictNoDmg || !bo.AllowDamageFloorStep);
-        if (math.lengthsq(want) > 1e-6f) bi.move = WalkBoss(server, player, sense, want, now, arenaBound, new float2(frame.ArenaX, frame.ArenaY), arenaMax, allowOutwardEscape: allowOutwardEscape, avoidDamageFloor: avoidDmgFloor, strictNoDamageFloor: strictNoDmg, hazards: _bossHazards, hazardCount: hazCount);
-        else StopWalk();
 
         return bi;
     }
@@ -1011,6 +1194,7 @@ public sealed partial class CombatScriptSkill
 
     private BodyInput TriggerBossRetreat(World server, Entity player, AICombatSense.Reads sense, AICombatSense.Foe boss, string why, float now)
     {
+        AbortBossHoe(server, player, "retreat");
         string reason = string.IsNullOrEmpty(why) ? "전투 지속 불가" : why;
         int2 arenaTile = _bossArenaTile;
         AICombatBossRead.ClearActiveBossStatus();
@@ -1041,6 +1225,7 @@ public sealed partial class CombatScriptSkill
 
     private void HandleBossGone(World server, Entity player, EntityManager em, float now, bool preserveAllowedForSwitch = false)
     {
+        AbortBossHoe(server, player, "boss-gone");
         if (!_bossSawAlive)
         {
             ResetBossTargetState();
@@ -1118,6 +1303,12 @@ public sealed partial class CombatScriptSkill
 
     private void BossCleanup(World server, float now)
     {
+        AbortBossHoe(server, _bossPlayer, "boss-cleanup");
+        FlushBossMetrics();
+        _bossHoeCooldownUntil = 0f;
+        _bossStageablePotionForCdCache = false;
+        _bossRecoveryCheckHp = _bossStageablePotionIndex = -1;
+        _bossEstimatedOneHit = 0;
         AIBossTacticClient.AbortForCurrent();
         _st.BossBody.ClearTacticOverride();
         if (server == null || !server.IsCreated) return;

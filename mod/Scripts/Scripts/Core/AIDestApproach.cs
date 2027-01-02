@@ -17,7 +17,9 @@ public struct DestApproachProbe
     public bool DirectNamed;
     public bool HasAlternative;
     public bool CanActNow;
+    public bool WarpPreferred;
     public int RouteSteps;
+    public (float Dist, float Seconds) WarpDirect;
     public bool RoutePartial;
     public int X;
     public int Y;
@@ -41,6 +43,7 @@ public sealed class DestApproachState
 {
     public int GoalRev = -1;
     public bool Active;
+    public (float Dist, float Seconds) WarpDirect;
     public int X;
     public int Y;
     public string AreaId = "";
@@ -70,6 +73,7 @@ public sealed class DestApproachState
     {
         GoalRev = -1;
         Active = false;
+        WarpDirect = default;
         X = 0;
         Y = 0;
         AreaId = "";
@@ -133,6 +137,7 @@ public static class AIDestApproachRules
     {
         if (st == null) return;
         st.Active = false;
+        st.WarpDirect = default;
         st.LastTickAt = -1f;
         st.WasAway = false;
     }
@@ -223,7 +228,7 @@ public static class AIDestApproachRules
             return false;
         }
 
-        bool canHandback = p.CanActNow || p.RouteSteps >= 0 || (!p.DirectNamed && p.HasAlternative);
+        bool canHandback = p.CanActNow || (!p.WarpPreferred && (p.RouteSteps >= 0 || (!p.DirectNamed && p.HasAlternative)));
         if (canHandback)
         {
             if (st.Active)
@@ -264,6 +269,7 @@ public static class AIDestApproachRules
 
         st.Active = true;
         st.AreaId = areaId ?? "";
+        st.WarpDirect = p.WarpDirect;
         st.X = p.X;
         st.Y = p.Y;
         st.Prefix = p.Prefix ?? "";
@@ -320,6 +326,7 @@ public static class AIDestApproachRules
 
         st.Active = true;
         st.AreaId = areaId ?? "";
+        st.WarpDirect = req.WarpDirect;
         st.X = req.X;
         st.Y = req.Y;
         st.Prefix = req.Prefix ?? "";

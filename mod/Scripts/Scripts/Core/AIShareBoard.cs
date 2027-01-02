@@ -18,6 +18,13 @@ using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.Text;
 
+public sealed class BoardWarp
+{
+    public string Key, Id, SeenBy;
+    public int X, Y;
+    public long SeenMs;
+}
+
 public sealed class BoardStation
 {
     public string Key = "", Kind = "";   // "station:Furnace@2,1", "Furnace"
@@ -59,6 +66,13 @@ public sealed class BoardMember
 
 public sealed class ShareBoard
 {
+    public readonly Dictionary<string, BoardWarp> Warps = new Dictionary<string, BoardWarp>(StringComparer.Ordinal);
+    public void PutWarp(BoardWarp w)
+    {
+        if (GoneAfter(w.Key, w.SeenMs) || Warps.TryGetValue(w.Key, out var old) && old.SeenMs > w.SeenMs) return;
+        Warps[w.Key] = w;
+    }
+
     public readonly Dictionary<string, BoardStation> Stations = new Dictionary<string, BoardStation>(StringComparer.Ordinal);
     public readonly Dictionary<string, BoardChest> Chests = new Dictionary<string, BoardChest>(StringComparer.Ordinal);
     public readonly Dictionary<string, long> Gone = new Dictionary<string, long>(StringComparer.Ordinal);
@@ -132,6 +146,7 @@ public sealed class ShareBoard
         if (string.IsNullOrEmpty(key)) return;
         bool existed = Gone.TryGetValue(key, out long prev);
         Gone[key] = existed ? Math.Max(ms, prev) : ms;
+        if (Warps.TryGetValue(key, out var w) && w.SeenMs <= ms) Warps.Remove(key);
         if (Stations.TryGetValue(key, out var s) && s.SeenMs <= ms) Stations.Remove(key);
         if (Chests.TryGetValue(key, out var c) && c.SeenMs <= ms) Chests.Remove(key);
         if (key.StartsWith("ore:", StringComparison.Ordinal))
@@ -257,7 +272,7 @@ public sealed class ShareBoard
 
     public void PutMember(BoardMember m) { if (m != null && !string.IsNullOrEmpty(m.Name)) Members[m.Name] = m; }
     public void RemoveMember(string name) { if (name != null) Members.Remove(name); }
-    public void Clear() { Stations.Clear(); Chests.Clear(); Gone.Clear(); Members.Clear(); ImmuneOres.Clear(); HasOreGone = false; OreGoneVersion++; }
+    public void Clear() { Stations.Clear(); Warps.Clear(); Chests.Clear(); Gone.Clear(); Members.Clear(); ImmuneOres.Clear(); HasOreGone = false; OreGoneVersion++; }
     public List<BoardStation> StationsOfKind(string kind)
     {
         var l = new List<BoardStation>();

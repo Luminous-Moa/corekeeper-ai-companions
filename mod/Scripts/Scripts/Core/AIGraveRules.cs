@@ -26,7 +26,7 @@ public static class AIGraveRules
         string w = AILifeGoalForm.Text(where);
         if (w == null) return null;
         if (!AIPlaces.Parse(w, out var r, out string err)) return err;
-        if (!r.HasTile) return $"recover_grave의 where는 무덤 칸(tile:x,y — lost_on_down의 grave.at)이어야 함: '{w}'";
+        if (!r.HasTile || r.Kind == "warp") return $"recover_grave의 where는 무덤 칸(tile:x,y — lost_on_down의 grave.at)이어야 함: '{w}'";
         return null;
     }
 

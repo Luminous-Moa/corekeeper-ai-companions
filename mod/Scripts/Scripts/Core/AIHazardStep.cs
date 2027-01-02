@@ -150,8 +150,125 @@ public struct NonCombatHazardTracker
     }
 }
 
+public struct CombatFloorEscapeState
+{
+    public bool LastTickInFloor;
+    public bool Extending;
+    public bool ActiveThisTick;
+    public float ExitSince;
+    public float ExitCooldownUntil;
+    public float LastDirX;
+    public float LastDirY;
+    public bool HasLastDir;
+    public void Reset() => this = default;
+}
+
 public static class AIHazardStep
 {
+    public const float DamageFloorExitClearance = 0.28f;
+    public const float DamageFloorExitClearanceMaxSeconds = 0.35f;
+    public const float CombatFloorExitCooldownSeconds = 0.45f;
+    private static readonly float[] FloorSamples = { 0.5f, 0.75f, 1f, 1.5f, 2f, 2.5f, 3f };
+    private static readonly float[] Cos16 = FloorDirections(true);
+    private static readonly float[] Sin16 = FloorDirections(false);
+
+    private static float[] FloorDirections(bool cosine)
+    {
+        var values = new float[16];
+        for (int i = 0; i < values.Length; i++)
+        {
+            double angle = i * Math.PI / 8;
+            values[i] = (float)(cosine ? Math.Cos(angle) : Math.Sin(angle));
+        }
+        return values;
+    }
+
+    public static bool HasDamageFloorClearance(CombatGround g, float x, float y, float margin = DamageFloorExitClearance)
+        => g == null || !g.Built || g.DamageFloorCount <= 0
+            || (!g.IsDamageFloorAt(x, y) && !g.IsDamageFloorAt(x + margin, y) && !g.IsDamageFloorAt(x - margin, y)
+                && !g.IsDamageFloorAt(x, y + margin) && !g.IsDamageFloorAt(x, y - margin));
+
+    public static bool PickCombatFloorEscape(CombatGround g, float meX, float meY,
+        float prefX, float prefY, bool hasPref, bool inFloorNow, bool hasLastDir,
+        float lastDirX, float lastDirY, out float moveX, out float moveY,
+        float tellX = 0f, float tellY = 0f, float tellZone = 0f)
+    {
+        moveX = moveY = 0f;
+        if (g == null || !g.Built || g.DamageFloorCount <= 0) return false;
+        float length = (float)Math.Sqrt(prefX * prefX + prefY * prefY);
+        if (hasPref && length > 1e-6f) { prefX /= length; prefY /= length; }
+        else hasPref = false;
+        float best = float.NegativeInfinity;
+        for (int i = 0; i < 16; i++)
+        {
+            float wx = Cos16[i], wy = Sin16[i];
+            float run = g.FreeRun(meX, meY, wx, wy, 3f);
+            if (run < 0.5f) continue;
+            if (!inFloorNow && (g.IsDamageFloorAt(meX + wx * 0.25f, meY + wy * 0.25f)
+                || g.IsDamageFloorAt(meX + wx * 0.5f, meY + wy * 0.5f))) continue;
+            foreach (float dryDist in FloorSamples)
+            {
+                if (dryDist > run + 1e-4f) break;
+                int tx = CombatGround.TileOf(meX + wx * dryDist), ty = CombatGround.TileOf(meY + wy * dryDist);
+                if (!g.IsOpen(tx, ty) || g.IsDamageFloor(tx, ty)) continue;
+                if (tellZone > 0f)
+                {
+                    float dx = tellX - meX, dy = tellY - meY;
+                    float approach = Math.Min(dryDist, dx * wx + dy * wy);
+                    if (approach > 0f)
+                    {
+                        float cx = dx - wx * approach, cy = dy - wy * approach;
+                        float radius = tellZone + 0.35f;
+                        if (cx * cx + cy * cy < radius * radius) break;
+                    }
+                }
+                float score = -dryDist * 4f + Math.Min(run, 3f) * 0.25f;
+                float beyond = dryDist + 0.5f;
+                if (beyond <= run && !g.IsDamageFloorAt(meX + wx * beyond, meY + wy * beyond)) score += 1.5f;
+                if (g.IsSlow(tx, ty)) score -= 0.5f;
+                if (hasPref) score += (wx * prefX + wy * prefY) * 1.2f;
+                if (hasLastDir) score += (wx * lastDirX + wy * lastDirY) * 0.35f;
+                if (score > best) { best = score; moveX = wx; moveY = wy; }
+                break;
+            }
+        }
+        return best > float.NegativeInfinity;
+    }
+
+    public static bool StepCombatFloorEscape(CombatGround g, float meX, float meY, float now,
+        bool dodging, float prefX, float prefY, bool hasPref, ref CombatFloorEscapeState state,
+        out float moveX, out float moveY, out bool inFloorNow,
+        float tellX = 0f, float tellY = 0f, float tellZone = 0f)
+    {
+        state.ActiveThisTick = false;
+        moveX = moveY = 0f;
+        inFloorNow = false;
+        if (g == null || !g.Built || g.DamageFloorCount <= 0) { state.Reset(); return false; }
+        inFloorNow = g.IsDamageFloorAt(meX, meY);
+        if (state.LastTickInFloor && !inFloorNow)
+            state.ExitCooldownUntil = Math.Max(state.ExitCooldownUntil, now + CombatFloorExitCooldownSeconds);
+        bool needExtend = !inFloorNow && (state.LastTickInFloor || state.Extending)
+            && !HasDamageFloorClearance(g, meX, meY);
+        state.LastTickInFloor = inFloorNow;
+        if (dodging)
+        {
+            state.Extending = false;
+            state.ExitSince = -1f;
+            return false;
+        }
+        if (needExtend && !state.Extending) state.ExitSince = now;
+        state.Extending = needExtend && now - state.ExitSince < DamageFloorExitClearanceMaxSeconds;
+        if (!state.Extending) state.ExitSince = -1f;
+        if (!inFloorNow && !state.Extending) { state.HasLastDir = false; return false; }
+        if (!PickCombatFloorEscape(g, meX, meY, prefX, prefY, hasPref, inFloorNow,
+            state.HasLastDir, state.LastDirX, state.LastDirY, out moveX, out moveY, tellX, tellY, tellZone)) return false;
+        state.ActiveThisTick = true;
+        state.LastDirX = moveX;
+        state.LastDirY = moveY;
+        state.HasLastDir = true;
+        return true;
+    }
+
     public const int AcidDamageConditionId = 17;
     public const int BurningConditionId = 29;
     public const float StepOffMaxSeconds = 0.6f;
@@ -452,6 +569,9 @@ public static class AIHazardStep
         public int TellId;
         public bool TellBlocked;
     }
+
+    public static bool IsPassiveProjectileHold(in NonCombatDodgeOut d)
+        => d.Kind == NonCombatDodgeKind.Projectile && d.Hold && d.TellId < 0;
 
     public struct UnguardedRangedFoe
     {

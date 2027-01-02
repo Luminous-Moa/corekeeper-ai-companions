@@ -45,6 +45,7 @@ public struct FarmPlanTile
     public bool Room;        // AIFarmPlotOrder.PlanRoom (untilled, the hoe's rule without the view, the crop's ground)
     public bool Fix;         // a fix tile of the plan whose ground is not its target yet (no crop on it): not counted as tilled, empty or room
     public bool FixDo;       // a Fix tile this member can do now (AIFarmGroundFix.Doable: the switch, a shovel, a block, no open pit, not left out)
+    public bool FixNoShovel;
     public string FixWhy;    // why Fix is not doable now ("" when doable or unspecified)
 }
 
@@ -69,6 +70,7 @@ public sealed class FarmPlanView
     public int GroundTodo;   // the fix tiles this member can do now (FixDo); the goal does not end while there are some
     public int GroundFixLeft;   // all remaining fix tiles not of their target ground yet (Fix)
     public string GroundFixBlockedWhy = "";   // reason when GroundFixLeft > 0 and GroundTodo == 0
+    public bool GroundFixNoShovel;
     public bool GroundKeeps => GroundTodo > 0;   // the one rule: fix tiles I can do keep the farm goal (NothingLeft, AIFarmPlotBook.PlanKeeps)
     public readonly List<(int x, int y)> GroundHere = new List<(int x, int y)>();        // GroundTodo tiles in view
     public readonly List<(int x, int y)> GroundOut = new List<(int x, int y)>();         // GroundTodo tiles out of view (the walk)
@@ -82,12 +84,22 @@ public sealed class FarmPlanView
     public readonly List<(int x, int y)> Hoe = new List<(int x, int y)>();               // Room tiles in view of a group with a Want (the hoe's candidates)
     public readonly List<(int x, int y)> RoomOut = new List<(int x, int y)>();           // Room tiles out of view of a group with a Want (the walk, G8)
     public readonly Dictionary<(int x, int y), string> SeedOf = new Dictionary<(int x, int y), string>();
+    readonly Dictionary<(int x, int y), string> _fixSeedOf = new Dictionary<(int x, int y), string>();
+
+    // Ground checks include assigned tiles awaiting a fix. PlantOn and tilling still use SeedOf alone.
+    public string PlanSeedOf(int x, int y)
+    {
+        if (SeedOf.TryGetValue((x, y), out var seed)) return seed;
+        return _fixSeedOf.TryGetValue((x, y), out seed) ? seed : Any;
+    }
+
     public readonly Dictionary<string, int> Short = new Dictionary<string, int>(StringComparer.Ordinal); // plan seed → its tiles − its tilled plan tiles
     public readonly List<string> Order = new List<string>();
     /// <summary>Want by plan seed: the tiles still to till that each seed is then planted on.</summary>
     public readonly Dictionary<string, int> TillFor = new Dictionary<string, int>(StringComparer.Ordinal);
-    /// <summary>The TillFor seeds whose tiles any of them can take (no patch of their own).</summary>
+    /// <summary>The plan seeds the tiles still to till with no patch can take, each of them (TillSharedTiles: how many tiles).</summary>
     public readonly HashSet<string> TillShared = new HashSet<string>(StringComparer.Ordinal);
+    int _wantShared;
     readonly HashSet<string> _plan = new HashSet<string>(StringComparer.Ordinal), _noPatch = new HashSet<string>(StringComparer.Ordinal);
 
     /// <summary>Whether seed is planted on tile t by the plan: its group's crop (seed null: any of the group, as before). review-b11 확인 8: a
@@ -113,10 +125,19 @@ public sealed class FarmPlanView
     public int TillForSeed(string seed, Func<int, int, bool> inWhere)
     {
         if (seed == null || !TillFor.TryGetValue(seed, out int till)) return 0;
+        return Math.Min(till, RoomCount(t => PlantOn(t, seed) && inWhere(t.x, t.y)));
+    }
+
+    /// <summary>The tiles still to till that the TillShared seeds share, within an area: each counted once, whichever seed it takes.</summary>
+    public int TillSharedTiles(Func<int, int, bool> inWhere)
+        => Math.Min(_wantShared, RoomCount(t => (SeedOf[t] == Any || SeedOf[t] == NoPatch) && inWhere(t.x, t.y)));
+
+    int RoomCount(Func<(int x, int y), bool> takes)
+    {
         int n = 0;
-        foreach (var t in Hoe) if (PlantOn(t, seed) && inWhere(t.x, t.y)) n++;
-        foreach (var t in RoomOut) if (PlantOn(t, seed) && inWhere(t.x, t.y)) n++;
-        return Math.Min(till, n);
+        foreach (var t in Hoe) if (takes(t)) n++;
+        foreach (var t in RoomOut) if (takes(t)) n++;
+        return n;
     }
 
     /// <summary>The observed out-of-view empty plan tiles matching the given seed and optional area filter; not the ones the walk to failed (NoWay).</summary>
@@ -254,16 +275,23 @@ public sealed class FarmPlanView
         var roomOf = new Dictionary<string, int>(StringComparer.Ordinal);
         var room = new List<(FarmPlanTile t, (int x, int y) key, string g)>();
         int tilledAny = 0, tilledNoPatch = 0;
-        var fixSeen = new HashSet<(int x, int y)>();
         foreach (var t in i.Tiles)
         {
             var key = (t.X, t.Y);
             if (v.SeedOf.ContainsKey(key)) continue;
             if (t.Fix)
             {
-                if (fixSeen.Add(key)) v.GroundFixLeft++;
+                if (!v._fixSeedOf.ContainsKey(key))
+                {
+                    v._fixSeedOf.Add(key, GroupOf(t.Seed));
+                    v.GroundFixLeft++;
+                }
                 if (t.FixDo && !v.GroundHere.Contains(key) && !v.GroundOut.Contains(key)) { v.GroundTodo++; (t.InView ? v.GroundHere : v.GroundOut).Add(key); }
-                else if (!t.FixDo && string.IsNullOrEmpty(v.GroundFixBlockedWhy) && !string.IsNullOrEmpty(t.FixWhy)) v.GroundFixBlockedWhy = t.FixWhy;
+                else if (!t.FixDo)
+                {
+                    v.GroundFixNoShovel |= t.FixNoShovel;
+                    if (string.IsNullOrEmpty(v.GroundFixBlockedWhy) && !string.IsNullOrEmpty(t.FixWhy)) v.GroundFixBlockedWhy = t.FixWhy;
+                }
                 continue;
             }   // not tilled, empty or room until its ground is fixed
             string g = GroupOf(t.Seed);
@@ -321,7 +349,11 @@ public sealed class FarmPlanView
                 int n = Math.Min(give, Math.Min(v.Short.TryGetValue(s, out int sh) ? sh : 0, Have(s)));
                 if (n <= 0) continue;
                 v.TillFor[s] = n; give -= n;
-                if (g == Any || g == NoPatch) v.TillShared.Add(s);
+            }
+            if ((g == Any || g == NoPatch) && want[g] > 0)
+            {
+                v._wantShared += want[g];
+                v.TillShared.UnionWith(SeedsOf(g));
             }
         }
         foreach (var (t, key, g) in room)   // the hoe's and the walk's tiles, in the input's order, of the groups with a Want
@@ -347,7 +379,7 @@ public sealed class FarmPlanView
         foreach (var kv in v.Short) if (kv.Value > 0 && Have(kv.Key) > 0) { v.SeedsAvail = true; break; }
         if (v.Plantable) v.SeedsAvail = true;   // 꼭 1: my tilled empty plan tiles with their seed still to plant
         v.NothingLeft = v.Want == 0 && !v.Plantable && !v.GroundKeeps;
-        if (v.GroundTodo > 0) v.GroundFixBlockedWhy = "";
+        if (v.GroundTodo > 0) { v.GroundFixBlockedWhy = ""; v.GroundFixNoShovel = false; }
         v.Plots = Math.Max(0, i.ZonePlots);
         v.InView = Math.Max(0, Math.Min(i.ZoneInView, v.Plots));
         var order = new List<string>();

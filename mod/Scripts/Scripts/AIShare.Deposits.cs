@@ -254,7 +254,7 @@ public static partial class AIShare
     // to be put in.
     internal static int LockCap(string item, int n, int bag, int chestBase)
     {
-        int keep = AIPlanner.LockKeep(item);
+        int keep = AIPlanner.EffectiveStoreKeep(M.Server, M.Player, item);
         if (keep == 0) return n;
         string me = AIAgent.Cur.Name;
         var bases = SharedBases();

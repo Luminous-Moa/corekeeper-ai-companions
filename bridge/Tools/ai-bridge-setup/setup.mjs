@@ -7,7 +7,7 @@ export const COMMANDS = {
   status: '표와 연결마다 준비 상태(값 없이)',
   port: '[번호|reset] — 브리지 포트 보기·바꾸기 (기본 8331)',
   'kg-build': '[--game <폴더>] [--dump <파일>] [--no-catalog] — 내 PC 게임으로 지식 구축',
-  set: '<캐릭터|role:front|role:roleCheck|role:exploreDir|role:bossTactic|role:moveTactic> <방식> [모델] [강도] — 표 고치기',
+  set: '<캐릭터|role:front|role:roleCheck|role:exploreDir|role:bossTactic|role:moveTactic|role:precisionTactic> <방식> [모델] [강도] — 표 고치기',
   login: 'claude | codex [--device-auth] — 사용자가 자기 창에서',
   key: 'anthropic | openai | gemini | celeris | liquid — 사용자가 자기 창에서',
   forget: 'claude(로그아웃·옛 토큰 정리) | anthropic | openai | gemini | celeris | liquid — 인증/비밀값 지우기',

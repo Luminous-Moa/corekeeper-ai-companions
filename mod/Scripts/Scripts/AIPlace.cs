@@ -464,7 +464,7 @@ public static class AIPlaceSpot
                     bool hitAllows = em.HasComponent<ObjectPropertiesCD>(e) && em.GetComponentData<ObjectPropertiesCD>(e).IsValid && em.GetComponentData<ObjectPropertiesCD>(e).Has(119039444);
                     bool hitIsFirefly = em.HasComponent<FireflyCD>(e);
                     bool hitUnclearable = (em.HasComponent<IndestructibleCD>(e) && em.IsComponentEnabled<IndestructibleCD>(e))
-                        || em.HasComponent<WayPointCD>(e)
+                        || em.HasComponent<WayPointCD>(e) || em.HasComponent<PortalCD>(e)
                         || em.HasComponent<EventTerminalCD>(e);
                     bool hitRequiresDrill = em.HasComponent<RequiresDrillCD>(e);
                     bool hitHasElectricity = em.HasComponent<Pug.Automation.ElectricityCD>(e);
@@ -541,10 +541,11 @@ public static class AIPlaceSpot
         {
             var pr = PugDatabase.GetComponent<ObjectPropertiesCD>(item, 0);
             v = pr.IsValid && pr.Has(-975748197) && pr.Has(-1324171664);
-            // 제작대-놓기 실게임2 P3: a bridge (a tile item, tileType bridge) goes on water in the game, but its prefab has no
-            // canPlaceOnWater flag (live run: WoodBridge "cannot"). The game's other way onto water is the "can be placed
-            // on" object lists (PlacementHandler.ObjectCanBePlacedOnObject, properties 1757427560 / -789473209 on the
-            // water tile's object) — [추정] that is how bridges are taken; not read here, the tile type decides.
+            if (!v && pr.IsValid && pr.TryGetList(-789473209, out NativeArray<ObjectID> allowObjs, (AllocatorManager.AllocatorHandle)Allocator.Temp))
+            {
+                try { foreach (var id in allowObjs) if (id == ObjectID.Water || (PugDatabase.HasComponent<TileCD>(id) && PugDatabase.GetComponent<TileCD>(id).tileType == TileType.water && PugDatabase.GetComponent<TileCD>(id).tileset != 3)) { v = true; break; } }
+                finally { if (allowObjs.IsCreated) allowObjs.Dispose(); }
+            }
             if (!v && PugDatabase.GetObjectInfo(item, 0) is ObjectInfo bi && AIPlaceGoal.TileGoesOnWater(bi.tileType)) v = true;
         }
         catch (Exception e) { AIPlayerSpikeMod.Log($"PLACE: water rule of {item} unreadable ({e.GetType().Name}); not on water"); }
@@ -737,6 +738,7 @@ public class PlaceSkill : AISkill
     public bool PressRefused { get; private set; }
     public bool BodyBlocked { get; private set; }
     private int _slot, _before, _presses, _spots;
+    private AIBoat.PendingLaunch _launch;
     private float _pressAt = -1f, _lastLog;
     private bool _blocksPassage, _pressSent, _facility;
     private uint _tookThen;          // PlacingTick at the first press on the spot
@@ -896,6 +898,15 @@ public class PlaceSkill : AISkill
         if (AIPlaces.WentDown(_before, have, _facility, _presses, _tookThen, _facility ? PlacingTick(server, player) : 0, () => Stands(server)))
         {
             _walk.Stop();
+            if (AIBoatRules.IsSupportedBoat((int)_item))
+            {
+                if (_presses == 0) return Finish(SkillStatus.Failed, "보트 배치 입력 전에 가방 수량이 바뀜");
+                if (AIBoat.ConfirmLaunch(server, _launch, now))
+                    return Placed(server, $"{_item} 진수{SpotText()}");
+                if (now - _pressAt > 2.5f)
+                    return Finish(SkillStatus.Failed, FailureReasonFact.Fixed($"보트 {_item} 배치 후 2.5초 내 ({_spot.anchor.x},{_spot.anchor.y}) 칸에서 신규 보트를 확인하지 못함", "보트 배치 후 #초 내 (#,#) 칸에서 신규 보트를 확인하지 못함"));
+                return BodyInput.Idle;
+            }
             // a chest has no recipe list: judged by a new chest of that kind in view within 3 tiles (not one that stood
             // there before, e.g. the host's), which becomes this character's own chest (AIBase, 생활-기지)
             if (AIBase.IsChestItem(server, _item))
@@ -1060,6 +1071,8 @@ public class PlaceSkill : AISkill
             _before = Math.Max(_before, have);   // what the bag picked up on the way counts: one less than now is this press taken
             if (_presses == 0) _tookThen = PlacingTick(server, player);
             _presses++;
+            if (AIBoatRules.IsSupportedBoat((int)_item))
+                _launch = AIBoat.BeginLaunch(server, player, _item, _spot.anchor, _sameBefore, now);
             AIPlayerSpikeMod.Log($"SKILL 놓기: aim at ({aim.x:F1},{aim.y:F1}) press #{_presses} from ({me.x:F2},{me.z:F2}), {(_press != null ? _press.pressDist : -1f):F2} off the tile, standing still");
         }
         return new BodyInput { slot = _slot, face = AIBody.DirTo(me, aim), aim = true, hasPoint = true, point = aim, secondary = secondary };
@@ -1127,5 +1140,12 @@ public class PlaceSkill : AISkill
         _wallPressWorld = null;
     }
 
-    public override void Cleanup(World server) { ReleaseWallPress(); _walk.Stop(); }
+    public override void Cleanup(World server)
+    {
+        ReleaseWallPress();
+        _walk.Stop();
+        if (_launch == null) return;
+        AIBoat.ConfirmLaunch(server, _launch, UnityEngine.Time.realtimeSinceStartup);
+        if (Status != SkillStatus.Done) AIBoat.MarkInterrupted(_launch);
+    }
 }

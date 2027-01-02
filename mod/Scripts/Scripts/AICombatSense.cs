@@ -451,6 +451,7 @@ public static class AICombatSense
         // 검수 중-B: with the last read's max — a changed max scaled the health first (the game's UpdateHealthByMaxHealthSystem)
         st.Drop = AICombatDecide.HitDrop(st.PrevHp, hp, maxNow, AIVitals.LostSince(st.PrevHp, hp), testTo, testAge, st.PrevMax);
         st.HurtNow = st.Drop > 0;
+        bool environmental = st.HurtNow && AIVitals.EnvironmentalDrop(server, player, st.Me, now, hp, st.Drop);
         st.ActiveDotTick = st.HurtNow ? AIVitals.MaxActiveDotValue(em, player) : 0;
         st.PrevHp = hp; st.Hp = hp; st.PrevMax = maxNow;
         if (st.HurtNow) { st.LastHurtAt = now; st.AddEvent("hurt"); }
@@ -467,6 +468,7 @@ public static class AICombatSense
         using (var ents = _foeQ.ToEntityArray(Allocator.Temp))
         using (var trs = _foeQ.ToComponentDataArray<LocalTransform>(Allocator.Temp))
         {
+            bool fleeingRanged = AIBrain.CombatScriptIsFleeing();
             for (int i = 0; i < ents.Length; i++)
             {
                 float d = math.distance(trs[i].Position.xz, st.Me.xz);
@@ -477,7 +479,8 @@ public static class AICombatSense
                 // ace247e3 실기 결함 2 (held #5: escaped by the aggro end 15.8 tiles from the take, shot from 12 tiles a second later — the
                 // Shaman was past the sense's 12 tiles, so RangedNear could not see it): a ranged kind is read to RangedSenseTiles
                 bool keepCommitPursuit = d <= P.RangedSenseTiles && AIBrain.CombatScriptIsHeldCommit(ents[i], player, d, now);
-                if (!keepCommitPursuit)
+                bool keepRangedFlight = fleeingRanged && d <= P.RangedFlightSenseMaxTiles && AIBrain.CombatScriptIsTrackedRangedFlightFoe(ents[i], d, now);
+                if (!keepCommitPursuit && !keepRangedFlight)
                     if (d > P.SenseTiles && !(d <= P.RangedSenseTiles && RangedKindAt(em, ents[i])) && !bossInRange && !AIBrain.CombatScriptIsGuarding(ents[i]) && !(d <= P.RangedSenseTiles && AIBrain.CombatScriptIsBaseFoe(ents[i]))) continue;
                 var e = ents[i];
                 if (!AIEnemyFilter.IsHostileEnemy(em, e, player)) continue;
@@ -564,7 +567,7 @@ public static class AICombatSense
                     }
                     f.RecTick = latest;
                     f.RecIsShot = latestShot;
-                    if (newlyAdded && st.Drop > 0 && latest >= 0 && st.Tick > 0 && st.Tick >= latest)
+                    if (newlyAdded && st.Drop > 0 && !environmental && latest >= 0 && st.Tick > 0 && st.Tick >= latest)
                     {
                         float ageSec = st.TickRate > 0f ? (st.Tick - latest) / st.TickRate : (st.Tick - latest) / 20f;
                         if (ageSec <= AIBaseGuard.HurtSeconds)
@@ -592,7 +595,7 @@ public static class AICombatSense
         {
             st.Samples.Add(new CombatFoeSample { Id = f.E.Index, Name = f.Name, Phase = f.Phase, PhaseLeft = f.PhaseLeft, Anticipation = f.Kind.Anticipation, AttackLen = f.Kind.AttackLen, HitDone = f.HitDone, State0 = f.State0, X = f.Pos.x, Y = f.Pos.z, Zone = f.Zone, ZoneOf = f.TellStarts ? ZoneOf(f, st) : null, RecTick = f.RecTick });   // the zone's text only on the frame its tell line is made
         }
-        st.Measure.Frame(new CombatMeSample { T = st.T, Tick = st.Tick, TickRate = st.TickRate, Hp = hp, HpIsHit = st.HurtNow && !suppressDropHeuristic, X = st.Me.x, Y = st.Me.z, DotTick = st.ActiveDotTick }, st.Samples);
+        st.Measure.Frame(new CombatMeSample { T = st.T, Tick = st.Tick, TickRate = st.TickRate, Hp = hp, HpIsHit = st.HurtNow && !suppressDropHeuristic, EnvironmentalDrop = environmental, X = st.Me.x, Y = st.Me.z, DotTick = st.ActiveDotTick }, st.Samples);
         if (st.Drop > 0 && st.Measure.FrameRecHits.Count > 0)
         {
             for (int ri = 0; ri < st.Measure.FrameRecHits.Count; ri++)
@@ -826,15 +829,17 @@ public static class AICombatSense
                     }
                     catch { }
                 }
+                bool onBoat = AIBoat.IsRiding(server, player);
                 var centre = AIBody.TileOf(st.Me);
                 Dictionary<int2, DoorFact> doors = null;
                 try { doors = AIDoorFacts.InWindowFactsLastByTile(server, centre, g.Half); } catch { }
-                g.Build(st.Me.x, st.Me.z, now, (int x, int y, out byte cell, out bool slow, out bool lineShut, out bool damageFloor) =>
+                g.Build(st.Me.x, st.Me.z, now, (int x, int y, out byte cell, out bool slow, out bool lineShut, out bool damageFloor, out bool naturalFloor) =>
                 {
+                    naturalFloor = false;
                     var t = new int2(x, y);
                     _groundLayersScratch.Clear();
                     tr.Read(t, out var cl, _groundLayersScratch);
-                    if (!cl.Walkable)
+                    if (onBoat ? !AIBoat.IsWater(cl) : !cl.Walkable)
                     {
                         cell = CombatGround.Tile;
                         slow = false;
@@ -850,6 +855,7 @@ public static class AICombatSense
                     damageFloor = false;
                     if (cell == CombatGround.Open)
                     {
+                        naturalFloor = AIHoeFloor.IsNaturalFloorTileType(cl.Top.tileType);
                         slow = IsSlowTop(cl.Top);
                         for (int k = 0; k < _groundLayersScratch.Count; k++)
                         {

@@ -348,8 +348,13 @@ public sealed class GearWatch
 {
     private sealed class Mark { public bool Worn, Broken; public long Episode; }
     private readonly GearSlotHistoryRing _history;
-    private readonly Dictionary<string, Mark> _marks = new Dictionary<string, Mark>();
+    private Dictionary<string, Mark> _marks = new Dictionary<string, Mark>();
     private Dictionary<string, GearItem> _last = new Dictionary<string, GearItem>();
+    private Dictionary<string, GearItem> _obsNow = new Dictionary<string, GearItem>();
+    private Dictionary<string, Mark> _obsMarks = new Dictionary<string, Mark>();
+    private readonly Dictionary<string, string> _obsFrom = new Dictionary<string, string>();
+    private readonly HashSet<string> _obsClaimed = new HashSet<string>();
+    private readonly Dictionary<string, string> _obsMovedTo = new Dictionary<string, string>();
     private readonly List<(GearItem item, bool broken, long detectedSeq, long episode, long detectedUnix)> _pending = new List<(GearItem, bool, long, long, long)>();
     private readonly List<(GearItem item, bool broken, long detectedSeq, long episode, long detectedUnix)> _suppressed = new List<(GearItem, bool, long, long, long)>();
     private long _nextEpisode;
@@ -360,7 +365,20 @@ public sealed class GearWatch
 
     public GearWatch(GearSlotHistoryRing history = null) { _history = history; }
 
-    public void Clear() { _marks.Clear(); _last.Clear(); _pending.Clear(); _suppressed.Clear(); Deferred = false; _nextEpisode = 0; }
+    private void ClearObservationBuffers()
+    {
+        _obsNow.Clear();
+        _obsMarks.Clear();
+        _obsFrom.Clear();
+        _obsClaimed.Clear();
+        _obsMovedTo.Clear();
+    }
+
+    public void Clear()
+    {
+        ClearObservationBuffers();
+        _marks.Clear(); _last.Clear(); _pending.Clear(); _suppressed.Clear(); Deferred = false; _nextEpisode = 0;
+    }
     // the most durability use takes from one item between two looks (1 s; one hit is 1) — a bigger drop in the same slot is
     // another item or a swap, matched by amount first
     public const int WearPerLook = 5;
@@ -369,14 +387,19 @@ public sealed class GearWatch
     public void Observe(IList<GearItem> items, long nowUnix = 0)
     {
         long curSeq = _history != null ? _history.CurrentSeq : 0;
-        var now = new Dictionary<string, GearItem>();
-        foreach (var g in items) if (g.Role != GearRole.None && g.Max > 0) now[g.Key] = g;
+        ClearObservationBuffers();
+        var now = _obsNow;
+        for (int i = 0; i < items.Count; i++)
+        {
+            var g = items[i];
+            if (g.Role != GearRole.None && g.Max > 0) now[g.Key] = g;
+        }
         // which item seen last time each one is: the same slot with the same amount, else the same slot with the same id /
         // variation a little lower (worn by use since the last look, 검수 작은 것 1), else the same id / variation / amount
         // in another slot (moved or swapped), else the same slot with another amount (repaired, bigger change); else new.
         // 검수 작은 것 1: a worn pick B of the same kind leaving the bag while the held pick A wears onto B's amount (36 -> 35)
         // took B's mark on the old order, and A's first fall under 30% never called.
-        var from = new Dictionary<string, string>(); var claimed = new HashSet<string>();
+        var from = _obsFrom; var claimed = _obsClaimed;
         foreach (var kv in now) if (_last.TryGetValue(kv.Key, out var p) && p.Amount == kv.Value.Amount) { from[kv.Key] = kv.Key; claimed.Add(kv.Key); }
         foreach (var kv in now)
             if (!from.ContainsKey(kv.Key) && _last.TryGetValue(kv.Key, out var p) && !claimed.Contains(kv.Key) && p.Id == kv.Value.Id && p.Variation == kv.Value.Variation
@@ -384,27 +407,30 @@ public sealed class GearWatch
         foreach (var kv in now)
         {
             if (from.ContainsKey(kv.Key)) continue;
-            foreach (var p in _last.Values)
-                if (!claimed.Contains(p.Key) && p.Id == kv.Value.Id && p.Variation == kv.Value.Variation && p.Amount == kv.Value.Amount) { from[kv.Key] = p.Key; claimed.Add(p.Key); break; }
+            foreach (var pkv in _last)
+            {
+                var p = pkv.Value;
+                if (!claimed.Contains(pkv.Key) && p.Id == kv.Value.Id && p.Variation == kv.Value.Variation && p.Amount == kv.Value.Amount) { from[kv.Key] = pkv.Key; claimed.Add(pkv.Key); break; }
+            }
         }
         foreach (var kv in now) if (!from.ContainsKey(kv.Key) && _last.ContainsKey(kv.Key) && !claimed.Contains(kv.Key)) { from[kv.Key] = kv.Key; claimed.Add(kv.Key); }
-        var marks = new Dictionary<string, Mark>();
+        var marks = _obsMarks;
         foreach (var kv in now)
         {
             var g = kv.Value; var level = AIGearWear.Level(g);
             Mark m = null;
-            if (from.TryGetValue(g.Key, out string pk)) _marks.TryGetValue(pk, out m);
+            if (from.TryGetValue(kv.Key, out string pk)) _marks.TryGetValue(pk, out m);
             if (m == null) m = new Mark { Worn = level == WearLevel.Worn || level == WearLevel.Broken, Broken = level == WearLevel.Broken };   // first seen: silently
-            marks[g.Key] = m;
+            marks[kv.Key] = m;
             if (level != WearLevel.Worn && level != WearLevel.Broken) { m.Worn = false; m.Broken = false; m.Episode = 0; continue; }   // 30% or more: re-armed
             if (level == WearLevel.Broken && !m.Broken) { if (m.Episode == 0) m.Episode = ++_nextEpisode; m.Broken = true; m.Worn = true; Put(g, true, curSeq, m.Episode, nowUnix); }
             else if (level == WearLevel.Worn && !m.Worn) { if (m.Episode == 0) m.Episode = ++_nextEpisode; m.Worn = true; Put(g, false, curSeq, m.Episode, nowUnix); }
         }
         if (_suppressed.Count > 0)
         {
-            var movedTo = new Dictionary<string, string>();
+            var movedTo = _obsMovedTo;
             foreach (var kv in from) movedTo[kv.Value] = kv.Key;
-            var kept = new List<(GearItem item, bool broken, long detectedSeq, long episode, long detectedUnix)>(_suppressed.Count);
+            int kept = 0;
             for (int i = 0; i < _suppressed.Count; i++)
             {
                 var sp = _suppressed[i];
@@ -412,13 +438,16 @@ public sealed class GearWatch
                 var curLevel = AIGearWear.Level(cur);
                 if (curLevel != WearLevel.Worn && curLevel != WearLevel.Broken) continue;
                 long seq = cur.Slot == sp.item.Slot ? sp.detectedSeq : curSeq;
-                kept.Add((cur, sp.broken, seq, sp.episode, sp.detectedUnix));
+                _suppressed[kept++] = (cur, sp.broken, seq, sp.episode, sp.detectedUnix);
             }
-            _suppressed.Clear();
-            _suppressed.AddRange(kept);
+            _suppressed.RemoveRange(kept, _suppressed.Count - kept);
         }
-        _marks.Clear(); foreach (var kv in marks) _marks[kv.Key] = kv.Value;
+        _obsMarks = _marks;
+        _marks = marks;
+        _obsNow = _last;
         _last = now;
+        // Only the current snapshot belongs in the captured GearWatch state.
+        ClearObservationBuffers();
     }
     private void Put(GearItem g, bool broken, long detectedSeq, long episode, long nowUnix)
     {

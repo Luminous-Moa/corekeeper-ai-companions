@@ -349,9 +349,14 @@ public static partial class AIPlanner
     private static void StartCurrentStep(World server, Entity player, float now)
     {
         var st = S.Plan.Current; if (st == null) return;
-        var (outcome, bad) = PreparePlannedStep(server, player, now, ref st, restartCurrent: true);
-        if (outcome == StepStart.Handled) return;
-        if (outcome == StepStart.Rejected) { StepCannotStart(server, player, now, st, bad, false); return; }
+        bool skipCheck = S._sameUseHandoff;
+        S._sameUseHandoff = false;
+        if (!skipCheck)
+        {
+            var (outcome, bad) = PreparePlannedStep(server, player, now, ref st, restartCurrent: true);
+            if (outcome == StepStart.Handled) return;
+            if (outcome == StepStart.Rejected) { StepCannotStart(server, player, now, st, bad, false); return; }
+        }
         AIPlayerSpikeMod.Log($"PLAN {AIAgent.Cur.Name}: step {S.Plan.Index + 1}/{S.Plan.Count} '{st.Text}' starts (put in by code)");
         SetGoalFrom(server, player, st, st.GoalCount, S.Plan.Source);
         ApplyStepExtras(st);   // 채집 손 규칙 K1

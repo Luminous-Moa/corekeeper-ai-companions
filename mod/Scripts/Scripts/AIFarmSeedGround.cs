@@ -48,12 +48,18 @@ public static class AIFarmSeedGround
     /// with a farm plan the seed is no crop of — that the plan has no tile for it and how to ask for the plan made again
     /// (AIFarmGroundWords.OutOfPlan); else the tiles of those grounds a hoe step would till now (AIFarmGroundWords.Note; null: the hoe's
     /// list not known). "" when none is cut.</summary>
-    public static string Note(World w, Entity p, string itemKey, List<int2> empty, AIFarm.Snap snap)
+    internal static string Note(World w, Entity p, AIFarm.PlantGroundCuts cuts, AIFarm.Snap snap)
     {
-        var seed = SeedOf(itemKey);
-        if (seed == ObjectID.None || empty == null || empty.Count == 0) return "";
+        if (cuts == null || cuts.Groups.Count == 0) return "";
         var tr = new AITileReader(w);
-        var left = Cut(w, p, seed, empty, out var grounds, tr);
+        string text = "";
+        foreach (var group in cuts.Groups)
+            text += SeedNote(w, p, tr, group.seed, group.tiles, group.grounds, snap);
+        return text;
+    }
+
+    static string SeedNote(World w, Entity p, AITileReader tr, ObjectID seed, List<(int x, int y, string ground)> left, List<string> grounds, AIFarm.Snap snap)
+    {
         int n = left.Count;
         if (n == 0) return "";
         var cut = new Dictionary<string, int>(StringComparer.Ordinal);
@@ -66,14 +72,14 @@ public static class AIFarmSeedGround
     /// <summary>The plant step's words inside "범위 안 심을 빈 칸 0(…)" (Core AIFarmGroundWords.EmptyWords): the empty plots in view
     /// (emptyAll, else empty) with their ground, split by the step's range (inRange: its where and the goal's bound, the filter its record
     /// of the tiles left out uses); the range's tiles the seed does not grow on are told by Note, the ones outside by ground.</summary>
-    public static string EmptyWords(World w, Entity p, string itemKey, AIFarm.Snap snap, Func<int2, bool> inRange)
+    internal static string EmptyWords(World w, Entity p, string itemKey, AIFarm.Snap snap, AIFarm.PlantGroundCuts cuts, Func<int2, bool> inRange)
     {
         var all = snap.emptyAll ?? snap.empty;
         var seed = SeedOf(itemKey);
         var grounds = seed == ObjectID.None ? null : AIBasePlan.SeedGrounds(w, p, seed);
         var tr = new AITileReader(w);
         var list = all.ConvertAll(t => (t.x, t.y, ((Tileset)tr.Top(t).tileset).ToString()));
-        return AIFarmGroundWords.EmptyWords(list, (x, y) => inRange(new int2(x, y)), grounds, snap.seedsBag, mine => Note(w, p, itemKey, mine, snap));
+        return AIFarmGroundWords.EmptyWords(list, (x, y) => inRange(new int2(x, y)), grounds, snap.seedsBag, mine => Note(w, p, cuts?.Within(mine), snap));
     }
 
     // the tiles of these grounds a hoe step would till now (AIFarm.HoeTiles: the plan's tiles in view with a plan, else the base's farm

@@ -494,6 +494,7 @@ public class BreakSkill : AISkill
     {
         var em = server.EntityManager;
         if (!Alive(em, out float3 p, out _hp0)) { Status = SkillStatus.Failed; End = SkillEnd.TargetGone; Reason = "대상 물체가 없음"; return false; }
+        if (em.HasComponent<BoatCD>(_target)) { Status = SkillStatus.Failed; Reason = "보트는 하선 회수 단계에서만 타격 가능"; return false; }
         var limit = _fromRecoverGrave ? (FailureReasonFact?)null : AIGathering.ObjectLimitFact(server, player, _target, "BreakSkill.Start");
         if (limit.HasValue) { ObserveOnce("explicit-max", limit.Value.Text); Status = SkillStatus.Failed; SetFailure(limit.Value); return false; }
         _id = em.HasComponent<ObjectDataCD>(_target) ? em.GetComponentData<ObjectDataCD>(_target).objectID : ObjectID.None;
@@ -540,7 +541,7 @@ public class BreakSkill : AISkill
             if (AvoidFled)
             {
                 int2 graveTile = AIBody.TileOf(p);
-                _walk.ZonesOverride = () => TunnelSkill.MergeAvoidZones(AIWalkStep.AvoidZonesFor?.Invoke(), TunnelSkill.ExtraAvoidZonesNowFor(server, player, graveTile));
+                _walk.ZonesOverride = () => TunnelSkill.MergeAvoidZones(AIWalkStep.AvoidZonesFor?.Invoke(), TunnelSkill.ExtraAvoidZonesNowFor(server, player, graveTile, graveApproach: true));
             }
             AIBrain.WakeEscortLeadersForGraveOpen(AIAgent.Cur);
         }
@@ -725,6 +726,7 @@ public class BreakSkill : AISkill
         }
         if (inReach && !_walk.Active)
         {
+            if (_grave && AIBoat.IsRiding(server, player) && AIBoat.SpeedSq(server, player) > 9f) return BodyInput.Idle;
             if (_grave && meHazardous && !useSafeStand)
                 return Finish(SkillStatus.Cancelled, HazardStepSkill.NameContHazard + ": 위험 바닥 위라 무덤 열기 중단", SkillEnd.None);
             if (!meHazardous)
@@ -736,14 +738,14 @@ public class BreakSkill : AISkill
         }
         int2 walkTarget = useSafeStand ? SafeStand.Value : AIBody.TileOf(tp);
         float walkTol = useSafeStand ? 0.35f : 1.2f;
-        if (!_walk.Active) _walk.Start(server, player, walkTarget, walkTol, now);
+        if (!_walk.Active) _walk.Start(server, player, walkTarget, walkTol, now, boatMode: _grave && AIBoat.IsRiding(server, player));
         bool arriveNow = useSafeStand ? math.distance(me.xz, (float2)SafeStand.Value) <= 0.35f : inReach;
         var st = _walk.Step(server, player, now, out var walkIn, arriveNow: arriveNow, holdSlot: _slot, directOk: useSafeStand ? (Func<bool>)(() => !meHazardous) : () => true, directDir: face);
-        if (st == WalkStatus.Moving && AvoidFled && _walk.ThroughZones && TunnelSkill.WalkPathCrossesActiveFled(server, player, SafeStand ?? AIBody.TileOf(tp), _walk, now))
+        if (st == WalkStatus.Moving && AvoidFled && _walk.ThroughZones && TunnelSkill.WalkPathCrossesActiveFled(server, player, SafeStand ?? AIBody.TileOf(tp), _walk, now, graveApproach: true))
         {
             _walk.Stop();
             int2 graveTile = AIBody.TileOf(tp);
-            long sig = AITravelRules.AvoidZonesHash(TunnelSkill.ExtraAvoidZonesNowFor(server, player, graveTile));
+            long sig = AITravelRules.AvoidZonesHash(TunnelSkill.ExtraAvoidZonesNowFor(server, player, graveTile, graveApproach: true));
             AIBrain.InvalidateMoveFledRound(graveTile, guardCancelled: true, fledSig: sig, now: now);
             return Finish(SkillStatus.Cancelled, "위험 구역을 피해 가는 무덤 접근 경로가 막힘", SkillEnd.None);
         }

@@ -117,6 +117,10 @@
             "guid": "1d70dfbcd5534517896841e32b2891e7"
         },
         {
+            "path": "Scripts/Scripts/Core/AIWarpRules.cs",
+            "guid": "b0074355448e6b74fbb21ec1f4cf668e"
+        },
+        {
             "path": "Scripts/Scripts/Core/AIWallRisk.cs",
             "guid": "576f427987ae4f6e9e6a4a8b899a4788"
         },
@@ -425,6 +429,10 @@
             "guid": "5d1ec50e54a53882f3d22d75ebe0e261"
         },
         {
+            "path": "Scripts/Scripts/Core/AIPrecisionTactic.cs",
+            "guid": "b1ddcf961b6d23e45910eeb5ce38dcbf"
+        },
+        {
             "path": "Scripts/Scripts/Core/AIPotUse.cs",
             "guid": "94ef7483eda44551a8c5e46a2abcaaab"
         },
@@ -709,6 +717,10 @@
             "guid": "3f92d6b47e184c5391a850d26c49e7a2"
         },
         {
+            "path": "Scripts/Scripts/Core/AIHotbarPin.cs",
+            "guid": "222cd60a47b656346b235da42ee28a95"
+        },
+        {
             "path": "Scripts/Scripts/Core/AIHostUse.cs",
             "guid": "7b3e9c41d25a4f8e9a6c0d2e1f4b5a37"
         },
@@ -731,6 +743,10 @@
         {
             "path": "Scripts/Scripts/Core/AIHomeMap.cs",
             "guid": "26b7d844526b4b4083823ea65a30b126"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIHoeFloorRules.cs",
+            "guid": "7c4e29a8f1034d6b8e5a92c1d3074f12"
         },
         {
             "path": "Scripts/Scripts/Core/AIHeldChoice.cs",
@@ -1245,6 +1261,14 @@
             "guid": "e47a960dea4d45f59fb701dac915bf8f"
         },
         {
+            "path": "Scripts/Scripts/Core/AIBoatSearch.cs",
+            "guid": "9df609f3fc364b25aea7ca44e7b7c092"
+        },
+        {
+            "path": "Scripts/Scripts/Core/AIBoatRules.cs",
+            "guid": "ad3efc6423ec4b5d91a2f4fe6dcf89df"
+        },
+        {
             "path": "Scripts/Scripts/Core/AIBlockCarry.cs",
             "guid": "375c06e5a89242afbdc29e9859462e4a"
         },
@@ -1517,6 +1541,10 @@
             "guid": "33584ce575804c668806fb50b6590141"
         },
         {
+            "path": "Scripts/Scripts/AIWarp.cs",
+            "guid": "e9f824eb000ad354aad6d36b4a86b99a"
+        },
+        {
             "path": "Scripts/Scripts/AIWalkStep.cs",
             "guid": "d3aab36e368d45d3ba28eedcb287bc47"
         },
@@ -1705,6 +1733,10 @@
             "guid": "b83d5f0a17c94e62a5f08d3c6e1b9a74"
         },
         {
+            "path": "Scripts/Scripts/AIPrecisionTacticClient.cs",
+            "guid": "498850bbeb450ae46b331dcb40b80f4d"
+        },
+        {
             "path": "Scripts/Scripts/AIPlayerSpikePatches.cs",
             "guid": "8979c2c400a14a24bb81450de2cbdc4f"
         },
@@ -1765,6 +1797,10 @@
             "guid": "99d65f22873520bf3cc2ded2c50a03ab"
         },
         {
+            "path": "Scripts/Scripts/AIPlanner.PrecisionTactic.cs",
+            "guid": "107ca241c6d23494eab70820e97b9e7c"
+        },
+        {
             "path": "Scripts/Scripts/AIPlanner.PlanShort.cs",
             "guid": "3b7f92c1e6a448d2a51b8f0c3e9d6a42"
         },
@@ -1787,6 +1823,10 @@
         {
             "path": "Scripts/Scripts/AIPlanner.ItemReceived.cs",
             "guid": "791c4b6e62104e1d97b38b95d4a5e050"
+        },
+        {
+            "path": "Scripts/Scripts/AIPlanner.HotbarPin.cs",
+            "guid": "48b64e512910a2a4395776c8b52ffeb9"
         },
         {
             "path": "Scripts/Scripts/AIPlanner.GravePickup.cs",
@@ -2025,12 +2065,20 @@
             "guid": "8c4e71a92b534d08a6f193c40e27b851"
         },
         {
+            "path": "Scripts/Scripts/AIHotbarPinGame.cs",
+            "guid": "77764cbf06134fe42a85e1f1738bac3e"
+        },
+        {
             "path": "Scripts/Scripts/AIHomePath.cs",
             "guid": "b759906bc7f64f35b3477fcd81a9d6cd"
         },
         {
             "path": "Scripts/Scripts/AIHomeCost.cs",
             "guid": "e82632fc2a254753b193b7b7b7df6e61"
+        },
+        {
+            "path": "Scripts/Scripts/AIHoeFloor.cs",
+            "guid": "4b9d13e7a5204c8fb21690d4e83a17c5"
         },
         {
             "path": "Scripts/Scripts/AIHazardStepSkill.cs",
@@ -2293,6 +2341,10 @@
             "guid": "79b114a540b39d1e69e1641695c802a3"
         },
         {
+            "path": "Scripts/Scripts/AICombatScriptSkill.BossHoe.cs",
+            "guid": "350a22e3a23644928191999e649ab2dc"
+        },
+        {
             "path": "Scripts/Scripts/AICombatScriptSkill.Boss.cs",
             "guid": "6ba8fafdbe1bae540b0c241fcde7a3b7"
         },
@@ -2315,6 +2367,10 @@
         {
             "path": "Scripts/Scripts/AICombat.cs",
             "guid": "2985dbe44161eed44bf2e5a9429c46c4"
+        },
+        {
+            "path": "Scripts/Scripts/AIClearFloor.cs",
+            "guid": "9f2a60c4d18e47b3a50e83f6c21d4b9a"
         },
         {
             "path": "Scripts/Scripts/AIChoiceFactory.cs",
@@ -2519,6 +2575,10 @@
         {
             "path": "Scripts/Scripts/AIBody.Commands.cs",
             "guid": "e1884a72b65b46d9a5c69c806a205311"
+        },
+        {
+            "path": "Scripts/Scripts/AIBoat.cs",
+            "guid": "5ce1cc3f10754de385cdd69e31a3f97a"
         },
         {
             "path": "Scripts/Scripts/AIBed.cs",

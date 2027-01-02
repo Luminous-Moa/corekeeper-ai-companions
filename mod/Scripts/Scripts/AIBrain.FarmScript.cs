@@ -53,8 +53,10 @@ public static partial class AIBrain
         public string TransientBlockedWhy = "";
         public string SelectedPlantSeed = "";
         public int EligibleCount;
+        public List<int2> PlantCandidates;
         public List<int2> HeldTiles = new List<int2>();
         public List<int2> RootLeftTiles = new List<int2>();
+        public AIFarm.PlantGroundCuts GroundCuts;
         public List<int2> InViewPlotsToNote = new List<int2>();
         // InViewPlotsToNote without the plots that have work in this build (FarmWorkTiles)
         public List<int2> InViewIdlePlots = new List<int2>();
@@ -315,6 +317,13 @@ public static partial class AIBrain
             && string.Equals(run.ApproachHandbackPartialKey, targetKey, StringComparison.Ordinal);
 
         bool ok = AIFarm.GoOptionEx(server, player, me, at, what, why, curKey, ref searchBudget, out walk, out running, out budgetExhausted, designated, bypassPlanNone: handbackPartial);
+        if (ok && !running && canApproach && !exhausted && AIWarpRuntime.HasAdvantageousWarp(server, player, at, blocked: false))
+        {
+            walk = null;
+            RegisterFarmApproachCandidate(box, role, at, what, designated, targetKey, "워프 경유");
+            approachDeferred = true;
+            return false;
+        }
         if (running && handbackPartial)
             run.ApproachHandbackPartialKey = "";
         if (running && box != null) box.AnyWalking = true;
@@ -693,21 +702,24 @@ public static partial class AIBrain
                 var pReq = string.IsNullOrEmpty(mode) ? SubReq(request, "plant") : request;
                 if (mode == "plant")
                 {
-                    AIFarm.EligibleForScript(server, player, o.pos, pReq, snap, out var pHeld);
-                    box.HeldTiles = pHeld;
-                    box.EligibleCount = AIFarm.EligibleCountForSeed(server, player, o.pos, pReq, snap, goalItem);
+                    box.PlantCandidates = AIFarm.EligibleTilesForSeed(server, player, o.pos, pReq, snap, goalItem, false, out _, out box.HeldTiles);
+                    box.EligibleCount = box.PlantCandidates.Count;
                 }
 
                 var rawChestSeeds = AIFarmSeedFetch.CountedChestSeeds(server, planOnly: box.FarmPlanExists);
                 var demand = new FarmSeedDemand { Limit = mode == "plant" && Goal.count > 0 ? AILife.Remaining(pReq) : 0 };
-                if (snap.plan != null) demand.TillShared.UnionWith(snap.plan.TillShared);
+                if (snap.plan != null)
+                {
+                    demand.TillShared.UnionWith(snap.plan.TillShared);
+                    demand.TillSharedTiles = AIFarm.PlanTillSharedTiles(pReq, snap);
+                }
                 var asked = new HashSet<string>(StringComparer.Ordinal);
                 void AskSeed(string seedKey)
                 {
                     string seed = FarmSeedSelect.BaseSeedId(seedKey);
                     if (string.IsNullOrEmpty(seed) || !asked.Add(seed)) return;
                     bool excludePeerAll = !designated && string.IsNullOrEmpty(mode);
-                    var tiles = AIFarm.EligibleTilesForSeed(server, player, o.pos, pReq, snap, seed, excludePeerAll, out bool peerAll);
+                    var tiles = AIFarm.EligibleTilesForSeed(server, player, o.pos, pReq, snap, seed, excludePeerAll, out bool peerAll, out _);
                     foreach (var t in tiles) demand.AddTile(seed, t.x, t.y);
                     if (peerAll) box.PeerClaimedDeferred = true;
                     foreach (var t in AIFarm.PlanEmptyOutForSeed(pReq, snap, seed)) demand.AddTile(seed, t.x, t.y);
@@ -1492,7 +1504,7 @@ public static partial class AIBrain
     {
         bool hoe, can; bool auto = mode == "";
         if (f.EmptyCode == "nocan") { hoe = false; can = !box.HasCan; }
-        else if (f.EmptyCode == "tool") { hoe = !box.HasHoe && mode == "hoe"; can = !box.HasCan && mode == "water"; }
+        else if (f.EmptyCode == "tool") { hoe = !box.HasHoe && mode == "hoe" && box.EligibleCount > 0; can = !box.HasCan && mode == "water"; }
         else if (auto && !string.IsNullOrEmpty(f.StallWhy)) { hoe = !box.HasHoe && snap.Want > 0; can = !box.HasCan && (snap.dry.Count > 0 || snap.bare.Count > 0 || snap.SeedsAvail); }
         else return;
         string words = "";
@@ -1660,12 +1672,12 @@ public static partial class AIBrain
             }
             if (!string.IsNullOrEmpty(mode))
             {
-                AIFarm.ReadEmptyFactsForScript(server, player, o.pos, request, snap, box.EligibleCount, box.HeldTiles, settledPlantSeed,
-                    out string eCode, out string eWhy, out string eActKey, out int gCut, out int rLeft, out int notDone, out var rootLeftTiles);
+                AIFarm.ReadEmptyFactsForScript(server, player, o.pos, request, snap, box.EligibleCount, box.PlantCandidates, box.HeldTiles, settledPlantSeed, f.NeedToolItems,
+                    out string eCode, out string eWhy, out box.GroundCuts, out int rLeft, out int notDone, out var rootLeftTiles);
                 f.EmptyCode = eCode;
                 f.EmptyWhy = eWhy;
-                f.EmptyActKey = eActKey;
-                f.GroundCutCount = gCut;
+                f.GroundCutCount = box.GroundCuts?.Tiles.Count ?? 0;
+                if (f.GroundCutCount > 0) f.SelectedPlantSeed = box.GroundCuts.Groups[0].seed.ToString();
                 f.RootLeftCount = rLeft;
                 f.NotDoneCount = notDone;
                 box.RootLeftTiles = rootLeftTiles;
@@ -1790,8 +1802,8 @@ public static partial class AIBrain
             if (effReq.Mode == "plant" && string.IsNullOrEmpty(effReq.Item) && f != null && !string.IsNullOrEmpty(f.SelectedPlantSeed))
                 effReq.Item = f.SelectedPlantSeed;
             if (d.WriteEmptyAct && box?.Snap != null)
-                AIFarm.RecordEmptyActNow(server, player, effReq, box.Snap, box.ObsPos, d.EmptyActCode, d.BlockedWhy, f?.EmptyActKey ?? "");
-            AIFarm.RecordAreaVerdictForScript(server, player, Goal, effReq, box?.Snap, box?.HeldTiles, box?.RootLeftTiles, d.BlockedWhy);
+                AIFarm.RecordEmptyActNow(server, player, effReq, box.Snap, box.ObsPos, d.EmptyActCode, d.BlockedWhy, box.GroundCuts);
+            AIFarm.RecordAreaVerdictForScript(server, player, Goal, effReq, box?.Snap, box?.HeldTiles, box?.RootLeftTiles, d.BlockedWhy, box?.GroundCuts);
             FarmScriptStats(run, now, "end");
             AIGoals.EndGoal(server, player, now, AIGoals.EndIn(StepPath.Finished, d.BlockedWhy, ExpRun.ProgramCompletedWhy), EndOrder.ClearStopReport, "농사 규칙: 안 된 칸 남음(" + d.BlockedWhy + ")");
             return;
@@ -1826,7 +1838,7 @@ public static partial class AIBrain
                 var effReq = box.Request != null ? box.Request.Copy() : AILife.ForGoal(Goal);
                 if (effReq.Mode == "plant" && string.IsNullOrEmpty(effReq.Item) && f != null && !string.IsNullOrEmpty(f.SelectedPlantSeed))
                     effReq.Item = f.SelectedPlantSeed;
-                AIFarm.RecordEmptyActNow(server, player, effReq, box.Snap, box.ObsPos, d.EmptyActCode, d.BlockedWhy, f?.EmptyActKey ?? "");
+                AIFarm.RecordEmptyActNow(server, player, effReq, box.Snap, box.ObsPos, d.EmptyActCode, d.BlockedWhy, box.GroundCuts);
             }
             string shortItem = d.RelatedItems != null && d.RelatedItems.Count > 0 ? d.RelatedItems[0] : (Goal.item != ObjectID.None ? Goal.item.ToString() : "");
             int againN = AIPlanner.BlockedAgain(shortItem, now);

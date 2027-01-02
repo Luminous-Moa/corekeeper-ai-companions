@@ -10,7 +10,7 @@
 //              a shot only when the shot's slow-down keeps every threat out of its danger (KiteShotOk); a FAST one inside its band: stand,
 //              shoot and dodge (walking cannot open the gap); the mode is held ModeHold at least
 //   3. stand   all outside their bands: shoot when every threat's gate is open (ShotGateOk — the R1 gate of each), else bait
-//   cornered  AwayDir finds no way while a threat is near for ManyCornerSeconds → the melee weapon (the skill's ToMelee "many-corner");
+//   cornered  AwayDir finds no way under melee pressure for ManyCornerSeconds → the melee weapon (the skill's ToMelee "many-corner");
 //              back to the ranged one when the way away is open ReopenRun for ManyReopenSeconds (ManyReopen)
 // Target: the line open first, a charging kind outside its window last, the fewest shots left, the nearest; held ManyHoldSeconds.
 // With no ranged weapon (⑥m) the frame starts in melee (InMelee, ArmOk false: no way back to a shot); with no melee weapon either the
@@ -28,6 +28,7 @@ public struct ManyThreat
 {
     public int Id; public string Name;
     public ManyKind Kind;
+    public bool NoMelee;         // known to lack a melee, jump, charge or contact attack
     public float X, Y, Dist;
     public float Zone;           // the circle its attack reaches (melee / shooter: the melee zone; jump: its start range; charge: KeepChargeMin)
     public float Danger;         // the kite shot's danger distance (design 3.3: melee Zone, jump J.Range, charge KeepShotMinTiles, shooter Zone)
@@ -109,7 +110,7 @@ public sealed class ManyMemory
     public ManyMode Mode = ManyMode.Stand; public float ModeAt = -99f;
     public int TargetId = -1; public float TargetAt = -99f;
     public float CornerSince = -1f, ReopenSince = -1f, DodgeTrapSince = -1f; public int DodgeChain;
-    public float KiteRefAt = -1f, KiteRefDist;   // impl (CSM corner pocket): the kite's gain clock — the nearest near threat's distance when it last grew KiteGain
+    public float KiteRefAt = -1f, KiteRefDist;   // gain clock and reference distance for nearby melee pressure
     // 재검수 2 중요 1: a walk asked for that does not move — since when (-1 not walking), from where; Stuck: ManyStuckSeconds under ManyStuckTiles
     public float WalkSince = -1f, WalkFromX, WalkFromY, StuckAt = -1f, MeleeWalkSince = -1f, MeleeFromX, MeleeFromY; public bool LastMoved, Stuck; public int StuckFrames;
     public float MeleeOkAt = -1f;   // HEAD 결정 D3: the last melee frame whose strict window ('every other quiet') was open (-1 not in melee)
@@ -182,6 +183,15 @@ public static class AICombatMany
 {
     static readonly System.Globalization.CultureInfo Inv = System.Globalization.CultureInfo.InvariantCulture;
 
+    public static bool IsNoMelee(bool known, bool melee, bool meleeDisabled, bool jump, bool charge, bool touch)
+        => known && (!melee || meleeDisabled) && !jump && !charge && !touch;
+
+    public static bool IsNoMelee(in CombatThreatInfo t)
+        => IsNoMelee(t.Known, t.Melee, t.MeleeDisabled, t.Jump, t.Charge, t.Touch);
+
+    public static bool CornerMeleePressure(in ManyThreat t)
+        => t.Kind != ManyKind.Unknown && !t.NoMelee && (t.Kind != ManyKind.Shooter || t.Dist <= t.Zone);
+
     // design 3.1: the band of one threat — AICombatFire.KeepMin of its kind + KiteSafe (a straight shooter by its melee zone)
     public static float ManyBand(ManyKind k, float zone, float jumpRange, CombatScriptParams P)
     {
@@ -216,7 +226,7 @@ public static class AICombatMany
         return next - Math.Max(0f, shotLeft) >= gate;
     }
 
-    // Shot gate for non-melee ranged-only GuessShot threats: open unless currently winding up at me.
+    // Foes without melee block a shot only while winding up at me.
     public static bool GuessShotGateOk(RangePhase phase, bool notTargetingMe)
         => notTargetingMe || phase != RangePhase.Windup;
 
@@ -721,11 +731,16 @@ public static class AICombatMany
         o.Stuck = m.Stuck; if (m.Stuck) m.StuckFrames++;
         o.CornerWhy = "";
         o.BandMin = float.MaxValue;
+        int cornerNearN = 0;
+        float nearestCorner = float.MaxValue, nd = float.MaxValue;
         for (int k = 0; k < t.Count; k++)
         {
             if (!m.Foes.TryGetValue(t[k].Id, out var f)) continue;
             if (t[k].Kind != ManyKind.Unknown) o.BandMin = Math.Min(o.BandMin, t[k].Dist - t[k].Band);
             if (f.Near) { o.NearN++; if (f.Fast && t[k].Kind != ManyKind.Unknown) o.FastN++; }
+            if (!CornerMeleePressure(t[k])) continue;
+            nearestCorner = Math.Min(nearestCorner, t[k].Dist);
+            if (f.Near) { cornerNearN++; nd = Math.Min(nd, t[k].Dist); }
         }
         int tg = PickTarget(t, m, i.Now, i.InMelee, P);
         o.TargetId = tg >= 0 ? t[tg].Id : -1;
@@ -760,12 +775,11 @@ public static class AICombatMany
             if (i.InMelee) { o.MeleeStrikeOk = false; m.DodgeTrapSince = -1f; }
             else
             {
+                if (cornerNearN == 0) { m.CornerSince = -1f; m.KiteRefAt = -1f; }
                 bool dodgeShortWay = bestRun < P.ManyShortWay - 1e-3f;
                 bool hardTrap = (apick == "none" || m.Stuck) && (hazardN >= 2 || m.DodgeChain >= 2);
                 bool shortTrap = dodgeShortWay && m.DodgeChain >= 2;
-                float nearest = float.MaxValue;
-                for (int k = 0; k < t.Count; k++) if (t[k].Kind != ManyKind.Unknown) nearest = Math.Min(nearest, t[k].Dist);
-                bool trapNow = o.NearN >= 2 && (hardTrap || shortTrap) && nearest <= P.SwingReach - P.ApproachInside;
+                bool trapNow = o.NearN >= 2 && cornerNearN > 0 && (hardTrap || shortTrap) && nearestCorner <= P.SwingReach - P.ApproachInside;
                 if (trapNow)
                 {
                     if (m.DodgeTrapSince < 0f) m.DodgeTrapSince = i.Now;
@@ -902,29 +916,27 @@ public static class AICombatMany
             }
         }
         o.Mode = m.Mode;
-        // the corner (design 3.5): no way away while a threat is near, ManyCornerSeconds
+        // A blocked kite stands and shoots. Only nearby melee pressure starts the corner clock.
         // HEAD 결정 D3 (짧은 굴): every way that does not go deeper is shorter than ManyShortWay — no place to fall back to, as no way at all
         bool shortWay = bestRun < P.ManyShortWay - 1e-3f;
-        bool noWay = (apick == "none" || shortWay || m.Stuck) && o.NearN > 0;
-        if (noWay) { if (m.CornerSince < 0f) m.CornerSince = i.Now; } else m.CornerSince = -1f;
-        // impl (CSM 'corner' scene, design 3.5 extended): a narrow pocket always has a short way north or south — the walk zigzags in place and
-        // AwayDir never says none. Kiting with a near threat whose distance has not grown KiteGain in KiteNoGainSeconds is cornered too.
+        bool blocked = apick == "none" || shortWay || m.Stuck;
+        bool noWay = blocked && o.NearN > 0;
+        bool cornerBlocked = blocked && cornerNearN > 0;
+        if (cornerBlocked) { if (m.CornerSince < 0f) m.CornerSince = i.Now; } else m.CornerSince = -1f;
+        // In a narrow pocket the kite can keep moving without gaining distance from melee threats inside the band.
         bool noGain = false;
-        if (o.Mode == ManyMode.Kite && o.NearN > 0)
+        if (o.Mode == ManyMode.Kite && cornerNearN > 0)
         {
-            float nd = float.MaxValue;
-            for (int k = 0; k < t.Count; k++) if (t[k].Kind != ManyKind.Unknown && m.Foes.TryGetValue(t[k].Id, out var f) && f.Near) nd = Math.Min(nd, t[k].Dist);
             if (m.KiteRefAt < 0f || nd >= m.KiteRefDist + P.KiteGain) { m.KiteRefAt = i.Now; m.KiteRefDist = nd; }
             else if (nd < m.KiteRefDist) m.KiteRefDist = nd;
             noGain = bestRun < P.ReopenRun - 1e-3f && i.Now - m.KiteRefAt >= P.KiteNoGainSeconds - 1e-4f;   // only where every way away is short (검수 1 중요 2: the longest, not the one picked)
         }
         else m.KiteRefAt = -1f;
-        if (noGain || noWay && i.Now - m.CornerSince >= P.ManyCornerSeconds - 1e-4f)
+        if (noGain || cornerBlocked && i.Now - m.CornerSince >= P.ManyCornerSeconds - 1e-4f)
         {
             o.Mode = ManyMode.Cornered; o.CornerWhy = m.Stuck ? "stuck" : apick == "none" ? "none" : shortWay ? "shortWay" : "noGain";
-            // HEAD 결정 (b58d4956 뒤): a body that cannot walk switches only when a threat is within the sword's reach — else the bow stays (it shoots where it stands)
-            float nearest = float.MaxValue; for (int k = 0; k < t.Count; k++) if (t[k].Kind != ManyKind.Unknown) nearest = Math.Min(nearest, t[k].Dist);
-            bool reach = !m.Stuck || nearest <= P.SwingReach - P.ApproachInside;   // the melee body strikes from ApproachInside within its reach
+            // When stuck, switch only if the sword can reach a melee threat.
+            bool reach = !m.Stuck || nearestCorner <= P.SwingReach - P.ApproachInside;   // the melee body strikes from ApproachInside within its reach
             if (!reach) o.CornerWhy += ":noReach";
             if (i.HasMelee && !i.NoStrike && !i.NoCornerMelee && reach) { o.ToMelee = true; m.Cornered++; m.CornerSince = -1f; m.KiteRefAt = -1f; m.ReopenSince = -1f; m.LineSpotOn = false; m.LastMoved = false; m.Stuck = false; m.WalkSince = -1f; return o; }
             noWay = true;   // no melee weapon: shoot where it stands (no zigzag)
@@ -948,7 +960,7 @@ public static class AICombatMany
                 if (OrbitDir(i.MeX, i.MeY, t, i.G, P, m, i.Now, i.WalkEff, wbx, wby, out float ox, out float oy, out int kind, out float odeg, out float oroom, ref fr))
                 {
                     kx = ox; ky = oy; o.WayDeg = odeg;
-                    if (oroom >= P.OrbitRoomOk) m.KiteRefAt = i.Now;   // 중요 2: an orbit way with room at its end is no 'no gain' (the orbit does not mean to open the gap)
+                    if (m.KiteRefAt >= 0f && oroom >= P.OrbitRoomOk) m.KiteRefAt = i.Now;   // an orbit with room resets an active no-gain clock
                 }
                 o.WayKind = kind; o.FreeRuns = fr;
             }

@@ -55,7 +55,9 @@ internal static class AICombatChoices
         }
         catch (Exception e) { AIPlayerSpikeMod.LogError("combat mode: foe death read failed", e); }
         bool allKilled = AICombatMode.AllKilled(s.Foes.Count, s.Killed.Count);
+        bool wasOn = s.On;
         var ev = AICombatMode.Step(ref s.On, ref s.Last, threat, hurt, now, allKilled);
+        if (wasOn != s.On) AIPrecisionTacticRuntime.CombatModeChanged?.Invoke(s.On);
         AIInventory.SetCombat(s.On);
         if (ev == CombatModeEvent.ExitedAllKilled)
         {
@@ -86,6 +88,7 @@ internal static class AICombatChoices
     {
         if (!S.On) return;
         S.On = false;
+        AIPrecisionTacticRuntime.CombatModeChanged?.Invoke(false);
         AIInventory.SetCombat(false);
         AIPlayerSpikeMod.Log($"COMBAT MODE #{S.N} exit ({why})");
     }

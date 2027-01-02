@@ -26,6 +26,8 @@ public static partial class AIBrain
             catch (Exception e) { AIPlayerSpikeMod.LogError("brain: extra goals for walls failed", e); }
             Func<int2, ObjectID, bool> placedWall = null;
             try { placedWall = AIWayLayer.PlacedWallCloser(server, player); } catch { }
+            bool riding = AIBoat.IsRiding(server, player);
+            var boatTile = AIBody.TileOf(o.pos);
             foreach (var w in o.wallTiles)
             {
                 if (!AIWallData.TryGet(server, w.tileset, out int hp, out int red, out ObjectID obj)) continue;
@@ -43,7 +45,9 @@ public static partial class AIBrain
                         blocks.Add($"보이는 목표 품목 벽 {obj}{(ore != ObjectID.None ? "+" + ore : "")} ({w.p.x},{w.p.y}): {AIMapWhy.ImmuneWallReason}");
                     continue;
                 }
-                if (!StandReachable(w.p))
+                bool shore = riding && math.abs(w.p.x - boatTile.x) + math.abs(w.p.y - boatTile.y) == 1
+                    && AIBoat.IsNavigableWaterTile(tr, boatTile);
+                if (riding ? !shore : !StandReachable(w.p))
                 {
                     bool extraObj = extraWall.Contains(obj.ToString());
                     bool extraOre = ore != ObjectID.None && extraWall.Contains(ore.ToString());
@@ -91,10 +95,18 @@ public static partial class AIBrain
         private void CompleteRoute(DeferredRoute route, TunnelPlan plan, string why)
         {
             string k = route.Key, label = route.Label; var p = route.Target;
+            if (Goal.kind == GoalKind.Gather && (route.Main || route.Remembered && route.Ore.ore == wantedFirst)
+                && AITunnel.LastBlockKind == AITunnelSearch.PlanBlockKind.SeaNeedsBoat)
+            {
+                AIBoat.NoteBlock(p);
+                plan = null;
+            }
             if (route.Remembered)
             {
                 var o = route.Ore;
-                if (plan == null) { blocks.Add($"기억한 광석 ({p.x},{p.y}): {why}"); if (gatherOre && o.ore == wantedFirst && why.Contains("도구 부족") && AITunnel.LastToolShortRed > 0) toolRed = MinRed(toolRed, AITunnel.LastToolShortRed); return; }
+                bool warpApproachCandidate = AIFieldChoices.StepGathers(Goal.kind) && route.Goal
+                    && AIWarpRuntime.HasAdvantageousWarp(server, player, p, plan, plan == null);
+                if (plan == null && !warpApproachCandidate) { blocks.Add($"기억한 광석 ({p.x},{p.y}): {why}"); if (gatherOre && o.ore == wantedFirst && why.Contains("도구 부족") && AITunnel.LastToolShortRed > 0) toolRed = MinRed(toolRed, AITunnel.LastToolShortRed); return; }
                 lRemember.Add(new AICandidate { kind = "dig", key = k, tile = p, digWall = true, targetLabel = label, itemId = o.ore, progress = gatherOre && wanted.Contains(o.ore),
                     seenAgo = AIMemory.Ago(o.seenUnix) });
                 return;
@@ -120,6 +132,7 @@ public static partial class AIBrain
                     foreach (var e in ents)
                     {
                         if (e == player || em0.HasComponent<PlayerGhost>(e) || em0.HasComponent<EnemyCD>(e) || em0.HasComponent<TileCD>(e) || em0.HasComponent<PickUpItemCD>(e)) continue;
+                        if (em0.HasComponent<BoatCD>(e)) continue;
                         bool isGrave = em0.HasComponent<PlayerGraveCD>(e);
                         // 모드성능2 R1 P2 (design-2.md 3-①): the view first — every test below is a read joined by "and", so one out of
                         // view is left out as before, without its drop text, name test and food facts (a world scan of strings)
@@ -210,9 +223,9 @@ public static partial class AIBrain
                             else
                             {
                                 if (pl != null && pl.walls.Count == 0 && openComplete) { doorBreak = true; break; }
-                                if (pl == null || pl.walls.Count == 0 || BreaksBesideOpenWay(server, player, s, pl)) continue;
+                                if (pl == null || !pl.usesBoat && pl.walls.Count == 0 || BreaksBesideOpenWay(server, player, s, pl)) continue;
                             }
-                            if (pl == null || pl.walls.Count == 0) continue;
+                            if (pl == null || !pl.usesBoat && pl.walls.Count == 0) continue;
                             bool standable = !tr.HasWall(s, out _, out _, out _) && tr.Walkable(s) && (objB == null || !objB.Contains(s));
                             if (plan == null || (standable && !bestStandable) || (standable == bestStandable && pl.walls.Count < plan.walls.Count))
                             {
@@ -264,6 +277,74 @@ public static partial class AIBrain
             }
         }
 
+        public void NaturalFloors()
+        {
+            if (o.naturalFloorTiles == null || o.naturalFloorTiles.Count == 0) return;
+            var map = AIHoeFloor.ReadTileMap(server);
+            bool hasHoe = AIHoeFloor.BestHoe(server, player, out _, out _, out int maxSize, out bool resizable);
+            var floors = new List<(float d, int2 p, TileType type, int tileset, ObjectID obj)>(o.naturalFloorTiles.Count);
+            for (int i = 0; i < o.naturalFloorTiles.Count; i++)
+            {
+                var nf = o.naturalFloorTiles[i];
+                if (nf.immune) continue;
+                if (!AIHoeFloor.TryNaturalFloorObject(server, nf.type, nf.tileset, out ObjectID obj, map)) continue;
+                floors.Add((math.distance(o.pos.xz, (float2)nf.p), nf.p, nf.type, nf.tileset, obj));
+            }
+            if (floors.Count == 0) return;
+            floors.Sort((a, b) => a.d.CompareTo(b.d));
+
+            AIHoeFloor.HoeRegion region = null;
+            if (hasHoe)
+            {
+                int2 minT = floors[0].p, maxT = floors[0].p;
+                for (int i = 1; i < floors.Count; i++) { minT = math.min(minT, floors[i].p); maxT = math.max(maxT, floors[i].p); }
+                region = AIHoeFloor.ReadRegion(server, player, minT, maxT, maxSize);
+            }
+
+            bool notedMissingHoe = false;
+            for (int i = 0; i < floors.Count; i++)
+            {
+                var f = floors[i];
+                bool isMatch = gatherOre && wanted.Contains(f.obj);
+                if (isMatch && !hasHoe)
+                {
+                    hoeShort = true;
+                    if (!notedMissingHoe) { notedMissingHoe = true; blocks.Add("자연 바닥 채집: 괭이 없음"); }
+                }
+                string k = $"hoe_tile:{f.p.x},{f.p.y}";
+                if (k == curKey) continue;
+                bool canReach = Reachable(f.p) || StandReachable(f.p) || DoorReachable(f.p);
+                bool workable = !hasHoe;
+                if (hasHoe && canReach)
+                {
+                    var choice = AIHoeFloor.ChooseAt(region, f.p, maxSize, resizable, new HoeFloorPressCtx { FilterItemId = (int)f.obj, MaxGain = -1, InArea = null });
+                    workable = choice.Found;
+                }
+                if (canReach && workable)
+                {
+                    var cand = new AICandidate
+                    {
+                        kind = "hoe_tile",
+                        key = k,
+                        tile = f.p,
+                        itemId = f.obj,
+                        itemCount = 1,
+                        tileType = (int)f.type,
+                        tileset = f.tileset,
+                        progress = isMatch && hasHoe,
+                        toolShort = !hasHoe,
+                        targetLabel = f.obj.ToString(),
+                        gives = new List<ObjectID> { f.obj },
+                    };
+                    (isMatch ? lMine : lOther).Add(cand);
+                }
+                else
+                {
+                    query.Add(k, "gather", f.obj.ToString(), f.p.x, f.p.y, f.obj.ToString(), null, "hoe_tile", new[] { f.obj.ToString() }, !hasHoe);
+                }
+            }
+        }
+
         public IEnumerable<int> RememberedOresSteps()
         {
             // Every ore in this character's own memory remains a choice; goal matching only marks progress.
@@ -294,12 +375,14 @@ public static partial class AIBrain
                     bool goalOre = wanted.Contains(r.o.ore) || extraItems.Contains(words.Item);
                     // review 작은 것 4 (2026-11-08): direct routes only for a gather / craft step (follow, explore and others keep
                     // remembered ores in the list), and one per vein: an ore next to one already made direct is the same walk
+                    route.Goal = goalOre;
                     bool stepUsesOres = AIFieldChoices.StepGathers(Goal.kind);   // D6: a smelt put short of ore too
                     int vein = veins[oi];
                     bool veinTaken = veinDone.Contains(vein);
                     // 채집 스크립트 (실기 1 B1): while the script decides, an ore whose way was not found from about here (or a far walk's
                     // stop) is not tried again (the tries go to the next ones) — the member's failure memory (AIWayLayer.Memory)
-                    if (stepUsesOres && goalOre && !veinTaken && direct < DirectGoalOres && attempts < DirectGoalOres * 2 + moreAttempts && !(AIBrain.GatherScriptInCharge && AIWayLayer.Memory.PlanNoneOut(r.p, alsoTrip: true)))
+                    if (stepUsesOres && goalOre && !veinTaken && direct < DirectGoalOres && attempts < DirectGoalOres * 2 + moreAttempts && (!(AIBrain.GatherScriptInCharge && AIWayLayer.Memory.PlanNoneOut(r.p, alsoTrip: true))
+                        || AIWarpRuntime.HasAdvantageousWarp(server, player, r.p, true)))
                     {
                         attempts++;
                         foreach (var step in PreparePlan(server, player, r.p)) yield return step;
@@ -321,6 +404,7 @@ public static partial class AIBrain
         {
             // Keep every observed executable pickup, including distinct walled-in targets.
             foodPicks = new HashSet<AICandidate>();   // hunger food on the ground while the bag has none
+            bool riding = AIBoat.IsRiding(server, player);
             var giveObs = server.GetExistingSystemManaged<InventoryDeliverySourceObservationSystem>();
             for (int i = 0; i < o.items.Count; i++)
             {
@@ -338,7 +422,7 @@ public static partial class AIBrain
                     if (!blocks.Exists(b => b.StartsWith("떨어진 물건 줍기"))) blocks.Add($"떨어진 물건 줍기: 가방(손 칸 포함)에 빈 칸이 없고 쌓을 같은 물건도 없어 주울 수 없음({it.id} 등, 가방을 비우면 됨)");
                     continue;
                 }
-                if (Reachable(t) || it.dist < 1.5f)
+                if (riding ? AIBoat.IsNavigableWaterTile(tr, t) : Reachable(t) || it.dist < 1.5f)
                 {
                     string k = $"goto:{t.x},{t.y}";
                     if (k == curKey) continue;
@@ -353,10 +437,16 @@ public static partial class AIBrain
                 {
                     foreach (var step in PreparePlan(server, player, t)) yield return step;
                     var plan = PlanC(server, player, t, out string why);
+                    if (isMatch && it.id == gatherGoalItem && AITunnel.LastBlockKind == AITunnelSearch.PlanBlockKind.SeaNeedsBoat)
+                    { AIBoat.NoteBlock(t); continue; }
                     if (plan != null && plan.walls.Count > 0) foreach (var step in AheadBesides(t, plan)) yield return step;
-                    if (plan == null || plan.Open || BreaksBesideOpenWay(server, player, t, plan)) continue;   // 검수 F1: an open known route ("열린 길 없음" would be false) · crossfill2 (사용자 결정 2026-11-25 "줍기도 메우면서 가는게 빠르면"): a way that fills (cheaper than any way round: the plan's cost) is a dig choice — off: fills are none, as before
+                    if (plan?.usesBoat != true)
+                    {
+                        if (plan == null || plan.Open || BreaksBesideOpenWay(server, player, t, plan)) continue;   // 검수 F1: an open known route ("열린 길 없음" would be false) · crossfill2 (사용자 결정 2026-11-25 "줍기도 메우면서 가는게 빠르면"): a way that fills (cheaper than any way round: the plan's cost) is a dig choice — off: fills are none, as before
+                    }
                     // The open plan to the item is asked here (a way that breaks or only fills): a plan ask sets AITunnel.LastToolShortRed / LastBlockKind / LastUnseenBlocked on a cache hit too.
-                    if (plan.breaks.Count > 0 || (plan.walls.Count == 0 && plan.fills.Count > 0)) OpenPlanC(server, player, t, out _);
+                    if (plan.usesBoat) OpenPlanC(server, player, t, out _);
+                    else if (plan.breaks.Count > 0 || (plan.walls.Count == 0 && plan.fills.Count > 0)) OpenPlanC(server, player, t, out _);
                     lDig.Add(new AICandidate { kind = "dig", key = $"dig:{t.x},{t.y}", tile = t, targetLabel = $"아이템 {it.id}", progress = isMatch });
                 }
             }

@@ -78,6 +78,7 @@ public static class AITileBlocker
                     bool hasFaction = em.HasComponent<FactionCD>(e);
                     bool isMovableRole = em.HasComponent<CattleCD>(e)
                         || em.HasComponent<MountCD>(e)
+                        || em.HasComponent<BoatCD>(e)
                         || em.HasComponent<EnemyCD>(e);
                     bool isDestructible = em.HasComponent<DestructibleObjectCD>(e);
 

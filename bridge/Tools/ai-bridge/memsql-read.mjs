@@ -17,7 +17,7 @@
 //               join's session_end while the join-end switch is off (the file index leaves it aside too); any other
 //               missing line is a hole — a lost session_end with the switch on too (the last-join hint reads it)
 //    rejected   a batch of this member rejected since its attach (incomplete:rejected@<seq>; design v2 5, 3.1b)
-//    stale      D (the database's last event id) < F: read again every 250 ms, four times (asynchronous); still behind:
+//    stale      D (the database's last event id) < F: read again after each of WAIT_STEPS_MS (asynchronous); still behind:
 //               stale:<F-D> (said "stopped" when the database's last commit is a minute old). No wait when the writer is
 //               known stopped (that, or the last decision ended stale at the same D: a writer off for this play)
 //    A range in logs/memsql-gap-accept covers a hole inside it (generation, member and kind exact; the range inclusive).
@@ -44,7 +44,7 @@ import { memDbPath } from './memdb.mjs';
 import { DbStore, readDb } from './memstore-db.mjs';
 import { contextOf, memoryIndex } from './memory.mjs';
 
-export const WAIT_MS = 250, WAIT_TRIES = 4;   // the freshness wait (design v1 4.4: at most 1 s)
+export const WAIT_STEPS_MS = [25, 50, 100, 200, 250, 375];   // the freshness wait before each read again: short first, 1 s in all (design v1 4.4)
 export const STOPPED_S = 60;                   // stale with the last commit older than this: said "stopped"
 export const LAG_MAX_S = 5, LAG_MAX_N = 3;     // G1 / G2: a lag past 5 s or 3 decisions in a row is a mismatch (stale)
 export const G3_FILE_AHEAD_S = 35;             // G3: memory.json saves every 30 s
@@ -438,17 +438,21 @@ export async function decide({ read, mode, fileCtx, fullFile = null, root, world
       const links = { spatial: spatialOn, heard: heardOn, nearby: !!(spatialOn || LINKS.text || heardOn) };
       const gate = (x) => !check(x, fileCtx.store, acc, member, heardOn, spatialOn).why;
       r = readDb({ file, world, member, game, joinEnd, links, gate });
+      ms.db_first = +(performance.now() - t0).toFixed(2);   // the first read as a whole (db_open / db_build / db_links: parts of the last one)
       if (r.ok) {
         chk = check(r, fileCtx.store, acc, member, heardOn, spatialOn);
         // review 사소-2: no wait when the writer has stopped — its last commit older than STOPPED_S, or the last decision ended
         // stale at the same D (a writer off for this play: queue full, gave up) — the files at once
         const stopped = chk.why === 'stale' && ((r.lastCommitUtc && recvAt / 1000 - r.lastCommitUtc > STOPPED_S) || st.staleD === chk.D);
-        while (chk.why === 'stale' && waited < WAIT_TRIES && !stopped) {
-          await sleep(WAIT_MS); waited++;
+        const tw = performance.now();
+        for (const step of stopped ? [] : WAIT_STEPS_MS) {
+          if (chk.why !== 'stale') break;
+          await sleep(step); waited += step;
           const again = readDb({ file, world, member, game, joinEnd, links, gate });
           if (!again.ok) { r = again; chk = null; break; }
           r = again; chk = check(r, fileCtx.store, acc, member, heardOn, spatialOn);
         }
+        if (waited) ms.db_wait = +(performance.now() - tw).toFixed(2);   // the waits as they took, with their reads
       }
       st.staleD = r.ok && chk?.why === 'stale' ? chk.D : undefined;
       ms.db = +(performance.now() - t0).toFixed(2);
@@ -479,7 +483,7 @@ export async function decide({ read, mode, fileCtx, fullFile = null, root, world
   if (r?.boundary) line.boundary = { generation: r.boundary.generation, committed: r.boundary.committed, schema: r.boundary.schema, active_catalog: r.boundary.activeCatalog ?? undefined };
   if (r?.ok) {
     const ix = r.cache.index;
-    line.checks = { F: Number.isFinite(chk?.F) ? chk.F : null, D: Number.isFinite(chk?.D) ? chk.D : null, waited_ms: waited * WAIT_MS, holes: chk?.holes.length ? chk.holes : undefined };
+    line.checks = { F: Number.isFinite(chk?.F) ? chk.F : null, D: Number.isFinite(chk?.D) ? chk.D : null, waited_ms: waited, holes: chk?.holes.length ? chk.holes : undefined };
     line.n = { files_ev: fileCtx.store.index.ev.length, db_ev: ix.ev.length, new_ev: r.newEvents, grants: r.cache.grants.n, unmapped: r.cache.grants.unmapped.size, file_lost: chk && chk.D > chk.F ? chk.D - chk.F : 0,
       rel_diff: ix.relDiff, rejected_shared: r.rejectedShared.length, pre_line: r.preLine || 0, rebuilds: ix.rebuilds };
     if (ix.relDiff) line.rel_diffs = ix.relDiffs.slice(0, 3);

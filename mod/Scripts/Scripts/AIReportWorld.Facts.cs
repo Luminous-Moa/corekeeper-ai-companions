@@ -210,6 +210,17 @@ internal static class AIReportWorldGather
                 snap.Ores.Add(new PlaceOreFact { Ore = ore.ore.ToString(), X = p.x, Y = p.y, SeenUnix = ore.seenUnix });
             foreach (var w in AIFarm.KnownWaterTiles)
                 snap.Waters.Add(new PlaceWaterFact { X = w.x, Y = w.y });
+            AIMemory.PruneActivatedWarps(server);
+            foreach (var w in AIWarpWorld.Snapshot(server))
+            {
+                long seen = AIMemory.WarpSeen(w.Key, w.Tile);
+                if (w.Point.State != WarpStateKind.Active && seen == 0) continue;
+                snap.Warps.Add(new PlaceWarpFact
+                {
+                    Id = w.Id.ToString(), X = w.Tile.x, Y = w.Tile.y, Amount = w.Amount,
+                    State = w.Point.State, SeenUnix = seen, Location = w.Location(server)
+                });
+            }
             var bosses = f.BossPlaces ?? CaptureBossPlaces(server);
             for (int i = 0; i < bosses.Count; i++)
                 snap.Bosses.Add(bosses[i]);
@@ -365,6 +376,7 @@ internal static class AIReportWorldGather
                 CanCook = f.CookSnap != null && f.CookSnap.CanCook,
                 Hunt = f.HuntTargets ?? new List<string>(),
                 CanSleep = f.CanSleep,
+                Tactic = f.TacticCodes,
                 CanExplore = f.CanExplore,
                 ExploreNote = f.ExploreNote ?? "",
             },

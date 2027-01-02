@@ -75,32 +75,49 @@ public static class AIGearState
         return new StockWornSlotFact { Name = name, Slot = slot, Item = ItemId(x), Variation = x.variation, Amount = x.amount, MaxDurability = max, MaxFullness = max > 0 ? 0 : MaxFullness(x), Role = max > 0 ? RoleOf(x) : GearRole.None, Count = count };
     }
 
-    // Reads durability-bearing mining tools, melee weapons, and worn armor; returns false when the inventory buffer cannot be read.
+    // Gear reads run on the main thread.
+    private static readonly HashSet<int> _armorScratch = new HashSet<int>();
+
     public static bool TryRead(World world, Entity player, out List<GearItem> list)
     {
         list = null;
+        return TryReadInto(world, player, ref list, includeDamage: true);
+    }
+
+    public static bool TryReadInto(World world, Entity player, List<GearItem> result, bool includeDamage = true)
+    {
+        result.Clear();
+        return TryReadInto(world, player, ref result, includeDamage);
+    }
+
+    private static bool TryReadInto(World world, Entity player, ref List<GearItem> result, bool includeDamage)
+    {
         if (world == null || !world.IsCreated) return false;
         var em = world.EntityManager;
         if (!em.Exists(player) || !em.HasBuffer<ContainedObjectsBuffer>(player)) return false;
-        var result = new List<GearItem>();
+        if (result == null) result = new List<GearItem>();
         int held = em.HasComponent<EquippedObjectCD>(player) ? em.GetComponentData<EquippedObjectCD>(player).equippedSlotIndex : -1;
         var buf = em.GetBuffer<ContainedObjectsBuffer>(player, true);
-        var armor = new HashSet<int>();
+        var armor = _armorScratch;
+        armor.Clear();
         foreach (var s in AIInventory.SlotsFor(world, player, SlotAct.ArmorAlert)) armor.Add(s.slot);
         for (int i = 0; i < buf.Length; i++)
         {
             var x = buf[i];
-            var role = armor.Contains(i) ? (x.objectID == ObjectID.None ? GearRole.None : GearRole.Armor) : RoleOf(x);
-            if (role == GearRole.None) continue;
+            if (x.objectID == ObjectID.None) continue;
             int max = MaxDurability(x);
             if (max <= 0) continue;
-            // 가방상자 실기결함 9: the damages in the planner's figures (mining Bare + bonus as AITunnel.PlannedDamage; the weapon's)
+            var role = armor.Contains(i) ? (x.objectID == ObjectID.None ? GearRole.None : GearRole.Armor) : RoleOf(x);
+            if (role == GearRole.None) continue;
             int mine = 0, hit = 0;
-            try { if (role != GearRole.Melee && role != GearRole.Armor && AITunnel.KnownBonus(world, x.objectID, x.variation, out int bonus, out _)) mine = AIHandCapabilities.Gross(AIMiningData.Bare, bonus); } catch { }
-            try { if (role != GearRole.Pick && role != GearRole.Armor && AIVitals.WeaponData(world, x.objectID, out int dmg, out _, x.variation)) hit = AIGearWear.WeaponDamage(dmg, x.amount, max); } catch { }
-            result.Add(new GearItem(i, x.objectID.ToString(), x.variation, role, x.amount, max, i == held, mine, hit));
+            if (includeDamage)
+            {
+                try { if (role != GearRole.Melee && role != GearRole.Armor && AITunnel.KnownBonus(world, x.objectID, x.variation, out int bonus, out _)) mine = AIHandCapabilities.Gross(AIMiningData.Bare, bonus); } catch { }
+                try { if (role != GearRole.Pick && role != GearRole.Armor && AIVitals.WeaponData(world, x.objectID, out int dmg, out _, x.variation)) hit = AIGearWear.WeaponDamage(dmg, x.amount, max); } catch { }
+            }
+            string name = AIExpedition.ItemName(x.objectID);
+            result.Add(new GearItem(i, name, x.variation, role, x.amount, max, i == held, mine, hit));
         }
-        list = result;
         return true;
     }
 

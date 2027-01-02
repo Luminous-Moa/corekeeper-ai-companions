@@ -126,6 +126,10 @@ public sealed class HurtEvidence
     public float FoeUsual; public int FoeUsualN;
     public float DotValue;    // the largest value among the damage-over-time conditions on the AI (0 none)
     public string RangedName = ""; public float RangedDist;
+    public int DamageFloorConditionId;   // 0 none, 17 AcidDamage, 29 Burning
+    public int DamageFloorTickDmg;       // 12 acid, 18 lava (0 unknown)
+    public string DamageFloorName = "";  // "산성 바닥" / "화염 바닥" / "위험 바닥"
+    public bool DamageFloorHere;         // true: 현재 칸, false: 인접 3x3
     public System.Collections.Generic.List<string> Dots = new System.Collections.Generic.List<string>();    // "Poisoned(값 5)"
     public System.Collections.Generic.List<string> Shots = new System.Collections.Generic.List<string>();   // "9201 1.2칸"
     public int Hunger = -1;
@@ -255,11 +259,54 @@ public static class AIDownCause
         bool hasNearFoe = !string.IsNullOrEmpty(e.FoeName) && e.FoeDist <= FoeReach;
         return !hasNearFoe && e.DamageTick >= 0 && !DamageTickNew(e) && !TooBigForDot(dmg, e.DotValue);
     }
+
+    private const int AcidDamageConditionId = 17;
+    private const int BurningConditionId = 29;
+
+    public static string FloorDisplayName(HurtEvidence e)
+    {
+        if (e == null) return "";
+        if (!string.IsNullOrEmpty(e.DamageFloorName)) return e.DamageFloorName;
+        if (e.DamageFloorConditionId == AcidDamageConditionId) return "산성 바닥";
+        if (e.DamageFloorConditionId == BurningConditionId) return "화염 바닥";
+        return "";
+    }
+
+    public static bool MatchesFloorCondition(HurtEvidence e, string dotEntry)
+    {
+        if (e == null || string.IsNullOrEmpty(dotEntry)) return false;
+        string bare = Bare(dotEntry);
+        if (e.DamageFloorConditionId == AcidDamageConditionId) return bare == "AcidDamage";
+        if (e.DamageFloorConditionId == BurningConditionId) return bare == "Burning" || bare == "AuraBurning";
+        return false;
+    }
+
+    public static bool IsDamageFloorDrop(HurtEvidence e, int dmg, int hpAfter)
+    {
+        if (e == null || !e.DamageFloorHere || dmg <= 0) return false;
+        string fname = FloorDisplayName(e);
+        if (string.IsNullOrEmpty(fname)) return false;
+        int cap = System.Math.Max((int)DotBigFloor, e.DamageFloorTickDmg > 0 ? e.DamageFloorTickDmg + 2 : (int)DotBigFloor);
+        if (dmg > cap) return false;
+        if (hpAfter <= 0 && e.DamageFloorTickDmg > 0 && dmg <= e.DamageFloorTickDmg + 2) return true;
+        bool matchesTick = e.DamageFloorTickDmg > 0 && System.Math.Abs(dmg - e.DamageFloorTickDmg) <= 2;
+        // 원거리 투사체 증거가 있고 피해가 바닥 틱과 맞지 않으면 투사체/원거리 적에 양보
+        if (e.RangedName != "" && e.Shots.Count > e.PlayerShots && !matchesTick) return false;
+        bool hasNearFoe = !string.IsNullOrEmpty(e.FoeName) && e.FoeDist <= FoeReach;
+        if (!hasNearFoe) return true;
+        if (e.DamageTick >= 0 && !DamageTickNew(e)) return true;
+        if (matchesTick && (e.FoeUsualN == 0 || dmg < e.FoeUsual * 0.65f)) return true;
+        if (e.FoeUsualN >= 1 && e.FoeUsual > 0f && dmg < e.FoeUsual * 0.5f && dmg <= DotBigFloor) return true;
+        return false;
+    }
+
     // Does something at the AI explain this drop, so that a wall's mark is left for a later one?
     public static bool ExplainedAtTheAI(HurtEvidence e, int dmg)
     {
         if (e.FoeName != "" && e.FoeDist <= FoeReach) return !TooBigForFoe(dmg, e.FoeUsual, e.FoeUsualN);
-        return e.Dots.Count > 0 && !TooBigForDot(dmg, e.DotValue);
+        if (e.Dots.Count > 0 && !TooBigForDot(dmg, e.DotValue)) return true;
+        int floorCap = System.Math.Max((int)DotBigFloor, e.DamageFloorTickDmg > 0 ? e.DamageFloorTickDmg + 2 : (int)DotBigFloor);
+        return e.DamageFloorHere && (e.DamageFloorConditionId > 0 || !string.IsNullOrEmpty(e.DamageFloorName)) && dmg <= floorCap;
     }
 
     // 아군 화살 오인 (2026-11-12): the game's own record names who hit the AI. Live play 2026-11-12 (investigation.md):
@@ -320,15 +367,31 @@ public static class AIDownCause
         else if (wallFree && e.MinedName != "" && e.MinedAgo <= BlastWindow && e.MinedDist <= BlastReach) { h.Kind = "explosion"; h.Name = e.MinedName; h.Src = "mined"; h.Dist = e.MinedDist; }
         else if (wallFree && e.GoneName != "" && e.GoneAgo <= BlastWindow && e.GoneDist <= BlastReach) { h.Kind = "explosion"; h.Name = e.GoneName; h.Src = e.GoneBy != null ? "detonated" : "wall_gone"; h.By = e.GoneBy ?? ""; h.BySure = e.GoneBySure; h.Dist = e.GoneDist; }
         else if (e.BlastName != "") { h.Kind = "explosion"; h.Name = e.BlastName; h.Src = e.BlastBy != null ? "detonated" : "explosion_near"; h.By = e.BlastBy ?? ""; h.BySure = e.BlastBySure; h.Dist = e.BlastDist; }
-        else if (IsDotDrop(e, dmg)) { h.Kind = "dot"; h.Name = Bare(e.Dots[0]); h.Src = "condition"; }
+        else if (IsDotDrop(e, dmg)) SetConditionCause(h, e);
+        else if (IsDamageFloorDrop(e, dmg, hpAfter)) SetFloorCause(h, e);
         else if (e.FoeName != "" && e.FoeDist <= FoeReach) { h.Kind = "enemy"; h.Name = e.FoeName; h.Src = "targets_me"; h.Dist = e.FoeDist; }
         else if (e.RangedName != "" && e.Shots.Count > e.PlayerShots) { h.Kind = "enemy"; h.Name = e.RangedName; h.Src = "ranged_shot"; h.Dist = e.RangedDist; }
-        else if (e.Dots.Count > 0) { h.Kind = "dot"; h.Name = Bare(e.Dots[0]); h.Src = "condition"; }
+        else if (e.Dots.Count > 0) SetConditionCause(h, e);
+        else if (!string.IsNullOrEmpty(FloorDisplayName(e))) SetFloorCause(h, e);
         else if (e.Shots.Count > 0) { h.Kind = "projectile"; h.Name = Bare(e.Shots[0]); h.Src = "projectile_near"; }
         else if (e.Hunger == 0) { h.Kind = "hunger"; h.Name = "배고픔"; h.Src = "hunger_0"; }
         else if (e.ReadFailed) h.Src = "read_failed";
         return h;
     }
+
+    private static void SetFloorCause(HurtHit h, HurtEvidence e)
+    {
+        h.Kind = "floor";
+        h.Name = FloorDisplayName(e);
+        h.Src = e.DamageFloorHere ? "damage_floor_here" : "damage_floor_near";
+    }
+
+    private static void SetConditionCause(HurtHit h, HurtEvidence e)
+    {
+        if (e.DamageFloorHere && MatchesFloorCondition(e, e.Dots[0])) SetFloorCause(h, e);
+        else { h.Kind = "dot"; h.Name = Bare(e.Dots[0]); h.Src = "condition"; }
+    }
+
     // A drop nothing explains that comes within a second of an explained one is the same thing still landing: live
     // down 1 went 93 -> 2 at the blast and 2 -> 0 on the next frame (the down would have read "원인 모름" for the 2).
     // 검수 1-3: the second is counted from the last drop read at its own frame (LastRead), not from a drop that itself
@@ -382,6 +445,32 @@ public static class AIDownCause
         }
         return best;
     }
+    public static bool ConfirmedAttacker(HurtHit hit)
+        => hit != null && !hit.Followed && hit.Src == "game_attacker" && hit.SameTickAttackers == 1;
+
+    public static bool EnvironmentalDrop(HurtHit hit, bool onFloor)
+        => hit != null && (hit.Kind == "floor" || hit.Kind == "dot" || hit.Kind == "explosion"
+            || (onFloor && (hit.Followed || hit.Src != "game_attacker")));
+
+    // Preview the same attribution as Note without consuming a blast mark or recording the drop.
+    public static HurtHit Preview(System.Collections.Generic.IList<HurtHit> hits, System.Collections.Generic.IList<BlastMark> marks,
+        HurtEvidence e, float px, float pz, float now, int dmg, int hpBefore, int hpAfter)
+        => Follow(LastRead(hits), ClassifyWithMarks(marks, e, px, pz, now, dmg, hpBefore, hpAfter, out _));
+
+    private static HurtHit ClassifyWithMarks(System.Collections.Generic.IList<BlastMark> marks,
+        HurtEvidence e, float px, float pz, float now, int dmg, int hpBefore, int hpAfter, out BlastMark m)
+    {
+        m = Pick(marks, px, pz, now);
+        if (m != null && m.Used && !BlastSized(e, dmg)) m = null;
+        if (m != null)
+        {
+            float d = (float)System.Math.Sqrt((px - m.X) * (px - m.X) + (pz - m.Y) * (pz - m.Y));
+            if (m.Mined) { e.MinedName = m.Name; e.MinedAgo = now - m.At; e.MinedDist = d; e.MinedBy = m.By; e.MinedBySure = m.BySure; }
+            else { e.GoneName = m.Name; e.GoneAgo = now - m.At; e.GoneDist = d; e.GoneBy = m.By; e.GoneBySure = m.BySure; }
+        }
+        return Classify(e, now, dmg, hpBefore, hpAfter);
+    }
+
     // One health drop at (px,pz): the mark it may be put on is offered to Classify; the mark is used only when the drop
     // was put on it (one mark explains one drop — the next drop is someone else's or the next wall's); an unexplained
     // drop follows the last one read; the hit joins the list (kept Keep seconds).
@@ -389,15 +478,7 @@ public static class AIDownCause
     public static HurtHit Note(System.Collections.Generic.IList<HurtHit> hits, System.Collections.Generic.IList<BlastMark> marks, HurtEvidence e, float px, float pz, float now, int dmg, int hpBefore, int hpAfter)
     {
         e = e ?? new HurtEvidence();
-        var m = Pick(marks, px, pz, now);
-        if (m != null && m.Used && !BlastSized(e, dmg)) m = null;   // 검수 반영 3: a lit wall's mark explains a second drop only when blast-sized
-        if (m != null)
-        {
-            float d = (float)System.Math.Sqrt((px - m.X) * (px - m.X) + (pz - m.Y) * (pz - m.Y));
-            if (m.Mined) { e.MinedName = m.Name; e.MinedAgo = now - m.At; e.MinedDist = d; e.MinedBy = m.By; e.MinedBySure = m.BySure; }
-            else { e.GoneName = m.Name; e.GoneAgo = now - m.At; e.GoneDist = d; e.GoneBy = m.By; e.GoneBySure = m.BySure; }
-        }
-        var h = Classify(e, now, dmg, hpBefore, hpAfter);
+        var h = ClassifyWithMarks(marks, e, px, pz, now, dmg, hpBefore, hpAfter, out var m);
         if (m != null && (h.Src == "mined" || h.Src == "wall_gone" || h.Src == "detonated")) m.Used = true;   // a lit one stays open for a blast-sized drop (S5, 검수 반영 3)
         h = Follow(LastRead(hits), h);
         hits.Add(h);
@@ -406,7 +487,7 @@ public static class AIDownCause
         return h;
     }
     // Is this drop one this enemy kind's taken-damage average may count (AIVitals._taken)? Not an explosion's.
-    public static bool TakenMayCredit(HurtHit h) => h == null || h.Kind != "explosion";
+    public static bool TakenMayCredit(HurtHit h) => h == null || (h.Kind != "explosion" && h.Kind != "floor" && h.Kind != "dot" && h.Kind != "hunger");
     // 아군 화살 오인 (2026-11-12): ... and not when the game's record put the drop on another enemy kind than the one
     // within reach (live 2026-11-12: SlimeBoss's hits while an AggressiveSlimeBlob that targeted the AI stood next to it).
     public static bool TakenMayCredit(HurtHit h, string nearKind) => TakenMayCredit(h) && (h == null || h.Src != "game_attacker" || h.Name == nearKind);
@@ -483,6 +564,7 @@ public static class AIDownCause
         {
             var b = by[0];
             if (b.Kind == "enemy" && !string.IsNullOrEmpty(b.Name)) return W(b.Name);
+            if (b.Kind == "floor" && !string.IsNullOrEmpty(b.Name)) return "floor:" + W(b.Name);
             if (b.Kind != "unknown" && b.Kind != "") return W(b.Kind) + (string.IsNullOrEmpty(b.Name) || b.Name == KindKo(b.Kind) ? "" : ":" + W(Bare(b.Name)));
         }
         return !string.IsNullOrEmpty(near) ? W(near) : "unknown";
@@ -519,7 +601,7 @@ public static class AIDownCause
             : $"폭발: 누가 쳤는지 확실치 않은 폭발성 벽 {name}{dist}에 휘말림(불붙을 때 곁에 {LitBy(by)} 있었음)";
     public static string DetonatedShort(string by, bool sure) => sure || string.IsNullOrEmpty(by) ? $"{LitBy(by)} 터뜨림" : $"곁에 {LitBy(by)} 있었음";
 
-    private static string KindKo(string kind) => kind == "explosion" ? "폭발" : kind == "enemy" ? "적" : kind == "dot" ? "지속 피해 상태" : kind == "projectile" ? "투사체" : kind == "hunger" ? "배고픔" : Unknown;
+    private static string KindKo(string kind) => kind == "explosion" ? "폭발" : kind == "enemy" ? "적" : kind == "floor" ? "위험 바닥" : kind == "dot" ? "지속 피해 상태" : kind == "projectile" ? "투사체" : kind == "hunger" ? "배고픔" : Unknown;
 
     private static string What(HurtHit h)
     {
@@ -532,6 +614,7 @@ public static class AIDownCause
                     : h.Src == "wall_gone" ? $"폭발: 가까이 있던 폭발성 벽 {h.Name}{dist}이(가) 터짐"
                     : $"폭발: 가까운 폭발 {h.Name}{dist}";
             case "enemy": return h.Src == "game_attacker" ? $"적 {h.Name}의 공격(게임 피해 기록{(dist != "" ? "," + dist : "")})" : h.Src == "ranged_shot" ? $"적 {h.Name}의 원거리 공격(나를 노림{(dist != "" ? "," + dist : "")}, 가까운 투사체로 추정)" : $"적 {h.Name}의 공격(나를 노림{(dist != "" ? "," + dist : "")})";
+            case "floor": return h.Src == "damage_floor_near" ? $"위험 바닥 {h.Name}(인접)" : $"위험 바닥 {h.Name}";
             case "dot": return $"지속 피해 상태 {h.Name}";
             case "projectile": return $"투사체 {h.Name}(보이지 않는 곳에서 쏜 것일 수 있음)";
             case "hunger": return "배고픔 0(최대 체력·공격력 약 25% 감소 상태)";
@@ -559,7 +642,7 @@ public static class AIDownCause
         {
             var by = precomputedBy != null && precomputedBy.Count > 0 ? precomputedBy : By(l, now);
             var parts = new System.Collections.Generic.List<string>();
-            foreach (var b in by) parts.Add($"{(b.Kind == "unknown" ? Unknown : b.Kind == "enemy" || b.Kind == "explosion" ? b.Name : KindKo(b.Kind) + " " + b.Name)}{(b.Src == "detonated" ? $"({DetonatedShort(b.By, b.BySure)})" : "")} {b.Dmg}({b.N}번)");
+            foreach (var b in by) parts.Add($"{(b.Kind == "unknown" ? Unknown : b.Kind == "enemy" || b.Kind == "explosion" || b.Kind == "floor" ? b.Name : KindKo(b.Kind) + " " + b.Name)}{(b.Src == "detonated" ? $"({DetonatedShort(b.By, b.BySure)})" : "")} {b.Dmg}({b.N}번)");
             sb.Append($", 최근 {System.Math.Max(1, (int)System.Math.Ceiling(now - l[0].T))}초 동안 받은 피해: {string.Join(", ", parts)}");
         }
         sb.Append(" / ").Append(seen);

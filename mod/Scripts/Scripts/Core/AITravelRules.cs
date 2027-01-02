@@ -255,7 +255,7 @@ public static class AITravelRules
     }
 
     // Checks whether at least one cell within tolerance can satisfy the goal test before starting a graph search.
-    internal static bool HasReachableApproach(Cell goal, float tolerance, IDictionary<Cell, bool> observed, Func<Cell, bool> allowed, Func<Cell, bool> openToo)
+    internal static bool HasReachableApproach(Cell goal, float tolerance, IDictionary<Cell, bool> observed, Func<Cell, bool> allowed, Func<Cell, bool> openToo, Func<Cell, bool> passableOverride = null)
     {
         if (observed == null) return false;
         if (float.IsNaN(tolerance) || float.IsInfinity(tolerance) || tolerance > 16f) return true;
@@ -272,8 +272,8 @@ public static class AITravelRules
                 long cx = (long)goal.X + dx;
                 if (cx < int.MinValue || cx > int.MaxValue) continue;
                 var c = new Cell((int)cx, (int)cy);
-                if (Approach(c, goal, tolerance, observed, allowed)) return true;
-                if (openToo != null && c.Equals(goal) && observed.TryGetValue(c, out bool o) && (o || openToo(c)) && (allowed == null || allowed(c))) return true;
+                if (Approach(c, goal, tolerance, observed, allowed, passableOverride)) return true;
+                if (passableOverride == null && openToo != null && c.Equals(goal) && observed.TryGetValue(c, out bool o) && (o || openToo(c)) && (allowed == null || allowed(c))) return true;
             }
         }
         return false;
@@ -282,16 +282,16 @@ public static class AITravelRules
     // A blocked interaction target is never made walkable. Stop at an observed open
     // approach centre inside the caller's real interaction tolerance. Both cells at
     // a diagonal crossing must be open, so tolerance cannot reach through a wall.
-    public static bool Approach(Cell at, Cell goal, float tolerance, IDictionary<Cell, bool> map, Func<Cell, bool> allowed)
+    public static bool Approach(Cell at, Cell goal, float tolerance, IDictionary<Cell, bool> map, Func<Cell, bool> allowed, Func<Cell, bool> passableOverride = null)
     {
-        if (at.Equals(goal)) return map.TryGetValue(at, out bool sameOpen) && sameOpen && (allowed == null || allowed(at));
+        if (at.Equals(goal)) return (passableOverride != null ? passableOverride(at) : map.TryGetValue(at, out bool sameOpen) && sameOpen) && (allowed == null || allowed(at));
         double dx = (double)goal.X - at.X, dy = (double)goal.Y - at.Y;
         if (tolerance <= 0f || dx * dx + dy * dy > tolerance * tolerance || !map.ContainsKey(goal)) return false;
-        if (!map.TryGetValue(at, out bool open) || !open || (allowed != null && !allowed(at))) return false;
+        if (!(passableOverride != null ? passableOverride(at) : map.TryGetValue(at, out bool open) && open) || (allowed != null && !allowed(at))) return false;
         int nx = Math.Abs(goal.X - at.X), ny = Math.Abs(goal.Y - at.Y);
         int sx = Math.Sign(dx), sy = Math.Sign(dy), ix = 0, iy = 0;
         var p = at;
-        Func<Cell, bool> clear = q => q.Equals(goal) || (map.TryGetValue(q, out bool w) && w && (allowed == null || allowed(q)));
+        Func<Cell, bool> clear = q => q.Equals(goal) || ((passableOverride != null ? passableOverride(q) : map.TryGetValue(q, out bool w) && w) && (allowed == null || allowed(q)));
         while (ix < nx || iy < ny)
         {
             long decision = (1L + 2L * ix) * ny - (1L + 2L * iy) * nx;

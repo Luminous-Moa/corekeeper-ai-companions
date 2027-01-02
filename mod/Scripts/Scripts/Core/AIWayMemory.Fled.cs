@@ -6,7 +6,7 @@
 //            first flight from a boss or unwinnable foe, or the second at the spot (any reason): left out DeferSeconds, then the gate.
 //            third and later: left out until the spot is forgotten (LifeSeconds after its last flight). Second and later are said upward.
 //            forgotten: LifeSeconds after its last flight, a fight there ended 'all killed', the main base grew over it, the world changed.
-//   base     (Core/AIWayMemory.Danger.cs) a flight or a down inside the main base makes no spot, and a spot outside holds no way to a place inside it;
+//   base     (Core/AIWayMemory.Danger.cs) a flight or a down inside the main base makes no spot, and nearby spots are exempt for a destination inside it;
 //            an exit (a walk that goes on from the place) is held as outside.
 //   gate     open at GateHp of actual HP when no HoT is active and recovery wait is clear (or no healing food exists), or GateHpLow when no food fits R3.
 // AskFled is the one judgement of a way: a named walk (who Named) is never held; a destination step's way only while a deferral runs.
@@ -29,7 +29,9 @@ public sealed class FightSpotParams
 
 public sealed partial class AIWayMemory
 {
-    string _say = ""; WayFail _saySpot;
+    WayFail _saySpot;
+    int _sayFlights;
+    float _sayDeferSec, _sayLifeSec;
     public bool LastGate;               // the gate's last judged value (a partial build keeps it)
     public IReadOnlyList<WayFail> FledSpots => _fled;
 
@@ -69,6 +71,7 @@ public sealed partial class AIWayMemory
             s = Insert(WayPlace.Ground((int)Math.Round(x), (int)Math.Round(y), F.Tiles), WayReason.Fled, new WayEvidence { Fled = new FledFacts { X = x, Y = y, FirstAt = now } }, now, unix);
         }
         var fl = s.Ev.Fled;
+        fl.HadDown = true;
         fl.LastAt = now;
         if (fl.Kind != CombatFleeCause.Boss) fl.Kind = CombatFleeCause.Down;
         fl.DeferUntil = Math.Max(fl.DeferUntil, now + F.DeferSeconds);
@@ -122,10 +125,10 @@ public sealed partial class AIWayMemory
         s.Words = fl.Flights >= 2 ? $"싸움에서 {fl.Flights}번째 물러남" : "싸움에서 물러남";
         if (fl.Flights >= 2)
         {
-            _say = fl.Flights >= 3
-                ? $"({fl.X:F0},{fl.Y:F0}) 근처에서 적에게 밀려 {fl.Flights}번째 물러남 — {F.LifeSeconds / 60f:F0}분 동안 그쪽으로 안 감"
-                : $"({fl.X:F0},{fl.Y:F0}) 근처에서 적에게 밀려 두 번째 물러남 — 그쪽 길 {F.DeferSeconds:F0}초 뺌";
             _saySpot = s;
+            _sayFlights = fl.Flights;
+            _sayDeferSec = F.DeferSeconds;
+            _sayLifeSec = F.LifeSeconds;
         }
         Ver++;
         Noted?.Invoke(s, fresh);
@@ -133,8 +136,87 @@ public sealed partial class AIWayMemory
     }
     // the words to say upward for the last second-or-later flight, once ("" none); dropped when that spot is gone
     // (expired, cleared by a kill, pushed out) so they are never said for a spot that no longer holds
-    bool SayHolds => _say != "" && _saySpot != null && _saySpot.Live;
-    public string TakeSay(out int spotId) { spotId = SayHolds ? _saySpot.Id : -1; string s = SayHolds ? _say : ""; _say = ""; _saySpot = null; return s; }
+    bool SayHolds => _saySpot != null && _saySpot.Live;
+
+    public bool ExemptForHomeSpot(float x, float y, float destX, float destY, float marginTiles)
+        => Home(destX, destY) && NearBase(x, y, marginTiles);
+    public bool ExemptForHome(WayFail spot, float destX, float destY, FightSpotParams F)
+        => ExemptForHomeSpot(spot.Ev.Fled.X, spot.Ev.Fled.Y, destX, destY, (F ?? FightSpotParams.Default).Tiles);
+
+    public const float FollowCloseIgnoreEnterTiles = 20f, FollowCloseIgnoreExitTiles = 24f;
+    private int _followCloseGoalRev;
+    private string _followCloseKey;
+    private bool _followCloseIgnore;
+
+    public void ResetFollowCloseIgnore()
+    {
+        _followCloseGoalRev = -1;
+        _followCloseKey = null;
+        _followCloseIgnore = false;
+    }
+
+    public bool PeekFollowCloseIgnore(int goalRev, string targetKey, bool hasAllyPos, float meX, float meY, float allyX, float allyY)
+    {
+        if (!hasAllyPos) return false;
+        bool held = _followCloseIgnore && _followCloseGoalRev == goalRev && _followCloseKey == targetKey;
+        return Dist(meX, meY, allyX, allyY) <= (held ? FollowCloseIgnoreExitTiles : FollowCloseIgnoreEnterTiles);
+    }
+
+    public bool UpdateFollowCloseIgnore(int goalRev, string targetKey, bool hasAllyPos, float meX, float meY, float allyX, float allyY)
+    {
+        _followCloseIgnore = PeekFollowCloseIgnore(goalRev, targetKey, hasAllyPos, meX, meY, allyX, allyY);
+        _followCloseGoalRev = goalRev;
+        _followCloseKey = targetKey;
+        return _followCloseIgnore;
+    }
+
+    public static bool AvoidFledForGoal(GoalKind step, bool workApproach, bool followCloseIgnore)
+        => workApproach || (step != GoalKind.Hunt && !(step == GoalKind.Follow && followCloseIgnore));
+
+    public bool IsSpotExempt(float spotX, float spotY, GoalKind step, bool workApproach,
+        bool hasDest, float destX, float destY, bool followCloseIgnore, float marginTiles)
+    {
+        if (!AvoidFledForGoal(step, workApproach, followCloseIgnore)) return true;
+        return hasDest && ExemptForDestSpot(spotX, spotY, destX, destY, marginTiles, !workApproach && step == GoalKind.Follow);
+    }
+
+    private bool ExemptForDestSpot(float x, float y, float destX, float destY, float margin, bool exemptNearDest, bool checkHome = true)
+        => (exemptNearDest && Dist(x, y, destX, destY) <= margin)
+            || (checkHome && ExemptForHomeSpot(x, y, destX, destY, margin));
+
+    public bool SpotAvoidedForGoal(float x, float y, GoalKind step, bool workApproach, bool hasDest, float destX, float destY,
+        FightSpotParams F, bool followCloseIgnore = false)
+        => !IsSpotExempt(x, y, step, workApproach, hasDest, destX, destY, followCloseIgnore, (F ?? FightSpotParams.Default).Tiles);
+    public bool SpotAvoidedForGoal(WayFail spot, GoalKind step, bool workApproach, bool hasDest, float destX, float destY,
+        FightSpotParams F, bool followCloseIgnore = false)
+        => spot != null && SpotAvoidedForGoal(spot.Ev.Fled.X, spot.Ev.Fled.Y, step, workApproach, hasDest, destX, destY, F, followCloseIgnore);
+    public static bool IsSpotActiveAt(WayFail spot, bool gate, float now)
+        => spot != null && spot.Live && (now < spot.Ev.Fled.DeferUntil || !gate);
+
+    static string FormatSay(WayFail spot, int flights, float deferSec, float lifeSec, bool avoided)
+    {
+        var fl = spot.Ev.Fled;
+        string nth = flights >= 3 ? $"{flights}번째" : "두 번째";
+        string tail = !avoided ? "현재 목표에서는 이 자리를 자동으로 빼지 않음"
+            : flights >= 3 ? $"{lifeSec / 60f:F0}분 동안 그쪽으로 안 감" : $"그쪽 길 {deferSec:F0}초 뺌";
+        return $"({fl.X:F0},{fl.Y:F0}) 근처에서 적에게 밀려 {nth} 물러남 — {tail}";
+    }
+    string ConsumeSay(bool avoided, out int spotId)
+    {
+        var spot = SayHolds ? _saySpot : null;
+        _saySpot = null;
+        spotId = spot?.Id ?? -1;
+        return spot == null ? "" : FormatSay(spot, _sayFlights, _sayDeferSec, _sayLifeSec, avoided);
+    }
+    public string TakeSayForGoal(GoalKind step, bool workApproach, bool hasDest, float destX, float destY,
+        bool gate, float now, FightSpotParams F, out int spotId, out bool avoided, bool followCloseIgnore = false)
+    {
+        ExpireFled(now, F ?? FightSpotParams.Default);
+        avoided = SayHolds && SpotAvoidedForGoal(_saySpot, step, workApproach, hasDest, destX, destY, F, followCloseIgnore)
+            && IsSpotActiveAt(_saySpot, gate, now);
+        return ConsumeSay(avoided, out spotId);
+    }
+    public string TakeSay(out int spotId) => ConsumeSay(true, out spotId);
     public string TakeSay() => TakeSay(out _);
     public bool HasSay => SayHolds;
 
@@ -148,13 +230,31 @@ public sealed partial class AIWayMemory
             LastGate = !(hotRunning || (recoveryWait && foodAvail)) && LastGate;
             return LastGate;
         }
-        float hpFrac = maxHp > 0 ? hp / (float)maxHp : 1f;
-        var foods = StepScriptState.HealFoods(rows, usable);
-        int fit = StepHealRule.Pick(foods, hp, maxHp, hpFrac, hotPending, hotLeft, P.EatHpStart, P.EatFitShare, P.HotWaitSeconds, out _, out _);
-        bool noFitFood = fit < 0 && !hotRunning;
-        bool anyHealFood = foods.Count > 0 || (hasHealFood ?? false);
-        LastGate = GateOpen(hpFrac, noFitFood, hotRunning, recoveryWait, anyHealFood, F);
+        LastGate = EvalFoodGate(StepScriptState.HealFoods(rows, usable), hp, maxHp, hotPending, hotLeft,
+            recoveryWait, hasHealFood ?? false, P, F);
         return LastGate;
+    }
+
+    static bool EvalFoodGate(IList<(int row, int heal, bool hot)> foods, int hp, int maxHp, int hotPending, float hotLeft,
+        bool recoveryWait, bool hasHealFood, StepScriptParams P, FightSpotParams F)
+    {
+        float hpFrac = maxHp > 0 ? hp / (float)maxHp : 1f;
+        bool hotRunning = hotLeft > P.HotWaitSeconds;
+        int fit = StepHealRule.Pick(foods, hp, maxHp, hpFrac, hotPending, hotLeft, P.EatHpStart, P.EatFitShare, P.HotWaitSeconds, out _, out _);
+        return GateOpen(hpFrac, fit < 0 && !hotRunning, hotRunning, recoveryWait, foods.Count > 0 || hasHealFood, F);
+    }
+
+    public static bool EvalLiveGate(IReadOnlyList<CombatFood> carried, int hp, int maxHp, int hotPending, float hotLeft,
+        bool recoveryWait, StepScriptParams P, FightSpotParams F)
+    {
+        if (carried == null) return false;
+        var foods = new List<(int row, int heal, bool hot)>(carried.Count);
+        for (int i = 0; i < carried.Count; i++)
+        {
+            var food = carried[i];
+            if (!food.Medicine && food.Heal > 0) foods.Add((i, food.Heal, food.HealsOverTime));
+        }
+        return EvalFoodGate(foods, hp, maxHp, hotPending, hotLeft, recoveryWait, false, P, F);
     }
 
     // Evaluates the recovery gate without a row list (for areas without eat rows or automatic base work).
@@ -180,13 +280,8 @@ public sealed partial class AIWayMemory
             rowList.Add(r);
         }
         if (!hasEatRow || rowList == null) return EvalGate(hp, maxHp, hotLeft, recoveryWait, hasHealFood, P, F);
-        float hpFrac = maxHp > 0 ? hp / (float)maxHp : 1f;
-        bool hotRunning = hotLeft > P.HotWaitSeconds;
-        var foods = StepScriptState.HealFoods(rowList, _ => true);
-        int fit = StepHealRule.Pick(foods, hp, maxHp, hpFrac, hotPending, hotLeft, P.EatHpStart, P.EatFitShare, P.HotWaitSeconds, out _, out _);
-        bool noFitFood = fit < 0 && !hotRunning;
-        bool anyHealFood = foods.Count > 0 || hasHealFood;
-        return GateOpen(hpFrac, noFitFood, hotRunning, recoveryWait, anyHealFood, F);
+        return EvalFoodGate(StepScriptState.HealFoods(rowList, _ => true), hp, maxHp, hotPending, hotLeft,
+            recoveryWait, hasHealFood, P, F);
     }
 
     public static bool GateOpen(float hpFrac, bool noFitFood, bool hotRunning, bool recoveryWait, bool hasHealFood, FightSpotParams P)
@@ -261,14 +356,17 @@ public sealed partial class AIWayMemory
 
     // Read-only danger-zone check blocking both entry into and staying inside any active fled/down spot.
     // goesOn: the row is an exit, so the walk does not end at it (Home does not free it).
-    public bool PeekDanger(float meX, float meY, float rowX, float rowY, bool gateNow, float now, FightSpotParams F, out string why, out WayFail spot, IReadOnlyList<int2> route = null, bool goesOn = false)
+    public bool PeekDanger(float meX, float meY, float rowX, float rowY, bool gateNow, float now, FightSpotParams F, out string why, out WayFail spot, IReadOnlyList<int2> route = null, bool goesOn = false,
+        int skipSpotId = -1, bool hasExemptDest = false, float exemptDestX = 0f, float exemptDestY = 0f, bool exemptNearDest = false)
     {
         why = ""; spot = null;
-        if (_fled.Count == 0 || !goesOn && Home(rowX, rowY)) return false;
+        if (_fled.Count == 0) return false;
         bool blockedDefer = false;
         float blockedLeft = 0f;
         foreach (var s in _fled)
         {
+            if ((skipSpotId >= 0 && s.Id == skipSpotId) || ExemptForDestSpot(s.Ev.Fled.X, s.Ev.Fled.Y,
+                hasExemptDest ? exemptDestX : rowX, hasExemptDest ? exemptDestY : rowY, F.Tiles, exemptNearDest, !goesOn)) continue;
             var fl = s.Ev.Fled;
             if (now - fl.LastAt > F.LifeSeconds) continue;
             if (!SpotCrossed(s, meX, meY, rowX, rowY, F, route, blockInsideStay: true)) continue;
@@ -285,14 +383,17 @@ public sealed partial class AIWayMemory
     }
 
     // Read-only point check: returns true when (x, y) itself sits inside any active fled/down spot and not in the main base.
-    public bool HasActiveDangerAt(float x, float y, bool gateNow, float now, FightSpotParams F, out string why, out WayFail spot)
+    public bool HasActiveDangerAt(float x, float y, bool gateNow, float now, FightSpotParams F, out string why, out WayFail spot, int skipSpotId = -1,
+        bool hasExemptDest = false, float exemptDestX = 0f, float exemptDestY = 0f, bool exemptNearDest = false)
     {
         why = ""; spot = null;
-        if (_fled.Count == 0 || Home(x, y)) return false;
+        if (_fled.Count == 0) return false;
         bool blockedDefer = false;
         float blockedLeft = 0f;
         foreach (var s in _fled)
         {
+            if ((skipSpotId >= 0 && s.Id == skipSpotId) || ExemptForDestSpot(s.Ev.Fled.X, s.Ev.Fled.Y,
+                hasExemptDest ? exemptDestX : x, hasExemptDest ? exemptDestY : y, F.Tiles, exemptNearDest)) continue;
             var fl = s.Ev.Fled;
             if (now - fl.LastAt > F.LifeSeconds) continue;
             if (Dist(x, y, fl.X, fl.Y) > F.Tiles) continue;
@@ -309,27 +410,31 @@ public sealed partial class AIWayMemory
     }
 
     // Returns the first active fled spot crossed by me -> row (or route polyline), or null if none.
-    public WayFail CrossedFled(float meX, float meY, float rowX, float rowY, float now, FightSpotParams F, IReadOnlyList<int2> route = null)
+    public WayFail CrossedFled(float meX, float meY, float rowX, float rowY, float now, FightSpotParams F, IReadOnlyList<int2> route = null,
+        bool exemptNearDest = false, float destX = 0f, float destY = 0f, int skipSpotId = -1)
     {
         foreach (var s in _fled)
         {
             var fl = s.Ev.Fled;
             if (now - fl.LastAt > F.LifeSeconds) continue;
+            if (s.Id == skipSpotId || (exemptNearDest && ExemptForDestSpot(fl.X, fl.Y, destX, destY, F.Tiles, true))) continue;
             if (SpotCrossed(s, meX, meY, rowX, rowY, F, route)) return s;
         }
         return null;
     }
 
     // Returns active fled circles that the character is currently outside of (preserving escape routes when standing inside a zone).
-    public List<(float x, float y, float r)> ActiveFledZones(float now, float meX, float meY, bool destStep, FightSpotParams F)
+    public List<(float x, float y, float r)> ActiveFledZones(float now, float meX, float meY, bool destStep, FightSpotParams F,
+        bool hasDest = false, float destX = 0f, float destY = 0f, int skipSpotId = -1, bool exemptNearDest = false, bool? gateNow = null)
     {
         var zones = new List<(float x, float y, float r)>();
         if (_fled.Count == 0) return zones;
         foreach (var s in _fled)
         {
+            if ((skipSpotId >= 0 && s.Id == skipSpotId) || (hasDest && ExemptForDestSpot(s.Ev.Fled.X, s.Ev.Fled.Y, destX, destY, F.Tiles, exemptNearDest))) continue;
             var fl = s.Ev.Fled;
             if (now - fl.LastAt > F.LifeSeconds) continue;
-            bool active = destStep ? now < fl.DeferUntil : (now < fl.DeferUntil || !LastGate);
+            bool active = destStep ? now < fl.DeferUntil : (now < fl.DeferUntil || !(gateNow ?? LastGate));
             if (!active) continue;
             if (Dist(meX, meY, fl.X, fl.Y) <= F.Tiles) continue;
             zones.Add((fl.X, fl.Y, F.Tiles));
@@ -338,7 +443,8 @@ public sealed partial class AIWayMemory
     }
 
     // Returns integer avoid circles for every currently active fled spot (matching OutWhy != ""), including spots the character stands inside.
-    public (int x, int y, int r)[] ActiveFledAvoidZones(float now, float meX, float meY, bool gateNow, FightSpotParams F)
+    public (int x, int y, int r)[] ActiveFledAvoidZones(float now, float meX, float meY, bool gateNow, FightSpotParams F,
+        bool hasDest = false, float destX = 0f, float destY = 0f, int skipSpotId = -1, bool exemptNearDest = false)
     {
         if (_fled.Count == 0) return Array.Empty<(int x, int y, int r)>();
         var fp = F ?? FightSpotParams.Default;
@@ -347,6 +453,7 @@ public sealed partial class AIWayMemory
         for (int i = 0; i < _fled.Count; i++)
         {
             var s = _fled[i];
+            if ((skipSpotId >= 0 && s.Id == skipSpotId) || (hasDest && ExemptForDestSpot(s.Ev.Fled.X, s.Ev.Fled.Y, destX, destY, fp.Tiles, exemptNearDest))) continue;
             var fl = s.Ev.Fled;
             if (now - fl.LastAt > fp.LifeSeconds) continue;
             if (OutWhy(s, now, gateNow) == "") continue;
@@ -357,12 +464,12 @@ public sealed partial class AIWayMemory
     }
 
     // Checks whether target lies inside a live deferred lethal fled zone (Unwinnable or Boss) while this character
-    // is outside the base radius, using radius + resumePad hysteresis while already waiting. A target in the main base: never.
-    public bool HasLethalFledNear(float targetX, float targetY, float meX, float meY, float now, float radius, float resumePad, bool waiting, out int spotId, out string why)
+    // is outside the base radius, using radius + resumePad hysteresis while already waiting.
+    public bool HasLethalFledNear(float targetX, float targetY, float meX, float meY, float now, float radius, float resumePad, bool waiting, out int spotId, out string why, int skipSpotId = -1)
     {
         spotId = 0;
         why = "";
-        if (_fled.Count == 0 || radius <= 0f || Home(targetX, targetY)) return false;
+        if (_fled.Count == 0 || radius <= 0f) return false;
         float checkR = waiting ? radius + Math.Max(0f, resumePad) : radius;
         WayFail best = null;
         float bestLeft = -1f;
@@ -370,7 +477,7 @@ public sealed partial class AIWayMemory
         {
             if (s == null || !s.Live) continue;
             var fl = s.Ev.Fled;
-            if (fl == null) continue;
+            if (fl == null || (skipSpotId >= 0 && s.Id == skipSpotId) || ExemptForHomeSpot(fl.X, fl.Y, targetX, targetY, radius)) continue;
             if (fl.Kind != CombatFleeCause.Unwinnable && fl.Kind != CombatFleeCause.Boss) continue;
             if (now >= fl.DeferUntil) continue;
             if (Dist(targetX, targetY, fl.X, fl.Y) > checkR) continue;
@@ -390,8 +497,8 @@ public sealed partial class AIWayMemory
         return true;
     }
 
-    public bool HasLethalFledNear(float targetX, float targetY, float meX, float meY, float now, FightSpotParams F, float resumePad, bool waiting, out int spotId, out string why)
-        => HasLethalFledNear(targetX, targetY, meX, meY, now, (F ?? FightSpotParams.Default).Tiles, resumePad, waiting, out spotId, out why);
+    public bool HasLethalFledNear(float targetX, float targetY, float meX, float meY, float now, FightSpotParams F, float resumePad, bool waiting, out int spotId, out string why, int skipSpotId = -1)
+        => HasLethalFledNear(targetX, targetY, meX, meY, now, (F ?? FightSpotParams.Default).Tiles, resumePad, waiting, out spotId, out why, skipSpotId);
 
     // why a crossed spot leaves the way out now ("" it does not: the gate is open and no deferral runs)
     public static string OutWhy(WayFail s, float now, bool gate)
@@ -402,14 +509,17 @@ public sealed partial class AIWayMemory
         return gate ? "" : "문 닫힘";
     }
     // The one judgement of a way me → row against all places fled: checks every crossed spot so an open-gate spot cannot hide a deferred one.
-    public WayVerdict AskFled(WayChooser who, bool destStep, float meX, float meY, float rowX, float rowY, bool gate, float now, FightSpotParams F, out string why, IReadOnlyList<int2> route = null)
-        => AskFledCore(who, destStep, meX, meY, rowX, rowY, gate, now, F, false, out why, route);
+    public WayVerdict AskFled(WayChooser who, bool destStep, float meX, float meY, float rowX, float rowY, bool gate, float now, FightSpotParams F, out string why, IReadOnlyList<int2> route = null, bool checkHomeExempt = false, int skipSpotId = -1,
+        bool hasExemptDest = false, float exemptDestX = 0f, float exemptDestY = 0f, bool exemptNearDest = false)
+        => AskFledCore(who, destStep, meX, meY, rowX, rowY, gate, now, F, false, out why, route, checkHomeExempt, skipSpotId, hasExemptDest, exemptDestX, exemptDestY, exemptNearDest);
 
     // Read-only fled-spot check matching AskFled without mutating Asks, QuickUse, timing, or GateWasOpen.
-    public WayVerdict PeekFled(WayChooser who, bool destStep, float meX, float meY, float rowX, float rowY, bool gate, float now, FightSpotParams F, out string why, IReadOnlyList<int2> route = null)
-        => AskFledCore(who, destStep, meX, meY, rowX, rowY, gate, now, F, true, out why, route);
+    public WayVerdict PeekFled(WayChooser who, bool destStep, float meX, float meY, float rowX, float rowY, bool gate, float now, FightSpotParams F, out string why, IReadOnlyList<int2> route = null, bool checkHomeExempt = false, int skipSpotId = -1,
+        bool hasExemptDest = false, float exemptDestX = 0f, float exemptDestY = 0f, bool exemptNearDest = false)
+        => AskFledCore(who, destStep, meX, meY, rowX, rowY, gate, now, F, true, out why, route, checkHomeExempt, skipSpotId, hasExemptDest, exemptDestX, exemptDestY, exemptNearDest);
 
-    WayVerdict AskFledCore(WayChooser who, bool destStep, float meX, float meY, float rowX, float rowY, bool gate, float now, FightSpotParams F, bool readOnly, out string why, IReadOnlyList<int2> route)
+    WayVerdict AskFledCore(WayChooser who, bool destStep, float meX, float meY, float rowX, float rowY, bool gate, float now, FightSpotParams F, bool readOnly, out string why, IReadOnlyList<int2> route, bool checkHomeExempt, int skipSpotId,
+        bool hasExemptDest, float exemptDestX, float exemptDestY, bool exemptNearDest)
     {
         long t0 = readOnly ? 0 : Tick0();
         why = "";
@@ -419,9 +529,13 @@ public sealed partial class AIWayMemory
         string blockedWhy = "";
         bool blockedDefer = false;
         float blockedLeft = 0f;
+        bool Exempt(WayFail spot) => (skipSpotId >= 0 && spot.Id == skipSpotId)
+            || ExemptForDestSpot(spot.Ev.Fled.X, spot.Ev.Fled.Y, hasExemptDest ? exemptDestX : rowX,
+                hasExemptDest ? exemptDestY : rowY, F.Tiles, exemptNearDest, checkHomeExempt);
         bool anyCrossed = false;
         foreach (var s in _fled)
         {
+            if (Exempt(s)) continue;
             var fl = s.Ev.Fled;
             if (now - fl.LastAt > F.LifeSeconds) continue;
             if (!SpotCrossed(s, meX, meY, rowX, rowY, F, route)) continue;
@@ -451,6 +565,7 @@ public sealed partial class AIWayMemory
         {
             foreach (var s in _fled)
             {
+                if (Exempt(s)) continue;
                 var fl = s.Ev.Fled;
                 if (now - fl.LastAt > F.LifeSeconds) continue;
                 if (destStep && now >= fl.DeferUntil) continue;

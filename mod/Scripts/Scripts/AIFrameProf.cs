@@ -240,6 +240,7 @@ public static class AIFrameProf
     // 검수 S1: FrameEnd runs only while hosted; when the previous end was not the frame just before (menus, loading), the
     // interval is not one frame and no HITCH is made of it.
     static long _lastEnd;
+    static long _lastHeapBytes = -1;
     // 기록쓰기분리 구현 3 (report-stall.md 권고 2·3): the main thread's CPU time and the process's page faults at the last frame end
     // (AISysProbe; -1 when not readable): a long frame with little CPU and many faults waited on memory, not on work
     static double _lastCpu = -1; static long _lastPf = -1;
@@ -252,6 +253,8 @@ public static class AIFrameProf
     {
         PickAlloc();
         int g0 = GC.CollectionCount(0), g1 = GC.CollectionCount(1), g2 = GC.CollectionCount(2);
+        long heapNow = -1;
+        try { heapNow = GC.GetTotalMemory(false); } catch (Exception) { }
         double cpuNow = AISysProbe.ThreadCpuMs();
         long pfNow = AISysProbe.Memory(out long pfRead, out _) ? pfRead : -1;
         if (!_waitInit) AIWaitProbe.StartCalibration();
@@ -262,7 +265,9 @@ public static class AIFrameProf
         _lastCpu = cpuNow; _lastPf = pfNow;
         long ts = Stopwatch.GetTimestamp();
         int frame = UnityEngine.Time.frameCount;
-        float dtMs = _lastEnd == 0 || _lastEndFrame != frame - 1 ? 0f : (float)((ts - _lastEnd) * 1000.0 / Stopwatch.Frequency);
+        bool discontinuous = _lastEnd == 0 || _lastEndFrame != frame - 1;
+        float dtMs = discontinuous ? 0f : (float)((ts - _lastEnd) * 1000.0 / Stopwatch.Frequency);
+        if (discontinuous) _lastHeapBytes = -1;
         long prevEnd = _lastEnd;   // 재검수 R-M1: the frame's start (the HITCHPF line's window must cover [prevEnd, ts])
         _lastEnd = ts; _lastEndFrame = frame;
         string line = null;
@@ -294,6 +299,7 @@ public static class AIFrameProf
                     + (dCpu >= 0 ? $"; main thread cpu {dCpu:F1}ms" : "") + (dPf >= 0 ? $"; page faults +{dPf}" : "")   // 구현 3: before " | sections" (frame-hitch/hitch.mjs reads past it)
                     + (_waitInit ? AIWaitProbe.Fields(in _waitPrev, in _waitNow, AIWaitProbe.CyclesPerMs, atNow) : "")   // waitdiag: "; probe main=… at=…", also before " | sections"
                     + (_waitInit ? AIWaitProbe.PagingFields(in _waitPrev, in _waitNow) : "") + AIHardFaults.Field() + HitchRecordersField()   // goals.check 대기 5.2: "; sys hard-fault reads +N pages +M" (the machine's hard faults); 검수 M2: "; proc hard faults +N in 1.0s, 0.4s old" (this process, all its threads: the last 1 s sample window, which ENDED x s before this line — it may lie before the frame; the HITCHPF line has the window covering it)
+                    + (_lastHeapBytes >= 0 && heapNow >= 0 ? $"; heap {_lastHeapBytes / 1048576.0:F1}->{heapNow / 1048576.0:F1}MB" : "")
                     + $" | sections: {(top.Count == 0 ? "-" : string.Join(", ", top))}"
                     + $" | AIs: {(ag.Count == 0 ? "-" : string.Join("; ", ag))}"
                     + $"{(f.notes.Count > 0 ? " | notes: " + string.Join("; ", f.notes) : "")}"
@@ -309,11 +315,17 @@ public static class AIFrameProf
         {
             long fa = -1;
             if (FrameAlloc != null) { try { fa = FrameAlloc(); } catch (Exception) { fa = -1; } }
-            else if (_frameFallbackAlloc != null) { long a1 = _frameFallbackAlloc(); fa = _frameA0 < 0 ? -1 : AIAllocMeter.Delta(_frameA0, a1, _frameAg, g0); _frameA0 = a1; _frameAg = g0; }
+            else if (_frameFallbackAlloc != null)
+            {
+                long a1 = _frameFallbackAlloc == HeapUsed ? heapNow : _frameFallbackAlloc();
+                fa = _frameA0 < 0 || a1 < 0 ? -1 : AIAllocMeter.Delta(_frameA0, a1, _frameAg, g0);
+                _frameA0 = a1; _frameAg = g0;
+            }
             Gc.Frame(now, dtMs, g0 - _g0, fa);
         }
         if (_watchIds == null) { _watchIds = new int[AIPerfWatch.Watched.Length]; for (int k = 0; k < _watchIds.Length; k++) _watchIds[k] = Id(AIPerfWatch.Watched[k]); }
         for (int k = 0; k < _watchIds.Length; k++) { int i = _watchIds[k]; if (f.n[i] > 0) _watch.Add(k, f.n[i], f.ms[i], f.max[i]); }
+        _lastHeapBytes = heapNow;
         _g0 = g0; _g1 = g1; _g2 = g2; _gcInit = true;
         _waitPrev = _waitNow; _waitInit = true;
         // the next frame writes into a cleared table (_prev keeps this one for nothing else now)

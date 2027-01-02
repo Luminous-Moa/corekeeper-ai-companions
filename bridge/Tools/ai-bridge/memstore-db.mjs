@@ -792,9 +792,11 @@ function readTouched(db, member, S, c) {
 export function readDb({ file, world, member, game, joinEnd = false, timeoutMs = 1000, links = { spatial: true, heard: true, nearby: true }, gate = null }) {
   if (!existsSync(file)) return { ok: false, why: 'missing', detail: file };
   let db;
+  const tf = performance.now();
   try { db = new DatabaseSync(file, { readOnly: true, timeout: timeoutMs }); }
   catch (e) { return { ok: false, why: 'open', detail: String(e.message || e).slice(0, 200) }; }
   const t0 = performance.now();
+  const ms = { db_file: +(t0 - tf).toFixed(2) };   // opening the file; db_close: the COMMIT and the close (set in finally, on the result's own ms)
   try {
     db.exec('BEGIN');
     let meta;
@@ -834,7 +836,7 @@ export function readDb({ file, world, member, game, joinEnd = false, timeoutMs =
     const lastCommit = db.prepare('SELECT committed_utc FROM write_batches ORDER BY committed_sequence DESC LIMIT 1').get();
     // (d): when this member's records in the database start — the commit of its first batch (members.first_sequence)
     const sinceRow = m ? db.prepare('SELECT committed_utc FROM write_batches WHERE committed_sequence = ?').get(first) : null;
-    const ms = { db_build: +(performance.now() - tRead).toFixed(2), db_open: +(tRead - t0).toFixed(2) };
+    ms.db_build = +(performance.now() - tRead).toFixed(2); ms.db_open = +(tRead - t0).toFixed(2);
     if (generation) return { ok: false, why: 'generation', detail: `${boundary.generation}`, boundary, ms };
     if (!m || !c.index.chk.n) return { ok: false, why: 'no_member', boundary, ms };
     const r = { ok: true, boundary, cache: c, known, points, pointTimes, goneAt, spatial: null, heard: null, preLine: 0, cellsPending: null, nearby: null, touched: null, rejected, rejectedShared, lastCommitUtc: lastCommit ? Number(lastCommit.committed_utc) : null, since: sinceRow ? Number(sinceRow.committed_utc) : null, newEvents, ms };
@@ -858,8 +860,10 @@ export function readDb({ file, world, member, game, joinEnd = false, timeoutMs =
   } catch (e) {
     return { ok: false, why: 'read', detail: String(e.message || e).slice(0, 200) };
   } finally {
+    const tc = performance.now();
     try { db.exec('COMMIT'); } catch { /* the read ends with the statement anyway */ }
     try { db.close(); } catch { /* closed */ }
+    ms.db_close = +(performance.now() - tc).toFixed(2);
   }
 }
 

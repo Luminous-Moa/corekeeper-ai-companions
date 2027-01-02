@@ -155,7 +155,10 @@ public sealed partial class CombatScriptSkill
         }
         if (bi.slot != _cmHand) { if (_cmHand != -2) bi.primary = false; _cmHand = bi.slot; }   // R0 M6: the frame the hand changes lets go
         // live 결함 2: a side step never turns ±90° onto the charge's line (only ±45°); a shut side is picked again by the step itself
-        if (math.lengthsq(want) > 1e-6f)
+        bool floorEsc = ApplyCombatFloorEscape(server, player, sense, target, now,
+            o.Dodge || o.State == CommitBodyState.Side || o.State == CommitBodyState.Back || _rLast.Dodging, ref want, ref bi.primary);
+        if (floorEsc) bi.move = Walk(server, player, sense, want, now, avoidHazard: false);
+        else if (math.lengthsq(want) > 1e-6f)
         {
             bi.move = (o.State == CommitBodyState.Close && !_st.RangedKiteOnly)
                 ? WalkToAttack(server, player, sense, target, want, _st.BareHand ? CombatScriptParams.Default.BareHandSwingReach : CP.SwingReach, now, 5)

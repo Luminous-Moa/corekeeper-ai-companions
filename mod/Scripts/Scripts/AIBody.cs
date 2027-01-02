@@ -334,6 +334,7 @@ public static partial class AIBody
 
     public static void Reset()
     {
+        AIBoat.Reset();
         AIInventory.Reset();
         AIBodyPlans.Reset();
         AIWalkStep.ClearFailedDoorCacheFor(AIAgent.Cur?.Id);
@@ -355,6 +356,7 @@ public static partial class AIBody
     public static ClientInput Tick(World server, Entity player, float now)
     {
         BodyInput bi = BodyInput.Idle;
+        AIBoat.Frame(server, player, now);
         AIDetonate.Frame(server, player, now);   // 폭발 벽 터뜨리기 1차: the lock's guards, the blast zone, the probe
         // TEST ONLY /ai hold — 폭발 벽 R1: not while the detonation lock holds (the body backs off first; the hold then applies)
         if (AITestControl.HoldsBody) return HeldTick(server, player, now);
@@ -374,6 +376,8 @@ public static partial class AIBody
         }
         // 실기 c972ecc8 결함 1: items a full bag left near an opened grave, picked up again, leave the record's missing
         if (myHp > 0) { try { AIGrave.GroundTick(server, player, now); } catch (Exception e) { AIPlayerSpikeMod.LogError("grave: ground pickup look failed", e); } }
+        if (myHp > 0 && AIBoat.NeedsForeignDisembark && !(Current is BoatTransitionSkill foreign && foreign.Foreign))
+            StartSkill(server, player, BoatTransitionSkill.ForeignBoatDisembark(), now);
         Current?.BeginObservationTick();
         AISkill ranSkill = null;
         bool ranTail = false;
@@ -436,8 +440,12 @@ public static partial class AIBody
         // Discard frame input if the skill that produced it was stopped, replaced, or moved into a closing tail during this tick.
         if (AIWalkStepRules.ShouldDropFrameInput(ranSkill != null, ReferenceEquals(Current, ranSkill), Current != null && Current.Status == SkillStatus.Running, ranTail, S.tailOn))
             bi = BodyInput.Idle;
-        bi.move = AIBrain.FilterNonCombatProjectileTailMove(server, player, bi.move, now);
+        if (bi.usePress > 0 && AIBoat.IsRiding(server, player) && !AIBoat.IsTransitionActive) bi.usePress = 0;
+        float2 rawMove = bi.move;
+        bi.move = AIBrain.FilterNonCombatProjectileMove(server, player, bi.move, now);
         bi.move = AIDetonate.FilterMove(server, player, bi.move, now);   // 폭발 벽 R2: no step into an open blast zone's reach
+        if (AIWalkStepRules.ShouldNotifyMoveHeld(rawMove.x, rawMove.y, bi.move.x, bi.move.y))
+            AIWalkStep.NotifyMoveHeld(AIAgent.Cur?.Id);
         return Emit(server, player, bi, now);
     }
 
@@ -534,6 +542,7 @@ public static partial class AIBody
     public static void StartSkill(World server, Entity player, AISkill s, float now)
     {
         // 폭발 벽 터뜨리기 1차 (2-3): while the detonation lock holds a new skill is refused, never queued
+        if (AIWarpRuntime.RefuseStart(s, now)) return;
         if (AIDetonate.RefuseStart(s, now)) return;
         if (Current != null && Current.Status == SkillStatus.Running)
         {
@@ -545,6 +554,7 @@ public static partial class AIBody
         var em = server.EntityManager;
         s.StartTime = now;
         s.Run = ++S.runSeq;
+        s.ExternalMoveCancel = false;
         s.BindObservationGoal();
         s.StartPos = em.Exists(player) ? em.GetComponentData<LocalTransform>(player).Position : float3.zero;
         AIPlayerSpikeMod.Log($"SKILL {s.Name} START at ({s.StartPos.x:F2},{s.StartPos.z:F2})");
@@ -623,8 +633,11 @@ public static partial class AIBody
     {
         if (Current == null || Current.Status != SkillStatus.Running) return;
         // 폭발 벽 터뜨리기 1차 (2-3): a stop (hard too) waits for the detonation lock's end; the AI leaving goes through
+        if (AIWarpRuntime.DeferStop(server, player, now, reason, hard)) return;
         if (AIDetonate.DeferStop(server, player, now, reason, hard)) return;
         var s = S;
+        if ((!s.tailOn || s.tailStatus == SkillStatus.Cancelled) && AIBrain.IsExternalMoveCancelActive)
+            Current.ExternalMoveCancel = true;
         switch (AIBaseGuard.OnStop(hard, s.tailOn))
         {
             case AIBaseGuard.TailOnStop.KeepTail:
@@ -693,6 +706,7 @@ public static partial class AIBody
             try { AIEdge.TailAbort(); } catch { }
         }
         try { s.Cleanup(server); } catch (Exception e) { AIPlayerSpikeMod.LogError($"SKILL {s.Name}: cleanup failed", e); }
+        AIHotbarPinGame.RestoreAllBorrows(server, player, "skill-end");
         ForceClearDoorObs();
         var em = server.EntityManager;
         float3 end = em.Exists(player) ? em.GetComponentData<LocalTransform>(player).Position : float3.zero;
@@ -977,19 +991,21 @@ public static partial class AIBody
     // V6 6 (2026-11-10): a hotbar slot a weapon or tool may be swapped into, besides an empty one — never the held item's
     // slot nor a slot holding gear (helm, armor, ring, shield, bag, lantern, pouch, pet …), nor another weapon / tool.
     // farmfix R3: keep = a slot the caller keeps (FarmSkill's hoe), -1 = none (Core AIHandCapabilities.SwapTargetOk)
-    private static bool SwapTarget(EntityManager em, Entity player, DynamicBuffer<ContainedObjectsBuffer> buf, int i, int keep = -1)
-        => AIHandCapabilities.SwapTargetOk(buf[i].objectID != ObjectID.None, i == HeldHotbarSlot(em, player), buf[i].objectID != ObjectID.None && (IsTool(buf[i]) || IsGear(buf[i])), i == keep);
+    private static bool SwapTarget(EntityManager em, Entity player, DynamicBuffer<ContainedObjectsBuffer> buf, int i, int pinnedMask, int keep = -1)
+        => (pinnedMask & (1 << i)) == 0 && AIHandCapabilities.SwapTargetOk(buf[i].objectID != ObjectID.None, i == HeldHotbarSlot(em, player), buf[i].objectID != ObjectID.None && (IsTool(buf[i]) || IsGear(buf[i])), i == keep);
     // The hotbar slot a bag item may be moved into: an empty one, else the last swap target (excluding kept slot).
     private static int HotbarRoom(EntityManager em, Entity player, DynamicBuffer<ContainedObjectsBuffer> buf, int keep = -1)
     {
+        int pinnedMask = AIHotbarPinGame.ProtectedMask(em.World, player, buf);
         for (int i = 0; i < 10 && i < buf.Length; i++) if (buf[i].objectID == ObjectID.None) return i;
-        for (int i = math.min(9, buf.Length - 1); i >= 0; i--) if (SwapTarget(em, player, buf, i, keep)) return i;
+        for (int i = math.min(9, buf.Length - 1); i >= 0; i--) if (SwapTarget(em, player, buf, i, pinnedMask, keep)) return i;
         return -1;
     }
     // Returns a reason string when no hotbar slot can accept a bag tool because remaining slots are held, gear, tools, or kept.
     private static string GearOnlyHotbar(EntityManager em, Entity player, DynamicBuffer<ContainedObjectsBuffer> buf, string tool, int keep = -1)
     {
-        for (int i = 0; i < 10 && i < buf.Length; i++) if (buf[i].objectID == ObjectID.None || SwapTarget(em, player, buf, i, keep)) return null;
+        if (HotbarRoom(em, player, buf, keep) >= 0 || AIHotbarPinGame.CanBorrowHotbarSlot(
+            em.World, player, buf, keep, -1, HeldHotbarSlot(em, player), true)) return null;
         bool gearOrHand = false, tools = false; for (int i = 0; i < 10 && i < buf.Length; i++) { if (!IsTool(buf[i])) gearOrHand = true; else if (i != HeldHotbarSlot(em, player)) tools = true; }
         return gearOrHand ? $"가방의 {tool}을(를) 가져올 핫바 칸이 없음 — 남은 핫바 칸이 손에 든 물품{(tools ? ", 장비(투구·갑옷·반지·방패 등), 다른 무기·도구" : "과 장비(투구·갑옷·반지·방패 등)")}뿐이라 맞바꾸지 않음(핫바 칸 하나를 비우면 됨)" : null;
     }
@@ -1068,12 +1084,15 @@ public static partial class AIBody
         if (!em.HasBuffer<ContainedObjectsBuffer>(player)) return s >= 0;
         var buf = em.GetBuffer<ContainedObjectsBuffer>(player, true);
         int end = MainEnd(em, player, buf.Length);
+        int pinnedMask = AIHotbarPinGame.ProtectedMask(server, player, buf);
+        bool Room() => HotbarRoom(em, player, buf, keep) >= 0
+            || AIHotbarPinGame.CanBorrowHotbarSlot(server, player, buf, keep, -1, HeldHotbarSlot(em, player), true);
         bool working = s >= 0 && buf[s].objectID != ObjectID.None && !PlayerController.ItemIsBroken(buf[s].objectData);
         if (working)
         {
             if (forMining
                 && TryBestBagMining(server, buf, end, wall, wallReduction, out var bagCand)
-                && HotbarRoom(em, player, buf, keep) >= 0
+                && Room()
                 && (!TryReadMiningCandidate(server, buf, s, s == HeldHotbarSlot(em, player), false, wall, out var hotCand)
                     || AIHandCapabilities.IsBetterMining(AIMiningData.Bare, bagCand, hotCand, wallReduction)))
             { what = buf[bagCand.Slot].objectID.ToString(); slot = bagCand.Slot; }
@@ -1082,10 +1101,11 @@ public static partial class AIBody
         int bt = forMining
             ? (TryBestBagMining(server, buf, end, wall, wallReduction, out var bagOnly) ? bagOnly.Slot : -1)
             : BagTool(buf, end, ObjectType.MeleeWeapon, wall);
-        if (bt >= 0 && (s >= 0 || HotbarRoom(em, player, buf, keep) >= 0)) { what = buf[bt].objectID.ToString(); slot = bt; return true; }
+        if (bt >= 0 && (s >= 0 && ((pinnedMask & (1 << s)) == 0 || buf[s].objectID == buf[bt].objectID) || Room()))
+        { what = buf[bt].objectID.ToString(); slot = bt; return true; }
         if (s >= 0) return true;   // a broken tool in the hotbar, or an empty hand slot (bare hands)
         slot = -1;
-        if (BagEmpty(buf, end) >= 0 && HotbarRoom(em, player, buf, keep) >= 0) { what = "맨손"; return true; }
+        if (PeekFreeHand(em, player, buf, end, out _, keep) >= 0) { what = "맨손"; return true; }
         what = "";
         if (bt >= 0) { string gearOnly = GearOnlyHotbar(em, player, buf, buf[bt].objectID.ToString(), keep); if (gearOnly != null) { why = gearOnly; return false; } }
         why = $"{(forMining ? "캐는 도구" : "무기")}가 없고 손 칸 10칸이 모두 차 있으며 가방에도 빈 칸이 없어 {(forMining ? "맨손으로도 캘" : "맨손으로도 칠")} 수 없음(가방이나 손 칸을 비우면 됨)";
@@ -1154,19 +1174,22 @@ public static partial class AIBody
         return slot;
     }
     // HandSlot without a chosen hand record (or with one that does not serve this target).
-    private static int DefaultHandSlot(World server, Entity player, bool forMining, out string what, out string swap, bool bareBeforeBroken, bool wall, int wallReduction = -1, int keep = -1)
+    private static int DefaultHandSlot(World server, Entity player, bool forMining, out string what, out string swap, bool bareBeforeBroken, bool wall, int wallReduction = -1, int keep = -1, int selectedBagSlot = -1)
     {
         swap = "";
         if (forMining && bareBeforeBroken) return PickupHandSlot(server, player, out what, out swap);
         if (!forMining) return WeaponSlotForAttack(server, player, out what, out swap, keep);
-        int s = ChooseSlot(server, player, true, out what, wall, wallReduction);
+        what = "맨손";
+        int s = selectedBagSlot >= 0 ? -1 : ChooseSlot(server, player, true, out what, wall, wallReduction);
         var em = server.EntityManager;
         if (!em.HasBuffer<ContainedObjectsBuffer>(player)) return s;
         var buf = em.GetBuffer<ContainedObjectsBuffer>(player);
         int end = MainEnd(em, player, buf.Length);
+        if (selectedBagSlot >= 0 && (selectedBagSlot < 10 || selectedBagSlot >= end)) return -1;
         bool hotPick = s >= 0 && buf[s].objectID != ObjectID.None;
         bool hotWorking = hotPick && !PlayerController.ItemIsBroken(buf[s].objectData);
-        bool hasBag = TryBestBagMining(server, buf, end, wall, wallReduction, out var bagCand);
+        MiningToolCandidate bagCand = default;
+        bool hasBag = selectedBagSlot >= 0 || TryBestBagMining(server, buf, end, wall, wallReduction, out bagCand);
         if (hotWorking)
         {
             bool bagBeats = hasBag
@@ -1176,8 +1199,17 @@ public static partial class AIBody
         }
         if (hasBag)
         {
-            int bag = bagCand.Slot;
-            int hot = !hotWorking && hotPick ? s : HotbarRoom(em, player, buf, keep);
+            int bag = selectedBagSlot >= 0 ? selectedBagSlot : bagCand.Slot;
+            int pinnedMask = AIHotbarPinGame.ProtectedMask(server, player, buf);
+            int hot = !hotWorking && hotPick && ((pinnedMask & (1 << s)) == 0 || buf[s].objectID == buf[bag].objectID)
+                ? s : HotbarRoom(em, player, buf, keep);
+            if (hot < 0 && AIHotbarPinGame.TryBorrowHotbarSlot(server, player, buf, bag, keep, -1,
+                HeldHotbarSlot(em, player), true, "mining", out int borrowed))
+            {
+                what = buf[borrowed].objectID.ToString();
+                swap = $"borrowed hotbar slot {borrowed} for {what}";
+                return borrowed;
+            }
             if (hot >= 0)
             {
                 var a = buf[hot]; var b = buf[bag];
@@ -1225,11 +1257,35 @@ public static partial class AIBody
         return -1;
     }
 
+    internal static int SingleHitHand(World server, Entity player)
+    {
+        var em = server.EntityManager;
+        var buf = em.GetBuffer<ContainedObjectsBuffer>(player);
+        int end = MainEnd(em, player, buf.Length), empty = -1;
+        for (int i = 0; i < end; i++)
+        {
+            var obj = buf[i];
+            if (obj.objectID == ObjectID.None)
+            {
+                if (i < 10 && empty < 0) empty = i;
+                continue;
+            }
+            var type = PugDatabase.GetObjectInfo(obj.objectID, obj.variation)?.objectType;
+            if (type != ObjectType.MiningPick && type != ObjectType.DrillTool || PlayerController.ItemIsBroken(obj.objectData)) continue;
+            if (i < 10) return i;
+            return DefaultHandSlot(server, player, true, out _, out _, false, false, selectedBagSlot: i);
+        }
+        return empty >= 0 ? empty : FreeHand(em, player, buf, end, out _, out _);
+    }
+
     // Read-only lookup matching FreeHand: finds a swappable hotbar slot and an empty bag slot without moving items.
     internal static int PeekFreeHand(EntityManager em, Entity player, DynamicBuffer<ContainedObjectsBuffer> buf, int end, out int bagSlot, int keep = -1)
     {
         bagSlot = BagEmpty(buf, end);
-        return bagSlot < 0 ? -1 : AIHandCapabilities.LastSwapTarget(buf.Length, i => SwapTarget(em, player, buf, i, keep));
+        if (bagSlot < 0) return -1;
+        int pinnedMask = AIHotbarPinGame.ProtectedMask(em.World, player, buf);
+        int hot = AIHandCapabilities.LastSwapTarget(buf.Length, i => SwapTarget(em, player, buf, i, pinnedMask, keep));
+        return hot >= 0 || pinnedMask == 0 ? hot : AIHotbarPinGame.BorrowSlot(em.World, player, buf, keep, -1, HeldHotbarSlot(em, player), false);
     }
 
     // A hotbar item (not a pick or weapon) into an empty bag slot, so an empty hand slot exists (bare hands).
@@ -1239,7 +1295,12 @@ public static partial class AIBody
         int h = PeekFreeHand(em, player, buf, end, out int j, keep);   // V6 6: not the held item, not gear; farmfix R3: not the kept slot
         if (j < 0 || h < 0) return -1;
         var a = buf[h];
-        AIQuickStack.SwapSlots(em, player, buf, h, j);
+        if (AIHotbarPinGame.IsSlotProtected(em.World, player, h))
+        {
+            if (!AIHotbarPinGame.TryBorrowHotbarSlot(em.World, player, buf, j, keep, -1,
+                HeldHotbarSlot(em, player), false, "free-hand", out h)) return -1;
+        }
+        else AIQuickStack.SwapSlots(em, player, buf, h, j);
         swap = $"moved {a.objectID} x{a.amount} from hotbar slot {h} into bag slot {j} for an empty hand";
         AIPlayerSpikeMod.Log($"BODY: {swap}");
         return h;
@@ -1272,10 +1333,17 @@ public static partial class AIBody
             if (bag < 0 && !hotWeapon) bag = i;   // a broken one only when the hotbar has no weapon at all
         }
         if (bag < 0) return s >= 0 ? s : FreeHand(em, player, buf, MainEnd(em, player, buf.Length), out what, out swap, keep);   // no weapon, no empty hand slot: bare hands after moving a hotbar item into the bag
-        int hot = hotBroken ? s : -1;   // a working weapon from the bag takes the broken one's hotbar slot
-        if (hot < 0) for (int i = 0; i < 10 && i < buf.Length; i++) if (buf[i].objectID == ObjectID.None) { hot = i; break; }
-        if (hot < 0) hot = AIHandCapabilities.LastSwapTarget(buf.Length, i => SwapTarget(em, player, buf, i, keep));   // V6 6: not the held item, not gear; farmfix R3: not the kept slot
-        if (hot < 0) { swap = GearOnlyHotbar(em, player, buf, buf[bag].objectID.ToString()) ?? ""; return s; }
+        int pinnedMask = AIHotbarPinGame.ProtectedMask(server, player, buf);
+        int hot = hotBroken && ((pinnedMask & (1 << s)) == 0 || buf[s].objectID == buf[bag].objectID)
+            ? s : HotbarRoom(em, player, buf, keep);
+        if (hot < 0 && AIHotbarPinGame.TryBorrowHotbarSlot(server, player, buf, bag, keep, -1,
+            HeldHotbarSlot(em, player), true, "weapon-attack", out int borrowed))
+        {
+            what = buf[borrowed].objectID.ToString();
+            swap = $"borrowed hotbar slot {borrowed} for {what}";
+            return borrowed;
+        }
+        if (hot < 0) { swap = GearOnlyHotbar(em, player, buf, buf[bag].objectID.ToString(), keep) ?? ""; return s; }
         var a = buf[hot]; var b = buf[bag];
         AIQuickStack.SwapSlots(em, player, buf, hot, bag);
         AIMaintenance.NoteSwap(hot, a, bag, b);
@@ -1315,7 +1383,18 @@ public static partial class AIBody
         }
         if (bag < 0) return false;
         int hot = HotbarRoom(em, player, buf, keep);
-        if (hot < 0) return false;
+        if (hot < 0)
+        {
+            int held = HeldHotbarSlot(em, player);
+            if (!AIHotbarPinGame.CanBorrowHotbarSlot(server, player, buf, keep, -1, held, true)) return false;
+            if (execute)
+            {
+                if (!AIHotbarPinGame.TryBorrowHotbarSlot(server, player, buf, bag, keep, -1, held, true, "melee", out slot)) return false;
+                what = buf[slot].objectID.ToString();
+                meleeSwap = $"borrowed hotbar slot {slot} for {what}";
+                return true;
+            }
+        }
         if (!execute)
         {
             slot = bag; what = buf[bag].objectID.ToString();

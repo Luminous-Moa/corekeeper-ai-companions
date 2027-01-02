@@ -62,6 +62,7 @@ public abstract class AISkill
     public virtual bool Searching => false;
     public virtual bool SuppressEndDeciderCall => false;
     public SkillStatus Status = SkillStatus.Running;
+    internal bool ExternalMoveCancel;   // A stop can finish after the door-closing tail.
     public string Reason = "";
     public FailureReasonFact Failure;
     private string _preparedShape;
@@ -82,6 +83,7 @@ public abstract class AISkill
     internal virtual bool HasDugCellFor(int obj, float2 pos, float radius = 2.5f) => false;
     internal virtual bool TryFledDetourTarget(out int2 target, out bool walkOnly, out bool avoidExplosive) { target = default; walkOnly = false; avoidExplosive = false; return false; }
     internal virtual bool TryGetDestFarLeft(out int left) { left = -1; return false; }
+    internal virtual bool HasCompleteLocalDestPlan => false;
     // True when started directly by a host chat command.
     public bool UserCommand;
     // Returns false (and sets Status/Reason) when the start conditions are not met.

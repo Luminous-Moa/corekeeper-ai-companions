@@ -26,7 +26,8 @@ internal static class AIFarExplore
     {
         public int X, Y, Steps, Dir, Angle, Level, GoalRev = -1, Seen;
         public string By = "", Off = "";
-        public int? GoalAngle; public bool Stay, Widened;
+        public int? GoalAngle; public bool Stay, Widened, WarpInFlight, ReplanAfterWarp;
+        public List<bool> Modes;
         public List<int2> Route; public FarZone[] Zones; public FarFan Fan;
         public IReadOnlyList<(int x, int y)> Exits;
         public string Key => MoveRunState.FarKeyHead + X + "," + Y;
@@ -59,11 +60,11 @@ internal static class AIFarExplore
     private static long Unix => DateTimeOffset.UtcNow.ToUnixTimeSeconds();
     private static (bool main, int x, int y) Base() { var m = AIBase.WorldBase(); return m.set ? (true, m.x, m.y) : (false, 0, 0); }
     private static (int x, int y) BaseTile() { var b = Base(); return (b.x, b.y); }
-    private static int2 Me(World server, Entity player) => AIEdge.StandTile(server, AIBody.Pos(server, player));
+    private static int2 Me(World server, Entity player) => AIBoat.StandTile(server, player);
     private static bool Here(State s) => s.Server != null && s.Server.IsCreated && s.Player != Entity.Null && s.Server.EntityManager.Exists(s.Player);
     // a walked tile beside an unseen one, as the map is now
     private static bool IsEnd(int x, int y)
-        => AITravel.KnownWalkable(new int2(x, y)) && (!_seen(x + 1, y) || !_seen(x - 1, y) || !_seen(x, y + 1) || !_seen(x, y - 1));
+        => (AITravel.KnownWalkable(new int2(x, y)) || AITravel.KnownWater(new int2(x, y))) && (!_seen(x + 1, y) || !_seen(x - 1, y) || !_seen(x, y + 1) || !_seen(x, y - 1));
     private static bool Exploring => AIGoals.Goal.IsReal && AIGoals.Goal.kind == GoalKind.Explore;
     private static int? GoalAngle => Exploring ? FarExploreRules.GoalAngle(AIGoals.Goal.where) : null;
     private static TunnelSkill Walk => AIBody.Current is TunnelSkill t && t.IsFarWalk && t.Status == SkillStatus.Running ? t : null;
@@ -205,6 +206,8 @@ internal static class AIFarExplore
         var r = s.Result;
         AITravel.CaptureSeenMark(out int gen, out _);
         if (r == null || !r.Look.HasMap || r.ForHold && s.Hold == null && r.Level > 0 || FarExploreRules.Stale(r, (me.x, me.y), AITravel.ObservedCount, gen, zones, nothing)) return false;
+        if (Here(s) && (r.Look.HasBoat != AIBoat.HasBagBoat(s.Server, s.Player)
+            || r.Look.RidingBoat != AIBoat.IsRiding(s.Server, s.Player))) return false;
         if (r.Look.Ends.Count == 0) return true;
         foreach (var e in r.Look.Ends) if (IsEnd(e.X, e.Y)) return true;
         return false;
@@ -220,7 +223,25 @@ internal static class AIFarExplore
     private static bool Released(State s, List<FarZone> zones) => FarExploreRules.Released(s.Result, zones, AIWayLayer.Memory.TileFails());
     // the held route from where the body stands, near it and with no new danger zone; null: it has to be searched again
     private static List<int2> Rejoin(FarDest h, int2 me, List<FarZone> zones)
-        => FarExploreRules.More(h.Zones, zones) ? null : FarExploreRules.RouteFrom(h.Route, me, FarExploreRules.RejoinTiles);
+        => h.ReplanAfterWarp || FarExploreRules.More(h.Zones, zones) ? null : FarExploreRules.RouteFrom(h.Route, me, FarExploreRules.RejoinTiles);
+
+    private static bool CanRejoinAfterWarp(World server, Entity player, FarDest h, int2 me, List<FarZone> zones)
+    {
+        var route = Rejoin(h, me, zones);
+        if (route == null) return false;
+        if (h.Modes == null) return true;
+        if (h.Modes.Count != h.Route.Count) return false;
+        bool onWater = h.Modes[h.Route.Count - route.Count];
+        if (onWater == AIBoat.IsRiding(server, player)) return true;
+        if (!onWater) return false;
+
+        var tile = route[0];
+        if (Math.Abs(tile.x - me.x) + Math.Abs(tile.y - me.y) != 1 || !AIBoat.WaterAt(server, player, tile)) return false;
+        if (AIBoat.TryGetOwnAliveBoatAt(server, tile, out _)) return true;
+        var item = AIBoat.Choose(server, player);
+        if (item == ObjectID.None || AIFillCrossGame.BaseTest()(tile.x, tile.y)) return false;
+        return AIPlaceSpot.ForTile(server, player, item, tile, false, null, me, out _, out _, standOnly: true);
+    }
 
     /// <summary>What the move rules decided: a destination let go, one wanted, or the near ground taken instead.</summary>
     internal static void Decided(MoveRunPick d, World server, Entity player, float now)
@@ -242,6 +263,7 @@ internal static class AIFarExplore
         if (!Here(s) || !Exploring || s.Look != null || s.Counting || s.Book.Question != null || s.Choice != null || now - s.ErrorAt < FarExploreRules.SearchErrorSeconds) return;
         var me = Me(s.Server, s.Player); var zones = AllZones(s.Server, s.Player);
         bool onTheWay = AsksOnTheWay(s); var h = s.Hold;
+        if (h?.WarpInFlight == true) return;
         if (h != null && !onTheWay)
         {
             if (Rejoin(h, me, zones) != null) return;
@@ -249,7 +271,7 @@ internal static class AIFarExplore
             var way = good != null && good.ForHold ? good.Look.Route(h.X, h.Y) : null;
             var back = FarExploreRules.Back(good, h.Level, way, me);
             if (back == FarBack.Search) Begin(s, me, h.Level, zones, "back", forHold: true);
-            else if (back == FarBack.Take) { h.Route = way; h.Zones = good.Zones; }
+            else if (back == FarBack.Take) { h.Route = way; h.Modes = good.Look.RouteOnBoat; h.Zones = good.Zones; h.ReplanAfterWarp = false; }
             else LetGo(s, "failed", now, null, unreached: true);
             return;
         }
@@ -292,7 +314,7 @@ internal static class AIFarExplore
         s.Result?.Look.Release();
         AITravel.CaptureSeenMark(out int gen, out _);
         s.Next = new FarResult { Start = (me.x, me.y), At = Time.realtimeSinceStartup, Unix = Unix, Seen = AITravel.ObservedCount, Gen = gen, Rev = AITravel.MapRev, Level = level, Zones = zones.ToArray(), Kept = all, ForHold = forHold, Quiet = quiet };
-        s.Look = s.Next.Look = new FarExploreLook((me.x, me.y), _seen, _cost, _door, FarExploreRules.ZonesAt(zones, level), _pool);
+        s.Look = s.Next.Look = new FarExploreLook((me.x, me.y), _seen, _cost, _door, FarExploreRules.ZonesAt(zones, level), _pool, AIBoat.GlobalOptions(s.Server, s.Player));
         s.LookAt = s.Next.At; s.LookFrames = 0; s.LookMs = s.LookMaxMs = s.LookOverMs = s.OreMs = 0;
         Log($"FAR-SEARCH start {Who} at=({me.x},{me.y}) why={why} level={level} zones={zones.Count} downs={zones.FindAll(z => z.Kind == FarZoneKind.Down).Count} blocks={zones.FindAll(z => z.Kind == FarZoneKind.Block).Count}");
     }
@@ -332,7 +354,7 @@ internal static class AIFarExplore
         s.Choice = new FarDest
         {
             X = p.End.X, Y = p.End.Y, Steps = p.End.Steps, Dir = dir, Angle = (int)Math.Round(FarExploreRules.Angle(basePoint, p.End.X, p.End.Y)) % 360, Level = s.Result.Level, By = p.By, GoalAngle = goal,
-            Stay = p.By == "resume", Widened = p.Widened, Route = route, Zones = s.Result.Zones, Fan = p.Fan,
+            Stay = p.By == "resume", Widened = p.Widened, Route = route, Modes = s.Result.Look.RouteOnBoat, Zones = s.Result.Zones, Fan = p.Fan,
         };
         if (onTheWay) s.Hold.Off = "angle";
         Log($"FAR-PICK {Who} to=({p.End.X},{p.End.Y}) steps={p.End.Steps} heading={s.Choice.Angle} angle={(p.Angle >= 0 ? p.Angle.ToString() : "-")} by={p.By} spread={p.Spread} tier={(p.Tier >= 360 ? "all" : p.Tier.ToString())} far40={(p.Apart ? 1 : 0)} peers={(mates.Count == 0 ? "-" : string.Join(";", mates.ConvertAll(m => $"{m.id}({m.x},{m.y})")))} ms={sw.Elapsed.TotalMilliseconds:F2}");
@@ -479,7 +501,7 @@ internal static class AIFarExplore
         if (d != null) route = FarExploreRules.RouteFrom(d.Route, me, int.MaxValue);
         else if (s.Hold != null && s.Hold.Key != runningKey && s.Hold.Off == "" && (!GoalAngle.HasValue || GoalAngle == s.Hold.GoalAngle)) { d = s.Hold; route = Rejoin(d, me, AllZones(server, player)); }
         if (route == null || d.Key == runningKey) return;
-        rows.Add(new AICandidate { kind = "farwalk", key = d.Key, tile = new int2(d.X, d.Y), farRoute = route, progress = true, targetLabel = $"먼 새 땅({FarExploreRules.DirWords[d.Dir]})" });
+        rows.Add(new AICandidate { kind = "farwalk", key = d.Key, tile = new int2(d.X, d.Y), farRoute = route, farRouteOnBoat = AIBoat.RouteModes(d.Modes, route), progress = true, targetLabel = $"먼 새 땅({FarExploreRules.DirWords[d.Dir]})" });
     }
     /// <summary>Whether the row can still be started. A mate that left for the same place meanwhile: another end of the same fan is picked instead.</summary>
     internal static string Stale(World server, Entity player, AICandidate c)
@@ -487,7 +509,7 @@ internal static class AIFarExplore
         if (c.farRoute == null || c.farRoute.Count == 0) return "먼 길이 없음";
         var s = S; var d = s.Choice != null && s.Choice.Key == c.key ? s.Choice : null;
         if (d == null && s.Hold?.Key != c.key) return "먼 목적지를 다시 고르는 중";
-        if (!AITravel.KnownWalkable(c.tile)) { if (d != null) DropChoice(s, again: true); return "먼 목적지 칸이 지금 걸을 수 없는 곳"; }
+        if (!AIBoat.KnownEnd(c)) { if (d != null) DropChoice(s, again: true); return "먼 목적지 칸이 지금 걸을 수 없는 곳"; }
         if (d == null || s.Result == null) return null;
         var zones = AllZones(server, player);
         if (Released(s, zones)) { DropChoice(s, again: true); return "잠시 뺐던 곳이 풀려 먼 목적지를 다시 찾음"; }
@@ -501,12 +523,49 @@ internal static class AIFarExplore
         var o = other.Value; string mate = "";
         foreach (var m in mates) if (FarExploreRules.Dist(m.x, m.y, d.X, d.Y) <= FarExploreRules.PeerTiles) { mate = m.id; break; }
         Log($"FAR-REPICK {Who} from=({d.X},{d.Y}) to=({o.X},{o.Y}) mate={mate}");
-        d.X = o.X; d.Y = o.Y; d.Steps = o.Steps; d.Route = route; d.Dir = FarExploreRules.Dir(basePoint, o.X, o.Y); d.Angle = (int)Math.Round(FarExploreRules.Angle(basePoint, o.X, o.Y)) % 360;
+        d.X = o.X; d.Y = o.Y; d.Steps = o.Steps; d.Route = route; d.Modes = s.Result.Look.RouteOnBoat; d.Dir = FarExploreRules.Dir(basePoint, o.X, o.Y); d.Angle = (int)Math.Round(FarExploreRules.Angle(basePoint, o.X, o.Y)) % 360;
         return "먼저 떠난 동료의 목적지와 겹쳐 같은 쪽의 다른 곳으로 바꿈";
     }
     /// <summary>A far row was picked: the new exits known now (the walk is not let go for them).</summary>
     internal static void Leaving(List<(int x, int y)> exits) { S.Exits = exits; }
     /// <summary>The walk starts (TunnelSkill.Start): the destination picked is held from here; one held before goes on.</summary>
+    internal static bool WarpTarget(out int2 tile, out string key)
+    {
+        var d = S.Choice ?? S.Hold;
+        tile = d == null ? default : new int2(d.X, d.Y);
+        key = d?.Key;
+        return d != null && d.Off == "";
+    }
+
+    internal static void HoldForWarp(string key)
+    {
+        Started(key);
+        if (S.Hold?.Key == key) S.Hold.WarpInFlight = true;
+    }
+
+    internal static void EndWarp(string key)
+    {
+        if (S.Hold?.Key == key) S.Hold.WarpInFlight = false;
+    }
+
+    internal static void OnWarpArrived(World server, Entity player, float now)
+    {
+        var s = S;
+        var h = s.Hold;
+        if (h == null || !h.WarpInFlight) return;
+        h.WarpInFlight = false;
+        s.Counting = false;
+        s.Result?.Look.Release(); s.Result = null;
+        s.Look?.Release(); s.Look = null; s.Next = null;
+        var me = Me(server, player);
+        var zones = AllZones(server, player);
+        if (!CanRejoinAfterWarp(server, player, h, me, zones))
+        {
+            h.ReplanAfterWarp = true;
+            Begin(s, me, h.Level, zones, "back", forHold: true);
+        }
+    }
+
     internal static void Started(string key)
     {
         var s = S; var d = s.Choice;

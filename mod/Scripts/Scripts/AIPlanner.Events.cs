@@ -7,10 +7,16 @@ using Unity.Entities;
 public static partial class AIPlanner
 {
     // force: planner events go into the next report regardless of Watching mode.
+    internal static void AddWarpUnlockedEvent(ObjectID id, int x, int y, string locTag)
+        => AddEventRecord(EventRecord.WarpUnlocked(id.ToString(), x, y, locTag));
+
     internal static long AddEventRecord(EventRecord draft, bool force = true, bool preserveGoalRev = false)
     {
         if (draft != null && draft.Kind == EventKind.CombatEvent && draft.SubKind == (int)CombatEventKind.PlayerDown)
+        {
             OnPlayerDownRetreatReset(draft.Unix > 0 ? draft.Unix * 1000L : DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+            OnPlayerDownPrecisionTactic();
+        }
         if (draft == null || !AIPlanRules.EventKept(Watching, force)) return 0;
         long unix = draft.Unix > 0 ? draft.Unix : UnixNow;
         int goalRev = preserveGoalRev ? draft.GoalRev : (draft.GoalRev > 0 ? draft.GoalRev : AIBrain.GoalRevision);
